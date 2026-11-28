@@ -2777,7 +2777,7 @@ dependencies = [
  "lazy_static",
  "libc",
  "lindera",
- "lindera-dictionary",
+ "lindera-dictionary 7.0.0",
  "log",
  "lru",
  "lz4_flex 0.14.2",
@@ -3015,7 +3015,7 @@ checksum = "acdfde95c0360c7214c7f97cbd52f293c41da5c7f215979b065b2b41772d199f"
 dependencies = [
  "anyhow",
  "lindera-cc-cedict",
- "lindera-dictionary",
+ "lindera-dictionary 6.2.0",
  "lindera-ipadic",
  "lindera-ko-dic",
  "log",
@@ -3033,7 +3033,7 @@ version = "6.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce9bb2d9b03414ced8f197fc79449658fcb0122526f75d3a5430b00bfc306500"
 dependencies = [
- "lindera-dictionary",
+ "lindera-dictionary 6.2.0",
 ]
 
 [[package]]
@@ -3069,12 +3069,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "lindera-dictionary"
+version = "7.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3dc93d2998799041e449b6b2789807d15409d9a600edc33b97c2bd29c92788c9"
+dependencies = [
+ "anyhow",
+ "byteorder",
+ "crawdad",
+ "csv",
+ "daachorse 5.0.0",
+ "encoding_rs",
+ "encoding_rs_io",
+ "glob",
+ "log",
+ "memchr",
+ "once_cell",
+ "rayon",
+ "rkyv",
+ "serde",
+ "serde_json",
+ "strum",
+ "strum_macros",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "lindera-ipadic"
 version = "6.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a768d9679036f287bbb94fef447148c263931dd72e9c438a04d75bf7d19111b8"
 dependencies = [
- "lindera-dictionary",
+ "lindera-dictionary 6.2.0",
 ]
 
 [[package]]
@@ -3083,7 +3109,7 @@ version = "6.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bb09bbb8d3dbd6064f25831d06433a949f4057d8774361a7d69ca425e34bad7d"
 dependencies = [
- "lindera-dictionary",
+ "lindera-dictionary 6.2.0",
 ]
 
 [[package]]

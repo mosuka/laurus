@@ -35,7 +35,7 @@ futures = "0.3.33"
 half = { version = "2", default-features = false, features = ["std"] }
 lazy_static = "1.5.0"
 lindera = { version = "6.2.0" }
-lindera-dictionary = { version = "6.2.0", default-features = false }
+lindera-dictionary = { version = "7.0.0", default-features = false }
 log = "0.4.33"
 # Chunk compression for stored fields (Issue #548). `safe-encode`/`safe-decode`
 # keep both directions on the pure-Rust codec (no `unsafe`), which matters
