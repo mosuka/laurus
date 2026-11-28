@@ -327,6 +327,18 @@ fn zigzag(vertices: usize) -> Vec<(f64, f64)> {
         .collect()
 }
 
+/// An east-west route of `vertices` vertices from longitude 131 to 144,
+/// wavering by 0.3 degrees about latitude 37.5, so that its edges all reach
+/// about the same latitudes (Issue #1783).
+fn route(vertices: usize) -> Vec<(f64, f64)> {
+    (0..vertices)
+        .map(|i| {
+            let t = i as f64 / (vertices - 1).max(1) as f64;
+            (37.5 + 0.3 * (40.0 * t).sin(), 131.0 + 13.0 * t)
+        })
+        .collect()
+}
+
 /// Count `queries` over `store` in the group `name`.
 fn bench_counts(
     c: &mut Criterion,
@@ -349,9 +361,11 @@ fn bench_counts(
 }
 
 /// `GeoPolylineQuery` within 50 km against `GeoDistanceQuery` of the same
-/// radius: a single vertex (the circle), 2 vertices, and zigzags of 4 and 16
-/// vertices across the points. The polyline prunes by each edge's bounds,
-/// so a diagonal edge visits the cells of its whole bounding box.
+/// radius: a single vertex (the circle), 2 vertices, zigzags of 4, 16,
+/// 1,000 and 10,000 vertices across the points, and east-west routes of
+/// 1,000 and 10,000 vertices (Issue #1783). The polyline prunes by each
+/// edge's bounds, so a diagonal edge visits the cells of its whole bounding
+/// box.
 fn bench_geo_polyline_count(c: &mut Criterion) {
     let n = 100_000;
     let store = build_geo_store(n);
@@ -371,12 +385,17 @@ fn bench_geo_polyline_count(c: &mut Criterion) {
         ),
         ("polyline_4_vertices", polyline(&zigzag(4))),
         ("polyline_16_vertices", polyline(&zigzag(16))),
+        ("polyline_1000_vertices", polyline(&zigzag(1_000))),
+        ("polyline_10000_vertices", polyline(&zigzag(10_000))),
+        ("route_1000_vertices", polyline(&route(1_000))),
+        ("route_10000_vertices", polyline(&route(10_000))),
     ];
     bench_counts(c, "geo_polyline_count", n, &store, &queries);
 }
 
 /// `Geo3dPolylineQuery` within 50 km against `Geo3dDistanceQuery` of the
-/// same radius, over the points of [`bench_geo_polyline_count`] in ECEF.
+/// same radius, over the points of [`bench_geo_polyline_count`] in ECEF,
+/// with the same polylines.
 fn bench_geo3d_polyline_count(c: &mut Criterion) {
     let n = 100_000;
     let store = build_geo3d_store(n);
@@ -407,6 +426,10 @@ fn bench_geo3d_polyline_count(c: &mut Criterion) {
         ),
         ("polyline_4_vertices", polyline(&zigzag(4))),
         ("polyline_16_vertices", polyline(&zigzag(16))),
+        ("polyline_1000_vertices", polyline(&zigzag(1_000))),
+        ("polyline_10000_vertices", polyline(&zigzag(10_000))),
+        ("route_1000_vertices", polyline(&route(1_000))),
+        ("route_10000_vertices", polyline(&route(10_000))),
     ];
     bench_counts(c, "geo3d_polyline_count", n, &store, &queries);
 }

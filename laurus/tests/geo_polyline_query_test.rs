@@ -727,6 +727,57 @@ fn a_geo3d_polyline_matches_a_linear_scan() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Issue #1783: `Geo3d` polylines of many vertices, whose segments the
+/// query keeps in a tree, a zigzag and an east-west route of 1,000 vertices,
+/// find exactly the points within the distance by the reference, each
+/// scoring `1 - d/r`, in every mode.
+#[test]
+fn geo3d_polylines_of_many_vertices_match_a_linear_scan() {
+    let points = random_ecef(23, 3000, (34.0, 41.0), (133.0, 142.0));
+    let along = |count: usize, place: &dyn Fn(f64, usize) -> (f64, f64)| -> Vec<GeoEcefPoint> {
+        (0..count)
+            .map(|i| {
+                let t = i as f64 / (count - 1) as f64;
+                let (lat, lon) = place(t, i);
+                wgs84_to_ecef(lat, lon, 0.0)
+            })
+            .collect()
+    };
+    let zigzag = along(1_000, &|t, i| {
+        (if i % 2 == 0 { 34.5 } else { 40.5 }, 133.5 + 8.0 * t)
+    });
+    let route = along(1_000, &|t, _| {
+        (37.5 + 0.3 * (40.0 * t).sin(), 133.0 + 9.0 * t)
+    });
+    let mut wrong = Vec::new();
+    for (name, vertices, distance_m) in [("zigzag", zigzag, 5_000.0), ("route", route, 30_000.0)] {
+        let distances: Vec<(u64, f64)> = (1..)
+            .zip(&points)
+            .map(|(id, &p)| (id, reference_to_segments(p, &vertices)))
+            .collect();
+        let within = distances.iter().filter(|(_, d)| *d <= distance_m).count();
+        if within < 100 || within * 2 > points.len() {
+            wrong.push(format!("{name}: {within} points within the distance"));
+        }
+        for mode in geo3d_modes() {
+            let store = store_with(mode, false, &geo3d_docs(&points));
+            let polyline = Geo3dPolyline::new(vertices.clone()).unwrap();
+            let query = Geo3dPolylineQuery::new("position", polyline, distance_m);
+            let found = hits(&store, Box::new(query));
+            let (mistakes, ambiguous) = mistakes(&found, &distances, distance_m, 1.0);
+            if ambiguous * 100 > points.len() {
+                wrong.push(format!(
+                    "{name} {mode:?}: {ambiguous} documents too near the distance"
+                ));
+            }
+            for mistake in mistakes {
+                wrong.push(format!("{name} {mode:?}: {mistake}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Issue #1596: a single `Geo3d` vertex finds the documents, and gives the
 /// scores, that `Geo3dDistanceQuery` does.
 #[test]
