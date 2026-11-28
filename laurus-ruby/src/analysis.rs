@@ -234,7 +234,8 @@ impl RbSynonymGraphFilter {
     /// * `args` - Positional and keyword arguments:
     ///   - `dictionary` (SynonymDictionary): The dictionary to use for expansion.
     ///   - `keep_original:` (bool, default true): Whether to retain the original token.
-    ///   - `boost:` (f32, default 1.0): Weight multiplier for synonym tokens.
+    ///   - `boost:` (f32, default 1.0 = no weighting): The weight of each
+    ///     synonym, on its first word's token; the other words of a multi-word synonym keep 1.
     fn new(args: &[Value]) -> Result<Self, Error> {
         let args = scan_args::<(&RbSynonymDictionary,), (), (), (), RHash, ()>(args)?;
         let (dictionary,) = args.required;
@@ -247,11 +248,10 @@ impl RbSynonymGraphFilter {
         let keep_original = keep_original.unwrap_or(true);
         let boost = boost.unwrap_or(1.0);
 
-        let mut filt = SynonymGraphFilter::new(dictionary.inner.borrow().clone(), keep_original);
-        if (boost - 1.0f32).abs() > f32::EPSILON {
-            filt = filt.with_boost(boost);
-        }
-        Ok(Self { inner: filt })
+        Ok(Self {
+            inner: SynonymGraphFilter::new(dictionary.inner.borrow().clone(), keep_original)
+                .with_boost(boost),
+        })
     }
 
     /// Apply the synonym filter to a list of tokens.

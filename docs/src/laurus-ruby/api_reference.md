@@ -785,7 +785,7 @@ filter = Laurus::SynonymGraphFilter.new(dictionary, keep_original: true, boost: 
 expanded = filter.apply(tokens)
 ```
 
-Token filter that expands tokens with their synonyms from a `SynonymDictionary`.
+Token filter that expands tokens with their synonyms from a `SynonymDictionary`. `boost:` is the weight of each synonym, on its first word's token; the other words of a multi-word synonym keep `1`. The default `1.0` leaves the synonyms unweighted.
 
 ### Token
 

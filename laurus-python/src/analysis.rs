@@ -217,7 +217,7 @@ impl PyWhitespaceTokenizer {
 /// for token in filt.apply(tokenizer.tokenize("ml tutorial")):
 ///     print(token.text, token.boost)
 ///
-/// # With boost — synonyms have reduced weight (0.8)
+/// # With boost — each synonym weighs 0.8, on its first word's token
 /// filt_boosted = laurus.SynonymGraphFilter(syn_dict, keep_original=True, boost=0.8)
 /// ```
 #[pyclass(name = "SynonymGraphFilter")]
@@ -232,15 +232,15 @@ impl PySynonymGraphFilter {
     /// Args:
     ///     dictionary: The [`SynonymDictionary`] to use for expansion.
     ///     keep_original: Whether to retain the original token alongside synonyms (default True).
-    ///     boost: Weight multiplier for synonym tokens (0.0–1.0, default 1.0 = no adjustment).
+    ///     boost: The weight of each synonym, on its first word's token; the other words of a multi-word synonym keep 1
+    ///         (finite and 0 or more, default 1.0 = no weighting).
     #[new]
     #[pyo3(signature = (dictionary, *, keep_original=true, boost=1.0))]
     pub fn new(dictionary: &PySynonymDictionary, keep_original: bool, boost: f32) -> Self {
-        let mut filt = SynonymGraphFilter::new(dictionary.inner.clone(), keep_original);
-        if (boost - 1.0f32).abs() > f32::EPSILON {
-            filt = filt.with_boost(boost);
+        Self {
+            inner: SynonymGraphFilter::new(dictionary.inner.clone(), keep_original)
+                .with_boost(boost),
         }
-        Self { inner: filt }
     }
 
     /// Apply the synonym filter to a list of tokens.

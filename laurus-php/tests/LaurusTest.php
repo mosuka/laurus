@@ -1726,6 +1726,30 @@ class LaurusTest extends TestCase
         $this->assertContains("joyful", $texts);
     }
 
+    /**
+     * Issue #1780: a synonym carries `boost` on its first word only, and the
+     * default of 1.0 weighs nothing, as `with_boost` does in Rust.
+     */
+    public function testSynonymGraphFilterWeighsEachSynonymOnItsFirstWord(): void
+    {
+        $dict = new Laurus\SynonymDictionary();
+        $dict->addSynonymGroup(["ml", "machine learning"]);
+        $tokenizer = new Laurus\WhitespaceTokenizer();
+        $boosts = fn($filter) => array_map(
+            fn($t) => [$t->getText(), round($t->getBoost(), 6)],
+            $filter->apply($tokenizer->tokenize("ml tutorial")),
+        );
+
+        $this->assertSame(
+            [["ml", 1.0], ["machine", 0.8], ["learning", 1.0], ["tutorial", 1.0]],
+            $boosts(new Laurus\SynonymGraphFilter($dict, true, 0.8)),
+        );
+        $this->assertSame(
+            [["ml", 1.0], ["machine", 1.0], ["learning", 1.0], ["tutorial", 1.0]],
+            $boosts(new Laurus\SynonymGraphFilter($dict)),
+        );
+    }
+
     public function testTokenOffsetsAndType(): void
     {
         $tokens = (new Laurus\WhitespaceTokenizer())->tokenize("hello");

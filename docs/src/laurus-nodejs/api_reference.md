@@ -1022,6 +1022,8 @@ class SynonymGraphFilter {
 }
 ```
 
+`boost` is the weight of each synonym, on its first word's token; the other words of a multi-word synonym keep `1`. The default `1.0` leaves the synonyms unweighted.
+
 ### Token
 
 ```typescript

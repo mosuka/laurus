@@ -516,6 +516,30 @@ def test_synonym_graph_filter():
     assert "machine" in texts or "machine learning" in texts
 
 
+def test_synonym_graph_filter_weighs_each_synonym_on_its_first_word():
+    # Issue #1780: a synonym carries `boost` on its first word only, and the
+    # default of 1.0 weighs nothing, as `with_boost` does in Rust.
+    syn = laurus.SynonymDictionary()
+    syn.add_synonym_group(["ml", "machine learning"])
+    tokenizer = laurus.WhitespaceTokenizer()
+
+    def boosts(filt):
+        return [(t.text, round(t.boost, 6)) for t in filt.apply(tokenizer.tokenize("ml tutorial"))]
+
+    assert boosts(laurus.SynonymGraphFilter(syn, boost=0.8)) == [
+        ("ml", 1.0),
+        ("machine", 0.8),
+        ("learning", 1.0),
+        ("tutorial", 1.0),
+    ]
+    assert boosts(laurus.SynonymGraphFilter(syn)) == [
+        ("ml", 1.0),
+        ("machine", 1.0),
+        ("learning", 1.0),
+        ("tutorial", 1.0),
+    ]
+
+
 def test_token_fields():
     tokenizer = laurus.WhitespaceTokenizer()
     tokens = tokenizer.tokenize("hello")

@@ -895,6 +895,8 @@ class SynonymGraphFilter:
     def apply(self, tokens: list[Token]) -> list[Token]: ...
 ```
 
+`boost` は同義語ごとの重みで、同義語の最初の語のトークンに付きます。複数語の同義語のほかの語は `1` のままです。デフォルトの `1.0` では同義語に重みを付けません。
+
 ### Token
 
 ```python

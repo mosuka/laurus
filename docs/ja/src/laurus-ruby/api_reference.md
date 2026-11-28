@@ -776,7 +776,7 @@ filter = Laurus::SynonymGraphFilter.new(dictionary, keep_original: true, boost: 
 expanded = filter.apply(tokens)
 ```
 
-`SynonymDictionary` の同義語でトークンを展開するトークンフィルターです。
+`SynonymDictionary` の同義語でトークンを展開するトークンフィルターです。`boost:` は同義語ごとの重みで、同義語の最初の語のトークンに付きます。複数語の同義語のほかの語は `1` のままです。デフォルトの `1.0` では同義語に重みを付けません。
 
 ### Token
 

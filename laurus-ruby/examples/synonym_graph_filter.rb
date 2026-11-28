@@ -69,7 +69,8 @@ def main
   puts
   puts "  Explanation:"
   puts "    - Original token 'gem' has boost=1.0"
-  puts "    - Synonym tokens have boost < 1.0"
+  puts "    - The synonym's first word 'ruby' has boost=0.8"
+  puts "    - Its other word 'library' keeps boost=1.0, so the synonym weighs 0.8 once"
   puts "    - Lower boost means synonyms contribute less to the final score"
   puts "    - This helps prioritize exact matches over synonym matches\n\n"
 

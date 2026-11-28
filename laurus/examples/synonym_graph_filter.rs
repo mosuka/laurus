@@ -83,8 +83,10 @@ fn main() -> Result<()> {
 
     println!("\n  Explanation:");
     println!("    - Original token 'ml' has boost=1.0");
-    println!("    - 'machine' has boost=0.72 (0.9 × 0.8) - first token of multi-word synonym");
-    println!("    - 'learning' has boost=0.64 (0.8 × 0.8) - second token");
+    println!("    - 'machine' has boost=0.80 - the first word carries the synonym's weight");
+    println!(
+        "    - 'learning' has boost=1.00 - the other words keep 1, so the synonym weighs 0.8 once"
+    );
     println!("    - Lower boost means synonyms contribute less to the final score");
     println!("    - This helps prioritize exact matches over synonym matches\n");
 

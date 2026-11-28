@@ -12,8 +12,8 @@ pub struct SynonymGraphBuilder {
     dictionary: SynonymDictionary,
     tokenizer: Option<Box<dyn Tokenizer>>,
     keep_original: bool,
-    /// Boost multiplier for synonym tokens (None means no boost adjustment)
-    synonym_boost: Option<f32>,
+    /// The boost of each synonym's first token (1 by default, no weighting).
+    synonym_boost: f32,
 }
 
 impl SynonymGraphBuilder {
@@ -27,7 +27,7 @@ impl SynonymGraphBuilder {
             dictionary,
             tokenizer: None,
             keep_original,
-            synonym_boost: None,
+            synonym_boost: 1.0,
         }
     }
 
@@ -48,26 +48,25 @@ impl SynonymGraphBuilder {
             dictionary,
             tokenizer: Some(tokenizer),
             keep_original,
-            synonym_boost: None,
+            synonym_boost: 1.0,
         }
     }
 
-    /// Set the boost multiplier for synonym tokens.
+    /// Set the weight of each synonym.
     ///
-    /// Each synonym token gets `boost` times a base: 0.8 for a one-word
-    /// synonym of one word, 0.9 for a one-word synonym of several words and
-    /// for the first word of a multi-word synonym, and 0.8 for the other
-    /// words. The matched words keep their own boost. Without this call,
+    /// Each synonym carries `boost` once, on its first word's token; the
+    /// other words of a multi-word synonym keep 1, and the matched words
+    /// keep their own boost (Issue #1780). Without this call, or with 1,
     /// every synonym token has a boost of 1.
     ///
     /// The query parser weighs a synonym's occurrences by its token's boost
-    /// relative to the largest at its position (Issue #1704), so with 0.8
-    /// an occurrence of a one-word synonym of one word counts as 0.64 of
-    /// the original's.
+    /// relative to the largest at its position, and a quoted phrase's paths
+    /// by the product of their tokens' boosts (Issue #1704). So with 0.8, an
+    /// occurrence of a synonym counts as 0.8 of the original's, and a
+    /// phrase's path through a multi-word synonym weighs 0.8.
     ///
     /// # Arguments
-    /// * `boost` - Boost multiplier, finite and 0 or more (e.g. 0.8, which
-    ///   gives a one-word synonym of one word 0.64)
+    /// * `boost` - The synonyms' weight, finite and 0 or more (e.g. 0.8)
     ///
     /// # Example
     /// ```
@@ -78,10 +77,10 @@ impl SynonymGraphBuilder {
     /// dict.add_synonym_group(vec!["ml".to_string(), "machine learning".to_string()]);
     ///
     /// let builder = SynonymGraphBuilder::new(dict, true)
-    ///     .with_boost(0.8); // "machine" gets 0.72 and "learning" 0.64
+    ///     .with_boost(0.8); // "machine" gets 0.8 and "learning" 1
     /// ```
     pub fn with_boost(mut self, boost: f32) -> Self {
-        self.synonym_boost = Some(boost);
+        self.synonym_boost = boost;
         self
     }
 
@@ -124,7 +123,6 @@ impl SynonymGraphBuilder {
             .map(|synonym| self.split_synonym(synonym))
             .filter(|words| !words.is_empty())
             .map(|words| {
-                let single_word = words.len() == 1;
                 words
                     .iter()
                     .enumerate()
@@ -133,16 +131,11 @@ impl SynonymGraphBuilder {
                             .with_token_type(TokenType::Synonym);
                         token.start_offset = match_start_offset;
                         token.end_offset = match_end_offset;
-                        if let Some(boost) = self.synonym_boost {
-                            // A single word standing for several gets a little more
-                            // weight, as does the first word of a multi-word synonym.
-                            let base_boost = match (single_word, i) {
-                                (true, _) if match_length > 1 => 0.9,
-                                (true, _) => 0.8,
-                                (false, 0) => 0.9,
-                                (false, _) => 0.8,
-                            };
-                            token = token.with_boost(base_boost * boost);
+                        // The synonym's weight goes on its first word only, so
+                        // a phrase's path through it weighs `synonym_boost`
+                        // whatever its length.
+                        if i == 0 {
+                            token = token.with_boost(self.synonym_boost);
                         }
                         token
                     })
@@ -688,8 +681,8 @@ mod tests {
         assert!(large_token.is_some());
         let large = large_token.unwrap();
 
-        // Boost should be applied: 0.8 (base) * 0.8 (multiplier) = 0.64
-        assert!((large.boost - 0.64).abs() < 0.001);
+        // The synonym's weight is the boost itself (Issue #1780).
+        assert!((large.boost - 0.8).abs() < 0.001);
     }
 
     #[test]
@@ -712,16 +705,71 @@ mod tests {
         assert!(machine_token.is_some());
         let machine = machine_token.unwrap();
 
-        // First token boost: 0.9 (base) * 0.8 (multiplier) = 0.72
-        assert!((machine.boost - 0.72).abs() < 0.001);
+        // The first word carries the synonym's weight (Issue #1780).
+        assert!((machine.boost - 0.8).abs() < 0.001);
 
         // Find "learning" token (second of multi-word synonym)
         let learning_token = result.iter().find(|t| t.text == "learning");
         assert!(learning_token.is_some());
         let learning = learning_token.unwrap();
 
-        // Second token boost: 0.8 (base) * 0.8 (multiplier) = 0.64
-        assert!((learning.boost - 0.64).abs() < 0.001);
+        // The other words keep 1, so a phrase's path through the synonym
+        // weighs the boost once.
+        assert_eq!(learning.boost, 1.0);
+    }
+
+    #[test]
+    fn a_one_word_synonym_of_several_words_gets_the_boost() {
+        let mut dict = SynonymDictionary::new(None).unwrap();
+        dict.add_synonym_group(vec!["ml".to_string(), "machine learning".to_string()]);
+        let builder = SynonymGraphBuilder::new(dict, true).with_boost(0.8);
+
+        let original_tokens = vec![Token::new("machine", 0), Token::new("learning", 1)];
+        let result = builder.build_graph_tokens(&original_tokens, 0, 2, &["ml".to_string()]);
+
+        let boosts: Vec<(&str, f32)> = result.iter().map(|t| (t.text.as_str(), t.boost)).collect();
+        assert_eq!(
+            boosts,
+            vec![("machine", 1.0), ("ml", 0.8), ("learning", 1.0)]
+        );
+    }
+
+    #[test]
+    fn a_boost_of_one_gives_the_tokens_of_no_boost() {
+        use crate::analysis::tokenizer::whitespace::WhitespaceTokenizer;
+
+        let mut dict = SynonymDictionary::new(None).unwrap();
+        dict.add_synonym_group(vec![
+            "ml".to_string(),
+            "ai".to_string(),
+            "machine learning".to_string(),
+        ]);
+        // A boost an earlier filter left on the matched word stays its own.
+        let original_tokens = vec![Token::new("ml", 0).with_boost(2.0)];
+        let synonyms = vec!["ai".to_string(), "machine learning".to_string()];
+
+        let unweighted =
+            SynonymGraphBuilder::with_tokenizer(dict.clone(), Box::new(WhitespaceTokenizer), true)
+                .build_graph_tokens(&original_tokens, 0, 1, &synonyms);
+        let weighted_by_one =
+            SynonymGraphBuilder::with_tokenizer(dict, Box::new(WhitespaceTokenizer), true)
+                .with_boost(1.0)
+                .build_graph_tokens(&original_tokens, 0, 1, &synonyms);
+
+        assert_eq!(weighted_by_one, unweighted);
+        let boosts: Vec<(&str, f32)> = weighted_by_one
+            .iter()
+            .map(|t| (t.text.as_str(), t.boost))
+            .collect();
+        assert_eq!(
+            boosts,
+            vec![
+                ("ml", 2.0),
+                ("ai", 1.0),
+                ("machine", 1.0),
+                ("learning", 1.0)
+            ]
+        );
     }
 
     #[test]

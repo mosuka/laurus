@@ -245,15 +245,14 @@ impl PhpSynonymGraphFilter {
     ///
     /// * `dictionary` - The `SynonymDictionary` to use for expansion.
     /// * `keepOriginal` - Whether to retain the original token (default: true).
-    /// * `boost` - Weight multiplier for synonym tokens (default: 1.0).
+    /// * `boost` - The weight of each synonym, on its first word's token; the other words of a multi-word synonym keep 1
+    ///   (default: 1.0, no weighting).
     #[php(defaults(keepOriginal = true, boost = 1.0))]
     pub fn __construct(dictionary: &PhpSynonymDictionary, keepOriginal: bool, boost: f64) -> Self {
-        let boost = boost as f32;
-        let mut filt = SynonymGraphFilter::new(dictionary.inner.borrow().clone(), keepOriginal);
-        if (boost - 1.0f32).abs() > f32::EPSILON {
-            filt = filt.with_boost(boost);
+        Self {
+            inner: SynonymGraphFilter::new(dictionary.inner.borrow().clone(), keepOriginal)
+                .with_boost(boost as f32),
         }
-        Self { inner: filt }
     }
 
     /// Apply the synonym filter to a list of tokens.

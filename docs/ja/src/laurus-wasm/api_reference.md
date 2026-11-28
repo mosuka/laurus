@@ -1112,8 +1112,8 @@ new SynonymGraphFilter(dictionary, keepOriginal = true, boost = 1.0)
 - `dictionary` (`SynonymDictionary`) — 同義語グループのソース。
 - `keepOriginal` (boolean, デフォルト `true`) — 元のトークンを挿入された同義語と
   並べて保持します。
-- `boost` (number, デフォルト `1.0`) — 挿入される同義語トークンに適用される
-  スコアブースト。
+- `boost` (number, デフォルト `1.0`、重みなし) — 同義語ごとの重み。同義語の最初の
+  語のトークンに付き、複数語の同義語のほかの語は `1` のままです。
 
 ```javascript
 const filter = new SynonymGraphFilter(dict, true, 0.8);
