@@ -273,6 +273,36 @@ fn a_concave_polygon_matches_a_linear_scan() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Issue #1762: a polygon of many vertices, a concave star of 1,000 vertices
+/// with a hole of 200, matches what a linear scan finds on every path: the
+/// edges of its rings are indexed, and the index serves each one.
+#[test]
+fn a_polygon_of_many_vertices_matches_a_linear_scan() {
+    let mut rng = Rng(7);
+    let mut star = |vertices: usize, r_min: f64, r_max: f64| -> Vec<(f64, f64)> {
+        let mut ring: Vec<(f64, f64)> = (0..vertices)
+            .map(|i| {
+                let angle = std::f64::consts::TAU * i as f64 / vertices as f64;
+                let r = rng.between(r_min, r_max);
+                (20.0 + r * angle.sin(), 20.0 + r * angle.cos())
+            })
+            .collect();
+        ring.push(ring[0]);
+        ring
+    };
+    let exterior = star(1_000, 5.0, 10.0);
+    let hole = star(200, 2.0, 4.0);
+    let docs = random_docs(9, 3_000, (8.0, 32.0), (8.0, 32.0));
+    let expected = reference_ids(&docs, &exterior, &[&hole], |lon| lon);
+    assert!(
+        expected.len() > 300,
+        "too few points inside: {}",
+        expected.len()
+    );
+    let wrong = wrong_modes(&docs, false, &polygon(&exterior, &[&hole]), &expected);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Issue #1596: an edge from 170 to -170 degrees takes the shorter way,
 /// across the antimeridian, and the polygon matches what a linear scan finds
 /// with the western longitudes shifted by 360 degrees.
