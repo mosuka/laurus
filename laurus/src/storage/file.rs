@@ -46,11 +46,11 @@
 //! # }
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, Cursor, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::SystemTime;
 
 use memmap2::{Mmap, MmapOptions};
@@ -191,6 +191,20 @@ struct MmapFileMetadata {
 ///
 /// The mmap mode includes caching and automatic invalidation on file changes,
 /// making it suitable for read-heavy workloads with large files.
+///
+/// # Durability
+///
+/// A file's contents are synced when its output is closed. A file's name
+/// survives a crash once the directory that holds it is synced, which
+/// [`Storage::sync`] does for every directory whose entries changed since
+/// the last successful sync: a file created there, renamed into or out of
+/// it, or deleted from it, or a directory created in it (Issue #1696). A
+/// directory with no such change is not synced again, since syncing it
+/// would make nothing more durable. This relies on every change to the
+/// directories under the root going through one `FileStorage`, which the
+/// engine shares between its components; the first sync after
+/// [`FileStorage::new`] syncs every directory, for what an earlier process
+/// left unsynced.
 #[derive(Debug)]
 pub struct FileStorage {
     /// The root directory for storage.
@@ -205,6 +219,23 @@ pub struct FileStorage {
     mmap_cache: Arc<RwLock<HashMap<String, Arc<Mmap>>>>,
     /// Cache of file metadata for mmap files.
     mmap_metadata_cache: Arc<RwLock<HashMap<String, MmapFileMetadata>>>,
+    /// The directories the next sync must make durable (Issue #1696).
+    pending_dirs: Mutex<PendingDirs>,
+    /// Held for the whole of a sync. A sync takes the pending directories
+    /// when it starts, so a sync that finds a directory clean knows that the
+    /// sync which took it has finished syncing it.
+    sync_lock: Mutex<()>,
+}
+
+/// The directories whose entries changed since the last successful sync of
+/// a [`FileStorage`] (Issue #1696).
+#[derive(Debug)]
+struct PendingDirs {
+    /// Sync every directory under the root, set until the first sync after
+    /// [`FileStorage::new`] succeeds.
+    walk_all: bool,
+    /// The directories to sync.
+    dirs: BTreeSet<PathBuf>,
 }
 
 impl FileStorage {
@@ -246,6 +277,11 @@ impl FileStorage {
             closed: false,
             mmap_cache: Arc::new(RwLock::new(HashMap::new())),
             mmap_metadata_cache: Arc::new(RwLock::new(HashMap::new())),
+            pending_dirs: Mutex::new(PendingDirs {
+                walk_all: true,
+                dirs: BTreeSet::new(),
+            }),
+            sync_lock: Mutex::new(()),
         })
     }
 
@@ -261,6 +297,76 @@ impl FileStorage {
         } else {
             Ok(())
         }
+    }
+
+    /// The directories the next sync must make durable. A panic while the
+    /// lock was held leaves a set that is still sound, so a poisoned lock is
+    /// taken over.
+    fn pending(&self) -> MutexGuard<'_, PendingDirs> {
+        self.pending_dirs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Remember that the entries of the directory holding `path` changed,
+    /// so the next sync makes the change durable (Issue #1696).
+    ///
+    /// Called after the change succeeded: a sync that took the pending
+    /// directories in between did not cover it, and the next one does.
+    fn mark_changed(&self, path: &Path) {
+        self.pending()
+            .dirs
+            .insert(durable::parent_dir(path).to_path_buf());
+    }
+
+    /// Create the directory that holds `path` and any missing parent, and
+    /// remember each directory created and the directory that holds it.
+    ///
+    /// The directories are created, and remembered, while the pending
+    /// directories are locked, so a thread that finds a directory already
+    /// there also finds its creation remembered, and a sync it runs makes
+    /// that creation durable too.
+    fn create_parent_dirs(&self, path: &Path) -> Result<()> {
+        let Some(parent) = path.parent() else {
+            return Ok(());
+        };
+        let mut pending = self.pending();
+        if parent.exists() {
+            return Ok(());
+        }
+        let missing: Vec<PathBuf> = parent
+            .ancestors()
+            .take_while(|dir| !dir.exists())
+            .map(Path::to_path_buf)
+            .collect();
+        let created = std::fs::create_dir_all(parent);
+        // Remember what was created even when a deeper directory failed.
+        for dir in missing.iter().filter(|dir| dir.exists()) {
+            pending.dirs.insert(dir.clone());
+            pending.dirs.insert(durable::parent_dir(dir).to_path_buf());
+        }
+        created.map_err(|e| {
+            LaurusError::storage(format!("Failed to create directory {:?}: {}", parent, e))
+        })
+    }
+
+    /// Open `path` with `options`, creating it, and any missing directory
+    /// that holds it, only when it does not exist yet. Truncating or
+    /// appending to an existing file leaves the directory's entries as they
+    /// are, so only a file created here is remembered for the next sync.
+    fn open_for_output(&self, path: &Path, options: &mut OpenOptions) -> Result<File> {
+        match options.open(path) {
+            Ok(file) => return Ok(file),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(StorageError::IoError(e.to_string()).into()),
+        }
+        self.create_parent_dirs(path)?;
+        let file = options
+            .create(true)
+            .open(path)
+            .map_err(|e| StorageError::IoError(e.to_string()))?;
+        self.mark_changed(path);
+        Ok(file)
     }
 
     /// Recursively sync a directory and its subdirectories.
@@ -469,21 +575,7 @@ impl Storage for FileStorage {
         self.evict_mmap(name);
 
         let path = self.file_path(name);
-
-        if let Some(parent) = path.parent()
-            && !parent.exists()
-        {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                LaurusError::storage(format!("Failed to create directory {:?}: {}", parent, e))
-            })?;
-        }
-
-        let file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)
-            .map_err(|e| StorageError::IoError(e.to_string()))?;
+        let file = self.open_for_output(&path, OpenOptions::new().write(true).truncate(true))?;
 
         Ok(Box::new(FileOutput::new(
             file,
@@ -510,20 +602,7 @@ impl Storage for FileStorage {
         self.evict_mmap(name);
 
         let path = self.file_path(name);
-
-        if let Some(parent) = path.parent()
-            && !parent.exists()
-        {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                LaurusError::storage(format!("Failed to create directory {:?}: {}", parent, e))
-            })?;
-        }
-
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|e| StorageError::IoError(e.to_string()))?;
+        let file = self.open_for_output(&path, OpenOptions::new().append(true))?;
 
         Ok(Box::new(FileOutput::new(
             file,
@@ -561,6 +640,7 @@ impl Storage for FileStorage {
         if path.exists() {
             std::fs::remove_file(&path)
                 .map_err(|e| StorageError::IoError(format!("Failed to delete file: {e}")))?;
+            self.mark_changed(&path);
         }
 
         Ok(())
@@ -671,6 +751,8 @@ impl Storage for FileStorage {
 
         std::fs::rename(&old_path, &new_path)
             .map_err(|e| StorageError::IoError(format!("Failed to rename file: {e}")))?;
+        self.mark_changed(&old_path);
+        self.mark_changed(&new_path);
 
         Ok(())
     }
@@ -699,12 +781,62 @@ impl Storage for FileStorage {
         Ok((temp_name, output))
     }
 
+    /// Make durable the entries of every directory that changed since the
+    /// last successful sync (Issue #1696).
+    ///
+    /// The names of the files created, renamed or removed under the root
+    /// survive a crash once this returns. The directories are synced
+    /// children before parents, as the full walk of the first sync after
+    /// [`FileStorage::new`] does. A directory whose sync fails is synced
+    /// again by the next sync, and a directory that no longer exists is
+    /// skipped.
     fn sync(&self) -> Result<()> {
         self.check_closed()?;
 
-        // Recursively sync the directories, so the names of the files created,
-        // renamed or removed under the root are durable.
-        Self::sync_directory_recursive(&self.directory)?;
+        let _serialized = self
+            .sync_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (walk_all, dirs) = {
+            let mut pending = self.pending();
+            (
+                std::mem::take(&mut pending.walk_all),
+                std::mem::take(&mut pending.dirs),
+            )
+        };
+
+        if walk_all {
+            // The walk covers every pending directory too.
+            if let Err(e) = Self::sync_directory_recursive(&self.directory) {
+                let mut pending = self.pending();
+                pending.walk_all = true;
+                pending.dirs.extend(dirs);
+                return Err(e);
+            }
+            return Ok(());
+        }
+
+        // Deepest first, so a created directory's entries are durable before
+        // its own entry in the directory that holds it.
+        let mut dirs: Vec<PathBuf> = dirs.into_iter().collect();
+        dirs.sort_by(|a, b| {
+            b.components()
+                .count()
+                .cmp(&a.components().count())
+                .then_with(|| a.cmp(b))
+        });
+        for (i, dir) in dirs.iter().enumerate() {
+            if !dir.exists() {
+                continue;
+            }
+            if let Err(e) = durable::sync_dir(dir) {
+                self.pending().dirs.extend(dirs[i..].iter().cloned());
+                return Err(LaurusError::storage(format!(
+                    "Failed to sync directory {:?}: {}",
+                    dir, e
+                )));
+            }
+        }
 
         Ok(())
     }
@@ -1209,6 +1341,158 @@ mod tests {
         FileStorage::new(temp_dir.path(), FileStorageConfig::new(temp_dir.path())).unwrap();
 
         assert_eq!(trace.events(), Vec::new());
+    }
+
+    /// Write `bytes` to `name` through `storage`.
+    fn write_file(storage: &FileStorage, name: &str, bytes: &[u8]) {
+        let mut output = storage.create_output(name).unwrap();
+        output.write_all(bytes).unwrap();
+        output.close().unwrap();
+    }
+
+    /// The directories `trace` saw synced, relative to `root` (`.` for it).
+    fn synced_dirs(trace: &durable::SyncTrace, root: &Path) -> Vec<String> {
+        trace
+            .events()
+            .iter()
+            .filter_map(|event| match event {
+                durable::SyncEvent::Dir(dir) => {
+                    let relative = dir.strip_prefix(root).unwrap();
+                    Some(if relative.as_os_str().is_empty() {
+                        ".".to_string()
+                    } else {
+                        relative.to_string_lossy().replace('\\', "/")
+                    })
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A storage over a root that holds `sub/`, past its first sync.
+    fn synced_storage() -> (TempDir, FileStorage) {
+        let temp_dir = TempDir::new().unwrap();
+        std::fs::create_dir(temp_dir.path().join("sub")).unwrap();
+        let storage =
+            FileStorage::new(temp_dir.path(), FileStorageConfig::new(temp_dir.path())).unwrap();
+        storage.sync().unwrap();
+        (temp_dir, storage)
+    }
+
+    /// Issue #1696: the first sync after `new` syncs every directory, for
+    /// what an earlier process left unsynced, and a sync with no change
+    /// since the last one syncs nothing.
+    #[test]
+    fn the_first_sync_walks_every_directory_and_a_sync_with_no_change_none() {
+        let temp_dir = TempDir::new().unwrap();
+        std::fs::create_dir_all(temp_dir.path().join("sub").join("deep")).unwrap();
+        let storage =
+            FileStorage::new(temp_dir.path(), FileStorageConfig::new(temp_dir.path())).unwrap();
+
+        let trace = durable::SyncTrace::start();
+        storage.sync().unwrap();
+        assert_eq!(
+            synced_dirs(&trace, temp_dir.path()),
+            ["sub/deep", "sub", "."]
+        );
+
+        storage.sync().unwrap();
+        assert_eq!(synced_dirs(&trace, temp_dir.path()).len(), 3);
+    }
+
+    /// Issue #1696: creating a file syncs its directory; truncating or
+    /// appending to one that exists changes no entry and syncs nothing.
+    #[test]
+    fn a_new_file_syncs_its_directory_and_rewriting_one_syncs_nothing() {
+        let (temp_dir, storage) = synced_storage();
+        let trace = durable::SyncTrace::start();
+
+        write_file(&storage, "sub/a", b"one");
+        storage.sync().unwrap();
+        assert_eq!(synced_dirs(&trace, temp_dir.path()), ["sub"]);
+
+        write_file(&storage, "sub/a", b"two");
+        let mut output = storage.create_output_append("sub/a").unwrap();
+        output.write_all(b"three").unwrap();
+        output.close().unwrap();
+        storage.sync().unwrap();
+        assert_eq!(synced_dirs(&trace, temp_dir.path()), ["sub"]);
+
+        let mut output = storage.create_output_append("log").unwrap();
+        output.write_all(b"entry").unwrap();
+        output.close().unwrap();
+        storage.sync().unwrap();
+        assert_eq!(synced_dirs(&trace, temp_dir.path()), ["sub", "."]);
+        assert_eq!(
+            std::fs::read(temp_dir.path().join("sub/a")).unwrap(),
+            b"twothree"
+        );
+    }
+
+    /// Issue #1696: a rename syncs the directories of both names, a delete
+    /// the directory of the file, and a delete of a missing file nothing.
+    #[test]
+    fn a_rename_syncs_both_directories_and_a_delete_its_own() {
+        let (temp_dir, storage) = synced_storage();
+        write_file(&storage, "a", b"a");
+        write_file(&storage, "sub/b", b"b");
+        storage.sync().unwrap();
+        let trace = durable::SyncTrace::start();
+
+        storage.rename_file("a", "sub/a").unwrap();
+        storage.sync().unwrap();
+        assert_eq!(synced_dirs(&trace, temp_dir.path()), ["sub", "."]);
+
+        storage.delete_file("sub/b").unwrap();
+        storage.delete_file("sub/missing").unwrap();
+        storage.sync().unwrap();
+        assert_eq!(synced_dirs(&trace, temp_dir.path()), ["sub", ".", "sub"]);
+
+        storage.delete_file("missing").unwrap();
+        storage.sync().unwrap();
+        assert_eq!(synced_dirs(&trace, temp_dir.path()).len(), 3);
+    }
+
+    /// Issue #1696: a file in missing directories syncs each directory
+    /// created and the directory that holds it, deepest first.
+    #[test]
+    fn creating_missing_directories_syncs_them_and_their_parents_deepest_first() {
+        let (temp_dir, storage) = synced_storage();
+        let trace = durable::SyncTrace::start();
+
+        write_file(&storage, "x/y/f", b"f");
+        storage.sync().unwrap();
+
+        assert_eq!(synced_dirs(&trace, temp_dir.path()), ["x/y", "x", "."]);
+    }
+
+    /// Issue #1696: a directory whose sync failed is synced again by the
+    /// next sync, and so is everything when the first walk failed.
+    #[test]
+    fn a_failed_directory_sync_is_retried_by_the_next_sync() {
+        let temp_dir = TempDir::new().unwrap();
+        std::fs::create_dir(temp_dir.path().join("sub")).unwrap();
+        let storage =
+            FileStorage::new(temp_dir.path(), FileStorageConfig::new(temp_dir.path())).unwrap();
+
+        let trace = durable::SyncTrace::start();
+        trace.fail_dir_sync(temp_dir.path());
+        storage.sync().unwrap_err();
+        drop(trace);
+        let trace = durable::SyncTrace::start();
+        storage.sync().unwrap();
+        assert_eq!(synced_dirs(&trace, temp_dir.path()), ["sub", "."]);
+        drop(trace);
+
+        write_file(&storage, "a", b"a");
+        write_file(&storage, "sub/b", b"b");
+        let trace = durable::SyncTrace::start();
+        trace.fail_dir_sync(temp_dir.path().join("sub"));
+        storage.sync().unwrap_err();
+        drop(trace);
+        let trace = durable::SyncTrace::start();
+        storage.sync().unwrap();
+        assert_eq!(synced_dirs(&trace, temp_dir.path()), ["sub", "."]);
     }
 
     /// Issue #1086: `Storage::lock_manager()` must actually be wired to

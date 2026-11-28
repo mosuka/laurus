@@ -79,10 +79,11 @@ pub enum ManifestFormat {
 ///
 /// # Errors
 ///
-/// Returns [`LaurusError`] if serialization, either write, the rename, or the
-/// sync fails. A failure up to the rename leaves the previous file intact.
-/// The sync runs after the rename: when it fails, the new file is already
-/// published, and a crash may still bring back the previous one.
+/// Returns [`LaurusError`] if serialization, the sync before the write,
+/// either write, the rename, or the sync after it fails. A failure up to the
+/// rename leaves the previous file intact. The last sync runs after the
+/// rename: when it fails, the new file is already published, and a crash may
+/// still bring back the previous one.
 /// [`save_checksummed_json_until_published`] tells the two apart.
 pub fn save_checksummed_json<T: Serialize>(
     storage: &dyn Storage,
@@ -109,8 +110,8 @@ pub fn save_checksummed_json<T: Serialize>(
 ///
 /// # Errors
 ///
-/// Returns [`LaurusError`] if serialization, either write, or the rename
-/// fails. The previous file is then left intact.
+/// Returns [`LaurusError`] if serialization, the sync before the write,
+/// either write, or the rename fails. The previous file is then left intact.
 pub fn save_checksummed_json_until_published<T: Serialize>(
     storage: &dyn Storage,
     name: &str,
@@ -136,11 +137,11 @@ pub fn save_checksummed_json_until_published<T: Serialize>(
 ///
 /// # Errors
 ///
-/// Returns [`LaurusError`] if either write, the rename, or the sync fails.
-/// A failure up to the rename leaves the previous file intact. The sync
-/// runs after the rename: when it fails, the new file is already
-/// published, and a crash may still bring back the previous one.
-/// [`save_checksummed_until_published`] tells the two apart.
+/// Returns [`LaurusError`] if the sync before the write, either write, the
+/// rename, or the sync after it fails. A failure up to the rename leaves the
+/// previous file intact. The last sync runs after the rename: when it fails,
+/// the new file is already published, and a crash may still bring back the
+/// previous one. [`save_checksummed_until_published`] tells the two apart.
 pub fn save_checksummed(
     storage: &dyn Storage,
     name: &str,
@@ -153,10 +154,14 @@ pub fn save_checksummed(
 /// [`save_checksummed`], telling a save that published nothing apart from
 /// one that published the new file but failed to sync it (Issue #1542).
 ///
-/// The rename publishes the new file: from then on a reader and the next
-/// open read it. The sync that follows makes the rename durable. When the
-/// sync fails, the new file stays published, but a crash may bring back the
-/// previous one, so a caller must keep whatever the previous file needs
+/// The storage is synced first, so the files created before the save, which
+/// the new file may name (a manifest's segments), are durable before the
+/// new file is (Issue #1696), as Lucene's `SegmentInfos.prepareCommit` and
+/// Tantivy's `save_metas` sync the directory before they write the commit
+/// point. The rename publishes the new file: from then on a reader and the
+/// next open read it. The sync that follows makes the rename durable. When
+/// that sync fails, the new file stays published, but a crash may bring back
+/// the previous one, so a caller must keep whatever the previous file needs
 /// until a later sync succeeds or the next open settles it.
 ///
 /// # Arguments
@@ -170,8 +175,8 @@ pub fn save_checksummed(
 ///
 /// # Errors
 ///
-/// Returns [`LaurusError`] if either write or the rename fails. The
-/// previous file is then left intact.
+/// Returns [`LaurusError`] if the sync before the write, either write, or
+/// the rename fails. The previous file is then left intact.
 pub fn save_checksummed_until_published(
     storage: &dyn Storage,
     name: &str,
@@ -179,6 +184,16 @@ pub fn save_checksummed_until_published(
     payload: &[u8],
 ) -> Result<Option<LaurusError>> {
     let tmp_name = format!("{name}{TMP_SUFFIX}");
+
+    // Without this, a crash could keep the rename below and lose the name of
+    // a file created just before, which the new file names. Over a
+    // `FileStorage`, it syncs only the directories that changed since the
+    // last sync.
+    storage.sync().map_err(|e| {
+        LaurusError::storage(format!(
+            "syncing the storage before writing {name} failed, so {name} was not written: {e}"
+        ))
+    })?;
 
     // The writer accumulates the CRC-32 of every byte; `close` writes it in
     // the file's footer and fsyncs.
@@ -805,5 +820,128 @@ mod tests {
         save_checksummed_json_until_published(&failing, "m.json", None, &updated).unwrap_err();
         assert_eq!(load(&failing), sample());
         assert_eq!(failing.failures.load(Ordering::SeqCst), 3);
+    }
+
+    /// A storage that logs the creates, renames and syncs asked of it, and
+    /// fails the next sync when told to.
+    #[derive(Debug)]
+    struct CallLog {
+        inner: Arc<dyn Storage>,
+        calls: std::sync::Mutex<Vec<String>>,
+        fail_next_sync: std::sync::atomic::AtomicBool,
+    }
+
+    impl CallLog {
+        fn new(inner: Arc<dyn Storage>) -> Self {
+            Self {
+                inner,
+                calls: std::sync::Mutex::new(Vec::new()),
+                fail_next_sync: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+
+        fn take_calls(&self) -> Vec<String> {
+            std::mem::take(&mut *self.calls.lock().unwrap())
+        }
+
+        fn log(&self, call: String) {
+            self.calls.lock().unwrap().push(call);
+        }
+    }
+
+    impl Storage for CallLog {
+        fn loading_mode(&self) -> crate::storage::LoadingMode {
+            self.inner.loading_mode()
+        }
+        fn open_input(&self, name: &str) -> Result<Box<dyn crate::storage::StorageInput>> {
+            self.inner.open_input(name)
+        }
+        fn create_output(&self, name: &str) -> Result<Box<dyn crate::storage::StorageOutput>> {
+            self.log(format!("create {name}"));
+            self.inner.create_output(name)
+        }
+        fn create_output_append(
+            &self,
+            name: &str,
+        ) -> Result<Box<dyn crate::storage::StorageOutput>> {
+            self.log(format!("append {name}"));
+            self.inner.create_output_append(name)
+        }
+        fn file_exists(&self, name: &str) -> bool {
+            self.inner.file_exists(name)
+        }
+        fn delete_file(&self, name: &str) -> Result<()> {
+            self.log(format!("delete {name}"));
+            self.inner.delete_file(name)
+        }
+        fn list_files(&self) -> Result<Vec<String>> {
+            self.inner.list_files()
+        }
+        fn file_size(&self, name: &str) -> Result<u64> {
+            self.inner.file_size(name)
+        }
+        fn metadata(&self, name: &str) -> Result<crate::storage::FileMetadata> {
+            self.inner.metadata(name)
+        }
+        fn rename_file(&self, old_name: &str, new_name: &str) -> Result<()> {
+            self.log(format!("rename {old_name} -> {new_name}"));
+            self.inner.rename_file(old_name, new_name)
+        }
+        fn create_temp_output(
+            &self,
+            prefix: &str,
+        ) -> Result<(String, Box<dyn crate::storage::StorageOutput>)> {
+            self.log(format!("temp {prefix}"));
+            self.inner.create_temp_output(prefix)
+        }
+        fn sync(&self) -> Result<()> {
+            self.log("sync".to_string());
+            if self
+                .fail_next_sync
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(LaurusError::storage("injected sync failure"));
+            }
+            self.inner.sync()
+        }
+        fn close(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Issue #1696: a save syncs the storage before it writes the new file,
+    /// so the files created before it, which the new file may name, are
+    /// durable first; when that sync fails, the save writes nothing and the
+    /// previous file stays.
+    #[test]
+    fn a_save_syncs_before_it_writes_the_new_file() {
+        let log = CallLog::new(storage());
+        save_checksummed_json(&log, "m.json", None, &sample()).unwrap();
+        assert_eq!(
+            log.take_calls(),
+            [
+                "sync",
+                "create m.json.tmp",
+                "rename m.json.tmp -> m.json",
+                "sync"
+            ]
+        );
+
+        let updated = Sample {
+            name: "beta".to_string(),
+            count: 7,
+        };
+        log.fail_next_sync
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let error =
+            save_checksummed_json_until_published(&log, "m.json", None, &updated).unwrap_err();
+        assert!(error.to_string().contains("was not written"), "{error}");
+        assert_eq!(log.take_calls(), ["sync"]);
+        let loaded: Sample = load_checksummed_json(&log, "m.json", None)
+            .unwrap()
+            .unwrap()
+            .0;
+        assert_eq!(loaded, sample());
+        assert!(!log.file_exists("m.json.tmp"));
     }
 }
