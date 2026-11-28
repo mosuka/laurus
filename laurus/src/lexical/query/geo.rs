@@ -1133,18 +1133,27 @@ const ON_EDGE_DEGREES: f64 = 1e-9;
 /// A ring is closed if its last point is not its first. Self-intersection is
 /// not checked, as in Lucene; a polygon that crosses itself matches by the
 /// crossing number.
+///
+/// The edges of each ring are indexed by latitude when the polygon is
+/// built, as Lucene's `EdgeTree` (Issue #1762). A point or a cell of the BKD
+/// is tested only against the edges whose latitudes reach it, and not at all
+/// against a ring whose bounding box it is outside of, so the cost of a test
+/// grows with the edges across its latitudes rather than with all of them.
+/// A ring of fewer than 8 edges is scanned edge by edge, which costs less
+/// there. The matches are exactly those of testing every edge.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GeoPolygon {
     /// The exterior ring as given, closed.
     exterior: Vec<GeoPoint>,
     /// The holes as given, closed.
     holes: Vec<Vec<GeoPoint>>,
-    /// Every ring as `[lat, lon]`, the exterior first, with the longitudes
-    /// unwrapped: each edge's longitudes differ by at most 180 degrees, and
-    /// may go past ±180. The exterior starts within `[-180, 180)`, and each
-    /// hole lies with it.
-    rings: Vec<Vec<[f64; 2]>>,
-    /// The exterior's bounding box `[lat, lon]`, in unwrapped longitudes.
+    /// The edges of every ring, the exterior first, from
+    /// [`unwrapped_rings`]. Shared, so that cloning a query does not copy
+    /// them.
+    rings: std::sync::Arc<[EdgeTree]>,
+    /// The exterior's bounding box `[lat, lon]`, in unwrapped longitudes,
+    /// as in its tree; kept here too, since every point and cell checks it
+    /// first.
     min: [f64; 2],
     max: [f64; 2],
 }
@@ -1165,27 +1174,11 @@ impl GeoPolygon {
             .enumerate()
             .map(|(i, hole)| close_ring(hole, &format!("hole {i}")))
             .collect::<Result<Vec<_>>>()?;
-
-        let mut outer = unwrap_ring(&exterior, "the exterior")?;
-        let (mut min, mut max) = ring_bounds(&outer);
-        // Start the exterior within [-180, 180).
-        let shift = 360.0 * ((min[1] + 180.0) / 360.0).floor();
-        shift_ring(&mut outer, -shift);
-        min[1] -= shift;
-        max[1] -= shift;
-
-        let mut rings = vec![outer];
-        let center = (min[1] + max[1]) / 2.0;
-        for (i, hole) in holes.iter().enumerate() {
-            let mut ring = unwrap_ring(hole, &format!("hole {i}"))?;
-            let (hole_min, hole_max) = ring_bounds(&ring);
-            // Lay the hole where the exterior is: the shift by 360 degrees
-            // that brings its center nearest the exterior's.
-            let shift = 360.0 * (((hole_min[1] + hole_max[1]) / 2.0 - center) / 360.0).round();
-            shift_ring(&mut ring, -shift);
-            rings.push(ring);
-        }
-
+        let rings: std::sync::Arc<[EdgeTree]> = unwrapped_rings(&exterior, &holes)?
+            .iter()
+            .map(|ring| EdgeTree::new(ring))
+            .collect();
+        let (min, max) = (rings[0].min, rings[0].max);
         Ok(GeoPolygon {
             exterior,
             holes,
@@ -1215,23 +1208,25 @@ impl GeoPolygon {
     /// `[-180, 180]`, which is tried at every shift of 360 degrees that
     /// reaches the polygon's unwrapped longitudes.
     fn contains_lat_lon(&self, lat: f64, lon: f64) -> bool {
-        if lat < self.min[0] - ON_EDGE_DEGREES || lat > self.max[0] + ON_EDGE_DEGREES {
+        let (min, max) = (self.min, self.max);
+        if lat < min[0] - ON_EDGE_DEGREES || lat > max[0] + ON_EDGE_DEGREES {
             return false;
         }
         [-360.0, 0.0, 360.0].iter().any(|shift| {
             let lon = lon + shift;
-            lon >= self.min[1] - ON_EDGE_DEGREES
-                && lon <= self.max[1] + ON_EDGE_DEGREES
+            lon >= min[1] - ON_EDGE_DEGREES
+                && lon <= max[1] + ON_EDGE_DEGREES
                 && self.contains_unwrapped(lat, lon)
         })
     }
 
-    /// Whether the unwrapped `(lat, lon)` is inside the polygon.
+    /// Whether the unwrapped `(lat, lon)` is inside the polygon. The
+    /// exterior is scanned without its bounding box, which
+    /// [`contains_lat_lon`](Self::contains_lat_lon) checks first, and which
+    /// for the corner of a cell would only save time.
     fn contains_unwrapped(&self, lat: f64, lon: f64) -> bool {
-        ring_contains(&self.rings[0], lat, lon)
-            && !self.rings[1..]
-                .iter()
-                .any(|hole| ring_contains(hole, lat, lon))
+        self.rings[0].scan_contains(lat, lon)
+            && !self.rings[1..].iter().any(|hole| hole.contains(lat, lon))
     }
 
     /// How a cell of the BKD, the box from `min` to `max` (`[lat, lon]`,
@@ -1268,19 +1263,12 @@ impl GeoPolygon {
             cell[2] + ON_EDGE_DEGREES,
             cell[3] + ON_EDGE_DEGREES,
         ];
-        if near[2] < self.min[0]
-            || near[0] > self.max[0]
-            || near[3] < self.min[1]
-            || near[1] > self.max[1]
-        {
+        let (min, max) = (self.min, self.max);
+        if near[2] < min[0] || near[0] > max[0] || near[3] < min[1] || near[1] > max[1] {
             return CellRelation::Outside;
         }
-        let meets = self
-            .rings
-            .iter()
-            .flat_map(|ring| ring.windows(2))
-            .any(|edge| segment_meets_box(edge[0], edge[1], near));
-        if meets {
+        // The exterior's box was just checked, so it is scanned without.
+        if self.rings[0].scan_meets(near) || self.rings[1..].iter().any(|hole| hole.meets(near)) {
             return CellRelation::Crosses;
         }
         // No edge comes near the box, so every point of it is on the same
@@ -1325,6 +1313,33 @@ fn close_ring(mut ring: Vec<GeoPoint>, name: &str) -> Result<Vec<GeoPoint>> {
         )));
     }
     Ok(ring)
+}
+
+/// Every ring of a polygon (closed) as `[lat, lon]`, the exterior first,
+/// with the longitudes unwrapped: each edge's longitudes differ by at most
+/// 180 degrees, and may go past ±180. The exterior starts within
+/// `[-180, 180)`, and each hole lies with it.
+fn unwrapped_rings(exterior: &[GeoPoint], holes: &[Vec<GeoPoint>]) -> Result<Vec<Vec<[f64; 2]>>> {
+    let mut outer = unwrap_ring(exterior, "the exterior")?;
+    let (mut min, mut max) = ring_bounds(&outer);
+    // Start the exterior within [-180, 180).
+    let shift = 360.0 * ((min[1] + 180.0) / 360.0).floor();
+    shift_ring(&mut outer, -shift);
+    min[1] -= shift;
+    max[1] -= shift;
+
+    let mut rings = vec![outer];
+    let center = (min[1] + max[1]) / 2.0;
+    for (i, hole) in holes.iter().enumerate() {
+        let mut ring = unwrap_ring(hole, &format!("hole {i}"))?;
+        let (hole_min, hole_max) = ring_bounds(&ring);
+        // Lay the hole where the exterior is: the shift by 360 degrees
+        // that brings its center nearest the exterior's.
+        let shift = 360.0 * (((hole_min[1] + hole_max[1]) / 2.0 - center) / 360.0).round();
+        shift_ring(&mut ring, -shift);
+        rings.push(ring);
+    }
+    Ok(rings)
 }
 
 /// `ring` (closed) as `[lat, lon]` with its longitudes unwrapped, so that
@@ -1381,27 +1396,240 @@ fn shift_ring(ring: &mut [[f64; 2]], lon: f64) {
     }
 }
 
-/// Whether `(lat, lon)` is inside the closed `ring` or on it.
-fn ring_contains(ring: &[[f64; 2]], lat: f64, lon: f64) -> bool {
-    let mut inside = false;
-    for edge in ring.windows(2) {
-        let (a, b) = (edge[0], edge[1]);
-        if on_segment(a, b, lat, lon) {
-            return true;
+/// Whether the ray from `(lat, lon)` toward greater longitudes crosses the
+/// edge from `a` to `b`: one step of the crossing number.
+#[inline]
+fn ray_crosses(a: [f64; 2], b: [f64; 2], lat: f64, lon: f64) -> bool {
+    (a[0] > lat) != (b[0] > lat) && lon < a[1] + (lat - a[0]) * (b[1] - a[1]) / (b[0] - a[0])
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many edges the trees of every polygon have tested on this
+    /// thread, for the test that a tree skips most of them.
+    static EDGES_TESTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Count an edge a tree tests, in tests only.
+#[inline]
+fn note_edge_tested() {
+    #[cfg(test)]
+    EDGES_TESTED.with(|count| count.set(count.get() + 1));
+}
+
+/// The fewest edges for which an [`EdgeTree`] searches its tree: a ring of
+/// fewer is scanned edge by edge, in its own order, as the linear scan did.
+/// Measured for Issue #1762 on regular polygons, on one core: from 8 to 16
+/// edges the tree took 6% to 18% less time per point and 23% to 33% less
+/// per cell than the scan, and below 8 the two were within 8% of each
+/// other per point, either way, so the scan is kept there.
+const TREE_MIN_EDGES: usize = 8;
+
+/// An edge of a ring in an [`EdgeTree`].
+#[derive(Debug, Clone, PartialEq)]
+struct TreeEdge {
+    /// The edge's ends `[lat, lon]`, in the ring's order.
+    a: [f64; 2],
+    b: [f64; 2],
+    /// The edge's lowest latitude.
+    low: f64,
+    /// The highest latitude of the edges of the subtree whose node this edge
+    /// is (its own highest latitude before the tree is built).
+    max: f64,
+}
+
+/// The edges of one closed ring, indexed by latitude as Lucene's `EdgeTree`
+/// (Issue #1762): sorted by their lowest latitude, then their highest, and
+/// read as a balanced binary tree whose node is the middle of a range, each
+/// node holding the highest latitude of its subtree. A search skips a
+/// subtree when it is above that latitude, and a node with the subtree
+/// after it when it is below the node's lowest latitude, since every edge
+/// there starts higher.
+///
+/// The tests on each edge are the linear scan's (`on_segment`,
+/// [`ray_crosses`], `segment_meets_box`), and an edge is skipped only where
+/// they cannot hold, so the results are exactly those of testing every
+/// edge. A ring of fewer than [`TREE_MIN_EDGES`] edges is scanned without
+/// the tree.
+#[derive(Debug, Clone, PartialEq)]
+struct EdgeTree {
+    /// The edges, sorted; see the type's description.
+    edges: Vec<TreeEdge>,
+    /// The ring's bounding box `[lat, lon]`, in unwrapped longitudes.
+    min: [f64; 2],
+    max: [f64; 2],
+}
+
+impl EdgeTree {
+    /// The tree of the edges of `ring` (closed, unwrapped).
+    fn new(ring: &[[f64; 2]]) -> Self {
+        let mut edges: Vec<TreeEdge> = ring
+            .windows(2)
+            .map(|edge| {
+                let (a, b) = (edge[0], edge[1]);
+                TreeEdge {
+                    a,
+                    b,
+                    low: a[0].min(b[0]),
+                    max: a[0].max(b[0]),
+                }
+            })
+            .collect();
+        // A ring scanned edge by edge keeps its order, as the linear scan.
+        if edges.len() >= TREE_MIN_EDGES {
+            edges.sort_by(|x, y| x.low.total_cmp(&y.low).then(x.max.total_cmp(&y.max)));
+            pull_up_max(&mut edges);
         }
-        // The crossing number, with a ray toward greater longitudes.
-        if (a[0] > lat) != (b[0] > lat) {
-            let crossing = a[1] + (lat - a[0]) * (b[1] - a[1]) / (b[0] - a[0]);
-            if lon < crossing {
-                inside = !inside;
-            }
-        }
+        let (min, max) = ring_bounds(ring);
+        EdgeTree { edges, min, max }
     }
-    inside
+
+    /// Whether `(lat, lon)` is outside the ring's bounding box by more than
+    /// [`ON_EDGE_DEGREES`]: then it is on no edge, and the ring flips its
+    /// crossing number an even number of times (every edge it reaches in
+    /// latitude, west of it; none, east of it).
+    fn far_from(&self, lat: f64, lon: f64) -> bool {
+        lat < self.min[0] - ON_EDGE_DEGREES
+            || lat > self.max[0] + ON_EDGE_DEGREES
+            || lon < self.min[1] - ON_EDGE_DEGREES
+            || lon > self.max[1] + ON_EDGE_DEGREES
+    }
+
+    /// Whether the box `near`, `[min_lat, min_lon, max_lat, max_lon]` in
+    /// unwrapped longitudes, is outside the ring's bounding box by more than
+    /// [`ON_EDGE_DEGREES`]: then the clipping of `segment_meets_box` rejects
+    /// every edge (within that, by rounding, it may not).
+    fn box_far_from(&self, near: [f64; 4]) -> bool {
+        near[2] < self.min[0] - ON_EDGE_DEGREES
+            || near[0] > self.max[0] + ON_EDGE_DEGREES
+            || near[3] < self.min[1] - ON_EDGE_DEGREES
+            || near[1] > self.max[1] + ON_EDGE_DEGREES
+    }
+
+    /// Whether the unwrapped `(lat, lon)` is inside the ring or on it, as
+    /// the crossing number over every edge says.
+    fn contains(&self, lat: f64, lon: f64) -> bool {
+        !self.far_from(lat, lon) && self.scan_contains(lat, lon)
+    }
+
+    /// [`contains`](Self::contains) without the bounding box, for the
+    /// exterior, whose box the polygon checks first.
+    #[inline]
+    fn scan_contains(&self, lat: f64, lon: f64) -> bool {
+        if self.edges.len() < TREE_MIN_EDGES {
+            let mut inside = false;
+            for edge in &self.edges {
+                note_edge_tested();
+                if on_segment(edge.a, edge.b, lat, lon) {
+                    return true;
+                }
+                if ray_crosses(edge.a, edge.b, lat, lon) {
+                    inside = !inside;
+                }
+            }
+            return inside;
+        }
+        tree_contains(&self.edges, lat, lon)
+    }
+
+    /// Whether an edge meets the box `near`, `[min_lat, min_lon, max_lat,
+    /// max_lon]` in unwrapped longitudes, as `segment_meets_box` says.
+    fn meets(&self, near: [f64; 4]) -> bool {
+        !self.box_far_from(near) && self.scan_meets(near)
+    }
+
+    /// [`meets`](Self::meets) without the bounding box, for the exterior,
+    /// whose box the polygon checks first.
+    #[inline]
+    fn scan_meets(&self, near: [f64; 4]) -> bool {
+        if self.edges.len() < TREE_MIN_EDGES {
+            return self.edges.iter().any(|edge| {
+                note_edge_tested();
+                segment_meets_box(edge.a, edge.b, near)
+            });
+        }
+        box_meets(&self.edges, near)
+    }
+}
+
+/// Whether `(lat, lon)` is inside the ring of the tree `edges` or on it,
+/// through [`point_meets`]; kept out of line, so that the scan of a small
+/// ring stays small where it is inlined.
+#[inline(never)]
+fn tree_contains(edges: &[TreeEdge], lat: f64, lon: f64) -> bool {
+    let mut inside = false;
+    point_meets(edges, lat, lon, &mut inside) || inside
+}
+
+/// Set each node's `max` of the tree over `edges` to the highest latitude
+/// of its subtree, and return the highest of all.
+fn pull_up_max(edges: &mut [TreeEdge]) -> f64 {
+    if edges.is_empty() {
+        return f64::NEG_INFINITY;
+    }
+    let mid = edges.len() / 2;
+    let (left, rest) = edges.split_at_mut(mid);
+    let (node, right) = rest.split_first_mut().expect("mid < len");
+    node.max = node.max.max(pull_up_max(left)).max(pull_up_max(right));
+    node.max
+}
+
+/// Over the subtree `edges`: whether `(lat, lon)` is on an edge, flipping
+/// `inside` for each edge [`ray_crosses`]. An edge more than
+/// [`ON_EDGE_DEGREES`] above or below the latitude is neither, so a subtree
+/// whose highest latitude is that far below it is skipped, and so are a
+/// node and the subtree after it when the node starts that far above it.
+fn point_meets(edges: &[TreeEdge], lat: f64, lon: f64, inside: &mut bool) -> bool {
+    if edges.is_empty() {
+        return false;
+    }
+    let mid = edges.len() / 2;
+    let node = &edges[mid];
+    if lat > node.max + ON_EDGE_DEGREES {
+        return false;
+    }
+    if point_meets(&edges[..mid], lat, lon, inside) {
+        return true;
+    }
+    if lat < node.low - ON_EDGE_DEGREES {
+        return false;
+    }
+    note_edge_tested();
+    if on_segment(node.a, node.b, lat, lon) {
+        return true;
+    }
+    if ray_crosses(node.a, node.b, lat, lon) {
+        *inside = !*inside;
+    }
+    point_meets(&edges[mid + 1..], lat, lon, inside)
+}
+
+/// Over the subtree `edges`: whether an edge meets the box `near`. The
+/// clipping of `segment_meets_box` can take an edge whose end is within an
+/// ulp of the box for meeting it, so only an edge more than
+/// [`ON_EDGE_DEGREES`] beyond the box in latitude is skipped.
+fn box_meets(edges: &[TreeEdge], near: [f64; 4]) -> bool {
+    if edges.is_empty() {
+        return false;
+    }
+    let mid = edges.len() / 2;
+    let node = &edges[mid];
+    if near[0] > node.max + ON_EDGE_DEGREES {
+        return false;
+    }
+    if box_meets(&edges[..mid], near) {
+        return true;
+    }
+    if near[2] < node.low - ON_EDGE_DEGREES {
+        return false;
+    }
+    note_edge_tested();
+    segment_meets_box(node.a, node.b, near) || box_meets(&edges[mid + 1..], near)
 }
 
 /// Whether `(lat, lon)` is within [`ON_EDGE_DEGREES`] of the segment from
 /// `a` to `b`.
+#[inline]
 fn on_segment(a: [f64; 2], b: [f64; 2], lat: f64, lon: f64) -> bool {
     if lat < a[0].min(b[0]) - ON_EDGE_DEGREES
         || lat > a[0].max(b[0]) + ON_EDGE_DEGREES
@@ -1422,6 +1650,7 @@ fn on_segment(a: [f64; 2], b: [f64; 2], lat: f64, lon: f64) -> bool {
 /// Whether the segment from `a` to `b` (`[lat, lon]`) meets the closed box
 /// `[min_lat, min_lon, max_lat, max_lon]`, by clipping it to the box
 /// (Liang-Barsky).
+#[inline]
 fn segment_meets_box(a: [f64; 2], b: [f64; 2], cell: [f64; 4]) -> bool {
     let (d_lat, d_lon) = (b[0] - a[0], b[1] - a[1]);
     let (mut enter, mut leave) = (0.0_f64, 1.0_f64);
@@ -3636,6 +3865,630 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The linear scan the edge trees replaced (Issue #1762): every edge of
+    /// every ring, over the rings [`unwrapped_rings`] gives, the same rings
+    /// `GeoPolygon::new` builds its trees from, so an edge a tree loses is a
+    /// mismatch too.
+    struct LinearPolygon {
+        rings: Vec<Vec<[f64; 2]>>,
+        min: [f64; 2],
+        max: [f64; 2],
+    }
+
+    impl LinearPolygon {
+        fn of(polygon: &GeoPolygon) -> Self {
+            let rings = unwrapped_rings(polygon.exterior(), polygon.holes()).unwrap();
+            let (min, max) = ring_bounds(&rings[0]);
+            LinearPolygon { rings, min, max }
+        }
+
+        fn ring_contains(ring: &[[f64; 2]], lat: f64, lon: f64) -> bool {
+            let mut inside = false;
+            for edge in ring.windows(2) {
+                if on_segment(edge[0], edge[1], lat, lon) {
+                    return true;
+                }
+                if ray_crosses(edge[0], edge[1], lat, lon) {
+                    inside = !inside;
+                }
+            }
+            inside
+        }
+
+        fn contains_unwrapped(&self, lat: f64, lon: f64) -> bool {
+            Self::ring_contains(&self.rings[0], lat, lon)
+                && !self.rings[1..]
+                    .iter()
+                    .any(|hole| Self::ring_contains(hole, lat, lon))
+        }
+
+        fn contains_lat_lon(&self, lat: f64, lon: f64) -> bool {
+            if lat < self.min[0] - ON_EDGE_DEGREES || lat > self.max[0] + ON_EDGE_DEGREES {
+                return false;
+            }
+            [-360.0, 0.0, 360.0].iter().any(|shift| {
+                let lon = lon + shift;
+                lon >= self.min[1] - ON_EDGE_DEGREES
+                    && lon <= self.max[1] + ON_EDGE_DEGREES
+                    && self.contains_unwrapped(lat, lon)
+            })
+        }
+
+        fn relate(&self, min: &[f64], max: &[f64]) -> CellRelation {
+            let mut crosses = false;
+            for shift in [-360.0, 0.0, 360.0] {
+                let cell = [min[0], min[1] + shift, max[0], max[1] + shift];
+                match self.relate_unwrapped(cell) {
+                    CellRelation::Inside => return CellRelation::Inside,
+                    CellRelation::Crosses => crosses = true,
+                    CellRelation::Outside => {}
+                }
+            }
+            if crosses {
+                CellRelation::Crosses
+            } else {
+                CellRelation::Outside
+            }
+        }
+
+        fn relate_unwrapped(&self, cell: [f64; 4]) -> CellRelation {
+            let near = [
+                cell[0] - ON_EDGE_DEGREES,
+                cell[1] - ON_EDGE_DEGREES,
+                cell[2] + ON_EDGE_DEGREES,
+                cell[3] + ON_EDGE_DEGREES,
+            ];
+            if near[2] < self.min[0]
+                || near[0] > self.max[0]
+                || near[3] < self.min[1]
+                || near[1] > self.max[1]
+            {
+                return CellRelation::Outside;
+            }
+            let meets = self
+                .rings
+                .iter()
+                .flat_map(|ring| ring.windows(2))
+                .any(|edge| segment_meets_box(edge[0], edge[1], near));
+            if meets {
+                return CellRelation::Crosses;
+            }
+            if self.contains_unwrapped(cell[0], cell[1]) {
+                CellRelation::Inside
+            } else {
+                CellRelation::Outside
+            }
+        }
+    }
+
+    /// A longitude brought within `[-180, 180]`.
+    fn wrap_lon(lon: f64) -> f64 {
+        if lon > 180.0 {
+            lon - 360.0
+        } else if lon < -180.0 {
+            lon + 360.0
+        } else {
+            lon
+        }
+    }
+
+    /// `vertices` vertices around `(lat, lon)`, at a distance in degrees
+    /// drawn from `[r_min, r_max]` for each (a regular polygon when they are
+    /// equal), with the longitudes within `[-180, 180]`.
+    fn star(
+        (lat, lon): (f64, f64),
+        vertices: usize,
+        (r_min, r_max): (f64, f64),
+        state: &mut u64,
+    ) -> Vec<GeoPoint> {
+        (0..vertices)
+            .map(|i| {
+                let angle = std::f64::consts::TAU * i as f64 / vertices as f64;
+                let r = r_min + (r_max - r_min) * uniform(state);
+                GeoPoint::new(lat + r * angle.sin(), wrap_lon(lon + r * angle.cos()))
+            })
+            .collect()
+    }
+
+    /// A comb of `teeth` teeth between latitudes 1 and 10 on a base from
+    /// latitude 0 to 1, `2 * teeth` degrees wide (less than 180, so that the
+    /// base is not taken the other way round): the vertical sides of the
+    /// teeth all reach the same latitudes, the worst case of a tree by
+    /// latitude.
+    fn comb(teeth: usize) -> Vec<GeoPoint> {
+        let width = 2.0 * teeth as f64;
+        let mut ring = vec![
+            GeoPoint::new(0.0, 0.0),
+            GeoPoint::new(0.0, width),
+            GeoPoint::new(1.0, width),
+        ];
+        for k in (0..teeth).rev() {
+            let left = 2.0 * k as f64;
+            ring.extend([
+                GeoPoint::new(1.0, left + 1.0),
+                GeoPoint::new(10.0, left + 1.0),
+                GeoPoint::new(10.0, left),
+                GeoPoint::new(1.0, left),
+            ]);
+        }
+        ring
+    }
+
+    /// Issue #1762: through its edge trees, a polygon finds exactly what the
+    /// linear scan finds, for points and for cells, on polygons of many
+    /// vertices: concave with holes, a comb whose edges all reach the same
+    /// latitudes, and one across the antimeridian.
+    #[test]
+    fn a_polygon_matches_the_linear_scan() {
+        let mut state = 17_u64;
+        let star_with_holes = GeoPolygon::new(
+            star((20.0, 40.0), 1_000, (5.0, 10.0), &mut state),
+            vec![
+                star((20.0, 37.0), 200, (1.5, 1.5), &mut state),
+                star((20.0, 43.0), 200, (1.0, 1.5), &mut state),
+            ],
+        )
+        .unwrap();
+        let across =
+            GeoPolygon::new(star((-30.0, 178.0), 500, (4.0, 6.0), &mut state), vec![]).unwrap();
+        let polygons = [
+            ("square with a hole", square_with_a_hole()),
+            ("across the antimeridian", across_the_antimeridian()),
+            ("star with holes", star_with_holes),
+            ("comb", GeoPolygon::new(comb(80), vec![]).unwrap()),
+            ("many vertices across the antimeridian", across),
+        ];
+        let mut wrong = Vec::new();
+        for (name, polygon) in &polygons {
+            let linear = LinearPolygon::of(polygon);
+            let (min, max) = (linear.min, linear.max);
+            let (height, width) = (max[0] - min[0], max[1] - min[1]);
+
+            // Random points around the polygon, and every vertex and the
+            // middle of every edge, on the boundary.
+            let mut points: Vec<(f64, f64)> = (0..20_000)
+                .map(|_| {
+                    let lat =
+                        (min[0] - 1.0 + (height + 2.0) * uniform(&mut state)).clamp(-90.0, 90.0);
+                    let lon = min[1] - 1.0 + (width + 2.0) * uniform(&mut state);
+                    (lat, wrap_lon(lon))
+                })
+                .collect();
+            for ring in &linear.rings {
+                for edge in ring.windows(2) {
+                    points.push((edge[0][0], wrap_lon(edge[0][1])));
+                    points.push((
+                        (edge[0][0] + edge[1][0]) / 2.0,
+                        wrap_lon((edge[0][1] + edge[1][1]) / 2.0),
+                    ));
+                }
+            }
+            let mut inside = 0;
+            for &(lat, lon) in &points {
+                let expected = linear.contains_lat_lon(lat, lon);
+                inside += usize::from(expected);
+                if polygon.contains_lat_lon(lat, lon) != expected {
+                    wrong.push(format!(
+                        "{name}: ({lat}, {lon}) should be inside: {expected}"
+                    ));
+                }
+            }
+            if inside == 0 || inside == points.len() {
+                wrong.push(format!(
+                    "{name}: {inside} of {} points inside",
+                    points.len()
+                ));
+            }
+
+            // Random cells, large and small, within [-180, 180].
+            let mut seen = [0_usize; 3];
+            for i in 0..5_000 {
+                let scale = if i % 2 == 0 { 0.3 } else { 0.01 };
+                let lat = (min[0] - 1.0 + (height + 2.0) * uniform(&mut state)).clamp(-90.0, 90.0);
+                let lon = wrap_lon(min[1] - 1.0 + (width + 2.0) * uniform(&mut state));
+                let cell_min = [lat, lon];
+                let cell_max = [
+                    (lat + scale * height * uniform(&mut state)).min(90.0),
+                    (lon + scale * width * uniform(&mut state)).min(180.0),
+                ];
+                let expected = linear.relate(&cell_min, &cell_max);
+                seen[expected as usize] += 1;
+                let found = polygon.relate(&cell_min, &cell_max);
+                if found != expected {
+                    wrong.push(format!(
+                        "{name}: cell {cell_min:?}..{cell_max:?} is {found:?}, should be {expected:?}"
+                    ));
+                }
+            }
+            if seen.contains(&0) {
+                wrong.push(format!("{name}: every relation should come up: {seen:?}"));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} mismatches: {:#?}",
+            wrong.len(),
+            &wrong[..wrong.len().min(10)]
+        );
+    }
+
+    /// A square from `lo` to `hi` in latitude and in longitude, as
+    /// [`square_with_a_hole`]'s rings run, each side split into `parts`
+    /// edges, so that a ring of it is searched through its tree.
+    fn split_square(lo: f64, hi: f64, parts: usize) -> Vec<GeoPoint> {
+        let corners = [(lo, lo), (lo, hi), (hi, hi), (hi, lo)];
+        let mut ring = Vec::new();
+        for i in 0..4 {
+            let (a, b) = (corners[i], corners[(i + 1) % 4]);
+            for k in 0..parts {
+                let t = k as f64 / parts as f64;
+                ring.push(GeoPoint::new(a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
+            }
+        }
+        ring
+    }
+
+    /// Issue #1762: a point within the tolerance of an edge but beyond the
+    /// edge's latitudes, or beyond its ring's bounding box, is on the edge,
+    /// as for the linear scan: inside on the exterior, and outside on a
+    /// hole, whose boundary belongs to the hole. That holds up to exactly
+    /// the tolerance: a point on the line of a vertical edge, the tolerance
+    /// above or below its end (computed as `on_segment` computes the
+    /// bound), is at distance 0 from the line without rounding. The rings
+    /// are [`square_with_a_hole`]'s with their sides split, so that they are
+    /// searched through their trees.
+    #[test]
+    fn a_point_within_the_tolerance_beyond_an_edge_is_on_it() {
+        let polygon = GeoPolygon::new(
+            split_square(10.0, 30.0, 4),
+            vec![split_square(15.0, 25.0, 4)],
+        )
+        .unwrap();
+        assert!(
+            polygon
+                .rings
+                .iter()
+                .all(|ring| ring.edges.len() >= TREE_MIN_EDGES),
+            "every ring should be searched through its tree"
+        );
+        let linear = LinearPolygon::of(&polygon);
+        let half = ON_EDGE_DEGREES / 2.0;
+        let mut wrong = Vec::new();
+        for (lat, lon, expected, place) in [
+            (
+                30.0 + ON_EDGE_DEGREES,
+                10.0,
+                true,
+                "the tolerance above the exterior's north-west corner",
+            ),
+            (
+                10.0 - ON_EDGE_DEGREES,
+                10.0,
+                true,
+                "the tolerance below the exterior's south-west corner",
+            ),
+            (
+                25.0 + ON_EDGE_DEGREES,
+                15.0,
+                false,
+                "the tolerance above the hole's north-west corner",
+            ),
+            (
+                15.0 - ON_EDGE_DEGREES,
+                15.0,
+                false,
+                "the tolerance below the hole's south-west corner",
+            ),
+            (30.0 + half, 20.0, true, "above the exterior's top edge"),
+            (10.0 - half, 20.0, true, "below the exterior's bottom edge"),
+            (20.0, 30.0 + half, true, "east of the exterior's east edge"),
+            (20.0, 10.0 - half, true, "west of the exterior's west edge"),
+            (25.0 + half, 20.0, false, "above the hole's top edge"),
+            (15.0 - half, 20.0, false, "below the hole's bottom edge"),
+            (20.0, 25.0 + half, false, "east of the hole's east edge"),
+            (20.0, 15.0 - half, false, "west of the hole's west edge"),
+        ] {
+            let found = polygon.contains_lat_lon(lat, lon);
+            let reference = linear.contains_lat_lon(lat, lon);
+            if found != expected || reference != expected {
+                wrong.push(format!(
+                    "{place}: ({lat}, {lon}) is inside: {found}, for the linear scan: {reference}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The smallest `c` with `c - ON_EDGE_DEGREES >= target`: the lowest
+    /// latitude (or longitude) of a cell whose box, widened by the
+    /// tolerance, starts at `target` or just past it.
+    fn widened_from(target: f64) -> f64 {
+        let mut c = target + ON_EDGE_DEGREES;
+        while c - ON_EDGE_DEGREES > target {
+            c = c.next_down();
+        }
+        while c - ON_EDGE_DEGREES < target {
+            c = c.next_up();
+        }
+        c
+    }
+
+    /// The largest `c` with `c + ON_EDGE_DEGREES <= target`: the highest
+    /// latitude of a cell whose widened box ends at `target` or just before.
+    fn widened_to(target: f64) -> f64 {
+        let mut c = target - ON_EDGE_DEGREES;
+        while c + ON_EDGE_DEGREES < target {
+            c = c.next_up();
+        }
+        while c + ON_EDGE_DEGREES > target {
+            c = c.next_down();
+        }
+        c
+    }
+
+    fn points(points: &[(f64, f64)]) -> Vec<GeoPoint> {
+        points
+            .iter()
+            .map(|&(lat, lon)| GeoPoint::new(lat, lon))
+            .collect()
+    }
+
+    /// Issue #1762: cells whose box, widened by the tolerance, lies one ulp
+    /// beyond an end of an edge relate as the linear scan does. The
+    /// clipping of `segment_meets_box` takes such an edge for meeting the
+    /// box by rounding (the values were found by search to round so), so a
+    /// tree must not skip it: above a peak, below a valley, above the apex
+    /// of a hole (the box then outside the hole's bounding box), and east of
+    /// a hole. Each ring with that edge has extra vertices on a straight
+    /// side, so that it is searched through its tree.
+    #[test]
+    fn cells_one_ulp_beside_an_edge_relate_as_the_linear_scan() {
+        let (low, apex, valley) = (-89.9551, 89.01, -0.148_000_000_000_000_02);
+        let mut cases = Vec::new();
+
+        // Above the first of two peaks; the second is higher, so that the
+        // box is within the polygon's bounding box and the edges are tested.
+        let polygon = GeoPolygon::new(
+            points(&[
+                (low, 0.0),
+                (apex, 1.0),
+                (0.0, 2.0),
+                (89.5, 3.0),
+                (low, 4.0),
+                (low, 3.0),
+                (low, 2.0),
+                (low, 1.0),
+            ]),
+            vec![],
+        )
+        .unwrap();
+        let lat = widened_from(apex.next_up());
+        let edge = [[low, 0.0], [apex, 1.0]];
+        cases.push((
+            "above a peak",
+            polygon,
+            0,
+            [lat, 0.5],
+            [lat + 0.5, 1.5],
+            edge,
+        ));
+
+        // Below the first of two valleys, by the edge falling into it; the
+        // second is lower, as for the peak.
+        let polygon = GeoPolygon::new(
+            points(&[
+                (apex, 0.0),
+                (valley, 1.0),
+                (50.0, 2.0),
+                (valley - 1.0, 3.0),
+                (apex, 4.0),
+                (apex, 3.0),
+                (apex, 2.0),
+                (apex, 1.0),
+            ]),
+            vec![],
+        )
+        .unwrap();
+        let lat = widened_to(valley.next_down());
+        let edge = [[apex, 0.0], [valley, 1.0]];
+        cases.push((
+            "below a valley",
+            polygon,
+            0,
+            [lat - 0.5, 0.5],
+            [lat, 1.5],
+            edge,
+        ));
+
+        // Above the apex of a hole in a polygon from pole to pole.
+        let polygon = GeoPolygon::new(
+            points(&[(-90.0, -10.0), (-90.0, 10.0), (90.0, 10.0), (90.0, -10.0)]),
+            vec![points(&[
+                (low, 0.0),
+                (apex, 1.0),
+                (low, 2.0),
+                (low, 1.75),
+                (low, 1.5),
+                (low, 1.25),
+                (low, 1.0),
+                (low, 0.5),
+            ])],
+        )
+        .unwrap();
+        let lat = widened_from(apex.next_up());
+        let edge = [[low, 0.0], [apex, 1.0]];
+        cases.push((
+            "above a hole",
+            polygon,
+            1,
+            [lat, 0.5],
+            [lat + 0.5, 1.5],
+            edge,
+        ));
+
+        // East of a hole, past its eastern vertex as unwrapped (10.3 comes
+        // out a little above 10.3).
+        let polygon = GeoPolygon::new(
+            points(&[
+                (-10.0, -160.0),
+                (-10.0, 0.0),
+                (-10.0, 40.0),
+                (10.0, 40.0),
+                (10.0, 0.0),
+                (10.0, -160.0),
+            ]),
+            vec![points(&[
+                (0.0, -150.0),
+                (1.0, 10.3),
+                (2.0, -150.0),
+                (1.75, -150.0),
+                (1.5, -150.0),
+                (1.25, -150.0),
+                (1.0, -150.0),
+                (0.5, -150.0),
+            ])],
+        )
+        .unwrap();
+        let east = unwrapped_rings(polygon.exterior(), polygon.holes()).unwrap()[1][1];
+        let lon = widened_from(east[1].next_up());
+        let edge = [[0.0, -150.0], east];
+        cases.push((
+            "east of a hole",
+            polygon,
+            1,
+            [-1.0, lon],
+            [3.0, lon + 1.0],
+            edge,
+        ));
+
+        let mut wrong = Vec::new();
+        for (name, polygon, ring, min, max, [a, b]) in &cases {
+            let near = [
+                min[0] - ON_EDGE_DEGREES,
+                min[1] - ON_EDGE_DEGREES,
+                max[0] + ON_EDGE_DEGREES,
+                max[1] + ON_EDGE_DEGREES,
+            ];
+            // The premise: the ring is searched through its tree, the edge
+            // is outside the widened box, and the clipping says it meets it.
+            let searched = polygon.rings[*ring].edges.len() >= TREE_MIN_EDGES;
+            let outside = a[0].max(b[0]) < near[0]
+                || a[0].min(b[0]) > near[2]
+                || a[1].max(b[1]) < near[1]
+                || a[1].min(b[1]) > near[3];
+            if !searched || !outside || !segment_meets_box(*a, *b, near) {
+                wrong.push(format!(
+                    "{name}: the premise does not hold (searched: {searched}, outside: {outside})"
+                ));
+                continue;
+            }
+            let expected = LinearPolygon::of(polygon).relate(min, max);
+            let found = polygon.relate(min, max);
+            if expected != CellRelation::Crosses || found != expected {
+                wrong.push(format!(
+                    "{name}: {found:?}, for the linear scan {expected:?}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A [`GeoPolygonVisitor`] that counts the cells it compares, the points
+    /// it tests, and the edges its polygon's trees test for each.
+    struct EdgeCounting<'a> {
+        inner: GeoPolygonVisitor<'a>,
+        cells: std::cell::Cell<usize>,
+        cell_edges: std::cell::Cell<usize>,
+        points: usize,
+        point_edges: usize,
+    }
+
+    fn edges_tested() -> usize {
+        EDGES_TESTED.with(std::cell::Cell::get)
+    }
+
+    impl IntersectVisitor for EdgeCounting<'_> {
+        fn compare(&self, cell: &AABB) -> CellRelation {
+            let before = edges_tested();
+            let relation = self.inner.compare(cell);
+            self.cells.set(self.cells.get() + 1);
+            self.cell_edges
+                .set(self.cell_edges.get() + edges_tested() - before);
+            relation
+        }
+
+        fn visit_inside(&mut self, doc_id: u64) {
+            self.inner.visit_inside(doc_id);
+        }
+
+        fn visit(&mut self, doc_id: u64, point: &[f64]) {
+            let before = edges_tested();
+            self.inner.visit(doc_id, point);
+            self.points += 1;
+            self.point_edges += edges_tested() - before;
+        }
+    }
+
+    /// Issue #1762: through a BKD, a polygon of 10,000 vertices tests a
+    /// small part of its edges for each cell and each point, where the
+    /// linear scan tested every edge, once or twice.
+    #[test]
+    fn the_edge_tree_visits_few_edges() {
+        use crate::lexical::index::structures::bkd_tree::{BKDReader, BKDTree, BKDWriter};
+        use crate::storage::Storage;
+        use crate::storage::memory::{MemoryStorage, MemoryStorageConfig};
+
+        let n = 20_000_u64;
+        let mut state = 23_u64;
+        let flat: Vec<f64> = (0..n)
+            .flat_map(|_| {
+                [
+                    -60.0 + 120.0 * uniform(&mut state),
+                    -180.0 + 360.0 * uniform(&mut state),
+                ]
+            })
+            .collect();
+        let storage = std::sync::Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        {
+            let output = storage.create_output("geo.bkd").unwrap();
+            let mut writer = BKDWriter::new(output, 2).with_block_size(64);
+            let doc_ids: Vec<u64> = (0..n).collect();
+            writer.write(&flat, &doc_ids).unwrap();
+            writer.finish().unwrap();
+        }
+        let tree = BKDReader::open(storage, "geo.bkd").unwrap();
+
+        let vertices = 10_000;
+        let polygon =
+            GeoPolygon::new(star((0.0, 0.0), vertices, (40.0, 40.0), &mut state), vec![]).unwrap();
+        let mut visitor = EdgeCounting {
+            inner: GeoPolygonVisitor::new(&polygon),
+            cells: std::cell::Cell::new(0),
+            cell_edges: std::cell::Cell::new(0),
+            points: 0,
+            point_edges: 0,
+        };
+        tree.intersect(&mut visitor).unwrap();
+        let (cells, cell_edges) = (visitor.cells.get(), visitor.cell_edges.get());
+        let (points, point_edges) = (visitor.points, visitor.point_edges);
+        assert!(cells > 0 && points > 0, "{cells} cells, {points} points");
+        let per_cell = cell_edges as f64 / cells as f64;
+        let per_point = point_edges as f64 / points as f64;
+        eprintln!(
+            "{cells} cells, {per_cell:.1} edges each; {points} points, {per_point:.1} edges each"
+        );
+        // A hundredth of the edges for a point (about 5 edges when this was
+        // written). A cell near the root of the BKD spans many latitudes and
+        // tests the edges across them when none meets it (about 4% of the
+        // edges on average), so a tenth; the linear scan tested every edge,
+        // and twice when none met the cell.
+        assert!(
+            per_point < vertices as f64 / 100.0 && per_cell < vertices as f64 / 10.0,
+            "{cells} cells, {per_cell:.1} edges each; {points} points, {per_point:.1} edges each, \
+             of {vertices}"
+        );
     }
 
     fn polyline(vertices: &[(f64, f64)]) -> GeoPolyline {

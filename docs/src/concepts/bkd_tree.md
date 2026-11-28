@@ -215,7 +215,12 @@ scores every hit the same and needs no coordinates of a cell inside the
 polygon: `compare` returns `Inside` when no edge of a ring comes near the
 cell and its corner is inside, and the reader collects the cell's documents
 through `visit_inside`. A cell an edge passes through is `Crosses`, and its
-points are tested one by one.
+points are tested one by one. The edges of each ring are indexed by
+latitude when the polygon is built, as Lucene's `EdgeTree`, so both tests
+reach only the edges whose latitudes reach the cell or the point, and the
+cost of a test grows with the edges across its latitudes rather than with
+all of them; a ring of fewer than 8 edges is scanned edge by edge, which
+costs less there (Issue #1762).
 
 ### 3D Geographic Queries
 

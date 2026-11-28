@@ -260,14 +260,18 @@ fn regular_polygon(lat: f64, lon: f64, radius: f64, sides: usize) -> Vec<(f64, f
 /// `GeoPolygonQuery` against `GeoBoundingBoxQuery` over the same extent,
 /// 35 to 40 degrees of latitude and 135 to 140 of longitude (about 11% of
 /// the points): the box, the square as a polygon, the square with a hole,
-/// and a 64-sided polygon inside the box. The polygon takes the cells inside
-/// it whole, and the box tests every point of the cells it reaches.
+/// and regular polygons of 64, 1,000 and 10,000 sides inside the box
+/// (Issue #1762). The polygon takes the cells inside it whole, and the box
+/// tests every point of the cells it reaches.
 fn bench_geo_polygon_count(c: &mut Criterion) {
     let n = 100_000;
     let store = build_geo_store(n);
     let square = [(35.0, 135.0), (35.0, 140.0), (40.0, 140.0), (40.0, 135.0)];
     let hole = [(36.0, 136.0), (36.0, 139.0), (39.0, 139.0), (39.0, 136.0)];
-    let circle = regular_polygon(37.5, 137.5, 2.5, 64);
+    let polygon = |sides: usize| -> Box<dyn Query> {
+        let ring = regular_polygon(37.5, 137.5, 2.5, sides);
+        Box::new(GeoPolygonQuery::within_polygon("location", &ring, &[]).unwrap())
+    };
     let queries: Vec<(&str, Box<dyn Query>)> = vec![
         (
             "bbox",
@@ -284,23 +288,11 @@ fn bench_geo_polygon_count(c: &mut Criterion) {
             "polygon_square_with_a_hole",
             Box::new(GeoPolygonQuery::within_polygon("location", &square, &[&hole]).unwrap()),
         ),
-        (
-            "polygon_64_sides",
-            Box::new(GeoPolygonQuery::within_polygon("location", &circle, &[]).unwrap()),
-        ),
+        ("polygon_64_sides", polygon(64)),
+        ("polygon_1000_sides", polygon(1_000)),
+        ("polygon_10000_sides", polygon(10_000)),
     ];
-
-    let mut group = c.benchmark_group("geo_polygon_count");
-    group.throughput(Throughput::Elements(n as u64));
-    for (label, query) in &queries {
-        group.bench_function(BenchmarkId::from_parameter(format!("{label}/{n}")), |b| {
-            b.iter(|| {
-                let request = LexicalSearchRequest::new(query.clone_box());
-                black_box(store.count(black_box(request)).unwrap());
-            });
-        });
-    }
-    group.finish();
+    bench_counts(c, "geo_polygon_count", n, &store, &queries);
 }
 
 /// A `LexicalStore` of the points of [`build_geo_store`] on the surface in
