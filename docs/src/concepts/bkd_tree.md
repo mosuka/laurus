@@ -234,6 +234,15 @@ and target `Geo3d` (3D ECEF) fields:
 | `Geo3dNearestQuery` (k-NN) | expanding sphere around the query point | distance ≤ current k-th best |
 | `Geo3dPolylineQuery` | each segment vs. cell AABB widened by the distance | Euclidean distance to the segments ≤ distance |
 
+`Geo3dPolylineQuery` keeps the polyline's segments in a tree of boxes,
+built from the polyline's order when the polyline is built: consecutive
+segments in leaves of 8, neighbouring nodes in parents. `compare` clips
+only the segments of the boxes near the widened cell, and `visit` measures
+a point by branch and bound, the nearer boxes first, skipping a box farther
+than the closest segment found so far, so a polyline of many vertices
+measures few of them (Issue #1783). The matches and distances are those of
+measuring every segment.
+
 The same primitive could host any future spatial query — for example, a
 polygon of `Geo3d` points — by writing a new visitor.
 

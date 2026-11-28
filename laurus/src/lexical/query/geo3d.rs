@@ -31,6 +31,7 @@
 //! the sphere.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -40,6 +41,7 @@ use crate::lexical::index::structures::aabb::AABB;
 use crate::lexical::index::structures::visitor::{CellRelation, IntersectVisitor};
 use crate::lexical::query::Query;
 use crate::lexical::query::matcher::Matcher;
+use crate::lexical::query::polyline_tree::{PolylineTree, Volume};
 use crate::lexical::query::scorer::Scorer;
 use crate::lexical::reader::LexicalIndexReader;
 
@@ -428,6 +430,13 @@ impl Query for Geo3dDistanceQuery {
 /// about a nanometre, so no point at the distance is pruned.
 const CELL_SLACK_M: f64 = 1e-6;
 
+/// The part of the slack of a [`Geo3dPolyline`]'s tree that grows with the
+/// largest coordinate involved (Issue #1783): the clipping and the distance
+/// to a segment round by a few ulps of their coordinates (an ulp is about
+/// 2.2e-16 of them), so beyond about 1e9 metres [`CELL_SLACK_M`] alone is
+/// too small; 1e-14 is some 45 ulps.
+const RELATIVE_SLACK: f64 = 1e-14;
+
 /// A polyline of ECEF points joined in order by straight segments, for
 /// [`Geo3dPolylineQuery`] (Issue #1596).
 ///
@@ -437,10 +446,79 @@ const CELL_SLACK_M: f64 = 1e-6;
 /// `L² / 8R` midway for a segment of length `L` (196 m for 100 km, about
 /// 20 km for 1,000 km). A single vertex is a point, and repeated vertices
 /// are fine: a segment of length 0 is its point.
+///
+/// The segments are kept in a tree of boxes when the polyline is built
+/// (Issue #1783): a cell of the BKD tests only the segments of the boxes
+/// near it, and a point measures its distance by branch and bound, nearest
+/// boxes first, so that a polyline of many vertices measures few of them.
+/// The results are exactly those of measuring every segment.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Geo3dPolyline {
     /// The vertices as given.
     vertices: Vec<GeoEcefPoint>,
+    /// The segments' boxes, in a tree; a single vertex is one segment of
+    /// length 0. Shared, so that cloning a query does not copy it.
+    tree: Arc<PolylineTree<SegmentBox>>,
+    /// The largest absolute coordinate of a vertex, for the slack of the
+    /// tree ([`RELATIVE_SLACK`]).
+    scale: f64,
+}
+
+/// The box of the ends of a segment of a [`Geo3dPolyline`], or of the
+/// segments below a node of its tree.
+#[derive(Debug, Clone, PartialEq)]
+struct SegmentBox {
+    low: [f64; 3],
+    high: [f64; 3],
+}
+
+impl SegmentBox {
+    fn of(a: &GeoEcefPoint, b: &GeoEcefPoint) -> Self {
+        SegmentBox {
+            low: [a.x.min(b.x), a.y.min(b.y), a.z.min(b.z)],
+            high: [a.x.max(b.x), a.y.max(b.y), a.z.max(b.z)],
+        }
+    }
+
+    /// Whether the box is apart from the box from `low` to `high` by more
+    /// than `slack` on an axis: then the clipping of [`segment_meets_box`]
+    /// rejects every segment in it (closer than that, by rounding, it may
+    /// not).
+    fn far_from_box(&self, low: &[f64; 3], high: &[f64; 3], slack: f64) -> bool {
+        (0..3).any(|dim| self.low[dim] > high[dim] + slack || self.high[dim] < low[dim] - slack)
+    }
+
+    /// A lower bound of the squared distance from `point` to a segment in
+    /// the box: the distance to the box, less `slack` for the rounding of
+    /// [`segment_distance_sq`], squared.
+    fn lower_bound_sq(&self, point: &[f64], slack: f64) -> f64 {
+        let mut sum = 0.0;
+        for dim in 0..3 {
+            let gap = (self.low[dim] - point[dim])
+                .max(point[dim] - self.high[dim])
+                .max(0.0);
+            sum += gap * gap;
+        }
+        let gap = sum.sqrt() - slack;
+        if gap > 0.0 { gap * gap } else { 0.0 }
+    }
+}
+
+impl Volume for SegmentBox {
+    fn union(&self, other: &Self) -> Self {
+        SegmentBox {
+            low: [
+                self.low[0].min(other.low[0]),
+                self.low[1].min(other.low[1]),
+                self.low[2].min(other.low[2]),
+            ],
+            high: [
+                self.high[0].max(other.high[0]),
+                self.high[1].max(other.high[1]),
+                self.high[2].max(other.high[2]),
+            ],
+        }
+    }
 }
 
 impl Geo3dPolyline {
@@ -465,12 +543,49 @@ impl Geo3dPolyline {
                 )));
             }
         }
-        Ok(Geo3dPolyline { vertices })
+        let boxes: Vec<SegmentBox> = if let [vertex] = vertices.as_slice() {
+            vec![SegmentBox::of(vertex, vertex)]
+        } else {
+            vertices
+                .windows(2)
+                .map(|edge| SegmentBox::of(&edge[0], &edge[1]))
+                .collect()
+        };
+        let scale = vertices
+            .iter()
+            .flat_map(|vertex| [vertex.x.abs(), vertex.y.abs(), vertex.z.abs()])
+            .fold(0.0, f64::max);
+        Ok(Geo3dPolyline {
+            vertices,
+            tree: Arc::new(PolylineTree::new(&boxes)),
+            scale,
+        })
+    }
+
+    /// The slack of the tree for a cell or a point whose coordinates are
+    /// `coordinates`: [`CELL_SLACK_M`], and [`RELATIVE_SLACK`] of the
+    /// largest coordinate of them and of the vertices (infinite for an
+    /// infinite coordinate, so that nothing is ruled out).
+    fn slack(&self, coordinates: &[f64]) -> f64 {
+        let largest = coordinates
+            .iter()
+            .map(|c| c.abs())
+            .fold(self.scale, f64::max);
+        CELL_SLACK_M + RELATIVE_SLACK * largest
     }
 
     /// The vertices, in order.
     pub fn vertices(&self) -> &[GeoEcefPoint] {
         &self.vertices
+    }
+
+    /// The `index`-th segment: from vertex `index` to the next, or the
+    /// single vertex twice.
+    fn segment(&self, index: usize) -> (&GeoEcefPoint, &GeoEcefPoint) {
+        match self.vertices.as_slice() {
+            [vertex] => (vertex, vertex),
+            vertices => (&vertices[index], &vertices[index + 1]),
+        }
     }
 
     /// The Euclidean distance in metres from `point` to the polyline. For a
@@ -479,15 +594,48 @@ impl Geo3dPolyline {
         self.distance_sq_to(&[point.x, point.y, point.z]).sqrt()
     }
 
-    /// The squared distance from `point` to the polyline.
+    /// The squared distance from `point` to the polyline: the smallest
+    /// over every segment, a NaN distance (from a NaN or an infinite
+    /// coordinate) skipped as `f64::min` skips it, and infinite when every
+    /// distance is NaN. A single vertex measures with [`point_distance_sq`],
+    /// as [`Geo3dDistanceQuery`] does.
     fn distance_sq_to(&self, point: &[f64]) -> f64 {
         if let [vertex] = self.vertices.as_slice() {
             return point_distance_sq(point, vertex);
         }
-        self.vertices
-            .windows(2)
-            .map(|edge| segment_distance_sq(point, &edge[0], &edge[1]))
-            .fold(f64::INFINITY, f64::min)
+        self.segments_within(point, f64::INFINITY)
+            .unwrap_or(f64::INFINITY)
+    }
+
+    /// The squared distance from `point` to the polyline when it is at most
+    /// `radius_sq`, `None` otherwise; then it is exactly
+    /// [`distance_sq_to`](Self::distance_sq_to).
+    fn distance_sq_within(&self, point: &[f64], radius_sq: f64) -> Option<f64> {
+        if let [vertex] = self.vertices.as_slice() {
+            let distance_sq = point_distance_sq(point, vertex);
+            return (distance_sq <= radius_sq).then_some(distance_sq);
+        }
+        self.segments_within(point, radius_sq)
+    }
+
+    /// The smallest squared distance from `point` to a segment, when it is
+    /// at most `radius_sq`, through the tree; a NaN distance counts as
+    /// infinite.
+    fn segments_within(&self, point: &[f64], radius_sq: f64) -> Option<f64> {
+        let slack = self.slack(point);
+        self.tree.nearest(
+            |volume| volume.lower_bound_sq(point, slack),
+            |index| {
+                let (a, b) = self.segment(index);
+                let distance_sq = segment_distance_sq(point, a, b);
+                if distance_sq.is_nan() {
+                    f64::INFINITY
+                } else {
+                    distance_sq
+                }
+            },
+            radius_sq,
+        )
     }
 
     /// Whether a segment comes within `distance_m` of `cell`, by clipping
@@ -495,17 +643,21 @@ impl Geo3dPolyline {
     /// every side. The widened box holds every point within the distance of
     /// the cell, so this never misses one; it only gives up pruning near
     /// the cell's corners, where the box reaches farther than the distance.
+    /// The segments of a node of the tree whose box is away from the
+    /// widened cell are not clipped.
     fn meets_cell(&self, cell: &AABB, distance_m: f64) -> bool {
         let reach = distance_m + CELL_SLACK_M;
         let (min, max) = (cell.min(), cell.max());
         let low = [min[0] - reach, min[1] - reach, min[2] - reach];
         let high = [max[0] + reach, max[1] + reach, max[2] + reach];
-        if let [vertex] = self.vertices.as_slice() {
-            return segment_meets_box(vertex, vertex, &low, &high);
-        }
-        self.vertices
-            .windows(2)
-            .any(|edge| segment_meets_box(&edge[0], &edge[1], &low, &high))
+        let slack = self.slack(&[low[0], low[1], low[2], high[0], high[1], high[2]]);
+        self.tree.any(
+            |volume| volume.far_from_box(&low, &high, slack),
+            |index| {
+                let (a, b) = self.segment(index);
+                segment_meets_box(a, b, &low, &high)
+            },
+        )
     }
 }
 
@@ -616,8 +768,7 @@ impl IntersectVisitor for Geo3dPolylineVisitor<'_> {
         {
             self.visited += 1;
         }
-        let distance_sq = self.polyline.distance_sq_to(point);
-        if distance_sq <= self.radius_sq {
+        if let Some(distance_sq) = self.polyline.distance_sq_within(point, self.radius_sq) {
             self.hits.push(SphereHit {
                 doc_id,
                 distance_sq,
@@ -636,7 +787,9 @@ impl IntersectVisitor for Geo3dPolylineVisitor<'_> {
 /// vertex finds the documents, and gives the scores, that
 /// [`Geo3dDistanceQuery`] does. Like the other 3D queries, it reads the
 /// field's BKD only, so a field indexed with `indexed: false` matches
-/// nothing.
+/// nothing. The polyline's tree of segments (see [`Geo3dPolyline`]) keeps
+/// the cost of a point or a cell growing with the segments near it, not
+/// with all of them.
 ///
 /// # Example
 ///
@@ -2016,6 +2169,543 @@ mod tests {
             visited * 10 < n as usize,
             "tested {visited} of {n} points one by one, for {} hits",
             found.len()
+        );
+    }
+
+    /// The full scan the tree replaced (Issue #1783): the distance to every
+    /// segment.
+    fn full_scan_distance_sq(line: &Geo3dPolyline, point: &[f64]) -> f64 {
+        if let [vertex] = line.vertices.as_slice() {
+            return point_distance_sq(point, vertex);
+        }
+        line.vertices
+            .windows(2)
+            .map(|edge| segment_distance_sq(point, &edge[0], &edge[1]))
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    /// The full scan the tree replaced (Issue #1783): every segment clipped
+    /// to the widened cell.
+    fn full_scan_meets_cell(line: &Geo3dPolyline, cell: &AABB, distance_m: f64) -> bool {
+        let reach = distance_m + CELL_SLACK_M;
+        let (min, max) = (cell.min(), cell.max());
+        let low = [min[0] - reach, min[1] - reach, min[2] - reach];
+        let high = [max[0] + reach, max[1] + reach, max[2] + reach];
+        if let [vertex] = line.vertices.as_slice() {
+            return segment_meets_box(vertex, vertex, &low, &high);
+        }
+        line.vertices
+            .windows(2)
+            .any(|edge| segment_meets_box(&edge[0], &edge[1], &low, &high))
+    }
+
+    /// `vertices` points along a path of latitudes and longitudes, at the
+    /// heights `height(t)`, `t` running from 0 to 1.
+    fn path(
+        vertices: usize,
+        place: impl Fn(f64) -> (f64, f64),
+        height: impl Fn(f64) -> f64,
+    ) -> Vec<GeoEcefPoint> {
+        use crate::util::ecef::wgs84_to_ecef;
+        (0..vertices)
+            .map(|i| {
+                let t = i as f64 / (vertices - 1).max(1) as f64;
+                let (lat, lon) = place(t);
+                wgs84_to_ecef(lat, lon, height(t))
+            })
+            .collect()
+    }
+
+    /// Issue #1783: through the tree of boxes, a polyline measures exactly
+    /// what the full scan measures, for points (the same squared distance
+    /// for a hit, none otherwise, and the same unlimited distance) and for
+    /// cells: a single vertex, repeated vertices, a zigzag, an east-west
+    /// route, a random walk with heights, and a route near the pole across
+    /// the antimeridian.
+    #[test]
+    fn a_geo3d_polyline_matches_the_full_scan() {
+        use crate::util::ecef::wgs84_to_ecef;
+        let mut state = 41_u64;
+        let mut walk = Vec::new();
+        let (mut lat, mut lon) = (35.0, 135.0);
+        for _ in 0..3_000 {
+            walk.push(wgs84_to_ecef(lat, lon, 3_000.0 * uniform(&mut state)));
+            lat += 0.05 * (2.0 * uniform(&mut state) - 1.0);
+            lon += 0.05 * (2.0 * uniform(&mut state) - 1.0);
+        }
+        let p = wgs84_to_ecef(35.0, 139.0, 0.0);
+        let q = wgs84_to_ecef(35.5, 139.5, 100.0);
+        let r = wgs84_to_ecef(36.0, 139.0, 0.0);
+        let lines = [
+            ("a single vertex", vec![p]),
+            ("repeated vertices", vec![p, p, q, q, q, r]),
+            (
+                "a zigzag",
+                path(
+                    1_000,
+                    |t| {
+                        (
+                            if ((t * 999.0).round() as u64).is_multiple_of(2) {
+                                33.0
+                            } else {
+                                42.0
+                            },
+                            133.0 + 9.0 * t,
+                        )
+                    },
+                    |_| 0.0,
+                ),
+            ),
+            (
+                "an east-west route",
+                path(
+                    2_000,
+                    |t| (37.5 + 0.3 * (40.0 * t).sin(), 131.0 + 13.0 * t),
+                    |_| 0.0,
+                ),
+            ),
+            ("a random walk", walk),
+            (
+                "near the pole, across the antimeridian",
+                path(
+                    1_000,
+                    |t| (85.0 + 2.0 * (9.0 * t).sin(), 160.0 + 40.0 * t),
+                    |t| 10_000.0 * t,
+                ),
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (name, vertices) in &lines {
+            let line = Geo3dPolyline::new(vertices.clone()).unwrap();
+            for i in 0..3_000 {
+                // A point near a random vertex: at it, past it, or at a
+                // random offset of up to 200 km.
+                let vertex = vertices
+                    [(uniform(&mut state) * vertices.len() as f64) as usize % vertices.len()];
+                let scale = [0.0, 1.0, 1_000.0, 50_000.0, 200_000.0][i % 5];
+                let point = [
+                    vertex.x + scale * (2.0 * uniform(&mut state) - 1.0),
+                    vertex.y + scale * (2.0 * uniform(&mut state) - 1.0),
+                    vertex.z + scale * (2.0 * uniform(&mut state) - 1.0),
+                ];
+                let full = full_scan_distance_sq(&line, &point);
+                if line.distance_sq_to(&point) != full {
+                    wrong.push(format!(
+                        "{name}: {point:?} at {}, the full scan {full}",
+                        line.distance_sq_to(&point)
+                    ));
+                }
+                let distance_m = [0.0, 1.0, 1_000.0, 50_000.0, 300_000.0][(i / 5) % 5];
+                let radius_sq = distance_m * distance_m;
+                let expected = (full <= radius_sq).then_some(full);
+                let found = line.distance_sq_within(&point, radius_sq);
+                if found != expected {
+                    wrong.push(format!(
+                        "{name}: {point:?} within {distance_m} m: {found:?}, the full scan {expected:?}"
+                    ));
+                }
+                // A cell around the point.
+                let size = [0.0, 1.0, 1_000.0, 100_000.0, 1_000_000.0][(i / 25) % 5];
+                let low = [
+                    point[0] - size * uniform(&mut state),
+                    point[1] - size * uniform(&mut state),
+                    point[2] - size * uniform(&mut state),
+                ];
+                let high = [low[0] + size, low[1] + size, low[2] + size];
+                let cell = cell(low, high);
+                let expected = full_scan_meets_cell(&line, &cell, distance_m);
+                if line.meets_cell(&cell, distance_m) != expected {
+                    wrong.push(format!(
+                        "{name}: the cell {low:?} to {high:?} within {distance_m} m should meet: {expected}"
+                    ));
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} mistakes: {:#?}",
+            wrong.len(),
+            &wrong[..wrong.len().min(10)]
+        );
+    }
+
+    /// The smallest `c` with `c - reach >= target`: the lowest coordinate of
+    /// a cell whose box, widened by `reach`, starts at `target` or just past
+    /// it.
+    fn widened_from(target: f64, reach: f64) -> f64 {
+        let mut c = target + reach;
+        while c - reach > target {
+            c = c.next_down();
+        }
+        while c - reach < target {
+            c = c.next_up();
+        }
+        c
+    }
+
+    /// The largest `c` with `c + reach <= target`: the highest coordinate of
+    /// a cell whose box, widened by `reach`, ends at `target` or just before.
+    fn widened_to(target: f64, reach: f64) -> f64 {
+        let mut c = target - reach;
+        while c + reach < target {
+            c = c.next_up();
+        }
+        while c + reach > target {
+            c = c.next_down();
+        }
+        c
+    }
+
+    /// `x` moved `steps` ulps up (or down, for a negative count).
+    fn ulps(mut x: f64, steps: i32) -> f64 {
+        for _ in 0..steps.abs() {
+            x = if steps > 0 {
+                x.next_up()
+            } else {
+                x.next_down()
+            };
+        }
+        x
+    }
+
+    /// Issue #1783: cells whose box, widened by the distance, starts 1 to
+    /// 64 ulps past a segment's upper end on x, or ends as far before its
+    /// lower end, meet the polyline as for the full scan. Long segments
+    /// across 0, whose ends' differences round, make the clipping of
+    /// `segment_meets_box` take some of them for meeting the cell, so the
+    /// tree must keep a node that near; at the Earth's scale and at 1e10 and
+    /// 1e12 metres, where an absolute slack is too small. The clipping
+    /// rounds at a segment's second vertex, so each segment is also taken
+    /// the other way round, for the rounding to come up on both sides.
+    #[test]
+    fn cells_just_past_a_segment_meet_as_the_full_scan() {
+        let mut state = 53_u64;
+        let mut segments: Vec<(f64, GeoEcefPoint, GeoEcefPoint)> = Vec::new();
+        for scale in [1.0, 1e4, 1e6] {
+            let (a, b) = (
+                ecef(-5_000_000.0 * scale, 100.0, 100.0),
+                ecef(1_000_000.0 * scale, 200.0, 200.0),
+            );
+            segments.push((scale, a, b));
+            segments.push((scale, b, a));
+            for _ in 0..40 {
+                let a = ecef(
+                    -6_000_000.0 * scale * uniform(&mut state),
+                    6_000_000.0 * (2.0 * uniform(&mut state) - 1.0),
+                    6_000_000.0 * (2.0 * uniform(&mut state) - 1.0),
+                );
+                let b = ecef(
+                    2_000_000.0 * scale * uniform(&mut state),
+                    a.y + 50_000.0 * (2.0 * uniform(&mut state) - 1.0),
+                    a.z + 50_000.0 * (2.0 * uniform(&mut state) - 1.0),
+                );
+                segments.push((scale, a, b));
+                segments.push((scale, b, a));
+            }
+        }
+        let mut wrong = Vec::new();
+        let mut rounding = std::collections::HashMap::new();
+        for &(scale, a, b) in &segments {
+            let line = Geo3dPolyline::new(vec![a, b]).unwrap();
+            let (y_low, y_high) = (a.y.min(b.y) - 1_000.0, a.y.max(b.y) + 1_000.0);
+            let (z_low, z_high) = (a.z.min(b.z) - 1_000.0, a.z.max(b.z) + 1_000.0);
+            for distance_m in [0.0, 500.0] {
+                let reach = distance_m + CELL_SLACK_M;
+                for steps in [1, 2, 4, 8, 16, 32, 64] {
+                    // Past the upper end, and before the lower end.
+                    let above = widened_from(ulps(a.x.max(b.x), steps), reach);
+                    let below = widened_to(ulps(a.x.min(b.x), -steps), reach);
+                    for (side, x_low, x_high) in [
+                        ("above", above, above + 1_000.0),
+                        ("below", below - 1_000.0, below),
+                    ] {
+                        let cell = cell([x_low, y_low, z_low], [x_high, y_high, z_high]);
+                        let expected = full_scan_meets_cell(&line, &cell, distance_m);
+                        if expected {
+                            *rounding.entry((scale.to_bits(), side)).or_insert(0) += 1;
+                        }
+                        if line.meets_cell(&cell, distance_m) != expected {
+                            wrong.push(format!(
+                                "{a:?} to {b:?}, {steps} ulps {side} within {distance_m} m: \
+                                 should meet: {expected}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        // The premise: at every scale and on both sides, the clipping takes
+        // some of the cells past an end for meeting it.
+        for scale in [1.0_f64, 1e4, 1e6] {
+            for side in ["above", "below"] {
+                if rounding.get(&(scale.to_bits(), side)).copied().unwrap_or(0) == 0 {
+                    wrong.push(format!(
+                        "at the scale {scale}, no cell {side} meets by rounding"
+                    ));
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} mistakes: {:#?}",
+            wrong.len(),
+            &wrong[..wrong.len().min(10)]
+        );
+    }
+
+    /// Issue #1783: points with a NaN or an infinite coordinate (a `Geo3d`
+    /// field keeps an infinite coordinate, Issue #1604), and a polyline whose
+    /// segment overflows, measure as the full scan does, without a panic:
+    /// the full scan's `f64::min` skips a NaN distance.
+    #[test]
+    fn non_finite_points_measure_as_the_full_scan() {
+        let same = |x: f64, y: f64| x == y || (x.is_nan() && y.is_nan());
+        let lines = [
+            vec![ecef(0.0, 0.0, 0.0)],
+            vec![ecef(0.0, 0.0, 0.0), ecef(1.0, 0.0, 0.0)],
+            vec![ecef(1.0, 0.0, 0.0), ecef(1.0, 10.0, 0.0)],
+            vec![ecef(-1e308, 0.0, 0.0), ecef(1e308, 0.0, 0.0)],
+            (0..20)
+                .map(|i| ecef(f64::from(i) * 1_000.0, 0.0, 0.0))
+                .collect(),
+        ];
+        let points = [
+            [f64::NAN, 0.0, 0.0],
+            [f64::INFINITY, 0.0, 0.0],
+            [f64::NEG_INFINITY, 0.0, 0.0],
+            [f64::INFINITY, f64::NEG_INFINITY, 0.0],
+            [0.0, 0.0, 0.0],
+            [1e308, 1e308, 1e308],
+        ];
+        let mut wrong = Vec::new();
+        for vertices in &lines {
+            let line = Geo3dPolyline::new(vertices.clone()).unwrap();
+            for point in &points {
+                let full = full_scan_distance_sq(&line, point);
+                let found = std::panic::catch_unwind(|| line.distance_sq_to(point));
+                match found {
+                    Ok(found) if same(found, full) => {}
+                    other => wrong.push(format!(
+                        "{} vertices, {point:?}: {other:?}, the full scan {full}",
+                        vertices.len()
+                    )),
+                }
+                for radius_sq in [0.0, 1e12, f64::INFINITY] {
+                    let expected = (full <= radius_sq).then_some(full);
+                    let found =
+                        std::panic::catch_unwind(|| line.distance_sq_within(point, radius_sq));
+                    match found {
+                        Ok(found) if found == expected => {}
+                        other => wrong.push(format!(
+                            "{} vertices, {point:?} within {radius_sq}: {other:?}, the full \
+                             scan {expected:?}",
+                            vertices.len()
+                        )),
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Issue #1783: the lower bound the tree's branch and bound skips a box
+    /// by never exceeds the squared distance `segment_distance_sq` measures
+    /// to a segment in it, for points past an end (where the closest point
+    /// is the end, reached as `a + 1 * (b - a)`, and the distance to the box
+    /// differs from it by rounding), beside the segment, and on it.
+    #[test]
+    fn the_lower_bound_never_exceeds_a_segment_distance() {
+        let mut state = 47_u64;
+        let mut wrong = Vec::new();
+        let mut moved_ends = 0;
+        for i in 0..300_000 {
+            // Long segments across 0 (cases 3 and 4, the second at 1e10 and
+            // 1e12 metres), whose `a + 1 * (b - a)` rounds away from `b`, and
+            // short ones at the Earth's scale.
+            let (a, b) = if i % 5 >= 3 {
+                let scale = if i % 5 == 3 {
+                    1.0
+                } else if i % 2 == 0 {
+                    1e4
+                } else {
+                    1e6
+                };
+                let a = [
+                    -6_000_000.0 * scale * uniform(&mut state),
+                    6_000_000.0 * (2.0 * uniform(&mut state) - 1.0),
+                    6_000_000.0 * (2.0 * uniform(&mut state) - 1.0),
+                ];
+                let b = [
+                    2_000_000.0 * scale * uniform(&mut state),
+                    6_000_000.0 * (2.0 * uniform(&mut state) - 1.0),
+                    6_000_000.0 * (2.0 * uniform(&mut state) - 1.0),
+                ];
+                (a, b)
+            } else {
+                let a = [
+                    6_400_000.0 * (2.0 * uniform(&mut state) - 1.0),
+                    6_400_000.0 * (2.0 * uniform(&mut state) - 1.0),
+                    6_400_000.0 * (2.0 * uniform(&mut state) - 1.0),
+                ];
+                let b = [
+                    a[0] + 50_000.0 * (2.0 * uniform(&mut state) - 1.0),
+                    a[1] + 50_000.0 * (2.0 * uniform(&mut state) - 1.0),
+                    a[2] + 50_000.0 * (2.0 * uniform(&mut state) - 1.0),
+                ];
+                (a, b)
+            };
+            if (0..3).any(|dim| a[dim] + (b[dim] - a[dim]) != b[dim]) {
+                moved_ends += 1;
+            }
+            let point = match i % 5 {
+                // Past b, away from the box on every axis: 2 km, or 1 to
+                // 11 km for the long segments.
+                0 | 3 | 4 => {
+                    let reach = if i % 5 == 0 { 2_000.0 } else { 10_000.0 };
+                    let base = if i % 5 == 0 { 0.0 } else { 1_000.0 };
+                    [
+                        b[0] + (base + reach * uniform(&mut state)).copysign(b[0] - a[0]),
+                        b[1] + (base + reach * uniform(&mut state)).copysign(b[1] - a[1]),
+                        b[2] + (base + reach * uniform(&mut state)).copysign(b[2] - a[2]),
+                    ]
+                }
+                // Anywhere near the segment.
+                1 => [
+                    a[0] + 100_000.0 * (2.0 * uniform(&mut state) - 1.0),
+                    a[1] + 100_000.0 * (2.0 * uniform(&mut state) - 1.0),
+                    a[2] + 100_000.0 * (2.0 * uniform(&mut state) - 1.0),
+                ],
+                // On the segment.
+                _ => {
+                    let t = uniform(&mut state);
+                    [
+                        a[0] + t * (b[0] - a[0]),
+                        a[1] + t * (b[1] - a[1]),
+                        a[2] + t * (b[2] - a[2]),
+                    ]
+                }
+            };
+            let (a, b) = (ecef(a[0], a[1], a[2]), ecef(b[0], b[1], b[2]));
+            let line = Geo3dPolyline::new(vec![a, b]).unwrap();
+            let bound = SegmentBox::of(&a, &b).lower_bound_sq(&point, line.slack(&point));
+            let distance = segment_distance_sq(&point, &a, &b);
+            if bound > distance {
+                wrong.push(format!(
+                    "{a:?} to {b:?}, {point:?}: bound {bound} > distance {distance}"
+                ));
+            }
+        }
+        // The premise: the rounding of the end does come up.
+        assert!(moved_ends > 1_000, "{moved_ends} ends moved by rounding");
+        assert!(
+            wrong.is_empty(),
+            "{} mistakes: {:#?}",
+            wrong.len(),
+            &wrong[..wrong.len().min(5)]
+        );
+    }
+
+    /// A [`Geo3dPolylineVisitor`] that counts the cells it compares, the
+    /// points it tests, and the segments its polyline's tree tests for each.
+    struct SegmentCounting<'a> {
+        inner: Geo3dPolylineVisitor<'a>,
+        cells: std::cell::Cell<usize>,
+        cell_segments: std::cell::Cell<usize>,
+        points: usize,
+        point_segments: usize,
+    }
+
+    impl IntersectVisitor for SegmentCounting<'_> {
+        fn compare(&self, cell: &AABB) -> CellRelation {
+            let before = crate::lexical::query::polyline_tree::edges_tested();
+            let relation = self.inner.compare(cell);
+            self.cells.set(self.cells.get() + 1);
+            self.cell_segments.set(
+                self.cell_segments.get() + crate::lexical::query::polyline_tree::edges_tested()
+                    - before,
+            );
+            relation
+        }
+
+        fn visit_inside(&mut self, doc_id: u64) {
+            self.inner.visit_inside(doc_id);
+        }
+
+        fn visit(&mut self, doc_id: u64, point: &[f64]) {
+            let before = crate::lexical::query::polyline_tree::edges_tested();
+            self.inner.visit(doc_id, point);
+            self.points += 1;
+            self.point_segments += crate::lexical::query::polyline_tree::edges_tested() - before;
+        }
+    }
+
+    /// Issue #1783: through a BKD, an east-west route of 10,000 vertices
+    /// tests a small part of its segments for each cell and each point,
+    /// where the full scan measured every segment for a point and clipped
+    /// every segment for a cell that none met.
+    #[test]
+    fn the_geo3d_tree_tests_few_segments() {
+        use crate::lexical::index::structures::bkd_tree::{BKDReader, BKDTree, BKDWriter};
+        use crate::storage::Storage;
+        use crate::storage::memory::{MemoryStorage, MemoryStorageConfig};
+        use crate::util::ecef::wgs84_to_ecef;
+
+        let n = 20_000_u64;
+        let mut state = 43_u64;
+        let flat: Vec<f64> = (0..n)
+            .flat_map(|_| {
+                let p = wgs84_to_ecef(
+                    30.0 + 15.0 * uniform(&mut state),
+                    130.0 + 15.0 * uniform(&mut state),
+                    0.0,
+                );
+                [p.x, p.y, p.z]
+            })
+            .collect();
+        let storage = std::sync::Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        {
+            let output = storage.create_output("geo3d.bkd").unwrap();
+            let mut writer = BKDWriter::new(output, 3).with_block_size(64);
+            let doc_ids: Vec<u64> = (0..n).collect();
+            writer.write(&flat, &doc_ids).unwrap();
+            writer.finish().unwrap();
+        }
+        let tree = BKDReader::open(storage, "geo3d.bkd").unwrap();
+
+        let segments = 9_999;
+        let line = Geo3dPolyline::new(path(
+            segments + 1,
+            |t| (37.5 + 0.3 * (40.0 * t).sin(), 131.0 + 13.0 * t),
+            |_| 0.0,
+        ))
+        .unwrap();
+        let mut visitor = SegmentCounting {
+            inner: Geo3dPolylineVisitor::new(&line, 50_000.0),
+            cells: std::cell::Cell::new(0),
+            cell_segments: std::cell::Cell::new(0),
+            points: 0,
+            point_segments: 0,
+        };
+        tree.intersect(&mut visitor).unwrap();
+        let (cells, cell_segments) = (visitor.cells.get(), visitor.cell_segments.get());
+        let (points, point_segments) = (visitor.points, visitor.point_segments);
+        assert!(
+            cells > 0
+                && points > 0
+                && cell_segments > 0
+                && point_segments > 0
+                && !visitor.inner.hits.is_empty(),
+            "{cells} cells, {cell_segments} segments; {points} points, {point_segments} segments"
+        );
+        let per_cell = cell_segments as f64 / cells as f64;
+        let per_point = point_segments as f64 / points as f64;
+        eprintln!(
+            "{cells} cells, {per_cell:.1} segments each; {points} points, {per_point:.1} segments each"
+        );
+        assert!(
+            per_point < segments as f64 / 100.0 && per_cell < segments as f64 / 100.0,
+            "{cells} cells, {per_cell:.1} segments each; {points} points, {per_point:.1} segments \
+             each, of {segments}"
         );
     }
 }
