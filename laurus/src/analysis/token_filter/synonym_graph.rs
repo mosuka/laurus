@@ -63,27 +63,28 @@ impl SynonymGraphFilter {
         Ok(Self::with_tokenizer(dictionary, tokenizer, keep_original))
     }
 
-    /// Set the boost multiplier for synonym tokens, to weigh synonym matches
-    /// less than the original words at query time.
+    /// Set the weight of each synonym, to weigh synonym matches less than
+    /// the original words at query time.
     ///
-    /// The synonym tokens get a boost of `boost` times a base: 0.8 for a
-    /// one-word synonym of one word, 0.9 for a one-word synonym of several
-    /// words and for the first word of a multi-word synonym, and 0.8 for
-    /// the other words ([`SynonymGraphBuilder::with_boost`](crate::analysis::synonym::graph_builder::SynonymGraphBuilder::with_boost)).
-    /// The matched words keep their own boost. So with a boost of 0.8, a
-    /// one-word synonym of one word gets 0.64.
+    /// Each synonym carries `boost` once, on its first word's token; the
+    /// other words of a multi-word synonym keep 1, and the matched words
+    /// keep their own boost ([`SynonymGraphBuilder::with_boost`](crate::analysis::synonym::graph_builder::SynonymGraphBuilder::with_boost),
+    /// Issue #1780). Without this call, or with 1, every synonym token has
+    /// a boost of 1.
     ///
     /// The query parser weighs each synonym's occurrences by its token's
-    /// boost relative to the largest at its position (Issue #1704), as
-    /// Lucene's `SynonymQuery` does, so with 0.8 an occurrence of a one-word
-    /// synonym counts as 0.64 of the original's. Indexing ignores token
-    /// boosts, so the weights rank documents only when the field's index
-    /// holds no synonyms (a query-time analyzer). A search fails when the
-    /// boost makes a token's boost not finite or negative.
+    /// boost relative to the largest at its position, as Lucene's
+    /// `SynonymQuery` does, and a quoted phrase's paths by the product of
+    /// their tokens' boosts (Issue #1704). So with 0.8, an occurrence of a
+    /// synonym counts as 0.8 of the original's, and a phrase's path through
+    /// a multi-word synonym weighs 0.8. Indexing ignores token boosts, so
+    /// the weights rank documents only when the field's index holds no
+    /// synonyms (a query-time analyzer). A search fails when the boost
+    /// makes a token's boost not finite or negative.
     ///
     /// # Arguments
-    /// * `boost` - Boost multiplier for synonyms, finite and 0 or more
-    ///   (typically 0.5-1.0)
+    /// * `boost` - The synonyms' weight, finite and 0 or more (typically
+    ///   0.5-1.0)
     ///
     /// # Example
     /// ```
@@ -94,7 +95,7 @@ impl SynonymGraphFilter {
     /// dict.add_synonym_group(vec!["ml".to_string(), "machine learning".to_string()]);
     ///
     /// let filter = SynonymGraphFilter::new(dict, true)
-    ///     .with_boost(0.8); // "machine" gets 0.72 and "learning" 0.64
+    ///     .with_boost(0.8); // "machine" gets 0.8 and "learning" 1
     /// ```
     pub fn with_boost(mut self, boost: f32) -> Self {
         self.builder = self.builder.with_boost(boost);
@@ -1013,15 +1014,14 @@ mod tests {
         assert!(ml_token.is_some());
         assert_eq!(ml_token.unwrap().boost, 1.0);
 
-        // Synonym tokens should have boost applied
+        // The first word of the synonym carries the boost (Issue #1780)
         let machine_token = result.iter().find(|t| t.text == "machine");
         assert!(machine_token.is_some());
-        // First token of multi-word synonym: 0.9 * 0.8 = 0.72
-        assert!((machine_token.unwrap().boost - 0.72).abs() < 0.001);
+        assert!((machine_token.unwrap().boost - 0.8).abs() < 0.001);
 
+        // The other words keep 1
         let learning_token = result.iter().find(|t| t.text == "learning");
         assert!(learning_token.is_some());
-        // Second token: 0.8 * 0.8 = 0.64
-        assert!((learning_token.unwrap().boost - 0.64).abs() < 0.001);
+        assert_eq!(learning_token.unwrap().boost, 1.0);
     }
 }

@@ -83,7 +83,8 @@ for (let i = 0; i < resultTokens2.length; i++) {
 console.log();
 console.log("  Explanation:");
 console.log("    - Original token 'esm' has boost=1.0");
-console.log("    - Synonym tokens have boost < 1.0");
+console.log("    - The synonym's first word 'ECMAScript' has boost=0.8");
+console.log("    - Its other word 'modules' keeps boost=1.0, so the synonym weighs 0.8 once");
 console.log("    - Lower boost means synonyms contribute less to the final score");
 console.log("    - This helps prioritize exact matches over synonym matches\n");
 

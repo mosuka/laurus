@@ -1144,8 +1144,8 @@ new SynonymGraphFilter(dictionary, keepOriginal = true, boost = 1.0)
 - `dictionary` (`SynonymDictionary`) — Source synonym groups.
 - `keepOriginal` (boolean, default `true`) — Keep the original token alongside
   the inserted synonyms.
-- `boost` (number, default `1.0`) — Score boost applied to inserted synonym
-  tokens.
+- `boost` (number, default `1.0`, no weighting) — The weight of each synonym,
+  on its first word's token; the other words of a multi-word synonym keep `1`.
 
 ```javascript
 const filter = new SynonymGraphFilter(dict, true, 0.8);

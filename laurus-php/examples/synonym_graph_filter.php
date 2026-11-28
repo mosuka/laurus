@@ -84,7 +84,8 @@ foreach ($resultTokens as $i => $tok) {
 echo PHP_EOL;
 echo "  Explanation:" . PHP_EOL;
 echo "    - Original token 'orm' has boost=1.0" . PHP_EOL;
-echo "    - Synonym tokens have boost < 1.0" . PHP_EOL;
+echo "    - The synonym's first word 'object' has boost=0.8" . PHP_EOL;
+echo "    - Its other words 'relational' and 'mapping' keep boost=1.0, so the synonym weighs 0.8 once" . PHP_EOL;
 echo "    - Lower boost means synonyms contribute less to the final score" . PHP_EOL;
 echo "    - This helps prioritize exact matches over synonym matches" . PHP_EOL . PHP_EOL;
 

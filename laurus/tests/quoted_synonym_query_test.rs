@@ -385,7 +385,7 @@ async fn a_stacked_synonym_or_scores_like_the_repeated_word() -> Result<()> {
 // ---- Weighted synonyms (Issue #1704) ----
 
 /// `syn_analyzer` whose synonyms weigh their occurrences less: the builder
-/// gives a one-word synonym of one word 0.8 × `boost`.
+/// gives each synonym's first word `boost` (Issue #1780).
 fn weighted_syn_analyzer(boost: f32) -> Arc<dyn Analyzer> {
     let mut dict = SynonymDictionary::new(None).unwrap();
     dict.add_synonym_group(vec!["big".to_string(), "large".to_string()]);
@@ -457,7 +457,7 @@ async fn a_weighted_query_time_synonym_ranks_the_original_word_first() -> Result
 /// With index-time synonyms (`syn` stacks "large" on "big" and the other
 /// way), every matching document holds every alternative, so a weighted
 /// synonym keeps their ranking and lowers their scores alike: each scores a
-/// combined frequency of 1 + 0.64 instead of 2.
+/// combined frequency of 1 + 0.8 instead of 2.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_weighted_synonym_on_an_index_time_synonym_field_keeps_the_ranking() -> Result<()> {
     let engine = engine().await?;
@@ -480,7 +480,7 @@ async fn a_weighted_synonym_on_an_index_time_synonym_field_keeps_the_ranking() -
 /// Issue #1704: a quoted value through a multi-word synonym weighs each
 /// path by its tokens' boosts. With query-time-only synonyms (`plain`), the
 /// document matching `ml is` (the original words, product 1) ranks above
-/// the one matching `machine learning is` (0.72 × 0.64), which an
+/// the one matching `machine learning is` (0.8 × 1), which an
 /// unweighted graph phrase scores the same.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_weighted_graph_phrase_ranks_the_original_words_path_first() -> Result<()> {

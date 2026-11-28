@@ -573,6 +573,31 @@ describe("Text analysis", () => {
     );
   });
 
+  it("synonym graph filter weighs each synonym on its first word", () => {
+    // Issue #1780: a synonym carries `boost` on its first word only, and the
+    // default of 1.0 weighs nothing, as `with_boost` does in Rust.
+    const syn = new SynonymDictionary();
+    syn.addSynonymGroup(["ml", "machine learning"]);
+    const tokenizer = new WhitespaceTokenizer();
+    const boosts = (filter) =>
+      filter
+        .apply(tokenizer.tokenize("ml tutorial"))
+        .map((t) => [t.text, Math.round(t.boost * 1e6) / 1e6]);
+
+    expect(boosts(new SynonymGraphFilter(syn, true, 0.8))).toEqual([
+      ["ml", 1],
+      ["machine", 0.8],
+      ["learning", 1],
+      ["tutorial", 1],
+    ]);
+    expect(boosts(new SynonymGraphFilter(syn))).toEqual([
+      ["ml", 1],
+      ["machine", 1],
+      ["learning", 1],
+      ["tutorial", 1],
+    ]);
+  });
+
   it("token has expected fields", () => {
     const tokenizer = new WhitespaceTokenizer();
     const tokens = tokenizer.tokenize("hello");

@@ -467,6 +467,22 @@ class TestIndex < Minitest::Test
     assert(texts.include?("machine") || texts.include?("machine learning"))
   end
 
+  # Issue #1780: a synonym carries `boost` on its first word only, and the
+  # default of 1.0 weighs nothing, as `with_boost` does in Rust.
+  def test_synonym_graph_filter_weighs_each_synonym_on_its_first_word
+    syn = Laurus::SynonymDictionary.new
+    syn.add_synonym_group(["ml", "machine learning"])
+    tokenizer = Laurus::WhitespaceTokenizer.new
+    boosts = lambda do |filt|
+      filt.apply(tokenizer.tokenize("ml tutorial")).map { |t| [t.text, t.boost.round(6)] }
+    end
+
+    assert_equal [["ml", 1.0], ["machine", 0.8], ["learning", 1.0], ["tutorial", 1.0]],
+                 boosts.call(Laurus::SynonymGraphFilter.new(syn, boost: 0.8))
+    assert_equal [["ml", 1.0], ["machine", 1.0], ["learning", 1.0], ["tutorial", 1.0]],
+                 boosts.call(Laurus::SynonymGraphFilter.new(syn))
+  end
+
   def test_token_fields
     tokenizer = Laurus::WhitespaceTokenizer.new
     tokens = tokenizer.tokenize("hello")

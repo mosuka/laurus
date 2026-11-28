@@ -840,7 +840,7 @@ new \Laurus\SynonymGraphFilter(SynonymDictionary $dictionary, bool $keepOriginal
 | :--- | :--- |
 | `$dictionary` | 同義語グループのソース。 |
 | `$keepOriginal` | `true`（デフォルト）の場合は元のトークンも同義語と並べて保持します。 |
-| `$boost` | 挿入される同義語トークンに適用されるスコアブースト（デフォルト `1.0`）。 |
+| `$boost` | 同義語ごとの重み。同義語の最初の語のトークンに付き、複数語の同義語のほかの語は `1` のままです（デフォルト `1.0`、重みなし）。 |
 
 ```php
 $filter = new \Laurus\SynonymGraphFilter($dictionary, true, 1.0);

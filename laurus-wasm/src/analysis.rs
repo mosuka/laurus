@@ -191,20 +191,18 @@ impl WasmSynonymGraphFilter {
     ///
     /// * `dictionary` - The `SynonymDictionary` to use for expansion.
     /// * `keep_original` - Whether to retain the original token alongside synonyms (default `true`).
-    /// * `boost` - Weight multiplier for synonym tokens (0.0–1.0, default 1.0).
+    /// * `boost` - The weight of each synonym, on its first word's token; the other words of a multi-word synonym keep 1
+    ///   (finite and 0 or more, default 1.0 = no weighting).
     #[wasm_bindgen(constructor)]
     pub fn new(
         dictionary: &WasmSynonymDictionary,
         keep_original: Option<bool>,
         boost: Option<f64>,
     ) -> Self {
-        let mut filt =
-            SynonymGraphFilter::new(dictionary.inner.clone(), keep_original.unwrap_or(true));
-        let boost_val = boost.unwrap_or(1.0) as f32;
-        if (boost_val - 1.0f32).abs() > f32::EPSILON {
-            filt = filt.with_boost(boost_val);
+        Self {
+            inner: SynonymGraphFilter::new(dictionary.inner.clone(), keep_original.unwrap_or(true))
+                .with_boost(boost.unwrap_or(1.0) as f32),
         }
-        Self { inner: filt }
     }
 
     /// Apply the synonym filter to a list of tokens.
@@ -484,6 +482,37 @@ mod tests {
                 let actual = get(&find(&tokens, wanted), "tokenType").as_string();
                 assert_eq!(actual.as_deref(), Some(token_type), "{wanted}");
             }
+        }
+
+        /// Issue #1780: a synonym carries `boost` on its first word only, and
+        /// the default of 1.0 weighs nothing, as `with_boost` does in Rust.
+        #[wasm_bindgen_test]
+        fn apply_weighs_each_synonym_on_its_first_word() {
+            let mut dict = WasmSynonymDictionary::new().unwrap();
+            dict.add_synonym_group(vec!["ml".to_string(), "machine learning".to_string()]);
+            let boosts = |boost: Option<f64>| -> Vec<(String, f64)> {
+                let filter = WasmSynonymGraphFilter::new(&dict, None, boost);
+                to_vec(filter.apply(tokenize("ml tutorial")).unwrap())
+                    .iter()
+                    .map(|t| {
+                        let boost = get(t, "boost").as_f64().unwrap();
+                        (text(t), (boost * 1e6).round() / 1e6)
+                    })
+                    .collect()
+            };
+            let expected = |machine: f64| {
+                [
+                    ("ml", 1.0),
+                    ("machine", machine),
+                    ("learning", 1.0),
+                    ("tutorial", 1.0),
+                ]
+                .map(|(text, boost)| (text.to_string(), boost))
+                .to_vec()
+            };
+
+            assert_eq!(boosts(Some(0.8)), expected(0.8));
+            assert_eq!(boosts(None), expected(1.0));
         }
 
         #[wasm_bindgen_test]

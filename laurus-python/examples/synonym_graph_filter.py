@@ -79,7 +79,8 @@ def main() -> None:
     print()
     print("  Explanation:")
     print("    - Original token 'venv' has boost=1.0")
-    print("    - Synonym tokens have boost < 1.0")
+    print("    - The synonym's first word 'virtual' has boost=0.8")
+    print("    - Its other word 'environment' keeps boost=1.0, so the synonym weighs 0.8 once")
     print("    - Lower boost means synonyms contribute less to the final score")
     print("    - This helps prioritize exact matches over synonym matches\n")
 

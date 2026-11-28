@@ -848,7 +848,7 @@ new \Laurus\SynonymGraphFilter(SynonymDictionary $dictionary, bool $keepOriginal
 | :--- | :--- |
 | `$dictionary` | Source synonym groups. |
 | `$keepOriginal` | When `true` (default), keep the original token alongside the synonyms. |
-| `$boost` | Score boost applied to the inserted synonym tokens (default `1.0`). |
+| `$boost` | The weight of each synonym, on its first word's token; the other words of a multi-word synonym keep `1` (default `1.0`, no weighting). |
 
 ```php
 $filter = new \Laurus\SynonymGraphFilter($dictionary, true, 1.0);
