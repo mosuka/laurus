@@ -563,12 +563,20 @@ impl UnifiedDocumentStore {
     ///
     /// # Errors
     ///
-    /// Returns [`LaurusError`] on serialization or storage I/O failure.
+    /// Returns [`LaurusError`] on serialization or storage I/O failure. If
+    /// writing the new segment fails, the pending documents stay pending, so
+    /// they are still readable and the next commit writes them.
     pub fn commit(&mut self) -> Result<()> {
-        // Flush pending documents if any
+        // Flush pending documents if any. A failed write puts them back
+        // (Issue #1804): the engine's next commit truncates the WAL, so
+        // documents dropped here would lose their stored fields for good.
+        // `&mut self` means none can have been added in between.
         if !self.pending_docs.is_empty() {
             let docs = std::mem::take(&mut self.pending_docs);
-            self.add_segment(&docs)?;
+            if let Err(error) = self.add_segment(&docs) {
+                self.pending_docs = docs;
+                return Err(error);
+            }
         }
 
         let manifest = StoreManifest {
@@ -1188,5 +1196,106 @@ mod tests {
             Err(other) => panic!("expected Index error, got {other:?}"),
             Ok(_) => panic!("a doc count the file cannot hold must be rejected"),
         }
+    }
+
+    /// A [`MemoryStorage`] whose `create_output` fails while `failing` is
+    /// set, so that writing a segment fails.
+    #[derive(Debug)]
+    struct FailingCreate {
+        inner: MemoryStorage,
+        failing: std::sync::atomic::AtomicBool,
+    }
+
+    impl Storage for FailingCreate {
+        fn open_input(&self, name: &str) -> Result<Box<dyn StorageInput>> {
+            self.inner.open_input(name)
+        }
+        fn create_output(&self, name: &str) -> Result<Box<dyn crate::storage::StorageOutput>> {
+            if self.failing.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(LaurusError::storage(format!("injected failure on {name}")));
+            }
+            self.inner.create_output(name)
+        }
+        fn create_output_append(
+            &self,
+            name: &str,
+        ) -> Result<Box<dyn crate::storage::StorageOutput>> {
+            self.inner.create_output_append(name)
+        }
+        fn file_exists(&self, name: &str) -> bool {
+            self.inner.file_exists(name)
+        }
+        fn delete_file(&self, name: &str) -> Result<()> {
+            self.inner.delete_file(name)
+        }
+        fn list_files(&self) -> Result<Vec<String>> {
+            self.inner.list_files()
+        }
+        fn file_size(&self, name: &str) -> Result<u64> {
+            self.inner.file_size(name)
+        }
+        fn metadata(&self, name: &str) -> Result<crate::storage::FileMetadata> {
+            self.inner.metadata(name)
+        }
+        fn rename_file(&self, old_name: &str, new_name: &str) -> Result<()> {
+            self.inner.rename_file(old_name, new_name)
+        }
+        fn create_temp_output(
+            &self,
+            prefix: &str,
+        ) -> Result<(String, Box<dyn crate::storage::StorageOutput>)> {
+            self.inner.create_temp_output(prefix)
+        }
+        fn sync(&self) -> Result<()> {
+            self.inner.sync()
+        }
+        fn close(&mut self) -> Result<()> {
+            self.inner.close()
+        }
+    }
+
+    fn title_of(document: Option<Document>) -> Option<String> {
+        document?
+            .fields
+            .get("title")
+            .and_then(|value| value.as_text())
+            .map(str::to_string)
+    }
+
+    /// Issue #1804: a commit whose segment cannot be written keeps its
+    /// pending documents, so they stay readable and the next commit writes
+    /// them. It used to drop them, and the engine's next commit then
+    /// truncated the WAL, so their stored fields were lost.
+    #[test]
+    fn a_failed_commit_keeps_its_pending_documents() {
+        let storage = Arc::new(FailingCreate {
+            inner: MemoryStorage::new(MemoryStorageConfig::default()),
+            failing: std::sync::atomic::AtomicBool::new(false),
+        });
+        let mut store = UnifiedDocumentStore::new(storage.clone());
+        let doc_id = store.add_document(doc("a", "alpha")).unwrap();
+
+        storage
+            .failing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(store.commit().is_err(), "writing the segment must fail");
+        assert_eq!(
+            title_of(store.get_document(doc_id).unwrap()).as_deref(),
+            Some("alpha"),
+            "after the failed commit"
+        );
+
+        storage
+            .failing
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        store.commit().unwrap();
+        assert_eq!(store.segments().len(), 1, "the next commit wrote them");
+
+        let reopened = UnifiedDocumentStore::open(storage).unwrap();
+        assert_eq!(
+            title_of(reopened.get_document(doc_id).unwrap()).as_deref(),
+            Some("alpha"),
+            "after reopening"
+        );
     }
 }

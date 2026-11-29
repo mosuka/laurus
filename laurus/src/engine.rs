@@ -9486,6 +9486,41 @@ mod tests {
         assert_eq!(engine.stats().unwrap().commit_generation, generation + 1);
     }
 
+    /// Issue #1804: a commit that fails at the document store keeps the
+    /// documents the store had pending, so the commit after it writes them.
+    /// It used to drop them, and that commit truncated the WAL, so their
+    /// stored fields were lost while the lexical index still held them.
+    #[tokio::test]
+    async fn a_failed_commit_keeps_the_document_store_s_pending_documents() {
+        let storage = FaultStorage::new();
+        let engine = boom_engine(storage.clone()).await.unwrap();
+        engine.put_document("a", title_doc("alpha")).await.unwrap();
+
+        storage.fail_create(|name| name.starts_with("documents/"));
+        assert!(
+            engine.commit().await.is_err(),
+            "the commit must fail at the document store"
+        );
+        assert!(storage.fired() > 0, "the injected failure must fire");
+        assert_eq!(
+            titles(&engine, "a").await,
+            ["alpha"],
+            "after the failed commit"
+        );
+
+        storage.disarm();
+        engine.commit().await.unwrap();
+        assert_eq!(
+            titles(&engine, "a").await,
+            ["alpha"],
+            "after the commit that succeeded"
+        );
+
+        drop(engine);
+        let engine = boom_engine(storage).await.unwrap();
+        assert_eq!(titles(&engine, "a").await, ["alpha"], "after reopening");
+    }
+
     /// Issue #1509: whether a commit has anything to do takes both the
     /// progress and the watermark the last commit recorded. A mutation can
     /// count in a commit's progress while the commit keeps its record; the

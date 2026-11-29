@@ -1392,11 +1392,13 @@ impl DocumentLog {
         // is guarded by `dirty`, so it's skipped when every record is already
         // self-synced (the per-record default) but still runs once fsync is
         // deferred — dropping the handle with unsynced bytes would lose them
-        // (#542 Phase 2/3).
+        // (#542 Phase 2/3). It flushes the handle in place (Issue #1804): one
+        // taken out first and then failing to flush was dropped with the
+        // records it still buffered, so the WAL lost them while the stores
+        // held them only in memory. A failed flush leaves the handle open and
+        // dirty, and the next flush retries it.
+        Self::flush_writer(&mut writer_guard)?;
         if let Some(mut state) = writer_guard.take() {
-            if state.dirty {
-                state.out.flush_and_sync()?;
-            }
             state.out.close()?;
         }
 
@@ -3245,6 +3247,106 @@ mod tests {
             1,
             "only the record before the partial frame is in the WAL"
         );
+    }
+
+    /// An output whose writes, flushes and syncs fail while `failing` is
+    /// set.
+    #[derive(Debug)]
+    struct FlakyOutput {
+        inner: Box<dyn crate::storage::StorageOutput>,
+        failing: Arc<AtomicBool>,
+    }
+
+    impl FlakyOutput {
+        fn check(&self) -> std::io::Result<()> {
+            if self.failing.load(Ordering::SeqCst) {
+                return Err(std::io::Error::other("injected flush failure"));
+            }
+            Ok(())
+        }
+    }
+
+    impl std::io::Write for FlakyOutput {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.check()?;
+            self.inner.write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.check()?;
+            self.inner.flush()
+        }
+    }
+
+    impl std::io::Seek for FlakyOutput {
+        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    impl crate::storage::StorageOutput for FlakyOutput {
+        fn flush_and_sync(&mut self) -> Result<()> {
+            self.check()?;
+            self.inner.flush_and_sync()
+        }
+
+        fn position(&self) -> Result<u64> {
+            self.inner.position()
+        }
+
+        fn close(&mut self) -> Result<()> {
+            self.inner.close()
+        }
+    }
+
+    /// Issue #1804: when the WAL cannot be flushed as a commit truncates
+    /// it, the writer keeps the record it has not synced, so a later flush
+    /// writes it. The truncation used to take the writer out first and drop
+    /// it on the failure, with no mark that the WAL was torn, so the WAL
+    /// lost the record and a later flush did nothing.
+    #[test]
+    fn a_truncation_that_cannot_flush_keeps_the_unsynced_records() {
+        let wal_storage = make_storage();
+        let log = DocumentLog::with_sync_policy(
+            wal_storage.clone(),
+            "test.log",
+            make_storage(),
+            WalSyncPolicy::Group {
+                max_records: usize::MAX,
+                max_bytes: usize::MAX,
+                max_interval: None,
+            },
+        )
+        .unwrap();
+        let doc = Document::builder()
+            .add_field("body", DataValue::Text("first".to_string()))
+            .build();
+        log.append("first", &doc).unwrap();
+        assert!(log.wal_is_dirty(), "precondition: the record is unsynced");
+
+        let failing = Arc::new(AtomicBool::new(true));
+        {
+            let mut guard = log.wal_writer.lock();
+            let state = guard.as_mut().unwrap();
+            let scratch = wal_storage.create_output("scratch").unwrap();
+            let inner = std::mem::replace(&mut state.out, scratch);
+            state.out = Box::new(FlakyOutput {
+                inner,
+                failing: Arc::clone(&failing),
+            });
+        }
+        let err = log.truncate_retaining_after(0).unwrap_err();
+        assert!(err.to_string().contains("injected flush failure"), "{err}");
+        assert!(
+            log.wal_is_dirty(),
+            "the writer must keep the record it could not flush"
+        );
+
+        failing.store(false, Ordering::SeqCst);
+        log.flush_wal().unwrap();
+        assert!(!log.wal_is_dirty(), "the later flush must write the record");
+        drop(log);
+        assert_eq!(reopen(&wal_storage).read_all().unwrap().len(), 1);
     }
 
     /// A log over the WAL `test.log` in `wal_storage`, as an open after a
