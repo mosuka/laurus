@@ -5,10 +5,12 @@
 //! PostGIS builds its tree of a geography's segments (a leaf for each
 //! segment): consecutive edges are grouped into leaves of [`LEAF_EDGES`], as
 //! JTS groups consecutive segments into facet sequences, and neighbouring
-//! nodes into parents, each node holding a volume (a box, or a circle on the
-//! sphere) that holds every edge below it. Consecutive edges share a vertex,
-//! so a leaf is a connected piece of the polyline and its volume stays small,
-//! and the tree does not depend on the query's distance.
+//! nodes into parents, each node holding a volume that holds every edge
+//! below it: a box, or on the sphere a circle and a band about a great
+//! circle (Issue #1793), which holds a long, thin group of edges far more
+//! tightly than a circle. Consecutive edges share a vertex, so a leaf is a
+//! connected piece of the polyline and its volume stays small, and the tree
+//! does not depend on the query's distance.
 //!
 //! The tree only rules edges out. A cell is tested with
 //! [`PolylineTree::any`], which skips the nodes the caller's test rules out
@@ -29,6 +31,16 @@ pub(crate) const LEAF_EDGES: usize = 8;
 pub(crate) trait Volume: Clone {
     /// A volume holding both `self` and `other`.
     fn union(&self, other: &Self) -> Self;
+
+    /// A volume holding every one of `volumes`, which is not empty: a leaf's
+    /// volume. By default the fold of [`union`](Self::union); a volume that
+    /// a fold would weigh by the order of its edges (Issue #1793) joins them
+    /// all at once.
+    fn union_all(volumes: &[Self]) -> Self {
+        volumes[1..]
+            .iter()
+            .fold(volumes[0].clone(), |volume, other| volume.union(other))
+    }
 }
 
 #[cfg(test)]
@@ -78,9 +90,7 @@ impl<V: Volume> PolylineTree<V> {
         let mut nodes = Vec::new();
         let mut level: Vec<usize> = Vec::new();
         for (i, leaf) in edges.chunks(LEAF_EDGES).enumerate() {
-            let volume = leaf[1..]
-                .iter()
-                .fold(leaf[0].clone(), |volume, edge| volume.union(edge));
+            let volume = V::union_all(leaf);
             let start = i * LEAF_EDGES;
             nodes.push(Node {
                 volume,

@@ -2075,7 +2075,9 @@ impl PolylineEdge {
 /// where a chord is the angle but for the rounding, the haversine is within
 /// about 1e-7 m; near antipodal points it comes out up to about 0.23 m
 /// short, where a chord is far shorter than the angle anyway. And that of
-/// the caps, about 1e-15 radians.
+/// the caps and of the bands (Issue #1793), about 1e-15 radians: beside an
+/// edge along a band's great circle, `|p · normal|` can come out a few ulps
+/// past the angle the edge's distance measures.
 const POLYLINE_SLACK_M: f64 = 1.0;
 
 /// The most edges a [`GeoPolyline`] scans one by one rather than through
@@ -2100,9 +2102,10 @@ fn chord(a: Vec3, b: Vec3) -> f64 {
 }
 
 /// A cap of the unit sphere, the points within `radius` radians of
-/// `center`: the volume of an edge of a [`GeoPolyline`], or of the edges
-/// below a node of its tree, as in PostGIS's tree of a geography's edges
-/// (Issue #1783). A radius of π is the whole sphere.
+/// `center`: holding an edge of a [`GeoPolyline`], or the edges below a node
+/// of its tree, as in PostGIS's tree of a geography's edges (Issue #1783),
+/// beside a band about a great circle in a [`PolylineVolume`] (Issue
+/// #1793). A radius of π is the whole sphere.
 #[derive(Debug, Clone, PartialEq)]
 struct SphereCap {
     center: Vec3,
@@ -2225,6 +2228,161 @@ impl Volume for SphereCap {
     }
 }
 
+/// A band of the unit sphere about a great circle: the points `q` with
+/// `|q · normal| ≤ sine`, within `asin(sine)` radians of the great circle
+/// whose plane is perpendicular to `normal` (Issue #1793). A cap is as wide
+/// every way, so it holds a long, thin group of nearly parallel edges (all
+/// great-circle arcs) far more loosely than a band about their great
+/// circles does. A `sine` of 1 or more is the whole sphere, whatever the
+/// normal.
+#[derive(Debug, Clone, PartialEq)]
+struct GreatCircleBand {
+    normal: Vec3,
+    sine: f64,
+}
+
+impl GreatCircleBand {
+    /// The band that says nothing: the whole sphere.
+    const WHOLE: GreatCircleBand = GreatCircleBand {
+        normal: [0.0, 0.0, 1.0],
+        sine: 1.0,
+    };
+}
+
+/// The volume of an edge of a [`GeoPolyline`], or of the edges below a node
+/// of its tree: a cap and a band, both holding every point of the edges
+/// (Issue #1793). The cap bounds how far the edges reach along their great
+/// circles, the band how far across them.
+#[derive(Debug, Clone, PartialEq)]
+struct PolylineVolume {
+    cap: SphereCap,
+    band: GreatCircleBand,
+}
+
+impl PolylineVolume {
+    /// The volume of `edge`: its cap, and the band of width 0 about its
+    /// great circle. An edge of length 0 (ends within about 6 µm, see
+    /// `SAME_POINT_SINE`) has no great circle: its cap, of a radius of
+    /// that order at most, and the band of the whole sphere.
+    fn of_edge(edge: &PolylineEdge) -> Self {
+        PolylineVolume {
+            cap: SphereCap::of_edge(edge),
+            band: match &edge.arc {
+                Some(arc) => GreatCircleBand {
+                    normal: arc.normal,
+                    sine: 0.0,
+                },
+                None => GreatCircleBand::WHOLE,
+            },
+        }
+    }
+
+    /// An upper bound of `|q · n|` over the points `q` of the volume, for a
+    /// unit `n`, at most 1. By the cap, `|q · n| ≤ |c · n| + ‖q − c‖`, and
+    /// `‖q − c‖` is a chord of at most the radius `r`. By the band of
+    /// normal `m`, `q · n = (n · m)(q · m) + q · n⊥` with `n⊥ = n − (n · m) m`,
+    /// and `|q · n⊥| = |n⊥| |q · u|` for `u = n⊥ / |n⊥|`, at most
+    /// `|n⊥| (|c · u| + r)` by the cap again.
+    fn reach_along(&self, n: Vec3) -> f64 {
+        let SphereCap { center, radius } = self.cap;
+        let by_cap = dot(center, n).abs() + radius;
+        let by_band = if self.band.sine < 1.0 {
+            let m = self.band.normal;
+            let along = dot(n, m);
+            let across = [
+                n[0] - along * m[0],
+                n[1] - along * m[1],
+                n[2] - along * m[2],
+            ];
+            let length = norm(across);
+            let rest = if length > 0.0 {
+                let u = [across[0] / length, across[1] / length, across[2] / length];
+                length * (dot(center, u).abs() + radius).min(1.0)
+            } else {
+                0.0
+            };
+            along.abs() * self.band.sine + rest
+        } else {
+            f64::INFINITY
+        };
+        by_cap.min(by_band).min(1.0)
+    }
+
+    /// The volume holding every one of `volumes`, which is not empty: the
+    /// fold of their caps' unions, and a band about the mean of the great
+    /// circles of their bands that say something, each normal turned to
+    /// agree with the first (the edges of a zigzag, up and down, have
+    /// opposite normals), as wide as [`reach_along`](Self::reach_along)
+    /// puts the farthest of them.
+    fn join(volumes: &[&PolylineVolume]) -> Self {
+        let cap = volumes[1..]
+            .iter()
+            .fold(volumes[0].cap.clone(), |cap, volume| cap.union(&volume.cap));
+        let mut first: Option<Vec3> = None;
+        let mut sum = [0.0; 3];
+        for volume in volumes.iter().filter(|volume| volume.band.sine < 1.0) {
+            let m = volume.band.normal;
+            let sign = match first {
+                None => {
+                    first = Some(m);
+                    1.0
+                }
+                Some(f) if dot(f, m) < 0.0 => -1.0,
+                Some(_) => 1.0,
+            };
+            for (s, c) in sum.iter_mut().zip(m) {
+                *s += sign * c;
+            }
+        }
+        let length = norm(sum);
+        let band = if first.is_some() && length > 0.0 {
+            let normal = [sum[0] / length, sum[1] / length, sum[2] / length];
+            let sine = volumes
+                .iter()
+                .map(|volume| volume.reach_along(normal))
+                .fold(0.0, f64::max);
+            GreatCircleBand { normal, sine }
+        } else {
+            GreatCircleBand::WHOLE
+        };
+        PolylineVolume { cap, band }
+    }
+
+    /// A lower bound in metres of what `PolylineEdge::distance_to` measures
+    /// from the point whose unit vector is `p` to an edge in the volume: the
+    /// larger of the cap's ([`SphereCap::lower_bound_m`]) and the distance
+    /// to the band, less [`POLYLINE_SLACK_M`], and 0 for a NaN. The distance
+    /// from a point `x` to the band's great circle is `asin |x · m|`, which
+    /// changes no faster than `x` moves, and `asin x − asin y ≥ x − y` for
+    /// `0 ≤ y ≤ x ≤ 1`, so the distance to the band is at least
+    /// `|p · m| − sine`.
+    fn lower_bound_m(&self, p: Vec3) -> f64 {
+        let gap =
+            (dot(p, self.band.normal).abs() - self.band.sine) * EARTH_RADIUS_M - POLYLINE_SLACK_M;
+        // `f64::max` takes the cap's bound over a NaN gap.
+        self.cap.lower_bound_m(p).max(gap)
+    }
+
+    /// Whether every point of the cell's cap `cell` is more than `reach`
+    /// radians from every point of the volume: by the caps, or by the band,
+    /// as every point `q` of the cell has `|q · m| ≥ |c · m| − r` for the
+    /// cell's center `c` and radius `r`.
+    fn apart_from_cell(&self, cell: &SphereCap, reach: f64) -> bool {
+        cell.apart_from(&self.cap, reach)
+            || dot(cell.center, self.band.normal).abs() - cell.radius - self.band.sine > reach
+    }
+}
+
+impl Volume for PolylineVolume {
+    fn union(&self, other: &Self) -> Self {
+        PolylineVolume::join(&[self, other])
+    }
+
+    fn union_all(volumes: &[Self]) -> Self {
+        PolylineVolume::join(&volumes.iter().collect::<Vec<_>>())
+    }
+}
+
 /// A polyline on the surface: vertices of latitudes and longitudes joined in
 /// order, for [`GeoPolylineQuery`] (Issue #1596).
 ///
@@ -2242,21 +2400,23 @@ impl Volume for SphereCap {
 /// joins them; an edge across the antimeridian needs nothing special.
 ///
 /// The edges are kept in a tree of caps of the sphere when the polyline is
-/// built (Issue #1783), as PostGIS keeps a geography's: a cell of the BKD
-/// tests only the edges of the caps near it, and a point measures its
-/// distance by branch and bound, nearest caps first, so that a polyline of
-/// many vertices measures few of them. A polyline of up to 32 edges is
-/// scanned edge by edge, as before. The results are exactly those of
-/// measuring every edge.
+/// built (Issue #1783), as PostGIS keeps a geography's, and each node also
+/// holds a band about a great circle (Issue #1793), so that a long, thin
+/// group of nearly parallel edges, which its cap holds loosely, is held
+/// tightly too: a cell of the BKD tests only the edges of the nodes near
+/// it, and a point measures its distance by branch and bound, nearest
+/// nodes first, so that a polyline of many vertices measures few of them.
+/// A polyline of up to 32 edges is scanned edge by edge, as before. The
+/// results are exactly those of measuring every edge.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GeoPolyline {
     /// The vertices as given.
     vertices: Vec<GeoPoint>,
     /// The edges in order; a single vertex is one edge of length 0.
     edges: Vec<PolylineEdge>,
-    /// The edges' caps, in a tree. Shared, so that cloning a query does
-    /// not copy it.
-    tree: std::sync::Arc<PolylineTree<SphereCap>>,
+    /// The edges' volumes (a cap and a band each), in a tree. Shared, so
+    /// that cloning a query does not copy it.
+    tree: std::sync::Arc<PolylineTree<PolylineVolume>>,
 }
 
 impl GeoPolyline {
@@ -2298,11 +2458,11 @@ impl GeoPolyline {
                 .map(|(i, edge)| PolylineEdge::new(i, edge[0], edge[1]))
                 .collect::<Result<Vec<_>>>()?
         };
-        let caps: Vec<SphereCap> = edges.iter().map(SphereCap::of_edge).collect();
+        let volumes: Vec<PolylineVolume> = edges.iter().map(PolylineVolume::of_edge).collect();
         Ok(GeoPolyline {
             vertices,
             edges,
-            tree: std::sync::Arc::new(PolylineTree::new(&caps)),
+            tree: std::sync::Arc::new(PolylineTree::new(&volumes)),
         })
     }
 
@@ -2330,7 +2490,7 @@ impl GeoPolyline {
         // A NaN distance is never taken, as `f64::min` skips it above.
         self.tree
             .nearest(
-                |cap| cap.lower_bound_m(p),
+                |volume| volume.lower_bound_m(p),
                 |index| self.edges[index].distance_to(point, p),
                 f64::INFINITY,
             )
@@ -2376,7 +2536,7 @@ impl GeoPolyline {
         }
         let p = unit_vector(point);
         self.tree.nearest(
-            |cap| cap.lower_bound_m(p),
+            |volume| volume.lower_bound_m(p),
             |index| {
                 if bounds[index].contains(point) {
                     self.edges[index].distance_to(point, p)
@@ -2392,10 +2552,10 @@ impl GeoPolyline {
     /// Whether the bounds of an edge meet the cell from `min` to `max`, as
     /// a scan of every edge's `bounds` (those of
     /// [`edge_bounds`](Self::edge_bounds) for `distance_m`) answers, but
-    /// that the edges below a node whose cap is farther from the cell's
-    /// than `distance_m` and [`POLYLINE_SLACK_M`] are not looked at: no
-    /// point of the cell is within the distance of them. Scanned for a
-    /// polyline of up to [`SCANNED_EDGES`] edges.
+    /// that the edges below a node whose cap or band is farther from the
+    /// cell's cap than `distance_m` and [`POLYLINE_SLACK_M`] are not looked
+    /// at: no point of the cell is within the distance of them. Scanned for
+    /// a polyline of up to [`SCANNED_EDGES`] edges.
     fn meets_cell(&self, min: &[f64], max: &[f64], bounds: &[CapBounds], distance_m: f64) -> bool {
         if self.edges.len() <= SCANNED_EDGES {
             return bounds.iter().any(|bounds| bounds.meets(min, max));
@@ -2403,10 +2563,10 @@ impl GeoPolyline {
         let reach = (distance_m + POLYLINE_SLACK_M) / EARTH_RADIUS_M;
         let cell = std::cell::OnceCell::new();
         self.tree.any(
-            |cap| {
+            |volume| {
                 cell.get_or_init(|| SphereCap::of_cell(min, max))
                     .as_ref()
-                    .is_some_and(|cell| cell.apart_from(cap, reach))
+                    .is_some_and(|cell| volume.apart_from_cell(cell, reach))
             },
             |index| bounds[index].meets(min, max),
         )
@@ -5620,10 +5780,6 @@ mod tests {
                 }
                 let point = GeoPoint::new(lat.clamp(-90.0, 90.0), away.lon);
                 let distance_m = full_scan_distance(&line, &point);
-                if !distance_m.is_finite() {
-                    // NaN at the very antipode (Issue #1790).
-                    continue;
-                }
                 let accurate = angle(unit_vector(&point), unit_vector(&a)) * EARTH_RADIUS_M;
                 if accurate - distance_m > 0.05 {
                     rounded += 1;
@@ -5886,6 +6042,611 @@ mod tests {
             per_point < edges as f64 / 100.0 && per_cell < edges as f64 / 20.0,
             "{cells} cells, {per_cell:.1} edges each; {tested} points, {per_point:.1} edges each, \
              of {edges}"
+        );
+    }
+
+    /// The edges of the tests of the bands (Issue #1793), in groups of 8,
+    /// `count` groups, in fours: two groups of random edges (of length 0,
+    /// short, long, over a pole), then two of 16 nearly parallel legs, up
+    /// and down in turn, 8 in each, of a random place, direction and length
+    /// (up to 2.5 radians, about 143 degrees), 1e-7 to 1e-4 radians (about
+    /// 0.6 to 640 m) apart, every third pair across the antimeridian. So
+    /// that the parents of [`band_test_volumes`] join two random leaves, or
+    /// two leaves of the same legs.
+    fn band_test_groups(state: &mut u64, count: usize) -> Vec<Vec<PolylineEdge>> {
+        let mut groups: Vec<Vec<PolylineEdge>> = Vec::new();
+        while groups.len() < count {
+            if groups.len() % 4 < 2 {
+                let mut edges = Vec::new();
+                while edges.len() < 8 {
+                    let a = GeoPoint::new(
+                        -90.0 + 180.0 * uniform(state),
+                        -180.0 + 360.0 * uniform(state),
+                    );
+                    let length = [0.0, 1e-6, 1e-3, 0.1, 1.0, 3.0][edges.len() % 6] * uniform(state);
+                    let b = destination(&a, std::f64::consts::TAU * uniform(state), length);
+                    if let Ok(edge) = PolylineEdge::new(0, a, b) {
+                        edges.push(edge);
+                    }
+                }
+                groups.push(edges);
+            } else {
+                let pair = groups.len() / 4;
+                let lon = if pair.is_multiple_of(3) {
+                    179.99 + 0.01 * uniform(state)
+                } else {
+                    -180.0 + 360.0 * uniform(state)
+                };
+                let a = GeoPoint::new(-90.0 + 180.0 * uniform(state), lon);
+                let bearing = std::f64::consts::TAU * uniform(state);
+                let length = [1e-3, 0.05, 0.3, 1.0, 2.5][pair % 5];
+                let width = [1e-7, 1e-6, 1e-5, 1e-4][(pair / 5) % 4];
+                let mut edges = Vec::new();
+                for k in 0..16 {
+                    let start =
+                        destination(&a, bearing + std::f64::consts::FRAC_PI_2, k as f64 * width);
+                    let end = destination(&start, bearing, length);
+                    let (from, to) = if k % 2 == 0 {
+                        (start, end)
+                    } else {
+                        (end, start)
+                    };
+                    edges.push(PolylineEdge::new(0, from, to).unwrap());
+                }
+                let second = edges.split_off(8);
+                groups.push(edges);
+                groups.push(second);
+            }
+        }
+        groups.truncate(count);
+        groups
+    }
+
+    /// The volumes of the tests of the bands: for each group of
+    /// [`band_test_groups`], its leaf, and the parent of its pair of leaves.
+    fn band_test_volumes(
+        groups: &[Vec<PolylineEdge>],
+    ) -> (Vec<PolylineVolume>, Vec<PolylineVolume>) {
+        let leaves: Vec<PolylineVolume> = groups
+            .iter()
+            .map(|edges| {
+                let volumes: Vec<PolylineVolume> =
+                    edges.iter().map(PolylineVolume::of_edge).collect();
+                PolylineVolume::union_all(&volumes)
+            })
+            .collect();
+        let parents = (0..leaves.len())
+            .map(|g| {
+                let pair = g & !1;
+                match leaves.get(pair + 1) {
+                    Some(right) => leaves[pair].union(right),
+                    None => leaves[pair].clone(),
+                }
+            })
+            .collect();
+        (leaves, parents)
+    }
+
+    /// Issue #1793: a band holds every point of the edges below it: an
+    /// edge's own, its leaf's and its parent's, over the groups of
+    /// [`band_test_groups`], sampled at 17 points along every arc. The
+    /// premise: many leaves of nearly parallel legs, and many parents of two
+    /// such leaves, have narrow bands.
+    #[test]
+    fn a_band_holds_its_children() {
+        let mut state = 67_u64;
+        let groups = band_test_groups(&mut state, 600);
+        let (leaves, parents) = band_test_volumes(&groups);
+        let mut wrong = Vec::new();
+        let narrow = leaves.iter().filter(|leaf| leaf.band.sine < 1e-3).count();
+        let narrow_parents = parents
+            .iter()
+            .step_by(2)
+            .filter(|parent| parent.band.sine < 1e-3)
+            .count();
+        eprintln!("{narrow} narrow leaves, {narrow_parents} narrow parents");
+        for (g, edges) in groups.iter().enumerate() {
+            for edge in edges {
+                let own = PolylineVolume::of_edge(edge);
+                for k in 0..=16 {
+                    let q = unit_vector(&along(&edge.start, &edge.end, f64::from(k) / 16.0));
+                    for (which, volume) in
+                        [("own", &own), ("leaf", &leaves[g]), ("parent", &parents[g])]
+                    {
+                        let reach = dot(q, volume.band.normal).abs();
+                        if reach > volume.band.sine + 1e-12 {
+                            wrong.push(format!(
+                                "group {g}, {:?} to {:?}: its {which} band of sine {} misses a point at \
+                                 {reach}",
+                                edge.start, edge.end, volume.band.sine
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if narrow < 100 {
+            wrong.push(format!(
+                "only {narrow} leaves have a band of sine under 1e-3"
+            ));
+        }
+        if narrow_parents < 50 {
+            wrong.push(format!(
+                "only {narrow_parents} parents have a band of sine under 1e-3"
+            ));
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} mistakes: {:#?}",
+            wrong.len(),
+            &wrong[..wrong.len().min(10)]
+        );
+    }
+
+    /// Issue #1793: the lower bound of an edge's own volume, its leaf's and
+    /// its parent's never exceeds what `PolylineEdge::distance_to` measures
+    /// to the edge, over the groups of [`band_test_groups`]: points on and
+    /// beside the arcs (up to 1e-16 to 0.02 radians, under a nanometre to
+    /// about 127 km), at random, and at or near the antipodes of the ends.
+    /// The premise: the band raises the bound above the cap's for many of
+    /// them, for each of the three volumes.
+    #[test]
+    fn the_band_lower_bound_never_exceeds_an_edge_distance() {
+        let mut state = 71_u64;
+        let groups = band_test_groups(&mut state, 600);
+        let (leaves, parents) = band_test_volumes(&groups);
+        let mut wrong = Vec::new();
+        let mut raised = [0_usize; 3];
+        for (g, edges) in groups.iter().enumerate() {
+            for edge in edges {
+                let own = PolylineVolume::of_edge(edge);
+                for k in 0..15 {
+                    let on_arc = along(&edge.start, &edge.end, uniform(&mut state));
+                    let point = match k % 5 {
+                        0 => on_arc,
+                        1 | 2 => destination(
+                            &on_arc,
+                            std::f64::consts::TAU * uniform(&mut state),
+                            [1e-16, 1e-12, 1e-9, 1e-6, 1e-3, 2e-2]
+                                [(uniform(&mut state) * 6.0) as usize % 6]
+                                * uniform(&mut state),
+                        ),
+                        3 => GeoPoint::new(
+                            -90.0 + 180.0 * uniform(&mut state),
+                            -180.0 + 360.0 * uniform(&mut state),
+                        ),
+                        _ => {
+                            let away = antipode(if k % 2 == 0 { &edge.start } else { &edge.end });
+                            let lat = if uniform(&mut state) < 0.5 {
+                                away.lat.next_up()
+                            } else {
+                                away.lat
+                            };
+                            GeoPoint::new(lat.clamp(-90.0, 90.0), away.lon)
+                        }
+                    };
+                    let p = unit_vector(&point);
+                    let distance = edge.distance_to(&point, p);
+                    for (kind, (which, volume)) in
+                        [("own", &own), ("leaf", &leaves[g]), ("parent", &parents[g])]
+                            .into_iter()
+                            .enumerate()
+                    {
+                        let bound = volume.lower_bound_m(p);
+                        if bound > distance {
+                            wrong.push(format!(
+                                "group {g}, {:?} to {:?}, {point:?}: the bound of its {which} volume \
+                                 {bound} > {distance}",
+                                edge.start, edge.end
+                            ));
+                        }
+                        if bound > volume.cap.lower_bound_m(p) {
+                            raised[kind] += 1;
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("the band raised the bounds of {raised:?} (own, leaf, parent)");
+        for (which, count) in ["own", "leaf", "parent"].iter().zip(raised) {
+            // 11,309, 6,792 and 5,482 when this was written.
+            if count < 1_500 {
+                wrong.push(format!(
+                    "the band raised only {count} bounds of the {which} volumes above the cap's"
+                ));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} mistakes: {:#?}",
+            wrong.len(),
+            &wrong[..wrong.len().min(10)]
+        );
+    }
+
+    /// The polylines of the tests of long, thin groups of edges (Issue
+    /// #1793): zigzags whose legs are about 1,000 km long and a few hundred
+    /// metres to a kilometre apart, north-south (as the bench's), diagonal,
+    /// and east-west (legs along the parallels, stacked in latitude), of
+    /// `vertices` vertices, within latitudes 30 to 45 and longitudes 130 to
+    /// 145.
+    fn long_thin_zigzags(vertices: usize) -> Vec<(&'static str, Vec<(f64, f64)>)> {
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        vec![
+            (
+                "a north-south zigzag",
+                geo_path(vertices, |t, i| {
+                    (if i % 2 == 0 { 33.0 } else { 42.0 }, 133.0 + 9.0 * t)
+                }),
+            ),
+            (
+                "a diagonal zigzag",
+                geo_path(vertices, |t, i| {
+                    let (along, side) = ((t - 0.5) * 9.0, if i % 2 == 0 { -4.5 } else { 4.5 });
+                    (37.5 + (along + side) * half, 137.5 + (along - side) * half)
+                }),
+            ),
+            (
+                "an east-west zigzag",
+                geo_path(vertices, |t, i| {
+                    (33.0 + 9.0 * t, if i % 2 == 0 { 133.0 } else { 142.0 })
+                }),
+            ),
+        ]
+    }
+
+    /// Issue #1793: through a BKD of 20,000 points, the long, thin zigzags
+    /// of [`long_thin_zigzags`] (of 10,000 vertices north-south, as the
+    /// bench's, and 2,000 the other ways) find the points the full scan puts
+    /// within 50 km, testing few edges for each point and each cell, where
+    /// the caps alone tested thousands of the north-south zigzag's. When
+    /// this was written a point tested 38.3, 13.0 and 15.0 edges, and 46.2,
+    /// 19.6 and 22.1 with leaves joined by a fold of unions, which weighs
+    /// the last edges' normals the most; the limits for a point lie between.
+    /// A cell tested 255, 16.4 and 30.5 edges, and the limits are about 2.5
+    /// times that.
+    #[test]
+    fn the_geo_tree_tests_few_edges_of_long_thin_zigzags() {
+        use crate::lexical::index::structures::bkd_tree::{BKDReader, BKDTree, BKDWriter};
+        use crate::storage::Storage;
+        use crate::storage::memory::{MemoryStorage, MemoryStorageConfig};
+
+        let n = 20_000_u64;
+        let mut state = 73_u64;
+        let points: Vec<[f64; 2]> = (0..n)
+            .map(|_| {
+                [
+                    30.0 + 15.0 * uniform(&mut state),
+                    130.0 + 15.0 * uniform(&mut state),
+                ]
+            })
+            .collect();
+        let storage = std::sync::Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        {
+            let output = storage.create_output("geo.bkd").unwrap();
+            let mut writer = BKDWriter::new(output, 2).with_block_size(64);
+            let flat: Vec<f64> = points.iter().flatten().copied().collect();
+            let doc_ids: Vec<u64> = (0..n).collect();
+            writer.write(&flat, &doc_ids).unwrap();
+            writer.finish().unwrap();
+        }
+        let tree = BKDReader::open(storage, "geo.bkd").unwrap();
+
+        let distance_m = 50_000.0;
+        let mut wrong = Vec::new();
+        let north_south = long_thin_zigzags(10_000).remove(0);
+        let others = long_thin_zigzags(2_000).into_iter().skip(1);
+        // The most edges for a point and for a cell, in the order of
+        // `long_thin_zigzags`.
+        let limits = [(42.0, 650.0), (16.0, 45.0), (18.5, 80.0)];
+        let lines = std::iter::once(north_south).chain(others);
+        for ((name, vertices), (point_limit, cell_limit)) in lines.zip(limits) {
+            let line = polyline(&vertices);
+            let bounds = line.edge_bounds(distance_m);
+            let mut visitor = PolylineEdgeCounting {
+                inner: GeoPolylineVisitor::new(&line, &bounds, distance_m),
+                cells: std::cell::Cell::new(0),
+                cell_edges: std::cell::Cell::new(0),
+                points: 0,
+                point_edges: 0,
+            };
+            tree.intersect(&mut visitor).unwrap();
+            let (cells, cell_edges) = (visitor.cells.get(), visitor.cell_edges.get());
+            let (tested, point_edges) = (visitor.points, visitor.point_edges);
+            let mut found: Vec<u64> = visitor.inner.hits.iter().map(|(id, _, _)| *id).collect();
+            found.sort_unstable();
+            let expected: Vec<u64> = (0..n)
+                .filter(|&id| {
+                    let [lat, lon] = points[id as usize];
+                    scan_within(&line, &GeoPoint::new(lat, lon), &bounds, distance_m).is_some()
+                })
+                .collect();
+            if found != expected || expected.is_empty() {
+                wrong.push(format!(
+                    "{name}: found {} ids, the scan {}",
+                    found.len(),
+                    expected.len()
+                ));
+            }
+            let per_cell = cell_edges as f64 / cells.max(1) as f64;
+            let per_point = point_edges as f64 / tested.max(1) as f64;
+            eprintln!(
+                "{name}: {cells} cells, {per_cell:.1} edges each; {tested} points, {per_point:.1} \
+                 edges each, of {}",
+                line.edges.len()
+            );
+            if tested == 0 || per_point >= point_limit || per_cell >= cell_limit {
+                wrong.push(format!(
+                    "{name}: {cells} cells, {per_cell:.1} edges each; {tested} points, \
+                     {per_point:.1} edges each, of {}",
+                    line.edges.len()
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Whether the polyline meets the cell from `min` to `max` within
+    /// `distance_m` as before the tree, for
+    /// [`long_thin_zigzags_match_the_full_scan`]: only where the bounds met
+    /// it, always where it holds `point` within the distance, and where the
+    /// tree rules out a cell the bounds kept, with none of its samples
+    /// within the distance. Returns whether the tree ruled out such a cell.
+    #[allow(clippy::too_many_arguments)]
+    fn check_thin_cell(
+        name: &str,
+        line: &GeoPolyline,
+        bounds: &[CapBounds],
+        distance_m: f64,
+        point: &GeoPoint,
+        min: [f64; 2],
+        max: [f64; 2],
+        wrong: &mut Vec<String>,
+    ) -> bool {
+        let within = scan_within(line, point, bounds, distance_m);
+        let expected = scan_meets_cell(bounds, &min, &max);
+        let found = line.meets_cell(&min, &max, bounds, distance_m);
+        if found && !expected {
+            wrong.push(format!(
+                "{name}: the cell {min:?} to {max:?} within {distance_m} m meets, the bounds do \
+                 not"
+            ));
+        }
+        if within.is_some() && !found {
+            wrong.push(format!(
+                "{name}: the cell {min:?} to {max:?} within {distance_m} m is ruled out, but it \
+                 holds {point:?} at {within:?} m"
+            ));
+        }
+        if expected && !found {
+            for sample in cell_samples(&min, &max) {
+                if let Some(d) = scan_within(line, &sample, bounds, distance_m) {
+                    wrong.push(format!(
+                        "{name}: the cell {min:?} to {max:?} within {distance_m} m is ruled out, \
+                         but {sample:?} is {d} m away"
+                    ));
+                }
+            }
+        }
+        expected && !found
+    }
+
+    /// Issue #1793: long, thin zigzags measure what they measured before
+    /// the tree, as in `a_geo_polyline_matches_the_full_scan`: those of
+    /// [`long_thin_zigzags`], one across the antimeridian (between latitudes
+    /// 33 and 42, where the bounds widen past the distance in longitude, as
+    /// they hardly do near the equator) and one whose legs pass the North
+    /// Pole, of 1,000 vertices; 400 points each, near a
+    /// vertex or beside a leg (up to 5,000 km), or near their antipodes, at
+    /// distances from 0 to infinite, and cells of 0 to 60 degrees around
+    /// them. And 200 cells each, of size 0 and of 0.01 degrees, beside the
+    /// first and the last leg, 50 to 65 km out, within 50 km: past the
+    /// distance, but inside the bounds where they widen most, so that each
+    /// polyline has cells its tree rules out (the premise).
+    #[test]
+    fn long_thin_zigzags_match_the_full_scan() {
+        let mut state = 79_u64;
+        let mut lines = long_thin_zigzags(1_000);
+        lines.push((
+            "a zigzag across the antimeridian",
+            geo_path(1_000, |t, i| {
+                (if i % 2 == 0 { 33.0 } else { 42.0 }, 175.0 + 10.0 * t)
+            }),
+        ));
+        lines.push((
+            "a zigzag over the North Pole",
+            geo_path(1_000, |t, i| {
+                (80.0, 10.0 * t + if i % 2 == 0 { 0.0 } else { 180.0 })
+            }),
+        ));
+        let distances = [
+            0.0,
+            1.0,
+            1_000.0,
+            50_000.0,
+            300_000.0,
+            5_000_000.0,
+            std::f64::consts::PI * EARTH_RADIUS_M,
+            f64::INFINITY,
+        ];
+        let mut wrong = Vec::new();
+        for (name, vertices) in &lines {
+            let line = polyline(vertices);
+            let all_bounds: Vec<Vec<CapBounds>> = distances
+                .iter()
+                .map(|&distance_m| line.edge_bounds(distance_m))
+                .collect();
+            let mut ruled_out = 0;
+            for i in 0..400 {
+                let walk = [0.0, 1.0, 100.0, 1_000.0, 50_000.0, 500_000.0, 5_000_000.0][i % 7];
+                let edge = &line.edges
+                    [(uniform(&mut state) * line.edges.len() as f64) as usize % line.edges.len()];
+                let from = if i % 2 == 0 {
+                    edge.start
+                } else {
+                    along(&edge.start, &edge.end, uniform(&mut state))
+                };
+                let mut point = destination(
+                    &from,
+                    std::f64::consts::TAU * uniform(&mut state),
+                    walk * uniform(&mut state) / EARTH_RADIUS_M,
+                );
+                if i % 9 == 0 {
+                    point = antipode(&point);
+                }
+                let full = full_scan_distance(&line, &point);
+                let found = line.distance_to(&point);
+                if !same_distance(found, full) {
+                    wrong.push(format!(
+                        "{name}: {point:?} at {found}, the full scan {full}"
+                    ));
+                }
+                let k = (i / 7) % distances.len();
+                let (distance_m, bounds) = (distances[k], &all_bounds[k]);
+                let within = scan_within(&line, &point, bounds, distance_m);
+                let found = line.nearest_within(&point, bounds, distance_m);
+                if found.map(f64::to_bits) != within.map(f64::to_bits) {
+                    wrong.push(format!(
+                        "{name}: {point:?} within {distance_m} m: {found:?}, the scan {within:?}"
+                    ));
+                }
+                let size = [0.0, 1e-4, 0.1, 5.0, 60.0][(i / 56) % 5];
+                let min = [
+                    point.lat - size * uniform(&mut state),
+                    point.lon - size * uniform(&mut state),
+                ];
+                let max = [min[0] + size, min[1] + size];
+                if check_thin_cell(
+                    name, &line, bounds, distance_m, &point, min, max, &mut wrong,
+                ) {
+                    ruled_out += 1;
+                }
+            }
+            // Cells beside the end legs, just past 50 km.
+            let (distance_m, bounds) = (distances[3], &all_bounds[3]);
+            for i in 0..200 {
+                let edge = if i % 2 == 0 {
+                    &line.edges[0]
+                } else {
+                    &line.edges[line.edges.len() - 1]
+                };
+                let point = destination(
+                    &along(&edge.start, &edge.end, 0.1 + 0.8 * uniform(&mut state)),
+                    std::f64::consts::TAU * uniform(&mut state),
+                    distance_m * (1.0 + 0.3 * uniform(&mut state)) / EARTH_RADIUS_M,
+                );
+                let size = [0.0, 0.01][(i / 2) % 2];
+                let min = [point.lat, point.lon];
+                let max = [min[0] + size, min[1] + size];
+                if check_thin_cell(
+                    name, &line, bounds, distance_m, &point, min, max, &mut wrong,
+                ) {
+                    ruled_out += 1;
+                }
+            }
+            eprintln!("{name}: {ruled_out} cells ruled out that the bounds kept");
+            // The premise: the tree rules out cells the bounds kept.
+            if ruled_out == 0 {
+                wrong.push(format!(
+                    "{name}: no cell was ruled out that the bounds kept"
+                ));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} mistakes: {:#?}",
+            wrong.len(),
+            &wrong[..wrong.len().min(10)]
+        );
+    }
+
+    /// Issue #1793: a cell of size 0 at a point exactly at the query's
+    /// distance, as `PolylineEdge::distance_to` measures it, walked 1 mm to
+    /// 30 cm from inside the arc of a long edge, roughly across it (the
+    /// bearing being the line's at its first vertex), is not ruled out:
+    /// the slack covers
+    /// the rounding of the band's normal and width against the arc's angle,
+    /// for 40 vertices along one great circle (so that the polyline uses the
+    /// tree, and its leaves' bands are of the width of the rounding). The
+    /// premise is counted: points where the band without the slack would
+    /// put the cell past the distance.
+    #[test]
+    fn a_cell_beside_a_long_edge_at_its_distance_is_kept() {
+        let mut state = 83_u64;
+        let mut wrong = Vec::new();
+        let mut band_past = 0;
+        for _ in 0..500 {
+            let a = GeoPoint::new(
+                -80.0 + 160.0 * uniform(&mut state),
+                -180.0 + 360.0 * uniform(&mut state),
+            );
+            let bearing = std::f64::consts::TAU * uniform(&mut state);
+            let step = [1e-3, 1e-2, 5e-2][(uniform(&mut state) * 3.0) as usize % 3];
+            let vertices: Vec<(f64, f64)> = (0..40)
+                .map(|k| {
+                    let v = destination(&a, bearing, step * f64::from(k));
+                    (v.lat, v.lon)
+                })
+                .collect();
+            let line = polyline(&vertices);
+            let volumes: Vec<PolylineVolume> =
+                line.edges.iter().map(PolylineVolume::of_edge).collect();
+            for _ in 0..4 {
+                let index = 1 + (uniform(&mut state) * 37.0) as usize;
+                let edge = &line.edges[index];
+                let on_arc = along(&edge.start, &edge.end, 0.2 + 0.6 * uniform(&mut state));
+                let walk = 1e-3 + 0.3 * uniform(&mut state);
+                let point = destination(
+                    &on_arc,
+                    bearing
+                        + std::f64::consts::FRAC_PI_2
+                            * if uniform(&mut state) < 0.5 { 1.0 } else { -1.0 },
+                    walk / EARTH_RADIUS_M,
+                );
+                let distance_m = full_scan_distance(&line, &point);
+                let leaf_edges = crate::lexical::query::polyline_tree::LEAF_EDGES;
+                let leaf = (index / leaf_edges) * leaf_edges;
+                let band = PolylineVolume::union_all(
+                    &volumes[leaf..(leaf + leaf_edges).min(volumes.len())],
+                )
+                .band;
+                let p = unit_vector(&point);
+                if dot(p, band.normal).abs() - band.sine > distance_m / EARTH_RADIUS_M {
+                    band_past += 1;
+                }
+                let bounds = line.edge_bounds(distance_m);
+                let cell = [point.lat, point.lon];
+                if scan_within(&line, &point, &bounds, distance_m).is_some()
+                    && !line.meets_cell(&cell, &cell, &bounds, distance_m)
+                {
+                    wrong.push(format!(
+                        "{a:?} toward {bearing}: the cell at {point:?} within {distance_m} m is \
+                         ruled out"
+                    ));
+                }
+                if line
+                    .nearest_within(&point, &bounds, distance_m)
+                    .map(f64::to_bits)
+                    != scan_within(&line, &point, &bounds, distance_m).map(f64::to_bits)
+                {
+                    wrong.push(format!(
+                        "{a:?} toward {bearing}: {point:?} within {distance_m} m is not found"
+                    ));
+                }
+            }
+        }
+        // The premise: without the slack, the band does put cells past the
+        // distance (27 of the 2,000 when this was written).
+        if band_past < 10 {
+            wrong.push(format!(
+                "the band without the slack put only {band_past} cells past the distance"
+            ));
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} mistakes: {:#?}",
+            wrong.len(),
+            &wrong[..wrong.len().min(10)]
         );
     }
 }

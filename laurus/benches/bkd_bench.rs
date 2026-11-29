@@ -365,8 +365,9 @@ fn bench_counts(
 /// 1,000 and 10,000 vertices across the points, and east-west routes of
 /// 16, 32, 64, 1,000 and 10,000 vertices (Issue #1783). The polyline
 /// prunes by each edge's bounds, so a diagonal edge visits the cells of its
-/// whole bounding box; its edges are kept in a tree of caps of the sphere,
-/// so a cell and a point reach only the edges near them.
+/// whole bounding box; its edges are kept in a tree of caps of the sphere
+/// and bands about great circles (Issue #1793), so a cell and a point reach
+/// only the edges near them, the zigzags' long legs too.
 fn bench_geo_polyline_count(c: &mut Criterion) {
     let n = 100_000;
     let store = build_geo_store(n);

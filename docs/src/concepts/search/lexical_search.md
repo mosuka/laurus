@@ -375,9 +375,10 @@ Through the BKD tree, a cell is pruned when it is apart from every edge's
 bounds: the edge's latitudes, including the arc's highest between its
 vertices, and its longitudes the shorter way, widened by the distance; the
 points of the other cells are measured one by one, as the score needs each
-one's distance. The edges are kept in a tree of caps of the sphere, so a
-cell and a point reach only the edges near them, with the results of
-checking every edge (Issue #1783). Segments without a BKD tree for the
+one's distance. The edges are kept in a tree of caps of the sphere and
+bands about great circles, so a cell and a point reach only the edges near
+them, long, nearly parallel edges included, with the results of checking
+every edge (Issues #1783 and #1793). Segments without a BKD tree for the
 field scan the stored documents.
 
 ### Geo3dDistanceQuery / Geo3dBoundingBoxQuery / Geo3dNearestQuery
