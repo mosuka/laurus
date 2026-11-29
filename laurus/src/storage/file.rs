@@ -316,6 +316,54 @@ fn is_ancestor_of_prefix(name: &str, prefix: &str) -> bool {
     prefix.len() > name.len() && prefix.starts_with(name) && prefix.as_bytes()[name.len()] == b'/'
 }
 
+/// What an entry of a directory is to a walk of the directories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntryKind {
+    /// A directory, or a symbolic link to one.
+    Dir,
+    /// A regular file, or a symbolic link to one.
+    File,
+    /// Anything else (a socket, a FIFO, a dangling link), or an entry whose
+    /// type cannot be read.
+    Other,
+}
+
+/// The kind of a directory entry, as `Path::is_dir` and `Path::is_file`
+/// tell it, following a symbolic link, but with no `stat` for an entry
+/// that is not a link (Issue #1799).
+///
+/// The type comes from the directory listing: on Linux the `d_type` that
+/// `readdir` returns, on Windows the attributes the enumeration returns,
+/// and the standard library calls `lstat` only where the file system gives
+/// no type. Only for a symbolic link (on Windows, a junction too) is the
+/// target looked up, as `Path::is_dir` and `Path::is_file` do.
+///
+/// It differs from those two only for entries a working index directory
+/// does not hold: in a directory that can be read but not searched, a
+/// file's entry is a file here and nothing to them; a file deleted after
+/// the listing is still a file here; and on Windows, a reparse point that
+/// is neither a symbolic link nor a junction is a file here.
+fn entry_kind(entry: &std::fs::DirEntry) -> EntryKind {
+    let Ok(file_type) = entry.file_type() else {
+        return EntryKind::Other;
+    };
+    let file_type = if file_type.is_symlink() {
+        match std::fs::metadata(entry.path()) {
+            Ok(metadata) => metadata.file_type(),
+            Err(_) => return EntryKind::Other,
+        }
+    } else {
+        file_type
+    };
+    if file_type.is_dir() {
+        EntryKind::Dir
+    } else if file_type.is_file() {
+        EntryKind::File
+    } else {
+        EntryKind::Other
+    }
+}
+
 impl FileStorage {
     /// Create a new file storage in the given directory.
     ///
@@ -381,7 +429,9 @@ impl FileStorage {
     /// skips every other entry without a `stat`. So it reads the root, the
     /// directories on the way to `prefix`, and the directories under it,
     /// and returns exactly the names of a walk of every directory that
-    /// start with `prefix`, whatever `prefix` holds.
+    /// start with `prefix`, whatever `prefix` holds. The entry it looks at
+    /// is a directory or a file as the directory listing tells it (see
+    /// [`entry_kind`]), so only a symbolic link costs a `stat`.
     ///
     /// A directory or an entry that cannot be read, and an entry whose name
     /// is not UTF-8, is skipped, so the walk itself never fails.
@@ -419,11 +469,10 @@ impl FileStorage {
                 if !matches && !is_ancestor_of_prefix(&name, prefix) {
                     continue;
                 }
-                let path = entry.path();
-                if path.is_dir() {
-                    queue.push((path, name));
-                } else if matches && path.is_file() {
-                    files.push(name);
+                match entry_kind(&entry) {
+                    EntryKind::Dir => queue.push((entry.path(), name)),
+                    EntryKind::File if matches => files.push(name),
+                    EntryKind::File | EntryKind::Other => {}
                 }
             }
         }
@@ -527,7 +576,9 @@ impl FileStorage {
         // Sync subdirectories first (depth-first).
         if let Ok(entries) = std::fs::read_dir(dir) {
             for entry in entries.flatten() {
-                if entry.path().is_dir() {
+                // Taken from the listing, with no `stat` of every file
+                // (Issue #1799).
+                if entry_kind(&entry) == EntryKind::Dir {
                     Self::sync_directory_recursive(&entry.path())?;
                 }
             }
