@@ -1034,7 +1034,10 @@ bytes. Browser WASM has no real filesystem, so the standard
 be used. Instead, fetch a Lindera dictionary archive (typically
 `lindera-ipadic-X.Y.Z.zip`), store it in OPFS via the
 [OPFS helpers](#opfs-helpers), and pass the nine component byte
-arrays to `JapaneseAnalyzer.fromBytes`.
+arrays to `JapaneseAnalyzer.fromBytes`. The archive has to be of the
+Lindera version laurus is built with (7.1.0): one of another dictionary
+format, such as an archive of Lindera 6.x, is refused with a message
+telling to rebuild or download a matching dictionary (Issue #1795).
 
 #### `JapaneseAnalyzer.fromBytes(metadata, dictTrie, ..., mode?)`
 

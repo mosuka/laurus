@@ -168,8 +168,10 @@ impl LinderaTokenizer {
     ///
     /// # Errors
     ///
-    /// Returns an error if the mode is invalid or any component fails
-    /// to deserialize from the supplied bytes.
+    /// Returns an error if the mode is invalid, the dictionary is of
+    /// another format version than this build of Lindera reads (a
+    /// dictionary built with Lindera 6.x must be rebuilt), or any
+    /// component fails to deserialize from the supplied bytes.
     #[allow(clippy::too_many_arguments)]
     pub fn from_bytes(
         mode_str: &str,
@@ -185,18 +187,23 @@ impl LinderaTokenizer {
     ) -> Result<Self> {
         use std::sync::Arc;
 
-        use lindera::dictionary::Dictionary;
-        use lindera_dictionary::dictionary::character_definition::CharacterDefinition;
-        use lindera_dictionary::dictionary::connection_cost_matrix::ConnectionCostMatrix;
-        use lindera_dictionary::dictionary::metadata::Metadata;
-        use lindera_dictionary::dictionary::prefix_dictionary::PrefixDictionary;
-        use lindera_dictionary::dictionary::unknown_dictionary::UnknownDictionary;
+        use lindera::dictionary::core::character_definition::CharacterDefinition;
+        use lindera::dictionary::core::connection_cost_matrix::ConnectionCostMatrix;
+        use lindera::dictionary::core::prefix_dictionary::PrefixDictionary;
+        use lindera::dictionary::core::unknown_dictionary::UnknownDictionary;
+        use lindera::dictionary::{Dictionary, Metadata};
 
         let mode = Mode::from_str(mode_str).map_err(|e| {
             LaurusError::invalid_argument(format!("Invalid mode '{}': {}", mode_str, e))
         })?;
         let meta = Metadata::load(metadata)
             .map_err(|e| LaurusError::analysis(format!("Failed to load metadata: {}", e)))?;
+        // A dictionary of another format version (one built with Lindera
+        // 6.x is version 2) fails here with Lindera's message telling to
+        // rebuild it, as `load_dictionary` does, before its other files are
+        // read in a format they are not in (Issue #1795).
+        meta.validate_format_version()
+            .map_err(|e| LaurusError::analysis(format!("Failed to load dictionary: {}", e)))?;
         // `PrefixDictionary::load` validates the trie header and the
         // `dict.valsidx` record alignment before the bytes are walked, so
         // caller-supplied dictionaries (a user dictionary read from disk,
@@ -428,8 +435,7 @@ mod tests {
     fn test_from_bytes_round_trips_a_built_dictionary() {
         use std::fs;
 
-        use lindera_dictionary::builder::DictionaryBuilder;
-        use lindera_dictionary::dictionary::metadata::Metadata;
+        use lindera::dictionary::{DictionaryBuilder, Metadata};
 
         let input = tempfile::tempdir().unwrap();
         let output = tempfile::tempdir().unwrap();
@@ -460,6 +466,63 @@ mod tests {
         let tokens: Vec<Token> = tokenizer.tokenize("日本").unwrap().collect();
         let texts: Vec<&str> = tokens.iter().map(|t| t.text.as_ref()).collect();
         assert_eq!(texts, vec!["日本"]);
+    }
+
+    /// Issue #1795: a dictionary of another format version (here a freshly
+    /// built one whose `metadata.json` says version 2, the format of
+    /// Lindera 6.x) fails from bytes with Lindera's message telling to
+    /// rebuild it, as `load_dictionary` does, rather than with a
+    /// deserialization error of a later component, or loading.
+    #[test]
+    fn test_from_bytes_rejects_another_format_version() {
+        use std::fs;
+
+        use lindera::dictionary::core::metadata::DICTIONARY_FORMAT_VERSION;
+        use lindera::dictionary::{DictionaryBuilder, Metadata};
+
+        let input = tempfile::tempdir().unwrap();
+        let output = tempfile::tempdir().unwrap();
+        fs::write(input.path().join("char.def"), TEST_CHAR_DEF).unwrap();
+        fs::write(input.path().join("unk.def"), TEST_UNK_DEF).unwrap();
+        fs::write(input.path().join("lex.csv"), TEST_LEX_CSV).unwrap();
+        fs::write(input.path().join("matrix.def"), TEST_MATRIX_DEF).unwrap();
+        DictionaryBuilder::new(Metadata::default())
+            .build_dictionary(input.path(), output.path())
+            .expect("building the fixture dictionary should succeed");
+
+        let read = |name: &str| fs::read(output.path().join(name)).unwrap();
+        let mut metadata: serde_json::Value =
+            serde_json::from_slice(&read("metadata.json")).unwrap();
+        // The premise: the builder writes the current format version.
+        assert_eq!(
+            metadata["format_version"],
+            serde_json::json!(DICTIONARY_FORMAT_VERSION)
+        );
+        metadata["format_version"] = serde_json::json!(2);
+        let metadata = serde_json::to_vec(&metadata).unwrap();
+
+        let result = LinderaTokenizer::from_bytes(
+            "normal",
+            &metadata,
+            &read("dict.trie"),
+            &read("dict.valsidx"),
+            &read("dict.vals"),
+            &read("dict.wordsidx"),
+            &read("dict.words"),
+            &read("matrix.mtx"),
+            &read("char_def.bin"),
+            &read("unk.bin"),
+        );
+        let message = match result {
+            Ok(_) => panic!("a dictionary of format version 2 should not load"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            message.contains("format version 2")
+                && message.contains(&format!("format version {DICTIONARY_FORMAT_VERSION}"))
+                && message.contains("rebuild"),
+            "{message}"
+        );
     }
 
     #[test]
