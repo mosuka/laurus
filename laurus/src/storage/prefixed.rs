@@ -126,26 +126,34 @@ impl Storage for PrefixedStorage {
         self.inner.delete_file(&self.map_name(name))
     }
 
+    /// List the files of this namespace.
+    ///
+    /// Asks the inner storage only for the names that start with the prefix
+    /// (Issue #1799): listing every file and filtering them here read every
+    /// file of the index on a [`FileStorage`](crate::storage::file::FileStorage),
+    /// the other stores' included. The prefix is passed without a trailing
+    /// `/`, so a file named exactly the prefix is listed too, as `""`, and
+    /// the names of a sibling such as `<prefix>_v2/..` are dropped here.
     fn list_files(&self) -> Result<Vec<String>> {
-        let prefix = if self.prefix.is_empty() {
-            String::new()
-        } else {
-            format!("{}/", self.prefix)
-        };
-        let files = self.inner.list_files()?;
+        let files = self.inner.list_files_with_prefix(&self.prefix)?;
         Ok(files
             .into_iter()
-            .filter_map(|entry| {
-                if prefix.is_empty() {
-                    Some(entry)
-                } else if entry == self.prefix {
-                    Some(String::new())
-                } else if entry.starts_with(&prefix) {
-                    Some(entry[prefix.len()..].to_string())
-                } else {
-                    None
-                }
-            })
+            .filter_map(|entry| self.strip_prefix(&entry))
+            .collect())
+    }
+
+    /// List the files of this namespace whose name starts with `prefix`.
+    ///
+    /// Passed on to the inner storage with this namespace's prefix in front
+    /// (Issue #1799), so that a `PrefixedStorage` over another one, such as
+    /// a vector field's over the vector store's, reads only its own
+    /// directory.
+    fn list_files_with_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+        let files = self.inner.list_files_with_prefix(&self.map_name(prefix))?;
+        Ok(files
+            .into_iter()
+            .filter_map(|entry| self.strip_prefix(&entry))
+            .filter(|name| name.starts_with(prefix))
             .collect())
     }
 
@@ -205,5 +213,81 @@ mod tests {
 
         let files = prefixed.list_files().unwrap();
         assert_eq!(files, vec!["foo.bin".to_string()]);
+    }
+
+    fn write(storage: &dyn Storage, name: &str) {
+        use std::io::Write;
+        let mut output = storage.create_output(name).unwrap();
+        output.write_all(b"data").unwrap();
+        output.close().unwrap();
+    }
+
+    /// A file named exactly the prefix is listed as `""`, as before Issue
+    /// #1799, and a sibling whose name starts with the prefix is not
+    /// listed.
+    #[test]
+    fn lists_a_file_named_as_the_prefix_as_the_empty_name() {
+        let base: Arc<dyn Storage> = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        for name in ["ns", "ns/foo", "ns/bar/baz", "ns_v2/foo", "other"] {
+            write(base.as_ref(), name);
+        }
+        let prefixed = PrefixedStorage::new("ns", base);
+
+        assert_eq!(prefixed.list_files().unwrap(), ["", "bar/baz", "foo"]);
+        assert_eq!(
+            prefixed.list_files_with_prefix("").unwrap(),
+            ["", "bar/baz", "foo"]
+        );
+        assert_eq!(prefixed.list_files_with_prefix("b").unwrap(), ["bar/baz"]);
+        assert!(prefixed.list_files_with_prefix("ns").unwrap().is_empty());
+    }
+
+    /// Issue #1799: over a `FileStorage`, a `PrefixedStorage` lists its own
+    /// files as before and does not read a sibling namespace's directory,
+    /// and one over another (as a vector field's is over the vector
+    /// store's) does not read a sibling of its own directory either.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn over_a_file_storage_reads_only_its_own_directory() {
+        use crate::storage::file::{FileStorage, FileStorageConfig, ListTrace};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        let base: Arc<dyn Storage> =
+            Arc::new(FileStorage::new(root, FileStorageConfig::new(root)).unwrap());
+        for name in ["a/1", "a/x/2", "a/x/z/3", "a/x_v2/4", "a/y/5", "ab/6"] {
+            write(base.as_ref(), name);
+        }
+        for i in 0..100 {
+            write(base.as_ref(), &format!("b/{i}"));
+        }
+        let a = Arc::new(PrefixedStorage::new("a", base));
+        let x = PrefixedStorage::new("x", a.clone());
+
+        let trace = ListTrace::start();
+        let listed = a.list_files().unwrap();
+        let dirs = trace.dirs();
+        drop(trace);
+        // `ab` is read, since the prefix `a` is passed on without a `/`, but
+        // its files are not listed.
+        assert_eq!(listed, ["1", "x/2", "x/z/3", "x_v2/4", "y/5"]);
+        assert!(dirs.contains(&root.join("a")), "a was not read: {dirs:?}");
+        assert!(!dirs.contains(&root.join("b")), "b was read: {dirs:?}");
+
+        let trace = ListTrace::start();
+        let listed = x.list_files().unwrap();
+        let dirs = trace.dirs();
+        drop(trace);
+        assert_eq!(listed, ["2", "z/3"]);
+        assert!(
+            dirs.contains(&root.join("a/x")),
+            "a/x was not read: {dirs:?}"
+        );
+        for sibling in ["a/y", "ab", "b"] {
+            assert!(
+                !dirs.contains(&root.join(sibling)),
+                "{sibling} was read: {dirs:?}"
+            );
+        }
     }
 }

@@ -1293,6 +1293,68 @@ mod tests {
         Document::builder().add_text("_id", id).build()
     }
 
+    /// Issue #1799: the lexical store's listings, in the merges its commits
+    /// run and when it opens, read its own directory and not a sibling one,
+    /// such as the document store's next to it in an engine's index.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn listings_read_no_sibling_of_the_store_s_directory() {
+        use crate::storage::file::ListTrace;
+        use crate::storage::prefixed::PrefixedStorage;
+
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("documents")).unwrap();
+        for i in 0..100 {
+            std::fs::write(
+                root.join("documents").join(format!("doc_segment_{i}.docs")),
+                b"x",
+            )
+            .unwrap();
+        }
+        let base: Arc<dyn Storage> =
+            Arc::new(FileStorage::new(root, FileStorageConfig::new(root)).unwrap());
+        let storage: Arc<dyn Storage> = Arc::new(PrefixedStorage::new("lexical", base));
+        let config = || {
+            LexicalIndexConfig::builder()
+                .max_segments(4)
+                .merge_factor(3)
+                .build()
+        };
+        let store = LexicalStore::new(storage.clone(), config()).unwrap();
+
+        // One segment a commit: the commits after the fourth merge.
+        let trace = ListTrace::start();
+        for i in 0..12 {
+            store
+                .upsert_document(i + 1, id_doc(&format!("id{i}")))
+                .unwrap();
+            store.commit().unwrap();
+        }
+        let commit_dirs = trace.dirs();
+        drop(trace);
+        let segments = store.stats().unwrap().segment_count;
+        drop(store);
+
+        let trace = ListTrace::start();
+        let store = LexicalStore::new(storage, config()).unwrap();
+        let open_dirs = trace.dirs();
+        drop(trace);
+        drop(store);
+
+        assert!(segments <= 4, "no merge ran: {segments} segments");
+        for (stage, dirs) in [("the commits", &commit_dirs), ("the open", &open_dirs)] {
+            assert!(
+                dirs.contains(&root.join("lexical")),
+                "{stage}: lexical was not read: {dirs:?}"
+            );
+            assert!(
+                !dirs.contains(&root.join("documents")),
+                "{stage}: documents was read: {dirs:?}"
+            );
+        }
+    }
+
     /// Issue #1207 — re-upserting a doc id whose flushed copy was superseded
     /// must still resolve the new version once that version is flushed too.
     ///

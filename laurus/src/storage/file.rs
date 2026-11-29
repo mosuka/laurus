@@ -18,6 +18,14 @@
 //! - File modifications are detected and cache is invalidated
 //! - Supports prefaulting and huge pages for performance
 //!
+//! # Test hooks
+//!
+//! [`ListTrace`] records the directories that the listings of a
+//! [`FileStorage`] read on the current thread, so tests (including those of
+//! the engine) can check that a listing reads only the directories that can
+//! hold what it lists (Issue #1799). It is `#[doc(hidden)]` and not part of
+//! the supported API.
+//!
 //! # Example
 //!
 //! ```
@@ -46,9 +54,11 @@
 //! # }
 //! ```
 
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, Cursor, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::SystemTime;
@@ -238,6 +248,74 @@ struct PendingDirs {
     dirs: BTreeSet<PathBuf>,
 }
 
+thread_local! {
+    static LIST_TRACE: RefCell<Option<Vec<PathBuf>>> = const { RefCell::new(None) };
+}
+
+/// Records the directories that the listings of a [`FileStorage`] read on
+/// the current thread while it is alive, for tests (Issue #1799).
+///
+/// Only listings on the thread that started the trace are recorded, so a
+/// test sees its own listings and none of the tests running beside it. Code
+/// under test that moves the work to another thread (`spawn_blocking`,
+/// rayon) is not seen, so a test that checks a directory was not read also
+/// checks that one it expects was. A directory is recorded before it is
+/// read, even when reading it fails.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct ListTrace {
+    // Thread-bound: the recorder lives in a thread-local.
+    _not_send: PhantomData<*const ()>,
+}
+
+impl ListTrace {
+    /// Start recording on the current thread.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a trace is already recording on this thread.
+    pub fn start() -> Self {
+        LIST_TRACE.with(|trace| {
+            let mut trace = trace.borrow_mut();
+            assert!(
+                trace.is_none(),
+                "a ListTrace is already recording on this thread"
+            );
+            *trace = Some(Vec::new());
+        });
+        Self {
+            _not_send: PhantomData,
+        }
+    }
+
+    /// The directories read so far, in order.
+    pub fn dirs(&self) -> Vec<PathBuf> {
+        LIST_TRACE.with(|trace| trace.borrow().clone().unwrap_or_default())
+    }
+}
+
+impl Drop for ListTrace {
+    fn drop(&mut self) {
+        let _ = LIST_TRACE.try_with(|trace| *trace.borrow_mut() = None);
+    }
+}
+
+/// Record `dir` if a [`ListTrace`] is recording on this thread.
+fn record_listed_dir(dir: &Path) {
+    let _ = LIST_TRACE.try_with(|trace| {
+        if let Some(dirs) = trace.borrow_mut().as_mut() {
+            dirs.push(dir.to_path_buf());
+        }
+    });
+}
+
+/// Whether the names of the files under the directory `name` can start with
+/// `prefix`, though `name` itself does not: `prefix` goes on past `name`
+/// into that directory, as `vector/emb` does past `vector`.
+fn is_ancestor_of_prefix(name: &str, prefix: &str) -> bool {
+    prefix.len() > name.len() && prefix.starts_with(name) && prefix.as_bytes()[name.len()] == b'/'
+}
+
 impl FileStorage {
     /// Create a new file storage in the given directory.
     ///
@@ -288,6 +366,70 @@ impl FileStorage {
     /// Get the full path for a file name.
     fn file_path(&self, name: &str) -> PathBuf {
         self.directory.join(name)
+    }
+
+    /// The names of the files under the root that start with `prefix`,
+    /// sorted: what [`Storage::list_files`] and
+    /// [`Storage::list_files_with_prefix`] return (Issue #1799).
+    ///
+    /// The walk builds each name from the names of the entries on disk only,
+    /// as the name of the directory that holds the entry, a `/`, and the
+    /// entry's name with `\` turned into `/`, so the names are relative to
+    /// the root and use `/` on every platform. It looks at an entry only if
+    /// its name starts with `prefix`, or if it may be a directory whose
+    /// files' names start with `prefix` (see [`is_ancestor_of_prefix`]), and
+    /// skips every other entry without a `stat`. So it reads the root, the
+    /// directories on the way to `prefix`, and the directories under it,
+    /// and returns exactly the names of a walk of every directory that
+    /// start with `prefix`, whatever `prefix` holds.
+    ///
+    /// A directory or an entry that cannot be read, and an entry whose name
+    /// is not UTF-8, is skipped, so the walk itself never fails.
+    fn walk(&self, prefix: &str) -> Vec<String> {
+        let mut files = Vec::new();
+        // A directory to read, and its name relative to the root ("" for
+        // the root itself).
+        let mut queue = vec![(self.directory.clone(), String::new())];
+
+        while let Some((dir, dir_name)) = queue.pop() {
+            record_listed_dir(&dir);
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    continue;
+                };
+                let file_name = entry.file_name();
+                let Some(entry_name) = file_name.to_str() else {
+                    continue;
+                };
+                // Normalize path separators to forward slashes for
+                // cross-platform consistency. PrefixedStorage and other
+                // consumers expect '/' separators regardless of OS.
+                let entry_name = entry_name.replace('\\', "/");
+                let name = if dir_name.is_empty() {
+                    entry_name
+                } else {
+                    format!("{dir_name}/{entry_name}")
+                };
+
+                let matches = name.starts_with(prefix);
+                if !matches && !is_ancestor_of_prefix(&name, prefix) {
+                    continue;
+                }
+                let path = entry.path();
+                if path.is_dir() {
+                    queue.push((path, name));
+                } else if matches && path.is_file() {
+                    files.push(name);
+                }
+            }
+        }
+
+        files.sort();
+        files
     }
 
     /// Check if the storage is closed.
@@ -648,40 +790,17 @@ impl Storage for FileStorage {
 
     fn list_files(&self) -> Result<Vec<String>> {
         self.check_closed()?;
+        Ok(self.walk(""))
+    }
 
-        let mut files = Vec::new();
-        let mut queue = vec![self.directory.clone()];
-
-        while let Some(dir) = queue.pop() {
-            // Skip if error reading directory
-            let entries = match std::fs::read_dir(&dir) {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
-
-            for entry in entries {
-                let entry = match entry {
-                    Ok(e) => e,
-                    Err(_) => continue,
-                };
-                let path = entry.path();
-
-                if path.is_dir() {
-                    queue.push(path);
-                } else if path.is_file()
-                    && let Ok(rel) = path.strip_prefix(&self.directory)
-                    && let Some(name) = rel.to_str()
-                {
-                    // Normalize path separators to forward slashes for
-                    // cross-platform consistency. PrefixedStorage and other
-                    // consumers expect '/' separators regardless of OS.
-                    files.push(name.replace('\\', "/"));
-                }
-            }
-        }
-
-        files.sort();
-        Ok(files)
+    /// List the files whose name starts with `prefix`, reading only the
+    /// root, the directories on the way to `prefix` and the directories
+    /// under it (Issue #1799), so that a store's listing through a
+    /// [`PrefixedStorage`](crate::storage::prefixed::PrefixedStorage) does
+    /// not read the other stores' files.
+    fn list_files_with_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+        self.check_closed()?;
+        Ok(self.walk(prefix))
     }
 
     fn file_size(&self, name: &str) -> Result<u64> {
@@ -2068,5 +2187,184 @@ mod tests {
             buf, b"NEW-CONTENT",
             "open_input after rename_file must see the renamed content, not the stale mapping"
         );
+    }
+
+    /// The listing of a `FileStorage` before Issue #1799, the reference the
+    /// listings are compared with: a walk of every directory under `root`
+    /// that looks at each entry with `Path::is_dir` and `Path::is_file`.
+    fn reference_list_files(root: &Path) -> Vec<String> {
+        let mut files = Vec::new();
+        let mut queue = vec![root.to_path_buf()];
+        while let Some(dir) = queue.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    continue;
+                };
+                let path = entry.path();
+                if path.is_dir() {
+                    queue.push(path);
+                } else if path.is_file()
+                    && let Ok(rel) = path.strip_prefix(root)
+                    && let Some(name) = rel.to_str()
+                {
+                    files.push(name.replace('\\', "/"));
+                }
+            }
+        }
+        files.sort();
+        files
+    }
+
+    /// Write a file `name` (with `/` between directories) under `root`,
+    /// creating its directories.
+    fn write_tree_file(root: &Path, name: &str) {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"x").unwrap();
+    }
+
+    /// The names of `reference` that start with `prefix`.
+    fn filtered(reference: &[String], prefix: &str) -> Vec<String> {
+        reference
+            .iter()
+            .filter(|name| name.starts_with(prefix))
+            .cloned()
+            .collect()
+    }
+
+    /// Issue #1799: a listing with a prefix returns what a walk of every
+    /// directory returns filtered by the prefix, for every prefix of every
+    /// name and for prefixes that a walk could take for paths (`/`, `.`,
+    /// `..`, a doubled `/`), over entries a listing skips (a socket, a
+    /// dangling link, a name that is not UTF-8) or follows (links to a file
+    /// and to a directory) and a name with `\`, which it turns into `/`.
+    #[test]
+    fn listing_with_a_prefix_returns_what_a_walk_of_every_directory_returns() {
+        let (temp_dir, storage) = create_test_storage();
+        let root = temp_dir.path();
+        for name in [
+            "top.txt", "c", "abc", "a/1", "a/x/2", "a/x/z/3", "a/y/4", "ab/5", "b/6", "b/sub/7",
+        ] {
+            write_tree_file(root, name);
+        }
+        std::fs::create_dir(root.join("empty")).unwrap();
+        #[cfg(unix)]
+        {
+            // A name with `\` at the root, listed as `a/x/8`.
+            std::fs::write(root.join("a\\x\\8"), b"x").unwrap();
+            // A socket: neither a file nor a directory. Its entry stays
+            // after the listener is dropped.
+            drop(std::os::unix::net::UnixListener::bind(root.join("a/sock")).unwrap());
+            std::os::unix::fs::symlink(root.join("top.txt"), root.join("a/link_file")).unwrap();
+            std::os::unix::fs::symlink(root.join("a/x"), root.join("a/link_dir")).unwrap();
+            std::os::unix::fs::symlink(root.join("nowhere"), root.join("a/dangling")).unwrap();
+        }
+        // APFS refuses a name that is not UTF-8.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            std::fs::write(
+                root.join("a").join(std::ffi::OsStr::from_bytes(b"bad\xff")),
+                b"x",
+            )
+            .unwrap();
+            let bad_dir = root.join(std::ffi::OsStr::from_bytes(b"bad\xfe"));
+            std::fs::create_dir(&bad_dir).unwrap();
+            std::fs::write(bad_dir.join("9"), b"x").unwrap();
+        }
+
+        let reference = reference_list_files(root);
+        assert!(
+            reference.contains(&"a/x/z/3".to_string()),
+            "precondition: {reference:?}"
+        );
+        #[cfg(unix)]
+        for (name, listed) in [
+            ("a/x/8", true),
+            ("a/link_file", true),
+            ("a/link_dir/z/3", true),
+            ("a/sock", false),
+            ("a/dangling", false),
+        ] {
+            assert_eq!(
+                reference.contains(&name.to_string()),
+                listed,
+                "precondition: {name} in {reference:?}"
+            );
+        }
+
+        assert_eq!(storage.list_files().unwrap(), reference);
+
+        let mut prefixes: BTreeSet<String> = [
+            "", "/", "/x", "./a", "a/./x", "a//x", "../a", "a/", "a", "a/x/", "ab", "abc", "b/",
+            "c", "c/", "empty", "empty/", "zz",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        for name in &reference {
+            for (i, _) in name.char_indices() {
+                prefixes.insert(name[..i].to_string());
+            }
+            prefixes.insert(name.clone());
+        }
+        let mut mismatches = Vec::new();
+        for prefix in &prefixes {
+            let listed = storage.list_files_with_prefix(prefix).unwrap();
+            let expected = filtered(&reference, prefix);
+            if listed != expected {
+                mismatches.push((prefix.clone(), listed, expected));
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "listed and expected differ: {mismatches:#?}"
+        );
+    }
+
+    /// Issue #1799: a listing with a prefix reads only the root, the
+    /// directories on the way to the prefix and the directories under it,
+    /// not a sibling directory, however many files it holds, yet returns
+    /// what a walk of every directory returns.
+    #[test]
+    fn listing_with_a_prefix_does_not_read_a_sibling_directory() {
+        let (temp_dir, storage) = create_test_storage();
+        let root = temp_dir.path();
+        for name in ["a/1", "a/x/2", "a/y/3"] {
+            write_tree_file(root, name);
+        }
+        for i in 0..1_000 {
+            write_tree_file(root, &format!("b/{i}"));
+        }
+        write_tree_file(root, "b/sub/0");
+        let reference = reference_list_files(root);
+
+        for (prefix, read, not_read) in [
+            ("a/", &["", "a", "a/x", "a/y"][..], &["b", "b/sub"][..]),
+            ("a", &["", "a", "a/x", "a/y"][..], &["b", "b/sub"][..]),
+            ("a/x", &["", "a", "a/x"][..], &["a/y", "b", "b/sub"][..]),
+        ] {
+            let trace = ListTrace::start();
+            let listed = storage.list_files_with_prefix(prefix).unwrap();
+            let dirs = trace.dirs();
+            drop(trace);
+
+            assert_eq!(listed, filtered(&reference, prefix), "prefix {prefix}");
+            for dir in read {
+                assert!(
+                    dirs.contains(&root.join(dir)),
+                    "prefix {prefix}: {dir:?} was not read: {dirs:?}"
+                );
+            }
+            for dir in not_read {
+                assert!(
+                    !dirs.contains(&root.join(dir)),
+                    "prefix {prefix}: {dir:?} was read: {dirs:?}"
+                );
+            }
+        }
     }
 }
