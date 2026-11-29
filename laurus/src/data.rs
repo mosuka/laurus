@@ -102,6 +102,9 @@ impl GeoPoint {
 
     /// Great-circle distance to another point in meters, using the
     /// Haversine formula on a sphere of mean Earth radius (6 371 000 m).
+    ///
+    /// The distance is at most half the circumference, πR, which it is at
+    /// the antipode, and never NaN for valid points (Issue #1790).
     pub fn distance_to(&self, other: &GeoPoint) -> f64 {
         const EARTH_RADIUS_M: f64 = 6_371_000.0;
 
@@ -110,8 +113,13 @@ impl GeoPoint {
         let delta_lat = (other.lat - self.lat).to_radians();
         let delta_lon = (other.lon - self.lon).to_radians();
 
-        let a = (delta_lat / 2.0).sin().powi(2)
-            + lat1_rad.cos() * lat2_rad.cos() * (delta_lon / 2.0).sin().powi(2);
+        // At and near the antipode, `a` can round a little above 1, and
+        // `(1 - a).sqrt()` would be NaN; clamp it, as Lucene's
+        // `SloppyMath.haversinMeters` does. It is never below 0: a `sin²`
+        // plus a product of two non-negative cosines and a `sin²`.
+        let a = ((delta_lat / 2.0).sin().powi(2)
+            + lat1_rad.cos() * lat2_rad.cos() * (delta_lon / 2.0).sin().powi(2))
+        .min(1.0);
         let c = 2.0 * a.sqrt().atan2((1.0 - a).sqrt());
 
         EARTH_RADIUS_M * c
@@ -1186,5 +1194,62 @@ mod tests {
         assert_eq!(DataValue::Geo(pts[0]).as_geo_array(), None);
         assert_eq!(DataValue::from(pts.clone()), DataValue::GeoArray(pts));
         assert_eq!(DataValue::from(ecef.clone()), DataValue::GeoEcefArray(ecef));
+    }
+
+    /// Half the circumference of the sphere `GeoPoint::distance_to` uses.
+    const PI_R: f64 = std::f64::consts::PI * 6_371_000.0;
+
+    /// Issue #1790: at this pair, the haversine's `a` rounded to
+    /// 1.0000000000000002 and the distance was NaN. The distance to the
+    /// antipode is πR.
+    #[test]
+    fn the_distance_to_the_antipode_is_pi_r_and_not_nan() {
+        let from = GeoPoint::new(2.249282180240556, -19.31200344528014);
+        let to = GeoPoint::new(-2.2492821802405554, 160.68799655471986);
+        assert_eq!(from.distance_to(&to), PI_R);
+        assert_eq!(
+            GeoPoint::new(0.0, 0.0).distance_to(&GeoPoint::new(0.0, 180.0)),
+            PI_R
+        );
+    }
+
+    /// Issue #1790: pairs at, or a few ulps off, exact antipodes give a
+    /// number, and none above πR.
+    #[test]
+    fn distances_near_antipodes_are_never_nan_or_above_pi_r() {
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        // `steps` ulps up (positive) or down (negative).
+        let nudge = |mut x: f64, steps: i64| {
+            for _ in 0..steps.unsigned_abs() {
+                x = if steps > 0 {
+                    x.next_up()
+                } else {
+                    x.next_down()
+                };
+            }
+            x
+        };
+        for _ in 0..100_000 {
+            let lat = next() * 180.0 - 90.0;
+            let lon = next() * 360.0 - 180.0;
+            let antipode_lon = if lon > 0.0 { lon - 180.0 } else { lon + 180.0 };
+            let steps = (next() * 7.0) as i64 - 3;
+            let from = GeoPoint::new(lat, lon);
+            let to = GeoPoint::new(
+                nudge(-lat, steps).clamp(-90.0, 90.0),
+                nudge(antipode_lon, -steps).clamp(-180.0, 180.0),
+            );
+            let distance = from.distance_to(&to);
+            assert!(
+                !distance.is_nan() && distance <= PI_R,
+                "{from:?} to {to:?}: {distance}"
+            );
+        }
     }
 }
