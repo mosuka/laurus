@@ -226,11 +226,16 @@ costs less there (Issue #1762).
 sphere, as PostGIS keeps a geography's, built from the polyline's order
 when the polyline is built: an edge's cap is centered on the middle of its
 arc, consecutive edges are in leaves of 8, and a parent's cap holds its
-children's. `compare` checks the bounds of only the edges of the caps near
-the cell, and `visit` measures a point by branch and bound, the nearer caps
-first, so a polyline of many vertices measures few of them; a polyline of
-up to 32 edges is scanned edge by edge, which costs less there
-(Issue #1783). The matches and distances are those of checking every edge.
+children's. A cap is as wide every way, so each node also holds a band
+about a great circle, around the mean of its edges' great circles: a leaf
+of long, nearly parallel edges, such as 8 legs of 1,000 km about 80 m
+apart, gets a cap of about 500 km in radius but a band reaching about
+340 m on either side of its great circle (Issue #1793). `compare` checks the bounds of only the
+edges of the nodes near the cell, and `visit` measures a point by branch
+and bound, the nearer nodes first, so a polyline of many vertices measures
+few of them; a polyline of up to 32 edges is scanned edge by edge, which
+costs less there (Issue #1783). The matches and distances are those of
+checking every edge.
 
 ### 3D Geographic Queries
 
