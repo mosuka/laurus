@@ -34,8 +34,7 @@ fst = "0.4.7"
 futures = "0.3.33"
 half = { version = "2", default-features = false, features = ["std"] }
 lazy_static = "1.5.0"
-lindera = { version = "6.2.0" }
-lindera-dictionary = { version = "6.2.0", default-features = false }
+lindera = { version = "7.1.0" }
 log = "0.4.33"
 # Chunk compression for stored fields (Issue #548). `safe-encode`/`safe-decode`
 # keep both directions on the pure-Rust codec (no `unsafe`), which matters
@@ -348,7 +347,7 @@ criterion = { version = "0.8.2", features = ["async_tokio"] }
 # unification activates these features only for test/example/bench builds, so
 # the release library (and downstream bindings) ship without the embedded
 # dictionaries.
-lindera = { version = "6.2.0", features = [
+lindera = { version = "7.1.0", features = [
     "embed-ipadic",
     "embed-ko-dic",
     "embed-cc-cedict",

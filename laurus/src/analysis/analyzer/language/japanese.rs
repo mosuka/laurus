@@ -133,7 +133,9 @@ impl JapaneseAnalyzer {
     ///
     /// # Errors
     ///
-    /// Returns an error if any component fails to deserialize or the
+    /// Returns an error if the dictionary is of another format version
+    /// than this build of Lindera reads (a dictionary built with Lindera
+    /// 6.x must be rebuilt), any component fails to deserialize, or the
     /// mode string is invalid.
     #[allow(clippy::too_many_arguments)]
     pub fn from_bytes(

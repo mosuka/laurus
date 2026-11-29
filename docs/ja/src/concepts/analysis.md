@@ -75,6 +75,8 @@ let analyzer = StandardAnalyzer::default();
 
 `JapaneseAnalyzer::new` は `LinderaTokenizer::new` と同じ引数（segmentation mode、Lindera 辞書ディレクトリのパス、任意のユーザー辞書パス）を受け取ります。`laurus` は Lindera の `embed-*` features をデフォルトで有効化しないため、IPADIC 等の辞書を実ファイルパスとして必ず指定する必要があります。
 
+辞書は、laurus が使う Lindera（7.1.0、辞書の形式の版は 3）向けに作ったものでなければなりません。Lindera 6.x で作った辞書（形式の版 2）は、`lindera dictionary build` で作り直すか、合う版の作成済みの辞書（Lindera のリリースの `lindera-ipadic-7.1.0.zip` など）を取得するよう促すメッセージで拒否されます（Issue #1795）。
+
 ```rust
 use laurus::analysis::analyzer::language::japanese::JapaneseAnalyzer;
 

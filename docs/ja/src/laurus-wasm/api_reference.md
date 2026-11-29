@@ -1001,7 +1001,10 @@ Lindera 辞書のバイト列から構築する日本語形態素解析 analyzer
 利用できません。代わりに Lindera 辞書アーカイブ（典型的には
 `lindera-ipadic-X.Y.Z.zip`）を取得して [OPFS ヘルパ](#opfs-ヘルパ) で
 OPFS に保存し、9 つのコンポーネントバイト配列を
-`JapaneseAnalyzer.fromBytes` に渡してください。
+`JapaneseAnalyzer.fromBytes` に渡してください。アーカイブは laurus が使う
+Lindera の版（7.1.0）のものでなければなりません。Lindera 6.x のアーカイブの
+ように辞書の形式が違うものは、合う辞書を作り直すか取得するよう促す
+メッセージで拒否されます（Issue #1795）。
 
 #### `JapaneseAnalyzer.fromBytes(metadata, dictTrie, ..., mode?)`
 

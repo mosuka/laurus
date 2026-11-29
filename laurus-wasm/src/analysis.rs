@@ -297,8 +297,10 @@ impl WasmJapaneseAnalyzer {
     ///
     /// # Errors
     ///
-    /// Returns a JS error if any component fails to deserialize or the
-    /// mode string is not recognized.
+    /// Returns a JS error if the dictionary is of another format version
+    /// than the Lindera laurus is built with reads (the archive has to
+    /// match that Lindera version), any component fails to deserialize,
+    /// or the mode string is not recognized.
     #[wasm_bindgen(js_name = "fromBytes")]
     #[allow(clippy::too_many_arguments)]
     pub fn from_bytes(

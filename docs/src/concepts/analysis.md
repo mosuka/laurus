@@ -79,6 +79,13 @@ optional user dictionary path. `laurus` does not enable Lindera's
 `embed-*` features by default, so a real filesystem path (typically an
 IPADIC build) is required at runtime.
 
+The dictionary has to be built for the Lindera that laurus is built with,
+7.1.0, whose dictionary format is version 3. A dictionary built with
+Lindera 6.x (format version 2) is refused with a message telling to
+rebuild it with `lindera dictionary build`, or to download a matching
+prebuilt dictionary, such as `lindera-ipadic-7.1.0.zip` of Lindera's
+releases (Issue #1795).
+
 ```rust
 use laurus::analysis::analyzer::language::japanese::JapaneseAnalyzer;
 
