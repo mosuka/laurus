@@ -255,6 +255,7 @@ impl Storage for S3Storage {
 | Method | Default | Description |
 | :--- | :--- | :--- |
 | `loading_mode() -> LoadingMode` | `LoadingMode::Eager` | Preferred data loading mode |
+| `list_files_with_prefix(prefix) -> Result<Vec<String>>` | Filters `list_files()` | List the files whose name starts with `prefix`. A storage that wraps another passes it on, so a listing through it does not list every file |
 
 ## Thread Safety
 

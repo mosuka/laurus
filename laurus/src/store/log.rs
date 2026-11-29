@@ -1563,7 +1563,9 @@ impl DocumentLog {
     /// [`is_wal_temp_file`]), the name `FileStorage` and `MemoryStorage`
     /// give a temporary file of the WAL, so files of other names are never
     /// affected. A file that cannot be deleted does not stop the deletion of
-    /// the others.
+    /// the others. Only the names that start with `<wal_path>_` are listed
+    /// (Issue #1799): the engine's WAL lies in the index root, so on a
+    /// `FileStorage` listing every file read every store's files too.
     ///
     /// The caller holds the writer lock. Every temporary file of this log is
     /// created, and renamed or deleted, under that lock, so none of them is
@@ -1578,7 +1580,7 @@ impl DocumentLog {
         let mut first_error = None;
         for name in self
             .wal_storage
-            .list_files()?
+            .list_files_with_prefix(&format!("{}_", self.wal_path))?
             .iter()
             .filter(|name| is_wal_temp_file(&self.wal_path, name))
         {
@@ -3379,6 +3381,43 @@ mod tests {
             "{err}"
         );
         assert_eq!(wal_file(&wal_storage), bytes);
+    }
+
+    /// Issue #1799: the sweep of the WAL's temporary files on open lists
+    /// only the names that start with the WAL's, so on a `FileStorage` it
+    /// reads the directory that holds the WAL and none under it, such as
+    /// the stores' directories next to the engine's WAL.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_sweep_of_temporary_files_reads_no_directory_under_the_wal_s() {
+        use crate::storage::file::{FileStorage, FileStorageConfig, ListTrace};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("test.log_0.tmp"), b"leftover").unwrap();
+        std::fs::create_dir(root.join("documents")).unwrap();
+        std::fs::write(root.join("documents").join("doc_segment_0.docs"), b"x").unwrap();
+        let wal_storage: Arc<dyn Storage> =
+            Arc::new(FileStorage::new(root, FileStorageConfig::new(root)).unwrap());
+        let log = DocumentLog::new(wal_storage, "test.log", make_storage()).unwrap();
+
+        let trace = ListTrace::start();
+        log.read_all().unwrap();
+        let dirs = trace.dirs();
+        drop(trace);
+
+        assert!(
+            !root.join("test.log_0.tmp").exists(),
+            "the leftover was kept"
+        );
+        assert!(
+            dirs.contains(&root.to_path_buf()),
+            "the root was not read: {dirs:?}"
+        );
+        assert!(
+            !dirs.contains(&root.join("documents")),
+            "documents was read: {dirs:?}"
+        );
     }
 
     /// Issue #1503: `read_all` does not cut the WAL while an append handle

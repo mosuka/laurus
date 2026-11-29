@@ -332,6 +332,55 @@ pub trait Storage: Send + Sync + std::fmt::Debug {
     /// ```
     fn list_files(&self) -> Result<Vec<String>>;
 
+    /// List the files whose name starts with `prefix` (Issue #1799).
+    ///
+    /// Returns the names [`Self::list_files`] returns that start with
+    /// `prefix`, in the same order. `prefix` is a plain string prefix, not a
+    /// directory: `emb` matches `emb/a` and `emb_v2/a` alike, so a caller
+    /// that lists a directory passes its name followed by `/`.
+    ///
+    /// The default filters [`Self::list_files`], which lists every file.
+    /// [`FileStorage`](crate::storage::file::FileStorage) overrides it to
+    /// read only the directories that can hold such a file, and
+    /// [`PrefixedStorage`](crate::storage::prefixed::PrefixedStorage) passes
+    /// it on to the storage it wraps. A storage that wraps another should
+    /// pass it on too, or a listing through it lists every file of the
+    /// storage it wraps.
+    ///
+    /// # Returns
+    ///
+    /// * `Ok(Vec<String>)` - The names of the files that start with `prefix`
+    /// * `Err(LaurusError)` - If the storage cannot be read
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use laurus::storage::memory::{MemoryStorage, MemoryStorageConfig};
+    /// use laurus::storage::Storage;
+    /// use std::io::Write;
+    ///
+    /// # fn main() -> laurus::Result<()> {
+    /// let storage = MemoryStorage::new(MemoryStorageConfig::default());
+    /// for name in ["emb/a", "emb_v2/a", "other/a"] {
+    ///     let mut output = storage.create_output(name)?;
+    ///     output.write_all(b"data")?;
+    ///     output.close()?;
+    /// }
+    ///
+    /// assert_eq!(storage.list_files_with_prefix("emb/")?, vec!["emb/a"]);
+    /// assert_eq!(
+    ///     storage.list_files_with_prefix("emb")?,
+    ///     vec!["emb/a", "emb_v2/a"]
+    /// );
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn list_files_with_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+        let mut files = self.list_files()?;
+        files.retain(|name| name.starts_with(prefix));
+        Ok(files)
+    }
+
     /// Get the size of a file in bytes.
     ///
     /// Returns the size of the file without opening it for reading.

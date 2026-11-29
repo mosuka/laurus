@@ -255,6 +255,7 @@ impl Storage for S3Storage {
 | メソッド | デフォルト | 説明 |
 | :--- | :--- | :--- |
 | `loading_mode() -> LoadingMode` | `LoadingMode::Eager` | 推奨されるデータロードモード |
+| `list_files_with_prefix(prefix) -> Result<Vec<String>>` | `list_files()` を絞り込む | 名前が `prefix` で始まるファイルを一覧表示。ほかのストレージを包むストレージはこれを中に渡し、包んだストレージの全ファイルを一覧しないようにする |
 
 ## スレッドセーフティ
 
