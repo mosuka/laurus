@@ -69,6 +69,16 @@ returns ([#1587](https://github.com/mosuka/laurus/issues/1587)). It
 therefore fails when it cannot open such a parent, for example one with
 write but no read permission. Opening an existing directory syncs nothing.
 
+A file's contents are synced when its output is closed, and its name
+survives a crash once the directory that holds it is synced. `sync()` syncs
+only the directories whose entries changed since the last successful sync:
+a file created, renamed or deleted there, or a directory created in it
+([#1696](https://github.com/mosuka/laurus/issues/1696)). The first `sync()`
+after `new` syncs every directory under the root, for what an earlier
+process left unsynced. This relies on every change under the root going
+through the one `FileStorage`, which an engine shares between its
+components.
+
 ### FileStorage with Memory Mapping
 
 `FileStorage` supports memory-mapped file access via the `use_mmap`

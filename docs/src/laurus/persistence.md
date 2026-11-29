@@ -343,6 +343,16 @@ This order guarantees two invariants:
   `sync()` before step 5 discards the covered portion of the WAL, so nothing is
   discarded before the data it described is safely materialized.
 
+Over a `FileStorage`, each `sync()` syncs only the directories whose entries
+changed since the last sync ([#1696](https://github.com/mosuka/laurus/issues/1696);
+see [FileStorage](../concepts/storage.md#filestorage)). Every manifest a commit
+saves (each store's `segments.json`, the lexical `metadata.json`, and
+`commit_generation.json`) is written after a sync too, so the segment files it
+names are durable before it is, as Lucene's `SegmentInfos.prepareCommit` and
+Tantivy's `save_metas` sync before they write the commit point. A one-document
+commit of an engine with a text field and a Flat vector field syncs 9
+directories; before Issue #1696 it synced each of its 5 directories 10 times.
+
 `commit()` is **not** serialized against concurrent `put`/`add`/`delete` calls
 (nor against `CommitPolicy::Interval`'s background timer, which runs this same
 ladder). It accounts for this with a **watermark** it snapshots *before* step 1

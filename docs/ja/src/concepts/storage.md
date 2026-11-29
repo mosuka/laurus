@@ -70,6 +70,15 @@ let storage: Arc<dyn Storage> = Arc::new(FileStorage::new("/tmp/laurus-data", co
 できないディレクトリなど）は失敗します。既存のディレクトリを開くときは何も
 sync しません。
 
+ファイルの中身は出力を閉じるときに sync され、ファイルの名前は、それを含む
+ディレクトリが sync された時点でクラッシュ後も残ります。`sync()` は、前に成功した
+sync の後に中身が変わったディレクトリだけを sync します。中身が変わるのは、そこで
+ファイルを作る・名前を変える・消すとき、またはそこにディレクトリを作るときです
+（[#1696](https://github.com/mosuka/laurus/issues/1696)）。`new` の後の最初の
+`sync()` は、前のプロセスが sync せずに残した分のために、ルートの下のすべての
+ディレクトリを sync します。これは、ルートの下の変更がすべて 1 つの `FileStorage`
+を通ることを前提にしています。engine は、その `FileStorage` を部品の間で共有します。
+
 ### メモリマッピング付き FileStorage
 
 `FileStorage` は `use_mmap` 設定フラグによるメモリマップドファイル

@@ -358,6 +358,15 @@ BKD tree を連結し、末尾に
   ステップ 5 が対象範囲を破棄する前にそれぞれ `sync()` するため、WAL はそれが記述したデータが
   安全に materialize された後にのみ破棄されます。
 
+`FileStorage` の上では、各 `sync()` は、前の sync の後に中身が変わったディレクトリだけを
+sync します（[#1696](https://github.com/mosuka/laurus/issues/1696)。[FileStorage](../concepts/storage.md#filestorage)
+を参照）。コミットが保存する manifest（各ストアの `segments.json`、lexical の `metadata.json`、
+`commit_generation.json`）も sync の後に書くので、manifest が指す segment のファイルは
+manifest より先に durable になります。Lucene の `SegmentInfos.prepareCommit` と Tantivy の
+`save_metas` も、commit point を書く前に sync します。テキストと Flat のベクトルのフィールドを
+持つ engine の 1 文書のコミットは 9 回ディレクトリを sync します。Issue #1696 より前は、
+5 つのディレクトリをそれぞれ 10 回 sync していました。
+
 `commit()` は並行する `put`/`add`/`delete` 呼び出しと直列化**されません**（`CommitPolicy::Interval`
 の背景タイマーも同じラダーを実行するため同様です）。ラダーはこれを踏まえて、ステップ 1 の
 実行前に **watermark** をスナップショットします。watermark は、それ以下の全書き込みが両ストアへの

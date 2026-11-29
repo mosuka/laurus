@@ -233,6 +233,11 @@ name = "total_hits_probe"
 [[example]]
 name = "scoring_hot_path_probe"
 
+# The wall time and the directory syncs of one-document commits on a
+# FileStorage (Issue #1696).
+[[example]]
+name = "commit_latency_probe"
+
 [[bench]]
 name = "distance_bench"
 harness = false
