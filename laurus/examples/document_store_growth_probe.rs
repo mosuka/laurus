@@ -1,0 +1,295 @@
+//! Issue #1791: how the costs of an engine grow with the number of document
+//! segments, one per commit.
+//!
+//! Builds an engine with a text field and a 4-dimension Flat vector field on
+//! a new directory, as `commit_latency_probe` does, then repeats `--commits`
+//! times: put one document, and time `commit()`. Each commit adds one
+//! `doc_segment_<id>.docs` to `documents/`, which nothing merges.
+//!
+//! At each of `--checkpoints`, it prints one line of `key=value` pairs:
+//!
+//! - `commit_median_us`, `commit_p90_us`: the commits since the previous
+//!   checkpoint.
+//! - `manifest_bytes`: the size of `documents/segments.json`.
+//! - For `documents`, `lexical` and `vector`: the number of files, their
+//!   logical bytes, and the bytes of the blocks allocated to them (Unix
+//!   only; `-` elsewhere).
+//! - `open_us`: the time to drop the engine and open it again.
+//! - `get_median_us`: after the reopen, so with an empty document cache, the
+//!   median `get_documents` of 100 of the first documents.
+//! - `search_median_us`: after the reopen too, the median of 20 searches
+//!   for a term that 10 of the first documents hold, which reads their
+//!   documents through the document store.
+//!
+//! With `--distinct-ids <n>`, the `_id`s cycle through `n` values, so each
+//! put after the first `n` replaces a document, and the reads are left out
+//! (`-`): the line shows what `documents/` keeps while `n` documents live.
+//!
+//! The directory must be on the file system to measure: on Linux, not under
+//! `/tmp` when it is a tmpfs. It is created, and must not exist yet; remove
+//! it after the run.
+//!
+//! Usage: `cargo run --release --example document_store_growth_probe --
+//! <dir> [--commits <n>] [--checkpoints <n,n,...>] [--distinct-ids <n>]`
+//! (defaults: 100,000 commits; checkpoints at 1,000, 10,000 and 100,000).
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use laurus::lexical::TextOption;
+use laurus::storage::file::FileStorageConfig;
+use laurus::storage::{Storage, StorageConfig, StorageFactory};
+use laurus::vector::FlatOption;
+use laurus::{
+    DataValue, DistanceMetric, Document, Engine, FieldOption, Schema, SearchRequestBuilder,
+};
+
+/// The first documents the reads pick from: ids below it are read by
+/// `get_documents`, and the ones from it to `GROUPED_END` hold the terms
+/// the searches look for, 10 documents per term.
+const GET_END: usize = 100;
+const GROUPED_END: usize = GET_END + 200;
+const GROUP_SIZE: usize = 10;
+
+struct Args {
+    dir: PathBuf,
+    commits: usize,
+    checkpoints: Vec<usize>,
+    distinct_ids: Option<usize>,
+}
+
+fn parse_args() -> Args {
+    let mut it = std::env::args().skip(1);
+    let mut dir = None;
+    let mut commits = 100_000;
+    let mut checkpoints = vec![1_000, 10_000, 100_000];
+    let mut distinct_ids = None;
+    let number = |value: Option<String>, flag: &str| -> usize {
+        value
+            .unwrap_or_else(|| panic!("{flag} <n>"))
+            .replace('_', "")
+            .parse()
+            .unwrap_or_else(|_| panic!("{flag} takes a number"))
+    };
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--commits" => commits = number(it.next(), "--commits"),
+            "--distinct-ids" => distinct_ids = Some(number(it.next(), "--distinct-ids")),
+            "--checkpoints" => {
+                checkpoints = it
+                    .next()
+                    .expect("--checkpoints <n,n,...>")
+                    .split(',')
+                    .map(|n| number(Some(n.to_string()), "--checkpoints"))
+                    .collect()
+            }
+            _ if dir.is_none() => dir = Some(PathBuf::from(arg)),
+            other => panic!("unexpected argument {other}"),
+        }
+    }
+    let dir = dir.expect(
+        "usage: document_store_growth_probe <dir> [--commits <n>] [--checkpoints <n,...>] \
+         [--distinct-ids <n>]",
+    );
+    checkpoints.retain(|&n| n <= commits);
+    assert!(
+        checkpoints.iter().all(|&n| n >= GROUPED_END),
+        "every checkpoint must be at least {GROUPED_END} commits"
+    );
+    Args {
+        dir,
+        commits,
+        checkpoints,
+        distinct_ids,
+    }
+}
+
+fn schema() -> Schema {
+    Schema::builder()
+        .add_field("title", FieldOption::Text(TextOption::default()))
+        .add_field(
+            "embedding",
+            FieldOption::Flat(FlatOption {
+                dimension: 4,
+                distance: DistanceMetric::Euclidean,
+                ..FlatOption::default()
+            }),
+        )
+        .build()
+}
+
+fn open_storage(dir: &Path) -> laurus::Result<Arc<dyn Storage>> {
+    StorageFactory::create(StorageConfig::File(FileStorageConfig::new(dir)))
+}
+
+/// The `i`th document put. The ones from `GET_END` to `GROUPED_END` hold
+/// the term `groupN` that a search looks for.
+fn document(i: usize) -> Document {
+    let mut title = format!("document number {i}");
+    if (GET_END..GROUPED_END).contains(&i) {
+        title.push_str(&format!(" group{}", (i - GET_END) / GROUP_SIZE));
+    }
+    Document::builder()
+        .add_field("title", DataValue::Text(title))
+        .add_field(
+            "embedding",
+            DataValue::Vector(vec![i as f32, 0.5, 0.25, 0.125]),
+        )
+        .build()
+}
+
+/// The value at `quantile` (0 to 1) of `sorted`, by the nearest rank.
+fn at(sorted: &[u128], quantile: f64) -> u128 {
+    let rank = ((sorted.len() as f64) * quantile).ceil() as usize;
+    sorted[rank.clamp(1, sorted.len()) - 1]
+}
+
+fn median(mut values: Vec<u128>) -> u128 {
+    values.sort_unstable();
+    at(&values, 0.5)
+}
+
+/// The number of files under `dir`, their logical bytes, and the bytes of
+/// the blocks allocated to them (Unix only).
+fn usage(dir: &Path) -> (u64, u64, Option<u64>) {
+    let (mut files, mut bytes, mut allocated) = (0, 0, Some(0));
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return (0, 0, Some(0));
+    };
+    for entry in entries.flatten() {
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if metadata.is_dir() {
+            let (f, b, a) = usage(&entry.path());
+            files += f;
+            bytes += b;
+            allocated = allocated.zip(a).map(|(x, y)| x + y);
+        } else {
+            files += 1;
+            bytes += metadata.len();
+            allocated = allocated
+                .zip(allocated_bytes(&metadata))
+                .map(|(x, y)| x + y);
+        }
+    }
+    (files, bytes, allocated)
+}
+
+#[cfg(unix)]
+fn allocated_bytes(metadata: &std::fs::Metadata) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    Some(metadata.blocks() * 512)
+}
+
+#[cfg(not(unix))]
+fn allocated_bytes(_metadata: &std::fs::Metadata) -> Option<u64> {
+    None
+}
+
+fn usage_fields(name: &str, dir: &Path) -> String {
+    let (files, bytes, allocated) = usage(dir);
+    let allocated = allocated.map_or("-".to_string(), |a| a.to_string());
+    format!("{name}_files={files} {name}_bytes={bytes} {name}_allocated={allocated}")
+}
+
+/// Drop `engine`, open it again, and time the reads on the reopened engine.
+async fn reopen_and_read(
+    args: &Args,
+    engine: Engine,
+    checkpoint: usize,
+) -> laurus::Result<(Engine, u128, String, String)> {
+    drop(engine);
+    let started = Instant::now();
+    let engine = Engine::new(open_storage(&args.dir)?, schema()).await?;
+    let open_us = started.elapsed().as_micros();
+    if args.distinct_ids.is_some() {
+        return Ok((engine, open_us, "-".to_string(), "-".to_string()));
+    }
+
+    let mut gets = Vec::with_capacity(GET_END);
+    for id in 0..GET_END {
+        let started = Instant::now();
+        let found = engine.get_documents(&id.to_string()).await?;
+        gets.push(started.elapsed().as_micros());
+        assert_eq!(found.len(), 1, "document {id} at {checkpoint}");
+    }
+
+    let groups = (GROUPED_END - GET_END) / GROUP_SIZE;
+    let mut searches = Vec::with_capacity(groups);
+    for group in 0..groups {
+        let request = SearchRequestBuilder::new()
+            .query_dsl(format!("title:group{group}"))
+            .limit(GROUP_SIZE)
+            .build();
+        let started = Instant::now();
+        let response = engine.search(request).await?;
+        searches.push(started.elapsed().as_micros());
+        assert_eq!(
+            response.results.len(),
+            GROUP_SIZE,
+            "group {group} at {checkpoint}"
+        );
+        assert!(response.results.iter().all(|hit| hit.document.is_some()));
+    }
+    Ok((
+        engine,
+        open_us,
+        median(gets).to_string(),
+        median(searches).to_string(),
+    ))
+}
+
+async fn run(args: &Args) -> laurus::Result<()> {
+    assert!(
+        !args.dir.exists(),
+        "{} exists; give a new directory",
+        args.dir.display()
+    );
+    let mut engine = Engine::new(open_storage(&args.dir)?, schema()).await?;
+    let mut commit_us = Vec::new();
+    for i in 0..args.commits {
+        let id = args.distinct_ids.map_or(i, |n| i % n);
+        engine.put_document(&id.to_string(), document(i)).await?;
+        let started = Instant::now();
+        engine.commit().await?;
+        commit_us.push(started.elapsed().as_micros());
+
+        let done = i + 1;
+        if !args.checkpoints.contains(&done) {
+            continue;
+        }
+        let mut sorted = std::mem::take(&mut commit_us);
+        sorted.sort_unstable();
+        let manifest_bytes = std::fs::metadata(args.dir.join("documents/segments.json"))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let disk = ["documents", "lexical", "vector"]
+            .iter()
+            .map(|name| usage_fields(name, &args.dir.join(name)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let reopened = reopen_and_read(args, engine, done).await?;
+        engine = reopened.0;
+        println!(
+            "commits={done} commit_median_us={} commit_p90_us={} manifest_bytes={manifest_bytes} \
+             {disk} open_us={} get_median_us={} search_median_us={}",
+            at(&sorted, 0.5),
+            at(&sorted, 0.9),
+            reopened.1,
+            reopened.2,
+            reopened.3
+        );
+    }
+    Ok(())
+}
+
+fn main() -> laurus::Result<()> {
+    let args = parse_args();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    runtime.block_on(run(&args))
+}

@@ -238,6 +238,11 @@ name = "scoring_hot_path_probe"
 [[example]]
 name = "commit_latency_probe"
 
+# How the commit, open, get and search times and the disk use grow with the
+# document store's segments, one per commit (Issue #1791).
+[[example]]
+name = "document_store_growth_probe"
+
 [[bench]]
 name = "distance_bench"
 harness = false
