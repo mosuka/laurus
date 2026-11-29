@@ -363,9 +363,10 @@ fn bench_counts(
 /// `GeoPolylineQuery` within 50 km against `GeoDistanceQuery` of the same
 /// radius: a single vertex (the circle), 2 vertices, zigzags of 4, 16,
 /// 1,000 and 10,000 vertices across the points, and east-west routes of
-/// 1,000 and 10,000 vertices (Issue #1783). The polyline prunes by each
-/// edge's bounds, so a diagonal edge visits the cells of its whole bounding
-/// box.
+/// 16, 32, 64, 1,000 and 10,000 vertices (Issue #1783). The polyline
+/// prunes by each edge's bounds, so a diagonal edge visits the cells of its
+/// whole bounding box; its edges are kept in a tree of caps of the sphere,
+/// so a cell and a point reach only the edges near them.
 fn bench_geo_polyline_count(c: &mut Criterion) {
     let n = 100_000;
     let store = build_geo_store(n);
@@ -387,6 +388,9 @@ fn bench_geo_polyline_count(c: &mut Criterion) {
         ("polyline_16_vertices", polyline(&zigzag(16))),
         ("polyline_1000_vertices", polyline(&zigzag(1_000))),
         ("polyline_10000_vertices", polyline(&zigzag(10_000))),
+        ("route_16_vertices", polyline(&route(16))),
+        ("route_32_vertices", polyline(&route(32))),
+        ("route_64_vertices", polyline(&route(64))),
         ("route_1000_vertices", polyline(&route(1_000))),
         ("route_10000_vertices", polyline(&route(10_000))),
     ];
@@ -428,6 +432,9 @@ fn bench_geo3d_polyline_count(c: &mut Criterion) {
         ("polyline_16_vertices", polyline(&zigzag(16))),
         ("polyline_1000_vertices", polyline(&zigzag(1_000))),
         ("polyline_10000_vertices", polyline(&zigzag(10_000))),
+        ("route_16_vertices", polyline(&route(16))),
+        ("route_32_vertices", polyline(&route(32))),
+        ("route_64_vertices", polyline(&route(64))),
         ("route_1000_vertices", polyline(&route(1_000))),
         ("route_10000_vertices", polyline(&route(10_000))),
     ];

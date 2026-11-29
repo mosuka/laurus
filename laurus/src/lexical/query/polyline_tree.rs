@@ -148,7 +148,8 @@ impl<V: Volume> PolylineTree<V> {
     /// `lower_bound` is walked first, and a node whose `lower_bound` exceeds
     /// the smallest distance found so far (at first `limit`) is skipped.
     /// `lower_bound` must not exceed `distance` of any edge below a volume,
-    /// for every edge closest to the point to be reached.
+    /// for every edge closest to the point to be reached. A NaN distance
+    /// is never taken, being at most nothing.
     pub(crate) fn nearest(
         &self,
         lower_bound: impl Fn(&V) -> f64,
