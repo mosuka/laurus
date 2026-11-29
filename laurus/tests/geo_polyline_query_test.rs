@@ -440,6 +440,54 @@ fn awkward_edges_match_a_linear_scan() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Issue #1783: polylines of 1,000 vertices, whose edges are kept in a tree
+/// of circles, find exactly the points the reference puts within the
+/// distance in every mode: a zigzag across the points, an east-west route
+/// through them, and a route near the north pole across the antimeridian.
+#[test]
+fn polylines_of_many_vertices_match_a_linear_scan() {
+    let along = |count: usize, place: &dyn Fn(f64, usize) -> (f64, f64)| -> Vec<(f64, f64)> {
+        (0..count)
+            .map(|i| {
+                let t = i as f64 / (count - 1) as f64;
+                let (lat, mut lon) = place(t, i);
+                if lon > 180.0 {
+                    lon -= 360.0;
+                }
+                (lat, lon)
+            })
+            .collect()
+    };
+    let points = random_points(16, 3000, (30.0, 45.0), (130.0, 145.0));
+    let mut polar = random_points(17, 2000, (75.0, 90.0), (-180.0, 180.0));
+    polar.extend(SPECIAL_POINTS);
+    let zigzag = along(1_000, &|t, i| {
+        (if i % 2 == 0 { 31.0 } else { 44.0 }, 131.0 + 13.0 * t)
+    });
+    let route = along(1_000, &|t, _| {
+        (37.5 + 0.3 * (40.0 * t).sin(), 131.0 + 13.0 * t)
+    });
+    let pole = along(1_000, &|t, _| {
+        (85.0 + 2.0 * (9.0 * t).sin(), 160.0 + 40.0 * t)
+    });
+    let mut wrong = Vec::new();
+    for (name, points, vertices, distance_m) in [
+        ("zigzag", &points, zigzag, 200.0),
+        ("route", &points, route, 30_000.0),
+        ("near the pole", &polar, pole, 100_000.0),
+    ] {
+        let within = points
+            .iter()
+            .filter(|&&p| reference_to_polyline(p, &vertices) <= distance_m)
+            .count();
+        if within < 50 || within * 2 > points.len() {
+            wrong.push(format!("{name}: {within} points within the distance"));
+        }
+        wrong.extend(wrong_geo_modes(points, &vertices, distance_m));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Issue #1596: an arc between two points at 10°N, 170 degrees of longitude
 /// apart, rises to about 63.7°N midway: the points by its top match, though
 /// both ends are far south of them.

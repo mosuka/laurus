@@ -222,6 +222,16 @@ cost of a test grows with the edges across its latitudes rather than with
 all of them; a ring of fewer than 8 edges is scanned edge by edge, which
 costs less there (Issue #1762).
 
+`GeoPolylineQuery` keeps the polyline's edges in a tree of caps of the
+sphere, as PostGIS keeps a geography's, built from the polyline's order
+when the polyline is built: an edge's cap is centered on the middle of its
+arc, consecutive edges are in leaves of 8, and a parent's cap holds its
+children's. `compare` checks the bounds of only the edges of the caps near
+the cell, and `visit` measures a point by branch and bound, the nearer caps
+first, so a polyline of many vertices measures few of them; a polyline of
+up to 32 edges is scanned edge by edge, which costs less there
+(Issue #1783). The matches and distances are those of checking every edge.
+
 ### 3D Geographic Queries
 
 Four additional visitors live in [`laurus::lexical::query::geo3d`](geo3d.md)
