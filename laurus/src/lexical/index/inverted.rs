@@ -285,9 +285,11 @@ impl InvertedIndex {
         // merge whose cleanup did not finish. Gated on an authoritative
         // manifest: a legacy or version-1 index is never swept, so nothing
         // is deleted on the word of a record that was never the authority.
-        // Best-effort by design: failures (read-only storage included) are
-        // ignored, and correctness never depends on the sweep — WAL replay
-        // covers anything a crash left unpublished.
+        // It deletes only after a storage sync makes that manifest durable
+        // (Issue #1812). Best-effort by design: a failed sync or deletion
+        // (read-only storage included) leaves the files for the next open,
+        // and correctness never depends on the sweep — WAL replay covers
+        // anything a crash left unpublished.
         if authoritative {
             Self::sweep_orphans(storage.as_ref(), &segments, &files);
         }
@@ -666,18 +668,18 @@ impl InvertedIndex {
     /// `segment_` or `merged_` followed by ASCII digits only — the two
     /// shapes this index mints — which also covers their `.delmap`s and
     /// per-field `.bkd`s while rejecting foreign names. A stem present in
-    /// `manifest` is live and kept. Deletions are best-effort (`let _`):
-    /// the sweep is an optimization, never a correctness requirement.
+    /// `manifest` is live and kept. Deletions are best-effort: the sweep is
+    /// an optimization, never a correctness requirement.
     ///
-    /// Reclaiming a segment whose `.meta` says `committed: true` is logged
-    /// at `warn`: it usually means a crash in a publication window (the
-    /// manifest wins by design), but it can also mean segments committed
-    /// through a standalone `InvertedIndexWriter` into a directory owned
-    /// by a manifest-bearing index — a documented misuse.
+    /// The files are deleted only after a sync of the storage succeeds
+    /// (Issue #1812): when the sync after the manifest's rename failed, the
+    /// previous manifest may still come back after a crash, and it names
+    /// the segments the new one replaced.
     fn sweep_orphans(storage: &dyn Storage, manifest: &[SegmentInfo], files: &[String]) {
+        let mut orphans = Vec::new();
         for file in files {
             if file == "segments.json.tmp" {
-                let _ = storage.delete_file(file);
+                orphans.push(file.as_str());
                 continue;
             }
             let Some(stem) = file.split('.').next() else {
@@ -700,9 +702,9 @@ impl InvertedIndex {
             // the manifest does not list is an orphan by definition
             // (a crash in a publication window, an unfinished merge
             // cleanup, or a segment written by a standalone writer).
-            log::debug!("sweeping unreferenced segment file {file}");
-            let _ = storage.delete_file(file);
+            orphans.push(file.as_str());
         }
+        manifest_io::delete_after_sync(storage, &orphans, "lexical store");
     }
 
     /// The legacy-migration scan (#1021/#1024): read every pre-manifest

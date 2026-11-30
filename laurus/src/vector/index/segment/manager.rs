@@ -307,7 +307,8 @@ impl SegmentManager {
     /// Loads the `segments.json` manifest when present and sweeps orphaned
     /// segment files (a torn flush can leave a `segment_*` file on storage
     /// that never made it into the manifest — its documents are covered by
-    /// WAL replay, so the file is garbage).
+    /// WAL replay, so the file is garbage). The sweep deletes only after a
+    /// sync of the storage succeeds (Issue #1812).
     ///
     /// `layout` is the one of the index's own kind, which the segments the
     /// manager takes are of. A Flat, HNSW or IVF index can also hold segments
@@ -615,15 +616,35 @@ impl SegmentManager {
     /// that failed leaves its file under the id that the next segment of the
     /// field takes. It stays when the kind of the segment is among the ones
     /// `inferred` from the files.
+    ///
+    /// The files are deleted only after a sync of the storage succeeds
+    /// (Issue #1812): when the sync after the manifest's rename failed, the
+    /// previous manifest may still come back after a crash, and it names
+    /// the segments the new one replaced. A file the sweep leaves keeps its
+    /// id: the next segment id is raised above every segment file listed,
+    /// as the lexical and document stores do, since a new segment's writer
+    /// loads a file it finds under its id.
     fn cleanup_orphans(&self, inferred: &HashSet<String>) {
         let Ok(files) = self.storage.list_files() else {
             return;
         };
+        let above_listed = files
+            .iter()
+            .filter_map(|file| file.split('.').next()?.strip_prefix("segment_"))
+            .filter(|ordinal| !ordinal.is_empty() && ordinal.bytes().all(|b| b.is_ascii_digit()))
+            .filter_map(|ordinal| ordinal.parse::<u64>().ok())
+            .map(|id| id.saturating_add(1))
+            .max();
+        if let Some(above_listed) = above_listed {
+            let mut next = self.next_segment_id.write();
+            *next = (*next).max(above_listed);
+        }
         let segments = self.segments.read();
         let suffixes = ordered_suffixes(&self.layouts);
-        for file in files {
+        let mut orphans: Vec<&str> = Vec::new();
+        for file in &files {
             if file == MANIFEST_TMP_FILE {
-                let _ = self.storage.delete_file(&file);
+                orphans.push(file.as_str());
                 continue;
             }
             // Strip a known suffix (longest first); skip files that are not
@@ -646,9 +667,12 @@ impl SegmentManager {
                     inferred.contains(stem) || kind.is_none_or(|kind| kind == self.kind_of(segment))
                 });
             if !keep {
-                let _ = self.storage.delete_file(&file);
+                orphans.push(file.as_str());
             }
         }
+        // Release the segment list before the sync, which does I/O.
+        drop(segments);
+        manifest_io::delete_after_sync(self.storage.as_ref(), &orphans, "vector segment manager");
     }
 
     /// Add a new segment.

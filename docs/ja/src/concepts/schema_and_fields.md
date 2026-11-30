@@ -695,7 +695,7 @@ lexical の `Reindex` は、各ドキュメントのそのフィールドの保�
 
 `Reindex` は、前回の `commit()` 以降の削除と更新も保ちます。削除したドキュメントは再構築の後も検索に戻りません（[#1527](https://github.com/mosuka/laurus/issues/1527)）。
 
-`Reindex` は、作り直したセグメントを公開した時点で成功します。その後に再構築の手順が失敗しても、フィールド名付きの警告をログに出すだけで、フィールドは作り直したセグメントを使います（[#1436](https://github.com/mosuka/laurus/issues/1436)、[#1538](https://github.com/mosuka/laurus/issues/1538)）。公開した manifest を永続化するストレージの sync も、その手順に含まれます。sync が失敗したときは、crash で前の manifest が戻る場合に備えて、置き換えられたセグメントのファイルを次にインデックスを開くまで残します（[#1542](https://github.com/mosuka/laurus/issues/1542)）。
+`Reindex` は、作り直したセグメントを公開した時点で成功します。その後に再構築の手順が失敗しても、フィールド名付きの警告をログに出すだけで、フィールドは作り直したセグメントを使います（[#1436](https://github.com/mosuka/laurus/issues/1436)、[#1538](https://github.com/mosuka/laurus/issues/1538)）。公開した manifest を永続化するストレージの sync も、その手順に含まれます。sync が失敗したときは、crash で前の manifest が戻る場合に備えて、置き換えられたセグメントのファイルを次にインデックスを開くまで残します（[#1542](https://github.com/mosuka/laurus/issues/1542)）。開くときは、ストレージの sync が成功してからそれらを消します（[#1812](https://github.com/mosuka/laurus/issues/1812)）。
 
 ベクトルフィールドを作り直している間も、検索は動きます。作り直したセグメントがフィールドのセグメントと入れ替わるまで、検索は `Reindex` の前のフィールドを読みます。置き換えられたセグメントのファイルを消すことと、作り直しで落としたドキュメントの削除の印を外すことは、入れ替わった後に行います（[#1543](https://github.com/mosuka/laurus/issues/1543)）。
 

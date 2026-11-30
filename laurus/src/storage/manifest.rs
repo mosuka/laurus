@@ -162,7 +162,9 @@ pub fn save_checksummed(
 /// next open read it. The sync that follows makes the rename durable. When
 /// that sync fails, the new file stays published, but a crash may bring back
 /// the previous one, so a caller must keep whatever the previous file needs
-/// until a later sync succeeds or the next open settles it.
+/// until a later sync succeeds or the next open settles it. The next open
+/// deletes those files only after a sync of the storage succeeds
+/// (Issue #1812).
 ///
 /// # Arguments
 ///
@@ -215,6 +217,50 @@ pub fn save_checksummed_until_published(
              crash may bring back the previous {name}: {e}"
         ))
     }))
+}
+
+/// Delete `files`, which a store found on opening that its manifest does not
+/// name, once a sync of `storage` succeeds (Issue #1812).
+///
+/// A manifest that a store opens may not be durable yet: when the sync
+/// after its rename failed ([`save_checksummed_until_published`]), the store
+/// kept the files of the segments it replaced, which the previous manifest
+/// names, and a crash may still bring that one back. The sync makes the
+/// manifest durable before they are deleted. The first sync of a
+/// [`FileStorage`](crate::storage::file::FileStorage) walks every directory
+/// under its root, so it also covers a rename that a previous process did
+/// not sync.
+///
+/// With nothing to delete, nothing is synced, so an open with nothing to
+/// sweep costs what it did. When the sync fails, nothing is deleted and a
+/// warning names `store`: the files stay for the next open. Each file
+/// deleted is logged at debug, and so is one that cannot be deleted, which
+/// stays for the next open too.
+///
+/// # Arguments
+///
+/// * `storage` - The storage the files are in, which the store's manifest
+///   is in too.
+/// * `files` - The names of the files to delete.
+/// * `store` - The store, for the logs (e.g. `"lexical store"`).
+pub(crate) fn delete_after_sync(storage: &dyn Storage, files: &[&str], store: &str) {
+    if files.is_empty() {
+        return;
+    }
+    if let Err(e) = storage.sync() {
+        log::warn!(
+            "the {store} found {} files that its manifest does not name, but syncing the \
+             storage before deleting them failed, so they stay until the next open: {e}",
+            files.len()
+        );
+        return;
+    }
+    for name in files {
+        match storage.delete_file(name) {
+            Ok(()) => log::debug!("the {store} deleted {name}, which its manifest does not name"),
+            Err(e) => log::debug!("the {store} leaves {name}: {e}"),
+        }
+    }
 }
 
 /// Read a JSON value written by [`save_checksummed_json`].
