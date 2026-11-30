@@ -21,7 +21,9 @@
 //!   place changes no directory entry.
 //!
 //! The first commit also creates `vector/`, `vector/embedding/` and
-//! `documents/`, so it syncs `vector/` once and the root twice more.
+//! `documents/`, so it syncs `vector/` once and the root twice more. It
+//! also publishes the document store's first manifest before its first
+//! segment (Issue #1798), which syncs `documents/` once more.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -86,7 +88,7 @@ async fn a_commit_syncs_each_directory_only_as_often_as_its_order_needs() {
     ]);
     let first = counts(&[
         (".", 3),
-        ("documents", 2),
+        ("documents", 3),
         ("lexical", 3),
         ("vector", 1),
         ("vector/embedding", 3),

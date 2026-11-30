@@ -45,9 +45,11 @@ fn file_storage(root: &Path) -> Arc<dyn Storage> {
 }
 
 /// Opening an engine reads the root (for the WAL), the lexical and vector
-/// stores' directories, and no directory of the document store's.
+/// stores' directories, and the document store's own directory once, for
+/// the files its manifest does not name (Issue #1798), and no directory
+/// under it.
 #[tokio::test]
-async fn opening_an_engine_reads_no_directory_of_the_document_store() {
+async fn opening_an_engine_reads_the_document_store_s_directory_once() {
     // Declared before the engine, so that the engine is dropped first.
     let dir = tempfile::TempDir::new().unwrap();
     let root = dir.path();
@@ -80,8 +82,9 @@ async fn opening_an_engine_reads_no_directory_of_the_document_store() {
         assert!(dirs.contains(&read), "{read:?} was not read: {dirs:?}");
     }
     let read_documents: Vec<_> = dirs.iter().filter(|d| d.starts_with(&documents)).collect();
-    assert!(
-        read_documents.is_empty(),
+    assert_eq!(
+        read_documents,
+        [&documents],
         "read the document store's {read_documents:?}"
     );
 }

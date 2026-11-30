@@ -9521,6 +9521,52 @@ mod tests {
         assert_eq!(titles(&engine, "a").await, ["alpha"], "after reopening");
     }
 
+    /// Issue #1798: an engine's commits merge the document store's
+    /// segments, and every id keeps returning its latest version. A commit
+    /// whose document store fails to publish its merges fails, keeping the
+    /// WAL, so a crash after it loses nothing.
+    #[tokio::test]
+    async fn document_store_merges_keep_every_document() {
+        let storage = FaultStorage::new();
+        let dyn_storage: Arc<dyn Storage> = storage.clone();
+        let engine = boom_engine(storage.clone()).await.unwrap();
+        let mut expected = std::collections::BTreeMap::new();
+        let mut put_and_commit = async |commit: u32| {
+            let id = format!("id{}", commit % 5);
+            let title = format!("t{commit}");
+            engine.put_document(&id, title_doc(&title)).await.unwrap();
+            expected.insert(id, title);
+            engine.commit().await
+        };
+        for commit in 0..30 {
+            put_and_commit(commit).await.unwrap();
+        }
+        let segment_files = || {
+            dyn_storage
+                .list_files_with_prefix("documents/doc_segment_")
+                .unwrap()
+        };
+        assert!(segment_files().len() < 15, "{:?}", segment_files());
+
+        // The 31st commit merges the last 10 commits' segments.
+        storage.fail_create(|name| name == "documents/segments.json.tmp");
+        assert!(put_and_commit(30).await.is_err());
+        assert!(storage.fired() > 0, "the injected failure must fire");
+        storage.disarm();
+        std::mem::forget(engine);
+
+        let engine = boom_engine(storage.clone()).await.unwrap();
+        for (id, title) in &expected {
+            assert_eq!(titles(&engine, id).await, [title.as_str()], "{id}");
+        }
+        engine.commit().await.unwrap();
+        drop(engine);
+        let engine = boom_engine(storage).await.unwrap();
+        for (id, title) in &expected {
+            assert_eq!(titles(&engine, id).await, [title.as_str()], "{id}");
+        }
+    }
+
     /// Issue #1509: whether a commit has anything to do takes both the
     /// progress and the watermark the last commit recorded. A mutation can
     /// count in a commit's progress while the commit keeps its record; the
