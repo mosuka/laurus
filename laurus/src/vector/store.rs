@@ -794,7 +794,10 @@ impl VectorStore {
         // atomic (tmp+rename before manifest registration), and a failed
         // registration leaves the segment manager's list unchanged (Issue
         // #1583), so a retry from the retained writer is sound: it writes
-        // the segment again and registers it once.
+        // the segment again and registers it once. With several vector
+        // fields, the fields whose commit succeeded have sealed their
+        // segments, and the multi-field writer has given them fresh writers
+        // (Issue #1807), so only the fields that failed retry.
         if let Err(e) = flush_result {
             drop(writer_guard);
             *self.searcher_cache.write() = None;

@@ -369,10 +369,12 @@ impl VectorIndex for MultiFieldVectorIndex {
     fn writer(&self) -> Result<Box<dyn VectorIndexWriter>> {
         let fields = self.fields.read();
         let mut writers = BTreeMap::new();
+        let mut indexes = BTreeMap::new();
         for (name, entry) in fields.iter() {
             writers.insert(name.clone(), entry.index.writer()?);
+            indexes.insert(name.clone(), entry.index.clone());
         }
-        Ok(Box::new(MultiFieldWriter::new(writers)))
+        Ok(Box::new(MultiFieldWriter::new(writers, indexes)))
     }
 
     fn storage(&self) -> &Arc<dyn Storage> {
@@ -716,27 +718,32 @@ impl VectorIndex for MultiFieldVectorIndex {
 /// are never buffered into the same `doc_id`-keyed structure as another
 /// field's vectors.
 ///
-/// No cross-field "poisoning" on a partial [`Self::commit`] failure: each
-/// field's own writer (e.g. a segmented backend's writer) already refuses to
-/// re-seal itself once sealed, so mutating and retrying after a failure is
-/// exactly as safe here as it is for a single-field writer -- a field that
-/// failed to seal still holds its unsealed buffer and simply retries; a
-/// field that DID seal is untouched by further mutation unless the caller
-/// explicitly adds to it again, in which case ITS OWN next `commit()`
-/// surfaces that as an error. Adding an extra poison flag on top would only
-/// block the ordinary "commit failed, keep buffering, retry later"
-/// workflow that callers (e.g. `VectorStore::commit`'s writer retention on
-/// failure) already rely on.
+/// No cross-field "poisoning" on a partial [`Self::commit`] failure: the
+/// ordinary "commit failed, keep buffering, retry later" workflow that
+/// callers (e.g. `VectorStore::commit`'s writer retention on failure) rely
+/// on keeps working. A field that failed still holds its buffered changes
+/// and retries them in the next commit. A field that committed gets a fresh
+/// writer from its index (Issue #1807): its own writer may have sealed a
+/// segment, and a sealed writer refuses any later change, so the next put
+/// would otherwise make every later commit fail at that field.
 #[derive(Debug)]
 struct MultiFieldWriter {
     writers: BTreeMap<String, Box<dyn VectorIndexWriter>>,
+    /// Each field's index, which gives the field a fresh writer after a
+    /// commit that failed for another field. A field with no index here
+    /// keeps its writer.
+    indexes: BTreeMap<String, Arc<dyn VectorIndex>>,
     closed: bool,
 }
 
 impl MultiFieldWriter {
-    fn new(writers: BTreeMap<String, Box<dyn VectorIndexWriter>>) -> Self {
+    fn new(
+        writers: BTreeMap<String, Box<dyn VectorIndexWriter>>,
+        indexes: BTreeMap<String, Arc<dyn VectorIndex>>,
+    ) -> Self {
         Self {
             writers,
+            indexes,
             closed: false,
         }
     }
@@ -904,17 +911,42 @@ impl VectorIndexWriter for MultiFieldWriter {
         // transient failure on field A's storage does not leave field B's
         // otherwise-successful commit silently undone by an early return.
         let mut first_err = None;
-        for w in self.writers.values_mut() {
-            if let Err(e) = w.commit()
-                && first_err.is_none()
-            {
-                first_err = Some(e);
+        let mut committed = Vec::new();
+        for (name, w) in self.writers.iter_mut() {
+            match w.commit() {
+                Ok(()) => committed.push(name.clone()),
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
             }
         }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
+        let Some(err) = first_err else {
+            return Ok(());
+        };
+        // The store keeps this writer to retry the fields that failed
+        // (Issue #1807). A field that committed may have sealed its segment,
+        // and a sealed writer refuses any later change, so the next put
+        // would make every later commit fail at that field. Give each such
+        // field a fresh writer, which starts from what the field committed.
+        for name in committed {
+            let Some(index) = self.indexes.get(&name) else {
+                continue;
+            };
+            match index.writer() {
+                Ok(fresh) => {
+                    self.writers.insert(name, fresh);
+                }
+                Err(e) => log::warn!(
+                    "vector field '{name}' committed while another field's commit failed, \
+                     but a fresh writer for it could not be made, so it keeps its writer; \
+                     once a later change reaches the field, commits fail at it until the \
+                     index is reopened: {e}"
+                ),
+            }
         }
+        Err(err)
     }
 
     async fn add_value(
@@ -1564,7 +1596,9 @@ mod tests {
             }),
         );
 
-        let mut writer = MultiFieldWriter::new(writers);
+        // No indexes, so the field that committed keeps its writer, and the
+        // retry below counts its commits.
+        let mut writer = MultiFieldWriter::new(writers, BTreeMap::new());
         let err = writer.commit().unwrap_err();
         assert!(format!("{err:?}").contains("simulated commit failure"));
 
@@ -1610,7 +1644,7 @@ mod tests {
             .unwrap();
             writers.insert(name.to_string(), Box::new(writer));
         }
-        MultiFieldWriter::new(writers)
+        MultiFieldWriter::new(writers, BTreeMap::new())
     }
 
     fn v(x: f32) -> Vector {

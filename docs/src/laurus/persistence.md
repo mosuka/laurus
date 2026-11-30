@@ -435,6 +435,13 @@ monolithic (non-segmented) vector index keeps its checkpoint at `0`, which
 replays the full retained WAL into the vector store on every recovery — correct
 and idempotent, just not optimized.
 
+With several vector fields, the vector commit commits every field, even after
+one fails. A field that commits writes its changes (a segmented field seals them
+as a new segment), but when another field fails, no field publishes its
+checkpoint, so recovery replays those records into it again and the newer copy
+wins. The next commit retries the fields that failed, and the other fields
+commit their later changes from a fresh writer (Issue #1807).
+
 Sequence numbers continue across opens. A commit empties the WAL, so before
 reading it `build()` raises the WAL's sequence counter above the highest
 checkpoint any store persisted: the lexical one and every vector field's. A
