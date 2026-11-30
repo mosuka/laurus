@@ -122,8 +122,9 @@ async fn a_commit_syncs_each_directory_only_as_often_as_its_order_needs() {
     }
 
     // A commit that replaces a document deletes its committed copy and
-    // adds the new one. Each store saves its `segments.json` once, so it
-    // syncs each directory as often as an adding commit does:
+    // adds the new one. Each store saves its `segments.json` once, so
+    // lexical and vector sync their directories as often as an adding
+    // commit does, and the document store once more:
     //
     // - `lexical/` 3 times: before the manifest (the new segment file and
     //   the `.delmap`), after it, and after `metadata.json`. The manifest
@@ -134,9 +135,16 @@ async fn a_commit_syncs_each_directory_only_as_often_as_its_order_needs() {
     //   and publishes the checkpoint (Issue #1810); a second save used to
     //   publish the checkpoint after the `.delmap`, which took a 3rd and a
     //   4th.
+    // - `documents/` 3 times: before the manifest (the new segment file),
+    //   after it, and before `commit_generation.json`. The commit drops the
+    //   replaced copy (Issue #1798): the copy was the only document of its
+    //   segment, which the commit rewrites alone and leaves out of the
+    //   list, deleting the segment's file after the manifest. That changes
+    //   `documents/` again, which the sync before `commit_generation.json`
+    //   syncs.
     let replacing = counts(&[
         (".", 1),
-        ("documents", 2),
+        ("documents", 3),
         ("lexical", 3),
         ("vector/embedding", 2),
     ]);

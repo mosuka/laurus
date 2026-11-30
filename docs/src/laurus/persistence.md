@@ -328,10 +328,34 @@ within a factor of 8 of each other, a run of any sizes once the store has more
 than 100 segments, the cheapest run first, and no merge writes a segment over
 5 GiB. One commit merges at most 1,000 segments, so a store that an older build
 left with 30,000 one-document segments is back within 100 segments in 34
-commits. A merge keeps every document: each document id returns the same
-document before and after it, including an id that more than one commit stored
-(a WAL replay stores a document again). The
-merge reads its segments and writes its result without the lock that reads and
+commits. A merge keeps every live document: each such document id returns the
+same document before and after it, including an id that more than one commit
+stored (a WAL replay stores a document again).
+
+Merges drop the documents that are deleted or replaced. Lexical decides which
+documents are live, since every stored document enters it through `_id`: a
+document no lexical segment holds live is dead. A commit takes lexical's
+liveness right after committing lexical, and drops a dead document only once no
+search or `get_documents` started afterwards can obtain its id. So it uses the
+liveness only after every mutation it may show has finished, as of the
+watermark read before the vector commit, which drops the vector searchers built
+before; and it drops only documents whose puts had finished when the commit
+began, since a put stores its document before lexical holds it. A segment's
+size counts only the share of its documents estimated live, as Lucene's
+`LogMergePolicy` does by default, so a mostly dead segment merges with smaller
+ones, and a segment at least half of whose documents are dead is rewritten
+alone. A merge keeps the doc id range of its inputs even when it drops every
+document, and an empty result stays in the list while no other segment reaches
+its largest doc id, so a reopened store never numbers new documents from below
+one it gave. A search or `get_documents` that obtained a document's id before a
+merge dropped the document still reads it: it holds a pin, which keeps the
+segments merges remove readable, and their files on storage, until the read
+ends. A document a WAL replay stores again after a merge dropped it is
+unreachable, as lexical and vector hold it deleted, and a later merge drops it
+again. `UnifiedDocumentStore::commit` and `DocumentLog::commit_documents`, used
+without an engine, keep every document.
+
+The merge reads its segments and writes its result without the lock that reads and
 writes take, and the commit publishes it in the same manifest write as its own
 segment; the merged segments' files are deleted after that. A merge whose
 segment turns out to be corrupted, or whose result cannot be written, is
@@ -358,8 +382,10 @@ The commit ladder is:
    write the vector segment and deletion bitmaps, publish the checkpoint, then
    `sync()`.
 4. **`commit_documents()`** — write the document store segment, merge document
-   store segments (see above), and publish both in the document store's
-   manifest, then `sync()`.
+   store segments, dropping the documents lexical holds dead (see above), and
+   publish both in the document store's manifest, then `sync()`. The liveness
+   it drops with is taken after step 2, and trusted only as of the watermark
+   read before step 3.
 5. **`truncate_retaining_after(watermark)`** — discard every WAL record this
    commit covered; **retain** every record above the watermark, which includes
    every record whose mutation had not finished applying to both stores when

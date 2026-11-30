@@ -9,10 +9,21 @@
 //! when their file sizes are within a factor of 8, and a run of any sizes
 //! once there are more than 100 segments; the cheapest run goes first, and
 //! no merge writes a segment over 5 GiB.
+//!
+//! The engine's commits also tell the merges which documents are deleted or
+//! replaced, and the merges drop them. A segment's size then counts only the
+//! share of its documents estimated live, as Lucene's `LogMergePolicy` does
+//! by default, and a segment at least half of whose documents are dead is
+//! rewritten alone. A merge never lowers the largest doc id the segments
+//! cover, from which an opened store numbers new documents. A read that took
+//! its doc ids from another store before a merge dropped their documents
+//! still finds them: it holds a pin, which keeps the segments merges remove
+//! readable, and their files on storage, until it drops.
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use lru::LruCache;
@@ -64,6 +75,13 @@ const MERGE_TIER_RATIO: u64 = 8;
 /// a run of any sizes is taken while the store has more than
 /// [`max_segments`](Self::max_segments). The cheapest run (the smallest
 /// total size) goes first.
+///
+/// When the merges drop dead documents, a segment's size is its file size
+/// scaled by the share of its documents estimated live, as Lucene's
+/// `LogMergePolicy` does by default (`calibrateSizeByDeletes`), so a segment
+/// that is mostly dead merges with smaller ones. A segment at least half of
+/// whose documents are dead can also be rewritten alone, as Lucene's
+/// `TieredMergePolicy` may merge a single segment to reclaim deletes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MergePolicy {
     /// How many adjacent segments one merge takes.
@@ -91,27 +109,32 @@ impl MergePolicy {
     /// The runs of segments one commit merges, as ranges of positions in
     /// the store's list, in ascending order and not overlapping.
     ///
-    /// Each run has `merge_factor` segments (at least 2), a total size of
-    /// at most `max_merged_bytes`, and, while the count is within
-    /// `max_segments`, sizes within [`MERGE_TIER_RATIO`] of each other.
-    /// Runs are taken cheapest first, the earliest on a tie, until none
-    /// qualifies or the next would take the commit past
+    /// A run has `merge_factor` segments (at least 2), a total size of at
+    /// most `max_merged_bytes`, and, while the count is within
+    /// `max_segments`, sizes within [`MERGE_TIER_RATIO`] of each other. A
+    /// segment `alone` allows is also a run on its own, within
+    /// `max_merged_bytes`. Runs are taken cheapest first, the earliest on a
+    /// tie and a run of `merge_factor` before one of one segment, until
+    /// none qualifies or the next would take the commit past
     /// `max_inputs_per_commit` segments. The count each run leaves is what
     /// decides whether the next must be of similar sizes.
     ///
     /// # Arguments
     ///
-    /// * `sizes` - The file size of each segment, in list order.
+    /// * `sizes` - The size of each segment, in list order.
     /// * `blocked` - For each segment, whether it must not be merged.
     /// * `failed` - Runs not to take again.
+    /// * `alone` - For each segment, whether it may be rewritten alone.
     pub(crate) fn select(
         &self,
         sizes: &[u64],
         blocked: &[bool],
         failed: &HashSet<Range<usize>>,
+        alone: &[bool],
     ) -> Vec<Range<usize>> {
         let width = self.merge_factor.max(2);
         let n = sizes.len();
+        let cap = u128::from(self.max_merged_bytes);
         // u128, so that the sum of any run is exact.
         let mut prefix = Vec::with_capacity(n + 1);
         prefix.push(0u128);
@@ -122,37 +145,126 @@ impl MergePolicy {
         let mut count = n;
         let mut inputs = 0;
         let mut runs = Vec::new();
-        while inputs + width <= self.max_inputs_per_commit {
+        loop {
             let any_sizes = count > self.max_segments;
-            let mut best: Option<(u128, usize)> = None;
-            // How many segments up to `end` are free to take.
-            let mut free = 0;
-            for end in 0..n {
-                free = if taken[end] { 0 } else { free + 1 };
-                if free < width {
-                    continue;
+            // The cheapest run so far: its total size and its positions.
+            let mut best: Option<(u128, Range<usize>)> = None;
+            if inputs + width <= self.max_inputs_per_commit {
+                // How many segments up to `end` are free to take.
+                let mut free = 0;
+                for end in 0..n {
+                    free = if taken[end] { 0 } else { free + 1 };
+                    if free < width {
+                        continue;
+                    }
+                    let start = end + 1 - width;
+                    let total = prefix[end + 1] - prefix[start];
+                    if total > cap
+                        || best
+                            .as_ref()
+                            .is_some_and(|(cheapest, _)| *cheapest <= total)
+                        || (!any_sizes && !similar_sizes(&sizes[start..=end]))
+                        || failed.contains(&(start..end + 1))
+                    {
+                        continue;
+                    }
+                    best = Some((total, start..end + 1));
                 }
-                let start = end + 1 - width;
-                let total = prefix[end + 1] - prefix[start];
-                if total > u128::from(self.max_merged_bytes)
-                    || best.is_some_and(|(cheapest, _)| cheapest <= total)
-                    || (!any_sizes && !similar_sizes(&sizes[start..=end]))
-                    || failed.contains(&(start..end + 1))
-                {
-                    continue;
-                }
-                best = Some((total, start));
             }
-            let Some((_, start)) = best else {
+            if inputs < self.max_inputs_per_commit {
+                for position in 0..n {
+                    let total = u128::from(sizes[position]);
+                    if !alone[position]
+                        || taken[position]
+                        || total > cap
+                        || best
+                            .as_ref()
+                            .is_some_and(|(cheapest, _)| *cheapest <= total)
+                        || failed.contains(&(position..position + 1))
+                    {
+                        continue;
+                    }
+                    best = Some((total, position..position + 1));
+                }
+            }
+            let Some((_, run)) = best else {
                 break;
             };
-            taken[start..start + width].fill(true);
-            runs.push(start..start + width);
-            count -= width - 1;
-            inputs += width;
+            taken[run.clone()].fill(true);
+            count -= run.len() - 1;
+            inputs += run.len();
+            runs.push(run);
         }
         runs.sort_by_key(|run| run.start);
         runs
+    }
+}
+
+/// `size` scaled by `kept / count`: the size of a segment of `count`
+/// documents counting only the `kept` estimated live.
+fn pro_rated(size: u64, kept: u64, count: u64) -> u64 {
+    if count == 0 || size == u64::MAX {
+        return size;
+    }
+    // At most `size`, since `kept` is at most `count`.
+    (u128::from(size) * u128::from(kept.min(count)) / u128::from(count)) as u64
+}
+
+/// Which doc ids may still be live, for a merge to drop the others (Issue
+/// #1798). The engine gives the document store its lexical index's, which
+/// every stored document enters through `_id`.
+pub(crate) trait DocLiveness: Send + Sync + std::fmt::Debug {
+    /// Whether `doc_id` may still be live: `false` only when no segment of
+    /// the index holds it live.
+    fn may_be_live(&self, doc_id: u64) -> bool;
+
+    /// An upper bound on how many ids of `[start, end]`
+    /// [`may_be_live`](Self::may_be_live) accepts.
+    fn live_upper_bound(&self, start: u64, end: u64) -> u64;
+}
+
+/// What a commit's merges drop (Issue #1798): the documents whose doc id is
+/// at most `droppable_through` and that `liveness` says are not live.
+///
+/// The bound leaves out the documents a racing commit may have written to
+/// the document store before lexical held them: lexical's liveness says
+/// nothing about those.
+#[derive(Debug, Clone)]
+pub(crate) struct DropRule {
+    liveness: Arc<dyn DocLiveness>,
+    droppable_through: u64,
+}
+
+impl DropRule {
+    /// A rule dropping what `liveness` says is dead, at or below
+    /// `droppable_through`.
+    pub(crate) fn new(liveness: Arc<dyn DocLiveness>, droppable_through: u64) -> Self {
+        Self {
+            liveness,
+            droppable_through,
+        }
+    }
+
+    /// Whether a merge drops the document of `doc_id`.
+    fn drops(&self, doc_id: u64) -> bool {
+        doc_id <= self.droppable_through && !self.liveness.may_be_live(doc_id)
+    }
+
+    /// How many of `segment`'s documents a merge keeps, at most: the ids of
+    /// its range that may be live, and every id above `droppable_through`.
+    /// So a merge drops at least `doc_count` minus this.
+    fn kept_estimate(&self, segment: &DocumentSegment) -> u64 {
+        let count = segment.doc_count as u64;
+        if segment.start_doc_id > self.droppable_through {
+            return count;
+        }
+        let checked_end = segment.end_doc_id.min(self.droppable_through);
+        let unchecked = segment.end_doc_id - checked_end;
+        count.min(
+            self.liveness
+                .live_upper_bound(segment.start_doc_id, checked_end)
+                .saturating_add(unchecked),
+        )
     }
 }
 
@@ -419,9 +531,10 @@ impl MergeInput {
 /// The inputs are read as sorted streams, one entry of each at a time, so
 /// memory grows with their number and not their size. For a doc id in
 /// several inputs, the copy of the last of them is kept, which is the copy a
-/// read returns. Each entry's bytes are copied without decoding. The result
-/// covers the inputs' doc id range, from the smallest to the largest, so the
-/// next doc id the store derives from it does not change.
+/// read returns, unless `drop` drops the doc id. Each entry's bytes are
+/// copied without decoding. The result covers the inputs' doc id range, from
+/// the smallest to the largest, even when it holds fewer documents or none,
+/// so the next doc id the store derives from it does not change.
 ///
 /// The result is synced and read back in full before it is returned, which
 /// verifies its footer and builds its offset index. Every input is checked
@@ -432,6 +545,7 @@ fn merge_run(
     storage: &Arc<dyn Storage>,
     inputs: &[DocumentSegment],
     id: u32,
+    drop: Option<&DropRule>,
 ) -> std::result::Result<CompletedMerge, MergeFailure> {
     let mut segment = DocumentSegment {
         id,
@@ -440,7 +554,7 @@ fn merge_run(
         doc_count: 0,
     };
     let name = segment.file_name();
-    let merged = match write_merged(storage.as_ref(), inputs, &name) {
+    let merged = match write_merged(storage.as_ref(), inputs, &name, drop) {
         Ok(doc_count) => {
             segment.doc_count = doc_count;
             DocumentSegmentReader::with_index(storage.clone(), segment)
@@ -462,12 +576,13 @@ fn merge_run(
     }
 }
 
-/// Writes the merge of `inputs` to `name`, and returns how many documents
-/// it holds.
+/// Writes the merge of `inputs` to `name`, without the documents `drop`
+/// drops, and returns how many documents it holds.
 fn write_merged(
     storage: &dyn Storage,
     inputs: &[DocumentSegment],
     name: &str,
+    drop: Option<&DropRule>,
 ) -> std::result::Result<usize, MergeFailure> {
     let mut readers = inputs
         .iter()
@@ -494,12 +609,15 @@ fn write_merged(
         holders.extend(
             (0..readers.len()).filter(|&k| readers[k].head.as_ref().map(|h| h.0) == Some(doc_id)),
         );
-        // The last input in the list holding the doc id wins.
+        // The last input in the list holding the doc id wins. Every holder
+        // advances past it, also when it is dropped.
         let winner = holders[holders.len() - 1];
         let (_, json) = readers[winner].head.take().expect("a holder has a head");
-        output(writer.write_u64(doc_id))?;
-        output(writer.write_bytes(&json))?;
-        doc_count += 1;
+        if !drop.is_some_and(|rule| rule.drops(doc_id)) {
+            output(writer.write_u64(doc_id))?;
+            output(writer.write_bytes(&json))?;
+            doc_count += 1;
+        }
         for &k in &holders {
             let segment = readers[k].segment.id;
             readers[k]
@@ -811,8 +929,10 @@ struct StoreManifest {
 ///
 /// A commit also merges adjacent runs of segments, each into one segment
 /// in its place (Issue #1798, see the [module docs](self)), and publishes
-/// them in the same manifest as its own segment. A merge keeps every
-/// document, so every doc id returns the same document before and after it.
+/// them in the same manifest as its own segment. A merge of this type's
+/// [`commit`](Self::commit) keeps every document, so every doc id returns
+/// the same document before and after it; the engine's commits also drop
+/// the documents that are deleted or replaced.
 #[derive(Debug)]
 pub struct UnifiedDocumentStore {
     storage: Arc<dyn Storage>,
@@ -822,7 +942,7 @@ pub struct UnifiedDocumentStore {
     next_doc_id: u64,
     /// One reader per entry of `segments`, in the same order. Each builds
     /// its offset index on its first read and keeps it for later lookups.
-    readers: Vec<DocumentSegmentReader>,
+    readers: Vec<Arc<SegmentHandle>>,
     /// LRU cache for recently accessed documents, avoiding repeated I/O
     /// for hot documents.  Wrapped in `parking_lot::Mutex` so that
     /// [`get_document`](Self::get_document) can remain `&self`.
@@ -838,10 +958,13 @@ pub struct UnifiedDocumentStore {
     /// What merges learned, shared with the commits that run them; its
     /// lock lets one merge run at a time.
     merges: Arc<parking_lot::Mutex<MergeState>>,
-    /// Files of merged segments no longer in the manifest, which a crash
-    /// may bring back: the sync after the manifest's rename failed. They are
-    /// deleted after the next publication whose sync succeeds.
-    doomed: Vec<String>,
+    /// Merged segments no longer in the manifest, which a crash may bring
+    /// back: the sync after the manifest's rename failed. They are retired
+    /// by the next publication whose sync succeeds.
+    doomed: Vec<Arc<SegmentHandle>>,
+    /// The interval from which no publication has removed a segment yet,
+    /// which a [`DocumentPin`] taken now holds.
+    current: Arc<Retirement>,
 }
 
 /// What merges learned (Issue #1798), kept from one commit to the next.
@@ -872,6 +995,11 @@ impl MergeSnapshot {
     /// Chooses the runs this commit merges and merges them, without the
     /// store's lock.
     ///
+    /// With `drop`, the merges drop the documents it drops, each segment's
+    /// size counts only the share of its documents it may keep, and a
+    /// segment of which it drops at least half may be rewritten alone (see
+    /// [`MergePolicy`]). Without it, every document is kept.
+    ///
     /// A merge that fails is logged and left out; the commit goes on, as
     /// a lexical merge's failure does (Issue #1500). A segment that failed
     /// to be read, and a run that failed to be written, are not tried
@@ -882,13 +1010,16 @@ impl MergeSnapshot {
     /// * `state` - The merge state, locked by the caller.
     /// * `reserve` - Reserves the given number of consecutive segment IDs
     ///   and returns the first.
+    /// * `drop` - What the merges drop, if anything.
     pub(crate) fn run(
         &self,
         state: &mut MergeState,
         reserve: impl FnOnce(u32) -> u32,
+        drop: Option<&DropRule>,
     ) -> Vec<CompletedMerge> {
         let segments = &self.segments;
-        if segments.len() < self.policy.merge_factor.max(2) {
+        // A store of one segment can still rewrite it alone.
+        if segments.len() < self.policy.merge_factor.max(2) && drop.is_none() {
             return Vec::new();
         }
         let positions: HashMap<u32, usize> = segments
@@ -906,9 +1037,10 @@ impl MergeSnapshot {
             }
             found.is_some()
         });
-        let sizes: Vec<u64> = segments
-            .iter()
-            .map(|segment| match state.sizes.get(&segment.id) {
+        let mut sizes = Vec::with_capacity(segments.len());
+        let mut alone = vec![false; segments.len()];
+        for (position, segment) in segments.iter().enumerate() {
+            let size = match state.sizes.get(&segment.id) {
                 Some(&size) => size,
                 // A size that cannot be read keeps the segment out of
                 // merges, without being remembered.
@@ -916,14 +1048,26 @@ impl MergeSnapshot {
                     Ok(size) => *state.sizes.entry(segment.id).or_insert(size),
                     Err(_) => u64::MAX,
                 },
-            })
-            .collect();
+            };
+            let count = segment.doc_count as u64;
+            match drop {
+                Some(rule) if count > 0 => {
+                    let kept = rule.kept_estimate(segment);
+                    // Rewritten alone, it drops at least as many documents
+                    // as it keeps, so no segment is rewritten again and
+                    // again.
+                    alone[position] = (count - kept) * 2 >= count;
+                    sizes.push(pro_rated(size, kept, count));
+                }
+                _ => sizes.push(size),
+            }
+        }
         let blocked: Vec<bool> = segments
             .iter()
             .map(|segment| state.unmergeable.contains(&segment.id))
             .collect();
 
-        let runs = self.policy.select(&sizes, &blocked, &failed);
+        let runs = self.policy.select(&sizes, &blocked, &failed, &alone);
         if runs.is_empty() {
             return Vec::new();
         }
@@ -931,7 +1075,7 @@ impl MergeSnapshot {
         let mut merges = Vec::with_capacity(runs.len());
         for (offset, run) in runs.into_iter().enumerate() {
             let inputs = &segments[run];
-            match merge_run(&self.storage, inputs, first_id + offset as u32) {
+            match merge_run(&self.storage, inputs, first_id + offset as u32, drop) {
                 Ok(merge) => merges.push(merge),
                 Err(MergeFailure::Input { segment, error }) => {
                     log::warn!(
@@ -977,25 +1121,150 @@ fn run_position(
 pub(crate) struct Published {
     storage: Arc<dyn Storage>,
     result: Result<()>,
-    /// Files no manifest names any more, or that none was ever going to.
+    /// Files no reader ever read: results that no manifest names.
     delete: Vec<String>,
+    /// The store's references to the segments the publication retired,
+    /// whose files are deleted once no pin holds them.
+    release: Vec<Arc<SegmentHandle>>,
+    /// The interval the publication closed, which only pins hold from now
+    /// on.
+    closed: Option<Arc<Retirement>>,
 }
 
 impl Published {
     /// Deletes the files the publication left behind, and returns the
     /// commit's result.
     ///
-    /// A file that cannot be deleted is logged and left to the next open,
-    /// which deletes the segment files its manifest does not name.
+    /// A retired segment's file is deleted here unless a pin still holds
+    /// it, in which case it is deleted when the last such pin drops. A file
+    /// that cannot be deleted is logged and left to the next open, which
+    /// deletes the segment files its manifest does not name.
     pub(crate) fn finish(self) -> Result<()> {
-        for name in &self.delete {
-            if let Err(error) = self.storage.delete_file(name) {
+        let Published {
+            storage,
+            result,
+            delete,
+            release,
+            closed,
+        } = self;
+        drop(closed);
+        drop(release);
+        for name in &delete {
+            if let Err(error) = storage.delete_file(name) {
                 log::warn!(
                     "deleting document segment {name} failed; the next open deletes it: {error}"
                 );
             }
         }
-        self.result
+        result
+    }
+}
+
+/// A segment's reader, shared by the store's list and by the pins that can
+/// still read the segment after a publication removed it (Issue #1798).
+///
+/// A publication whose sync succeeded retires the segments it removed;
+/// once retired, the handle deletes the segment's file when its last
+/// reference drops, as a lexical segment's lease does (Issue #1680).
+#[derive(Debug)]
+struct SegmentHandle {
+    reader: DocumentSegmentReader,
+    retired: AtomicBool,
+}
+
+impl SegmentHandle {
+    /// A handle to `reader`'s segment, not retired.
+    fn new(reader: DocumentSegmentReader) -> Arc<Self> {
+        Arc::new(Self {
+            reader,
+            retired: AtomicBool::new(false),
+        })
+    }
+
+    /// Delete the segment's file when the last reference drops.
+    fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for SegmentHandle {
+    fn drop(&mut self) {
+        if !*self.retired.get_mut() {
+            return;
+        }
+        let name = self.reader.segment.file_name();
+        if let Err(error) = self.reader.storage.delete_file(&name) {
+            log::warn!(
+                "deleting document segment {name} failed; the next open deletes it: {error}"
+            );
+        }
+    }
+}
+
+/// The segments one publication removed from the store's list, and the
+/// interval after it (Issue #1798).
+///
+/// The store holds the current interval, from which no publication has
+/// removed anything yet. A [`DocumentPin`] holds the interval that was
+/// current when it was taken, and through `next` reaches every segment
+/// removed since.
+#[derive(Debug, Default)]
+struct Retirement {
+    /// What the publication that closed this interval removed.
+    removed: OnceLock<Vec<Arc<SegmentHandle>>>,
+    /// The interval the publication opened.
+    next: OnceLock<Arc<Retirement>>,
+}
+
+impl Drop for Retirement {
+    fn drop(&mut self) {
+        // Unlink the chain one interval at a time, rather than letting each
+        // interval drop the next, which would recurse once per interval.
+        let mut next = self.next.take();
+        while let Some(interval) = next {
+            next = match Arc::try_unwrap(interval) {
+                Ok(mut interval) => interval.next.take(),
+                // A pin or the store still holds the rest of the chain.
+                Err(_) => None,
+            };
+        }
+    }
+}
+
+/// What a read that takes its doc ids from another store can still find in
+/// the document store (Issue #1798).
+///
+/// The engine takes a pin before it obtains any doc id from lexical or
+/// vector, and holds it until it has read their documents. Every segment a
+/// publication removes from the list in the meantime stays readable through
+/// the pin, and its file stays on storage until the pin drops. So a document
+/// a merge drops after the read could obtain its id is still found.
+#[derive(Debug, Clone)]
+pub(crate) struct DocumentPin(Arc<Retirement>);
+
+impl DocumentPin {
+    /// The documents of `doc_ids` held by the segments removed from the
+    /// list since the pin was taken.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LaurusError`] on storage I/O or deserialization failure, or
+    /// if a segment holding a requested document is corrupted.
+    pub(crate) fn get_documents_batch(
+        &self,
+        doc_ids: &HashSet<u64>,
+    ) -> Result<HashMap<u64, Document>> {
+        let mut found = HashMap::new();
+        let mut interval = Some(&self.0);
+        // Removed in that order, so a later segment's copy wins, as in the
+        // list.
+        while let Some(current) = interval {
+            for handle in current.removed.get().into_iter().flatten() {
+                found.extend(handle.reader.get_documents_batch(doc_ids)?);
+            }
+            interval = current.next.get();
+        }
+        Ok(found)
     }
 }
 
@@ -1027,6 +1296,7 @@ impl UnifiedDocumentStore {
             merge_policy: MergePolicy::default(),
             merges: Arc::default(),
             doomed: Vec::new(),
+            current: Arc::default(),
         }
     }
 
@@ -1127,7 +1397,9 @@ impl UnifiedDocumentStore {
         let readers = manifest
             .segments
             .iter()
-            .map(|segment| DocumentSegmentReader::new(storage.clone(), segment.clone()))
+            .map(|segment| {
+                SegmentHandle::new(DocumentSegmentReader::new(storage.clone(), segment.clone()))
+            })
             .collect();
 
         // SAFETY: DEFAULT_DOC_CACHE_CAPACITY is a compile-time constant > 0.
@@ -1144,6 +1416,7 @@ impl UnifiedDocumentStore {
             merge_policy: MergePolicy::default(),
             merges: Arc::default(),
             doomed: Vec::new(),
+            current: Arc::default(),
         })
     }
 
@@ -1182,14 +1455,36 @@ impl UnifiedDocumentStore {
     /// previous one, so the files of the merged segments are kept until a
     /// later commit's sync succeeds.
     pub fn commit(&mut self) -> Result<()> {
+        self.commit_with(None)
+    }
+
+    /// [`commit`](Self::commit), with merges that drop what `drop` drops
+    /// (Issue #1798).
+    pub(crate) fn commit_with(&mut self, drop: Option<&DropRule>) -> Result<()> {
         let state = self.merge_state();
         let merges = match state.try_lock() {
-            Some(mut state) => self
-                .merge_snapshot()
-                .run(&mut state, |count| self.reserve_segment_ids(count)),
+            Some(mut state) => {
+                self.merge_snapshot()
+                    .run(&mut state, |count| self.reserve_segment_ids(count), drop)
+            }
             None => Vec::new(),
         };
         self.publish(merges).finish()
+    }
+
+    /// A pin for a read that takes its doc ids from another store (Issue
+    /// #1798): see [`DocumentPin`].
+    pub(crate) fn pin(&self) -> DocumentPin {
+        DocumentPin(Arc::clone(&self.current))
+    }
+
+    /// Whether a committed segment holds `doc_id`, read past the document
+    /// cache, which can still hold a document a merge dropped.
+    #[cfg(test)]
+    pub(crate) fn segments_hold(&self, doc_id: u64) -> bool {
+        self.readers
+            .iter()
+            .any(|handle| handle.reader.get_document(doc_id).unwrap().is_some())
     }
 
     /// The state merges keep from one commit to the next (Issue #1798). Its
@@ -1230,8 +1525,12 @@ impl UnifiedDocumentStore {
     /// segments it merged (Issue #1798).
     ///
     /// The list in memory changes only once the manifest is published. A
-    /// merge whose run is no longer in the list is left out. The deletions
-    /// the publication calls for, of the merged segments and of results not
+    /// merge whose run is no longer in the list is left out, and so is a
+    /// merge that kept no document, unless no other segment of the list
+    /// reaches its largest doc id: the next doc id an opened store derives
+    /// from the list never goes down. The segments the publication removes
+    /// stay readable through the pins taken before it ([`DocumentPin`]).
+    /// The deletions it calls for, of the merged segments and of results not
     /// published, are left to [`Published::finish`], after the store's lock
     /// is released.
     pub(crate) fn publish(&mut self, merges: Vec<CompletedMerge>) -> Published {
@@ -1255,6 +1554,8 @@ impl UnifiedDocumentStore {
                     storage,
                     result: Err(error),
                     delete: result_names(&merges),
+                    release: Vec::new(),
+                    closed: None,
                 };
             }
         }
@@ -1286,14 +1587,44 @@ impl UnifiedDocumentStore {
             disjoint
         });
 
+        // The list with each merge in place of its run, and where each merge
+        // is in it.
         let mut segments = Vec::with_capacity(self.segments.len());
+        let mut at = Vec::with_capacity(placed.len());
         let mut next = 0;
         for (start, merge) in &placed {
             segments.extend_from_slice(&self.segments[next..*start]);
+            at.push(segments.len());
             segments.push(merge.reader.segment.clone());
             next = start + merge.inputs.len();
         }
         segments.extend_from_slice(&self.segments[next..]);
+
+        // A merge that kept no document goes when another segment reaches
+        // its largest doc id, so of several, one stays.
+        let mut left_out = vec![false; placed.len()];
+        let mut gone = HashSet::new();
+        for (k, (_, merge)) in placed.iter().enumerate() {
+            let result = &merge.reader.segment;
+            if result.doc_count != 0 {
+                continue;
+            }
+            let reached = segments.iter().enumerate().any(|(position, other)| {
+                position != at[k]
+                    && !gone.contains(&position)
+                    && other.end_doc_id >= result.end_doc_id
+            });
+            if reached {
+                left_out[k] = true;
+                gone.insert(at[k]);
+            }
+        }
+        let segments: Vec<DocumentSegment> = segments
+            .into_iter()
+            .enumerate()
+            .filter(|(position, _)| !gone.contains(position))
+            .map(|(_, segment)| segment)
+            .collect();
 
         let manifest = StoreManifest {
             version: 1,
@@ -1321,6 +1652,8 @@ impl UnifiedDocumentStore {
                     storage,
                     result: Err(error),
                     delete,
+                    release: Vec::new(),
+                    closed: None,
                 };
             }
         };
@@ -1329,32 +1662,53 @@ impl UnifiedDocumentStore {
         // The manifest is published: the list in memory follows it.
         let mut old = std::mem::take(&mut self.readers).into_iter();
         let mut readers = Vec::with_capacity(manifest.segments.len());
-        let mut inputs = Vec::new();
+        let mut removed = Vec::new();
         let mut next = 0;
-        for (start, merge) in placed {
+        for ((start, merge), left_out) in placed.into_iter().zip(left_out) {
             readers.extend(old.by_ref().take(start - next));
-            inputs.extend(
-                old.by_ref()
-                    .take(merge.inputs.len())
-                    .map(|reader| reader.segment.file_name()),
-            );
-            readers.push(merge.reader);
+            removed.extend(old.by_ref().take(merge.inputs.len()));
+            if left_out {
+                delete.push(merge.reader.segment.file_name());
+            } else {
+                readers.push(SegmentHandle::new(merge.reader));
+            }
             next = start + merge.inputs.len();
         }
         readers.extend(old);
         self.segments = manifest.segments;
         self.readers = readers;
 
+        // Close the current interval with what was removed, for the pins
+        // that hold it to reach, and open the next. Both are set before the
+        // store's lock is released, so a read after this one finds them.
+        let closed = (!removed.is_empty()).then(|| {
+            let closed = std::mem::take(&mut self.current);
+            closed
+                .removed
+                .set(removed.clone())
+                .expect("an interval is closed once");
+            closed
+                .next
+                .set(Arc::clone(&self.current))
+                .expect("an interval is closed once");
+            closed
+        });
+
+        let mut release = Vec::new();
         let result = match sync_error {
             None => {
-                delete.append(&mut self.doomed);
-                delete.extend(inputs);
+                for handle in self.doomed.iter().chain(&removed) {
+                    handle.retire();
+                }
+                release.append(&mut self.doomed);
+                release.extend(removed);
                 Ok(())
             }
             // A crash may bring back the previous manifest, which names the
-            // merged segments.
+            // merged segments: their files stay until a later publication
+            // is synced.
             Some(error) => {
-                self.doomed.extend(inputs);
+                self.doomed.extend(removed);
                 Err(error)
             }
         };
@@ -1362,6 +1716,8 @@ impl UnifiedDocumentStore {
             storage,
             result,
             delete,
+            release,
+            closed,
         }
     }
 
@@ -1449,10 +1805,11 @@ impl UnifiedDocumentStore {
         let writer = DocumentSegmentWriter::new(self.storage.clone());
         let segment = writer.write_segment(self.next_segment_id, docs)?;
         self.segments.push(segment.clone());
-        self.readers.push(DocumentSegmentReader::new(
-            self.storage.clone(),
-            segment.clone(),
-        ));
+        self.readers
+            .push(SegmentHandle::new(DocumentSegmentReader::new(
+                self.storage.clone(),
+                segment.clone(),
+            )));
         self.next_segment_id += 1;
         Ok(segment)
     }
@@ -1492,7 +1849,7 @@ impl UnifiedDocumentStore {
         // Search segments from the last in the list, whose copy wins. A
         // reader answers a doc_id outside its segment's range without I/O.
         for reader in self.readers.iter().rev() {
-            if let Some(doc) = reader.get_document(doc_id)? {
+            if let Some(doc) = reader.reader.get_document(doc_id)? {
                 // Insert into LRU cache
                 self.doc_cache.lock().put(doc_id, doc.clone());
                 return Ok(Some(doc));
@@ -1569,7 +1926,7 @@ impl UnifiedDocumentStore {
         // `.rev()` and taking the first hit).
         let mut loaded: HashMap<u64, Document> = HashMap::new();
         for reader in &self.readers {
-            loaded.extend(reader.get_documents_batch(&remaining)?);
+            loaded.extend(reader.reader.get_documents_batch(&remaining)?);
         }
 
         // Populate the LRU with what we just read, mirroring
@@ -1614,6 +1971,17 @@ impl UnifiedDocumentStore {
         doc_ids: &[u64],
         field: &str,
     ) -> Result<HashMap<u64, crate::data::DataValue>> {
+        Ok(self.field_values_and_missing(doc_ids, field)?.0)
+    }
+
+    /// [`get_field_values_batch`](Self::get_field_values_batch), and the
+    /// doc ids of `doc_ids` the store does not hold, for a pinned read to
+    /// look up in the segments merges removed (Issue #1798).
+    pub(crate) fn field_values_and_missing(
+        &self,
+        doc_ids: &[u64],
+        field: &str,
+    ) -> Result<(HashMap<u64, crate::data::DataValue>, HashSet<u64>)> {
         let mut results = HashMap::new();
         let mut remaining = std::collections::HashSet::new();
         {
@@ -1636,21 +2004,22 @@ impl UnifiedDocumentStore {
             }
         }
         if remaining.is_empty() {
-            return Ok(results);
+            return Ok((results, remaining));
         }
 
         // In list order, so the copy of a later segment overwrites an
         // earlier one's, as in `get_documents_batch`.
         let mut loaded: HashMap<u64, Document> = HashMap::new();
         for reader in &self.readers {
-            loaded.extend(reader.get_documents_batch(&remaining)?);
+            loaded.extend(reader.reader.get_documents_batch(&remaining)?);
         }
         for (doc_id, mut doc) in loaded {
+            remaining.remove(&doc_id);
             if let Some(value) = doc.fields.remove(field) {
                 results.insert(doc_id, value);
             }
         }
-        Ok(results)
+        Ok((results, remaining))
     }
 
     /// Finds the newest internal document ID whose `_id` field matches the
@@ -1686,7 +2055,7 @@ impl UnifiedDocumentStore {
         }
 
         for reader in self.readers.iter().rev() {
-            if let Some(id) = reader.find_by_external_id(external_id)? {
+            if let Some(id) = reader.reader.find_by_external_id(external_id)? {
                 return Ok(Some(id));
             }
         }
@@ -1720,7 +2089,7 @@ impl UnifiedDocumentStore {
         }
 
         for reader in &self.readers {
-            results.extend(reader.find_all_by_external_id(external_id)?);
+            results.extend(reader.reader.find_all_by_external_id(external_id)?);
         }
         Ok(results)
     }
@@ -2221,7 +2590,12 @@ mod tests {
     }
 
     fn select(policy: &MergePolicy, sizes: &[u64]) -> Vec<Range<usize>> {
-        policy.select(sizes, &vec![false; sizes.len()], &HashSet::new())
+        policy.select(
+            sizes,
+            &vec![false; sizes.len()],
+            &HashSet::new(),
+            &vec![false; sizes.len()],
+        )
     }
 
     /// `runs` as `(start, end)` pairs.
@@ -2314,11 +2688,14 @@ mod tests {
         let sizes = [10; 5];
         let blocked = [false, true, false, false, false];
         assert_eq!(
-            spans(policy.select(&sizes, &blocked, &HashSet::new())),
+            spans(policy.select(&sizes, &blocked, &HashSet::new(), &[false; 5])),
             [(2, 5)]
         );
         let failed: HashSet<Range<usize>> = std::iter::once(0..3).collect();
-        assert_eq!(spans(policy.select(&sizes, &[false; 5], &failed)), [(1, 4)]);
+        assert_eq!(
+            spans(policy.select(&sizes, &[false; 5], &failed, &[false; 5])),
+            [(1, 4)]
+        );
     }
 
     /// A store left with 30,000 one-document segments by an older build
@@ -2922,5 +3299,328 @@ mod tests {
         let reopened = UnifiedDocumentStore::open(storage.clone()).unwrap();
         assert!(reopened.segments().is_empty());
         assert!(!storage.file_exists("doc_segment_000000.docs"));
+    }
+
+    // ── Dropping dead documents (Issue #1798) ───────────────────────────
+
+    /// Liveness that holds every doc id live but those it lists.
+    #[derive(Debug)]
+    struct AllBut(HashSet<u64>);
+
+    impl DocLiveness for AllBut {
+        fn may_be_live(&self, doc_id: u64) -> bool {
+            !self.0.contains(&doc_id)
+        }
+
+        fn live_upper_bound(&self, start: u64, end: u64) -> u64 {
+            if start > end {
+                return 0;
+            }
+            let dead = self
+                .0
+                .iter()
+                .filter(|&&id| id >= start && id <= end)
+                .count();
+            end - start + 1 - dead as u64
+        }
+    }
+
+    /// A rule dropping `dead`, at or below `droppable_through`.
+    fn dropping(dead: &[u64], droppable_through: u64) -> DropRule {
+        DropRule::new(
+            Arc::new(AllBut(dead.iter().copied().collect())),
+            droppable_through,
+        )
+    }
+
+    fn titles(pairs: &[(u64, &str)]) -> BTreeMap<u64, String> {
+        pairs
+            .iter()
+            .map(|&(doc_id, title)| (doc_id, title.to_string()))
+            .collect()
+    }
+
+    /// A segment whose documents are all dead is rewritten alone, and the
+    /// empty result is left out of the list, as a later segment reaches
+    /// its largest doc id; neither file stays.
+    #[test]
+    fn a_dead_segment_is_rewritten_alone_and_left_out() {
+        let storage = memory_storage();
+        let mut store = three_segments(storage.clone());
+        store.put_document_with_id(4, doc("d", "delta"));
+        store.commit_with(Some(&dropping(&[2], 4))).unwrap();
+
+        // Segment 3 was the result's, left out; 4 is the commit's own.
+        assert_eq!(segment_ids(&store), [0, 2, 4]);
+        for name in ["doc_segment_000001.docs", "doc_segment_000003.docs"] {
+            assert!(!storage.file_exists(name), "{name} was deleted");
+        }
+        let left = titles(&[(1, "alpha"), (3, "gamma"), (4, "delta")]);
+        assert_eq!(read_titles(&store, 5), left);
+
+        let reopened = UnifiedDocumentStore::open(storage).unwrap();
+        assert_eq!(read_titles(&reopened, 5), left);
+        assert_eq!(reopened.next_doc_id(), 5);
+    }
+
+    /// A merge drops a dead doc id only at or below the rule's bound: one
+    /// above may be in the store before lexical holds it.
+    #[test]
+    fn a_merge_keeps_the_doc_ids_above_the_droppable_bound() {
+        let storage = memory_storage();
+        let mut store = three_segments(storage.clone());
+        // 3 is dead to the liveness but above the bound, so no segment is
+        // rewritten alone and the three merge as one run.
+        store.commit_with(Some(&dropping(&[3], 2))).unwrap();
+
+        assert_eq!(segment_ids(&store), [3]);
+        assert_eq!(
+            read_titles(&store, 4),
+            titles(&[(1, "alpha"), (2, "beta"), (3, "gamma")])
+        );
+    }
+
+    /// A merge that drops every document keeps an empty segment while no
+    /// other segment reaches its largest doc id, so a reopened store does
+    /// not number new documents from below it.
+    #[test]
+    fn an_empty_result_that_ends_highest_stays() {
+        let storage = memory_storage();
+        let mut store = three_segments(storage.clone());
+        store.commit_with(Some(&dropping(&[1, 2, 3], 3))).unwrap();
+
+        assert_eq!(store.segments().len(), 1);
+        let empty = &store.segments()[0];
+        assert_eq!(
+            (empty.doc_count, empty.start_doc_id, empty.end_doc_id),
+            (0, 1, 3)
+        );
+        assert!(read_titles(&store, 4).is_empty());
+
+        let reopened = UnifiedDocumentStore::open(storage).unwrap();
+        assert_eq!(reopened.next_doc_id(), 4);
+        assert!(read_titles(&reopened, 4).is_empty());
+    }
+
+    /// A pin taken before a merge drops a document still reads it, and the
+    /// merged segment's file stays until the pin drops.
+    #[test]
+    fn a_pin_reads_a_document_a_later_merge_dropped() {
+        let storage = memory_storage();
+        let mut store = three_segments(storage.clone());
+        let pin = store.pin();
+        store.put_document_with_id(4, doc("d", "delta"));
+        store.commit_with(Some(&dropping(&[2], 4))).unwrap();
+
+        assert!(store.get_document(2).unwrap().is_none());
+        let found = pin.get_documents_batch(&HashSet::from([1, 2])).unwrap();
+        assert_eq!(
+            found.keys().copied().collect::<Vec<_>>(),
+            [2],
+            "1 is not removed"
+        );
+        assert_eq!(title_of(found.get(&2).cloned()).as_deref(), Some("beta"));
+        assert!(storage.file_exists("doc_segment_000001.docs"));
+
+        drop(pin);
+        assert!(!storage.file_exists("doc_segment_000001.docs"));
+    }
+
+    /// A pin taken after a merge reaches nothing it removed.
+    #[test]
+    fn a_pin_taken_after_a_merge_keeps_nothing() {
+        let storage = memory_storage();
+        let mut store = three_segments(storage.clone());
+        store.put_document_with_id(4, doc("d", "delta"));
+        store.commit_with(Some(&dropping(&[2], 4))).unwrap();
+
+        let pin = store.pin();
+        assert!(
+            pin.get_documents_batch(&HashSet::from([2]))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!storage.file_exists("doc_segment_000001.docs"));
+    }
+
+    /// After a merge whose sync failed, the merged segment's file stays
+    /// until a publication is synced and the last pin that reaches it has
+    /// dropped, in either order.
+    #[test]
+    fn a_failed_sync_keeps_dropped_inputs_until_a_synced_publication_and_the_last_pin() {
+        let storage = FaultyStorage::new();
+        let mut store = three_segments(storage.clone());
+        let pin = store.pin();
+        storage
+            .fail_sync_after_rename
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        store.put_document_with_id(4, doc("d", "delta"));
+        assert!(store.commit_with(Some(&dropping(&[2], 4))).is_err());
+        storage.disarm();
+        assert!(store.get_document(2).unwrap().is_none());
+
+        drop(pin);
+        assert!(
+            storage.file_exists("doc_segment_000001.docs"),
+            "a crash may bring back the manifest naming it"
+        );
+
+        let pin = store.pin();
+        store.put_document_with_id(5, doc("e", "epsilon"));
+        store.commit().unwrap();
+        assert!(
+            !storage.file_exists("doc_segment_000001.docs"),
+            "no pin reaches it: the pin was taken after the merge"
+        );
+        drop(pin);
+
+        // Again, with a pin taken before the merge kept past the synced
+        // publication.
+        let storage = FaultyStorage::new();
+        let mut store = three_segments(storage.clone());
+        let pin = store.pin();
+        storage
+            .fail_sync_after_rename
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        store.put_document_with_id(4, doc("d", "delta"));
+        assert!(store.commit_with(Some(&dropping(&[2], 4))).is_err());
+        storage.disarm();
+        store.put_document_with_id(5, doc("e", "epsilon"));
+        store.commit().unwrap();
+        assert!(storage.file_exists("doc_segment_000001.docs"));
+        assert_eq!(
+            title_of(
+                pin.get_documents_batch(&HashSet::from([2]))
+                    .unwrap()
+                    .remove(&2)
+            )
+            .as_deref(),
+            Some("beta")
+        );
+        drop(pin);
+        assert!(!storage.file_exists("doc_segment_000001.docs"));
+    }
+
+    /// A pin holding the first of many intervals drops them one at a time,
+    /// not by a recursion as deep as the chain.
+    #[test]
+    fn a_long_chain_of_intervals_drops_without_overflowing_the_stack() {
+        let first = Arc::new(Retirement::default());
+        let mut last = Arc::clone(&first);
+        for _ in 0..200_000 {
+            let next = Arc::new(Retirement::default());
+            last.next.set(Arc::clone(&next)).unwrap();
+            last = next;
+        }
+        drop(last);
+        drop(DocumentPin(first));
+    }
+
+    /// A segment `alone` allows is a run of its own, and a full run of the
+    /// same cost goes first.
+    #[test]
+    fn a_segment_alone_allows_is_a_run_of_its_own() {
+        let policy = policy_of_three();
+        let none = HashSet::new();
+        assert_eq!(
+            spans(policy.select(&[10, 1, 10], &[false; 3], &none, &[false, true, false])),
+            [(1, 2)]
+        );
+        assert_eq!(
+            spans(policy.select(&[0, 0, 1], &[false; 3], &none, &[false, false, true])),
+            [(0, 3)],
+            "the run of three costs as much as the segment alone does"
+        );
+        assert_eq!(
+            spans(policy.select(&[1, 1], &[true, false], &none, &[true, true])),
+            [(1, 2)],
+            "a blocked segment is not rewritten alone"
+        );
+        let capped = MergePolicy {
+            max_inputs_per_commit: 2,
+            ..policy
+        };
+        assert_eq!(
+            spans(capped.select(&[1, 2, 3], &[false; 3], &none, &[true; 3])),
+            [(0, 1), (1, 2)],
+            "runs of one count against the inputs per commit"
+        );
+    }
+
+    /// A long title, so that the size of a segment's file is about its
+    /// documents', not its header's and footer's.
+    fn long(title: &str) -> String {
+        format!("{title}{}", "-".repeat(200))
+    }
+
+    /// A segment's size counts only the share of its documents it may keep:
+    /// a segment of 12 documents, 5 of them dead, merges with two of one
+    /// document each, which its file size, 12 times theirs, would not.
+    #[test]
+    fn a_shrunken_segment_merges_with_smaller_ones() {
+        let build = |storage: Arc<dyn Storage>| {
+            let mut store = UnifiedDocumentStore::new(storage);
+            store.set_merge_policy(policy_of_three());
+            let big: Vec<(u64, String, String)> = (1..=12)
+                .map(|id| (id, format!("e{id}"), long(&id.to_string())))
+                .collect();
+            for (doc_id, external_id, title) in &big {
+                store.put_document_with_id(*doc_id, doc(external_id, title));
+            }
+            store.commit().unwrap();
+            for doc_id in [13, 14] {
+                store.put_document_with_id(doc_id, doc(&format!("e{doc_id}"), &long("small")));
+                store.commit().unwrap();
+            }
+            assert_eq!(store.segments().len(), 3);
+            store
+        };
+
+        let mut kept_whole = build(memory_storage());
+        kept_whole.commit().unwrap();
+        assert_eq!(kept_whole.segments().len(), 3, "file sizes 12 times apart");
+
+        let mut shrunk = build(memory_storage());
+        shrunk
+            .commit_with(Some(&dropping(&[1, 2, 3, 4, 5], 14)))
+            .unwrap();
+        assert_eq!(shrunk.segments().len(), 1);
+        assert_eq!(shrunk.segments()[0].doc_count, 7 + 2);
+    }
+
+    /// The live count `kept_estimate` gives a segment is never below what a
+    /// merge keeps of it, so its dead count never exceeds what the merge
+    /// drops, for random segments, deaths and bounds.
+    #[test]
+    fn the_estimate_never_keeps_fewer_than_a_merge_does() {
+        // xorshift64, so the cases are the same on every run.
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        for _ in 0..2000 {
+            let ids: Vec<u64> = (1..=40).filter(|_| next(3) == 0).collect();
+            let (Some(&start), Some(&end)) = (ids.first(), ids.last()) else {
+                continue;
+            };
+            let dead: Vec<u64> = (1..=40).filter(|_| next(2) == 0).collect();
+            let rule = dropping(&dead, next(45));
+            let segment = DocumentSegment {
+                id: 0,
+                start_doc_id: start,
+                end_doc_id: end,
+                doc_count: ids.len(),
+            };
+            let kept = ids.iter().filter(|&&id| !rule.drops(id)).count() as u64;
+            assert!(
+                kept <= rule.kept_estimate(&segment),
+                "{ids:?} dead {dead:?} through {}: keeps {kept}, estimated {}",
+                rule.droppable_through,
+                rule.kept_estimate(&segment)
+            );
+        }
     }
 }
