@@ -1095,8 +1095,13 @@ index is rewritten *behind* the writer — auto-compaction firing inside a
 commit, or an explicit `optimize()` — because both rebuild the file
 through a fresh writer and clear the deletion bitmap, and a stale retained
 writer would write the reclaimed vectors back — and whenever a commit
-fails partway or its auto-compaction fails, where the writer/disk
-agreement is unknown. As a bonus, a
+fails to persist its deletions or its auto-compaction fails, where the
+writer/disk agreement is unknown. A commit whose writer fails to write its
+changes keeps the writer instead: its buffered changes are the only
+in-process copy, and the next commit retries them. With several vector
+fields, only the fields that failed keep theirs; each field that committed
+gets a fresh writer, which reloads what it committed (Issue #1807). As a
+bonus, a
 retained writer with no pending changes skips the index rewrite entirely,
 so a no-change `commit()` costs no `.hnsw` write at all. The monolithic
 Flat and IVF layouts keep the previous drop-on-commit behavior, unaudited

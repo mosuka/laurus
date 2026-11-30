@@ -793,7 +793,10 @@ impl VectorIndex for MultiVectorIndex {
 /// whole buffer, and seals them as one new segment on commit. A sealed
 /// writer is done, even after a rollback: committing further changes is
 /// rejected, since re-writing a registered segment would keep its
-/// generation while newer segments may have been sealed meanwhile.
+/// generation while newer segments may have been sealed meanwhile. The
+/// store drops the writer after a commit, and a multi-field writer whose
+/// commit failed for another field replaces it once it has sealed
+/// (Issue #1807).
 #[derive(Debug)]
 struct MultiVectorWriter {
     shared: Arc<Shared>,

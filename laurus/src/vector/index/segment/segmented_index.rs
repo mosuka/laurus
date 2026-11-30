@@ -737,8 +737,10 @@ impl<B: SegmentedBackend> VectorIndex for SegmentedIndex<B> {
 /// sealed writer is DONE, even after a rollback: committing again with new
 /// changes is rejected — re-writing a registered segment would carry its
 /// original generation while newer segments may have sealed in between,
-/// inverting the newest-wins ordering. The store never does this
-/// (`retain_writer_after_commit` is false); direct API users get a loud
+/// inverting the newest-wins ordering. The store never does this: it drops
+/// the writer after a commit (`retain_writer_after_commit` is false), and a
+/// multi-field writer whose commit failed for another field replaces this
+/// writer once it has sealed (Issue #1807). Direct API users get a loud
 /// error instead of silent metadata corruption.
 struct SegmentedWriter<B: SegmentedBackend> {
     shared: Arc<SegmentedShared<B>>,
