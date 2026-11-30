@@ -127,7 +127,18 @@ pub trait Scorer: Send + Debug {
     /// Set the boost factor for this scorer.
     fn set_boost(&mut self, boost: f32);
 
-    /// Get the maximum possible score.
+    /// Get the maximum possible score: an upper bound of what
+    /// [`score`](Self::score) returns for any document, for a boost of at
+    /// least 0.
+    ///
+    /// The search loops ask for
+    /// [`current_block_max_score`](Self::current_block_max_score) at each
+    /// document, and for [`block_max_score_at`](Self::block_max_score_at)
+    /// after each batch of documents and before skipping a block. Their
+    /// defaults, BM25's fallbacks and the scorers that combine others
+    /// forward to this, so it has to take a time that does not grow with
+    /// the number of matches: a scorer built from its matches finds the
+    /// bound once, when it is built (Issue #1802).
     fn max_score(&self) -> f32;
 
     /// Upper bound on the score of the **next-block** of postings.

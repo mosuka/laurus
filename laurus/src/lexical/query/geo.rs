@@ -2945,11 +2945,58 @@ impl Matcher for GeoMatcher {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many scores [`ScoresByDoc::new`] has folded on this thread, for
+    /// the tests that a search folds each match once (Issue #1802).
+    static SCORES_FOLDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many scores [`ScoresByDoc::new`] has folded on this thread.
+#[cfg(test)]
+pub(crate) fn scores_folded() -> usize {
+    SCORES_FOLDED.with(std::cell::Cell::get)
+}
+
+/// The scores of a geo scorer by document, and the largest of them, the
+/// bound it gives for [`Scorer::max_score`] (Issue #1802). The search loop
+/// asks for that bound at each document, so it is found once, here, rather
+/// than at each call, which made a search of `n` hits fold about `n²`
+/// scores. The scores are not exposed, so that nothing folds them again.
+#[derive(Debug)]
+pub(crate) struct ScoresByDoc {
+    scores: HashMap<u64, f32>,
+    largest: f32,
+}
+
+impl ScoresByDoc {
+    /// The scores of `pairs` of a document and its score (of a document
+    /// given twice, the later one), and the largest of them, or 0 when
+    /// none is above 0 (a NaN score is skipped).
+    pub(crate) fn new(pairs: impl IntoIterator<Item = (u64, f32)>) -> Self {
+        let scores: HashMap<u64, f32> = pairs.into_iter().collect();
+        #[cfg(test)]
+        SCORES_FOLDED.with(|count| count.set(count.get() + scores.len()));
+        let largest = scores.values().fold(0.0_f32, |max, &score| max.max(score));
+        ScoresByDoc { scores, largest }
+    }
+
+    /// The score of `doc_id`, if it is one of the documents.
+    pub(crate) fn get(&self, doc_id: u64) -> Option<f32> {
+        self.scores.get(&doc_id).copied()
+    }
+
+    /// The largest score, found by [`new`](Self::new).
+    pub(crate) fn largest(&self) -> f32 {
+        self.largest
+    }
+}
+
 /// Scorer for geographical queries.
 #[derive(Debug)]
 pub struct GeoScorer {
-    /// Document scores based on geographical relevance
-    doc_scores: HashMap<u64, f32>,
+    /// Document scores based on geographical relevance, and the largest.
+    doc_scores: ScoresByDoc,
     /// Query boost factor
     boost: f32,
 }
@@ -2957,19 +3004,20 @@ pub struct GeoScorer {
 impl GeoScorer {
     /// Create a new geo scorer.
     pub fn new(matches: Vec<GeoMatch>, boost: f32) -> Self {
-        let mut doc_scores = HashMap::new();
-
-        for geo_match in matches {
-            doc_scores.insert(geo_match.doc_id, geo_match.relevance_score);
+        GeoScorer {
+            doc_scores: ScoresByDoc::new(
+                matches
+                    .into_iter()
+                    .map(|geo_match| (geo_match.doc_id, geo_match.relevance_score)),
+            ),
+            boost,
         }
-
-        GeoScorer { doc_scores, boost }
     }
 }
 
 impl Scorer for GeoScorer {
     fn score(&self, doc_id: u64, _term_freq: f32, _field_length: Option<f32>) -> f32 {
-        self.doc_scores.get(&doc_id).unwrap_or(&0.0) * self.boost
+        self.doc_scores.get(doc_id).unwrap_or(0.0) * self.boost
     }
 
     fn boost(&self) -> f32 {
@@ -2981,10 +3029,7 @@ impl Scorer for GeoScorer {
     }
 
     fn max_score(&self) -> f32 {
-        self.doc_scores
-            .values()
-            .fold(0.0_f32, |max, &score| max.max(score))
-            * self.boost
+        self.doc_scores.largest() * self.boost
     }
 
     fn name(&self) -> &'static str {
@@ -6043,6 +6088,132 @@ mod tests {
             "{cells} cells, {per_cell:.1} edges each; {tested} points, {per_point:.1} edges each, \
              of {edges}"
         );
+    }
+
+    /// Issue #1802: a `GeoScorer`'s `max_score` is its largest score times
+    /// its boost, after `set_boost` too; of a document given twice, the
+    /// last score counts, as in `score`; and without matches it is 0.
+    #[test]
+    fn a_geo_scorer_keeps_its_largest_score() {
+        let at = |doc_id: u64, relevance_score: f32| GeoMatch {
+            doc_id,
+            point: GeoPoint::try_new(0.0, 0.0).unwrap(),
+            distance_m: 0.0,
+            relevance_score,
+        };
+        let mut scorer = GeoScorer::new(vec![at(1, 0.9), at(1, 0.2), at(2, 0.5), at(3, 0.3)], 2.0);
+        assert_eq!(scorer.score(1, 1.0, None), 0.2 * 2.0);
+        assert_eq!(scorer.max_score(), 0.5 * 2.0);
+        scorer.set_boost(3.0);
+        assert_eq!(scorer.max_score(), 0.5 * 3.0);
+        assert_eq!(GeoScorer::new(Vec::new(), 2.0).max_score(), 0.0);
+    }
+
+    /// A `LexicalStore` of one segment of `n` points in latitudes 37 to 38
+    /// and longitudes 137 to 138, in its `Geo` field `location`, for the
+    /// tests of Issue #1802.
+    fn many_hits_store(n: u64) -> crate::lexical::LexicalStore {
+        use crate::data::{DataValue, Document};
+        use crate::lexical::core::field::{FieldOption, GeoOption};
+        use crate::lexical::{LexicalIndexConfig, LexicalStore};
+        use crate::storage::memory::{MemoryStorage, MemoryStorageConfig};
+
+        let storage: std::sync::Arc<dyn crate::storage::Storage> =
+            std::sync::Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let config = LexicalIndexConfig::builder()
+            .add_field("location", FieldOption::Geo(GeoOption::default()))
+            .build();
+        let store = LexicalStore::new(storage, config).unwrap();
+        let mut state = 89_u64;
+        for id in 0..n {
+            let point = GeoPoint::new(37.0 + uniform(&mut state), 137.0 + uniform(&mut state));
+            let doc = Document::builder()
+                .add_field("location", DataValue::Geo(point))
+                .build();
+            store.upsert_document(id, doc).unwrap();
+        }
+        store.commit().unwrap();
+        store
+    }
+
+    /// Count `query` over `store`, then search its top 10, and push to
+    /// `wrong` when either folded more scores in [`ScoresByDoc::new`] than
+    /// `limit` (by default the count), or none (no geo scorer was built on
+    /// this thread), or the count is under 500, or the search found fewer
+    /// than 10. Returns the count.
+    fn check_scores_folded(
+        name: &str,
+        store: &crate::lexical::LexicalStore,
+        query: &dyn Query,
+        limit: Option<u64>,
+        wrong: &mut Vec<String>,
+    ) -> u64 {
+        use crate::lexical::LexicalSearchRequest;
+
+        let before = scores_folded();
+        let hits = store
+            .count(LexicalSearchRequest::new(query.clone_box()))
+            .unwrap();
+        let counted = (scores_folded() - before) as u64;
+        let limit = limit.unwrap_or(hits);
+        if hits < 500 {
+            wrong.push(format!("{name}: only {hits} hits"));
+        }
+        if counted == 0 || counted > limit {
+            wrong.push(format!(
+                "{name}: a count of {hits} hits folded {counted} scores, of at most {limit}"
+            ));
+        }
+        let before = scores_folded();
+        let results = store
+            .search(LexicalSearchRequest::new(query.clone_box()).limit(10))
+            .unwrap();
+        let searched = (scores_folded() - before) as u64;
+        if searched == 0 || searched > limit {
+            wrong.push(format!(
+                "{name}: a search of the top 10 of {hits} hits folded {searched} scores, of at \
+                 most {limit}"
+            ));
+        }
+        if results.hits.len() != 10 {
+            wrong.push(format!("{name}: the search found {}", results.hits.len()));
+        }
+        hits
+    }
+
+    /// Issue #1802: through one segment of 3,000 points, a count and a
+    /// top-10 search of each query scored by `GeoScorer`, and of a
+    /// `BooleanQuery` of two of them as Must clauses, fold each match's
+    /// score once, as their scorers are built, where `max_score` folded
+    /// every match at each document: about 1.125 times the square of the
+    /// hits.
+    #[test]
+    fn a_search_folds_each_geo_score_once() {
+        let store = many_hits_store(3_000);
+        let mut wrong = Vec::new();
+        let distance = GeoDistanceQuery::within_radius("location", 37.5, 137.5, 50_000.0).unwrap();
+        let bbox =
+            GeoBoundingBoxQuery::within_bounding_box("location", 37.2, 137.2, 37.8, 137.8).unwrap();
+        let route = GeoPolylineQuery::within_distance(
+            "location",
+            &[(37.1, 137.1), (37.5, 137.9), (37.9, 137.2)],
+            20_000.0,
+        )
+        .unwrap();
+        let near = check_scores_folded("GeoDistanceQuery", &store, &distance, None, &mut wrong);
+        let inside = check_scores_folded("GeoBoundingBoxQuery", &store, &bbox, None, &mut wrong);
+        check_scores_folded("GeoPolylineQuery", &store, &route, None, &mut wrong);
+        let mut both = crate::lexical::query::BooleanQuery::new();
+        both.add_must(distance.clone_box());
+        both.add_must(bbox.clone_box());
+        check_scores_folded(
+            "a BooleanQuery of both",
+            &store,
+            &both,
+            Some(near + inside),
+            &mut wrong,
+        );
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// The edges of the tests of the bands (Issue #1793), in groups of 8,
