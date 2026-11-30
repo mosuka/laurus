@@ -30,7 +30,6 @@
 //! enabling the BKD reader to skip whole subtrees that cannot intersect
 //! the sphere.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -40,6 +39,7 @@ use crate::error::Result;
 use crate::lexical::index::structures::aabb::AABB;
 use crate::lexical::index::structures::visitor::{CellRelation, IntersectVisitor};
 use crate::lexical::query::Query;
+use crate::lexical::query::geo::ScoresByDoc;
 use crate::lexical::query::matcher::Matcher;
 use crate::lexical::query::polyline_tree::{PolylineTree, Volume};
 use crate::lexical::query::scorer::Scorer;
@@ -310,7 +310,10 @@ impl Matcher for Geo3dMatcher {
 /// per doc id and applies the query's boost.
 #[derive(Debug)]
 pub struct Geo3dScorer {
-    doc_scores: HashMap<u64, f32>,
+    /// The scores by document, and the largest, found once when the scorer
+    /// is built (Issue #1802): the search loop asks for
+    /// [`Scorer::max_score`] at each document.
+    doc_scores: ScoresByDoc,
     boost: f32,
 }
 
@@ -318,17 +321,16 @@ impl Geo3dScorer {
     /// Build a scorer from the matches returned by
     /// [`Geo3dDistanceQuery::find_matches`].
     pub fn new(matches: Vec<Geo3dMatch>, boost: f32) -> Self {
-        let mut doc_scores = HashMap::with_capacity(matches.len());
-        for m in matches {
-            doc_scores.insert(m.doc_id, m.score);
+        Self {
+            doc_scores: ScoresByDoc::new(matches.into_iter().map(|m| (m.doc_id, m.score))),
+            boost,
         }
-        Self { doc_scores, boost }
     }
 }
 
 impl Scorer for Geo3dScorer {
     fn score(&self, doc_id: u64, _term_freq: f32, _field_length: Option<f32>) -> f32 {
-        self.doc_scores.get(&doc_id).copied().unwrap_or(0.0) * self.boost
+        self.doc_scores.get(doc_id).unwrap_or(0.0) * self.boost
     }
 
     fn boost(&self) -> f32 {
@@ -340,7 +342,7 @@ impl Scorer for Geo3dScorer {
     }
 
     fn max_score(&self) -> f32 {
-        self.doc_scores.values().copied().fold(0.0_f32, f32::max) * self.boost
+        self.doc_scores.largest() * self.boost
     }
 
     fn name(&self) -> &'static str {
@@ -2707,5 +2709,138 @@ mod tests {
             "{cells} cells, {per_cell:.1} segments each; {points} points, {per_point:.1} segments \
              each, of {segments}"
         );
+    }
+
+    /// Issue #1802: a `Geo3dScorer`'s `max_score` is its largest score
+    /// times its boost, after `set_boost` too; of a document given twice,
+    /// the last score counts, as in `score`; and without matches it is 0.
+    #[test]
+    fn a_geo3d_scorer_keeps_its_largest_score() {
+        let at = |doc_id: u64, score: f32| Geo3dMatch {
+            doc_id,
+            distance_m: 0.0,
+            score,
+        };
+        let mut scorer =
+            Geo3dScorer::new(vec![at(1, 0.9), at(1, 0.2), at(2, 0.5), at(3, 0.3)], 2.0);
+        assert_eq!(scorer.score(1, 1.0, None), 0.2 * 2.0);
+        assert_eq!(scorer.max_score(), 0.5 * 2.0);
+        scorer.set_boost(3.0);
+        assert_eq!(scorer.max_score(), 0.5 * 3.0);
+        assert_eq!(Geo3dScorer::new(Vec::new(), 2.0).max_score(), 0.0);
+    }
+
+    /// Issue #1802: through one segment of 3,000 points in latitudes 37 to
+    /// 38 and longitudes 137 to 138, a count and a top-10 search of each
+    /// query scored by `Geo3dScorer` fold each match's score once, as the
+    /// scorer is built, where `max_score` folded every match at each
+    /// document.
+    #[test]
+    fn a_geo3d_search_folds_each_score_once() {
+        use crate::data::{DataValue, Document};
+        use crate::lexical::core::field::{FieldOption, Geo3dOption};
+        use crate::lexical::query::geo::scores_folded;
+        use crate::lexical::{LexicalIndexConfig, LexicalSearchRequest, LexicalStore};
+        use crate::storage::memory::{MemoryStorage, MemoryStorageConfig};
+        use crate::util::ecef::wgs84_to_ecef;
+
+        let storage: std::sync::Arc<dyn crate::storage::Storage> =
+            std::sync::Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let config = LexicalIndexConfig::builder()
+            .add_field("position", FieldOption::Geo3d(Geo3dOption::default()))
+            .build();
+        let store = LexicalStore::new(storage, config).unwrap();
+        let mut state = 97_u64;
+        let mut uniform = || {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            (state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for id in 0..3_000_u64 {
+            let (lat, lon) = (37.0 + uniform(), 137.0 + uniform());
+            let doc = Document::builder()
+                .add_field("position", DataValue::GeoEcef(wgs84_to_ecef(lat, lon, 0.0)))
+                .build();
+            store.upsert_document(id, doc).unwrap();
+        }
+        store.commit().unwrap();
+
+        let corners: Vec<GeoEcefPoint> =
+            [(37.2, 137.2), (37.2, 137.8), (37.8, 137.2), (37.8, 137.8)]
+                .iter()
+                .map(|&(lat, lon)| wgs84_to_ecef(lat, lon, 0.0))
+                .collect();
+        let fold = |pick: fn(f64, f64) -> f64, axis: fn(&GeoEcefPoint) -> f64| {
+            corners.iter().map(axis).reduce(pick).unwrap()
+        };
+        let (min, max) = (
+            GeoEcefPoint::new(
+                fold(f64::min, |p| p.x) - 1_000.0,
+                fold(f64::min, |p| p.y) - 1_000.0,
+                fold(f64::min, |p| p.z) - 1_000.0,
+            ),
+            GeoEcefPoint::new(
+                fold(f64::max, |p| p.x) + 1_000.0,
+                fold(f64::max, |p| p.y) + 1_000.0,
+                fold(f64::max, |p| p.z) + 1_000.0,
+            ),
+        );
+        let center = wgs84_to_ecef(37.5, 137.5, 0.0);
+        let route = Geo3dPolyline::new(
+            [(37.1, 137.1), (37.5, 137.9), (37.9, 137.2)]
+                .iter()
+                .map(|&(lat, lon)| wgs84_to_ecef(lat, lon, 0.0))
+                .collect(),
+        )
+        .unwrap();
+        let queries: Vec<(&str, Box<dyn Query>)> = vec![
+            (
+                "Geo3dDistanceQuery",
+                Box::new(Geo3dDistanceQuery::new("position", center, 50_000.0)),
+            ),
+            (
+                "Geo3dPolylineQuery",
+                Box::new(Geo3dPolylineQuery::new("position", route, 20_000.0)),
+            ),
+            (
+                "Geo3dBoundingBoxQuery",
+                Box::new(Geo3dBoundingBoxQuery::new("position", min, max).unwrap()),
+            ),
+            (
+                "Geo3dNearestQuery",
+                Box::new(Geo3dNearestQuery::new("position", center, 1_000)),
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (name, query) in queries {
+            let before = scores_folded();
+            let hits = store
+                .count(LexicalSearchRequest::new(query.clone_box()))
+                .unwrap();
+            let counted = (scores_folded() - before) as u64;
+            if hits < 500 {
+                wrong.push(format!("{name}: only {hits} hits"));
+            }
+            if counted == 0 || counted > hits {
+                wrong.push(format!(
+                    "{name}: a count of {hits} hits folded {counted} scores"
+                ));
+            }
+            let before = scores_folded();
+            let results = store
+                .search(LexicalSearchRequest::new(query.clone_box()).limit(10))
+                .unwrap();
+            let searched = (scores_folded() - before) as u64;
+            if searched == 0 || searched > hits {
+                wrong.push(format!(
+                    "{name}: a search of the top 10 of {hits} hits folded {searched} scores"
+                ));
+            }
+            if results.hits.len() != 10 {
+                wrong.push(format!("{name}: the search found {}", results.hits.len()));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }
