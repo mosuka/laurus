@@ -50,6 +50,10 @@ pub(crate) const DEFAULT_MAX_BUFFERED_DOCS: usize = 10_000;
 /// with `InvertedIndexConfig` like [`DEFAULT_MAX_BUFFERED_DOCS`].
 pub(crate) const DEFAULT_MAX_BUFFER_MEMORY: usize = 64 * 1024 * 1024;
 
+/// Default [`InvertedIndexWriterConfig::segment_prefix`], shared with the
+/// configs the index and its merges build field by field (Issue #1819).
+pub(crate) const DEFAULT_SEGMENT_PREFIX: &str = "segment";
+
 /// Inverted index writer configuration.
 #[derive(Clone)]
 pub struct InvertedIndexWriterConfig {
@@ -130,7 +134,7 @@ impl Default for InvertedIndexWriterConfig {
             use_compound: super::compound::default_use_compound(),
             max_buffered_docs: DEFAULT_MAX_BUFFERED_DOCS,
             max_buffer_memory: DEFAULT_MAX_BUFFER_MEMORY,
-            segment_prefix: "segment".to_string(),
+            segment_prefix: DEFAULT_SEGMENT_PREFIX.to_string(),
             store_term_positions: true,
             store_doc_values: true,
             analyzer: Arc::new(StandardAnalyzer::new().unwrap()),

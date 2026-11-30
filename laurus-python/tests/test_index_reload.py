@@ -107,8 +107,10 @@ def test_reload_raises_when_it_races_a_concurrent_call(tmp_path):
     def searcher():
         start_barrier.wait()
         # Long enough to keep a shared borrow on `index` outstanding while
-        # `reloader` tries to acquire an exclusive one.
-        index.search_batch(["title:doc"] * 200, limit=10)
+        # `reloader` tries to acquire an exclusive one. 2,000 queries: since
+        # a search no longer compiles a regex (Issue #1819), 200 took about
+        # 0.05 s, not far above the reloader's 0.02 s head start.
+        index.search_batch(["title:doc"] * 2_000, limit=10)
 
     def reloader():
         start_barrier.wait()

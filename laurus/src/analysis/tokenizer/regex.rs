@@ -104,11 +104,8 @@ impl RegexTokenizer {
     /// Returns [`LaurusError::InvalidArgument`] if `pattern` is not a valid
     /// regular expression.
     pub fn with_pattern(pattern: &str) -> Result<Self> {
-        let regex = Regex::new(pattern)
-            .map_err(|e| LaurusError::invalid_argument(format!("Invalid regex pattern: {e}")))?;
-
         Ok(RegexTokenizer {
-            pattern: Arc::new(regex),
+            pattern: Arc::new(compile(pattern)?),
             gaps: false,
         })
     }
@@ -120,11 +117,8 @@ impl RegexTokenizer {
     /// Returns [`LaurusError::InvalidArgument`] if `pattern` is not a valid
     /// regular expression.
     pub fn with_gaps(pattern: &str) -> Result<Self> {
-        let regex = Regex::new(pattern)
-            .map_err(|e| LaurusError::invalid_argument(format!("Invalid regex pattern: {e}")))?;
-
         Ok(RegexTokenizer {
-            pattern: Arc::new(regex),
+            pattern: Arc::new(compile(pattern)?),
             gaps: true,
         })
     }
@@ -137,6 +131,40 @@ impl RegexTokenizer {
     /// Check if this tokenizer extracts gaps.
     pub fn gaps(&self) -> bool {
         self.gaps
+    }
+}
+
+/// Compile `pattern` for a [`RegexTokenizer`], which every constructor does
+/// through here.
+///
+/// # Errors
+///
+/// Returns [`LaurusError::InvalidArgument`] if `pattern` is not a valid
+/// regular expression.
+fn compile(pattern: &str) -> Result<Regex> {
+    #[cfg(test)]
+    test_hooks::COMPILED.with(|compiled| compiled.set(compiled.get() + 1));
+    Regex::new(pattern)
+        .map_err(|e| LaurusError::invalid_argument(format!("Invalid regex pattern: {e}")))
+}
+
+/// What a test can observe of the tokenizers' regex compilations
+/// (Issue #1819).
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(super) static COMPILED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// The number of patterns a [`RegexTokenizer`](super::RegexTokenizer)
+    /// has compiled, or tried to, on the current thread. Counting per
+    /// thread keeps the tests that run in parallel out of each other's
+    /// counts, but it misses a compilation on another thread, such as a
+    /// search's per-segment fan-out on rayon.
+    pub(crate) fn compiled_on_this_thread() -> usize {
+        COMPILED.with(Cell::get)
     }
 }
 
