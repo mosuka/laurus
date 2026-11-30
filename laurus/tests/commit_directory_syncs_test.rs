@@ -113,4 +113,27 @@ async fn a_commit_syncs_each_directory_only_as_often_as_its_order_needs() {
         let expected = if round == 0 { &first } else { &later };
         assert_eq!(&synced, expected, "commit {round}");
     }
+
+    // A commit that replaces a document deletes its committed copy and
+    // adds the new one. Its lexical store saves `segments.json` once, with
+    // the deletion flag and the new segment together (Issue #1809), so it
+    // syncs `lexical/` 3 times, as an adding commit does: before the
+    // manifest (the new segment file and the `.delmap`), after it, and after
+    // `metadata.json`. It used to save the flag first, which took a 4th.
+    let replacing = counts(&[
+        (".", 1),
+        ("documents", 2),
+        ("lexical", 3),
+        ("vector/embedding", 4),
+    ]);
+    let doc = Document::builder()
+        .add_field("title", DataValue::Text("doc 0, replaced".to_string()))
+        .add_field("embedding", DataValue::Vector(vec![0.5, 0.5, 0.25, 0.125]))
+        .build();
+    engine.put_document("0", doc).await.unwrap();
+    let trace = SyncTrace::start();
+    engine.commit().await.unwrap();
+    let synced = syncs_per_directory(dir.path(), &trace.events());
+    drop(trace);
+    assert_eq!(&synced, &replacing, "the replacing commit");
 }

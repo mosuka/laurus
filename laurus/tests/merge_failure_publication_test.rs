@@ -6,7 +6,8 @@
 //! segment via `flush_buffered_to_segment`. If that fails (or the replay
 //! loop errors), the function returns early and the writer is dropped with
 //! its buffers full — and `Drop` runs `close()` → `commit()`, whose
-//! `flush_segment()` + `publish_pending_segments()` write a `segment_*`
+//! `flush_segment()` + `publish_pending_segments()` (now `publish_commit()`,
+//! Issue #1809) write a `segment_*`
 //! holding the partially merged documents and flip it to `committed: true`
 //! in the same call. The source segments still exist, so every document in
 //! the orphaned segment is now live TWICE.

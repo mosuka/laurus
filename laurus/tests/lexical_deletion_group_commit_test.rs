@@ -4,7 +4,7 @@
 //! state synchronously per delete: a `deletions.log` append plus a full
 //! `.delmap` rewrite (each fsync'd on close) and a `.meta` JSON parse per
 //! delete. #875 defers all of it to the writer's commit — mutations only
-//! update in-memory bitmaps, and `flush_deletions` group-commits them once —
+//! update in-memory bitmaps, and the commit group-commits them once —
 //! with crash safety provided by the engine WAL (the delete record precedes
 //! every index mutation and replay is idempotent).
 //!
@@ -233,6 +233,111 @@ fn commit_writes_delmap_before_metadata_checkpoint() {
         !created.iter().any(|f| f == "deletions.log"),
         "the deletion log is disabled (#875) — nothing replays it, got: {created:?}"
     );
+}
+
+/// How many times `created` saved the segment manifest: each save writes
+/// its staging file once.
+fn manifest_saves(created: &[String]) -> usize {
+    created.iter().filter(|f| *f == "segments.json.tmp").count()
+}
+
+/// Issue #1809: a commit that both deletes and adds — an upsert of a
+/// committed document — saves the segment manifest once, after the
+/// `.delmap` and before the `metadata.json` checkpoint, and that one save
+/// carries both the new segment and the old one's deletion flag and count.
+/// It used to save the manifest twice: the flag, then the new segment.
+#[test]
+fn a_commit_that_deletes_and_adds_saves_the_manifest_once() {
+    let inner: Arc<dyn Storage> = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+    let recording = Arc::new(RecordingStorage::new(inner));
+    let storage: Arc<dyn Storage> = recording.clone();
+    let store = LexicalStore::new(storage.clone(), LexicalIndexConfig::default()).unwrap();
+
+    store.upsert_document(1, doc("alpha")).unwrap();
+    store.commit().unwrap();
+
+    // Existing-id upsert: deletes the committed copy and adds the new one.
+    store.upsert_document(1, doc("beta")).unwrap();
+    recording.created.lock().unwrap().clear();
+    store.commit().unwrap();
+
+    let created = recording.created.lock().unwrap().clone();
+    assert_eq!(
+        manifest_saves(&created),
+        1,
+        "one manifest save per commit (#1809), got: {created:?}"
+    );
+    let delmap = created.iter().position(|f| f.ends_with(".delmap.tmp"));
+    let manifest = created.iter().position(|f| f == "segments.json.tmp");
+    let checkpoint = created.iter().position(|f| f == "metadata.json.tmp");
+    assert!(
+        delmap.is_some() && checkpoint.is_some(),
+        "the commit writes a .delmap and metadata.json, got: {created:?}"
+    );
+    assert!(
+        delmap < manifest && manifest < checkpoint,
+        ".delmap, then the manifest, then the checkpoint, got: {created:?}"
+    );
+
+    let text = read_manifest_text(&storage);
+    assert_eq!(
+        text.matches("\"segment_id\"").count(),
+        2,
+        "the manifest lists both segments: {text}"
+    );
+    assert!(text.contains("\"has_deletions\":true"), "{text}");
+    assert!(text.contains("\"deleted_count\":1"), "{text}");
+    assert_eq!(hits(&store, "beta"), 1);
+    assert_eq!(hits(&store, "alpha"), 0, "old version must stay deleted");
+}
+
+/// Issue #1809: a commit that deletes only from a segment it flushed itself
+/// — one an automatic flush wrote and no commit has published yet — saves
+/// the manifest once too, with the flag and count already on the new
+/// entry. It used to save it twice, the first time rewriting the list it
+/// already held.
+#[test]
+fn a_commit_that_deletes_from_a_segment_it_flushed_saves_the_manifest_once() {
+    let inner: Arc<dyn Storage> = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+    let recording = Arc::new(RecordingStorage::new(inner));
+    let storage: Arc<dyn Storage> = recording.clone();
+    let config = LexicalIndexConfig::builder().max_buffered_docs(2).build();
+    let store = LexicalStore::new(storage.clone(), config).unwrap();
+
+    // A first commit, so the one under test is not the index's first.
+    store.upsert_document(100, doc("zeta")).unwrap();
+    store.commit().unwrap();
+
+    // Docs 1 and 2 flush automatically; the upsert of 1 then deletes its
+    // copy in that flushed, unpublished segment, and stays buffered.
+    store.upsert_document(1, doc("alpha")).unwrap();
+    store.upsert_document(2, doc("beta")).unwrap();
+    store.upsert_document(1, doc("gamma")).unwrap();
+    recording.created.lock().unwrap().clear();
+    store.commit().unwrap();
+
+    let created = recording.created.lock().unwrap().clone();
+    assert_eq!(
+        manifest_saves(&created),
+        1,
+        "one manifest save per commit (#1809), got: {created:?}"
+    );
+
+    let text = read_manifest_text(&storage);
+    assert_eq!(
+        text.matches("\"segment_id\"").count(),
+        3,
+        "the manifest lists the first commit's segment and both new ones: {text}"
+    );
+    assert_eq!(
+        text.matches("\"has_deletions\":true").count(),
+        1,
+        "only the flushed segment has a deletion: {text}"
+    );
+    assert!(text.contains("\"deleted_count\":1"), "{text}");
+    assert_eq!(hits(&store, "gamma"), 1);
+    assert_eq!(hits(&store, "beta"), 1);
+    assert_eq!(hits(&store, "alpha"), 0, "old version must stay deleted");
 }
 
 /// `optimize()` must flush buffered deletions before its force-merge: the

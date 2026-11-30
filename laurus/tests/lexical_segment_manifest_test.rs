@@ -302,10 +302,10 @@ fn manifest_matches_meta_after_a_deleting_commit() {
 /// the SAME commit must enter the manifest with `has_deletions: true`.
 ///
 /// The pending `SegmentInfo` is captured at flush time, before the
-/// deletion exists; without the `pending_publish` update in
-/// `flush_deletions`, the manifest would say `false` while the `.meta`
-/// (read back from disk at flip time) says `true` — and once discovery
-/// trusts the manifest, the deleted version would resurrect.
+/// deletion exists; unless the commit's manifest save sets the flag on it
+/// (Issue #1809; before, `flush_deletions` updated `pending_publish`), the
+/// manifest would say `false` — and once discovery trusts the manifest,
+/// the deleted version would resurrect.
 #[test]
 fn delete_and_publish_in_one_commit_keeps_has_deletions() {
     let storage = memory_storage();

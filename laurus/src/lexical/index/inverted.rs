@@ -2400,11 +2400,11 @@ mod tests {
         segment_holding(index, ids)
     }
 
-    /// `flush_deletions` records each touched segment's deletion count in the
+    /// A commit records each touched segment's deletion count in the
     /// manifest, counted from its bitmap: a repeated upsert of one id sets
     /// one bit, so it counts once (the writer's delta counted it twice).
     #[test]
-    fn flush_deletions_records_each_segments_deletion_count() {
+    fn a_commit_records_each_segments_deletion_count() {
         let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
         let index = InvertedIndex::create(storage, InvertedIndexConfig::default()).unwrap();
         let mut writer = index.writer().unwrap();
@@ -2595,6 +2595,186 @@ mod tests {
         let (_, on_disk) = segment_manifest::load(storage.as_ref()).unwrap().unwrap();
         let first = on_disk.iter().find(|s| s.min_doc_id == 0).unwrap();
         assert_eq!(first.deleted_count, Some(2), "persisted by the next write");
+    }
+
+    // ---- One manifest save per commit, Issue #1809 ---------------------
+
+    /// The segment manifest on `storage`.
+    fn manifest_on(storage: &dyn Storage) -> Vec<SegmentInfo> {
+        segment_manifest::load(storage).unwrap().unwrap().1
+    }
+
+    /// An index over `storage` whose writer flushes after every second
+    /// document.
+    fn index_over_flushing_every_two_docs(storage: Arc<dyn Storage>) -> InvertedIndex {
+        let config = InvertedIndexConfig {
+            max_buffered_docs: 2,
+            ..Default::default()
+        };
+        InvertedIndex::create(storage, config).unwrap()
+    }
+
+    /// Issue #1809: a commit that both deletes and adds publishes the
+    /// deletion flag and the new segment in one manifest save. When the sync
+    /// after that save's rename fails, storage already holds both, while
+    /// memory took neither, and the retained writer's retry publishes them
+    /// once. While the flags had a save of their own, the failure left
+    /// storage with the flag but without the new segment.
+    #[test]
+    fn a_commit_whose_manifest_sync_fails_has_published_its_deletions_and_segments_together() {
+        use crate::storage::manifest::test_support::FailSyncAfterRename;
+        use std::sync::atomic::Ordering;
+
+        let inner: Arc<dyn Storage> = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let failing = Arc::new(FailSyncAfterRename::new(inner.clone(), "segments.json"));
+        let index = InvertedIndex::create(failing.clone(), InvertedIndexConfig::default()).unwrap();
+        let mut writer = index.writer().unwrap();
+        for i in 0..3 {
+            writer
+                .add_document(doc_with_body(&format!("doc {i}")))
+                .unwrap();
+        }
+        writer.commit().unwrap();
+
+        let mut writer = index.writer().unwrap();
+        writer.delete_document(1).unwrap();
+        writer.add_document(doc_with_body("doc 3")).unwrap();
+        failing.armed.store(true, Ordering::SeqCst);
+        let failed = writer.commit();
+        failing.armed.store(false, Ordering::SeqCst);
+        assert!(failed.is_err(), "the injected sync failure must surface");
+        assert_eq!(failing.failures.load(Ordering::SeqCst), 1);
+
+        let on_storage = manifest_on(inner.as_ref());
+        assert_eq!(
+            on_storage.len(),
+            2,
+            "the save that published the flag also published the new segment: {on_storage:?}"
+        );
+        let first = on_storage.iter().find(|s| s.min_doc_id == 0).unwrap();
+        assert!(first.has_deletions, "{first:?}");
+        assert_eq!(first.deleted_count, Some(1), "{first:?}");
+        let stats = index.stats().unwrap();
+        assert_eq!(
+            (stats.doc_count, stats.deleted_count),
+            (3, 0),
+            "memory takes nothing from a failed save"
+        );
+
+        writer.commit().unwrap();
+        let on_storage = manifest_on(inner.as_ref());
+        let mut ids: Vec<&str> = on_storage.iter().map(|s| s.segment_id.as_str()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 2, "the retry adds no duplicate: {on_storage:?}");
+        let first = on_storage.iter().find(|s| s.min_doc_id == 0).unwrap();
+        assert_eq!(first.deleted_count, Some(1), "{first:?}");
+        let stats = index.stats().unwrap();
+        assert_eq!((stats.doc_count, stats.deleted_count), (4, 1));
+    }
+
+    /// Issue #1809: after a commit whose manifest save failed, a rollback
+    /// discards the segment the commit would have published, and the next
+    /// commit still records the deletion in a committed segment.
+    ///
+    /// The one save of the commit carries both, so memory takes neither
+    /// when it fails, and the rollback rewrites the manifest without the
+    /// flag; the flag is kept queued and the next commit records it.
+    #[test]
+    fn rollback_after_a_failed_commit_keeps_the_committed_segments_deletions() {
+        use crate::storage::manifest::test_support::FailSyncAfterRename;
+        use std::sync::atomic::Ordering;
+
+        let memory = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let inner: Arc<dyn Storage> = memory.clone();
+        let failing = Arc::new(FailSyncAfterRename::new(inner.clone(), "segments.json"));
+        let index = index_over_flushing_every_two_docs(failing.clone());
+        let mut writer = index.writer().unwrap();
+        for i in 0..2 {
+            writer
+                .add_document(doc_with_body(&format!("doc {i}")))
+                .unwrap();
+        }
+        writer.commit().unwrap();
+        let committed = flushed_segment_ids(&memory);
+        assert_eq!(committed.len(), 1, "docs 0 and 1 are one committed segment");
+
+        let mut writer = index.writer().unwrap();
+        writer.delete_document(0).unwrap();
+        for i in 2..4 {
+            writer
+                .add_document(doc_with_body(&format!("doc {i}")))
+                .unwrap();
+        }
+        assert_eq!(
+            flushed_segment_ids(&memory).len(),
+            2,
+            "docs 2 and 3 flushed, not yet published"
+        );
+
+        failing.fail_rename.store(true, Ordering::SeqCst);
+        failing.armed.store(true, Ordering::SeqCst);
+        let failed = writer.commit();
+        failing.armed.store(false, Ordering::SeqCst);
+        failing.fail_rename.store(false, Ordering::SeqCst);
+        assert!(failed.is_err(), "the injected rename failure must surface");
+        assert_eq!(failing.failures.load(Ordering::SeqCst), 1);
+
+        writer.rollback().unwrap();
+        writer.commit().unwrap();
+
+        assert_eq!(
+            flushed_segment_ids(&memory),
+            committed,
+            "the discarded segment's files are deleted"
+        );
+        let on_storage = manifest_on(inner.as_ref());
+        assert_eq!(on_storage.len(), 1, "{on_storage:?}");
+        assert!(on_storage[0].has_deletions, "{on_storage:?}");
+        assert_eq!(on_storage[0].deleted_count, Some(1), "{on_storage:?}");
+        let stats = index.stats().unwrap();
+        assert_eq!((stats.doc_count, stats.deleted_count), (2, 1));
+    }
+
+    /// `flush_deletions` called on its own records the flags of the
+    /// committed segments in the manifest, and publishes no segment: a
+    /// segment flushed since the last commit takes its flag in memory and
+    /// carries it into the manifest when the commit publishes it (Issue
+    /// #1809 kept this, while the commit records its flags in its own save).
+    #[test]
+    fn flush_deletions_alone_records_the_flags_without_publishing() {
+        let (storage, index) = index_flushing_every_two_docs();
+        let mut writer = index.writer().unwrap();
+        for i in 0..2 {
+            writer
+                .add_document(doc_with_body(&format!("doc {i}")))
+                .unwrap();
+        }
+        writer.commit().unwrap();
+
+        let mut writer = index.writer().unwrap();
+        for i in 2..4 {
+            writer
+                .add_document(doc_with_body(&format!("doc {i}")))
+                .unwrap();
+        }
+        writer.delete_document(0).unwrap();
+        writer.delete_document(2).unwrap();
+
+        writer.flush_deletions().unwrap();
+        let on_storage = manifest_on(storage.as_ref());
+        assert_eq!(on_storage.len(), 1, "nothing is published: {on_storage:?}");
+        assert!(on_storage[0].has_deletions, "{on_storage:?}");
+        assert_eq!(on_storage[0].deleted_count, Some(1), "{on_storage:?}");
+
+        writer.commit().unwrap();
+        let on_storage = manifest_on(storage.as_ref());
+        assert_eq!(on_storage.len(), 2, "{on_storage:?}");
+        let flushed = on_storage.iter().find(|s| s.min_doc_id == 2).unwrap();
+        assert!(flushed.has_deletions, "{flushed:?}");
+        assert_eq!(flushed.deleted_count, Some(1), "{flushed:?}");
+        let stats = index.stats().unwrap();
+        assert_eq!((stats.doc_count, stats.deleted_count), (4, 2));
     }
 
     // ---- Segment readers kept across the readers `reader()` builds,
