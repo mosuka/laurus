@@ -4,12 +4,13 @@
 //! Builds an engine with a text field and a 4-dimension Flat vector field on
 //! a new directory, as `commit_latency_probe` does, then repeats `--commits`
 //! times: put one document, and time `commit()`. Each commit adds one
-//! `doc_segment_<id>.docs` to `documents/`, which nothing merges.
+//! `doc_segment_<id>.docs` to `documents/`, which the document store merges
+//! since Issue #1798.
 //!
 //! At each of `--checkpoints`, it prints one line of `key=value` pairs:
 //!
-//! - `commit_median_us`, `commit_p90_us`: the commits since the previous
-//!   checkpoint.
+//! - `commit_median_us`, `commit_p90_us`, `commit_max_us`: the commits since
+//!   the previous checkpoint. The largest is a commit that merges.
 //! - `manifest_bytes`: the size of `documents/segments.json`.
 //! - For `documents`, `lexical` and `vector`: the number of files, their
 //!   logical bytes, and the bytes of the blocks allocated to them (Unix
@@ -25,12 +26,19 @@
 //! put after the first `n` replaces a document, and the reads are left out
 //! (`-`): the line shows what `documents/` keeps while `n` documents live.
 //!
+//! With `--resume <first>`, the directory must hold an index an earlier run
+//! made, possibly with an older build: it is opened, and the puts go on from
+//! document `<first>`, which is the earlier run's `--commits`. The
+//! checkpoints then count the commits of this run, from 1. It shows how a
+//! store an older build left catches up (Issue #1798).
+//!
 //! The directory must be on the file system to measure: on Linux, not under
 //! `/tmp` when it is a tmpfs. It is created, and must not exist yet; remove
 //! it after the run.
 //!
 //! Usage: `cargo run --release --example document_store_growth_probe --
-//! <dir> [--commits <n>] [--checkpoints <n,n,...>] [--distinct-ids <n>]`
+//! <dir> [--commits <n>] [--checkpoints <n,n,...>] [--distinct-ids <n>]
+//! [--resume <first>]`
 //! (defaults: 100,000 commits; checkpoints at 1,000, 10,000 and 100,000).
 
 use std::path::{Path, PathBuf};
@@ -57,6 +65,8 @@ struct Args {
     commits: usize,
     checkpoints: Vec<usize>,
     distinct_ids: Option<usize>,
+    /// With `--resume`, the number of the first document put.
+    resume: Option<usize>,
 }
 
 fn parse_args() -> Args {
@@ -65,6 +75,7 @@ fn parse_args() -> Args {
     let mut commits = 100_000;
     let mut checkpoints = vec![1_000, 10_000, 100_000];
     let mut distinct_ids = None;
+    let mut resume = None;
     let number = |value: Option<String>, flag: &str| -> usize {
         value
             .unwrap_or_else(|| panic!("{flag} <n>"))
@@ -76,6 +87,7 @@ fn parse_args() -> Args {
         match arg.as_str() {
             "--commits" => commits = number(it.next(), "--commits"),
             "--distinct-ids" => distinct_ids = Some(number(it.next(), "--distinct-ids")),
+            "--resume" => resume = Some(number(it.next(), "--resume")),
             "--checkpoints" => {
                 checkpoints = it
                     .next()
@@ -90,11 +102,12 @@ fn parse_args() -> Args {
     }
     let dir = dir.expect(
         "usage: document_store_growth_probe <dir> [--commits <n>] [--checkpoints <n,...>] \
-         [--distinct-ids <n>]",
+         [--distinct-ids <n>] [--resume <first>]",
     );
     checkpoints.retain(|&n| n <= commits);
     assert!(
-        checkpoints.iter().all(|&n| n >= GROUPED_END),
+        resume.is_some_and(|first| first >= GROUPED_END)
+            || checkpoints.iter().all(|&n| n >= GROUPED_END),
         "every checkpoint must be at least {GROUPED_END} commits"
     );
     Args {
@@ -102,6 +115,7 @@ fn parse_args() -> Args {
         commits,
         checkpoints,
         distinct_ids,
+        resume,
     }
 }
 
@@ -242,21 +256,31 @@ async fn reopen_and_read(
 }
 
 async fn run(args: &Args) -> laurus::Result<()> {
-    assert!(
-        !args.dir.exists(),
-        "{} exists; give a new directory",
-        args.dir.display()
-    );
+    if args.resume.is_some() {
+        assert!(
+            args.dir.exists(),
+            "{} does not exist; give the directory of an earlier run",
+            args.dir.display()
+        );
+    } else {
+        assert!(
+            !args.dir.exists(),
+            "{} exists; give a new directory",
+            args.dir.display()
+        );
+    }
+    let first = args.resume.unwrap_or(0);
     let mut engine = Engine::new(open_storage(&args.dir)?, schema()).await?;
     let mut commit_us = Vec::new();
-    for i in 0..args.commits {
-        let id = args.distinct_ids.map_or(i, |n| i % n);
+    for n in 0..args.commits {
+        let i = first + n;
+        let id = args.distinct_ids.map_or(i, |distinct| i % distinct);
         engine.put_document(&id.to_string(), document(i)).await?;
         let started = Instant::now();
         engine.commit().await?;
         commit_us.push(started.elapsed().as_micros());
 
-        let done = i + 1;
+        let done = n + 1;
         if !args.checkpoints.contains(&done) {
             continue;
         }
@@ -273,10 +297,12 @@ async fn run(args: &Args) -> laurus::Result<()> {
         let reopened = reopen_and_read(args, engine, done).await?;
         engine = reopened.0;
         println!(
-            "commits={done} commit_median_us={} commit_p90_us={} manifest_bytes={manifest_bytes} \
-             {disk} open_us={} get_median_us={} search_median_us={}",
+            "commits={done} commit_median_us={} commit_p90_us={} commit_max_us={} \
+             manifest_bytes={manifest_bytes} {disk} open_us={} get_median_us={} \
+             search_median_us={}",
             at(&sorted, 0.5),
             at(&sorted, 0.9),
+            at(&sorted, 1.0),
             reopened.1,
             reopened.2,
             reopened.3

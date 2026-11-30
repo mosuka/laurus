@@ -316,6 +316,37 @@ directory are reclaimed; and a pre-manifest binary opening a post-manifest
 index finds no `.meta` files and sees it as empty — a one-way format step
 worth a release note.
 
+The **document store** (`documents/`) writes one segment file
+(`doc_segment_<N>.docs`) per commit that stored documents, and lists its
+segments in its own checksummed `segments.json`. A commit also merges adjacent
+runs of these segments, each into one segment in the run's place
+([#1798](https://github.com/mosuka/laurus/issues/1798)), so the number of
+segments stays bounded as commits add them. As in Lucene's
+`TieredMergePolicy`, a run of 10 segments merges when their file sizes are
+within a factor of 8 of each other, a run of any sizes once the store has more
+than 100 segments, the cheapest run first, and no merge writes a segment over
+5 GiB. One commit merges at most 1,000 segments, so a store that an older build
+left with 30,000 one-document segments is back within 100 segments in 34
+commits. A merge keeps every document: each document id returns the same
+document before and after it, including an id that more than one commit stored
+(a WAL replay stores a document again). The
+merge reads its segments and writes its result without the lock that reads and
+writes take, and the commit publishes it in the same manifest write as its own
+segment; the merged segments' files are deleted after that. A merge whose
+segment turns out to be corrupted, or whose result cannot be written, is
+logged and left out, and the commit goes on; this process does not try the same
+merge again. When only the sync after the manifest's rename fails, the commit
+fails, and the merged segments' files stay until a later commit's sync succeeds,
+in case a crash brings back the manifest that names them. Opening the store
+deletes the segment files its manifest does not name, which a crash or a failed
+deletion leaves behind. Opening refuses a store whose `segments.json` is missing
+while segment files are present, or cannot be opened, rather than serving it
+as empty and numbering new documents from 1 again. A new store writes its
+`segments.json` before its first segment, so that only a lost manifest leaves
+segment files without one. An older release wrote the first segment first, so
+an index it left after a crash in its first commit is refused too: the WAL then
+still holds those documents, and removing the segment files lets it open.
+
 The commit ladder is:
 
 1. **`flush_wal()`** — force the WAL durable (the hard barrier). Under `Group`
@@ -325,7 +356,9 @@ The commit ladder is:
 3. **`vector.commit()`** — record the watermark as each field's checkpoint,
    write the vector segment and deletion bitmaps, publish the checkpoint, then
    `sync()`.
-4. **`commit_documents()`** — write the document store segment, then `sync()`.
+4. **`commit_documents()`** — write the document store segment, merge document
+   store segments (see above), and publish both in the document store's
+   manifest, then `sync()`.
 5. **`truncate_retaining_after(watermark)`** — discard every WAL record this
    commit covered; **retain** every record above the watermark, which includes
    every record whose mutation had not finished applying to both stores when
@@ -450,7 +483,8 @@ The engine uses `PrefixedStorage` to organize data:
 │       ├── segments.json         # segment manifest
 │       └── index.delmap          # deletion bitmap
 ├── documents/        # Document storage
-│   └── ...
+│   ├── doc_segment_000000.docs   # one file per segment
+│   └── segments.json             # segment manifest
 └── engine.wal        # Write-ahead log
 ```
 

@@ -1717,9 +1717,38 @@ impl DocumentLog {
         self.doc_store.read().find_all_by_external_id(external_id)
     }
 
-    /// Commit the document store (flush pending docs to segments).
+    /// Commit the document store: flush pending docs to a new segment,
+    /// merge segments, and publish the manifest.
+    ///
+    /// Like [`UnifiedDocumentStore::commit`], but the merges (Issue #1798)
+    /// read their segments and write their results without the store's
+    /// lock, which reads and puts take: only reserving the results' IDs and
+    /// publishing the manifest take its write lock. One commit merges at a
+    /// time; a commit that runs while another merges only publishes its
+    /// own segment.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`UnifiedDocumentStore::commit`].
     pub fn commit_documents(&self) -> Result<()> {
-        self.doc_store.write().commit()
+        let state = self.doc_store.read().merge_state();
+        // Taken before the list is, and held until the merges are
+        // published, so that a commit merges the list the last merge
+        // published, and no other commit merges the same segments again in
+        // the meantime.
+        let mut merging = state.try_lock();
+        let merges = match merging.as_deref_mut() {
+            Some(state) => {
+                let snapshot = self.doc_store.read().merge_snapshot();
+                snapshot.run(state, |count| {
+                    self.doc_store.write().reserve_segment_ids(count)
+                })
+            }
+            None => Vec::new(),
+        };
+        let published = self.doc_store.write().publish(merges);
+        drop(merging);
+        published.finish()
     }
 }
 

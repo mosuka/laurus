@@ -2,9 +2,17 @@
 //!
 //! This module provides a way to store and retrieve documents in segments,
 //! avoiding the need to keep all documents in memory or a single massive JSON file.
+//!
+//! Each commit that has documents writes one segment, and a commit also
+//! merges adjacent runs of segments into one (Issue #1798), so the number of
+//! segments stays bounded as commits add them. A run of 10 segments merges
+//! when their file sizes are within a factor of 8, and a run of any sizes
+//! once there are more than 100 segments; the cheapest run goes first, and
+//! no merge writes a segment over 5 GiB.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
+use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 use lru::LruCache;
@@ -13,18 +21,157 @@ use serde::{Deserialize, Serialize};
 use crate::data::Document;
 use crate::error::{LaurusError, Result};
 use crate::storage::manifest as manifest_io;
-use crate::storage::structured::{StructReader, StructWriter};
+use crate::storage::structured::{ChecksumStatus, StructReader, StructWriter, ends_in_footer};
 use crate::storage::{Storage, StorageInput};
 use crate::util::alloc_bounds::checked_capacity_u64;
 
 /// Default capacity for the document LRU cache.
 const DEFAULT_DOC_CACHE_CAPACITY: usize = 1024;
 
+/// How many adjacent segments one merge takes (Issue #1798), as the lexical
+/// store's default `merge_factor`.
+const MERGE_FACTOR: usize = 10;
+
+/// Above this many segments, a merge takes the cheapest run of segments
+/// whatever their sizes (Issue #1798), as the lexical store's default
+/// `max_segments`.
+const MAX_SEGMENTS: usize = 100;
+
+/// The largest segment a merge writes, in bytes (Issue #1798): 5 GiB, the
+/// default of Lucene's `TieredMergePolicy.maxMergedSegmentMB`.
+const MAX_MERGED_SEGMENT_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+
+/// How many segments one commit merges at most (Issue #1798). It lets a
+/// store left with thousands of segments by an older build catch up in tens
+/// of commits rather than thousands, and bounds what one commit does.
+const MAX_MERGE_INPUTS_PER_COMMIT: usize = 1000;
+
+/// How far apart the file sizes of a run of segments may be for it to merge
+/// while the store is within [`MAX_SEGMENTS`]: the largest at most this many
+/// times the smallest, as in the lexical store's auto-merge.
+const MERGE_TIER_RATIO: u64 = 8;
+
+/// When a document store merges its segments (Issue #1798).
+///
+/// A merge takes an adjacent run of segments, in the order of the store's
+/// list, and writes one segment in its place. Reads resolve a document id
+/// held by several segments to the copy of the last one in the list, so a
+/// run merged in place, keeping the copy of its last segment holding each
+/// id, returns the same document for every id as before.
+///
+/// Like Lucene's `TieredMergePolicy`, a run is taken while its segments'
+/// file sizes are similar, which bounds how often a byte is rewritten, and
+/// a run of any sizes is taken while the store has more than
+/// [`max_segments`](Self::max_segments). The cheapest run (the smallest
+/// total size) goes first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MergePolicy {
+    /// How many adjacent segments one merge takes.
+    pub(crate) merge_factor: usize,
+    /// Above this many segments, a run of any sizes merges.
+    pub(crate) max_segments: usize,
+    /// A run whose total file size is over this does not merge.
+    pub(crate) max_merged_bytes: u64,
+    /// How many segments one commit merges at most.
+    pub(crate) max_inputs_per_commit: usize,
+}
+
+impl Default for MergePolicy {
+    fn default() -> Self {
+        Self {
+            merge_factor: MERGE_FACTOR,
+            max_segments: MAX_SEGMENTS,
+            max_merged_bytes: MAX_MERGED_SEGMENT_BYTES,
+            max_inputs_per_commit: MAX_MERGE_INPUTS_PER_COMMIT,
+        }
+    }
+}
+
+impl MergePolicy {
+    /// The runs of segments one commit merges, as ranges of positions in
+    /// the store's list, in ascending order and not overlapping.
+    ///
+    /// Each run has `merge_factor` segments (at least 2), a total size of
+    /// at most `max_merged_bytes`, and, while the count is within
+    /// `max_segments`, sizes within [`MERGE_TIER_RATIO`] of each other.
+    /// Runs are taken cheapest first, the earliest on a tie, until none
+    /// qualifies or the next would take the commit past
+    /// `max_inputs_per_commit` segments. The count each run leaves is what
+    /// decides whether the next must be of similar sizes.
+    ///
+    /// # Arguments
+    ///
+    /// * `sizes` - The file size of each segment, in list order.
+    /// * `blocked` - For each segment, whether it must not be merged.
+    /// * `failed` - Runs not to take again.
+    pub(crate) fn select(
+        &self,
+        sizes: &[u64],
+        blocked: &[bool],
+        failed: &HashSet<Range<usize>>,
+    ) -> Vec<Range<usize>> {
+        let width = self.merge_factor.max(2);
+        let n = sizes.len();
+        // u128, so that the sum of any run is exact.
+        let mut prefix = Vec::with_capacity(n + 1);
+        prefix.push(0u128);
+        for &size in sizes {
+            prefix.push(prefix[prefix.len() - 1] + u128::from(size));
+        }
+        let mut taken = blocked.to_vec();
+        let mut count = n;
+        let mut inputs = 0;
+        let mut runs = Vec::new();
+        while inputs + width <= self.max_inputs_per_commit {
+            let any_sizes = count > self.max_segments;
+            let mut best: Option<(u128, usize)> = None;
+            // How many segments up to `end` are free to take.
+            let mut free = 0;
+            for end in 0..n {
+                free = if taken[end] { 0 } else { free + 1 };
+                if free < width {
+                    continue;
+                }
+                let start = end + 1 - width;
+                let total = prefix[end + 1] - prefix[start];
+                if total > u128::from(self.max_merged_bytes)
+                    || best.is_some_and(|(cheapest, _)| cheapest <= total)
+                    || (!any_sizes && !similar_sizes(&sizes[start..=end]))
+                    || failed.contains(&(start..end + 1))
+                {
+                    continue;
+                }
+                best = Some((total, start));
+            }
+            let Some((_, start)) = best else {
+                break;
+            };
+            taken[start..start + width].fill(true);
+            runs.push(start..start + width);
+            count -= width - 1;
+            inputs += width;
+        }
+        runs.sort_by_key(|run| run.start);
+        runs
+    }
+}
+
+/// Whether the largest of `sizes` is at most [`MERGE_TIER_RATIO`] times the
+/// smallest (a size of `0` counting as `1`).
+fn similar_sizes(sizes: &[u64]) -> bool {
+    let smallest = sizes.iter().copied().min().unwrap_or(0).max(1);
+    let largest = sizes.iter().copied().max().unwrap_or(0);
+    largest <= smallest.saturating_mul(MERGE_TIER_RATIO)
+}
+
 /// A segment of stored documents.
 ///
-/// Each segment represents a contiguous batch of documents that have been flushed
-/// to persistent storage as a single binary file. The segment tracks the range of
-/// document IDs it contains, enabling efficient lookup without scanning every file.
+/// Each segment is a single binary file holding the documents of one
+/// commit, or of an adjacent run of segments merged into it (Issue #1798).
+/// The segment tracks the range of document IDs it covers, enabling
+/// efficient lookup without scanning every file. Ranges of different
+/// segments may overlap, and a document ID may be in several segments; the
+/// last of them in the store's list holds the copy reads return.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DocumentSegment {
     /// Unique identifier for this segment, used to derive the segment file name.
@@ -63,6 +210,18 @@ impl DocumentSegment {
     pub fn contains(&self, doc_id: u64) -> bool {
         doc_id >= self.start_doc_id && doc_id <= self.end_doc_id
     }
+}
+
+/// The segment ID in a segment file name (`doc_segment_<digits>.docs`, see
+/// [`DocumentSegment::file_name`]), or `None` for any other name.
+fn segment_id_of(file_name: &str) -> Option<u32> {
+    let digits = file_name
+        .strip_prefix("doc_segment_")?
+        .strip_suffix(".docs")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 /// Writer for document segments.
@@ -152,6 +311,210 @@ impl DocumentSegmentWriter {
         writer.close()?;
         Ok(segment)
     }
+}
+
+/// Why a merge failed (Issue #1798).
+#[derive(Debug)]
+enum MergeFailure {
+    /// Reading one of the merged segments failed, or found it corrupted.
+    Input { segment: u32, error: LaurusError },
+    /// Writing the result, or reading it back, failed.
+    Output(LaurusError),
+}
+
+/// A merge whose result is written, synced and verified, but not yet in the
+/// manifest (Issue #1798).
+#[derive(Debug)]
+pub(crate) struct CompletedMerge {
+    /// The IDs of the merged segments, in list order.
+    inputs: Vec<u32>,
+    /// A reader of the result, its offset index built.
+    reader: DocumentSegmentReader,
+}
+
+/// One segment of a merge, read front to back.
+struct MergeInput {
+    segment: DocumentSegment,
+    reader: StructReader<Box<dyn StorageInput>>,
+    /// Entries not read yet.
+    left: u32,
+    /// Whether the file ends in a trailer from before Issue #1214, which
+    /// verifies nothing.
+    legacy: bool,
+    /// The doc id last read, which the next must be above.
+    last: Option<u64>,
+    /// The entry read and not yet merged.
+    head: Option<(u64, Vec<u8>)>,
+}
+
+impl MergeInput {
+    /// Opens `segment` and reads its first entry.
+    fn open(storage: &dyn Storage, segment: &DocumentSegment) -> Result<Self> {
+        let name = segment.file_name();
+        let legacy = !ends_in_footer(storage.open_input(&name)?)?;
+        let mut reader = StructReader::new(storage.open_input(&name)?)?;
+        let left = reader.read_u32()?;
+        if u64::from(left) != segment.doc_count as u64 {
+            return Err(LaurusError::index(format!(
+                "document segment {name} holds {left} documents, but the manifest says {} — \
+                 the file is corrupted",
+                segment.doc_count
+            )));
+        }
+        let mut input = Self {
+            segment: segment.clone(),
+            reader,
+            left,
+            legacy,
+            last: None,
+            head: None,
+        };
+        input.advance()?;
+        Ok(input)
+    }
+
+    /// Reads the next entry into `head`, or, past the last one, checks the
+    /// file's footer and leaves `head` empty.
+    ///
+    /// The doc ids must ascend and fall within the segment's range. An
+    /// input with a legacy trailer, which verifies nothing, has each
+    /// document decoded instead, as a read of it would (Issue #1798): its
+    /// bytes are otherwise copied without decoding.
+    fn advance(&mut self) -> Result<()> {
+        self.head = None;
+        let name = self.segment.file_name();
+        if self.left == 0 {
+            return match (self.reader.verify_checksum()?, self.legacy) {
+                (ChecksumStatus::Verified, false) | (ChecksumStatus::Legacy(_), true) => Ok(()),
+                _ => Err(LaurusError::index(format!(
+                    "document segment {name}: checksum mismatch — the file is corrupted"
+                ))),
+            };
+        }
+        let doc_id = self.reader.read_u64()?;
+        let json = self.reader.read_bytes()?;
+        if self.last.is_some_and(|last| doc_id <= last) || !self.segment.contains(doc_id) {
+            return Err(LaurusError::index(format!(
+                "document segment {name}: document {doc_id} is out of order or outside the \
+                 segment's range — the file is corrupted"
+            )));
+        }
+        if self.legacy {
+            serde_json::from_slice::<Document>(&json).map_err(|e| {
+                LaurusError::index(format!(
+                    "document segment {name}: failed to deserialize document {doc_id}: {e}"
+                ))
+            })?;
+        }
+        self.left -= 1;
+        self.last = Some(doc_id);
+        self.head = Some((doc_id, json));
+        Ok(())
+    }
+}
+
+/// Merges the adjacent run `inputs` into a new segment with ID `id`
+/// (Issue #1798).
+///
+/// The inputs are read as sorted streams, one entry of each at a time, so
+/// memory grows with their number and not their size. For a doc id in
+/// several inputs, the copy of the last of them is kept, which is the copy a
+/// read returns. Each entry's bytes are copied without decoding. The result
+/// covers the inputs' doc id range, from the smallest to the largest, so the
+/// next doc id the store derives from it does not change.
+///
+/// The result is synced and read back in full before it is returned, which
+/// verifies its footer and builds its offset index. Every input is checked
+/// against its footer, so a corrupted one fails the merge instead of being
+/// copied under a fresh checksum. On a failure, a partly written result is
+/// deleted.
+fn merge_run(
+    storage: &Arc<dyn Storage>,
+    inputs: &[DocumentSegment],
+    id: u32,
+) -> std::result::Result<CompletedMerge, MergeFailure> {
+    let mut segment = DocumentSegment {
+        id,
+        start_doc_id: inputs.iter().map(|s| s.start_doc_id).min().unwrap_or(0),
+        end_doc_id: inputs.iter().map(|s| s.end_doc_id).max().unwrap_or(0),
+        doc_count: 0,
+    };
+    let name = segment.file_name();
+    let merged = match write_merged(storage.as_ref(), inputs, &name) {
+        Ok(doc_count) => {
+            segment.doc_count = doc_count;
+            DocumentSegmentReader::with_index(storage.clone(), segment)
+                .map_err(MergeFailure::Output)
+        }
+        Err(failure) => Err(failure),
+    };
+    match merged {
+        Ok(reader) => Ok(CompletedMerge {
+            inputs: inputs.iter().map(|s| s.id).collect(),
+            reader,
+        }),
+        Err(failure) => {
+            if storage.file_exists(&name) {
+                let _ = storage.delete_file(&name);
+            }
+            Err(failure)
+        }
+    }
+}
+
+/// Writes the merge of `inputs` to `name`, and returns how many documents
+/// it holds.
+fn write_merged(
+    storage: &dyn Storage,
+    inputs: &[DocumentSegment],
+    name: &str,
+) -> std::result::Result<usize, MergeFailure> {
+    let mut readers = inputs
+        .iter()
+        .map(|segment| {
+            MergeInput::open(storage, segment).map_err(|error| MergeFailure::Input {
+                segment: segment.id,
+                error,
+            })
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+
+    let output = |result: Result<()>| result.map_err(MergeFailure::Output);
+    let mut writer = StructWriter::new(storage.create_output(name).map_err(MergeFailure::Output)?);
+    // The count is known at the end, so it is written last.
+    output(writer.reserve_header(4))?;
+    let mut doc_count: u64 = 0;
+    let mut holders = Vec::with_capacity(readers.len());
+    while let Some(doc_id) = readers
+        .iter()
+        .filter_map(|input| input.head.as_ref().map(|(doc_id, _)| *doc_id))
+        .min()
+    {
+        holders.clear();
+        holders.extend(
+            (0..readers.len()).filter(|&k| readers[k].head.as_ref().map(|h| h.0) == Some(doc_id)),
+        );
+        // The last input in the list holding the doc id wins.
+        let winner = holders[holders.len() - 1];
+        let (_, json) = readers[winner].head.take().expect("a holder has a head");
+        output(writer.write_u64(doc_id))?;
+        output(writer.write_bytes(&json))?;
+        doc_count += 1;
+        for &k in &holders {
+            let segment = readers[k].segment.id;
+            readers[k]
+                .advance()
+                .map_err(|error| MergeFailure::Input { segment, error })?;
+        }
+    }
+    let doc_count_u32: u32 = doc_count.try_into().map_err(|_| {
+        MergeFailure::Output(LaurusError::InvalidOperation(format!(
+            "document count {doc_count} exceeds u32::MAX"
+        )))
+    })?;
+    output(writer.fill_header(|w| w.write_u32(doc_count_u32)))?;
+    output(writer.close())?;
+    Ok(doc_count as usize)
 }
 
 /// Reader for document segments.
@@ -359,10 +722,14 @@ impl DocumentSegmentReader {
         Ok(results)
     }
 
-    /// Finds the first internal document ID whose `_id` field matches the given external ID.
+    /// Finds the newest internal document ID whose `_id` field matches the
+    /// given external ID.
     ///
     /// The method performs a linear scan over the documents in this segment,
-    /// after the first read has verified it.
+    /// after the first read has verified it, and returns the largest
+    /// matching doc id: doc ids are allocated in ascending order, and a
+    /// merged segment can hold several versions of one external ID (Issue
+    /// #1798).
     ///
     /// # Arguments
     ///
@@ -377,29 +744,14 @@ impl DocumentSegmentReader {
     /// Returns [`LaurusError`] on storage I/O or deserialization failure, or
     /// if the segment is corrupted.
     pub fn find_by_external_id(&self, external_id: &str) -> Result<Option<u64>> {
-        // Not needed for the scan, but building it verifies the file.
-        self.offsets()?;
-        let input = self.storage.open_input(&self.segment.file_name())?;
-        let mut reader = StructReader::new(input)?;
-        let doc_count = reader.read_u32()?;
-
-        for _ in 0..doc_count {
-            let current_id = reader.read_u64()?;
-            let json = reader.read_bytes()?;
-            let doc: Document = serde_json::from_slice(&json)
-                .map_err(|e| LaurusError::index(format!("failed to deserialize document: {e}")))?;
-            if doc.fields.get("_id").and_then(|v| v.as_text()) == Some(external_id) {
-                return Ok(Some(current_id));
-            }
-        }
-
-        Ok(None)
+        Ok(self.find_all_by_external_id(external_id)?.into_iter().max())
     }
 
     /// Finds all internal document IDs whose `_id` field matches the given external ID.
     ///
-    /// Unlike [`find_by_external_id`](Self::find_by_external_id) this method does not
-    /// stop at the first match and returns every matching document ID in the segment.
+    /// Unlike [`find_by_external_id`](Self::find_by_external_id), which returns
+    /// the newest of them, this method returns every matching document ID in
+    /// the segment.
     ///
     /// # Arguments
     ///
@@ -456,6 +808,11 @@ struct StoreManifest {
 ///
 /// A segment is verified against its footer on its first read after it is
 /// written or the store is opened, when its reader builds the offset index.
+///
+/// A commit also merges adjacent runs of segments, each into one segment
+/// in its place (Issue #1798, see the [module docs](self)), and publishes
+/// them in the same manifest as its own segment. A merge keeps every
+/// document, so every doc id returns the same document before and after it.
 #[derive(Debug)]
 pub struct UnifiedDocumentStore {
     storage: Arc<dyn Storage>,
@@ -470,6 +827,176 @@ pub struct UnifiedDocumentStore {
     /// for hot documents.  Wrapped in `parking_lot::Mutex` so that
     /// [`get_document`](Self::get_document) can remain `&self`.
     doc_cache: parking_lot::Mutex<LruCache<u64, Document>>,
+    /// Whether a manifest is on storage (Issue #1798). The first segment
+    /// is written only after one is, so that segment files without a
+    /// manifest mean a lost manifest, which [`open`](Self::open) refuses.
+    /// An older release wrote the first segment first, so a crash in its
+    /// first commit leaves the same state, with every document in the WAL.
+    manifest_published: bool,
+    /// When a commit merges.
+    merge_policy: MergePolicy,
+    /// What merges learned, shared with the commits that run them; its
+    /// lock lets one merge run at a time.
+    merges: Arc<parking_lot::Mutex<MergeState>>,
+    /// Files of merged segments no longer in the manifest, which a crash
+    /// may bring back: the sync after the manifest's rename failed. They are
+    /// deleted after the next publication whose sync succeeds.
+    doomed: Vec<String>,
+}
+
+/// What merges learned (Issue #1798), kept from one commit to the next.
+#[derive(Debug, Default)]
+pub(crate) struct MergeState {
+    /// The file size of each segment, by segment ID. A segment file never
+    /// changes, so each size is read from storage once.
+    sizes: HashMap<u32, u64>,
+    /// Segments whose merge failed on reading them, which this process
+    /// does not try to merge again.
+    unmergeable: HashSet<u32>,
+    /// Runs (segment IDs in list order) whose merge failed on writing the
+    /// result, which this process does not try again.
+    failed_runs: HashSet<Vec<u32>>,
+}
+
+/// What a commit's merges need, taken from the store under its read lock,
+/// so that they run without it (Issue #1798). It is taken after the merge
+/// state is locked, so that it holds what the last merge published.
+#[derive(Debug)]
+pub(crate) struct MergeSnapshot {
+    storage: Arc<dyn Storage>,
+    segments: Vec<DocumentSegment>,
+    policy: MergePolicy,
+}
+
+impl MergeSnapshot {
+    /// Chooses the runs this commit merges and merges them, without the
+    /// store's lock.
+    ///
+    /// A merge that fails is logged and left out; the commit goes on, as
+    /// a lexical merge's failure does (Issue #1500). A segment that failed
+    /// to be read, and a run that failed to be written, are not tried
+    /// again by this process, so each failure is logged once.
+    ///
+    /// # Arguments
+    ///
+    /// * `state` - The merge state, locked by the caller.
+    /// * `reserve` - Reserves the given number of consecutive segment IDs
+    ///   and returns the first.
+    pub(crate) fn run(
+        &self,
+        state: &mut MergeState,
+        reserve: impl FnOnce(u32) -> u32,
+    ) -> Vec<CompletedMerge> {
+        let segments = &self.segments;
+        if segments.len() < self.policy.merge_factor.max(2) {
+            return Vec::new();
+        }
+        let positions: HashMap<u32, usize> = segments
+            .iter()
+            .enumerate()
+            .map(|(position, segment)| (segment.id, position))
+            .collect();
+        state.sizes.retain(|id, _| positions.contains_key(id));
+        state.unmergeable.retain(|id| positions.contains_key(id));
+        let mut failed = HashSet::new();
+        state.failed_runs.retain(|run| {
+            let found = run_position(segments, &positions, run);
+            if let Some(start) = found {
+                failed.insert(start..start + run.len());
+            }
+            found.is_some()
+        });
+        let sizes: Vec<u64> = segments
+            .iter()
+            .map(|segment| match state.sizes.get(&segment.id) {
+                Some(&size) => size,
+                // A size that cannot be read keeps the segment out of
+                // merges, without being remembered.
+                None => match self.storage.file_size(&segment.file_name()) {
+                    Ok(size) => *state.sizes.entry(segment.id).or_insert(size),
+                    Err(_) => u64::MAX,
+                },
+            })
+            .collect();
+        let blocked: Vec<bool> = segments
+            .iter()
+            .map(|segment| state.unmergeable.contains(&segment.id))
+            .collect();
+
+        let runs = self.policy.select(&sizes, &blocked, &failed);
+        if runs.is_empty() {
+            return Vec::new();
+        }
+        let first_id = reserve(runs.len() as u32);
+        let mut merges = Vec::with_capacity(runs.len());
+        for (offset, run) in runs.into_iter().enumerate() {
+            let inputs = &segments[run];
+            match merge_run(&self.storage, inputs, first_id + offset as u32) {
+                Ok(merge) => merges.push(merge),
+                Err(MergeFailure::Input { segment, error }) => {
+                    log::warn!(
+                        "document segment {segment} cannot be merged, so it is left out of \
+                         merges until the store is reopened: {error}"
+                    );
+                    state.unmergeable.insert(segment);
+                }
+                Err(MergeFailure::Output(error)) => {
+                    let ids: Vec<u32> = inputs.iter().map(|s| s.id).collect();
+                    log::warn!(
+                        "merging document segments {ids:?} failed, so they are not merged \
+                         together again until the store is reopened: {error}"
+                    );
+                    state.failed_runs.insert(ids);
+                }
+            }
+        }
+        merges
+    }
+}
+
+/// Where the run of segment IDs `run` starts in `segments`, if it is there,
+/// adjacent and in the same order.
+fn run_position(
+    segments: &[DocumentSegment],
+    positions: &HashMap<u32, usize>,
+    run: &[u32],
+) -> Option<usize> {
+    let start = *positions.get(run.first()?)?;
+    let found = segments.get(start..start + run.len())?;
+    found
+        .iter()
+        .map(|segment| segment.id)
+        .eq(run.iter().copied())
+        .then_some(start)
+}
+
+/// What a commit's publication leaves to do after the store's lock is
+/// released (Issue #1798).
+#[derive(Debug)]
+#[must_use = "the commit's result and the files to delete are in it"]
+pub(crate) struct Published {
+    storage: Arc<dyn Storage>,
+    result: Result<()>,
+    /// Files no manifest names any more, or that none was ever going to.
+    delete: Vec<String>,
+}
+
+impl Published {
+    /// Deletes the files the publication left behind, and returns the
+    /// commit's result.
+    ///
+    /// A file that cannot be deleted is logged and left to the next open,
+    /// which deletes the segment files its manifest does not name.
+    pub(crate) fn finish(self) -> Result<()> {
+        for name in &self.delete {
+            if let Err(error) = self.storage.delete_file(name) {
+                log::warn!(
+                    "deleting document segment {name} failed; the next open deletes it: {error}"
+                );
+            }
+        }
+        self.result
+    }
 }
 
 impl UnifiedDocumentStore {
@@ -496,6 +1023,10 @@ impl UnifiedDocumentStore {
             next_doc_id: 1,
             readers: Vec::new(),
             doc_cache: parking_lot::Mutex::new(LruCache::new(cap)),
+            manifest_published: false,
+            merge_policy: MergePolicy::default(),
+            merges: Arc::default(),
+            doomed: Vec::new(),
         }
     }
 
@@ -504,6 +1035,13 @@ impl UnifiedDocumentStore {
     /// If a manifest file (`segments.json`) exists it is read and the segment list and
     /// ID counters are restored. Otherwise a fresh, empty store is returned (equivalent
     /// to calling [`new`](Self::new)).
+    ///
+    /// When the manifest was read, the segment files it does not name,
+    /// which a crash or a failed deletion leaves behind (a merge's inputs
+    /// or result, a commit's segment it did not publish), are deleted, as is
+    /// a staging file of the manifest (Issue #1798). This is best effort: a
+    /// file that cannot be deleted stays, and the next segment ID is above
+    /// every segment file listed, so it is never reused.
     ///
     /// # Arguments
     ///
@@ -515,58 +1053,191 @@ impl UnifiedDocumentStore {
     ///
     /// # Errors
     ///
-    /// Returns [`LaurusError`] if the manifest file exists but cannot be read or
-    /// deserialized.
+    /// Returns [`LaurusError`] if the storage cannot be listed, if the
+    /// manifest file exists but cannot be opened, read or deserialized, or
+    /// if there is no manifest but there are segment files (Issue #1798):
+    /// the manifest was then lost, and opening would serve an empty store
+    /// that numbers new documents from 1 again.
     pub fn open(storage: Arc<dyn Storage>) -> Result<Self> {
+        // One listing serves the lost-manifest guard, the next segment ID
+        // and the sweep, as in the lexical store (Issue #1024). The
+        // manifest is opened only when it is listed, and an error opening it
+        // then fails the open, rather than being read as no manifest: the
+        // sweep would delete every segment.
+        let files = storage.list_files()?;
         // The CRC-32 trailer this writes is now verified on the way back in
         // (#1022): it used to be written and never checked, so a corrupted
         // manifest was read as though it were valid.
-        if let Some((manifest, _format)) = manifest_io::load_checksummed_json::<StoreManifest>(
-            storage.as_ref(),
-            MANIFEST_FILE,
-            None,
-        )? {
-            let mut next_doc_id = 1;
-            for segment in &manifest.segments {
-                if segment.end_doc_id >= next_doc_id {
-                    next_doc_id = segment.end_doc_id + 1;
-                }
-            }
-
-            let readers = manifest
-                .segments
-                .iter()
-                .map(|segment| DocumentSegmentReader::new(storage.clone(), segment.clone()))
-                .collect();
-
-            // SAFETY: DEFAULT_DOC_CACHE_CAPACITY is a compile-time constant > 0.
-            let cap = NonZeroUsize::new(DEFAULT_DOC_CACHE_CAPACITY).unwrap();
-            Ok(Self {
-                storage,
-                segments: manifest.segments,
-                next_segment_id: manifest.next_segment_id,
-                pending_docs: HashMap::new(),
-                next_doc_id,
-                readers,
-                doc_cache: parking_lot::Mutex::new(LruCache::new(cap)),
-            })
+        let loaded = if files.iter().any(|name| name == MANIFEST_FILE) {
+            manifest_io::load_listed_checksummed_json::<StoreManifest>(
+                storage.as_ref(),
+                MANIFEST_FILE,
+                None,
+            )?
         } else {
-            Ok(Self::new(storage))
+            None
+        };
+        let listed_ids: Vec<u32> = files
+            .iter()
+            .filter_map(|name| segment_id_of(name))
+            .collect();
+        let Some((manifest, format)) = loaded else {
+            if !listed_ids.is_empty() {
+                return Err(LaurusError::index(format!(
+                    "the document store's {MANIFEST_FILE} is missing, but {} document segment \
+                     files are present; refusing to open, as that would number new documents \
+                     from 1 again and lose the segments: restore the manifest. An older \
+                     release that crashed in the index's first commit leaves this too; the \
+                     WAL then still holds those documents, and removing the segment files is \
+                     safe",
+                    listed_ids.len()
+                )));
+            }
+            return Ok(Self::new(storage));
+        };
+
+        let mut next_doc_id = 1;
+        for segment in &manifest.segments {
+            if segment.end_doc_id >= next_doc_id {
+                next_doc_id = segment.end_doc_id + 1;
+            }
+        }
+        // Above every ID in use, and every file left behind, so that no new
+        // segment takes the name of a file the sweep could not delete.
+        let next_segment_id = manifest
+            .segments
+            .iter()
+            .map(|segment| segment.id)
+            .chain(listed_ids.iter().copied())
+            .map(|id| id.saturating_add(1))
+            .max()
+            .unwrap_or(0)
+            .max(manifest.next_segment_id);
+
+        // A manifest from before the checksummed form (#1022) was written
+        // in place, so it is not trusted to name every segment.
+        if format == manifest_io::ManifestFormat::Checksummed {
+            Self::sweep(storage.as_ref(), &manifest.segments, &files);
+        }
+
+        let readers = manifest
+            .segments
+            .iter()
+            .map(|segment| DocumentSegmentReader::new(storage.clone(), segment.clone()))
+            .collect();
+
+        // SAFETY: DEFAULT_DOC_CACHE_CAPACITY is a compile-time constant > 0.
+        let cap = NonZeroUsize::new(DEFAULT_DOC_CACHE_CAPACITY).unwrap();
+        Ok(Self {
+            storage,
+            segments: manifest.segments,
+            next_segment_id,
+            pending_docs: HashMap::new(),
+            next_doc_id,
+            readers,
+            doc_cache: parking_lot::Mutex::new(LruCache::new(cap)),
+            manifest_published: true,
+            merge_policy: MergePolicy::default(),
+            merges: Arc::default(),
+            doomed: Vec::new(),
+        })
+    }
+
+    /// Deletes the segment files of `files` that `segments` does not name,
+    /// and the manifest's staging file, ignoring failures.
+    fn sweep(storage: &dyn Storage, segments: &[DocumentSegment], files: &[String]) {
+        let named: HashSet<u32> = segments.iter().map(|segment| segment.id).collect();
+        let staging = manifest_io::staging_file_name(MANIFEST_FILE);
+        for name in files {
+            let orphan = segment_id_of(name).is_some_and(|id| !named.contains(&id));
+            if (orphan || *name == staging)
+                && let Err(error) = storage.delete_file(name)
+            {
+                log::debug!("leaving document store file {name}: {error}");
+            }
         }
     }
 
-    /// Flushes pending documents to a new segment and atomically updates the manifest.
+    /// Flushes pending documents to a new segment, merges segments, and
+    /// atomically updates the manifest.
     ///
-    /// If there are no pending documents the manifest is still written so that any
-    /// previously added segments are persisted. After the manifest is written the
-    /// storage is synced to ensure durability.
+    /// The merges (see the [module docs](self)) are published in the same
+    /// manifest as the new segment. A merge that fails is logged and left
+    /// out. If there are no pending documents the manifest is still written
+    /// so that any previously added segments are persisted. After the
+    /// manifest is written the storage is synced to ensure durability.
     ///
     /// # Errors
     ///
     /// Returns [`LaurusError`] on serialization or storage I/O failure. If
     /// writing the new segment fails, the pending documents stay pending, so
-    /// they are still readable and the next commit writes them.
+    /// they are still readable and the next commit writes them. If only the
+    /// storage sync after the manifest's rename fails, the new manifest is
+    /// what the store reads from then on, but a crash may bring back the
+    /// previous one, so the files of the merged segments are kept until a
+    /// later commit's sync succeeds.
     pub fn commit(&mut self) -> Result<()> {
+        let state = self.merge_state();
+        let merges = match state.try_lock() {
+            Some(mut state) => self
+                .merge_snapshot()
+                .run(&mut state, |count| self.reserve_segment_ids(count)),
+            None => Vec::new(),
+        };
+        self.publish(merges).finish()
+    }
+
+    /// The state merges keep from one commit to the next (Issue #1798). Its
+    /// lock lets one merge run at a time: a commit takes it before
+    /// [`merge_snapshot`](Self::merge_snapshot), and holds it until its
+    /// merges are published.
+    pub(crate) fn merge_state(&self) -> Arc<parking_lot::Mutex<MergeState>> {
+        Arc::clone(&self.merges)
+    }
+
+    /// What a commit's merges need, for [`MergeSnapshot::run`] to merge
+    /// without the store's lock (Issue #1798).
+    pub(crate) fn merge_snapshot(&self) -> MergeSnapshot {
+        MergeSnapshot {
+            storage: self.storage.clone(),
+            segments: self.segments.clone(),
+            policy: self.merge_policy,
+        }
+    }
+
+    /// Reserves `count` consecutive segment IDs for merged segments, and
+    /// returns the first. An ID whose merge fails is not reused.
+    pub(crate) fn reserve_segment_ids(&mut self, count: u32) -> u32 {
+        let first = self.next_segment_id;
+        self.next_segment_id += count;
+        first
+    }
+
+    /// Replaces the merge policy, so that a test can merge with fewer
+    /// segments.
+    #[cfg(test)]
+    pub(crate) fn set_merge_policy(&mut self, policy: MergePolicy) {
+        self.merge_policy = policy;
+    }
+
+    /// Writes the pending documents to a new segment, and publishes the
+    /// manifest with it and with `merges`, each in place of the run of
+    /// segments it merged (Issue #1798).
+    ///
+    /// The list in memory changes only once the manifest is published. A
+    /// merge whose run is no longer in the list is left out. The deletions
+    /// the publication calls for, of the merged segments and of results not
+    /// published, are left to [`Published::finish`], after the store's lock
+    /// is released.
+    pub(crate) fn publish(&mut self, merges: Vec<CompletedMerge>) -> Published {
+        let storage = self.storage.clone();
+        let result_names = |merges: &[CompletedMerge]| -> Vec<String> {
+            merges
+                .iter()
+                .map(|merge| merge.reader.segment.file_name())
+                .collect()
+        };
+
         // Flush pending documents if any. A failed write puts them back
         // (Issue #1804): the engine's next commit truncates the WAL, so
         // documents dropped here would lose their stored fields for good.
@@ -575,20 +1246,118 @@ impl UnifiedDocumentStore {
             let docs = std::mem::take(&mut self.pending_docs);
             if let Err(error) = self.add_segment(&docs) {
                 self.pending_docs = docs;
-                return Err(error);
+                return Published {
+                    storage,
+                    result: Err(error),
+                    delete: result_names(&merges),
+                };
             }
         }
 
+        // Place each merge where its run is, in list order.
+        let positions: HashMap<u32, usize> = self
+            .segments
+            .iter()
+            .enumerate()
+            .map(|(position, segment)| (segment.id, position))
+            .collect();
+        let mut placed: Vec<(usize, CompletedMerge)> = Vec::with_capacity(merges.len());
+        let mut delete = Vec::new();
+        for merge in merges {
+            match run_position(&self.segments, &positions, &merge.inputs) {
+                Some(start) => placed.push((start, merge)),
+                None => delete.push(merge.reader.segment.file_name()),
+            }
+        }
+        placed.sort_by_key(|(start, _)| *start);
+        let mut end = 0;
+        placed.retain(|(start, merge)| {
+            let disjoint = *start >= end;
+            if disjoint {
+                end = start + merge.inputs.len();
+            } else {
+                delete.push(merge.reader.segment.file_name());
+            }
+            disjoint
+        });
+
+        let mut segments = Vec::with_capacity(self.segments.len());
+        let mut next = 0;
+        for (start, merge) in &placed {
+            segments.extend_from_slice(&self.segments[next..*start]);
+            segments.push(merge.reader.segment.clone());
+            next = start + merge.inputs.len();
+        }
+        segments.extend_from_slice(&self.segments[next..]);
+
         let manifest = StoreManifest {
             version: 1,
-            segments: self.segments.clone(),
+            segments,
             next_segment_id: self.next_segment_id,
         };
-
         // temp + CRC-32 trailer + rename + sync, shared with every other
-        // control file in the tree (#1022). The sync makes the names of the
-        // renamed manifest and the new segment files durable.
-        manifest_io::save_checksummed_json(self.storage.as_ref(), MANIFEST_FILE, None, &manifest)
+        // control file in the tree (#1022). The sync before the write makes
+        // the new segment files durable before the manifest names them, and
+        // the sync after it makes the rename durable.
+        let sync_error = match manifest_io::save_checksummed_json_until_published(
+            storage.as_ref(),
+            MANIFEST_FILE,
+            None,
+            &manifest,
+        ) {
+            Ok(sync_error) => sync_error,
+            Err(error) => {
+                delete.extend(
+                    placed
+                        .iter()
+                        .map(|(_, merge)| merge.reader.segment.file_name()),
+                );
+                return Published {
+                    storage,
+                    result: Err(error),
+                    delete,
+                };
+            }
+        };
+        self.manifest_published = true;
+
+        // The manifest is published: the list in memory follows it.
+        let mut old = std::mem::take(&mut self.readers).into_iter();
+        let mut readers = Vec::with_capacity(manifest.segments.len());
+        let mut inputs = Vec::new();
+        let mut next = 0;
+        for (start, merge) in placed {
+            readers.extend(old.by_ref().take(start - next));
+            inputs.extend(
+                old.by_ref()
+                    .take(merge.inputs.len())
+                    .map(|reader| reader.segment.file_name()),
+            );
+            readers.push(merge.reader);
+            next = start + merge.inputs.len();
+        }
+        readers.extend(old);
+        self.segments = manifest.segments;
+        self.readers = readers;
+
+        let result = match sync_error {
+            None => {
+                delete.append(&mut self.doomed);
+                delete.extend(inputs);
+                Ok(())
+            }
+            // A crash may bring back the previous manifest, which names the
+            // merged segments.
+            Some(error) => {
+                self.doomed.extend(inputs);
+                Err(error)
+            }
+        };
+        Published {
+            storage,
+            result,
+            delete,
+        }
     }
 
     /// Adds a document to the pending buffer and assigns it a new internal document ID.
@@ -649,10 +1418,29 @@ impl UnifiedDocumentStore {
     ///
     /// The [`DocumentSegment`] metadata for the newly created segment.
     ///
+    /// A store with no manifest on storage yet publishes one first (Issue
+    /// #1798), so that segment files are never on storage without a
+    /// manifest unless it was lost, which [`open`](Self::open) refuses.
+    ///
     /// # Errors
     ///
-    /// Returns [`LaurusError`] if `docs` is empty or the segment write fails.
+    /// Returns [`LaurusError`] if `docs` is empty, publishing the first
+    /// manifest fails, or the segment write fails.
     pub fn add_segment(&mut self, docs: &HashMap<u64, Document>) -> Result<DocumentSegment> {
+        if !self.manifest_published {
+            let manifest = StoreManifest {
+                version: 1,
+                segments: self.segments.clone(),
+                next_segment_id: self.next_segment_id,
+            };
+            manifest_io::save_checksummed_json(
+                self.storage.as_ref(),
+                MANIFEST_FILE,
+                None,
+                &manifest,
+            )?;
+            self.manifest_published = true;
+        }
         let writer = DocumentSegmentWriter::new(self.storage.clone());
         let segment = writer.write_segment(self.next_segment_id, docs)?;
         self.segments.push(segment.clone());
@@ -667,7 +1455,8 @@ impl UnifiedDocumentStore {
     /// Retrieves a document by its internal document ID.
     ///
     /// Pending (uncommitted) documents are checked first, followed by committed
-    /// segments in reverse order (newest first).
+    /// segments from the last in the list to the first: the last segment
+    /// holding the doc id has the copy returned.
     ///
     /// # Arguments
     ///
@@ -695,8 +1484,8 @@ impl UnifiedDocumentStore {
             }
         }
 
-        // Search segments, newest first. A reader answers a doc_id outside
-        // its segment's range without I/O.
+        // Search segments from the last in the list, whose copy wins. A
+        // reader answers a doc_id outside its segment's range without I/O.
         for reader in self.readers.iter().rev() {
             if let Some(doc) = reader.get_document(doc_id)? {
                 // Insert into LRU cache
@@ -769,10 +1558,10 @@ impl UnifiedDocumentStore {
 
         // Batch-load from segments (at most one file open per segment; a
         // reader whose range holds none of the IDs does no I/O). Segments
-        // are ordered oldest-first and a later one overwrites an earlier
-        // hit, matching `get_document`'s newest-wins resolution (which
-        // reaches the same answer by scanning `.rev()` and taking the
-        // first hit).
+        // are read in list order and a later one overwrites an earlier
+        // hit, matching `get_document`'s resolution to the last segment
+        // holding the ID (which reaches the same answer by scanning
+        // `.rev()` and taking the first hit).
         let mut loaded: HashMap<u64, Document> = HashMap::new();
         for reader in &self.readers {
             loaded.extend(reader.get_documents_batch(&remaining)?);
@@ -845,8 +1634,8 @@ impl UnifiedDocumentStore {
             return Ok(results);
         }
 
-        // Oldest segment first, so a newer copy overwrites an older one, as
-        // in `get_documents_batch`.
+        // In list order, so the copy of a later segment overwrites an
+        // earlier one's, as in `get_documents_batch`.
         let mut loaded: HashMap<u64, Document> = HashMap::new();
         for reader in &self.readers {
             loaded.extend(reader.get_documents_batch(&remaining)?);
@@ -859,9 +1648,13 @@ impl UnifiedDocumentStore {
         Ok(results)
     }
 
-    /// Finds the first internal document ID whose `_id` field matches the given external ID.
+    /// Finds the newest internal document ID whose `_id` field matches the
+    /// given external ID.
     ///
-    /// Pending documents are searched first, then committed segments in reverse order.
+    /// Pending documents are searched first, then committed segments from
+    /// the last in the list to the first. Within the pending documents and
+    /// within a segment, the largest matching doc id is the newest: doc ids
+    /// are allocated in ascending order.
     ///
     /// # Arguments
     ///
@@ -877,10 +1670,14 @@ impl UnifiedDocumentStore {
     /// if a segment searched is corrupted.
     pub fn find_by_external_id(&self, external_id: &str) -> Result<Option<u64>> {
         // Check pending docs first
-        for (id, doc) in &self.pending_docs {
-            if doc.fields.get("_id").and_then(|v| v.as_text()) == Some(external_id) {
-                return Ok(Some(*id));
-            }
+        let pending = self
+            .pending_docs
+            .iter()
+            .filter(|(_, doc)| doc.fields.get("_id").and_then(|v| v.as_text()) == Some(external_id))
+            .map(|(id, _)| *id)
+            .max();
+        if pending.is_some() {
+            return Ok(pending);
         }
 
         for reader in self.readers.iter().rev() {
@@ -944,7 +1741,10 @@ impl UnifiedDocumentStore {
     ///
     /// # Returns
     ///
-    /// A borrowed slice of segment metadata, ordered by creation time.
+    /// A borrowed slice of segment metadata, in the order reads resolve
+    /// them: for a doc id in several segments, the last holds the copy
+    /// returned. A segment merged from a run of segments takes the run's
+    /// place (Issue #1798), so the order is not that of the segment IDs.
     pub fn segments(&self) -> &[DocumentSegment] {
         &self.segments
     }
@@ -970,6 +1770,7 @@ impl UnifiedDocumentStore {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::io::{Read, Write};
 
     use super::*;
@@ -1198,23 +1999,115 @@ mod tests {
         }
     }
 
-    /// A [`MemoryStorage`] whose `create_output` fails while `failing` is
-    /// set, so that writing a segment fails.
-    #[derive(Debug)]
-    struct FailingCreate {
+    /// Which file names a [`FaultyStorage`] fails, called once per call.
+    type Rule = Box<dyn FnMut(&str) -> bool + Send>;
+
+    /// A [`MemoryStorage`] that fails the calls its rules accept: creating,
+    /// opening or deleting a file, the sync of an output it created, and
+    /// the storage sync that follows a rename (Issues #1804, #1798).
+    struct FaultyStorage {
         inner: MemoryStorage,
-        failing: std::sync::atomic::AtomicBool,
+        fail_create: parking_lot::Mutex<Option<Rule>>,
+        fail_open: parking_lot::Mutex<Option<Rule>>,
+        fail_delete: parking_lot::Mutex<Option<Rule>>,
+        /// Fails `flush_and_sync` of the outputs created for these names.
+        fail_output_sync: parking_lot::Mutex<Option<Rule>>,
+        /// While set, fails the first storage sync after each rename.
+        fail_sync_after_rename: std::sync::atomic::AtomicBool,
+        renamed: std::sync::atomic::AtomicBool,
     }
 
-    impl Storage for FailingCreate {
+    impl std::fmt::Debug for FaultyStorage {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("FaultyStorage").finish_non_exhaustive()
+        }
+    }
+
+    impl FaultyStorage {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                inner: MemoryStorage::new(MemoryStorageConfig::default()),
+                fail_create: parking_lot::Mutex::new(None),
+                fail_open: parking_lot::Mutex::new(None),
+                fail_delete: parking_lot::Mutex::new(None),
+                fail_output_sync: parking_lot::Mutex::new(None),
+                fail_sync_after_rename: std::sync::atomic::AtomicBool::new(false),
+                renamed: std::sync::atomic::AtomicBool::new(false),
+            })
+        }
+
+        fn set(
+            rule: &parking_lot::Mutex<Option<Rule>>,
+            new: impl FnMut(&str) -> bool + Send + 'static,
+        ) {
+            *rule.lock() = Some(Box::new(new));
+        }
+
+        fn disarm(&self) {
+            *self.fail_create.lock() = None;
+            *self.fail_open.lock() = None;
+            *self.fail_delete.lock() = None;
+            *self.fail_output_sync.lock() = None;
+            self.fail_sync_after_rename
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn hits(rule: &parking_lot::Mutex<Option<Rule>>, name: &str) -> bool {
+            rule.lock().as_mut().is_some_and(|rule| rule(name))
+        }
+
+        fn injected(name: &str) -> LaurusError {
+            LaurusError::storage(format!("injected failure on {name}"))
+        }
+    }
+
+    /// An output whose `flush_and_sync` fails.
+    #[derive(Debug)]
+    struct UnsyncableOutput(Box<dyn crate::storage::StorageOutput>);
+
+    impl Write for UnsyncableOutput {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0.flush()
+        }
+    }
+
+    impl std::io::Seek for UnsyncableOutput {
+        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.0.seek(pos)
+        }
+    }
+
+    impl crate::storage::StorageOutput for UnsyncableOutput {
+        fn flush_and_sync(&mut self) -> Result<()> {
+            Err(LaurusError::storage("injected sync failure"))
+        }
+        fn position(&self) -> Result<u64> {
+            self.0.position()
+        }
+        fn close(&mut self) -> Result<()> {
+            self.0.close()
+        }
+    }
+
+    impl Storage for FaultyStorage {
         fn open_input(&self, name: &str) -> Result<Box<dyn StorageInput>> {
+            if Self::hits(&self.fail_open, name) {
+                return Err(Self::injected(name));
+            }
             self.inner.open_input(name)
         }
         fn create_output(&self, name: &str) -> Result<Box<dyn crate::storage::StorageOutput>> {
-            if self.failing.load(std::sync::atomic::Ordering::SeqCst) {
-                return Err(LaurusError::storage(format!("injected failure on {name}")));
+            if Self::hits(&self.fail_create, name) {
+                return Err(Self::injected(name));
             }
-            self.inner.create_output(name)
+            let output = self.inner.create_output(name)?;
+            if Self::hits(&self.fail_output_sync, name) {
+                return Ok(Box::new(UnsyncableOutput(output)));
+            }
+            Ok(output)
         }
         fn create_output_append(
             &self,
@@ -1226,6 +2119,9 @@ mod tests {
             self.inner.file_exists(name)
         }
         fn delete_file(&self, name: &str) -> Result<()> {
+            if Self::hits(&self.fail_delete, name) {
+                return Err(Self::injected(name));
+            }
             self.inner.delete_file(name)
         }
         fn list_files(&self) -> Result<Vec<String>> {
@@ -1238,7 +2134,10 @@ mod tests {
             self.inner.metadata(name)
         }
         fn rename_file(&self, old_name: &str, new_name: &str) -> Result<()> {
-            self.inner.rename_file(old_name, new_name)
+            self.inner.rename_file(old_name, new_name)?;
+            self.renamed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
         }
         fn create_temp_output(
             &self,
@@ -1247,6 +2146,16 @@ mod tests {
             self.inner.create_temp_output(prefix)
         }
         fn sync(&self) -> Result<()> {
+            let after_rename = self
+                .renamed
+                .swap(false, std::sync::atomic::Ordering::SeqCst);
+            if after_rename
+                && self
+                    .fail_sync_after_rename
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(LaurusError::storage("injected sync failure after a rename"));
+            }
             self.inner.sync()
         }
         fn close(&mut self) -> Result<()> {
@@ -1268,16 +2177,13 @@ mod tests {
     /// truncated the WAL, so their stored fields were lost.
     #[test]
     fn a_failed_commit_keeps_its_pending_documents() {
-        let storage = Arc::new(FailingCreate {
-            inner: MemoryStorage::new(MemoryStorageConfig::default()),
-            failing: std::sync::atomic::AtomicBool::new(false),
-        });
+        let storage = FaultyStorage::new();
         let mut store = UnifiedDocumentStore::new(storage.clone());
         let doc_id = store.add_document(doc("a", "alpha")).unwrap();
 
-        storage
-            .failing
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        FaultyStorage::set(&storage.fail_create, |name| {
+            name.starts_with("doc_segment_")
+        });
         assert!(store.commit().is_err(), "writing the segment must fail");
         assert_eq!(
             title_of(store.get_document(doc_id).unwrap()).as_deref(),
@@ -1285,9 +2191,7 @@ mod tests {
             "after the failed commit"
         );
 
-        storage
-            .failing
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        storage.disarm();
         store.commit().unwrap();
         assert_eq!(store.segments().len(), 1, "the next commit wrote them");
 
@@ -1297,5 +2201,721 @@ mod tests {
             Some("alpha"),
             "after reopening"
         );
+    }
+
+    // ── Merges (Issue #1798) ────────────────────────────────────────────
+
+    /// A policy that merges runs of 3 segments of any similar size.
+    fn policy_of_three() -> MergePolicy {
+        MergePolicy {
+            merge_factor: 3,
+            max_segments: 100,
+            max_merged_bytes: u64::MAX,
+            max_inputs_per_commit: 1000,
+        }
+    }
+
+    fn select(policy: &MergePolicy, sizes: &[u64]) -> Vec<Range<usize>> {
+        policy.select(sizes, &vec![false; sizes.len()], &HashSet::new())
+    }
+
+    /// `runs` as `(start, end)` pairs.
+    fn spans(runs: Vec<Range<usize>>) -> Vec<(usize, usize)> {
+        runs.into_iter().map(|run| (run.start, run.end)).collect()
+    }
+
+    /// The segment sizes after `commits` commits, each first merging what
+    /// `policy` selects (a merge's size being the sum of its inputs') and
+    /// then adding a segment of the size `size_of` gives it, and the
+    /// largest count after any commit.
+    fn simulate(
+        policy: &MergePolicy,
+        commits: usize,
+        mut size_of: impl FnMut(usize) -> u64,
+    ) -> (Vec<u64>, usize) {
+        let mut sizes: Vec<u64> = Vec::new();
+        let mut largest = 0;
+        for commit in 0..commits {
+            for run in select(policy, &sizes).into_iter().rev() {
+                let total = sizes[run.clone()].iter().sum();
+                sizes.splice(run, [total]);
+            }
+            sizes.push(size_of(commit));
+            largest = largest.max(sizes.len());
+        }
+        (sizes, largest)
+    }
+
+    #[test]
+    fn a_run_of_similar_segments_merges() {
+        let policy = MergePolicy::default();
+        assert_eq!(spans(select(&policy, &[100; 10])), [(0, 10)]);
+        assert!(select(&policy, &[100; 9]).is_empty(), "too few");
+        // Within `max_segments`, a run whose largest is over 8 times its
+        // smallest does not merge.
+        assert!(select(&policy, &[900, 100, 100, 100, 100, 100, 100, 100, 100, 100]).is_empty());
+        assert_eq!(
+            spans(select(
+                &policy,
+                &[800, 100, 100, 100, 100, 100, 100, 100, 100, 100]
+            )),
+            [(0, 10)]
+        );
+    }
+
+    #[test]
+    fn over_max_segments_a_run_of_any_sizes_merges() {
+        let policy = MergePolicy {
+            max_segments: 10,
+            ..MergePolicy::default()
+        };
+        let mut sizes = vec![1_000_000, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1_000_000];
+        assert_eq!(
+            spans(select(&policy, &sizes)),
+            [(0, 10)],
+            "the cheapest run"
+        );
+        sizes.pop();
+        assert!(select(&policy, &sizes).is_empty(), "within max_segments");
+    }
+
+    #[test]
+    fn the_cheapest_run_merges_first_and_the_earliest_on_a_tie() {
+        let policy = MergePolicy {
+            max_inputs_per_commit: 10,
+            ..MergePolicy::default()
+        };
+        let mut sizes = vec![50; 10];
+        sizes.extend([10; 10]);
+        assert_eq!(spans(select(&policy, &sizes)), [(10, 20)]);
+        assert_eq!(spans(select(&policy, &[10; 15])), [(0, 10)]);
+    }
+
+    #[test]
+    fn a_run_over_the_size_cap_does_not_merge() {
+        let policy = MergePolicy {
+            merge_factor: 2,
+            max_segments: 0,
+            max_merged_bytes: 1000,
+            max_inputs_per_commit: 1000,
+        };
+        assert!(select(&policy, &[600, 600]).is_empty());
+        assert_eq!(spans(select(&policy, &[600, 400])), [(0, 2)]);
+    }
+
+    #[test]
+    fn blocked_segments_and_failed_runs_are_left_out() {
+        let policy = policy_of_three();
+        let sizes = [10; 5];
+        let blocked = [false, true, false, false, false];
+        assert_eq!(
+            spans(policy.select(&sizes, &blocked, &HashSet::new())),
+            [(2, 5)]
+        );
+        let failed: HashSet<Range<usize>> = std::iter::once(0..3).collect();
+        assert_eq!(spans(policy.select(&sizes, &[false; 5], &failed)), [(1, 4)]);
+    }
+
+    /// A store left with 30,000 one-document segments by an older build
+    /// catches up 1,000 segments at a time.
+    #[test]
+    fn one_commit_merges_at_most_max_inputs_per_commit_segments() {
+        let policy = MergePolicy::default();
+        let runs = select(&policy, &vec![150; 30_000]);
+        assert_eq!(runs.len(), 100);
+        assert!(runs.windows(2).all(|pair| pair[0].end <= pair[1].start));
+
+        // Each commit removes 900 segments and adds one.
+        let mut sizes = vec![150u64; 30_000];
+        let mut commits = 0;
+        while sizes.len() > MAX_SEGMENTS {
+            for run in select(&policy, &sizes).into_iter().rev() {
+                let total = sizes[run.clone()].iter().sum();
+                sizes.splice(run, [total]);
+            }
+            sizes.push(150);
+            commits += 1;
+        }
+        assert_eq!(commits, 34);
+    }
+
+    /// With one segment of the same size per commit, segments merge in
+    /// tiers of 10: the count stays at most 9 per digit of the commit count.
+    #[test]
+    fn the_count_of_equal_segments_stays_logarithmic() {
+        let (sizes, largest) = simulate(&MergePolicy::default(), 20_000, |_| 150);
+        assert!(largest <= 9 * 5 + 1, "largest count {largest}");
+        assert_eq!(sizes.iter().sum::<u64>(), 20_000 * 150);
+    }
+
+    /// With segments of very different sizes, the count stays at most one
+    /// above `max_segments`.
+    #[test]
+    fn the_count_of_mixed_segments_stays_within_max_segments() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let (_, largest) = simulate(&MergePolicy::default(), 5_000, |_| {
+            // xorshift: sizes from 1 byte to about 1 MB, log-uniform.
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            1u64 << (state % 20)
+        });
+        assert!(largest <= MAX_SEGMENTS + 1, "largest count {largest}");
+    }
+
+    /// Commits each `(doc id, external id, title)` group, as one segment.
+    fn commit_groups(store: &mut UnifiedDocumentStore, groups: &[&[(u64, &str, &str)]]) {
+        for group in groups {
+            for &(doc_id, external_id, title) in *group {
+                store.put_document_with_id(doc_id, doc(external_id, title));
+            }
+            store.commit().unwrap();
+        }
+    }
+
+    /// The title each doc id up to `up_to` reads as, by `get_document`,
+    /// `get_documents_batch` and `get_field_values_batch`, from segments
+    /// rather than the document cache. Asserts the three agree.
+    fn read_titles(store: &UnifiedDocumentStore, up_to: u64) -> BTreeMap<u64, String> {
+        let ids: Vec<u64> = (0..=up_to).collect();
+        store.doc_cache.lock().clear();
+        let single: BTreeMap<u64, String> = ids
+            .iter()
+            .filter_map(|&id| Some((id, title_of(store.get_document(id).unwrap())?)))
+            .collect();
+        store.doc_cache.lock().clear();
+        let batch: BTreeMap<u64, String> = store
+            .get_documents_batch(&ids)
+            .unwrap()
+            .into_iter()
+            .filter_map(|(id, doc)| Some((id, title_of(Some(doc))?)))
+            .collect();
+        store.doc_cache.lock().clear();
+        let values: BTreeMap<u64, String> = store
+            .get_field_values_batch(&ids, "title")
+            .unwrap()
+            .into_iter()
+            .filter_map(|(id, value)| Some((id, value.as_text()?.to_string())))
+            .collect();
+        assert_eq!(single, batch, "get_document and get_documents_batch");
+        assert_eq!(single, values, "get_document and get_field_values_batch");
+        single
+    }
+
+    /// Commits whose doc id ranges overlap, with doc ids 1, 4 and 9 in two
+    /// segments each, the later holding the copy reads return, and the
+    /// external id `dup` given to doc ids 11 and 12, which the first merge
+    /// puts in one segment. That merge's segment is followed by the
+    /// commit's own, with the copy of doc id 9 reads return.
+    const OVERLAPPING: &[&[(u64, &str, &str)]] = &[
+        &[
+            (5, "e5", "five"),
+            (1, "e1", "one-old"),
+            (11, "dup", "eleven"),
+        ],
+        &[(3, "e3", "three"), (9, "e9", "nine-old")],
+        &[
+            (1, "e1", "one-new"),
+            (7, "e7", "seven"),
+            (12, "dup", "twelve"),
+        ],
+        &[
+            (2, "e2", "two"),
+            (4, "e4", "four-old"),
+            (9, "e9", "nine-new"),
+        ],
+        &[(4, "e4", "four-new")],
+        &[(6, "e6", "six")],
+        &[(8, "e8", "eight")],
+    ];
+
+    fn overlapping_titles() -> BTreeMap<u64, String> {
+        let mut titles = BTreeMap::new();
+        for group in OVERLAPPING {
+            for &(doc_id, _, title) in *group {
+                titles.insert(doc_id, title.to_string());
+            }
+        }
+        titles
+    }
+
+    /// A merge returns the same document for every doc id, also where the
+    /// ranges of its inputs overlap and a doc id is in several of them, and
+    /// so does the store reopened after it; the next doc id does not
+    /// change.
+    #[test]
+    fn merges_return_the_same_document_for_every_doc_id() {
+        let storage = memory_storage();
+        let mut store = UnifiedDocumentStore::new(storage.clone());
+        store.set_merge_policy(policy_of_three());
+        commit_groups(&mut store, OVERLAPPING);
+
+        assert!(
+            store.segments().len() < OVERLAPPING.len(),
+            "segments merged: {:?}",
+            store.segments()
+        );
+        assert!(
+            !storage.file_exists("doc_segment_000000.docs"),
+            "the first segment was merged and deleted"
+        );
+        assert_eq!(read_titles(&store, 13), overlapping_titles());
+        assert_eq!(store.next_doc_id(), 13);
+        assert_eq!(store.find_by_external_id("dup").unwrap(), Some(12));
+
+        let reopened = UnifiedDocumentStore::open(storage).unwrap();
+        assert_eq!(read_titles(&reopened, 13), overlapping_titles());
+        assert_eq!(reopened.next_doc_id(), 13);
+        assert_eq!(reopened.segments().len(), store.segments().len());
+    }
+
+    /// Among pending documents too, the newest doc id of an external id is
+    /// found, whatever the order of the pending map.
+    #[test]
+    fn the_newest_pending_document_of_an_external_id_is_found() {
+        let mut store = UnifiedDocumentStore::new(memory_storage());
+        for doc_id in 1..=50 {
+            store.put_document_with_id(doc_id, doc("same", &doc_id.to_string()));
+        }
+        assert_eq!(store.find_by_external_id("same").unwrap(), Some(50));
+    }
+
+    /// One-document commits under the default policy keep the count of
+    /// segments, and of their files, logarithmic in the commit count.
+    #[test]
+    fn the_segment_count_stays_bounded_over_many_commits() {
+        let storage = memory_storage();
+        let mut store = UnifiedDocumentStore::new(storage.clone());
+        for doc_id in 1..=1000u64 {
+            store.put_document_with_id(doc_id, doc(&format!("e{doc_id}"), &doc_id.to_string()));
+            store.commit().unwrap();
+            assert!(
+                store.segments().len() <= 9 * 3 + 1,
+                "{} segments after {doc_id} commits",
+                store.segments().len()
+            );
+        }
+        let files = storage
+            .list_files()
+            .unwrap()
+            .into_iter()
+            .filter(|name| segment_id_of(name).is_some())
+            .count();
+        assert_eq!(files, store.segments().len());
+
+        let reopened = UnifiedDocumentStore::open(storage).unwrap();
+        let titles = read_titles(&reopened, 1000);
+        assert_eq!(titles.len(), 1000);
+        assert!(titles.iter().all(|(id, title)| *title == id.to_string()));
+    }
+
+    /// Three committed one-document segments, `alpha`, `beta` and `gamma`
+    /// (doc ids 1 to 3, segment ids 0 to 2), under [`policy_of_three`]: the
+    /// next commit merges them.
+    fn three_segments(storage: Arc<dyn Storage>) -> UnifiedDocumentStore {
+        let mut store = UnifiedDocumentStore::new(storage);
+        store.set_merge_policy(policy_of_three());
+        commit_groups(
+            &mut store,
+            &[
+                &[(1, "a", "alpha")],
+                &[(2, "b", "beta")],
+                &[(3, "c", "gamma")],
+            ],
+        );
+        assert_eq!(store.segments().len(), 3);
+        store
+    }
+
+    fn segment_ids(store: &UnifiedDocumentStore) -> Vec<u32> {
+        store.segments().iter().map(|segment| segment.id).collect()
+    }
+
+    fn all_four() -> BTreeMap<u64, String> {
+        BTreeMap::from([
+            (1, "alpha".to_string()),
+            (2, "beta".to_string()),
+            (3, "gamma".to_string()),
+            (4, "delta".to_string()),
+        ])
+    }
+
+    /// The commit that merges the three segments, adding `delta` (doc id
+    /// 4). The merge's result takes segment id 3, the commit's own segment
+    /// segment id 4.
+    fn commit_delta(store: &mut UnifiedDocumentStore) -> Result<()> {
+        store.put_document_with_id(4, doc("d", "delta"));
+        store.commit()
+    }
+
+    #[test]
+    fn a_merge_is_published_with_the_commit_s_segment() {
+        let storage = memory_storage();
+        let mut store = three_segments(storage.clone());
+        commit_delta(&mut store).unwrap();
+        assert_eq!(segment_ids(&store), [3, 4]);
+        for name in [
+            "doc_segment_000000.docs",
+            "doc_segment_000001.docs",
+            "doc_segment_000002.docs",
+        ] {
+            assert!(!storage.file_exists(name), "{name} was deleted");
+        }
+        let merged = &store.segments()[0];
+        assert_eq!(
+            (merged.start_doc_id, merged.end_doc_id, merged.doc_count),
+            (1, 3, 3)
+        );
+        assert_eq!(read_titles(&store, 5), all_four());
+    }
+
+    /// A segment corrupted on storage fails the merge instead of being
+    /// copied under a fresh checksum: the commit goes on, every segment
+    /// stays, and the segment is left out of later merges.
+    #[test]
+    fn a_corrupted_segment_fails_its_merge_and_stays() {
+        let storage = memory_storage();
+        let mut store = three_segments(storage.clone());
+        corrupt(&*storage, "doc_segment_000001.docs", b"beta", b"betb");
+
+        commit_delta(&mut store).unwrap();
+        assert_eq!(segment_ids(&store), [0, 1, 2, 4]);
+        assert!(storage.file_exists("doc_segment_000001.docs"));
+        assert!(
+            !storage.file_exists("doc_segment_000003.docs"),
+            "no result is left"
+        );
+        assert_checksum_mismatch(store.get_document(2));
+        assert_eq!(
+            title_of(store.get_document(1).unwrap()).as_deref(),
+            Some("alpha")
+        );
+
+        // Later commits merge the run after it rather than retrying it.
+        store.put_document_with_id(5, doc("e", "epsilon"));
+        store.commit().unwrap();
+        assert_eq!(segment_ids(&store), [0, 1, 2, 4, 5]);
+        store.put_document_with_id(6, doc("f", "zeta"));
+        store.commit().unwrap();
+        assert_eq!(segment_ids(&store), [0, 1, 6, 7]);
+    }
+
+    /// A segment whose footer verifies, but whose doc id is outside the
+    /// segment's range, fails the merge.
+    #[test]
+    fn a_segment_with_a_doc_id_outside_its_range_fails_its_merge() {
+        let storage = memory_storage();
+        let mut store = three_segments(storage.clone());
+        let name = "doc_segment_000001.docs";
+        let mut bytes = read_file(&*storage, name);
+        // The first entry's doc id follows the u32 doc count.
+        bytes[4..12].copy_from_slice(&99u64.to_le_bytes());
+        crate::storage::structured::restamp_footer(&mut bytes);
+        write_file(&*storage, name, &bytes);
+
+        commit_delta(&mut store).unwrap();
+        assert_eq!(segment_ids(&store), [0, 1, 2, 4]);
+        assert!(storage.file_exists(name));
+    }
+
+    /// Rewrites segment file `name` to end in a 4-byte trailer, as written
+    /// before Issue #1214.
+    fn make_legacy(storage: &dyn Storage, name: &str) {
+        let bytes = read_file(storage, name);
+        let mut legacy = bytes[..bytes.len() - FOOTER_LEN as usize].to_vec();
+        legacy.extend_from_slice(&0x1234_5678u32.to_le_bytes());
+        write_file(storage, name, &legacy);
+    }
+
+    /// A segment with a legacy trailer merges once its documents decode,
+    /// and the result ends in a footer.
+    #[test]
+    fn a_segment_with_a_legacy_trailer_merges() {
+        let storage = memory_storage();
+        let mut store = three_segments(storage.clone());
+        make_legacy(&*storage, "doc_segment_000001.docs");
+
+        commit_delta(&mut store).unwrap();
+        assert_eq!(segment_ids(&store), [3, 4]);
+        let merged = storage.open_input("doc_segment_000003.docs").unwrap();
+        assert!(ends_in_footer(merged).unwrap());
+        let reopened = UnifiedDocumentStore::open(storage).unwrap();
+        assert_eq!(read_titles(&reopened, 5), all_four());
+    }
+
+    /// A segment with a legacy trailer, which verifies nothing, and a
+    /// document that does not decode does not merge.
+    #[test]
+    fn a_legacy_segment_with_a_document_that_does_not_decode_fails_its_merge() {
+        let storage = memory_storage();
+        let mut store = three_segments(storage.clone());
+        let name = "doc_segment_000001.docs";
+        corrupt(&*storage, name, b"\"beta\"", b"'beta'");
+        make_legacy(&*storage, name);
+
+        commit_delta(&mut store).unwrap();
+        assert_eq!(segment_ids(&store), [0, 1, 2, 4]);
+    }
+
+    /// Issue #1798: a result that cannot be written leaves the run as it
+    /// was, and nothing of the result; the commit goes on.
+    #[test]
+    fn a_merge_whose_result_cannot_be_written_is_left_out() {
+        for fail_sync in [false, true] {
+            let storage = FaultyStorage::new();
+            let mut store = three_segments(storage.clone());
+            let result = |name: &str| name == "doc_segment_000003.docs";
+            if fail_sync {
+                FaultyStorage::set(&storage.fail_output_sync, result);
+            } else {
+                FaultyStorage::set(&storage.fail_create, result);
+            }
+
+            commit_delta(&mut store).unwrap();
+            assert_eq!(segment_ids(&store), [0, 1, 2, 4], "fail_sync {fail_sync}");
+            assert!(!storage.file_exists("doc_segment_000003.docs"));
+            assert_eq!(read_titles(&store, 5), all_four());
+
+            // The next commit does not try the same run again.
+            store.put_document_with_id(5, doc("e", "epsilon"));
+            store.commit().unwrap();
+            assert_eq!(segment_ids(&store), [0, 5, 6], "fail_sync {fail_sync}");
+            let mut five = all_four();
+            five.insert(5, "epsilon".to_string());
+            assert_eq!(read_titles(&store, 5), five);
+
+            storage.disarm();
+            let reopened = UnifiedDocumentStore::open(storage).unwrap();
+            assert_eq!(read_titles(&reopened, 5), five);
+        }
+    }
+
+    /// A commit while another merges publishes its own segment only.
+    #[test]
+    fn a_commit_does_not_merge_while_another_merges() {
+        let mut store = three_segments(memory_storage());
+        let state = store.merge_state();
+        let merging = state.try_lock().expect("no merge is running");
+        commit_delta(&mut store).unwrap();
+        assert_eq!(segment_ids(&store), [0, 1, 2, 3]);
+        drop(merging);
+        store.commit().unwrap();
+        assert_eq!(segment_ids(&store), [4, 3]);
+    }
+
+    /// Issue #1798: a manifest that cannot be published fails the commit
+    /// and leaves the list as it was; the result is deleted, and the next
+    /// commit merges again.
+    #[test]
+    fn a_merge_whose_manifest_cannot_be_published_changes_nothing() {
+        for reopen in [false, true] {
+            let storage = FaultyStorage::new();
+            let mut store = three_segments(storage.clone());
+            FaultyStorage::set(&storage.fail_create, |name| name == "segments.json.tmp");
+
+            assert!(commit_delta(&mut store).is_err());
+            // The commit's own segment stays in memory, as before Issue #1798.
+            assert_eq!(segment_ids(&store), [0, 1, 2, 4]);
+            assert!(!storage.file_exists("doc_segment_000003.docs"));
+            assert_eq!(read_titles(&store, 5), all_four());
+            storage.disarm();
+
+            if reopen {
+                // Reopened, the store holds what the last published
+                // manifest names, and deletes the segment it did not
+                // publish.
+                drop(store);
+                let reopened = UnifiedDocumentStore::open(storage.clone()).unwrap();
+                let mut committed = all_four();
+                committed.remove(&4);
+                assert_eq!(read_titles(&reopened, 5), committed);
+                assert!(!storage.file_exists("doc_segment_000004.docs"));
+            } else {
+                store.commit().unwrap();
+                assert_eq!(segment_ids(&store), [5, 4]);
+                assert_eq!(read_titles(&store, 5), all_four());
+            }
+        }
+    }
+
+    /// Issue #1798: when the sync after the manifest's rename fails, the
+    /// commit fails, the store reads the new manifest, and the merged
+    /// segments' files stay, as a crash may bring back the manifest naming
+    /// them, until a later commit's sync succeeds.
+    #[test]
+    fn a_merge_whose_manifest_sync_fails_keeps_its_inputs_until_a_sync_succeeds() {
+        let storage = FaultyStorage::new();
+        let mut store = three_segments(storage.clone());
+        storage
+            .fail_sync_after_rename
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let error = commit_delta(&mut store).unwrap_err();
+        assert!(error.to_string().contains("is published"), "{error}");
+        assert_eq!(segment_ids(&store), [3, 4]);
+        for name in [
+            "doc_segment_000000.docs",
+            "doc_segment_000001.docs",
+            "doc_segment_000002.docs",
+        ] {
+            assert!(storage.file_exists(name), "{name} is kept");
+        }
+        assert_eq!(read_titles(&store, 5), all_four());
+
+        // Reopened without a crash, the store reads the new manifest and
+        // deletes the merged segments.
+        storage.disarm();
+        let reopened = UnifiedDocumentStore::open(storage.clone()).unwrap();
+        assert_eq!(read_titles(&reopened, 5), all_four());
+        assert!(!storage.file_exists("doc_segment_000000.docs"));
+    }
+
+    #[test]
+    fn the_next_synced_commit_deletes_the_inputs_kept_after_a_failed_sync() {
+        let storage = FaultyStorage::new();
+        let mut store = three_segments(storage.clone());
+        storage
+            .fail_sync_after_rename
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(commit_delta(&mut store).is_err());
+        assert!(storage.file_exists("doc_segment_000000.docs"));
+
+        storage.disarm();
+        store.commit().unwrap();
+        for name in [
+            "doc_segment_000000.docs",
+            "doc_segment_000001.docs",
+            "doc_segment_000002.docs",
+        ] {
+            assert!(!storage.file_exists(name), "{name} was deleted");
+        }
+        assert_eq!(read_titles(&store, 5), all_four());
+    }
+
+    /// Issue #1798: merged segments that cannot be deleted are left to the
+    /// next open, which deletes them.
+    #[test]
+    fn merged_segments_that_cannot_be_deleted_are_deleted_by_the_next_open() {
+        let storage = FaultyStorage::new();
+        let mut store = three_segments(storage.clone());
+        FaultyStorage::set(&storage.fail_delete, |name| {
+            name.starts_with("doc_segment_")
+        });
+
+        commit_delta(&mut store).unwrap();
+        assert_eq!(segment_ids(&store), [3, 4]);
+        assert!(storage.file_exists("doc_segment_000000.docs"));
+
+        storage.disarm();
+        let reopened = UnifiedDocumentStore::open(storage.clone()).unwrap();
+        assert_eq!(read_titles(&reopened, 5), all_four());
+        for name in [
+            "doc_segment_000000.docs",
+            "doc_segment_000001.docs",
+            "doc_segment_000002.docs",
+        ] {
+            assert!(!storage.file_exists(name), "{name} was deleted");
+        }
+    }
+
+    /// Issue #1798: a store whose manifest is missing while segment files
+    /// are present refuses to open, and deletes nothing.
+    #[test]
+    fn opening_refuses_segment_files_without_a_manifest() {
+        let storage = memory_storage();
+        let (_store, name) = committed_store(&storage);
+        storage.delete_file(MANIFEST_FILE).unwrap();
+
+        let error = UnifiedDocumentStore::open(storage.clone()).unwrap_err();
+        assert!(error.to_string().contains("is missing"), "{error}");
+        assert!(storage.file_exists(&name));
+    }
+
+    /// Issue #1798: a manifest that is there but cannot be opened fails the
+    /// open, rather than being read as no manifest, and nothing is deleted.
+    #[test]
+    fn opening_fails_when_the_manifest_cannot_be_opened() {
+        let storage = FaultyStorage::new();
+        let dyn_storage: Arc<dyn Storage> = storage.clone();
+        let (_store, name) = committed_store(&dyn_storage);
+        let orphan = "doc_segment_000042.docs";
+        write_file(&*storage, orphan, b"left behind");
+        FaultyStorage::set(&storage.fail_open, |name| name == MANIFEST_FILE);
+
+        let error = UnifiedDocumentStore::open(dyn_storage).unwrap_err();
+        assert!(error.to_string().contains("injected failure"), "{error}");
+        assert!(storage.file_exists(&name));
+        assert!(storage.file_exists(orphan), "nothing is swept");
+    }
+
+    /// Issue #1798: opening deletes the segment files the manifest does not
+    /// name and its staging file, and numbers new segments above them.
+    #[test]
+    fn opening_deletes_the_files_the_manifest_does_not_name() {
+        let storage = memory_storage();
+        let (_store, name) = committed_store(&storage);
+        write_file(&*storage, "doc_segment_000042.docs", b"left behind");
+        write_file(&*storage, "segments.json.tmp", b"left behind");
+        write_file(&*storage, "unrelated.bin", b"kept");
+
+        let mut reopened = UnifiedDocumentStore::open(storage.clone()).unwrap();
+        assert!(storage.file_exists(&name));
+        assert!(!storage.file_exists("doc_segment_000042.docs"));
+        assert!(!storage.file_exists("segments.json.tmp"));
+        assert!(storage.file_exists("unrelated.bin"));
+        reopened.add_document(doc("ext-2", "beta")).unwrap();
+        reopened.commit().unwrap();
+        assert_eq!(segment_ids(&reopened), [0, 43]);
+    }
+
+    /// A manifest from before the checksummed form, which was written in
+    /// place, is not trusted to name every segment: nothing is swept.
+    #[test]
+    fn opening_with_a_legacy_manifest_deletes_nothing() {
+        let storage = memory_storage();
+        let (store, _name) = committed_store(&storage);
+        let manifest = StoreManifest {
+            version: 1,
+            segments: store.segments().to_vec(),
+            next_segment_id: 1,
+        };
+        write_file(
+            &*storage,
+            MANIFEST_FILE,
+            &serde_json::to_vec(&manifest).unwrap(),
+        );
+        write_file(&*storage, "doc_segment_000042.docs", b"left behind");
+
+        let reopened = UnifiedDocumentStore::open(storage.clone()).unwrap();
+        assert!(storage.file_exists("doc_segment_000042.docs"));
+        assert_eq!(
+            title_of(reopened.get_document(1).unwrap()).as_deref(),
+            Some("alpha")
+        );
+    }
+
+    /// Issue #1798: a new store publishes a manifest before its first
+    /// segment, so a crash before the commit's own manifest leaves a store
+    /// that opens, with the unpublished segment deleted.
+    #[test]
+    fn the_first_segment_is_written_after_a_manifest() {
+        let storage = FaultyStorage::new();
+        let mut saves = 0;
+        FaultyStorage::set(&storage.fail_create, move |name| {
+            if name != "segments.json.tmp" {
+                return false;
+            }
+            saves += 1;
+            saves == 2
+        });
+        let mut store = UnifiedDocumentStore::new(storage.clone());
+        store.add_document(doc("ext-1", "alpha")).unwrap();
+        assert!(store.commit().is_err(), "the commit's manifest fails");
+        assert!(storage.file_exists("doc_segment_000000.docs"));
+
+        storage.disarm();
+        let reopened = UnifiedDocumentStore::open(storage.clone()).unwrap();
+        assert!(reopened.segments().is_empty());
+        assert!(!storage.file_exists("doc_segment_000000.docs"));
     }
 }

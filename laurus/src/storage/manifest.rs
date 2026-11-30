@@ -183,7 +183,7 @@ pub fn save_checksummed_until_published(
     magic: Option<u32>,
     payload: &[u8],
 ) -> Result<Option<LaurusError>> {
-    let tmp_name = format!("{name}{TMP_SUFFIX}");
+    let tmp_name = staging_file_name(name);
 
     // Without this, a crash could keep the rename below and lose the name of
     // a file created just before, which the new file names. Over a
@@ -270,11 +270,61 @@ pub fn load_checksummed(
     name: &str,
     magic: Option<u32>,
 ) -> Result<Option<(Vec<u8>, ManifestFormat)>> {
-    use std::io::Read;
-
-    let Ok(mut input) = storage.open_input(name) else {
+    let Ok(input) = storage.open_input(name) else {
         return Ok(None);
     };
+    read_checksummed(storage, name, magic, input)
+}
+
+/// [`load_checksummed_json`], for a file the caller saw in a listing of the
+/// storage (Issue #1798): an error opening it is returned, rather than read
+/// as the file's absence.
+///
+/// For a caller to whom "nothing persisted yet" and "persisted but
+/// unreadable" call for different actions, such as an open that would
+/// otherwise delete the files the manifest names.
+///
+/// # Arguments
+///
+/// The same as [`load_checksummed_json`].
+///
+/// # Returns
+///
+/// The value and the form it was in, or `None` when the file is empty.
+///
+/// # Errors
+///
+/// Returns [`LaurusError`] if the file cannot be opened or read, if its
+/// checksum does not match, or if the payload does not deserialize.
+pub fn load_listed_checksummed_json<T: DeserializeOwned>(
+    storage: &dyn Storage,
+    name: &str,
+    magic: Option<u32>,
+) -> Result<Option<(T, ManifestFormat)>> {
+    let input = storage.open_input(name)?;
+    let Some((payload, format)) = read_checksummed(storage, name, magic, input)? else {
+        return Ok(None);
+    };
+    let value = serde_json::from_slice(&payload)
+        .map_err(|e| LaurusError::index(format!("failed to deserialize {name}: {e}")))?;
+    Ok(Some((value, format)))
+}
+
+/// The name of the staging file a save of `name` writes before it renames
+/// it over `name`, which a crash can leave behind.
+pub fn staging_file_name(name: &str) -> String {
+    format!("{name}{TMP_SUFFIX}")
+}
+
+/// Read the payload of `name` from `input`, already opened on it: the
+/// payload and the form it was in, or `None` when the file is empty.
+fn read_checksummed(
+    storage: &dyn Storage,
+    name: &str,
+    magic: Option<u32>,
+    mut input: Box<dyn crate::storage::StorageInput>,
+) -> Result<Option<(Vec<u8>, ManifestFormat)>> {
+    use std::io::Read;
 
     let mut content = Vec::new();
     input.read_to_end(&mut content)?;
