@@ -12,9 +12,10 @@
 //!
 //! - `lexical/` 3 times: before its `segments.json` (the new segment file),
 //!   after it, and after `metadata.json`;
-//! - `vector/embedding/` 3 times: before its `segments.json` (the new
-//!   segment file), after it, and after the second save that publishes the
-//!   checkpoint;
+//! - `vector/embedding/` twice: before its `segments.json` (the new segment
+//!   file) and after it. That one save registers the segment and publishes
+//!   the checkpoint (Issue #1810); a second save used to publish the
+//!   checkpoint, which took a 3rd;
 //! - `documents/` twice: before its `segments.json` (the new segment file)
 //!   and after it;
 //! - the root once, after `commit_generation.json`. Truncating the WAL in
@@ -84,15 +85,17 @@ async fn a_commit_syncs_each_directory_only_as_often_as_its_order_needs() {
         (".", 1),
         ("documents", 2),
         ("lexical", 3),
-        ("vector/embedding", 3),
+        ("vector/embedding", 2),
     ]);
     let first = counts(&[
         (".", 3),
         ("documents", 3),
         ("lexical", 3),
         ("vector", 1),
-        ("vector/embedding", 3),
+        ("vector/embedding", 2),
     ]);
+    // Every commit's mismatch, asserted once after the last commit.
+    let mut wrong = Vec::new();
     for round in 0..3u32 {
         let doc = Document::builder()
             .add_field("title", DataValue::Text(format!("doc {round}")))
@@ -111,20 +114,29 @@ async fn a_commit_syncs_each_directory_only_as_often_as_its_order_needs() {
         drop(trace);
 
         let expected = if round == 0 { &first } else { &later };
-        assert_eq!(&synced, expected, "commit {round}");
+        if &synced != expected {
+            wrong.push(format!("commit {round}: {synced:?}, expected {expected:?}"));
+        }
     }
 
     // A commit that replaces a document deletes its committed copy and
-    // adds the new one. Its lexical store saves `segments.json` once, with
-    // the deletion flag and the new segment together (Issue #1809), so it
-    // syncs `lexical/` 3 times, as an adding commit does: before the
-    // manifest (the new segment file and the `.delmap`), after it, and after
-    // `metadata.json`. It used to save the flag first, which took a 4th.
+    // adds the new one. Each store saves its `segments.json` once, so it
+    // syncs each directory as often as an adding commit does:
+    //
+    // - `lexical/` 3 times: before the manifest (the new segment file and
+    //   the `.delmap`), after it, and after `metadata.json`. The manifest
+    //   carries the deletion flag and the new segment together (Issue
+    //   #1809); a save of the flag first used to take a 4th.
+    // - `vector/embedding/` twice: before the manifest (the new segment file
+    //   and the `.delmap`) and after it. The manifest registers the segment
+    //   and publishes the checkpoint (Issue #1810); a second save used to
+    //   publish the checkpoint after the `.delmap`, which took a 3rd and a
+    //   4th.
     let replacing = counts(&[
         (".", 1),
         ("documents", 2),
         ("lexical", 3),
-        ("vector/embedding", 4),
+        ("vector/embedding", 2),
     ]);
     let doc = Document::builder()
         .add_field("title", DataValue::Text("doc 0, replaced".to_string()))
@@ -135,5 +147,10 @@ async fn a_commit_syncs_each_directory_only_as_often_as_its_order_needs() {
     engine.commit().await.unwrap();
     let synced = syncs_per_directory(dir.path(), &trace.events());
     drop(trace);
-    assert_eq!(&synced, &replacing, "the replacing commit");
+    if synced != replacing {
+        wrong.push(format!(
+            "the replacing commit: {synced:?}, expected {replacing:?}"
+        ));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

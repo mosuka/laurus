@@ -270,9 +270,14 @@ pub trait VectorIndex: Send + Sync + std::fmt::Debug {
     ///
     /// Called by the store on commit so the deletion bitmap survives restarts.
     /// The segmented indexes then also publish the pending WAL checkpoint
-    /// recorded by [`Self::set_last_wal_seq`], so this is the last vector step
-    /// of the commit ladder. Defaults to a no-op for indexes that do not
-    /// buffer soft deletions.
+    /// recorded by [`Self::set_last_wal_seq`], read before the bitmap is
+    /// written, so this is the last vector step of the commit ladder. When
+    /// the store's writer sealed a segment, its
+    /// [`commit_publishing_checkpoint`](crate::vector::writer::VectorIndexWriter::commit_publishing_checkpoint)
+    /// has published both already, in the save that registered the segment
+    /// (Issue #1810); this then writes the bitmap only if it changed since,
+    /// and saves nothing. Defaults to a no-op for indexes that do not buffer
+    /// soft deletions.
     ///
     /// # Errors
     ///

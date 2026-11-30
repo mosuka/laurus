@@ -738,8 +738,9 @@ impl VectorIndex for MultiVectorIndex {
     }
 
     fn set_last_wal_seq(&self, seq: u64) -> Result<()> {
-        // Published by `persist_deletions`, once everything up to `seq` is
-        // durable.
+        // Published once everything up to `seq` is durable: by the store's
+        // commit, in the save that registers the segment its writer sealed,
+        // or by `persist_deletions` when it sealed nothing (Issue #1810).
         self.shared.core.set_pending_wal_seq(seq);
         Ok(())
     }
@@ -790,7 +791,10 @@ impl VectorIndex for MultiVectorIndex {
 ///
 /// Buffers each document's token vectors under its doc id, so an upsert
 /// costs time proportional to the document's own tokens rather than to the
-/// whole buffer, and seals them as one new segment on commit. A sealed
+/// whole buffer, and seals them as one new segment on commit. The store's
+/// commit, `commit_publishing_checkpoint`, also writes the deletion bitmap
+/// and publishes the pending WAL checkpoint in the manifest save that
+/// registers the segment (Issue #1810). A sealed
 /// writer is done, even after a rollback: committing further changes is
 /// rejected, since re-writing a registered segment would keep its
 /// generation while newer segments may have been sealed meanwhile. The
@@ -931,6 +935,52 @@ impl MultiVectorWriter {
                 Ok(())
             },
         )
+    }
+
+    /// Seal the buffered documents as this writer's segment and register it
+    /// in the manifest, the body of `commit` and of
+    /// `commit_publishing_checkpoint`.
+    ///
+    /// With `publish`, the same save also publishes the pending WAL
+    /// checkpoint, after the deletion bitmap is written (Issue #1810). The
+    /// checkpoint is read first, before the segment and the bitmap are
+    /// written, so every record up to it is in one of them or in a segment
+    /// already registered. A newly trained codec is published in memory
+    /// only once the segment that holds it is registered.
+    ///
+    /// The writer counts as sealed only once the registration succeeds: a
+    /// failed one leaves the manifest's list unchanged (Issue #1583), so a
+    /// retry writes the segment again and registers it once.
+    fn seal(&mut self, publish: bool) -> Result<()> {
+        if self.buffer.is_empty() {
+            return Ok(());
+        }
+        if let Some(changed) = self.changed_since_seal {
+            if !changed {
+                return Ok(());
+            }
+            return Err(LaurusError::InvalidOperation(format!(
+                "segment '{}' is already sealed; obtain a fresh writer for further changes",
+                self.segment_id
+            )));
+        }
+        let checkpoint = publish.then(|| self.shared.core.pending_wal_seq());
+        {
+            let mut binary = self.shared.binary.lock();
+            let (codec, trained) = self.resolve_target(&mut binary)?;
+            self.write_with(&codec)?;
+            // Generation 0: the manager stamps max + 1 and measures the size.
+            let info =
+                ManagedSegmentInfo::new(self.segment_id.clone(), self.buffer.len() as u64, 0, 0);
+            match checkpoint {
+                Some(checkpoint) => self.shared.core.publish_commit(Some(info), checkpoint)?,
+                None => self.shared.core.manager().add_segment(info)?,
+            }
+            Shared::publish(&mut binary, &codec, trained);
+        }
+        self.changed_since_seal = Some(false);
+        self.shared.readers.invalidate(&self.segment_id);
+        Ok(())
     }
 }
 
@@ -1073,31 +1123,11 @@ impl VectorIndexWriter for MultiVectorWriter {
     }
 
     fn commit(&mut self) -> Result<()> {
-        if self.buffer.is_empty() {
-            return Ok(());
-        }
-        if let Some(changed) = self.changed_since_seal {
-            if !changed {
-                return Ok(());
-            }
-            return Err(LaurusError::InvalidOperation(format!(
-                "segment '{}' is already sealed; obtain a fresh writer for further changes",
-                self.segment_id
-            )));
-        }
-        {
-            let mut binary = self.shared.binary.lock();
-            let (codec, trained) = self.resolve_target(&mut binary)?;
-            self.write_with(&codec)?;
-            // Generation 0: the manager stamps max + 1 and measures the size.
-            let info =
-                ManagedSegmentInfo::new(self.segment_id.clone(), self.buffer.len() as u64, 0, 0);
-            self.shared.core.manager().add_segment(info)?;
-            Shared::publish(&mut binary, &codec, trained);
-        }
-        self.changed_since_seal = Some(false);
-        self.shared.readers.invalidate(&self.segment_id);
-        Ok(())
+        self.seal(false)
+    }
+
+    fn commit_publishing_checkpoint(&mut self) -> Result<()> {
+        self.seal(true)
     }
 
     /// Discard the changes buffered since the last commit. A sealed writer

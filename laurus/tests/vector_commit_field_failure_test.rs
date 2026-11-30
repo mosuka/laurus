@@ -310,9 +310,10 @@ async fn a_commit_failing_for_one_field_does_not_fail_the_next() {
 
 /// Reopening right after a commit that failed for one field keeps every
 /// document in both fields. The field that committed registered its
-/// segment, but its WAL checkpoint was not published, so the replay puts
-/// the document into it again, and the newer copy wins. The commits after
-/// the reopen succeed.
+/// segment and published its WAL checkpoint (Issue #1810), but the replay
+/// starts at the failed field's lower checkpoint and puts the documents
+/// into both fields again, and the newer copy wins. The commits after the
+/// reopen succeed.
 #[tokio::test(flavor = "multi_thread")]
 async fn reopening_after_a_commit_failing_for_one_field_keeps_every_document() {
     // Each order's problems, asserted once after both orders ran.
@@ -376,6 +377,86 @@ async fn reopening_after_a_commit_failing_for_one_field_keeps_every_document() {
             )
             .await,
         );
+    }
+    assert!(found.is_empty(), "{found:#?}");
+}
+
+/// The WAL checkpoint that `field`'s manifest on `storage` carries, or 0
+/// when the field has no manifest.
+fn published_checkpoint(storage: &FieldFaultStorage, field: &str) -> u64 {
+    let name = format!("vector/{field}/segments.json");
+    if !storage.file_exists(&name) {
+        return 0;
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut storage.open_input(&name).unwrap(), &mut bytes).unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    let key = "\"last_wal_seq\":";
+    let start = text.find(key).expect("the manifest records a checkpoint") + key.len();
+    text[start..]
+        .trim_start()
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .unwrap()
+}
+
+/// Issue #1810: each vector field publishes its WAL checkpoint in the save
+/// that registers the segment its commit sealed. When the commit fails for
+/// one field, the field that committed has published the checkpoint and
+/// the field that failed has not, so the replay, which starts at the lowest
+/// field checkpoint, still reaches the failed field. The next commit
+/// publishes the same checkpoint for both.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_failing_for_one_field_publishes_the_checkpoint_of_the_field_that_committed_only()
+{
+    // Each order's problems, asserted once after both orders ran.
+    let mut found = Vec::new();
+    for failing in FIELDS {
+        let committing = FIELDS.iter().find(|field| **field != failing).unwrap();
+        let storage = FieldFaultStorage::new();
+        let engine = engine(&storage).await;
+        engine.put_document("d0", doc("zero", D0)).await.unwrap();
+        engine.put_document("d1", doc("one", D1_OLD)).await.unwrap();
+
+        storage.arm(failing);
+        let failed = engine.commit().await;
+        storage.disarm();
+        if failed.is_ok() || storage.failed().is_empty() {
+            found.push(format!(
+                "failing {failing}: the commit must fail for field {failing}: {failed:?}"
+            ));
+            continue;
+        }
+        let after_failure = (
+            published_checkpoint(&storage, committing),
+            published_checkpoint(&storage, failing),
+        );
+        if after_failure.0 == 0 || after_failure.1 != 0 {
+            found.push(format!(
+                "failing {failing}: after the failed commit, fields ({committing}, {failing}) \
+                 published {after_failure:?}; field {committing} must have published its \
+                 checkpoint, and field {failing} none"
+            ));
+        }
+
+        engine.put_document("d2", doc("two", D2)).await.unwrap();
+        if let Err(e) = engine.commit().await {
+            found.push(format!("failing {failing}: the next commit failed: {e}"));
+            continue;
+        }
+        let after_next = (
+            published_checkpoint(&storage, committing),
+            published_checkpoint(&storage, failing),
+        );
+        if after_next.0 != after_next.1 || after_next.0 <= after_failure.0 {
+            found.push(format!(
+                "failing {failing}: after the next commit, fields ({committing}, {failing}) \
+                 published {after_next:?}; both must hold the same checkpoint, above {}",
+                after_failure.0
+            ));
+        }
     }
     assert!(found.is_empty(), "{found:#?}");
 }

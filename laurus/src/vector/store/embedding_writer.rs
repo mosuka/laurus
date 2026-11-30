@@ -178,6 +178,10 @@ impl VectorIndexWriter for EmbeddingVectorIndexWriter {
         self.inner.commit()
     }
 
+    fn commit_publishing_checkpoint(&mut self) -> Result<()> {
+        self.inner.commit_publishing_checkpoint()
+    }
+
     fn rollback(&mut self) -> Result<()> {
         self.inner.rollback()
     }

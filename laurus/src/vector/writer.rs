@@ -262,6 +262,32 @@ pub trait VectorIndexWriter: Send + Sync + std::fmt::Debug {
         self.write()
     }
 
+    /// Commit pending changes as the commit point of a store's commit
+    /// (Issue #1810).
+    ///
+    /// Like [`Self::commit`], and a writer over a segmented index also
+    /// writes the index's logical deletions and publishes its pending WAL
+    /// checkpoint in the manifest save that registers the sealed segment, so
+    /// the commit saves the manifest once. The index's
+    /// [`persist_deletions`](crate::vector::index::VectorIndex::persist_deletions)
+    /// then has nothing left to publish for it.
+    ///
+    /// The checkpoint covers every record applied to the index, so only the
+    /// holder of the index's only writer may call this, after it recorded
+    /// the checkpoint, as the vector store's commit does under its writer
+    /// lock: a record buffered in another writer would be covered without
+    /// being on storage.
+    ///
+    /// The default implementation calls [`Self::commit`].
+    ///
+    /// # Errors
+    ///
+    /// The same as [`Self::commit`]'s, and an error writing the deletions or
+    /// saving the manifest. The writer can then be committed again.
+    fn commit_publishing_checkpoint(&mut self) -> Result<()> {
+        self.commit()
+    }
+
     /// Add a value to the index, embedding it automatically if supported.
     ///
     /// The default implementation only accepts

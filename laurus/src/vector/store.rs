@@ -715,11 +715,14 @@ impl VectorStore {
     /// Commit any pending changes to the index.
     ///
     /// If a cached writer exists, this method calls
-    /// [`commit()`](crate::vector::writer::VectorIndexWriter::commit) on it
-    /// (which finalizes the index and writes it to storage). It then syncs
-    /// the underlying storage to ensure all file metadata is flushed to disk,
-    /// refreshes the index metadata, and invalidates the searcher cache so
-    /// that subsequent searches see the committed data.
+    /// [`commit_publishing_checkpoint()`](crate::vector::writer::VectorIndexWriter::commit_publishing_checkpoint)
+    /// on it, which finalizes the index and writes it to storage; a
+    /// segmented index also writes its deletions and publishes its WAL
+    /// checkpoint in the manifest save that registers the sealed segment
+    /// (Issue #1810). It then persists the deletions of what sealed nothing,
+    /// syncs the underlying storage to ensure all file metadata is flushed to
+    /// disk, refreshes the index metadata, and invalidates the searcher cache
+    /// so that subsequent searches see the committed data.
     ///
     /// When the index opts in via
     /// [`VectorIndex::retain_writer_after_commit`] (Issue #572 / #864), the
@@ -753,11 +756,13 @@ impl VectorStore {
     /// The engine's commit ladder passes its watermark: every WAL record at
     /// or below it was applied to this store before this call. It is
     /// recorded as the pending checkpoint inside the writer lock, before the
-    /// flush, so it is published by this commit's own deletion persistence
-    /// and never by a concurrent commit that already wrote its deletion
-    /// bitmap: a soft delete takes no writer lock, and a checkpoint raised
-    /// between another commit's bitmap write and its publish could cover a
-    /// delete that bitmap does not hold.
+    /// flush, so it is published by this commit's own manifest saves, the
+    /// one that registers a field's sealed segment or the deletion
+    /// persistence of a field that sealed nothing (Issue #1810), and never
+    /// by a concurrent commit that already wrote its deletion bitmap: a soft
+    /// delete takes no writer lock, and a checkpoint raised between another
+    /// commit's bitmap write and its publish could cover a delete that
+    /// bitmap does not hold.
     ///
     /// # Arguments
     ///
@@ -777,12 +782,15 @@ impl VectorStore {
         if let Some(wal_seq) = wal_seq {
             self.index.set_last_wal_seq(wal_seq)?;
         }
-        // commit() calls finalize() then write() to persist to storage. A
+        // The commit calls finalize() then write() to persist to storage. A
         // retained writer with no pending changes is skipped — its state was
         // already captured by the previous finalize+write, so re-committing
-        // would only rewrite an identical index file.
+        // would only rewrite an identical index file. This writer is the
+        // index's only one, and the checkpoint is recorded above, so its
+        // commit may publish the checkpoint in the save that registers each
+        // field's sealed segment: one save per field (Issue #1810).
         let flush_result = match writer_guard.as_mut() {
-            Some(writer) if writer.has_pending_changes() => writer.commit(),
+            Some(writer) if writer.has_pending_changes() => writer.commit_publishing_checkpoint(),
             _ => Ok(()),
         };
         // A FAILED flush must keep the writer cached (#882 review, the #875
@@ -792,19 +800,24 @@ impl VectorStore {
         // successful commit publishes that checkpoint would let recovery
         // skip records whose effects were silently discarded. The seal is
         // atomic (tmp+rename before manifest registration), and a failed
-        // registration leaves the segment manager's list unchanged (Issue
-        // #1583), so a retry from the retained writer is sound: it writes
-        // the segment again and registers it once. With several vector
-        // fields, the fields whose commit succeeded have sealed their
-        // segments, and the multi-field writer has given them fresh writers
-        // (Issue #1807), so only the fields that failed retry.
+        // registration, or a failed write of the deletion bitmap before it,
+        // leaves the segment manager's list and the published checkpoint
+        // unchanged (Issues #1583, #1810), so a retry from the retained
+        // writer is sound: it writes the segment again and registers it
+        // once. With several vector fields, the fields whose commit
+        // succeeded have sealed their segments and published their
+        // checkpoints, and the multi-field writer has given them fresh
+        // writers (Issue #1807), so only the fields that failed retry.
         if let Err(e) = flush_result {
             drop(writer_guard);
             *self.searcher_cache.write() = None;
             return Err(e);
         }
         // Persist any pending logical deletions (Issue #624) so the deletion
-        // bitmap survives restarts, and publish the WAL checkpoint. The WAL
+        // bitmap survives restarts, and publish the WAL checkpoint, for each
+        // field whose writer sealed nothing above; a field that sealed a
+        // segment published both with it, so this writes the bitmap only if
+        // a delete changed it since, and saves nothing (Issue #1810). The WAL
         // also records deletions, so this is a durability optimization
         // rather than the source of truth.
         let finished = match self.index.persist_deletions() {
@@ -3743,21 +3756,14 @@ mod tests {
             .count()
     }
 
-    /// Issue #1583: a commit whose registration of its new segment in the
-    /// manifest fails keeps its writer, and the next commit retries from
-    /// it. The retry registers the segment once, whether the failed save
-    /// published nothing (the rename failed) or published the manifest and
-    /// failed the sync after it, so each document is found once, before and
-    /// after a reopen.
-    #[tokio::test]
-    async fn a_commit_retried_after_a_failed_segment_registration_finds_each_document_once() {
-        use crate::storage::manifest::test_support::FailSyncAfterRename;
+    /// A field of each kind of segmented vector index, named after it, with
+    /// 4-dimensional vectors. `tokens` is a MultiVector field.
+    fn field_kinds() -> [(&'static str, crate::vector::core::field::FieldOption); 4] {
         use crate::vector::core::field::{
             FieldOption, FlatOption, HnswOption, IvfOption, MultiVectorOption,
         };
-        use std::sync::atomic::Ordering;
 
-        let fields = [
+        [
             (
                 "flat",
                 FieldOption::Flat(FlatOption {
@@ -3785,9 +3791,38 @@ mod tests {
                 "tokens",
                 FieldOption::MultiVector(MultiVectorOption::new(4)),
             ),
-        ];
+        ]
+    }
+
+    /// A document with `doc_id`'s vector in each of `fields`, as two token
+    /// vectors in the MultiVector field `tokens`.
+    fn field_doc(fields: &[&str], doc_id: u64) -> Document {
+        let vector = vec![doc_id as f32; 4];
+        let mut builder = Document::builder();
+        for field in fields {
+            let value = if *field == "tokens" {
+                DataValue::VectorArray(vec![vector.clone(), vector.clone()])
+            } else {
+                DataValue::Vector(vector.clone())
+            };
+            builder = builder.add_field(*field, value);
+        }
+        builder.build()
+    }
+
+    /// Issue #1583: a commit whose registration of its new segment in the
+    /// manifest fails keeps its writer, and the next commit retries from
+    /// it. The retry registers the segment once, whether the failed save
+    /// published nothing (the rename failed) or published the manifest and
+    /// failed the sync after it, so each document is found once, before and
+    /// after a reopen.
+    #[tokio::test]
+    async fn a_commit_retried_after_a_failed_segment_registration_finds_each_document_once() {
+        use crate::storage::manifest::test_support::FailSyncAfterRename;
+        use std::sync::atomic::Ordering;
+
         let mut wrong = Vec::new();
-        for (field, option) in fields {
+        for (field, option) in field_kinds() {
             for published in [false, true] {
                 let case = format!(
                     "{field}, {}",
@@ -3807,15 +3842,8 @@ mod tests {
                     .unwrap();
                 let store = VectorStore::new(failing.clone(), config.clone()).unwrap();
                 for doc_id in 1..=3u64 {
-                    let vector = vec![doc_id as f32; 4];
-                    let value = if field == "tokens" {
-                        DataValue::VectorArray(vec![vector.clone(), vector])
-                    } else {
-                        DataValue::Vector(vector)
-                    };
-                    let doc = Document::builder().add_field(field, value).build();
                     store
-                        .upsert_document_by_internal_id(doc_id, doc)
+                        .upsert_document_by_internal_id(doc_id, field_doc(&[field], doc_id))
                         .await
                         .unwrap();
                 }
@@ -3858,6 +3886,205 @@ mod tests {
                     }
                 }
             }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Issue #1810: a commit through a checkpoint saves each vector field's
+    /// manifest once, whether it adds, replaces or only deletes: the save
+    /// that registers the sealed segment also publishes the checkpoint. A
+    /// field writes its deletion bitmap before that save, whose first sync
+    /// makes the bitmap durable. The checkpoint is published, also after a
+    /// reopen.
+    ///
+    /// The first round puts seven documents so that the two deletes stay
+    /// below the automatic compaction's ratio, whose merge would save the
+    /// manifests again.
+    #[tokio::test]
+    async fn a_commit_through_saves_each_fields_manifest_once() {
+        use crate::storage::manifest::test_support::CreateHook;
+
+        let fields = field_kinds().map(|(field, _)| field);
+        let mut builder = VectorIndexConfig::builder();
+        for (field, option) in field_kinds() {
+            builder = builder.add_field(field, option).unwrap();
+        }
+        let config = builder.build().unwrap();
+        let inner: Arc<dyn Storage> = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let hooked = Arc::new(CreateHook::new(inner.clone()));
+        let store = VectorStore::new(hooked.clone(), config.clone()).unwrap();
+
+        let mut wrong = Vec::new();
+        for (round, seq) in [("adding", 10), ("replacing", 20), ("deleting", 30)] {
+            match round {
+                "adding" => {
+                    for doc_id in 1..=7 {
+                        store
+                            .upsert_document_by_internal_id(doc_id, field_doc(&fields, doc_id))
+                            .await
+                            .unwrap();
+                    }
+                }
+                "replacing" => {
+                    store.delete_document_by_internal_id(1).await.unwrap();
+                    store
+                        .upsert_document_by_internal_id(8, field_doc(&fields, 8))
+                        .await
+                        .unwrap();
+                }
+                _ => store.delete_document_by_internal_id(2).await.unwrap(),
+            }
+            hooked.take_created();
+            store.commit_through(seq).await.unwrap();
+            let created = hooked.take_created();
+
+            for field in fields {
+                let mine: Vec<&String> = created
+                    .iter()
+                    .filter(|name| name.starts_with(&format!("{field}/")))
+                    .collect();
+                let position = |file: &str| {
+                    let name = format!("{field}/{file}");
+                    mine.iter()
+                        .enumerate()
+                        .filter(|(_, created)| ***created == name)
+                        .map(|(i, _)| i)
+                        .collect::<Vec<_>>()
+                };
+                let saves = position("segments.json.tmp");
+                if saves.len() != 1 {
+                    wrong.push(format!(
+                        "{round} commit, {field}: {} saves of segments.json: {mine:?}",
+                        saves.len()
+                    ));
+                }
+                if round != "adding" {
+                    let bitmap = position("index.delmap.tmp");
+                    let written_first = bitmap
+                        .first()
+                        .is_some_and(|bitmap| saves.iter().all(|save| bitmap < save));
+                    if !written_first {
+                        wrong.push(format!(
+                            "{round} commit, {field}: the bitmap must be written before every \
+                             save of segments.json: {mine:?}"
+                        ));
+                    }
+                }
+            }
+            if store.last_wal_seq() != seq {
+                wrong.push(format!(
+                    "{round} commit: last_wal_seq is {}, not {seq}",
+                    store.last_wal_seq()
+                ));
+            }
+        }
+        drop(store);
+
+        let reopened = VectorStore::new(inner, config).unwrap();
+        if reopened.last_wal_seq() != 30 {
+            wrong.push(format!(
+                "after a reopen: last_wal_seq is {}",
+                reopened.last_wal_seq()
+            ));
+        }
+        // A MultiVector field is read by late-interaction rescoring, not
+        // searched.
+        let live: Vec<u64> = (3..=8).collect();
+        for field in ["flat", "hnsw", "ivf"] {
+            match search_ids(&reopened, field) {
+                Ok(ids) if ids == live => {}
+                other => wrong.push(format!("{field}: search after a reopen: {other:?}")),
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Issue #1810: a commit through a checkpoint that fails to write a
+    /// field's deletion bitmap publishes no checkpoint, and the retry finds
+    /// each document once, with the field's manifest listing each segment
+    /// once and carrying the checkpoint, also after a reopen.
+    #[tokio::test]
+    async fn a_commit_whose_bitmap_write_fails_keeps_its_writer_and_registers_once() {
+        use crate::storage::manifest::test_support::CreateHook;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mut wrong = Vec::new();
+        for (field, option) in field_kinds() {
+            let inner: Arc<dyn Storage> =
+                Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+            let hooked = Arc::new(CreateHook::new(inner.clone()));
+            let config = VectorIndexConfig::builder()
+                .add_field(field, option)
+                .unwrap()
+                .build()
+                .unwrap();
+            let store = VectorStore::new(hooked.clone(), config.clone()).unwrap();
+            for doc_id in 1..=5 {
+                store
+                    .upsert_document_by_internal_id(doc_id, field_doc(&[field], doc_id))
+                    .await
+                    .unwrap();
+            }
+            store.commit_through(10).await.unwrap();
+            store.delete_document_by_internal_id(1).await.unwrap();
+            store
+                .upsert_document_by_internal_id(6, field_doc(&[field], 6))
+                .await
+                .unwrap();
+
+            let armed = Arc::new(AtomicBool::new(true));
+            let injected = armed.clone();
+            hooked.set_hook(move |name| {
+                if name.ends_with("index.delmap.tmp") && injected.swap(false, Ordering::SeqCst) {
+                    return Err(LaurusError::storage(format!("injected failure on {name}")));
+                }
+                Ok(())
+            });
+            let first = store.commit_through(20).await;
+            hooked.clear_hook();
+            if first.is_ok() || armed.load(Ordering::SeqCst) {
+                wrong.push(format!(
+                    "{field}: the first commit must fail on the bitmap: {first:?}"
+                ));
+                continue;
+            }
+            if store.last_wal_seq() != 10 {
+                wrong.push(format!(
+                    "{field}: the failed commit published checkpoint {}",
+                    store.last_wal_seq()
+                ));
+            }
+            if let Err(e) = store.commit_through(20).await {
+                wrong.push(format!("{field}: the retried commit failed: {e}"));
+                continue;
+            }
+
+            let entries = manifest_segment_entries(inner.as_ref());
+            if entries != 2 {
+                wrong.push(format!("{field}: the manifest lists {entries} segments"));
+            }
+            let mut check = |when: &str, store: &VectorStore| {
+                if store.last_wal_seq() != 20 {
+                    wrong.push(format!(
+                        "{field}, {when}: last_wal_seq is {}",
+                        store.last_wal_seq()
+                    ));
+                }
+                // A MultiVector field is read by late-interaction
+                // rescoring, not searched.
+                if field != "tokens" {
+                    match search_ids(store, field) {
+                        Ok(ids) if ids == [2, 3, 4, 5, 6] => {}
+                        other => wrong.push(format!("{field}, {when}: search: {other:?}")),
+                    }
+                }
+            };
+            check("after the retry", &store);
+            drop(store);
+            check(
+                "after a reopen",
+                &VectorStore::new(inner.clone(), config).unwrap(),
+            );
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
     }

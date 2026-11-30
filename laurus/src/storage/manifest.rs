@@ -493,8 +493,10 @@ fn looks_like_json(content: &[u8]) -> bool {
     first == b'{' || first == b'['
 }
 
-/// A storage that fails the sync after a save's rename, for the tests of a
-/// save that published but could not sync (Issue #1542).
+/// Storages for the tests of saves: one that fails the sync after a save's
+/// rename, for a save that published but could not sync (Issue #1542), and
+/// one that records the files created and can act before each creation
+/// (Issue #1810).
 #[cfg(test)]
 pub(crate) mod test_support {
     use std::sync::Arc;
@@ -584,6 +586,106 @@ pub(crate) mod test_support {
                 self.failures.fetch_add(1, Ordering::SeqCst);
                 return Err(LaurusError::storage("injected sync failure"));
             }
+            self.inner.sync()
+        }
+        fn close(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn lock_manager(&self) -> Option<Arc<dyn LockManager>> {
+            self.inner.lock_manager()
+        }
+    }
+
+    /// What [`CreateHook`] calls with a file's name before it creates it.
+    pub(crate) type BeforeCreate = Arc<dyn Fn(&str) -> Result<()> + Send + Sync>;
+
+    /// A [`Storage`] over `inner` that records the name of every file it
+    /// creates through `create_output`, in order, and first calls the hook,
+    /// if one is set, with the name. A failing hook fails the creation, and
+    /// the name is not recorded.
+    ///
+    /// The hook is called without a lock held, so it may call back into the
+    /// code under test.
+    pub(crate) struct CreateHook {
+        inner: Arc<dyn Storage>,
+        created: parking_lot::Mutex<Vec<String>>,
+        hook: parking_lot::Mutex<Option<BeforeCreate>>,
+    }
+
+    impl CreateHook {
+        pub(crate) fn new(inner: Arc<dyn Storage>) -> Self {
+            Self {
+                inner,
+                created: parking_lot::Mutex::new(Vec::new()),
+                hook: parking_lot::Mutex::new(None),
+            }
+        }
+
+        /// Call `hook` before each creation, until [`Self::clear_hook`].
+        pub(crate) fn set_hook(&self, hook: impl Fn(&str) -> Result<()> + Send + Sync + 'static) {
+            *self.hook.lock() = Some(Arc::new(hook));
+        }
+
+        pub(crate) fn clear_hook(&self) {
+            *self.hook.lock() = None;
+        }
+
+        /// The names created since the last call, in order.
+        pub(crate) fn take_created(&self) -> Vec<String> {
+            std::mem::take(&mut *self.created.lock())
+        }
+    }
+
+    impl std::fmt::Debug for CreateHook {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("CreateHook")
+                .field("inner", &self.inner)
+                .field("created", &self.created)
+                .field("hook", &self.hook.lock().is_some())
+                .finish()
+        }
+    }
+
+    impl Storage for CreateHook {
+        fn loading_mode(&self) -> LoadingMode {
+            self.inner.loading_mode()
+        }
+        fn open_input(&self, name: &str) -> Result<Box<dyn StorageInput>> {
+            self.inner.open_input(name)
+        }
+        fn create_output(&self, name: &str) -> Result<Box<dyn StorageOutput>> {
+            let hook = self.hook.lock().clone();
+            if let Some(hook) = hook {
+                hook(name)?;
+            }
+            self.created.lock().push(name.to_string());
+            self.inner.create_output(name)
+        }
+        fn create_output_append(&self, name: &str) -> Result<Box<dyn StorageOutput>> {
+            self.inner.create_output_append(name)
+        }
+        fn file_exists(&self, name: &str) -> bool {
+            self.inner.file_exists(name)
+        }
+        fn delete_file(&self, name: &str) -> Result<()> {
+            self.inner.delete_file(name)
+        }
+        fn list_files(&self) -> Result<Vec<String>> {
+            self.inner.list_files()
+        }
+        fn file_size(&self, name: &str) -> Result<u64> {
+            self.inner.file_size(name)
+        }
+        fn metadata(&self, name: &str) -> Result<FileMetadata> {
+            self.inner.metadata(name)
+        }
+        fn rename_file(&self, old_name: &str, new_name: &str) -> Result<()> {
+            self.inner.rename_file(old_name, new_name)
+        }
+        fn create_temp_output(&self, prefix: &str) -> Result<(String, Box<dyn StorageOutput>)> {
+            self.inner.create_temp_output(prefix)
+        }
+        fn sync(&self) -> Result<()> {
             self.inner.sync()
         }
         fn close(&mut self) -> Result<()> {
