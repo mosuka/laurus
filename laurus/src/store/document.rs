@@ -1039,9 +1039,13 @@ impl UnifiedDocumentStore {
     /// When the manifest was read, the segment files it does not name,
     /// which a crash or a failed deletion leaves behind (a merge's inputs
     /// or result, a commit's segment it did not publish), are deleted, as is
-    /// a staging file of the manifest (Issue #1798). This is best effort: a
-    /// file that cannot be deleted stays, and the next segment ID is above
-    /// every segment file listed, so it is never reused.
+    /// a staging file of the manifest (Issue #1798), once a sync of the
+    /// storage has made the manifest durable (Issue #1812): when the sync
+    /// after its rename failed, a crash may still bring back the previous
+    /// manifest, which names the segments the new one replaced. This is best
+    /// effort: a file that cannot be deleted stays, as do all of them when
+    /// the sync fails, and the next segment ID is above every segment file
+    /// listed, so it is never reused.
     ///
     /// # Arguments
     ///
@@ -1144,18 +1148,19 @@ impl UnifiedDocumentStore {
     }
 
     /// Deletes the segment files of `files` that `segments` does not name,
-    /// and the manifest's staging file, ignoring failures.
+    /// and the manifest's staging file, after a sync of the storage, ignoring
+    /// failures (Issue #1812).
     fn sweep(storage: &dyn Storage, segments: &[DocumentSegment], files: &[String]) {
         let named: HashSet<u32> = segments.iter().map(|segment| segment.id).collect();
         let staging = manifest_io::staging_file_name(MANIFEST_FILE);
-        for name in files {
-            let orphan = segment_id_of(name).is_some_and(|id| !named.contains(&id));
-            if (orphan || *name == staging)
-                && let Err(error) = storage.delete_file(name)
-            {
-                log::debug!("leaving document store file {name}: {error}");
-            }
-        }
+        let unnamed: Vec<&str> = files
+            .iter()
+            .filter(|name| {
+                segment_id_of(name).is_some_and(|id| !named.contains(&id)) || **name == staging
+            })
+            .map(String::as_str)
+            .collect();
+        manifest_io::delete_after_sync(storage, &unnamed, "document store");
     }
 
     /// Flushes pending documents to a new segment, merges segments, and

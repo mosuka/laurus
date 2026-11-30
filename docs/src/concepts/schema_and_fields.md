@@ -875,7 +875,9 @@ field, and the field uses the rebuilt segments
 storage sync that makes the published manifest durable: when it fails, the
 replaced segments' files are kept until the index is next opened, in case
 a crash brings back the previous manifest
-([#1542](https://github.com/mosuka/laurus/issues/1542)).
+([#1542](https://github.com/mosuka/laurus/issues/1542)). The open deletes
+them once a sync of the storage succeeds
+([#1812](https://github.com/mosuka/laurus/issues/1812)).
 
 Searches keep running while a vector field is rebuilt. Until the rebuilt
 segments replace the field's segments, a search reads the field as it was
