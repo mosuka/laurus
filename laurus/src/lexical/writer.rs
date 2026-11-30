@@ -264,15 +264,15 @@ pub trait LexicalIndexWriter: Send + Sync + std::fmt::Debug {
 
     /// Persist any buffered (deferred) deletion state to storage (Issue #875).
     ///
-    /// Writers that defer deletion persistence for group-commit (the
+    /// Writers that defer deletion persistence for group-commit must also
+    /// expose the flush for callers that read deletion state from storage
+    /// without committing. The
     /// [`InvertedIndexWriter`](crate::lexical::index::inverted::writer::InvertedIndexWriter)
-    /// buffers deletion-bitmap writes and `has_deletions` metadata flips and
-    /// flushes them once per [`commit()`](Self::commit)) must also expose the
-    /// flush for callers that consume deletion state from storage without
-    /// committing — today that is
-    /// [`LexicalStore::optimize`](crate::lexical::store::LexicalStore::optimize),
-    /// whose force-merge reads the on-disk deletion bitmaps. The default
-    /// implementation is a no-op for writers that persist deletions eagerly.
+    /// buffers deletion-bitmap writes and `has_deletions` flips, and its
+    /// [`commit()`](Self::commit) persists them in the same manifest save
+    /// that publishes its new segments (Issue #1809); this method persists
+    /// them without publishing any segment. The default implementation is a
+    /// no-op for writers that persist deletions eagerly.
     ///
     /// # Errors
     ///

@@ -805,11 +805,13 @@ impl DeletionManager {
             let bitmap_file = format!("{segment_id}.delmap");
             // Temp-then-rename for crash safety (#1267), matching the vector
             // index's own `.delmap` writer (`SegmentedHnswIndex::persist_deletions`).
-            // No extra `storage.sync()` after the rename: this only runs when
-            // `flush_deletions` also queued this commit's manifest publish
+            // No extra `storage.sync()` after the rename: the writer only
+            // marks a segment dirty together with queueing its manifest flip
             // (`update_segment_meta_deletions`, called on every delete
-            // regardless of whether the bit was already set), which already
-            // ends in a directory `storage.sync()`.
+            // regardless of whether the bit was already set), so the writer's
+            // commit (or `flush_deletions`) saves the manifest right after
+            // this, and that save syncs the directory before it writes the
+            // manifest (Issue #1809).
             let tmp_file = format!("{bitmap_file}.tmp");
             let output = self.storage.create_output(&tmp_file)?;
             let mut writer = StructWriter::new(output);

@@ -384,17 +384,18 @@ pub struct InvertedIndexWriter {
 
     /// Segments flushed but not yet published to readers (#1017).
     ///
-    /// `flush_segment` writes a segment as soon as the buffer fills, with
-    /// `committed: false` in its `.meta` so discovery skips it. `commit`
-    /// publishes this list — one manifest write adds every entry (#1021),
-    /// then the per-`.meta` flags are flipped as advisory dual-writes —
-    /// which is the moment those documents become searchable.
+    /// `flush_segment` writes a segment as soon as the buffer fills, and
+    /// discovery skips it until the manifest lists it. `commit` publishes
+    /// this list — one manifest write adds every entry (#1021), together
+    /// with the commit's deletion flags (#1809) — which is the moment those
+    /// documents become searchable.
     ///
-    /// Holds the full [`SegmentInfo`] (as flushed, `committed: false`) so
-    /// publication needs no `.meta` re-read; [`Self::flush_deletions`]
-    /// updates `has_deletions` here too, or a segment deleted-from and
-    /// published in the same commit would enter the manifest with the
-    /// flag still false and resurrect its deleted documents.
+    /// Holds the full [`SegmentInfo`] as flushed, so publication needs no
+    /// re-read. A segment deleted from before it is published takes its
+    /// `has_deletions` flag and count in the same save that publishes it
+    /// (or here, from a [`Self::flush_deletions`] called on its own);
+    /// otherwise it would enter the manifest with the flag still false and
+    /// resurrect its deleted documents.
     ///
     /// Kept separate from [`Self::flushed_segments`], which exists for NRT
     /// `_id` resolution and is cleared on the same events: the two answer
@@ -440,21 +441,21 @@ pub struct InvertedIndexWriter {
     /// a force-merge deletes the segments (and bitmaps) it holds in memory.
     ///
     /// Deletion persistence is deferred (Issue #875): the manager buffers
-    /// bitmap changes in memory and [`Self::flush_deletions`] group-commits
-    /// them (called from [`Self::commit`] and, via
-    /// [`LexicalStore::optimize`](crate::lexical::store::LexicalStore::optimize),
-    /// before any force-merge).
+    /// bitmap changes in memory, and [`Self::commit`] (or
+    /// [`Self::flush_deletions`]) group-commits them, one `.delmap` write
+    /// per dirty segment.
     deletion_manager: Option<crate::maintenance::deletion::DeletionManager>,
 
-    /// Segments whose `.meta` still advertises `has_deletions = false` but
-    /// received their first deletion since the last
-    /// [`Self::flush_deletions`] (Issue #875).
+    /// Segments deleted from since their deletions were last recorded in
+    /// the manifest (Issue #875), whose `has_deletions` flag and deletion
+    /// count (Issue #1212) the next manifest save must record.
     ///
-    /// The `has_deletions` flip used to open + JSON-parse the `.meta` file on
-    /// **every** delete (and rewrite + fsync it on the first); deferring the
-    /// flip removes both from the upsert hot path. Flushed together with the
-    /// deletion bitmaps — `.delmap` first, then `.meta` — so a reader that
-    /// sees the flag always finds the bitmap.
+    /// The `has_deletions` flip used to open + JSON-parse the segment's
+    /// `.meta` file on **every** delete (and rewrite + fsync it on the
+    /// first); deferring the flip removes both from the upsert hot path.
+    /// Persisted together with the deletion bitmaps — `.delmap` first, then
+    /// the manifest — so a reader that sees the flag always finds the
+    /// bitmap. Cleared only once that save succeeds.
     pending_meta_deletions: AHashSet<String>,
 }
 
@@ -1666,8 +1667,9 @@ impl InvertedIndexWriter {
         );
 
         // Remember to publish it at the next commit (#1017). The full
-        // description is retained so publication needs no `.meta` re-read
-        // (#1021); `flush_deletions` keeps its `has_deletions` current.
+        // description is retained so publication needs no re-read (#1021);
+        // the commit's manifest save sets its `has_deletions` flag if it is
+        // deleted from before then (#1809).
         self.pending_publish
             .push(self.segment_info_for(&segment_name));
 
@@ -2196,6 +2198,11 @@ impl InvertedIndexWriter {
     }
 
     /// Commit all pending changes.
+    ///
+    /// Flushes the buffered documents as a segment, writes the buffered
+    /// deletion bitmaps, publishes the new segments and the deletion flags
+    /// in one save of the segment manifest (Issue #1809), and then records
+    /// the counts and the WAL checkpoint in `metadata.json`.
     pub fn commit(&mut self) -> Result<()> {
         self.check_closed()?;
 
@@ -2204,28 +2211,32 @@ impl InvertedIndexWriter {
             self.flush_segment()?;
         }
 
-        // Group-commit buffered deletion state (Issue #875). This must run
-        // BEFORE `write_metadata_json` persists `last_wal_seq`: once the
-        // checkpoint is durable, WAL replay skips the delete records, so a
-        // crash between the checkpoint and a later deletion flush would lose
-        // the deletions permanently. In this order a mid-commit crash keeps
-        // the records replayable. It also runs before `LexicalStore::commit`'s
-        // `maybe_merge`, so the merge engine always sees the deletions.
-        self.flush_deletions()?;
+        // Group-commit buffered deletion state (Issue #875), starting with
+        // the `.delmap` files. This must run BEFORE `write_metadata_json`
+        // persists `last_wal_seq`: once the checkpoint is durable, WAL
+        // replay skips the delete records, so a crash between the checkpoint
+        // and a later deletion flush would lose the deletions permanently.
+        // In this order a mid-commit crash keeps the records replayable. It
+        // also runs before `LexicalStore::commit`'s `maybe_merge`, so the
+        // merge engine always sees the deletions.
+        let deletions = self.flush_deletion_bitmaps()?;
 
-        // Publish the segments flushed since the last commit (#1017). Its
-        // position is load-bearing on both sides.
+        // Publish the segments flushed since the last commit (#1017) and
+        // the deletion flags, in ONE manifest save (#1809): the manifest is
+        // the commit point, so a commit that both deletes and adds no
+        // longer saves it twice. Its position is load-bearing on both sides.
         //
-        // After `flush_deletions`: a segment's `.delmap` and its
-        // `has_deletions` flag are already durable when the segment first
-        // becomes visible, so a reader that can see the segment at all can
-        // also filter it. Deletion correctness holds by construction rather
-        // than by filtering after the fact.
+        // After the bitmaps: the save syncs before it writes the manifest,
+        // so a segment's `.delmap` is durable before any manifest flags it,
+        // and a segment published here enters the manifest with its flags
+        // already set. A reader that can see the segment at all can also
+        // filter it. Deletion correctness holds by construction rather than
+        // by filtering after the fact.
         //
         // Before `write_metadata_json`: `last_wal_seq` is not advanced yet,
         // so a crash midway leaves every affected record replayable — the
         // same crash contract #875 established.
-        self.publish_pending_segments()?;
+        self.publish_commit(&deletions)?;
 
         self.write_metadata_json()?;
 
@@ -2348,12 +2359,13 @@ impl InvertedIndexWriter {
     /// The writer stays usable.
     ///
     /// Deletion state for **committed** segments (deferred bitmap writes and
-    /// `has_deletions` meta flips, Issue #875) is intentionally NOT
-    /// discarded: deletions were never rollback-able (they used to be
-    /// persisted synchronously at delete time) and their WAL records are
-    /// already acknowledged, so they are kept and persisted by the next
-    /// [`Self::flush_deletions`]. Rolling back an upsert of a committed
-    /// document therefore still removes its old version.
+    /// `has_deletions` flips, Issue #875) is intentionally NOT discarded:
+    /// deletions were never rollback-able (they used to be persisted
+    /// synchronously at delete time) and their WAL records are already
+    /// acknowledged, so they are kept and persisted by the next
+    /// [`Self::commit`] (or [`Self::flush_deletions`]). Rolling back an
+    /// upsert of a committed document therefore still removes its old
+    /// version.
     ///
     /// # Errors
     ///
@@ -2616,8 +2628,8 @@ impl InvertedIndexWriter {
                     manager.delete_document(segment_id, doc_id, "upsert")?;
                 }
 
-                // Queue the segment's `has_deletions` meta flip; persisted by
-                // `flush_deletions` at commit (Issue #875), which also
+                // Queue the segment's `has_deletions` flip; persisted by the
+                // commit's manifest save (Issues #875, #1809), which also
                 // recounts the segment's deletions for the manifest (Issue
                 // #1212). Queued even when the bit was already set: WAL
                 // replay after a crash between a commit's `.delmap` write and
@@ -2809,116 +2821,145 @@ impl InvertedIndexWriter {
     }
 
     /// Record that a segment's `has_deletions` flag must flip at the next
-    /// [`Self::flush_deletions`] (Issue #875) — a set insert, so the
-    /// per-delete hot path pays no storage I/O. The flip lands in the
-    /// manifest entry (and in the pending publication, for a segment
-    /// flushed in the same commit) — see `flush_deletions` (#1024).
+    /// manifest save of [`Self::commit`] or [`Self::flush_deletions`]
+    /// (Issue #875) — a set insert, so the per-delete hot path pays no
+    /// storage I/O. The flip lands in the segment's manifest entry, or in
+    /// its pending publication for a segment flushed in the same commit
+    /// (#1024).
     fn update_segment_meta_deletions(&mut self, segment_id: &str) {
         self.pending_meta_deletions.insert(segment_id.to_string());
     }
 
-    /// Publish every segment flushed since the last commit (#1017).
+    /// Write every dirty deletion bitmap to its `.delmap` (Issue #875) and
+    /// count the deletions of each segment queued in
+    /// `Self::pending_meta_deletions`.
+    ///
+    /// The first half of persisting deletions, shared by [`Self::commit`]
+    /// and [`Self::flush_deletions`]: the bitmaps must be on storage before
+    /// a manifest flags their segments, which each caller then saves. It
+    /// consumes nothing, so a manifest save that fails leaves every queued
+    /// flip for the retry.
+    ///
+    /// # Returns
+    ///
+    /// Each queued segment with its deletion count, recounted in full from
+    /// its bitmap (Issue #1212): the manifest records it so the index's
+    /// counts are sums over persisted state instead of drifting deltas.
+    /// `None` when the count cannot be taken.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if writing a bitmap fails; the bitmaps not written
+    /// stay dirty for the retry.
+    fn flush_deletion_bitmaps(&mut self) -> Result<Vec<(String, Option<u64>)>> {
+        if let Some(manager) = &self.deletion_manager {
+            manager.flush()?;
+        }
+        let pending: Vec<String> = self.pending_meta_deletions.iter().cloned().collect();
+        Ok(pending
+            .into_iter()
+            .map(|segment_id| {
+                let count = self.segment_deletion_count(&segment_id);
+                (segment_id, count)
+            })
+            .collect())
+    }
+
+    /// Publish a commit: every segment flushed since the last commit
+    /// (#1017) and the deletion flags and counts in `deletions`, in one
+    /// manifest save (#1809).
     ///
     /// Entering the manifest is what makes a segment's documents
     /// searchable, so this is the point at which a commit becomes visible.
-    /// It runs after [`Self::flush_deletions`] and before the
+    /// It runs after [`Self::flush_deletion_bitmaps`] and before the
     /// `metadata.json` checkpoint — see [`Self::commit`] for why both
     /// halves of that sandwich matter.
-    fn publish_pending_segments(&mut self) -> Result<()> {
-        if self.pending_publish.is_empty() {
+    ///
+    /// The pending segments are added first and the flags set after, so a
+    /// segment flushed and deleted from in this commit enters the manifest
+    /// with its flag and count already set (#1021).
+    ///
+    /// # Arguments
+    ///
+    /// * `deletions` - The segments deleted from, with their deletion
+    ///   counts, as [`Self::flush_deletion_bitmaps`] returns them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if saving the manifest fails. The pending segments
+    /// and flips are then kept for the retry.
+    fn publish_commit(&mut self, deletions: &[(String, Option<u64>)]) -> Result<()> {
+        if self.pending_publish.is_empty() && deletions.is_empty() {
             return Ok(());
         }
 
-        // ONE atomic manifest write adds every pending segment (#1021) —
-        // all-or-nothing. save-then-swap: the pending list is consumed only
-        // after the save succeeds, so the #875 retained-writer retry simply
-        // re-runs it; the upsert dedups by segment_id, so a retry whose
-        // save had already landed cannot double-add. A handle-less writer
-        // publishes nowhere (#1024): its segments are ephemeral by
-        // definition — data files with no registration.
+        // ONE atomic manifest write covers every pending segment and every
+        // flip (#1021, #1809) — all-or-nothing. save-then-swap: memory takes
+        // the new list, and the pending segments and flips are consumed,
+        // only after the save succeeds, so the #875 retained-writer retry
+        // simply re-runs it; the upsert dedups by segment_id and the flips
+        // are idempotent, so a retry whose save had already landed cannot
+        // double-add. A handle-less writer publishes nowhere (#1024): its
+        // segments are ephemeral by definition — data files with no
+        // registration.
         if let Some(manifest) = &self.segment_manifest {
             let pending = &self.pending_publish;
             super::segment_manifest::publish_with(self.storage.as_ref(), manifest, |list| {
                 for info in pending {
                     super::segment_manifest::upsert_entry(list, info.clone());
                 }
+                record_deletions(list, deletions);
             })?;
         }
+        self.pending_meta_deletions.clear();
         self.pending_publish.clear();
         Ok(())
     }
 
-    /// Group-commit all buffered deletion state (Issue #875).
+    /// Persist all buffered deletion state without committing (Issue #875).
     ///
-    /// Persists every dirty deletion bitmap via
-    /// `DeletionManager::flush`
-    /// and then flips the pending `.meta` `has_deletions` flags — in that
-    /// order, so a reader (or the merge engine) that observes the flag always
-    /// finds the corresponding `.delmap` on storage.
+    /// Writes every dirty deletion bitmap to its `.delmap`, and then
+    /// records the deleted-from segments' `has_deletions` flags and
+    /// deletion counts (Issue #1212) in one manifest save — in that order,
+    /// so a reader (or the merge engine) that observes a flag always finds
+    /// the corresponding `.delmap` on storage. The segments flushed since
+    /// the last commit are not published: their pending descriptions take
+    /// the flags, which they carry into the manifest when a commit
+    /// publishes them.
     ///
-    /// Called from [`Self::commit`] before the `metadata.json` /
-    /// `last_wal_seq` checkpoint (a crash before the checkpoint keeps the WAL
-    /// delete records replayable). `LexicalStore::optimize` commits before
-    /// its force-merge, which is what persists deletions ahead of the merge
-    /// engine reading them from the on-disk `.delmap`. Idempotent — a
-    /// second call without intervening deletions writes nothing.
-    ///
-    /// Also records each flipped segment's deletion count in the manifest
-    /// (Issue #1212), recounted in full from its bitmap.
+    /// [`Self::commit`] does not call this: it records the flags in the
+    /// same manifest save that publishes its segments (Issue #1809).
+    /// Idempotent — a second call without intervening deletions writes
+    /// nothing.
     ///
     /// # Errors
     ///
-    /// Returns an error if persisting a bitmap or rewriting a `.meta` fails;
-    /// unpersisted state stays buffered so a later flush retries it.
+    /// Returns an error if writing a bitmap or saving the manifest fails;
+    /// unpersisted state stays buffered so a later flush or commit retries
+    /// it.
     pub fn flush_deletions(&mut self) -> Result<()> {
-        if let Some(manager) = &self.deletion_manager {
-            manager.flush()?;
-        }
-
-        if self.pending_meta_deletions.is_empty() {
+        let deletions = self.flush_deletion_bitmaps()?;
+        if deletions.is_empty() {
             return Ok(());
         }
-        let pending: Vec<String> = self.pending_meta_deletions.iter().cloned().collect();
-        // Each flipped segment's deletion count, recounted in full from its
-        // bitmap (Issue #1212): the manifest records it so the index's
-        // counts are sums over persisted state instead of drifting deltas.
-        let counts: Vec<(String, Option<u64>)> = pending
-            .iter()
-            .map(|segment_id| (segment_id.clone(), self.segment_deletion_count(segment_id)))
-            .collect();
 
-        // Apply the flips to the manifest (#1021), AFTER the bitmaps above
-        // are durable (#875's contract: a reader that sees the flag always
-        // finds the `.delmap`) and BEFORE the advisory `.meta` flips. One
-        // atomic write covers every flipped segment. A failed save leaves
-        // `pending_meta_deletions` intact for the retry; a repeated save
-        // after a partial advisory failure is idempotent.
+        // Record the flips in the manifest (#1021), AFTER the bitmaps above
+        // are written: the save syncs before it writes the manifest, so a
+        // reader that sees the flag always finds the `.delmap` (#875's
+        // contract). One atomic write covers every flipped segment. A failed
+        // save leaves `pending_meta_deletions` intact for the retry.
         if let Some(manifest) = &self.segment_manifest {
             super::segment_manifest::publish_with(self.storage.as_ref(), manifest, |list| {
-                for (segment_id, count) in &counts {
-                    if let Some(entry) = list.iter_mut().find(|s| &s.segment_id == segment_id) {
-                        entry.has_deletions = true;
-                        entry.deleted_count = *count;
-                    }
-                }
+                record_deletions(list, &deletions);
             })?;
         }
 
-        // A segment flushed in THIS commit has no manifest entry yet — it
-        // is still in `pending_publish`. Update the retained description,
-        // or the deleted-from-then-published segment would enter the
-        // manifest with `has_deletions: false` and resurrect its deleted
-        // documents once discovery trusts the manifest (#1021).
-        for (segment_id, count) in &counts {
-            if let Some(entry) = self
-                .pending_publish
-                .iter_mut()
-                .find(|s| &s.segment_id == segment_id)
-            {
-                entry.has_deletions = true;
-                entry.deleted_count = *count;
-            }
-        }
+        // A segment flushed since the last commit has no manifest entry yet
+        // — it is still in `pending_publish`. Update the retained
+        // description, or the deleted-from-then-published segment would
+        // enter the manifest with `has_deletions: false` and resurrect its
+        // deleted documents (#1021).
+        record_deletions(&mut self.pending_publish, &deletions);
 
         // Consumed only now that both destinations hold the flips; a
         // handle-less writer records them nowhere (#1024) — its segments
@@ -2948,6 +2989,27 @@ impl InvertedIndexWriter {
         self.remove_pending_document(doc_id)?;
         self.mark_persisted_doc_deleted(doc_id)?;
         Ok(())
+    }
+}
+
+/// Mark each segment of `list` that `deletions` names as deleted from, with
+/// the deletion count recounted from its bitmap (Issues #1021, #1212).
+///
+/// Entries that `deletions` does not name, and names that `list` does not
+/// hold, are left alone. Shared by the manifest saves of
+/// [`InvertedIndexWriter::commit`] and [`InvertedIndexWriter::flush_deletions`],
+/// and by the latter's update of the pending publications.
+///
+/// # Arguments
+///
+/// * `list` - The segment descriptions to update.
+/// * `deletions` - The segments deleted from, with their deletion counts.
+fn record_deletions(list: &mut [SegmentInfo], deletions: &[(String, Option<u64>)]) {
+    for (segment_id, count) in deletions {
+        if let Some(entry) = list.iter_mut().find(|s| &s.segment_id == segment_id) {
+            entry.has_deletions = true;
+            entry.deleted_count = *count;
+        }
     }
 }
 
