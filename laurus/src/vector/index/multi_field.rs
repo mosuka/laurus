@@ -771,6 +771,56 @@ impl MultiFieldWriter {
             "unknown vector field '{field_name}': no index configured for it"
         ))
     }
+
+    /// Commit every field's writer, with `commit_publishing_checkpoint` when
+    /// `publish` is set and with `commit` otherwise: the body of both.
+    fn commit_fields(&mut self, publish: bool) -> Result<()> {
+        // Always attempt every field, even once one has failed, so a
+        // transient failure on field A's storage does not leave field B's
+        // otherwise-successful commit silently undone by an early return.
+        let mut first_err = None;
+        let mut committed = Vec::new();
+        for (name, w) in self.writers.iter_mut() {
+            let result = if publish {
+                w.commit_publishing_checkpoint()
+            } else {
+                w.commit()
+            };
+            match result {
+                Ok(()) => committed.push(name.clone()),
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        let Some(err) = first_err else {
+            return Ok(());
+        };
+        // The store keeps this writer to retry the fields that failed
+        // (Issue #1807). A field that committed may have sealed its segment,
+        // and a sealed writer refuses any later change, so the next put
+        // would make every later commit fail at that field. Give each such
+        // field a fresh writer, which starts from what the field committed.
+        for name in committed {
+            let Some(index) = self.indexes.get(&name) else {
+                continue;
+            };
+            match index.writer() {
+                Ok(fresh) => {
+                    self.writers.insert(name, fresh);
+                }
+                Err(e) => log::warn!(
+                    "vector field '{name}' committed while another field's commit failed, \
+                     but a fresh writer for it could not be made, so it keeps its writer; \
+                     once a later change reaches the field, commits fail at it until the \
+                     index is reopened: {e}"
+                ),
+            }
+        }
+        Err(err)
+    }
 }
 
 #[async_trait]
@@ -907,46 +957,16 @@ impl VectorIndexWriter for MultiFieldWriter {
     }
 
     fn commit(&mut self) -> Result<()> {
-        // Always attempt every field, even once one has failed, so a
-        // transient failure on field A's storage does not leave field B's
-        // otherwise-successful commit silently undone by an early return.
-        let mut first_err = None;
-        let mut committed = Vec::new();
-        for (name, w) in self.writers.iter_mut() {
-            match w.commit() {
-                Ok(()) => committed.push(name.clone()),
-                Err(e) => {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
-            }
-        }
-        let Some(err) = first_err else {
-            return Ok(());
-        };
-        // The store keeps this writer to retry the fields that failed
-        // (Issue #1807). A field that committed may have sealed its segment,
-        // and a sealed writer refuses any later change, so the next put
-        // would make every later commit fail at that field. Give each such
-        // field a fresh writer, which starts from what the field committed.
-        for name in committed {
-            let Some(index) = self.indexes.get(&name) else {
-                continue;
-            };
-            match index.writer() {
-                Ok(fresh) => {
-                    self.writers.insert(name, fresh);
-                }
-                Err(e) => log::warn!(
-                    "vector field '{name}' committed while another field's commit failed, \
-                     but a fresh writer for it could not be made, so it keeps its writer; \
-                     once a later change reaches the field, commits fail at it until the \
-                     index is reopened: {e}"
-                ),
-            }
-        }
-        Err(err)
+        self.commit_fields(false)
+    }
+
+    fn commit_publishing_checkpoint(&mut self) -> Result<()> {
+        // Each field's index has its own manifest and checkpoint, so each
+        // field's writer publishes its own (Issue #1810). When the commit
+        // fails for one field, the fields that committed have published
+        // theirs, and the failed field keeps its old one, below which the
+        // replay starts.
+        self.commit_fields(true)
     }
 
     async fn add_value(

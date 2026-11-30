@@ -125,11 +125,12 @@ struct SegmentManifest {
     /// Last WAL sequence number whose effects are fully durable in this
     /// manifest's segments and the index deletion bitmap (#882).
     ///
-    /// Published by the segmented index's `persist_deletions` — the last
-    /// vector step of the store's commit ladder, before the engine
-    /// truncates the WAL — so recovery can safely skip records at or below
-    /// it. Intermediate manifest saves (segment seals) carry the previous
-    /// value.
+    /// Published by the store's commit, before the engine truncates the WAL,
+    /// so recovery can safely skip records at or below it: by the save that
+    /// registers the segment the commit sealed, once the deletion bitmap is
+    /// written (Issue #1810), or by the segmented index's
+    /// `persist_deletions` when the commit sealed nothing. Other manifest
+    /// saves (a plain writer commit, a merge) carry the previous value.
     last_wal_seq: u64,
 
     /// The registered segments.
@@ -494,7 +495,7 @@ impl SegmentManager {
     /// still holding the `segments` write lock — saving after dropping the
     /// lock let two racing mutators publish manifests out of order.
     fn save_state_locked(&self, segments: &[ManagedSegmentInfo]) -> Result<()> {
-        self.save_state_until_published(segments)?
+        self.save_state_until_published(segments, self.last_wal_seq())?
             .map_or(Ok(()), Err)
     }
 
@@ -506,9 +507,10 @@ impl SegmentManager {
     /// caller that retries the mutation (a commit retried from a retained
     /// writer) applies it once. When only the sync after the rename fails,
     /// the published manifest is ahead of memory until the next save
-    /// rewrites it from memory. The WAL checkpoint the manifest carries is
-    /// published only by a commit that succeeded (`persist_deletions`), so
-    /// a save in between never covers the records of the failed mutation.
+    /// rewrites it from memory. The manifest carries the published WAL
+    /// checkpoint unchanged: only [`Self::publish_commit`] raises it, for a
+    /// commit whose records are all on storage, so a save in between never
+    /// covers the records of the failed mutation.
     ///
     /// Called with the `segments` write lock held (see
     /// [`Self::save_state_locked`]).
@@ -522,9 +524,9 @@ impl SegmentManager {
         Ok(())
     }
 
-    /// [`Self::save_state_locked`], telling a save that published nothing
-    /// apart from one that published the manifest but failed to sync it
-    /// (Issue #1542, see
+    /// Save `segments` as the manifest, with `last_wal_seq` as its WAL
+    /// checkpoint, telling a save that published nothing apart from one that
+    /// published the manifest but failed to sync it (Issue #1542, see
     /// [`manifest_io::save_checksummed_until_published`]).
     ///
     /// # Returns
@@ -539,6 +541,7 @@ impl SegmentManager {
     fn save_state_until_published(
         &self,
         segments: &[ManagedSegmentInfo],
+        last_wal_seq: u64,
     ) -> Result<Option<LaurusError>> {
         let field = self
             .field_record
@@ -549,7 +552,7 @@ impl SegmentManager {
         let manifest = SegmentManifest {
             version: MANIFEST_VERSION,
             next_segment_id: *self.next_segment_id.read(),
-            last_wal_seq: self.last_wal_seq.load(Ordering::Acquire),
+            last_wal_seq,
             segments: segments.to_vec(),
             field,
         };
@@ -579,6 +582,10 @@ impl SegmentManager {
 
     /// Record the last applied WAL sequence number; persisted by the next
     /// save (see `SegmentManifest::last_wal_seq`).
+    ///
+    /// A commit publishes its checkpoint through `Self::publish_commit`
+    /// instead, which records it only once the manifest that carries it is
+    /// saved (Issue #1810).
     pub fn set_last_wal_seq(&self, seq: u64) {
         self.last_wal_seq.store(seq, Ordering::Release);
     }
@@ -662,25 +669,61 @@ impl SegmentManager {
     ///
     /// The segment joins the in-memory list only once the manifest that
     /// lists it is saved in full, so a commit retried after a failed save
-    /// registers it once (Issue #1583).
+    /// registers it once (Issue #1583). The manifest carries the published
+    /// WAL checkpoint unchanged.
     ///
     /// # Errors
     ///
     /// Returns an error if persisting the manifest fails. The in-memory
     /// list is then unchanged; see `Self::publish_locked` for a save that
     /// published the manifest but failed to sync it.
-    pub fn add_segment(&self, mut info: ManagedSegmentInfo) -> Result<()> {
-        self.stamp_kind(&mut info);
-        if info.size_bytes == 0 {
-            info.size_bytes = self.measure_segment_size(&info);
-        }
+    pub fn add_segment(&self, info: ManagedSegmentInfo) -> Result<()> {
+        self.publish_commit(Some(info), None)
+    }
+
+    /// Publish a commit in one save of the manifest (Issue #1810): register
+    /// `info`, the segment the commit sealed, if any, as
+    /// [`Self::add_segment`] does, and publish `wal_seq`, if given, as the
+    /// WAL checkpoint. The caller passes a checkpoint only once every record
+    /// up to it is on storage, the sealed segment's files and the deletion
+    /// bitmap alike; the save's first sync makes them durable before the
+    /// manifest names them.
+    ///
+    /// The in-memory list and the published checkpoint change only once the
+    /// manifest is saved in full, as the list alone does for
+    /// [`Self::publish_locked`]'s callers: after a save that failed, even
+    /// one that published the manifest but failed to sync it, both are
+    /// unchanged, and a retry registers the segment once.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if persisting the manifest fails.
+    pub(crate) fn publish_commit(
+        &self,
+        info: Option<ManagedSegmentInfo>,
+        wal_seq: Option<u64>,
+    ) -> Result<()> {
+        let info = info.map(|mut info| {
+            self.stamp_kind(&mut info);
+            if info.size_bytes == 0 {
+                info.size_bytes = self.measure_segment_size(&info);
+            }
+            info
+        });
         let mut segments = self.segments.write();
-        if info.generation == 0 {
-            info.generation = segments.iter().map(|s| s.generation).max().unwrap_or(0) + 1;
-        }
         let mut next = segments.clone();
-        next.push(info);
-        self.publish_locked(&mut segments, next)
+        if let Some(mut info) = info {
+            if info.generation == 0 {
+                info.generation = segments.iter().map(|s| s.generation).max().unwrap_or(0) + 1;
+            }
+            next.push(info);
+        }
+        let wal_seq = wal_seq.unwrap_or_else(|| self.last_wal_seq());
+        self.save_state_until_published(&next, wal_seq)?
+            .map_or(Ok(()), Err)?;
+        *segments = next;
+        self.last_wal_seq.store(wal_seq, Ordering::Release);
+        Ok(())
     }
 
     /// Make a segment that says no kind one of the index's own (Issue
@@ -932,7 +975,7 @@ impl SegmentManager {
         merged_list.push(merged_segment);
 
         // 2. Publish it (lock held — see `save_state_locked`).
-        let sync_error = self.save_state_until_published(&merged_list)?;
+        let sync_error = self.save_state_until_published(&merged_list, self.last_wal_seq())?;
         *segments_lock = merged_list;
         Ok(sync_error)
     }

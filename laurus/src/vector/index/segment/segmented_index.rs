@@ -669,13 +669,14 @@ impl<B: SegmentedBackend> VectorIndex for SegmentedIndex<B> {
     }
 
     fn set_last_wal_seq(&self, seq: u64) -> Result<()> {
-        // Recorded as PENDING only. It is published into the manifest at
-        // the end of `persist_deletions` — the last vector step of the
-        // store's commit ladder — at which point the sealed segment files
-        // AND the deletion bitmap for every record up to `seq` are
-        // durable, and the engine has not yet truncated the WAL (a
-        // checkpoint must never outrun the durability of the state it
-        // covers).
+        // Recorded as PENDING only. The store's commit publishes it into
+        // the manifest, in the save that registers the segment its writer
+        // sealed (`commit_publishing_checkpoint`), or in `persist_deletions`
+        // when it sealed nothing (Issue #1810). Either save follows the
+        // writes of the sealed segment files AND the deletion bitmap for
+        // every record up to `seq`, and comes before the engine truncates
+        // the WAL (a checkpoint must never outrun the durability of the
+        // state it covers).
         self.shared.core.set_pending_wal_seq(seq);
         Ok(())
     }
@@ -691,9 +692,10 @@ impl<B: SegmentedBackend> VectorIndex for SegmentedIndex<B> {
     }
 
     fn persist_deletions(&self) -> Result<()> {
-        // The last vector step of the store's commit ladder: the sealed
-        // segment files are durable and registered, so once the bitmap is
-        // written the pending WAL checkpoint is published. `Engine::commit`
+        // The last vector step of the store's commit ladder. A commit whose
+        // writer sealed a segment has published the bitmap and the pending
+        // WAL checkpoint with it (Issue #1810); otherwise, once the bitmap
+        // is written, the checkpoint is published here. `Engine::commit`
         // truncates the WAL only after all stores finish, so a crash on
         // either side of the publish is safe.
         self.shared.core.persist_deletions()
@@ -733,7 +735,10 @@ impl<B: SegmentedBackend> VectorIndex for SegmentedIndex<B> {
 ///
 /// Buffers new vectors in an ordinary backend writer whose path is a fresh
 /// `segment_NNNNNN`; [`VectorIndexWriter::commit`] seals it as a new
-/// immutable segment file and registers it in the manifest exactly once. A
+/// immutable segment file and registers it in the manifest exactly once.
+/// [`VectorIndexWriter::commit_publishing_checkpoint`], the store's commit,
+/// also writes the deletion bitmap first and publishes the pending WAL
+/// checkpoint in the same manifest save (Issue #1810). A
 /// sealed writer is DONE, even after a rollback: committing again with new
 /// changes is rejected — re-writing a registered segment would carry its
 /// original generation while newer segments may have sealed in between,
@@ -761,6 +766,52 @@ impl<B: SegmentedBackend> SegmentedWriter<B> {
         if let Some(changed) = &mut self.changed_since_seal {
             *changed = true;
         }
+    }
+
+    /// Seal the buffered vectors as this writer's segment and register it
+    /// in the manifest, the body of `commit` and of
+    /// `commit_publishing_checkpoint`.
+    ///
+    /// With `publish`, the same save also publishes the pending WAL
+    /// checkpoint, after the index's deletion bitmap is written (Issue
+    /// #1810). The checkpoint is read first, before the segment and the
+    /// bitmap are written, so every record up to it is in one of them or in
+    /// a segment already registered.
+    ///
+    /// The writer counts as sealed only once the registration succeeds: a
+    /// failed one leaves the manifest's list unchanged (Issue #1583), so a
+    /// retry writes the segment again and registers it once.
+    fn seal(&mut self, publish: bool) -> Result<()> {
+        if self.inner.vectors().is_empty() {
+            return Ok(());
+        }
+        if let Some(changed) = self.changed_since_seal {
+            if !changed {
+                // Post-commit close(): the segment is already sealed and the
+                // buffer is unchanged — nothing to do.
+                return Ok(());
+            }
+            // See the struct docs: re-sealing a registered segment would
+            // invert the newest-wins generation ordering.
+            return Err(LaurusError::InvalidOperation(format!(
+                "segment '{}' is already sealed; obtain a fresh writer for further changes",
+                self.segment_id
+            )));
+        }
+        let checkpoint = publish.then(|| self.shared.core.pending_wal_seq());
+        self.inner.finalize()?;
+        self.inner.write()?;
+        let vector_count = self.inner.vectors().len() as u64;
+        // generation 0 → the manager stamps max+1; size_bytes 0 → measured
+        // from storage when the segment is registered.
+        let info = ManagedSegmentInfo::new(self.segment_id.clone(), vector_count, 0, 0);
+        match checkpoint {
+            Some(checkpoint) => self.shared.core.publish_commit(Some(info), checkpoint)?,
+            None => self.shared.core.manager().add_segment(info)?,
+        }
+        self.changed_since_seal = Some(false);
+        self.shared.reader_cache.invalidate(&self.segment_id);
+        Ok(())
     }
 }
 
@@ -824,12 +875,13 @@ impl<B: SegmentedBackend> VectorIndexWriter for SegmentedWriter<B> {
     fn write(&self) -> Result<()> {
         if self.inner.vectors().is_empty() {
             // Nothing buffered — sealing would create an empty segment file
-            // per commit. Deletion persistence is handled by
-            // `persist_deletions` on the index.
+            // per commit. The deletions are written by the commit that
+            // follows, or by `persist_deletions` on the index.
             return Ok(());
         }
         // Writes the segment's primary file; manifest registration happens
-        // in `commit()` (`&mut self`), which is the store's entry point.
+        // in `commit()` and `commit_publishing_checkpoint()` (`&mut self`),
+        // the latter being the store's entry point.
         self.inner.write()
     }
 
@@ -863,32 +915,11 @@ impl<B: SegmentedBackend> VectorIndexWriter for SegmentedWriter<B> {
     }
 
     fn commit(&mut self) -> Result<()> {
-        if self.inner.vectors().is_empty() {
-            return Ok(());
-        }
-        if let Some(changed) = self.changed_since_seal {
-            if !changed {
-                // Post-commit close(): the segment is already sealed and the
-                // buffer is unchanged — nothing to do.
-                return Ok(());
-            }
-            // See the struct docs: re-sealing a registered segment would
-            // invert the newest-wins generation ordering.
-            return Err(LaurusError::InvalidOperation(format!(
-                "segment '{}' is already sealed; obtain a fresh writer for further changes",
-                self.segment_id
-            )));
-        }
-        self.inner.finalize()?;
-        self.inner.write()?;
-        let vector_count = self.inner.vectors().len() as u64;
-        // generation 0 → the manager stamps max+1; size_bytes 0 → measured
-        // from storage by `add_segment`.
-        let info = ManagedSegmentInfo::new(self.segment_id.clone(), vector_count, 0, 0);
-        self.shared.core.manager().add_segment(info)?;
-        self.changed_since_seal = Some(false);
-        self.shared.reader_cache.invalidate(&self.segment_id);
-        Ok(())
+        self.seal(false)
+    }
+
+    fn commit_publishing_checkpoint(&mut self) -> Result<()> {
+        self.seal(true)
     }
 
     /// Discard the changes buffered since the last commit. A sealed writer

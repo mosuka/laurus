@@ -19,7 +19,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 
 use crate::error::{LaurusError, Result};
 use crate::maintenance::deletion::DeletionBitmap;
@@ -49,9 +49,16 @@ pub(crate) struct SegmentedCore {
     /// the epoch.
     bitmap_epoch: AtomicU64,
 
+    /// The [`Self::bitmap_epoch`] and the bitmap's `version` when the bitmap
+    /// was last written to `{name}.delmap`, so a write of a bitmap that has
+    /// not changed since is skipped (Issue #1810). `None` until the first
+    /// write. Both are read before the write begins, so a change made while
+    /// it runs makes the next write happen.
+    written: Mutex<Option<(u64, u64)>>,
+
     /// Highest WAL sequence number applied to this index but not yet
-    /// published to the manifest. [`Self::persist_deletions`] publishes it
-    /// once every covered mutation is durable.
+    /// published to the manifest. [`Self::publish_commit`] publishes it once
+    /// every covered mutation is durable.
     pending_wal_seq: AtomicU64,
 }
 
@@ -64,6 +71,7 @@ impl SegmentedCore {
             manager,
             deletion: RwLock::new(None),
             bitmap_epoch: AtomicU64::new(0),
+            written: Mutex::new(None),
             pending_wal_seq: AtomicU64::new(0),
         }
     }
@@ -262,6 +270,9 @@ impl SegmentedCore {
         self.write_delmap(&remaining)?;
         *guard = (remaining.deleted_count.load(Ordering::Relaxed) > 0).then(|| Arc::new(remaining));
         self.bitmap_epoch.fetch_add(1, Ordering::Release);
+        *self.written.lock() = guard
+            .as_ref()
+            .map(|bitmap| (self.bitmap_epoch(), bitmap.version.load(Ordering::Acquire)));
         Ok(())
     }
 
@@ -288,35 +299,80 @@ impl SegmentedCore {
     /// pending WAL checkpoint (Issue #1527).
     ///
     /// Writes nothing when the bitmap was never loaded: `{name}.delmap`, if
-    /// any, already holds every mark. Removes the file when the bitmap marks
-    /// nothing, as [`Self::persist_deletions`] does.
+    /// any, already holds every mark. Writes nothing either when the bitmap
+    /// has not changed since it was last written (Issue #1810), so the
+    /// persist that follows a commit which wrote it does not write it again.
+    /// Removes the file when the bitmap marks nothing.
     ///
     /// # Errors
     ///
     /// Returns an error if writing or removing `{name}.delmap` fails.
     pub(crate) fn write_deletions(&self) -> Result<()> {
         let guard = self.deletion.read();
-        if let Some(bitmap) = guard.as_ref() {
+        let Some(bitmap) = guard.as_ref() else {
+            return Ok(());
+        };
+        // Read before the write: a change made while it runs, which the
+        // written file may lack, then makes the next call write again.
+        let state = (self.bitmap_epoch(), bitmap.version.load(Ordering::Acquire));
+        let mut written = self.written.lock();
+        if *written != Some(state) {
             self.write_delmap(bitmap)?;
+            *written = Some(state);
         }
         Ok(())
     }
 
+    /// Publish a commit of this index (Issue #1810): write the deletion
+    /// bitmap, then save the manifest once, registering `sealed`, the
+    /// segment the commit sealed, if any, and publishing `checkpoint` as the
+    /// WAL checkpoint when it is above the published one. Nothing is saved
+    /// when there is neither.
+    ///
+    /// The caller reads `checkpoint` from [`Self::pending_wal_seq`] before
+    /// it writes the sealed segment, so every record up to it is in that
+    /// segment, in the bitmap written here, or in a segment already
+    /// registered. The save's first sync makes the segment and the bitmap
+    /// durable before the manifest names the segment and publishes the
+    /// checkpoint. The published checkpoint changes only once the save
+    /// succeeds in full.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if writing the bitmap or saving the manifest fails;
+    /// the in-memory segment list and the published checkpoint are then
+    /// unchanged.
+    pub(crate) fn publish_commit(
+        &self,
+        sealed: Option<ManagedSegmentInfo>,
+        checkpoint: u64,
+    ) -> Result<()> {
+        self.write_deletions()?;
+        let publish = checkpoint > self.manager.last_wal_seq();
+        if sealed.is_none() && !publish {
+            return Ok(());
+        }
+        self.manager
+            .publish_commit(sealed, publish.then_some(checkpoint))
+    }
+
     /// Persist the deletion bitmap, then publish the pending WAL checkpoint.
     ///
-    /// This is the last vector step of the store's commit sequence: sealed
-    /// segments are already durable and registered, so once the bitmap is
-    /// written, every record up to the pending sequence number is on
-    /// storage and the checkpoint may be published.
+    /// The last vector step of the store's commit sequence. An index whose
+    /// commit sealed a segment has already published both with it, through
+    /// [`Self::publish_commit`]: this then saves nothing, and writes the
+    /// bitmap only if a delete changed it since. For an index that sealed
+    /// nothing, every record up to the pending sequence number, read before
+    /// the bitmap is written, is on storage once the bitmap is, so the
+    /// checkpoint is published.
     pub(crate) fn persist_deletions(&self) -> Result<()> {
-        self.write_deletions()?;
+        self.publish_commit(None, self.pending_wal_seq())
+    }
 
-        let pending = self.pending_wal_seq.load(Ordering::Acquire);
-        if pending > self.manager.last_wal_seq() {
-            self.manager.set_last_wal_seq(pending);
-            self.manager.save_state()?;
-        }
-        Ok(())
+    /// The highest WAL sequence number applied to this index, published or
+    /// not.
+    pub(crate) fn pending_wal_seq(&self) -> u64 {
+        self.pending_wal_seq.load(Ordering::Acquire)
     }
 
     /// The published WAL checkpoint. Recovery skips records at or below it,
@@ -769,5 +825,139 @@ mod tests {
             !storage.file_exists("segments.json"),
             "a fresh-id delete must not save the segment manifest once a segment is sealed"
         );
+    }
+
+    /// Issue #1810: `persist_deletions` publishes the checkpoint it read
+    /// before it began to write the bitmap. A soft delete takes no writer
+    /// lock, so a delete and a raised checkpoint can arrive while the bitmap
+    /// is being written; the written bitmap may lack such a delete, so the
+    /// raised checkpoint waits for the next persist.
+    #[test]
+    fn persist_deletions_publishes_the_checkpoint_recorded_before_the_bitmap_is_written() {
+        use crate::storage::manifest::test_support::CreateHook;
+
+        let hooked = Arc::new(CreateHook::new(memory_storage()));
+        let storage: Arc<dyn Storage> = hooked.clone();
+        let core = Arc::new(open(&storage));
+        core.mark_deleted(1).unwrap();
+        core.set_pending_wal_seq(7);
+        let racing = Arc::downgrade(&core);
+        hooked.set_hook(move |name| {
+            if name == "index.delmap.tmp"
+                && let Some(core) = racing.upgrade()
+            {
+                core.mark_deleted(2)?;
+                core.set_pending_wal_seq(9);
+            }
+            Ok(())
+        });
+
+        core.persist_deletions().unwrap();
+        hooked.clear_hook();
+        assert_eq!(
+            (core.last_wal_seq(), open(&storage).last_wal_seq()),
+            (7, 7),
+            "the checkpoint raised while the bitmap was being written must not be published"
+        );
+    }
+
+    /// Issue #1810: the bitmap is written again only when it changed since it
+    /// was last written, so the persist that follows a commit which already
+    /// wrote it writes nothing. Marking a marked document is no change;
+    /// unmarking one is.
+    #[test]
+    fn persist_deletions_rewrites_the_bitmap_only_when_it_changed() {
+        use crate::storage::manifest::test_support::CreateHook;
+
+        let hooked = Arc::new(CreateHook::new(memory_storage()));
+        let storage: Arc<dyn Storage> = hooked.clone();
+        let core = open(&storage);
+        let writes = || {
+            hooked
+                .take_created()
+                .iter()
+                .filter(|name| *name == "index.delmap.tmp")
+                .count()
+        };
+        core.mark_deleted(1).unwrap();
+        core.mark_deleted(2).unwrap();
+        writes();
+
+        core.persist_deletions().unwrap();
+        let first = writes();
+        core.persist_deletions().unwrap();
+        let unchanged = writes();
+        core.mark_deleted(1).unwrap();
+        core.persist_deletions().unwrap();
+        let marked_again = writes();
+        core.unmark_deleted([2]).unwrap();
+        core.persist_deletions().unwrap();
+        let unmarked = writes();
+
+        assert_eq!(
+            (first, unchanged, marked_again, unmarked),
+            (1, 0, 0, 1),
+            "bitmap writes: the first persist, one with no change, one after marking a marked \
+             document, and one after an unmark"
+        );
+        let reopened = open(&storage);
+        assert!(reopened.is_deleted(1).unwrap());
+        assert!(!reopened.is_deleted(2).unwrap());
+    }
+
+    /// Issue #1810: the published checkpoint changes only once the manifest
+    /// that carries it is saved in full, as the segment list does (Issue
+    /// #1583). After a save whose rename, or whose sync after the rename,
+    /// failed, `last_wal_seq` reports the previous checkpoint, and the next
+    /// persist saves the manifest again.
+    #[test]
+    fn a_persist_whose_save_fails_keeps_the_published_checkpoint() {
+        use crate::storage::manifest::test_support::FailSyncAfterRename;
+        use std::sync::atomic::Ordering;
+
+        let mut wrong = Vec::new();
+        for fail_rename in [true, false] {
+            let case = if fail_rename {
+                "the rename failed"
+            } else {
+                "the sync after the rename failed"
+            };
+            let inner = memory_storage();
+            let failing = Arc::new(FailSyncAfterRename::new(inner.clone(), "segments.json"));
+            let storage: Arc<dyn Storage> = failing.clone();
+            let core = open(&storage);
+            core.set_pending_wal_seq(4);
+            core.persist_deletions().unwrap();
+            core.set_pending_wal_seq(7);
+
+            failing.fail_rename.store(fail_rename, Ordering::SeqCst);
+            failing.armed.store(true, Ordering::SeqCst);
+            let failed = core.persist_deletions();
+            failing.armed.store(false, Ordering::SeqCst);
+            if failed.is_ok() || failing.failures.load(Ordering::SeqCst) == 0 {
+                wrong.push(format!(
+                    "{case}: the persist must fail on the save: {failed:?}"
+                ));
+                continue;
+            }
+            if core.last_wal_seq() != 4 {
+                wrong.push(format!(
+                    "{case}: last_wal_seq is {} after the failed save, not 4",
+                    core.last_wal_seq()
+                ));
+            }
+
+            if let Err(e) = core.persist_deletions() {
+                wrong.push(format!("{case}: the next persist failed: {e}"));
+                continue;
+            }
+            let published = (core.last_wal_seq(), open(&inner).last_wal_seq());
+            if published != (7, 7) {
+                wrong.push(format!(
+                    "{case}: after the next persist, (in memory, on storage) is {published:?}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }

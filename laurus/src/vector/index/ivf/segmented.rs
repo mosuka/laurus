@@ -28,7 +28,10 @@
 //!
 //! Deletions are logical: a shared index-level `DeletionBitmap` is marked
 //! by [`VectorIndex::soft_delete_document`](crate::vector::index::VectorIndex::soft_delete_document), persisted to `{name}.delmap`
-//! by [`VectorIndex::persist_deletions`](crate::vector::index::VectorIndex::persist_deletions), filtered by every segment reader,
+//! by [`VectorIndex::persist_deletions`](crate::vector::index::VectorIndex::persist_deletions) or, when the store's commit seals a
+//! segment, by its writer's
+//! [`commit_publishing_checkpoint`](crate::vector::writer::VectorIndexWriter::commit_publishing_checkpoint)
+//! (Issue #1810), filtered by every segment reader,
 //! and physically reclaimed by [`VectorIndex::optimize`](crate::vector::index::VectorIndex::optimize) (a force-merge).
 //! This is a first-time implementation for IVF — the monolithic
 //! [`super::IvfIndex`] has no soft-delete/compaction wiring at all.

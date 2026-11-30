@@ -196,9 +196,13 @@ fn legacy_monolithic_index_migrates_zero_copy() {
     );
 }
 
-/// The WAL checkpoint is published only by `persist_deletions` (the end of
-/// the store's commit ladder) — never by intermediate manifest saves — so
-/// recovery can only skip records whose effects are already durable.
+/// A plain `writer.commit()` seals and registers a segment without
+/// publishing the WAL checkpoint; `persist_deletions`, the end of the
+/// store's commit ladder, publishes it — so recovery can only skip records
+/// whose effects are already durable. (The store's own commit publishes it
+/// in the save that registers the segment, through
+/// `commit_publishing_checkpoint`, once the deletion bitmap is written:
+/// Issue #1810.)
 #[test]
 fn wal_checkpoint_publishes_only_after_persist_deletions() {
     let storage = storage();
