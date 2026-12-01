@@ -25,6 +25,7 @@ use crate::lexical::index::inverted::core::terms::{
 };
 use crate::lexical::index::inverted::deleted_docs::DeletedDocs;
 use crate::lexical::index::inverted::id_filter::{CommittedIdFilter, ID_FIELD, IdCheck};
+use crate::lexical::index::inverted::liveness::{LexicalLiveness, SegmentLiveness};
 use crate::lexical::index::inverted::posting_cache::PostingCache;
 use crate::lexical::index::inverted::query_cache::QueryFilterCache;
 use crate::lexical::index::inverted::segment::{Membership, SegmentInfo, SegmentKey};
@@ -1173,6 +1174,19 @@ impl SegmentReader {
     /// disagrees with the segment's recorded count and range is not trusted.
     pub(crate) fn membership(&self) -> &Membership {
         self.core.membership()
+    }
+
+    /// What this segment holds live, for the document store's merges (Issue
+    /// #1798): its range, what it holds and its deletions, all fixed for the
+    /// reader's life. A segment with gaps reads its doc-id set here if no
+    /// read has yet.
+    pub(crate) fn liveness(&self) -> SegmentLiveness {
+        SegmentLiveness {
+            min_doc_id: self.info.min_doc_id,
+            max_doc_id: self.info.max_doc_id,
+            membership: self.membership().clone(),
+            deleted: self.deletions(),
+        }
     }
 
     /// Whether any document this segment holds is deleted (Issue #1211).
@@ -2440,6 +2454,17 @@ pub struct InvertedIndexReader {
 }
 
 impl InvertedIndexReader {
+    /// Which doc ids this reader's segments hold live, for the document
+    /// store's merges (Issue #1798). The snapshot holds no segment reader.
+    pub(crate) fn liveness(&self) -> LexicalLiveness {
+        LexicalLiveness::new(
+            self.segment_readers
+                .iter()
+                .map(|segment| segment.read().unwrap().liveness())
+                .collect(),
+        )
+    }
+
     /// Whether `term_info` and `term_doc_freq` reflect every document in this
     /// reader (Issue #1196).
     ///

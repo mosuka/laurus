@@ -30,6 +30,7 @@ use crate::lexical::store::LexicalStore;
 use crate::lexical::store::config::LexicalIndexConfig;
 use crate::storage::Storage;
 use crate::storage::prefixed::PrefixedStorage;
+use crate::store::document::DocumentPin;
 use crate::store::log::{DocumentLog, LogEntry, WalSyncPolicy};
 use crate::vector::core::field::{VectorIndexKind, quantizer_support_error};
 use crate::vector::core::vector::Vector;
@@ -274,6 +275,16 @@ impl Drop for WalFlushTimer {
 /// timer needs only the `Arc` sub-parts — not the whole `Engine` (which would
 /// be a reference cycle).
 ///
+/// The document store's merges drop the documents lexical no longer holds
+/// live (Issue #1798). The ladder offers lexical's liveness right after
+/// committing it, and the document store uses a snapshot only once every
+/// mutation it may show has finished, as of a watermark read before the
+/// vector commit, which drops the vector searchers built before: no search
+/// started after the documents are dropped can obtain their ids. Only doc
+/// ids at or below the largest put at or below the starting watermark are
+/// dropped, since a racing commit can write a document to the document
+/// store before lexical holds it.
+///
 /// A commit with nothing to commit returns `Ok` before the first step (Issue
 /// #1509); see [`CommitGenerationTracker::has_nothing_to_commit`].
 ///
@@ -302,7 +313,9 @@ async fn run_commit_ladder(
     // as its checkpoint under that same lock. A mutation above it may be
     // partly included too, but its record survives the truncate and the
     // checkpoint does not cover it, so recovery replays it (idempotently).
-    let applied_before = applied.watermark();
+    // With it comes the largest doc id of the puts at or below it, which
+    // bounds what the document store's merges may drop (Issue #1798).
+    let (applied_before, droppable_through) = applied.snapshot();
     // Whether anything finished at all, for the commit generation below.
     let progress_before = applied.progress();
     // A commit with nothing to commit does nothing (Issue #1509), as
@@ -320,8 +333,29 @@ async fn run_commit_ladder(
     // fsync (#542 Phase 3).
     log.flush_wal()?;
     lexical.commit_through(applied_before)?;
+    // Which doc ids lexical holds live, for the document store's merges
+    // (Issue #1798). The last sequence number is read after it, so every
+    // mutation whose deletions it shows is at or below that number. A
+    // failure only leaves this commit's snapshot out.
+    match lexical.liveness() {
+        Ok(Some(liveness)) => {
+            let last_seq = log.last_seq();
+            log.offer_liveness(Arc::new(liveness), droppable_through, last_seq);
+        }
+        Ok(None) => {}
+        Err(e) => log::warn!(
+            "the document store's merges keep every document this commit, as reading \
+             the lexical index's liveness failed: {e}"
+        ),
+    }
+    // Read before the vector commit, which then drops every vector searcher
+    // built before any mutation at or below it finished: a snapshot no newer
+    // than this lets the document store drop what it shows dead.
+    let settled = applied.watermark();
     vector.commit_through(applied_before).await?;
-    log.commit_documents()?;
+    #[cfg(test)]
+    test_hooks::run_after_vector_commit();
+    log.commit_documents_settled(settled)?;
     // Truncate the log, but RETAIN every record above the snapshot (Issue
     // #876). The ladder is not serialized against ingestion, so a mutation
     // can append its WAL record while the commit runs — wiping the whole
@@ -355,6 +389,49 @@ async fn run_commit_ladder(
     commit_generation.record_watermark(applied_before);
 
     Ok(())
+}
+
+/// Points where a test can act in the middle of a commit or a read on the
+/// same thread (Issue #1798). Each hook runs once, at the next commit or
+/// read that reaches its point.
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::cell::RefCell;
+
+    type Hook = Box<dyn FnOnce()>;
+
+    thread_local! {
+        static AFTER_VECTOR_COMMIT: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static AFTER_IDS: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    fn run(slot: &'static std::thread::LocalKey<RefCell<Option<Hook>>>) {
+        let hook = slot.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// Run `hook` in the next commit on this thread, right after it has
+    /// committed the vector store and before it commits the documents.
+    pub(crate) fn set_after_vector_commit(hook: impl FnOnce() + 'static) {
+        AFTER_VECTOR_COMMIT.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn run_after_vector_commit() {
+        run(&AFTER_VECTOR_COMMIT);
+    }
+
+    /// Run `hook` in the next read on this thread that takes doc ids from
+    /// lexical or vector (`get_documents`, a search), right after it has
+    /// them and before it reads their documents.
+    pub(crate) fn set_after_ids(hook: impl FnOnce() + 'static) {
+        AFTER_IDS.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn run_after_ids() {
+        run(&AFTER_IDS);
+    }
 }
 
 /// Storage-root file name for the persisted commit generation counter
@@ -698,6 +775,8 @@ struct Applying<'a> {
     write_stop: &'a WriteStop,
     /// The record's sequence number.
     seq: u64,
+    /// The doc id the record's put assigned; `None` for a delete.
+    doc_id: Option<u64>,
     /// Whether `finish` or `fail` ran.
     settled: bool,
 }
@@ -706,7 +785,7 @@ impl Applying<'_> {
     /// The mutation finished applying to both stores.
     fn finish(mut self) {
         self.settled = true;
-        self.applied.finish(self.seq);
+        self.applied.finish(self.seq, self.doc_id);
     }
 
     /// The mutation failed with `err`: stop writes with it as the reason,
@@ -1293,8 +1372,11 @@ impl Engine {
             // instead of taking its fast path (Issue #1499). And record it
             // as committed, or that same commit would advance the generation
             // with nothing applied (#1088) and run the whole ladder for
-            // nothing (#1509).
-            self.applied.raise_to(seq_floor);
+            // nothing (#1509). Every doc id the log has assigned is in every
+            // store, so the document store's merges may drop any of them
+            // that lexical holds dead (Issue #1798).
+            self.applied
+                .raise_to(seq_floor, self.log.next_doc_id().saturating_sub(1));
             self.commit_generation
                 .mark_committed(self.applied.progress(), self.applied.watermark());
             return Ok(());
@@ -1330,8 +1412,11 @@ impl Engine {
                 // only in the WAL. Re-store the payload unconditionally;
                 // for a document that did reach disk this rewrites identical
                 // content, so it is idempotent. Deletes need nothing here:
-                // the document store never deletes — liveness is decided by
-                // the lexical index, which the checkpoint does cover.
+                // liveness is decided by the lexical index, which the
+                // checkpoint does cover. A document the document store's
+                // merges had dropped as dead (Issue #1798) comes back this
+                // way only until a later merge drops it again; lexical and
+                // vector hold it deleted, so no read obtains its id.
                 if let LogEntry::Upsert {
                     doc_id, document, ..
                 } = &record.entry
@@ -1458,8 +1543,13 @@ impl Engine {
         // stays at 0: the commit below advances the generation for a replay,
         // and a WAL holding only covered `Delete`s (no commit here) advances
         // it at the next commit, as the session that wrote them never got
-        // to.
-        self.applied.raise_to(self.log.last_seq());
+        // to. Likewise every doc id the log has assigned is in every store
+        // that holds it at all, so the document store's merges may drop any
+        // of them that lexical holds dead (Issue #1798).
+        self.applied.raise_to(
+            self.log.last_seq(),
+            self.log.next_doc_id().saturating_sub(1),
+        );
 
         // Persist the replayed state right away (Issue #875). Deletion
         // persistence is deferred to commit, so without this a freshly
@@ -1887,7 +1977,7 @@ impl Engine {
             .map_err(|e| self.write_stop.record(e))?;
         // Until both stores hold the whole put, the guard keeps commits from
         // truncating or checkpointing past its record (Issue #1499).
-        let applying = self.applying(seq);
+        let applying = self.applying(seq, Some(doc_id));
         let applied = previous
             .iter()
             .try_for_each(|&previous| self.apply_delete(previous, vector))
@@ -2272,7 +2362,7 @@ impl Engine {
             .map_err(|e| self.write_stop.record(e))?;
         // Until both stores hold the whole delete, the guard keeps commits
         // from truncating or checkpointing past its record (Issue #1499).
-        let applying = self.applying(seq);
+        let applying = self.applying(seq, None);
         let deleted = doc_ids
             .iter()
             .try_for_each(|&doc_id| self.apply_delete(doc_id, vector));
@@ -2305,12 +2395,15 @@ impl Engine {
     }
 
     /// Guard WAL record `seq` from its append until its mutation finished
-    /// applying to both stores (Issue #1499); see [`Applying`].
-    fn applying(&self, seq: u64) -> Applying<'_> {
+    /// applying to both stores (Issue #1499); see [`Applying`]. `doc_id` is
+    /// the doc id the record's put assigned, `None` for a delete (Issue
+    /// #1798).
+    fn applying(&self, seq: u64, doc_id: Option<u64>) -> Applying<'_> {
         Applying {
             applied: &self.applied,
             write_stop: &self.write_stop,
             seq,
+            doc_id,
             settled: false,
         }
     }
@@ -3694,10 +3787,15 @@ impl Engine {
     ///
     /// Returns an error if the internal ID lookup or document retrieval fails.
     pub async fn get_documents(&self, id: &str) -> Result<Vec<Document>> {
+        // Before the ids are found, so that a document a merge drops after
+        // its id was found is still read (Issue #1798).
+        let pin = self.log.pin();
         let doc_ids = self.lexical.find_doc_ids_by_term("_id", id)?;
+        #[cfg(test)]
+        test_hooks::run_after_ids();
         let mut docs = Vec::with_capacity(doc_ids.len());
         for doc_id in doc_ids {
-            if let Some(doc) = self.get_document_by_internal_id(doc_id)? {
+            if let Some(doc) = self.get_document_by_internal_id(&pin, doc_id)? {
                 docs.push(doc);
             }
         }
@@ -3824,8 +3922,14 @@ impl Engine {
     /// Get a document by its internal ID (private helper).
     ///
     /// Retrieves from the document log and filters out non-stored fields.
-    fn get_document_by_internal_id(&self, doc_id: u64) -> Result<Option<Document>> {
-        let doc = self.log.get_document(doc_id)?;
+    /// `pin`, taken before `doc_id` was obtained, finds the document if a
+    /// merge dropped it since (Issue #1798).
+    fn get_document_by_internal_id(
+        &self,
+        pin: &DocumentPin,
+        doc_id: u64,
+    ) -> Result<Option<Document>> {
+        let doc = self.log.get_document_pinned(pin, doc_id)?;
 
         if let Some(doc) = doc {
             Ok(Some(self.filter_stored_fields(&doc)))
@@ -3842,6 +3946,8 @@ impl Engine {
     ///
     /// # Arguments
     ///
+    /// * `pin` - Taken before the ids were obtained, so that a document a
+    ///   merge dropped since is still found (Issue #1798).
     /// * `internal_ids` - Slice of internal document IDs.
     ///
     /// # Returns
@@ -3849,13 +3955,14 @@ impl Engine {
     /// A map from internal ID to `(external_id, Option<Document>)`.
     fn resolve_ids_and_documents_batch(
         &self,
+        pin: &DocumentPin,
         internal_ids: &[u64],
     ) -> Result<HashMap<u64, (String, Option<Document>)>> {
         // One batched store call instead of one lookup per id (#1010):
         // the store opens each segment file once and seeks in offset
         // order, and consults / populates the document cache for the
         // whole batch under a single lock.
-        let mut fetched = self.log.get_documents_batch(internal_ids)?;
+        let mut fetched = self.log.get_documents_batch_pinned(pin, internal_ids)?;
 
         // One schema lock for every document in the batch, rather than
         // one per field per document (#1010).
@@ -4629,6 +4736,11 @@ impl Engine {
             });
         }
 
+        // Before any doc id is taken from lexical or vector, and held until
+        // the last of their documents is read: a document a merge drops in
+        // between is still found (Issue #1798).
+        let pin = self.log.pin();
+
         // 0c. Pre-process Filter
         let (allowed_filter, lexical_query_override) = if let Some(filter_query) = &request_filter {
             // Evaluate the filter through the snapshot-scoped query/filter cache
@@ -4746,7 +4858,9 @@ impl Engine {
                 .skip(request_offset)
                 .take(request_limit)
                 .collect();
-            let mut results = self.resolve_hits(page)?;
+            #[cfg(test)]
+            test_hooks::run_after_ids();
+            let mut results = self.resolve_hits(&pin, page)?;
 
             // 6. Highlighting: after pagination, so the cost is bounded by
             // `limit × fields` analyzer passes.
@@ -4786,7 +4900,9 @@ impl Engine {
                 rescore.as_ref().map(|rescore| (rescore, &mut scores)),
             )?;
             total_hits = round.total_hits;
-            self.resolve_group_keys(&group_by.field, &round.ranked, &mut keys)?;
+            #[cfg(test)]
+            test_hooks::run_after_ids();
+            self.resolve_group_keys(&pin, &group_by.field, &round.ranked, &mut keys)?;
             let groups =
                 self::grouping::group_ranked(&round.ranked, &keys, group_by.group_size, page_end);
             if groups.len() >= page_end
@@ -4816,7 +4932,7 @@ impl Engine {
             .iter()
             .flat_map(|group| group.hits.iter().copied())
             .collect();
-        let mut results = self.resolve_hits(hits)?;
+        let mut results = self.resolve_hits(&pin, hits)?;
         if let (Some(options), Some(query)) = (&lexical_options.highlight, &highlight_query) {
             self.apply_highlights(&mut results, query.as_ref(), options)?;
         }
@@ -4990,6 +5106,8 @@ impl Engine {
     ///
     /// # Arguments
     ///
+    /// * `pin` - Taken before the hits were obtained, so that a stored
+    ///   document a merge dropped since is still read (Issue #1798).
     /// * `field` - The grouping field.
     /// * `ranked` - The ranked hits as `(doc id, score)`.
     /// * `keys` - Each looked-up hit's value, `None` for no value; filled in
@@ -5001,6 +5119,7 @@ impl Engine {
     /// read.
     fn resolve_group_keys(
         &self,
+        pin: &DocumentPin,
         field: &str,
         ranked: &[(u64, f32)],
         keys: &mut ahash::AHashMap<u64, Option<crate::data::DataValue>>,
@@ -5028,7 +5147,9 @@ impl Engine {
             }
         }
         if !unknown.is_empty() {
-            let mut stored = self.log.get_field_values_batch(&unknown, field)?;
+            let mut stored = self
+                .log
+                .get_field_values_batch_pinned(pin, &unknown, field)?;
             for doc_id in unknown {
                 keys.insert(doc_id, stored.remove(&doc_id));
             }
@@ -5130,10 +5251,11 @@ impl Engine {
     /// their order.
     ///
     /// One batch lookup for the whole page. A hit whose id appears twice
-    /// keeps only its first position.
-    fn resolve_hits(&self, hits: Vec<(u64, f32)>) -> Result<Vec<SearchResult>> {
+    /// keeps only its first position. `pin`, taken before the hits were
+    /// obtained, finds the documents merges dropped since (Issue #1798).
+    fn resolve_hits(&self, pin: &DocumentPin, hits: Vec<(u64, f32)>) -> Result<Vec<SearchResult>> {
         let ids: Vec<u64> = hits.iter().map(|(doc_id, _)| *doc_id).collect();
-        let mut resolved = self.resolve_ids_and_documents_batch(&ids)?;
+        let mut resolved = self.resolve_ids_and_documents_batch(pin, &ids)?;
         let mut results = Vec::with_capacity(hits.len());
         for (doc_id, score) in hits {
             // `remove` moves the id and document out instead of cloning
@@ -10383,7 +10505,7 @@ mod tests {
         drop(engine.vector.lock_writer().await.unwrap());
         let (doc_id, seq) = engine.log.append(id, &doc).unwrap();
         UnappliedPut {
-            applying: engine.applying(seq),
+            applying: engine.applying(seq, Some(doc_id)),
             doc_id,
             prepared,
         }
@@ -10455,7 +10577,7 @@ mod tests {
         // A delete still applying while a later put finishes.
         let x = engine.lexical.find_doc_ids_by_term("_id", "x").unwrap()[0];
         let delete_seq = engine.log.append_delete(&[x], "x").unwrap();
-        let deleting = engine.applying(delete_seq);
+        let deleting = engine.applying(delete_seq, None);
         engine
             .put_document("c", vector_doc("charlie", "vec", [1.0, 1.0, 0.0]))
             .await
@@ -10554,12 +10676,14 @@ mod tests {
     async fn a_record_dropped_before_it_finished_stops_writes() {
         let (engine, _storage) = commit_policy_engine(CommitPolicy::Manual).await;
         let (_, seq) = engine.log.append("a", &title_doc("alpha")).unwrap();
-        engine.applying(seq).finish();
+        engine.applying(seq, None).finish();
         assert_eq!(engine.applied.watermark(), seq);
         assert!(engine.write_stop_reason().is_none());
 
         let (_, seq) = engine.log.append("b", &title_doc("bravo")).unwrap();
-        let err = engine.applying(seq).fail(LaurusError::storage("disk full"));
+        let err = engine
+            .applying(seq, None)
+            .fail(LaurusError::storage("disk full"));
         assert!(err.to_string().contains("disk full"));
         let reason = engine.write_stop_reason().expect("fail stops writes");
         assert!(reason.contains("disk full"), "{reason}");
@@ -10567,7 +10691,7 @@ mod tests {
 
         let (engine, _storage) = commit_policy_engine(CommitPolicy::Manual).await;
         let (_, seq) = engine.log.append("c", &title_doc("charlie")).unwrap();
-        drop(engine.applying(seq));
+        drop(engine.applying(seq, None));
         let reason = engine
             .write_stop_reason()
             .expect("a record dropped unfinished stops writes");
@@ -12041,7 +12165,10 @@ mod tests {
         let (a, b) = (internal_id(&engine, "a"), internal_id(&engine, "b"));
 
         let results = engine
-            .resolve_hits(vec![(a, 2.0), (a, 1.0), (b, 0.5), (a, 0.1)])
+            .resolve_hits(
+                &engine.log.pin(),
+                vec![(a, 2.0), (a, 1.0), (b, 0.5), (a, 0.1)],
+            )
             .unwrap();
         let resolved: Vec<(&str, f32, bool)> = results
             .iter()
@@ -12155,7 +12282,12 @@ mod tests {
         );
         let mut keys = ahash::AHashMap::new();
         engine
-            .resolve_group_keys("rank", &[(ranked, 1.0), (unranked, 0.5)], &mut keys)
+            .resolve_group_keys(
+                &engine.log.pin(),
+                "rank",
+                &[(ranked, 1.0), (unranked, 0.5)],
+                &mut keys,
+            )
             .unwrap();
         assert_eq!(keys[&ranked], Some(DataValue::Int64(7)));
         assert_eq!(keys[&unranked], None);
@@ -13091,6 +13223,404 @@ mod tests {
             engine.schema().pending_reindex.contains("n"),
             "{:?}",
             engine.schema().pending_reindex
+        );
+    }
+
+    // ── The document store drops dead documents (Issue #1798) ───────────
+
+    /// A policy merging runs of two segments, so that a few commits merge.
+    fn merging_policy() -> crate::store::document::MergePolicy {
+        crate::store::document::MergePolicy {
+            merge_factor: 2,
+            max_segments: 100,
+            max_merged_bytes: u64::MAX,
+            max_inputs_per_commit: 1000,
+        }
+    }
+
+    /// An engine with a `title` and a 3-dimensional `vec` field, committing
+    /// only when asked, whose document store merges under
+    /// [`merging_policy`].
+    async fn dropping_engine(storage: Arc<dyn Storage>) -> Engine {
+        let engine = Engine::builder(storage, title_schema(&["vec"]))
+            .commit_policy(CommitPolicy::Manual)
+            .build()
+            .await
+            .unwrap();
+        engine.log.set_merge_policy(merging_policy());
+        engine
+    }
+
+    /// The hits of a lexical query on `title`, with their documents.
+    async fn title_results(engine: &Engine, term: &str) -> Vec<SearchResult> {
+        use crate::lexical::search::searcher::LexicalSearchQuery;
+        let request = search::SearchRequestBuilder::new()
+            .lexical_query(LexicalSearchQuery::from(format!("title:{term}").as_str()))
+            .limit(50)
+            .build();
+        engine.search(request).await.unwrap().results
+    }
+
+    /// The hits of a vector query near `vector`, with their documents.
+    async fn vector_results(engine: &Engine, vector: [f32; 3]) -> Vec<SearchResult> {
+        use crate::vector::store::request::QueryVector;
+        let request = search::SearchRequestBuilder::new()
+            .vector_query(search::VectorSearchQuery::Vectors(vec![QueryVector {
+                vector: Vector::new(vector.to_vec()),
+                weight: 1.0,
+                fields: None,
+            }]))
+            .limit(50)
+            .build();
+        engine.search(request).await.unwrap().results
+    }
+
+    /// The title of the document of `results`' hit for `id`.
+    fn hit_title(results: &[SearchResult], id: &str) -> String {
+        let hit = results.iter().find(|hit| hit.id == id).unwrap_or_else(|| {
+            let ids: Vec<&str> = results.iter().map(|hit| hit.id.as_str()).collect();
+            panic!("no hit for {id}: {ids:?}")
+        });
+        hit.document
+            .as_ref()
+            .and_then(|doc| doc.fields.get("title"))
+            .and_then(|value| value.as_text())
+            .unwrap_or_else(|| panic!("the hit for {id} has no document"))
+            .to_string()
+    }
+
+    /// Issue #1798: a search whose hit's document a commit drops after the
+    /// hits are ranked and before their documents are read still returns the
+    /// document, through the pin it took first.
+    #[tokio::test]
+    async fn a_search_reads_a_document_a_commit_drops_meanwhile() {
+        let engine = Arc::new(dropping_engine(unlocked_memory_storage()).await);
+        for id in ["x", "y"] {
+            let doc = vector_doc(&format!("shared {id}"), "vec", [1.0, 0.0, 0.0]);
+            engine.put_document(id, doc).await.unwrap();
+            engine.commit().await.unwrap();
+        }
+        let x = internal_id(&engine, "x");
+
+        let deleting = Arc::clone(&engine);
+        test_hooks::set_after_ids(move || {
+            futures::executor::block_on(async {
+                deleting.delete_documents("x").await.unwrap();
+                deleting.commit().await.unwrap();
+            });
+            assert!(
+                !deleting.log.segments_hold(x),
+                "precondition: the commit dropped x"
+            );
+        });
+        let results = title_results(&engine, "shared").await;
+        assert_eq!(hit_title(&results, "x"), "shared x");
+
+        let after = title_results(&engine, "shared").await;
+        assert!(after.iter().all(|hit| hit.id != "x"), "x is deleted");
+    }
+
+    /// Issue #1798: `get_documents` reads a document a commit drops after
+    /// the document's id is found.
+    #[tokio::test]
+    async fn get_documents_reads_a_document_a_commit_drops_after_its_id_is_found() {
+        let engine = Arc::new(dropping_engine(unlocked_memory_storage()).await);
+        for id in ["x", "y"] {
+            let doc = vector_doc(id, "vec", [1.0, 0.0, 0.0]);
+            engine.put_document(id, doc).await.unwrap();
+            engine.commit().await.unwrap();
+        }
+        let x = internal_id(&engine, "x");
+
+        let deleting = Arc::clone(&engine);
+        test_hooks::set_after_ids(move || {
+            futures::executor::block_on(async {
+                deleting.delete_documents("x").await.unwrap();
+                deleting.commit().await.unwrap();
+            });
+            assert!(
+                !deleting.log.segments_hold(x),
+                "precondition: the commit dropped x"
+            );
+        });
+        assert_eq!(engine.get_documents("x").await.unwrap().len(), 1);
+        assert!(engine.get_documents("x").await.unwrap().is_empty());
+    }
+
+    /// Issue #1798: a delete whose lexical half is applied and whose vector
+    /// half is not yet, as a soft delete's can be, drops nothing through any
+    /// number of commits, since a vector search still returns the document;
+    /// once the delete finishes, the next commit drops it.
+    #[tokio::test]
+    async fn a_delete_still_applying_drops_nothing() {
+        let engine = dropping_engine(unlocked_memory_storage()).await;
+        engine
+            .put_document("x", vector_doc("x", "vec", [1.0, 0.0, 0.0]))
+            .await
+            .unwrap();
+        engine.commit().await.unwrap();
+        let x = internal_id(&engine, "x");
+
+        let seq = engine.log.append_delete(&[x], "x").unwrap();
+        let deleting = engine.applying(seq, None);
+        engine.lexical.delete_document_by_internal_id(x).unwrap();
+        for (i, filler) in ["f1", "f2"].into_iter().enumerate() {
+            let doc = vector_doc(filler, "vec", [0.0, 1.0, i as f32]);
+            engine.put_document(filler, doc).await.unwrap();
+            engine.commit().await.unwrap();
+        }
+        assert!(engine.log.segments_hold(x), "x's delete has not finished");
+        let near_x = vector_results(&engine, [1.0, 0.0, 0.0]).await;
+        assert_eq!(hit_title(&near_x, "x"), "x");
+
+        let mut vector = engine.vector.lock_writer_for_delete().await.unwrap();
+        vector.delete_document_by_internal_id(x).unwrap();
+        deleting.finish();
+        drop(vector);
+        engine.commit().await.unwrap();
+        assert!(
+            !engine.log.segments_hold(x),
+            "the delete finished: x is dropped"
+        );
+    }
+
+    /// Issue #1798: a delete that finishes after the vector commit, its
+    /// vector half applied but its lock still held, drops nothing in that
+    /// commit: the commit reads its settled watermark before the vector
+    /// commit. Until the lock drops it, a vector searcher cached before the
+    /// soft delete can still return the document, for index types whose
+    /// searchers do not see later soft deletes.
+    #[tokio::test]
+    async fn a_delete_finishing_after_the_vector_commit_drops_nothing_in_that_commit() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        // Leaked, so that the hook below can hold borrows of it.
+        let engine: &'static Engine =
+            Box::leak(Box::new(dropping_engine(unlocked_memory_storage()).await));
+        engine
+            .put_document("x", vector_doc("x", "vec", [1.0, 0.0, 0.0]))
+            .await
+            .unwrap();
+        engine.commit().await.unwrap();
+        let x = internal_id(engine, "x");
+
+        // The delete's WAL record and lexical half, before the commit.
+        let seq = engine.log.append_delete(&[x], "x").unwrap();
+        let deleting = engine.applying(seq, None);
+        engine.lexical.delete_document_by_internal_id(x).unwrap();
+        engine
+            .put_document("f", vector_doc("f", "vec", [0.0, 1.0, 0.0]))
+            .await
+            .unwrap();
+
+        let held: Rc<RefCell<Option<VectorWriteLock<'static>>>> = Rc::default();
+        let holding = Rc::clone(&held);
+        test_hooks::set_after_vector_commit(move || {
+            // A search caches a vector searcher built before the soft
+            // delete.
+            let near_x = futures::executor::block_on(vector_results(engine, [1.0, 0.0, 0.0]));
+            assert_eq!(hit_title(&near_x, "x"), "x");
+            let mut vector =
+                futures::executor::block_on(engine.vector.lock_writer_for_delete()).unwrap();
+            vector.delete_document_by_internal_id(x).unwrap();
+            deleting.finish();
+            *holding.borrow_mut() = Some(vector);
+        });
+        engine.commit().await.unwrap();
+        assert!(
+            engine.log.segments_hold(x),
+            "the commit used no snapshot showing the delete that finished after its vector commit"
+        );
+
+        // Once the delete's lock is released, the next commit drops x.
+        drop(held.borrow_mut().take());
+        engine
+            .put_document("g", vector_doc("g", "vec", [0.0, 0.0, 1.0]))
+            .await
+            .unwrap();
+        engine.commit().await.unwrap();
+        assert!(!engine.log.segments_hold(x));
+    }
+
+    /// Issue #1798: a put whose document the document store holds before
+    /// lexical does, as `apply_upsert` stores it first, is not dropped by a
+    /// commit that uses a liveness snapshot taken in between.
+    #[tokio::test]
+    async fn a_document_stored_before_lexical_holds_it_is_kept() {
+        let engine = dropping_engine(unlocked_memory_storage()).await;
+        engine
+            .put_document("a", vector_doc("a", "vec", [1.0, 0.0, 0.0]))
+            .await
+            .unwrap();
+        engine.commit().await.unwrap();
+
+        // y's put stores its document, as `apply_upsert` does first, and goes
+        // no further: the commit takes a snapshot without y and writes y to
+        // a segment.
+        let UnappliedPut {
+            applying,
+            doc_id: y_id,
+            prepared,
+        } = append_unapplied_put(&engine, "y", vector_doc("y", "vec", [0.0, 1.0, 0.0])).await;
+        engine.log.store_document(y_id, prepared.stored);
+        engine
+            .put_document("b", vector_doc("b", "vec", [0.0, 0.0, 1.0]))
+            .await
+            .unwrap();
+        engine.commit().await.unwrap();
+
+        // z, in flight across the next commit, keeps it from using its own
+        // snapshot, so it uses the one without y.
+        let z = append_unapplied_put(&engine, "z", vector_doc("z", "vec", [1.0, 1.0, 0.0])).await;
+        // The rest of y's `apply_upsert`, which stores the document only
+        // once.
+        {
+            let mut vector = engine.vector.lock_writer().await.unwrap();
+            engine
+                .lexical
+                .apply_prepared_upsert(y_id, prepared.lexical)
+                .unwrap();
+            vector.write_prepared(y_id, prepared.vectors).unwrap();
+            applying.finish();
+        }
+        engine.commit().await.unwrap();
+
+        assert!(engine.log.segments_hold(y_id));
+        assert_eq!(engine.get_documents("y").await.unwrap().len(), 1);
+        z.finish(&engine).await;
+    }
+
+    /// Issue #1798: dropping the document of the highest doc id keeps an
+    /// empty segment reaching it, so a reopened engine numbers new documents
+    /// above it.
+    #[tokio::test]
+    async fn dropping_the_highest_doc_id_keeps_new_ids_above_it() {
+        let storage = unlocked_memory_storage();
+        let engine = dropping_engine(storage.clone()).await;
+        for id in ["a", "c"] {
+            engine
+                .put_document(id, vector_doc(id, "vec", [1.0, 0.0, 0.0]))
+                .await
+                .unwrap();
+            engine.commit().await.unwrap();
+        }
+        let c = internal_id(&engine, "c");
+        engine.delete_documents("c").await.unwrap();
+        engine.commit().await.unwrap();
+        assert!(!engine.log.segments_hold(c), "precondition: c was dropped");
+        let segments = engine.log.document_segments();
+        assert_eq!(
+            segments.iter().map(|segment| segment.end_doc_id).max(),
+            Some(c),
+            "{segments:?}"
+        );
+        drop(engine);
+
+        let reopened = dropping_engine(storage).await;
+        reopened
+            .put_document("d", vector_doc("d", "vec", [0.0, 1.0, 0.0]))
+            .await
+            .unwrap();
+        reopened.commit().await.unwrap();
+        assert!(internal_id(&reopened, "d") > c);
+    }
+
+    /// Issue #1798: replaced documents leave the document store under the
+    /// default policy, which ends up holding about the live documents.
+    #[tokio::test]
+    async fn replaced_documents_leave_the_document_store() {
+        let engine = Engine::builder(unlocked_memory_storage(), title_schema(&[]))
+            .commit_policy(CommitPolicy::Manual)
+            .build()
+            .await
+            .unwrap();
+        for i in 0..300u64 {
+            let id = format!("id{}", i % 10);
+            engine
+                .put_document(&id, title_doc(&format!("v{i}")))
+                .await
+                .unwrap();
+            engine.commit().await.unwrap();
+        }
+        let stored: usize = engine
+            .log
+            .document_segments()
+            .iter()
+            .map(|segment| segment.doc_count)
+            .sum();
+        assert!(stored <= 2 * 10, "{stored} documents stored for 10 live");
+        for k in 0..10u64 {
+            let docs = engine.get_documents(&format!("id{k}")).await.unwrap();
+            assert_eq!(docs.len(), 1);
+            assert_eq!(
+                docs[0]
+                    .fields
+                    .get("title")
+                    .and_then(|value| value.as_text()),
+                Some(format!("v{}", 290 + k).as_str())
+            );
+        }
+    }
+
+    /// Issue #1798: under concurrent puts, deletes, searches and automatic
+    /// commits that drop dead documents, every hit a search returns has its
+    /// document.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn every_hit_has_its_document_while_commits_drop_dead_ones() {
+        let engine = Arc::new(
+            Engine::builder(unlocked_memory_storage(), title_schema(&["vec"]))
+                .commit_policy(CommitPolicy::Interval(Duration::from_millis(5)))
+                .build()
+                .await
+                .unwrap(),
+        );
+        engine.log.set_merge_policy(merging_policy());
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let readers: Vec<_> = (0..2)
+            .map(|_| {
+                let engine = Arc::clone(&engine);
+                let stop = Arc::clone(&stop);
+                tokio::spawn(async move {
+                    let mut hits = 0;
+                    while !stop.load(Ordering::Acquire) {
+                        let mut results = title_results(&engine, "common").await;
+                        results.extend(vector_results(&engine, [1.0, 0.0, 0.0]).await);
+                        for hit in &results {
+                            assert!(hit.document.is_some(), "hit {} has no document", hit.id);
+                        }
+                        hits += results.len();
+                        tokio::task::yield_now().await;
+                    }
+                    hits
+                })
+            })
+            .collect();
+
+        for i in 0..1500u64 {
+            let id = format!("id{}", i % 20);
+            if i % 7 == 3 {
+                engine.delete_documents(&id).await.unwrap();
+            } else {
+                let doc = vector_doc(&format!("common {i}"), "vec", [1.0, (i % 5) as f32, 0.0]);
+                engine.put_document(&id, doc).await.unwrap();
+            }
+        }
+        stop.store(true, Ordering::Release);
+        for reader in readers {
+            assert!(reader.await.unwrap() > 0, "the reader saw hits");
+        }
+        engine.commit().await.unwrap();
+        let stored: usize = engine
+            .log
+            .document_segments()
+            .iter()
+            .map(|segment| segment.doc_count)
+            .sum();
+        assert!(
+            stored < 1500,
+            "{stored} documents stored for at most 20 live"
         );
     }
 }

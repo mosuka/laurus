@@ -74,7 +74,7 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use crate::data::Document;
 use crate::error::Result;
 use crate::storage::Storage;
-use crate::store::document::UnifiedDocumentStore;
+use crate::store::document::{DocLiveness, DocumentPin, DropRule, UnifiedDocumentStore};
 
 /// Sequence number for log entries.
 pub type SeqNumber = u64;
@@ -496,6 +496,28 @@ pub struct DocumentLog {
     /// every later sync fails as well. Read and written under the WAL writer
     /// lock, like [`Self::torn`].
     wal_name_synced: AtomicBool,
+    /// The liveness snapshots commits offered for the document store's
+    /// merges to drop dead documents with (Issue #1798), by ascending
+    /// [`LivenessCandidate::last_seq`]; see [`Self::offer_liveness`].
+    liveness: Mutex<Vec<LivenessCandidate>>,
+}
+
+/// How many liveness snapshots [`DocumentLog`] keeps waiting for the
+/// mutations they may show in flight to finish (Issue #1798). Commits that
+/// overlap offer several at once; when they are all newer than what any
+/// commit can use, the oldest goes.
+const MAX_LIVENESS_CANDIDATES: usize = 4;
+
+/// A liveness snapshot a commit offered (Issue #1798): what a merge may drop
+/// once every mutation it may show has finished.
+#[derive(Debug)]
+struct LivenessCandidate {
+    /// What a merge drops with the snapshot.
+    rule: DropRule,
+    /// The last sequence number the log had assigned when the snapshot was
+    /// taken: every mutation whose deletions it shows has a number at or
+    /// below this.
+    last_seq: SeqNumber,
 }
 
 impl DocumentLog {
@@ -582,6 +604,7 @@ impl DocumentLog {
             sync_deferral_depth: AtomicUsize::new(0),
             torn: AtomicBool::new(false),
             wal_name_synced: AtomicBool::new(false),
+            liveness: Mutex::new(Vec::new()),
         })
     }
 
@@ -1731,6 +1754,74 @@ impl DocumentLog {
     ///
     /// The same as [`UnifiedDocumentStore::commit`].
     pub fn commit_documents(&self) -> Result<()> {
+        self.commit_documents_with(None)
+    }
+
+    /// Offer a liveness snapshot for the document store's merges to drop
+    /// dead documents with (Issue #1798).
+    ///
+    /// The engine's commit takes `liveness` from lexical right after
+    /// committing it, and only then reads `last_seq`, so every mutation
+    /// whose deletions the snapshot shows has a sequence number at or below
+    /// it. A deletion lexical shows can belong to a mutation still applying
+    /// it to the vector store, whose searches would still return the
+    /// document: [`Self::commit_documents_settled`] uses the snapshot only
+    /// once every such mutation has finished.
+    ///
+    /// # Arguments
+    ///
+    /// * `liveness` - Which doc ids lexical holds live.
+    /// * `droppable_through` - The largest doc id of the puts every store
+    ///   held when the commit began: one above it may be in the document
+    ///   store but not yet in lexical.
+    /// * `last_seq` - [`Self::last_seq`], read after `liveness` was taken.
+    pub(crate) fn offer_liveness(
+        &self,
+        liveness: Arc<dyn DocLiveness>,
+        droppable_through: u64,
+        last_seq: SeqNumber,
+    ) {
+        let mut candidates = self.liveness.lock();
+        let at = candidates.partition_point(|candidate| candidate.last_seq <= last_seq);
+        candidates.insert(
+            at,
+            LivenessCandidate {
+                rule: DropRule::new(liveness, droppable_through),
+                last_seq,
+            },
+        );
+        if candidates.len() > MAX_LIVENESS_CANDIDATES {
+            candidates.remove(0);
+        }
+    }
+
+    /// [`Self::commit_documents`], whose merges drop the documents the
+    /// newest offered liveness snapshot says are dead, once every mutation
+    /// it may show has finished (Issue #1798).
+    ///
+    /// The snapshot is one whose `last_seq` is at most `settled`. The
+    /// engine's commit reads `settled`, its watermark, before it commits the
+    /// vector store, which drops the vector searchers built before: so no
+    /// search started after this commit returns a document dropped here.
+    /// Without such a snapshot, nothing is dropped.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`UnifiedDocumentStore::commit`].
+    pub(crate) fn commit_documents_settled(&self, settled: SeqNumber) -> Result<()> {
+        let rule = {
+            let mut candidates = self.liveness.lock();
+            let usable = candidates.partition_point(|candidate| candidate.last_seq <= settled);
+            // The older usable ones show no more than the newest does.
+            candidates.drain(..usable.saturating_sub(1));
+            (usable > 0).then(|| candidates[0].rule.clone())
+        };
+        self.commit_documents_with(rule.as_ref())
+    }
+
+    /// The body of [`Self::commit_documents`] and
+    /// [`Self::commit_documents_settled`].
+    fn commit_documents_with(&self, drop: Option<&DropRule>) -> Result<()> {
         let state = self.doc_store.read().merge_state();
         // Taken before the list is, and held until the merges are
         // published, so that a commit merges the list the last merge
@@ -1740,15 +1831,115 @@ impl DocumentLog {
         let merges = match merging.as_deref_mut() {
             Some(state) => {
                 let snapshot = self.doc_store.read().merge_snapshot();
-                snapshot.run(state, |count| {
-                    self.doc_store.write().reserve_segment_ids(count)
-                })
+                snapshot.run(
+                    state,
+                    |count| self.doc_store.write().reserve_segment_ids(count),
+                    drop,
+                )
             }
             None => Vec::new(),
         };
         let published = self.doc_store.write().publish(merges);
-        drop(merging);
+        std::mem::drop(merging);
         published.finish()
+    }
+
+    /// Replaces the document store's merge policy, so that an engine test
+    /// can merge with fewer segments.
+    #[cfg(test)]
+    pub(crate) fn set_merge_policy(&self, policy: crate::store::document::MergePolicy) {
+        self.doc_store.write().set_merge_policy(policy);
+    }
+
+    /// The document store's committed segments, in list order.
+    #[cfg(test)]
+    pub(crate) fn document_segments(&self) -> Vec<crate::store::document::DocumentSegment> {
+        self.doc_store.read().segments().to_vec()
+    }
+
+    /// Whether the document store's committed segments hold `doc_id`, read
+    /// past its document cache.
+    #[cfg(test)]
+    pub(crate) fn segments_hold(&self, doc_id: u64) -> bool {
+        self.doc_store.read().segments_hold(doc_id)
+    }
+
+    /// A pin for a read that takes its doc ids from lexical or vector
+    /// before it reads their documents (Issue #1798): taken before the doc
+    /// ids are, it keeps every document a merge drops in the meantime
+    /// readable through the `*_pinned` reads.
+    pub(crate) fn pin(&self) -> DocumentPin {
+        self.doc_store.read().pin()
+    }
+
+    /// [`Self::get_document`], also looking in the segments merges removed
+    /// since `pin` was taken (Issue #1798).
+    ///
+    /// # Errors
+    ///
+    /// The same as [`Self::get_document`]'s.
+    pub(crate) fn get_document_pinned(
+        &self,
+        pin: &DocumentPin,
+        doc_id: u64,
+    ) -> Result<Option<Document>> {
+        if let Some(doc) = self.get_document(doc_id)? {
+            return Ok(Some(doc));
+        }
+        Ok(pin
+            .get_documents_batch(&std::collections::HashSet::from([doc_id]))?
+            .remove(&doc_id))
+    }
+
+    /// [`Self::get_documents_batch`], also looking in the segments merges
+    /// removed since `pin` was taken (Issue #1798).
+    ///
+    /// # Errors
+    ///
+    /// The same as [`Self::get_documents_batch`]'s.
+    pub(crate) fn get_documents_batch_pinned(
+        &self,
+        pin: &DocumentPin,
+        doc_ids: &[u64],
+    ) -> Result<std::collections::HashMap<u64, Document>> {
+        let mut found = self.get_documents_batch(doc_ids)?;
+        let missing: std::collections::HashSet<u64> = doc_ids
+            .iter()
+            .copied()
+            .filter(|doc_id| !found.contains_key(doc_id))
+            .collect();
+        if !missing.is_empty() {
+            for (doc_id, doc) in pin.get_documents_batch(&missing)? {
+                found.entry(doc_id).or_insert(doc);
+            }
+        }
+        Ok(found)
+    }
+
+    /// [`Self::get_field_values_batch`], also looking in the segments merges
+    /// removed since `pin` was taken (Issue #1798).
+    ///
+    /// # Errors
+    ///
+    /// The same as [`Self::get_field_values_batch`]'s.
+    pub(crate) fn get_field_values_batch_pinned(
+        &self,
+        pin: &DocumentPin,
+        doc_ids: &[u64],
+        field: &str,
+    ) -> Result<std::collections::HashMap<u64, crate::data::DataValue>> {
+        let (mut values, missing) = self
+            .doc_store
+            .read()
+            .field_values_and_missing(doc_ids, field)?;
+        if !missing.is_empty() {
+            for (doc_id, mut doc) in pin.get_documents_batch(&missing)? {
+                if let Some(value) = doc.fields.remove(field) {
+                    values.insert(doc_id, value);
+                }
+            }
+        }
+        Ok(values)
     }
 }
 
@@ -2993,6 +3184,71 @@ mod tests {
         log.commit_documents().unwrap();
         let retrieved = log.get_document(1).unwrap();
         assert!(retrieved.is_some());
+    }
+
+    /// Liveness that holds every doc id live but those it lists.
+    #[derive(Debug)]
+    struct AllBut(Vec<u64>);
+
+    impl DocLiveness for AllBut {
+        fn may_be_live(&self, doc_id: u64) -> bool {
+            !self.0.contains(&doc_id)
+        }
+
+        fn live_upper_bound(&self, start: u64, end: u64) -> u64 {
+            (start..=end)
+                .filter(|&doc_id| self.may_be_live(doc_id))
+                .count() as u64
+        }
+    }
+
+    /// Issue #1798: a commit drops what an offered liveness snapshot shows
+    /// dead only once its watermark reaches the snapshot's last sequence
+    /// number, and the pinned reads find what it dropped after the pin was
+    /// taken.
+    #[test]
+    fn pinned_reads_find_what_a_settled_commit_dropped() {
+        let log = make_log();
+        for doc_id in 1..=2 {
+            let doc = Document::builder()
+                .add_field("body", DataValue::Text(format!("doc {doc_id}")))
+                .build();
+            log.store_document(doc_id, doc);
+            log.commit_documents().unwrap();
+        }
+        let pin = log.pin();
+        log.offer_liveness(Arc::new(AllBut(vec![1])), 2, 5);
+        log.commit_documents_settled(4).unwrap();
+        assert!(
+            log.segments_hold(1),
+            "the snapshot may show a mutation above 4"
+        );
+        log.commit_documents_settled(5).unwrap();
+        assert!(!log.segments_hold(1), "the settled snapshot drops 1");
+
+        let body = |doc: Option<Document>| doc.and_then(|doc| doc.fields.get("body").cloned());
+        let expected = Some(DataValue::Text("doc 1".to_string()));
+        assert_eq!(body(log.get_document_pinned(&pin, 1).unwrap()), expected);
+        assert_eq!(
+            body(
+                log.get_documents_batch_pinned(&pin, &[1, 2])
+                    .unwrap()
+                    .remove(&1)
+            ),
+            expected
+        );
+        assert_eq!(
+            log.get_field_values_batch_pinned(&pin, &[1, 2], "body")
+                .unwrap()
+                .remove(&1),
+            expected
+        );
+        let after = log.pin();
+        assert!(
+            log.get_field_values_batch_pinned(&after, &[1], "body")
+                .unwrap()
+                .is_empty()
+        );
     }
 
     /// Append `external_id` and return the seq the WAL assigned it.

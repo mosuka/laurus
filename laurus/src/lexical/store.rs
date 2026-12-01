@@ -14,6 +14,8 @@ use crate::lexical::core::document::Document;
 use crate::lexical::index::LexicalIndex;
 use crate::lexical::index::factory::LexicalIndexFactory;
 use crate::lexical::index::inverted::InvertedIndexStats;
+use crate::lexical::index::inverted::liveness::LexicalLiveness;
+use crate::lexical::index::inverted::reader::InvertedIndexReader;
 use crate::lexical::query::LexicalSearchResults;
 use crate::lexical::query::Query;
 #[cfg(test)]
@@ -387,6 +389,28 @@ impl LexicalStore {
     /// The same as [`Self::commit`]'s.
     pub(crate) fn commit_through(&self, wal_seq: u64) -> Result<()> {
         self.commit_with_checkpoint(Some(wal_seq))
+    }
+
+    /// Which doc ids the committed index holds live, for the document
+    /// store's merges to drop the others (Issue #1798); `None` for an index
+    /// that is not an inverted index, whose documents are then all kept.
+    ///
+    /// Taken under the writer lock, which a commit holds from publishing its
+    /// segments until it has dropped the cached searcher: a snapshot taken
+    /// outside it could see a commit's deletions while the cached searcher
+    /// still returns the documents they delete. So every searcher built
+    /// after the snapshot sees at least its deletions.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the index is closed or a segment cannot be read.
+    pub(crate) fn liveness(&self) -> Result<Option<LexicalLiveness>> {
+        let _writer = self.writer_cache.lock();
+        let reader = self.index.reader()?;
+        Ok(reader
+            .as_any()
+            .downcast_ref::<InvertedIndexReader>()
+            .map(InvertedIndexReader::liveness))
     }
 
     /// Record `wal_seq` as the WAL checkpoint the cached writer's next commit
@@ -1291,6 +1315,73 @@ mod tests {
 
     fn id_doc(id: &str) -> Document {
         Document::builder().add_text("_id", id).build()
+    }
+
+    /// Issue #1798: the liveness snapshot waits for the writer lock, which a
+    /// commit holds until it has dropped the cached searcher, so it never
+    /// shows deletions a searcher built after it could miss.
+    #[test]
+    fn liveness_waits_for_the_writer_lock() {
+        use crate::store::document::DocLiveness;
+
+        let store = Arc::new(store_flushing_every_two_docs());
+        store.upsert_document(1, id_doc("a")).unwrap();
+        store.commit().unwrap();
+
+        let writer = store.writer_cache.lock();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let reading = Arc::clone(&store);
+        let thread = std::thread::spawn(move || {
+            let live = reading.liveness().unwrap().unwrap().may_be_live(1);
+            sender.send(live).unwrap();
+        });
+        assert!(
+            receiver
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "the snapshot was taken while the writer lock was held"
+        );
+        drop(writer);
+        assert!(
+            receiver
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap()
+        );
+        thread.join().unwrap();
+    }
+
+    /// Issue #1798: a liveness snapshot holds no segment reader, so it keeps
+    /// no file of a segment a merge replaced, while it still answers.
+    #[test]
+    fn a_liveness_snapshot_keeps_no_replaced_segment_file() {
+        use crate::store::document::DocLiveness;
+
+        let storage: Arc<dyn Storage> =
+            Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let store = LexicalStore::new(storage.clone(), LexicalIndexConfig::default()).unwrap();
+        for i in 0..3 {
+            store
+                .upsert_document(i + 1, id_doc(&format!("id{i}")))
+                .unwrap();
+            store.commit().unwrap();
+        }
+        let segment_files = || -> Vec<String> {
+            storage
+                .list_files()
+                .unwrap()
+                .into_iter()
+                .filter(|name| name.starts_with("segment_"))
+                .collect()
+        };
+        let before = segment_files();
+        assert!(!before.is_empty());
+
+        let snapshot = store.liveness().unwrap().unwrap();
+        store.optimize().unwrap();
+        let after = segment_files();
+        let kept: Vec<&String> = before.iter().filter(|name| after.contains(name)).collect();
+        assert!(kept.is_empty(), "replaced segment files kept: {kept:?}");
+        assert!((1..=3).all(|doc_id| snapshot.may_be_live(doc_id)));
     }
 
     /// Issue #1799: the lexical store's listings, in the merges its commits

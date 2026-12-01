@@ -40,6 +40,7 @@ pub(crate) mod compound;
 pub mod core;
 pub(crate) mod deleted_docs;
 pub(crate) mod id_filter;
+pub(crate) mod liveness;
 pub mod parsed_query_cache;
 pub(crate) mod per_segment_view;
 pub(crate) mod point_columns;
