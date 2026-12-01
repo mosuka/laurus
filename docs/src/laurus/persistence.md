@@ -530,6 +530,20 @@ the manifest, so after such a build has written to the field, the check
 falls back to the segment files again. See
 [Editing an existing vector field](../laurus-cli/schema_format.md#editing-an-existing-vector-field).
 
+Opening refuses a vector field whose `segments.json` is missing or empty
+while segment files are present, or cannot be read, rather than starting the
+field empty and deleting those files
+([#1816](https://github.com/mosuka/laurus/issues/1816)); the error names the
+field. A field writes its `segments.json` before its first segment file, so
+that only a lost manifest leaves segment files without one. An older release
+wrote the first segment file first, so an index it left after a crash in a
+field's first commit is refused too: the WAL then still holds those
+documents, and removing the `segment_*` files in `vector/<field>/` lets it
+open. Removing a field's files, when a deleted field is added again or a
+`Destructive` `update_field` rebuilds one, first writes a `segments.json`
+that lists no segment and removes it last, so a removal that fails part way
+leaves a field that opens empty.
+
 ### Durability of the index directory
 
 Creating an index through `laurus-cli`, `laurus-server` or a binding writes

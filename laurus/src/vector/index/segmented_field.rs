@@ -382,6 +382,10 @@ impl VectorFieldWriter for SegmentedVectorField {
         let mut active_lock = self.active_segment.write();
         if let Some((segment_id, mut writer)) = active_lock.take() {
             let registered = (|| {
+                // A manifest is on storage before the field's first segment
+                // file (Issue #1816), so a crash before the registration
+                // leaves one, under which the next open sweeps the file.
+                self.segment_manager.publish_if_absent()?;
                 writer.finalize()?;
                 writer.write()?;
 
@@ -912,6 +916,10 @@ mod tests {
                 SegmentManager::new(SegmentManagerConfig::default(), storage.clone(), layout)
                     .unwrap(),
             );
+            // The field's first manifest, so that the failure below hits the
+            // save that registers the segment: a field saves its manifest
+            // before its first segment file (Issue #1816).
+            manager.save_state().unwrap();
             let config = VectorFieldConfig {
                 vector: Some(FieldOption::Hnsw(HnswOption {
                     dimension: 4,

@@ -18,7 +18,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use parking_lot::RwLock;
 
@@ -31,7 +31,7 @@ use super::kind::{kind_of_layout, layouts_read_with};
 use super::merge_policy::MergePolicy;
 
 /// Manifest file name for the segment registry.
-const MANIFEST_FILE: &str = "segments.json";
+pub(crate) const MANIFEST_FILE: &str = "segments.json";
 
 /// Temporary file the manifest is staged in before the atomic rename.
 const MANIFEST_TMP_FILE: &str = "segments.json.tmp";
@@ -103,6 +103,13 @@ fn ordered_suffixes(layouts: &[SegmentFileLayout]) -> Vec<(String, Option<&'stat
     suffixes.push((".delmap".to_string(), None));
     suffixes.sort_by_key(|(suffix, _)| std::cmp::Reverse(suffix.len()));
     suffixes
+}
+
+/// The ordinal of `stem` when it is a generated segment id,
+/// `segment_<digits>`, the shape of every name a manager generates.
+fn segment_ordinal(stem: &str) -> Option<&str> {
+    let ordinal = stem.strip_prefix("segment_")?;
+    (!ordinal.is_empty() && ordinal.bytes().all(|b| b.is_ascii_digit())).then_some(ordinal)
 }
 
 /// Versioned payload of the `segments.json` manifest (#634 PR-1 / #879).
@@ -271,6 +278,12 @@ pub struct SegmentManager {
     /// [`Self::pinned_segments`]), and [`Self::delete_segment_files`] holds
     /// it for writing.
     build_gate: RwLock<()>,
+    /// Whether a manifest is durably on storage (Issue #1816): the open read
+    /// one, or a save succeeded through the sync after its rename. A writer
+    /// writes a segment file only once it is set (see
+    /// [`Self::publish_if_absent`]), so segment files without a manifest mean
+    /// a lost one, which [`Self::new`] refuses.
+    published: AtomicBool,
 }
 
 /// The segments a reader build reads, listed by
@@ -305,23 +318,34 @@ impl std::ops::DerefMut for PinnedSegments<'_> {
 impl SegmentManager {
     /// Create a new segment manager with the given configuration.
     ///
-    /// Loads the `segments.json` manifest when present and sweeps orphaned
-    /// segment files (a torn flush can leave a `segment_*` file on storage
-    /// that never made it into the manifest — its documents are covered by
-    /// WAL replay, so the file is garbage). The sweep deletes only after a
-    /// sync of the storage succeeds (Issue #1812).
+    /// Loads the `segments.json` manifest when the storage lists one, and
+    /// sweeps orphaned segment files (a torn flush can leave a `segment_*`
+    /// file on storage that never made it into the manifest — its documents
+    /// are covered by WAL replay, so the file is garbage). The sweep runs
+    /// only under a manifest it read, and deletes only after a sync of the
+    /// storage succeeds (Issue #1812).
+    ///
+    /// Without a manifest, or with an empty one, the manager starts with no
+    /// segments and deletes nothing, and it refuses to open when segment
+    /// files are present (Issue #1816). A writer saves the manifest before
+    /// its index's first segment file (`publish_if_absent`), so such files
+    /// mean the manifest was lost, and the next commit would publish
+    /// one without them, which the open after it would sweep. One listing
+    /// serves the load, that check, the next segment id and the sweep, as in
+    /// the lexical and document stores.
     ///
     /// `layout` is the one of the index's own kind, which the segments the
     /// manager takes are of. A Flat, HNSW or IVF index can also hold segments
-    /// of the other two kinds (Issue #1579), and the sweep covers the files
-    /// of all three.
+    /// of the other two kinds (Issue #1579), and the sweep and the check
+    /// cover the files of all three.
     ///
     /// # Errors
     ///
-    /// Returns an error if an existing manifest fails to load or fails its
-    /// CRC check — a corrupted registry must fail the open loudly rather
-    /// than silently starting empty (which would orphan, and then sweep,
-    /// every live segment).
+    /// Returns an error if the storage cannot be listed, if a listed manifest
+    /// cannot be opened or read, or fails to load or its CRC check — a
+    /// corrupted registry must fail the open loudly rather than silently
+    /// starting empty (which would orphan, and then sweep, every live
+    /// segment) — and if there is no manifest but there are segment files.
     pub fn new(
         config: SegmentManagerConfig,
         storage: Arc<dyn Storage>,
@@ -336,10 +360,21 @@ impl SegmentManager {
             last_wal_seq: AtomicU64::new(0),
             field_record: RwLock::new(None),
             build_gate: RwLock::new(()),
+            published: AtomicBool::new(false),
         };
 
-        let inferred = manager.load_state()?;
-        manager.cleanup_orphans(&inferred);
+        let files = manager.storage.list_files()?;
+        match manager.load_state(&files)? {
+            Some(inferred) => {
+                manager.published.store(true, Ordering::Release);
+                manager.raise_next_segment_id(&files);
+                manager.cleanup_orphans(&files, &inferred);
+            }
+            None => {
+                manager.refuse_segment_files_without_manifest(&files)?;
+                manager.raise_next_segment_id(&files);
+            }
+        }
 
         Ok(manager)
     }
@@ -385,26 +420,42 @@ impl SegmentManager {
             .to_string()
     }
 
-    /// Load the manifest, when there is one.
+    /// Load the manifest, when `files`, the listing of the storage, names
+    /// one.
     ///
     /// # Returns
     ///
-    /// The ids of the segments whose kind it does not record, which
+    /// `None` when there is no manifest or it is empty. Otherwise the ids of
+    /// the segments whose kind it does not record, which
     /// [`Self::infer_kind`] gave them.
     ///
     /// # Errors
     ///
-    /// Returns an error when the manifest cannot be read.
-    fn load_state(&self) -> Result<HashSet<String>> {
+    /// Returns an error when the listed manifest cannot be opened or read,
+    /// rather than read it as absent (Issue #1816): the open would then
+    /// start with no segments, and a later open would sweep every segment
+    /// the manifest names.
+    fn load_state(&self, files: &[String]) -> Result<Option<HashSet<String>>> {
+        if !files.iter().any(|file| file == MANIFEST_FILE) {
+            return Ok(None);
+        }
         // The versioned form is length-prefixed JSON with a CRC-32 trailer;
         // the legacy form is a bare pretty-printed JSON array written in
         // place, with no framing and no checksum. The loader tells them apart
         // and a checksum mismatch is a hard error rather than a silent empty
         // start (#1022).
-        let Some((payload, format)) =
-            manifest_io::load_checksummed(self.storage.as_ref(), MANIFEST_FILE, None)?
-        else {
-            return Ok(HashSet::new());
+        let loaded =
+            manifest_io::load_listed_checksummed(self.storage.as_ref(), MANIFEST_FILE, None)
+                .map_err(|e| match e {
+                    // A corrupted manifest, reported as it is.
+                    LaurusError::Index(_) => e,
+                    e => LaurusError::index(format!(
+                        "{MANIFEST_FILE} cannot be read, so the open fails rather than \
+                         delete the segment files it names: {e}"
+                    )),
+                })?;
+        let Some((payload, format)) = loaded else {
+            return Ok(None);
         };
 
         let (segments_info, next_id, wal_seq, field) = match format {
@@ -486,7 +537,7 @@ impl SegmentManager {
         *self.next_segment_id.write() = next_id.max(max_id);
         self.last_wal_seq.store(wal_seq, Ordering::Release);
 
-        Ok(inferred)
+        Ok(Some(inferred))
     }
 
     /// Persist the manifest atomically: temp file + length-prefixed JSON +
@@ -533,7 +584,9 @@ impl SegmentManager {
     /// # Returns
     ///
     /// `None` when the manifest is published and synced, or the error of
-    /// the sync that failed after it was published.
+    /// the sync that failed after it was published. A manifest is then
+    /// durably on storage (Issue #1816, see [`Self::publish_if_absent`]),
+    /// the one saved or, when the sync failed, the previous one, if any.
     ///
     /// # Errors
     ///
@@ -559,12 +612,72 @@ impl SegmentManager {
         };
         // temp + CRC-32 trailer + rename + sync, shared with every other
         // control file in the tree (#1022).
-        manifest_io::save_checksummed_json_until_published(
+        let sync_error = manifest_io::save_checksummed_json_until_published(
             self.storage.as_ref(),
             MANIFEST_FILE,
             None,
             &manifest,
-        )
+        )?;
+        if sync_error.is_none() {
+            self.published.store(true, Ordering::Release);
+        }
+        Ok(sync_error)
+    }
+
+    /// Save the manifest as it stands, when no manifest is durably on
+    /// storage yet (Issue #1816).
+    ///
+    /// A writer calls this before it writes a segment file. A field gets its
+    /// first manifest from its first commit's save, which follows the
+    /// segment file; a crash in between would leave a segment file without
+    /// a manifest, which [`Self::new`] refuses as a lost manifest. Saved
+    /// first, the manifest lists no segment, so the open after such a crash
+    /// sweeps the file, and the WAL, which the engine truncates only after
+    /// the commit, replays its documents. The document store saves its
+    /// manifest before its first segment the same way (Issue #1798).
+    ///
+    /// The manifest saved carries the published WAL checkpoint and the
+    /// field record the open set, and is saved under the `segments` write
+    /// lock, as every manifest save is.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the save fails, including the sync after its
+    /// rename: only a durable manifest makes a crash leave one.
+    pub(crate) fn publish_if_absent(&self) -> Result<()> {
+        if self.published.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let segments = self.segments.write();
+        if self.published.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.save_state_locked(&segments)
+    }
+
+    /// Save a manifest that lists no segment, with WAL checkpoint 0 and no
+    /// field record, to `storage` (Issue #1816).
+    ///
+    /// A purge of a field's files writes it before it deletes them: when the
+    /// purge fails part way, or a crash interrupts it, the open finds a
+    /// manifest that names nothing and sweeps the files left, rather than
+    /// refuse segment files without a manifest, or read a manifest that
+    /// names deleted files.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the save fails, including the sync after its
+    /// rename.
+    pub(crate) fn publish_empty(storage: &dyn Storage) -> Result<()> {
+        let manifest = SegmentManifest {
+            version: MANIFEST_VERSION,
+            next_segment_id: 0,
+            last_wal_seq: 0,
+            segments: Vec::new(),
+            field: None,
+        };
+        manifest_io::save_checksummed_json_until_published(storage, MANIFEST_FILE, None, &manifest)?
+            .map_or(Ok(()), Err)
     }
 
     /// Persist the current manifest state.
@@ -608,15 +721,85 @@ impl SegmentManager {
         *self.field_record.write() = Some(record);
     }
 
-    /// Best-effort sweep of files that belong to no registered segment.
+    /// Raise the next segment id above every segment file in `files`, the
+    /// listing of the storage, so that a new segment never takes the id of
+    /// a file the sweep left, or that no sweep ran for without a manifest:
+    /// a new segment's writer loads a file it finds under its id. The
+    /// lexical and document stores do the same.
+    fn raise_next_segment_id(&self, files: &[String]) {
+        let above_listed = files
+            .iter()
+            .filter_map(|file| segment_ordinal(file.split('.').next()?))
+            .filter_map(|ordinal| ordinal.parse::<u64>().ok())
+            .map(|id| id.saturating_add(1))
+            .max();
+        if let Some(above_listed) = above_listed {
+            let mut next = self.next_segment_id.write();
+            *next = (*next).max(above_listed);
+        }
+    }
+
+    /// Fail when `files`, the listing of a storage with no manifest to read,
+    /// holds a file of a segment: a primary or sidecar file of a kind the
+    /// index reads (Issue #1816).
+    ///
+    /// A writer saves the manifest before its index's first segment file
+    /// ([`Self::publish_if_absent`]), so such a file means the manifest was
+    /// lost. Opening would start with no segments, the next commit would
+    /// publish a manifest without them, and the open after it would sweep
+    /// them, while the commits that published them truncated the WAL that
+    /// covered them. Staging files, which a write that failed or crashed
+    /// before its rename leaves, and deletion bitmaps hold no segment, and
+    /// do not count.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming the files and how to recover when there is
+    /// one.
+    fn refuse_segment_files_without_manifest(&self, files: &[String]) -> Result<()> {
+        let segment_files: Vec<&str> = files
+            .iter()
+            .map(String::as_str)
+            .filter(|file| {
+                self.layouts
+                    .iter()
+                    .flat_map(|layout| layout.file_suffixes())
+                    .any(|suffix| {
+                        file.strip_suffix(suffix)
+                            .and_then(segment_ordinal)
+                            .is_some()
+                    })
+            })
+            .collect();
+        if segment_files.is_empty() {
+            return Ok(());
+        }
+        const SHOWN: usize = 3;
+        let mut shown = segment_files[..segment_files.len().min(SHOWN)].join(", ");
+        if segment_files.len() > SHOWN {
+            shown.push_str(", ...");
+        }
+        Err(LaurusError::index(format!(
+            "{MANIFEST_FILE} is missing or empty, but segment files are present ({}: {shown}); \
+             refusing to open, as the next commit would publish a manifest without them and the \
+             open after it would delete them. Restore {MANIFEST_FILE}. An older release that \
+             crashed in the first commit that wrote these files leaves this too; the WAL then \
+             still holds those vectors, and removing these segment files lets it open",
+            segment_files.len()
+        )))
+    }
+
+    /// Best-effort sweep of the files in `files`, the listing of the
+    /// storage, that belong to no registered segment.
     ///
     /// Only touches names a manager of one of the kinds the index can hold
     /// generates (`segment_NNNNNN` plus the suffixes of its
     /// [`SegmentFileLayout`], the staging files of the primary and of each
     /// sidecar among them) and the manifest temp file, so foreign files —
     /// e.g. a monolithic `vector_index.hnsw` in the same directory, or a
-    /// MultiVector segment — are never affected. Runs only after a
-    /// successful manifest load.
+    /// MultiVector segment — are never affected. Runs only when the open
+    /// read a manifest: without one, nothing says which files a segment
+    /// owns (Issue #1816).
     ///
     /// A file of a registered segment's id belongs to the segment only when
     /// it is of the segment's kind (Issue #1579): a rebuild as another kind
@@ -628,28 +811,12 @@ impl SegmentManager {
     /// (Issue #1812): when the sync after the manifest's rename failed, the
     /// previous manifest may still come back after a crash, and it names
     /// the segments the new one replaced. A file the sweep leaves keeps its
-    /// id: the next segment id is raised above every segment file listed,
-    /// as the lexical and document stores do, since a new segment's writer
-    /// loads a file it finds under its id.
-    fn cleanup_orphans(&self, inferred: &HashSet<String>) {
-        let Ok(files) = self.storage.list_files() else {
-            return;
-        };
-        let above_listed = files
-            .iter()
-            .filter_map(|file| file.split('.').next()?.strip_prefix("segment_"))
-            .filter(|ordinal| !ordinal.is_empty() && ordinal.bytes().all(|b| b.is_ascii_digit()))
-            .filter_map(|ordinal| ordinal.parse::<u64>().ok())
-            .map(|id| id.saturating_add(1))
-            .max();
-        if let Some(above_listed) = above_listed {
-            let mut next = self.next_segment_id.write();
-            *next = (*next).max(above_listed);
-        }
+    /// id ([`Self::raise_next_segment_id`]).
+    fn cleanup_orphans(&self, files: &[String], inferred: &HashSet<String>) {
         let segments = self.segments.read();
         let suffixes = ordered_suffixes(&self.layouts);
         let mut orphans: Vec<&str> = Vec::new();
-        for file in &files {
+        for file in files {
             if file == MANIFEST_TMP_FILE {
                 orphans.push(file.as_str());
                 continue;
@@ -661,10 +828,7 @@ impl SegmentManager {
             }) else {
                 continue;
             };
-            let Some(ordinal) = stem.strip_prefix("segment_") else {
-                continue;
-            };
-            if ordinal.is_empty() || !ordinal.bytes().all(|b| b.is_ascii_digit()) {
+            if segment_ordinal(stem).is_none() {
                 continue;
             }
             let keep = segments
@@ -2294,5 +2458,129 @@ mod tests {
                 "{case}"
             );
         }
+    }
+
+    /// A storage with the files of a registered `segment_000000` and of an
+    /// unregistered `segment_000042`, and the names of those files, for a
+    /// test to remove, empty or hide the manifest (Issue #1816).
+    fn storage_with_segment_files() -> (Arc<MemoryStorage>, [&'static str; 3]) {
+        let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        register(&storage, TEST_LAYOUT, "segment_000000");
+        let files = [
+            "segment_000000.hnsw",
+            "segment_000000.hnsw.f32",
+            "segment_000042.hnsw",
+        ];
+        for name in files {
+            write(&storage, name, b"x");
+        }
+        (storage, files)
+    }
+
+    /// Open a manager over `opened` and check that the open fails with an
+    /// error containing `reason`, and that every file of `files` is still on
+    /// `storage`.
+    fn check_refused(
+        opened: Arc<dyn Storage>,
+        storage: &dyn Storage,
+        files: &[&str],
+        reason: &str,
+    ) {
+        let mut wrong = Vec::new();
+        match SegmentManager::new(SegmentManagerConfig::default(), opened, TEST_LAYOUT) {
+            Ok(_) => wrong.push("the open succeeded".to_string()),
+            Err(e) if !e.to_string().contains(reason) => {
+                wrong.push(format!("the open failed, but not with {reason:?}: {e}"))
+            }
+            Err(_) => {}
+        }
+        let deleted: Vec<&&str> = files
+            .iter()
+            .filter(|name| !storage.file_exists(name))
+            .collect();
+        if !deleted.is_empty() {
+            wrong.push(format!("the open deleted {deleted:?}"));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Issue #1816: an open where the manifest is missing, while segment
+    /// files are present, fails and deletes nothing. Starting empty would
+    /// sweep every segment the lost manifest named, and the WAL that
+    /// covered them was truncated by the commits that published them.
+    #[test]
+    fn an_open_without_a_manifest_refuses_segment_files_and_deletes_nothing() {
+        let (storage, files) = storage_with_segment_files();
+        storage.delete_file(MANIFEST_FILE).unwrap();
+        check_refused(
+            storage.clone(),
+            storage.as_ref(),
+            &files,
+            "segments.json is missing or empty",
+        );
+    }
+
+    /// Issue #1816: an empty manifest is read as no manifest, so an open
+    /// that finds one, while segment files are present, fails and deletes
+    /// nothing.
+    #[test]
+    fn an_open_with_an_empty_manifest_refuses_segment_files_and_deletes_nothing() {
+        let (storage, files) = storage_with_segment_files();
+        write(&storage, MANIFEST_FILE, b"");
+        check_refused(
+            storage.clone(),
+            storage.as_ref(),
+            &files,
+            "segments.json is missing or empty",
+        );
+    }
+
+    /// Issue #1816: a manifest that the listing names but that cannot be
+    /// opened is not read as absent: the open fails and deletes nothing.
+    #[test]
+    fn an_open_whose_manifest_cannot_be_opened_fails_and_deletes_nothing() {
+        use crate::storage::manifest::test_support::FailOn;
+
+        let (storage, files) = storage_with_segment_files();
+        let failing = Arc::new(FailOn::open(storage.clone(), MANIFEST_FILE));
+        check_refused(
+            failing.clone(),
+            storage.as_ref(),
+            &files,
+            "segments.json cannot be read",
+        );
+        assert!(
+            failing.failures.load(Ordering::SeqCst) > 0,
+            "the open must try to open the manifest"
+        );
+    }
+
+    /// Issue #1816: with no manifest, staging files alone do not refuse the
+    /// open. A write that fails or crashes before its rename leaves them,
+    /// and they never hold a registered segment. Without a manifest the open
+    /// deletes nothing, and it hands out ids above the files listed.
+    #[test]
+    fn an_open_without_a_manifest_keeps_staging_files_and_numbers_past_them() {
+        let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let files = ["segment_000003.hnsw.tmp", "segment_000003.hnsw.f32.tmp"];
+        for name in files {
+            write(&storage, name, b"x");
+        }
+
+        let manager = SegmentManager::new(
+            SegmentManagerConfig::default(),
+            storage.clone(),
+            TEST_LAYOUT,
+        )
+        .unwrap();
+        let deleted: Vec<&&str> = files
+            .iter()
+            .filter(|name| !storage.file_exists(name))
+            .collect();
+        assert!(
+            deleted.is_empty(),
+            "without a manifest the open must delete nothing: {deleted:?}"
+        );
+        assert_eq!(manager.generate_segment_id(), "segment_000004");
     }
 }

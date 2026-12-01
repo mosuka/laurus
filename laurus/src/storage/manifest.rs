@@ -305,7 +305,10 @@ pub fn load_checksummed_json<T: DeserializeOwned>(
 /// # Returns
 ///
 /// The payload and which on-disk form it was in, or `None` when the file is
-/// absent or empty.
+/// absent or empty. An error opening the file is read as its absence too, so
+/// a caller that acts on the absence, such as an open that would delete the
+/// files a manifest names, takes the listed variant instead,
+/// [`load_listed_checksummed`].
 ///
 /// # Errors
 ///
@@ -322,13 +325,39 @@ pub fn load_checksummed(
     read_checksummed(storage, name, magic, input)
 }
 
-/// [`load_checksummed_json`], for a file the caller saw in a listing of the
-/// storage (Issue #1798): an error opening it is returned, rather than read
-/// as the file's absence.
+/// [`load_checksummed`], for a file the caller saw in a listing of the
+/// storage (Issues #1798, #1816): an error opening it is returned, rather
+/// than read as the file's absence.
 ///
 /// For a caller to whom "nothing persisted yet" and "persisted but
 /// unreadable" call for different actions, such as an open that would
 /// otherwise delete the files the manifest names.
+///
+/// # Arguments
+///
+/// The same as [`load_checksummed`].
+///
+/// # Returns
+///
+/// The payload and which on-disk form it was in, or `None` when the file is
+/// empty.
+///
+/// # Errors
+///
+/// Returns [`LaurusError`] if the file cannot be opened or read, or if its
+/// checksum does not match.
+pub fn load_listed_checksummed(
+    storage: &dyn Storage,
+    name: &str,
+    magic: Option<u32>,
+) -> Result<Option<(Vec<u8>, ManifestFormat)>> {
+    let input = storage.open_input(name)?;
+    read_checksummed(storage, name, magic, input)
+}
+
+/// [`load_checksummed_json`], for a file the caller saw in a listing of the
+/// storage (Issue #1798): an error opening it is returned, rather than read
+/// as the file's absence. See [`load_listed_checksummed`].
 ///
 /// # Arguments
 ///
@@ -347,8 +376,7 @@ pub fn load_listed_checksummed_json<T: DeserializeOwned>(
     name: &str,
     magic: Option<u32>,
 ) -> Result<Option<(T, ManifestFormat)>> {
-    let input = storage.open_input(name)?;
-    let Some((payload, format)) = read_checksummed(storage, name, magic, input)? else {
+    let Some((payload, format)) = load_listed_checksummed(storage, name, magic)? else {
         return Ok(None);
     };
     let value = serde_json::from_slice(&payload)
@@ -493,10 +521,11 @@ fn looks_like_json(content: &[u8]) -> bool {
     first == b'{' || first == b'['
 }
 
-/// Storages for the tests of saves: one that fails the sync after a save's
-/// rename, for a save that published but could not sync (Issue #1542), and
-/// one that records the files created and can act before each creation
-/// (Issue #1810).
+/// Storages for the tests of saves and loads: one that fails the sync after
+/// a save's rename, for a save that published but could not sync (Issue
+/// #1542), one that records the files created and can act before each
+/// creation (Issue #1810), and one that fails opening or deleting the files
+/// it is given (Issue #1816).
 #[cfg(test)]
 pub(crate) mod test_support {
     use std::sync::Arc;
@@ -668,6 +697,111 @@ pub(crate) mod test_support {
             self.inner.file_exists(name)
         }
         fn delete_file(&self, name: &str) -> Result<()> {
+            self.inner.delete_file(name)
+        }
+        fn list_files(&self) -> Result<Vec<String>> {
+            self.inner.list_files()
+        }
+        fn file_size(&self, name: &str) -> Result<u64> {
+            self.inner.file_size(name)
+        }
+        fn metadata(&self, name: &str) -> Result<FileMetadata> {
+            self.inner.metadata(name)
+        }
+        fn rename_file(&self, old_name: &str, new_name: &str) -> Result<()> {
+            self.inner.rename_file(old_name, new_name)
+        }
+        fn create_temp_output(&self, prefix: &str) -> Result<(String, Box<dyn StorageOutput>)> {
+            self.inner.create_temp_output(prefix)
+        }
+        fn sync(&self) -> Result<()> {
+            self.inner.sync()
+        }
+        fn close(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn lock_manager(&self) -> Option<Arc<dyn LockManager>> {
+            self.inner.lock_manager()
+        }
+    }
+
+    /// A [`Storage`] over `inner` that, while armed, fails `open_input` of
+    /// every file whose name contains `open`, and `delete_file` of every
+    /// file whose name contains `delete`, and counts those failures (Issue
+    /// #1816).
+    #[derive(Debug)]
+    pub(crate) struct FailOn {
+        inner: Arc<dyn Storage>,
+        open: Option<&'static str>,
+        delete: Option<&'static str>,
+        /// Whether failures are injected.
+        pub(crate) armed: AtomicBool,
+        /// How many failures were injected.
+        pub(crate) failures: AtomicUsize,
+    }
+
+    impl FailOn {
+        /// Fail `open_input` of the files whose name contains `target`.
+        pub(crate) fn open(inner: Arc<dyn Storage>, target: &'static str) -> Self {
+            Self::new(inner, Some(target), None)
+        }
+
+        /// Fail `delete_file` of the files whose name contains `target`.
+        pub(crate) fn delete(inner: Arc<dyn Storage>, target: &'static str) -> Self {
+            Self::new(inner, None, Some(target))
+        }
+
+        fn new(
+            inner: Arc<dyn Storage>,
+            open: Option<&'static str>,
+            delete: Option<&'static str>,
+        ) -> Self {
+            Self {
+                inner,
+                open,
+                delete,
+                armed: AtomicBool::new(true),
+                failures: AtomicUsize::new(0),
+            }
+        }
+
+        fn fails(&self, target: Option<&str>, name: &str) -> bool {
+            let fails = self.armed.load(Ordering::SeqCst)
+                && target.is_some_and(|target| name.contains(target));
+            if fails {
+                self.failures.fetch_add(1, Ordering::SeqCst);
+            }
+            fails
+        }
+    }
+
+    impl Storage for FailOn {
+        fn loading_mode(&self) -> LoadingMode {
+            self.inner.loading_mode()
+        }
+        fn open_input(&self, name: &str) -> Result<Box<dyn StorageInput>> {
+            if self.fails(self.open, name) {
+                return Err(LaurusError::storage(format!(
+                    "injected failure opening {name}"
+                )));
+            }
+            self.inner.open_input(name)
+        }
+        fn create_output(&self, name: &str) -> Result<Box<dyn StorageOutput>> {
+            self.inner.create_output(name)
+        }
+        fn create_output_append(&self, name: &str) -> Result<Box<dyn StorageOutput>> {
+            self.inner.create_output_append(name)
+        }
+        fn file_exists(&self, name: &str) -> bool {
+            self.inner.file_exists(name)
+        }
+        fn delete_file(&self, name: &str) -> Result<()> {
+            if self.fails(self.delete, name) {
+                return Err(LaurusError::storage(format!(
+                    "injected failure deleting {name}"
+                )));
+            }
             self.inner.delete_file(name)
         }
         fn list_files(&self) -> Result<Vec<String>> {

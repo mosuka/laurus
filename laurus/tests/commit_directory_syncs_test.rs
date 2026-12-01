@@ -24,7 +24,9 @@
 //! The first commit also creates `vector/`, `vector/embedding/` and
 //! `documents/`, so it syncs `vector/` once and the root twice more. It
 //! also publishes the document store's first manifest before its first
-//! segment (Issue #1798), which syncs `documents/` once more.
+//! segment (Issue #1798), which syncs `documents/` once more, and the vector
+//! field's first manifest before its first segment file (Issue #1816), which
+//! syncs `vector/embedding/` once more.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -92,7 +94,7 @@ async fn a_commit_syncs_each_directory_only_as_often_as_its_order_needs() {
         ("documents", 3),
         ("lexical", 3),
         ("vector", 1),
-        ("vector/embedding", 2),
+        ("vector/embedding", 3),
     ]);
     // Every commit's mismatch, asserted once after the last commit.
     let mut wrong = Vec::new();

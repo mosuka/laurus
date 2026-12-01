@@ -323,7 +323,9 @@ impl<B: SegmentedBackend> SegmentedIndex<B> {
     /// # Errors
     ///
     /// Returns an error when the manifest fails to load (corruption fails
-    /// loudly), [`LaurusError::InvalidArgument`] when the segments were
+    /// loudly), when there is no manifest but there are segment files, which
+    /// a lost manifest leaves (Issue #1816; see [`SegmentManager::new`]),
+    /// [`LaurusError::InvalidArgument`] when the segments were
     /// written with another dimension or distance than `config`'s, or with
     /// a kind it cannot read, and an error when reading the legacy file's
     /// header during migration fails, or when the legacy file's persisted
@@ -781,6 +783,11 @@ impl<B: SegmentedBackend> SegmentedWriter<B> {
     /// The writer counts as sealed only once the registration succeeds: a
     /// failed one leaves the manifest's list unchanged (Issue #1583), so a
     /// retry writes the segment again and registers it once.
+    ///
+    /// The index's first seal saves the manifest before it writes the
+    /// segment file (Issue #1816), so a crash in between leaves a manifest,
+    /// under which the next open sweeps the file, rather than a segment file
+    /// without one, which the open refuses as a lost manifest.
     fn seal(&mut self, publish: bool) -> Result<()> {
         if self.inner.vectors().is_empty() {
             return Ok(());
@@ -798,6 +805,7 @@ impl<B: SegmentedBackend> SegmentedWriter<B> {
                 self.segment_id
             )));
         }
+        self.shared.core.manager().publish_if_absent()?;
         let checkpoint = publish.then(|| self.shared.core.pending_wal_seq());
         self.inner.finalize()?;
         self.inner.write()?;
@@ -881,7 +889,9 @@ impl<B: SegmentedBackend> VectorIndexWriter for SegmentedWriter<B> {
         }
         // Writes the segment's primary file; manifest registration happens
         // in `commit()` and `commit_publishing_checkpoint()` (`&mut self`),
-        // the latter being the store's entry point.
+        // the latter being the store's entry point. A manifest is on storage
+        // first, as for a seal (Issue #1816).
+        self.shared.core.manager().publish_if_absent()?;
         self.inner.write()
     }
 

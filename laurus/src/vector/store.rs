@@ -3841,6 +3841,10 @@ mod tests {
                     .build()
                     .unwrap();
                 let store = VectorStore::new(failing.clone(), config.clone()).unwrap();
+                // The field's first manifest, so that the failure below hits
+                // the save that registers the segment: a field saves its
+                // manifest before its first segment file (Issue #1816).
+                store.commit_through(1).await.unwrap();
                 for doc_id in 1..=3u64 {
                     store
                         .upsert_document_by_internal_id(doc_id, field_doc(&[field], doc_id))
@@ -3913,6 +3917,11 @@ mod tests {
         let inner: Arc<dyn Storage> = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
         let hooked = Arc::new(CreateHook::new(inner.clone()));
         let store = VectorStore::new(hooked.clone(), config.clone()).unwrap();
+        // Each field's first manifest, which a field saves before its first
+        // segment file (Issue #1816), so that each round counts its commit's
+        // own saves. The order of a field's first commit is checked by
+        // `a_fields_first_commit_saves_its_manifest_before_its_first_segment_file`.
+        store.commit_through(5).await.unwrap();
 
         let mut wrong = Vec::new();
         for (round, seq) in [("adding", 10), ("replacing", 20), ("deleting", 30)] {
@@ -4085,6 +4094,144 @@ mod tests {
                 "after a reopen",
                 &VectorStore::new(inner.clone(), config).unwrap(),
             );
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Issue #1816: a field whose manifest is lost does not open, and its
+    /// segment files stay. An open that started the field empty would sweep
+    /// them, and the commits that published them truncated the WAL that
+    /// covered them. The error names the field and its manifest. Once the
+    /// manifest is restored, the field opens with its documents.
+    #[tokio::test]
+    async fn a_field_whose_manifest_is_lost_does_not_open_and_keeps_its_segment_files() {
+        use crate::storage::manifest::test_support::read_file;
+
+        let mut wrong = Vec::new();
+        for (field, option) in field_kinds() {
+            let storage: Arc<dyn Storage> =
+                Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+            let config = VectorIndexConfig::builder()
+                .add_field(field, option)
+                .unwrap()
+                .build()
+                .unwrap();
+            let store = VectorStore::new(storage.clone(), config.clone()).unwrap();
+            for doc_id in 1..=3u64 {
+                store
+                    .upsert_document_by_internal_id(doc_id, field_doc(&[field], doc_id))
+                    .await
+                    .unwrap();
+            }
+            store.commit_through(10).await.unwrap();
+            drop(store);
+
+            let manifest = format!("{field}/segments.json");
+            let bytes = read_file(storage.as_ref(), &manifest);
+            let segment_files: Vec<String> = storage
+                .list_files()
+                .unwrap()
+                .into_iter()
+                .filter(|name| name.starts_with(&format!("{field}/segment_")))
+                .collect();
+            if segment_files.is_empty() {
+                wrong.push(format!("{field}: the commit wrote no segment file"));
+                continue;
+            }
+            storage.delete_file(&manifest).unwrap();
+
+            match VectorStore::new(storage.clone(), config.clone()) {
+                Ok(_) => wrong.push(format!("{field}: the store opened without the manifest")),
+                Err(e) => {
+                    let message = e.to_string();
+                    if !message.contains(&format!("vector field '{field}'"))
+                        || !message.contains("segments.json")
+                    {
+                        wrong.push(format!(
+                            "{field}: the error must name the field and its manifest: {message}"
+                        ));
+                    }
+                }
+            }
+            let deleted: Vec<&String> = segment_files
+                .iter()
+                .filter(|name| !storage.file_exists(name))
+                .collect();
+            if !deleted.is_empty() {
+                wrong.push(format!("{field}: the failed open deleted {deleted:?}"));
+            }
+
+            let mut output = storage.create_output(&manifest).unwrap();
+            std::io::Write::write_all(&mut output, &bytes).unwrap();
+            output.close().unwrap();
+            match VectorStore::new(storage.clone(), config) {
+                Ok(restored) => {
+                    if restored.last_wal_seq() != 10 {
+                        wrong.push(format!(
+                            "{field}: with the manifest restored, last_wal_seq is {}",
+                            restored.last_wal_seq()
+                        ));
+                    }
+                    // A MultiVector field is read by late-interaction
+                    // rescoring, not searched.
+                    if field != "tokens" {
+                        match search_ids(&restored, field) {
+                            Ok(ids) if ids == [1, 2, 3] => {}
+                            other => wrong.push(format!(
+                                "{field}: search with the manifest restored: {other:?}"
+                            )),
+                        }
+                    }
+                }
+                Err(e) => wrong.push(format!(
+                    "{field}: the store does not open with the manifest restored: {e}"
+                )),
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Issue #1816: a field's first commit saves the field's manifest before
+    /// it writes the field's first segment file. A crash between the two
+    /// then leaves a manifest, under which the next open sweeps the file,
+    /// rather than a segment file without a manifest, which the open refuses
+    /// as a lost manifest. Every file created since the store was built is
+    /// checked, the puts' included.
+    #[tokio::test]
+    async fn a_fields_first_commit_saves_its_manifest_before_its_first_segment_file() {
+        use crate::storage::manifest::test_support::CreateHook;
+
+        let fields = field_kinds().map(|(field, _)| field);
+        let mut builder = VectorIndexConfig::builder();
+        for (field, option) in field_kinds() {
+            builder = builder.add_field(field, option).unwrap();
+        }
+        let config = builder.build().unwrap();
+        let inner: Arc<dyn Storage> = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let hooked = Arc::new(CreateHook::new(inner));
+        let store = VectorStore::new(hooked.clone(), config).unwrap();
+        for doc_id in 1..=3 {
+            store
+                .upsert_document_by_internal_id(doc_id, field_doc(&fields, doc_id))
+                .await
+                .unwrap();
+        }
+        store.commit_through(10).await.unwrap();
+        let created = hooked.take_created();
+
+        let mut wrong = Vec::new();
+        for field in fields {
+            let first = |prefix: &str| {
+                let prefix = format!("{field}/{prefix}");
+                created.iter().position(|name| name.starts_with(&prefix))
+            };
+            match (first("segments.json"), first("segment_")) {
+                (Some(manifest), Some(segment)) if manifest < segment => {}
+                (manifest, segment) => wrong.push(format!(
+                    "{field}: the first save of segments.json is at {manifest:?} and the first \
+                     segment file at {segment:?} of {created:?}"
+                )),
+            }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
