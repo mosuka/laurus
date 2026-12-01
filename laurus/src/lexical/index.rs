@@ -55,8 +55,27 @@ pub trait LexicalIndex: Send + Sync + std::fmt::Debug {
 
     /// Get index statistics.
     ///
-    /// Returns statistics about the index such as document count, term count, etc.
+    /// Returns statistics about the index: its document, deletion and
+    /// segment counts, and the size of its segments' files.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the index is closed, or if the storage cannot be
+    /// listed to size the segments' files.
     fn stats(&self) -> Result<InvertedIndexStats>;
+
+    /// The `doc_count` and `deleted_count` of [`Self::stats`], without
+    /// what [`Self::stats`] reads from the storage to size the segments
+    /// (Issue #1824). The default takes them from [`Self::stats`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the counts cannot be read, e.g. the index is
+    /// closed.
+    fn document_counts(&self) -> Result<(u64, u64)> {
+        let stats = self.stats()?;
+        Ok((stats.doc_count, stats.deleted_count))
+    }
 
     /// Optimize the index (merge segments, etc.).
     ///

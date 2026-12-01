@@ -638,17 +638,16 @@ impl LexicalStore {
     /// Get index statistics.
     ///
     /// Returns aggregated statistics including document count and deleted
-    /// document count, summed from the segment manifest (Issue #1212). The
-    /// `doc_count` field also includes any documents pending in the writer
-    /// cache that have not yet been committed.
+    /// document count, summed from the segment manifest (Issue #1212), and
+    /// the count of the manifest's segments and the size of their files
+    /// (Issue #1824). The `doc_count` field also includes any documents
+    /// pending in the writer cache that have not yet been committed; the
+    /// segment count and size cover the committed segments only.
     ///
-    /// # Current Limitations
-    ///
-    /// In the current [`InvertedIndex`](crate::lexical::index::inverted::InvertedIndex)
-    /// implementation, the following fields are always returned as `0`:
-    /// - `term_count`
-    /// - `segment_count`
-    /// - `total_size`
+    /// The document counts are read under the writer's lock; the segment
+    /// count and size, which list the storage, are read after the lock is
+    /// released, so a commit landing in between makes them describe the
+    /// segments after it.
     ///
     /// # Returns
     ///
@@ -658,21 +657,36 @@ impl LexicalStore {
     /// # Errors
     ///
     /// Returns [`LaurusError`](crate::error::LaurusError) if the index stats
-    /// cannot be retrieved (e.g., the index is closed).
+    /// cannot be retrieved (e.g., the index is closed, or its storage cannot
+    /// be listed).
     pub fn stats(&self) -> Result<InvertedIndexStats> {
+        let (doc_count, deleted_count) = self.document_counts()?;
+        let mut stats = self.index.stats()?;
+        stats.doc_count = doc_count;
+        stats.deleted_count = deleted_count;
+        Ok(stats)
+    }
+
+    /// The document count, the pending documents included, and the deleted
+    /// document count of [`Self::stats`], without listing the storage
+    /// (Issue #1824): what [`Engine::stats`](crate::engine::Engine::stats)
+    /// reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the counts cannot be read, e.g. the index is
+    /// closed.
+    pub(crate) fn document_counts(&self) -> Result<(u64, u64)> {
         // Take the writer lock first (Issue #1212): read after it, the
         // committed counts and the writer's pending documents describe the
         // same moment. Read before it, a commit could land in between — its
         // documents then counted in neither half. Same order as `commit`.
         let guard = self.writer_cache.lock();
-        let mut stats = self.index.stats()?;
-
-        // Add pending docs from writer cache
+        let (mut doc_count, deleted_count) = self.index.document_counts()?;
         if let Some(writer) = guard.as_ref() {
-            stats.doc_count += writer.pending_docs();
+            doc_count += writer.pending_docs();
         }
-
-        Ok(stats)
+        Ok((doc_count, deleted_count))
     }
 
     /// Get the storage backend.
@@ -3299,6 +3313,179 @@ mod tests {
             (hits("title:Rust"), hits("title:rust")),
             (vec![1], vec![]),
             "the rebuild rewrote `title` with the analyzer that keeps case"
+        );
+    }
+
+    /// A store with two documents, each committed into its own segment
+    /// (Issue #1824): over a `MemoryStorage`, or over a `PrefixedStorage`
+    /// on one as an engine's lexical store is, with compound or loose
+    /// segment files.
+    fn store_with_two_segments(compound: bool, prefixed: bool) -> LexicalStore {
+        use crate::lexical::index::config::InvertedIndexConfig;
+        use crate::storage::prefixed::PrefixedStorage;
+
+        let memory: Arc<dyn Storage> = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let storage: Arc<dyn Storage> = if prefixed {
+            Arc::new(PrefixedStorage::new("lexical", memory))
+        } else {
+            memory
+        };
+        let config = LexicalIndexConfig::Inverted(InvertedIndexConfig {
+            use_compound: compound,
+            ..Default::default()
+        });
+        let store = LexicalStore::new(storage, config).unwrap();
+        for (id, title) in [(1, "Rust"), (2, "Go")] {
+            store
+                .upsert_document(id, Document::builder().add_text("title", title).build())
+                .unwrap();
+            store.commit().unwrap();
+        }
+        store
+    }
+
+    /// The segments an index publishes, and the bytes of their files
+    /// (Issue #1824).
+    struct PublishedSegments {
+        count: usize,
+        /// The bytes of the files other than the deletion bitmaps.
+        data_bytes: u64,
+        /// The bytes of the deletion bitmaps (`.delmap`).
+        delmap_bytes: u64,
+    }
+
+    /// The segments a reader of `store`'s index sees, and the bytes of their
+    /// files — the ones named `<segment id>.<suffix>` — counted from the
+    /// storage's listing, apart from the stats.
+    fn published_segments(store: &LexicalStore) -> PublishedSegments {
+        let reader = store.index.reader().unwrap();
+        let reader = reader.as_any().downcast_ref::<InvertedIndexReader>();
+        let ids: Vec<String> = reader
+            .unwrap()
+            .segment_readers()
+            .iter()
+            .map(|segment| segment.read().unwrap().segment_info().segment_id.clone())
+            .collect();
+        let storage = store.index.storage();
+        let mut published = PublishedSegments {
+            count: ids.len(),
+            data_bytes: 0,
+            delmap_bytes: 0,
+        };
+        for file in storage.list_files().unwrap() {
+            if ids.iter().any(|id| file.starts_with(&format!("{id}."))) {
+                let size = storage.metadata(&file).unwrap().size;
+                if file.ends_with(".delmap") {
+                    published.delmap_bytes += size;
+                } else {
+                    published.data_bytes += size;
+                }
+            }
+        }
+        published
+    }
+
+    /// Issue #1824: the stats count the segments the index publishes and
+    /// the bytes of their files, and no other file of the storage (the
+    /// manifest, the metadata), with compound or loose segment files, and
+    /// under a `PrefixedStorage`.
+    #[test]
+    fn stats_count_the_published_segments_and_their_bytes() {
+        let mut wrong = Vec::new();
+        for (layout, compound, prefixed) in [
+            ("compound", true, false),
+            ("loose", false, false),
+            ("compound, prefixed", true, true),
+        ] {
+            let store = store_with_two_segments(compound, prefixed);
+            let published = published_segments(&store);
+            assert_eq!(published.count, 2, "{layout}: two commits, two segments");
+            assert!(
+                published.data_bytes > 0,
+                "{layout}: the segments have files"
+            );
+
+            let stats = store.stats().unwrap();
+            let counted = (stats.segment_count as usize, stats.total_size);
+            let expected = (
+                published.count,
+                published.data_bytes + published.delmap_bytes,
+            );
+            if counted != expected {
+                wrong.push(format!("{layout}: {counted:?}, expected {expected:?}"));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "(segments, bytes) the stats count: {wrong:#?}"
+        );
+    }
+
+    /// Issue #1824: a segment a writer has flushed but no commit has
+    /// published yet is not counted: the stats count the manifest's
+    /// segments only.
+    #[test]
+    fn stats_leave_out_a_flushed_segment_not_yet_published() {
+        let store = store_flushing_every_two_docs();
+        for (id, external) in [(1, "a"), (2, "b"), (3, "c")] {
+            store.upsert_document(id, id_doc(external)).unwrap();
+        }
+        let files = store.index.storage().list_files().unwrap();
+        assert!(
+            files.iter().any(|file| file.starts_with("segment_")),
+            "the writer flushed a segment: {files:?}"
+        );
+        assert_eq!(
+            published_segments(&store).count,
+            0,
+            "no commit published it"
+        );
+
+        let stats = store.stats().unwrap();
+        assert_eq!(
+            (stats.segment_count, stats.total_size),
+            (0, 0),
+            "(segments, bytes) the stats count"
+        );
+    }
+
+    /// Issue #1824: a committed deletion writes a deletion bitmap, which
+    /// the stats count as a file of its segment.
+    #[test]
+    fn stats_count_a_committed_deletion_bitmap() {
+        let store = store_with_two_segments(true, false);
+        store.delete_document_by_internal_id(1).unwrap();
+        store.commit().unwrap();
+        let published = published_segments(&store);
+        assert_eq!(published.count, 2, "the deletion merges nothing");
+        assert!(published.delmap_bytes > 0, "the deletion wrote a .delmap");
+
+        let stats = store.stats().unwrap();
+        assert_eq!(
+            stats.total_size,
+            published.data_bytes + published.delmap_bytes,
+            "the bytes the stats count, of which {} are the .delmap",
+            published.delmap_bytes
+        );
+    }
+
+    /// Issue #1824: after `optimize`, the stats count the merged segment
+    /// alone.
+    #[test]
+    fn stats_after_optimize_count_the_merged_segment() {
+        let store = store_with_two_segments(true, false);
+        store.optimize().unwrap();
+        let published = published_segments(&store);
+        assert_eq!(published.count, 1, "the two segments were merged");
+
+        let stats = store.stats().unwrap();
+        assert_eq!(
+            (stats.segment_count as usize, stats.total_size),
+            (
+                published.count,
+                published.data_bytes + published.delmap_bytes
+            ),
+            "(segments, bytes) the stats count"
         );
     }
 }
