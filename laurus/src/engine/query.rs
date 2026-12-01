@@ -34,7 +34,7 @@
 //! ```
 
 use std::collections::HashSet;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use regex::Regex;
 
@@ -58,6 +58,143 @@ const NON_FIELD_NAME_CHAR: &str = r"[^A-Za-z0-9_.]";
 /// (Issue #1758). It used to end at the next `"`.
 const QUOTED_STRING: &str = r#""(?:[^"\\]|\\[\s\S])*""#;
 
+/// Compile `pattern`, one of the patterns built from the vector field names,
+/// which every such pattern goes through.
+///
+/// The patterns are built from [`regex::escape`]d field names and fixed
+/// syntax, so they compile unless the field names are so many and so long
+/// that the pattern passes the regex size limit, far beyond what a schema
+/// holds; it panics then, as before.
+fn compile_pattern(pattern: &str) -> Regex {
+    #[cfg(test)]
+    test_hooks::COMPILED.with(|compiled| compiled.set(compiled.get() + 1));
+    Regex::new(pattern).expect("a pattern of escaped field names compiles")
+}
+
+/// What a test can observe of the compilations of the patterns built from
+/// the vector field names (Issue #1823).
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(super) static COMPILED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// The number of patterns built from the vector field names that have
+    /// been compiled on the current thread. Counting per thread keeps the
+    /// tests that run in parallel out of each other's counts.
+    pub(crate) fn compiled_on_this_thread() -> usize {
+        COMPILED.with(Cell::get)
+    }
+}
+
+/// The patterns built from the names of a schema's vector fields, compiled
+/// once for one set of names (Issue #1823): [`UnifiedQueryParser`] matches
+/// them to find the vector clauses of a DSL string and to reject
+/// lexical-only syntax on a vector field.
+///
+/// They depend on nothing else, so a parser compiles them when it is built
+/// and parses with them, and the engine keeps one set for its current vector
+/// fields and hands it to every parser it builds.
+pub(crate) struct VectorClausePatterns {
+    /// The vector field names, in name order: the set these patterns are
+    /// for.
+    fields: Vec<String>,
+    /// The names, escaped and joined into an alternation.
+    fields_pattern: String,
+    /// A vector clause. Group 1 is the clause start — start of input or a
+    /// non-field-name character, which stays in the lexical part
+    /// (Issue #1373) — group 2 the optional `+` prefix, and group 3 the
+    /// clause itself (`field:value[^boost]`).
+    ///
+    /// An unquoted value also ends at `(` / `)` (Issue #1377): they group
+    /// clauses in the DSL and end a lexical term too, so `(content:cats)`
+    /// closes its group instead of taking `cats)` as the value. A quoted
+    /// value may contain them, and `\"` (Issue #1758).
+    clause: Regex,
+    /// A proximity or fuzzy modifier on a vector clause:
+    /// `vector_field:value~[digits]`.
+    proximity_or_fuzzy: Regex,
+    /// A range on a vector field: `vector_field:[...]` or
+    /// `vector_field:{...}`.
+    range: Regex,
+    /// The removed vector marker, `vector_field:~value` (Issue #1495). It is
+    /// compiled the first time an input holds `:~`: most never do.
+    removed_marker: OnceLock<Regex>,
+}
+
+impl VectorClausePatterns {
+    /// Compile the clause, proximity-and-fuzzy and range patterns for the
+    /// vector fields named `fields`, which must not be empty. The removed
+    /// marker's pattern is compiled when it is first needed.
+    ///
+    /// # Arguments
+    ///
+    /// * `fields` - The vector field names, in any order and possibly
+    ///   repeated.
+    pub(crate) fn new(mut fields: Vec<String>) -> Self {
+        debug_assert!(!fields.is_empty(), "patterns need a vector field");
+        fields.sort();
+        fields.dedup();
+        let fields_pattern = fields
+            .iter()
+            .map(|f| regex::escape(f))
+            .collect::<Vec<_>>()
+            .join("|");
+        let clause = compile_pattern(&format!(
+            r#"(^|{boundary})(\+)?((?:{fields}):(?:{quoted}|[^\s"^~\[\{{()]+)(?:\^[\d]+(?:\.[\d]+)?)?)"#,
+            boundary = NON_FIELD_NAME_CHAR,
+            quoted = QUOTED_STRING,
+            fields = fields_pattern,
+        ));
+        let proximity_or_fuzzy = compile_pattern(&format!(
+            r#"(?:^|{boundary})((?:{fields})(?::(?:{quoted}|[^\s"^~]+)(?:\^[\d]+(?:\.[\d]+)?)?))(~[\d]*)"#,
+            boundary = NON_FIELD_NAME_CHAR,
+            quoted = QUOTED_STRING,
+            fields = fields_pattern,
+        ));
+        let range = compile_pattern(&format!(
+            r#"(?:^|{boundary})({fields}):(\[|\{{)"#,
+            boundary = NON_FIELD_NAME_CHAR,
+            fields = fields_pattern,
+        ));
+        Self {
+            fields,
+            fields_pattern,
+            clause,
+            proximity_or_fuzzy,
+            range,
+            removed_marker: OnceLock::new(),
+        }
+    }
+
+    /// Whether these are the patterns for the vector fields named `fields`,
+    /// given in name order without repeats, as a schema lists them. Names
+    /// in another order would compare unequal and rebuild the patterns at
+    /// every call.
+    pub(crate) fn are_for(&self, fields: &[String]) -> bool {
+        debug_assert!(
+            fields.windows(2).all(|pair| pair[0] < pair[1]),
+            "the vector field names must be in name order without repeats"
+        );
+        self.fields == fields
+    }
+
+    /// The removed marker's pattern, compiled the first time it is asked
+    /// for.
+    fn removed_marker(&self) -> &Regex {
+        self.removed_marker.get_or_init(|| {
+            compile_pattern(&format!(
+                r#"(?:^|{boundary})((?:{fields}):~(?:{quoted}|[^\s"]*))"#,
+                boundary = NON_FIELD_NAME_CHAR,
+                quoted = QUOTED_STRING,
+                fields = self.fields_pattern,
+            ))
+        })
+    }
+}
+
 /// Unified query parser that composes lexical and vector parsers.
 ///
 /// Parses a single DSL string into a [`SearchRequest`] by splitting the input
@@ -74,7 +211,9 @@ const QUOTED_STRING: &str = r#""(?:[^"\\]|\\[\s\S])*""#;
 pub struct UnifiedQueryParser {
     lexical_parser: LexicalQueryParser,
     vector_parser: VectorQueryParser,
-    vector_fields: HashSet<String>,
+    /// The patterns of the schema's vector fields, or `None` when it has
+    /// none (Issue #1823).
+    vector_patterns: Option<Arc<VectorClausePatterns>>,
     /// All field names declared in the schema (lexical + vector). When
     /// non-empty, any `field:value` clause referencing a field outside this
     /// set is rejected at parse time with a clear error.
@@ -92,6 +231,12 @@ impl UnifiedQueryParser {
     /// The default fusion algorithm for hybrid queries is
     /// [`FusionAlgorithm::RRF { k: 60.0 }`](FusionAlgorithm::RRF).
     ///
+    /// The patterns that find the clauses on `vector_fields` are compiled
+    /// here, once, so [`Self::parse`] compiles none of them, except the
+    /// pattern of the removed `~` marker, which the first input holding
+    /// `:~` compiles (Issue #1823). Reuse a parser for the queries on one
+    /// schema rather than build one per query.
+    ///
     /// # Parameters
     ///
     /// - `lexical_parser` - Parser for lexical (text) query clauses.
@@ -102,10 +247,32 @@ impl UnifiedQueryParser {
         vector_parser: VectorQueryParser,
         vector_fields: HashSet<String>,
     ) -> Self {
+        let vector_patterns = (!vector_fields.is_empty()).then(|| {
+            Arc::new(VectorClausePatterns::new(
+                vector_fields.into_iter().collect(),
+            ))
+        });
+        Self::with_vector_patterns(lexical_parser, vector_parser, vector_patterns)
+    }
+
+    /// A parser like [`Self::new`]'s, with the patterns of the schema's
+    /// vector fields compiled already, or `None` when it has none: the
+    /// engine keeps them across the parsers it builds (Issue #1823).
+    ///
+    /// # Arguments
+    ///
+    /// * `lexical_parser` - Parser for lexical (text) query clauses.
+    /// * `vector_parser` - Parser for vector query clauses.
+    /// * `vector_patterns` - The patterns of the schema's vector fields.
+    pub(crate) fn with_vector_patterns(
+        lexical_parser: LexicalQueryParser,
+        vector_parser: VectorQueryParser,
+        vector_patterns: Option<Arc<VectorClausePatterns>>,
+    ) -> Self {
         Self {
             lexical_parser,
             vector_parser,
-            vector_fields,
+            vector_patterns,
             known_fields: HashSet::new(),
             multi_vector_fields: HashSet::new(),
             default_fusion: FusionAlgorithm::RRF {
@@ -294,39 +461,18 @@ impl UnifiedQueryParser {
     ///
     /// `(lexical, vector, mode)` where either string may be `None`.
     fn split_query(&self, input: &str) -> Result<(Option<String>, Option<String>, HybridMode)> {
-        if self.vector_fields.is_empty() {
+        let Some(patterns) = self.vector_patterns.as_deref() else {
             // No vector fields → everything is lexical
             return Ok((Some(input.to_string()), None, HybridMode::Union));
-        }
-
-        let fields_pattern: String = self
-            .vector_fields
-            .iter()
-            .map(|f| regex::escape(f))
-            .collect::<Vec<_>>()
-            .join("|");
+        };
 
         // Detect lexical-only syntax on vector fields and reject with
         // clear error messages.
-        self.check_unsupported_vector_syntax(input, &fields_pattern)?;
+        Self::check_unsupported_vector_syntax(input, patterns)?;
 
-        // Match vector field clauses with an optional leading `+` prefix.
-        // Group 1: the clause start — start of input or a non-field-name
-        //          character, which stays in the lexical part (Issue #1373)
-        // Group 2: optional `+` prefix
-        // Group 3: the vector clause itself (field:value[^boost])
-        //
-        // An unquoted value also ends at `(` / `)` (Issue #1377): they group
-        // clauses in the DSL and end a lexical term too, so
-        // `(content:cats)` closes its group instead of taking `cats)` as the
-        // value. A quoted value may contain them, and `\"` (Issue #1758).
-        let clause_pattern = format!(
-            r#"(^|{boundary})(\+)?((?:{fields}):(?:{quoted}|[^\s"^~\[\{{()]+)(?:\^[\d]+(?:\.[\d]+)?)?)"#,
-            boundary = NON_FIELD_NAME_CHAR,
-            quoted = QUOTED_STRING,
-            fields = fields_pattern,
-        );
-        let vector_re = Regex::new(&clause_pattern).unwrap();
+        // Vector field clauses with an optional leading `+` prefix (see
+        // `VectorClausePatterns::clause` for the groups).
+        let vector_re = &patterns.clause;
 
         // The pattern does not see quotes, groups or prohibitions, so ask the
         // lexical grammar what each match is (Issue #1751). A vector clause
@@ -465,33 +611,24 @@ impl UnifiedQueryParser {
     /// - The removed `~` vector marker: `content:~"text"`, `content:~word`
     /// - Proximity/fuzzy modifiers: `content:"text"~2`, `content:word~`
     /// - Range queries: `content:[A TO Z]`, `content:{100 TO 500}`
-    fn check_unsupported_vector_syntax(&self, input: &str, fields_pattern: &str) -> Result<()> {
+    ///
+    /// # Arguments
+    ///
+    /// * `input` - The DSL string.
+    /// * `patterns` - The patterns of the schema's vector fields.
+    fn check_unsupported_vector_syntax(input: &str, patterns: &VectorClausePatterns) -> Result<()> {
         // Removed vector marker: vector_field:~value (Issue #1495). The vector
         // clause pattern takes no `~` value, so without this check the clause
         // reaches the lexical parser and fails with an error that does not
         // name the marker. Most queries have no `:~`, so they skip the regex.
-        if input.contains(":~") {
-            let marker_pattern = format!(
-                r#"(?:^|{boundary})((?:{fields}):~(?:{quoted}|[^\s"]*))"#,
-                boundary = NON_FIELD_NAME_CHAR,
-                quoted = QUOTED_STRING,
-                fields = fields_pattern,
-            );
-            let marker_re = Regex::new(&marker_pattern).unwrap();
-            if let Some(caps) = marker_re.captures(input) {
-                return Err(removed_marker_error(caps.get(1).unwrap().as_str()));
-            }
+        if input.contains(":~")
+            && let Some(caps) = patterns.removed_marker().captures(input)
+        {
+            return Err(removed_marker_error(caps.get(1).unwrap().as_str()));
         }
 
         // Proximity/fuzzy: vector_field:value~[digits]
-        let tilde_pattern = format!(
-            r#"(?:^|{boundary})((?:{fields})(?::(?:{quoted}|[^\s"^~]+)(?:\^[\d]+(?:\.[\d]+)?)?))(~[\d]*)"#,
-            boundary = NON_FIELD_NAME_CHAR,
-            quoted = QUOTED_STRING,
-            fields = fields_pattern,
-        );
-        let tilde_re = Regex::new(&tilde_pattern).unwrap();
-        if let Some(caps) = tilde_re.captures(input) {
+        if let Some(caps) = patterns.proximity_or_fuzzy.captures(input) {
             let clause = caps.get(1).unwrap().as_str();
             let modifier = caps.get(2).unwrap().as_str();
             return Err(LaurusError::invalid_argument(format!(
@@ -502,13 +639,7 @@ impl UnifiedQueryParser {
         }
 
         // Range queries: vector_field:[...] or vector_field:{...}
-        let range_pattern = format!(
-            r#"(?:^|{boundary})({fields}):(\[|\{{)"#,
-            boundary = NON_FIELD_NAME_CHAR,
-            fields = fields_pattern,
-        );
-        let range_re = Regex::new(&range_pattern).unwrap();
-        if let Some(caps) = range_re.captures(input) {
+        if let Some(caps) = patterns.range.captures(input) {
             let field = caps.get(1).unwrap().as_str();
             let bracket = caps.get(2).unwrap().as_str();
             let kind = if bracket == "[" {
@@ -1529,5 +1660,87 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    // -- Tests for compiling the vector clause patterns once (Issue #1823) --
+
+    /// Issue #1823: building a parser for vector fields compiles the
+    /// clause, proximity-and-fuzzy and range patterns, which the tests below
+    /// count.
+    #[test]
+    fn building_a_parser_compiles_its_vector_clause_patterns() {
+        let before = test_hooks::compiled_on_this_thread();
+        let _parser = make_parser();
+        assert_eq!(
+            test_hooks::compiled_on_this_thread() - before,
+            3,
+            "the patterns a parser for vector fields compiles"
+        );
+    }
+
+    /// Issue #1823: with no vector field, neither building a parser nor
+    /// parsing compiles a pattern.
+    #[tokio::test]
+    async fn a_parser_without_vector_fields_compiles_no_pattern() {
+        let before = test_hooks::compiled_on_this_thread();
+        let analyzer = Arc::new(StandardAnalyzer::new().unwrap());
+        let lexical = LexicalQueryParser::new(analyzer).with_default_field("title");
+        let embedder: Arc<dyn Embedder> = Arc::new(MockEmbedder);
+        let vector = VectorQueryParser::new(embedder);
+        let parser = UnifiedQueryParser::new(lexical, vector, HashSet::new());
+        let request = parser.parse("title:hello content:cats").await.unwrap();
+        assert_lexical_only(&request);
+        assert_eq!(
+            test_hooks::compiled_on_this_thread() - before,
+            0,
+            "the patterns a parser without vector fields compiled"
+        );
+    }
+
+    /// Issue #1823: parsing an input without `:~` compiles none of the
+    /// patterns built from the vector field names, whether the query is
+    /// lexical, vector or hybrid.
+    #[tokio::test]
+    async fn parsing_compiles_no_vector_clause_pattern() {
+        let parser = make_parser();
+
+        let mut compiled = Vec::new();
+        for query in [
+            "title:hello",
+            "content:cats",
+            r#"title:hello content:"cute kitten"^0.8"#,
+            "+content:cats title:hello",
+        ] {
+            let before = test_hooks::compiled_on_this_thread();
+            parser.parse(query).await.unwrap();
+            compiled.push((query, test_hooks::compiled_on_this_thread() - before));
+        }
+        assert!(
+            compiled.iter().all(|(_, count)| *count == 0),
+            "the patterns each parse compiled: {compiled:?}"
+        );
+    }
+
+    /// Issue #1823: the removed marker's pattern is compiled by the first
+    /// input that holds `:~`, and not again, and the marker is still
+    /// rejected each time.
+    #[tokio::test]
+    async fn the_removed_marker_pattern_is_compiled_once() {
+        let parser = make_parser();
+
+        let mut compiled = Vec::new();
+        for query in [r#"content:~"cute kitten""#, "content:~kitten"] {
+            let before = test_hooks::compiled_on_this_thread();
+            let Err(err) = parser.parse(query).await else {
+                panic!("{query}: the removed marker must be rejected");
+            };
+            compiled.push(test_hooks::compiled_on_this_thread() - before);
+            assert!(err.to_string().contains("'~' marker"), "{query}: got {err}");
+        }
+        assert_eq!(
+            compiled,
+            vec![1, 0],
+            "the patterns the first and the second input with `:~` compiled"
+        );
     }
 }
