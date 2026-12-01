@@ -132,10 +132,10 @@ let doc = Document::builder()
 無効なQuery DSL構文は `Query` エラーを返します。
 
 ```rust
-use laurus::engine::query::UnifiedQueryParser;
+use laurus::LaurusError;
 
-let parser = UnifiedQueryParser::new();
-match parser.parse("title:\"unclosed phrase") {
+let parser = engine.unified_query_parser()?;
+match parser.parse("title:\"unclosed phrase").await {
     Ok(request) => { /* ... */ }
     Err(LaurusError::Query(msg)) => {
         // msgには解析失敗の詳細が含まれます

@@ -132,10 +132,10 @@ let doc = Document::builder()
 Invalid Query DSL syntax returns a `Query` error:
 
 ```rust
-use laurus::engine::query::UnifiedQueryParser;
+use laurus::LaurusError;
 
-let parser = UnifiedQueryParser::new();
-match parser.parse("title:\"unclosed phrase") {
+let parser = engine.unified_query_parser()?;
+match parser.parse("title:\"unclosed phrase").await {
     Ok(request) => { /* ... */ }
     Err(LaurusError::Query(msg)) => {
         // msg contains details about the parse failure

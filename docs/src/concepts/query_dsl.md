@@ -458,7 +458,7 @@ title:hello content:"cute kitten"^0.8
 ### How It Works
 
 1. **Split**: The parser checks each field name against the schema. Fields defined as vector fields (e.g., HNSW, Flat, IVF) are routed to the vector parser; all other fields are routed to the lexical parser. The whole field name must match: with a vector field `content`, `subcontent:x` or `my.content:x` stays a lexical clause (Issue #1373).
-2. **Delegate**: Vector portion goes to `VectorQueryParser`, remainder goes to lexical `QueryParser`.
+2. **Delegate**: Vector portion goes to `VectorQueryParser`, remainder goes to `LexicalQueryParser`.
 3. **Fuse**: If both lexical and vector results exist, they are combined using a fusion algorithm.
 
 ### Disambiguation
@@ -526,10 +526,10 @@ category:animal content:python
 ```rust
 use std::sync::Arc;
 use laurus::analysis::analyzer::standard::StandardAnalyzer;
-use laurus::lexical::query::QueryParser;
+use laurus::lexical::LexicalQueryParser;
 
 let analyzer = Arc::new(StandardAnalyzer::new()?);
-let parser = QueryParser::new(analyzer)
+let parser = LexicalQueryParser::new(analyzer)
     .with_default_field("title");
 
 let query = parser.parse("title:hello AND body:world")?;
@@ -550,9 +550,8 @@ let request = parser.parse(r#"content:"cute kitten"^0.8"#).await?;
 ### Hybrid Search with Unified DSL
 
 ```rust
-use laurus::engine::query::UnifiedQueryParser;
-
-let unified = UnifiedQueryParser::new(lexical_parser, vector_parser);
+// The engine builds the parser for its schema.
+let unified = engine.unified_query_parser()?;
 
 let request = unified.parse(
     r#"title:hello content:"cute kitten"^0.8"#
@@ -561,12 +560,22 @@ let request = unified.parse(
 // request.fusion_algorithm   -> Some(RRF)  — fusion algorithm
 ```
 
+Besides the vector fields, the engine's parser knows every field of the schema, so that a clause on an unknown field, such as the typo `titl:hello`, is an error, and it rejects a clause on a multi-vector field. Without an engine, build the parser from the two parsers above and the names of the schema's vector fields:
+
+```rust
+use std::collections::HashSet;
+use laurus::UnifiedQueryParser;
+
+let vector_fields = HashSet::from(["content".to_string()]);
+let unified = UnifiedQueryParser::new(lexical_parser, vector_parser, vector_fields);
+```
+
 ### Custom Fusion
 
 ```rust
-use laurus::engine::search::FusionAlgorithm;
+use laurus::FusionAlgorithm;
 
-let unified = UnifiedQueryParser::new(lexical_parser, vector_parser)
+let unified = engine.unified_query_parser()?
     .with_fusion(FusionAlgorithm::WeightedSum {
         lexical_weight: 0.3,
         vector_weight: 0.7,

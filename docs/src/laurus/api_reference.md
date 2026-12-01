@@ -225,7 +225,8 @@ The `weight` of each `QueryPayload` and `QueryVector` must be finite and at leas
 | :--- | :--- |
 | `LexicalQueryParser::new(analyzer)` | Parse lexical DSL queries |
 | `VectorQueryParser::new(embedder)` | Parse vector DSL queries |
-| `UnifiedQueryParser::new(lexical, vector)` | Parse hybrid DSL queries that mix lexical and vector clauses |
+| `UnifiedQueryParser::new(lexical, vector, vector_fields)` | Parse hybrid DSL queries that mix lexical and vector clauses; `vector_fields` is the set of the schema's vector field names |
+| `engine.unified_query_parser()?` | A `UnifiedQueryParser` for the engine's schema: its vector fields, its multi-vector fields, and all its field names, so that an unknown field is an error |
 
 ## Analyzers
 

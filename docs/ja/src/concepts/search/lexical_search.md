@@ -544,12 +544,12 @@ let request = SearchRequestBuilder::new()
 プログラマティックにクエリを構築する代わりに、テキストベースの Query DSL を使用できます。
 
 ```rust
-use laurus::lexical::QueryParser;
+use laurus::lexical::LexicalQueryParser;
 use laurus::analysis::analyzer::standard::StandardAnalyzer;
 use std::sync::Arc;
 
 let analyzer = Arc::new(StandardAnalyzer::default());
-let parser = QueryParser::new(analyzer).with_default_field("body");
+let parser = LexicalQueryParser::new(analyzer).with_default_field("body");
 
 // Simple term
 let query = parser.parse("rust")?;

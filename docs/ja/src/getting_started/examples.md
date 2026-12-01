@@ -26,7 +26,7 @@ cargo run --example quickstart
 
 ### lexical_search
 
-すべての Lexical クエリ型を示す包括的なサンプルです。Builder API と QueryParser DSL の両方を使用します。
+すべての Lexical クエリ型を示す包括的なサンプルです。Builder API と、`LexicalQueryParser` による Query DSL の両方を使用します。
 
 ```bash
 cargo run --example lexical_search
