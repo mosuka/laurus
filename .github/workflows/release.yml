@@ -518,7 +518,7 @@ jobs:
         run: cargo clippy -p laurus-wasm --target wasm32-unknown-unknown --tests -- -D warnings
 
       - name: Install wasm-pack
-        run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+        uses: ./.github/actions/install-wasm-pack
 
       - name: Run tests
         run: wasm-pack test --node laurus-wasm
@@ -884,7 +884,7 @@ jobs:
           shared-key: "stable-wasm32-unknown-unknown"
 
       - name: Install wasm-pack
-        run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+        uses: ./.github/actions/install-wasm-pack
 
       - name: Build with wasm-pack
         working-directory: laurus-wasm
@@ -1281,7 +1281,7 @@ jobs:
           toolchain: stable
 
       - name: Install wasm-pack
-        run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+        uses: ./.github/actions/install-wasm-pack
 
       - name: Build with wasm-pack
         working-directory: laurus-wasm

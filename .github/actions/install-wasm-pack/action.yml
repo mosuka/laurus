@@ -1,0 +1,35 @@
+name: Install wasm-pack
+description: |
+  Install wasm-pack with its official installer, retrying the download of
+  the installer on any error and the installer itself up to three times
+  (Issue #1829). The installer downloads the wasm-pack binary and does
+  not retry it, so a download that failed once, with HTTP 618 for
+  example, failed the job.
+
+runs:
+  using: composite
+  steps:
+    - name: Download and run the wasm-pack installer
+      shell: bash
+      env:
+        WASM_PACK_INSTALLER_URL: https://rustwasm.github.io/wasm-pack/installer/init.sh
+      run: |
+        set -euo pipefail
+
+        installer="${RUNNER_TEMP}/wasm-pack-init.sh"
+        attempts=3
+        for attempt in $(seq 1 "${attempts}"); do
+          if curl -sSfL --retry 3 --retry-delay 5 --retry-all-errors \
+              "${WASM_PACK_INSTALLER_URL}" -o "${installer}" \
+            && sh "${installer}"; then
+            break
+          fi
+          if [ "${attempt}" -eq "${attempts}" ]; then
+            echo "wasm-pack was not installed after ${attempts} attempts" >&2
+            exit 1
+          fi
+          echo "Installing wasm-pack failed (attempt ${attempt} of ${attempts}); retrying in 10 s" >&2
+          sleep 10
+        done
+
+        wasm-pack --version
