@@ -2292,6 +2292,193 @@ mod tests {
         assert!(failures.is_empty(), "{failures:#?}");
     }
 
+    /// Issue #1488: a field can be merged and purged while a reader of it
+    /// maps its segments, and the reader keeps reading them. A reader built
+    /// over a `FileStorage` with mmap (`Lazy` loading) keeps each segment's
+    /// input for its lifetime: Flat, HNSW and IVF read their int8 rows in
+    /// place, and a MultiVector segment reader keeps the whole file. The
+    /// merge of `optimize` then deletes the files of the segments it
+    /// replaced, and a purge, as a Destructive update runs it before the
+    /// field is added again, deletes every file of the field. On Windows
+    /// this relies on NTFS letting a mapped file be deleted.
+    #[test]
+    fn a_field_whose_readers_map_its_segments_can_be_merged_and_purged() {
+        use crate::storage::file::{FileStorage, FileStorageConfig};
+        use crate::vector::index::config::{
+            FlatIndexConfig, HnswIndexConfig, IvfIndexConfig, MultiVectorIndexConfig,
+        };
+
+        let kinds = [
+            (
+                "flat",
+                VectorIndexTypeConfig::Flat(FlatIndexConfig {
+                    dimension: 2,
+                    ..Default::default()
+                }),
+            ),
+            (
+                "hnsw",
+                VectorIndexTypeConfig::HNSW(HnswIndexConfig {
+                    dimension: 2,
+                    ..Default::default()
+                }),
+            ),
+            (
+                "ivf",
+                VectorIndexTypeConfig::IVF(IvfIndexConfig {
+                    dimension: 2,
+                    n_clusters: 1,
+                    n_probe: 1,
+                    ..Default::default()
+                }),
+            ),
+            (
+                "tokens",
+                VectorIndexTypeConfig::MultiVector(MultiVectorIndexConfig {
+                    dimension: 2,
+                    ..Default::default()
+                }),
+            ),
+        ];
+        let embedder = MultiVectorIndexConfig::default().embedder;
+        let mut failures = Vec::new();
+        for (name, config) in kinds {
+            let dir = tempfile::TempDir::new().unwrap();
+            let mut storage_config = FileStorageConfig::new(dir.path());
+            storage_config.use_mmap = true;
+            let storage: Arc<dyn Storage> =
+                Arc::new(FileStorage::new(dir.path(), storage_config).unwrap());
+            assert_eq!(
+                storage.loading_mode(),
+                crate::storage::LoadingMode::Lazy,
+                "the readers must map their segments"
+            );
+            let configs = BTreeMap::from([(name.to_string(), config.clone())]);
+            let index =
+                MultiFieldVectorIndex::open_or_create(storage.clone(), &configs, embedder.clone())
+                    .unwrap();
+            for docs in [1..=3u64, 4..=6] {
+                let mut writer = index.writer().unwrap();
+                for doc_id in docs {
+                    let x = doc_id as f32;
+                    let vectors = if name == "tokens" {
+                        vec![v(x), Vector::new(vec![0.0, x])]
+                    } else {
+                        vec![Vector::new(vec![x, 1.0])]
+                    };
+                    writer
+                        .add_document_vectors(doc_id, vec![(name.to_string(), vectors)])
+                        .unwrap();
+                }
+                writer.commit().unwrap();
+            }
+            let sources = segment_ids(&storage, name);
+            if sources.len() != 2 {
+                failures.push(format!("{name}: two commits made the segments {sources:?}"));
+                continue;
+            }
+
+            // Reads every document through `reader`, or a snapshot taken
+            // now for a MultiVector field.
+            let kept_reader = index.reader().unwrap();
+            let kept_snapshot = index.multi_vector_snapshot(name).unwrap();
+            let kept_reads = |doc_id| -> Result<bool> {
+                match &kept_snapshot {
+                    Some(snapshot) => Ok(snapshot.vectors(doc_id)?.is_some()),
+                    None => Ok(kept_reader.get_vector(doc_id, name)?.is_some()),
+                }
+            };
+            let new_reads = |doc_id| -> Result<bool> {
+                if name == "tokens" {
+                    let snapshot = index
+                        .multi_vector_snapshot(name)?
+                        .ok_or_else(|| LaurusError::internal("no multi-vector snapshot"))?;
+                    Ok(snapshot.vectors(doc_id)?.is_some())
+                } else {
+                    Ok(index.reader()?.get_vector(doc_id, name)?.is_some())
+                }
+            };
+            /// Record in `failures` each document of 1 to 6 that `reads`
+            /// does not find as `live` says.
+            fn check(
+                failures: &mut Vec<String>,
+                name: &str,
+                when: &str,
+                reads: &dyn Fn(u64) -> Result<bool>,
+                live: bool,
+            ) {
+                for doc_id in 1..=6u64 {
+                    match reads(doc_id) {
+                        Ok(found) if found == live => {}
+                        other => failures.push(format!(
+                            "{name}, {when}: doc {doc_id} is found: {other:?}, expected: {live}"
+                        )),
+                    }
+                }
+            }
+            check(
+                &mut failures,
+                name,
+                "the kept reader before the merge",
+                &kept_reads,
+                true,
+            );
+
+            if let Err(e) = index.optimize() {
+                failures.push(format!("{name}: the merge failed: {e}"));
+                continue;
+            }
+            let merged = segment_ids(&storage, name);
+            if merged.len() != 1 || !merged.is_disjoint(&sources) {
+                failures.push(format!(
+                    "{name}: after the merge the segments are {merged:?}, from {sources:?}"
+                ));
+            }
+            check(
+                &mut failures,
+                name,
+                "the kept reader after the merge",
+                &kept_reads,
+                true,
+            );
+            check(
+                &mut failures,
+                name,
+                "a new reader after the merge",
+                &new_reads,
+                true,
+            );
+
+            if let Err(e) = index.remove_field(name, true) {
+                failures.push(format!("{name}: the purge failed: {e}"));
+                continue;
+            }
+            if let Err(e) = index.add_field(name, config.clone()) {
+                failures.push(format!("{name}: the re-add failed: {e}"));
+                continue;
+            }
+            let left = segment_ids(&storage, name);
+            if !left.is_empty() {
+                failures.push(format!("{name}: the purge left the files of {left:?}"));
+            }
+            check(
+                &mut failures,
+                name,
+                "the kept reader after the purge",
+                &kept_reads,
+                true,
+            );
+            check(
+                &mut failures,
+                name,
+                "the field added again",
+                &new_reads,
+                false,
+            );
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
     /// The ids of the segments that have files in field `name`'s directory.
     fn segment_ids(storage: &Arc<dyn Storage>, name: &str) -> BTreeSet<String> {
         PrefixedStorage::new(name.to_string(), storage.clone())
