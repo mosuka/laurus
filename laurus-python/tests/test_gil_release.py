@@ -111,8 +111,11 @@ def test_search_starts_before_a_concurrent_search_batch_finishes():
     idx.put_documents(_big_docs())
     idx.commit()
 
+    # 2,000 queries: since a search no longer compiles a regex (Issue #1819),
+    # 200 took about 0.06 s, barely above min_slow_duration, and 0.04 s in
+    # the Ruby binding's copy of this test.
     times = _run_concurrently(
-        slow=lambda: idx.search_batch(["title:document"] * 200, limit=10),
+        slow=lambda: idx.search_batch(["title:document"] * 2_000, limit=10),
         quick=lambda: idx.search("title:hello", limit=5),
     )
     _assert_quick_call_was_not_blocked_by(times, "search_batch()", "search()")

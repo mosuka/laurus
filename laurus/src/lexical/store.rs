@@ -3044,4 +3044,170 @@ mod tests {
             );
         }
     }
+
+    /// A store whose analyzer is a `PerFieldAnalyzer` over a
+    /// `StandardAnalyzer`, as the engine builds it, with `title` declared
+    /// and one document committed. Every analyzer it uses is built here, so
+    /// the operations the tests below count build none (Issue #1819).
+    fn store_with_a_committed_title() -> LexicalStore {
+        use crate::analysis::analyzer::per_field::PerFieldAnalyzer;
+        use crate::analysis::analyzer::standard::StandardAnalyzer;
+        use crate::lexical::core::field::{FieldOption, TextOption};
+
+        let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let config = LexicalIndexConfig::builder()
+            .analyzer(Arc::new(PerFieldAnalyzer::new(Arc::new(
+                StandardAnalyzer::new().unwrap(),
+            ))))
+            .add_field("title", FieldOption::Text(TextOption::default()))
+            .build();
+        let store = LexicalStore::new(storage, config).unwrap();
+        store
+            .upsert_document(1, Document::builder().add_text("title", "Rust").build())
+            .unwrap();
+        store.commit().unwrap();
+        store
+    }
+
+    /// What `operation` returns, and the regexes a `RegexTokenizer` compiled
+    /// on this thread while it ran (Issue #1819).
+    fn regexes_compiled_by<T>(operation: impl FnOnce() -> T) -> (T, usize) {
+        use crate::analysis::tokenizer::regex::test_hooks::compiled_on_this_thread;
+
+        let before = compiled_on_this_thread();
+        let result = operation();
+        (result, compiled_on_this_thread() - before)
+    }
+
+    /// Issue #1819: the count the tests below rely on sees a regex compiled.
+    #[test]
+    fn the_regex_count_sees_a_standard_analyzer_built() {
+        use crate::analysis::analyzer::standard::StandardAnalyzer;
+
+        let (analyzer, compiled) = regexes_compiled_by(StandardAnalyzer::new);
+        analyzer.unwrap();
+        assert_eq!(compiled, 1, "a StandardAnalyzer compiles its pattern once");
+    }
+
+    /// Issue #1819: building the index's reader, which the first search
+    /// after each commit does, builds no analyzer of its own.
+    #[test]
+    fn building_the_index_reader_compiles_no_regex() {
+        let store = store_with_a_committed_title();
+
+        let (reader, compiled) = regexes_compiled_by(|| store.index.reader());
+        reader.unwrap();
+        assert_eq!(compiled, 0, "building the reader compiled a regex");
+    }
+
+    /// Issue #1819: the first put after a commit builds a writer, which
+    /// builds no analyzer of its own.
+    #[test]
+    fn the_first_put_after_a_commit_compiles_no_regex() {
+        let store = store_with_a_committed_title();
+        assert!(
+            store.writer_cache.lock().is_none(),
+            "the commit leaves no writer"
+        );
+
+        let doc = Document::builder().add_text("title", "Go").build();
+        let (put, compiled) = regexes_compiled_by(|| store.upsert_document(2, doc));
+        put.unwrap();
+        assert!(
+            store.writer_cache.lock().is_some(),
+            "the put built a writer"
+        );
+        assert_eq!(compiled, 0, "building the writer compiled a regex");
+    }
+
+    /// Issue #1819: the analyzer and the query parser, which every DSL
+    /// search of the engine asks for, are the index's own.
+    #[test]
+    fn the_analyzer_and_the_query_parser_compile_no_regex() {
+        let store = store_with_a_committed_title();
+
+        let (analyzer, by_analyzer) = regexes_compiled_by(|| store.analyzer());
+        analyzer.unwrap();
+        let (parser, by_parser) = regexes_compiled_by(|| store.query_parser());
+        parser.unwrap();
+        assert_eq!(
+            (by_analyzer, by_parser),
+            (0, 0),
+            "the regexes `analyzer()` and `query_parser()` compiled"
+        );
+    }
+
+    /// Issue #1819: a DSL search, the first after a commit, builds its
+    /// reader and parses the query with no analyzer of its own.
+    #[test]
+    fn a_dsl_search_compiles_no_regex() {
+        let store = store_with_a_committed_title();
+        assert!(
+            !store.has_cached_searcher(),
+            "the search builds its searcher and reader"
+        );
+
+        let (results, compiled) =
+            regexes_compiled_by(|| store.search(LexicalSearchRequest::from_dsl("title:rust")));
+        let hits: Vec<u64> = results.unwrap().hits.iter().map(|hit| hit.doc_id).collect();
+        assert_eq!(hits, vec![1], "the search finds the document");
+        assert_eq!(compiled, 0, "the search compiled a regex");
+    }
+
+    /// Issue #1819: a merge's writer replays documents already analyzed and
+    /// builds no analyzer of its own.
+    #[test]
+    fn a_merge_compiles_no_regex() {
+        use crate::lexical::index::inverted::reader::InvertedIndexReader;
+
+        let segments = |store: &LexicalStore| {
+            let reader = store.index.reader().unwrap();
+            let reader = reader.as_any().downcast_ref::<InvertedIndexReader>();
+            reader.unwrap().segment_count()
+        };
+        let store = store_with_a_committed_title();
+        store
+            .upsert_document(2, Document::builder().add_text("title", "Go").build())
+            .unwrap();
+        store.commit().unwrap();
+        assert_eq!(segments(&store), 2, "two segments");
+
+        let (optimized, compiled) = regexes_compiled_by(|| store.optimize());
+        optimized.unwrap();
+        assert_eq!(segments(&store), 1, "the two segments were merged");
+        assert_eq!(compiled, 0, "the merge compiled a regex");
+    }
+
+    /// Issue #1819: a field rebuild analyzes with the analyzer it is given,
+    /// which keeps case, and builds no other.
+    #[test]
+    fn a_field_rebuild_compiles_no_regex() {
+        use crate::analysis::analyzer::simple::SimpleAnalyzer;
+        use crate::analysis::tokenizer::whitespace::WhitespaceTokenizer;
+        use crate::lexical::core::field::{FieldOption, TextOption};
+
+        let store = store_with_a_committed_title();
+        let analyzer: Arc<dyn Analyzer> =
+            Arc::new(SimpleAnalyzer::new(Arc::new(WhitespaceTokenizer::new())));
+
+        let (rebuilt, compiled) = regexes_compiled_by(|| {
+            store.rebuild_field(
+                "title",
+                FieldOption::Text(TextOption::default()),
+                Some(analyzer),
+            )
+        });
+        rebuilt.unwrap();
+        assert_eq!(compiled, 0, "the rebuild compiled a regex");
+        let hits = |query: &str| -> Vec<u64> {
+            let query = store.query_parser().unwrap().parse(query).unwrap();
+            let results = store.search(LexicalSearchRequest::new(query)).unwrap();
+            results.hits.iter().map(|hit| hit.doc_id).collect()
+        };
+        assert_eq!(
+            (hits("title:Rust"), hits("title:rust")),
+            (vec![1], vec![]),
+            "the rebuild rewrote `title` with the analyzer that keeps case"
+        );
+    }
 }

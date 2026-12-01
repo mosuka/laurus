@@ -104,7 +104,9 @@ class TestGvlRelease < Minitest::Test
 
     times = run_concurrently do |which|
       if which == :slow
-        idx.search_batch(["title:document"] * 200, limit: 10)
+        # 2,000 queries: since a search no longer compiles a regex
+        # (Issue #1819), 200 took about 0.04 s, below min_slow_duration.
+        idx.search_batch(["title:document"] * 2_000, limit: 10)
       else
         idx.search("title:hello", limit: 5)
       end

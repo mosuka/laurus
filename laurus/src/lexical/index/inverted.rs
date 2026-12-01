@@ -56,7 +56,7 @@ use self::reader::{InvertedIndexReader, InvertedIndexReaderConfig};
 use self::searcher::InvertedIndexSearcher;
 use self::segment::{Membership, SegmentInfo};
 use self::segment_reader_cache::delete_segment_files;
-use self::writer::{InvertedIndexWriter, InvertedIndexWriterConfig};
+use self::writer::{DEFAULT_SEGMENT_PREFIX, InvertedIndexWriter, InvertedIndexWriterConfig};
 
 /// Metadata about an inverted index.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -463,9 +463,12 @@ impl InvertedIndex {
     fn writer_config(&self) -> InvertedIndexWriterConfig {
         let fields = self.fields.read().clone();
 
-        // Every writer setting the index config carries must be set here:
-        // `..Default::default()` would otherwise mask it — the flush
-        // thresholds were silently ignored until Issue #1200.
+        // Every field is set here, with no `..Default::default()`: it would
+        // mask a writer setting the index config carries — the flush
+        // thresholds were silently ignored until Issue #1200 — and it
+        // builds a `StandardAnalyzer`, compiling its regex, only to drop it
+        // at each writer, such as the one the first put or delete after each
+        // commit builds (Issue #1819).
         InvertedIndexWriterConfig {
             analyzer: self.config.analyzer.clone(),
             shard_id: self.config.shard_id,
@@ -473,9 +476,12 @@ impl InvertedIndex {
             use_compound: self.config.use_compound,
             max_buffered_docs: self.config.max_buffered_docs,
             max_buffer_memory: self.config.max_buffer_memory,
+            segment_prefix: DEFAULT_SEGMENT_PREFIX.to_string(),
             store_term_positions: self.config.store_term_vectors,
             store_doc_values: self.config.store_doc_values,
-            ..Default::default()
+            // Set only when a merge or a field rebuild replays documents.
+            field_term_positions: HashMap::new(),
+            field_doc_values: HashMap::new(),
         }
     }
 
@@ -1216,16 +1222,18 @@ impl LexicalIndex for InvertedIndex {
     fn reader(&self) -> Result<Arc<dyn LexicalIndexReader>> {
         self.check_closed()?;
 
-        // Use analyzer from index config. The query/filter cache capacity
-        // (Issue #578) and the posting-cache settings (Issue #1200) must be
-        // set explicitly here: `InvertedIndexReaderConfig::default()` would
-        // otherwise mask the values configured on the index.
+        // Every field is set here, with no
+        // `..InvertedIndexReaderConfig::default()`: it would mask the values
+        // configured on the index — the query/filter cache capacity
+        // (Issue #578) and the posting-cache settings (Issue #1200) — and it
+        // builds a `StandardAnalyzer`, compiling its regex, only to drop it
+        // at each reader (Issue #1819). The index has no preload setting.
         let reader_config = InvertedIndexReaderConfig {
             analyzer: self.config.analyzer.clone(),
             query_filter_cache_capacity: self.config.query_filter_cache_capacity,
             enable_posting_cache: self.config.enable_posting_cache,
             max_cache_memory: self.config.max_cache_memory,
-            ..InvertedIndexReaderConfig::default()
+            preload_segments: false,
         };
 
         // The segments a commit left unchanged keep their readers, and with

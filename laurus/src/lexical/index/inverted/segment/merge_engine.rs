@@ -10,6 +10,7 @@ use ahash::{AHashMap, AHashSet};
 use roaring::RoaringTreemap;
 
 use crate::analysis::analyzer::analyzer::Analyzer;
+use crate::analysis::analyzer::standard::StandardAnalyzer;
 use crate::error::{LaurusError, Result};
 use crate::lexical::core::analyzed::{AnalyzedDocument, AnalyzedTerm, field_length_from_terms};
 use crate::lexical::core::field::FieldOption;
@@ -17,7 +18,7 @@ use crate::lexical::index::inverted::reader::SegmentReader;
 use crate::lexical::index::inverted::segment::SegmentInfo;
 use crate::lexical::index::inverted::segment::{ManagedSegmentInfo, MergeCandidate, MergeStrategy};
 use crate::lexical::index::inverted::writer::{
-    InvertedIndexWriter, InvertedIndexWriterConfig, analyze_field_value,
+    DEFAULT_SEGMENT_PREFIX, InvertedIndexWriter, InvertedIndexWriterConfig, analyze_field_value,
 };
 use crate::lexical::index::structures::aabb::AABB;
 use crate::lexical::index::structures::doc_id_set::read_doc_id_set;
@@ -66,10 +67,11 @@ pub struct MergeConfig {
 
     /// The index analyzer, handed to every source `SegmentReader` so the
     /// `.post`-less scan fallback the replay may take analyzes stored values
-    /// like the writer did (Issue #1196). `None` (the `Default`) leaves the
-    /// fallback on `StandardAnalyzer`. Not to be confused with the *target
-    /// field's* new analyzer that `rebuild_field_across_segments` takes as a
-    /// parameter.
+    /// like the writer did (Issue #1196), and set on every writer the
+    /// replay writes into (Issue #1819). `None` (the `Default`) leaves the
+    /// fallback on `StandardAnalyzer`, and builds one for each such writer.
+    /// Not to be confused with the *target field's* new analyzer that
+    /// `rebuild_field_across_segments` takes as a parameter.
     pub index_analyzer: Option<Arc<dyn Analyzer>>,
 
     /// Soft budget (bytes) for a single output segment's buffered memory
@@ -435,16 +437,11 @@ impl MergeEngine {
         // writer from the retiring one's config, so this pinned state
         // carries forward into the next output segment instead of being
         // re-detected from scratch.
-        let base_writer_config = InvertedIndexWriterConfig {
-            field_term_positions: HashMap::new(),
-            field_doc_values: self.config.field_doc_values.clone(),
-            store_doc_values: self.config.default_doc_values,
+        let base_writer_config = self.replay_writer_config(
             shard_id,
-            max_buffered_docs: usize::MAX,
-            max_buffer_memory: usize::MAX,
-            use_compound: self.config.use_compound,
-            ..Default::default()
-        };
+            HashMap::new(),
+            self.config.field_doc_values.clone(),
+        )?;
         // Deliberately `new`, not `with_shared_metadata` (#1023): this
         // writer exists only to replay documents into merged output
         // segments. With no metadata handle, its implicit Drop-commit
@@ -561,6 +558,51 @@ impl MergeEngine {
         }
 
         Ok(results)
+    }
+
+    /// The config of a writer that a merge or a field rebuild replays
+    /// analyzed documents into, writing segments of shard `shard_id` with
+    /// the given per-field overrides of the term positions and DocValues.
+    ///
+    /// Every field is set here, with no `..Default::default()`, which would
+    /// build a `StandardAnalyzer`, compiling its regex, at each merge only to
+    /// drop it (Issue #1819). The replay never uses the writer's analyzer:
+    /// the documents come analyzed (`upsert_analyzed_document`), and
+    /// `flush_buffered_to_segment` keeps no reader over what it writes. So
+    /// the writer takes the index's ([`MergeConfig::index_analyzer`]), which
+    /// costs nothing and keeps the analyzer the same everywhere
+    /// (Issue #1196). Only a bare `MergeConfig`, which has none, builds a
+    /// `StandardAnalyzer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if building that `StandardAnalyzer` fails.
+    fn replay_writer_config(
+        &self,
+        shard_id: u16,
+        field_term_positions: HashMap<String, bool>,
+        field_doc_values: HashMap<String, bool>,
+    ) -> Result<InvertedIndexWriterConfig> {
+        let analyzer: Arc<dyn Analyzer> = match &self.config.index_analyzer {
+            Some(analyzer) => Arc::clone(analyzer),
+            None => Arc::new(StandardAnalyzer::new()?),
+        };
+        Ok(InvertedIndexWriterConfig {
+            use_compound: self.config.use_compound,
+            // The replay flushes when it chooses to, never on these.
+            max_buffered_docs: usize::MAX,
+            max_buffer_memory: usize::MAX,
+            segment_prefix: DEFAULT_SEGMENT_PREFIX.to_string(),
+            // The fallback for a field the overrides and `fields` leave
+            // unresolved, as the writer's `Default` has it.
+            store_term_positions: true,
+            store_doc_values: self.config.default_doc_values,
+            analyzer,
+            shard_id,
+            fields: HashMap::new(),
+            field_term_positions,
+            field_doc_values,
+        })
     }
 
     /// Assemble one bucket's [`MergeResult`] from its flushed file paths and
@@ -794,16 +836,11 @@ impl MergeEngine {
             let min_doc_id = reconstructed.iter().map(|(id, _)| *id).min().unwrap_or(0);
             let max_doc_id = reconstructed.iter().map(|(id, _)| *id).max().unwrap_or(0);
 
-            let writer_config = InvertedIndexWriterConfig {
-                field_term_positions: positions_by_field.clone(),
-                field_doc_values: doc_values_by_field.clone(),
-                store_doc_values: self.config.default_doc_values,
-                shard_id: segment.segment_info.shard_id,
-                max_buffered_docs: usize::MAX,
-                max_buffer_memory: usize::MAX,
-                use_compound: self.config.use_compound,
-                ..Default::default()
-            };
+            let writer_config = self.replay_writer_config(
+                segment.segment_info.shard_id,
+                positions_by_field.clone(),
+                doc_values_by_field.clone(),
+            )?;
             // Deliberately `new`, not `with_shared_metadata` (#1023): see
             // `perform_merge`'s identical comment above.
             let mut writer = InvertedIndexWriter::new(self.storage.clone(), writer_config)?;
