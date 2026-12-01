@@ -13628,11 +13628,14 @@ mod tests {
         );
         engine.log.set_merge_policy(merging_policy());
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // How many readers have seen hits so far.
+        let saw_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
         let readers: Vec<_> = (0..2)
             .map(|_| {
                 let engine = Arc::clone(&engine);
                 let stop = Arc::clone(&stop);
+                let saw_hits = Arc::clone(&saw_hits);
                 tokio::spawn(async move {
                     let mut hits = 0;
                     while !stop.load(Ordering::Acquire) {
@@ -13640,6 +13643,9 @@ mod tests {
                         results.extend(vector_results(&engine, [1.0, 0.0, 0.0]).await);
                         for hit in &results {
                             assert!(hit.document.is_some(), "hit {} has no document", hit.id);
+                        }
+                        if hits == 0 && !results.is_empty() {
+                            saw_hits.fetch_add(1, Ordering::AcqRel);
                         }
                         hits += results.len();
                         tokio::task::yield_now().await;
@@ -13658,6 +13664,19 @@ mod tests {
                 engine.put_document(&id, doc).await.unwrap();
             }
         }
+        // The writes take a few tens of milliseconds, so under a loaded test
+        // run they can end before a reader has run, or before a commit has
+        // given it hits. Stop once every reader has seen hits, or once one
+        // has ended, whose panic the await below then reports.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while saw_hits.load(Ordering::Acquire) < readers.len()
+                && !readers.iter().any(|reader| reader.is_finished())
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("every reader saw hits within 30 seconds");
         stop.store(true, Ordering::Release);
         for reader in readers {
             assert!(reader.await.unwrap() > 0, "the reader saw hits");
