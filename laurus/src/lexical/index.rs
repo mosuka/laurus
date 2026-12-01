@@ -106,8 +106,11 @@ pub trait LexicalIndex: Send + Sync + std::fmt::Debug {
     /// Implementations may opportunistically merge segments to keep their
     /// number bounded (e.g. when it exceeds a configured threshold), without a
     /// manual [`optimize()`](Self::optimize). The default is a no-op; the
-    /// inverted index merges segments of similar size, smallest first, when
-    /// the count exceeds `max_segments` (Issue #1397), skipping any whose
+    /// inverted index merges segments of similar size when the count
+    /// exceeds `max_segments` (Issue #1397), a run of `merge_factor`
+    /// segments before a shorter one, until it has removed
+    /// `merge_factor - 1` segments or no run is left (Issue #1836), skipping
+    /// any whose
     /// combined estimated size would exceed `max_merged_segment_bytes`
     /// (Issue #1394). Must be cheap when no merge is needed.
     ///

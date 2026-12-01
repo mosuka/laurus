@@ -122,22 +122,28 @@ pub struct InvertedIndexConfig {
     /// Merge factor for segment merging.
     ///
     /// Controls how many segments are merged at once: one merge takes at
-    /// most this many segments, and one commit's auto-merge keeps merging
-    /// until it has removed `merge_factor - 1` segments, the count is back
-    /// at [`Self::max_segments`], or no segments of similar size are left to
-    /// merge. Higher values reduce the number of merge operations but create
-    /// larger temporary segments. Values below `2` act as `2`.
+    /// most this many segments, and a run of this many segments of similar
+    /// size is merged before a shorter one. Once a commit's auto-merge has
+    /// merged, it keeps merging until it has removed `merge_factor - 1`
+    /// segments or no segments of similar size are left to merge, even
+    /// when the count is back at or below [`Self::max_segments`] (Issue
+    /// #1836). So commits that publish one segment each merge about once
+    /// every `merge_factor - 1` commits. Higher values reduce the number of
+    /// merge operations but create larger temporary segments. Values below
+    /// `2` act as `2`.
     pub merge_factor: u32,
 
     /// Maximum number of segments before merging.
     ///
     /// When the number of segments exceeds this threshold, auto-merge runs
-    /// after the commit to consolidate them. It only merges segments of
-    /// similar size, at most 8 times apart (Issue #1397), so that a large
-    /// segment is not rewritten every time it absorbs a small one. The
-    /// count can therefore stay above this threshold while small segments
-    /// wait for partners of similar size: as long as each commit publishes
-    /// fewer than [`Self::merge_factor`] segments, it stays within
+    /// after the commit to consolidate them, and once started it can take
+    /// the count below the threshold (see [`Self::merge_factor`]). It only
+    /// merges segments of similar size, at most 8 times apart (Issue
+    /// #1397), so that a large segment is not rewritten every time it
+    /// absorbs a small one. The count can therefore stay above this
+    /// threshold while small segments wait for partners of similar size:
+    /// as long as each commit publishes fewer than [`Self::merge_factor`]
+    /// segments, it stays within
     /// `max(max_segments, 1 + log_8(index size / smallest segment))`.
     pub max_segments: u32,
 

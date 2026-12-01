@@ -13,7 +13,8 @@
 //! `max_merged_segment_bytes` (Issue #1394) limits which segments one
 //! auto-merge takes; its cap and convergence are pinned here as well, and so
 //! are the write amplification and segment-count bound of the size-similar
-//! selection (Issue #1397).
+//! selection (Issue #1397), and how often a stream of one-document commits
+//! merges (Issue #1836).
 
 mod common;
 
@@ -591,4 +592,63 @@ fn auto_merge_keeps_up_with_multi_segment_commits() {
 
     assert_eq!(store.stats().unwrap().doc_count, COMMITS * (FLUSH + 1));
     assert_eq!(hits(&store, "body", "b17d42w3"), 1);
+}
+
+/// Issue #1836: under a long stream of one-document commits, two commits
+/// that merge are at least `merge_factor - 1` commits apart, and the count
+/// stays within its bound after every commit. Auto-merge used to stop as
+/// soon as the count was back at `max_segments`, after removing a single
+/// segment: once the smallest segments could no longer fill a run, each
+/// commit merged its new segment into a growing one, commit after commit.
+#[test]
+fn one_document_commits_merge_at_most_once_every_merge_factor_minus_one_commits() {
+    const MAX_SEGMENTS: u32 = 20;
+    const MERGE_FACTOR: u32 = 10;
+    const COMMITS: u64 = 1_000;
+    let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+    let config = LexicalIndexConfig::builder()
+        .max_segments(MAX_SEGMENTS)
+        .merge_factor(MERGE_FACTOR)
+        .build();
+    let store = LexicalStore::new(storage.clone(), config).unwrap();
+
+    let mut smallest_seen = u64::MAX;
+    let mut previous_count = 0;
+    let mut merging_commits = Vec::new();
+    for commit in 1..=COMMITS {
+        store
+            .upsert_document(commit, doc(&format!("title{commit}")))
+            .unwrap();
+        store.commit().unwrap();
+
+        // The commit published one segment, so it merged if the count did
+        // not rise.
+        let count = segment_count(&storage);
+        if count <= previous_count {
+            merging_commits.push(commit);
+        }
+        previous_count = count;
+        assert_segment_count_bounded(
+            &storage,
+            MAX_SEGMENTS as usize,
+            &mut smallest_seen,
+            &format!("after commit {commit}"),
+        );
+    }
+
+    assert!(
+        merging_commits.len() > 10,
+        "sanity: only {} commits merged",
+        merging_commits.len()
+    );
+    for pair in merging_commits.windows(2) {
+        assert!(
+            pair[1] - pair[0] >= u64::from(MERGE_FACTOR - 1),
+            "commits {} and {} both merged",
+            pair[0],
+            pair[1]
+        );
+    }
+    assert_eq!(store.stats().unwrap().doc_count, COMMITS);
+    assert_eq!(hits(&store, "title", "title777"), 1);
 }
