@@ -242,6 +242,11 @@ name = "commit_latency_probe"
 [[example]]
 name = "document_store_growth_probe"
 
+# How long the commits after a large deletion take, while the document
+# store's merges rewrite the segments that became mostly dead (Issue #1820).
+[[example]]
+name = "document_store_deletion_probe"
+
 [[bench]]
 name = "distance_bench"
 harness = false

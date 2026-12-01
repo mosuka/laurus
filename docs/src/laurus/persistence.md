@@ -328,7 +328,14 @@ within a factor of 8 of each other, a run of any sizes once the store has more
 than 100 segments, the cheapest run first, and no merge writes a segment over
 5 GiB. One commit merges at most 1,000 segments, so a store that an older build
 left with 30,000 one-document segments is back within 100 segments in 34
-commits. A merge keeps every live document: each such document id returns the
+commits. A commit also takes no more merges once they have read 64 MiB of
+segment files, but those that bound the number of segments
+([#1820](https://github.com/mosuka/laurus/issues/1820)): its first merge always
+runs, so it reads at most that and its last merge's inputs, and the commits
+after it take over the rest. After a large deletion, when many segments are
+mostly dead at once, their rewrites thus spread over several commits. A commit
+with nothing to commit does nothing, so the rest waits for the next commit that
+has changes. A merge keeps every live document: each such document id returns the
 same document before and after it, including an id that more than one commit
 stored (a WAL replay stores a document again).
 

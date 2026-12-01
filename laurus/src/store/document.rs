@@ -8,7 +8,11 @@
 //! segments stays bounded as commits add them. A run of 10 segments merges
 //! when their file sizes are within a factor of 8, and a run of any sizes
 //! once there are more than 100 segments; the cheapest run goes first, and
-//! no merge writes a segment over 5 GiB.
+//! no merge writes a segment over 5 GiB. A commit takes no more merges once
+//! they have read 64 MiB of segment files, but those that bound the number
+//! of segments (Issue #1820): its first merge always runs, so it reads at
+//! most that and its last merge's inputs, and the commits after it take over
+//! the rest.
 //!
 //! The engine's commits also tell the merges which documents are deleted or
 //! replaced, and the merges drop them. A segment's size then counts only the
@@ -59,8 +63,17 @@ const MAX_MERGED_SEGMENT_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 
 /// How many segments one commit merges at most (Issue #1798). It lets a
 /// store left with thousands of segments by an older build catch up in tens
-/// of commits rather than thousands, and bounds what one commit does.
+/// of commits rather than thousands, and bounds how many segments one commit
+/// merges.
 const MAX_MERGE_INPUTS_PER_COMMIT: usize = 1000;
+
+/// How many bytes of segment files one commit's merges read before it takes
+/// no more merges, but those that bound the segment count (Issue #1820):
+/// 64 MiB. A merge reads its inputs whole, so after a large deletion, when
+/// many segments are mostly dead at once, the commit that rewrites them all
+/// takes about 1 ms per MB read (Linux, NVMe); the commits after it take
+/// over the rest. At 64 MiB, a commit's merges add about 70 to 100 ms.
+const MAX_MERGE_READ_BYTES_PER_COMMIT: u64 = 64 * 1024 * 1024;
 
 /// How far apart the file sizes of a run of segments may be for it to merge
 /// while the store is within [`MAX_SEGMENTS`]: the largest at most this many
@@ -87,6 +100,13 @@ const MERGE_TIER_RATIO: u64 = 8;
 /// that is mostly dead merges with smaller ones. A segment at least half of
 /// whose documents are dead can also be rewritten alone, as Lucene's
 /// `TieredMergePolicy` may merge a single segment to reclaim deletes.
+///
+/// A commit takes no more merges once they read
+/// [`max_read_bytes_per_commit`](Self::max_read_bytes_per_commit) bytes of
+/// segment files (Issue #1820), but those that bound the segment count, so
+/// that a large deletion spreads its rewrites over several commits. Its
+/// first merge always runs, so a commit reads at most that budget plus its
+/// last merge's inputs, besides the merges that bound the count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MergePolicy {
     /// How many adjacent segments one merge takes.
@@ -97,6 +117,9 @@ pub(crate) struct MergePolicy {
     pub(crate) max_merged_bytes: u64,
     /// How many segments one commit merges at most.
     pub(crate) max_inputs_per_commit: usize,
+    /// How many bytes of segment files one commit's merges read before it
+    /// takes no more, but those that bound the segment count.
+    pub(crate) max_read_bytes_per_commit: u64,
 }
 
 impl Default for MergePolicy {
@@ -106,6 +129,7 @@ impl Default for MergePolicy {
             max_segments: MAX_SEGMENTS,
             max_merged_bytes: MAX_MERGED_SEGMENT_BYTES,
             max_inputs_per_commit: MAX_MERGE_INPUTS_PER_COMMIT,
+            max_read_bytes_per_commit: MAX_MERGE_READ_BYTES_PER_COMMIT,
         }
     }
 }
@@ -118,21 +142,31 @@ impl MergePolicy {
     /// most `max_merged_bytes`, and, while the count is within
     /// `max_segments`, sizes within [`MERGE_TIER_RATIO`] of each other. A
     /// segment `alone` allows is also a run on its own, within
-    /// `max_merged_bytes`. Runs are taken cheapest first, the earliest on a
-    /// tie and a run of `merge_factor` before one of one segment, until
-    /// none qualifies or the next would take the commit past
-    /// `max_inputs_per_commit` segments. The count each run leaves is what
+    /// `max_merged_bytes`. Runs are taken cheapest first, until none
+    /// qualifies or the next would take the commit past
+    /// `max_inputs_per_commit` segments. On a tie, the run that reads fewer
+    /// bytes goes first, then a run of `merge_factor` before one of one
+    /// segment, then the earliest (Issue #1820): a window of segments whose
+    /// documents are all dead costs no more than each of them alone, but
+    /// reads all their files at once. The count each run leaves is what
     /// decides whether the next must be of similar sizes.
+    ///
+    /// Once the runs taken read `max_read_bytes_per_commit` bytes, only
+    /// runs of any sizes taken while the count is over `max_segments` are
+    /// still taken: they bound the count (Issue #1820).
     ///
     /// # Arguments
     ///
-    /// * `sizes` - The size of each segment, in list order.
+    /// * `sizes` - The size of each segment, in list order, as merges weigh
+    ///   it.
+    /// * `reads` - The bytes a merge reads of each segment: its file size.
     /// * `blocked` - For each segment, whether it must not be merged.
     /// * `failed` - Runs not to take again.
     /// * `alone` - For each segment, whether it may be rewritten alone.
     pub(crate) fn select(
         &self,
         sizes: &[u64],
+        reads: &[u64],
         blocked: &[bool],
         failed: &HashSet<Range<usize>>,
         alone: &[bool],
@@ -140,21 +174,36 @@ impl MergePolicy {
         let width = self.merge_factor.max(2);
         let n = sizes.len();
         let cap = u128::from(self.max_merged_bytes);
+        let budget = u128::from(self.max_read_bytes_per_commit);
         // u128, so that the sum of any run is exact.
-        let mut prefix = Vec::with_capacity(n + 1);
-        prefix.push(0u128);
-        for &size in sizes {
-            prefix.push(prefix[prefix.len() - 1] + u128::from(size));
-        }
+        let prefix_sums = |values: &[u64]| {
+            let mut prefix = Vec::with_capacity(values.len() + 1);
+            prefix.push(0u128);
+            for &value in values {
+                prefix.push(prefix[prefix.len() - 1] + u128::from(value));
+            }
+            prefix
+        };
+        let prefix = prefix_sums(sizes);
+        let read_prefix = prefix_sums(reads);
+        // A run's order key: its total size, the bytes it reads, and 0 for a
+        // run of `merge_factor` or 1 for one of one segment.
+        type Key = (u128, u128, u8);
         let mut taken = blocked.to_vec();
         let mut count = n;
         let mut inputs = 0;
+        let mut read = 0u128;
         let mut runs = Vec::new();
         loop {
             let any_sizes = count > self.max_segments;
-            // The cheapest run so far: its total size and its positions.
-            let mut best: Option<(u128, Range<usize>)> = None;
-            if inputs + width <= self.max_inputs_per_commit {
+            // Past the budget, only the runs that bound the count.
+            let spent = read >= budget;
+            // The cheapest run so far: its key and its positions.
+            let mut best: Option<(Key, Range<usize>)> = None;
+            let beats = |key: &Key, best: &Option<(Key, Range<usize>)>| {
+                best.as_ref().is_none_or(|(cheapest, _)| key < cheapest)
+            };
+            if inputs + width <= self.max_inputs_per_commit && (any_sizes || !spent) {
                 // How many segments up to `end` are free to take.
                 let mut free = 0;
                 for end in 0..n {
@@ -164,40 +213,39 @@ impl MergePolicy {
                     }
                     let start = end + 1 - width;
                     let total = prefix[end + 1] - prefix[start];
+                    let key = (total, read_prefix[end + 1] - read_prefix[start], 0);
                     if total > cap
-                        || best
-                            .as_ref()
-                            .is_some_and(|(cheapest, _)| *cheapest <= total)
+                        || !beats(&key, &best)
                         || (!any_sizes && !similar_sizes(&sizes[start..=end]))
                         || failed.contains(&(start..end + 1))
                     {
                         continue;
                     }
-                    best = Some((total, start..end + 1));
+                    best = Some((key, start..end + 1));
                 }
             }
-            if inputs < self.max_inputs_per_commit {
+            if inputs < self.max_inputs_per_commit && !spent {
                 for position in 0..n {
                     let total = u128::from(sizes[position]);
+                    let key = (total, u128::from(reads[position]), 1);
                     if !alone[position]
                         || taken[position]
                         || total > cap
-                        || best
-                            .as_ref()
-                            .is_some_and(|(cheapest, _)| *cheapest <= total)
+                        || !beats(&key, &best)
                         || failed.contains(&(position..position + 1))
                     {
                         continue;
                     }
-                    best = Some((total, position..position + 1));
+                    best = Some((key, position..position + 1));
                 }
             }
-            let Some((_, run)) = best else {
+            let Some(((_, run_read, _), run)) = best else {
                 break;
             };
             taken[run.clone()].fill(true);
             count -= run.len() - 1;
             inputs += run.len();
+            read += run_read;
             runs.push(run);
         }
         runs.sort_by_key(|run| run.start);
@@ -1071,6 +1119,8 @@ impl MergeSnapshot {
             found.is_some()
         });
         let mut sizes = Vec::with_capacity(segments.len());
+        // What a merge reads of each segment: its whole file (Issue #1820).
+        let mut reads = Vec::with_capacity(segments.len());
         let mut alone = vec![false; segments.len()];
         for (position, segment) in segments.iter().enumerate() {
             let size = match state.sizes.get(&segment.id) {
@@ -1082,6 +1132,7 @@ impl MergeSnapshot {
                     Err(_) => u64::MAX,
                 },
             };
+            reads.push(size);
             let count = segment.doc_count as u64;
             match drop {
                 Some(rule) if count > 0 => {
@@ -1100,7 +1151,9 @@ impl MergeSnapshot {
             .map(|segment| state.unmergeable.contains(&segment.id))
             .collect();
 
-        let runs = self.policy.select(&sizes, &blocked, &failed, &alone);
+        let runs = self
+            .policy
+            .select(&sizes, &reads, &blocked, &failed, &alone);
         if runs.is_empty() {
             return Vec::new();
         }
@@ -2682,11 +2735,14 @@ mod tests {
             max_segments: 100,
             max_merged_bytes: u64::MAX,
             max_inputs_per_commit: 1000,
+            max_read_bytes_per_commit: u64::MAX,
         }
     }
 
+    /// The runs `policy` selects of segments whose files have their sizes.
     fn select(policy: &MergePolicy, sizes: &[u64]) -> Vec<Range<usize>> {
         policy.select(
+            sizes,
             sizes,
             &vec![false; sizes.len()],
             &HashSet::new(),
@@ -2773,6 +2829,7 @@ mod tests {
             max_segments: 0,
             max_merged_bytes: 1000,
             max_inputs_per_commit: 1000,
+            max_read_bytes_per_commit: u64::MAX,
         };
         assert!(select(&policy, &[600, 600]).is_empty());
         assert_eq!(spans(select(&policy, &[600, 400])), [(0, 2)]);
@@ -2784,37 +2841,43 @@ mod tests {
         let sizes = [10; 5];
         let blocked = [false, true, false, false, false];
         assert_eq!(
-            spans(policy.select(&sizes, &blocked, &HashSet::new(), &[false; 5])),
+            spans(policy.select(&sizes, &sizes, &blocked, &HashSet::new(), &[false; 5])),
             [(2, 5)]
         );
         let failed: HashSet<Range<usize>> = std::iter::once(0..3).collect();
         assert_eq!(
-            spans(policy.select(&sizes, &[false; 5], &failed, &[false; 5])),
+            spans(policy.select(&sizes, &sizes, &[false; 5], &failed, &[false; 5])),
             [(1, 4)]
         );
     }
 
     /// A store left with 30,000 one-document segments by an older build
-    /// catches up 1,000 segments at a time.
+    /// catches up 1,000 segments at a time, whatever the read budget: those
+    /// merges bound the segment count (Issue #1820).
     #[test]
     fn one_commit_merges_at_most_max_inputs_per_commit_segments() {
-        let policy = MergePolicy::default();
-        let runs = select(&policy, &vec![150; 30_000]);
-        assert_eq!(runs.len(), 100);
-        assert!(runs.windows(2).all(|pair| pair[0].end <= pair[1].start));
+        for budget in [MAX_MERGE_READ_BYTES_PER_COMMIT, 1] {
+            let policy = MergePolicy {
+                max_read_bytes_per_commit: budget,
+                ..MergePolicy::default()
+            };
+            let runs = select(&policy, &vec![150; 30_000]);
+            assert_eq!(runs.len(), 100, "budget {budget}");
+            assert!(runs.windows(2).all(|pair| pair[0].end <= pair[1].start));
 
-        // Each commit removes 900 segments and adds one.
-        let mut sizes = vec![150u64; 30_000];
-        let mut commits = 0;
-        while sizes.len() > MAX_SEGMENTS {
-            for run in select(&policy, &sizes).into_iter().rev() {
-                let total = sizes[run.clone()].iter().sum();
-                sizes.splice(run, [total]);
+            // Each commit removes 900 segments and adds one.
+            let mut sizes = vec![150u64; 30_000];
+            let mut commits = 0;
+            while sizes.len() > MAX_SEGMENTS && commits < 100 {
+                for run in select(&policy, &sizes).into_iter().rev() {
+                    let total = sizes[run.clone()].iter().sum();
+                    sizes.splice(run, [total]);
+                }
+                sizes.push(150);
+                commits += 1;
             }
-            sizes.push(150);
-            commits += 1;
+            assert_eq!(commits, 34, "budget {budget}");
         }
-        assert_eq!(commits, 34);
     }
 
     /// With one segment of the same size per commit, segments merge in
@@ -3485,11 +3548,14 @@ mod tests {
         let mut store = three_segments(storage.clone());
         store.commit_with(Some(&dropping(&[1, 2, 3], 3))).unwrap();
 
+        // Each segment is rewritten alone, which reads less than the run of
+        // three and costs as much (Issue #1820); of the three empty
+        // results, the one ending highest stays.
         assert_eq!(store.segments().len(), 1);
         let empty = &store.segments()[0];
         assert_eq!(
             (empty.doc_count, empty.start_doc_id, empty.end_doc_id),
-            (0, 1, 3)
+            (0, 3, 3)
         );
         assert!(read_titles(&store, 4).is_empty());
 
@@ -3613,22 +3679,25 @@ mod tests {
     }
 
     /// A segment `alone` allows is a run of its own, and a full run of the
-    /// same cost goes first.
+    /// same cost and reads goes first.
     #[test]
     fn a_segment_alone_allows_is_a_run_of_its_own() {
         let policy = policy_of_three();
         let none = HashSet::new();
+        let sizes = [10, 1, 10];
         assert_eq!(
-            spans(policy.select(&[10, 1, 10], &[false; 3], &none, &[false, true, false])),
+            spans(policy.select(&sizes, &sizes, &[false; 3], &none, &[false, true, false])),
             [(1, 2)]
         );
+        let sizes = [0, 0, 1];
         assert_eq!(
-            spans(policy.select(&[0, 0, 1], &[false; 3], &none, &[false, false, true])),
+            spans(policy.select(&sizes, &sizes, &[false; 3], &none, &[false, false, true])),
             [(0, 3)],
-            "the run of three costs as much as the segment alone does"
+            "the run of three costs and reads as much as the segment alone does"
         );
+        let sizes = [1, 1];
         assert_eq!(
-            spans(policy.select(&[1, 1], &[true, false], &none, &[true, true])),
+            spans(policy.select(&sizes, &sizes, &[true, false], &none, &[true, true])),
             [(1, 2)],
             "a blocked segment is not rewritten alone"
         );
@@ -3636,11 +3705,170 @@ mod tests {
             max_inputs_per_commit: 2,
             ..policy
         };
+        let sizes = [1, 2, 3];
         assert_eq!(
-            spans(capped.select(&[1, 2, 3], &[false; 3], &none, &[true; 3])),
+            spans(capped.select(&sizes, &sizes, &[false; 3], &none, &[true; 3])),
             [(0, 1), (1, 2)],
             "runs of one count against the inputs per commit"
         );
+    }
+
+    // ── The read budget (Issue #1820) ───────────────────────────────────
+
+    /// `policy_of_three` with a read budget of `bytes`.
+    fn budget_of(bytes: u64) -> MergePolicy {
+        MergePolicy {
+            max_read_bytes_per_commit: bytes,
+            ..policy_of_three()
+        }
+    }
+
+    /// The runs `policy` selects of segments weighed at `sizes`, reading
+    /// `reads`, which `alone` lets be rewritten alone.
+    fn select_reading(
+        policy: &MergePolicy,
+        sizes: &[u64],
+        reads: &[u64],
+        alone: &[bool],
+    ) -> Vec<(usize, usize)> {
+        spans(policy.select(
+            sizes,
+            reads,
+            &vec![false; sizes.len()],
+            &HashSet::new(),
+            alone,
+        ))
+    }
+
+    /// A commit takes no more merges once they have read the budget.
+    #[test]
+    fn a_commit_takes_no_more_merges_once_they_read_the_budget() {
+        // Five segments that may be rewritten alone, each reading 10 bytes.
+        assert_eq!(
+            select_reading(&budget_of(25), &[1; 5], &[10; 5], &[true; 5]),
+            [(0, 1), (1, 2), (2, 3)]
+        );
+        assert_eq!(
+            select_reading(&budget_of(u64::MAX), &[1; 5], &[10; 5], &[true; 5]).len(),
+            5
+        );
+    }
+
+    /// A commit's first merge runs even when it reads more than the budget.
+    #[test]
+    fn a_commit_s_first_merge_runs_past_the_budget() {
+        assert_eq!(
+            select_reading(&budget_of(10), &[1, 1], &[100, 100], &[true, true]),
+            [(0, 1)]
+        );
+    }
+
+    /// Until the budget is reached, a merge reading more than what is left
+    /// of it still runs, so cheaper merges cannot keep it out alone.
+    #[test]
+    fn a_merge_reading_past_what_is_left_of_the_budget_still_runs() {
+        assert_eq!(
+            select_reading(&budget_of(50), &[1, 5], &[1, 100], &[true, true]),
+            [(0, 1), (1, 2)]
+        );
+    }
+
+    /// Merges of segments of any sizes, which bound the segment count, run
+    /// whatever the budget.
+    #[test]
+    fn merges_that_bound_the_segment_count_ignore_the_budget() {
+        let policy = MergePolicy {
+            max_segments: 10,
+            ..budget_of(1)
+        };
+        // Each run of three leaves two fewer segments: five bring 20 to 10.
+        assert_eq!(
+            select_reading(&policy, &[1; 20], &[100; 20], &[false; 20]).len(),
+            5
+        );
+    }
+
+    /// On a tie, the run that reads less goes first, so a run of segments
+    /// whose documents are all dead does not read all their files at once.
+    #[test]
+    fn on_a_tie_the_run_that_reads_less_goes_first() {
+        assert_eq!(
+            select_reading(&budget_of(u64::MAX), &[0; 3], &[100; 3], &[true; 3]),
+            [(0, 1), (1, 2), (2, 3)]
+        );
+    }
+
+    /// After a large deletion, the commits rewrite the dead segments a
+    /// budget at a time, each reading at most the budget and one segment,
+    /// and the store ends with the live documents alone.
+    #[test]
+    fn a_large_deletion_is_reclaimed_over_several_commits_within_the_budget() {
+        for live_every in [Some(10u64), None] {
+            let storage = memory_storage();
+            let mut store = UnifiedDocumentStore::new(storage.clone());
+            // Nine segments of ten documents, which no commit merges yet.
+            store.set_merge_policy(MergePolicy {
+                max_inputs_per_commit: 0,
+                ..policy_of_three()
+            });
+            for segment in 0..9u64 {
+                for k in 1..=10 {
+                    let doc_id = segment * 10 + k;
+                    let title = long(&format!("t{doc_id}"));
+                    store.put_document_with_id(doc_id, doc(&format!("e{doc_id}"), &title));
+                }
+                store.commit().unwrap();
+            }
+            assert_eq!(store.segments().len(), 9);
+            let segment_bytes = storage.file_size(&store.segments()[0].file_name()).unwrap();
+            let budget = segment_bytes * 5 / 2;
+            store.set_merge_policy(budget_of(budget));
+            let dead: Vec<u64> = (1..=90)
+                .filter(|doc_id| live_every.is_none_or(|every| doc_id % every != 0))
+                .collect();
+            let rule = dropping(&dead, 90);
+
+            let mut reads = Vec::new();
+            for _ in 0..20 {
+                let before: HashMap<u32, u64> = store
+                    .segments()
+                    .iter()
+                    .map(|segment| {
+                        let size = storage.file_size(&segment.file_name()).unwrap();
+                        (segment.id, size)
+                    })
+                    .collect();
+                store.commit_with(Some(&rule)).unwrap();
+                let listed: HashSet<u32> = store.segments().iter().map(|s| s.id).collect();
+                let read: u64 = before
+                    .iter()
+                    .filter(|(id, _)| !listed.contains(id))
+                    .map(|(_, size)| size)
+                    .sum();
+                if read == 0 {
+                    break;
+                }
+                reads.push(read);
+            }
+            let case = format!("live every {live_every:?}: reads {reads:?}, budget {budget}");
+            assert!(reads.len() >= 3, "{case}");
+            assert!(
+                reads.iter().all(|&read| read <= budget + segment_bytes),
+                "{case}"
+            );
+            assert!(reads.iter().sum::<u64>() >= 9 * segment_bytes, "{case}");
+
+            let live: BTreeMap<u64, String> = (1..=90)
+                .filter(|doc_id| !dead.contains(doc_id))
+                .map(|doc_id| (doc_id, long(&format!("t{doc_id}"))))
+                .collect();
+            let stored: usize = store.segments().iter().map(|s| s.doc_count).sum();
+            assert_eq!(stored, live.len(), "{case}");
+            assert_eq!(read_titles(&store, 91), live, "{case}");
+            let reopened = UnifiedDocumentStore::open(storage).unwrap();
+            assert_eq!(read_titles(&reopened, 91), live, "{case}");
+            assert_eq!(reopened.next_doc_id(), 91, "{case}");
+        }
     }
 
     /// A long title, so that the size of a segment's file is about its
