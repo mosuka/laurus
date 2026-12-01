@@ -42,7 +42,7 @@ jobs:
           targets: wasm32-unknown-unknown
 
       - name: Install wasm-pack
-        run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+        uses: ./.github/actions/install-wasm-pack
 
       - name: Build mdBook (English)
         run: mdbook build docs
@@ -91,7 +91,7 @@ jobs:
       - name: Download UniDic dictionary
         run: |
           mkdir -p docs/book/demo/dict
-          curl -fsSL -o docs/book/demo/dict/lindera-unidic.zip \
+          curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors -o docs/book/demo/dict/lindera-unidic.zip \
             "https://github.com/lindera/lindera/releases/download/v${{ steps.lindera_version.outputs.version }}/lindera-unidic-${{ steps.lindera_version.outputs.version }}.zip"
           ls -la docs/book/demo/dict/
 
