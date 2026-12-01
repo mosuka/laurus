@@ -510,7 +510,9 @@ impl MultiVectorIndex {
     /// Returns [`LaurusError::invalid_config`] when `name` collides with the
     /// generated segment-id namespace or the dimension / distance cannot
     /// describe a multi-vector field, an error when the segment manifest
-    /// fails to load, and [`LaurusError::InvalidArgument`] when the segments
+    /// fails to load or there is none but there are segment files, which a
+    /// lost manifest leaves (Issue #1816), and
+    /// [`LaurusError::InvalidArgument`] when the segments
     /// were written with another dimension or distance, or as another index
     /// kind (Issue #1547).
     pub fn open_or_create(
@@ -911,7 +913,13 @@ impl MultiVectorWriter {
 
     /// Write the buffered documents as this writer's segment file, encoded
     /// with `codec`.
+    ///
+    /// The index's first segment file is written only once a manifest is on
+    /// storage (Issue #1816), so a crash before its registration leaves a
+    /// manifest, under which the next open sweeps the file, rather than a
+    /// segment file without one, which the open refuses as a lost manifest.
     fn write_with(&self, codec: &OwnedCodec) -> Result<()> {
+        self.shared.core.manager().publish_if_absent()?;
         let docs: Vec<&Vec<Vector>> = self.buffer.values().collect();
         let entries: Vec<DocEntry> = self
             .buffer

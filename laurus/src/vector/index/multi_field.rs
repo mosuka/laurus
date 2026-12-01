@@ -84,6 +84,7 @@ use crate::vector::core::vector::Vector;
 use crate::vector::index::config::VectorIndexTypeConfig;
 use crate::vector::index::factory::VectorIndexFactory;
 use crate::vector::index::multivector::MultiVectorSnapshot;
+use crate::vector::index::segment::manager::{MANIFEST_FILE, SegmentManager};
 use crate::vector::index::{VectorIndex, VectorIndexStats};
 use crate::vector::reader::{
     SimpleVectorIterator, ValidationReport, VectorIndexMetadata, VectorIndexReader, VectorIterator,
@@ -111,7 +112,9 @@ pub(crate) const SUB_INDEX_NAME: &str = "index";
 ///
 /// The factory sees only the field's directory, so an
 /// [`LaurusError::InvalidArgument`] it returns, such as a config the field's
-/// segments were not written with (Issue #1547), is given the field name.
+/// segments were not written with (Issue #1547), is given the field name,
+/// and so is an [`LaurusError::Index`], such as segment files whose manifest
+/// was lost (Issue #1816).
 fn open_field_index(
     storage: Arc<dyn Storage>,
     name: &str,
@@ -121,6 +124,11 @@ fn open_field_index(
         |e| match e {
             LaurusError::InvalidArgument(reason) => {
                 LaurusError::invalid_argument(format!("vector field '{name}': {reason}"))
+            }
+            // Such as a field whose manifest was lost (Issue #1816), whose
+            // recovery is in the field's directory.
+            LaurusError::Index(reason) => {
+                LaurusError::index(format!("vector field '{name}': {reason}"))
             }
             e => e,
         },
@@ -180,11 +188,8 @@ fn is_sub_index_file(file: &str) -> bool {
     if file.contains('/') {
         return false;
     }
-    if let Some((ordinal, _)) = file
-        .strip_prefix("segment_")
-        .and_then(|rest| rest.split_once('.'))
-    {
-        return !ordinal.is_empty() && ordinal.bytes().all(|b| b.is_ascii_digit());
+    if is_segment_file(file) {
+        return true;
     }
     let staged = file.strip_suffix(".tmp").unwrap_or(file);
     staged == "segments.json"
@@ -192,6 +197,18 @@ fn is_sub_index_file(file: &str) -> bool {
         || file
             .strip_prefix(SUB_INDEX_NAME)
             .is_some_and(|rest| rest.starts_with('.'))
+}
+
+/// Whether `file`, a name in a field's directory, is a segment file
+/// (`segment_<ordinal>.…`), a staging one among them.
+fn is_segment_file(file: &str) -> bool {
+    !file.contains('/')
+        && file
+            .strip_prefix("segment_")
+            .and_then(|rest| rest.split_once('.'))
+            .is_some_and(|(ordinal, _)| {
+                !ordinal.is_empty() && ordinal.bytes().all(|b| b.is_ascii_digit())
+            })
 }
 
 /// Check that a new field `name` gets a directory of its own (Issue #1535).
@@ -343,16 +360,43 @@ impl MultiFieldVectorIndex {
     /// Delete the files the sub-index of field `name` created in its
     /// directory ([`is_sub_index_file`]), trying every one.
     ///
+    /// The field can be opened again before the purge is complete: a
+    /// Destructive update purges the field before the engine saves the new
+    /// schema, so when a deletion fails, as it can on Windows for a file in
+    /// use, or a crash interrupts the purge, the schema still names the
+    /// field (Issue #1816). So, when there are segment files, an empty
+    /// manifest is written first, and the manifest is deleted last, once
+    /// every other file is gone. Such an open then finds a manifest that
+    /// names nothing and sweeps the files left. Without it, the open would
+    /// refuse segment files without a manifest as a lost manifest, or read a
+    /// manifest that names deleted files.
+    ///
     /// # Errors
     ///
-    /// Returns the first error listing or deleting the files gives.
+    /// Returns the error of writing the empty manifest, before anything is
+    /// deleted, or the first error listing or deleting the files gives.
     fn purge_field_files(&self, name: &str) -> Result<()> {
         let field_storage = PrefixedStorage::new(name.to_string(), self.storage.clone());
+        if field_storage
+            .list_files()?
+            .iter()
+            .any(|file| is_segment_file(file))
+        {
+            SegmentManager::publish_empty(&field_storage)?;
+        }
+        // Listed again: the save of the empty manifest renamed away a
+        // staging file of the manifest that a crash may have left.
         let files = field_storage.list_files()?;
         try_all(
-            files.iter().filter(|file| is_sub_index_file(file)),
+            files
+                .iter()
+                .filter(|file| is_sub_index_file(file) && file.as_str() != MANIFEST_FILE),
             |file| field_storage.delete_file(file),
-        )
+        )?;
+        if files.iter().any(|file| file == MANIFEST_FILE) {
+            field_storage.delete_file(MANIFEST_FILE)?;
+        }
+        Ok(())
     }
 }
 
@@ -2115,6 +2159,134 @@ mod tests {
                 failures.push(format!(
                     "{name}: a mark is still on storage after the next optimize"
                 ));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// Issue #1816: a purge that fails part way leaves a field that opens,
+    /// empty, under the config it had. A Destructive update purges the field
+    /// before the engine saves the new schema, so the schema still names the
+    /// field when the purge fails, as it can on Windows for a file in use.
+    /// The purge writes an empty manifest before it deletes the field's
+    /// files, and deletes the manifest last, so whichever deletion fails,
+    /// the open finds a manifest that names nothing and sweeps the files
+    /// left. Deleting in listing order could leave segment files without a
+    /// manifest, which the open refuses as a lost manifest, or a manifest
+    /// that names deleted files.
+    #[test]
+    fn a_purge_that_fails_part_way_leaves_a_field_that_opens_empty() {
+        use crate::storage::manifest::test_support::FailOn;
+        use crate::storage::memory::{MemoryStorage, MemoryStorageConfig};
+        use crate::vector::index::config::{
+            FlatIndexConfig, HnswIndexConfig, IvfIndexConfig, MultiVectorIndexConfig,
+        };
+
+        let kinds = [
+            (
+                "flat",
+                VectorIndexTypeConfig::Flat(FlatIndexConfig {
+                    dimension: 2,
+                    ..Default::default()
+                }),
+            ),
+            (
+                "hnsw",
+                VectorIndexTypeConfig::HNSW(HnswIndexConfig {
+                    dimension: 2,
+                    ..Default::default()
+                }),
+            ),
+            (
+                "ivf",
+                VectorIndexTypeConfig::IVF(IvfIndexConfig {
+                    dimension: 2,
+                    n_clusters: 1,
+                    n_probe: 1,
+                    ..Default::default()
+                }),
+            ),
+            (
+                "tokens",
+                VectorIndexTypeConfig::MultiVector(MultiVectorIndexConfig {
+                    dimension: 2,
+                    ..Default::default()
+                }),
+            ),
+        ];
+        let embedder = MultiVectorIndexConfig::default().embedder;
+        let mut failures = Vec::new();
+        for (name, config) in kinds {
+            for target in ["segments.json", "segment_"] {
+                let case = format!("{name}, failing to delete {target}");
+                let inner: Arc<dyn Storage> =
+                    Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+                let failing = Arc::new(FailOn::delete(inner.clone(), target));
+                failing.armed.store(false, Ordering::SeqCst);
+                let storage: Arc<dyn Storage> = failing.clone();
+                let configs = BTreeMap::from([(name.to_string(), config.clone())]);
+                let index = MultiFieldVectorIndex::open_or_create(
+                    storage.clone(),
+                    &configs,
+                    embedder.clone(),
+                )
+                .unwrap();
+                let mut writer = index.writer().unwrap();
+                for doc_id in 1..=3u64 {
+                    let x = doc_id as f32;
+                    let vectors = if name == "tokens" {
+                        vec![v(x), Vector::new(vec![0.0, x])]
+                    } else {
+                        vec![Vector::new(vec![x, 1.0])]
+                    };
+                    writer
+                        .add_document_vectors(doc_id, vec![(name.to_string(), vectors)])
+                        .unwrap();
+                }
+                writer.commit().unwrap();
+                drop(writer);
+                index.persist_deletions().unwrap();
+
+                failing.armed.store(true, Ordering::SeqCst);
+                let purged = index.remove_field(name, true);
+                failing.armed.store(false, Ordering::SeqCst);
+                if purged.is_ok() || failing.failures.load(Ordering::SeqCst) == 0 {
+                    failures.push(format!("{case}: the purge must fail: {purged:?}"));
+                    continue;
+                }
+                drop(index);
+
+                let reopened = match MultiFieldVectorIndex::open_or_create(
+                    storage.clone(),
+                    &configs,
+                    embedder.clone(),
+                ) {
+                    Ok(index) => index,
+                    Err(e) => {
+                        failures.push(format!("{case}: the field does not open: {e}"));
+                        continue;
+                    }
+                };
+                let found = |doc_id| -> Result<bool> {
+                    if name == "tokens" {
+                        let snapshot = reopened
+                            .multi_vector_snapshot(name)?
+                            .ok_or_else(|| LaurusError::internal("no multi-vector snapshot"))?;
+                        Ok(snapshot.vectors(doc_id)?.is_some())
+                    } else {
+                        Ok(reopened.reader()?.get_vector(doc_id, name)?.is_some())
+                    }
+                };
+                for doc_id in 1..=3u64 {
+                    match found(doc_id) {
+                        Ok(false) => {}
+                        other => failures.push(format!("{case}: doc {doc_id} is found: {other:?}")),
+                    }
+                }
+                let left = segment_ids(&inner, name);
+                if !left.is_empty() {
+                    failures.push(format!("{case}: the files of {left:?} are left"));
+                }
             }
         }
         assert!(failures.is_empty(), "{failures:#?}");

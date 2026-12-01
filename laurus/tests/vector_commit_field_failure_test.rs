@@ -37,13 +37,15 @@ const D1_NEW: [f32; DIM] = [0.0, 1.0, 0.0, 0.0];
 const D2: [f32; DIM] = [0.0, 0.0, 1.0, 0.0];
 
 /// A [`MemoryStorage`] that, while armed with a field's name, fails the
-/// creation of that field's segment files, and records the names it
-/// failed. It takes no lock, so a test can reopen the index over it after
-/// forgetting the engine: forgetting runs no drop-time commit.
+/// creation of that field's segment files, or, armed for the registration,
+/// of that field's manifest once the field has a segment file, and records
+/// the names it failed. It takes no lock, so a test can reopen the index
+/// over it after forgetting the engine: forgetting runs no drop-time commit.
 #[derive(Debug)]
 struct FieldFaultStorage {
     inner: Arc<dyn Storage>,
     failing_field: Mutex<Option<String>>,
+    failing_registration: Mutex<Option<String>>,
     failed: Mutex<Vec<String>>,
 }
 
@@ -52,6 +54,7 @@ impl FieldFaultStorage {
         Arc::new(Self {
             inner: Arc::new(MemoryStorage::new(Default::default())),
             failing_field: Mutex::new(None),
+            failing_registration: Mutex::new(None),
             failed: Mutex::new(Vec::new()),
         })
     }
@@ -61,8 +64,25 @@ impl FieldFaultStorage {
         *self.failing_field.lock().unwrap() = Some(field.to_string());
     }
 
+    /// Fail the saves of `field`'s manifest that follow a segment file of
+    /// the field, the saves that register a segment, until disarmed.
+    fn arm_registration(&self, field: &str) {
+        *self.failing_registration.lock().unwrap() = Some(field.to_string());
+    }
+
     fn disarm(&self) {
         *self.failing_field.lock().unwrap() = None;
+        *self.failing_registration.lock().unwrap() = None;
+    }
+
+    /// Whether `field` has a segment file other than a staging one.
+    fn has_segment_file(&self, field: &str) -> bool {
+        let prefix = format!("vector/{field}/segment_");
+        self.inner
+            .list_files()
+            .unwrap()
+            .iter()
+            .any(|name| name.starts_with(&prefix) && !name.ends_with(".tmp"))
     }
 
     /// The names whose creation failed so far.
@@ -71,13 +91,17 @@ impl FieldFaultStorage {
     }
 
     /// Fail the creation of `name` if it is a segment file of the field the
-    /// storage is armed with.
+    /// storage is armed with, or a save of the manifest of the field armed
+    /// for the registration once that field has a segment file.
     fn check(&self, name: &str) -> Result<()> {
         let failing = self.failing_field.lock().unwrap().clone();
-        if let Some(field) = failing
-            && name.starts_with(&format!("vector/{field}/"))
-            && name.contains("segment_")
-        {
+        let registering = self.failing_registration.lock().unwrap().clone();
+        let fails = failing.is_some_and(|field| {
+            name.starts_with(&format!("vector/{field}/")) && name.contains("segment_")
+        }) || registering.is_some_and(|field| {
+            name == format!("vector/{field}/segments.json.tmp") && self.has_segment_file(&field)
+        });
+        if fails {
             self.failed.lock().unwrap().push(name.to_string());
             return Err(LaurusError::storage(format!("injected failure on {name}")));
         }
@@ -132,9 +156,9 @@ impl Storage for FieldFaultStorage {
     }
 }
 
-/// An engine over `storage` with a text field, `title`, and a flat vector
-/// field of [`DIM`] dimensions per name in [`FIELDS`].
-async fn engine(storage: &Arc<FieldFaultStorage>) -> Engine {
+/// A schema with a text field, `title`, and a flat vector field of [`DIM`]
+/// dimensions per name in [`FIELDS`].
+fn schema() -> Schema {
     let mut schema = Schema::builder().add_field("title", FieldOption::Text(TextOption::default()));
     for field in FIELDS {
         schema = schema.add_field(
@@ -142,8 +166,13 @@ async fn engine(storage: &Arc<FieldFaultStorage>) -> Engine {
             FieldOption::Flat(FlatOption::default().dimension(DIM)),
         );
     }
+    schema.build()
+}
+
+/// An engine over `storage` with [`schema`].
+async fn engine(storage: &Arc<FieldFaultStorage>) -> Engine {
     let storage: Arc<dyn Storage> = storage.clone();
-    Engine::new(storage, schema.build()).await.unwrap()
+    Engine::new(storage, schema()).await.unwrap()
 }
 
 /// A document with `vector` in every field of [`FIELDS`].
@@ -456,6 +485,59 @@ async fn a_commit_failing_for_one_field_publishes_the_checkpoint_of_the_field_th
                  published {after_next:?}; both must hold the same checkpoint, above {}",
                 after_failure.0
             ));
+        }
+    }
+    assert!(found.is_empty(), "{found:#?}");
+}
+
+/// Issue #1816: a crash in a field's first commit, after the field's segment
+/// file is written and before the save that registers it, leaves a field
+/// that opens again, and the WAL replay puts the documents back into it. The
+/// field saved a manifest before its first segment file, so the open sweeps
+/// the unregistered file rather than refuse the field as one whose manifest
+/// was lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crash_before_a_fields_first_segment_is_registered_reopens_with_every_document() {
+    // Each field's problems, asserted once after both fields ran.
+    let mut found = Vec::new();
+    for failing in FIELDS {
+        let storage = FieldFaultStorage::new();
+        let engine = engine(&storage).await;
+        engine.put_document("d0", doc("zero", D0)).await.unwrap();
+        engine.put_document("d1", doc("one", D1_OLD)).await.unwrap();
+
+        storage.arm_registration(failing);
+        let failed = engine.commit().await;
+        storage.disarm();
+        let registration = format!("vector/{failing}/segments.json.tmp");
+        if failed.is_ok() || !storage.failed().contains(&registration) {
+            found.push(format!(
+                "failing {failing}: the commit must fail on the registration: {failed:?}, {:?}",
+                storage.failed()
+            ));
+            continue;
+        }
+        if !storage.has_segment_file(failing) {
+            found.push(format!(
+                "failing {failing}: the failed commit must leave the segment file"
+            ));
+            continue;
+        }
+
+        // The crash: the engine is gone without a drop-time commit.
+        std::mem::forget(engine);
+        let reopened_storage: Arc<dyn Storage> = storage.clone();
+        match Engine::new(reopened_storage, schema()).await {
+            Ok(reopened) => found.extend(
+                problems(
+                    &reopened,
+                    &[("d0", D0), ("d1", D1_OLD)],
+                    &[],
+                    &format!("failing {failing}, reopened"),
+                )
+                .await,
+            ),
+            Err(e) => found.push(format!("failing {failing}: the reopen failed: {e}")),
         }
     }
     assert!(found.is_empty(), "{found:#?}");

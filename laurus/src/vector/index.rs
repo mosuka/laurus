@@ -365,7 +365,10 @@ pub trait VectorIndex: Send + Sync + std::fmt::Debug {
     ///
     /// With `purge: true` (Issue #1080: `Engine::update_field` rebuilding a
     /// field under a new type), the field's on-disk data is also
-    /// physically deleted right away.
+    /// physically deleted right away. A purge that fails part way leaves a
+    /// field that opens empty under the configuration it had (Issue #1816):
+    /// `Engine::update_field` saves its new schema only once the purge and
+    /// the re-add have succeeded, so the schema still names the field.
     ///
     /// Defaults to `Ok(())` (a no-op): index types without field boundaries
     /// have nothing to unregister or purge.
