@@ -26,7 +26,7 @@ Demonstrates: In-memory storage, `TextOption`, `TermQuery`, `LexicalSearchReques
 
 ### lexical_search
 
-Comprehensive example of all lexical query types, using both the Builder API and the QueryParser DSL.
+Comprehensive example of all lexical query types, using both the Builder API and the Query DSL through `LexicalQueryParser`.
 
 ```bash
 cargo run --example lexical_search

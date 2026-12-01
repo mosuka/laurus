@@ -223,7 +223,8 @@ cargo doc --open
 | :--- | :--- |
 | `LexicalQueryParser::new(analyzer)` | Lexical DSL クエリをパース |
 | `VectorQueryParser::new(embedder)` | Vector DSL クエリをパース |
-| `UnifiedQueryParser::new(lexical, vector)` | Lexical / Vector 両方を含むハイブリッド DSL クエリをパース |
+| `UnifiedQueryParser::new(lexical, vector, vector_fields)` | Lexical / Vector 両方を含むハイブリッド DSL クエリをパース。`vector_fields` はスキーマのベクトルフィールド名の集合 |
+| `engine.unified_query_parser()?` | Engine のスキーマに合わせた `UnifiedQueryParser`。ベクトルフィールド、マルチベクトルフィールド、すべてのフィールド名を設定し、未知のフィールドをエラーにする |
 
 ## Analyzer
 

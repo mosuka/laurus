@@ -72,14 +72,8 @@ let results = engine.search(request).await?.results;
 単一のクエリ文字列内で Lexical 句と Vector 句を混在させることができます。
 
 ```rust
-use laurus::UnifiedQueryParser;
-use laurus::lexical::QueryParser;
-use laurus::vector::VectorQueryParser;
-
-let unified = UnifiedQueryParser::new(
-    QueryParser::new(analyzer).with_default_field("body"),
-    VectorQueryParser::new(embedder),
-);
+// Engine がスキーマに合わせてパーサーを作ります
+let unified = engine.unified_query_parser()?;
 
 // Lexical + vector in one query
 let request = unified.parse(r#"body:rust text_vec:"systems programming""#).await?;

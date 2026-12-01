@@ -564,12 +564,12 @@ let request = SearchRequestBuilder::new()
 Instead of building queries programmatically, you can use the text-based Query DSL:
 
 ```rust
-use laurus::lexical::QueryParser;
+use laurus::lexical::LexicalQueryParser;
 use laurus::analysis::analyzer::standard::StandardAnalyzer;
 use std::sync::Arc;
 
 let analyzer = Arc::new(StandardAnalyzer::default());
-let parser = QueryParser::new(analyzer).with_default_field("body");
+let parser = LexicalQueryParser::new(analyzer).with_default_field("body");
 
 // Simple term
 let query = parser.parse("rust")?;

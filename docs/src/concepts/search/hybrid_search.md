@@ -86,14 +86,8 @@ let results = engine.search(request).await?.results;
 Mix lexical and vector clauses in a single query string:
 
 ```rust
-use laurus::UnifiedQueryParser;
-use laurus::lexical::QueryParser;
-use laurus::vector::VectorQueryParser;
-
-let unified = UnifiedQueryParser::new(
-    QueryParser::new(analyzer).with_default_field("body"),
-    VectorQueryParser::new(embedder),
-);
+// The engine builds the parser for its schema.
+let unified = engine.unified_query_parser()?;
 
 // Lexical + vector in one query
 let request = unified.parse(r#"body:rust text_vec:"systems programming""#).await?;

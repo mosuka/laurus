@@ -440,7 +440,7 @@ title:hello content:"cute kitten"^0.8
 ### 仕組み
 
 1. **分割（Split）**: スキーマのフィールド型に基づいて、各句が Lexical か Vector かを判定する。ベクトルフィールドとして定義されたフィールド名を持つ句は Vector 句として抽出される。フィールド名全体が一致する必要があり、ベクトルフィールド `content` があっても `subcontent:x` や `my.content:x` は Lexical 句のままになる（Issue #1373）
-2. **委譲（Delegate）**: Vector 部分は `VectorQueryParser` に、残りは Lexical の `QueryParser` に渡される
+2. **委譲（Delegate）**: Vector 部分は `VectorQueryParser` に、残りは `LexicalQueryParser` に渡される
 3. **フュージョン（Fuse）**: Lexical と Vector の両方の結果が存在する場合、フュージョンアルゴリズムで結合される
 
 ### 曖昧性の解消
@@ -508,10 +508,10 @@ category:animal content:"cats" image:"dogs"^0.5
 ```rust
 use std::sync::Arc;
 use laurus::analysis::analyzer::standard::StandardAnalyzer;
-use laurus::lexical::query::QueryParser;
+use laurus::lexical::LexicalQueryParser;
 
 let analyzer = Arc::new(StandardAnalyzer::new()?);
-let parser = QueryParser::new(analyzer)
+let parser = LexicalQueryParser::new(analyzer)
     .with_default_field("title");
 
 let query = parser.parse("title:hello AND body:world")?;
@@ -532,9 +532,8 @@ let request = parser.parse(r#"content:"cute kitten"^0.8"#).await?;
 ### 統合 DSL によるハイブリッド検索
 
 ```rust
-use laurus::engine::query::UnifiedQueryParser;
-
-let unified = UnifiedQueryParser::new(lexical_parser, vector_parser);
+// Engine がスキーマに合わせてパーサーを作ります
+let unified = engine.unified_query_parser()?;
 
 let request = unified.parse(
     r#"title:hello content:"cute kitten"^0.8"#
@@ -543,12 +542,22 @@ let request = unified.parse(
 // request.fusion_algorithm  -> Some(RRF)  — fusion algorithm
 ```
 
+Engine が作るパーサーは、ベクトルフィールドに加えてスキーマのすべてのフィールドを知っているため、未知のフィールドへの句（`titl:hello` のような打ち間違い）はエラーになります。マルチベクトルフィールドへの句も拒否します。Engine を使わない場合は、上の 2 つのパーサーと、スキーマのベクトルフィールド名の集合からパーサーを作ります。
+
+```rust
+use std::collections::HashSet;
+use laurus::UnifiedQueryParser;
+
+let vector_fields = HashSet::from(["content".to_string()]);
+let unified = UnifiedQueryParser::new(lexical_parser, vector_parser, vector_fields);
+```
+
 ### カスタムフュージョン
 
 ```rust
-use laurus::engine::search::FusionAlgorithm;
+use laurus::FusionAlgorithm;
 
-let unified = UnifiedQueryParser::new(lexical_parser, vector_parser)
+let unified = engine.unified_query_parser()?
     .with_fusion(FusionAlgorithm::WeightedSum {
         lexical_weight: 0.3,
         vector_weight: 0.7,
