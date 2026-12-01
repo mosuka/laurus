@@ -2526,7 +2526,9 @@ impl Engine {
     ///
     /// Returns an error if the lexical index statistics cannot be retrieved.
     pub fn stats(&self) -> Result<EngineStats> {
-        let lexical_stats = self.lexical.stats()?;
+        // The counts alone: the lexical stats' segment count and size list
+        // the storage, which nothing here reads (Issue #1824).
+        let (doc_count, deleted_count) = self.lexical.document_counts()?;
 
         let vector_fields = match self.vector.stats() {
             Ok(vs) => vs.fields,
@@ -2535,9 +2537,7 @@ impl Engine {
 
         // doc_count includes deleted documents (soft-deleted, pending merge).
         // Subtract deleted_count for the live document count.
-        let live_count = lexical_stats
-            .doc_count
-            .saturating_sub(lexical_stats.deleted_count);
+        let live_count = doc_count.saturating_sub(deleted_count);
 
         Ok(EngineStats {
             document_count: live_count,

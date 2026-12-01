@@ -250,8 +250,13 @@ where
 /// still unknown (unreadable at open) contributes no deletions, as its
 /// readers also treat an unreadable bitmap. No I/O.
 pub(crate) fn index_counts(shared: &RwLock<ManifestState>) -> (u64, u64) {
-    let guard = shared.read();
-    guard
+    index_counts_of(&shared.read())
+}
+
+/// [`index_counts`] of a manifest already read, so that a caller can take
+/// other figures from the same read (Issue #1824).
+pub(crate) fn index_counts_of(state: &ManifestState) -> (u64, u64) {
+    state
         .segments
         .iter()
         .fold((0, 0), |(docs, deleted), segment| {

@@ -95,16 +95,21 @@ pub struct IndexMetadata {
 /// Statistics about an inverted index.
 #[derive(Debug, Clone)]
 pub struct InvertedIndexStats {
-    /// Number of documents in the index.
+    /// Number of documents in the index, the deleted ones included: the live
+    /// documents are `doc_count - deleted_count`.
     pub doc_count: u64,
 
-    /// Number of unique terms in the index.
-    pub term_count: u64,
-
-    /// Number of segments in the index.
+    /// Number of segments the index publishes: the ones its manifest lists
+    /// (Issue #1824).
     pub segment_count: u32,
 
-    /// Total size of the index in bytes.
+    /// Bytes of every file named `<segment id>.<suffix>` for the segments
+    /// [`Self::segment_count`] counts, as the storage lists them when the
+    /// stats are taken (Issue #1824): their parts or compound file, their
+    /// deletion bitmaps (`.delmap`), and any leftover of theirs a crash
+    /// left. The manifest and the index's metadata are not counted. A merge
+    /// publishing meanwhile can leave out the files of a segment it
+    /// replaced.
     pub total_size: u64,
 
     /// Number of deleted documents.
@@ -1292,17 +1297,33 @@ impl LexicalIndex for InvertedIndex {
 
         // Summed from the manifest, not read from the metadata counters
         // (Issue #1212): the manifest records each segment's documents and
-        // deletions as they are persisted, so the counts cannot drift.
-        let (doc_count, deleted_count) = segment_manifest::index_counts(&self.segment_manifest);
+        // deletions as they are persisted, so the counts cannot drift. The
+        // segments are taken from the same read (Issue #1824).
+        let (doc_count, deleted_count, segment_ids) = {
+            let manifest = self.segment_manifest.read();
+            let (doc_count, deleted_count) = segment_manifest::index_counts_of(&manifest);
+            let segment_ids: Vec<String> = manifest
+                .segments
+                .iter()
+                .map(|segment| segment.segment_id.clone())
+                .collect();
+            (doc_count, deleted_count, segment_ids)
+        };
+        let total_size = self.segment_sizes(&segment_ids)?.into_iter().sum();
         let metadata = self.metadata.read();
         Ok(InvertedIndexStats {
             doc_count,
-            term_count: 0,
-            segment_count: 0,
-            total_size: 0,
+            segment_count: u32::try_from(segment_ids.len()).unwrap_or(u32::MAX),
+            total_size,
             deleted_count,
             last_modified: metadata.modified,
         })
+    }
+
+    fn document_counts(&self) -> Result<(u64, u64)> {
+        self.check_closed()?;
+        // The manifest alone: no listing of the storage (Issue #1824).
+        Ok(segment_manifest::index_counts(&self.segment_manifest))
     }
 
     fn optimize(&self) -> Result<()> {

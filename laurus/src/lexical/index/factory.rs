@@ -201,8 +201,8 @@ mod tests {
         let stats = index.stats().unwrap();
 
         assert_eq!(stats.doc_count, 0);
-        assert_eq!(stats.term_count, 0);
         assert_eq!(stats.segment_count, 0);
+        assert_eq!(stats.total_size, 0);
         assert_eq!(stats.deleted_count, 0);
         assert!(stats.last_modified > 0);
     }
