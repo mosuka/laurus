@@ -94,11 +94,19 @@ macOS / *BSD) は Issue #504 以降、Windows は Issue #508 以降です。
 切り替えるには、`FileStorageConfig::new` 呼び出し時に
 `LAURUS_NO_MMAP=1` 環境変数を設定します。
 
-Windows はメモリマップドファイルに排他ロックを持ち
-(`ERROR_USER_MAPPED_FILE`、os error 1224)、マップされている
-ファイルの truncate や削除を許可しません。そのため `FileStorage` は、
+Windows は、メモリマップされているファイルの truncate を許可しません
+(`ERROR_USER_MAPPED_FILE`、os error 1224)。そのため `FileStorage` は、
 ファイルを truncate・削除・リネームする前に、そのファイルについて
-自身がキャッシュしているマップを破棄します。
+自身がキャッシュしているマップを破棄します。また、reader がマップした
+ままにしうるファイルは、truncate せずに一時的な名前で書いてから
+リネームします。`Lazy` で読むベクトルの reader は、生きている間
+セグメントファイルをマップしたままにし、マージやフィールドの作り直しは
+その間にそのファイルを削除します
+（[#1488](https://github.com/mosuka/laurus/issues/1488)）。NTFS では、
+マップされているファイルの削除と、別のファイルをその名前へリネーム
+することは成功し、reader は捨てられるまで古い内容を読み続けます。
+NTFS のような POSIX 風の削除を持たないファイルシステム（FAT、exFAT、
+ネットワーク共有など）は確かめていません。
 
 ```rust
 use std::sync::Arc;

@@ -7,9 +7,11 @@
 //! - [`MappedRows`] reads rows in place from a segment's mapped input, so
 //!   a `Lazy` segment keeps no row bytes on the heap and the page cache
 //!   decides what stays resident. The pool keeps the input until it is
-//!   dropped, which keeps the file mapped; on Windows a segment deleted by
-//!   a merge stays on disk until the reader is dropped (the next open
-//!   removes leftover files).
+//!   dropped, which keeps the file mapped. A merge, or a purge of the
+//!   field, deletes the segment's file meanwhile, and the reader keeps
+//!   reading it: on Windows NTFS the name is gone at once, and the space
+//!   is freed when the reader is dropped (Issue #1488; see
+//!   `FileStorage::evict_mmap`).
 //! - [`FieldPositions`] collects the per-field `doc_id -> position` maps.
 //!
 //! # Runs

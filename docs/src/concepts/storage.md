@@ -94,11 +94,18 @@ as of Issue #504 and Windows as of Issue #508. Set the
 (via `FileStorageConfig::new`) to fall back to buffered file I/O for
 debug sessions or hosts where mmap misbehaves.
 
-Windows holds an exclusive lock on memory-mapped files
-(`ERROR_USER_MAPPED_FILE`, os error 1224), which blocks truncating or
-deleting a file while it is mapped. `FileStorage` therefore drops its
-cached mapping of a file before it truncates, deletes or renames that
-file.
+Windows refuses to truncate a file while it is memory-mapped
+(`ERROR_USER_MAPPED_FILE`, os error 1224). `FileStorage` therefore drops
+its cached mapping of a file before it truncates, deletes or renames
+that file, and every file a reader may keep mapped is written under a
+temporary name and renamed into place rather than truncated. The vector
+readers under `Lazy` loading keep their segment files mapped while they
+live, and a merge or the rebuild of a field deletes those files
+meanwhile ([#1488](https://github.com/mosuka/laurus/issues/1488)). On
+NTFS, deleting a mapped file and renaming another file onto its name
+succeed, and the reader keeps reading the old contents until it is
+dropped. Filesystems without NTFS's POSIX-style deletion, such as FAT,
+exFAT and network shares, have not been verified.
 
 ```rust
 use std::sync::Arc;

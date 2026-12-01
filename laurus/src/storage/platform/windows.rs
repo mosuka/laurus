@@ -1,14 +1,19 @@
 //! Windows storage platform knobs (Issue #504, #508).
 //!
-//! Windows holds an exclusive lock on memory-mapped files
-//! (`ERROR_USER_MAPPED_FILE`, os error 1224) which prevents the
-//! writer from truncating / deleting a segment file while a reader
-//! still holds an mmap. Issue #508 (Approach A) resolves this at the
-//! storage layer by evicting the cached `Arc<Mmap>` in
-//! `FileStorage::create_output` / `delete_file` before the file
-//! operation — laurus readers consume their `StorageInput` within a
-//! single function scope, so eviction is sufficient to release the
-//! lock without coordination at the engine layer.
+//! Windows refuses to truncate a memory-mapped file
+//! (`ERROR_USER_MAPPED_FILE`, os error 1224). Issue #508 (Approach A)
+//! evicts `FileStorage`'s own cached `Arc<Mmap>` in `create_output`,
+//! `delete_file` and `rename_file` before the file operation, and a file
+//! that a reader may keep mapped is written under a staging name and
+//! renamed into place, so that nothing truncates it (Issue #1488).
+//!
+//! A reader may keep a file mapped for its lifetime: the vector readers
+//! under `Lazy` loading do, and a merge, or a purge of the field, deletes
+//! the segment's files meanwhile. On NTFS, deleting a mapped file and
+//! renaming another file onto its name succeed, following POSIX
+//! semantics, and the mapping keeps reading the old bytes (Issue #1488).
+//! Filesystems without those semantics, such as FAT, exFAT and network
+//! shares, are not verified.
 //!
 //! With that contract in place, this platform module is now
 //! symmetric with [`super::unix`]: mmap is the default on Windows

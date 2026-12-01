@@ -593,33 +593,39 @@ impl FileStorage {
     }
 
     /// Drop any cached memory map (and its metadata entry) for `name`
-    /// so a subsequent `truncate(true)` or `remove_file` on the
-    /// underlying file can proceed.
+    /// before the file is truncated, deleted or replaced.
     ///
     /// # Why this exists
     ///
-    /// On Windows the OS holds an exclusive lock on memory-mapped
-    /// files (`ERROR_USER_MAPPED_FILE`, os error 1224). Without this
-    /// eviction, [`Self::create_output`] and [`Self::delete_file`]
-    /// would fail whenever this `FileStorage` still owns a cached
-    /// `Arc<Mmap>` for the target file (Issue #508).
+    /// On Windows the OS refuses to truncate a memory-mapped file
+    /// (`ERROR_USER_MAPPED_FILE`, os error 1224). Without this eviction,
+    /// [`Self::create_output`] would fail whenever this `FileStorage`
+    /// still owns a cached `Arc<Mmap>` for the target file (Issue #508).
     ///
-    /// On Unix the call is a no-op for correctness — the kernel keeps
-    /// the inode alive across truncate / unlink — but evicting the
-    /// stale entry is still useful so subsequent reads do not hand
-    /// out a mapping that no longer matches the file content.
+    /// On every OS, evicting the entry before a truncate, a delete or a
+    /// rename also keeps subsequent reads from being handed a mapping
+    /// that no longer matches the file's content.
     ///
     /// # Lifetime contract
     ///
     /// Any `Arc<Mmap>` clones previously handed out via
-    /// [`Self::open_input`] stay alive through the `Arc` refcount;
-    /// this method only drops *the cache's* clone. Callers must
-    /// ensure no other code path holds a `StorageInput` (or
-    /// `as_slice()` borrow derived from it) for the same `name` when
-    /// they invoke a mutation, otherwise the outstanding `Arc<Mmap>`
-    /// will keep the Windows file lock alive. Today every laurus
-    /// reader consumes its `StorageInput` within a single function
-    /// scope, so this contract holds by construction.
+    /// [`Self::open_input`] stay alive through the `Arc` refcount; this
+    /// method only drops *the cache's* clone. A reader may keep such an
+    /// input for its lifetime: the vector readers under `Lazy` loading
+    /// read their segment's rows in place from it, and a merge, or a purge
+    /// of the field, deletes the segment's files while they live (Issue
+    /// #1488). So:
+    ///
+    /// - Deleting a mapped file, and renaming another file onto its name,
+    ///   are relied on to succeed while an input maps it, and the input
+    ///   keeps reading the old bytes until it is dropped. On Windows they
+    ///   do on NTFS, whose deletion and renaming follow POSIX semantics:
+    ///   the name is gone at once. Filesystems without those semantics,
+    ///   such as FAT, exFAT and network shares, are not verified.
+    /// - Truncating a mapped file in place fails on Windows, so no code
+    ///   path truncates a file a reader can map: such a file is written
+    ///   under a staging name and renamed into place, and the names of
+    ///   segment files are not reused.
     fn evict_mmap(&self, name: &str) {
         self.mmap_cache.write().unwrap().remove(name);
         self.mmap_metadata_cache.write().unwrap().remove(name);
@@ -751,15 +757,15 @@ impl Storage for FileStorage {
     ///
     /// # Concurrency
     ///
-    /// On Windows the OS holds an exclusive lock on memory-mapped
-    /// files. This method evicts the storage's own mmap cache entry
-    /// for `name` before the truncate so the file lock can be
-    /// released (Issue #508). Any `StorageInput` previously returned
-    /// by [`Self::open_input`] for the same name must already be
-    /// dropped before another code path invokes this method —
-    /// otherwise the outstanding `Arc<Mmap>` clone will keep the
-    /// Windows lock alive and the OS returns `ERROR_USER_MAPPED_FILE`.
-    /// See `Self::evict_mmap` for the full lifetime contract.
+    /// On Windows the OS refuses to truncate a memory-mapped file
+    /// (`ERROR_USER_MAPPED_FILE`, os error 1224). This method evicts the
+    /// storage's own mmap cache entry for `name` before the truncate
+    /// (Issue #508), but a `StorageInput` previously returned by
+    /// [`Self::open_input`] for the same name keeps its mapping, and the
+    /// truncate then fails. A file that a reader may keep mapped is
+    /// therefore written under a staging name and renamed into place
+    /// (Issue #1488). See `Self::evict_mmap` for the full lifetime
+    /// contract.
     fn create_output(&self, name: &str) -> Result<Box<dyn StorageOutput>> {
         self.check_closed()?;
 
@@ -816,17 +822,20 @@ impl Storage for FileStorage {
     ///
     /// # Concurrency
     ///
-    /// On Windows, `remove_file` returns `ERROR_USER_MAPPED_FILE` if
-    /// any process still holds an mmap for the file. This method
-    /// evicts the storage's own cached `Arc<Mmap>` first to release
-    /// the lock (Issue #508). Outstanding `StorageInput` clones held
-    /// elsewhere keep the lock alive until they drop; the same
-    /// lifetime contract documented on `Self::evict_mmap` applies.
+    /// The storage's own cached `Arc<Mmap>` for `name` is evicted first
+    /// (Issue #508), so that no later read is handed a mapping of the
+    /// deleted file. A `StorageInput` returned earlier by
+    /// [`Self::open_input`] may still map the file, as a vector reader
+    /// under `Lazy` loading does while a merge deletes its segment: the
+    /// deletion is relied on to succeed anyway, as it does on Windows
+    /// NTFS, and the input keeps reading the old bytes until it is dropped
+    /// (Issue #1488). See `Self::evict_mmap` for the full lifetime
+    /// contract.
     fn delete_file(&self, name: &str) -> Result<()> {
         self.check_closed()?;
 
-        // Release the Windows file lock before unlinking. No-op on
-        // Unix; correctness-critical on Windows (Issue #508).
+        // Drop the cache's mapping before unlinking (Issue #508), so that
+        // a later read does not get the deleted file's mapping.
         self.evict_mmap(name);
 
         let path = self.file_path(name);
@@ -910,9 +919,10 @@ impl Storage for FileStorage {
         // are pre-rename content that `is_mmap_file_unchanged`'s size +
         // whole-second-mtime probe cannot tell apart from the new file, so
         // without this every later `open_input` serves stale data. The
-        // source's mapping would point at a path that no longer exists. On
-        // Windows this also releases the file locks before the rename,
-        // mirroring `create_output` and `delete_file` (Issue #508).
+        // source's mapping would point at a path that no longer exists.
+        // `create_output` and `delete_file` evict the same way (Issue #508).
+        // An input that maps the destination keeps reading its old bytes:
+        // on Windows NTFS the rename succeeds anyway (Issue #1488).
         self.evict_mmap(old_name);
         self.evict_mmap(new_name);
 
@@ -1961,8 +1971,9 @@ mod tests {
             // Arc<Mmap> at this point.
         }
 
-        // Must succeed on Windows after the eviction in
-        // `delete_file`; without it, os error 1224 fires here.
+        // `delete_file` evicts the cached mapping first. On NTFS the
+        // deletion of a mapped file succeeds anyway (Issue #1488); the
+        // re-create below checks that no stale mapping is served.
         storage.delete_file("doomed.bin").unwrap();
         assert!(!storage.file_exists("doomed.bin"));
 
@@ -1975,6 +1986,77 @@ mod tests {
         let mut buf = Vec::new();
         input.read_to_end(&mut buf).unwrap();
         assert_eq!(buf, b"fresh");
+    }
+
+    /// Issue #1488: a file an input maps can be deleted, and another file
+    /// renamed onto its name, while the input is alive, and the input keeps
+    /// reading the old bytes. The vector readers under `Lazy` loading keep
+    /// their segment's input for their lifetime, and a merge or a purge
+    /// deletes the segment's files meanwhile. On Windows this holds on
+    /// NTFS, whose deletion and renaming follow POSIX semantics; truncating
+    /// a mapped file in place fails there (os error 1224), which no path
+    /// does.
+    #[test]
+    fn a_mapped_file_can_be_deleted_or_renamed_onto_while_an_input_maps_it() {
+        let temp_dir = TempDir::new().unwrap();
+        let mut config = FileStorageConfig::new(temp_dir.path());
+        config.use_mmap = true;
+        let storage = FileStorage::new(temp_dir.path(), config).unwrap();
+        let write = |name: &str, bytes: &[u8]| {
+            let mut output = storage.create_output(name).unwrap();
+            output.write_all(bytes).unwrap();
+            output.close().unwrap();
+        };
+        let read = |name: &str| {
+            let mut input = storage.open_input(name).unwrap();
+            let mut bytes = Vec::new();
+            input.read_to_end(&mut bytes).unwrap();
+            bytes
+        };
+
+        write("deleted.bin", b"old");
+        let kept = storage
+            .open_input("deleted.bin")
+            .unwrap()
+            .clone_input()
+            .unwrap();
+        assert_eq!(
+            kept.as_slice(),
+            Some(&b"old"[..]),
+            "the input maps the file"
+        );
+        storage.delete_file("deleted.bin").unwrap();
+        assert!(!storage.file_exists("deleted.bin"));
+        assert!(
+            !storage
+                .list_files()
+                .unwrap()
+                .iter()
+                .any(|name| name == "deleted.bin")
+        );
+        assert_eq!(kept.as_slice(), Some(&b"old"[..]));
+        write("deleted.bin", b"new");
+        assert_eq!(read("deleted.bin"), b"new");
+        assert_eq!(kept.as_slice(), Some(&b"old"[..]));
+        drop(kept);
+
+        write("replaced.bin", b"old");
+        let kept = storage
+            .open_input("replaced.bin")
+            .unwrap()
+            .clone_input()
+            .unwrap();
+        assert_eq!(
+            kept.as_slice(),
+            Some(&b"old"[..]),
+            "the input maps the file"
+        );
+        write("replaced.bin.tmp", b"new");
+        storage
+            .rename_file("replaced.bin.tmp", "replaced.bin")
+            .unwrap();
+        assert_eq!(read("replaced.bin"), b"new");
+        assert_eq!(kept.as_slice(), Some(&b"old"[..]));
     }
 
     #[test]
