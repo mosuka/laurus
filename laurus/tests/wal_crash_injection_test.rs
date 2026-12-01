@@ -511,3 +511,92 @@ async fn a_crash_after_a_merge_dropped_deleted_documents_keeps_them_deleted() ->
     assert_eq!(stored()?, live);
     Ok(())
 }
+
+/// Issue #1822: a commit that leaves out of the document store the
+/// documents deleted before it, and that crashes after publishing and before
+/// truncating the WAL, leaves an index that reopens with only the live
+/// documents: the deleted ones were never written, no read returns them, and
+/// every hit has its document.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crash_after_a_commit_left_out_deleted_documents_keeps_them_deleted() -> laurus::Result<()>
+{
+    use laurus::storage::prefixed::PrefixedStorage;
+    use laurus::store::document::UnifiedDocumentStore;
+
+    let temp = TempDir::new().expect("temp dir");
+    let inner: Arc<dyn Storage> =
+        StorageFactory::create(StorageConfig::File(FileStorageConfig::new(temp.path())))?;
+    let plan = Arc::new(Mutex::new(FaultPlan {
+        armed: false,
+        target: "engine.wal".to_string(),
+        triggered: false,
+    }));
+    let faulty: Arc<dyn Storage> = Arc::new(FaultyStorage {
+        inner: inner.clone(),
+        plan: plan.clone(),
+    });
+    let schema = build_schema();
+    let deleted = ["doc0", "doc1", "doc2"];
+    let live = DOC_COUNT - deleted.len();
+
+    // Round 1: put five documents, delete three before any commit, and
+    // crash the first commit at the WAL's truncation.
+    {
+        let engine = Engine::builder(faulty.clone(), schema.clone())
+            .build()
+            .await?;
+        for i in 0..DOC_COUNT {
+            engine.put_document(&format!("doc{i}"), make_doc(i)).await?;
+        }
+        for id in deleted {
+            engine.delete_documents(id).await?;
+        }
+        plan.lock().expect("plan lock").armed = true;
+        assert!(
+            engine.commit().await.is_err(),
+            "the WAL's truncation must fail"
+        );
+        assert!(plan.lock().expect("plan lock").triggered);
+    }
+
+    // The commit was published without the deleted documents.
+    let stored = || -> laurus::Result<usize> {
+        let documents =
+            UnifiedDocumentStore::open(Arc::new(PrefixedStorage::new("documents", inner.clone())))?;
+        Ok(documents
+            .segments()
+            .iter()
+            .map(|segment| segment.doc_count)
+            .sum())
+    };
+    assert_eq!(stored()?, live);
+
+    // Rounds 2 and 3: recover, then reopen the recovered index.
+    for round in 2..=3 {
+        let engine = Engine::new(inner.clone(), schema.clone()).await?;
+        engine.commit().await?;
+        for i in 0..DOC_COUNT {
+            let id = format!("doc{i}");
+            let expected = usize::from(!deleted.contains(&id.as_str()));
+            assert_eq!(
+                engine.get_documents(&id).await?.len(),
+                expected,
+                "{id} in round {round}"
+            );
+        }
+        let request = SearchRequestBuilder::new()
+            .lexical_query(LexicalSearchQuery::Obj(Box::new(TermQuery::new(
+                "title",
+                SHARED_TERM,
+            ))))
+            .limit(DOC_COUNT * 4)
+            .build();
+        let results = engine.search(request).await?.results;
+        assert_eq!(results.len(), live, "round {round}");
+        assert!(
+            results.iter().all(|hit| hit.document.is_some()),
+            "round {round}: every hit has its document"
+        );
+    }
+    Ok(())
+}

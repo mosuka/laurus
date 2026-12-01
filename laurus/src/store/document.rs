@@ -14,11 +14,16 @@
 //! replaced, and the merges drop them. A segment's size then counts only the
 //! share of its documents estimated live, as Lucene's `LogMergePolicy` does
 //! by default, and a segment at least half of whose documents are dead is
-//! rewritten alone. A merge never lowers the largest doc id the segments
-//! cover, from which an opened store numbers new documents. A read that took
-//! its doc ids from another store before a merge dropped their documents
-//! still finds them: it holds a pin, which keeps the segments merges remove
-//! readable, and their files on storage, until it drops.
+//! rewritten alone. A commit also leaves the pending documents that are
+//! already deleted or replaced out of its new segment, under the same rule
+//! (Issue #1822), so they are never written. Neither lowers the largest doc
+//! id the segments cover, from which an opened store numbers new documents:
+//! a merge result and a commit's segment cover the ids of all their
+//! documents, even those left out. A read that took its doc ids from another
+//! store before a merge or a commit dropped their documents still finds
+//! them: it holds a pin, which keeps the segments merges remove readable,
+//! and their files on storage, and the pending documents commits leave out
+//! in memory, until it drops.
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
@@ -223,12 +228,14 @@ pub(crate) trait DocLiveness: Send + Sync + std::fmt::Debug {
     fn live_upper_bound(&self, start: u64, end: u64) -> u64;
 }
 
-/// What a commit's merges drop (Issue #1798): the documents whose doc id is
-/// at most `droppable_through` and that `liveness` says are not live.
+/// What a commit's merges drop (Issue #1798), and what the commit leaves out
+/// of its new segment of the pending documents (Issue #1822): the documents
+/// whose doc id is at most `droppable_through` and that `liveness` says are
+/// not live.
 ///
 /// The bound leaves out the documents a racing commit may have written to
-/// the document store before lexical held them: lexical's liveness says
-/// nothing about those.
+/// the document store, or a commit may find pending, before lexical held
+/// them: lexical's liveness says nothing about those.
 #[derive(Debug, Clone)]
 pub(crate) struct DropRule {
     liveness: Arc<dyn DocLiveness>,
@@ -245,7 +252,8 @@ impl DropRule {
         }
     }
 
-    /// Whether a merge drops the document of `doc_id`.
+    /// Whether a merge drops, or a commit leaves out, the document of
+    /// `doc_id`.
     fn drops(&self, doc_id: u64) -> bool {
         doc_id <= self.droppable_through && !self.liveness.may_be_live(doc_id)
     }
@@ -381,15 +389,39 @@ impl DocumentSegmentWriter {
         segment_id: u32,
         docs: &HashMap<u64, Document>,
     ) -> Result<DocumentSegment> {
-        if docs.is_empty() {
+        let (Some(&start), Some(&end)) = (docs.keys().min(), docs.keys().max()) else {
             return Err(LaurusError::internal("cannot write empty document segment"));
-        }
+        };
+        self.write_segment_covering(segment_id, docs, start, end)
+    }
 
+    /// Like [`write_segment`](Self::write_segment), for a segment covering
+    /// `start..=end` whatever ids `docs` holds, possibly none (Issue #1822):
+    /// a commit that leaves out its dead pending documents keeps the range of
+    /// all of them, so the next doc id an opened store derives does not go
+    /// down.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LaurusError`] if a doc id of `docs` is outside
+    /// `start..=end`, serialization fails, or the storage I/O fails.
+    pub(crate) fn write_segment_covering(
+        &self,
+        segment_id: u32,
+        docs: &HashMap<u64, Document>,
+        start_doc_id: u64,
+        end_doc_id: u64,
+    ) -> Result<DocumentSegment> {
         let mut sorted_ids: Vec<_> = docs.keys().cloned().collect();
         sorted_ids.sort();
-
-        let start_doc_id = *sorted_ids.first().unwrap();
-        let end_doc_id = *sorted_ids.last().unwrap();
+        if let (Some(&first), Some(&last)) = (sorted_ids.first(), sorted_ids.last())
+            && (first < start_doc_id || last > end_doc_id)
+        {
+            return Err(LaurusError::internal(format!(
+                "document ids {first}..={last} are outside the segment's range \
+                 {start_doc_id}..={end_doc_id}"
+            )));
+        }
         let doc_count = docs.len();
 
         let segment = DocumentSegment {
@@ -932,7 +964,8 @@ struct StoreManifest {
 /// them in the same manifest as its own segment. A merge of this type's
 /// [`commit`](Self::commit) keeps every document, so every doc id returns
 /// the same document before and after it; the engine's commits also drop
-/// the documents that are deleted or replaced.
+/// the documents that are deleted or replaced, and leave the pending ones
+/// already deleted or replaced out of their new segment (Issue #1822).
 #[derive(Debug)]
 pub struct UnifiedDocumentStore {
     storage: Arc<dyn Storage>,
@@ -1201,17 +1234,20 @@ impl Drop for SegmentHandle {
     }
 }
 
-/// The segments one publication removed from the store's list, and the
-/// interval after it (Issue #1798).
+/// The segments one publication removed from the store's list, the pending
+/// documents it left out, and the interval after it (Issues #1798, #1822).
 ///
 /// The store holds the current interval, from which no publication has
 /// removed anything yet. A [`DocumentPin`] holds the interval that was
 /// current when it was taken, and through `next` reaches every segment
-/// removed since.
+/// removed, and every pending document left out, since.
 #[derive(Debug, Default)]
 struct Retirement {
     /// What the publication that closed this interval removed.
     removed: OnceLock<Vec<Arc<SegmentHandle>>>,
+    /// The pending documents the publication that closed this interval left
+    /// out of its new segment, which no segment holds.
+    left_out: OnceLock<HashMap<u64, Document>>,
     /// The interval the publication opened.
     next: OnceLock<Arc<Retirement>>,
 }
@@ -1237,14 +1273,16 @@ impl Drop for Retirement {
 /// The engine takes a pin before it obtains any doc id from lexical or
 /// vector, and holds it until it has read their documents. Every segment a
 /// publication removes from the list in the meantime stays readable through
-/// the pin, and its file stays on storage until the pin drops. So a document
-/// a merge drops after the read could obtain its id is still found.
+/// the pin, and its file stays on storage until the pin drops; so does every
+/// pending document a commit leaves out of its new segment (Issue #1822), in
+/// memory. So a document a merge or a commit drops after the read could
+/// obtain its id is still found.
 #[derive(Debug, Clone)]
 pub(crate) struct DocumentPin(Arc<Retirement>);
 
 impl DocumentPin {
     /// The documents of `doc_ids` held by the segments removed from the
-    /// list since the pin was taken.
+    /// list, or left out of a commit's new segment, since the pin was taken.
     ///
     /// # Errors
     ///
@@ -1257,10 +1295,18 @@ impl DocumentPin {
         let mut found = HashMap::new();
         let mut interval = Some(&self.0);
         // Removed in that order, so a later segment's copy wins, as in the
-        // list.
+        // list. Within an interval, a left-out pending copy wins over a
+        // segment's, as a pending document does in the store.
         while let Some(current) = interval {
             for handle in current.removed.get().into_iter().flatten() {
                 found.extend(handle.reader.get_documents_batch(doc_ids)?);
+            }
+            if let Some(left_out) = current.left_out.get() {
+                for doc_id in doc_ids {
+                    if let Some(doc) = left_out.get(doc_id) {
+                        found.insert(*doc_id, doc.clone());
+                    }
+                }
             }
             interval = current.next.get();
         }
@@ -1459,7 +1505,8 @@ impl UnifiedDocumentStore {
     }
 
     /// [`commit`](Self::commit), with merges that drop what `drop` drops
-    /// (Issue #1798).
+    /// (Issue #1798), and a new segment that leaves it out of the pending
+    /// documents (Issue #1822).
     pub(crate) fn commit_with(&mut self, drop: Option<&DropRule>) -> Result<()> {
         let state = self.merge_state();
         let merges = match state.try_lock() {
@@ -1469,7 +1516,7 @@ impl UnifiedDocumentStore {
             }
             None => Vec::new(),
         };
-        self.publish(merges).finish()
+        self.publish(merges, drop).finish()
     }
 
     /// A pin for a read that takes its doc ids from another store (Issue
@@ -1520,20 +1567,30 @@ impl UnifiedDocumentStore {
         self.merge_policy = policy;
     }
 
-    /// Writes the pending documents to a new segment, and publishes the
-    /// manifest with it and with `merges`, each in place of the run of
-    /// segments it merged (Issue #1798).
+    /// Writes the pending documents to a new segment, without those `drop`
+    /// drops (Issue #1822), and publishes the manifest with it and with
+    /// `merges`, each in place of the run of segments it merged (Issue
+    /// #1798).
     ///
-    /// The list in memory changes only once the manifest is published. A
-    /// merge whose run is no longer in the list is left out, and so is a
-    /// merge that kept no document, unless no other segment of the list
-    /// reaches its largest doc id: the next doc id an opened store derives
-    /// from the list never goes down. The segments the publication removes
-    /// stay readable through the pins taken before it ([`DocumentPin`]).
-    /// The deletions it calls for, of the merged segments and of results not
-    /// published, are left to [`Published::finish`], after the store's lock
-    /// is released.
-    pub(crate) fn publish(&mut self, merges: Vec<CompletedMerge>) -> Published {
+    /// The new segment covers the doc ids of all the pending documents, the
+    /// left-out ones included, even when it holds none of them; it is not
+    /// written only when every pending document is left out and a listed
+    /// segment already reaches the largest of them. The list in memory
+    /// changes only once the manifest is published. A merge whose run is no
+    /// longer in the list is left out, and so is a merge that kept no
+    /// document, unless no other segment of the list reaches its largest doc
+    /// id: the next doc id an opened store derives from the list never goes
+    /// down. The segments the publication removes, and the pending documents
+    /// it leaves out, stay readable through the pins taken before it
+    /// ([`DocumentPin`]). When the new segment or the manifest cannot be
+    /// written, every pending document stays pending. The deletions it calls
+    /// for, of the merged segments and of results not published, are left to
+    /// [`Published::finish`], after the store's lock is released.
+    pub(crate) fn publish(
+        &mut self,
+        merges: Vec<CompletedMerge>,
+        drop: Option<&DropRule>,
+    ) -> Published {
         let storage = self.storage.clone();
         let result_names = |merges: &[CompletedMerge]| -> Vec<String> {
             merges
@@ -1542,13 +1599,27 @@ impl UnifiedDocumentStore {
                 .collect()
         };
 
-        // Flush pending documents if any. A failed write puts them back
-        // (Issue #1804): the engine's next commit truncates the WAL, so
-        // documents dropped here would lose their stored fields for good.
-        // `&mut self` means none can have been added in between.
-        if !self.pending_docs.is_empty() {
-            let docs = std::mem::take(&mut self.pending_docs);
-            if let Err(error) = self.add_segment(&docs) {
+        // Flush pending documents if any, but those `drop` drops. A failed
+        // write puts them all back (Issue #1804): the engine's next commit
+        // truncates the WAL, so documents dropped here would lose their
+        // stored fields for good. `&mut self` means none can have been added
+        // in between.
+        let mut left_out_pending = HashMap::new();
+        if let (Some(&start), Some(&end)) = (
+            self.pending_docs.keys().min(),
+            self.pending_docs.keys().max(),
+        ) {
+            let mut docs = std::mem::take(&mut self.pending_docs);
+            if let Some(rule) = drop {
+                left_out_pending = docs.extract_if(|doc_id, _| rule.drops(*doc_id)).collect();
+            }
+            // The segment keeps the range of every pending document, so that
+            // the next doc id does not go down (Issue #1822). With none left
+            // to write, a listed segment reaching the range's end already
+            // keeps it.
+            let reached = docs.is_empty() && self.segments.iter().any(|s| s.end_doc_id >= end);
+            if !reached && let Err(error) = self.add_segment_covering(&docs, start, end) {
+                docs.extend(left_out_pending);
                 self.pending_docs = docs;
                 return Published {
                     storage,
@@ -1648,6 +1719,9 @@ impl UnifiedDocumentStore {
                         .iter()
                         .map(|(_, merge)| merge.reader.segment.file_name()),
                 );
+                // Nothing was published, so the left-out documents are pending
+                // again; the next commit leaves them out again.
+                self.pending_docs.extend(left_out_pending);
                 return Published {
                     storage,
                     result: Err(error),
@@ -1678,14 +1752,21 @@ impl UnifiedDocumentStore {
         self.segments = manifest.segments;
         self.readers = readers;
 
-        // Close the current interval with what was removed, for the pins
-        // that hold it to reach, and open the next. Both are set before the
-        // store's lock is released, so a read after this one finds them.
-        let closed = (!removed.is_empty()).then(|| {
+        // Close the current interval with what was removed and left out, for
+        // the pins that hold it to reach, and open the next. Both are set
+        // before the store's lock is released, so a read after this one finds
+        // them. The left-out documents go there also when only the sync
+        // failed: the manifest is published, so the store no longer holds
+        // them.
+        let closed = (!removed.is_empty() || !left_out_pending.is_empty()).then(|| {
             let closed = std::mem::take(&mut self.current);
             closed
                 .removed
                 .set(removed.clone())
+                .expect("an interval is closed once");
+            closed
+                .left_out
+                .set(left_out_pending)
                 .expect("an interval is closed once");
             closed
                 .next
@@ -1788,6 +1869,21 @@ impl UnifiedDocumentStore {
     /// Returns [`LaurusError`] if `docs` is empty, publishing the first
     /// manifest fails, or the segment write fails.
     pub fn add_segment(&mut self, docs: &HashMap<u64, Document>) -> Result<DocumentSegment> {
+        let (Some(&start), Some(&end)) = (docs.keys().min(), docs.keys().max()) else {
+            return Err(LaurusError::internal("cannot write empty document segment"));
+        };
+        self.add_segment_covering(docs, start, end)
+    }
+
+    /// Like [`add_segment`](Self::add_segment), for a segment covering
+    /// `start..=end`, possibly with no document (Issue #1822); see
+    /// [`DocumentSegmentWriter::write_segment_covering`].
+    fn add_segment_covering(
+        &mut self,
+        docs: &HashMap<u64, Document>,
+        start: u64,
+        end: u64,
+    ) -> Result<DocumentSegment> {
         if !self.manifest_published {
             let manifest = StoreManifest {
                 version: 1,
@@ -1803,7 +1899,7 @@ impl UnifiedDocumentStore {
             self.manifest_published = true;
         }
         let writer = DocumentSegmentWriter::new(self.storage.clone());
-        let segment = writer.write_segment(self.next_segment_id, docs)?;
+        let segment = writer.write_segment_covering(self.next_segment_id, docs, start, end)?;
         self.segments.push(segment.clone());
         self.readers
             .push(SegmentHandle::new(DocumentSegmentReader::new(
@@ -3622,5 +3718,288 @@ mod tests {
                 rule.kept_estimate(&segment)
             );
         }
+    }
+
+    // ── Leaving out dead pending documents (Issue #1822) ────────────────
+
+    /// A store, with the default policy, holding `pending` as pending
+    /// documents and no segment.
+    fn pending_store(
+        storage: Arc<dyn Storage>,
+        pending: &[(u64, &str, &str)],
+    ) -> UnifiedDocumentStore {
+        let mut store = UnifiedDocumentStore::new(storage);
+        for &(doc_id, external_id, title) in pending {
+            store.put_document_with_id(doc_id, doc(external_id, title));
+        }
+        store
+    }
+
+    /// The store's only segment, as `(doc_count, start_doc_id, end_doc_id)`.
+    fn only_segment(store: &UnifiedDocumentStore) -> (usize, u64, u64) {
+        assert_eq!(store.segments().len(), 1, "{:?}", store.segments());
+        let segment = &store.segments()[0];
+        (segment.doc_count, segment.start_doc_id, segment.end_doc_id)
+    }
+
+    /// A segment written over an explicit range refuses a document outside
+    /// it, which readers would later take for corruption.
+    #[test]
+    fn a_segment_refuses_a_document_outside_its_range() {
+        let writer = DocumentSegmentWriter::new(memory_storage());
+        let docs = HashMap::from([(5, doc("e", "epsilon"))]);
+        for (start, end) in [(6, 9), (1, 4)] {
+            let error = writer
+                .write_segment_covering(0, &docs, start, end)
+                .unwrap_err();
+            assert!(error.to_string().contains("outside"), "{error}");
+        }
+        let segment = writer.write_segment_covering(0, &docs, 1, 9).unwrap();
+        assert_eq!(
+            (segment.doc_count, segment.start_doc_id, segment.end_doc_id),
+            (1, 1, 9)
+        );
+    }
+
+    /// A commit with a drop rule does not write the pending documents it
+    /// drops, and its segment still covers them.
+    #[test]
+    fn a_commit_leaves_out_its_dead_pending_documents() {
+        let storage = memory_storage();
+        let mut store = pending_store(
+            storage.clone(),
+            &[(1, "a", "alpha"), (2, "b", "beta"), (3, "c", "gamma")],
+        );
+        store.commit_with(Some(&dropping(&[2], 3))).unwrap();
+
+        assert_eq!(only_segment(&store), (2, 1, 3));
+        assert!(!store.segments_hold(2));
+        let left = titles(&[(1, "alpha"), (3, "gamma")]);
+        assert_eq!(read_titles(&store, 4), left);
+
+        let reopened = UnifiedDocumentStore::open(storage).unwrap();
+        assert_eq!(read_titles(&reopened, 4), left);
+        assert_eq!(reopened.next_doc_id(), 4);
+    }
+
+    /// A commit writes a dead pending document above the rule's bound: it
+    /// may be in the store before lexical holds it.
+    #[test]
+    fn a_commit_keeps_the_pending_documents_above_the_droppable_bound() {
+        let mut store = pending_store(
+            memory_storage(),
+            &[(1, "a", "alpha"), (2, "b", "beta"), (3, "c", "gamma")],
+        );
+        store.commit_with(Some(&dropping(&[2, 3], 2))).unwrap();
+
+        assert_eq!(only_segment(&store), (2, 1, 3));
+        assert!(store.segments_hold(3));
+        assert!(!store.segments_hold(2));
+    }
+
+    /// Leaving out the largest pending doc id keeps it in the segment's
+    /// range, so a reopened store numbers new documents above it.
+    #[test]
+    fn leaving_out_the_largest_pending_document_keeps_the_range() {
+        let storage = memory_storage();
+        let mut store = pending_store(storage.clone(), &[(1, "a", "alpha"), (2, "b", "beta")]);
+        store.commit_with(Some(&dropping(&[2], 2))).unwrap();
+
+        assert_eq!(only_segment(&store), (1, 1, 2));
+        let reopened = UnifiedDocumentStore::open(storage).unwrap();
+        assert_eq!(reopened.next_doc_id(), 3);
+        assert_eq!(read_titles(&reopened, 3), titles(&[(1, "alpha")]));
+    }
+
+    /// A commit whose pending documents are all dead writes an empty
+    /// segment over their ids, also as a new store's first segment, so a
+    /// reopened store numbers new documents above them.
+    #[test]
+    fn an_all_dead_commit_writes_an_empty_segment_over_their_ids() {
+        for committed_first in [true, false] {
+            let storage = memory_storage();
+            let mut store = UnifiedDocumentStore::new(storage.clone());
+            let mut expected = BTreeMap::new();
+            if committed_first {
+                store.put_document_with_id(1, doc("a", "alpha"));
+                store.commit().unwrap();
+                expected = titles(&[(1, "alpha")]);
+            }
+            store.put_document_with_id(2, doc("b", "beta"));
+            store.put_document_with_id(3, doc("c", "gamma"));
+            store.commit_with(Some(&dropping(&[2, 3], 3))).unwrap();
+
+            let empty = store.segments().last().unwrap();
+            assert_eq!(
+                (empty.doc_count, empty.start_doc_id, empty.end_doc_id),
+                (0, 2, 3),
+                "committed first: {committed_first}"
+            );
+            assert_eq!(read_titles(&store, 4), expected);
+
+            let reopened = UnifiedDocumentStore::open(storage).unwrap();
+            assert_eq!(
+                reopened.next_doc_id(),
+                4,
+                "committed first: {committed_first}"
+            );
+            assert_eq!(read_titles(&reopened, 4), expected);
+        }
+    }
+
+    /// When every pending document is dead and a listed segment already
+    /// reaches the largest of them, as after a WAL replay stores a document
+    /// again, the commit writes no segment.
+    #[test]
+    fn an_all_dead_commit_below_a_listed_segment_s_end_writes_nothing() {
+        let storage = memory_storage();
+        let mut store = pending_store(
+            storage.clone(),
+            &[
+                (1, "a", "alpha"),
+                (2, "b", "beta"),
+                (3, "c", "gamma"),
+                (4, "d", "delta"),
+                (5, "e", "epsilon"),
+            ],
+        );
+        store.commit().unwrap();
+        store.put_document_with_id(3, doc("c", "gamma"));
+        store.commit_with(Some(&dropping(&[3], 5))).unwrap();
+
+        assert_eq!(segment_ids(&store), [0]);
+        assert!(!storage.file_exists("doc_segment_000001.docs"));
+        let reopened = UnifiedDocumentStore::open(storage).unwrap();
+        assert_eq!(reopened.next_doc_id(), 6);
+    }
+
+    /// A pin taken before a commit leaves out a pending document still
+    /// reads it, also when the commit removes no segment; a pin taken after
+    /// does not.
+    #[test]
+    fn a_pin_reads_a_pending_document_a_later_commit_left_out() {
+        let mut store = pending_store(memory_storage(), &[(1, "a", "alpha"), (2, "b", "beta")]);
+        let pin = store.pin();
+        store.commit_with(Some(&dropping(&[2], 2))).unwrap();
+
+        assert!(store.get_document(2).unwrap().is_none());
+        let found = pin.get_documents_batch(&HashSet::from([1, 2])).unwrap();
+        assert_eq!(
+            found.keys().copied().collect::<Vec<_>>(),
+            [2],
+            "1 is in the store"
+        );
+        assert_eq!(title_of(found.get(&2).cloned()).as_deref(), Some("beta"));
+
+        let after = store.pin();
+        assert!(
+            after
+                .get_documents_batch(&HashSet::from([2]))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// When one publication removes a segment holding a doc id and leaves
+    /// out a pending copy of it, a pin taken before reads the pending copy,
+    /// as the store did.
+    #[test]
+    fn a_pin_reads_a_left_out_copy_over_a_removed_segment_s() {
+        let mut store = three_segments(memory_storage());
+        // A WAL replay stores 2 again.
+        store.put_document_with_id(2, doc("b", "beta again"));
+        let pin = store.pin();
+        store.commit_with(Some(&dropping(&[2], 3))).unwrap();
+        assert!(
+            !store.segments_hold(2),
+            "the segment holding 2 was merged away"
+        );
+
+        let found = pin.get_documents_batch(&HashSet::from([2])).unwrap();
+        assert_eq!(
+            title_of(found.get(&2).cloned()).as_deref(),
+            Some("beta again")
+        );
+    }
+
+    /// When the new segment cannot be written, every pending document stays
+    /// pending, the dead ones included, and a later commit writes them.
+    #[test]
+    fn a_failed_segment_write_keeps_the_left_out_documents_pending() {
+        for all_dead in [false, true] {
+            let storage = FaultyStorage::new();
+            let mut store = pending_store(storage.clone(), &[(1, "a", "alpha"), (2, "b", "beta")]);
+            FaultyStorage::set(&storage.fail_create, |name| {
+                name.starts_with("doc_segment_")
+            });
+            let dead: &[u64] = if all_dead { &[1, 2] } else { &[2] };
+            assert!(store.commit_with(Some(&dropping(dead, 2))).is_err());
+            assert_eq!(
+                read_titles(&store, 3),
+                titles(&[(1, "alpha"), (2, "beta")]),
+                "all dead: {all_dead}"
+            );
+
+            storage.disarm();
+            store.commit().unwrap();
+            assert!(store.segments_hold(1) && store.segments_hold(2));
+        }
+    }
+
+    /// When the manifest cannot be written, the left-out documents are
+    /// pending again; the next commit leaves them out again, and a pin
+    /// taken before both still reads them.
+    #[test]
+    fn a_failed_manifest_keeps_the_left_out_documents_pending() {
+        let storage = FaultyStorage::new();
+        let mut store = pending_store(storage.clone(), &[(1, "a", "alpha")]);
+        store.commit().unwrap();
+        store.put_document_with_id(2, doc("b", "beta"));
+        store.put_document_with_id(3, doc("c", "gamma"));
+        let pin = store.pin();
+        FaultyStorage::set(&storage.fail_create, |name| name == "segments.json.tmp");
+
+        assert!(store.commit_with(Some(&dropping(&[3], 3))).is_err());
+        assert_eq!(
+            title_of(store.get_document(3).unwrap()).as_deref(),
+            Some("gamma")
+        );
+
+        storage.disarm();
+        store.commit_with(Some(&dropping(&[3], 3))).unwrap();
+        assert!(store.get_document(3).unwrap().is_none());
+        let found = pin.get_documents_batch(&HashSet::from([3])).unwrap();
+        assert_eq!(title_of(found.get(&3).cloned()).as_deref(), Some("gamma"));
+
+        let reopened = UnifiedDocumentStore::open(storage.clone()).unwrap();
+        assert_eq!(
+            read_titles(&reopened, 4),
+            titles(&[(1, "alpha"), (2, "beta")])
+        );
+        assert_eq!(reopened.next_doc_id(), 4);
+    }
+
+    /// When only the sync after the manifest's rename fails, the commit is
+    /// published: the store no longer holds the left-out documents, and a
+    /// pin taken before still reads them.
+    #[test]
+    fn a_failed_manifest_sync_still_leaves_out_the_dead_pending_documents() {
+        let storage = FaultyStorage::new();
+        let mut store = pending_store(storage.clone(), &[(1, "a", "alpha")]);
+        store.commit().unwrap();
+        store.put_document_with_id(2, doc("b", "beta"));
+        let pin = store.pin();
+        storage
+            .fail_sync_after_rename
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        assert!(store.commit_with(Some(&dropping(&[2], 2))).is_err());
+        storage.disarm();
+        assert!(store.get_document(2).unwrap().is_none());
+        let found = pin.get_documents_batch(&HashSet::from([2])).unwrap();
+        assert_eq!(title_of(found.get(&2).cloned()).as_deref(), Some("beta"));
+
+        let reopened = UnifiedDocumentStore::open(storage.clone()).unwrap();
+        assert_eq!(reopened.next_doc_id(), 3);
     }
 }

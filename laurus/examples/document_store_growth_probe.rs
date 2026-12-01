@@ -15,6 +15,9 @@
 //! - For `documents`, `lexical` and `vector`: the number of files, their
 //!   logical bytes, and the bytes of the blocks allocated to them (Unix
 //!   only; `-` elsewhere).
+//! - `documents_written_bytes`: since the run began, the sizes of the
+//!   segment files of `documents/` each commit created, its own and its
+//!   merges' (Issue #1822), read after the commit is timed.
 //! - `open_us`: the time to drop the engine and open it again.
 //! - `get_median_us`: after the reopen, so with an empty document cache, the
 //!   median `get_documents` of 100 of the first documents.
@@ -26,9 +29,14 @@
 //! put after the first `n` replaces a document, and the reads are left out
 //! (`-`): the line shows what `documents/` keeps while `n` documents live.
 //!
+//! With `--puts-per-commit <k>`, each commit follows `k` puts rather than
+//! one (Issue #1822). With `--distinct-ids` below `k`, a commit replaces
+//! each of its ids several times.
+//!
 //! With `--resume <first>`, the directory must hold an index an earlier run
 //! made, possibly with an older build: it is opened, and the puts go on from
-//! document `<first>`, which is the earlier run's `--commits`. The
+//! document `<first>`, which is the number of documents the earlier run put
+//! (its `--commits` times its `--puts-per-commit`). The
 //! checkpoints then count the commits of this run, from 1. It shows how a
 //! store an older build left catches up (Issue #1798).
 //!
@@ -38,9 +46,10 @@
 //!
 //! Usage: `cargo run --release --example document_store_growth_probe --
 //! <dir> [--commits <n>] [--checkpoints <n,n,...>] [--distinct-ids <n>]
-//! [--resume <first>]`
+//! [--puts-per-commit <k>] [--resume <first>]`
 //! (defaults: 100,000 commits; checkpoints at 1,000, 10,000 and 100,000).
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -65,6 +74,8 @@ struct Args {
     commits: usize,
     checkpoints: Vec<usize>,
     distinct_ids: Option<usize>,
+    /// How many documents each commit follows.
+    puts_per_commit: usize,
     /// With `--resume`, the number of the first document put.
     resume: Option<usize>,
 }
@@ -75,6 +86,7 @@ fn parse_args() -> Args {
     let mut commits = 100_000;
     let mut checkpoints = vec![1_000, 10_000, 100_000];
     let mut distinct_ids = None;
+    let mut puts_per_commit = 1;
     let mut resume = None;
     let number = |value: Option<String>, flag: &str| -> usize {
         value
@@ -87,6 +99,7 @@ fn parse_args() -> Args {
         match arg.as_str() {
             "--commits" => commits = number(it.next(), "--commits"),
             "--distinct-ids" => distinct_ids = Some(number(it.next(), "--distinct-ids")),
+            "--puts-per-commit" => puts_per_commit = number(it.next(), "--puts-per-commit"),
             "--resume" => resume = Some(number(it.next(), "--resume")),
             "--checkpoints" => {
                 checkpoints = it
@@ -102,8 +115,9 @@ fn parse_args() -> Args {
     }
     let dir = dir.expect(
         "usage: document_store_growth_probe <dir> [--commits <n>] [--checkpoints <n,...>] \
-         [--distinct-ids <n>] [--resume <first>]",
+         [--distinct-ids <n>] [--puts-per-commit <k>] [--resume <first>]",
     );
+    assert!(puts_per_commit >= 1, "--puts-per-commit takes at least 1");
     checkpoints.retain(|&n| n <= commits);
     assert!(
         resume.is_some_and(|first| first >= GROUPED_END)
@@ -115,6 +129,7 @@ fn parse_args() -> Args {
         commits,
         checkpoints,
         distinct_ids,
+        puts_per_commit,
         resume,
     }
 }
@@ -202,6 +217,26 @@ fn allocated_bytes(_metadata: &std::fs::Metadata) -> Option<u64> {
     None
 }
 
+/// The bytes of the segment files of `documents` not in `seen`, which are
+/// added to it: what the commits since the last call wrote there.
+fn newly_written(documents: &Path, seen: &mut HashSet<String>) -> u64 {
+    let Ok(entries) = std::fs::read_dir(documents) else {
+        return 0;
+    };
+    let mut written = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("doc_segment_") || seen.contains(&name) {
+            continue;
+        }
+        if let Ok(metadata) = entry.metadata() {
+            written += metadata.len();
+            seen.insert(name);
+        }
+    }
+    written
+}
+
 fn usage_fields(name: &str, dir: &Path) -> String {
     let (files, bytes, allocated) = usage(dir);
     let allocated = allocated.map_or("-".to_string(), |a| a.to_string());
@@ -271,14 +306,23 @@ async fn run(args: &Args) -> laurus::Result<()> {
     }
     let first = args.resume.unwrap_or(0);
     let mut engine = Engine::new(open_storage(&args.dir)?, schema()).await?;
+    let documents = args.dir.join("documents");
+    // The segment files there before the run, so that a resumed run counts
+    // only what it writes.
+    let mut seen = HashSet::new();
+    newly_written(&documents, &mut seen);
+    let mut written: u64 = 0;
     let mut commit_us = Vec::new();
     for n in 0..args.commits {
-        let i = first + n;
-        let id = args.distinct_ids.map_or(i, |distinct| i % distinct);
-        engine.put_document(&id.to_string(), document(i)).await?;
+        for j in 0..args.puts_per_commit {
+            let i = first + n * args.puts_per_commit + j;
+            let id = args.distinct_ids.map_or(i, |distinct| i % distinct);
+            engine.put_document(&id.to_string(), document(i)).await?;
+        }
         let started = Instant::now();
         engine.commit().await?;
         commit_us.push(started.elapsed().as_micros());
+        written += newly_written(&documents, &mut seen);
 
         let done = n + 1;
         if !args.checkpoints.contains(&done) {
@@ -298,8 +342,8 @@ async fn run(args: &Args) -> laurus::Result<()> {
         engine = reopened.0;
         println!(
             "commits={done} commit_median_us={} commit_p90_us={} commit_max_us={} \
-             manifest_bytes={manifest_bytes} {disk} open_us={} get_median_us={} \
-             search_median_us={}",
+             manifest_bytes={manifest_bytes} {disk} documents_written_bytes={written} \
+             open_us={} get_median_us={} search_median_us={}",
             at(&sorted, 0.5),
             at(&sorted, 0.9),
             at(&sorted, 1.0),

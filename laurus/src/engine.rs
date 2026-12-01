@@ -278,14 +278,16 @@ impl Drop for WalFlushTimer {
 /// be a reference cycle).
 ///
 /// The document store's merges drop the documents lexical no longer holds
-/// live (Issue #1798). The ladder offers lexical's liveness right after
-/// committing it, and the document store uses a snapshot only once every
-/// mutation it may show has finished, as of a watermark read before the
-/// vector commit, which drops the vector searchers built before: no search
-/// started after the documents are dropped can obtain their ids. Only doc
-/// ids at or below the largest put at or below the starting watermark are
-/// dropped, since a racing commit can write a document to the document
-/// store before lexical holds it.
+/// live (Issue #1798), and its new segment leaves out the pending ones
+/// lexical no longer holds live (Issue #1822). The ladder offers lexical's
+/// liveness right after committing it, and the document store uses a
+/// snapshot only once every mutation it may show has finished, as of a
+/// watermark read before the vector commit, which drops the vector searchers
+/// built before: no search started after the documents are dropped can
+/// obtain their ids. Only doc ids at or below the largest put at or below
+/// the starting watermark are dropped, since a racing commit can write a
+/// document to the document store, or find it pending, before lexical holds
+/// it.
 ///
 /// A commit with nothing to commit returns `Ok` before the first step (Issue
 /// #1509); see [`CommitGenerationTracker::has_nothing_to_commit`].
@@ -1420,9 +1422,10 @@ impl Engine {
                 // content, so it is idempotent. Deletes need nothing here:
                 // liveness is decided by the lexical index, which the
                 // checkpoint does cover. A document the document store's
-                // merges had dropped as dead (Issue #1798) comes back this
-                // way only until a later merge drops it again; lexical and
-                // vector hold it deleted, so no read obtains its id.
+                // merges had dropped as dead (Issue #1798), or a commit had
+                // left out (Issue #1822), is pending this way only until a
+                // commit leaves it out again; lexical and vector hold it
+                // deleted, so no read obtains its id.
                 if let LogEntry::Upsert {
                     doc_id, document, ..
                 } = &record.entry
@@ -13669,6 +13672,190 @@ mod tests {
         assert!(
             stored < 1500,
             "{stored} documents stored for at most 20 live"
+        );
+    }
+
+    // ── Commits leave out dead pending documents (Issue #1822) ──────────
+
+    /// How many documents the engine's document store holds in segments.
+    fn stored_documents(engine: &Engine) -> usize {
+        engine
+            .log
+            .document_segments()
+            .iter()
+            .map(|segment| segment.doc_count)
+            .sum()
+    }
+
+    /// Issue #1822: a document replaced, or put and deleted, before its
+    /// first commit is never written to the document store.
+    #[tokio::test]
+    async fn documents_dead_before_their_first_commit_are_never_written() {
+        let engine = dropping_engine(unlocked_memory_storage()).await;
+        engine
+            .put_document("x", vector_doc("x v1", "vec", [1.0, 0.0, 0.0]))
+            .await
+            .unwrap();
+        let x1 = internal_id(&engine, "x");
+        engine
+            .put_document("x", vector_doc("x v2", "vec", [1.0, 0.0, 0.0]))
+            .await
+            .unwrap();
+        let x2 = internal_id(&engine, "x");
+        engine
+            .put_document("y", vector_doc("y", "vec", [0.0, 1.0, 0.0]))
+            .await
+            .unwrap();
+        let y = internal_id(&engine, "y");
+        engine.delete_documents("y").await.unwrap();
+        engine.commit().await.unwrap();
+
+        assert!(!engine.log.segments_hold(x1), "x's first version");
+        assert!(!engine.log.segments_hold(y), "the deleted y");
+        assert!(engine.log.segments_hold(x2));
+        assert_eq!(stored_documents(&engine), 1);
+        let docs = engine.get_documents("x").await.unwrap();
+        assert_eq!(docs.len(), 1);
+        assert_eq!(
+            docs[0]
+                .fields
+                .get("title")
+                .and_then(|value| value.as_text()),
+            Some("x v2")
+        );
+    }
+
+    /// Issue #1822: of ids replaced several times between two commits, the
+    /// commit writes the last version of each only.
+    #[tokio::test]
+    async fn versions_replaced_before_a_commit_are_written_once() {
+        let engine = Engine::builder(unlocked_memory_storage(), title_schema(&[]))
+            .commit_policy(CommitPolicy::Manual)
+            .build()
+            .await
+            .unwrap();
+        for version in 0..5 {
+            for k in 0..10 {
+                engine
+                    .put_document(&format!("id{k}"), title_doc(&format!("v{version}")))
+                    .await
+                    .unwrap();
+            }
+        }
+        engine.commit().await.unwrap();
+
+        assert_eq!(stored_documents(&engine), 10);
+        for k in 0..10 {
+            let docs = engine.get_documents(&format!("id{k}")).await.unwrap();
+            assert_eq!(docs.len(), 1);
+            assert_eq!(
+                docs[0]
+                    .fields
+                    .get("title")
+                    .and_then(|value| value.as_text()),
+                Some("v4")
+            );
+        }
+    }
+
+    /// Issue #1822: leaving out the pending document of the highest doc id
+    /// keeps a segment reaching it, so a reopened engine numbers new
+    /// documents above it.
+    #[tokio::test]
+    async fn leaving_out_the_highest_pending_doc_id_keeps_new_ids_above_it() {
+        let storage = unlocked_memory_storage();
+        let engine = dropping_engine(storage.clone()).await;
+        engine
+            .put_document("a", vector_doc("a", "vec", [1.0, 0.0, 0.0]))
+            .await
+            .unwrap();
+        engine.commit().await.unwrap();
+        engine
+            .put_document("c", vector_doc("c", "vec", [1.0, 0.0, 0.0]))
+            .await
+            .unwrap();
+        let c = internal_id(&engine, "c");
+        engine.delete_documents("c").await.unwrap();
+        engine.commit().await.unwrap();
+        assert!(
+            !engine.log.segments_hold(c),
+            "precondition: c was never written"
+        );
+        drop(engine);
+
+        let reopened = dropping_engine(storage).await;
+        reopened
+            .put_document("d", vector_doc("d", "vec", [0.0, 1.0, 0.0]))
+            .await
+            .unwrap();
+        reopened.commit().await.unwrap();
+        assert!(internal_id(&reopened, "d") > c);
+    }
+
+    /// Issue #1822: `get_documents` reads a pending document that a commit
+    /// left out after the document's id was found.
+    #[tokio::test]
+    async fn get_documents_reads_a_pending_document_a_commit_left_out_after_its_id_is_found() {
+        let engine = Arc::new(dropping_engine(unlocked_memory_storage()).await);
+        engine
+            .put_document("y", vector_doc("y", "vec", [0.0, 1.0, 0.0]))
+            .await
+            .unwrap();
+        engine.commit().await.unwrap();
+        engine
+            .put_document("x", vector_doc("x", "vec", [1.0, 0.0, 0.0]))
+            .await
+            .unwrap();
+        let x = internal_id(&engine, "x");
+
+        let deleting = Arc::clone(&engine);
+        test_hooks::set_after_ids(move || {
+            futures::executor::block_on(async {
+                deleting.delete_documents("x").await.unwrap();
+                deleting.commit().await.unwrap();
+            });
+            assert!(
+                !deleting.log.segments_hold(x),
+                "precondition: the commit left x out"
+            );
+        });
+        assert_eq!(engine.get_documents("x").await.unwrap().len(), 1);
+        assert!(engine.get_documents("x").await.unwrap().is_empty());
+    }
+
+    /// Issue #1822: a pending document whose delete has applied to lexical
+    /// but not yet to vector is written, since a vector search still returns
+    /// it; once the delete finishes, a later commit drops it.
+    #[tokio::test]
+    async fn a_pending_document_whose_delete_is_still_applying_is_written() {
+        let engine = dropping_engine(unlocked_memory_storage()).await;
+        engine
+            .put_document("a", vector_doc("a", "vec", [0.0, 1.0, 0.0]))
+            .await
+            .unwrap();
+        engine.commit().await.unwrap();
+        engine
+            .put_document("x", vector_doc("x", "vec", [1.0, 0.0, 0.0]))
+            .await
+            .unwrap();
+        let x = internal_id(&engine, "x");
+
+        let seq = engine.log.append_delete(&[x], "x").unwrap();
+        let deleting = engine.applying(seq, None);
+        engine.lexical.delete_document_by_internal_id(x).unwrap();
+        engine.commit().await.unwrap();
+        assert!(engine.log.segments_hold(x), "x's delete has not finished");
+        let near_x = vector_results(&engine, [1.0, 0.0, 0.0]).await;
+        assert_eq!(hit_title(&near_x, "x"), "x");
+
+        let mut vector = engine.vector.lock_writer_for_delete().await.unwrap();
+        vector.delete_document_by_internal_id(x).unwrap();
+        deleting.finish();
+        drop(vector);
+        engine.commit().await.unwrap();
+        assert!(
+            !engine.log.segments_hold(x),
+            "the delete finished: x is dropped"
         );
     }
 }
