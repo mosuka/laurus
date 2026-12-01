@@ -1748,7 +1748,9 @@ impl DocumentLog {
     /// lock, which reads and puts take: only reserving the results' IDs and
     /// publishing the manifest take its write lock. One commit merges at a
     /// time; a commit that runs while another merges only publishes its
-    /// own segment.
+    /// own segment. It writes every pending document; the engine's commits
+    /// leave out those already deleted or replaced instead
+    /// (`commit_documents_settled`, Issue #1822).
     ///
     /// # Errors
     ///
@@ -1797,13 +1799,16 @@ impl DocumentLog {
 
     /// [`Self::commit_documents`], whose merges drop the documents the
     /// newest offered liveness snapshot says are dead, once every mutation
-    /// it may show has finished (Issue #1798).
+    /// it may show has finished (Issue #1798), and whose new segment leaves
+    /// out the pending documents it says are dead (Issue #1822).
     ///
     /// The snapshot is one whose `last_seq` is at most `settled`. The
     /// engine's commit reads `settled`, its watermark, before it commits the
     /// vector store, which drops the vector searchers built before: so no
     /// search started after this commit returns a document dropped here.
-    /// Without such a snapshot, nothing is dropped.
+    /// Only doc ids at or below the snapshot's own `droppable_through` are
+    /// dropped, which for an older snapshot is that of the commit that
+    /// offered it. Without such a snapshot, nothing is dropped.
     ///
     /// # Errors
     ///
@@ -1839,7 +1844,7 @@ impl DocumentLog {
             }
             None => Vec::new(),
         };
-        let published = self.doc_store.write().publish(merges);
+        let published = self.doc_store.write().publish(merges, drop);
         std::mem::drop(merging);
         published.finish()
     }
@@ -3249,6 +3254,75 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// A log holding the documents of `doc_ids` pending, with nothing
+    /// committed.
+    fn pending_log(doc_ids: &[u64]) -> DocumentLog {
+        let log = make_log();
+        for &doc_id in doc_ids {
+            let doc = Document::builder()
+                .add_field("body", DataValue::Text(format!("doc {doc_id}")))
+                .build();
+            log.store_document(doc_id, doc);
+        }
+        log
+    }
+
+    /// Issue #1822: a commit leaves out of its new segment the pending
+    /// documents a settled liveness snapshot shows dead, and only those; the
+    /// pinned reads find what it left out after the pin was taken.
+    #[test]
+    fn pinned_reads_find_what_a_settled_commit_left_out_of_its_segment() {
+        let log = pending_log(&[1, 2]);
+        log.offer_liveness(Arc::new(AllBut(vec![1])), 2, 5);
+        log.commit_documents_settled(4).unwrap();
+        assert!(
+            log.segments_hold(1),
+            "the snapshot may show a mutation above 4"
+        );
+
+        let log = pending_log(&[1, 2]);
+        let pin = log.pin();
+        log.offer_liveness(Arc::new(AllBut(vec![1])), 2, 5);
+        log.commit_documents_settled(5).unwrap();
+        assert!(!log.segments_hold(1), "the settled snapshot leaves out 1");
+        assert!(log.segments_hold(2));
+        assert!(log.get_document(1).unwrap().is_none());
+
+        let body = |doc: Option<Document>| doc.and_then(|doc| doc.fields.get("body").cloned());
+        let expected = Some(DataValue::Text("doc 1".to_string()));
+        assert_eq!(body(log.get_document_pinned(&pin, 1).unwrap()), expected);
+        assert_eq!(
+            body(
+                log.get_documents_batch_pinned(&pin, &[1, 2])
+                    .unwrap()
+                    .remove(&1)
+            ),
+            expected
+        );
+        assert_eq!(
+            log.get_field_values_batch_pinned(&pin, &[1, 2], "body")
+                .unwrap()
+                .remove(&1),
+            expected
+        );
+        let after = log.pin();
+        assert!(
+            log.get_field_values_batch_pinned(&after, &[1], "body")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// Issue #1822: the public `commit_documents` writes every pending
+    /// document, whatever liveness was offered.
+    #[test]
+    fn commit_documents_writes_every_pending_document() {
+        let log = pending_log(&[1, 2]);
+        log.offer_liveness(Arc::new(AllBut(vec![1])), 2, 5);
+        log.commit_documents().unwrap();
+        assert!(log.segments_hold(1) && log.segments_hold(2));
     }
 
     /// Append `external_id` and return the seq the WAL assigned it.

@@ -344,15 +344,20 @@ began, since a put stores its document before lexical holds it. A segment's
 size counts only the share of its documents estimated live, as Lucene's
 `LogMergePolicy` does by default, so a mostly dead segment merges with smaller
 ones, and a segment at least half of whose documents are dead is rewritten
-alone. A merge keeps the doc id range of its inputs even when it drops every
-document, and an empty result stays in the list while no other segment reaches
-its largest doc id, so a reopened store never numbers new documents from below
-one it gave. A search or `get_documents` that obtained a document's id before a
-merge dropped the document still reads it: it holds a pin, which keeps the
-segments merges remove readable, and their files on storage, until the read
-ends. A document a WAL replay stores again after a merge dropped it is
-unreachable, as lexical and vector hold it deleted, and a later merge drops it
-again. `UnifiedDocumentStore::commit` and `DocumentLog::commit_documents`, used
+alone. A commit also leaves out of its own segment, under the same rule, the
+pending documents already deleted or replaced, such as the earlier versions of
+an id put several times between two commits, so they are never written. A merge
+keeps the doc id range of its inputs, and a commit's segment that of all its
+pending documents, even when every document is left out; such an empty segment
+stays in the list while no other segment reaches its largest doc id, so a
+reopened store never numbers new documents from below one it gave. A search or
+`get_documents` that obtained a document's id before a merge or a commit
+dropped the document still reads it: it holds a pin, which keeps the segments
+merges remove readable, and their files on storage, and the pending documents
+commits leave out in memory, until the read ends. A document a WAL replay
+stores again after a merge or a commit dropped it is unreachable, as lexical
+and vector hold it deleted, and a later commit leaves it out again.
+`UnifiedDocumentStore::commit` and `DocumentLog::commit_documents`, used
 without an engine, keep every document.
 
 The merge reads its segments and writes its result without the lock that reads and
@@ -381,11 +386,11 @@ The commit ladder is:
 3. **`vector.commit()`** — record the watermark as each field's checkpoint,
    write the vector segment and deletion bitmaps, publish the checkpoint, then
    `sync()`.
-4. **`commit_documents()`** — write the document store segment, merge document
-   store segments, dropping the documents lexical holds dead (see above), and
-   publish both in the document store's manifest, then `sync()`. The liveness
-   it drops with is taken after step 2, and trusted only as of the watermark
-   read before step 3.
+4. **`commit_documents()`** — write the document store segment without the
+   pending documents lexical holds dead, merge document store segments,
+   dropping the documents lexical holds dead (see above), and publish both in
+   the document store's manifest, then `sync()`. The liveness it drops with is
+   taken after step 2, and trusted only as of the watermark read before step 3.
 5. **`truncate_retaining_after(watermark)`** — discard every WAL record this
    commit covered; **retain** every record above the watermark, which includes
    every record whose mutation had not finished applying to both stores when
