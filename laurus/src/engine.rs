@@ -1,4 +1,6 @@
 mod applied_seqs;
+#[cfg(test)]
+mod dsl_vector_patterns_tests;
 mod grouping;
 pub mod json_document;
 #[cfg(test)]
@@ -867,6 +869,10 @@ pub struct Engine {
     /// built in [`Self::unified_query_parser`], so both the direct
     /// `Payloads` path and the DSL path hit the same cache.
     embedding_cache: Option<Arc<EmbeddingCache>>,
+    /// The DSL's patterns for the schema's vector fields (Issue #1823),
+    /// shared by the parsers [`Self::unified_query_parser`] builds and
+    /// rebuilt by the first of them after the vector fields change.
+    dsl_vector_patterns: parking_lot::Mutex<Option<Arc<self::query::VectorClausePatterns>>>,
     /// Auto-commit policy (Issue #890). `Manual` by default; a non-`Manual`
     /// policy runs the commit ladder automatically during ingestion, except
     /// `EveryDocs(0)` and `Interval(Duration::ZERO)`, which disable it.
@@ -2582,6 +2588,10 @@ impl Engine {
     /// derived from the schema: `default_fields` for lexical queries, and
     /// all vector fields for vector queries.
     ///
+    /// The patterns that find the clauses on the vector fields are compiled
+    /// once for the schema's vector fields and shared by the parsers this
+    /// returns, until those fields change (Issue #1823).
+    ///
     /// # Errors
     ///
     /// Returns an error if the lexical query parser cannot be constructed
@@ -2592,37 +2602,43 @@ impl Engine {
         let lexical_parser = self.lexical_query_parser()?;
         let embedder = self.embedder();
 
-        let schema = self.schema.read();
-        // Multi-vector fields are not vector-search targets (Issue #1177):
-        // they are kept out of the default vector fields and the DSL's
-        // vector-clause routing, and the parser rejects a clause naming one.
-        let vector_fields: Vec<String> = schema
-            .fields
-            .iter()
-            .filter(|(_, opt)| opt.is_vector() && !opt.is_multi_vector())
-            .map(|(name, _)| name.clone())
-            .collect();
-        let multi_vector_fields: std::collections::HashSet<String> = schema
-            .fields
-            .iter()
-            .filter(|(_, opt)| opt.is_multi_vector())
-            .map(|(name, _)| name.clone())
-            .collect();
+        let (vector_fields, multi_vector_fields, known_fields) = {
+            let schema = self.schema.read();
+            // Multi-vector fields are not vector-search targets (Issue #1177):
+            // they are kept out of the default vector fields and the DSL's
+            // vector-clause routing, and the parser rejects a clause naming
+            // one. `schema.fields` lists the names in order, as the key of
+            // the DSL's vector patterns takes them.
+            let vector_fields: Vec<String> = schema
+                .fields
+                .iter()
+                .filter(|(_, opt)| opt.is_vector() && !opt.is_multi_vector())
+                .map(|(name, _)| name.clone())
+                .collect();
+            let multi_vector_fields: std::collections::HashSet<String> = schema
+                .fields
+                .iter()
+                .filter(|(_, opt)| opt.is_multi_vector())
+                .map(|(name, _)| name.clone())
+                .collect();
 
-        let vector_field_set: std::collections::HashSet<String> =
-            vector_fields.iter().cloned().collect();
+            // All declared field names (lexical + vector), used by the parser
+            // to reject typo'd field references at parse time.
+            //
+            // `_id` is injected by the engine at ingest and indexed with a
+            // `KeywordAnalyzer` (see `split_schema`), but it is never present
+            // in `schema.fields` — users cannot declare it. Add it explicitly
+            // so that `_id:doc-001` keeps working instead of being rejected
+            // as an unknown field.
+            let mut known_fields: std::collections::HashSet<String> =
+                schema.fields.keys().cloned().collect();
+            known_fields.insert(schema::RESERVED_ID_FIELD.to_string());
+            (vector_fields, multi_vector_fields, known_fields)
+        };
 
-        // All declared field names (lexical + vector), used by the parser to
-        // reject typo'd field references at parse time.
-        //
-        // `_id` is injected by the engine at ingest and indexed with a
-        // `KeywordAnalyzer` (see `split_schema`), but it is never present
-        // in `schema.fields` — users cannot declare it. Add it explicitly
-        // so that `_id:doc-001` keeps working instead of being rejected
-        // as an unknown field.
-        let mut known_fields: std::collections::HashSet<String> =
-            schema.fields.keys().cloned().collect();
-        known_fields.insert(schema::RESERVED_ID_FIELD.to_string());
+        // After the schema's lock is released: a change of the vector fields
+        // compiles the patterns here, which a schema write need not wait for.
+        let vector_patterns = self.dsl_vector_patterns_for(&vector_fields);
 
         let mut vector_parser = crate::vector::query::parser::VectorQueryParser::new(embedder);
         if !vector_fields.is_empty() {
@@ -2634,11 +2650,42 @@ impl Engine {
             vector_parser = vector_parser.with_embedding_cache(cache.clone());
         }
 
-        Ok(
-            self::query::UnifiedQueryParser::new(lexical_parser, vector_parser, vector_field_set)
-                .with_known_fields(known_fields)
-                .with_multi_vector_fields(multi_vector_fields),
+        Ok(self::query::UnifiedQueryParser::with_vector_patterns(
+            lexical_parser,
+            vector_parser,
+            vector_patterns,
         )
+        .with_known_fields(known_fields)
+        .with_multi_vector_fields(multi_vector_fields))
+    }
+
+    /// The DSL's patterns for the vector fields named `fields`, in name
+    /// order, or `None` with no vector field (Issue #1823).
+    ///
+    /// They are the ones the engine holds when those are for `fields`.
+    /// Otherwise they are compiled now and held instead, so a change of the
+    /// vector fields, however the schema changed, rebuilds them at the next
+    /// DSL search, and only then.
+    ///
+    /// # Arguments
+    ///
+    /// * `fields` - The schema's vector field names, in name order.
+    fn dsl_vector_patterns_for(
+        &self,
+        fields: &[String],
+    ) -> Option<Arc<self::query::VectorClausePatterns>> {
+        if fields.is_empty() {
+            return None;
+        }
+        let mut held = self.dsl_vector_patterns.lock();
+        if let Some(patterns) = held.as_ref()
+            && patterns.are_for(fields)
+        {
+            return Some(Arc::clone(patterns));
+        }
+        let patterns = Arc::new(self::query::VectorClausePatterns::new(fields.to_vec()));
+        *held = Some(Arc::clone(&patterns));
+        Some(patterns)
     }
 
     /// Persist the current schema via the configured hook, if any (Issue #1078).
@@ -5632,6 +5679,7 @@ impl EngineBuilder {
             log,
             runtime_analyzers: self.runtime_analyzers,
             embedding_cache,
+            dsl_vector_patterns: parking_lot::Mutex::new(None),
             commit_policy: self.commit_policy,
             docs_since_commit,
             applied,
