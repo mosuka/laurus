@@ -24,7 +24,9 @@ use crate::lexical::index::inverted::core::terms::{
     InvertedIndexTerms, MergedInvertedIndexTerms, TermDictionaryAccess, Terms,
 };
 use crate::lexical::index::inverted::deleted_docs::DeletedDocs;
-use crate::lexical::index::inverted::id_filter::{CommittedIdFilter, ID_FIELD, IdCheck};
+use crate::lexical::index::inverted::id_filter::{
+    CommittedIdFilter, ID_FIELD, IdCheck, SegmentIdFilter, id_key_hash,
+};
 use crate::lexical::index::inverted::liveness::{LexicalLiveness, SegmentLiveness};
 use crate::lexical::index::inverted::posting_cache::PostingCache;
 use crate::lexical::index::inverted::query_cache::QueryFilterCache;
@@ -484,6 +486,11 @@ pub(crate) struct SegmentCore {
     /// answer cannot go stale.
     membership: OnceLock<Membership>,
 
+    /// A Bloom filter over the segment's `_id` keys, built from its term
+    /// dictionary on the first `_id` lookup that reaches it (Issue #550) —
+    /// see [`Self::id_filter`].
+    id_filter: OnceLock<Arc<SegmentIdFilter>>,
+
     /// The segment's lease when the index's reader cache opened this core
     /// (Issue #1680): a merge that replaces the segment leaves its files
     /// until every core holding the lease is dropped, since the parts above
@@ -569,6 +576,7 @@ impl SegmentCore {
             bkd_trees: RwLock::new(AHashMap::new()),
             loaded: AtomicBool::new(false),
             membership: OnceLock::new(),
+            id_filter: OnceLock::new(),
             _lease: lease,
         })
     }
@@ -682,6 +690,32 @@ impl SegmentCore {
     fn loaded_term_dictionary(&self) -> Result<Option<Arc<BlockTermDictionary>>> {
         self.ensure_term_dictionary()?;
         Ok(self.term_dictionary.read().unwrap().clone())
+    }
+
+    /// The filter over this segment's `_id` keys (Issue #550), built from
+    /// its term dictionary the first time. Shared by every reader of the
+    /// segment, since the core is.
+    ///
+    /// # Returns
+    ///
+    /// `None` when the segment has no term dictionary: it may then hold any
+    /// key.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `.dict` opens but cannot be parsed. Nothing is
+    /// built then, so the next call tries again.
+    fn id_filter(&self) -> Result<Option<Arc<SegmentIdFilter>>> {
+        if let Some(filter) = self.id_filter.get() {
+            return Ok(Some(Arc::clone(filter)));
+        }
+        let Some(dictionary) = self.loaded_term_dictionary()? else {
+            return Ok(None);
+        };
+        let filter = self
+            .id_filter
+            .get_or_init(|| Arc::new(SegmentIdFilter::from_dictionary(&dictionary)));
+        Ok(Some(Arc::clone(filter)))
     }
 
     /// Load the term dictionary unless it is loaded already, or the segment
@@ -1030,6 +1064,8 @@ impl SegmentReader {
     /// Replace the segment's term dictionary (test hook for dictionaries the
     /// segment load would refuse, Issue #1235). It is the core's, so every
     /// reader sharing the core sees it, and nothing reads `.dict` over it.
+    /// The segment's `_id` filter is not rebuilt from it: set the dictionary
+    /// before the first `_id` lookup (Issue #550).
     #[cfg(test)]
     pub(crate) fn set_term_dictionary(&self, dictionary: Arc<BlockTermDictionary>) {
         *self.core.term_dictionary.write().unwrap() = Some(dictionary);
@@ -2444,6 +2480,13 @@ pub struct InvertedIndexReader {
     /// each dictionary without taking the segment's locks.
     term_dictionaries: Arc<OnceLock<Option<Vec<Arc<BlockTermDictionary>>>>>,
 
+    /// Every segment's filter over its `_id` keys, in segment order,
+    /// collected on the first `_id` lookup that reaches the segments (Issue
+    /// #550); the inner `None` when some segment has no term dictionary.
+    /// Holding the `Arc`s lets a lookup probe each filter without taking
+    /// the segment's locks.
+    segment_id_filters: Arc<OnceLock<Option<Vec<Arc<SegmentIdFilter>>>>>,
+
     /// The index's filter over committed `_id` keys, if this reader was
     /// built by the index (Issue #1420); see [`Self::with_id_filter`].
     id_filter: Option<Arc<CommittedIdFilter>>,
@@ -2602,6 +2645,7 @@ impl InvertedIndexReader {
             term_info_complete: Arc::new(OnceLock::new()),
             live_doc_count: Arc::new(OnceLock::new()),
             term_dictionaries: Arc::new(OnceLock::new()),
+            segment_id_filters: Arc::new(OnceLock::new()),
             id_filter: None,
             id_filter_generation: Arc::new(AtomicU64::new(0)),
         }
@@ -2612,8 +2656,8 @@ impl InvertedIndexReader {
     /// The filter is shared by every reader of one index and outlives them:
     /// a reader inserts the keys of its segments the filter has not seen yet
     /// on its first `_id` lookup, so after a commit only the new segments are
-    /// read. Without a filter, [`Self::live_doc_ids_for_term`] probes every
-    /// segment's dictionary.
+    /// read. Without it, an absent id is looked up through every segment's
+    /// own `_id` filter (Issue #550) instead of one probe of this one.
     ///
     /// # Arguments
     ///
@@ -2746,6 +2790,38 @@ impl InvertedIndexReader {
         Ok(self.term_dictionaries.get().and_then(Option::as_deref))
     }
 
+    /// Every segment's filter over its `_id` keys, collected once per reader
+    /// (Issue #550); `None` when some segment has no term dictionary.
+    ///
+    /// A segment's filter is built on the first call that reaches it and
+    /// then kept with its core, so it is built once in the segment's life:
+    /// on the first `_id` lookup after the index opens for the segments it
+    /// holds then, and after a commit or a merge for the segments it adds.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a segment's `.dict` opens but cannot be parsed.
+    /// Nothing is cached then, so the next call tries again.
+    fn segment_id_filters(&self) -> Result<Option<&[Arc<SegmentIdFilter>]>> {
+        if let Some(cached) = self.segment_id_filters.get() {
+            return Ok(cached.as_deref());
+        }
+        let mut filters = Vec::with_capacity(self.segment_readers.len());
+        for segment in &self.segment_readers {
+            let core = Arc::clone(&segment.read().unwrap().core);
+            match core.id_filter()? {
+                Some(filter) => filters.push(filter),
+                None => {
+                    filters.clear();
+                    break;
+                }
+            }
+        }
+        let complete = filters.len() == self.segment_readers.len();
+        let _ = self.segment_id_filters.set(complete.then_some(filters));
+        Ok(self.segment_id_filters.get().and_then(Option::as_deref))
+    }
+
     /// The live documents whose `field` holds exactly `term`, read from the
     /// segments' term dictionaries and postings (Issue #1420).
     ///
@@ -2756,7 +2832,8 @@ impl InvertedIndexReader {
     /// back without deleted documents. A term no segment holds costs one
     /// dictionary probe per segment, except an `_id` the index's
     /// `CommittedIdFilter` has never seen, which costs one filter probe in
-    /// all (see `Self::with_id_filter`).
+    /// all (see `Self::with_id_filter`). Any other `_id` is looked up only in
+    /// the segments whose own `_id` filter may hold it (Issue #550).
     ///
     /// # Arguments
     ///
@@ -2776,7 +2853,8 @@ impl InvertedIndexReader {
     pub fn live_doc_ids_for_term(&self, field: &str, term: &str) -> Result<Option<Vec<u64>>> {
         self.check_closed()?;
         let key = format!("{field}:{term}");
-        if field == ID_FIELD
+        let id_hash = (field == ID_FIELD).then(|| id_key_hash(&key));
+        if let Some(key_hash) = id_hash
             && let Some(filter) = &self.id_filter
         {
             let check = filter.check(
@@ -2788,7 +2866,7 @@ impl InvertedIndexReader {
                         .unwrap()
                         .loaded_term_dictionary()
                 },
-                &key,
+                key_hash,
             )?;
             if check == IdCheck::Absent {
                 return Ok(Some(Vec::new()));
@@ -2797,8 +2875,21 @@ impl InvertedIndexReader {
         let Some(dictionaries) = self.term_dictionaries()? else {
             return Ok(None);
         };
+        let id_filters = match id_hash {
+            Some(_) => self.segment_id_filters()?,
+            None => None,
+        };
         let mut doc_ids = Vec::new();
-        for (segment, dictionary) in self.segment_readers.iter().zip(dictionaries) {
+        for (index, (segment, dictionary)) in
+            self.segment_readers.iter().zip(dictionaries).enumerate()
+        {
+            if let (Some(key_hash), Some(filters)) = (id_hash, id_filters)
+                && !filters[index].may_contain(key_hash)
+            {
+                continue;
+            }
+            #[cfg(test)]
+            test_hooks::record_dictionary_lookup();
             if dictionary.get(&key).is_none() {
                 continue;
             }
@@ -3792,6 +3883,27 @@ impl crate::lexical::reader::PostingIterator for MergedPostingIterator {
     }
 }
 
+/// Counts what the tests cannot see from outside (Issue #550).
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::cell::Cell;
+
+    thread_local! {
+        static DICTIONARY_LOOKUPS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// One segment dictionary looked up by `live_doc_ids_for_term`.
+    pub(super) fn record_dictionary_lookup() {
+        DICTIONARY_LOOKUPS.with(|count| count.set(count.get() + 1));
+    }
+
+    /// The segment dictionaries `live_doc_ids_for_term` looked up on this
+    /// thread since the last call, which resets the count.
+    pub(super) fn take_dictionary_lookups() -> usize {
+        DICTIONARY_LOOKUPS.with(|count| count.replace(0))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4749,6 +4861,63 @@ mod tests {
         // Clones share the closed flag.
         inverted.clone().close().unwrap();
         assert!(inverted.live_doc_ids_for_term("_id", "ida").is_err());
+    }
+
+    /// Issue #550: an existing id is looked up only in the segments whose own
+    /// `_id` filter may hold it, not in every segment's dictionary.
+    #[test]
+    fn live_doc_ids_for_term_looks_an_id_up_only_where_its_segment_filter_may_hold_it() {
+        use crate::lexical::index::LexicalIndex;
+
+        // Eight segments of 50 ids each: an auto-merge starts only once the
+        // count exceeds `max_segments` (100 by default), so none joins them.
+        let ids: Vec<Vec<(u64, String)>> = (0..8u64)
+            .map(|s| {
+                (0..50u64)
+                    .map(|i| (s * 50 + i, format!("s{s}i{i}")))
+                    .collect()
+            })
+            .collect();
+        let refs: Vec<Vec<(u64, &str)>> = ids
+            .iter()
+            .map(|segment| {
+                segment
+                    .iter()
+                    .map(|(doc, id)| (*doc, id.as_str()))
+                    .collect()
+            })
+            .collect();
+        let commits: Vec<&[(u64, &str)]> = refs.iter().map(Vec::as_slice).collect();
+        let index = index_with_id_segments(&commits, &[]);
+        let reader = index.reader().unwrap();
+        let inverted = reader
+            .as_any()
+            .downcast_ref::<InvertedIndexReader>()
+            .unwrap();
+        assert_eq!(inverted.segment_count(), 8);
+
+        test_hooks::take_dictionary_lookups();
+        let mut lookups = Vec::new();
+        for s in 0..8u64 {
+            for i in [0u64, 17, 49] {
+                assert_eq!(
+                    inverted
+                        .live_doc_ids_for_term("_id", &format!("s{s}i{i}"))
+                        .unwrap(),
+                    Some(vec![s * 50 + i]),
+                    "s{s}i{i}"
+                );
+                lookups.push(test_hooks::take_dictionary_lookups());
+            }
+        }
+        // The segment holding the id, and now and then one more for a false
+        // positive (under 2% per segment). Probing every dictionary would
+        // be 8 each.
+        assert!(lookups.iter().all(|&n| n >= 1), "{lookups:?}");
+        assert!(
+            lookups.iter().sum::<usize>() <= lookups.len() + 3,
+            "{lookups:?}"
+        );
     }
 
     // ---- Committed `_id` filter, Issue #1420 -------------------------------

@@ -1,4 +1,5 @@
-//! A Bloom filter over every committed `_id` key of an index (Issue #1420).
+//! Bloom filters over the committed `_id` keys of an index: one over all of
+//! them (Issue #1420), and one per segment over its own (Issue #550).
 //!
 //! Every put resolves its `_id` against the committed segments to find the
 //! versions it replaces. For an id no segment holds, probing each segment's
@@ -11,9 +12,15 @@
 //! shared by every reader it builds. It never misses a key of a segment it
 //! covers (a Bloom filter has no false negatives), and a reader makes sure
 //! the filter covers all of its segments before trusting an "absent".
+//!
+//! A "maybe" is resolved segment by segment, and each segment has a
+//! [`SegmentIdFilter`] over its own `_id` keys (Issue #550): an upsert of
+//! an existing id probes each segment's filter, and looks the key up only
+//! in the dictionaries of the segments whose filter may hold it, instead of
+//! in every segment's dictionary.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use ahash::{AHashSet, RandomState};
 use parking_lot::Mutex;
@@ -158,6 +165,70 @@ fn id_key_count(dictionary: &BlockTermDictionary) -> u64 {
     (dictionary.seek_index(ID_KEY_END) - dictionary.seek_index(ID_KEY_PREFIX)) as u64
 }
 
+/// The hash of a full `_id` dictionary key, `"_id:<id>"`, that every filter
+/// inserts and probes with: the index-wide [`CommittedIdFilter`] and each
+/// segment's [`SegmentIdFilter`]. Seeded randomly once per process, so one
+/// hash of a key serves all of them.
+///
+/// Hash the full key in one call: hashing the prefix and the id separately
+/// gives a different value, which a filter would never have seen.
+pub(crate) fn id_key_hash(key: &str) -> u64 {
+    static HASHER: OnceLock<RandomState> = OnceLock::new();
+    HASHER.get_or_init(RandomState::new).hash_one(key)
+}
+
+/// A Bloom filter over the `_id` keys of one segment (Issue #550).
+///
+/// Built from the segment's term dictionary on the first `_id` lookup that
+/// reaches the segment, and kept with the segment's core. A segment's keys
+/// never change, so the filter is never grown or rebuilt, and it never
+/// misses a key of its segment.
+pub(crate) struct SegmentIdFilter {
+    /// `None` when the segment holds no `_id` key.
+    bloom: Option<BlockedBloom>,
+}
+
+/// Mixed into a key's hash before a [`SegmentIdFilter`] uses it. Both kinds
+/// of filter place a key by the same function of its hash, so without it a
+/// segment's filter would set the same bits as the index-wide one: with a
+/// single segment the two are identical, and an absent id the index-wide
+/// filter mistakes for a held one would pass the segment's filter too.
+const SEGMENT_HASH_SALT: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// A key's hash as a [`SegmentIdFilter`] inserts and probes it.
+fn segment_hash(key_hash: u64) -> u64 {
+    splitmix64(key_hash ^ SEGMENT_HASH_SALT)
+}
+
+impl SegmentIdFilter {
+    /// The filter of the segment whose term dictionary is `dictionary`.
+    pub(crate) fn from_dictionary(dictionary: &BlockTermDictionary) -> Self {
+        let count = id_key_count(dictionary);
+        if count == 0 {
+            return Self { bloom: None };
+        }
+        let mut bloom = BlockedBloom::with_capacity(count);
+        for key in id_keys(dictionary) {
+            bloom.insert(segment_hash(id_key_hash(key)));
+        }
+        Self { bloom: Some(bloom) }
+    }
+
+    /// Whether the segment may hold the key whose [`id_key_hash`] is
+    /// `key_hash`. `false` means it does not.
+    pub(crate) fn may_contain(&self, key_hash: u64) -> bool {
+        self.bloom
+            .as_ref()
+            .is_some_and(|bloom| bloom.may_contain(segment_hash(key_hash)))
+    }
+}
+
+impl std::fmt::Debug for SegmentIdFilter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SegmentIdFilter").finish_non_exhaustive()
+    }
+}
+
 struct FilterState {
     bloom: BlockedBloom,
     /// The segments whose keys `bloom` holds.
@@ -175,7 +246,6 @@ struct FilterState {
 /// rebuilt from the current segments when it fills up. A rebuild also drops
 /// the keys of segments merged away since the last one.
 pub(crate) struct CommittedIdFilter {
-    hasher: RandomState,
     state: Mutex<FilterState>,
 }
 
@@ -195,7 +265,6 @@ impl CommittedIdFilter {
     /// An empty filter that covers no segment yet.
     pub(crate) fn new() -> Self {
         Self {
-            hasher: RandomState::new(),
             state: Mutex::new(FilterState {
                 bloom: BlockedBloom::with_capacity(0),
                 covered: AHashSet::new(),
@@ -204,15 +273,9 @@ impl CommittedIdFilter {
         }
     }
 
-    /// The hash every insert and probe uses. Hashing the full key in one
-    /// call keeps the two equal; hashing the prefix and the id separately
-    /// would give a different value.
-    fn hash(&self, key: &str) -> u64 {
-        self.hasher.hash_one(key)
-    }
-
-    /// Whether any of a reader's segments may hold `key`, covering the
-    /// segments the filter has not seen first.
+    /// Whether any of a reader's segments may hold the key whose
+    /// [`id_key_hash`] is `key_hash`, covering the segments the filter has
+    /// not seen first.
     ///
     /// # Arguments
     ///
@@ -221,11 +284,12 @@ impl CommittedIdFilter {
     /// * `segments` - The reader's segments, in order.
     /// * `dictionary` - The term dictionary of the segment at an index into
     ///   `segments`, loaded on demand; `None` if it has none.
-    /// * `key` - The full dictionary key, `"_id:<id>"`.
+    /// * `key_hash` - The [`id_key_hash`] of the full dictionary key,
+    ///   `"_id:<id>"`.
     ///
     /// # Returns
     ///
-    /// [`IdCheck::Absent`] only if no segment in `segments` holds `key`.
+    /// [`IdCheck::Absent`] only if no segment in `segments` holds the key.
     ///
     /// # Errors
     ///
@@ -235,7 +299,7 @@ impl CommittedIdFilter {
         covered_generation: &AtomicU64,
         segments: &[SegmentInfo],
         dictionary: impl Fn(usize) -> Result<Option<Arc<BlockTermDictionary>>>,
-        key: &str,
+        key_hash: u64,
     ) -> Result<IdCheck> {
         let mut state = self.state.lock();
         if covered_generation.load(Ordering::Acquire) != state.generation {
@@ -244,7 +308,7 @@ impl CommittedIdFilter {
             }
             covered_generation.store(state.generation, Ordering::Release);
         }
-        Ok(if state.bloom.may_contain(self.hash(key)) {
+        Ok(if state.bloom.may_contain(key_hash) {
             IdCheck::Maybe
         } else {
             IdCheck::Absent
@@ -279,7 +343,7 @@ impl CommittedIdFilter {
         }
         for (key, segment_dictionary) in new {
             for id_key in id_keys(&segment_dictionary) {
-                state.bloom.insert(self.hash(id_key));
+                state.bloom.insert(id_key_hash(id_key));
             }
             state.covered.insert(key);
         }
@@ -306,7 +370,7 @@ impl CommittedIdFilter {
         let mut bloom = BlockedBloom::with_capacity(total);
         for segment_dictionary in &dictionaries {
             for id_key in id_keys(segment_dictionary) {
-                bloom.insert(self.hash(id_key));
+                bloom.insert(id_key_hash(id_key));
             }
         }
         state.bloom = bloom;
@@ -346,10 +410,6 @@ pub(crate) struct IdFilterStats {
 mod tests {
     use super::*;
 
-    fn hashed(filter: &CommittedIdFilter, key: &str) -> u64 {
-        filter.hash(key)
-    }
-
     #[test]
     fn id_key_bounds_bracket_exactly_the_id_field() {
         assert!(ID_KEY_PREFIX.starts_with(ID_FIELD));
@@ -366,13 +426,12 @@ mod tests {
 
     #[test]
     fn blocked_bloom_never_misses_an_inserted_key() {
-        let filter = CommittedIdFilter::new();
         let mut bloom = BlockedBloom::with_capacity(100_000);
         for i in 0..100_000 {
-            bloom.insert(hashed(&filter, &format!("_id:doc-{i}")));
+            bloom.insert(id_key_hash(&format!("_id:doc-{i}")));
         }
         for i in 0..100_000 {
-            assert!(bloom.may_contain(hashed(&filter, &format!("_id:doc-{i}"))));
+            assert!(bloom.may_contain(id_key_hash(&format!("_id:doc-{i}"))));
         }
     }
 
@@ -380,11 +439,10 @@ mod tests {
     /// state, stays under 2%.
     #[test]
     fn blocked_bloom_false_positive_rate_at_max_fill() {
-        let filter = CommittedIdFilter::new();
         let mut bloom = BlockedBloom::with_capacity(100_000);
         let mut i = 0u64;
         while bloom.fits(1) {
-            bloom.insert(hashed(&filter, &format!("_id:doc-{i}")));
+            bloom.insert(id_key_hash(&format!("_id:doc-{i}")));
             i += 1;
         }
         let fill = bloom.ones as f64 / (bloom.blocks.len() as f64 * BLOCK_BITS as f64);
@@ -392,7 +450,7 @@ mod tests {
 
         let probes = 100_000;
         let false_positives = (0..probes)
-            .filter(|j| bloom.may_contain(hashed(&filter, &format!("_id:absent-{j}"))))
+            .filter(|j| bloom.may_contain(id_key_hash(&format!("_id:absent-{j}"))))
             .count();
         let rate = false_positives as f64 / f64::from(probes);
         assert!(rate < 0.02, "false-positive rate {rate} after {i} keys");
@@ -409,5 +467,84 @@ mod tests {
             BlockedBloom::with_capacity(0).bytes(),
             (MIN_KEYS * BITS_PER_KEY / 8) as usize
         );
+    }
+
+    /// A dictionary of `ids` `_id` keys and as many `body` keys.
+    fn dictionary_with_ids(ids: u64) -> BlockTermDictionary {
+        use crate::lexical::index::structures::dictionary::{TermDictionaryBuilder, TermInfo};
+
+        let mut builder = TermDictionaryBuilder::new();
+        for i in 0..ids {
+            builder.add_term(format!("_id:doc-{i}"), TermInfo::new(i * 16, 8, 1, 1));
+            builder.add_term(format!("body:word-{i}"), TermInfo::new(i * 16, 8, 1, 1));
+        }
+        builder.build().unwrap()
+    }
+
+    /// Issue #550: a segment's filter answers "maybe" for every `_id` key of
+    /// its segment, and "no" for nearly every other key.
+    #[test]
+    fn segment_id_filter_never_misses_a_key_of_its_segment() {
+        let filter = SegmentIdFilter::from_dictionary(&dictionary_with_ids(5_000));
+        for i in 0..5_000 {
+            let key = format!("_id:doc-{i}");
+            assert!(filter.may_contain(id_key_hash(&key)), "{key}");
+        }
+        // Neither another id nor another field's key is among its keys.
+        let probes = 20_000;
+        let false_positives = (0..probes)
+            .filter(|j| {
+                filter.may_contain(id_key_hash(&format!("_id:absent-{j}")))
+                    || filter.may_contain(id_key_hash(&format!("body:word-{j}")))
+            })
+            .count();
+        let rate = false_positives as f64 / f64::from(probes);
+        assert!(rate < 0.02, "false-positive rate {rate}");
+    }
+
+    /// Issue #550: a segment's filter places a key independently of the
+    /// index-wide filter, so the absent keys one mistakes for held ones are
+    /// not the ones the other does. Placed alike, a single segment's filter
+    /// would equal the index-wide one built from the same keys.
+    #[test]
+    fn segment_id_filter_errs_independently_of_the_index_wide_filter() {
+        let segment = SegmentIdFilter::from_dictionary(&dictionary_with_ids(5_000));
+        let mut index_wide = BlockedBloom::with_capacity(5_000);
+        for i in 0..5_000 {
+            index_wide.insert(id_key_hash(&format!("_id:doc-{i}")));
+        }
+        let (mut index_wide_false, mut both_false) = (0, 0);
+        for j in 0..200_000 {
+            let key_hash = id_key_hash(&format!("_id:absent-{j}"));
+            if index_wide.may_contain(key_hash) {
+                index_wide_false += 1;
+                if segment.may_contain(key_hash) {
+                    both_false += 1;
+                }
+            }
+        }
+        // About 0.1% of absent keys pass a filter, so about 200 pass the
+        // index-wide one, and about 0.2 of those the segment's as well.
+        assert!(index_wide_false >= 20, "{index_wide_false}");
+        assert!(
+            both_false <= 5,
+            "{both_false} of the {index_wide_false} the index-wide filter passed"
+        );
+    }
+
+    /// Issue #550: a segment whose dictionary holds other fields' keys but
+    /// no `_id` key holds none.
+    #[test]
+    fn segment_id_filter_of_a_segment_without_ids_holds_nothing() {
+        use crate::lexical::index::structures::dictionary::{TermDictionaryBuilder, TermInfo};
+
+        let mut builder = TermDictionaryBuilder::new();
+        for i in 0..100 {
+            builder.add_term(format!("body:word-{i}"), TermInfo::new(i * 16, 8, 1, 1));
+        }
+        let filter = SegmentIdFilter::from_dictionary(&builder.build().unwrap());
+        assert!(filter.bloom.is_none());
+        assert!(!filter.may_contain(id_key_hash("_id:doc-0")));
+        assert!(!filter.may_contain(id_key_hash("body:word-0")));
     }
 }
