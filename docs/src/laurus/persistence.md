@@ -361,7 +361,12 @@ reopened store never numbers new documents from below one it gave. A search or
 `get_documents` that obtained a document's id before a merge or a commit
 dropped the document still reads it: it holds a pin, which keeps the segments
 merges remove readable, and their files on storage, and the pending documents
-commits leave out in memory, until the read ends. A document a WAL replay
+commits leave out in memory, until the read ends. So a search hit, a
+`get_documents` id or a grouping key whose document the store does not have
+means a bug: the read logs a warning naming the doc ids, and returns as before,
+a hit as `unknown_<doc id>` with no document, a grouping key as no value, and
+`get_documents` without the document
+([#1821](https://github.com/mosuka/laurus/issues/1821)). A document a WAL replay
 stores again after a merge or a commit dropped it is unreachable, as lexical
 and vector hold it deleted, and a later commit leaves it out again.
 `UnifiedDocumentStore::commit` and `DocumentLog::commit_documents`, used

@@ -1924,6 +1924,13 @@ impl DocumentLog {
     /// [`Self::get_field_values_batch`], also looking in the segments merges
     /// removed since `pin` was taken (Issue #1798).
     ///
+    /// # Returns
+    ///
+    /// The field's value of every document found that has the field, and
+    /// the doc ids of `doc_ids`, in their order and each once, that neither
+    /// the store nor `pin` has a document for, so that the caller can tell
+    /// them from documents without the field (Issue #1821).
+    ///
     /// # Errors
     ///
     /// The same as [`Self::get_field_values_batch`]'s.
@@ -1932,19 +1939,28 @@ impl DocumentLog {
         pin: &DocumentPin,
         doc_ids: &[u64],
         field: &str,
-    ) -> Result<std::collections::HashMap<u64, crate::data::DataValue>> {
-        let (mut values, missing) = self
+    ) -> Result<(
+        std::collections::HashMap<u64, crate::data::DataValue>,
+        Vec<u64>,
+    )> {
+        let (mut values, mut missing) = self
             .doc_store
             .read()
             .field_values_and_missing(doc_ids, field)?;
         if !missing.is_empty() {
             for (doc_id, mut doc) in pin.get_documents_batch(&missing)? {
+                missing.remove(&doc_id);
                 if let Some(value) = doc.fields.remove(field) {
                     values.insert(doc_id, value);
                 }
             }
         }
-        Ok(values)
+        let absent = doc_ids
+            .iter()
+            .copied()
+            .filter(|doc_id| missing.remove(doc_id))
+            .collect();
+        Ok((values, absent))
     }
 }
 
@@ -3242,17 +3258,17 @@ mod tests {
             ),
             expected
         );
-        assert_eq!(
-            log.get_field_values_batch_pinned(&pin, &[1, 2], "body")
-                .unwrap()
-                .remove(&1),
-            expected
-        );
+        let (mut values, absent) = log
+            .get_field_values_batch_pinned(&pin, &[1, 2], "body")
+            .unwrap();
+        assert_eq!(values.remove(&1), expected);
+        assert!(absent.is_empty(), "{absent:?}");
         let after = log.pin();
-        assert!(
-            log.get_field_values_batch_pinned(&after, &[1], "body")
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            log.get_field_values_batch_pinned(&after, &[1, 1], "body")
+                .unwrap(),
+            (std::collections::HashMap::new(), vec![1]),
+            "no document for 1 under a later pin, named once (Issue #1821)"
         );
     }
 
@@ -3301,17 +3317,17 @@ mod tests {
             ),
             expected
         );
-        assert_eq!(
-            log.get_field_values_batch_pinned(&pin, &[1, 2], "body")
-                .unwrap()
-                .remove(&1),
-            expected
-        );
+        let (mut values, absent) = log
+            .get_field_values_batch_pinned(&pin, &[1, 2], "body")
+            .unwrap();
+        assert_eq!(values.remove(&1), expected);
+        assert!(absent.is_empty(), "{absent:?}");
         let after = log.pin();
-        assert!(
-            log.get_field_values_batch_pinned(&after, &[1], "body")
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            log.get_field_values_batch_pinned(&after, &[1, 1], "body")
+                .unwrap(),
+            (std::collections::HashMap::new(), vec![1]),
+            "no document for 1 under a later pin, named once (Issue #1821)"
         );
     }
 
