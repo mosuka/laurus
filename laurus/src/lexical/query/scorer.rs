@@ -1804,4 +1804,173 @@ mod tests {
         let constant = ConstantScorer::new(1.0);
         assert_eq!(constant.avg_field_length(), 0.0);
     }
+
+    /// `n` blocks for the block-lookup tests (#1855): the first ends at
+    /// doc 0, the gaps between block ends vary from 6 to 14 docs, and the
+    /// factors go up and down, so a block's own factor and the
+    /// right-cumulative maximum from it differ.
+    fn uneven_blocks(n: u64) -> Arc<[BlockMax]> {
+        (0..n)
+            .map(|i| BlockMax {
+                last_doc_id: 10 * i + (7 * i % 5),
+                max_factor: (37 * i % 11) as f32 * 0.25,
+            })
+            .collect()
+    }
+
+    /// What the three block lookups of a `BM25Scorer` built over `blocks`
+    /// return, found with a binary search of the whole list for every doc
+    /// id, as they were before the block cursor (#1855).
+    struct BlockLookupOracle {
+        blocks: Arc<[BlockMax]>,
+        right_max: Vec<f32>,
+        scale: f32,
+        max_score: f32,
+    }
+
+    impl BlockLookupOracle {
+        fn new(scorer: &BM25Scorer, blocks: &Arc<[BlockMax]>) -> Self {
+            Self {
+                blocks: Arc::clone(blocks),
+                right_max: BM25Scorer::compute_right_max(blocks),
+                scale: scorer.boost() * scorer.idf(),
+                max_score: scorer.max_score(),
+            }
+        }
+
+        /// `(current_block_max_score, block_max_score_at,
+        /// next_block_boundary)` at `doc_id`.
+        fn at(&self, doc_id: u64) -> (f32, f32, Option<u64>) {
+            if self.blocks.is_empty() {
+                return (self.max_score, self.max_score, None);
+            }
+            let idx = self
+                .blocks
+                .partition_point(|block| block.last_doc_id < doc_id);
+            if idx == self.blocks.len() {
+                return (0.0, 0.0, Some(u64::MAX));
+            }
+            (
+                self.scale * self.blocks[idx].max_factor,
+                self.scale * self.right_max[idx],
+                Some(self.blocks[idx].last_doc_id + 1),
+            )
+        }
+    }
+
+    /// Ask `scorer` the three block lookups at each of `doc_ids`, in an
+    /// order that rotates with each doc id, and compare them with `oracle`.
+    fn assert_block_lookups(
+        scorer: &BM25Scorer,
+        oracle: &BlockLookupOracle,
+        doc_ids: impl IntoIterator<Item = u64>,
+        label: &str,
+    ) {
+        for (step, doc_id) in doc_ids.into_iter().enumerate() {
+            let mut got = (f32::NAN, f32::NAN, None);
+            for call in 0..3 {
+                match (step + call) % 3 {
+                    0 => got.0 = scorer.current_block_max_score(doc_id),
+                    1 => got.1 = scorer.block_max_score_at(doc_id),
+                    _ => got.2 = scorer.next_block_boundary(doc_id),
+                }
+            }
+            assert_eq!(got, oracle.at(doc_id), "{label}: step {step}, doc {doc_id}");
+        }
+    }
+
+    /// A fixed pseudo-random walk of `len` doc ids in `0..=max`, forward
+    /// and backward by any distance.
+    fn zigzag_doc_ids(max: u64, len: usize) -> Vec<u64> {
+        let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+        (0..len)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (state >> 33) % (max + 1)
+            })
+            .collect()
+    }
+
+    /// #1855: the block lookups return what a binary search of the whole
+    /// block list returns, whatever order the doc ids come in: forward one
+    /// by one, from block end to block end, in jumps of several blocks,
+    /// backward, at random, and past the last block.
+    #[test]
+    fn bm25_block_lookups_match_a_binary_search_in_any_order() {
+        for n in [0_u64, 1, 2, 300] {
+            let blocks = uneven_blocks(n);
+            let last = blocks.last().map_or(20, |block| block.last_doc_id);
+            let scorer =
+                BM25Scorer::with_block_max(10, 100, 50, 10.0, 1000, 1.5, 0.0, Arc::clone(&blocks));
+            let oracle = BlockLookupOracle::new(&scorer, &blocks);
+            let ends: Vec<u64> = blocks.iter().map(|block| block.last_doc_id).collect();
+
+            assert_block_lookups(&scorer, &oracle, 0..=last + 3, &format!("{n} forward"));
+            assert_block_lookups(
+                &scorer,
+                &oracle,
+                ends.iter().flat_map(|&end| [end, end + 1]),
+                &format!("{n} block ends"),
+            );
+            assert_block_lookups(
+                &scorer,
+                &oracle,
+                ends.iter().step_by(7).flat_map(|&end| [end, end + 1]),
+                &format!("{n} jumps"),
+            );
+            assert_block_lookups(
+                &scorer,
+                &oracle,
+                (0..=last + 3).rev(),
+                &format!("{n} backward"),
+            );
+            assert_block_lookups(
+                &scorer,
+                &oracle,
+                zigzag_doc_ids(last + 3, 500),
+                &format!("{n} zigzag"),
+            );
+            assert_block_lookups(
+                &scorer,
+                &oracle,
+                [last + 1, last + 1, u64::MAX, 0, last, u64::MAX, last / 2, 0],
+                &format!("{n} past the end"),
+            );
+        }
+    }
+
+    /// #1855: scorers asked in turn, as a `BooleanScorer`'s children are,
+    /// and a clone taken partway, each answer for their own doc ids: the
+    /// clone walks backward while the original keeps going forward.
+    #[test]
+    fn bm25_each_scorer_and_its_clone_keep_their_own_cursor() {
+        let blocks_a = uneven_blocks(300);
+        let blocks_b: Arc<[BlockMax]> = (0..200_u64)
+            .map(|i| BlockMax {
+                last_doc_id: 13 * i + 5,
+                max_factor: (i % 7) as f32 + 0.5,
+            })
+            .collect();
+        let a =
+            BM25Scorer::with_block_max(10, 100, 50, 10.0, 1000, 1.0, 0.0, Arc::clone(&blocks_a));
+        let b =
+            BM25Scorer::with_block_max(30, 300, 50, 10.0, 1000, 2.0, 0.0, Arc::clone(&blocks_b));
+        let oracle_a = BlockLookupOracle::new(&a, &blocks_a);
+        let oracle_b = BlockLookupOracle::new(&b, &blocks_b);
+        let last = blocks_a.last().unwrap().last_doc_id;
+
+        let half = last / 2;
+        for doc_id in 0..=half {
+            assert_block_lookups(&a, &oracle_a, [doc_id], "a, first half");
+            assert_block_lookups(&b, &oracle_b, [doc_id], "b, first half");
+        }
+        let clone = a.clone();
+        for (forward, backward) in (half + 1..=last + 3).zip((0..=half).rev()) {
+            assert_block_lookups(&a, &oracle_a, [forward], "a, second half");
+            assert_block_lookups(&clone, &oracle_a, [backward], "clone, backward");
+            assert_block_lookups(&b, &oracle_b, [forward], "b, second half");
+        }
+    }
 }
