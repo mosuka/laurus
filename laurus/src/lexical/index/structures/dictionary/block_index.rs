@@ -107,21 +107,6 @@ impl BlockIndex {
         self.starts[block] as usize
     }
 
-    /// The ordinal of block `block`'s last term, in a dictionary of
-    /// `term_count` terms. `block` is one of the index's blocks, so the
-    /// dictionary has at least one term.
-    pub(super) fn last_ordinal(&self, block: usize, term_count: u64) -> u64 {
-        debug_assert!(
-            block < self.len() && term_count > 0,
-            "{block} of {}",
-            self.len()
-        );
-        match self.first_ordinals.get(block + 1) {
-            Some(&next) => u64::from(next) - 1,
-            None => term_count - 1,
-        }
-    }
-
     /// The ordinal of block `block`'s first term.
     pub(super) fn first_ordinal(&self, block: usize) -> u64 {
         u64::from(self.first_ordinals[block])
@@ -176,8 +161,9 @@ impl BlockIndex {
         })
     }
 
-    /// The ordinal of `key` among the terms of `blocks`, the BlockSection the
-    /// index was built over, or `None` when it is not a term.
+    /// Where `key` lies among the terms of `blocks`, the BlockSection the
+    /// index was built over: its block and its position in the block, or
+    /// `None` when it is not a term.
     ///
     /// Scans one block: the one [`Self::place`] finds.
     ///
@@ -185,7 +171,7 @@ impl BlockIndex {
     ///
     /// [`LaurusError::Index`] when a block it reads is malformed, which a
     /// dictionary never meets (see [`Self::place`]).
-    pub(super) fn ordinal_of(&self, blocks: &[u8], key: &[u8]) -> Result<Option<u64>> {
+    pub(super) fn locate(&self, blocks: &[u8], key: &[u8]) -> Result<Option<(usize, usize)>> {
         let block = match self.place(blocks, key)? {
             Place::In(block) => block,
             Place::Before(_) => return Ok(None),
@@ -194,7 +180,7 @@ impl BlockIndex {
         #[cfg(test)]
         test_hooks::record_block_scan();
         Ok(match scan(&blocks[front_coded], term_count, key)? {
-            Scan::Found(inner) => Some(self.first_ordinal(block) + inner as u64),
+            Scan::Found(inner) => Some((block, inner)),
             // Every term of the block is below `key`, and every term of the
             // next block above it.
             Scan::Absent | Scan::Beyond => None,

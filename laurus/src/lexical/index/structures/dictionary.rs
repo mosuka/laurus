@@ -179,29 +179,34 @@ impl TermInfo {
 /// block's last term, where the block starts and the ordinal of its first
 /// term (24 bytes per block). A binary search over it finds the block that
 /// may hold the term, and a scan over that block's front-coded terms finds
-/// it, without rebuilding the terms it passes. The FST, which maps the same
-/// last terms to the same starts, is checked against the blocks when the
-/// dictionary is loaded, and kept to write the dictionary again.
+/// it, without rebuilding the terms it passes; the term's [`TermInfo`] is
+/// then decoded from the block. The FST, which maps the same last terms to
+/// the same starts, is checked against the blocks when the dictionary is
+/// loaded, and kept to write the dictionary again.
 ///
-/// Enumeration (Issue #550): the crate's `seek` gives a cursor at the first key
-/// at or above a target, found through the same block index, which walks the
-/// BlockSection's keys in ascending order and decodes a key's entry only when
-/// asked. The crate's walks over keys (multi-term expansion, merge, the `_id`
-/// filters, the term enumerator) go through it. `iter()` walks the in-memory
-/// terms below in ascending order.
+/// Enumeration (Issue #550): a cursor at the first key at or above a
+/// target, found through the same block index, walks the BlockSection's
+/// keys in ascending order and decodes a key's entry only when asked.
+/// [`Self::iter`], [`Self::find_prefix`] and [`Self::find_range`] walk with
+/// it, as do the crate's walks over keys (multi-term expansion, merge, the
+/// `_id` filters, the term enumerator).
 ///
 /// # Storage
 ///
-/// The dictionary keeps:
+/// The dictionary keeps only the disk format and the block index: no term
+/// and no [`TermInfo`] is kept in memory, and every lookup and walk reads
+/// the BlockSection.
 ///
 /// 1. **The disk format** (`fst` + `block_section`): the FST and the
 ///    128-term BlockSection written to `.dict`, kept in memory so that
 ///    [`Self::write_to_storage`] can write it again unchanged, and the
-///    BlockSection scanned by lookups.
+///    BlockSection read by lookups and walks.
 /// 2. **The block index** described above.
-/// 3. **The terms and their `TermInfo`s** (`sorted_terms` + `term_infos`),
-///    in ascending term order, by ordinal: `get` returns a reference into
-///    `term_infos`, and `iter`, `find_prefix` and `find_range` walk both.
+///
+/// Loading checks every block and every entry once, in a pass that keeps
+/// no term (see [`Self::read_from_storage`]); building encodes them from
+/// entries checked by the same rules. A dictionary's lookups and walks
+/// therefore never meet a malformed block or entry.
 #[derive(Clone, Debug)]
 pub struct BlockTermDictionary {
     // ----- Disk-format scratch -----
@@ -216,13 +221,6 @@ pub struct BlockTermDictionary {
     /// Which block may hold a term, built from `block_section` (Issue
     /// #550). Shared via `Arc`, as `block_section` is.
     block_index: Arc<block_index::BlockIndex>,
-
-    // ----- In-memory query layer -----
-    /// `ordinal -> term`, in ascending term order. Used by `iter`,
-    /// `find_prefix`, and `find_range`.
-    sorted_terms: Vec<String>,
-    /// `ordinal -> TermInfo`. Single copy shared via `Arc`.
-    term_infos: Arc<[TermInfo]>,
 
     /// Total number of terms across all blocks.
     total_term_count: u64,
@@ -245,33 +243,47 @@ pub struct BlockTermDictionary {
 }
 
 impl BlockTermDictionary {
-    /// Look up a term and return a borrowed [`TermInfo`] reference.
+    /// Look up a term and return its [`TermInfo`], decoded from its block.
     ///
     /// Finds the term's block through the block index and scans the block
     /// (Issue #550), see the type's documentation.
     ///
     /// Returns `None` if `term` is not present in the dictionary.
-    /// Callers that need an owned `TermInfo` should call `.cloned()`.
-    pub fn get(&self, term: &str) -> Option<&TermInfo> {
-        let ordinal = self
-            .block_index
-            .ordinal_of(&self.block_section, term.as_bytes());
-        // A dictionary's blocks are well formed: building one encodes them,
-        // and loading one decodes and checks each, so a scan never meets a
-        // malformed one.
-        debug_assert!(ordinal.is_ok(), "{ordinal:?}");
-        self.term_infos.get(usize::try_from(ordinal.ok()??).ok()?)
+    pub fn get(&self, term: &str) -> Option<TermInfo> {
+        let entry = self.entry(term);
+        // A dictionary's blocks and entries are well formed (see the type's
+        // documentation), so a lookup never meets a malformed one.
+        debug_assert!(entry.is_ok(), "{entry:?}");
+        entry.ok()?
     }
 
-    /// Iterate `(term, term_info)` borrowed pairs in ascending term
-    /// order. Yields references — no per-term `String` / `TermInfo`
-    /// clones — so iteration cost matches the legacy parallel-array
-    /// representation.
-    pub fn iter(&self) -> impl Iterator<Item = (&str, &TermInfo)> + '_ {
-        self.sorted_terms
-            .iter()
-            .zip(self.term_infos.iter())
-            .map(|(term, info)| (term.as_str(), info))
+    /// Whether `term` is a key of the dictionary, without decoding its
+    /// [`TermInfo`].
+    pub fn contains_key(&self, term: &str) -> bool {
+        let found = self
+            .block_index
+            .locate(&self.block_section, term.as_bytes());
+        debug_assert!(found.is_ok(), "{found:?}");
+        matches!(found, Ok(Some(_)))
+    }
+
+    /// The body of [`Self::get`].
+    fn entry(&self, term: &str) -> Result<Option<TermInfo>> {
+        let Some((block, inner)) = self
+            .block_index
+            .locate(&self.block_section, term.as_bytes())?
+        else {
+            return Ok(None);
+        };
+        let (reader, _) =
+            block_reader::BlockReader::read(&self.block_section, self.block_index.start(block))?;
+        reader.term_info(inner).map(Some)
+    }
+
+    /// Iterate `(term, term_info)` pairs in ascending term order, each
+    /// decoded from the BlockSection by a cursor (Issue #550).
+    pub fn iter(&self) -> impl Iterator<Item = (String, TermInfo)> + '_ {
+        self.walk("", |_| true)
     }
 
     /// A cursor at the first key at or above `target`, which walks the keys
@@ -289,8 +301,7 @@ impl BlockTermDictionary {
     /// # Errors
     ///
     /// [`LaurusError::Index`] when a block it reads is malformed, which a
-    /// dictionary's blocks never are: building one encodes them, and loading
-    /// one decodes and checks each.
+    /// dictionary's blocks never are (see the type's documentation).
     pub(crate) fn seek(&self, target: &str) -> Result<TermCursor> {
         TermCursor::seek(
             Arc::clone(&self.block_section),
@@ -300,53 +311,50 @@ impl BlockTermDictionary {
         )
     }
 
-    /// Collect borrowed `(term, term_info)` pairs whose term begins
-    /// with `prefix`, in ascending term order.
-    ///
-    /// Implemented eagerly via binary search over `sorted_terms`. The
-    /// FST is not consulted on this path.
-    pub fn find_prefix(&self, prefix: &str) -> Vec<(&str, &TermInfo)> {
-        // Binary-search for the first ordinal whose term ≥ prefix.
-        let start = self
-            .sorted_terms
-            .binary_search_by(|probe| probe.as_str().cmp(prefix))
-            .unwrap_or_else(|insert_at| insert_at);
-
-        let mut result = Vec::new();
-        for i in start..self.sorted_terms.len() {
-            let term = &self.sorted_terms[i];
-            if term.starts_with(prefix) {
-                result.push((term.as_str(), &self.term_infos[i]));
-            } else {
-                break;
-            }
-        }
-        result
+    /// The `(term, term_info)` pairs from the first term at or above `start`
+    /// on, in ascending order, while `keep` holds for the term.
+    fn walk<'d>(
+        &'d self,
+        start: &str,
+        mut keep: impl FnMut(&str) -> bool + 'd,
+    ) -> impl Iterator<Item = (String, TermInfo)> + 'd {
+        let cursor = self.seek(start);
+        // A dictionary's blocks and entries are well formed (see the type's
+        // documentation), so a walk never meets a malformed one.
+        debug_assert!(cursor.is_ok(), "{:?}", cursor.as_ref().err());
+        let mut cursor = cursor.ok();
+        std::iter::from_fn(move || {
+            let walking = cursor.as_mut()?;
+            let key = walking.key().filter(|key| keep(key))?.to_string();
+            let entry = walking.term_info();
+            debug_assert!(entry.is_ok(), "{entry:?}");
+            let Ok(info) = entry else {
+                cursor = None;
+                return None;
+            };
+            // A failed advance leaves the cursor past the last key, so the
+            // walk ends after this entry.
+            let advanced = walking.advance();
+            debug_assert!(advanced.is_ok(), "{advanced:?}");
+            Some((key, info))
+        })
     }
 
-    /// Collect borrowed `(term, term_info)` pairs in the half-open
-    /// range `[start, end)`, in ascending term order.
-    ///
-    /// Implemented eagerly via binary search over `sorted_terms`.
-    pub fn find_range(&self, start: &str, end: &str) -> Vec<(&str, &TermInfo)> {
+    /// Collect the `(term, term_info)` pairs whose term begins with
+    /// `prefix`, in ascending term order, walking from the prefix with a
+    /// cursor (Issue #550).
+    pub fn find_prefix(&self, prefix: &str) -> Vec<(String, TermInfo)> {
+        self.walk(prefix, |term| term.starts_with(prefix)).collect()
+    }
+
+    /// Collect the `(term, term_info)` pairs in the half-open range
+    /// `[start, end)`, in ascending term order, walking from `start` with a
+    /// cursor (Issue #550).
+    pub fn find_range(&self, start: &str, end: &str) -> Vec<(String, TermInfo)> {
         if start >= end {
             return Vec::new();
         }
-
-        let start_idx = self
-            .sorted_terms
-            .binary_search_by(|probe| probe.as_str().cmp(start))
-            .unwrap_or_else(|insert_at| insert_at);
-        let end_idx = self
-            .sorted_terms
-            .binary_search_by(|probe| probe.as_str().cmp(end))
-            .unwrap_or_else(|insert_at| insert_at);
-
-        let mut result = Vec::with_capacity(end_idx.saturating_sub(start_idx));
-        for i in start_idx..end_idx.min(self.sorted_terms.len()) {
-            result.push((self.sorted_terms[i].as_str(), &self.term_infos[i]));
-        }
-        result
+        self.walk(start, |term| term < end).collect()
     }
 
     /// Total number of terms in the dictionary.
@@ -382,6 +390,14 @@ impl BlockTermDictionary {
     ///
     /// Rejects legacy `STDC` (sorted) / `HTDC` (hash) magic numbers
     /// with an explicit error — pre-release semantics apply.
+    ///
+    /// Checks the bytes once, keeping no term (Issue #550): the checksum
+    /// (Issue #1214), the FST's header, then, in one pass over the
+    /// BlockSection, every block's parts, every key (valid UTF-8, strictly
+    /// ascending), every entry (as a lookup decodes it, block-max entries
+    /// included), the term count, and that the FST maps each block's last
+    /// key to the block's start. Lookups and walks then read the bytes
+    /// without failing.
     pub fn read_from_storage<R: StorageInput>(reader: &mut StructReader<R>) -> Result<Self> {
         Self::read_from_storage_inner(reader, None)
     }
@@ -471,19 +487,23 @@ impl BlockTermDictionary {
             "term dictionary term count",
         )?;
 
-        // Populate the in-memory query layer and the block index by
-        // streaming the BlockSection once, then check that the FST agrees
-        // with the blocks (Issue #550).
-        let (sorted_terms, term_infos, block_index) =
-            populate_in_memory_layer(&block_section, block_count, expected_terms, max_docs)?;
-        check_fst_matches_blocks(&fst, &block_index, &sorted_terms)?;
+        // Check every block and every entry, and build the block index, by
+        // streaming the BlockSection once, keeping no term; check that the
+        // FST agrees with each block as it ends (Issue #550).
+        let mut fst_check = FstCheck::new(&fst, block_count);
+        let block_index = check_blocks(
+            &block_section,
+            block_count,
+            expected_terms,
+            max_docs,
+            |block, last, start| fst_check.block(block, last, start),
+        )?;
+        fst_check.finish()?;
 
         Ok(BlockTermDictionary {
             fst: Arc::new(fst),
             block_section,
             block_index: Arc::new(block_index),
-            sorted_terms,
-            term_infos,
             total_term_count,
             block_count,
             posting_format_version: version,
@@ -545,13 +565,23 @@ impl BlockTermDictionary {
         let mut total_doc_frequency = 0u64;
         let mut total_term_frequency = 0u64;
 
-        for (term, info) in self.iter() {
-            total_term_length += term.len();
-            // Saturating: on-disk statistics a corrupt segment can push
-            // past u64 (Issue #1224).
-            total_doc_frequency = total_doc_frequency.saturating_add(info.doc_frequency);
-            total_term_frequency = total_term_frequency.saturating_add(info.total_frequency);
-        }
+        // A cursor decoding each term's frequencies alone (Issue #550).
+        let walk = self.seek("").and_then(|mut cursor| {
+            while let Some(term) = cursor.key() {
+                total_term_length += term.len();
+                let frequencies = cursor.frequencies()?;
+                // Saturating: on-disk statistics a corrupt segment can push
+                // past u64 (Issue #1224).
+                total_doc_frequency = total_doc_frequency.saturating_add(frequencies.doc_frequency);
+                total_term_frequency =
+                    total_term_frequency.saturating_add(frequencies.total_frequency);
+                cursor.advance()?;
+            }
+            Ok(())
+        });
+        // A dictionary's blocks and entries are well formed (see the type's
+        // documentation), so the walk never fails.
+        debug_assert!(walk.is_ok(), "{walk:?}");
 
         let avg_term_length = if term_count > 0 {
             total_term_length as f64 / term_count as f64
@@ -614,8 +644,6 @@ impl TermDictionaryBuilder {
                 fst: Arc::new(fst),
                 block_section: Arc::from(Vec::<u8>::new().into_boxed_slice()),
                 block_index: Arc::new(block_index::BlockIndex::default()),
-                sorted_terms: Vec::new(),
-                term_infos: Arc::from(Vec::<TermInfo>::new().into_boxed_slice()),
                 total_term_count: 0,
                 block_count: 0,
                 // Fresh builds always emit the latest format (#503).
@@ -630,16 +658,30 @@ impl TermDictionaryBuilder {
         let mut fst_builder = fst::MapBuilder::memory();
         let mut block_count: u32 = 0;
 
-        // While we encode the disk-format scratch we also populate the
-        // in-memory query layer and the block index in lock-step. This
-        // avoids walking the BlockSection again post-build.
-        let mut sorted_terms: Vec<String> = Vec::with_capacity(entries.len());
-        let mut term_infos: Vec<TermInfo> = Vec::with_capacity(entries.len());
+        // The block index is built while the blocks are encoded, so the
+        // BlockSection is not walked again.
         let mut index = block_index::BlockIndex::with_capacity(
             entries.len().div_ceil(term_info_block::BLOCK_TERM_COUNT),
         );
 
-        for chunk in entries.chunks(term_info_block::BLOCK_TERM_COUNT) {
+        // Each entry's block-max entries keep the rules loading checks, so
+        // that a built dictionary's lookups never fail either (Issue #550).
+        for (term, info) in &entries {
+            let mut rules = block_max_data::EntryRules::default();
+            for entry in &info.block_max {
+                if let Some(rule) = rules.violation(entry) {
+                    return Err(LaurusError::index(format!(
+                        "term dictionary: term {term:?} has block-max entries that cannot be \
+                         written: {rule}"
+                    )));
+                }
+            }
+        }
+
+        for (block, chunk) in entries
+            .chunks(term_info_block::BLOCK_TERM_COUNT)
+            .enumerate()
+        {
             let block_offset = block_section.len() as u64;
 
             let term_byte_refs: Vec<&[u8]> = chunk.iter().map(|(t, _)| t.as_bytes()).collect();
@@ -666,13 +708,8 @@ impl TermDictionaryBuilder {
             );
 
             let last_term = chunk.last().expect("chunk non-empty").0.as_bytes();
-            index.push(last_term, block_offset as usize, sorted_terms.len() as u64)?;
-
-            // Mirror the chunk into the in-memory layer.
-            for (term, info) in chunk {
-                sorted_terms.push(term.clone());
-                term_infos.push(info.clone());
-            }
+            let first_ordinal = block * term_info_block::BLOCK_TERM_COUNT;
+            index.push(last_term, block_offset as usize, first_ordinal as u64)?;
 
             fst_builder
                 .insert(last_term, block_offset)
@@ -690,8 +727,6 @@ impl TermDictionaryBuilder {
             fst: Arc::new(fst),
             block_section: Arc::from(block_section.into_boxed_slice()),
             block_index: Arc::new(index),
-            sorted_terms,
-            term_infos: Arc::from(term_infos.into_boxed_slice()),
             total_term_count,
             block_count,
             // Fresh builds always emit the latest format (#503).
@@ -766,8 +801,9 @@ fn check_fst_header(bytes: &[u8], block_count: u32) -> Result<()> {
     Ok(())
 }
 
-/// Check that the FST maps each block's last term to where the block
-/// starts, as the writer builds it (Issue #550).
+/// Checks that the FST maps each block's last term to where the block
+/// starts, as the writer builds it, one block at a time as loading reads
+/// them (Issue #550).
 ///
 /// Lookups go through the block index, which is built from the blocks
 /// themselves, so the FST is only written again. Without this check, an
@@ -775,48 +811,68 @@ fn check_fst_header(bytes: &[u8], block_count: u32) -> Result<()> {
 /// again as it is. The header check matched the key count the FST's
 /// trailer declares to the block count, but fst does not check that count
 /// against the keys it holds, so the keys are counted here too.
-///
-/// # Errors
-///
-/// [`LaurusError::Index`] when an FST entry is not the last term of the
-/// block at its position, mapped to that block's start, or the FST holds
-/// fewer keys than there are blocks.
-fn check_fst_matches_blocks(
-    fst: &FstMap<Vec<u8>>,
-    index: &block_index::BlockIndex,
-    sorted_terms: &[String],
-) -> Result<()> {
-    use fst::Streamer;
+struct FstCheck<'f> {
+    /// The FST's entries, in key order.
+    stream: fst::map::Stream<'f>,
+    /// The block count the dictionary's header declares.
+    block_count: u32,
+}
 
-    let mut stream = fst.stream();
-    let mut block = 0usize;
-    while let Some((key, start)) = stream.next() {
-        if block >= index.len() {
+impl<'f> FstCheck<'f> {
+    /// A check of `fst` against a BlockSection of `block_count` blocks.
+    fn new(fst: &'f FstMap<Vec<u8>>, block_count: u32) -> Self {
+        Self {
+            stream: fst.stream(),
+            block_count,
+        }
+    }
+
+    /// Check the FST's next entry against block `block`, which ends with
+    /// `last` and starts at `start`.
+    ///
+    /// # Errors
+    ///
+    /// [`LaurusError::Index`] when the entry is not `last` mapped to
+    /// `start`, or the FST holds no more entries.
+    fn block(&mut self, block: usize, last: &[u8], start: usize) -> Result<()> {
+        use fst::Streamer;
+
+        let Some((key, value)) = self.stream.next() else {
             return Err(LaurusError::index(format!(
-                "term dictionary: the FST maps {:?} to offset {start}, past the {} blocks — \
+                "term dictionary: the FST holds {block} keys for {} blocks — segment is \
+                 corrupted",
+                self.block_count
+            )));
+        };
+        if key != last || value != start as u64 {
+            return Err(LaurusError::index(format!(
+                "term dictionary: the FST maps {:?} to offset {value}, where block {block} ends \
+                 with {:?} and starts at offset {start} — segment is corrupted",
+                String::from_utf8_lossy(key),
+                String::from_utf8_lossy(last)
+            )));
+        }
+        Ok(())
+    }
+
+    /// Check that the FST holds no entry past the blocks.
+    ///
+    /// # Errors
+    ///
+    /// [`LaurusError::Index`] when it does.
+    fn finish(mut self) -> Result<()> {
+        use fst::Streamer;
+
+        match self.stream.next() {
+            Some((key, value)) => Err(LaurusError::index(format!(
+                "term dictionary: the FST maps {:?} to offset {value}, past the {} blocks — \
                  segment is corrupted",
                 String::from_utf8_lossy(key),
-                index.len()
-            )));
+                self.block_count
+            ))),
+            None => Ok(()),
         }
-        let last = &sorted_terms[index.last_ordinal(block, sorted_terms.len() as u64) as usize];
-        let block_start = index.start(block) as u64;
-        if key != last.as_bytes() || start != block_start {
-            return Err(LaurusError::index(format!(
-                "term dictionary: the FST maps {:?} to offset {start}, where block {block} ends \
-                 with {last:?} and starts at offset {block_start} — segment is corrupted",
-                String::from_utf8_lossy(key)
-            )));
-        }
-        block += 1;
     }
-    if block != index.len() {
-        return Err(LaurusError::index(format!(
-            "term dictionary: the FST holds {block} keys for {} blocks — segment is corrupted",
-            index.len()
-        )));
-    }
-    Ok(())
 }
 
 /// The dictionary blocks the lookups on this thread have scanned since the
@@ -826,17 +882,14 @@ pub(crate) fn take_block_scans() -> usize {
     block_index::test_hooks::take_block_scans()
 }
 
-/// A loaded dictionary's in-memory query layer: the terms in sorted order,
-/// their [`TermInfo`]s by ordinal, and the block index.
-type InMemoryLayer = (Vec<String>, Arc<[TermInfo]>, block_index::BlockIndex);
-
-/// Stream the BlockSection bytes once, building the in-memory query
-/// layer (`sorted_terms`, `term_infos`) and the block index for a
-/// freshly-loaded [`BlockTermDictionary`].
+/// Stream the BlockSection bytes once, checking every block and every entry
+/// and building the block index of a freshly-loaded [`BlockTermDictionary`],
+/// keeping no term (Issue #550).
 ///
-/// Used by [`BlockTermDictionary::read_from_storage`] only. Build-time
-/// population happens inline in [`TermDictionaryBuilder::build`] to
-/// avoid a redundant BlockSection walk.
+/// Each entry is checked as a lookup or a walk decodes it, so that neither
+/// fails afterwards: the key is valid UTF-8 and above the previous one, and
+/// the entry's fixed fields and block-max entries decode. `on_block` is
+/// called with each block's number, last key and start as the block ends.
 ///
 /// `max_docs` is the document count of the segment the dictionary belongs
 /// to, if any; see [`BlockTermDictionary::read_from_storage_for_segment`]
@@ -845,95 +898,89 @@ type InMemoryLayer = (Vec<String>, Arc<[TermInfo]>, block_index::BlockIndex);
 /// # Errors
 ///
 /// Returns an error when a block fails to parse or decode, when the terms
-/// are not strictly ascending, when a term fails a `max_docs` check, or
-/// when the BlockSection yields a different number of terms than
-/// `total_term_count`, the header's count.
-fn populate_in_memory_layer(
+/// are not strictly ascending, when a term fails a `max_docs` check, when
+/// `on_block` fails, or when the BlockSection yields a different number of
+/// terms than `total_term_count`, the header's count.
+fn check_blocks(
     block_section: &[u8],
     block_count: u32,
     total_term_count: usize,
     max_docs: Option<u64>,
-) -> Result<InMemoryLayer> {
-    let mut sorted_terms: Vec<String> = Vec::with_capacity(total_term_count);
-    let mut term_infos: Vec<TermInfo> = Vec::with_capacity(total_term_count);
-    // Where each block starts and the ordinal of its first term; the block
-    // index is built from them and the terms once every term is read. Every
-    // block holds a term, and the term count is bounded by the
+    mut on_block: impl FnMut(usize, &[u8], usize) -> Result<()>,
+) -> Result<block_index::BlockIndex> {
+    // Every block holds a term, and the term count is bounded by the
     // BlockSection, as the header's block count is not.
-    let mut blocks: Vec<(usize, usize)> =
-        Vec::with_capacity((block_count as usize).min(total_term_count));
+    let mut index =
+        block_index::BlockIndex::with_capacity((block_count as usize).min(total_term_count));
+    // The key read last, and how many keys were read.
+    let mut previous: Vec<u8> = Vec::new();
+    let mut read = 0usize;
+    // The block of the key read last: its start and its first key's ordinal.
+    let mut open: Option<(usize, usize)> = None;
+    let mut close = |index: &mut block_index::BlockIndex,
+                     (start, first): (usize, usize),
+                     last: &[u8]|
+     -> Result<()> {
+        index.push(last, start, first as u64)?;
+        on_block(index.len() - 1, last, start)
+    };
 
     let mut iter = block_reader::BlockSectionIter::new(block_section, block_count);
-    while let Some(entry) = iter.next() {
-        // A block that fails to parse is reported with its own cause
-        // (Issue #1224).
-        let (term, info) = entry?;
-        if let Some(start) = iter.current_block_start()
-            && blocks
-                .last()
-                .is_none_or(|&(last_start, _)| last_start != start)
+    // A block that fails to parse is reported with its own cause (Issue
+    // #1224).
+    while let Some((key, fixed, start)) = iter.next_checked()? {
+        if let Some(block) = open
+            && block.0 != start
         {
-            blocks.push((start, sorted_terms.len()));
+            close(&mut index, block, &previous)?;
+            open = None;
         }
+        let block = *open.get_or_insert((start, read));
+        debug_assert_eq!(block.0, start);
         // The writer emits each key once, in ascending order, within and
-        // across blocks. `find_prefix` and `find_range` binary-search
-        // `sorted_terms`, the block index and the cursor find a term by its
-        // order, and a repeated key would be found once while `iter` still
+        // across blocks. The block index and the cursor find a term by its
+        // order, and a repeated key would be found once while a walk still
         // yielded both (Issue #1235).
-        if let Some(prev) = sorted_terms.last()
-            && *prev >= term
-        {
+        if read > 0 && previous.as_slice() >= key.as_bytes() {
             return Err(LaurusError::index(format!(
-                "term dictionary: terms {prev:?} then {term:?} are not in ascending order — \
-                 segment is corrupted"
+                "term dictionary: terms {:?} then {key:?} are not in ascending order — segment \
+                 is corrupted",
+                String::from_utf8_lossy(&previous)
             )));
         }
         if let Some(max_docs) = max_docs {
-            if info.doc_frequency > max_docs {
+            if fixed.doc_frequency > max_docs {
                 return Err(LaurusError::index(format!(
-                    "term dictionary: term {term:?} declares {} documents but the segment \
-                     holds only {max_docs} documents — segment is corrupted",
-                    info.doc_frequency
+                    "term dictionary: term {key:?} declares {} documents but the segment holds \
+                     only {max_docs} documents — segment is corrupted",
+                    fixed.doc_frequency
                 )));
             }
-            if !term.contains(':') {
+            if !key.contains(':') {
                 return Err(LaurusError::index(format!(
-                    "term dictionary: key {term:?} has no field separator — segment is corrupted"
+                    "term dictionary: key {key:?} has no field separator — segment is corrupted"
                 )));
             }
         }
-        sorted_terms.push(term);
-        term_infos.push(info);
+        previous.clear();
+        previous.extend_from_slice(key.as_bytes());
+        read += 1;
+    }
+    if let Some(block) = open {
+        close(&mut index, block, &previous)?;
     }
 
     // The writer records exactly the terms it encodes, so a count that
     // disagrees with the terms read means the header or the section is
     // corrupt. A dictionary loaded short would lack its later terms — and a
     // merge walking it would drop them for good (Issue #1220).
-    if sorted_terms.len() != total_term_count {
+    if read != total_term_count {
         return Err(LaurusError::index(format!(
-            "term dictionary: read {} terms but the header declares {total_term_count} — \
-             segment is corrupted",
-            sorted_terms.len()
+            "term dictionary: read {read} terms but the header declares {total_term_count} — \
+             segment is corrupted"
         )));
     }
-
-    // Every block holds at least one term, so each block's last term is the
-    // one before the next block's first.
-    let mut index = block_index::BlockIndex::with_capacity(blocks.len());
-    for (block, &(start, first)) in blocks.iter().enumerate() {
-        let last = blocks
-            .get(block + 1)
-            .map_or(sorted_terms.len(), |&(_, next)| next)
-            - 1;
-        index.push(sorted_terms[last].as_bytes(), start, first as u64)?;
-    }
-
-    Ok((
-        sorted_terms,
-        Arc::from(term_infos.into_boxed_slice()),
-        index,
-    ))
+    Ok(index)
 }
 
 /// Dictionary statistics.
@@ -1306,7 +1353,7 @@ mod tests {
         let dict = builder.build().unwrap();
 
         let ap = dict.find_prefix("ap");
-        let ap_terms: Vec<&str> = ap.iter().map(|(t, _)| *t).collect();
+        let ap_terms: Vec<&str> = ap.iter().map(|(t, _)| t.as_str()).collect();
         assert_eq!(ap_terms, vec!["apple", "apricot"]);
 
         // Empty prefix → all terms.
@@ -1342,7 +1389,7 @@ mod tests {
         }
         let dict = builder.build().unwrap();
         let r = dict.find_range("banana", "fig");
-        let r_terms: Vec<&str> = r.iter().map(|(t, _)| *t).collect();
+        let r_terms: Vec<&str> = r.iter().map(|(t, _)| t.as_str()).collect();
         assert_eq!(r_terms, vec!["banana", "cherry", "date"]);
 
         // Empty range when start >= end.
@@ -1527,8 +1574,8 @@ mod tests {
         }
     }
 
-    /// The term count sizes three in-memory tables, so it is bounded by the
-    /// BlockSection before they are allocated (Issue #1220).
+    /// The term count bounds the block index's capacity, so it is bounded by
+    /// the BlockSection before anything is sized from it (Issue #1220).
     #[test]
     fn a_term_count_the_block_section_cannot_hold_is_rejected() {
         assert!(
@@ -1696,7 +1743,7 @@ mod tests {
         for (i, term) in terms.iter().enumerate() {
             assert_eq!(
                 dict.get(term),
-                Some(&create_test_term_info(i as u64 * 16)),
+                Some(create_test_term_info(i as u64 * 16)),
                 "{label}: {term:?}"
             );
         }
@@ -1774,7 +1821,7 @@ mod tests {
             for (i, term) in terms.iter().enumerate() {
                 assert_eq!(
                     dict.get(term),
-                    Some(&create_test_term_info(i as u64 * 16)),
+                    Some(create_test_term_info(i as u64 * 16)),
                     "{label}: {term:?}"
                 );
                 let scans = block_index::test_hooks::take_block_scans();
@@ -1933,10 +1980,153 @@ mod tests {
         }
     }
 
+    /// Issue #550: with no term kept in memory, `get` decodes each term's
+    /// entry from its block, `contains_key` finds the keys and no other, and
+    /// `iter`, `find_prefix` and `find_range` walk the blocks as a
+    /// `BTreeMap` of the builder's input does, built in memory and loaded
+    /// from storage.
+    #[test]
+    fn lookups_and_walks_read_the_blocks_as_a_btree_map_does() {
+        for (label, terms) in cursor_term_sets() {
+            let expected: BTreeMap<String, TermInfo> = terms
+                .iter()
+                .enumerate()
+                .map(|(i, term)| (term.clone(), create_test_term_info(i as u64 * 16)))
+                .collect();
+            let (built, loaded) = built_and_loaded(&terms);
+            for (side, dict) in [("built", &built), ("loaded", &loaded)] {
+                let context = format!("{side}, {label}");
+                for (term, info) in &expected {
+                    assert_eq!(dict.get(term).as_ref(), Some(info), "{context}: {term:?}");
+                    assert!(dict.contains_key(term), "{context}: {term:?}");
+                }
+                for target in seek_targets(&terms) {
+                    if !expected.contains_key(&target) {
+                        assert_eq!(dict.get(&target), None, "{context}: {target:?}");
+                        assert!(!dict.contains_key(&target), "{context}: {target:?}");
+                    }
+                }
+                let all: Vec<(String, TermInfo)> = expected.clone().into_iter().collect();
+                assert_eq!(dict.iter().collect::<Vec<_>>(), all, "{context}: iter");
+                for prefix in [
+                    "",
+                    "body:",
+                    "body:t0001",
+                    "body:x",
+                    "body:y\0",
+                    "content",
+                    "z",
+                ] {
+                    let want: Vec<(String, TermInfo)> = all
+                        .iter()
+                        .filter(|(term, _)| term.starts_with(prefix))
+                        .cloned()
+                        .collect();
+                    assert_eq!(dict.find_prefix(prefix), want, "{context}: {prefix:?}");
+                }
+                let targets = seek_targets(&terms);
+                for (start, end) in targets.iter().zip(targets.iter().skip(97)).step_by(89) {
+                    let want: Vec<(String, TermInfo)> = expected
+                        .range::<str, _>((
+                            std::ops::Bound::Included(start.as_str()),
+                            std::ops::Bound::Excluded(end.as_str()),
+                        ))
+                        .map(|(term, info)| (term.clone(), info.clone()))
+                        .collect();
+                    let got = dict.find_range(start, end);
+                    if start < end {
+                        assert_eq!(got, want, "{context}: {start:?}..{end:?}");
+                    } else {
+                        assert!(got.is_empty(), "{context}: {start:?}..{end:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Encodes one block of `terms`, each with the block-max entries given,
+    /// and checks it as loading does.
+    fn check_block_with_block_max(terms: &[&str], block_max: Vec<Vec<BlockMax>>) -> Result<()> {
+        let term_bytes: Vec<&[u8]> = terms.iter().map(|term| term.as_bytes()).collect();
+        let infos: Vec<term_info_block::FixedTermInfo> = (0..terms.len() as u64)
+            .map(|i| term_info_block::FixedTermInfo {
+                posting_offset: i * 16,
+                posting_length: 16,
+                doc_frequency: 1,
+                total_frequency: 1,
+                max_score_factor: 1.0,
+            })
+            .collect();
+        let mut section = Vec::new();
+        builder::encode_block_into(&mut section, &term_bytes, &infos, &block_max);
+        check_blocks(&section, 1, terms.len(), None, |_, _, _| Ok(())).map(|_| ())
+    }
+
+    /// Issue #550: a lookup decodes a term's block-max entries, and turns an
+    /// entry it cannot decode into "not found". Loading therefore checks
+    /// every term's entries by the rules decoding applies (Issue #1235), and
+    /// the builder refuses entries that break them, so that no dictionary
+    /// holds one.
+    #[test]
+    fn loading_and_building_keep_the_block_max_rules_lookups_decode_by() {
+        let bm = |last_doc_id: u64, max_factor: f32| BlockMax {
+            last_doc_id,
+            max_factor,
+        };
+        let terms = ["apple", "banana", "cherry"];
+        let with_banana = |entries: Vec<BlockMax>| vec![Vec::new(), entries, Vec::new()];
+
+        check_block_with_block_max(&terms, with_banana(vec![bm(10, 1.0), bm(20, 2.0)])).unwrap();
+        assert_corrupted(
+            check_block_with_block_max(&terms, with_banana(vec![bm(20, 1.0), bm(10, 2.0)])),
+            "20 then 10 are not strictly ascending",
+        );
+        assert_corrupted(
+            check_block_with_block_max(&terms, with_banana(vec![bm(10, f32::NAN)])),
+            "NaN or negative",
+        );
+
+        let build = |entries: Vec<BlockMax>| {
+            let mut builder = TermDictionaryBuilder::new();
+            for (i, term) in terms.iter().enumerate() {
+                let info = if *term == "banana" {
+                    make_test_term_info_with_block_max(i as u64 * 16, entries.clone())
+                } else {
+                    create_test_term_info(i as u64 * 16)
+                };
+                builder.add_term(term.to_string(), info);
+            }
+            builder.build()
+        };
+        build(vec![bm(10, 1.0), bm(20, 2.0)]).unwrap();
+        for (entries, why) in [
+            (
+                vec![bm(20, 1.0), bm(10, 2.0)],
+                "20 then 10 are not strictly ascending",
+            ),
+            (vec![bm(10, -1.0)], "NaN or negative"),
+        ] {
+            match build(entries) {
+                Err(LaurusError::Index(msg)) => {
+                    assert!(
+                        msg.contains("term \"banana\"") && msg.contains(why),
+                        "{msg}"
+                    );
+                }
+                other => panic!("the builder must refuse entries that {why}: {other:?}"),
+            }
+        }
+    }
+
+    /// What [`check_blocks`] returns for a BlockSection: the block index, and
+    /// each block's number, last key and start as it was handed to
+    /// `on_block`.
+    type CheckedBlocks = (block_index::BlockIndex, Vec<(usize, String, usize)>);
+
     /// Encodes each of `blocks` — its terms in the order given, as the
     /// builder's block encoder does not sort them — into a BlockSection, and
-    /// loads it as a dictionary read on its own.
-    fn populate_from_blocks(blocks: &[&[&str]]) -> Result<InMemoryLayer> {
+    /// checks it as a dictionary read on its own does.
+    fn populate_from_blocks(blocks: &[&[&str]]) -> Result<CheckedBlocks> {
         let mut section = Vec::new();
         let mut term_count = 0;
         for terms in blocks {
@@ -1958,20 +2148,36 @@ mod tests {
             );
             term_count += terms.len() as u64;
         }
-        populate_in_memory_layer(&section, blocks.len() as u32, term_count as usize, None)
+        let mut ended = Vec::new();
+        let index = check_blocks(
+            &section,
+            blocks.len() as u32,
+            term_count as usize,
+            None,
+            |block, last, start| {
+                ended.push((block, String::from_utf8(last.to_vec()).unwrap(), start));
+                Ok(())
+            },
+        )?;
+        Ok((index, ended))
     }
 
     /// Terms load only in the strictly ascending order the writer emits
-    /// them, within a block and across blocks: the in-memory layer
-    /// binary-searches them, and a repeated key would shadow its first entry
-    /// (Issue #1235).
+    /// them, within a block and across blocks: the block index and the
+    /// cursor find them by their order, and a repeated key would shadow its
+    /// first entry (Issue #1235).
     #[test]
     fn terms_out_of_ascending_order_are_rejected() {
-        let (sorted_terms, _, index) =
-            populate_from_blocks(&[&["apple", "banana"], &["cherry"]]).unwrap();
-        assert_eq!(sorted_terms, ["apple", "banana", "cherry"]);
+        let (index, ended) = populate_from_blocks(&[&["apple", "banana"], &["cherry"]]).unwrap();
         assert_eq!(index.len(), 2);
-        assert_eq!(index.last_ordinal(0, 3), 1);
+        assert_eq!((index.first_ordinal(0), index.first_ordinal(1)), (0, 2));
+        let lasts: Vec<(usize, &str)> = ended
+            .iter()
+            .map(|(block, last, _)| (*block, last.as_str()))
+            .collect();
+        assert_eq!(lasts, [(0, "banana"), (1, "cherry")]);
+        assert_eq!(ended[0].2, 0, "the first block starts the section");
+        assert_eq!(ended[1].2, index.start(1));
 
         assert_corrupted(
             populate_from_blocks(&[&["banana", "apple"]]),

@@ -128,14 +128,8 @@ impl<B: AsRef<[u8]>> BlockMaxData<B> {
     /// # Errors
     ///
     /// [`LaurusError::Index`] when the term's two offsets do not span whole
-    /// entries within the data, when the entries' `last_doc_id`s are not
-    /// strictly ascending, or a `max_factor` is NaN or negative (Issue
-    /// #1235). The writer emits one entry per 128-posting block in doc-id
-    /// order, its factor the largest of the block's BM25 components and at
-    /// least `0.0`. Block-Max-WAND binary-searches the doc ids and takes the
-    /// factors as score upper bounds, so either would let it skip matching
-    /// documents silently. No upper cap is imposed: a factor that is too
-    /// large only loosens the bound.
+    /// entries within the data, or an entry breaks [`EntryRules`] (Issue
+    /// #1235).
     ///
     /// # Panics
     ///
@@ -167,33 +161,42 @@ impl<B: AsRef<[u8]>> BlockMaxData<B> {
         };
 
         let mut result: Vec<BlockMax> = Vec::with_capacity(span.len() / BLOCK_MAX_BYTES);
-        let (entries, _) = span.as_chunks::<BLOCK_MAX_BYTES>();
-        for (i, entry) in entries.iter().enumerate() {
-            let last_doc_id =
-                u64::from_le_bytes(entry[0..8].try_into().expect("8-byte slice for u64"));
-            let max_factor =
-                f32::from_le_bytes(entry[8..12].try_into().expect("4-byte slice for f32"));
-            if let Some(prev) = result.last()
-                && prev.last_doc_id >= last_doc_id
-            {
-                return Err(LaurusError::index(format!(
-                    "BlockMaxData: last doc ids {} then {last_doc_id} are not strictly \
-                     ascending — segment is corrupted",
-                    prev.last_doc_id
-                )));
-            }
-            if max_factor.is_nan() || max_factor < 0.0 {
-                return Err(LaurusError::index(format!(
-                    "BlockMaxData: block {i} has max_factor {max_factor}, which is NaN or \
-                     negative — segment is corrupted"
-                )));
-            }
-            result.push(BlockMax {
-                last_doc_id,
-                max_factor,
-            });
-        }
+        decode_span(span, |entry| result.push(entry))?;
         Ok(result)
+    }
+
+    /// Check the i-th term's `BlockMax` array as [`Self::get`] does, without
+    /// collecting it (Issue #550: loading checks every term this way, so
+    /// that a later `get` never fails).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::get`].
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::get`].
+    pub(super) fn check_term(&self, inner_offset: usize) -> Result<()> {
+        assert!(
+            inner_offset < self.term_count(),
+            "BlockMaxData::check_term: inner_offset {} >= term_count {}",
+            inner_offset,
+            self.term_count()
+        );
+        let data = self.data.as_ref();
+        match (self.offset(inner_offset), self.offset(inner_offset + 1)) {
+            (Some(start), Some(end))
+                if start <= end
+                    && end <= data.len()
+                    && (end - start).is_multiple_of(BLOCK_MAX_BYTES) =>
+            {
+                decode_span(&data[start..end], |_| {})
+            }
+            _ => Err(LaurusError::index(format!(
+                "BlockMaxData: the offsets of term {inner_offset} do not span whole entries \
+                 within the data — segment is corrupted"
+            ))),
+        }
     }
 
     /// Number of terms covered by this block_max data (one less than the
@@ -205,6 +208,80 @@ impl<B: AsRef<[u8]>> BlockMaxData<B> {
     /// Total encoded data size in bytes.
     pub(super) fn data_len(&self) -> usize {
         self.data.as_ref().len()
+    }
+}
+
+/// Decode the whole entries of `span`, one term's block-max bytes, checking
+/// each against [`EntryRules`] before handing it to `f`.
+#[inline]
+fn decode_span(span: &[u8], mut f: impl FnMut(BlockMax)) -> Result<()> {
+    let mut rules = EntryRules::default();
+    let (entries, _) = span.as_chunks::<BLOCK_MAX_BYTES>();
+    for entry in entries {
+        let entry = BlockMax {
+            last_doc_id: u64::from_le_bytes(entry[0..8].try_into().expect("8-byte slice for u64")),
+            max_factor: f32::from_le_bytes(entry[8..12].try_into().expect("4-byte slice for f32")),
+        };
+        rules.check(&entry)?;
+        f(entry);
+    }
+    Ok(())
+}
+
+/// The rules a term's `BlockMax` entries keep (Issue #1235), checked one
+/// entry at a time. Decoding, loading and the builder share them, so that
+/// every dictionary's entries decode (Issue #550).
+///
+/// The writer emits one entry per 128-posting block in doc-id order, its
+/// factor the largest of the block's BM25 components and at least `0.0`.
+/// Block-Max-WAND binary-searches the doc ids and takes the factors as score
+/// upper bounds, so a doc id out of order, or a NaN or negative factor, would
+/// let it skip matching documents silently. No upper cap is imposed: a
+/// factor that is too large only loosens the bound.
+#[derive(Default)]
+pub(super) struct EntryRules {
+    /// The previous entry's `last_doc_id`.
+    previous: Option<u64>,
+    /// How many entries were checked.
+    checked: usize,
+}
+
+impl EntryRules {
+    /// The rule the next entry of a term breaks, said in words, or `None`
+    /// when it keeps them.
+    pub(super) fn violation(&mut self, entry: &BlockMax) -> Option<String> {
+        if let Some(previous) = self.previous
+            && previous >= entry.last_doc_id
+        {
+            return Some(format!(
+                "last doc ids {previous} then {} are not strictly ascending",
+                entry.last_doc_id
+            ));
+        }
+        if entry.max_factor.is_nan() || entry.max_factor < 0.0 {
+            return Some(format!(
+                "block {} has max_factor {}, which is NaN or negative",
+                self.checked, entry.max_factor
+            ));
+        }
+        self.previous = Some(entry.last_doc_id);
+        self.checked += 1;
+        None
+    }
+
+    /// Check the next entry of a term read from a BlockSection.
+    ///
+    /// # Errors
+    ///
+    /// [`LaurusError::Index`] naming the corruption when the entry breaks a
+    /// rule (see [`Self::violation`]).
+    pub(super) fn check(&mut self, entry: &BlockMax) -> Result<()> {
+        match self.violation(entry) {
+            Some(rule) => Err(LaurusError::index(format!(
+                "BlockMaxData: {rule} — segment is corrupted"
+            ))),
+            None => Ok(()),
+        }
     }
 }
 

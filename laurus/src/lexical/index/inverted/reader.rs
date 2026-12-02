@@ -1522,7 +1522,7 @@ impl SegmentReader {
 
         if let Some(ref dict) = *self.core.term_dictionary.read().unwrap() {
             let full_term = format!("{field}:{term}");
-            Ok(dict.get(&full_term).cloned())
+            Ok(dict.get(&full_term))
         } else {
             Ok(None)
         }
@@ -2883,7 +2883,7 @@ impl InvertedIndexReader {
             }
             #[cfg(test)]
             test_hooks::record_dictionary_lookup();
-            let Some(term_info) = dictionary.get(&key).cloned() else {
+            let Some(term_info) = dictionary.get(&key) else {
                 continue;
             };
             // The entry just found, so that `postings` does not look the key
@@ -5200,11 +5200,11 @@ mod tests {
         let mut matched = 0;
         for field in ["body", LONG] {
             let prefix = format!("{field}:");
-            let terms: Vec<(&str, u64)> = dictionary
+            let terms: Vec<(String, u64)> = dictionary
                 .iter()
                 .filter_map(|(key, info)| {
                     key.strip_prefix(&prefix)
-                        .map(|term| (term, info.doc_frequency))
+                        .map(|term| (term.to_string(), info.doc_frequency))
                 })
                 .collect();
             assert!(terms.len() > 3 * 128, "{field}: {} terms", terms.len());
@@ -5864,7 +5864,7 @@ mod tests {
     #[test]
     fn a_dictionary_entry_leading_to_another_terms_list_is_rejected() {
         let (storage, info, dictionary) = segment_with_alphas_and_betas(true);
-        let beta = dictionary.get("body:beta").unwrap().clone();
+        let beta = dictionary.get("body:beta").unwrap();
         let doctored = with_alpha_entry(&dictionary, |alpha| {
             alpha.posting_offset = beta.posting_offset;
             alpha.posting_length = beta.posting_length;
