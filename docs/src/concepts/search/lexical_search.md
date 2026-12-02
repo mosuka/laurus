@@ -71,9 +71,26 @@ let query = BooleanQueryBuilder::new()
 | `Must` | Document MUST match | `+term` or `AND` |
 | `Should` | Document SHOULD match (boosts score) | `term` or `OR` |
 | `MustNot` | Document MUST NOT match | `-term` or `NOT term` |
-| `Filter` | MUST match, but does not affect score | (no DSL equivalent) |
+| `Filter` | MUST match, but does not affect score | `+term^=0` (see [ConstantScoreQuery](#constantscorequery)) |
 
 A `BooleanQuery` without a `Must` or `Should` clause — filters alone, negations alone, or both — gives every match the score 0, whatever its boost, as Lucene and Elasticsearch score filters and Elasticsearch a negation alone. Inside another query it adds nothing, and with a `min_score` above 0 it finds nothing. Until Issue #1744 it scored each match as a term that one document has once, except for filters alone in a parallel search, which scored 0.
+
+### ConstantScoreQuery
+
+Matches what the query it wraps matches, and scores each match its boost, `1.0` by default, whatever the relevance, as Lucene's `ConstantScoreQuery` and Elasticsearch's `constant_score` do (Issue #580). In the DSL, `^=` after a clause wraps it: `title:rust^=2` (see [Constant Score](../query_dsl.md#constant-score)).
+
+```rust
+use laurus::lexical::query::ConstantScoreQuery;
+
+// Every document with "rust" in its body scores 2, however often it says it
+let query = ConstantScoreQuery::new(Box::new(TermQuery::new("body", "rust"))).with_boost(2.0);
+```
+
+- **Against a `Filter` clause:** both match without scoring the query they hold, but a `ConstantScoreQuery` scores its boost, where a `Filter` clause adds 0. A `Must` clause of a `ConstantScoreQuery` of boost 0 is searched as a `Filter` clause of the query it wraps, since both are required and add nothing to the score; that is `+clause^=0` in the DSL.
+- **The wrapped query is not rewritten,** as a `Filter` clause's is not: a `FuzzyQuery` inside matches every term within its distance, not only the closest terms a scored one keeps (see [FuzzyQuery](#fuzzyquery)).
+- **Boosts:** a boost set on the wrapped query has no effect on the score. A field boost passes to the wrapped query, so it leaves the constant as it is. Both boosts must be finite and at least `0`.
+- **Highlighting** marks the terms of the wrapped query.
+- **The filter cache:** in a `Filter` clause, a `ConstantScoreQuery` is read from the [filter cache](#filter-result-cache) under the key of the query it wraps. Elsewhere it is matched by the query it wraps, without the cache, since the cache would read every match on each search.
 
 ### FuzzyQuery
 
@@ -526,7 +543,7 @@ Lexical search results are scored using **BM25**. The score reflects how relevan
 - Rarer terms across the index increase the score
 - Shorter documents are boosted relative to longer ones
 
-Wildcard, prefix, regexp and range queries are constant-scored instead: every match receives the query's boost.
+Wildcard, prefix, regexp and range queries are constant-scored instead: every match receives the query's boost. So does every match of a [`ConstantScoreQuery`](#constantscorequery), whatever the query it wraps.
 
 Hits with the same score are returned in ascending order of their internal document ids, the order in which the documents were written, so the pages of a search do not overlap while the index does not change (Issue #1740).
 
@@ -665,7 +682,8 @@ walk.
   cacheable, as are boolean queries composed entirely of cacheable clauses with
   at least one positive (Must / Should / Filter) clause. Boolean queries with no
   positive clause, span queries, and multi-field queries are evaluated fresh
-  (never cached), so results are always correct.
+  (never cached), so results are always correct. A `ConstantScoreQuery` shares
+  the key of the query it wraps, as both match the same documents.
 
 The cache is enabled by default. Tune or disable it via the index config; without
 it, a filter clause is matched against each segment's postings on every search:

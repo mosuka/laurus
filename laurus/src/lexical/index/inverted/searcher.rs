@@ -1894,6 +1894,58 @@ mod tests {
         }
     }
 
+    /// Issue #580: over several segments a `ConstantScoreQuery` selects each
+    /// document once, in parallel or not: at the top of a search, scoring
+    /// its constant; in a `Filter` clause, scoring 0; and in a `Must` clause
+    /// with a constant of 0, which is rewritten into a filter, or of 2.
+    #[test]
+    fn a_constant_score_query_selects_each_document_once() {
+        use crate::lexical::query::constant_score::ConstantScoreQuery;
+
+        let searcher = populated_searcher(2);
+        let constant = |score: f32| -> Box<dyn Query> {
+            Box::new(
+                ConstantScoreQuery::new(Box::new(TermQuery::new("content", "hello")))
+                    .with_boost(score),
+            )
+        };
+        for parallel in [false, true] {
+            let cases: [(&str, Box<dyn Query>, f32); 4] = [
+                ("at the top", constant(2.0), 2.0),
+                (
+                    "in a Filter clause",
+                    Box::new(BooleanQueryBuilder::new().filter(constant(2.0)).build()),
+                    0.0,
+                ),
+                (
+                    "in a Must clause of 0",
+                    Box::new(BooleanQueryBuilder::new().must(constant(0.0)).build()),
+                    0.0,
+                ),
+                (
+                    "in a Must clause of 2",
+                    Box::new(BooleanQueryBuilder::new().must(constant(2.0)).build()),
+                    2.0,
+                ),
+            ];
+            for (what, query, score) in cases {
+                let hits = searcher
+                    .search_with_collector_parallel(query, TopDocsCollector::new(1000), parallel)
+                    .unwrap()
+                    .results();
+                let ids: std::collections::BTreeSet<u64> =
+                    hits.iter().map(|hit| hit.doc_id).collect();
+                let what = format!("{what}, parallel {parallel}");
+                assert_eq!(hits.len(), 400, "{what}");
+                assert_eq!(ids.len(), 400, "{what}");
+                assert!(
+                    hits.iter().all(|hit| hit.score == score),
+                    "{what}: every hit scores {score}"
+                );
+            }
+        }
+    }
+
     /// A view's share of a cached set is the documents its segment holds live
     /// (Issue #1743): of its range, or of its recorded ids, minus its
     /// deletions, even for an id another segment holds live.
@@ -4523,6 +4575,78 @@ mod tests {
             stats.hits >= 1,
             "the Occur::Filter clause must hit the cache on the repeat search (stats: {stats:?})"
         );
+    }
+
+    /// Issue #580: a `ConstantScoreQuery` in a `Filter` clause, or in a
+    /// `Must` clause with a constant of 0 (rewritten into a filter), is read
+    /// from the filter cache by the key of the query it wraps; at the top of
+    /// a search it is matched by the query it wraps, without the cache, so
+    /// that a top-`k` search can stop early.
+    #[test]
+    fn a_constant_score_query_reads_the_cache_where_a_filter_does() {
+        use crate::lexical::query::boolean::BooleanQueryBuilder;
+        use crate::lexical::query::constant_score::ConstantScoreQuery;
+
+        let constant = |score: f32| -> Box<dyn Query> {
+            Box::new(
+                ConstantScoreQuery::new(Box::new(TermQuery::new("body", "beta"))).with_boost(score),
+            )
+        };
+        type Make = fn(&dyn Fn(f32) -> Box<dyn Query>) -> Box<dyn Query>;
+        let cases: [(&str, Make, bool); 3] = [
+            (
+                "in a Filter clause",
+                |constant| {
+                    Box::new(
+                        BooleanQueryBuilder::new()
+                            .must(Box::new(TermQuery::new("body", "alpha")))
+                            .filter(constant(2.0))
+                            .build(),
+                    )
+                },
+                true,
+            ),
+            (
+                "in a Must clause of 0",
+                |constant| {
+                    Box::new(
+                        BooleanQueryBuilder::new()
+                            .must(Box::new(TermQuery::new("body", "alpha")))
+                            .must(constant(0.0))
+                            .build(),
+                    )
+                },
+                true,
+            ),
+            ("at the top", |constant| constant(2.0), false),
+        ];
+        for (what, make, cached) in cases {
+            let store = build_skewed_store_with_segments(1);
+            let reader = store.reader_for_tests().unwrap();
+            let searcher = InvertedIndexSearcher::from_arc(reader.clone());
+            for _ in 0..2 {
+                let _ = searcher
+                    .search_with_collector(make(&constant), TopDocsCollector::new(10))
+                    .unwrap();
+            }
+            let stats = reader
+                .as_any()
+                .downcast_ref::<InvertedIndexReader>()
+                .unwrap()
+                .query_cache_stats();
+            if cached {
+                assert!(
+                    stats.hits >= 1,
+                    "{what}: the repeat search hits the cache (stats: {stats:?})"
+                );
+            } else {
+                assert_eq!(
+                    (stats.hits, stats.misses),
+                    (0, 0),
+                    "{what}: no set is looked up"
+                );
+            }
+        }
     }
 
     /// Each segment's view takes a filter clause's share from the cache, which

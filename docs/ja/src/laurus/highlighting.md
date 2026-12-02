@@ -86,6 +86,7 @@ let config = HighlightConfig::default()
 | `GraphPhraseQuery` | グラフを通るパスのうち出現したものそれぞれを、`PhraseQuery` と同じようにハイライト。引用符で囲んだ値の複数語の同義語なら、メンバーごとのフレーズ |
 | `PrefixQuery`、`WildcardQuery`、`RegexpQuery`、`FuzzyQuery` | パターン（または編集距離）に一致するすべてのトークン |
 | `BooleanQuery` | `Must`・`Should`・`Filter` 節の語。`MustNot` 節は除外 |
+| `ConstantScoreQuery`（DSL の `^=`） | 包むクエリの語 |
 | `AdvancedQuery` | コアクエリ・フィルタ・ポストフィルタの語。ネガティブフィルタは除外 |
 | `MultiFieldQuery` | 設定された各フィールドにおけるクエリ文字列 |
 | スパンクエリ（`SpanQueryWrapper`） | ラップされたクエリ内のすべてのスパン語 |

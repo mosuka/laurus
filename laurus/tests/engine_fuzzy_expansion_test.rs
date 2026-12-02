@@ -13,6 +13,7 @@ use std::sync::Arc;
 use laurus::lexical::Query;
 use laurus::lexical::query::advanced_query::MultiFieldQuery;
 use laurus::lexical::query::boolean::BooleanQueryBuilder;
+use laurus::lexical::query::constant_score::ConstantScoreQuery;
 use laurus::lexical::query::fuzzy::FuzzyQuery;
 use laurus::lexical::query::multi_term::RewriteMethod;
 use laurus::lexical::query::phrase::PhraseQuery;
@@ -551,6 +552,102 @@ async fn exclusions_and_filters_cover_every_term() {
         let got = found(&engine, SearchRequestBuilder::new().query_dsl(dsl.clone())).await;
         if got != others {
             failures.push(format!("{segments} segments, {dsl}: {}", got.len()));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Issue #580: a constant-scored fuzzy query matches every term within the
+/// distance, as a filter does, where the scored one keeps 50, each match
+/// scoring the constant: in the DSL (`~^=2`) and through the API, at the
+/// top and in a `Must` clause, in parallel or not; in a `Filter` clause, or
+/// in a `Must` clause of 0 (a filter), scoring 0. In one segment and four.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_constant_score_covers_every_term() {
+    let documents = corpus();
+    let every_term = closest(&documents, 2, usize::MAX);
+    let fifty_terms = closest(&documents, 2, 50);
+    assert!(fifty_terms.len() < every_term.len());
+    let constant = |query: FuzzyQuery, score: f32| -> Box<dyn Query> {
+        Box::new(ConstantScoreQuery::new(Box::new(query)).with_boost(score))
+    };
+    let must = |query: Box<dyn Query>| -> Box<dyn Query> {
+        Box::new(BooleanQueryBuilder::new().must(query).build())
+    };
+    let dsl = format!("title:{TERM}~^=2");
+    let mut failures = Vec::new();
+    for segments in [1, 4] {
+        let engine = engine(&documents, segments).await;
+        let scored = found(&engine, request(Box::new(fuzzy()))).await;
+        if scored != fifty_terms {
+            failures.push(format!(
+                "{segments} segments: the scored query found {}",
+                scored.len()
+            ));
+        }
+        for (way, request, score) in [
+            (
+                "the DSL",
+                SearchRequestBuilder::new().query_dsl(dsl.clone()),
+                2.0,
+            ),
+            (
+                "the lexical DSL",
+                SearchRequestBuilder::new().lexical_query(LexicalSearchQuery::from(dsl.as_str())),
+                2.0,
+            ),
+            ("at the top", request(constant(fuzzy(), 2.0)), 2.0),
+            (
+                "one term at the top",
+                request(constant(fuzzy().max_expansions(1), 2.0)),
+                2.0,
+            ),
+            (
+                "at the top, in parallel",
+                request(constant(fuzzy(), 2.0)).lexical_parallel(true),
+                2.0,
+            ),
+            (
+                "in a Must clause",
+                request(must(constant(fuzzy(), 2.0))),
+                2.0,
+            ),
+            (
+                "in a Must clause, in parallel",
+                request(must(constant(fuzzy(), 2.0))).lexical_parallel(true),
+                2.0,
+            ),
+            (
+                "in a Filter clause",
+                request(Box::new(
+                    BooleanQueryBuilder::new()
+                        .filter(constant(fuzzy(), 2.0))
+                        .build(),
+                )),
+                0.0,
+            ),
+            (
+                "in a Must clause of 0, in parallel",
+                request(must(constant(fuzzy(), 0.0))).lexical_parallel(true),
+                0.0,
+            ),
+        ] {
+            let hits = hits(&engine, request.limit(1000)).await;
+            let ids: BTreeSet<String> = hits.iter().map(|(id, _)| id.clone()).collect();
+            let what = format!("{segments} segments, {way}");
+            if ids.len() != hits.len() {
+                failures.push(format!("{what}: a document is returned twice"));
+            }
+            if ids != every_term {
+                failures.push(format!(
+                    "{what}: {} documents, {} missing",
+                    ids.len(),
+                    every_term.difference(&ids).count()
+                ));
+            }
+            if let Some((id, wrong)) = hits.iter().find(|(_, s)| *s != score) {
+                failures.push(format!("{what}: {id} scores {wrong}, not {score}"));
+            }
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");

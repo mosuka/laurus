@@ -28,6 +28,8 @@ score = IDF * (tf * (k1 + 1)) / (tf + k1 * (1 - b + b * (doc_len / avg_doc_len))
 
 `Must` 句も `Should` 句も無い `BooleanQuery`（filter だけ、または除外だけ）は、boost にかかわらず、どのマッチにもスコア 0 を付けます（Issue #1744。[BooleanQuery](../concepts/search/lexical_search.md#booleanquery) を参照）。
 
+`ConstantScoreQuery`、または `^=` を付けた DSL の句（`title:rust^=2`）は、包むクエリのすべてのマッチに、クエリ自身のスコアの代わりにブーストのスコアを付けます（Issue #580）。フィールドのブーストでは変わりません。`+clause^=0` は、`Filter` の句と同じく、スコアに何も足さずに句を必須にします。[ConstantScoreQuery](../concepts/search/lexical_search.md#constantscorequery) と[定数スコア](../concepts/query_dsl.md#定数スコア)を参照してください。
+
 ### フィールドブースト
 
 フィールドごとのスコア乗数は専用のスコアリング構造体ではなく、検索リクエスト上で設定します。

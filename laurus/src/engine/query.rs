@@ -455,7 +455,9 @@ impl UnifiedQueryParser {
     /// modifiers (`~`) or range queries (`[`/`{`).
     ///
     /// Returns [`LaurusError::InvalidArgument`] if a `-` or `NOT` applies to
-    /// a vector clause, before it or before a group around it (Issue #1751).
+    /// a vector clause, before it or before a group around it (Issue #1751),
+    /// or if a vector clause takes a constant score `^=`, which only a
+    /// lexical clause takes (Issue #580).
     ///
     /// # Returns
     ///
@@ -486,6 +488,20 @@ impl UnifiedQueryParser {
                  ranks the documents nearest to the query and has nothing to exclude; \
                  exclude them with a lexical clause or a filter instead",
                 &matches[i][3]
+            )));
+        }
+        // A constant score (`^=`, Issue #580) is lexical: a vector clause
+        // scores its similarity, weighted by `^`. The pattern stops before
+        // the `^=`, which would otherwise reach the lexical parser as a
+        // syntax error that does not name the clause.
+        if let Some(caps) = matches.iter().zip(&roles).find_map(|(caps, role)| {
+            let end = caps.get(0).map_or(0, |m| m.end());
+            (*role == MatchRole::Clause && input[end..].starts_with("^=")).then_some(caps)
+        }) {
+            return Err(LaurusError::invalid_argument(format!(
+                "vector clause '{}' cannot take a constant score '^=', which only a lexical \
+                 clause takes; weight it with '^' instead",
+                &caps[3]
             )));
         }
 
