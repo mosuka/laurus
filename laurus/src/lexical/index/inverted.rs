@@ -814,33 +814,56 @@ impl InvertedIndex {
     ///
     /// Keeps the segment count bounded without a manual
     /// [`optimize()`](LexicalIndex::optimize): when the number of segments
-    /// exceeds [`InvertedIndexConfig::max_segments`], a run of up to
+    /// exceeds [`InvertedIndexConfig::max_segments`], runs of up to
     /// [`merge_factor`](InvertedIndexConfig::merge_factor) segments of
-    /// similar size is merged into one, the smallest such run first (see
-    /// [`auto_merge_window`]). Cheap when no merge is needed (a segment
-    /// count check). Disable by raising `max_segments`.
+    /// similar size are merged, each into one segment, the smallest run of
+    /// `merge_factor` segments first, else the smallest run of two or more
+    /// (see [`auto_merge_window`]). Cheap when no merge is needed (a
+    /// segment count check). Disable by raising `max_segments`.
     ///
     /// Merging only similar sizes (Issue #1397) bounds write amplification:
     /// a large segment is not rewritten to absorb a much smaller one, so
     /// each byte is rewritten a logarithmic number of times instead of once
     /// per merge.
     ///
-    /// One call keeps merging until it has removed `merge_factor - 1`
-    /// segments (what a single merge of `merge_factor` segments removes),
-    /// the count is back at or below `max_segments`, or no run qualifies. A
-    /// single merge can remove as little as one segment, which would fall
-    /// behind a commit that publishes several segments of very different
-    /// sizes. Every merge turns two or more segments into one, so the loop
-    /// always terminates.
+    /// The count decides only when a call starts merging (Issue #1836).
+    /// Once it has merged, the call keeps merging until it has removed
+    /// `merge_factor - 1` segments (what a single merge of `merge_factor`
+    /// segments removes) or no run qualifies, even after the count is back
+    /// at or below `max_segments` (see [`auto_merge_continues`]). So a call
+    /// does one full run's work, and a commit that publishes several
+    /// segments of very different sizes, where one merge of the small tier
+    /// may remove a single segment, does not leave the count behind. Every
+    /// merge turns two or more segments into one, so the loop always
+    /// terminates.
+    ///
+    /// With commits of one segment each, two commits that merge are at
+    /// least `merge_factor - 1` commits apart, as long as the count stays
+    /// within `max_segments` between commits and every call that merges
+    /// removes its `merge_factor - 1`: such a call leaves at most
+    /// `max_segments + 2 - merge_factor` segments, and the next one starts
+    /// only once later commits have raised the count past `max_segments`.
+    /// A call that stopped as soon as the count was back at `max_segments`
+    /// removed a single segment instead, so that every commit could merge.
     ///
     /// The count can stay above `max_segments` while small segments wait
-    /// for partners of similar size. It only rises past `max_segments` when
-    /// no run qualifies, and then every two size-adjacent segments differ
-    /// by more than [`AUTO_MERGE_TIER_RATIO`]. So, as long as each commit
-    /// publishes fewer than `merge_factor` segments, the count stays within
+    /// for partners of similar size. As long as each commit publishes
+    /// fewer than `merge_factor` segments, it stays within
     /// `max(max_segments, 1 + log_8(index size / smallest segment))`
-    /// (uncapped). With `merge_factor = 2` one call only offsets the
-    /// commit's own segment, so a count that has risen stays there.
+    /// (uncapped), whichever way a call ends:
+    ///
+    /// - It returns before merging: the count is at most `max_segments`.
+    /// - It has removed `merge_factor - 1` segments, at least as many as
+    ///   the commit added: the count is at most what it was before the
+    ///   commit.
+    /// - No run qualifies: every two size-adjacent segments differ by more
+    ///   than [`AUTO_MERGE_TIER_RATIO`], so there are at most
+    ///   `1 + log_8(largest / smallest)` of them.
+    ///
+    /// A call that cannot list the segment sizes merges nothing, and the
+    /// bound assumes it does not happen. With `merge_factor = 2` one call
+    /// only offsets the commit's own segment, so a count that has risen
+    /// stays there.
     ///
     /// [`InvertedIndexConfig::max_merged_segment_bytes`] (Issue #1394) limits
     /// which segments are taken, like Lucene's `maxMergedSegmentMB`: a run
@@ -851,12 +874,13 @@ impl InvertedIndex {
     /// unchanged and re-run the same merge on every commit.
     fn auto_merge(&self) -> Result<()> {
         let merge_factor = self.config.merge_factor as usize;
-        let target = auto_merge_removal_target(merge_factor);
+        let max_segments = self.config.max_segments as usize;
         let mut removed = 0;
-        while removed < target {
+        loop {
             let segments = self.load_segments()?;
-            if segments.len() <= self.config.max_segments as usize {
-                // Under the threshold: nothing (more) to do.
+            if !auto_merge_continues(segments.len(), max_segments, merge_factor, removed) {
+                // Under the threshold before any merge, or the call has
+                // removed what one full run removes.
                 return Ok(());
             }
 
@@ -883,7 +907,6 @@ impl InvertedIndex {
 
             self.merge_segment_set_bounded(&subset, usize::MAX)?;
         }
-        Ok(())
     }
 
     /// Reserve the generation for a newly merged segment (#1024).
@@ -1182,6 +1205,26 @@ fn auto_merge_removal_target(merge_factor: usize) -> usize {
     merge_factor.max(2) - 1
 }
 
+/// Whether an [`InvertedIndex::auto_merge`] call that has removed `removed`
+/// segments so far should look for another run to merge, with `count`
+/// segments now (Issue #1836).
+///
+/// The count decides only whether a call starts: before its first merge,
+/// the call goes on only while the count exceeds `max_segments`. Once it has
+/// merged, it goes on until it has removed
+/// [`auto_merge_removal_target`] segments, even when the count is back at
+/// or below `max_segments`. Stopping there instead made a call that started
+/// at `max_segments + 1` remove a single segment, so that with commits of
+/// one segment every commit merged.
+fn auto_merge_continues(
+    count: usize,
+    max_segments: usize,
+    merge_factor: usize,
+    removed: usize,
+) -> bool {
+    removed < auto_merge_removal_target(merge_factor) && (removed > 0 || count > max_segments)
+}
+
 /// How many of the size-ascending `sizes`, starting from `sizes[0]`, one
 /// merge should take (Issues #1394, #1397). `0` means no merge from this
 /// anchor: fewer than two segments exist, or fewer than two qualify.
@@ -1212,16 +1255,32 @@ fn auto_merge_take(sizes: &[u64], merge_factor: usize, cap: u64) -> usize {
 /// The run of the size-ascending `sizes` [`InvertedIndex::auto_merge`]
 /// should merge next, or `None` when no run qualifies (Issue #1397).
 ///
-/// Tries each segment in ascending order as the run's anchor and returns
-/// the first run [`auto_merge_take`] accepts. Sliding the anchor matters:
-/// anchored at the smallest segment only, a newly flushed tiny segment
-/// whose neighbors have outgrown it would block every merge above it, and
-/// the count would grow with each commit.
+/// Tries each segment in ascending order as the run's anchor, and returns
+/// the first full run, of `merge_factor` segments (at least 2), that
+/// [`auto_merge_take`] accepts; when there is none, the first run of two or
+/// more it accepts. Sliding the anchor matters: anchored at the smallest
+/// segment only, a newly flushed tiny segment whose neighbors have outgrown
+/// it would block every merge above it, and the count would grow with each
+/// commit.
+///
+/// A full run comes first (Issue #1836) because it removes the most
+/// segments per segment rewritten. Taking the first run of any length
+/// instead paired each new tiny segment with the one neighbor still within
+/// [`AUTO_MERGE_TIER_RATIO`] of it, rewriting that neighbor to absorb one
+/// segment at a time while a full run waited above them.
 fn auto_merge_window(sizes: &[u64], merge_factor: usize, cap: u64) -> Option<Range<usize>> {
-    (0..sizes.len()).find_map(|start| {
+    let full = merge_factor.max(2);
+    let mut shorter = None;
+    for start in 0..sizes.len() {
         let take = auto_merge_take(&sizes[start..], merge_factor, cap);
-        (take >= 2).then_some(start..start + take)
-    })
+        if take == full {
+            return Some(start..start + take);
+        }
+        if take >= 2 && shorter.is_none() {
+            shorter = Some(start..start + take);
+        }
+    }
+    shorter
 }
 
 impl LexicalIndex for InvertedIndex {
@@ -1589,36 +1648,102 @@ mod tests {
         assert_eq!(auto_merge_window(&[1, 50, 60, 70], 10, 100), None);
     }
 
+    /// Issue #1836: a run of `merge_factor` segments is taken before a
+    /// shorter run below it, and the first shorter run when no run is full.
+    #[test]
+    fn auto_merge_window_takes_a_full_run_before_a_shorter_one() {
+        let mut sizes = vec![1, 2];
+        sizes.extend([100; 10]);
+        assert_eq!(auto_merge_window(&sizes, 10, u64::MAX), Some(2..12));
+        // The cap fits only nine of the ten: no run is full.
+        assert_eq!(auto_merge_window(&sizes, 10, 950), Some(0..2));
+    }
+
+    /// Issue #1836: the count decides only whether a call starts merging.
+    /// Once it has merged, it goes on, even at or below `max_segments`,
+    /// until it has removed `merge_factor - 1` segments.
+    #[test]
+    fn auto_merge_continues_below_max_segments_once_it_has_merged() {
+        assert!(!auto_merge_continues(100, 100, 10, 0));
+        assert!(auto_merge_continues(101, 100, 10, 0));
+        assert!(auto_merge_continues(95, 100, 10, 1));
+        assert!(!auto_merge_continues(92, 100, 10, 9));
+        // `merge_factor` below 2 acts as 2: one segment removed is enough.
+        assert!(!auto_merge_continues(101, 100, 0, 1));
+    }
+
+    /// What [`simulate_auto_merge`] saw.
+    struct SimulatedAutoMerge {
+        /// (bytes flushed + bytes merged) / bytes flushed.
+        write_amplification: f64,
+        /// The largest segment count after any commit.
+        max_count: usize,
+        /// The first commit after which the count exceeded the bound
+        /// documented on [`InvertedIndex::auto_merge`], if any.
+        first_over_bound: Option<usize>,
+        /// The commits, numbered from 1, whose call merged.
+        merging_commits: Vec<usize>,
+        /// How many segments each merge took.
+        merge_lengths: Vec<usize>,
+    }
+
+    impl SimulatedAutoMerge {
+        /// The fewest commits between two commits that merged, if two did.
+        fn smallest_gap(&self) -> Option<usize> {
+            self.merging_commits
+                .windows(2)
+                .map(|pair| pair[1] - pair[0])
+                .min()
+        }
+    }
+
     /// Replay `commits` commits, each publishing segments of `batch` sizes,
-    /// through the same repeat rule as [`InvertedIndex::auto_merge`] (a
-    /// merged segment's size is the sum of its sources, uncapped). Returns
-    /// the write amplification -- (bytes flushed + bytes merged) / bytes
-    /// flushed -- and the largest segment count seen after any commit.
+    /// through the decisions of [`InvertedIndex::auto_merge`] --
+    /// [`auto_merge_continues`] and [`auto_merge_window`] -- with a merged
+    /// segment's size the sum of its sources, uncapped.
     fn simulate_auto_merge(
         commits: usize,
         batch: &[u64],
         max_segments: usize,
         merge_factor: usize,
-    ) -> (f64, usize) {
+    ) -> SimulatedAutoMerge {
+        let smallest = batch.iter().copied().min().unwrap_or(1).max(1);
         let mut sizes: Vec<u64> = Vec::new();
-        let (mut flushed, mut merged, mut max_count) = (0u64, 0u64, 0usize);
-        for _ in 0..commits {
+        let (mut flushed, mut merged) = (0u64, 0u64);
+        let mut sim = SimulatedAutoMerge {
+            write_amplification: 0.0,
+            max_count: 0,
+            first_over_bound: None,
+            merging_commits: Vec::new(),
+            merge_lengths: Vec::new(),
+        };
+        for commit in 1..=commits {
             sizes.extend_from_slice(batch);
             flushed += batch.iter().sum::<u64>();
             let mut removed = 0;
-            while removed < auto_merge_removal_target(merge_factor) && sizes.len() > max_segments {
+            while auto_merge_continues(sizes.len(), max_segments, merge_factor, removed) {
                 sizes.sort_unstable();
                 let Some(window) = auto_merge_window(&sizes, merge_factor, u64::MAX) else {
                     break;
                 };
                 removed += window.len() - 1;
+                sim.merge_lengths.push(window.len());
                 let output: u64 = sizes.drain(window).sum();
                 merged += output;
                 sizes.push(output);
             }
-            max_count = max_count.max(sizes.len());
+            if removed > 0 {
+                sim.merging_commits.push(commit);
+            }
+            sim.max_count = sim.max_count.max(sizes.len());
+            // Merges keep the total, so the index size is what was flushed.
+            let waiting = 1 + (flushed / smallest).ilog(AUTO_MERGE_TIER_RATIO) as usize;
+            if sizes.len() > max_segments.max(waiting) && sim.first_over_bound.is_none() {
+                sim.first_over_bound = Some(commit);
+            }
         }
-        ((flushed + merged) as f64 / flushed as f64, max_count)
+        sim.write_amplification = (flushed + merged) as f64 / flushed as f64;
+        sim
     }
 
     /// Issue #1397: under a steady stream of equal commits, cumulative
@@ -1629,8 +1754,9 @@ mod tests {
     /// 2,500x at these two lengths).
     #[test]
     fn auto_merge_write_amplification_is_logarithmic_in_simulation() {
-        let (wa_short, _) = simulate_auto_merge(1_000, &[1], 2, 2);
-        let (wa_long, max_count) = simulate_auto_merge(10_000, &[1], 2, 2);
+        let wa_short = simulate_auto_merge(1_000, &[1], 2, 2).write_amplification;
+        let long = simulate_auto_merge(10_000, &[1], 2, 2);
+        let (wa_long, max_count) = (long.write_amplification, long.max_count);
         assert!(
             wa_long < 2.0 * wa_short,
             "10x the commits must not double write amplification: {wa_short:.1} -> {wa_long:.1}"
@@ -1650,12 +1776,57 @@ mod tests {
     #[test]
     fn auto_merge_keeps_up_with_multi_segment_commits_in_simulation() {
         for batch in [&[100, 1][..], &[100, 10, 1][..]] {
-            let (_, max_count) = simulate_auto_merge(10_000, batch, 100, 10);
+            let max_count = simulate_auto_merge(10_000, batch, 100, 10).max_count;
             assert!(
                 max_count <= 100,
                 "commits of {batch:?}: segment count reached {max_count}"
             );
         }
+    }
+
+    /// Issue #1836: under a stream of one-segment commits, every merge is a
+    /// full run of `merge_factor` segments, two commits that merge are at
+    /// least `merge_factor - 1` commits apart, and the count stays within
+    /// its bound after every commit. Calls that stopped as soon as the
+    /// count was back at `max_segments` merged on two consecutive commits
+    /// by commit 999, absorbing each new segment into a growing one.
+    #[test]
+    fn auto_merge_merges_full_runs_under_one_segment_commits_in_simulation() {
+        let sim = simulate_auto_merge(10_000, &[1], 100, 10);
+        assert!(
+            sim.merging_commits.len() > 1_000,
+            "sanity: {} commits merged",
+            sim.merging_commits.len()
+        );
+        let short_runs = sim.merge_lengths.iter().filter(|&&len| len < 10).count();
+        assert_eq!(short_runs, 0, "merges of fewer than 10 segments");
+        let gap = sim.smallest_gap();
+        assert!(gap >= Some(9), "two merging commits {gap:?} apart");
+        assert_eq!(sim.first_over_bound, None, "the count exceeded its bound");
+    }
+
+    /// Issue #1836: under a `max_segments` low enough that a run of
+    /// `merge_factor` does not always fit, a call that has merged still
+    /// removes `merge_factor - 1` segments, so two commits that merge stay
+    /// at least `merge_factor - 1` commits apart and the count within
+    /// `max_segments`. Calls that stopped as soon as the count was back at
+    /// `max_segments` merged on two consecutive commits by commit 199.
+    #[test]
+    fn auto_merge_spaces_its_merges_under_a_low_max_segments_in_simulation() {
+        let sim = simulate_auto_merge(10_000, &[1], 20, 10);
+        assert!(
+            sim.merging_commits.len() > 1_000,
+            "sanity: {} commits merged",
+            sim.merging_commits.len()
+        );
+        let gap = sim.smallest_gap();
+        assert!(gap >= Some(9), "two merging commits {gap:?} apart");
+        assert!(
+            sim.max_count <= 20,
+            "segment count reached {}",
+            sim.max_count
+        );
+        assert_eq!(sim.first_over_bound, None, "the count exceeded its bound");
     }
 
     /// The running total stops growing the candidate set before it would

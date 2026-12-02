@@ -18,6 +18,14 @@
 //! - `documents_written_bytes`: since the run began, the sizes of the
 //!   segment files of `documents/` each commit created, its own and its
 //!   merges' (Issue #1822), read after the commit is timed.
+//! - `lexical_segments`: the segments the lexical index's manifest lists.
+//! - `lexical_merging_commits`: the commits since the previous checkpoint
+//!   after which the lexical index had no more segments than before them,
+//!   so whose auto-merge merged (Issue #1836). Each commit publishes one
+//!   lexical segment as long as its puts stay under the writer's flush
+//!   threshold (10,000 documents by default).
+//! - `lexical_busiest_100`: the most such commits within 100 consecutive
+//!   commits, over the windows that end since the previous checkpoint.
 //! - `open_us`: the time to drop the engine and open it again.
 //! - `get_median_us`: after the reopen, so with an empty document cache, the
 //!   median `get_documents` of 100 of the first documents.
@@ -49,13 +57,14 @@
 //! [--puts-per-commit <k>] [--resume <first>]`
 //! (defaults: 100,000 commits; checkpoints at 1,000, 10,000 and 100,000).
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
 use laurus::lexical::TextOption;
-use laurus::storage::file::FileStorageConfig;
+use laurus::storage::file::{FileStorage, FileStorageConfig};
+use laurus::storage::manifest::load_checksummed_json;
 use laurus::storage::{Storage, StorageConfig, StorageFactory};
 use laurus::vector::FlatOption;
 use laurus::{
@@ -237,6 +246,81 @@ fn newly_written(documents: &Path, seen: &mut HashSet<String>) -> u64 {
     written
 }
 
+/// The commits that a window of consecutive commits holds.
+const MERGE_WINDOW: usize = 100;
+
+/// Counts the commits whose lexical auto-merge merged (Issue #1836), from
+/// the number of segments the lexical index's manifest lists after each.
+struct LexicalMerges {
+    /// The lexical directory, opened without memory maps: the engine
+    /// replaces the manifest on every commit, and a map cached by this
+    /// storage could go on showing an earlier one.
+    storage: FileStorage,
+    /// The segments after the previous commit.
+    segments: usize,
+    /// For the last [`MERGE_WINDOW`] commits, whether each merged.
+    window: VecDeque<bool>,
+    /// The commits since the previous checkpoint that merged.
+    merging: usize,
+    /// The most merging commits in a window ending since the previous
+    /// checkpoint.
+    busiest: usize,
+}
+
+impl LexicalMerges {
+    fn open(dir: &Path) -> laurus::Result<Self> {
+        let lexical = dir.join("lexical");
+        let config = FileStorageConfig {
+            use_mmap: false,
+            ..FileStorageConfig::new(&lexical)
+        };
+        let storage = FileStorage::new(&lexical, config)?;
+        let segments = lexical_segments(&storage)?;
+        Ok(Self {
+            storage,
+            segments,
+            window: VecDeque::with_capacity(MERGE_WINDOW),
+            merging: 0,
+            busiest: 0,
+        })
+    }
+
+    /// Record a commit: it merged if the count did not rise, as the commit
+    /// published one segment.
+    fn record_commit(&mut self) -> laurus::Result<()> {
+        let segments = lexical_segments(&self.storage)?;
+        let merged = segments <= self.segments;
+        self.segments = segments;
+        if self.window.len() == MERGE_WINDOW {
+            self.window.pop_front();
+        }
+        self.window.push_back(merged);
+        self.merging += usize::from(merged);
+        let in_window = self.window.iter().filter(|&&merged| merged).count();
+        self.busiest = self.busiest.max(in_window);
+        Ok(())
+    }
+
+    /// The fields of a checkpoint's line, which start the next period.
+    fn take_fields(&mut self) -> String {
+        let fields = format!(
+            "lexical_segments={} lexical_merging_commits={} lexical_busiest_100={}",
+            self.segments, self.merging, self.busiest
+        );
+        self.merging = 0;
+        self.busiest = 0;
+        fields
+    }
+}
+
+/// The segments the manifest of the lexical index in `storage` lists.
+fn lexical_segments(storage: &dyn Storage) -> laurus::Result<usize> {
+    let manifest = load_checksummed_json::<serde_json::Value>(storage, "segments.json", None)?;
+    Ok(manifest
+        .and_then(|(manifest, _)| manifest["segments"].as_array().map(Vec::len))
+        .unwrap_or(0))
+}
+
 fn usage_fields(name: &str, dir: &Path) -> String {
     let (files, bytes, allocated) = usage(dir);
     let allocated = allocated.map_or("-".to_string(), |a| a.to_string());
@@ -312,6 +396,7 @@ async fn run(args: &Args) -> laurus::Result<()> {
     let mut seen = HashSet::new();
     newly_written(&documents, &mut seen);
     let mut written: u64 = 0;
+    let mut merges = LexicalMerges::open(&args.dir)?;
     let mut commit_us = Vec::new();
     for n in 0..args.commits {
         for j in 0..args.puts_per_commit {
@@ -323,6 +408,7 @@ async fn run(args: &Args) -> laurus::Result<()> {
         engine.commit().await?;
         commit_us.push(started.elapsed().as_micros());
         written += newly_written(&documents, &mut seen);
+        merges.record_commit()?;
 
         let done = n + 1;
         if !args.checkpoints.contains(&done) {
@@ -338,12 +424,13 @@ async fn run(args: &Args) -> laurus::Result<()> {
             .map(|name| usage_fields(name, &args.dir.join(name)))
             .collect::<Vec<_>>()
             .join(" ");
+        let lexical_merges = merges.take_fields();
         let reopened = reopen_and_read(args, engine, done).await?;
         engine = reopened.0;
         println!(
             "commits={done} commit_median_us={} commit_p90_us={} commit_max_us={} \
              manifest_bytes={manifest_bytes} {disk} documents_written_bytes={written} \
-             open_us={} get_median_us={} search_median_us={}",
+             {lexical_merges} open_us={} get_median_us={} search_median_us={}",
             at(&sorted, 0.5),
             at(&sorted, 0.9),
             at(&sorted, 1.0),
