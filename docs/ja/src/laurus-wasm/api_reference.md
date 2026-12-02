@@ -451,6 +451,29 @@ reject します。
   - `limit`, `offset` (number, 省略可)
 - **戻り値:** `Promise<SearchResponse>`（`totalHits` なし）
 
+#### `searchGeo3dPolygon(field, exterior, holes?, limit?, offset?)`
+
+3D ECEF 座標フィールドへの多角形の検索で、[クエリ DSL](../concepts/query_dsl.md) の
+`geo3d_polygon` と同じです。地球の中心から見た点の方向が、外周の中にあり、どの穴の
+中にもないドキュメントを、高さによらず返します。外周の上の点はマッチし、穴の辺の上の
+点はマッチしません。各辺は中心と 2 つの頂点を通る平面なので、多角形は日付変更線を
+またげ、極を囲めます（[Geo3d の概念](../concepts/geo3d.md) を参照）。どの一致も点数は
+1.0 です。
+
+頂点は、ドキュメントの点と同じ `{ x, y, z }`（メートル）のオブジェクトです。環は、最後の
+頂点が最初の頂点と違えば閉じられます。多角形は半球に収まる必要があります。頂点が
+`{ x, y, z }` のオブジェクトでない、座標が有限でない、頂点が中心にある、環の頂点の
+中心から見た異なる方向が 3 つ未満、多角形が半球に収まらない、のどれかのときは reject
+します。
+
+- **引数:**
+  - `field` (string) -- Geo3d フィールド名
+  - `exterior` (`{ x, y, z }[]`) -- 外周（ECEF、メートル）
+  - `holes` (`{ x, y, z }[][]`, 省略可) -- `exterior` と同じ形の環。穴がなければ
+    `null` か `undefined`
+  - `limit`, `offset` (number, 省略可)
+- **戻り値:** `Promise<SearchResponse>`（`totalHits` なし）
+
 #### `stats()`
 
 インデックス統計を返します。
@@ -673,11 +696,12 @@ term frequency を増やします）します。値は真偽値の配列とし�
 
 WASM バインディングは `GeoPolygonQuery` / `GeoPolylineQuery` /
 `Geo3dDistanceQuery` / `Geo3dBoundingBoxQuery` / `Geo3dNearestQuery` /
-`Geo3dPolylineQuery` を JS クラスとして公開していません（wasm-bindgen は
-`dyn Query` トレイトオブジェクトを公開できないため）。代わりに上記の
+`Geo3dPolylineQuery` / `Geo3dPolygonQuery` を JS クラスとして公開していません
+（wasm-bindgen は `dyn Query` トレイトオブジェクトを公開できないため）。代わりに上記の
 `Index.searchGeoPolygon` / `Index.searchGeoPolyline` /
 `Index.searchGeo3dDistance` / `Index.searchGeo3dBoundingBox` /
-`Index.searchGeo3dNearest` / `Index.searchGeo3dPolyline` メソッドを使用して
+`Index.searchGeo3dNearest` / `Index.searchGeo3dPolyline` /
+`Index.searchGeo3dPolygon` メソッドを使用して
 ください。ほかの句と組み合わせるときはクエリ DSL を使います。
 
 #### `addBytesField(name, stored?, multiValued?)`

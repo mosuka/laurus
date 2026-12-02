@@ -1,6 +1,7 @@
-"""Integration tests for the polygon and polyline queries (Issue #1596).
+"""Integration tests for the polygon and polyline queries (Issues #1596, #1844).
 
-Covers `GeoPolygonQuery`, `GeoPolylineQuery` and `Geo3dPolylineQuery`:
+Covers `GeoPolygonQuery`, `GeoPolylineQuery`, `Geo3dPolylineQuery` and
+`Geo3dPolygonQuery`:
 the hits and their order, the same hits from the DSL, the queries inside a
 `BooleanQuery` and a `SearchRequest` filter, and the shapes rejected when
 the query is built. A vertex is a dict, as in every binding; a tuple is
@@ -40,10 +41,27 @@ POSITIONS = {
     "p_far": (500.0, 500.0, 0.0),
 }
 
+# Around the 3D polygons, on a sphere: (latitude, longitude, height in
+# meters). The first polygon is EXTERIOR with HOLE, the second spans the
+# antimeridian, from longitude 170 to -170 and latitude -10 to 10.
+SURFACE = {
+    "s_inside": (12.0, 32.0, 0.0),
+    "s_inside_east": (18.0, 38.0, 0.0),
+    "s_raised": (12.0, 38.0, 100_000.0),
+    "s_in_hole": (15.0, 35.0, 0.0),
+    "s_outside": (25.0, 35.0, 0.0),
+    "s_date_west": (0.0, 175.0, 0.0),
+    "s_date_east": (5.0, -175.0, 0.0),
+    "s_date_far": (0.0, 160.0, 0.0),
+}
+
 EXTERIOR = [(10.0, 30.0), (10.0, 40.0), (20.0, 40.0), (20.0, 30.0)]
 HOLE = [(14.0, 34.0), (14.0, 36.0), (16.0, 36.0), (16.0, 34.0)]
 LINE = [(0.0, 0.0), (0.0, 10.0)]
 LINE_3D = [(0.0, 0.0, 0.0), (1000.0, 0.0, 0.0), (1000.0, 1000.0, 0.0)]
+DATE_LINE = [(-10.0, 170.0), (-10.0, -170.0), (10.0, -170.0), (10.0, 170.0)]
+
+EARTH_RADIUS_M = 6_371_000.0
 
 
 def latlon(vertices):
@@ -52,6 +70,21 @@ def latlon(vertices):
 
 def xyz(vertices):
     return [{"x": x, "y": y, "z": z} for x, y, z in vertices]
+
+
+def ecef(lat, lon, height=0.0):
+    """The point at a latitude, longitude and height on a sphere, as a dict."""
+    r = EARTH_RADIUS_M + height
+    lat, lon = math.radians(lat), math.radians(lon)
+    return {
+        "x": r * math.cos(lat) * math.cos(lon),
+        "y": r * math.cos(lat) * math.sin(lon),
+        "z": r * math.sin(lat),
+    }
+
+
+def ring(vertices):
+    return [ecef(lat, lon) for lat, lon in vertices]
 
 
 @pytest.fixture
@@ -66,6 +99,9 @@ def index():
         idx.put_document(doc_id, {"kind": kind, "location": {"lat": lat, "lon": lon}})
     for doc_id, (x, y, z) in POSITIONS.items():
         idx.put_document(doc_id, {"kind": "cafe", "position": {"x": x, "y": y, "z": z}})
+    for doc_id, (lat, lon, height) in SURFACE.items():
+        kind = "bar" if doc_id == "s_inside_east" else "cafe"
+        idx.put_document(doc_id, {"kind": kind, "position": ecef(lat, lon, height)})
     idx.commit()
     return idx
 
@@ -84,6 +120,24 @@ def polyline_3d():
     return laurus.Geo3dPolylineQuery.within_distance("position", xyz(LINE_3D), 100.0)
 
 
+def polygon_3d():
+    return laurus.Geo3dPolygonQuery.within_polygon(
+        "position", ring(EXTERIOR), holes=[ring(HOLE)]
+    )
+
+
+def date_line_3d():
+    return laurus.Geo3dPolygonQuery.within_polygon("position", ring(DATE_LINE))
+
+
+def dsl_rings(*rings):
+    """The rings of a `geo3d_polygon` in the DSL."""
+    return ", ".join(
+        "(" + ", ".join(f"{v[k]:.6f}" for v in vertices for k in "xyz") + ")"
+        for vertices in rings
+    )
+
+
 def ids(index, query):
     return {r.id for r in index.search(query, limit=20).results}
 
@@ -92,7 +146,8 @@ def ranked(index, query):
     return [r.id for r in index.search(query, limit=20).results]
 
 
-CAFES = (set(POINTS) | set(POSITIONS)) - {"inside_east"}
+CAFES = (set(POINTS) | set(POSITIONS) | set(SURFACE)) - {"inside_east", "s_inside_east"}
+POLYGON_3D_HITS = {"s_inside", "s_inside_east", "s_raised"}
 
 
 # ---------------------------------------------------------------------------
@@ -123,6 +178,26 @@ def test_a_geo3d_polyline_ranks_the_closest_first(index):
     assert [r.score for r in results] == pytest.approx([1.0, 0.5, 0.4])
 
 
+def test_a_geo3d_polygon_with_a_hole(index):
+    # Whatever the height: s_raised is 100 km above the surface.
+    results = index.search(polygon_3d(), limit=20).results
+    assert {r.id for r in results} == POLYGON_3D_HITS
+    assert [r.score for r in results] == pytest.approx([1.0] * 3)
+
+
+def test_a_geo3d_polygon_without_holes_takes_the_hole(index):
+    for query in [
+        laurus.Geo3dPolygonQuery.within_polygon("position", ring(EXTERIOR)),
+        laurus.Geo3dPolygonQuery.within_polygon("position", ring(EXTERIOR), holes=None),
+        laurus.Geo3dPolygonQuery.within_polygon("position", ring(EXTERIOR), holes=[]),
+    ]:
+        assert ids(index, query) == POLYGON_3D_HITS | {"s_in_hole"}
+
+
+def test_a_geo3d_polygon_across_the_antimeridian(index):
+    assert ids(index, date_line_3d()) == {"s_date_west", "s_date_east"}
+
+
 def test_the_dsl_gives_the_same_hits(index):
     assert ids(
         index,
@@ -135,6 +210,10 @@ def test_the_dsl_gives_the_same_hits(index):
     assert ranked(
         index, "position:geo3d_polyline((0, 0, 0, 1000, 0, 0, 1000, 1000, 0), 100)"
     ) == ranked(index, polyline_3d())
+    dsl = "position:geo3d_polygon(" + dsl_rings(ring(EXTERIOR), ring(HOLE)) + ")"
+    assert ids(index, dsl) == ids(index, polygon_3d()) == POLYGON_3D_HITS
+    dsl = "position:geo3d_polygon(" + dsl_rings(ring(DATE_LINE)) + ")"
+    assert ids(index, dsl) == ids(index, date_line_3d())
 
 
 # ---------------------------------------------------------------------------
@@ -147,6 +226,8 @@ def test_the_queries_in_a_boolean_query(index):
         (polygon(), {"inside", "inside_east"}),
         (polyline(), {"on_line", "near_line", "past_end"}),
         (polyline_3d(), {"p_on", "p_near", "p_end"}),
+        (polygon_3d(), POLYGON_3D_HITS),
+        (date_line_3d(), {"s_date_west", "s_date_east"}),
     ]:
         must = laurus.BooleanQuery()
         must.must(query)
@@ -164,6 +245,8 @@ def test_the_queries_as_a_filter(index):
         (polygon(), {"inside", "inside_east"}),
         (polyline(), {"on_line", "near_line", "past_end"}),
         (polyline_3d(), {"p_on", "p_near", "p_end"}),
+        (polygon_3d(), POLYGON_3D_HITS),
+        (date_line_3d(), {"s_date_west", "s_date_east"}),
     ]:
         request = laurus.SearchRequest(
             lexical_query=laurus.TermQuery("kind", "cafe"),
@@ -270,6 +353,55 @@ def test_the_queries_as_a_filter(index):
             ValueError,
         ),
         (
+            "a 3D exterior of 2 directions",
+            lambda: laurus.Geo3dPolygonQuery.within_polygon(
+                "position", [ecef(0.0, 0.0), ecef(0.0, 10.0), ecef(0.0, 0.0, 1000.0)]
+            ),
+            ValueError,
+        ),
+        (
+            "a 3D hole of 2 directions",
+            lambda: laurus.Geo3dPolygonQuery.within_polygon(
+                "position", ring(EXTERIOR), holes=[ring([(15.0, 35.0), (15.0, 36.0)])]
+            ),
+            ValueError,
+        ),
+        (
+            "a 3D polygon not within a hemisphere",
+            lambda: laurus.Geo3dPolygonQuery.within_polygon(
+                "position", ring([(0.0, 0.0), (0.0, 120.0), (0.0, -120.0)])
+            ),
+            ValueError,
+        ),
+        (
+            "a 3D polygon vertex at the center",
+            lambda: laurus.Geo3dPolygonQuery.within_polygon(
+                "position", [{"x": 0.0, "y": 0.0, "z": 0.0}] + ring(EXTERIOR)
+            ),
+            ValueError,
+        ),
+        (
+            "a NaN coordinate of a 3D polygon",
+            lambda: laurus.Geo3dPolygonQuery.within_polygon(
+                "position", ring(EXTERIOR) + [{"x": math.nan, "y": 0.0, "z": 0.0}]
+            ),
+            ValueError,
+        ),
+        (
+            "a 3D polygon vertex without its z",
+            lambda: laurus.Geo3dPolygonQuery.within_polygon(
+                "position", ring(EXTERIOR) + [{"x": 1.0, "y": 2.0}]
+            ),
+            ValueError,
+        ),
+        (
+            "an (x, y, z) tuple vertex of a 3D hole",
+            lambda: laurus.Geo3dPolygonQuery.within_polygon(
+                "position", ring(EXTERIOR), holes=[[(v["x"], v["y"], v["z"]) for v in ring(HOLE)]]
+            ),
+            ValueError,
+        ),
+        (
             "a vertex that is a string",
             lambda: laurus.GeoPolygonQuery.within_polygon(
                 "location", ["10, 30", {"lat": 10.0, "lon": 40.0}, {"lat": 20.0, "lon": 40.0}]
@@ -299,4 +431,7 @@ def test_the_reprs():
     )
     assert repr(polyline_3d()) == (
         "Geo3dPolylineQuery.within_distance(field='position', vertices=3, distance_m=100)"
+    )
+    assert repr(polygon_3d()) == (
+        "Geo3dPolygonQuery.within_polygon(field='position', exterior=4 vertices, holes=1)"
     )

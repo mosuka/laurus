@@ -423,9 +423,10 @@ impl JsSchema {
     /// Add a 3D ECEF Cartesian point field (x, y, z in meters).
     ///
     /// Values are submitted as a `{ x, y, z }` JSON object and are queryable
-    /// via `Geo3dDistanceQuery`, `Geo3dBoundingBoxQuery`, and
-    /// `Geo3dNearestQuery` (passed through `SearchRequest.setLexicalGeo3d*`
-    /// setters). See the conceptual docs at `docs/src/concepts/geo3d.md`.
+    /// via `Geo3dDistanceQuery`, `Geo3dBoundingBoxQuery`,
+    /// `Geo3dNearestQuery`, `Geo3dPolylineQuery` and `Geo3dPolygonQuery`
+    /// (passed through `SearchRequest.setLexicalGeo3d*` setters). See the
+    /// conceptual docs at `docs/src/concepts/geo3d.md`.
     ///
     /// # Arguments
     ///

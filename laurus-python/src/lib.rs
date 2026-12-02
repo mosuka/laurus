@@ -22,9 +22,10 @@ use pyo3::prelude::*;
 use pyo3::wrap_pyfunction;
 use query::{
     PyBooleanQuery, PyDateTimeRangeQuery, PyFuzzyQuery, PyGeo3dBoundingBoxQuery,
-    PyGeo3dDistanceQuery, PyGeo3dNearestQuery, PyGeo3dPolylineQuery, PyGeoBoundingBoxQuery,
-    PyGeoDistanceQuery, PyGeoPolygonQuery, PyGeoPolylineQuery, PyNumericRangeQuery, PyPhraseQuery,
-    PySpanQuery, PyTermQuery, PyVectorQuery, PyVectorTextQuery, PyWildcardQuery,
+    PyGeo3dDistanceQuery, PyGeo3dNearestQuery, PyGeo3dPolygonQuery, PyGeo3dPolylineQuery,
+    PyGeoBoundingBoxQuery, PyGeoDistanceQuery, PyGeoPolygonQuery, PyGeoPolylineQuery,
+    PyNumericRangeQuery, PyPhraseQuery, PySpanQuery, PyTermQuery, PyVectorQuery, PyVectorTextQuery,
+    PyWildcardQuery,
 };
 use schema::PySchema;
 use search::{
@@ -93,6 +94,7 @@ fn laurus(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyGeo3dBoundingBoxQuery>()?;
     m.add_class::<PyGeo3dNearestQuery>()?;
     m.add_class::<PyGeo3dPolylineQuery>()?;
+    m.add_class::<PyGeo3dPolygonQuery>()?;
     m.add_class::<PyBooleanQuery>()?;
     m.add_class::<PySpanQuery>()?;
 

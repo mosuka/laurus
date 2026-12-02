@@ -71,6 +71,7 @@ pub fn get_module(module: ModuleBuilder) -> ModuleBuilder {
         .class::<query::PhpGeo3dBoundingBoxQuery>()
         .class::<query::PhpGeo3dNearestQuery>()
         .class::<query::PhpGeo3dPolylineQuery>()
+        .class::<query::PhpGeo3dPolygonQuery>()
         .class::<query::PhpBooleanQuery>()
         .class::<query::PhpSpanQuery>()
         .class::<query::PhpVectorQuery>()

@@ -548,6 +548,30 @@ $results = $index->search($q, 10)->getResults();
 どれかのときは、クエリを作る時点で `\ValueError` を投げます。頂点が配列でないときと、
 座標が float でないときは `\TypeError` です。
 
+### Geo3dPolygonQuery
+
+```php
+\Laurus\Geo3dPolygonQuery::withinPolygon(
+    string $field,
+    array $exterior,
+    ?array $holes = null,
+): Geo3dPolygonQuery
+```
+
+3D ECEF 座標フィールドへの多角形の検索で、[クエリ DSL](../concepts/query_dsl.md) の
+`geo3d_polygon` と同じです。地球の中心から見た点の方向が、外周の中にあり、どの穴の
+中にもないドキュメントを、高さによらず返します。外周の上の点はマッチし、穴の辺の上の
+点はマッチしません。各辺は中心と 2 つの頂点を通る平面なので、多角形は日付変更線を
+またげ、極を囲めます（[Geo3d の概念](../concepts/geo3d.md) を参照）。どの一致も点数は
+1.0 です。
+
+頂点は、ドキュメントの点と同じく、鍵 `'x'`・`'y'`・`'z'`（float、メートル）を持つ
+配列です。`$holes` は環の配列で、`null` は穴なしです。環は、最後の頂点が最初の頂点と
+違えば閉じられます。多角形は半球に収まる必要があります。座標が有限でない、頂点が中心に
+ある、環の頂点の中心から見た異なる方向が 3 つ未満、多角形が半球に収まらない、頂点に
+`'x'`・`'y'`・`'z'` のどれかがない、のどれかのときは、クエリを作る時点で `\ValueError`
+を投げます。頂点か穴が配列でないときと、座標が float でないときは `\TypeError` です。
+
 ### BooleanQuery
 
 ```php

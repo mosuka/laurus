@@ -172,6 +172,7 @@ index.commit()     # WAL もフラッシュされます
 | `Geo3dBoundingBoxQuery.within_box(field, min_x, min_y, min_z, max_x, max_y, max_z)` | 3D ECEF AABB 検索 |
 | `Geo3dNearestQuery.k_nearest(field, x, y, z, k)` | 3D ECEF k 最近傍検索 |
 | `Geo3dPolylineQuery.within_distance(field, vertices, distance_m)` | 3D ECEF の折れ線からの距離の検索。頂点は `{"x": ..., "y": ..., "z": ...}` |
+| `Geo3dPolygonQuery.within_polygon(field, exterior, holes=None)` | 3D ECEF の多角形の検索（穴を持てる）。点を地球の中心から見た方向で判定し、高さは問わない。頂点は `{"x": ..., "y": ..., "z": ...}` |
 | `BooleanQuery(must, should, must_not)` | 複合ブール検索 |
 | `SpanNearQuery(field, [terms], slop)` | 近接検索（スパン） |
 | `VectorQuery(field, vector)` | 事前計算済みベクトルによる類似度検索 |

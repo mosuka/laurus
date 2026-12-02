@@ -8,8 +8,9 @@ use laurus::GeoEcefPoint;
 use laurus::lexical::span::{SpanQueryBuilder, SpanQueryWrapper};
 use laurus::lexical::{
     BooleanQuery, DateTimeRangeQuery, FuzzyQuery, Geo3dBoundingBoxQuery, Geo3dDistanceQuery,
-    Geo3dNearestQuery, Geo3dPolyline, Geo3dPolylineQuery, GeoBoundingBoxQuery, GeoDistanceQuery,
-    GeoPolygonQuery, GeoPolylineQuery, NumericRangeQuery, PhraseQuery, TermQuery, WildcardQuery,
+    Geo3dNearestQuery, Geo3dPolygon, Geo3dPolygonQuery, Geo3dPolyline, Geo3dPolylineQuery,
+    GeoBoundingBoxQuery, GeoDistanceQuery, GeoPolygonQuery, GeoPolylineQuery, NumericRangeQuery,
+    PhraseQuery, TermQuery, WildcardQuery,
 };
 use laurus::vector::Vector;
 use laurus::vector::store::request::QueryVector;
@@ -30,7 +31,7 @@ use crate::errors::laurus_err;
 /// `NumericRangeQuery`, `GeoDistanceQuery`, `GeoBoundingBoxQuery`,
 /// `GeoPolygonQuery`, `GeoPolylineQuery`, `Geo3dDistanceQuery`,
 /// `Geo3dBoundingBoxQuery`, `Geo3dNearestQuery`, `Geo3dPolylineQuery`,
-/// `BooleanQuery`, `SpanQuery`.
+/// `Geo3dPolygonQuery`, `BooleanQuery`, `SpanQuery`.
 pub fn extract_lexical_query(
     py: Python,
     obj: &Bound<PyAny>,
@@ -71,6 +72,9 @@ pub fn extract_lexical_query(
         return Ok(Box::new(q.query.clone()));
     }
     if let Ok(q) = obj.extract::<PyRef<PyGeo3dPolylineQuery>>() {
+        return Ok(Box::new(q.query.clone()));
+    }
+    if let Ok(q) = obj.extract::<PyRef<PyGeo3dPolygonQuery>>() {
         return Ok(Box::new(q.query.clone()));
     }
     if let Ok(q) = obj.extract::<PyRef<PyGeo3dDistanceQuery>>() {
@@ -1111,6 +1115,83 @@ impl PyGeo3dPolylineQuery {
             self.query.field(),
             self.query.polyline().vertices().len(),
             self.query.distance_m()
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Geo3dPolygonQuery
+// ---------------------------------------------------------------------------
+
+/// 3D ECEF polygon query: matches the documents whose stored `(x, y, z)`
+/// point's direction from the Earth's center is inside a polygon, with
+/// holes, whatever its height, as `geo3d_polygon` in the DSL does.
+///
+/// Each edge is the plane through the center and its two vertices, so a
+/// polygon may cross the antimeridian or hold a pole; a ring is closed if
+/// its last vertex is not its first. The polygon has to lie within a
+/// hemisphere. Every hit scores 1.0.
+///
+/// ## Example
+///
+/// ```python
+/// q = laurus.Geo3dPolygonQuery.within_polygon(
+///     "position",
+///     [{"x": -3947453.0, "y": 3431469.0, "z": 3637867.0},
+///      {"x": -4006739.0, "y": 3362054.0, "z": 3637867.0},
+///      {"x": -3957385.0, "y": 3320640.0, "z": 3728192.0},
+///      {"x": -3898829.0, "y": 3389200.0, "z": 3728192.0}],
+/// )
+/// results = index.search(q, limit=10).results
+/// ```
+#[pyclass(name = "Geo3dPolygonQuery")]
+pub struct PyGeo3dPolygonQuery {
+    pub query: Geo3dPolygonQuery,
+}
+
+#[pymethods]
+impl PyGeo3dPolygonQuery {
+    /// Create a 3D polygon query.
+    ///
+    /// Args:
+    ///     field: Geo3d field name.
+    ///     exterior: The exterior ring: a list of vertices, each a dict
+    ///         with the keys "x", "y" and "z", in ECEF meters.
+    ///     holes: A list of rings, each like `exterior`. Optional.
+    ///
+    /// Raises:
+    ///     ValueError: If a vertex is not a point, a coordinate is not
+    ///         finite, a vertex is the center, a ring has fewer than 3
+    ///         distinct directions, or the polygon is not within a
+    ///         hemisphere.
+    #[staticmethod]
+    #[pyo3(signature = (field, exterior, holes=None))]
+    pub fn within_polygon(
+        field: String,
+        exterior: &Bound<PyAny>,
+        holes: Option<&Bound<PyAny>>,
+    ) -> PyResult<Self> {
+        let exterior = vertices(exterior, "the exterior", ecef_vertex)?;
+        let holes: Vec<Vec<GeoEcefPoint>> = match holes {
+            None => Vec::new(),
+            Some(holes) => vertices(holes, "holes", |hole, _, i| {
+                vertices(hole, &format!("hole {i}"), ecef_vertex)
+            })?,
+        };
+        let polygon = Geo3dPolygon::new(exterior, holes).map_err(laurus_err)?;
+        Ok(Self {
+            query: Geo3dPolygonQuery::new(field, polygon),
+        })
+    }
+
+    fn __repr__(&self) -> String {
+        let polygon = self.query.polygon();
+        format!(
+            "Geo3dPolygonQuery.within_polygon(field='{}', exterior={} vertices, holes={})",
+            self.query.field(),
+            // The ring is kept closed: its last vertex repeats its first.
+            polygon.exterior().len() - 1,
+            polygon.holes().len()
         )
     }
 }

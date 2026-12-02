@@ -603,6 +603,42 @@ q = laurus.Geo3dPolylineQuery.within_distance(
 )
 ```
 
+### Geo3dPolygonQuery
+
+```python
+Geo3dPolygonQuery.within_polygon(
+    field: str,
+    exterior: list[dict],
+    holes: list[list[dict]] | None = None,
+)
+```
+
+Polygon search over a 3D ECEF point field, as `geo3d_polygon` in the
+[query DSL](../concepts/query_dsl.md). Returns documents whose point's direction
+from the Earth's centre is inside the exterior ring and outside every hole,
+whatever its height: a point on the exterior is inside, a point on the edge of a
+hole is outside. Each edge is the plane through the centre and its two vertices,
+so a polygon may cross the antimeridian or hold a pole (see
+[Geo3d concepts](../concepts/geo3d.md)). Every hit scores 1.0.
+
+A vertex is a dict with the keys `"x"`, `"y"` and `"z"` in metres; an
+`(x, y, z)` tuple is not a vertex. A ring is closed if its last vertex is not
+its first, and the polygon has to lie within a hemisphere. Raises `ValueError`
+when the query is built if a vertex is not a point, a coordinate is not finite,
+a vertex is the centre, a ring has fewer than 3 distinct directions, or the
+polygon is not within a hemisphere.
+
+```python
+q = laurus.Geo3dPolygonQuery.within_polygon(
+    "position",
+    [{"x": -3947453.0, "y": 3431469.0, "z": 3637867.0},
+     {"x": -4006739.0, "y": 3362054.0, "z": 3637867.0},
+     {"x": -3957385.0, "y": 3320640.0, "z": 3728192.0},
+     {"x": -3898829.0, "y": 3389200.0, "z": 3728192.0}],
+)
+results = index.search(q, limit=10).results
+```
+
 ### BooleanQuery
 
 ```python

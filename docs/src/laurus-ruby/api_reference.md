@@ -528,6 +528,29 @@ if there is no vertex, a coordinate is not finite, or a vertex has no `"x"`,
 `"y"` or `"z"`; `TypeError` if a vertex is not a Hash or a coordinate is not a
 number.
 
+### Geo3dPolygonQuery
+
+```ruby
+Laurus::Geo3dPolygonQuery.within_polygon(field, exterior, holes: nil)
+```
+
+Polygon search over a 3D ECEF point field, as `geo3d_polygon` in the
+[query DSL](../concepts/query_dsl.md). Returns documents whose point's direction
+from the Earth's centre is inside the exterior ring and outside every hole,
+whatever its height: a point on the exterior is inside, a point on the edge of a
+hole is outside. Each edge is the plane through the centre and its two vertices,
+so a polygon may cross the antimeridian or hold a pole (see
+[Geo3d concepts](../concepts/geo3d.md)). Every hit scores 1.0.
+
+A vertex is a Hash with the string keys `"x"`, `"y"` and `"z"` in metres, as a
+point in a document is written; `holes:` is an Array of rings, and `nil` means
+no holes. A ring is closed if its last vertex is not its first, and the polygon
+has to lie within a hemisphere. Raises `ArgumentError` when the query is built
+if a coordinate is not finite, a vertex is the centre, a ring has fewer than 3
+distinct directions, the polygon is not within a hemisphere, or a vertex has no
+`"x"`, `"y"` or `"z"`; `TypeError` if a vertex is not a Hash or a coordinate is
+not a number.
+
 ### BooleanQuery
 
 ```ruby

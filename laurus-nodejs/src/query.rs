@@ -7,9 +7,9 @@ use laurus::GeoEcefPoint;
 use laurus::lexical::span::{SpanQueryBuilder, SpanQueryWrapper};
 use laurus::lexical::{
     BooleanQuery, DateTimeRangeQuery, FuzzyQuery, Geo3dBoundingBoxQuery, Geo3dDistanceQuery,
-    Geo3dNearestQuery, Geo3dPolyline, Geo3dPolylineQuery, GeoBoundingBoxQuery, GeoDistanceQuery,
-    GeoPolygonQuery, GeoPolylineQuery, NumericRangeQuery, NumericType, PhraseQuery, TermQuery,
-    WildcardQuery,
+    Geo3dNearestQuery, Geo3dPolygon, Geo3dPolygonQuery, Geo3dPolyline, Geo3dPolylineQuery,
+    GeoBoundingBoxQuery, GeoDistanceQuery, GeoPolygonQuery, GeoPolylineQuery, NumericRangeQuery,
+    NumericType, PhraseQuery, TermQuery, WildcardQuery,
 };
 use laurus::vector::Vector;
 use laurus::vector::store::request::QueryVector;
@@ -57,6 +57,7 @@ pub fn extract_lexical_query(query: &JsQuery) -> Result<Box<dyn laurus::lexical:
         JsQuery::GeoPolygonQuery(q) => Ok(Box::new(q.query.clone())),
         JsQuery::GeoPolylineQuery(q) => Ok(Box::new(q.query.clone())),
         JsQuery::Geo3dPolylineQuery(q) => Ok(Box::new(q.query.clone())),
+        JsQuery::Geo3dPolygonQuery(q) => Ok(Box::new(q.query.clone())),
         JsQuery::Geo3dDistanceQuery(q) => Ok(q.build()),
         JsQuery::Geo3dBoundingBoxQuery(q) => q
             .build()
@@ -126,6 +127,7 @@ pub enum JsQuery {
     Geo3dBoundingBoxQuery(JsGeo3dBoundingBoxQuery),
     Geo3dNearestQuery(JsGeo3dNearestQuery),
     Geo3dPolylineQuery(JsGeo3dPolylineQuery),
+    Geo3dPolygonQuery(JsGeo3dPolygonQuery),
     BooleanQuery(JsBooleanQuery),
     SpanQuery(JsSpanQuery),
 }
@@ -808,8 +810,8 @@ pub struct JsGeoVertex {
     pub lon: f64,
 }
 
-/// A vertex of a `Geo3d` polyline: `{ x, y, z }` in ECEF meters, as a
-/// point in a document is written. Other keys are not read.
+/// A vertex of a `Geo3d` polyline or polygon: `{ x, y, z }` in ECEF
+/// meters, as a point in a document is written. Other keys are not read.
 #[napi(object)]
 pub struct JsGeo3dVertex {
     pub x: f64,
@@ -820,6 +822,14 @@ pub struct JsGeo3dVertex {
 /// The `(lat, lon)` pairs of `vertices`, as the core constructors take them.
 fn lat_lon_pairs(vertices: &[JsGeoVertex]) -> Vec<(f64, f64)> {
     vertices.iter().map(|v| (v.lat, v.lon)).collect()
+}
+
+/// The ECEF points of `vertices`, as the core constructors take them.
+fn ecef_points(vertices: &[JsGeo3dVertex]) -> Vec<GeoEcefPoint> {
+    vertices
+        .iter()
+        .map(|v| GeoEcefPoint::new(v.x, v.y, v.z))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -998,15 +1008,78 @@ impl JsGeo3dPolylineQuery {
         vertices: Vec<JsGeo3dVertex>,
         distance_m: f64,
     ) -> Result<Self> {
-        let polyline = Geo3dPolyline::new(
-            vertices
-                .iter()
-                .map(|v| GeoEcefPoint::new(v.x, v.y, v.z))
-                .collect(),
-        )
-        .map_err(laurus_err)?;
+        let polyline = Geo3dPolyline::new(ecef_points(&vertices)).map_err(laurus_err)?;
         Ok(Self {
             query: Geo3dPolylineQuery::new(field, polyline, distance_m),
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Geo3dPolygonQuery
+// ---------------------------------------------------------------------------
+
+/// 3D ECEF polygon query: matches the documents whose stored `{ x, y, z }`
+/// point's direction from the Earth's center is inside a polygon, with
+/// holes, whatever its height, as `geo3d_polygon` in the DSL does.
+///
+/// Each edge is the plane through the center and its two vertices, so a
+/// polygon may cross the antimeridian or hold a pole; a ring is closed if
+/// its last vertex is not its first. The polygon has to lie within a
+/// hemisphere. Every hit scores 1.0.
+///
+/// ## Example
+///
+/// ```javascript
+/// const { Geo3dPolygonQuery, SearchRequest } = require("laurus-nodejs");
+/// const q = Geo3dPolygonQuery.withinPolygon(
+///     "position",
+///     [{ x: -3947453.0, y: 3431469.0, z: 3637867.0 },
+///      { x: -4006739.0, y: 3362054.0, z: 3637867.0 },
+///      { x: -3957385.0, y: 3320640.0, z: 3728192.0 },
+///      { x: -3898829.0, y: 3389200.0, z: 3728192.0 }],
+/// );
+/// const req = new SearchRequest({ limit: 10 });
+/// req.setLexicalGeo3dPolygon(q);
+/// const { results } = await index.searchWithRequest(req);
+/// ```
+#[derive(Clone)]
+#[napi(js_name = "Geo3dPolygonQuery")]
+pub struct JsGeo3dPolygonQuery {
+    pub(crate) query: Geo3dPolygonQuery,
+}
+
+#[napi]
+impl JsGeo3dPolygonQuery {
+    /// Create a 3D polygon query.
+    ///
+    /// # Arguments
+    ///
+    /// * `field` - Geo3d field name.
+    /// * `exterior` - The exterior ring: `{ x, y, z }` vertices in ECEF
+    ///   meters.
+    /// * `holes` - Rings like `exterior`. Optional.
+    ///
+    /// # Errors
+    ///
+    /// Throws an `InvalidArg` error if a coordinate is not finite, a vertex
+    /// is the center, a ring has fewer than 3 distinct directions, or the
+    /// polygon is not within a hemisphere; and an error if a vertex is not
+    /// an `{ x, y, z }` object.
+    #[napi(factory)]
+    pub fn within_polygon(
+        field: String,
+        exterior: Vec<JsGeo3dVertex>,
+        holes: Option<Vec<Vec<JsGeo3dVertex>>>,
+    ) -> Result<Self> {
+        let holes = holes
+            .unwrap_or_default()
+            .iter()
+            .map(|hole| ecef_points(hole))
+            .collect();
+        let polygon = Geo3dPolygon::new(ecef_points(&exterior), holes).map_err(laurus_err)?;
+        Ok(Self {
+            query: Geo3dPolygonQuery::new(field, polygon),
         })
     }
 }
@@ -1147,6 +1220,12 @@ impl JsBooleanQuery {
         self.musts.push(JsQuery::Geo3dPolylineQuery(query.clone()));
     }
 
+    /// Add a MUST clause from a [`JsGeo3dPolygonQuery`].
+    #[napi(js_name = "mustGeo3dPolygon")]
+    pub fn must_geo3d_polygon(&mut self, query: &JsGeo3dPolygonQuery) {
+        self.musts.push(JsQuery::Geo3dPolygonQuery(query.clone()));
+    }
+
     /// Add a MUST clause from another [`JsBooleanQuery`] (nested).
     #[napi]
     pub fn must_boolean(&mut self, query: &JsBooleanQuery) {
@@ -1246,6 +1325,12 @@ impl JsBooleanQuery {
     pub fn should_geo3d_polyline(&mut self, query: &JsGeo3dPolylineQuery) {
         self.shoulds
             .push(JsQuery::Geo3dPolylineQuery(query.clone()));
+    }
+
+    /// Add a SHOULD clause from a [`JsGeo3dPolygonQuery`].
+    #[napi(js_name = "shouldGeo3dPolygon")]
+    pub fn should_geo3d_polygon(&mut self, query: &JsGeo3dPolygonQuery) {
+        self.shoulds.push(JsQuery::Geo3dPolygonQuery(query.clone()));
     }
 
     /// Add a SHOULD clause from another [`JsBooleanQuery`] (nested).
@@ -1351,6 +1436,13 @@ impl JsBooleanQuery {
     pub fn must_not_geo3d_polyline(&mut self, query: &JsGeo3dPolylineQuery) {
         self.must_nots
             .push(JsQuery::Geo3dPolylineQuery(query.clone()));
+    }
+
+    /// Add a MUST_NOT clause from a [`JsGeo3dPolygonQuery`].
+    #[napi(js_name = "mustNotGeo3dPolygon")]
+    pub fn must_not_geo3d_polygon(&mut self, query: &JsGeo3dPolygonQuery) {
+        self.must_nots
+            .push(JsQuery::Geo3dPolygonQuery(query.clone()));
     }
 
     /// Add a MUST_NOT clause from another [`JsBooleanQuery`] (nested).

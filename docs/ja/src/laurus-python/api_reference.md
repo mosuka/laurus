@@ -597,6 +597,40 @@ q = laurus.Geo3dPolylineQuery.within_distance(
 )
 ```
 
+### Geo3dPolygonQuery
+
+```python
+Geo3dPolygonQuery.within_polygon(
+    field: str,
+    exterior: list[dict],
+    holes: list[list[dict]] | None = None,
+)
+```
+
+3D ECEF 座標フィールドへの多角形の検索で、[クエリ DSL](../concepts/query_dsl.md) の
+`geo3d_polygon` と同じです。地球の中心から見た点の方向が、外周の中にあり、どの穴の
+中にもないドキュメントを、高さによらず返します。外周の上の点はマッチし、穴の辺の上の
+点はマッチしません。各辺は中心と 2 つの頂点を通る平面なので、多角形は日付変更線を
+またげ、極を囲めます（[Geo3d の概念](../concepts/geo3d.md) を参照）。どの一致も点数は
+1.0 です。
+
+頂点は、鍵 `"x"`・`"y"`・`"z"`（メートル）を持つ dict です。`(x, y, z)` の tuple は
+頂点として受け付けません。環は、最後の頂点が最初の頂点と違えば閉じられます。多角形は
+半球に収まる必要があります。頂点が点でない、座標が有限でない、頂点が中心にある、環の
+頂点の中心から見た異なる方向が 3 つ未満、多角形が半球に収まらない、のどれかのときは、
+クエリを作る時点で `ValueError` を送出します。
+
+```python
+q = laurus.Geo3dPolygonQuery.within_polygon(
+    "position",
+    [{"x": -3947453.0, "y": 3431469.0, "z": 3637867.0},
+     {"x": -4006739.0, "y": 3362054.0, "z": 3637867.0},
+     {"x": -3957385.0, "y": 3320640.0, "z": 3728192.0},
+     {"x": -3898829.0, "y": 3389200.0, "z": 3728192.0}],
+)
+results = index.search(q, limit=10).results
+```
+
 ### BooleanQuery
 
 ```python

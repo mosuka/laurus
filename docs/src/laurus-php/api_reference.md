@@ -556,6 +556,33 @@ there is no vertex, a coordinate is not finite, or a vertex has no `'x'`, `'y'`
 or `'z'`; `\TypeError` if a vertex is not an array or a coordinate is not a
 float.
 
+### Geo3dPolygonQuery
+
+```php
+\Laurus\Geo3dPolygonQuery::withinPolygon(
+    string $field,
+    array $exterior,
+    ?array $holes = null,
+): Geo3dPolygonQuery
+```
+
+Polygon search over a 3D ECEF point field, as `geo3d_polygon` in the
+[query DSL](../concepts/query_dsl.md). Returns documents whose point's direction
+from the Earth's centre is inside the exterior ring and outside every hole,
+whatever its height: a point on the exterior is inside, a point on the edge of a
+hole is outside. Each edge is the plane through the centre and its two vertices,
+so a polygon may cross the antimeridian or hold a pole (see
+[Geo3d concepts](../concepts/geo3d.md)). Every hit scores 1.0.
+
+A vertex is an array with the keys `'x'`, `'y'` and `'z'` (floats, metres), as a
+point in a document is written; `$holes` is an array of rings, and `null` means
+no holes. A ring is closed if its last vertex is not its first, and the polygon
+has to lie within a hemisphere. Throws `\ValueError` when the query is built if
+a coordinate is not finite, a vertex is the centre, a ring has fewer than 3
+distinct directions, the polygon is not within a hemisphere, or a vertex has no
+`'x'`, `'y'` or `'z'`; `\TypeError` if a vertex or a hole is not an array or a
+coordinate is not a float.
+
 ### BooleanQuery
 
 ```php

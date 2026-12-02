@@ -492,8 +492,8 @@ impl WasmSchema {
     ///
     /// Values are submitted as a `{ x, y, z }` JSON object and are
     /// queryable via `searchGeo3dDistance`, `searchGeo3dBoundingBox`,
-    /// and `searchGeo3dNearest` on `Index`. See the conceptual docs at
-    /// `docs/src/concepts/geo3d.md`.
+    /// `searchGeo3dNearest`, `searchGeo3dPolyline` and `searchGeo3dPolygon`
+    /// on `Index`. See the conceptual docs at `docs/src/concepts/geo3d.md`.
     ///
     /// * `multi_valued` - When `true`, the field accepts arrays of
     ///   `{ x, y, z }` objects and the geo3d queries match if any point

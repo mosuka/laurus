@@ -3,9 +3,11 @@
 require "set"
 require_relative "test_helper"
 
-# Integration tests for the polygon and polyline queries (Issue #1596).
+# Integration tests for the polygon and polyline queries (Issues #1596,
+# #1844).
 #
-# Covers `GeoPolygonQuery`, `GeoPolylineQuery` and `Geo3dPolylineQuery`:
+# Covers `GeoPolygonQuery`, `GeoPolylineQuery`, `Geo3dPolylineQuery` and
+# `Geo3dPolygonQuery`:
 # the hits and their order, the same hits from the DSL, the queries inside
 # a `BooleanQuery` and a `SearchRequest` filter, and the shapes rejected
 # when the query is built.
@@ -20,6 +22,20 @@ class TestGeoShapes < Minitest::Test
 
   def self.xyz(x, y, z)
     { "x" => x, "y" => y, "z" => z }.freeze
+  end
+
+  EARTH_RADIUS_M = 6_371_000.0
+
+  # The point at a latitude, longitude and height on a sphere.
+  def self.ecef(lat, lon, height = 0.0)
+    r = EARTH_RADIUS_M + height
+    lat = lat * Math::PI / 180.0
+    lon = lon * Math::PI / 180.0
+    xyz(r * Math.cos(lat) * Math.cos(lon), r * Math.cos(lat) * Math.sin(lon), r * Math.sin(lat))
+  end
+
+  def self.ring(*vertices)
+    vertices.map { |lat, lon| ecef(lat, lon) }.freeze
   end
 
   POINTS = {
@@ -42,15 +58,31 @@ class TestGeoShapes < Minitest::Test
     "p_on" => xyz(500.0, 0.0, 0.0),
     "p_near" => xyz(1000.0, 500.0, 50.0),
     "p_end" => xyz(1000.0, 1060.0, 0.0),
-    "p_far" => xyz(500.0, 500.0, 0.0)
+    "p_far" => xyz(500.0, 500.0, 0.0),
+    # Around the 3D polygons, on a sphere. The first polygon is EXTERIOR
+    # with HOLE, the second spans the antimeridian, from longitude 170 to
+    # -170 and latitude -10 to 10.
+    "s_inside" => ecef(12.0, 32.0),
+    "s_inside_east" => ecef(18.0, 38.0),
+    "s_raised" => ecef(12.0, 38.0, 100_000.0),
+    "s_in_hole" => ecef(15.0, 35.0),
+    "s_outside" => ecef(25.0, 35.0),
+    "s_date_west" => ecef(0.0, 175.0),
+    "s_date_east" => ecef(5.0, -175.0),
+    "s_date_far" => ecef(0.0, 160.0)
   }.freeze
 
   EXTERIOR = [latlon(10.0, 30.0), latlon(10.0, 40.0), latlon(20.0, 40.0), latlon(20.0, 30.0)].freeze
   HOLE = [latlon(14.0, 34.0), latlon(14.0, 36.0), latlon(16.0, 36.0), latlon(16.0, 34.0)].freeze
   LINE = [latlon(0.0, 0.0), latlon(0.0, 10.0)].freeze
   LINE_3D = [xyz(0.0, 0.0, 0.0), xyz(1000.0, 0.0, 0.0), xyz(1000.0, 1000.0, 0.0)].freeze
+  EXTERIOR_3D = ring([10.0, 30.0], [10.0, 40.0], [20.0, 40.0], [20.0, 30.0])
+  HOLE_3D = ring([14.0, 34.0], [14.0, 36.0], [16.0, 36.0], [16.0, 34.0])
+  DATE_LINE_3D = ring([-10.0, 170.0], [-10.0, -170.0], [10.0, -170.0], [10.0, 170.0])
+  POLYGON_3D_HITS = Set["s_inside", "s_inside_east", "s_raised"].freeze
+  DATE_LINE_HITS = Set["s_date_west", "s_date_east"].freeze
 
-  CAFES = (POINTS.keys + POSITIONS.keys - ["inside_east"]).to_set.freeze
+  CAFES = (POINTS.keys + POSITIONS.keys - %w[inside_east s_inside_east]).to_set.freeze
 
   def setup
     schema = Laurus::Schema.new
@@ -63,7 +95,8 @@ class TestGeoShapes < Minitest::Test
       @index.put_document(id, { "kind" => kind, "location" => point })
     end
     POSITIONS.each do |id, position|
-      @index.put_document(id, { "kind" => "cafe", "position" => position })
+      kind = id == "s_inside_east" ? "bar" : "cafe"
+      @index.put_document(id, { "kind" => kind, "position" => position })
     end
     @index.commit
   end
@@ -78,6 +111,21 @@ class TestGeoShapes < Minitest::Test
 
   def polyline3d
     Laurus::Geo3dPolylineQuery.within_distance("position", LINE_3D, 100.0)
+  end
+
+  def polygon3d
+    Laurus::Geo3dPolygonQuery.within_polygon("position", EXTERIOR_3D, holes: [HOLE_3D])
+  end
+
+  def date_line3d
+    Laurus::Geo3dPolygonQuery.within_polygon("position", DATE_LINE_3D)
+  end
+
+  # The rings of a `geo3d_polygon` in the DSL.
+  def dsl_rings(*rings)
+    rings.map do |vertices|
+      "(#{vertices.flat_map { |v| %w[x y z].map { |k| format('%.6f', v[k]) } }.join(', ')})"
+    end.join(", ")
   end
 
   def results(query)
@@ -96,7 +144,9 @@ class TestGeoShapes < Minitest::Test
     [
       [polygon, Set["inside", "inside_east"]],
       [polyline, Set["on_line", "near_line", "past_end"]],
-      [polyline3d, Set["p_on", "p_near", "p_end"]]
+      [polyline3d, Set["p_on", "p_near", "p_end"]],
+      [polygon3d, POLYGON_3D_HITS],
+      [date_line3d, DATE_LINE_HITS]
     ]
   end
 
@@ -129,6 +179,27 @@ class TestGeoShapes < Minitest::Test
     end
   end
 
+  def test_a_geo3d_polygon_with_a_hole
+    # Whatever the height: s_raised is 100 km above the surface.
+    hits = results(polygon3d)
+    assert_equal POLYGON_3D_HITS, hits.map(&:id).to_set
+    hits.each { |hit| assert_in_delta 1.0, hit.score, 1e-6 }
+  end
+
+  def test_a_geo3d_polygon_without_holes_takes_the_hole
+    [
+      Laurus::Geo3dPolygonQuery.within_polygon("position", EXTERIOR_3D),
+      Laurus::Geo3dPolygonQuery.within_polygon("position", EXTERIOR_3D, holes: nil),
+      Laurus::Geo3dPolygonQuery.within_polygon("position", EXTERIOR_3D, holes: [])
+    ].each do |query|
+      assert_equal POLYGON_3D_HITS | Set["s_in_hole"], ids(query), query.inspect
+    end
+  end
+
+  def test_a_geo3d_polygon_across_the_antimeridian
+    assert_equal DATE_LINE_HITS, ids(date_line3d)
+  end
+
   def test_the_dsl_gives_the_same_hits
     assert_equal ids(polygon), ids(
       "location:geo_polygon((10, 30, 10, 40, 20, 40, 20, 30), (14, 34, 14, 36, 16, 36, 16, 34))"
@@ -136,6 +207,9 @@ class TestGeoShapes < Minitest::Test
     assert_equal ranked(polyline), ranked("location:geo_polyline((0, 0, 0, 10), 200000)")
     assert_equal ranked(polyline3d),
                  ranked("position:geo3d_polyline((0, 0, 0, 1000, 0, 0, 1000, 1000, 0), 100)")
+    assert_equal POLYGON_3D_HITS, ids(polygon3d)
+    assert_equal ids(polygon3d), ids("position:geo3d_polygon(#{dsl_rings(EXTERIOR_3D, HOLE_3D)})")
+    assert_equal ids(date_line3d), ids("position:geo3d_polygon(#{dsl_rings(DATE_LINE_3D)})")
   end
 
   # ---------------------------------------------------------------------------
@@ -213,6 +287,36 @@ class TestGeoShapes < Minitest::Test
        -> { Laurus::GeoPolylineQuery.within_distance("location", [{ "lat" => 1.0 }], 1000.0) }],
       ["a vertex without its z", ArgumentError,
        -> { Laurus::Geo3dPolylineQuery.within_distance("position", [{ "x" => 1.0, "y" => 2.0 }], 100.0) }],
+      ["a 3D exterior of 2 directions", ArgumentError,
+       lambda {
+         Laurus::Geo3dPolygonQuery.within_polygon(
+           "position", [self.class.ecef(0.0, 0.0), self.class.ecef(0.0, 10.0), self.class.ecef(0.0, 0.0, 1000.0)]
+         )
+       }],
+      ["a 3D hole of 2 directions", ArgumentError,
+       lambda {
+         Laurus::Geo3dPolygonQuery.within_polygon(
+           "position", EXTERIOR_3D, holes: [self.class.ring([15.0, 35.0], [15.0, 36.0])]
+         )
+       }],
+      ["a 3D polygon not within a hemisphere", ArgumentError,
+       lambda {
+         Laurus::Geo3dPolygonQuery.within_polygon("position", self.class.ring([0.0, 0.0], [0.0, 120.0], [0.0, -120.0]))
+       }],
+      ["a 3D polygon vertex at the center", ArgumentError,
+       -> { Laurus::Geo3dPolygonQuery.within_polygon("position", [self.class.xyz(0.0, 0.0, 0.0)] + EXTERIOR_3D) }],
+      ["a NaN coordinate of a 3D polygon", ArgumentError,
+       lambda {
+         Laurus::Geo3dPolygonQuery.within_polygon("position", EXTERIOR_3D + [self.class.xyz(Float::NAN, 0.0, 0.0)])
+       }],
+      ["a 3D polygon vertex without its z", ArgumentError,
+       -> { Laurus::Geo3dPolygonQuery.within_polygon("position", EXTERIOR_3D + [{ "x" => 1.0, "y" => 2.0 }]) }],
+      ["a 3D hole vertex that is not a Hash", TypeError,
+       lambda {
+         Laurus::Geo3dPolygonQuery.within_polygon(
+           "position", EXTERIOR_3D, holes: [HOLE_3D.map { |v| [v["x"], v["y"], v["z"]] }]
+         )
+       }],
       ["a vertex that is not a Hash", TypeError,
        -> { Laurus::GeoPolylineQuery.within_distance("location", [[1.0, 2.0]], 1000.0) }],
       ["a latitude that is not a number", TypeError,
@@ -239,6 +343,9 @@ class TestGeoShapes < Minitest::Test
                  polyline.inspect
     assert_equal "Geo3dPolylineQuery.within_distance(field='position', vertices=3, distance_m=100)",
                  polyline3d.inspect
+    assert_equal "Geo3dPolygonQuery.within_polygon(field='position', exterior=4 vertices, holes=1)",
+                 polygon3d.inspect
+    assert_equal polygon3d.inspect, polygon3d.to_s
     assert_equal polygon.inspect, polygon.to_s
   end
 end

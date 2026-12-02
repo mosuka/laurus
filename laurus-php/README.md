@@ -181,6 +181,7 @@ Every parameter after `name` (and `dimension` for vector fields) has a default, 
 | `Geo3dBoundingBoxQuery::withinBox(field, minX, minY, minZ, maxX, maxY, maxZ)` | 3D ECEF axis-aligned box search |
 | `Geo3dNearestQuery::kNearest(field, x, y, z, k)` | 3D ECEF k-nearest neighbours |
 | `Geo3dPolylineQuery::withinDistance(field, vertices, distanceM)` | 3D ECEF distance-to-polyline search; vertices `['x' => ..., 'y' => ..., 'z' => ...]` |
+| `Geo3dPolygonQuery::withinPolygon(field, exterior, holes)` | 3D ECEF polygon search, with holes: a point's direction from the Earth's center, whatever its height; vertices `['x' => ..., 'y' => ..., 'z' => ...]` |
 | `BooleanQuery` | Compound boolean logic (must/should/mustNot) |
 | `SpanQuery::near(field, terms, slop, ordered)` | Proximity / ordered span match |
 | `VectorQuery(field, vector)` | Pre-computed vector similarity |
