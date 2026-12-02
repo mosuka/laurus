@@ -372,7 +372,7 @@ async fn build_engine_into_storage(
 /// Body-content shape tag used as the cache key for [`cached_engine`].
 /// `Uniform` documents come from [`build_body`] and feed the standard
 /// TermQuery / BooleanQuery sweeps; `Skewed` documents come from
-/// [`build_body_skewed`] and feed the BMW / skip-list / multi-segment
+/// [`build_body_skewed`] and feed the BMW / seek-heavy / multi-segment
 /// scenarios.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum EngineShape {
@@ -546,12 +546,11 @@ fn skewed_corpus_sizes() -> Vec<usize> {
     sizes
 }
 
-/// Sizes for [`bench_seek_skewed`]. The skip-list-targeted workload
-/// only produces a meaningful signal once posting lists are long
-/// enough that the binary-search hierarchy lights up, so the default
-/// runs at 10 000 (~700 docs / posting list at 6 % long-tail
-/// frequency) and `LAURUS_BENCH_LARGE=1` opts in to the
-/// acceptance-gate 100 k case.
+/// Sizes for [`bench_seek_skewed`]. The seek-heavy workload only
+/// produces a meaningful signal once posting lists are long enough
+/// that each `skip_to` covers many postings, so the default runs at
+/// 10 000 (~700 docs / posting list at 6 % long-tail frequency) and
+/// `LAURUS_BENCH_LARGE=1` opts in to the acceptance-gate 100 k case.
 fn seek_skewed_sizes() -> Vec<usize> {
     let mut sizes = vec![10_000usize];
     if std::env::var("LAURUS_BENCH_LARGE").is_ok() {
@@ -1011,22 +1010,21 @@ fn bench_topk_or_multi_segment(c: &mut Criterion) {
     group.finish();
 }
 
-/// Seek-heavy AND-conjunction benchmark for the multi-level skip list
-/// (#503). Drives a `BooleanQuery::Must(common_term, rare_term)`. The
-/// rare side has roughly 6 % document frequency (one [`LONG_TAIL`]
-/// word), the common side hits every document — so the conjunction
-/// matcher's leader is the rare side and the common side pays one
-/// `skip_to` call per rare hit, exercising the worst-case posting-list
-/// seek pattern that the linear-walk `find_block` path collapsed to
-/// O(N) per call.
+/// Seek-heavy AND-conjunction benchmark, written for the multi-level
+/// skip list (#503) and kept for `skip_to`'s galloping (Issue #1854).
+/// Drives a `BooleanQuery::Must(common_term, rare_term)`. The rare
+/// side has roughly 6 % document frequency (one [`LONG_TAIL`] word),
+/// the common side hits every document — so the conjunction matcher's
+/// leader is the rare side and the common side pays one `skip_to` call
+/// per rare hit, exercising the worst-case posting-list seek pattern
+/// that the linear-walk `find_block` path collapsed to O(N) per call.
 ///
-/// Default size: 10 000 (skip-list hierarchy already lights up at this
+/// Default size: 10 000 (each seek already covers many postings at this
 /// scale, see [`seek_skewed_sizes`]). `LAURUS_BENCH_LARGE=1` opts in to
 /// the 100 000-doc acceptance-gate case from the #503 PR. The 1 M case
 /// that existed previously is removed: it took ~3-5 hours to build and
 /// did not produce information that the 100 k case did not already
-/// expose (the binary-search hierarchy adds only one level between
-/// 100 k and 1 M).
+/// expose.
 fn bench_seek_skewed(c: &mut Criterion) {
     let rt = Runtime::new().unwrap();
     let mut group = c.benchmark_group("lexical/seek_skewed");

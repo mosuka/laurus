@@ -81,7 +81,7 @@ Lucene の benchmark フレームワークは外部コーパス（TREC, Wikipedi
 laurus bench suite の実際のワークフローは **perf-PR の比率比較**です。「私の変更で 100k 検索が 1.2x 速くなったか？」という質問。この目的には合成データで十分。条件:
 
 1. **Term frequency 分布が実世界寄り**: 関連するコードパス（BMW pivot, skip list, top-K 早期終了等）を発火させるのに足る現実度。3 層 Zipf 風分布（`COMMON_TERMS`, `TOPIC_PHRASES`, `LONG_TAIL`）でこれを満たしている。#403 (BMW), #466 (enum dispatch), #503 (skip list), #506 (SIMD batch) で検証済み。
-2. **Posting list が長い**: テスト対象のデータ構造が「光る」だけの長さ。100k docs なら rare-term posting は ~6k entries → `log_8(6000) ≈ 4` 段の skip-list 階層が形成される。1M docs ならその +1 段（`log_8(60_000) ≈ 5`）。同オーダー。
+2. **Posting list が長い**: テスト対象のデータ構造が「光る」だけの長さ。100k docs なら rare-term posting は ~6k entries で、`skip_to` が多くの posting を galloping で越える長さになる（Issue #1854）。1M docs なら ~60k entries で、同オーダー。
 3. **キャッシュ効果**: 100k で典型的な L3 (~32-64 MB) を溢れ DRAM パスを叩く。10k はキャッシュ内に収まりクリーンなコントロール計測になる。
 
 ### 合成データでは答えられないこと
@@ -110,7 +110,7 @@ laurus は Criterion を素の Rust 関数形式で使います。理由:
 | `lexical_search_bench`        | Phase 3        | 使う           | Term / Boolean / Phrase / Fuzzy / DSL 検索スループット |
 | `lexical_indexing_bench`      | Phase 2        | 使わない        | `add_document` + `commit` コスト |
 | `bm25_simd_bench`             | Microbench     | n/a           | SIMD BM25 kernel のみ（engine なし）|
-| `posting_skip_to_bench`       | Microbench     | 独自 setup     | Skip-list seek microbench |
+| `posting_skip_to_bench`       | Microbench     | 独自 setup     | `skip_to` の seek microbench |
 | `posting_merge_bench`         | Microbench     | 独自 setup     | Segment-merge microbench |
 | `dict_lookup_bench`           | Phase 3 / micro | 独自 setup     | 辞書 lookup バリエーション |
 | `hybrid_search_bench`         | Phase 3        | 使う           | Lexical + vector hybrid（`cached_hybrid_engine` で cache 化、#513 Stage 1）|
@@ -136,7 +136,7 @@ laurus は Criterion を素の Rust 関数形式で使います。理由:
 2. サイズゲートヘルパーを選ぶ:
    - [`corpus_sizes`](lexical_search_bench.rs): `(small … LARGE で 100k 追加)`
    - [`skewed_corpus_sizes`](lexical_search_bench.rs): `(1k, 10k … LARGE で 100k 追加)`
-   - [`seek_skewed_sizes`](lexical_search_bench.rs): skip-list 形状
+   - [`seek_skewed_sizes`](lexical_search_bench.rs): seek の多い形状
 3. `cached_engine(&rt, shape, n, segment_count)` で `Arc<Engine>` を取得。キャッシュキーは `(shape, n, segment_count, BENCH_INDEX_FORMAT_VERSION)`。初回はビルド、以降は再オープン
 4. `b.iter` の前に `probe` クエリを 1 回投げて「fixture とクエリがズレていないこと」を assert。コーパス／クエリ drift を早期に検出
 5. `b.to_async(&rt).iter(|| { let engine = &engine; async move { … } })` のパターンを使う。`Arc<Engine>` を参照キャプチャすれば auto-deref でメソッド呼び出しが通る

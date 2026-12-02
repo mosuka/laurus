@@ -104,9 +104,9 @@ that question, synthetic data is sufficient as long as:
    (BMW), #466 (enum dispatch), #503 (skip list), #506 (SIMD batch).
 2. Posting list lengths are long enough that the structures under
    test light up. At 100 k docs the rare-term posting list is ~6 k
-   entries, which produces a `log_8(6_000) ≈ 4`-level skip-list
-   hierarchy — within the same order as a 1 M-doc test would produce
-   (`log_8(60_000) ≈ 5`).
+   entries, long enough that a `skip_to` gallops over many postings
+   (Issue #1854) — within the same order as a 1 M-doc test would
+   produce (~60 k entries).
 3. Cache effects (postings in L2 vs DRAM) emerge somewhere in the
    sweep. 100k is enough to spill out of typical L3 (~32-64 MB) and
    exercise the DRAM path; the 10k case stays in cache and gives a
@@ -158,7 +158,7 @@ warrant a dedicated harness. Single-shot perf benches don't need it.
 | `lexical_search_bench`        | Phase 3        | Yes        | Term / Boolean / Phrase / Fuzzy / DSL search throughput |
 | `lexical_indexing_bench`      | Phase 2        | No         | `add_document` + `commit` cost |
 | `bm25_simd_bench`             | Microbench     | n/a        | SIMD BM25 kernel only (no engine) |
-| `posting_skip_to_bench`       | Microbench     | (own setup)| Skip-list seek microbench |
+| `posting_skip_to_bench`       | Microbench     | (own setup)| `skip_to` seek microbench |
 | `posting_merge_bench`         | Microbench     | (own setup)| Segment-merge microbench |
 | `dict_lookup_bench`           | Phase 3 / micro | (own setup) | Dictionary lookup variants |
 | `hybrid_search_bench`         | Phase 3        | Yes        | Lexical + vector hybrid (cached via `cached_hybrid_engine`, #513 Stage 1) |
@@ -192,7 +192,7 @@ extraction is a separate design discussion (issue #513 body).
    [`corpus_sizes`](lexical_search_bench.rs) for `(small … LARGE-adds-100k)`,
    [`skewed_corpus_sizes`](lexical_search_bench.rs) for `(1k, 10k …
    LARGE-adds-100k)`, or [`seek_skewed_sizes`](lexical_search_bench.rs) for
-   the skip-list shape.
+   the seek-heavy shape.
 3. Call `cached_engine(&rt, shape, n, segment_count)` to obtain an
    `Arc<Engine>`. The cache is keyed on `(shape, n, segment_count,
    BENCH_INDEX_FORMAT_VERSION)`; first call builds, later calls reopen.
