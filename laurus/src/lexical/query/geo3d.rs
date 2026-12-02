@@ -18,6 +18,12 @@
 //!   whose stored ECEF points lie closest to the query center, returned
 //!   in distance-ascending order. Built on an expanding-radius loop on
 //!   top of the same BKD `intersect` primitive.
+//! - [`Geo3dPolylineQuery`] — every doc whose stored point lies within
+//!   `distance_m` meters of the straight segments of a [`Geo3dPolyline`]
+//!   (Issue #1596).
+//! - [`Geo3dPolygonQuery`] — every doc whose stored point's direction from
+//!   the center is inside a [`Geo3dPolygon`] on the surface, whatever its
+//!   height (Issue #1761).
 //!
 //! # How sphere queries reach the BKD
 //!
@@ -40,9 +46,10 @@ use crate::lexical::index::structures::aabb::AABB;
 use crate::lexical::index::structures::visitor::{CellRelation, IntersectVisitor};
 use crate::lexical::query::Query;
 use crate::lexical::query::geo::ScoresByDoc;
-use crate::lexical::query::matcher::Matcher;
+use crate::lexical::query::matcher::{Matcher, PreComputedMatcher};
+use crate::lexical::query::planar_polygon::{PlanarPolygon, PlanarTolerance};
 use crate::lexical::query::polyline_tree::{PolylineTree, Volume};
-use crate::lexical::query::scorer::Scorer;
+use crate::lexical::query::scorer::{ConstantScorer, Scorer};
 use crate::lexical::reader::LexicalIndexReader;
 
 /// A 3D distance (sphere) query against an ECEF-typed field.
@@ -932,6 +939,591 @@ impl Query for Geo3dPolylineQuery {
         Some(format!(
             "geo3dpolyline|{:?}|{:?}|{:?}",
             self.field, self.polyline.vertices, self.distance_m
+        ))
+    }
+}
+
+/// How near an edge a point is on it, in the units of a [`Geo3dPolygon`]'s
+/// tangent plane: 0.1 mm on a sphere of the Earth's mean radius, as the
+/// `Geo` polygon's tolerance. A unit of the plane is a radian at the center
+/// direction and less away from it, so that on the surface the tolerance is
+/// about 0.1 mm near the center direction and less farther out.
+const ON_EDGE_TANGENT: f64 = 1e-4 / 6_371_000.0;
+
+/// The tolerance of a [`Geo3dPolygon`]'s tangent plane: [`ON_EDGE_TANGENT`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Gnomonic;
+
+impl PlanarTolerance for Gnomonic {
+    const ON_EDGE: f64 = ON_EDGE_TANGENT;
+}
+
+/// The least cosine of a [`Geo3dPolygon`]'s vertex from its center
+/// direction: about 89.994 degrees, some 640 m on the surface short of a
+/// right angle, as the `Geo` polyline's `NEAR_ANTIPODAL_SINE`. A vertex
+/// nearer the plane through the center at right angles to the center
+/// direction would project too far out to keep the tolerance's meaning.
+const MIN_FRONT: f64 = 1e-4;
+
+/// The center direction of a [`Geo3dPolygon`] and the axes of the plane
+/// tangent at it: unit vectors at right angles.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TangentFrame {
+    c: [f64; 3],
+    e1: [f64; 3],
+    e2: [f64; 3],
+}
+
+impl TangentFrame {
+    /// The frame of the unit vector `c`.
+    fn new(c: [f64; 3]) -> Self {
+        // The axis least aligned with `c`, so that their cross product is
+        // far from zero.
+        let axis = if c[0].abs() <= c[1].abs() && c[0].abs() <= c[2].abs() {
+            [1.0, 0.0, 0.0]
+        } else if c[1].abs() <= c[2].abs() {
+            [0.0, 1.0, 0.0]
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+        let e1 = normalized(cross3(c, axis));
+        let e2 = cross3(c, e1);
+        TangentFrame { c, e1, e2 }
+    }
+
+    /// How far `p` is along the center direction: `c · p`.
+    #[inline]
+    fn depth(&self, p: [f64; 3]) -> f64 {
+        dot3(self.c, p)
+    }
+
+    /// The point of the tangent plane the ray from the center through `p`
+    /// meets, for `p` at the depth `w > 0`: `(e1 · p, e2 · p) / w`.
+    #[inline]
+    fn project(&self, p: [f64; 3], w: f64) -> [f64; 2] {
+        [dot3(self.e1, p) / w, dot3(self.e2, p) / w]
+    }
+}
+
+#[inline]
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+/// `a` scaled to length 1, through its largest component, so that a huge or
+/// tiny vector neither overflows nor underflows; `a` is not zero.
+fn normalized(a: [f64; 3]) -> [f64; 3] {
+    let largest = a[0].abs().max(a[1].abs()).max(a[2].abs());
+    let scaled = [a[0] / largest, a[1] / largest, a[2] / largest];
+    let length = dot3(scaled, scaled).sqrt();
+    [scaled[0] / length, scaled[1] / length, scaled[2] / length]
+}
+
+/// A polygon on the surface, for [`Geo3dPolygonQuery`] (Issue #1761), read
+/// by direction from the center as Lucene's spatial3d reads one: an ECEF
+/// point is inside when the ray from the center through it passes inside
+/// the polygon, whatever its height.
+///
+/// The vertices are ECEF points, of which only the direction from the
+/// center counts: a vertex and the points above and below it are the same
+/// vertex, and `wgs84_to_ecef(lat, lon, 0.0)` gives one on the surface. An
+/// edge is the shorter arc on the plane through the center and its two
+/// vertices, the plane a [`Geo3dPolyline`]'s segment between them lies in.
+///
+/// Two readings differ from it:
+///
+/// - **A `GeoPolygon` with the same latitudes and longitudes** has edges
+///   straight in latitude and longitude, while these are not: an edge of 100
+///   km along the 35th parallel runs 137 m north of it midway, one of 1,000
+///   km 13.7 km.
+/// - **The vertical:** a point's direction from the center and its normal
+///   to the ellipsoid part, so the higher a point, the farther from the
+///   vertical its boundary: at latitude 45 degrees, by 0.4 m at 120 m, 34 m
+///   at 10 km and 1.26 km at 400 km.
+///
+/// A point on an edge or vertex of the exterior is inside, and one on an
+/// edge or vertex of a hole is not, within about 0.1 mm on the surface near
+/// the center direction and less away from it.
+///
+/// The polygon has to lie within a hemisphere: every vertex, of the holes
+/// too, less than about 89.994 degrees from the center direction, the
+/// normalized sum of the exterior's vertices' directions. One whose
+/// vertices are all within 44.99 degrees of some direction always is. A
+/// polygon around a pole needs nothing special, unlike a `GeoPolygon`, nor
+/// does one across the antimeridian: there are no longitudes. The rings'
+/// orientation does not matter, and self-intersection is not checked: a
+/// polygon that crosses itself matches by the crossing number.
+///
+/// Every ring is projected from the center onto the plane tangent at the
+/// center direction (the gnomonic projection), where an edge's plane is a
+/// straight line, and a point is tested there as a `GeoPolygon` tests one
+/// in latitude and longitude.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Geo3dPolygon {
+    /// The exterior ring as given, closed.
+    exterior: Vec<GeoEcefPoint>,
+    /// The holes as given, closed.
+    holes: Vec<Vec<GeoEcefPoint>>,
+    /// The center direction and the tangent plane's axes.
+    frame: TangentFrame,
+    /// Every ring projected, the exterior first.
+    planar: PlanarPolygon<Gnomonic>,
+    /// The cosine of the angle from the center direction beyond which no
+    /// point is inside, nor within the tolerance of an exterior edge.
+    cos_limit: f64,
+    /// The largest absolute coordinate of a projected vertex, for the slack
+    /// of a cell's projection.
+    vertex_scale: f64,
+}
+
+impl Geo3dPolygon {
+    /// Create a polygon from its exterior ring and holes, of ECEF points;
+    /// each ring closed or not.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LaurusError::InvalidArgument`](crate::error::LaurusError)
+    /// if a coordinate is NaN or infinite, a vertex is the center, the
+    /// polygon is not within a hemisphere, or a ring has fewer than 3
+    /// distinct directions.
+    pub fn new(exterior: Vec<GeoEcefPoint>, holes: Vec<Vec<GeoEcefPoint>>) -> Result<Self> {
+        let exterior = close_ecef_ring(exterior, "the exterior")?;
+        let holes = holes
+            .into_iter()
+            .enumerate()
+            .map(|(i, hole)| close_ecef_ring(hole, &format!("hole {i}")))
+            .collect::<Result<Vec<_>>>()?;
+
+        // The center direction: the sum of the exterior's directions,
+        // without its closing point.
+        let mut sum = [0.0; 3];
+        for vertex in &exterior[..exterior.len() - 1] {
+            let direction = normalized([vertex.x, vertex.y, vertex.z]);
+            for (total, part) in sum.iter_mut().zip(direction) {
+                *total += part;
+            }
+        }
+        if !sum.iter().any(|part| *part != 0.0) || !sum.iter().all(|part| part.is_finite()) {
+            return Err(not_within_a_hemisphere());
+        }
+        let frame = TangentFrame::new(normalized(sum));
+
+        let names = std::iter::once("the exterior".to_string())
+            .chain((0..holes.len()).map(|i| format!("hole {i}")));
+        let mut rings: Vec<Vec<[f64; 2]>> = Vec::with_capacity(1 + holes.len());
+        for (name, ring) in names.zip(std::iter::once(&exterior).chain(&holes)) {
+            let mut projected = Vec::with_capacity(ring.len());
+            for vertex in ring {
+                let p = [vertex.x, vertex.y, vertex.z];
+                let w = frame.depth(p);
+                let image = frame.project(p, w);
+                if !(dot3(frame.c, normalized(p)) > MIN_FRONT
+                    && w > 0.0
+                    && image[0].is_finite()
+                    && image[1].is_finite())
+                {
+                    return Err(not_within_a_hemisphere());
+                }
+                projected.push(image);
+            }
+            let distinct = distinct_directions(&projected[..projected.len() - 1]);
+            if distinct < 3 {
+                return Err(crate::error::LaurusError::invalid_argument(format!(
+                    "{name} of the polygon needs at least 3 distinct directions from the \
+                     center, and has {distinct}"
+                )));
+            }
+            rings.push(projected);
+        }
+
+        // The cone that holds the exterior and its tolerance band: an
+        // exterior edge's band reaches past its farthest vertex, by twice
+        // the tolerance at most (the corner of the box `on_segment` checks
+        // first), so the vertices' largest angle would not do. The factor
+        // and the term above it cover the rounding of a point's projection.
+        let radius = rings[0]
+            .iter()
+            .map(|p| p[0].hypot(p[1]))
+            .fold(0.0, f64::max);
+        let tan_limit = (radius + 2.0 * ON_EDGE_TANGENT) * (1.0 + 1e-9) + 1e-12;
+        let cos_limit = 1.0 / (1.0 + tan_limit * tan_limit).sqrt();
+        let vertex_scale = rings
+            .iter()
+            .flatten()
+            .map(|p| p[0].abs().max(p[1].abs()))
+            .fold(0.0, f64::max);
+
+        Ok(Geo3dPolygon {
+            exterior,
+            holes,
+            frame,
+            planar: PlanarPolygon::new(&rings),
+            cos_limit,
+            vertex_scale,
+        })
+    }
+
+    /// The exterior ring, closed.
+    pub fn exterior(&self) -> &[GeoEcefPoint] {
+        &self.exterior
+    }
+
+    /// The holes, each closed.
+    pub fn holes(&self) -> &[Vec<GeoEcefPoint>] {
+        &self.holes
+    }
+
+    /// Whether `point` is inside the polygon: whether the ray from the
+    /// center through it passes inside or on the exterior, and neither
+    /// inside nor on a hole. The center and a point on the far side of the
+    /// plane at right angles to the center direction are not.
+    pub fn contains(&self, point: &GeoEcefPoint) -> bool {
+        self.contains_xyz([point.x, point.y, point.z])
+    }
+
+    /// [`contains`](Self::contains) for the coordinates of a BKD point.
+    fn contains_xyz(&self, p: [f64; 3]) -> bool {
+        let w = self.frame.depth(p);
+        // A NaN depth projects nowhere either.
+        if w.is_nan() || w <= 0.0 {
+            return false;
+        }
+        let [u, v] = self.frame.project(p, w);
+        self.planar.contains(u, v)
+    }
+
+    /// How a cell of the BKD, the box from `min` to `max`, relates to the
+    /// polygon: `Inside` only when every point of it is inside by
+    /// [`contains`](Self::contains), `Outside` only when none is, and
+    /// `Crosses` otherwise.
+    fn relate(&self, min: &[f64], max: &[f64]) -> CellRelation {
+        let c = self.frame.c;
+        // The largest `|x| + |y| + |z|` of a corner, the scale of the
+        // rounding below.
+        let l1: f64 = (0..3).map(|i| min[i].abs().max(max[i].abs())).sum();
+
+        // Outside the cone that holds the polygon: every point is farther
+        // from the center direction than any point inside. The largest
+        // `c · p` of the box is at a corner; summed axis by axis in the
+        // order of `depth`, it is that corner's `depth` exactly, rounding
+        // and all. The least distance from the center is scaled before
+        // squaring, so that huge coordinates do not overflow.
+        let max_w: f64 = (0..3).map(|i| (c[i] * min[i]).max(c[i] * max[i])).sum();
+        let gaps: [f64; 3] = std::array::from_fn(|i| {
+            if min[i] > 0.0 {
+                min[i]
+            } else if max[i] < 0.0 {
+                -max[i]
+            } else {
+                0.0
+            }
+        });
+        let largest = gaps[0].max(gaps[1]).max(gaps[2]);
+        let least_distance = if largest > 0.0 {
+            largest
+                * gaps
+                    .iter()
+                    .map(|gap| (gap / largest).powi(2))
+                    .sum::<f64>()
+                    .sqrt()
+        } else {
+            0.0
+        };
+        if max_w + 1e-14 * l1 < self.cos_limit * least_distance {
+            return CellRelation::Outside;
+        }
+
+        // A box that reaches the plane at right angles to the center
+        // direction, or holds the center, has points that project nowhere
+        // or far out: they are tested one by one. So is a box with a NaN.
+        let corners: [[f64; 3]; 8] = std::array::from_fn(|i| {
+            [
+                if i & 1 == 0 { min[0] } else { max[0] },
+                if i & 2 == 0 { min[1] } else { max[1] },
+                if i & 4 == 0 { min[2] } else { max[2] },
+            ]
+        });
+        let depths = corners.map(|corner| self.frame.depth(corner));
+        let min_w = depths.iter().copied().fold(f64::INFINITY, f64::min);
+        if min_w.is_nan() || min_w <= 1e-15 * l1 {
+            return CellRelation::Crosses;
+        }
+
+        // In front of that plane, the projection from the center takes a
+        // segment to a segment, so the box's image is within the convex hull
+        // of its corners' images, and within their bounding box. A point's
+        // own projection rounds apart from it by up to the slack, which the
+        // planar polygon widens the box by, besides the tolerance.
+        let mut low = [f64::INFINITY; 2];
+        let mut high = [f64::NEG_INFINITY; 2];
+        let mut corner_scale = 0.0_f64;
+        for (corner, w) in corners.iter().zip(depths) {
+            let image = self.frame.project(*corner, w);
+            if !(image[0].is_finite() && image[1].is_finite()) {
+                return CellRelation::Crosses;
+            }
+            for dim in 0..2 {
+                low[dim] = low[dim].min(image[dim]);
+                high[dim] = high[dim].max(image[dim]);
+            }
+            corner_scale = corner_scale.max(image[0].abs()).max(image[1].abs());
+        }
+        let slack = 4e-15 * (1.0 + corner_scale + self.vertex_scale) * l1 / min_w;
+        self.planar
+            .relate([low[0], low[1], high[0], high[1]], slack)
+    }
+}
+
+/// The error of a polygon not within a hemisphere.
+fn not_within_a_hemisphere() -> crate::error::LaurusError {
+    crate::error::LaurusError::invalid_argument(
+        "the polygon is not within a hemisphere: every vertex has to be less than about \
+         89.994 degrees from the direction of the sum of the exterior's vertices"
+            .to_string(),
+    )
+}
+
+/// Check the vertices of `ring` and close it: its last point is its first.
+fn close_ecef_ring(mut ring: Vec<GeoEcefPoint>, name: &str) -> Result<Vec<GeoEcefPoint>> {
+    if ring.is_empty() {
+        return Err(crate::error::LaurusError::invalid_argument(format!(
+            "{name} of the polygon needs at least 3 distinct directions from the center, \
+             and has 0"
+        )));
+    }
+    for (i, vertex) in ring.iter().enumerate() {
+        if !(vertex.x.is_finite() && vertex.y.is_finite() && vertex.z.is_finite()) {
+            return Err(crate::error::LaurusError::invalid_argument(format!(
+                "vertex {i} of {name} of the polygon has a coordinate that is not finite: \
+                 ({}, {}, {})",
+                vertex.x, vertex.y, vertex.z
+            )));
+        }
+        if vertex.x == 0.0 && vertex.y == 0.0 && vertex.z == 0.0 {
+            return Err(crate::error::LaurusError::invalid_argument(format!(
+                "vertex {i} of {name} of the polygon is the center, which has no direction"
+            )));
+        }
+    }
+    if ring.first() != ring.last() {
+        ring.push(ring[0]);
+    }
+    Ok(ring)
+}
+
+/// How many of `images` are more than the tolerance apart, up to 3.
+fn distinct_directions(images: &[[f64; 2]]) -> usize {
+    let mut found: Vec<[f64; 2]> = Vec::with_capacity(3);
+    for image in images {
+        if found
+            .iter()
+            .all(|seen| (image[0] - seen[0]).hypot(image[1] - seen[1]) > ON_EDGE_TANGENT)
+        {
+            found.push(*image);
+            if found.len() == 3 {
+                break;
+            }
+        }
+    }
+    found.len()
+}
+
+/// [`IntersectVisitor`] collecting the doc ids of the points inside a
+/// [`Geo3dPolygon`]. The polygon's score is constant, so a cell inside it
+/// is taken whole through `visit_inside`, without its coordinates.
+#[derive(Debug)]
+struct Geo3dPolygonVisitor<'a> {
+    polygon: &'a Geo3dPolygon,
+    hits: Vec<u64>,
+    /// How many points were tested one by one, for the pruning test.
+    #[cfg(test)]
+    visited: usize,
+    /// How many cells were taken whole, for the pruning test.
+    #[cfg(test)]
+    inside: usize,
+}
+
+impl<'a> Geo3dPolygonVisitor<'a> {
+    fn new(polygon: &'a Geo3dPolygon) -> Self {
+        Geo3dPolygonVisitor {
+            polygon,
+            hits: Vec::new(),
+            #[cfg(test)]
+            visited: 0,
+            #[cfg(test)]
+            inside: 0,
+        }
+    }
+}
+
+impl IntersectVisitor for Geo3dPolygonVisitor<'_> {
+    fn compare(&self, cell: &AABB) -> CellRelation {
+        debug_assert_eq!(cell.num_dims(), 3, "Geo3dPolygonVisitor expects a 3D BKD");
+        self.polygon.relate(cell.min(), cell.max())
+    }
+
+    fn visit_inside(&mut self, doc_id: u64) {
+        #[cfg(test)]
+        {
+            self.inside += 1;
+        }
+        self.hits.push(doc_id);
+    }
+
+    fn visit(&mut self, doc_id: u64, point: &[f64]) {
+        #[cfg(test)]
+        {
+            self.visited += 1;
+        }
+        if self.polygon.contains_xyz([point[0], point[1], point[2]]) {
+            self.hits.push(doc_id);
+        }
+    }
+}
+
+/// A query for the documents with a point of a `Geo3d` field inside a
+/// [`Geo3dPolygon`] (Issue #1761): a point whose direction from the center
+/// is inside the polygon, whatever its height.
+///
+/// Every hit scores the boost (`1.0` unless set), as Lucene's polygon query
+/// and [`GeoPolygonQuery`](super::geo::GeoPolygonQuery) do: a polygon has no
+/// natural center to score by. A multi-valued field matches when any of its
+/// points is inside. Only the field's BKD is read, as by the other `Geo3d`
+/// queries: a field that is not indexed matches nothing.
+///
+/// # Example
+///
+/// ```rust
+/// use laurus::lexical::query::geo3d::{Geo3dPolygon, Geo3dPolygonQuery};
+/// use laurus::util::ecef::wgs84_to_ecef;
+///
+/// // A square on the surface around Tokyo Bay, with a square hole.
+/// let ring = |points: &[(f64, f64)]| {
+///     points
+///         .iter()
+///         .map(|&(lat, lon)| wgs84_to_ecef(lat, lon, 0.0))
+///         .collect::<Vec<_>>()
+/// };
+/// let polygon = Geo3dPolygon::new(
+///     ring(&[(35.0, 139.0), (35.0, 140.0), (36.0, 140.0), (36.0, 139.0)]),
+///     vec![ring(&[(35.4, 139.4), (35.4, 139.6), (35.6, 139.6), (35.6, 139.4)])],
+/// )
+/// .unwrap();
+/// let query = Geo3dPolygonQuery::new("position", polygon);
+/// ```
+#[derive(Debug, Clone)]
+pub struct Geo3dPolygonQuery {
+    /// Field containing 3D ECEF coordinates.
+    field: String,
+    /// The polygon.
+    polygon: Geo3dPolygon,
+    /// Boost factor applied to every match's score.
+    boost: f32,
+}
+
+impl Geo3dPolygonQuery {
+    /// Create a polygon query.
+    pub fn new<F: Into<String>>(field: F, polygon: Geo3dPolygon) -> Self {
+        Geo3dPolygonQuery {
+            field: field.into(),
+            polygon,
+            boost: 1.0,
+        }
+    }
+
+    /// Set the boost factor applied to every match's score.
+    pub fn with_boost(mut self, boost: f32) -> Self {
+        self.boost = boost;
+        self
+    }
+
+    /// Field name this query targets.
+    pub fn field(&self) -> &str {
+        &self.field
+    }
+
+    /// The polygon.
+    pub fn polygon(&self) -> &Geo3dPolygon {
+        &self.polygon
+    }
+
+    /// The ids of the documents with a point inside the polygon, sorted and
+    /// once each.
+    pub fn find_doc_ids(&self, reader: &dyn LexicalIndexReader) -> Result<Vec<u64>> {
+        let Some(bkd) = reader.get_bkd_tree(&self.field)? else {
+            return Ok(Vec::new());
+        };
+        let mut visitor = Geo3dPolygonVisitor::new(&self.polygon);
+        bkd.intersect(&mut visitor)?;
+        let mut doc_ids = visitor.hits;
+        doc_ids.sort_unstable();
+        doc_ids.dedup();
+        Ok(doc_ids)
+    }
+}
+
+impl Query for Geo3dPolygonQuery {
+    fn field(&self) -> Option<&str> {
+        Some(&self.field)
+    }
+
+    fn matcher(&self, reader: &dyn LexicalIndexReader) -> Result<Box<dyn Matcher>> {
+        Ok(Box::new(PreComputedMatcher::new(
+            self.find_doc_ids(reader)?,
+        )))
+    }
+
+    fn scorer(&self, _reader: &dyn LexicalIndexReader) -> Result<Box<dyn Scorer>> {
+        Ok(Box::new(ConstantScorer::with_boost(1.0, self.boost)))
+    }
+
+    fn boost(&self) -> f32 {
+        self.boost
+    }
+
+    fn set_boost(&mut self, boost: f32) {
+        self.boost = boost;
+    }
+
+    fn clone_box(&self) -> Box<dyn Query> {
+        Box::new(self.clone())
+    }
+
+    fn description(&self) -> String {
+        format!(
+            "Geo3dPolygonQuery(field: {}, exterior: {:?}, holes: {:?})",
+            self.field, self.polygon.exterior, self.polygon.holes
+        )
+    }
+
+    fn is_empty(&self, _reader: &dyn LexicalIndexReader) -> Result<bool> {
+        // A polygon the constructor accepts has a boundary, which it
+        // matches, so it is never empty.
+        Ok(false)
+    }
+
+    fn cost(&self, reader: &dyn LexicalIndexReader) -> Result<u64> {
+        Ok(reader.doc_count())
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn cache_key(&self) -> Option<String> {
+        // Field and rings determine the matched set; the boost is
+        // score-only and excluded.
+        Some(format!(
+            "geo3dpolygon|{:?}|{:?}|{:?}",
+            self.field, self.polygon.exterior, self.polygon.holes
         ))
     }
 }
@@ -2842,5 +3434,518 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The ECEF points on the surface of `vertices`, `(lat, lon)`, for the
+    /// tests of `Geo3dPolygon` (Issue #1761).
+    fn surface_ring(vertices: &[(f64, f64)]) -> Vec<GeoEcefPoint> {
+        vertices
+            .iter()
+            .map(|&(lat, lon)| crate::util::ecef::wgs84_to_ecef(lat, lon, 0.0))
+            .collect()
+    }
+
+    fn scaled(point: &GeoEcefPoint, factor: f64) -> GeoEcefPoint {
+        ecef(point.x * factor, point.y * factor, point.z * factor)
+    }
+
+    fn midpoint(a: &GeoEcefPoint, b: &GeoEcefPoint) -> GeoEcefPoint {
+        ecef((a.x + b.x) / 2.0, (a.y + b.y) / 2.0, (a.z + b.z) / 2.0)
+    }
+
+    /// The square of 35 to 36 degrees north and 139 to 140 east, with or
+    /// without the hole of 35.4 to 35.6 and 139.4 to 139.6.
+    fn tokyo_square(with_hole: bool) -> Geo3dPolygon {
+        let holes = if with_hole {
+            vec![surface_ring(&[
+                (35.4, 139.4),
+                (35.4, 139.6),
+                (35.6, 139.6),
+                (35.6, 139.4),
+            ])]
+        } else {
+            vec![]
+        };
+        Geo3dPolygon::new(
+            surface_ring(&[(35.0, 139.0), (35.0, 140.0), (36.0, 140.0), (36.0, 139.0)]),
+            holes,
+        )
+        .unwrap()
+    }
+
+    /// A star of `points` points about `(lat, lon)`, alternately `outer`
+    /// and `inner` degrees from it: a concave ring of `2 * points` edges.
+    fn star(lat: f64, lon: f64, outer: f64, inner: f64, points: usize) -> Vec<(f64, f64)> {
+        (0..2 * points)
+            .map(|i| {
+                let angle = std::f64::consts::PI * i as f64 / points as f64;
+                let radius = if i % 2 == 0 { outer } else { inner };
+                (lat + radius * angle.sin(), lon + radius * angle.cos())
+            })
+            .collect()
+    }
+
+    /// Issue #1761: what a `Geo3dPolygon` cannot read is rejected, with the
+    /// reason.
+    #[test]
+    fn a_geo3d_polygon_rejects_what_it_cannot_read() {
+        let p = crate::util::ecef::wgs84_to_ecef(35.0, 139.0, 0.0);
+        let q = crate::util::ecef::wgs84_to_ecef(36.0, 140.0, 0.0);
+        let r = crate::util::ecef::wgs84_to_ecef(35.0, 140.0, 0.0);
+        let tokyo = surface_ring(&[(35.0, 139.0), (35.0, 140.0), (36.0, 140.0), (36.0, 139.0)]);
+        type Case = (
+            &'static str,
+            Vec<GeoEcefPoint>,
+            Vec<Vec<GeoEcefPoint>>,
+            &'static str,
+        );
+        let cases: Vec<Case> = vec![
+            (
+                "wider than a hemisphere",
+                surface_ring(&[(0.0, -100.0), (0.0, 100.0), (10.0, 0.0)]),
+                vec![],
+                "not within a hemisphere",
+            ),
+            (
+                "around the equator",
+                surface_ring(&[(0.0, 0.0), (0.0, 120.0), (0.0, 240.0)]),
+                vec![],
+                "not within a hemisphere",
+            ),
+            (
+                "a hole on the far side",
+                tokyo.clone(),
+                vec![surface_ring(&[(0.0, -60.0), (1.0, -60.0), (0.0, -61.0)])],
+                "not within a hemisphere",
+            ),
+            (
+                "the center",
+                vec![p, ecef(0.0, 0.0, 0.0), q],
+                vec![],
+                "the center",
+            ),
+            (
+                "a NaN",
+                vec![p, ecef(f64::NAN, 0.0, 0.0), q],
+                vec![],
+                "not finite",
+            ),
+            (
+                "an infinite coordinate",
+                vec![p, q, ecef(0.0, f64::INFINITY, 0.0)],
+                vec![],
+                "not finite",
+            ),
+            (
+                "one direction twice",
+                vec![p, scaled(&p, 2.0), q],
+                vec![],
+                "at least 3 distinct directions",
+            ),
+            (
+                "two vertices",
+                vec![p, q],
+                vec![],
+                "at least 3 distinct directions",
+            ),
+            (
+                "no vertex",
+                vec![],
+                vec![],
+                "at least 3 distinct directions",
+            ),
+            (
+                "a hole of two directions",
+                vec![p, r, q],
+                vec![vec![p, scaled(&q, 3.0), q]],
+                "at least 3 distinct directions",
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (name, exterior, holes, reason) in cases {
+            match Geo3dPolygon::new(exterior, holes) {
+                Ok(_) => wrong.push(format!("{name}: accepted")),
+                Err(e) if !e.to_string().contains(reason) => {
+                    wrong.push(format!("{name}: {e}, expected {reason:?}"))
+                }
+                Err(_) => {}
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Issue #1761: a point is inside by its direction from the center, at
+    /// any height or scale, and on the exterior's vertices and edges; not in
+    /// a hole or on its boundary, on the far side, or at the center.
+    #[test]
+    fn a_geo3d_polygon_reads_directions() {
+        use crate::util::ecef::wgs84_to_ecef;
+
+        let polygon = tokyo_square(true);
+        let exterior = surface_ring(&[(35.0, 139.0), (35.0, 140.0), (36.0, 140.0), (36.0, 139.0)]);
+        let hole = surface_ring(&[(35.4, 139.4), (35.4, 139.6), (35.6, 139.6), (35.6, 139.4)]);
+        let mut cases: Vec<(String, GeoEcefPoint, bool)> = Vec::new();
+        for height in [0.0, 120.0, 10_000.0, 400_000.0] {
+            cases.push((
+                format!("inside at {height} m"),
+                wgs84_to_ecef(35.2, 139.2, height),
+                true,
+            ));
+            cases.push((
+                format!("in the hole at {height} m"),
+                wgs84_to_ecef(35.5, 139.5, height),
+                false,
+            ));
+            cases.push((
+                format!("south of it at {height} m"),
+                wgs84_to_ecef(34.8, 139.5, height),
+                false,
+            ));
+        }
+        let inside = wgs84_to_ecef(35.2, 139.2, 0.0);
+        for factor in [1e-3, 0.5, 2.0, 1e3] {
+            cases.push((
+                format!("inside, times {factor}"),
+                scaled(&inside, factor),
+                true,
+            ));
+        }
+        cases.push(("the far side".to_string(), scaled(&inside, -1.0), false));
+        cases.push(("the center".to_string(), ecef(0.0, 0.0, 0.0), false));
+        for i in 0..4 {
+            let (a, b) = (exterior[i], exterior[(i + 1) % 4]);
+            cases.push((format!("exterior vertex {i}"), a, true));
+            cases.push((
+                format!("exterior vertex {i}, times 3"),
+                scaled(&a, 3.0),
+                true,
+            ));
+            cases.push((format!("exterior edge {i}, midway"), midpoint(&a, &b), true));
+            let (a, b) = (hole[i], hole[(i + 1) % 4]);
+            cases.push((format!("hole vertex {i}"), a, false));
+            cases.push((format!("hole edge {i}, midway"), midpoint(&a, &b), false));
+        }
+        let wrong: Vec<String> = cases
+            .iter()
+            .filter(|(_, point, inside)| polygon.contains(point) != *inside)
+            .map(|(name, point, inside)| format!("{name}: {point:?}, expected inside: {inside}"))
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Issue #1761: a polygon around a pole and one across the antimeridian
+    /// need nothing special: there are no longitudes.
+    #[test]
+    fn a_geo3d_polygon_around_a_pole_and_across_the_antimeridian() {
+        use crate::util::ecef::wgs84_to_ecef;
+
+        let ring: Vec<(f64, f64)> = (0..6).map(|i| (80.0, -180.0 + 60.0 * i as f64)).collect();
+        let around_the_pole = Geo3dPolygon::new(surface_ring(&ring), vec![]).unwrap();
+        let pacific = Geo3dPolygon::new(
+            surface_ring(&[(10.0, 170.0), (10.0, -170.0), (20.0, -170.0), (20.0, 170.0)]),
+            vec![],
+        )
+        .unwrap();
+        // An edge of the ring at 80 degrees runs on the plane through the
+        // center, up to about 81.3 degrees midway between its vertices.
+        let cases = [
+            ("the pole", &around_the_pole, 90.0, 0.0, true),
+            ("82 N between vertices", &around_the_pole, 82.0, 30.0, true),
+            ("85 N", &around_the_pole, 85.0, -150.0, true),
+            ("79 N", &around_the_pole, 79.0, 0.0, false),
+            ("the south pole", &around_the_pole, -90.0, 0.0, false),
+            ("179.9 E", &pacific, 15.0, 179.9, true),
+            ("179.9 W", &pacific, 15.0, -179.9, true),
+            ("180", &pacific, 15.0, 180.0, true),
+            ("175 E", &pacific, 15.0, 175.0, true),
+            ("160 E", &pacific, 15.0, 160.0, false),
+            ("160 W", &pacific, 15.0, -160.0, false),
+            ("0", &pacific, 15.0, 0.0, false),
+            ("25 N", &pacific, 25.0, 180.0, false),
+        ];
+        let wrong: Vec<String> = cases
+            .iter()
+            .filter(|(_, polygon, lat, lon, inside)| {
+                polygon.contains(&wgs84_to_ecef(*lat, *lon, 0.0)) != *inside
+            })
+            .map(|(name, ..)| name.to_string())
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Issue #1761: a cell `relate` calls `Inside` holds no point that
+    /// `contains` puts outside, and one it calls `Outside` none inside. The
+    /// cells are of every size, about the vertices, the edges' midpoints
+    /// and random directions near the polygon, at several distances from
+    /// the center; about the center and reaching the far side; thin columns
+    /// through the center along the center direction, whose corners all
+    /// project near it while the points near the center project far out;
+    /// and with huge coordinates.
+    #[test]
+    fn cells_agree_with_contains() {
+        let around_the_pole: Vec<(f64, f64)> =
+            (0..12).map(|i| (75.0, -180.0 + 30.0 * i as f64)).collect();
+        let polygons = [
+            (
+                "around the north pole",
+                Geo3dPolygon::new(surface_ring(&around_the_pole), vec![]).unwrap(),
+            ),
+            ("a square with a hole", tokyo_square(true)),
+            (
+                "a star with a hole",
+                Geo3dPolygon::new(
+                    surface_ring(&star(10.0, 20.0, 8.0, 3.0, 8)),
+                    vec![surface_ring(&star(10.0, 20.0, 1.5, 0.7, 5))],
+                )
+                .unwrap(),
+            ),
+            (
+                "a wide triangle",
+                Geo3dPolygon::new(
+                    surface_ring(&[(-20.0, 0.0), (-20.0, 60.0), (40.0, 30.0)]),
+                    vec![],
+                )
+                .unwrap(),
+            ),
+        ];
+        let mut state = 61_u64;
+        let mut wrong = Vec::new();
+        // How many cells were found inside and outside.
+        let mut decided = [0_usize; 2];
+        for (name, polygon) in &polygons {
+            let mut check = |low: [f64; 3], high: [f64; 3], state: &mut u64| {
+                let relation = polygon.relate(&low, &high);
+                if relation == CellRelation::Crosses {
+                    return;
+                }
+                let inside = relation == CellRelation::Inside;
+                decided[usize::from(inside)] += 1;
+                let mut points: Vec<[f64; 3]> = (0..8)
+                    .map(|i| {
+                        [
+                            if i & 1 == 0 { low[0] } else { high[0] },
+                            if i & 2 == 0 { low[1] } else { high[1] },
+                            if i & 4 == 0 { low[2] } else { high[2] },
+                        ]
+                    })
+                    .collect();
+                for _ in 0..24 {
+                    points.push(std::array::from_fn(|d| {
+                        low[d] + (high[d] - low[d]) * uniform(state)
+                    }));
+                }
+                for point in points {
+                    if polygon.contains_xyz(point) != inside {
+                        wrong.push(format!(
+                            "{name}: {relation:?} for {low:?} to {high:?}, but {point:?} is \
+                             otherwise"
+                        ));
+                    }
+                }
+            };
+            let frame = polygon.frame;
+            let vertices: Vec<GeoEcefPoint> = polygon
+                .exterior
+                .iter()
+                .chain(polygon.holes.iter().flatten())
+                .copied()
+                .collect();
+            let extent = polygon.vertex_scale;
+            for i in 0..3_000 {
+                let anchor: [f64; 3] = match i % 3 {
+                    0 => {
+                        let v = vertices[(uniform(&mut state) * vertices.len() as f64) as usize
+                            % vertices.len()];
+                        [v.x, v.y, v.z]
+                    }
+                    1 => {
+                        let n = polygon.exterior.len() - 1;
+                        let k = (uniform(&mut state) * n as f64) as usize % n;
+                        let m = midpoint(&polygon.exterior[k], &polygon.exterior[k + 1]);
+                        [m.x, m.y, m.z]
+                    }
+                    _ => {
+                        let u = extent * 1.5 * (2.0 * uniform(&mut state) - 1.0);
+                        let v = extent * 1.5 * (2.0 * uniform(&mut state) - 1.0);
+                        std::array::from_fn(|d| {
+                            6_371_000.0 * (frame.c[d] + u * frame.e1[d] + v * frame.e2[d])
+                        })
+                    }
+                };
+                let factor = [1.0, 0.5, 1.000_000_1, 3.0][(i / 3) % 4];
+                let size = [0.0, 1e-6, 1e-3, 1.0, 1e3, 1e5, 1e6][(i / 12) % 7];
+                let low: [f64; 3] =
+                    std::array::from_fn(|d| anchor[d] * factor - size * uniform(&mut state));
+                let high: [f64; 3] = std::array::from_fn(|d| low[d] + size);
+                check(low, high, &mut state);
+            }
+            // About the center, and from the far side to the polygon.
+            for size in [1.0, 1e3, 1e6, 7e6, 2e7] {
+                check([-size / 2.0; 3], [size / 2.0; 3], &mut state);
+                let near: [f64; 3] = std::array::from_fn(|d| 6_371_000.0 * frame.c[d]);
+                let far: [f64; 3] = std::array::from_fn(|d| -size * frame.c[d]);
+                check(
+                    std::array::from_fn(|d| near[d].min(far[d])),
+                    std::array::from_fn(|d| near[d].max(far[d])),
+                    &mut state,
+                );
+            }
+            // Thin columns through the center along the center direction,
+            // where it is nearly an axis.
+            for axis in (0..3).filter(|&axis| frame.c[axis].abs() > 0.99) {
+                let sign = frame.c[axis].signum();
+                for (behind, ahead) in [(1.0, 6.4e6), (1e6, 6.4e6), (6.4e6, 6.4e6)] {
+                    for half_width in [1.0, 1e3, 1e5] {
+                        let low: [f64; 3] = std::array::from_fn(|d| {
+                            if d == axis {
+                                (-behind * sign).min(ahead * sign)
+                            } else {
+                                -half_width
+                            }
+                        });
+                        let high: [f64; 3] = std::array::from_fn(|d| {
+                            if d == axis {
+                                (-behind * sign).max(ahead * sign)
+                            } else {
+                                half_width
+                            }
+                        });
+                        check(low, high, &mut state);
+                    }
+                }
+            }
+            // Huge coordinates.
+            for size in [1e180, 1e185, 1e190] {
+                let anchor: [f64; 3] = std::array::from_fn(|d| 1e190 * frame.c[d]);
+                check(
+                    std::array::from_fn(|d| anchor[d] - size / 2.0),
+                    std::array::from_fn(|d| anchor[d] + size / 2.0),
+                    &mut state,
+                );
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} mistakes: {:#?}",
+            wrong.len(),
+            &wrong[..wrong.len().min(20)]
+        );
+        assert!(
+            decided[0] > 1_000 && decided[1] > 100,
+            "only {} cells outside and {} inside",
+            decided[0],
+            decided[1]
+        );
+    }
+
+    /// Issue #1761: the cone that rules cells out reaches past the vertex
+    /// farthest from the center direction by an edge's tolerance band. A
+    /// leaf holding only a point in the band of an edge into that vertex,
+    /// just past it, is not `Outside`, at the surface or twice as far.
+    #[test]
+    fn a_point_in_an_edges_band_past_the_farthest_vertex_is_not_ruled_out() {
+        let polygon = Geo3dPolygon::new(
+            surface_ring(&[(-20.0, 0.0), (-20.0, 60.0), (40.0, 30.0)]),
+            vec![],
+        )
+        .unwrap();
+        let frame = polygon.frame;
+        let images: Vec<[f64; 2]> = polygon
+            .exterior
+            .iter()
+            .map(|v| {
+                let p = [v.x, v.y, v.z];
+                frame.project(p, frame.depth(p))
+            })
+            .collect();
+        let n = images.len() - 1;
+        let radius = |image: &[f64; 2]| image[0].hypot(image[1]);
+        let far = (0..n)
+            .max_by(|&i, &j| radius(&images[i]).total_cmp(&radius(&images[j])))
+            .unwrap();
+        let mut wrong = Vec::new();
+        for from in [(far + n - 1) % n, (far + 1) % n] {
+            let (a, b) = (images[from], images[far]);
+            let length = (b[0] - a[0]).hypot(b[1] - a[1]);
+            let step = 0.5 * ON_EDGE_TANGENT;
+            let image = [
+                b[0] + step * (b[0] - a[0]) / length,
+                b[1] + step * (b[1] - a[1]) / length,
+            ];
+            for distance in [6_371_000.0, 12_742_000.0] {
+                let point: [f64; 3] = std::array::from_fn(|d| {
+                    distance * (frame.c[d] + image[0] * frame.e1[d] + image[1] * frame.e2[d])
+                });
+                if !polygon.contains_xyz(point) {
+                    wrong.push(format!(
+                        "from vertex {from}, at {distance} m: the point is not in the band"
+                    ));
+                    continue;
+                }
+                if polygon.relate(&point, &point) == CellRelation::Outside {
+                    wrong.push(format!(
+                        "from vertex {from}, at {distance} m: a leaf of {point:?} is Outside"
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Issue #1761: through a real BKD, a polygon finds exactly the points
+    /// `contains` takes, testing far fewer points one by one than there are,
+    /// and taking whole cells inside it.
+    #[test]
+    fn a_geo3d_polygon_prunes_the_bkd() {
+        use crate::lexical::index::structures::bkd_tree::{BKDReader, BKDTree, BKDWriter};
+        use crate::storage::Storage;
+        use crate::storage::memory::{MemoryStorage, MemoryStorageConfig};
+        use crate::util::ecef::wgs84_to_ecef;
+
+        let n = 20_000_u64;
+        let mut state = 33_u64;
+        let points: Vec<GeoEcefPoint> = (0..n)
+            .map(|_| {
+                wgs84_to_ecef(
+                    -60.0 + 120.0 * uniform(&mut state),
+                    -180.0 + 360.0 * uniform(&mut state),
+                    3_000.0 * uniform(&mut state),
+                )
+            })
+            .collect();
+        let storage = std::sync::Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        {
+            let output = storage.create_output("geo3d.bkd").unwrap();
+            let mut writer = BKDWriter::new(output, 3).with_block_size(64);
+            let flat: Vec<f64> = points.iter().flat_map(|p| [p.x, p.y, p.z]).collect();
+            let doc_ids: Vec<u64> = (0..n).collect();
+            writer.write(&flat, &doc_ids).unwrap();
+            writer.finish().unwrap();
+        }
+        let tree = BKDReader::open(storage, "geo3d.bkd").unwrap();
+
+        // Wide enough for whole leaves of the tree, about 1,000 km across,
+        // to fit between its edges.
+        let polygon = Geo3dPolygon::new(
+            surface_ring(&star(-15.0, -30.0, 25.0, 18.0, 8)),
+            vec![surface_ring(&star(-15.0, -30.0, 5.0, 3.0, 5))],
+        )
+        .unwrap();
+        let mut visitor = Geo3dPolygonVisitor::new(&polygon);
+        tree.intersect(&mut visitor).unwrap();
+        let (visited, inside) = (visitor.visited, visitor.inside);
+        let mut found = visitor.hits;
+        found.sort_unstable();
+        let expected: Vec<u64> = (0..n)
+            .filter(|&id| polygon.contains(&points[id as usize]))
+            .collect();
+        assert!(!expected.is_empty(), "the test needs points inside");
+        assert_eq!(found, expected);
+        assert!(
+            visited * 10 < n as usize,
+            "tested {visited} of {n} points one by one, for {} hits",
+            found.len()
+        );
+        assert!(inside > 0, "no cell was taken whole");
     }
 }

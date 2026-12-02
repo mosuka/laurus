@@ -439,6 +439,42 @@ let query = Geo3dPolylineQuery::new("position", path, 500.0);
 セルと点は近くの線分だけを調べ、結果は全部の線分を調べるときと同じです
 （Issue #1783）。
 
+### Geo3dPolygonQuery
+
+`Geo3d` フィールドの点の、地球の中心から見た方向が、地表の穴あきの多角形の
+内側にあるドキュメントに、高さによらずマッチします（Issue #1761）。
+
+```rust
+use laurus::lexical::query::geo3d::{Geo3dPolygon, Geo3dPolygonQuery};
+use laurus::util::ecef::wgs84_to_ecef;
+
+let ring = |points: &[(f64, f64)]| {
+    points
+        .iter()
+        .map(|&(lat, lon)| wgs84_to_ecef(lat, lon, 0.0))
+        .collect::<Vec<_>>()
+};
+// 四角形と、四角形の穴。ring は閉じても閉じなくてもよい
+let polygon = Geo3dPolygon::new(
+    ring(&[(35.0, 139.0), (35.0, 140.0), (36.0, 140.0), (36.0, 139.0)]),
+    vec![ring(&[(35.4, 139.4), (35.4, 139.6), (35.6, 139.6), (35.6, 139.4)])],
+)?;
+let query = Geo3dPolygonQuery::new("position", polygon);
+```
+
+頂点は ECEF の点で、中心から見た方向だけを使います。辺は、Lucene の spatial3d
+と同じく、中心と辺の 2 頂点を通る平面の上にあります。そのため、辺が緯度経度の
+上の直線になる、同じ緯度経度の `GeoPolygon` とは辺がずれ、北緯 35 度の緯線に
+沿う 100 km の辺の中ほどで 137 m 離れます。地表から高い点ほど、中心からの
+方向と法線がずれる分だけ、境界が真上からずれます。北緯 45 度で、高さ 10 km
+なら 34 m、400 km なら 1.26 km です。外周の辺や頂点の上の点はマッチし、穴の
+辺や頂点の上の点はマッチせず、どのヒットも `GeoPolygonQuery` と同じく boost
+で採点します。多角形は半球に収まる必要があり、極を囲む多角形や日付変更線を
+またぐ多角形も特別な扱いは要りません。ほかの 3D クエリと同じくフィールドの
+BKD ツリーだけを読みます。セルの角を、どの辺も直線になる平面に中心から射影
+し、多角形の内側にあるセルは丸ごと取ります。詳しくは
+[3D 地理検索](../geo3d.md) を参照してください。
+
 ### SpanQuery
 
 ドキュメント内のタームの近接度に基づいてマッチングします。`SpanTermQuery` と `SpanNearQuery` を使用して近接クエリを構築します。

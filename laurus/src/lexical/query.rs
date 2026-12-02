@@ -32,7 +32,7 @@ pub use geo::{
 };
 pub use geo3d::{
     Geo3dBoundingBoxQuery, Geo3dDistanceQuery, Geo3dMatch, Geo3dMatcher, Geo3dNearestQuery,
-    Geo3dPolyline, Geo3dPolylineQuery, Geo3dScorer,
+    Geo3dPolygon, Geo3dPolygonQuery, Geo3dPolyline, Geo3dPolylineQuery, Geo3dScorer,
 };
 pub use graph_phrase::{GraphPhraseQuery, PhraseArc};
 pub use multi_term::MultiTermQuery;
@@ -709,6 +709,21 @@ mod leaf_field_tests {
                     field,
                     Geo3dPolyline::new(vec![ecef(0.0), ecef(1.0)]).unwrap(),
                     1_000.0,
+                )),
+            ),
+            (
+                "Geo3dPolygonQuery",
+                Box::new(Geo3dPolygonQuery::new(
+                    field,
+                    Geo3dPolygon::new(
+                        vec![
+                            GeoEcefPoint::new(1.0, 0.0, 0.0),
+                            GeoEcefPoint::new(1.0, 0.1, 0.0),
+                            GeoEcefPoint::new(1.0, 0.0, 0.1),
+                        ],
+                        vec![],
+                    )
+                    .unwrap(),
                 )),
             ),
             (

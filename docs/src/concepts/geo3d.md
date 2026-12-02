@@ -114,9 +114,10 @@ so external code can reference the exact values laurus uses.
 
 ## Query Types
 
-Four query types target `Geo3d` fields. All four are
+Five query types target `Geo3d` fields. All five are
 [`IntersectVisitor`](bkd_tree.md#query-the-intersectvisitor-protocol) implementations
-on top of the shared 3D BKD-Tree.
+on top of the shared 3D BKD-Tree, and read only the field's BKD-Tree: a
+`Geo3d` field that is stored but not indexed matches none of them.
 
 ### Sphere (radius) — `Geo3dDistanceQuery`
 
@@ -226,6 +227,67 @@ distance on every side (a box that holds every point within the distance of
 the cell), and `Crosses` otherwise, never `Inside`: as for the sphere, the
 score needs each point's distance.
 
+### Polygon — `Geo3dPolygonQuery`
+
+Find every document whose stored point's direction from the Earth's centre
+is inside a polygon on the surface, whatever its height: the drones or
+aircraft over an area (Issue #1761). Every hit scores the boost (`1.0`
+unless set), as for the `Geo` polygon, since a polygon has no centre to
+score by.
+
+```rust
+use laurus::lexical::query::geo3d::{Geo3dPolygon, Geo3dPolygonQuery};
+use laurus::util::ecef::wgs84_to_ecef;
+
+let ring = |points: &[(f64, f64)]| {
+    points
+        .iter()
+        .map(|&(lat, lon)| wgs84_to_ecef(lat, lon, 0.0))
+        .collect::<Vec<_>>()
+};
+// A square over Tokyo Bay with a square hole; a ring may be closed or not
+let polygon = Geo3dPolygon::new(
+    ring(&[(35.0, 139.0), (35.0, 140.0), (36.0, 140.0), (36.0, 139.0)]),
+    vec![ring(&[(35.4, 139.4), (35.4, 139.6), (35.6, 139.6), (35.6, 139.4)])],
+)?;
+let query = Geo3dPolygonQuery::new("position", polygon);
+```
+
+The polygon is read as Lucene's spatial3d reads one: an edge is the shorter
+arc on the plane through the Earth's centre and its two vertices, and a
+point is inside when the ray from the centre through it passes inside the
+polygon. Only a vertex's direction counts: a vertex on the surface and the
+points above and below it are the same vertex. A `Geo3dPolyline`'s segment
+between two vertices lies on the same plane as this edge between them.
+
+The boundary is not where latitudes and longitudes alone would put it:
+
+| Compared with | How far the boundary is |
+| :--- | :--- |
+| A `GeoPolygon` with the same latitudes and longitudes, whose edges are straight in latitude and longitude | 137 m north of an edge of 100 km along the 35th parallel, midway, and 13.7 km for 1,000 km |
+| The vertical above the boundary | A point's direction from the centre and its normal part: at latitude 45°, 0.4 m at a height of 120 m, 34 m at 10 km and 1.26 km at 400 km |
+
+A point on an edge or vertex of the exterior is inside, and one on an edge
+or vertex of a hole is not, within about 0.1 mm on the surface. The polygon
+has to lie within a hemisphere: every vertex, of the holes too, less than
+about 89.994° from the direction of the sum of the exterior's vertices. A
+polygon whose vertices are all within 44.99° of some direction always does.
+A polygon around a pole needs nothing special, unlike a `GeoPolygon`, which
+rejects one, and neither does one across the antimeridian: there are no
+longitudes. The rings' orientation does not matter, and self-intersection is
+not checked. `Geo3dPolygon::new` rejects a NaN or infinite coordinate, a
+vertex at the centre, a polygon not within a hemisphere, and a ring of fewer
+than 3 distinct directions.
+
+`compare` projects the cell's corners from the centre onto the plane tangent
+at the direction of the sum of the exterior's vertices, where every edge is
+a straight segment, and relates their bounding rectangle to the projected
+polygon as the `Geo` polygon relates a cell in latitude and longitude. A cell
+inside the polygon is taken whole, without its points' coordinates. A cell
+outside the cone from the centre that holds the polygon is `Outside` at
+once, and one that reaches the plane through the centre at right angles to
+that direction, or holds the centre, is `Crosses`.
+
 ## Query DSL
 
 `Geo3d` queries are also exposed in the unified Query DSL (see
@@ -236,6 +298,7 @@ position:geo3d_distance(-3955182, 3350553, 3700276, 5000)
 position:geo3d_bbox(-4000000, 3300000, 3650000, -3900000, 3400000, 3750000)
 position:geo3d_nearest(-3955182, 3350553, 3700276, 10)
 position:geo3d_polyline((-3955182, 3350553, 3700276, -3940000, 3360000, 3710000), 500)
+position:geo3d_polygon((-3947453, 3431469, 3637867, -4006739, 3362054, 3637867, -3957385, 3320640, 3728192, -3898829, 3389200, 3728192))
 ```
 
 | Form | Arguments |
@@ -244,6 +307,7 @@ position:geo3d_polyline((-3955182, 3350553, 3700276, -3940000, 3360000, 3710000)
 | `geo3d_bbox(min_x, min_y, min_z, max_x, max_y, max_z)` | two opposite corners of the AABB |
 | `geo3d_nearest(x, y, z, k)` | centre `(x, y, z)` and the integer `k` |
 | `geo3d_polyline((x, y, z, ...), distance_m)` | the vertices `(x, y, z)` in parentheses, one or more, and the maximum distance in metres |
+| `geo3d_polygon((x, y, z, ...), (x, y, z, ...), ...)` | the rings, each of 3 vertices `(x, y, z)` or more in parentheses: the exterior first, then the holes |
 
 All numeric arguments are signed floats; the `k` of `geo3d_nearest` is an
 unsigned integer.

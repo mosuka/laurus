@@ -250,7 +250,7 @@ location:geo_polyline((35.68, 139.76, 35.17, 136.91, 34.69, 135.50), 2000)
 
 ### 3D Geographic Queries (`geo3d_*`)
 
-Four function-style forms target `Geo3d` (3D ECEF Cartesian) fields. All
+Five function-style forms target `Geo3d` (3D ECEF Cartesian) fields. All
 arguments are signed floats in metres, except `k` (an unsigned integer):
 
 ```text
@@ -258,6 +258,7 @@ position:geo3d_distance(x, y, z, distance_m)
 position:geo3d_bbox(min_x, min_y, min_z, max_x, max_y, max_z)
 position:geo3d_nearest(x, y, z, k)
 position:geo3d_polyline((x, y, z, x, y, z, ...), distance_m)
+position:geo3d_polygon((x, y, z, x, y, z, ...), (x, y, z, ...), ...)
 ```
 
 | Form | Behaviour |
@@ -266,6 +267,7 @@ position:geo3d_polyline((x, y, z, x, y, z, ...), distance_m)
 | `geo3d_bbox(min_x, min_y, min_z, max_x, max_y, max_z)` | All docs whose stored point lies inside the axis-aligned 3D box. |
 | `geo3d_nearest(x, y, z, k)` | The `k` nearest docs to `(x, y, z)` by Euclidean distance. |
 | `geo3d_polyline((x, y, z, ...), distance_m)` | All docs whose stored point lies within `distance_m` metres of the straight segments through the vertices `(x, y, z)` in order, one or more (Issue #1596). An edge is a chord: midway it runs below the surface by about `L² / 8R` for an edge of length `L`, 196 m for 100 km. One vertex reads as `geo3d_distance`. The score is `1 - d / distance_m`, `d` being the distance of the closest point. |
+| `geo3d_polygon((x, y, z, ...), (x, y, z, ...), ...)` | All docs whose stored point's direction from the Earth's centre is inside the polygon, whatever its height (Issue #1761). The first ring is the exterior and the others are holes, each of 3 vertices `(x, y, z)` or more, closed or not; only a vertex's direction counts. An edge lies on the plane through the centre and its two vertices, as in Lucene's spatial3d. A point on an exterior edge matches and one on a hole's edge does not. The polygon has to lie within a hemisphere. Every hit scores the boost. |
 
 Examples:
 
@@ -281,6 +283,10 @@ position:geo3d_nearest(-3955182, 3350553, 3700276, 10)
 
 # Within 500 m of a flight path (ECEF coordinates)
 position:geo3d_polyline((-3955182, 3350553, 3700276, -3940000, 3360000, 3710000), 500)
+
+# Over the square from 35 to 36 degrees north and 139 to 140 east, at any
+# height (its corners on the surface, in ECEF coordinates)
+position:geo3d_polygon((-3947453, 3431469, 3637867, -4006739, 3362054, 3637867, -3957385, 3320640, 3728192, -3898829, 3389200, 3728192))
 ```
 
 > The query field must be declared as a `Geo3d` field in the schema. See
@@ -330,7 +336,8 @@ not_op         = @{ "NOT" ~ !keyword_tail }
 field_query    = { field ~ ":" ~ field_value }
 field_value    = { geo3d_query | geo_query | range_query | phrase_query
                  | fuzzy_term | wildcard_term | simple_term }
-geo3d_query    = { geo3d_distance | geo3d_bbox | geo3d_nearest | geo3d_polyline }
+geo3d_query    = { geo3d_distance | geo3d_bbox | geo3d_nearest | geo3d_polyline
+                 | geo3d_polygon }
 geo3d_distance = { ^"geo3d_distance" ~ "(" ~ signed_float ~ "," ~ signed_float
                  ~ "," ~ signed_float ~ "," ~ signed_float ~ ")" }
 geo3d_bbox     = { ^"geo3d_bbox" ~ "(" ~ signed_float ~ "," ~ signed_float
@@ -339,6 +346,7 @@ geo3d_bbox     = { ^"geo3d_bbox" ~ "(" ~ signed_float ~ "," ~ signed_float
 geo3d_nearest  = { ^"geo3d_nearest" ~ "(" ~ signed_float ~ "," ~ signed_float
                  ~ "," ~ signed_float ~ "," ~ unsigned_int ~ ")" }
 geo3d_polyline = { ^"geo3d_polyline" ~ "(" ~ geo_vertices ~ "," ~ signed_float ~ ")" }
+geo3d_polygon  = { ^"geo3d_polygon" ~ "(" ~ geo_vertices ~ ("," ~ geo_vertices)* ~ ")" }
 geo_query      = { geo_distance | geo_bbox | geo_polygon | geo_polyline }
 geo_distance   = { ^"geo_distance" ~ "(" ~ signed_float ~ "," ~ signed_float
                  ~ "," ~ signed_float ~ ")" }

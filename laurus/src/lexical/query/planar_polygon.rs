@@ -82,9 +82,14 @@ impl<T: PlanarTolerance> PlanarPolygon<T> {
     }
 
     /// Whether `(u, v)` is inside the polygon: inside or on the exterior,
-    /// and neither inside nor on a hole. The exterior is scanned without its
-    /// bounding box, which the caller checks first, and which for the corner
-    /// of a cell would only save time.
+    /// and neither inside nor on a hole.
+    pub(crate) fn contains(&self, u: f64, v: f64) -> bool {
+        !self.rings[0].far_from(u, v) && self.contains_unchecked(u, v)
+    }
+
+    /// [`contains`](Self::contains) without the exterior's bounding box,
+    /// which the caller checks first, and which for the corner of a cell
+    /// would only save time.
     pub(crate) fn contains_unchecked(&self, u: f64, v: f64) -> bool {
         self.rings[0].scan_contains(u, v) && !self.rings[1..].iter().any(|hole| hole.contains(u, v))
     }
