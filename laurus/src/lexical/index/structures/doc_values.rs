@@ -165,8 +165,8 @@ struct FieldRecord {
 /// mirroring
 /// [`BKDReader`](crate::lexical::index::structures::bkd_tree::BKDReader):
 /// each access re-opens the file, so nothing here holds a handle across
-/// the segment's lifetime that would block a concurrent merge's
-/// `delete_segment_files` (notably on Windows).
+/// the segment's lifetime that would block the deletion of a replaced
+/// segment's files (`delete_files_of_segments`, notably on Windows).
 #[derive(Debug)]
 pub struct DocValuesReader {
     storage: Arc<dyn Storage>,

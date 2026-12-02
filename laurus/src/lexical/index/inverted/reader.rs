@@ -2558,7 +2558,8 @@ impl InvertedIndexReader {
     /// opened. A reader built earlier keeps its own segment readers, so it
     /// still sees exactly its snapshot, and every core opened here holds the
     /// segment's lease, so a merge that replaces the segment leaves its files
-    /// until the last such reader is dropped (Issue #1680).
+    /// until the last such reader is dropped (Issue #1680) and the index's
+    /// writer side then deletes them (Issue #1848).
     ///
     /// The cached readers were configured by an earlier call, so every call
     /// with one `cache` must pass the same `config`, as the index's
@@ -2581,21 +2582,18 @@ impl InvertedIndexReader {
         cache: &SegmentReaderCache,
         snapshot: impl FnOnce() -> Result<Vec<SegmentInfo>>,
     ) -> Result<Self> {
-        let (segments, segment_readers) =
-            cache.build(&storage, snapshot, |info, cached, lease| {
-                let reader = match cached {
-                    Some(cached) => match cached.read().unwrap().reopen(info)? {
-                        None => return Ok(Arc::clone(cached)),
-                        Some(reader) => reader,
-                    },
-                    None => SegmentReader::open_with_lease(
-                        info.clone(),
-                        storage.clone(),
-                        Some(lease()),
-                    )?,
-                };
-                Self::configured(reader, &config)
-            })?;
+        let (segments, segment_readers) = cache.build(snapshot, |info, cached, lease| {
+            let reader = match cached {
+                Some(cached) => match cached.read().unwrap().reopen(info)? {
+                    None => return Ok(Arc::clone(cached)),
+                    Some(reader) => reader,
+                },
+                None => {
+                    SegmentReader::open_with_lease(info.clone(), storage.clone(), Some(lease()))?
+                }
+            };
+            Self::configured(reader, &config)
+        })?;
         Ok(Self::from_segment_readers(
             segments,
             segment_readers,
@@ -4509,20 +4507,18 @@ mod tests {
         let cache = SegmentReaderCache::default();
 
         let (_, first) = cache
-            .build(&a_storage, || Ok(vec![a.clone(), b.clone()]), open)
+            .build(|| Ok(vec![a.clone(), b.clone()]), open)
             .unwrap();
         let a_reader = Arc::downgrade(&first[0]);
         let b_reader = Arc::clone(&first[1]);
         drop(first);
 
-        let failed = cache.build(&a_storage, || Err(LaurusError::index("no snapshot")), open);
+        let failed = cache.build(|| Err(LaurusError::index("no snapshot")), open);
         assert!(failed.is_err());
         assert_eq!(cache.len(), 2);
         assert!(a_reader.upgrade().is_some());
 
-        let (_, second) = cache
-            .build(&a_storage, || Ok(vec![b.clone()]), open)
-            .unwrap();
+        let (_, second) = cache.build(|| Ok(vec![b.clone()]), open).unwrap();
         assert_eq!(cache.len(), 1);
         assert!(a_reader.upgrade().is_none());
         assert!(Arc::ptr_eq(&second[0], &b_reader));
@@ -4559,7 +4555,9 @@ mod tests {
     /// A retire takes the lock a build holds while it lists and opens the
     /// segments, so a build that listed a segment before a merge retired it
     /// has opened the segment's lease by the time the retire looks: the
-    /// files stay for the reader it built, and go when it is dropped.
+    /// files stay for the reader it built. Dropping that reader records the
+    /// segment as released, and the writer side's drain deletes the files
+    /// (Issue #1848).
     ///
     /// Right after the build lists the segment, a hook runs the retire on
     /// another thread and waits for its first event: the retire finds the
@@ -4589,9 +4587,8 @@ mod tests {
                     test_hooks::set_when_retire_waits(move || {
                         let _ = waiting.send("waiting");
                     });
-                    let unread = cache.retire(&[], &[segment_id]);
+                    cache.retire(&[], &[segment_id]);
                     let _ = events.send("retired");
-                    unread
                 });
                 let first = received.recv_timeout(Duration::from_secs(60)).ok();
                 *retirer.borrow_mut() = Some((handle, received, first));
@@ -4603,7 +4600,7 @@ mod tests {
             .borrow_mut()
             .take()
             .expect("the hook after the snapshot runs");
-        let unread = handle.join().unwrap();
+        handle.join().unwrap();
         let events: Vec<&str> = first.into_iter().chain(received.try_iter()).collect();
         assert_eq!(
             events,
@@ -4611,19 +4608,23 @@ mod tests {
             "the retire waits for the build"
         );
         assert!(
-            unread.is_empty(),
-            "the build's reader holds the lease: {unread:?}"
+            cache.released().is_empty(),
+            "the build's reader holds the lease"
         );
         assert!(has_segment_files(&storage, &info.segment_id));
         assert!(reader.document(0).unwrap().is_some());
 
         drop(reader);
+        assert!(has_segment_files(&storage, &info.segment_id));
+        assert_eq!(cache.released(), std::slice::from_ref(&info.segment_id));
+        cache.delete_released(storage.as_ref());
         assert!(!has_segment_files(&storage, &info.segment_id));
     }
 
     /// Every core of a segment holds one lease, kept by the cache even
-    /// across `clear()`: once the segment is retired, its files stay until
-    /// the last core is dropped, whichever core goes first.
+    /// across `clear()`: once the segment is retired, it is released only
+    /// when the last core is dropped, whichever core goes first, and a drain
+    /// deletes its files then (Issue #1848).
     #[test]
     fn a_retired_segment_keeps_its_files_until_its_last_core_is_dropped() {
         use crate::lexical::reader::LexicalIndexReader as _;
@@ -4639,9 +4640,10 @@ mod tests {
             second.segment_readers()[0].read().unwrap().core()
         ));
 
-        let unread = cache.retire(&[], std::slice::from_ref(&info.segment_id));
-        assert!(unread.is_empty(), "the readers hold the lease: {unread:?}");
+        cache.retire(&[], std::slice::from_ref(&info.segment_id));
+        assert!(cache.released().is_empty(), "the readers hold the lease");
         drop(second);
+        cache.delete_released(storage.as_ref());
         assert!(
             has_segment_files(&storage, &info.segment_id),
             "the files go with the newer core while the older one reads them"
@@ -4649,6 +4651,158 @@ mod tests {
         assert!(first.document(0).unwrap().is_some());
 
         drop(first);
+        assert!(
+            has_segment_files(&storage, &info.segment_id),
+            "dropping the last core deletes nothing"
+        );
+        cache.delete_released(storage.as_ref());
+        assert!(!has_segment_files(&storage, &info.segment_id));
+    }
+
+    // ---- Released segments deleted from the writer's side, Issue #1848 --
+
+    /// Dropping the last core of a retired segment does no storage I/O: it
+    /// records the segment as released, and the files stay until a drain.
+    /// The last core can be a search's, which should not pay for deleting
+    /// them.
+    #[test]
+    fn dropping_the_last_core_of_a_retired_segment_does_no_storage_io() {
+        use crate::storage::manifest::test_support::CountIo;
+
+        let (inner, info) = docs_only_segment("no_io", &[(0, vec![("body", text("x"))])], false);
+        let counting = Arc::new(CountIo::new(inner));
+        let storage: Arc<dyn crate::storage::Storage> = counting.clone();
+        let cache = SegmentReaderCache::default();
+        let reader = cached_reader(&storage, &cache, &info);
+        cache.retire(&[], std::slice::from_ref(&info.segment_id));
+        let before = counting.counts();
+
+        drop(reader);
+        assert_eq!(
+            counting.counts(),
+            before,
+            "dropping the last core listed or deleted"
+        );
+        assert!(has_segment_files(&storage, &info.segment_id));
+        assert_eq!(cache.released(), std::slice::from_ref(&info.segment_id));
+    }
+
+    /// A lease that outlives its cache records nothing and deletes nothing:
+    /// the next open's orphan sweep removes the files.
+    #[test]
+    fn a_lease_that_outlives_its_cache_deletes_nothing() {
+        use crate::storage::manifest::test_support::CountIo;
+
+        let (inner, info) = docs_only_segment("outlived", &[(0, vec![("body", text("x"))])], false);
+        let counting = Arc::new(CountIo::new(inner));
+        let storage: Arc<dyn crate::storage::Storage> = counting.clone();
+        let cache = SegmentReaderCache::default();
+        let reader = cached_reader(&storage, &cache, &info);
+        cache.retire(&[], std::slice::from_ref(&info.segment_id));
+        drop(cache);
+        let before = counting.counts();
+
+        drop(reader);
+        assert_eq!(counting.counts(), before);
+        assert!(has_segment_files(&storage, &info.segment_id));
+    }
+
+    /// A drain lists the storage once, however many segments are released,
+    /// and deletes every file of each, and nothing else. Listing once per
+    /// segment read the whole directory again for each one.
+    #[test]
+    fn a_drain_lists_the_storage_once_for_every_released_segment() {
+        use crate::storage::manifest::test_support::{CountIo, write_file};
+        use crate::storage::memory::{MemoryStorage, MemoryStorageConfig};
+
+        let counting = Arc::new(CountIo::new(Arc::new(MemoryStorage::new(
+            MemoryStorageConfig::default(),
+        ))));
+        let storage: Arc<dyn crate::storage::Storage> = counting.clone();
+        for name in [
+            "segment_000001.cfs",
+            "segment_000001.delmap",
+            "segment_000002.post",
+            "segment_000002.body.bkd",
+            "merged_3.cfs",
+            "segment_0000010.cfs",
+            "segments.json",
+        ] {
+            write_file(storage.as_ref(), name, b"x");
+        }
+        let cache = SegmentReaderCache::default();
+        let released: Vec<String> = ["segment_000001", "segment_000002", "merged_3"]
+            .map(String::from)
+            .to_vec();
+        // No reader holds them, so the retire releases them at once.
+        cache.retire(&[], &released);
+        let (listings, deletions) = counting.counts();
+
+        cache.delete_released(storage.as_ref());
+        assert_eq!(
+            counting.counts(),
+            (listings + 1, deletions + 5),
+            "one listing, and one deletion per file of the released segments"
+        );
+        let mut left = storage.list_files().unwrap();
+        left.sort();
+        assert_eq!(left, ["segment_0000010.cfs", "segments.json"]);
+        assert!(cache.released().is_empty());
+    }
+
+    /// A drain with nothing released does no I/O, so a commit with nothing to
+    /// delete costs nothing more.
+    #[test]
+    fn a_drain_with_nothing_released_does_no_io() {
+        use crate::storage::manifest::test_support::CountIo;
+        use crate::storage::memory::{MemoryStorage, MemoryStorageConfig};
+
+        let counting = CountIo::new(Arc::new(MemoryStorage::new(MemoryStorageConfig::default())));
+        SegmentReaderCache::default().delete_released(&counting);
+        assert_eq!(counting.counts(), (0, 0));
+    }
+
+    /// A lease dropped inside a build, with the cache's lock held, records
+    /// its segment, and a drain there returns: neither takes the cache's
+    /// lock. The build runs on another thread, so that a deadlock fails the
+    /// test at the timeout instead of hanging it.
+    #[test]
+    fn a_lease_dropped_and_a_drain_inside_a_build_do_not_deadlock() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use crate::lexical::index::inverted::segment_reader_cache::test_hooks;
+
+        let (storage, info) =
+            docs_only_segment("in_build", &[(0, vec![("body", text("x"))])], false);
+        let (other_storage, other) =
+            docs_only_segment("in_build_other", &[(1, vec![("body", text("y"))])], false);
+        let cache = Arc::new(SegmentReaderCache::default());
+        let held = cached_reader(&storage, &cache, &info);
+        cache.retire(&[], std::slice::from_ref(&info.segment_id));
+
+        let (done, finished) = mpsc::channel();
+        {
+            let cache = Arc::clone(&cache);
+            let storage = storage.clone();
+            std::thread::spawn(move || {
+                {
+                    let cache = Arc::clone(&cache);
+                    test_hooks::set_after_snapshot(move || {
+                        drop(held);
+                        cache.delete_released(storage.as_ref());
+                    });
+                }
+                let reader = cached_reader(&other_storage, &cache, &other);
+                let _ = done.send(reader.segment_readers().len());
+            });
+        }
+        assert_eq!(
+            finished.recv_timeout(Duration::from_secs(30)),
+            Ok(1),
+            "a lease dropped and a drain inside a build deadlocked"
+        );
+        assert!(cache.released().is_empty());
         assert!(!has_segment_files(&storage, &info.segment_id));
     }
 

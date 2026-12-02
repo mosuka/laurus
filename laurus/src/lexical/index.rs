@@ -123,6 +123,23 @@ pub trait LexicalIndex: Send + Sync + std::fmt::Debug {
         Ok(())
     }
 
+    /// Delete the files the index no longer uses: those of the segments a
+    /// merge or a field rewrite replaced, once no reader holds them (Issue
+    /// #1848).
+    ///
+    /// Dropping the last reader of a replaced segment deletes nothing, so
+    /// that a search does not pay for the deletion; the writer's side does,
+    /// here. [`InvertedIndex`](crate::lexical::index::inverted::InvertedIndex)
+    /// also does it in [`maybe_merge`](Self::maybe_merge),
+    /// [`optimize`](Self::optimize), a field rewrite and
+    /// [`close`](Self::close). The store calls this under its writer lock
+    /// after dropping its cached searcher, which is often the last reader.
+    /// Named after Lucene's `IndexWriter.deleteUnusedFiles`.
+    ///
+    /// Best effort: a failure is logged, and the files left are removed when
+    /// the index is next opened. The default does nothing.
+    fn delete_unused_files(&self) {}
+
     /// Synchronize the index's in-memory state after external writes.
     ///
     /// What this means is implementation-defined. For
