@@ -13,6 +13,13 @@ env:
   # of hitting the network on every job.
   HF_HOME: ${{ github.workspace }}/.hf-cache
 
+# Every job that runs on a runner sets `timeout-minutes` (Issue #1843):
+# twice the longest of its recent successful runs, rounded up to a multiple
+# of 5 minutes, and at least 10. A hung job then fails within its limit, and
+# its log can be read, instead of running for GitHub's default of 360
+# minutes. A job that calls a reusable workflow cannot set one; the jobs of
+# the called workflow do. scripts/check-job-timeouts.py, in the CI Filters
+# job of regression.yml, checks that every job has one.
 jobs:
   # ============================================================
   # Build an index on macOS and upload it + its expected query
@@ -21,6 +28,7 @@ jobs:
   build-index:
     name: Build Index (macOS)
     runs-on: macos-latest
+    timeout-minutes: 30
     steps:
       - name: Run checkout
         uses: actions/checkout@v7
@@ -85,6 +93,7 @@ jobs:
     name: Verify Index (Linux)
     needs: [build-index]
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - name: Run checkout
         uses: actions/checkout@v7
