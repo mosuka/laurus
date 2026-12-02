@@ -13,7 +13,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use ahash::AHashMap;
 use fst::Map as FstMap;
 
 use crate::error::{LaurusError, Result};
@@ -25,6 +24,7 @@ use crate::util::alloc_bounds::checked_capacity_u64;
 // implementation (Issue #487). These will gradually take over as the
 // legacy `Hybrid` / `Sorted` / `Hash` dictionaries are decommissioned
 // in Phase 9.
+mod block_index;
 mod block_max_data;
 mod block_reader;
 mod builder;
@@ -171,33 +171,29 @@ impl TermInfo {
 ///   `block_max_data::BlockMaxData` for variable-length per-term
 ///   block_max arrays
 ///
-/// Lookup: `fst.range().ge(target).into_stream().next()` identifies the
-/// block containing `target`; an in-block linear scan over the
-/// front-coded term bytes finds the exact match.
+/// Lookup (Issue #550): a block index, built from the BlockSection when
+/// the dictionary is built or loaded, keeps the first 16 bytes of each
+/// block's last term, where the block starts and the ordinal of its first
+/// term (24 bytes per block). A binary search over it finds the block that
+/// may hold the term, and a scan over that block's front-coded terms finds
+/// it, without rebuilding the terms it passes. The FST, which maps the same
+/// last terms to the same starts, is checked against the blocks when the
+/// dictionary is loaded, and kept to write the dictionary again.
 ///
-/// `iter()` walks the BlockSection sequentially without consulting the
-/// FST, so per-step cost is the front-coding decode (≈ 5–10 ns) rather
-/// than FST DFA traversal.
+/// `iter()` walks the in-memory terms below in ascending order.
 ///
-/// # Two-layer storage
+/// # Storage
 ///
-/// The dictionary keeps **two equivalent representations** of the same
-/// data, optimised for different access patterns:
+/// The dictionary keeps:
 ///
-/// 1. **Disk-format scratch** (`fst` + `block_section`) — the compact
-///    FST + 128-term BlockSection layout written to `.dict`. Kept in
-///    memory so [`Self::write_to_storage`] can re-emit the segment
-///    without re-encoding from scratch.
-/// 2. **In-memory query layer** (`map` + `sorted_terms` + `term_infos`)
-///    — populated at build / load time so that `get` / `iter` /
-///    `find_prefix` operate at parallel-array / `AHashMap` speed
-///    rather than paying the in-block linear scan that the
-///    disk-format alone would require.
-///
-/// Both representations share a single source of truth: the
-/// `term_infos` array is `Arc<[TermInfo]>` (single copy across `map`'s
-/// ordinal index and any reader), and `sorted_terms` parallels it in
-/// ascending term order.
+/// 1. **The disk format** (`fst` + `block_section`): the FST and the
+///    128-term BlockSection written to `.dict`, kept in memory so that
+///    [`Self::write_to_storage`] can write it again unchanged, and the
+///    BlockSection scanned by lookups.
+/// 2. **The block index** described above.
+/// 3. **The terms and their `TermInfo`s** (`sorted_terms` + `term_infos`),
+///    in ascending term order, by ordinal: `get` returns a reference into
+///    `term_infos`, and `iter`, `find_prefix` and `find_range` walk both.
 #[derive(Clone, Debug)]
 pub struct BlockTermDictionary {
     // ----- Disk-format scratch -----
@@ -209,9 +205,11 @@ pub struct BlockTermDictionary {
     /// the term data.
     block_section: Arc<[u8]>,
 
+    /// Which block may hold a term, built from `block_section` (Issue
+    /// #550). Shared via `Arc`, as `block_section` is.
+    block_index: Arc<block_index::BlockIndex>,
+
     // ----- In-memory query layer -----
-    /// `term -> ordinal (0..total_term_count)` index for `O(1)` `get`.
-    map: AHashMap<String, u32>,
     /// `ordinal -> term`, in ascending term order. Used by `iter`,
     /// `find_prefix`, and `find_range`.
     sorted_terms: Vec<String>,
@@ -241,16 +239,19 @@ pub struct BlockTermDictionary {
 impl BlockTermDictionary {
     /// Look up a term and return a borrowed [`TermInfo`] reference.
     ///
-    /// Uses the in-memory `AHashMap` index for `O(1)` lookup. The
-    /// disk-format fields (`fst`, `block_section`) are not consulted —
-    /// they exist only so the dictionary can be re-serialised via
-    /// [`Self::write_to_storage`].
+    /// Finds the term's block through the block index and scans the block
+    /// (Issue #550), see the type's documentation.
     ///
     /// Returns `None` if `term` is not present in the dictionary.
     /// Callers that need an owned `TermInfo` should call `.cloned()`.
     pub fn get(&self, term: &str) -> Option<&TermInfo> {
-        let ordinal = *self.map.get(term)? as usize;
-        Some(&self.term_infos[ordinal])
+        let ordinal = self
+            .block_index
+            .ordinal_of(&self.block_section, term.as_bytes());
+        // Every block was decoded when the dictionary was built or loaded,
+        // so a scan never meets a malformed one.
+        debug_assert!(ordinal.is_ok(), "{ordinal:?}");
+        self.term_infos.get(usize::try_from(ordinal.ok()??).ok()?)
     }
 
     /// Iterate `(term, term_info)` borrowed pairs in ascending term
@@ -469,17 +470,17 @@ impl BlockTermDictionary {
             "term dictionary term count",
         )?;
 
-        // Populate the in-memory query layer by streaming the
-        // BlockSection once. After this point, all hot-path queries go
-        // through the in-memory structures; the FST + block_section
-        // remain only for `write_to_storage`.
-        let (map, sorted_terms, term_infos) =
+        // Populate the in-memory query layer and the block index by
+        // streaming the BlockSection once, then check that the FST agrees
+        // with the blocks (Issue #550).
+        let (sorted_terms, term_infos, block_index) =
             populate_in_memory_layer(&block_section, block_count, expected_terms, max_docs)?;
+        check_fst_matches_blocks(&fst, &block_index, &sorted_terms)?;
 
         Ok(BlockTermDictionary {
             fst: Arc::new(fst),
             block_section,
-            map,
+            block_index: Arc::new(block_index),
             sorted_terms,
             term_infos,
             total_term_count,
@@ -600,8 +601,8 @@ impl TermDictionaryBuilder {
         let total_term_count = self.terms.len() as u64;
 
         if self.terms.is_empty() {
-            // Build an empty FST so callers can still call `get` /
-            // `iter` without special-casing.
+            // Build an empty FST so that the dictionary can be written like
+            // any other.
             let fst_builder = fst::MapBuilder::memory();
             let bytes = fst_builder
                 .into_inner()
@@ -611,7 +612,7 @@ impl TermDictionaryBuilder {
             return Ok(BlockTermDictionary {
                 fst: Arc::new(fst),
                 block_section: Arc::from(Vec::<u8>::new().into_boxed_slice()),
-                map: AHashMap::new(),
+                block_index: Arc::new(block_index::BlockIndex::default()),
                 sorted_terms: Vec::new(),
                 term_infos: Arc::from(Vec::<TermInfo>::new().into_boxed_slice()),
                 total_term_count: 0,
@@ -629,13 +630,13 @@ impl TermDictionaryBuilder {
         let mut block_count: u32 = 0;
 
         // While we encode the disk-format scratch we also populate the
-        // in-memory query layer in lock-step. This avoids walking the
-        // BlockSection again post-build to materialise the AHashMap +
-        // sorted_terms + term_infos arrays.
-        let mut map = AHashMap::with_capacity(entries.len());
+        // in-memory query layer and the block index in lock-step. This
+        // avoids walking the BlockSection again post-build.
         let mut sorted_terms: Vec<String> = Vec::with_capacity(entries.len());
         let mut term_infos: Vec<TermInfo> = Vec::with_capacity(entries.len());
-        let mut next_ordinal: u32 = 0;
+        let mut index = block_index::BlockIndex::with_capacity(
+            entries.len().div_ceil(term_info_block::BLOCK_TERM_COUNT),
+        );
 
         for chunk in entries.chunks(term_info_block::BLOCK_TERM_COUNT) {
             let block_offset = block_section.len() as u64;
@@ -663,15 +664,15 @@ impl TermDictionaryBuilder {
                 &block_max_per_term,
             );
 
+            let last_term = chunk.last().expect("chunk non-empty").0.as_bytes();
+            index.push(last_term, block_offset as usize, sorted_terms.len() as u64)?;
+
             // Mirror the chunk into the in-memory layer.
             for (term, info) in chunk {
-                map.insert(term.clone(), next_ordinal);
                 sorted_terms.push(term.clone());
                 term_infos.push(info.clone());
-                next_ordinal += 1;
             }
 
-            let last_term = chunk.last().expect("chunk non-empty").0.as_bytes();
             fst_builder
                 .insert(last_term, block_offset)
                 .map_err(|e| LaurusError::index(format!("FST insert error: {e}")))?;
@@ -687,7 +688,7 @@ impl TermDictionaryBuilder {
         Ok(BlockTermDictionary {
             fst: Arc::new(fst),
             block_section: Arc::from(block_section.into_boxed_slice()),
-            map,
+            block_index: Arc::new(index),
             sorted_terms,
             term_infos: Arc::from(term_infos.into_boxed_slice()),
             total_term_count,
@@ -764,13 +765,73 @@ fn check_fst_header(bytes: &[u8], block_count: u32) -> Result<()> {
     Ok(())
 }
 
-/// A loaded dictionary's in-memory query layer: the term → ordinal map,
-/// the terms in sorted order, and their [`TermInfo`]s by ordinal.
-type InMemoryLayer = (AHashMap<String, u32>, Vec<String>, Arc<[TermInfo]>);
+/// Check that the FST maps each block's last term to where the block
+/// starts, as the writer builds it (Issue #550).
+///
+/// Lookups go through the block index, which is built from the blocks
+/// themselves, so the FST is only written again. Without this check, an
+/// FST that disagrees with the blocks would go unnoticed and be written
+/// again as it is. The header check matched the key count the FST's
+/// trailer declares to the block count, but fst does not check that count
+/// against the keys it holds, so the keys are counted here too.
+///
+/// # Errors
+///
+/// [`LaurusError::Index`] when an FST entry is not the last term of the
+/// block at its position, mapped to that block's start, or the FST holds
+/// fewer keys than there are blocks.
+fn check_fst_matches_blocks(
+    fst: &FstMap<Vec<u8>>,
+    index: &block_index::BlockIndex,
+    sorted_terms: &[String],
+) -> Result<()> {
+    use fst::Streamer;
+
+    let mut stream = fst.stream();
+    let mut block = 0usize;
+    while let Some((key, start)) = stream.next() {
+        if block >= index.len() {
+            return Err(LaurusError::index(format!(
+                "term dictionary: the FST maps {:?} to offset {start}, past the {} blocks — \
+                 segment is corrupted",
+                String::from_utf8_lossy(key),
+                index.len()
+            )));
+        }
+        let last = &sorted_terms[index.last_ordinal(block, sorted_terms.len() as u64) as usize];
+        let block_start = index.start(block) as u64;
+        if key != last.as_bytes() || start != block_start {
+            return Err(LaurusError::index(format!(
+                "term dictionary: the FST maps {:?} to offset {start}, where block {block} ends \
+                 with {last:?} and starts at offset {block_start} — segment is corrupted",
+                String::from_utf8_lossy(key)
+            )));
+        }
+        block += 1;
+    }
+    if block != index.len() {
+        return Err(LaurusError::index(format!(
+            "term dictionary: the FST holds {block} keys for {} blocks — segment is corrupted",
+            index.len()
+        )));
+    }
+    Ok(())
+}
+
+/// The dictionary blocks the lookups on this thread have scanned since the
+/// last call, for tests (Issue #550).
+#[cfg(test)]
+pub(crate) fn take_block_scans() -> usize {
+    block_index::test_hooks::take_block_scans()
+}
+
+/// A loaded dictionary's in-memory query layer: the terms in sorted order,
+/// their [`TermInfo`]s by ordinal, and the block index.
+type InMemoryLayer = (Vec<String>, Arc<[TermInfo]>, block_index::BlockIndex);
 
 /// Stream the BlockSection bytes once, building the in-memory query
-/// layer (`map`, `sorted_terms`, `term_infos`) for a freshly-loaded
-/// [`BlockTermDictionary`].
+/// layer (`sorted_terms`, `term_infos`) and the block index for a
+/// freshly-loaded [`BlockTermDictionary`].
 ///
 /// Used by [`BlockTermDictionary::read_from_storage`] only. Build-time
 /// population happens inline in [`TermDictionaryBuilder::build`] to
@@ -792,19 +853,32 @@ fn populate_in_memory_layer(
     total_term_count: usize,
     max_docs: Option<u64>,
 ) -> Result<InMemoryLayer> {
-    let mut map = AHashMap::with_capacity(total_term_count);
     let mut sorted_terms: Vec<String> = Vec::with_capacity(total_term_count);
     let mut term_infos: Vec<TermInfo> = Vec::with_capacity(total_term_count);
+    // Where each block starts and the ordinal of its first term; the block
+    // index is built from them and the terms once every term is read. Every
+    // block holds a term, and the term count is bounded by the
+    // BlockSection, as the header's block count is not.
+    let mut blocks: Vec<(usize, usize)> =
+        Vec::with_capacity((block_count as usize).min(total_term_count));
 
-    let iter = block_reader::BlockSectionIter::new(block_section, block_count);
-    for (ordinal, entry) in iter.enumerate() {
+    let mut iter = block_reader::BlockSectionIter::new(block_section, block_count);
+    while let Some(entry) = iter.next() {
         // A block that fails to parse is reported with its own cause
         // (Issue #1224).
         let (term, info) = entry?;
+        if let Some(start) = iter.current_block_start()
+            && blocks
+                .last()
+                .is_none_or(|&(last_start, _)| last_start != start)
+        {
+            blocks.push((start, sorted_terms.len()));
+        }
         // The writer emits each key once, in ascending order, within and
         // across blocks. `seek_index`, `find_prefix` and `find_range`
-        // binary-search `sorted_terms`, and a repeated key would shadow its
-        // first entry in `map` while `iter` still yielded both (Issue #1235).
+        // binary-search `sorted_terms`, the block index finds a term by its
+        // order, and a repeated key would be found once while `iter` still
+        // yielded both (Issue #1235).
         if let Some(prev) = sorted_terms.last()
             && *prev >= term
         {
@@ -827,7 +901,6 @@ fn populate_in_memory_layer(
                 )));
             }
         }
-        map.insert(term.clone(), ordinal as u32);
         sorted_terms.push(term);
         term_infos.push(info);
     }
@@ -844,7 +917,22 @@ fn populate_in_memory_layer(
         )));
     }
 
-    Ok((map, sorted_terms, Arc::from(term_infos.into_boxed_slice())))
+    // Every block holds at least one term, so each block's last term is the
+    // one before the next block's first.
+    let mut index = block_index::BlockIndex::with_capacity(blocks.len());
+    for (block, &(start, first)) in blocks.iter().enumerate() {
+        let last = blocks
+            .get(block + 1)
+            .map_or(sorted_terms.len(), |&(_, next)| next)
+            - 1;
+        index.push(sorted_terms[last].as_bytes(), start, first as u64)?;
+    }
+
+    Ok((
+        sorted_terms,
+        Arc::from(term_infos.into_boxed_slice()),
+        index,
+    ))
 }
 
 /// Dictionary statistics.
@@ -1488,6 +1576,192 @@ mod tests {
         assert!(FstMap::new(unknown_version).is_err());
     }
 
+    /// Replaces a written dictionary's FST with one holding `entries`.
+    fn replace_fst(bytes: &mut Vec<u8>, entries: &[(&str, u64)]) {
+        let fst_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        let mut builder = fst::MapBuilder::memory();
+        for (key, value) in entries {
+            builder.insert(key, *value).unwrap();
+        }
+        let fst = builder.into_inner().unwrap();
+        let mut patched = bytes[..8].to_vec();
+        patched.extend_from_slice(&(fst.len() as u32).to_le_bytes());
+        patched.extend_from_slice(&fst);
+        patched.extend_from_slice(&bytes[12 + fst_len..]);
+        *bytes = patched;
+    }
+
+    /// Where the second block of a written dictionary starts, within its
+    /// BlockSection.
+    fn second_block_offset(bytes: &[u8]) -> u64 {
+        let (_, second) =
+            block_reader::BlockReader::parse(&bytes[block_section_start(bytes)..], 0).unwrap();
+        second as u64
+    }
+
+    /// Issue #550: a dictionary whose FST does not map each block's last
+    /// term to the block's offset is rejected when it is opened. Lookups go
+    /// through the block index, which is built from the blocks, so nothing
+    /// else would notice the FST disagree with them.
+    #[test]
+    fn a_dictionary_whose_fst_disagrees_with_its_blocks_is_rejected() {
+        // The 200-term dictionary: block 0 ends with `term0127`, block 1 with
+        // `term0199`.
+        let load_with_fst = |entries: fn(u64) -> [(&'static str, u64); 2]| {
+            load_patched(|bytes| {
+                let second = second_block_offset(bytes);
+                replace_fst(bytes, &entries(second));
+            })
+        };
+        assert!(
+            load_with_fst(|second| [("term0127", 0), ("term0199", second)]).is_ok(),
+            "an FST built alike loads"
+        );
+        assert_corrupted(
+            load_with_fst(|second| [("term0127", second), ("term0199", 0)]),
+            "the FST maps",
+        );
+        assert_corrupted(
+            load_with_fst(|second| [("term0126", 0), ("term0199", second)]),
+            "the FST maps",
+        );
+        // One key, with the FST's trailer claiming two: fst neither counts
+        // the keys nor checks its own checksum when it opens an FST, so the
+        // header check passes and the walk finds one key short.
+        let result = load_patched(|bytes| {
+            replace_fst(bytes, &[("term0127", 0)]);
+            let fst_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+            // Version 3: the key count is the u64 before the root address and
+            // the checksum that end the FST.
+            let count_at = 12 + fst_len - 4 - 16;
+            bytes[count_at..count_at + 8].copy_from_slice(&2u64.to_le_bytes());
+        });
+        assert_corrupted(result, "the FST holds 1 keys for 2 blocks");
+    }
+
+    // ---- Lookup through the block index (Issue #550) ----------------------
+
+    /// Builds a dictionary holding `terms`, the i-th with posting offset
+    /// `i * 16`, and returns it with a copy written and loaded back.
+    fn built_and_loaded(terms: &[String]) -> (BlockTermDictionary, BlockTermDictionary) {
+        let entries = || {
+            terms
+                .iter()
+                .enumerate()
+                .map(|(i, term)| (term.clone(), create_test_term_info(i as u64 * 16)))
+        };
+        let mut builder = TermDictionaryBuilder::new();
+        for (term, info) in entries() {
+            builder.add_term(term, info);
+        }
+        let built = builder.build().unwrap();
+        let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let loaded = load_bytes(&dictionary_bytes(&storage, "dict.bin", entries())).unwrap();
+        (built, loaded)
+    }
+
+    /// Asserts that `dict` finds the i-th of `terms` with posting offset
+    /// `i * 16`, and none of `missing`.
+    fn assert_lookups(
+        dict: &BlockTermDictionary,
+        terms: &[String],
+        missing: &[String],
+        label: &str,
+    ) {
+        for (i, term) in terms.iter().enumerate() {
+            assert_eq!(
+                dict.get(term),
+                Some(&create_test_term_info(i as u64 * 16)),
+                "{label}: {term:?}"
+            );
+        }
+        for key in missing {
+            assert_eq!(dict.get(key), None, "{label}: {key:?}");
+        }
+    }
+
+    /// Issue #550: `get` finds every term with its own `TermInfo`, and no key
+    /// between, before or after them, at the term counts around a block's
+    /// 128 terms, built in memory and loaded from storage.
+    #[test]
+    fn get_finds_every_term_and_no_other_key_around_block_boundaries() {
+        for count in [0usize, 1, 127, 128, 129, 255, 256, 257, 10_000] {
+            let terms: Vec<String> = (0..count).map(|i| format!("body:t{:06}", i * 2)).collect();
+            let mut missing: Vec<String> = ["", "a", "body:", "body:t", "body:t999998", "zzz"]
+                .into_iter()
+                .map(String::from)
+                .collect();
+            for (i, term) in terms.iter().enumerate() {
+                missing.push(format!("body:t{:06}", i * 2 + 1));
+                missing.push(format!("{term}\0"));
+                missing.push(term[..term.len() - 1].to_string());
+            }
+            let (built, loaded) = built_and_loaded(&terms);
+            assert_lookups(&built, &terms, &missing, &format!("built, {count} terms"));
+            assert_lookups(&loaded, &terms, &missing, &format!("loaded, {count} terms"));
+        }
+    }
+
+    /// Issue #550: blocks whose last terms share their first 16 bytes, all
+    /// the block index compares, are told apart by scanning them in turn, and
+    /// keys that zero bytes extend, which the index pads alike, are not
+    /// confused.
+    #[test]
+    fn get_tells_apart_blocks_whose_last_terms_share_sixteen_bytes() {
+        let long = "x".repeat(20);
+        // 400 keys, more than three blocks, that share 25 bytes.
+        let mut terms: Vec<String> = (0..400).map(|i| format!("body:{long}{i:04}")).collect();
+        terms.extend(
+            ["body:y", "body:y\0", "body:y\0\0", "body:y\0\0\u{1}"]
+                .into_iter()
+                .map(String::from),
+        );
+        terms.sort();
+        let missing: Vec<String> = [
+            format!("body:{long}"),
+            format!("body:{long}0400"),
+            format!("body:{long}0127\0"),
+            format!("body:{long}0255\0"),
+            "body:x".to_string(),
+            "body:y\0\0\0".to_string(),
+            "body:y\0\u{1}".to_string(),
+        ]
+        .into_iter()
+        .collect();
+        let (built, loaded) = built_and_loaded(&terms);
+        assert_lookups(&built, &terms, &missing, "built");
+        assert_lookups(&loaded, &terms, &missing, "loaded");
+    }
+
+    /// Issue #550: under a field name of 16 bytes or more, every key of the
+    /// field shares its first 16 bytes with every other, so the block index
+    /// tells none of the field's blocks apart. A lookup still scans one
+    /// block, not every block up to the key's.
+    #[test]
+    fn a_lookup_scans_one_block_under_a_long_field_name() {
+        // 10,000 keys over 79 blocks, all sharing "content_japanese".
+        let terms: Vec<String> = (0..10_000)
+            .map(|i| format!("content_japanese:t{:06}", i * 2))
+            .collect();
+        let (built, loaded) = built_and_loaded(&terms);
+        for (label, dict) in [("built", &built), ("loaded", &loaded)] {
+            block_index::test_hooks::take_block_scans();
+            for (i, term) in terms.iter().enumerate() {
+                assert_eq!(
+                    dict.get(term),
+                    Some(&create_test_term_info(i as u64 * 16)),
+                    "{label}: {term:?}"
+                );
+                let scans = block_index::test_hooks::take_block_scans();
+                assert_eq!(scans, 1, "{label}: {term:?} scanned {scans} blocks");
+                let between = format!("content_japanese:t{:06}", i * 2 + 1);
+                assert_eq!(dict.get(&between), None, "{label}: {between:?}");
+                let scans = block_index::test_hooks::take_block_scans();
+                assert!(scans <= 1, "{label}: {between:?} scanned {scans} blocks");
+            }
+        }
+    }
+
     /// Encodes each of `blocks` — its terms in the order given, as the
     /// builder's block encoder does not sort them — into a BlockSection, and
     /// loads it as a dictionary read on its own.
@@ -1522,10 +1796,11 @@ mod tests {
     /// (Issue #1235).
     #[test]
     fn terms_out_of_ascending_order_are_rejected() {
-        let (map, sorted_terms, _) =
+        let (sorted_terms, _, index) =
             populate_from_blocks(&[&["apple", "banana"], &["cherry"]]).unwrap();
         assert_eq!(sorted_terms, ["apple", "banana", "cherry"]);
-        assert_eq!(map.get("cherry"), Some(&2));
+        assert_eq!(index.len(), 2);
+        assert_eq!(index.last_ordinal(0, 3), 1);
 
         assert_corrupted(
             populate_from_blocks(&[&["banana", "apple"]]),

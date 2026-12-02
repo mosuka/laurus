@@ -3,8 +3,8 @@
 //!
 //! Every put resolves its `_id` against the committed segments to find the
 //! versions it replaces. For an id no segment holds, probing each segment's
-//! term dictionary still costs one hash and one probe per segment, so the
-//! put grows with the segment count. [`CommittedIdFilter`] answers that case
+//! term dictionary still costs one lookup per segment, so the put grows with
+//! the segment count. [`CommittedIdFilter`] answers that case
 //! once for the whole index: a key the filter has never seen is in no
 //! segment, and only a "maybe" falls through to the per-segment lookup.
 //!

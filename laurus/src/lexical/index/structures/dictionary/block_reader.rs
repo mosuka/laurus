@@ -317,6 +317,8 @@ pub(super) struct BlockSectionIter<'a> {
 /// lifetime of the underlying BlockSection bytes — there is no
 /// self-reference between fields.
 struct CurrentBlock<'a> {
+    /// Where the block starts within the BlockSection.
+    start: usize,
     block_term_count: u16,
     decoder: FrontCodingDecoder<'a>,
     term_info_block: FixedTermInfoBlock,
@@ -343,12 +345,14 @@ impl<'a> BlockSectionIter<'a> {
             self.current = None;
             return Ok(false);
         }
+        let start = self.cursor;
         let (reader, next_cursor) = BlockReader::parse(self.bytes, self.cursor)?;
         self.cursor = next_cursor;
         self.blocks_remaining -= 1;
 
         let decoder = FrontCodingDecoder::new(reader.term_bytes, reader.block_term_count as u32);
         self.current = Some(CurrentBlock {
+            start,
             block_term_count: reader.block_term_count,
             decoder,
             term_info_block: reader.term_info_block,
@@ -356,6 +360,13 @@ impl<'a> BlockSectionIter<'a> {
             inner: 0,
         });
         Ok(true)
+    }
+
+    /// Where the block of the entry last yielded starts within the
+    /// BlockSection, `None` before the first entry and after the last block
+    /// (Issue #550: the block index records each block's start).
+    pub(super) fn current_block_start(&self) -> Option<usize> {
+        self.current.as_ref().map(|block| block.start)
     }
 
     /// Decode the next entry, parsing the next block when the current one
@@ -861,6 +872,7 @@ mod tests {
         let (reader, _) = BlockReader::parse(&section, 0).unwrap();
         let mut iter = BlockSectionIter::new(&section, 0);
         iter.current = Some(CurrentBlock {
+            start: 0,
             block_term_count: reader.block_term_count,
             // Two terms decodable where the block declares three.
             decoder: FrontCodingDecoder::new(reader.term_bytes, 2),

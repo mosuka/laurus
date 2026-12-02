@@ -52,7 +52,7 @@ graph LR
 
 | Component | Description |
 | :--- | :--- |
-| **Term Dictionary** | Sorted dictionary of unique terms in the index. Disk format is a Lucene `BlockTreeTermsWriter`-style block-tree (FST over per-block representative terms + front-coded term bytes inside each 128-term block + bit-packed `TermInfo`); in-memory is an `AHashMap`-indexed parallel-array query layer populated at load time. Disk format minimises file size, in-memory layer keeps `get` / `iter` / prefix-scan at parallel-array speed. Supports exact lookup, ordered iteration, and prefix scans. |
+| **Term Dictionary** | Sorted dictionary of unique terms in the index. Disk format is a Lucene `BlockTreeTermsWriter`-style block-tree (FST over per-block representative terms + front-coded term bytes inside each 128-term block + bit-packed `TermInfo`); in-memory is a parallel-array query layer populated at load time, with a block index (the first 16 bytes of each block's last term, 24 bytes per block) through which `get` finds a term's block and scans it. Disk format minimises file size, the in-memory layer keeps `iter` / prefix-scan at parallel-array speed. Supports exact lookup, ordered iteration, and prefix scans. |
 | **Posting Lists** | For each term, a list of document IDs and metadata (term frequency, positions) |
 | **Doc Values** | Column-oriented storage for sort/filter operations on numeric and date fields |
 
@@ -153,16 +153,18 @@ on-disk compactness from in-memory query speed:
   terms a `.dict` is ~12.5 bytes / term, roughly **70 % smaller** than
   the prior parallel-array on-disk format.
 - **In-memory query layer** — at build / load time the dictionary
-  populates an `AHashMap<term, ordinal>` index, an
-  ordinal-indexed sorted `Vec<String>`, and a single-copy
-  `Arc<[TermInfo]>`. `get` / `iter` / `find_prefix` / `find_range`
-  operate exclusively on these structures, so per-query cost matches
-  the prior parallel-array implementation (no per-call FST traversal
-  or in-block linear scan).
+  builds a block index, an ordinal-indexed sorted `Vec<String>`, and a
+  single-copy `Arc<[TermInfo]>`. For each 128-term block, the block
+  index keeps the first 16 bytes of the block's last term, where the
+  block starts and its first term's ordinal: 24 bytes per block. `get`
+  binary-searches it for the block that may hold the term and scans
+  that block's front-coded terms. `iter` / `find_prefix` /
+  `find_range` operate on the sorted terms and their `TermInfo`s.
 
-The disk-format scratch (FST + BlockSection bytes) is retained only so
-[`BlockTermDictionary::write_to_storage`] can re-serialise the
-dictionary on segment merge without re-encoding from scratch.
+The BlockSection bytes are kept for `get`'s scans. With the FST, which
+is checked against the blocks when the dictionary is loaded, they are
+also what [`BlockTermDictionary::write_to_storage`] writes again
+without re-encoding from scratch.
 
 ```text
 [Header                ]  magic "LTDD" + version
@@ -246,7 +248,7 @@ graph TB
 
 | File Extension | Contents |
 | :--- | :--- |
-| `.dict` | Term dictionary in the v3 `LTDD` block-tree layout (FST over per-block representative terms + 128-term blocks of front-coded term bytes + bit-packed `TermInfo`). Loaded into an `AHashMap`-backed in-memory query layer the first time the segment is read, and kept for the segment's life (see [Reading After a Commit](#reading-after-a-commit)). |
+| `.dict` | Term dictionary in the v3 `LTDD` block-tree layout (FST over per-block representative terms + 128-term blocks of front-coded term bytes + bit-packed `TermInfo`). Loaded into an in-memory query layer and a block index the first time the segment is read, and kept for the segment's life (see [Reading After a Commit](#reading-after-a-commit)). |
 | `.post` | Posting lists (document IDs, term frequencies, positions). A segment missing this file answers term queries by scanning its stored documents with the index analyzer (such hits score 0) and logs a warning |
 | `.bkd` | [BKD tree](../bkd_tree.md) data for numeric, date, `Geo` (2D), and `Geo3d` (3D ECEF) fields |
 | `.docs` | Stored field values (the original document content), chunked (~16 KiB uncompressed, or 128 documents, whichever comes first) and LZ4-compressed per chunk, with a per-chunk raw fallback when compression doesn't help (`SDOC` v1, Issue #548) |
