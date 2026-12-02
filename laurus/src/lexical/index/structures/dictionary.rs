@@ -52,8 +52,8 @@ const LEGACY_MAGIC_HTDC: u32 = 0x48544443;
 /// term. The pair records:
 ///
 /// - `last_doc_id` — the doc id of the last posting in the block; used
-///   to locate the block containing a target doc id by binary search,
-///   and to seek to the next block during WAND skipping.
+///   to locate the block containing a target doc id, and to seek to the
+///   next block during WAND skipping.
 /// - `max_factor` — the tightest possible BM25 TF-component value over
 ///   the postings in this block, computed with default BM25 parameters
 ///   (`k1 = 1.2`, `b = 0.75`) and the segment's average field length.

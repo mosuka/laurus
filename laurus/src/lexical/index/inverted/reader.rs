@@ -3257,8 +3257,7 @@ impl crate::lexical::reader::LexicalIndexReader for InvertedIndexReader {
         // (#403 PR-D). The inverted writer assigns segments
         // monotonically-increasing doc-id ranges, so segment-order
         // concatenation preserves the `last_doc_id` ordering that
-        // [`BM25Scorer::block_max_score_at`]'s binary search relies
-        // on.
+        // `BM25Scorer`'s block lookups (`block_index`) rely on.
         //
         // Per-block `max_factor` was computed against each segment's
         // local `avg_field_length`. `BM25Scorer::tf`'s TF component is
@@ -3309,11 +3308,12 @@ impl crate::lexical::reader::LexicalIndexReader for InvertedIndexReader {
         // only. With more than one matching segment, two costs offset
         // the bound's tightness:
         //
-        // 1. The binary search inside `BM25Scorer::block_max_score_at`
-        //    walks `O(log Σ blocks)` instead of `O(log blocks_in_one_segment)`,
-        //    and on uniform corpora the per-block factor degenerates
-        //    to the term-level `max_score_factor` anyway — leaving
-        //    only the search overhead.
+        // 1. On uniform corpora the per-block factor degenerates to the
+        //    term-level `max_score_factor` anyway, leaving only the
+        //    cost of looking blocks up. (That cost used to be a binary
+        //    search of all `Σ blocks` for every document; since #1855
+        //    `BM25Scorer` starts each lookup from the block it found
+        //    last.)
         // 2. Per-block factors were computed against per-segment
         //    `avg_field_length`. For corpora whose segments diverge
         //    in average length, the segment-local factor can drop

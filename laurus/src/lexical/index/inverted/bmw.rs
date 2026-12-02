@@ -104,6 +104,13 @@ impl BlockMaxOrExecutor {
     ///    threshold either, no document can until the first of those blocks
     ///    ends or the next clause starts, so the clauses skip there.
     ///
+    /// While the collector has no threshold yet (its `min_competitive` is
+    /// `NEG_INFINITY`: its top K is not full, or it counts an exact total),
+    /// every bound passes it. The first clause is then the pivot, its blocks
+    /// compete, and no bound is looked up (Issue #1855). For bounds that
+    /// are numbers above `-inf` this is what the steps above give; a NaN
+    /// bound, which they cannot compare, no longer ends the search.
+    ///
     /// `deadline` (Issue #600) is consulted once per
     /// [`crate::lexical::index::inverted::searcher::DEADLINE_CHECK_INTERVAL`]
     /// pivot iterations so a timed search aborts this loop mid-flight rather
@@ -133,20 +140,22 @@ impl BlockMaxOrExecutor {
             active.sort_by_key(|&i| self.clauses[i].matcher.doc_id());
 
             let min_comp = collector.min_competitive();
+            // Without a floor every bound passes the threshold (Issue #1855).
+            let no_floor = min_comp == f32::NEG_INFINITY;
 
             // 1. The pivot: the first clause at which the suffix bounds sum
             //    past the threshold. Without one, no document from here on
-            //    can make the top-K.
-            let mut sum = 0.0_f32;
-            let mut pivot: Option<usize> = None;
-            for (j, &i) in active.iter().enumerate() {
-                let doc_id = self.clauses[i].matcher.doc_id();
-                sum += self.clauses[i].scorer.block_max_score_at(doc_id);
-                if sum > min_comp {
-                    pivot = Some(j);
-                    break;
-                }
-            }
+            //    can make the top-K. Without a floor it is the first clause.
+            let pivot = if no_floor {
+                Some(0)
+            } else {
+                let mut sum = 0.0_f32;
+                active.iter().position(|&i| {
+                    let doc_id = self.clauses[i].matcher.doc_id();
+                    sum += self.clauses[i].scorer.block_max_score_at(doc_id);
+                    sum > min_comp
+                })
+            };
             let Some(mut last) = pivot else {
                 break;
             };
@@ -159,12 +168,16 @@ impl BlockMaxOrExecutor {
             }
             let pivot_side = &active[..=last];
 
-            // 2. Refine with the blocks holding the pivot document.
-            let block_sum: f32 = pivot_side
-                .iter()
-                .map(|&i| self.clauses[i].scorer.current_block_max_score(pivot_doc))
-                .sum();
-            if block_sum > min_comp {
+            // 2. Refine with the blocks holding the pivot document, which
+            //    without a floor compete whatever their bounds.
+            let competitive = no_floor || {
+                let block_sum: f32 = pivot_side
+                    .iter()
+                    .map(|&i| self.clauses[i].scorer.current_block_max_score(pivot_doc))
+                    .sum();
+                block_sum > min_comp
+            };
+            if competitive {
                 if self.clauses[active[0]].matcher.doc_id() == pivot_doc {
                     // Every pivot-side clause sits on the pivot document.
                     let mut total_score = 0.0_f32;
@@ -325,5 +338,77 @@ mod tests {
         )
         .unwrap();
         assert!(BlockMaxOrExecutor::new(&query, &reader).is_ok());
+    }
+
+    /// An executor over one clause per list of doc ids, every clause scored
+    /// by the same [`BoundProbe`], which records their bound lookups
+    /// (Issue #1855).
+    fn probe_executor(
+        lists: &[Vec<u64>],
+    ) -> (
+        BlockMaxOrExecutor,
+        crate::lexical::query::scorer::BoundProbe,
+    ) {
+        use crate::lexical::query::matcher::{LeafMatcher, PreComputedMatcher};
+        use crate::lexical::query::scorer::{BoundProbe, LeafScorer};
+
+        let probe = BoundProbe::default();
+        let clauses = lists
+            .iter()
+            .map(|docs| BmwClause {
+                scorer: LeafScorer::Other(Box::new(probe.clone())),
+                matcher: LeafMatcher::from_box(Box::new(PreComputedMatcher::new(docs.clone()))),
+            })
+            .collect();
+        (BlockMaxOrExecutor { clauses }, probe)
+    }
+
+    /// The even doc ids up to 98, and 1 to 50: 75 documents, of which the
+    /// 25 in both lists score 2 and the others 1.
+    fn two_lists() -> Vec<Vec<u64>> {
+        vec![(0..100).step_by(2).collect(), (1..=50).collect()]
+    }
+
+    /// #1855: while the collector has no floor (it only counts, or counts
+    /// an exact total), the pivot loop takes the first clause as the pivot
+    /// and collects every match, looking no bound up.
+    #[test]
+    fn the_pivot_loop_reads_no_bound_while_the_collector_has_no_floor() {
+        use crate::lexical::query::collector::{CountCollector, TopDocsCollector};
+
+        let (executor, probe) = probe_executor(&two_lists());
+        let count = executor.run(CountCollector::new(), None).unwrap();
+        assert_eq!(count.total_hits(), 75);
+        assert_eq!(probe.reads(), Vec::<u64>::new(), "counting only");
+
+        let (executor, probe) = probe_executor(&two_lists());
+        let top = executor
+            .run(
+                TopDocsCollector::new(3).with_total_hits_threshold(Some(u64::MAX)),
+                None,
+            )
+            .unwrap();
+        assert_eq!(top.total_hits(), 75);
+        assert!(top.results().iter().all(|hit| hit.score == 2.0));
+        assert_eq!(probe.reads(), Vec::<u64>::new(), "an exact total");
+    }
+
+    /// #1855: once the top 3 is full the pivot loop looks the bounds up
+    /// again, and stops when they cannot beat it; it looks none up before.
+    #[test]
+    fn the_pivot_loop_reads_bounds_once_the_collector_has_a_floor() {
+        use crate::lexical::query::collector::TopDocsCollector;
+
+        let (executor, probe) = probe_executor(&two_lists());
+        let top = executor.run(TopDocsCollector::new(3), None).unwrap();
+        assert!(top.results().iter().all(|hit| hit.score == 2.0));
+        assert!(top.total_hits() < 75, "the search was not cut short");
+
+        let reads = probe.reads();
+        assert!(!reads.is_empty(), "no bound was looked up");
+        assert!(
+            reads.iter().all(|&doc_id| doc_id > 2),
+            "a bound was looked up before the top 3 was full: {reads:?}"
+        );
     }
 }

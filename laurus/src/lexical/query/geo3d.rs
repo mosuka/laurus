@@ -319,7 +319,8 @@ impl Matcher for Geo3dMatcher {
 pub struct Geo3dScorer {
     /// The scores by document, and the largest, found once when the scorer
     /// is built (Issue #1802): the search loop asks for
-    /// [`Scorer::max_score`] at each document.
+    /// [`Scorer::max_score`] at each document once the collector has a
+    /// score floor (Issue #1855).
     doc_scores: ScoresByDoc,
     boost: f32,
 }

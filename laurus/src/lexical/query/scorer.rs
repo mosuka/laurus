@@ -2,6 +2,7 @@
 
 use std::fmt::Debug;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use wide::f32x8;
 
@@ -131,14 +132,15 @@ pub trait Scorer: Send + Debug {
     /// [`score`](Self::score) returns for any document, for a boost of at
     /// least 0.
     ///
-    /// The search loops ask for
-    /// [`current_block_max_score`](Self::current_block_max_score) at each
-    /// document, and for [`block_max_score_at`](Self::block_max_score_at)
-    /// after each batch of documents and before skipping a block. Their
-    /// defaults, BM25's fallbacks and the scorers that combine others
-    /// forward to this, so it has to take a time that does not grow with
-    /// the number of matches: a scorer built from its matches finds the
-    /// bound once, when it is built (Issue #1802).
+    /// Once the collector has a score floor to beat, the search loops ask
+    /// for [`current_block_max_score`](Self::current_block_max_score) at
+    /// each document, and for [`block_max_score_at`](Self::block_max_score_at)
+    /// after each batch of documents and before skipping a block. Before
+    /// that nothing can be skipped, and they ask for neither (Issue #1855).
+    /// Their defaults, BM25's fallbacks and the scorers that combine
+    /// others forward to this, so it has to take a time that does not grow
+    /// with the number of matches: a scorer built from its matches finds
+    /// the bound once, when it is built (Issue #1802).
     fn max_score(&self) -> f32;
 
     /// Upper bound on the score of the **next-block** of postings.
@@ -169,8 +171,9 @@ pub trait Scorer: Send + Debug {
     /// # Arguments
     ///
     /// * `doc_id` — current matcher position. The scorer locates the
-    ///   block containing this doc id (binary search over its
-    ///   per-block table) and returns that block's bound.
+    ///   block containing this doc id in its per-block table (BM25 starts
+    ///   from the block it found last, Issue #1855) and returns that
+    ///   block's bound.
     fn block_max_score_at(&self, _doc_id: u64) -> f32 {
         self.max_score()
     }
@@ -279,6 +282,50 @@ pub trait Scorer: Send + Debug {
     }
 }
 
+/// The block a [`BM25Scorer`]'s last block lookup found (Issue #1855), where
+/// the next lookup starts.
+///
+/// It is only a hint: [`BM25Scorer::block_index`] returns the same index
+/// whatever it holds. So it is read and written with `Relaxed`, a clone
+/// copies its value, and threads that share one scorer can at worst make
+/// each other's lookups search further. An atomic rather than a `Cell`
+/// keeps `BM25Scorer` `Sync`; a relaxed load or store is a plain move.
+#[derive(Debug, Default)]
+struct BlockCursor(AtomicUsize);
+
+impl BlockCursor {
+    #[inline(always)]
+    fn get(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    #[inline(always)]
+    fn set(&self, idx: usize) {
+        self.0.store(idx, Ordering::Relaxed);
+    }
+}
+
+impl Clone for BlockCursor {
+    fn clone(&self) -> Self {
+        BlockCursor(AtomicUsize::new(self.get()))
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many binary searches [`BM25Scorer::seek_block`] has run on this
+    /// thread, for the tests that a walk through the blocks runs none
+    /// (Issue #1855).
+    static BLOCK_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many binary searches [`BM25Scorer::seek_block`] has run on this
+/// thread.
+#[cfg(test)]
+pub(crate) fn block_searches() -> usize {
+    BLOCK_SEARCHES.with(std::cell::Cell::get)
+}
+
 /// BM25 scorer implementation.
 #[derive(Debug, Clone)]
 pub struct BM25Scorer {
@@ -317,8 +364,9 @@ pub struct BM25Scorer {
     max_score_factor: f32,
     /// Per-block (`BLOCK_SIZE = 128`) max-impact metadata used by
     /// Block-Max-WAND (#403 PR-C). Each entry holds `(last_doc_id,
-    /// max_factor)`; entries are sorted by `last_doc_id`.
-    /// [`Self::block_max_score_at`] binary-searches this slice to
+    /// max_factor)`; entries are sorted by `last_doc_id`, strictly
+    /// ascending. [`Self::block_max_score_at`] and the other block
+    /// lookups find a doc's block here ([`Self::block_index`]) to
     /// return a tighter bound than the term-level
     /// [`Self::max_score_factor`]. Empty when not available — the
     /// scorer then falls back to the term-level bound.
@@ -330,6 +378,9 @@ pub struct BM25Scorer {
     /// doc id — required for the searcher loop's global early-break to
     /// be correctness-preserving.
     right_max: Arc<[f32]>,
+    /// The index in [`Self::block_max`] the last block lookup found, where
+    /// the next one starts (Issue #1855).
+    block_cursor: BlockCursor,
     /// Per-document lengths of the scored field (#1287), for a caller that
     /// scores without a length (see [`Scorer::score`]). `None` leaves such a
     /// call on [`Self::avg_field_length`].
@@ -380,6 +431,7 @@ impl BM25Scorer {
             max_score_factor: 0.0,
             block_max: Arc::from([] as [BlockMax; 0]),
             right_max: Arc::from([] as [f32; 0]),
+            block_cursor: BlockCursor::default(),
             lengths: None,
         }
     }
@@ -413,6 +465,7 @@ impl BM25Scorer {
             max_score_factor,
             block_max: Arc::from([] as [BlockMax; 0]),
             right_max: Arc::from([] as [f32; 0]),
+            block_cursor: BlockCursor::default(),
             lengths: None,
         }
     }
@@ -469,6 +522,7 @@ impl BM25Scorer {
             max_score_factor,
             block_max,
             right_max,
+            block_cursor: BlockCursor::default(),
             lengths: None,
         }
     }
@@ -502,6 +556,7 @@ impl BM25Scorer {
             max_score_factor: 0.0,
             block_max: Arc::from([] as [BlockMax; 0]),
             right_max: Arc::from([] as [f32; 0]),
+            block_cursor: BlockCursor::default(),
             lengths: None,
         }
     }
@@ -520,6 +575,58 @@ impl BM25Scorer {
     #[inline(always)]
     fn idf(&self) -> f32 {
         self.cached_idf
+    }
+
+    /// The index of the first block in [`Self::block_max`] whose
+    /// `last_doc_id` is at least `doc_id`, or the number of blocks when
+    /// `doc_id` is past the last one: what a binary search of the whole list
+    /// returns.
+    ///
+    /// It starts from the block the previous lookup found (Issue #1855), as
+    /// Lucene's `MaxScoreCache` keeps a bound until the block changes. The
+    /// search loops ask about the docs of a term in ascending order, so a
+    /// lookup in the same block takes two comparisons, and one in the next
+    /// block three, instead of a search of the whole list each time.
+    #[inline(always)]
+    fn block_index(&self, doc_id: u64) -> usize {
+        let blocks = &*self.block_max;
+        let cursor = self.block_cursor.get();
+        if cursor < blocks.len()
+            && doc_id <= blocks[cursor].last_doc_id
+            && (cursor == 0 || blocks[cursor - 1].last_doc_id < doc_id)
+        {
+            return cursor;
+        }
+        let idx = Self::seek_block(blocks, cursor, doc_id);
+        self.block_cursor.set(idx);
+        idx
+    }
+
+    /// [`Self::block_index`] for a `doc_id` outside the block at `from`
+    /// (`from` may be any index up to the number of blocks): the next block
+    /// when `doc_id` is in it, otherwise a binary search of the blocks after
+    /// it, or of those before `from` when `doc_id` is behind it. Kept out of
+    /// line so that the lookup in the same block stays small.
+    #[inline(never)]
+    fn seek_block(blocks: &[BlockMax], from: usize, doc_id: u64) -> usize {
+        let len = blocks.len();
+        if from < len && blocks[from].last_doc_id < doc_id {
+            let next = from + 1;
+            if next == len || doc_id <= blocks[next].last_doc_id {
+                return next;
+            }
+            #[cfg(test)]
+            BLOCK_SEARCHES.with(|count| count.set(count.get() + 1));
+            next + 1 + blocks[next + 1..].partition_point(|block| block.last_doc_id < doc_id)
+        } else if from >= len && blocks.last().is_none_or(|block| block.last_doc_id < doc_id) {
+            // Still past the last block.
+            len
+        } else {
+            // `doc_id` is behind block `from`.
+            #[cfg(test)]
+            BLOCK_SEARCHES.with(|count| count.set(count.get() + 1));
+            blocks[..from.min(len)].partition_point(|block| block.last_doc_id < doc_id)
+        }
     }
 
     /// Calculate the TF (Term Frequency) component.
@@ -640,9 +747,7 @@ impl Scorer for BM25Scorer {
         if self.k1 != Self::DEFAULT_K1 || self.b != Self::DEFAULT_B {
             return self.max_score();
         }
-        let idx = self
-            .block_max
-            .partition_point(|block| block.last_doc_id < doc_id);
+        let idx = self.block_index(doc_id);
         if idx >= self.block_max.len() {
             return 0.0;
         }
@@ -666,9 +771,7 @@ impl Scorer for BM25Scorer {
         if self.k1 != Self::DEFAULT_K1 || self.b != Self::DEFAULT_B {
             return None;
         }
-        let idx = self
-            .block_max
-            .partition_point(|block| block.last_doc_id < doc_id);
+        let idx = self.block_index(doc_id);
         if idx >= self.block_max.len() {
             return Some(u64::MAX);
         }
@@ -690,10 +793,8 @@ impl Scorer for BM25Scorer {
             return self.max_score();
         }
 
-        // Binary search for the first block whose `last_doc_id >= doc_id`.
-        let idx = self
-            .block_max
-            .partition_point(|block| block.last_doc_id < doc_id);
+        // The first block whose `last_doc_id >= doc_id`.
+        let idx = self.block_index(doc_id);
         if idx >= self.block_max.len() {
             // Past the last block — no remaining doc in this term's
             // posting list can contribute.
@@ -1297,6 +1398,69 @@ impl Scorer for CombinedFieldsScorer {
 
     fn name(&self) -> &'static str {
         "CombinedFields"
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// A scorer for the tests that a search loop looks no bound up while its
+/// collector has no floor (Issue #1855). Every document scores 1, every
+/// bound is 1 with no block boundary, and each bound lookup
+/// (`block_max_score_at`, `current_block_max_score`, `next_block_boundary`)
+/// records its doc id, shared by the probe's clones.
+#[cfg(test)]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct BoundProbe {
+    reads: Arc<std::sync::Mutex<Vec<u64>>>,
+}
+
+#[cfg(test)]
+impl BoundProbe {
+    /// The doc ids of the bound lookups so far, in order.
+    pub(crate) fn reads(&self) -> Vec<u64> {
+        self.reads.lock().unwrap().clone()
+    }
+
+    fn read(&self, doc_id: u64) {
+        self.reads.lock().unwrap().push(doc_id);
+    }
+}
+
+#[cfg(test)]
+impl Scorer for BoundProbe {
+    fn score(&self, _doc_id: u64, _term_freq: f32, _field_length: Option<f32>) -> f32 {
+        1.0
+    }
+
+    fn boost(&self) -> f32 {
+        1.0
+    }
+
+    fn set_boost(&mut self, _boost: f32) {}
+
+    fn max_score(&self) -> f32 {
+        1.0
+    }
+
+    fn block_max_score_at(&self, doc_id: u64) -> f32 {
+        self.read(doc_id);
+        1.0
+    }
+
+    fn current_block_max_score(&self, doc_id: u64) -> f32 {
+        self.read(doc_id);
+        1.0
+    }
+
+    fn next_block_boundary(&self, doc_id: u64) -> Option<u64> {
+        self.read(doc_id);
+        None
+    }
+
+    fn name(&self) -> &'static str {
+        "BoundProbe"
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -1971,6 +2135,49 @@ mod tests {
             assert_block_lookups(&a, &oracle_a, [forward], "a, second half");
             assert_block_lookups(&clone, &oracle_a, [backward], "clone, backward");
             assert_block_lookups(&b, &oracle_b, [forward], "b, second half");
+        }
+    }
+
+    /// #1855: walking through a term's blocks finds each doc's block from
+    /// the one the previous lookup found, with no binary search. Only a
+    /// jump over blocks and a step backward search; going past the last
+    /// block and staying there does not.
+    #[test]
+    fn bm25_forward_walk_searches_only_on_jumps() {
+        let blocks: Arc<[BlockMax]> = (0..10_u64)
+            .map(|i| BlockMax {
+                last_doc_id: 128 * i + 127,
+                max_factor: 1.0 + i as f32,
+            })
+            .collect();
+        let scorer = BM25Scorer::with_block_max(1280, 1280, 1280, 10.0, 10_000, 1.0, 0.0, blocks);
+        let searches = |lookups: &dyn Fn()| {
+            let before = block_searches();
+            lookups();
+            block_searches() - before
+        };
+
+        let walk = searches(&|| {
+            for doc_id in 0..1280 {
+                scorer.current_block_max_score(doc_id);
+                scorer.block_max_score_at(doc_id);
+                scorer.next_block_boundary(doc_id);
+            }
+        });
+        assert_eq!(walk, 0, "a walk through 10 blocks");
+
+        for (doc_id, expected, what) in [
+            (640, 1, "back to block 5"),
+            (641, 0, "within block 5"),
+            (1152, 1, "a jump over blocks 6 to 8"),
+            (1280, 0, "past the last block"),
+            (u64::MAX, 0, "still past the last block"),
+            (1279, 1, "back into the last block"),
+        ] {
+            let got = searches(&|| {
+                scorer.current_block_max_score(doc_id);
+            });
+            assert_eq!(got, expected, "{what} (doc {doc_id})");
         }
     }
 }

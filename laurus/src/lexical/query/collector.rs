@@ -39,6 +39,8 @@ pub trait Collector: Send + Debug {
     /// termination (#403). The default returns `f32::NEG_INFINITY`,
     /// which disables the optimisation for collectors that do not have
     /// a meaningful upper-bound concept (count-only, all-docs, etc.).
+    /// While this is `NEG_INFINITY`, nothing can be skipped, and the
+    /// searchers do not look the scorers' bounds up at all (Issue #1855).
     ///
     /// Returning a finite value here is always safe regardless of which
     /// search path (per-segment fanout or the cross-segment matcher-driven
@@ -704,16 +706,8 @@ impl Collector for TopDocsCollector {
         // whose upper-bound score is ≤ this value cannot enter the
         // top-K. While the heap has spare slots, return
         // `NEG_INFINITY` so the searcher does not attempt to skip
-        // anything before the heap fills.
-        //
-        // Currently dead code in the default search path because
-        // `needs_more()` short-circuits the loop the moment the heap
-        // fills — fixing that without per-posting block-max metadata
-        // would walk every candidate and regress wall time on common
-        // OR workloads (the global `BM25Scorer::max_score()` upper
-        // bound is too loose at `k1 + 1`). The correctness fix +
-        // MaxScore activation lands together with the block-max index
-        // format in the next PR (#403 PR-B onward).
+        // anything before the heap fills; it then looks no bound up
+        // either (Issue #1855).
         //
         // Every document counted is pushed while the heap has room, so
         // without a threshold `total_hits < prune_after` is
