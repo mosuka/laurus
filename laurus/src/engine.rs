@@ -13286,6 +13286,7 @@ mod tests {
             max_segments: 100,
             max_merged_bytes: u64::MAX,
             max_inputs_per_commit: 1000,
+            max_read_bytes_per_commit: u64::MAX,
         }
     }
 
