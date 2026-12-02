@@ -454,6 +454,46 @@ segments are kept in a tree of boxes, so a cell and a point reach only the
 segments near them, with the results of checking every segment
 (Issue #1783).
 
+### Geo3dPolygonQuery
+
+Match documents with a point of a `Geo3d` field whose direction from the
+Earth's centre is inside a polygon on the surface, with holes, whatever its
+height (Issue #1761).
+
+```rust
+use laurus::lexical::query::geo3d::{Geo3dPolygon, Geo3dPolygonQuery};
+use laurus::util::ecef::wgs84_to_ecef;
+
+let ring = |points: &[(f64, f64)]| {
+    points
+        .iter()
+        .map(|&(lat, lon)| wgs84_to_ecef(lat, lon, 0.0))
+        .collect::<Vec<_>>()
+};
+// A square with a square hole; a ring may be closed or not
+let polygon = Geo3dPolygon::new(
+    ring(&[(35.0, 139.0), (35.0, 140.0), (36.0, 140.0), (36.0, 139.0)]),
+    vec![ring(&[(35.4, 139.4), (35.4, 139.6), (35.6, 139.6), (35.6, 139.4)])],
+)?;
+let query = Geo3dPolygonQuery::new("position", polygon);
+```
+
+The vertices are ECEF points, of which only the direction from the centre
+counts, and an edge lies on the plane through the centre and its two
+vertices, as Lucene's spatial3d reads a polygon. The edges are therefore not
+those of a `GeoPolygon` with the same latitudes and longitudes, which are
+straight in latitude and longitude: midway along an edge of 100 km on the
+35th parallel, 137 m apart. A point high above the surface sees its boundary
+moved from the vertical, as its direction from the centre and its normal
+part: at latitude 45°, by 34 m at a height of 10 km and 1.26 km at 400 km.
+A point on an exterior edge or vertex matches and one on a hole's does not,
+and every hit scores the boost, as `GeoPolygonQuery`'s. The polygon has to
+lie within a hemisphere; one around a pole or across the antimeridian needs
+nothing special. Like the other 3D queries it reads the field's BKD tree
+only. A cell's corners are projected from the centre onto a plane where
+every edge is straight, and a cell inside the polygon is taken whole. See
+[3D Geographic Search](../geo3d.md) for the details.
+
 ### SpanQuery
 
 Matches terms based on their proximity within a document. Use `SpanTermQuery` and `SpanNearQuery` to build proximity queries:

@@ -1804,8 +1804,10 @@ impl DocumentLog {
     ///
     /// The snapshot is one whose `last_seq` is at most `settled`. The
     /// engine's commit reads `settled`, its watermark, before it commits the
-    /// vector store, which drops the vector searchers built before: so no
-    /// search started after this commit returns a document dropped here.
+    /// vector store, which drops the cached vector searcher built before: so
+    /// no search started after this commit returns a document dropped here.
+    /// A search already running on that searcher keeps it (Issue #1842), and
+    /// took its pin before, which keeps the documents it may return.
     /// Only doc ids at or below the snapshot's own `droppable_through` are
     /// dropped, which for an older snapshot is that of the commit that
     /// offered it. Without such a snapshot, nothing is dropped.

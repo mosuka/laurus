@@ -282,9 +282,11 @@ impl Drop for WalFlushTimer {
 /// lexical no longer holds live (Issue #1822). The ladder offers lexical's
 /// liveness right after committing it, and the document store uses a
 /// snapshot only once every mutation it may show has finished, as of a
-/// watermark read before the vector commit, which drops the vector searchers
-/// built before: no search started after the documents are dropped can
-/// obtain their ids. Only doc ids at or below the largest put at or below
+/// watermark read before the vector commit, which drops the cached vector
+/// searcher built before: no search started after the documents are dropped
+/// can obtain their ids. A search already running on that searcher keeps it
+/// (Issue #1842), and took its pin before, which keeps the documents it may
+/// return. Only doc ids at or below the largest put at or below
 /// the starting watermark are dropped, since a racing commit can write a
 /// document to the document store, or find it pending, before lexical holds
 /// it.
@@ -11150,13 +11152,14 @@ mod tests {
     }
 
     /// Issue #1517: a put that soft-deletes its previous version drops the
-    /// cached vector searcher, which waits for the searches running on it,
-    /// only after it released the vector writer, so other puts and commits
-    /// do not wait for those searches behind it. The test holds the cached
-    /// searcher as a running search does and runs the put on another
-    /// thread, where it blocks; the writer must be free by then.
+    /// cached vector searcher, which waits for whoever holds the searcher
+    /// cache's lock, only after it released the vector writer, so other
+    /// puts and commits do not wait behind it. The test holds the cache's
+    /// read lock, as a search does while it takes the searcher (Issue
+    /// #1842), and runs the put on another thread, where it blocks; the
+    /// writer must be free by then.
     #[test]
-    fn a_put_releases_the_vector_writer_before_it_waits_for_searches() {
+    fn a_put_releases_the_vector_writer_before_it_waits_for_the_searcher_cache() {
         let runtime = || {
             tokio::runtime::Builder::new_current_thread()
                 .build()
@@ -11199,7 +11202,7 @@ mod tests {
         });
         assert!(written, "the put wrote its record");
         assert!(writer_free, "the put released the vector writer");
-        assert!(waiting, "the put waited for the search after that");
+        assert!(waiting, "the put waited for the searcher cache after that");
         assert!(engine.write_stop_reason().is_none());
     }
 

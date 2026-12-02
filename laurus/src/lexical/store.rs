@@ -44,9 +44,9 @@ use parking_lot::RwLock;
 ///
 /// - **Writer**: Created on first write operation, cached until `commit()` is called
 /// - **Searcher**: Cached on first search after invalidation; invalidated after `commit()` or `optimize()`.
-///   Uses double-checked locking with `RwLockWriteGuard::downgrade()` so that only
-///   searcher *creation* holds an exclusive lock; the actual search runs under a shared
-///   read lock, allowing concurrent queries.
+///   A search takes the cached searcher (an `Arc`) under a short lock and runs without
+///   it, so searches proceed in parallel and a commit does not wait for the searches
+///   still running on the searcher it replaces.
 /// - This design ensures that you always read committed data while minimizing object creation
 ///
 /// # Usage Example
@@ -80,7 +80,8 @@ pub struct LexicalStore {
     /// Cached writer instance, created on-demand for write operations and cleared on commit.
     writer_cache: Mutex<Option<Box<dyn LexicalIndexWriter>>>,
     /// Cached searcher instance, invalidated after `commit()` or `optimize()` to ensure fresh data.
-    searcher_cache: RwLock<Option<Box<dyn LexicalSearcher>>>,
+    /// Shared with the searches running on it (see [`Self::searcher`]).
+    searcher_cache: RwLock<Option<Arc<dyn LexicalSearcher>>>,
 }
 
 /// A document [`LexicalStore::prepare_upsert`] analyzed, to be buffered by
@@ -473,7 +474,7 @@ impl LexicalStore {
         // snapshot with no pending-deletion filter: it would return the
         // superseded copy and miss the version just committed, and a
         // concurrent put of that `_id` would then leave a duplicate.
-        *self.searcher_cache.write() = None;
+        self.drop_cached_searcher();
         drop(writer_guard);
         finished
     }
@@ -599,13 +600,13 @@ impl LexicalStore {
             && let Err(e) = writer.invalidate_segment_cache()
         {
             *writer_guard = None;
-            *self.searcher_cache.write() = None;
+            self.drop_cached_searcher();
             drop(writer_guard);
             merge_result?;
             return Err(e);
         }
         // Before the writer lock is released, as in `commit` (Issue #1207).
-        *self.searcher_cache.write() = None;
+        self.drop_cached_searcher();
         drop(writer_guard);
         merge_result
     }
@@ -619,7 +620,7 @@ impl LexicalStore {
     ///
     /// `Ok(())` on success.
     pub fn refresh(&self) -> Result<()> {
-        *self.searcher_cache.write() = None;
+        self.drop_cached_searcher();
         Ok(())
     }
 
@@ -790,38 +791,69 @@ impl LexicalStore {
     }
 
     /// Run `f` against the cached searcher, building it first if the cache
-    /// is empty.
+    /// is empty. `f` runs without the cache's lock (see [`Self::searcher`]).
     ///
     /// # Arguments
     ///
-    /// * `f` - The work to run while the searcher is borrowed.
+    /// * `f` - The work to run on the searcher.
     ///
     /// # Errors
     ///
     /// Returns an error if building the searcher fails, or what `f` returns.
     fn with_searcher<R>(&self, f: impl FnOnce(&dyn LexicalSearcher) -> Result<R>) -> Result<R> {
-        // Fast path: read lock, cache hit — concurrent searches proceed in parallel.
-        {
-            let guard = self.searcher_cache.read();
-            if let Some(ref searcher) = *guard {
-                #[cfg(test)]
-                test_hooks::run_in_search();
-                return f(searcher.as_ref());
-            }
-        }
-
-        // Slow path: write lock to populate, then downgrade to read lock so that
-        // `f` executes under a shared read lock rather than an exclusive write
-        // lock. This allows other readers to proceed as soon as the searcher is
-        // created.
-        let mut guard = self.searcher_cache.write();
-        if guard.is_none() {
-            *guard = Some(self.index.searcher()?);
-        }
-        let guard = parking_lot::RwLockWriteGuard::downgrade(guard);
+        let searcher = self.searcher()?;
         #[cfg(test)]
         test_hooks::run_in_search();
-        f(guard.as_ref().unwrap().as_ref())
+        f(searcher.as_ref())
+    }
+
+    /// The cached searcher, built and cached first if the cache is empty.
+    ///
+    /// The cache's lock is held only to clone the searcher's `Arc`, or to
+    /// build and install one, and the caller searches without it (Issue
+    /// #1842). A search that held the read lock while it ran could
+    /// deadlock: a rayon worker waiting inside its per-segment fanout can
+    /// steal another search on the same thread, whose read lock then waits
+    /// behind a queued writer (`parking_lot`'s lock is task-fair), which
+    /// waits for the first search. Lucene's `SearcherManager` and
+    /// Tantivy's `Searcher` hand out a snapshot the same way.
+    ///
+    /// A searcher dropped from the cache while searches run on it stays
+    /// valid: a reader's deletions are fixed for its life (Issue #1301),
+    /// and a retired segment's files stay until the last reader releases
+    /// its lease (Issue #1680).
+    ///
+    /// The searcher is built under the write lock, so that one built before
+    /// a commit dropped the cache cannot be installed after it. Building it
+    /// must not use rayon: a worker could steal a search onto this thread,
+    /// whose read lock would then wait for the write lock this thread
+    /// holds.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if building the searcher fails.
+    fn searcher(&self) -> Result<Arc<dyn LexicalSearcher>> {
+        if let Some(searcher) = self.searcher_cache.read().as_ref() {
+            return Ok(Arc::clone(searcher));
+        }
+        let mut cache = self.searcher_cache.write();
+        if let Some(searcher) = cache.as_ref() {
+            return Ok(Arc::clone(searcher));
+        }
+        let searcher: Arc<dyn LexicalSearcher> = Arc::from(self.index.searcher()?);
+        *cache = Some(Arc::clone(&searcher));
+        Ok(searcher)
+    }
+
+    /// Drop the cached searcher, so that the next search builds one over
+    /// the index's current state.
+    ///
+    /// The searches running on it keep it. The last holder drops it, which
+    /// can delete a retired segment's files (Issue #1680); here, that runs
+    /// after the cache's lock is released.
+    fn drop_cached_searcher(&self) {
+        let searcher = self.searcher_cache.write().take();
+        drop(searcher);
     }
 
     /// Count documents matching the request.
@@ -858,21 +890,7 @@ impl LexicalStore {
     /// println!("Found {} documents with score >= 0.5", count);
     /// ```
     pub fn count(&self, request: LexicalSearchRequest) -> Result<u64> {
-        // Fast path: read lock, cache hit.
-        {
-            let guard = self.searcher_cache.read();
-            if let Some(ref searcher) = *guard {
-                return searcher.count(request);
-            }
-        }
-
-        // Slow path: populate under write lock, then downgrade to read lock.
-        let mut guard = self.searcher_cache.write();
-        if guard.is_none() {
-            *guard = Some(self.index.searcher()?);
-        }
-        let guard = parking_lot::RwLockWriteGuard::downgrade(guard);
-        guard.as_ref().unwrap().count(request)
+        self.searcher()?.count(request)
     }
 
     /// Return the set of document ids matching `query`, ignoring score
@@ -893,28 +911,15 @@ impl LexicalStore {
     ///
     /// An `Arc<roaring::RoaringTreemap>` of matching document ids.
     pub fn matching_doc_ids(&self, query: Box<dyn Query>) -> Result<Arc<roaring::RoaringTreemap>> {
-        // Fast path: read lock, cache hit.
-        {
-            let guard = self.searcher_cache.read();
-            if let Some(ref searcher) = *guard {
-                return searcher.matching_doc_ids(query);
-            }
-        }
-
-        // Slow path: populate under write lock, then downgrade to read lock.
-        let mut guard = self.searcher_cache.write();
-        if guard.is_none() {
-            *guard = Some(self.index.searcher()?);
-        }
-        let guard = parking_lot::RwLockWriteGuard::downgrade(guard);
-        guard.as_ref().unwrap().matching_doc_ids(query)
+        self.searcher()?.matching_doc_ids(query)
     }
 
     /// Close the search engine and release resources.
     ///
     /// Drops the cached writer and searcher, then marks the underlying index
     /// as closed. After this call, subsequent operations on the store will
-    /// fail with a "closed" error.
+    /// fail with a "closed" error. A search already running keeps its
+    /// searcher until it returns; the close does not wait for it.
     ///
     /// # Returns
     ///
@@ -922,7 +927,7 @@ impl LexicalStore {
     pub fn close(&self) -> Result<()> {
         let mut writer_guard = self.writer_cache.lock();
         *writer_guard = None;
-        *self.searcher_cache.write() = None;
+        self.drop_cached_searcher();
         drop(writer_guard);
         self.index.close()
     }
@@ -1060,7 +1065,7 @@ impl LexicalStore {
             }
             *writer_guard = None;
             // Before the writer lock is released, as in `commit` (Issue #1207).
-            *self.searcher_cache.write() = None;
+            self.drop_cached_searcher();
         }
 
         Ok(())
@@ -1168,7 +1173,7 @@ impl LexicalStore {
         // and on the error path too (Issue #1424): the commit above emptied
         // the writer, so a searcher built before it would hide the documents
         // that commit published from the `_id` lookup.
-        *self.searcher_cache.write() = None;
+        self.drop_cached_searcher();
         drop(writer_guard);
         rebuilt
     }
@@ -1204,7 +1209,7 @@ impl LexicalStore {
         // the commit above emptied the writer, so a searcher built before it
         // would hide the documents that commit published from the `_id`
         // lookup.
-        *self.searcher_cache.write() = None;
+        self.drop_cached_searcher();
         drop(writer_guard);
         updated
     }
@@ -1269,7 +1274,7 @@ impl LexicalStore {
         // the commit above emptied the writer, so a searcher built before
         // it would hide the documents that commit published from the `_id`
         // lookup.
-        *self.searcher_cache.write() = None;
+        self.drop_cached_searcher();
         drop(writer_guard);
         deleted
     }
@@ -1287,8 +1292,8 @@ pub(crate) mod test_hooks {
         static IN_SEARCH: RefCell<Option<Hook>> = const { RefCell::new(None) };
     }
 
-    /// Run `hook` in the next search on this thread, once it holds the
-    /// cached searcher and before it searches.
+    /// Run `hook` in the next search on this thread, once it has taken the
+    /// cached searcher and released the cache's lock, before it searches.
     pub(crate) fn set_in_search(hook: impl FnOnce() + 'static) {
         IN_SEARCH.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
     }
@@ -1960,13 +1965,13 @@ mod tests {
     /// Issue #1680: a search that runs while `optimize` merges the segments
     /// of the searcher it uses finds every document, instead of nothing or
     /// an error from the replaced segments' deleted files, and those files
-    /// are gone once the optimize has dropped the searcher.
+    /// are gone once the search has dropped its searcher.
     ///
     /// The commits leave no cached searcher, so the search builds one,
     /// loading nothing yet. A hook, once the search holds it, runs the
     /// optimize on another thread and waits until the merge has published
-    /// and retired the replaced segments; the optimize then waits for the
-    /// search to drop the searcher cache.
+    /// and retired the replaced segments, and the optimize has finished:
+    /// it does not wait for the search (Issue #1842).
     #[test]
     fn a_search_during_an_optimize_reads_the_segments_its_searcher_was_built_over() {
         use std::cell::RefCell;
@@ -2014,11 +2019,12 @@ mod tests {
             }
             let sources = segment_ids(storage.as_ref());
 
-            let first = Rc::new(RefCell::new(None));
+            // What the optimize reported while the search held its searcher.
+            let during_search = Rc::new(RefCell::new(Vec::new()));
             let merger = Rc::new(RefCell::new(None));
             {
                 let store = Arc::clone(&store);
-                let first = Rc::clone(&first);
+                let during_search = Rc::clone(&during_search);
                 let merger = Rc::clone(&merger);
                 test_hooks::set_in_search(move || {
                     let (events, received) = mpsc::channel();
@@ -2032,24 +2038,28 @@ mod tests {
                             Err(e) => format!("failed: {e}"),
                         });
                     });
-                    *first.borrow_mut() = received.recv_timeout(Duration::from_secs(60)).ok();
-                    *merger.borrow_mut() = Some((handle, received));
+                    // Until the optimize has finished or failed. An
+                    // optimize that waited for the search would report
+                    // only the merge, at the timeout.
+                    while let Ok(event) = received.recv_timeout(Duration::from_secs(60)) {
+                        let last = event != "merged";
+                        during_search.borrow_mut().push(event);
+                        if last {
+                            break;
+                        }
+                    }
+                    *merger.borrow_mut() = Some(handle);
                 });
             }
 
             let query = || Box::new(TermQuery::new("body", "shared")) as Box<dyn Query>;
             let during = store.search(LexicalSearchRequest::new(query()).limit(10));
-            let Some((handle, received)) = merger.borrow_mut().take() else {
+            let Some(handle) = merger.borrow_mut().take() else {
                 failures.push(format!("{case}: the hook in the search did not run"));
                 continue;
             };
             handle.join().unwrap();
-            let events: Vec<String> = first
-                .borrow_mut()
-                .take()
-                .into_iter()
-                .chain(received.try_iter())
-                .collect();
+            let events = std::mem::take(&mut *during_search.borrow_mut());
 
             let ids = |results: Result<LexicalSearchResults>| {
                 results.map(|results| {
@@ -2066,8 +2076,8 @@ mod tests {
             }
             if events != ["merged", "finished"] {
                 failures.push(format!(
-                    "{case}: the optimize reported {events:?}, expected it to merge and then \
-                     finish"
+                    "{case}: while the search held its searcher, the optimize reported \
+                     {events:?}, expected it to merge and then finish"
                 ));
             }
             let left = segment_ids(storage.as_ref());
@@ -2084,6 +2094,100 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// Issue #1842: a search started on a thread that is already inside a
+    /// search of the store returns while a commit waits for the searcher
+    /// cache. A rayon worker starts one when, waiting inside a search's
+    /// per-segment fanout, it steals another search. A search that held
+    /// the cache's read lock while it ran made the nested search's read
+    /// lock wait behind the commit's write lock, which waited for the
+    /// outer search: a deadlock.
+    ///
+    /// The searches and the commit run on detached threads, so that a
+    /// deadlock fails the test at the timeout instead of hanging it.
+    #[test]
+    fn a_search_inside_a_search_returns_while_a_commit_waits_for_the_searcher_cache() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        fn shared_ids(store: &LexicalStore) -> Result<Vec<u64>> {
+            let query = Box::new(TermQuery::new("body", "shared")) as Box<dyn Query>;
+            let results = store.search(LexicalSearchRequest::new(query).limit(10))?;
+            let mut ids: Vec<u64> = results.hits.iter().map(|hit| hit.doc_id).collect();
+            ids.sort_unstable();
+            Ok(ids)
+        }
+
+        let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let store = Arc::new(LexicalStore::new(storage, LexicalIndexConfig::default()).unwrap());
+        store
+            .upsert_document(1, create_test_document("t", "alpha shared"))
+            .unwrap();
+        store.commit().unwrap();
+        store
+            .upsert_document(2, create_test_document("t", "beta shared"))
+            .unwrap();
+
+        let (searched, searches) = mpsc::channel();
+        let (committed, commits) = mpsc::channel();
+        {
+            let store = Arc::clone(&store);
+            std::thread::spawn(move || {
+                let nested = Rc::new(RefCell::new(None));
+                {
+                    let store = Arc::clone(&store);
+                    let nested = Rc::clone(&nested);
+                    test_hooks::set_in_search(move || {
+                        let commit = {
+                            let store = Arc::clone(&store);
+                            std::thread::spawn(move || {
+                                let _ = committed.send(store.commit());
+                            })
+                        };
+                        // Until the commit has finished, or holds or waits
+                        // for the cache's write lock: `parking_lot` sets
+                        // its writer bit before it waits for the readers,
+                        // and refuses a read lock while it is set.
+                        let deadline = Instant::now() + Duration::from_secs(10);
+                        while !commit.is_finished()
+                            && store.searcher_cache.try_read().is_some()
+                            && Instant::now() < deadline
+                        {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        *nested.borrow_mut() = Some(shared_ids(&store));
+                    });
+                }
+                let outer = shared_ids(&store);
+                let nested = nested.borrow_mut().take();
+                let _ = searched.send((outer, nested));
+            });
+        }
+
+        let Ok((outer, nested)) = searches.recv_timeout(Duration::from_secs(30)) else {
+            panic!(
+                "a search inside a search did not return while a commit waited for the \
+                 searcher cache"
+            );
+        };
+        assert_eq!(
+            outer.unwrap(),
+            [1],
+            "the outer search, built before the commit"
+        );
+        let nested = nested.expect("the hook in the search ran");
+        assert_eq!(
+            nested.unwrap(),
+            [1, 2],
+            "the nested search, after the commit"
+        );
+        commits
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the commit returned")
+            .unwrap();
     }
 
     /// #1016 — a document written before the writer's automatic

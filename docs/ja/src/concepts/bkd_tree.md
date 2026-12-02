@@ -223,7 +223,7 @@ doc id を報告する `Inside` を返さない。`GeoPolygonQuery` はどの一
 
 ### 3D 地理クエリ
 
-4 つのビジタが [`laurus::lexical::query::geo3d`](geo3d.md) に存在し、
+5 つのビジタが [`laurus::lexical::query::geo3d`](geo3d.md) に存在し、
 `Geo3d` (3D ECEF) フィールドをターゲットにする：
 
 | クエリ | `compare` の判定領域 | `visit` の点ごとの判定 |
@@ -232,6 +232,7 @@ doc id を報告する `Inside` を返さない。`GeoPolygonQuery` はどの一
 | `Geo3dBoundingBoxQuery` | クエリ AABB と セル AABB | 点がクエリ AABB に内包 |
 | `Geo3dNearestQuery` (k-NN) | クエリ点を中心に拡大していく球 | 距離 ≤ 現在の k 番目最良値 |
 | `Geo3dPolylineQuery` | 各線分と、距離だけ広げたセル AABB | 線分までのユークリッド距離 ≤ 距離 |
+| `Geo3dPolygonQuery` | 多角形を包む中心からの円錐、次に中心から射影したセルの角と射影した多角形：`Inside`・`Outside`・`Crosses` | 点の中心からの方向が多角形の内側 |
 
 `Geo3dPolylineQuery` は、折れ線を作るときに、その線分を折れ線の順に箱の木に
 入れる（連続する 8 本を葉にまとめ、隣どうしを親にする）。`compare` は、広げた
@@ -240,8 +241,17 @@ doc id を報告する `Inside` を返さない。`GeoPolygonQuery` はどの一
 頂点の多い折れ線でも、測る線分は少ない（Issue #1783）。一致と距離は、全部の
 線分を測るときと同じ。
 
-同じプリミティブで将来のあらゆる空間クエリ（`Geo3d` の点の多角形など）を
-新しいビジタとして実装できる。
+`Geo3dPolygonQuery` は、点の中心からの方向で多角形を読む（Issue #1761）。
+外周の頂点の和の方向で接する平面に、ring を中心から射影すると、どの辺も線分
+になる。射影した多角形には `GeoPolygonQuery` の平面のコードを使い、辺の索引も
+同じで、許容差だけが `1e-9` 度ではなく地表で約 0.1 mm になる。`compare` は、
+多角形を包む中心からの円錐の外のセルに `Outside` を返し、その方向に直交して
+中心を通る平面に届くセルや、中心を含むセルに `Crosses` を返す。それ以外の
+セルは 8 つの角を射影する。角の像はセル全体の像を包むので、その外接矩形を、
+射影の丸めの分だけ広げて、`GeoPolygonQuery` と同じ方法で判定する。多角形の
+内側のセルは `visit_inside` で丸ごと取る。
+
+同じプリミティブで将来のあらゆる空間クエリを新しいビジタとして実装できる。
 
 ## リーダの内部実装
 

@@ -615,6 +615,9 @@ pub struct DeletionManager {
 
 impl DeletionManager {
     /// Create a new deletion manager.
+    ///
+    /// It reads no `.delmap` yet: [`initialize_segment`](Self::initialize_segment)
+    /// reads a segment's bitmap when it first touches the segment.
     pub fn new(config: DeletionConfig, storage: Arc<dyn Storage>) -> Result<Self> {
         let deletion_log = if config.enable_deletion_log {
             Some(DeletionLog::new(
@@ -625,49 +628,58 @@ impl DeletionManager {
             None
         };
 
-        let manager = DeletionManager {
+        Ok(DeletionManager {
             storage,
             bitmaps: RwLock::new(AHashMap::new()),
             deletion_log,
             dirty_segments: RwLock::new(ahash::AHashSet::new()),
-        };
-
-        // Load existing bitmaps
-        manager.load_bitmaps()?;
-
-        Ok(manager)
+        })
     }
 
-    /// Initialize deletion tracking for a segment.
+    /// Initialize deletion tracking for a segment: read its `.delmap`, or
+    /// start an empty bitmap if it has none.
+    ///
+    /// Only the segments a caller touches are read (Issue #1842). The
+    /// lexical writer touches only the live segments it knows, whose files
+    /// stay while it holds its lock. Reading every `.delmap` on storage also
+    /// read those of the segments a merge had replaced, which the last
+    /// reader's lease (Issue #1680) deletes at any moment, and failed when
+    /// one went between the listing and the read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the segment's `.delmap` cannot be read or is
+    /// corrupted. Starting an empty bitmap instead would let the next
+    /// flush overwrite the file, losing every earlier deletion.
     pub fn initialize_segment(
         &self,
         segment_id: &str,
         min_doc_id: u64,
         max_doc_id: u64,
     ) -> Result<()> {
-        let bitmaps = self.bitmaps.read().unwrap();
-        if bitmaps.contains_key(segment_id) {
-            // If segment already exists, update its min/max if necessary, or just return.
-            // For now, we assume it's already correctly initialized.
-            // A more robust system might check if min/max changed and update.
+        if self.bitmaps.read().unwrap().contains_key(segment_id) {
             return Ok(());
         }
-        drop(bitmaps);
 
-        let bitmap = Arc::new(DeletionBitmap::new(
-            segment_id.to_string(),
-            min_doc_id,
-            max_doc_id,
-        ));
+        let persisted = self.load_bitmap(segment_id)?;
+        let fresh = persisted.is_none();
+        let bitmap = persisted
+            .unwrap_or_else(|| DeletionBitmap::new(segment_id.to_string(), min_doc_id, max_doc_id));
+        // A bitmap another call registered meanwhile is kept, with the
+        // deletions marked in it since.
+        let inserted = match self.bitmaps.write().unwrap().entry(segment_id.to_string()) {
+            std::collections::hash_map::Entry::Occupied(_) => false,
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(Arc::new(bitmap));
+                true
+            }
+        };
 
-        {
-            let mut bitmaps = self.bitmaps.write().unwrap();
-            bitmaps.insert(segment_id.to_string(), bitmap);
-        }
-
-        // The empty bitmap is persisted by the next `flush` together with the
+        // An empty bitmap is persisted by the next `flush` together with the
         // deletions that prompted the initialization (Issue #875).
-        self.mark_dirty(segment_id);
+        if inserted && fresh {
+            self.mark_dirty(segment_id);
+        }
 
         Ok(())
     }
@@ -728,10 +740,11 @@ impl DeletionManager {
 
     /// Whether `doc_id` is marked deleted in `segment_id`'s bitmap.
     ///
-    /// `false` for a segment this manager tracks no bitmap for — nothing has
-    /// been deleted from it. The lexical writer asks this of the segments it
-    /// flushed but has not committed, to skip exactly the copies superseded
-    /// since the flush (Issue #1207).
+    /// `false` for a segment this manager does not track, one it has not
+    /// initialized, whatever its `.delmap` holds. The lexical writer asks
+    /// this of the segments it flushed but has not committed, whose
+    /// deletions all go through its manager, to skip exactly the copies
+    /// superseded since the flush (Issue #1207).
     pub fn is_deleted(&self, segment_id: &str, doc_id: u64) -> bool {
         self.bitmaps
             .read()
@@ -823,29 +836,21 @@ impl DeletionManager {
         Ok(())
     }
 
-    /// Load existing bitmaps from storage.
+    /// `segment_id`'s persisted bitmap, `None` if it has no `.delmap`.
     ///
     /// # Errors
     ///
-    /// Returns an error if a `.delmap` cannot be read or is corrupted.
-    /// Skipping it instead would let the next deletion in that segment start
-    /// a fresh bitmap and overwrite the file, losing every earlier deletion.
-    fn load_bitmaps(&self) -> Result<()> {
-        let files = self.storage.list_files()?;
-
-        for file in files {
-            if file.ends_with(".delmap") {
-                let input = self.storage.open_input(&file)?;
-                let mut reader = StructReader::new(input)?;
-                let bitmap = DeletionBitmap::read_from_storage(&mut reader).map_err(|e| {
-                    LaurusError::index(format!("Failed to load deletion bitmap {file}: {e}"))
-                })?;
-                let mut bitmaps = self.bitmaps.write().unwrap();
-                bitmaps.insert(bitmap.segment_id.clone(), Arc::new(bitmap));
-            }
+    /// Returns an error if the `.delmap` cannot be read or is corrupted.
+    fn load_bitmap(&self, segment_id: &str) -> Result<Option<DeletionBitmap>> {
+        let file = format!("{segment_id}.delmap");
+        if !self.storage.file_exists(&file) {
+            return Ok(None);
         }
-
-        Ok(())
+        let mut reader = StructReader::new(self.storage.open_input(&file)?)?;
+        let bitmap = DeletionBitmap::read_from_storage(&mut reader).map_err(|e| {
+            LaurusError::index(format!("Failed to load deletion bitmap {file}: {e}"))
+        })?;
+        Ok(Some(bitmap))
     }
 }
 
@@ -1124,6 +1129,35 @@ mod tests {
         DeletionBitmap::read_from_storage(&mut reader)
     }
 
+    /// Issue #1842: a manager reads a segment's `.delmap` when it first
+    /// touches the segment, and no other. The lexical writer touches only
+    /// the live segments it knows. The `.delmap` of a segment a merge
+    /// replaced is deleted when its last reader drops the segment's lease
+    /// (Issue #1680), which can happen at any moment; reading every
+    /// `.delmap` on storage failed a put when one went between the listing
+    /// and the read. Here the other bitmap cannot be read at all.
+    #[test]
+    fn a_manager_reads_only_the_bitmaps_of_the_segments_it_touches() {
+        let storage: Arc<dyn Storage> =
+            Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        flushed_bitmap(&storage);
+        write_file(storage.as_ref(), "replaced.delmap", b"not a bitmap");
+
+        let manager = DeletionManager::new(DeletionConfig::default(), storage.clone()).unwrap();
+        manager.initialize_segment("seg001", 0, 999).unwrap();
+        assert!(manager.is_deleted("seg001", 5), "the persisted deletion");
+        manager.delete_document("seg001", 6, "test").unwrap();
+        manager.flush().unwrap();
+
+        let reopened = DeletionManager::new(DeletionConfig::default(), storage.clone()).unwrap();
+        reopened.initialize_segment("seg001", 0, 999).unwrap();
+        assert!(reopened.is_deleted("seg001", 5) && reopened.is_deleted("seg001", 6));
+        assert_eq!(
+            read_file(storage.as_ref(), "replaced.delmap"),
+            b"not a bitmap"
+        );
+    }
+
     /// A flipped byte in a field nothing else checks — `last_modified` —
     /// fails the checksum (Issue #1214), and the manager refuses to load the
     /// bitmap rather than skipping it: a skipped bitmap would be restarted
@@ -1140,7 +1174,8 @@ mod tests {
 
         let err = load_bitmap(storage.as_ref()).unwrap_err();
         assert!(err.to_string().contains("checksum mismatch"), "{err}");
-        let err = DeletionManager::new(DeletionConfig::default(), storage.clone()).unwrap_err();
+        let manager = DeletionManager::new(DeletionConfig::default(), storage.clone()).unwrap();
+        let err = manager.initialize_segment("seg001", 0, 999).unwrap_err();
         assert!(err.to_string().contains("seg001.delmap"), "{err}");
         assert_eq!(read_file(storage.as_ref(), "seg001.delmap"), bytes);
     }
@@ -1158,6 +1193,7 @@ mod tests {
 
         assert!(load_bitmap(storage.as_ref()).unwrap().is_deleted(5));
         let manager = DeletionManager::new(DeletionConfig::default(), storage).unwrap();
+        manager.initialize_segment("seg001", 0, 999).unwrap();
         assert!(manager.is_deleted("seg001", 5));
     }
 
@@ -1350,6 +1386,7 @@ mod tests {
         // previously committed deletion.
         let reopened =
             DeletionManager::new(DeletionConfig::default(), real_storage.clone()).unwrap();
+        reopened.initialize_segment("seg001", 0, 999).unwrap();
         assert!(reopened.is_deleted("seg001", 5));
         assert!(!reopened.is_deleted("seg001", 6));
 
@@ -1357,6 +1394,7 @@ mod tests {
         // persists the deletion the crash had interrupted.
         manager.flush().unwrap();
         let retried = DeletionManager::new(DeletionConfig::default(), real_storage).unwrap();
+        retried.initialize_segment("seg001", 0, 999).unwrap();
         assert!(retried.is_deleted("seg001", 5));
         assert!(retried.is_deleted("seg001", 6));
     }

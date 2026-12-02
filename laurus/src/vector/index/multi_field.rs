@@ -275,6 +275,16 @@ impl FieldEntry {
 /// single-value `dimension()`/`distance_metric()` fall back to the
 /// *first* field in iteration order, which must not depend on hash seed.
 pub struct MultiFieldVectorIndex {
+    /// The fields' sub-indexes.
+    ///
+    /// Its read lock is held across rayon work: the automatic merge and
+    /// `optimize` build HNSW graphs in parallel under it. That cannot
+    /// deadlock the way a search holding a lock across its fanout did
+    /// (Issue #1842), where a worker steals a search whose read lock waits
+    /// behind a queued writer: every caller that takes the write lock
+    /// (`add_field`, `remove_field`, `rebuild_field`) runs under the
+    /// `VectorStore`'s writer lock, which the commit and the optimize that
+    /// merge hold too, so no writer queues while they do. Keep it so.
     fields: RwLock<BTreeMap<String, FieldEntry>>,
     /// Root storage namespace (pre-[`PrefixedStorage`]). Exposed via
     /// [`VectorIndex::storage`] because callers such as PQ codebook

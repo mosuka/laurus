@@ -25,9 +25,17 @@ concurrency:
   group: pages
   cancel-in-progress: false
 
+# Every job that runs on a runner sets `timeout-minutes` (Issue #1843):
+# twice the longest of its recent successful runs, rounded up to a multiple
+# of 5 minutes, and at least 10. A hung job then fails within its limit, and
+# its log can be read, instead of running for GitHub's default of 360
+# minutes. A job that calls a reusable workflow cannot set one; the jobs of
+# the called workflow do. scripts/check-job-timeouts.py, in the CI Filters
+# job of regression.yml, checks that every job has one.
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
 
@@ -112,6 +120,7 @@ jobs:
   deploy:
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

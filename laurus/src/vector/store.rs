@@ -7,9 +7,10 @@
 //!
 //! # Concurrency Strategy
 //!
-//! - **Searcher cache** uses double-checked locking with `RwLockWriteGuard::downgrade()`
-//!   so that only searcher *creation* (on cache miss) holds an exclusive lock; the actual
-//!   search executes under a shared read lock, allowing concurrent queries.
+//! - **Searcher cache** holds the searcher in an `Arc`. A search takes it under a short
+//!   lock (building it under the write lock on a cache miss) and runs without the lock,
+//!   so searches proceed in parallel and a commit does not wait for the searches still
+//!   running on the searcher it replaces.
 //! - **Writer cache** is protected by a `tokio::sync::Mutex`. Embedding (potentially slow
 //!   network I/O) and pooling are performed *outside* the lock. The engine takes the lock
 //!   right before a put's WAL append and holds it until the put finished applying
@@ -86,8 +87,9 @@ pub struct VectorStore {
     index: Box<dyn VectorIndex>,
     /// Cached writer (created on-demand).
     writer_cache: Mutex<Option<Box<dyn VectorIndexWriter>>>,
-    /// Cached searcher (invalidated after commit/optimize).
-    searcher_cache: parking_lot::RwLock<Option<Box<dyn VectorIndexSearcher>>>,
+    /// Cached searcher (invalidated after commit/optimize), shared with the
+    /// searches running on it (see [`Self::acquire_searcher`]).
+    searcher_cache: parking_lot::RwLock<Option<Arc<dyn VectorIndexSearcher>>>,
     /// The collection-wide configuration this store was constructed with
     /// (Issue #948), retained so [`Self::add_field`] can build a properly
     /// parametrized [`VectorIndexTypeConfig`] (embedder, deletion policy)
@@ -436,12 +438,12 @@ impl VectorStore {
         self.writer_cache.try_lock().is_ok()
     }
 
-    /// Hold the cached searcher for reading, as a running search does, for
-    /// crate-internal tests.
+    /// Hold the searcher cache's read lock, as a search does while it takes
+    /// the cached searcher, for crate-internal tests.
     #[cfg(test)]
     pub(crate) fn read_searcher_cache_for_tests(
         &self,
-    ) -> parking_lot::RwLockReadGuard<'_, Option<Box<dyn VectorIndexSearcher>>> {
+    ) -> parking_lot::RwLockReadGuard<'_, Option<Arc<dyn VectorIndexSearcher>>> {
         self.searcher_cache.read()
     }
 
@@ -810,7 +812,7 @@ impl VectorStore {
         // writers (Issue #1807), so only the fields that failed retry.
         if let Err(e) = flush_result {
             drop(writer_guard);
-            *self.searcher_cache.write() = None;
+            self.drop_cached_searcher();
             return Err(e);
         }
         // Persist any pending logical deletions (Issue #624) so the deletion
@@ -873,7 +875,7 @@ impl VectorStore {
         // and a searcher fixes its segment set when it is built, so keeping
         // it would hide those changes from every search until the next
         // successful commit.
-        *self.searcher_cache.write() = None;
+        self.drop_cached_searcher();
         finished
     }
 
@@ -913,7 +915,7 @@ impl VectorStore {
         // failed flush may still have sealed segments.
         if let Err(e) = flush_result {
             drop(writer_guard);
-            *self.searcher_cache.write() = None;
+            self.drop_cached_searcher();
             return Err(e);
         }
         // Drop the cache on success — optimize() rewrites the index through
@@ -925,7 +927,7 @@ impl VectorStore {
         // Whatever the outcome (Issue #1435): the flush may have sealed new
         // segments, and an optimization that failed partway may already have
         // replaced some.
-        *self.searcher_cache.write() = None;
+        self.drop_cached_searcher();
         optimized
     }
 
@@ -935,33 +937,55 @@ impl VectorStore {
     /// new one. This is useful after external writes that bypass this store's
     /// commit path.
     pub fn refresh(&self) -> Result<()> {
-        *self.searcher_cache.write() = None;
+        self.drop_cached_searcher();
         Ok(())
     }
 
-    /// Acquire a read lock on the cached searcher, populating the cache on miss.
+    /// The cached searcher, built and cached first if the cache is empty.
     ///
-    /// Uses double-checked locking: first tries a shared read lock (fast path),
-    /// then falls back to an exclusive write lock to create the searcher and
-    /// atomically downgrades it to a read lock so concurrent searches are not
-    /// blocked while the actual query executes.
-    fn acquire_searcher_guard(
-        &self,
-    ) -> Result<parking_lot::RwLockReadGuard<'_, Option<Box<dyn VectorIndexSearcher>>>> {
-        // Fast path: cache hit under read lock.
-        {
-            let guard = self.searcher_cache.read();
-            if guard.is_some() {
-                return Ok(guard);
-            }
+    /// The cache's lock is held only to clone the searcher's `Arc`, or to
+    /// build and install one, and the caller searches without it (Issue
+    /// #1842). A search that held the read lock while it ran could
+    /// deadlock: a rayon worker waiting inside its segment fanout can steal
+    /// another search on the same thread, whose read lock then waits behind
+    /// a queued writer (`parking_lot`'s lock is task-fair), which waits for
+    /// the first search. Lucene's `SearcherManager` and Tantivy's `Searcher`
+    /// hand out a snapshot the same way.
+    ///
+    /// A searcher dropped from the cache while searches run on it stays
+    /// valid: its segment readers were loaded when it was built, before a
+    /// merge could delete their files (Issue #1678). Its deletions are not
+    /// fixed: a soft delete marks the deletion bitmap it shares with the
+    /// index, as it did while the cache held the searcher.
+    ///
+    /// The searcher is built under the write lock, so that one built before
+    /// a commit dropped the cache cannot be installed after it. Building it
+    /// must not use rayon: a worker could steal a search onto this thread,
+    /// whose read lock would then wait for the write lock this thread
+    /// holds.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if building the searcher fails.
+    fn acquire_searcher(&self) -> Result<Arc<dyn VectorIndexSearcher>> {
+        if let Some(searcher) = self.searcher_cache.read().as_ref() {
+            return Ok(Arc::clone(searcher));
         }
+        let mut cache = self.searcher_cache.write();
+        if let Some(searcher) = cache.as_ref() {
+            return Ok(Arc::clone(searcher));
+        }
+        let searcher: Arc<dyn VectorIndexSearcher> = Arc::from(self.index.searcher()?);
+        *cache = Some(Arc::clone(&searcher));
+        Ok(searcher)
+    }
 
-        // Slow path: populate under write lock, then downgrade.
-        let mut guard = self.searcher_cache.write();
-        if guard.is_none() {
-            *guard = Some(self.index.searcher()?);
-        }
-        Ok(parking_lot::RwLockWriteGuard::downgrade(guard))
+    /// Drop the cached searcher, so that the next search builds one over
+    /// the index's current state. The searches running on it keep it, and
+    /// the last of them drops it.
+    fn drop_cached_searcher(&self) {
+        let searcher = self.searcher_cache.write().take();
+        drop(searcher);
     }
 
     /// Warm the cached searcher so the first query does not pay its setup cost
@@ -985,13 +1009,18 @@ impl VectorStore {
     ///
     /// Returns an error if building the searcher (reader load) fails.
     pub fn warmup(&self) -> Result<()> {
-        let mut guard = self.searcher_cache.write();
-        if guard.is_none() {
-            *guard = Some(self.index.searcher()?);
+        // Under the write lock, as `acquire_searcher` builds. The cached
+        // searcher can be warmed in place only while no search holds it
+        // (`VectorIndexSearcher::warmup` takes `&mut self`); otherwise a new
+        // one is built, warmed and cached. It reads the same files, so the
+        // pages it faults in serve the old one too.
+        let mut cache = self.searcher_cache.write();
+        if let Some(searcher) = cache.as_mut().and_then(Arc::get_mut) {
+            return searcher.warmup();
         }
-        if let Some(searcher) = guard.as_mut() {
-            searcher.warmup()?;
-        }
+        let mut searcher = self.index.searcher()?;
+        searcher.warmup()?;
+        *cache = Some(Arc::from(searcher));
         Ok(())
     }
 
@@ -1000,8 +1029,7 @@ impl VectorStore {
         &self,
         request: &VectorIndexQuery,
     ) -> Result<crate::vector::search::searcher::VectorIndexQueryResults> {
-        let guard = self.acquire_searcher_guard()?;
-        guard.as_ref().unwrap().search(request)
+        self.acquire_searcher()?.search(request)
     }
 
     /// Execute a high-level vector search (compatible with Engine).
@@ -1280,8 +1308,9 @@ impl VectorStore {
             return Ok(VectorSearchResults::default());
         }
 
-        let searcher_guard = self.acquire_searcher_guard()?;
-        let searcher = searcher_guard.as_ref().unwrap();
+        let searcher = self.acquire_searcher()?;
+        #[cfg(test)]
+        test_hooks::run_in_search();
 
         // Resolve reader field names only when a Prefix selector is present
         // (Issue #676); Exact selectors and per-query fields need no lookup.
@@ -1538,8 +1567,7 @@ impl VectorStore {
     ///
     /// Returns an error if obtaining the searcher or executing the count fails.
     pub fn count(&self, request: VectorIndexQuery) -> Result<u64> {
-        let guard = self.acquire_searcher_guard()?;
-        guard.as_ref().unwrap().count(request)
+        self.acquire_searcher()?.count(request)
     }
 
     /// Get index statistics including per-field vector counts.
@@ -1674,9 +1702,12 @@ impl VectorStore {
     }
 
     /// Close the store.
+    ///
+    /// A search already running keeps its searcher until it returns; the
+    /// close does not wait for it.
     pub async fn close(&self) -> Result<()> {
         *self.writer_cache.lock().await = None;
-        *self.searcher_cache.write() = None;
+        self.drop_cached_searcher();
         self.index.close()
     }
 
@@ -1827,7 +1858,7 @@ impl VectorStore {
         // `optimize` (Issue #1435).
         if let Err(e) = flush_result {
             drop(writer_guard);
-            *self.searcher_cache.write() = None;
+            self.drop_cached_searcher();
             return Err(e);
         }
         *writer_guard = None;
@@ -1855,7 +1886,7 @@ impl VectorStore {
         }
 
         drop(writer_guard);
-        *self.searcher_cache.write() = None;
+        self.drop_cached_searcher();
         added
     }
 
@@ -1914,7 +1945,7 @@ impl VectorStore {
             *writer_guard = None;
         }
         drop(writer_guard);
-        *self.searcher_cache.write() = None;
+        self.drop_cached_searcher();
         Ok(())
     }
 
@@ -1997,7 +2028,7 @@ impl VectorStore {
         // `optimize` (Issue #1435).
         if let Err(e) = flush_result {
             drop(writer_guard);
-            *self.searcher_cache.write() = None;
+            self.drop_cached_searcher();
             return Err(e);
         }
         *writer_guard = None;
@@ -2033,7 +2064,7 @@ impl VectorStore {
         // segments, and a purge whose re-creation failed has already
         // unregistered the field, which a searcher built before it would
         // still search.
-        *self.searcher_cache.write() = None;
+        self.drop_cached_searcher();
         rebuilt
     }
 
@@ -2070,7 +2101,7 @@ impl VectorStore {
             name.to_string(),
             Self::sanitize_base_weight(new_option.base_weight()),
         );
-        *self.searcher_cache.write() = None;
+        self.drop_cached_searcher();
         Ok(())
     }
 }
@@ -2087,10 +2118,11 @@ impl VectorStore {
 /// dropping the mutation's future cannot interrupt it there.
 ///
 /// Dropping it releases the writer, then drops the cached searcher if a
-/// soft deletion marked it stale. Dropping the searcher waits for the
-/// searches running on it, so a put that soft-deletes its previous version
-/// waits for them after other puts and commits can take the writer, not
-/// before.
+/// soft deletion marked it stale. Dropping the searcher waits for whoever
+/// holds the searcher cache's lock, a search taking the searcher or
+/// building it, but not for the searches running on it (Issue #1842).
+/// Releasing the writer first keeps other puts and commits from waiting
+/// behind that, too.
 pub(crate) struct VectorWriteLock<'a> {
     store: &'a VectorStore,
     /// Whether deletes mark the index's deletion bitmap (Issue #624).
@@ -2174,11 +2206,37 @@ impl VectorWriteLock<'_> {
 
 impl Drop for VectorWriteLock<'_> {
     fn drop(&mut self) {
-        // Release the writer before waiting for the searches on the cached
-        // searcher (see the type's doc comment).
+        // Release the writer before waiting for the searcher cache's lock
+        // (see the type's doc comment).
         drop(self.writer.take());
         if self.searcher_stale {
-            *self.store.searcher_cache.write() = None;
+            self.store.drop_cached_searcher();
+        }
+    }
+}
+
+/// A point where a test can act in the middle of a search on the same
+/// thread (Issue #1842), as in the lexical store.
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::cell::RefCell;
+
+    type Hook = Box<dyn FnOnce()>;
+
+    thread_local! {
+        static IN_SEARCH: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    /// Run `hook` in the next search on this thread, once it has taken the
+    /// cached searcher and released the cache's lock, before it searches.
+    pub(crate) fn set_in_search(hook: impl FnOnce() + 'static) {
+        IN_SEARCH.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn run_in_search() {
+        let hook = IN_SEARCH.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
         }
     }
 }
@@ -3440,6 +3498,103 @@ mod tests {
             "the optimize waits for the search's build, then succeeds"
         );
         assert_eq!(search_ids(&store, "a").unwrap(), live);
+    }
+
+    /// Issue #1842: a search started on a thread that is already inside a
+    /// search of the store returns while a commit waits for the searcher
+    /// cache. A rayon worker starts one when, waiting inside a search's
+    /// segment fanout, it steals another search. A search that held the
+    /// cache's read lock while it ran made the nested search's read lock
+    /// wait behind the commit's write lock, which waited for the outer
+    /// search: a deadlock.
+    ///
+    /// The searches and the commit run on detached threads, so that a
+    /// deadlock fails the test at the timeout instead of hanging it.
+    #[test]
+    fn a_search_inside_a_search_returns_while_a_commit_waits_for_the_searcher_cache() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+        };
+        let config = VectorIndexConfig::builder()
+            .add_field("a", flat_option())
+            .unwrap()
+            .add_field("b", flat_option())
+            .unwrap()
+            .build()
+            .unwrap();
+        let storage: Arc<dyn Storage> =
+            Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let store = Arc::new(VectorStore::new(storage, config).unwrap());
+        runtime().block_on(async {
+            put_doc(&store, 1).await;
+            store.commit().await.unwrap();
+            put_doc(&store, 2).await;
+        });
+
+        let (searched, searches) = mpsc::channel();
+        let (committed, commits) = mpsc::channel();
+        {
+            let store = Arc::clone(&store);
+            std::thread::spawn(move || {
+                let nested = Rc::new(RefCell::new(None));
+                {
+                    let store = Arc::clone(&store);
+                    let nested = Rc::clone(&nested);
+                    test_hooks::set_in_search(move || {
+                        let commit = {
+                            let store = Arc::clone(&store);
+                            std::thread::spawn(move || {
+                                let _ = committed.send(runtime().block_on(store.commit()));
+                            })
+                        };
+                        // Until the commit has finished, or holds or waits
+                        // for the cache's write lock: `parking_lot` sets
+                        // its writer bit before it waits for the readers,
+                        // and refuses a read lock while it is set.
+                        let deadline = Instant::now() + Duration::from_secs(10);
+                        while !commit.is_finished()
+                            && store.searcher_cache.try_read().is_some()
+                            && Instant::now() < deadline
+                        {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        *nested.borrow_mut() = Some(search_ids(&store, "a"));
+                    });
+                }
+                let outer = search_ids(&store, "a");
+                let nested = nested.borrow_mut().take();
+                let _ = searched.send((outer, nested));
+            });
+        }
+
+        let Ok((outer, nested)) = searches.recv_timeout(Duration::from_secs(30)) else {
+            panic!(
+                "a search inside a search did not return while a commit waited for the \
+                 searcher cache"
+            );
+        };
+        assert_eq!(
+            outer.unwrap(),
+            [1],
+            "the outer search, built before the commit"
+        );
+        let nested = nested.expect("the hook in the search ran");
+        assert_eq!(
+            nested.unwrap(),
+            [1, 2],
+            "the nested search, after the commit"
+        );
+        commits
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the commit returned")
+            .unwrap();
     }
 
     /// Issue #1457 — a purge to a Flat or IVF option with a product
