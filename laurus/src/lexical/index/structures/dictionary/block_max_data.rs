@@ -4,12 +4,15 @@
 //! Block-Max-WAND, #403 PR-C). Lengths vary widely (proportional to
 //! `doc_frequency`), so this layer stores the data as:
 //!
-//! - a parallel `offsets: Vec<u32>` of length `term_count + 1`, where
+//! - `offsets`: `term_count + 1` little-endian `u32`s, where
 //!   `data[offsets[i]..offsets[i + 1]]` is the `BlockMax` byte stream
 //!   for the i-th term in the block
-//! - a flat `data: Vec<u8>` of all `BlockMax` entries concatenated
+//! - a flat `data` of all `BlockMax` entries concatenated
 //!   (12 bytes each: `u64 last_doc_id` little-endian followed by
 //!   `f32 max_factor` little-endian)
+//!
+//! Both are kept as their bytes, as they lie in the BlockSection, so that
+//! a block is read without copying them (Issue #550).
 //!
 //! Random access to ordinal `i` is `O(1)`: read `offsets[i..=i+1]`,
 //! slice `data`, decode 12 bytes per `BlockMax`.
@@ -33,31 +36,32 @@ pub(super) const BLOCK_MAX_BYTES: usize = 12;
 /// On disk layout (within the BlockSection of `.dict`):
 ///
 /// ```text
-/// [bm_offsets_len: u32]       (= term_count + 1)
-/// [bm_offsets:     u32 × bm_offsets_len]
+/// [bm_offsets:     u32 × (term_count + 1)]
 /// [bm_data_len:    u32]
 /// [bm_data:        u8 × bm_data_len]
 /// ```
-pub(super) struct BlockMaxData {
-    /// Byte offsets into `data`, length `term_count + 1`. The i-th
-    /// term's `BlockMax` byte slice is
-    /// `data[offsets[i] as usize..offsets[i + 1] as usize]`.
-    pub(super) offsets: Vec<u32>,
+///
+/// `B` holds the bytes: `Vec<u8>` when the block is encoded, and the bytes
+/// within the BlockSection when a block is read (Issue #550).
+pub(super) struct BlockMaxData<B = Vec<u8>> {
+    /// `term_count + 1` little-endian `u32` byte offsets into `data`. The
+    /// i-th term's `BlockMax` byte slice is `data[offsets[i]..offsets[i + 1]]`.
+    pub(super) offsets: B,
     /// Flat byte stream of all `BlockMax` entries concatenated.
-    pub(super) data: Vec<u8>,
+    pub(super) data: B,
 }
 
 impl BlockMaxData {
     /// Encode `per_term[i]` as the i-th term's `BlockMax` array. The
-    /// resulting `offsets` has length `per_term.len() + 1`.
+    /// resulting `offsets` holds `per_term.len() + 1` offsets.
     ///
     /// # Panics
     ///
     /// Panics if the total encoded size would exceed `u32::MAX` (4 GB
     /// per block, far beyond any realistic block).
     pub(super) fn encode(per_term: &[Vec<BlockMax>]) -> Self {
-        let mut offsets = Vec::with_capacity(per_term.len() + 1);
-        offsets.push(0u32);
+        let mut offsets = Vec::with_capacity((per_term.len() + 1) * 4);
+        offsets.extend_from_slice(&0u32.to_le_bytes());
 
         let total_block_max_count: usize = per_term.iter().map(|blocks| blocks.len()).sum();
         let mut data = Vec::with_capacity(total_block_max_count * BLOCK_MAX_BYTES);
@@ -71,10 +75,50 @@ impl BlockMaxData {
                 data.len() <= u32::MAX as usize,
                 "BlockMaxData: encoded size exceeds u32::MAX"
             );
-            offsets.push(data.len() as u32);
+            offsets.extend_from_slice(&(data.len() as u32).to_le_bytes());
         }
 
         BlockMaxData { offsets, data }
+    }
+}
+
+impl<B: AsRef<[u8]>> BlockMaxData<B> {
+    /// The i-th offset, `None` past the last one.
+    fn offset(&self, i: usize) -> Option<usize> {
+        let bytes = self.offsets.as_ref().get(4 * i..4 * i + 4)?;
+        Some(u32::from_le_bytes(bytes.try_into().expect("4-byte slice")) as usize)
+    }
+
+    /// Check that the offsets start at 0, never decrease, span whole
+    /// entries and end at the data's length, as the writer's do (Issue
+    /// #1220).
+    ///
+    /// Run once per block, when the dictionary is loaded. [`Self::get`]
+    /// checks the two offsets it reads itself, so that a block read without
+    /// this check still never reads out of bounds.
+    ///
+    /// # Errors
+    ///
+    /// [`LaurusError::Index`] when an offset breaks any of these.
+    pub(super) fn check(&self) -> Result<()> {
+        let mut previous = 0usize;
+        let mut whole_spans = self.offset(0) == Some(0);
+        for i in 1..=self.term_count() {
+            let Some(offset) = self.offset(i) else {
+                whole_spans = false;
+                break;
+            };
+            whole_spans &=
+                previous <= offset && (offset - previous).is_multiple_of(BLOCK_MAX_BYTES);
+            previous = offset;
+        }
+        if !whole_spans || previous != self.data.as_ref().len() {
+            return Err(LaurusError::index(
+                "BlockReader: BlockMaxData offsets are not ascending spans of whole entries \
+                 ending at the data length — segment is corrupted",
+            ));
+        }
+        Ok(())
     }
 
     /// Decode the `BlockMax` array for the i-th term in the block.
@@ -82,7 +126,8 @@ impl BlockMaxData {
     ///
     /// # Errors
     ///
-    /// [`LaurusError::Index`] when the entries' `last_doc_id`s are not
+    /// [`LaurusError::Index`] when the term's two offsets do not span whole
+    /// entries within the data, when the entries' `last_doc_id`s are not
     /// strictly ascending, or a `max_factor` is NaN or negative (Issue
     /// #1235). The writer emits one entry per 128-posting block in doc-id
     /// order, its factor the largest of the block's BM25 components and at
@@ -102,27 +147,30 @@ impl BlockMaxData {
             self.term_count()
         );
 
-        let start = self.offsets[inner_offset] as usize;
-        let end = self.offsets[inner_offset + 1] as usize;
-        debug_assert!(
-            (end - start).is_multiple_of(BLOCK_MAX_BYTES),
-            "BlockMaxData: byte range not a multiple of {BLOCK_MAX_BYTES}"
-        );
+        let data = self.data.as_ref();
+        let span = match (self.offset(inner_offset), self.offset(inner_offset + 1)) {
+            (Some(start), Some(end))
+                if start <= end
+                    && end <= data.len()
+                    && (end - start).is_multiple_of(BLOCK_MAX_BYTES) =>
+            {
+                &data[start..end]
+            }
+            _ => {
+                return Err(LaurusError::index(format!(
+                    "BlockMaxData: the offsets of term {inner_offset} do not span whole \
+                     entries within the data — segment is corrupted"
+                )));
+            }
+        };
 
-        let count = (end - start) / BLOCK_MAX_BYTES;
-        let mut result: Vec<BlockMax> = Vec::with_capacity(count);
-        for i in 0..count {
-            let off = start + i * BLOCK_MAX_BYTES;
-            let last_doc_id = u64::from_le_bytes(
-                self.data[off..off + 8]
-                    .try_into()
-                    .expect("8-byte slice for u64"),
-            );
-            let max_factor = f32::from_le_bytes(
-                self.data[off + 8..off + 12]
-                    .try_into()
-                    .expect("4-byte slice for f32"),
-            );
+        let mut result: Vec<BlockMax> = Vec::with_capacity(span.len() / BLOCK_MAX_BYTES);
+        let (entries, _) = span.as_chunks::<BLOCK_MAX_BYTES>();
+        for (i, entry) in entries.iter().enumerate() {
+            let last_doc_id =
+                u64::from_le_bytes(entry[0..8].try_into().expect("8-byte slice for u64"));
+            let max_factor =
+                f32::from_le_bytes(entry[8..12].try_into().expect("4-byte slice for f32"));
             if let Some(prev) = result.last()
                 && prev.last_doc_id >= last_doc_id
             {
@@ -146,20 +194,30 @@ impl BlockMaxData {
         Ok(result)
     }
 
-    /// Number of terms covered by this block_max data (= `offsets.len() - 1`).
+    /// Number of terms covered by this block_max data (one less than the
+    /// offsets).
     pub(super) fn term_count(&self) -> usize {
-        self.offsets.len().saturating_sub(1)
+        (self.offsets.as_ref().len() / 4).saturating_sub(1)
     }
 
     /// Total encoded data size in bytes.
     pub(super) fn data_len(&self) -> usize {
-        self.data.len()
+        self.data.as_ref().len()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The offsets of `data`, decoded.
+    fn offsets(data: &BlockMaxData) -> Vec<u32> {
+        let (offsets, _) = data.offsets.as_chunks::<4>();
+        offsets
+            .iter()
+            .map(|&bytes| u32::from_le_bytes(bytes))
+            .collect()
+    }
 
     fn bm(doc: u64, factor: f32) -> BlockMax {
         BlockMax {
@@ -173,7 +231,7 @@ mod tests {
         let data = BlockMaxData::encode(&[]);
         assert_eq!(data.term_count(), 0);
         assert_eq!(data.data_len(), 0);
-        assert_eq!(data.offsets, vec![0u32]);
+        assert_eq!(offsets(&data), vec![0u32]);
     }
 
     #[test]
@@ -183,7 +241,7 @@ mod tests {
         assert_eq!(data.term_count(), 5);
         assert_eq!(data.data_len(), 0);
         // offsets all zero
-        for &off in &data.offsets {
+        for off in offsets(&data) {
             assert_eq!(off, 0);
         }
         for i in 0..5 {
@@ -197,7 +255,7 @@ mod tests {
         let data = BlockMaxData::encode(&per_term);
         assert_eq!(data.term_count(), 1);
         assert_eq!(data.data_len(), 3 * BLOCK_MAX_BYTES);
-        assert_eq!(data.offsets, vec![0, 36]);
+        assert_eq!(offsets(&data), vec![0, 36]);
 
         let got = data.get(0).unwrap();
         assert_eq!(got.len(), 3);

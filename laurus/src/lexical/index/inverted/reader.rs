@@ -712,9 +712,11 @@ impl SegmentCore {
         let Some(dictionary) = self.loaded_term_dictionary()? else {
             return Ok(None);
         };
-        let filter = self
-            .id_filter
-            .get_or_init(|| Arc::new(SegmentIdFilter::from_dictionary(&dictionary)));
+        // Built before it is stored, so that an error is returned and the
+        // next call tries again. Two first calls may both build it; one is
+        // kept.
+        let built = Arc::new(SegmentIdFilter::from_dictionary(&dictionary)?);
+        let filter = self.id_filter.get_or_init(|| built);
         Ok(Some(Arc::clone(filter)))
     }
 
@@ -1576,8 +1578,9 @@ impl SegmentReader {
     /// Return this segment's term dictionary, loading it on demand.
     ///
     /// Exposes the dictionary so the segment merge (Issue #753) can enumerate
-    /// every `"field:term"` key (via [`BlockTermDictionary::iter`]) and re-read
-    /// each term's postings through [`Self::postings`] without re-tokenizing.
+    /// every `"field:term"` key, with a cursor over the dictionary's blocks
+    /// (Issue #550), and re-read each term's postings through the entry the
+    /// cursor decodes, without re-tokenizing.
     /// Returns `None` when the segment has no on-disk term dictionary. A
     /// dictionary already loaded is returned as is (Issue #1423).
     ///
@@ -1791,8 +1794,9 @@ impl SegmentReader {
     /// ascending order, and its entry in this segment's dictionary (Issue
     /// #1740). A segment without a dictionary has none.
     ///
-    /// Only the terms with the automaton's prefix are visited, and no term is
-    /// copied.
+    /// Only the terms with the automaton's prefix are visited, through a
+    /// cursor over the dictionary's blocks, and no term is copied. The entry
+    /// of a term is decoded only when the automaton matches it (Issue #550).
     fn for_each_matching_term(
         &self,
         field: &str,
@@ -1807,16 +1811,16 @@ impl SegmentReader {
         if let Some(prefix) = automaton.initial_seek_term() {
             start.push_str(&prefix);
         }
-        let mut index = dictionary.seek_index(&start);
-        while let Some((key, info)) = dictionary.entry_at(index) {
+        let mut cursor = dictionary.seek(&start)?;
+        while let Some(key) = cursor.key() {
             if !key.starts_with(&start) {
                 break;
             }
             let term = &key[term_at..];
             if automaton.matches(term) {
-                f(term, info, &dictionary)?;
+                f(term, &cursor.term_info()?, &dictionary)?;
             }
-            index += 1;
+            cursor.advance()?;
         }
         Ok(())
     }
@@ -4985,6 +4989,149 @@ mod tests {
             );
             assert_eq!(take_block_scans(), 1, "{id}");
         }
+    }
+
+    /// A word of 2 to 6 letters over "abcde", from an LCG: many words share
+    /// a prefix, or lie within an edit or two of each other.
+    fn lcg_word(state: &mut u64) -> String {
+        let mut next = || {
+            *state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (*state >> 33) as usize
+        };
+        let len = 2 + next() % 5;
+        (0..len)
+            .map(|_| (b'a' + (next() % 5) as u8) as char)
+            .collect()
+    }
+
+    /// Issue #550: multi-term expansion walks a segment's dictionary with a
+    /// cursor. Prefix, fuzzy and regexp expansion find what a brute-force
+    /// pass over every term of the field finds, under a short field name and
+    /// under one of 16 bytes or more, whose blocks the block index cannot
+    /// tell apart; the documents of the matches are those of their
+    /// postings; and no term is looked up.
+    #[test]
+    fn expansion_matches_a_brute_force_pass_over_every_term() {
+        use crate::lexical::index::LexicalIndex;
+        use crate::lexical::index::inverted::core::automaton::{
+            Automaton, LevenshteinAutomaton, PrefixAutomaton, RegexAutomaton,
+        };
+        use crate::lexical::index::inverted::{InvertedIndex, InvertedIndexConfig};
+        use crate::lexical::index::structures::dictionary::take_block_scans;
+        use crate::storage::memory::{MemoryStorage, MemoryStorageConfig};
+
+        const LONG: &str = "a_field_named_at_length";
+        let storage: Arc<dyn crate::storage::Storage> =
+            Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let index = InvertedIndex::create(storage, InvertedIndexConfig::default()).unwrap();
+        let mut writer = index.writer().unwrap();
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        for _ in 0..300 {
+            let mut words = |count: usize| {
+                (0..count)
+                    .map(|_| lcg_word(&mut state))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            let (body, long) = (words(6), words(6));
+            writer
+                .add_document(
+                    crate::Document::builder()
+                        .add_text("body", body)
+                        .add_text(LONG, long)
+                        .build(),
+                )
+                .unwrap();
+        }
+        writer.commit().unwrap();
+        let reader = index.reader().unwrap();
+        let inverted = reader
+            .as_any()
+            .downcast_ref::<InvertedIndexReader>()
+            .unwrap();
+        assert_eq!(inverted.segment_readers().len(), 1);
+        let segment = inverted.segment_readers()[0].read().unwrap();
+        let dictionary = segment.term_dictionary().unwrap().unwrap();
+
+        let mut automata: Vec<(String, Box<dyn Automaton>)> = Vec::new();
+        for prefix in ["", "a", "ab", "abc", "e", "eeeeee", "z"] {
+            automata.push((
+                format!("prefix {prefix:?}"),
+                Box::new(PrefixAutomaton::new(prefix)),
+            ));
+        }
+        for (pattern, edits, prefix_length) in [
+            ("abcd", 1, 0),
+            ("abcd", 2, 0),
+            ("cab", 1, 1),
+            ("ddde", 2, 2),
+        ] {
+            automata.push((
+                format!("fuzzy {pattern}~{edits}, prefix {prefix_length}"),
+                Box::new(LevenshteinAutomaton::new(
+                    pattern,
+                    edits,
+                    prefix_length,
+                    true,
+                )),
+            ));
+        }
+        for pattern in ["a.c.*", "[bd]+", ".*e", "ab(c|d)e?"] {
+            automata.push((
+                format!("regexp {pattern}"),
+                Box::new(RegexAutomaton::new(pattern).unwrap()),
+            ));
+        }
+
+        let mut matched = 0;
+        for field in ["body", LONG] {
+            let prefix = format!("{field}:");
+            let terms: Vec<(&str, u64)> = dictionary
+                .iter()
+                .filter_map(|(key, info)| {
+                    key.strip_prefix(&prefix)
+                        .map(|term| (term, info.doc_frequency))
+                })
+                .collect();
+            assert!(terms.len() > 3 * 128, "{field}: {} terms", terms.len());
+            for (label, automaton) in &automata {
+                let expected: Vec<(String, u64)> = terms
+                    .iter()
+                    .filter(|(term, _)| automaton.matches(term))
+                    .map(|(term, doc_frequency)| (term.to_string(), *doc_frequency))
+                    .collect();
+                let mut docs = RoaringTreemap::new();
+                for (term, _) in &expected {
+                    let mut postings = segment.postings(field, term).unwrap().unwrap();
+                    while postings.next().unwrap() {
+                        docs.insert(postings.doc_id());
+                    }
+                }
+                matched += expected.len();
+
+                take_block_scans();
+                assert_eq!(
+                    segment.matching_terms(field, automaton.as_ref()).unwrap(),
+                    expected,
+                    "{field}, {label}"
+                );
+                assert_eq!(
+                    segment
+                        .docs_of_matching_terms(field, automaton.as_ref())
+                        .unwrap(),
+                    docs,
+                    "{field}, {label}"
+                );
+                assert_eq!(
+                    take_block_scans(),
+                    0,
+                    "{field}, {label}: no term is looked up"
+                );
+            }
+        }
+        assert!(matched > 1_000, "the automata match terms: {matched}");
     }
 
     // ---- Committed `_id` filter, Issue #1420 -------------------------------

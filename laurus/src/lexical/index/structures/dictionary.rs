@@ -28,8 +28,11 @@ mod block_index;
 mod block_max_data;
 mod block_reader;
 mod builder;
+mod cursor;
 mod front_coding;
 mod term_info_block;
+
+pub(crate) use cursor::TermCursor;
 
 /// Magic number for the v1 BlockTermDictionary on-disk format ("LTDD"
 /// = Laurus Term Dictionary, block-tree). Issue #487.
@@ -180,7 +183,12 @@ impl TermInfo {
 /// last terms to the same starts, is checked against the blocks when the
 /// dictionary is loaded, and kept to write the dictionary again.
 ///
-/// `iter()` walks the in-memory terms below in ascending order.
+/// Enumeration (Issue #550): [`Self::seek`] gives a cursor at the first key
+/// at or above a target, found through the same block index, which walks the
+/// BlockSection's keys in ascending order and decodes a key's entry only when
+/// asked. The crate's walks over keys (multi-term expansion, merge, the `_id`
+/// filters, the term enumerator) go through it. `iter()` walks the in-memory
+/// terms below in ascending order.
 ///
 /// # Storage
 ///
@@ -265,38 +273,30 @@ impl BlockTermDictionary {
             .map(|(term, info)| (term.as_str(), info))
     }
 
-    /// Ordinal of the first term `>= target` (Issue #845).
+    /// A cursor at the first key at or above `target`, which walks the keys
+    /// in ascending order over the BlockSection (Issue #550).
     ///
-    /// A cursor entry point over the ascending `sorted_terms` array:
-    /// binary search returning the smallest index whose term is not
-    /// less than `target` (`sorted_terms.len()` when every term is
-    /// smaller). Together with [`Self::entry_at`] this lets callers
-    /// iterate a bounded range lazily instead of collecting.
-    ///
-    /// # Arguments
-    ///
-    /// * `target` - The full dictionary key (e.g. `"field:term"`).
-    ///
-    /// # Returns
-    ///
-    /// The ordinal of the first term `>= target`.
-    pub(crate) fn seek_index(&self, target: &str) -> usize {
-        self.sorted_terms
-            .partition_point(|term| term.as_str() < target)
-    }
-
-    /// Borrowed `(term, term_info)` at ordinal `idx` (Issue #845).
+    /// Finds the block through the block index, as [`Self::get`] does, and
+    /// decodes that block's keys up to the target. A key's entry is decoded
+    /// only when the cursor is asked for it.
     ///
     /// # Arguments
     ///
-    /// * `idx` - Ordinal into the ascending term order.
+    /// * `target` - The full dictionary key (e.g. `"field:term"`), or a
+    ///   prefix of the keys to walk.
     ///
-    /// # Returns
+    /// # Errors
     ///
-    /// `None` when `idx` is past the end of the dictionary.
-    pub(crate) fn entry_at(&self, idx: usize) -> Option<(&str, &TermInfo)> {
-        let term = self.sorted_terms.get(idx)?;
-        Some((term.as_str(), &self.term_infos[idx]))
+    /// [`LaurusError::Index`] when a block it reads is malformed. Every
+    /// block is decoded when the dictionary is built or loaded, so this
+    /// never happens to a dictionary.
+    pub(crate) fn seek(&self, target: &str) -> Result<TermCursor> {
+        TermCursor::seek(
+            Arc::clone(&self.block_section),
+            Arc::clone(&self.block_index),
+            self.total_term_count,
+            target.as_bytes(),
+        )
     }
 
     /// Collect borrowed `(term, term_info)` pairs whose term begins
@@ -875,8 +875,8 @@ fn populate_in_memory_layer(
             blocks.push((start, sorted_terms.len()));
         }
         // The writer emits each key once, in ascending order, within and
-        // across blocks. `seek_index`, `find_prefix` and `find_range`
-        // binary-search `sorted_terms`, the block index finds a term by its
+        // across blocks. `find_prefix` and `find_range` binary-search
+        // `sorted_terms`, the block index and the cursor find a term by its
         // order, and a repeated key would be found once while `iter` still
         // yielded both (Issue #1235).
         if let Some(prev) = sorted_terms.last()
@@ -1205,25 +1205,49 @@ mod tests {
         assert_eq!(collected, vec!["alpha", "bravo", "mike", "zulu"]);
     }
 
-    /// Issue #845: `seek_index` returns the first ordinal `>= target`
-    /// and `entry_at` reads it, including boundaries.
+    /// Issue #845, #550: a cursor seeks to the first key `>= target`,
+    /// including boundaries, and reads its ordinal and entry; past the last
+    /// key it stays there.
     #[test]
-    fn block_dict_seek_index_and_entry_at() {
+    fn a_cursor_seeks_to_the_first_key_at_or_above_a_target() {
         let mut builder = TermDictionaryBuilder::new();
-        for term in ["a:x", "a:y", "b:m", "b:n", "c:z"] {
-            builder.add_term(term.to_string(), create_test_term_info(1));
+        for (ordinal, term) in ["a:x", "a:y", "b:m", "b:n", "c:z"].into_iter().enumerate() {
+            builder.add_term(term.to_string(), create_test_term_info(ordinal as u64));
         }
         let dict = builder.build().unwrap();
+        let at = |target: &str| {
+            let cursor = dict.seek(target).unwrap();
+            (cursor.key().map(str::to_string), cursor.ordinal())
+        };
 
         // Exact hit, in-between miss, prefix boundary, past-the-end.
-        assert_eq!(dict.seek_index("a:x"), 0);
-        assert_eq!(dict.seek_index("a:xx"), 1, "between a:x and a:y");
-        assert_eq!(dict.seek_index("b:"), 2, "field-prefix start of b");
-        assert_eq!(dict.seek_index("d:"), 5, "past every term");
+        assert_eq!(at("a:x"), (Some("a:x".to_string()), 0));
+        assert_eq!(
+            at("a:xx"),
+            (Some("a:y".to_string()), 1),
+            "between a:x and a:y"
+        );
+        assert_eq!(
+            at("b:"),
+            (Some("b:m".to_string()), 2),
+            "field-prefix start of b"
+        );
+        assert_eq!(at("d:"), (None, 5), "past every term");
 
-        assert_eq!(dict.entry_at(2).map(|(t, _)| t), Some("b:m"));
-        assert_eq!(dict.entry_at(4).map(|(t, _)| t), Some("c:z"));
-        assert!(dict.entry_at(5).is_none(), "past-the-end yields None");
+        let mut cursor = dict.seek("b:n").unwrap();
+        assert_eq!(cursor.term_info().unwrap(), create_test_term_info(3));
+        cursor.advance().unwrap();
+        assert_eq!((cursor.key(), cursor.ordinal()), (Some("c:z"), 4));
+        assert_eq!(cursor.term_info().unwrap(), create_test_term_info(4));
+        for _ in 0..2 {
+            cursor.advance().unwrap();
+            assert_eq!(
+                (cursor.key(), cursor.ordinal()),
+                (None, 5),
+                "stays past the end"
+            );
+        }
+        assert!(cursor.term_info().is_err(), "no entry past the end");
     }
 
     #[test]
@@ -1703,7 +1727,7 @@ mod tests {
     }
 
     /// Issue #550: blocks whose last terms share their first 16 bytes, all
-    /// the block index compares, are told apart by scanning them in turn, and
+    /// the block index compares, are told apart by their first terms, and
     /// keys that zero bytes extend, which the index pads alike, are not
     /// confused.
     #[test]
@@ -1758,6 +1782,127 @@ mod tests {
                 assert_eq!(dict.get(&between), None, "{label}: {between:?}");
                 let scans = block_index::test_hooks::take_block_scans();
                 assert!(scans <= 1, "{label}: {between:?} scanned {scans} blocks");
+            }
+        }
+    }
+
+    // ---- Cursors (Issue #550) ----------------------------------------------
+
+    /// The term sets the cursor tests run over, each sorted: the term counts
+    /// around a block's 128 terms, keys under a field name of 16 bytes or
+    /// more, whose blocks the block index cannot tell apart, and keys sharing
+    /// 25 bytes next to keys that zero bytes extend.
+    fn cursor_term_sets() -> Vec<(String, Vec<String>)> {
+        let mut sets: Vec<(String, Vec<String>)> =
+            [0usize, 1, 127, 128, 129, 255, 256, 257, 10_000]
+                .into_iter()
+                .map(|count| {
+                    let terms = (0..count).map(|i| format!("body:t{:06}", i * 2)).collect();
+                    (format!("{count} terms"), terms)
+                })
+                .collect();
+        sets.push((
+            "a long field name".to_string(),
+            (0..2_000)
+                .map(|i| format!("content_japanese:t{:06}", i * 2))
+                .collect(),
+        ));
+        let long = "x".repeat(20);
+        let mut shared: Vec<String> = (0..400).map(|i| format!("body:{long}{i:04}")).collect();
+        shared.extend(
+            ["body:y", "body:y\0", "body:y\0\0", "body:y\0\0\u{1}"]
+                .into_iter()
+                .map(String::from),
+        );
+        shared.sort();
+        sets.push(("25 shared bytes".to_string(), shared));
+        sets
+    }
+
+    /// Keys to seek in a dictionary of `terms`: every term, a key just above
+    /// each (the term and a zero byte), the term without its last byte, and
+    /// keys before, between and after the fields.
+    fn seek_targets(terms: &[String]) -> Vec<String> {
+        let mut targets: Vec<String> = ["", "a", "body:", "body:t", "body:y\0\u{1}", "zzz"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        for term in terms {
+            targets.push(term.clone());
+            targets.push(format!("{term}\0"));
+            let mut shorter = term.clone();
+            shorter.pop();
+            targets.push(shorter);
+        }
+        targets
+    }
+
+    /// Issue #550: a cursor sought to any key is at the first term at or
+    /// above it, with that term's ordinal and entry, and walks on in order
+    /// across blocks, as a `BTreeMap` range over the builder's input does,
+    /// for a dictionary built in memory and one loaded from storage.
+    #[test]
+    fn a_cursor_walks_from_any_key_as_a_btree_map_range() {
+        /// Steps walked from each target: past a block boundary.
+        const STEPS: usize = 130;
+        for (label, terms) in cursor_term_sets() {
+            let expected: BTreeMap<&str, u64> = terms
+                .iter()
+                .enumerate()
+                .map(|(i, term)| (term.as_str(), i as u64))
+                .collect();
+            let (built, loaded) = built_and_loaded(&terms);
+            for (side, dict) in [("built", &built), ("loaded", &loaded)] {
+                for target in seek_targets(&terms) {
+                    let context = format!("{side}, {label}: seek {target:?}");
+                    let mut cursor = dict.seek(&target).unwrap();
+                    let mut range = expected.range::<str, _>((
+                        std::ops::Bound::Included(target.as_str()),
+                        std::ops::Bound::Unbounded,
+                    ));
+                    for step in 0..=STEPS {
+                        match range.next() {
+                            Some((&term, &ordinal)) => {
+                                assert_eq!(cursor.key(), Some(term), "{context}, step {step}");
+                                assert_eq!(cursor.ordinal(), ordinal, "{context}, step {step}");
+                                if step > 1 {
+                                    // Entries are checked next to the seek;
+                                    // the whole walk below checks the rest.
+                                    cursor.advance().unwrap();
+                                    continue;
+                                }
+                                let info = create_test_term_info(ordinal * 16);
+                                assert_eq!(cursor.term_info().unwrap(), info, "{context}");
+                                let frequencies = cursor.frequencies().unwrap();
+                                assert_eq!(
+                                    (frequencies.doc_frequency, frequencies.total_frequency),
+                                    (info.doc_frequency, info.total_frequency),
+                                    "{context}"
+                                );
+                            }
+                            None => {
+                                assert_eq!(cursor.key(), None, "{context}, step {step}");
+                                assert_eq!(cursor.ordinal(), terms.len() as u64, "{context}");
+                                break;
+                            }
+                        }
+                        cursor.advance().unwrap();
+                    }
+                }
+                // One walk over every term and its entry.
+                let mut cursor = dict.seek("").unwrap();
+                let mut walked = Vec::new();
+                while let Some(key) = cursor.key() {
+                    let info = create_test_term_info(walked.len() as u64 * 16);
+                    assert_eq!(
+                        cursor.term_info().unwrap(),
+                        info,
+                        "{side}, {label}: {key:?}"
+                    );
+                    walked.push(key.to_string());
+                    cursor.advance().unwrap();
+                }
+                assert_eq!(walked, terms, "{side}, {label}: the whole walk");
             }
         }
     }

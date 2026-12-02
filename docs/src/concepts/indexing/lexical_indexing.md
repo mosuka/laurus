@@ -161,10 +161,17 @@ on-disk compactness from in-memory query speed:
   that block's front-coded terms. `iter` / `find_prefix` /
   `find_range` operate on the sorted terms and their `TermInfo`s.
 
-The BlockSection bytes are kept for `get`'s scans. With the FST, which
-is checked against the blocks when the dictionary is loaded, they are
-also what [`BlockTermDictionary::write_to_storage`] writes again
-without re-encoding from scratch.
+Multi-term expansion (prefix, wildcard, fuzzy and regexp), merge, the
+`_id` filters and the term enumerator walk the terms with a cursor. It
+finds its block through the same block index as `get`, rebuilds the
+BlockSection's front-coded terms in place into one buffer, and decodes
+a `TermInfo` only for the terms it is asked about. Blocks are read from
+the BlockSection without being copied.
+
+The BlockSection bytes are kept for `get`'s scans and the cursors.
+With the FST, which is checked against the blocks when the dictionary
+is loaded, they are also what [`BlockTermDictionary::write_to_storage`]
+writes again without re-encoding from scratch.
 
 ```text
 [Header                ]  magic "LTDD" + version

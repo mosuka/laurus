@@ -9,12 +9,16 @@
 //! A lookup binary-searches the prefixes for the first block whose last
 //! term may be at or above the key, then scans that block's front-coded
 //! terms. Blocks whose last terms share their first 16 bytes with the key
-//! are told apart by scanning them in turn.
+//! are told apart by a binary search over their first terms
+//! ([`BlockIndex::place`]). A cursor seeks to the first term at or above a
+//! key through the same placement (`super::cursor`).
 //!
 //! The 16-byte prefixes keep the order of the terms: for terms `a < b`,
 //! `prefix16(a) <= prefix16(b)`. A term shorter than 16 bytes is padded with
 //! zero bytes, as a term ending in zero bytes is, and the two are told apart
 //! by the scan like any other equal prefixes.
+
+use std::ops::Range;
 
 use crate::error::{LaurusError, Result};
 
@@ -118,58 +122,79 @@ impl BlockIndex {
         }
     }
 
-    /// The ordinal of `key` among the terms of `blocks`, the BlockSection the
-    /// index was built over, or `None` when it is not a term.
+    /// The ordinal of block `block`'s first term.
+    pub(super) fn first_ordinal(&self, block: usize) -> u64 {
+        u64::from(self.first_ordinals[block])
+    }
+
+    /// Where `key` falls among the blocks of `blocks`, the BlockSection the
+    /// index was built over.
     ///
-    /// Scans one block. The blocks whose last terms share their first 16
-    /// bytes with `key` form a run, which the prefixes cannot tell apart:
-    /// every key of a field whose name takes 16 bytes or more falls in one.
-    /// Among the run and the block after it, the block that may hold `key`
-    /// is the last one whose first term is at most `key`, found by a binary
-    /// search over the first terms, which a block stores whole.
+    /// The blocks whose last terms share their first 16 bytes with `key`
+    /// form a run, which the prefixes cannot tell apart: every key of a
+    /// field whose name takes 16 bytes or more falls in one. Among the run
+    /// and the block after it, the block that may hold `key` is the last
+    /// one whose first term is at most `key`, found by a binary search over
+    /// the first terms, which a block stores whole.
     ///
     /// # Errors
     ///
     /// [`LaurusError::Index`] when a block it reads is malformed. Every block
     /// is decoded when a dictionary is built or loaded, so a dictionary never
     /// meets one.
-    pub(super) fn ordinal_of(&self, blocks: &[u8], key: &[u8]) -> Result<Option<u64>> {
+    pub(super) fn place(&self, blocks: &[u8], key: &[u8]) -> Result<Place> {
         let key_prefix = prefix16(key);
         // Blocks before `first` end below `key` within their first 16 bytes;
         // blocks from `past_run` on end above it there, so the first of them
         // is the last that may hold `key`.
         let first = self.last_term_prefixes.partition_point(|&p| p < key_prefix);
+        if first == self.len() {
+            return Ok(Place::Before(first));
+        }
         let past_run =
             first + self.last_term_prefixes[first..].partition_point(|&p| p == key_prefix);
         let candidates_end = (past_run + 1).min(self.len());
-        if first >= candidates_end {
-            return Ok(None);
+        if candidates_end - first == 1 {
+            return Ok(Place::In(first));
         }
-        let block = if candidates_end - first == 1 {
-            first
+        // The first candidate whose first term is above `key`.
+        let (mut low, mut high) = (first, candidates_end);
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if first_term(blocks, self.start(middle))? <= key {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        Ok(if low == first {
+            // Below the first term of the first block that may hold it, and
+            // above the last term of every block before.
+            Place::Before(first)
         } else {
-            // The first candidate whose first term is above `key`.
-            let (mut low, mut high) = (first, candidates_end);
-            while low < high {
-                let middle = low + (high - low) / 2;
-                if first_term(blocks, self.start(middle))? <= key {
-                    low = middle + 1;
-                } else {
-                    high = middle;
-                }
-            }
-            if low == first {
-                // Below the first term of the first block that may hold it,
-                // and above the last term of every block before.
-                return Ok(None);
-            }
-            low - 1
+            Place::In(low - 1)
+        })
+    }
+
+    /// The ordinal of `key` among the terms of `blocks`, the BlockSection the
+    /// index was built over, or `None` when it is not a term.
+    ///
+    /// Scans one block: the one [`Self::place`] finds.
+    ///
+    /// # Errors
+    ///
+    /// [`LaurusError::Index`] when a block it reads is malformed, which a
+    /// dictionary never meets (see [`Self::place`]).
+    pub(super) fn ordinal_of(&self, blocks: &[u8], key: &[u8]) -> Result<Option<u64>> {
+        let block = match self.place(blocks, key)? {
+            Place::In(block) => block,
+            Place::Before(_) => return Ok(None),
         };
         let (term_count, front_coded) = block_terms(blocks, self.start(block))?;
         #[cfg(test)]
         test_hooks::record_block_scan();
-        Ok(match scan(front_coded, term_count, key)? {
-            Scan::Found(inner) => Some(u64::from(self.first_ordinals[block]) + inner as u64),
+        Ok(match scan(&blocks[front_coded], term_count, key)? {
+            Scan::Found(inner) => Some(self.first_ordinal(block) + inner as u64),
             // Every term of the block is below `key`, and every term of the
             // next block above it.
             Scan::Absent | Scan::Beyond => None,
@@ -177,10 +202,23 @@ impl BlockIndex {
     }
 }
 
+/// Where a key falls among a dictionary's blocks, as [`BlockIndex::place`]
+/// finds it.
+#[derive(Debug, PartialEq)]
+pub(super) enum Place {
+    /// The key sorts above every term of the blocks before this one, and
+    /// below every term of the blocks after it: only this block may hold it.
+    In(usize),
+    /// The key sorts below this block's first term, and above every term of
+    /// the blocks before it. The block count when it sorts above every term.
+    Before(usize),
+}
+
 /// The first term of the block starting at `start` within `blocks`, which
 /// the front coding stores whole.
 fn first_term(blocks: &[u8], start: usize) -> Result<&[u8]> {
     let (_, front_coded) = block_terms(blocks, start)?;
+    let front_coded = &blocks[front_coded];
     let mut cursor = 0usize;
     let len = read_varint(front_coded, &mut cursor)?;
     if len > front_coded.len().saturating_sub(cursor) as u64 {
@@ -189,20 +227,34 @@ fn first_term(blocks: &[u8], start: usize) -> Result<&[u8]> {
     Ok(&front_coded[cursor..cursor + len as usize])
 }
 
-/// The term count and the front-coded terms of the block starting at
-/// `start` within `blocks`, without decoding the rest of the block.
-fn block_terms(blocks: &[u8], start: usize) -> Result<(usize, &[u8])> {
+/// The term count of the block starting at `start` within `blocks`, and
+/// where its front-coded terms lie within `blocks`, without decoding the rest
+/// of the block.
+pub(super) fn block_terms(blocks: &[u8], start: usize) -> Result<(usize, Range<usize>)> {
     let mut cursor = start;
     let term_count = read_varint(blocks, &mut cursor)? as usize;
     let front_coded_len = read_varint(blocks, &mut cursor)?;
     if front_coded_len > blocks.len().saturating_sub(cursor) as u64 {
         return Err(malformed());
     }
-    let front_coded = &blocks[cursor..cursor + front_coded_len as usize];
-    Ok((term_count, front_coded))
+    Ok((term_count, cursor..cursor + front_coded_len as usize))
 }
 
-fn malformed() -> LaurusError {
+/// The length that starts at `cursor` within `bytes`, read as the varint it
+/// is. A length below 128 takes one byte, as nearly every length of a
+/// block's front coding does.
+#[inline(always)]
+pub(super) fn read_length(bytes: &[u8], cursor: &mut usize) -> Result<usize> {
+    match bytes.get(*cursor) {
+        Some(&byte) if byte < 0x80 => {
+            *cursor += 1;
+            Ok(byte as usize)
+        }
+        _ => read_varint(bytes, cursor).map(|value| value as usize),
+    }
+}
+
+pub(super) fn malformed() -> LaurusError {
     LaurusError::index("term dictionary: a block's front-coded terms are malformed")
 }
 
@@ -222,18 +274,7 @@ fn malformed() -> LaurusError {
 /// It does not rely on `shared` being the longest prefix the two terms
 /// share, which the writer records but no reader checks.
 fn scan(front_coded: &[u8], term_count: usize, key: &[u8]) -> Result<Scan> {
-    // A length below 128 takes one byte, as nearly every length here does.
-    #[inline(always)]
-    fn length(bytes: &[u8], cursor: &mut usize) -> Result<usize> {
-        match bytes.get(*cursor) {
-            Some(&byte) if byte < 0x80 => {
-                *cursor += 1;
-                Ok(byte as usize)
-            }
-            _ => read_varint(bytes, cursor).map(|value| value as usize),
-        }
-    }
-
+    let length = read_length;
     let mut cursor = 0usize;
     let mut matched = 0usize;
     let mut previous_len = 0usize;

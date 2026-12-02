@@ -196,26 +196,31 @@ impl TermsEnum for Box<dyn TermsEnum> {
 
 use std::sync::Arc;
 
-use crate::lexical::index::structures::dictionary::BlockTermDictionary;
+use crate::error::LaurusError;
+use crate::lexical::index::structures::dictionary::{BlockTermDictionary, TermCursor};
 
 /// Lazy iterator over one field's terms in a term dictionary
 /// (Issue #845).
 ///
-/// Terms are stored under `"field:term"` keys in the dictionary's
-/// ascending `sorted_terms` array, so one field occupies a contiguous
-/// range. Construction is a single binary search to the range start —
-/// **no dictionary walk and no term cloning** (the previous
-/// implementation copied every matching term into a `Vec` per
-/// `iterator()` call, after walking the whole cross-field dictionary).
-/// `next()` yields entries while keys keep the field prefix, cloning
-/// only each **yielded** term's text.
+/// Terms are stored under `"field:term"` keys in ascending order, so one
+/// field occupies a contiguous range. Construction seeks a cursor over the
+/// dictionary's blocks to the range start (Issue #550) — **no dictionary
+/// walk and no term cloning** (the previous implementation copied every
+/// matching term into a `Vec` per `iterator()` call, after walking the
+/// whole cross-field dictionary). `next()` yields entries while keys keep
+/// the field prefix, cloning only each **yielded** term's text and
+/// decoding only its frequencies.
 pub struct InvertedIndexTermsEnum {
     /// The shared dictionary backing this cursor.
     dict: Arc<BlockTermDictionary>,
     /// `"{field}:"` — bounds the cursor to the field's contiguous range.
     prefix: String,
-    /// Ordinal of the next entry [`TermsEnum::next`] will yield.
-    position: usize,
+    /// At the entry [`TermsEnum::next`] will yield; `None` when seeking it
+    /// failed.
+    cursor: Option<TermCursor>,
+    /// Why seeking the field's first entry failed, returned by the next
+    /// call.
+    error: Option<LaurusError>,
     /// Current term stats (cached)
     current: Option<TermStats>,
 }
@@ -223,79 +228,94 @@ pub struct InvertedIndexTermsEnum {
 impl InvertedIndexTermsEnum {
     /// Create a new lazy terms enum for a field.
     ///
+    /// Seeking the field's first entry cannot fail on a dictionary, whose
+    /// blocks are decoded when it is built or loaded. Should it fail, the
+    /// first [`TermsEnum::next`] returns the error.
+    ///
     /// # Arguments
     ///
     /// * `field` - The field whose terms to enumerate.
     /// * `dict` - The segment's term dictionary (refcount-shared).
     pub fn new(field: &str, dict: &Arc<BlockTermDictionary>) -> Self {
         let prefix = format!("{}:", field);
-        let position = dict.seek_index(&prefix);
+        let (cursor, error) = match dict.seek(&prefix) {
+            Ok(cursor) => (Some(cursor), None),
+            Err(error) => (None, Some(error)),
+        };
         InvertedIndexTermsEnum {
             dict: Arc::clone(dict),
             prefix,
-            position,
+            cursor,
+            error,
             current: None,
         }
     }
 
-    /// Stats for the entry at `idx`, or `None` when `idx` is past the
+    /// Stats for the entry `cursor` is at, or `None` when it is past the
     /// dictionary end or the entry no longer belongs to this field.
-    fn stats_at(&self, idx: usize) -> Option<TermStats> {
-        let (key, info) = self.dict.entry_at(idx)?;
-        let term = key.strip_prefix(&self.prefix)?;
-        Some(TermStats {
+    fn stats_at(&self, cursor: &TermCursor) -> Result<Option<TermStats>> {
+        let Some(term) = cursor.key().and_then(|key| key.strip_prefix(&self.prefix)) else {
+            return Ok(None);
+        };
+        let frequencies = cursor.frequencies()?;
+        Ok(Some(TermStats {
             term: term.to_string(),
-            doc_freq: info.doc_frequency,
-            total_term_freq: info.total_frequency,
-        })
+            doc_freq: frequencies.doc_frequency,
+            total_term_freq: frequencies.total_frequency,
+        }))
+    }
+
+    /// Position the enum at `cursor`'s entry, which the next
+    /// [`TermsEnum::next`] yields, and cache its stats as the current term.
+    fn position_at(&mut self, cursor: TermCursor) -> Result<()> {
+        self.current = self.stats_at(&cursor)?;
+        self.cursor = Some(cursor);
+        self.error = None;
+        Ok(())
     }
 }
 
 impl TermsEnum for InvertedIndexTermsEnum {
     fn next(&mut self) -> Result<Option<TermStats>> {
-        match self.stats_at(self.position) {
-            Some(stats) => {
-                self.current = Some(stats.clone());
-                self.position += 1;
-                Ok(Some(stats))
-            }
-            None => {
-                self.current = None;
-                Ok(None)
-            }
+        if let Some(error) = self.error.take() {
+            return Err(error);
         }
+        let stats = match &self.cursor {
+            Some(cursor) => self.stats_at(cursor)?,
+            None => None,
+        };
+        if stats.is_some()
+            && let Some(cursor) = &mut self.cursor
+        {
+            cursor.advance()?;
+        }
+        self.current = stats.clone();
+        Ok(stats)
     }
 
     fn seek(&mut self, target: &str) -> Result<bool> {
-        // Binary search within the field's keyspace; positions at the
-        // target or the next greater term (the following `next()` call
-        // yields the entry `current` now points at, as before).
+        // Positions at the target or the next greater term (the following
+        // `next()` call yields the entry `current` now points at, as
+        // before).
         let full_key = format!("{}{}", self.prefix, target);
-        self.position = self.dict.seek_index(&full_key);
-        match self.stats_at(self.position) {
-            Some(stats) => {
-                let exact = stats.term == target;
-                self.current = Some(stats);
-                Ok(exact)
-            }
-            None => {
-                self.current = None;
-                Ok(false)
-            }
-        }
+        self.position_at(self.dict.seek(&full_key)?)?;
+        Ok(self
+            .current
+            .as_ref()
+            .is_some_and(|stats| stats.term == target))
     }
 
     fn seek_exact(&mut self, term: &str) -> Result<bool> {
-        // Point probe via the dictionary's block index (Issue #550); only
-        // an exact hit repositions the cursor (matching the previous
-        // implementation, which left the position unchanged on a miss).
+        // A cursor sought to the term (Issue #550); only an exact hit
+        // repositions the enum (matching the previous implementation, which
+        // left the position unchanged on a miss).
         let full_key = format!("{}{}", self.prefix, term);
-        if self.dict.get(&full_key).is_none() {
+        let cursor = self.dict.seek(&full_key)?;
+        if cursor.key() != Some(full_key.as_str()) {
             self.current = None;
             return Ok(false);
         }
-        self.position = self.dict.seek_index(&full_key);
-        self.current = self.stats_at(self.position);
+        self.position_at(cursor)?;
         Ok(true)
     }
 
@@ -316,36 +336,24 @@ pub struct InvertedIndexTerms {
 
 impl InvertedIndexTerms {
     /// Create a new Terms instance for a field.
+    ///
+    /// The statistics are `None` should walking the field's terms fail,
+    /// which a dictionary's cursor never does (its blocks are decoded when
+    /// it is built or loaded).
     pub fn new(field: &str, dict: Arc<BlockTermDictionary>) -> Self {
-        let field_prefix = format!("{}:", field);
-
-        // Calculate statistics over the field's contiguous sorted range
-        // only (Issue #845): binary-search to the range start and stop
-        // at the first key without the prefix, instead of walking the
-        // whole cross-field dictionary.
-        let mut size = 0u64;
-        let mut sum_doc_freq = 0u64;
-        let mut sum_total_term_freq = 0u64;
-
-        let mut idx = dict.seek_index(&field_prefix);
-        while let Some((key, info)) = dict.entry_at(idx) {
-            if !key.starts_with(&field_prefix) {
-                break;
+        let (size, sum_doc_freq, sum_total_term_freq) = match field_statistics(field, &dict) {
+            Ok((size, sum_doc_freq, sum_total_term_freq)) => {
+                (Some(size), Some(sum_doc_freq), Some(sum_total_term_freq))
             }
-            size += 1;
-            // Saturating: on-disk statistics a corrupt segment can push
-            // past u64 (Issue #1224).
-            sum_doc_freq = sum_doc_freq.saturating_add(info.doc_frequency);
-            sum_total_term_freq = sum_total_term_freq.saturating_add(info.total_frequency);
-            idx += 1;
-        }
+            Err(_) => (None, None, None),
+        };
 
         InvertedIndexTerms {
             field: field.to_string(),
             dict,
-            size: Some(size),
-            sum_doc_freq: Some(sum_doc_freq),
-            sum_total_term_freq: Some(sum_total_term_freq),
+            size,
+            sum_doc_freq,
+            sum_total_term_freq,
         }
     }
 }
@@ -369,6 +377,33 @@ impl Terms for InvertedIndexTerms {
     fn sum_total_term_freq(&self) -> Option<u64> {
         self.sum_total_term_freq
     }
+}
+
+/// The number of `field`'s terms in `dict` and the sums of their document
+/// and total frequencies.
+///
+/// Walks the field's contiguous range only (Issue #845), with a cursor over
+/// the dictionary's blocks that decodes each term's frequencies alone (Issue
+/// #550), instead of the whole cross-field dictionary.
+fn field_statistics(field: &str, dict: &BlockTermDictionary) -> Result<(u64, u64, u64)> {
+    let field_prefix = format!("{}:", field);
+    let mut size = 0u64;
+    let mut sum_doc_freq = 0u64;
+    let mut sum_total_term_freq = 0u64;
+    let mut cursor = dict.seek(&field_prefix)?;
+    while let Some(key) = cursor.key() {
+        if !key.starts_with(&field_prefix) {
+            break;
+        }
+        let frequencies = cursor.frequencies()?;
+        size += 1;
+        // Saturating: on-disk statistics a corrupt segment can push
+        // past u64 (Issue #1224).
+        sum_doc_freq = sum_doc_freq.saturating_add(frequencies.doc_frequency);
+        sum_total_term_freq = sum_total_term_freq.saturating_add(frequencies.total_frequency);
+        cursor.advance()?;
+    }
+    Ok((size, sum_doc_freq, sum_total_term_freq))
 }
 
 // ============================================================================
@@ -641,6 +676,73 @@ mod tests {
         assert!(terms_enum.seek_exact("python").unwrap());
         assert_eq!(terms_enum.current().unwrap().term, "python");
         assert!(!terms_enum.seek_exact("nope").unwrap());
+    }
+
+    /// Issue #550: the enum walks a cursor over the dictionary's blocks.
+    /// Over a field spanning several blocks between two other fields,
+    /// `next`, `seek` and `seek_exact` agree with a `BTreeMap` of the
+    /// field's terms, a `seek_exact` miss leaves the position where it was,
+    /// and the statistics sum the field's terms alone.
+    #[test]
+    fn lazy_enum_walks_a_field_across_blocks() {
+        use std::collections::BTreeMap;
+
+        let mut builder = TermDictionaryBuilder::new();
+        let mut expected: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+        for i in 0..500u64 {
+            let (df, ttf) = (i + 1, 2 * i + 1);
+            builder.add_term(format!("a:t{i:04}"), TermInfo::new(0, 0, 1, 1));
+            builder.add_term(format!("body:t{:04}", i * 2), TermInfo::new(0, 0, df, ttf));
+            builder.add_term(format!("c:t{i:04}"), TermInfo::new(0, 0, 1, 1));
+            expected.insert(format!("t{:04}", i * 2), (df, ttf));
+        }
+        let dict = Arc::new(builder.build().unwrap());
+        assert!(dict.block_count() > 4, "{} blocks", dict.block_count());
+
+        let mut terms_enum = InvertedIndexTermsEnum::new("body", &dict);
+        let mut drained = Vec::new();
+        while let Some(stats) = terms_enum.next().unwrap() {
+            drained.push((stats.term, stats.doc_freq, stats.total_term_freq));
+        }
+        let all: Vec<(String, u64, u64)> = expected
+            .iter()
+            .map(|(term, &(df, ttf))| (term.clone(), df, ttf))
+            .collect();
+        assert_eq!(drained, all);
+        assert!(terms_enum.next().unwrap().is_none(), "stays at the end");
+
+        for i in (0..1_000).step_by(37) {
+            let target = format!("t{i:04}");
+            let mut terms_enum = InvertedIndexTermsEnum::new("body", &dict);
+            assert_eq!(terms_enum.seek(&target).unwrap(), i % 2 == 0, "{target}");
+            let mut rest = expected.range(target.clone()..);
+            for _ in 0..130 {
+                match rest.next() {
+                    Some((term, _)) => {
+                        assert_eq!(&terms_enum.next().unwrap().unwrap().term, term, "{target}");
+                    }
+                    None => {
+                        assert!(terms_enum.next().unwrap().is_none(), "{target}");
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut terms_enum = InvertedIndexTermsEnum::new("body", &dict);
+        assert!(terms_enum.seek_exact("t0500").unwrap());
+        assert!(!terms_enum.seek_exact("t0501").unwrap());
+        assert!(terms_enum.current().is_none());
+        assert_eq!(terms_enum.next().unwrap().unwrap().term, "t0500");
+        assert_eq!(terms_enum.next().unwrap().unwrap().term, "t0502");
+
+        let terms = InvertedIndexTerms::new("body", dict);
+        assert_eq!(terms.size(), Some(500));
+        assert_eq!(terms.sum_doc_freq(), Some((1..=500).sum()));
+        assert_eq!(
+            terms.sum_total_term_freq(),
+            Some((0..500).map(|i| 2 * i + 1).sum())
+        );
     }
 
     /// Merged view: distinct terms in sorted order with df/ttf summed
