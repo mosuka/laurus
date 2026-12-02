@@ -156,8 +156,15 @@ writer が作るものと完全に一致しなければなりません。デコ�
   `find_prefix` / `find_range` はソート済みのタームと `TermInfo` を
   参照する
 
-BlockSection bytes は `get` の走査のために保持しています。load 時に
-ブロックと照合する FST とあわせて、
+多語の展開（prefix・wildcard・fuzzy・regexp）、merge、`_id` の
+フィルター、ターム列挙は、カーソルでタームを順にたどります。カーソルは
+`get` と同じ block index で目的のブロックを見つけ、BlockSection の
+front-coded タームをその場で 1 つのバッファーに復元し、`TermInfo` は
+求められたタームの分だけ復号します。ブロックは BlockSection から
+コピーせずに読みます。
+
+BlockSection bytes は `get` の走査とカーソルのために保持しています。
+load 時にブロックと照合する FST とあわせて、
 [`BlockTermDictionary::write_to_storage`] が再エンコードせずに書き
 直す対象でもあります。
 

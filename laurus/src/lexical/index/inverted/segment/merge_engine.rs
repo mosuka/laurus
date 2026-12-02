@@ -1049,9 +1049,15 @@ impl MergeEngine {
         // building them would be pure waste.
         let mut field_terms: AHashMap<u64, AHashMap<String, Vec<AnalyzedTerm>>> = AHashMap::new();
         if let Some(dict) = reader.term_dictionary()? {
-            for (term_key, _info) in dict.iter() {
+            // A cursor over the dictionary's blocks. Each term's postings are
+            // read through the entry it decodes, so that the term is not
+            // looked up a second time (Issue #550).
+            let mut cursor = dict.seek("")?;
+            while let Some(term_key) = cursor.key() {
                 let (field, term) = split_term_key(&reader.segment_info().segment_id, term_key)?;
-                if let Some(mut iter) = reader.postings(field, term)? {
+                if let Some(mut iter) =
+                    reader.postings_with_term_info(field, term, cursor.term_info()?)?
+                {
                     while iter.next()? {
                         // No deletion check here: `SegmentReader::postings`
                         // already excludes deleted documents on both of its
@@ -1103,6 +1109,7 @@ impl MergeEngine {
                         }
                     }
                 }
+                cursor.advance()?;
             }
         }
 
@@ -1272,12 +1279,15 @@ impl MergeEngine {
         // analyzer/indexed setting and are stale under the new one.
         let mut field_terms: AHashMap<u64, AHashMap<String, Vec<AnalyzedTerm>>> = AHashMap::new();
         if let Some(dict) = reader.term_dictionary()? {
-            for (term_key, _info) in dict.iter() {
+            // As in `replay_segment_into_writer`, a cursor and each term's
+            // entry it decodes (Issue #550).
+            let mut cursor = dict.seek("")?;
+            while let Some(term_key) = cursor.key() {
                 let (field, term) = split_term_key(&reader.segment_info().segment_id, term_key)?;
-                if field == target_field {
-                    continue;
-                }
-                if let Some(mut iter) = reader.postings(field, term)? {
+                if field != target_field
+                    && let Some(mut iter) =
+                        reader.postings_with_term_info(field, term, cursor.term_info()?)?
+                {
                     while iter.next()? {
                         // See `reconstruct_segment`'s identical comment:
                         // `postings` already excludes deleted documents.
@@ -1311,6 +1321,7 @@ impl MergeEngine {
                         }
                     }
                 }
+                cursor.advance()?;
             }
         }
 
@@ -3034,6 +3045,71 @@ mod tests {
                 )
                 .map(|_| ()),
         );
+    }
+
+    /// Issue #550: the replay and the field-override reconstruction walk a
+    /// segment's dictionary with a cursor and read each term's postings
+    /// through the entry the cursor decodes, so that no term is looked up in
+    /// the dictionary a second time.
+    #[test]
+    fn a_merge_looks_no_term_up_in_the_dictionary() {
+        use crate::lexical::index::structures::dictionary::take_block_scans;
+
+        let storage: Arc<dyn Storage> =
+            Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let mut writer = InvertedIndexWriter::new(
+            storage.clone(),
+            InvertedIndexWriterConfig {
+                use_compound: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let doc_ids: Vec<u64> = (0..300)
+            .map(|i| {
+                writer
+                    .add_document(text_int_doc(&format!("t{i:04}"), i))
+                    .unwrap()
+            })
+            .collect();
+        writer.flush_buffered_to_segment("seg").unwrap();
+        let info = segment_info("seg", 300, doc_ids[0], doc_ids[299], 0);
+        let reader = SegmentReader::open(info, storage.clone()).unwrap();
+        let terms = reader.term_dictionary().unwrap().unwrap().len();
+        assert!(
+            terms > 2 * 128,
+            "the dictionary spans blocks: {terms} terms"
+        );
+        let engine = MergeEngine::new(MergeConfig::default(), storage.clone());
+        let mut out_writer =
+            InvertedIndexWriter::new(storage.clone(), InvertedIndexWriterConfig::default())
+                .unwrap();
+
+        take_block_scans();
+        engine
+            .replay_segment_into_writer(
+                &reader,
+                &RoaringTreemap::new(),
+                None,
+                &mut RoaringTreemap::new(),
+                &mut out_writer,
+            )
+            .unwrap();
+        assert_eq!(take_block_scans(), 0, "the replay looks no term up");
+        let rebuilt = engine
+            .reconstruct_segment_with_field_override(
+                &reader,
+                &RoaringTreemap::new(),
+                &mut HashMap::new(),
+                &mut HashMap::new(),
+                "num",
+                None,
+                0,
+                TargetValue::Discard,
+            )
+            .unwrap();
+        assert_eq!(take_block_scans(), 0, "the reconstruction looks no term up");
+        assert_eq!(rebuilt.len(), 300);
     }
 
     /// Issue #1163: `perform_merge`'s abort-on-error coverage widened to

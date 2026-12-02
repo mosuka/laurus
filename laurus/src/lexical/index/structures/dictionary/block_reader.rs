@@ -41,31 +41,50 @@
 use crate::error::{LaurusError, Result};
 use crate::lexical::index::structures::dictionary::TermInfo;
 
-use super::block_max_data::{BLOCK_MAX_BYTES, BlockMaxData};
+use super::block_max_data::BlockMaxData;
 use super::front_coding::{FrontCodingDecoder, read_varint};
-use super::term_info_block::{BLOCK_TERM_COUNT, FixedTermInfoBlock};
+use super::term_info_block::{BLOCK_TERM_COUNT, FixedTermInfo, FixedTermInfoBlock};
 
-/// Reader for a single block parsed out of the BlockSection.
+/// Reader for a single block of the BlockSection.
+///
+/// It borrows every part of the block from the BlockSection, so reading a
+/// block copies nothing (Issue #550).
 pub(super) struct BlockReader<'a> {
     /// Number of terms in this block (`1..=BLOCK_TERM_COUNT`).
     pub(super) block_term_count: u16,
     /// Front-coded term bytes section of the block (sub-slice of the
     /// BlockSection).
     pub(super) term_bytes: &'a [u8],
-    /// Bit-packed fixed-size `TermInfo` portion (payload bytes copied
-    /// from the BlockSection — see module-level note about
-    /// zero-copy).
-    pub(super) term_info_block: FixedTermInfoBlock,
-    /// Variable-length `block_max` storage (offsets + bytes copied
-    /// from the BlockSection).
-    pub(super) block_max_data: BlockMaxData,
+    /// Bit-packed fixed-size `TermInfo` portion.
+    pub(super) term_info_block: FixedTermInfoBlock<&'a [u8]>,
+    /// Variable-length `block_max` storage.
+    pub(super) block_max_data: BlockMaxData<&'a [u8]>,
 }
 
 impl<'a> BlockReader<'a> {
     /// Parse a block starting at `cursor` within the BlockSection
-    /// `bytes`. Returns the parsed reader and the cursor advanced past
-    /// the block.
+    /// `bytes`, checking all of it. Returns the parsed reader and the
+    /// cursor advanced past the block.
+    ///
+    /// On top of [`Self::read`]'s checks, this checks every BlockMaxData
+    /// offset (Issue #1220), which takes time in the block's term count.
+    /// Loading a dictionary parses each of its blocks this way.
     pub(super) fn parse(bytes: &'a [u8], cursor: usize) -> Result<(Self, usize)> {
+        let (reader, next_cursor) = Self::read(bytes, cursor)?;
+        reader.block_max_data.check()?;
+        Ok((reader, next_cursor))
+    }
+
+    /// Read the block starting at `cursor` within the BlockSection `bytes`
+    /// in place. Returns the reader and the cursor advanced past the block.
+    ///
+    /// Checks what takes constant time: the term count, every length
+    /// against the bytes left, and the FixedTermInfoBlock header against its
+    /// payload. The BlockMaxData offsets are left to [`Self::parse`], and
+    /// [`BlockMaxData::get`] checks the two it reads, so that no read goes
+    /// out of bounds. A dictionary reads its blocks this way once it has
+    /// parsed each of them when it was loaded (Issue #550).
+    pub(super) fn read(bytes: &'a [u8], cursor: usize) -> Result<(Self, usize)> {
         let mut c = cursor;
 
         // The writer puts 1..=BLOCK_TERM_COUNT terms in every block. Checked
@@ -96,7 +115,7 @@ impl<'a> BlockReader<'a> {
         // FixedTermInfoBlock fixed header (36 bytes block_min + ref f32,
         // 5 bytes nbits + size, 4 bytes payload_len = 45 bytes).
         const FTIB_FIXED_HEADER_BYTES: usize = 8 + 8 + 8 + 8 + 4 + 5 + 4;
-        if c + FTIB_FIXED_HEADER_BYTES > bytes.len() {
+        if FTIB_FIXED_HEADER_BYTES > bytes.len().saturating_sub(c) {
             return Err(LaurusError::index(
                 "BlockReader: FixedTermInfoBlock header overruns BlockSection — segment is corrupted",
             ));
@@ -122,7 +141,7 @@ impl<'a> BlockReader<'a> {
                  corrupted",
             ));
         }
-        let payload = bytes[c..c + payload_len].to_vec();
+        let payload = &bytes[c..c + payload_len];
         c += payload_len;
 
         let term_info_block = FixedTermInfoBlock {
@@ -142,17 +161,14 @@ impl<'a> BlockReader<'a> {
         term_info_block.validate()?;
 
         // BlockMaxData: (term_count + 1) u32 offsets, then bm_data_len + bytes.
-        let offsets_count = term_count as usize + 1;
-        let offsets_bytes = offsets_count * 4;
-        if c + offsets_bytes + 4 > bytes.len() {
+        let offsets_bytes = (term_count as usize + 1) * 4;
+        if offsets_bytes + 4 > bytes.len().saturating_sub(c) {
             return Err(LaurusError::index(
                 "BlockReader: BlockMaxData header overruns BlockSection — segment is corrupted",
             ));
         }
-        let mut offsets = Vec::with_capacity(offsets_count);
-        for _ in 0..offsets_count {
-            offsets.push(read_u32_le(bytes, &mut c));
-        }
+        let offsets = &bytes[c..c + offsets_bytes];
+        c += offsets_bytes;
         let bm_data_len = read_u32_le(bytes, &mut c) as usize;
         // Not `c + bm_data_len`, as for the payload above (Issue #1224).
         if bm_data_len > bytes.len().saturating_sub(c) {
@@ -160,37 +176,15 @@ impl<'a> BlockReader<'a> {
                 "BlockReader: BlockMaxData data overruns BlockSection — segment is corrupted",
             ));
         }
-        // The writer's offsets start at 0, never decrease, span whole
-        // entries and end at the data's length (Issue #1220).
-        // `BlockMaxData::get` sizes a buffer and indexes the data by them, so
-        // a corrupt offset would otherwise drive a huge allocation or read
-        // out of bounds.
-        let spans_are_whole_entries = offsets.windows(2).all(|pair| {
-            pair[0] <= pair[1] && ((pair[1] - pair[0]) as usize).is_multiple_of(BLOCK_MAX_BYTES)
-        });
-        if offsets.first() != Some(&0)
-            || !spans_are_whole_entries
-            || offsets.last().map(|&last| last as usize) != Some(bm_data_len)
-        {
-            return Err(LaurusError::index(
-                "BlockReader: BlockMaxData offsets are not ascending spans of whole entries \
-                 ending at the data length — segment is corrupted",
-            ));
-        }
-        let bm_data = bytes[c..c + bm_data_len].to_vec();
+        let data = &bytes[c..c + bm_data_len];
         c += bm_data_len;
-
-        let block_max_data = BlockMaxData {
-            offsets,
-            data: bm_data,
-        };
 
         Ok((
             BlockReader {
                 block_term_count: term_count,
                 term_bytes,
                 term_info_block,
-                block_max_data,
+                block_max_data: BlockMaxData { offsets, data },
             },
             c,
         ))
@@ -212,10 +206,7 @@ impl<'a> BlockReader<'a> {
         let mut inner: usize = 0;
         while let Some(term) = decoder.next()? {
             match term.cmp(target) {
-                std::cmp::Ordering::Equal => {
-                    return term_info_at(&self.term_info_block, &self.block_max_data, inner)
-                        .map(Some);
-                }
+                std::cmp::Ordering::Equal => return self.term_info(inner).map(Some),
                 std::cmp::Ordering::Greater => return Ok(None),
                 std::cmp::Ordering::Less => {
                     inner += 1;
@@ -223,6 +214,34 @@ impl<'a> BlockReader<'a> {
             }
         }
         Ok(None)
+    }
+
+    /// The [`TermInfo`] of the block's term at `inner`.
+    ///
+    /// # Errors
+    ///
+    /// [`LaurusError::Index`] when the term's entry is corrupt (Issue
+    /// #1224, #1235).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `inner` is not below the block's term count.
+    pub(super) fn term_info(&self, inner: usize) -> Result<TermInfo> {
+        term_info_at(&self.term_info_block, &self.block_max_data, inner)
+    }
+
+    /// The fixed-size fields of the block's term at `inner`, without its
+    /// block-max entries (Issue #550).
+    ///
+    /// # Errors
+    ///
+    /// [`LaurusError::Index`] when a field overflows (Issue #1224).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `inner` is not below the block's term count.
+    pub(super) fn fixed_term_info(&self, inner: usize) -> Result<FixedTermInfo> {
+        self.term_info_block.decode_at(inner)
     }
 
     /// Iterate `(term_bytes_owned, TermInfo)` pairs in sorted order.
@@ -238,9 +257,10 @@ impl<'a> BlockReader<'a> {
 
 /// Build a [`TermInfo`] for the entry at `inner_offset` by combining the
 /// bit-packed fixed fields with the variable-length `block_max` array.
+#[inline(always)]
 fn term_info_at(
-    term_info_block: &FixedTermInfoBlock,
-    block_max_data: &BlockMaxData,
+    term_info_block: &FixedTermInfoBlock<&[u8]>,
+    block_max_data: &BlockMaxData<&[u8]>,
     inner_offset: usize,
 ) -> Result<TermInfo> {
     let fti = term_info_block.decode_at(inner_offset)?;
@@ -262,8 +282,8 @@ fn term_info_at(
 /// there, since the decoder can no longer find the next term.
 pub(super) struct BlockReaderIter<'r, 'a: 'r> {
     decoder: FrontCodingDecoder<'a>,
-    term_info_block: &'r FixedTermInfoBlock,
-    block_max_data: &'r BlockMaxData,
+    term_info_block: &'r FixedTermInfoBlock<&'a [u8]>,
+    block_max_data: &'r BlockMaxData<&'a [u8]>,
     inner: usize,
 }
 
@@ -307,7 +327,8 @@ pub(super) struct BlockSectionIter<'a> {
     current: Option<CurrentBlock<'a>>,
 }
 
-/// Owned per-block state held by [`BlockSectionIter`].
+/// Per-block state held by [`BlockSectionIter`], its parts borrowed from
+/// the BlockSection.
 ///
 /// Holds a stateful [`FrontCodingDecoder`] alongside the parsed block
 /// metadata so consecutive `next()` calls advance through the block in
@@ -321,8 +342,8 @@ struct CurrentBlock<'a> {
     start: usize,
     block_term_count: u16,
     decoder: FrontCodingDecoder<'a>,
-    term_info_block: FixedTermInfoBlock,
-    block_max_data: BlockMaxData,
+    term_info_block: FixedTermInfoBlock<&'a [u8]>,
+    block_max_data: BlockMaxData<&'a [u8]>,
     inner: usize,
 }
 
@@ -527,9 +548,7 @@ mod tests {
         // BlockMaxData.
         let per_term: Vec<Vec<BlockMax>> = infos.iter().map(|(_, bm)| bm.clone()).collect();
         let bmd = BlockMaxData::encode(&per_term);
-        for off in &bmd.offsets {
-            out.extend_from_slice(&off.to_le_bytes());
-        }
+        out.extend_from_slice(&bmd.offsets);
         out.extend_from_slice(&(bmd.data.len() as u32).to_le_bytes());
         out.extend_from_slice(&bmd.data);
     }
@@ -635,6 +654,46 @@ mod tests {
                 Err(LaurusError::Index(msg)) => assert!(msg.contains("corrupted"), "{why}: {msg}"),
                 Err(other) => panic!("{why}: expected Index error, got {other:?}"),
                 Ok(_) => panic!("offsets that {why} must be rejected"),
+            }
+        }
+    }
+
+    /// Issue #550: `read` leaves the BlockMaxData offsets to `parse`, and
+    /// decoding a term whose two offsets do not span whole entries within the
+    /// data fails instead of reading out of bounds.
+    #[test]
+    fn a_block_read_without_the_offsets_check_still_reads_in_bounds() {
+        let terms: Vec<&[u8]> = vec![b"apple", b"banana", b"cherry"];
+        let infos = vec![
+            (fti(0, 50, 1, 10, 1.0), Vec::new()),
+            (fti(50, 60, 2, 20, 1.0), vec![sample_block_max(5, 0.5)]),
+            (fti(110, 70, 3, 30, 1.0), Vec::new()),
+        ];
+        let mut section = Vec::new();
+        encode_block_into(&mut section, &terms, &infos);
+        let (reader, _) = BlockReader::read(&section, 0).unwrap();
+        for inner in 0..3 {
+            reader.term_info(inner).unwrap();
+        }
+
+        // Offsets [0, 0, 12, 12], then the data's length (12) and its bytes.
+        let offsets_at = section.len() - 12 - 4 - 4 * (terms.len() + 1);
+        for (index, value, broken) in [(1, 6, [0, 1].as_slice()), (2, 24, &[1, 2]), (0, 12, &[0])] {
+            let mut patched = section.clone();
+            let at = offsets_at + 4 * index;
+            patched[at..at + 4].copy_from_slice(&u32::to_le_bytes(value));
+            assert!(
+                BlockReader::parse(&patched, 0).is_err(),
+                "offset {index} = {value}"
+            );
+            let (reader, _) = BlockReader::read(&patched, 0).unwrap();
+            for &inner in broken {
+                match reader.term_info(inner) {
+                    Err(LaurusError::Index(msg)) => {
+                        assert!(msg.contains("do not span whole entries"), "{msg}");
+                    }
+                    other => panic!("offset {index} = {value}, term {inner}: {other:?}"),
+                }
             }
         }
     }

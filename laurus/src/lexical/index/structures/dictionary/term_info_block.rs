@@ -81,7 +81,11 @@ pub(super) struct FixedTermInfo {
 ///    `ceil(bits_per_entry × term_count / 8)`.
 /// 2. Optional `f32` array of `max_score_factor` values, only if
 ///    `max_score_factor_size == 32`. 4 bytes per entry, little-endian.
-pub(super) struct FixedTermInfoBlock {
+///
+/// `P` holds the payload: a `Vec<u8>` when the block is encoded, and the
+/// payload's bytes within the BlockSection when a block is read, so that
+/// reading copies nothing (Issue #550).
+pub(super) struct FixedTermInfoBlock<P = Vec<u8>> {
     /// Number of entries in this block (`1..=BLOCK_TERM_COUNT`).
     pub(super) term_count: u16,
     pub(super) block_min_posting_offset: u64,
@@ -99,7 +103,7 @@ pub(super) struct FixedTermInfoBlock {
     /// `32` = each entry has its own `f32` in `payload` after the
     /// bit-packed section.
     pub(super) max_score_factor_size: u8,
-    pub(super) payload: Vec<u8>,
+    pub(super) payload: P,
 }
 
 impl FixedTermInfoBlock {
@@ -223,14 +227,16 @@ impl FixedTermInfoBlock {
             payload,
         }
     }
+}
 
+impl<P: AsRef<[u8]>> FixedTermInfoBlock<P> {
     /// Check the header against the payload before any entry is decoded.
     ///
     /// The writer derives every bit width from a `u64` delta, writes a
     /// `max_score_factor_size` of 0 or 32, and sizes the payload from
     /// both. A block that breaks any of these would make
     /// [`Self::decode_at`] shift past 63 bits or read beyond the payload,
-    /// so it is rejected here, once per block (Issue #1224).
+    /// so it is rejected here, each time a block is read (Issue #1224).
     ///
     /// # Errors
     ///
@@ -261,11 +267,11 @@ impl FixedTermInfoBlock {
         let term_count = self.term_count as usize;
         let expected = packed_len(self.bits_per_entry(), term_count)
             + factor_len(self.max_score_factor_size, term_count);
-        if self.payload.len() != expected {
+        let payload_len = self.payload.as_ref().len();
+        if payload_len != expected {
             return Err(LaurusError::index(format!(
-                "BlockReader: FixedTermInfoBlock payload is {} bytes but its header describes \
-                 {expected} — segment is corrupted",
-                self.payload.len()
+                "BlockReader: FixedTermInfoBlock payload is {payload_len} bytes but its header \
+                 describes {expected} — segment is corrupted"
             )));
         }
         Ok(())
@@ -285,6 +291,7 @@ impl FixedTermInfoBlock {
     /// # Panics
     ///
     /// Panics if `inner_offset >= self.term_count`.
+    #[inline(always)]
     pub(super) fn decode_at(&self, inner_offset: usize) -> Result<FixedTermInfo> {
         assert!(
             inner_offset < self.term_count as usize,
@@ -293,34 +300,35 @@ impl FixedTermInfoBlock {
             self.term_count
         );
 
+        let payload = self.payload.as_ref();
         let bits_per_entry = self.bits_per_entry();
         let bytes_4fields = packed_len(bits_per_entry, self.term_count as usize);
 
         let mut bit_offset = bits_per_entry * inner_offset;
 
         let posting_offset_delta = read_bits(
-            &self.payload[..bytes_4fields],
+            &payload[..bytes_4fields],
             bit_offset,
             self.posting_offset_nbits,
         );
         bit_offset += self.posting_offset_nbits as usize;
 
         let posting_length_delta = read_bits(
-            &self.payload[..bytes_4fields],
+            &payload[..bytes_4fields],
             bit_offset,
             self.posting_length_nbits,
         );
         bit_offset += self.posting_length_nbits as usize;
 
         let doc_frequency_delta = read_bits(
-            &self.payload[..bytes_4fields],
+            &payload[..bytes_4fields],
             bit_offset,
             self.doc_frequency_nbits,
         );
         bit_offset += self.doc_frequency_nbits as usize;
 
         let total_frequency_delta = read_bits(
-            &self.payload[..bytes_4fields],
+            &payload[..bytes_4fields],
             bit_offset,
             self.total_frequency_nbits,
         );
@@ -329,7 +337,7 @@ impl FixedTermInfoBlock {
             self.ref_max_score_factor
         } else {
             let off = bytes_4fields + 4 * inner_offset;
-            let bytes: [u8; 4] = self.payload[off..off + 4]
+            let bytes: [u8; 4] = payload[off..off + 4]
                 .try_into()
                 .expect("f32 slice must be exactly 4 bytes");
             f32::from_le_bytes(bytes)

@@ -153,16 +153,35 @@ fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// The keys of [`ID_FIELD`] in a segment's dictionary.
-fn id_keys(dictionary: &BlockTermDictionary) -> impl Iterator<Item = &str> + '_ {
-    let start = dictionary.seek_index(ID_KEY_PREFIX);
-    let end = dictionary.seek_index(ID_KEY_END);
-    (start..end).filter_map(|ordinal| dictionary.entry_at(ordinal).map(|(key, _)| key))
+/// Call `f` with each key of [`ID_FIELD`] in a segment's dictionary, in
+/// ascending order, walking them with a cursor (Issue #550).
+///
+/// # Errors
+///
+/// Returns what the cursor returns, which a dictionary never does: its
+/// blocks are well formed, built or checked when loaded. A filter must not be
+/// left missing a key, so the error is returned rather than the walk cut
+/// short.
+fn for_each_id_key(dictionary: &BlockTermDictionary, mut f: impl FnMut(&str)) -> Result<()> {
+    let mut cursor = dictionary.seek(ID_KEY_PREFIX)?;
+    while let Some(key) = cursor.key() {
+        if key >= ID_KEY_END {
+            break;
+        }
+        f(key);
+        cursor.advance()?;
+    }
+    Ok(())
 }
 
-/// How many keys of [`ID_FIELD`] a segment's dictionary holds.
-fn id_key_count(dictionary: &BlockTermDictionary) -> u64 {
-    (dictionary.seek_index(ID_KEY_END) - dictionary.seek_index(ID_KEY_PREFIX)) as u64
+/// How many keys of [`ID_FIELD`] a segment's dictionary holds: the
+/// difference of the ordinals a cursor finds at both ends of their range.
+///
+/// # Errors
+///
+/// As [`for_each_id_key`].
+fn id_key_count(dictionary: &BlockTermDictionary) -> Result<u64> {
+    Ok(dictionary.seek(ID_KEY_END)?.ordinal() - dictionary.seek(ID_KEY_PREFIX)?.ordinal())
 }
 
 /// The hash of a full `_id` dictionary key, `"_id:<id>"`, that every filter
@@ -202,16 +221,20 @@ fn segment_hash(key_hash: u64) -> u64 {
 
 impl SegmentIdFilter {
     /// The filter of the segment whose term dictionary is `dictionary`.
-    pub(crate) fn from_dictionary(dictionary: &BlockTermDictionary) -> Self {
-        let count = id_key_count(dictionary);
+    ///
+    /// # Errors
+    ///
+    /// As [`for_each_id_key`]: no filter is built then.
+    pub(crate) fn from_dictionary(dictionary: &BlockTermDictionary) -> Result<Self> {
+        let count = id_key_count(dictionary)?;
         if count == 0 {
-            return Self { bloom: None };
+            return Ok(Self { bloom: None });
         }
         let mut bloom = BlockedBloom::with_capacity(count);
-        for key in id_keys(dictionary) {
-            bloom.insert(segment_hash(id_key_hash(key)));
-        }
-        Self { bloom: Some(bloom) }
+        for_each_id_key(dictionary, |key| {
+            bloom.insert(segment_hash(id_key_hash(key)))
+        })?;
+        Ok(Self { bloom: Some(bloom) })
     }
 
     /// Whether the segment may hold the key whose [`id_key_hash`] is
@@ -337,14 +360,19 @@ impl CommittedIdFilter {
             };
             new.push((key, segment_dictionary));
         }
-        let more: u64 = new.iter().map(|(_, d)| id_key_count(d)).sum();
+        let mut more = 0u64;
+        for (_, segment_dictionary) in &new {
+            more += id_key_count(segment_dictionary)?;
+        }
         if !state.bloom.fits(more) {
             return self.rebuild(state, segments, dictionary);
         }
         for (key, segment_dictionary) in new {
-            for id_key in id_keys(&segment_dictionary) {
-                state.bloom.insert(id_key_hash(id_key));
-            }
+            // On an error the segment is left uncovered: the keys inserted
+            // so far only set bits the filter may hold anyway.
+            for_each_id_key(&segment_dictionary, |id_key| {
+                state.bloom.insert(id_key_hash(id_key))
+            })?;
             state.covered.insert(key);
         }
         Ok(true)
@@ -366,12 +394,15 @@ impl CommittedIdFilter {
             };
             dictionaries.push(segment_dictionary);
         }
-        let total: u64 = dictionaries.iter().map(|d| id_key_count(d)).sum();
+        let mut total = 0u64;
+        for segment_dictionary in &dictionaries {
+            total += id_key_count(segment_dictionary)?;
+        }
         let mut bloom = BlockedBloom::with_capacity(total);
         for segment_dictionary in &dictionaries {
-            for id_key in id_keys(segment_dictionary) {
-                bloom.insert(id_key_hash(id_key));
-            }
+            for_each_id_key(segment_dictionary, |id_key| {
+                bloom.insert(id_key_hash(id_key))
+            })?;
         }
         state.bloom = bloom;
         state.covered = segments.iter().map(SegmentKey::of).collect();
@@ -485,7 +516,7 @@ mod tests {
     /// its segment, and "no" for nearly every other key.
     #[test]
     fn segment_id_filter_never_misses_a_key_of_its_segment() {
-        let filter = SegmentIdFilter::from_dictionary(&dictionary_with_ids(5_000));
+        let filter = SegmentIdFilter::from_dictionary(&dictionary_with_ids(5_000)).unwrap();
         for i in 0..5_000 {
             let key = format!("_id:doc-{i}");
             assert!(filter.may_contain(id_key_hash(&key)), "{key}");
@@ -508,7 +539,7 @@ mod tests {
     /// would equal the index-wide one built from the same keys.
     #[test]
     fn segment_id_filter_errs_independently_of_the_index_wide_filter() {
-        let segment = SegmentIdFilter::from_dictionary(&dictionary_with_ids(5_000));
+        let segment = SegmentIdFilter::from_dictionary(&dictionary_with_ids(5_000)).unwrap();
         let mut index_wide = BlockedBloom::with_capacity(5_000);
         for i in 0..5_000 {
             index_wide.insert(id_key_hash(&format!("_id:doc-{i}")));
@@ -532,6 +563,34 @@ mod tests {
         );
     }
 
+    /// Issue #550: a cursor walks and counts exactly the `_id` keys, from
+    /// `_id:` up to `_id;`, across blocks and next to keys that sort just
+    /// outside them.
+    #[test]
+    fn the_id_keys_are_exactly_the_keys_of_the_id_field() {
+        use crate::lexical::index::structures::dictionary::{TermDictionaryBuilder, TermInfo};
+
+        let mut builder = TermDictionaryBuilder::new();
+        for key in [
+            "_i", "_id", "_id9", "_id;", "_id;x", "_idx", "a:b", "body:c",
+        ] {
+            builder.add_term(key.to_string(), TermInfo::new(0, 8, 1, 1));
+        }
+        let mut ids: Vec<String> = (0..1_000).map(|i| format!("_id:{i:04}")).collect();
+        ids.push("_id:".to_string());
+        for id in &ids {
+            builder.add_term(id.clone(), TermInfo::new(0, 8, 1, 1));
+        }
+        ids.sort();
+        let dictionary = builder.build().unwrap();
+        assert!(dictionary.block_count() > 7, "{}", dictionary.block_count());
+
+        let mut walked = Vec::new();
+        for_each_id_key(&dictionary, |key| walked.push(key.to_string())).unwrap();
+        assert_eq!(walked, ids);
+        assert_eq!(id_key_count(&dictionary).unwrap(), ids.len() as u64);
+    }
+
     /// Issue #550: a segment whose dictionary holds other fields' keys but
     /// no `_id` key holds none.
     #[test]
@@ -542,7 +601,7 @@ mod tests {
         for i in 0..100 {
             builder.add_term(format!("body:word-{i}"), TermInfo::new(i * 16, 8, 1, 1));
         }
-        let filter = SegmentIdFilter::from_dictionary(&builder.build().unwrap());
+        let filter = SegmentIdFilter::from_dictionary(&builder.build().unwrap()).unwrap();
         assert!(filter.bloom.is_none());
         assert!(!filter.may_contain(id_key_hash("_id:doc-0")));
         assert!(!filter.may_contain(id_key_hash("body:word-0")));

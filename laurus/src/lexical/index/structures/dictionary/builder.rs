@@ -87,9 +87,7 @@ pub(super) fn encode_block_into(
 
     // BlockMaxData.
     let bmd = BlockMaxData::encode(block_max_per_term);
-    for off in &bmd.offsets {
-        out.extend_from_slice(&off.to_le_bytes());
-    }
+    out.extend_from_slice(&bmd.offsets);
     out.extend_from_slice(&(bmd.data.len() as u32).to_le_bytes());
     out.extend_from_slice(&bmd.data);
 }
