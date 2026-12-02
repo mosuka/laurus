@@ -267,9 +267,9 @@ graph TB
 Every `put_document` first looks up the earlier versions of its `_id` so it can replace them. The committed segments are checked through a Bloom filter over every committed `_id` key, which the index keeps in memory and shares among its readers:
 
 - An `_id` the filter has never seen is in no segment, so a put of a new ID costs the same however many segments the index holds.
-- A "maybe" (an `_id` that exists, or about 1% of new IDs at most) probes each segment's term dictionary to find the exact copies.
-- The filter is built on the first lookup after the index is opened, and each lookup after a commit adds only the new segments' keys. When it fills up, it is rebuilt from the current segments, which also drops the IDs that merges removed.
-- It takes 2 bytes per committed document right after a rebuild, down to about 1.3 bytes just before the next one.
+- A "maybe" (an `_id` that exists, or about 1% of new IDs at most) is looked up in the term dictionaries of the segments that may hold it. Each segment also keeps a Bloom filter over its own `_id` keys, built on the first lookup that reaches it, and a segment whose filter has never seen the `_id` is skipped without looking the `_id` up in its dictionary (Issue #550).
+- The index's filter is built on the first lookup after the index is opened, and each lookup after a commit adds only the new segments' keys. When it fills up, it is rebuilt from the current segments, which also drops the IDs that merges removed.
+- The index's filter takes 2 bytes per committed document right after a rebuild, down to about 1.3 bytes just before the next one. The segments' filters take 2 more bytes per document, and at least 2 KiB for each segment that holds an `_id`.
 
 ### Reading After a Commit
 
