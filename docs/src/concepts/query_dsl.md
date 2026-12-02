@@ -88,6 +88,8 @@ NOT (title:hello OR title:goodbye)
 
 A query of `-` or `NOT` clauses alone, such as `-title:goodbye`, matches every other document, and each with the score 0, as in Elasticsearch: a clause that excludes carries no score (Issue #1744). It used to score each match as a term that one document has once, a value that grew with the index.
 
+To require a clause without scoring it, write `+clause^=0` (see [Constant Score](#constant-score)).
+
 ### Phrase Query
 
 Match an exact phrase using double quotes. Optional proximity (`~N`) allows N words between terms:
@@ -311,6 +313,26 @@ A field's analyzer weights the terms too, as Lucene's query parser does: a term 
 
 A group's boost multiplies the boosts inside it, whatever the number of clauses or the nesting, as in Lucene: `(title:hello^2)^3` and `(title:hello^2 title:world)^3` both boost `hello` by 6, `((title:hello^2)^3)^4` boosts it by 24, and `(title:hello^2)^1` keeps 2. Two boosts whose product is too large for a 32-bit float are rejected with `InvalidArgument`, as one boost that large is. Before Issue #1568, a group of one clause, and a group around another group, replaced the boost it held, so `(title:hello^2)^3` boosted by 3 and `((title:hello^2)^3)^4` by 4.
 
+### Constant Score
+
+Score every match of a clause with a constant, whatever its relevance, with `^=`, as in Solr (Issue #580):
+
+```text
+title:rust^=2
++category:book^=0 title:rust
+(title:rust OR title:go)^=1.5
+```
+
+`^=` goes where `^` goes: after a term, a phrase, a fuzzy or wildcard term and a group. It takes the numbers a boost takes, with no space between `^` and `=`. A clause takes one or the other, so `title:rust^=2^3` and `title:rust^2^=3` are syntax errors. The clause matches what it matches without `^=`, and each match scores the constant, through a [`ConstantScoreQuery`](search/lexical_search.md#constantscorequery): every document with `rust` in its title scores 2 for `title:rust^=2`, and next to other clauses the 2 adds to their scores. A clause over several default fields scores the constant once, not once per field.
+
+`+clause^=0` is a filter: a required clause that adds nothing to the score, as a `Filter` clause of the Rust API. Next to other clauses, a search runs it as a `Filter` clause, from the filter cache and without scoring. `+category:book^=0 title:rust` finds the books, ranked by `title:rust` alone.
+
+A boost around a constant multiplies it, and a boost inside one has no effect: `(title:rust^=2)^3` scores 6, and `(title:rust^2)^=3` scores 3. A field boost (`field_boosts`) leaves the constant as it is.
+
+A fuzzy term with `^=` matches every term within its distance, as in a `Filter` clause, not only the closest terms a scored one keeps (50 by default, see [Fuzzy Query](#fuzzy-query)).
+
+A vector clause takes a `^` weight, not a constant: the unified DSL rejects `content:cats^=2` with `InvalidArgument` (HTTP 400), naming the clause, before anything is embedded.
+
 ### Grouping
 
 Use parentheses for sub-expressions:
@@ -363,7 +385,8 @@ wildcard_term  = { wildcard_pattern ~ boost? }
 wildcard_pattern = @{ escaped_char* ~ wildcard_char
                     ~ (escaped_char | wildcard_char)* }
 simple_term    = { term ~ boost? }
-boost          = { "^" ~ boost_value }
+boost          = { constant_score | "^" ~ boost_value }
+constant_score = { "^=" ~ boost_value }
 ```
 
 ## Vector Query Syntax
@@ -384,7 +407,7 @@ The field name must refer to a vector field defined in the schema. The parser us
 | :--- | :---: | :--- | :--- |
 | `field:` | **Yes** | Target vector field name (must be a vector field in the schema) | `content:` |
 | `"text"` or `text` | **Yes** | Text to embed (quoted or unquoted). In the unified DSL an unquoted value ends at whitespace or a parenthesis, so `(content:cats)` closes its group; quote the text to include them (Issue #1377). In quoted text a backslash takes the next character literally, as in a [phrase](#phrase-query), so `\"` does not end it, and the text is embedded without the backslashes (Issue #1758). If the embedder returns a vector with a `NaN` or infinite component, the search fails with `InvalidArgument` (HTTP 400) as soon as the clause is embedded (Issue #1573). So does a vector of another dimension than the field, once the DSL is parsed, whatever the data (Issue #1575) | `"cute kitten"`, `python` |
-| `^weight` | No | Score weight (default: 1.0). A number too large for a 32-bit float is rejected with `InvalidArgument` (HTTP 400) before any clause is embedded; see [Weights](search/vector_search.md#weights) for the range (Issue #1552) | `^0.8` |
+| `^weight` | No | Score weight (default: 1.0). A number too large for a 32-bit float is rejected with `InvalidArgument` (HTTP 400) before any clause is embedded; see [Weights](search/vector_search.md#weights) for the range (Issue #1552). A constant score `^=` is lexical: the unified DSL rejects it after a vector clause with `InvalidArgument` (Issue #580) | `^0.8` |
 
 Versions before 0.6.0 marked a vector clause with `~` (`content:~"cute kitten"`). The marker is no longer part of the syntax: both `VectorQueryParser` and the unified parser reject a vector clause whose value starts with an unquoted `~`, with an error that names the marker (Issue #1495). Quote text that starts with `~`: `content:"~text"`.
 

@@ -7,6 +7,7 @@ use roaring::RoaringTreemap;
 use crate::error::Result;
 use crate::lexical::index::inverted::per_segment_view::PerSegmentReaderView;
 use crate::lexical::index::inverted::reader::InvertedIndexReader;
+use crate::lexical::query::constant_score::ConstantScoreQuery;
 use crate::lexical::query::matcher::{
     ConjunctionMatcher, ConjunctionNotMatcher, DisjunctionMatcher, EmptyMatcher, Matcher,
     PreComputedMatcher,
@@ -491,9 +492,28 @@ impl Query for BooleanQuery {
         // scores alone (Issue #1740). So is a Filter clause, through the
         // cached doc-id path keyed by the ORIGINAL clause's `cache_key`,
         // which a rewrite would invalidate.
+        //
+        // A `Must` clause of a `ConstantScoreQuery` with a boost of 0 (the
+        // DSL's `+clause^=0`) becomes a `Filter` clause of the query it
+        // wraps (Issue #580): both are required, add 0 to the score and do
+        // not count toward `minimum_should_match`, so the matches and the
+        // scores are the same, and the `Filter` clause reads its matches
+        // from the filter cache and is not searched for scores in a
+        // parallel search.
         let mut rewritten_any = false;
         let mut clauses = Vec::with_capacity(self.clauses.len());
         for clause in &self.clauses {
+            if clause.occur == Occur::Must
+                && let Some(constant) = clause.query.as_any().downcast_ref::<ConstantScoreQuery>()
+                && constant.boost() == 0.0
+            {
+                rewritten_any = true;
+                clauses.push(BooleanClause {
+                    query: constant.shared_query(),
+                    occur: Occur::Filter,
+                });
+                continue;
+            }
             let lowered = match clause.occur {
                 Occur::Should | Occur::Must => clause.query.rewrite(reader)?,
                 Occur::MustNot | Occur::Filter => None,
@@ -1016,5 +1036,58 @@ mod tests {
             vec![5, 1500],
             "universe must be the present ids, not 0..max_doc()"
         );
+    }
+
+    /// Issue #580: a `Must` clause of a `ConstantScoreQuery` with a boost of
+    /// 0 is rewritten into a `Filter` clause of the query it wraps; another
+    /// boost, or a clause of another occurrence, is kept as it is.
+    #[test]
+    fn a_must_clause_of_a_zero_constant_score_becomes_a_filter() {
+        let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let reader =
+            InvertedIndexReader::new(vec![], storage, InvertedIndexReaderConfig::default())
+                .unwrap();
+        let constant = |boost: f32| -> Box<dyn Query> {
+            Box::new(
+                ConstantScoreQuery::new(Box::new(TermQuery::new("title", "x"))).with_boost(boost),
+            )
+        };
+
+        let query = BooleanQueryBuilder::new()
+            .must(constant(0.0))
+            .should(Box::new(TermQuery::new("body", "y")))
+            .build();
+        let rewritten = query.rewrite(&reader).unwrap().expect("rewritten");
+        let rewritten = rewritten
+            .as_any()
+            .downcast_ref::<BooleanQuery>()
+            .expect("a BooleanQuery");
+        let clauses = rewritten.clauses();
+        assert_eq!(clauses.len(), 2);
+        assert_eq!(clauses[0].occur, Occur::Filter);
+        assert!(
+            clauses[0]
+                .query
+                .as_any()
+                .downcast_ref::<TermQuery>()
+                .is_some(),
+            "the Filter clause holds the wrapped query: {}",
+            clauses[0].query.description()
+        );
+        assert_eq!(clauses[1].occur, Occur::Should);
+
+        for (occur, boost) in [
+            (Occur::Must, 1.0),
+            (Occur::Should, 0.0),
+            (Occur::Filter, 0.0),
+            (Occur::MustNot, 0.0),
+        ] {
+            let mut query = BooleanQuery::new();
+            query.add_clause(BooleanClause::new(constant(boost), occur));
+            assert!(
+                query.rewrite(&reader).unwrap().is_none(),
+                "{occur:?} of a constant score of {boost} is kept"
+            );
+        }
     }
 }

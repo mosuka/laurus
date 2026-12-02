@@ -123,8 +123,11 @@ simple_term = { term ~ boost? }
 // Term query (standalone, no field)
 term_query = { field_value }
 
-// Boost: ^4 or ^0.5
-boost = { "^" ~ boost_value }
+// Boost: ^4 or ^0.5, which multiplies the clause's score, or a constant
+// score ^=2 (Issue #580), which scores every match of the clause 2, as
+// Solr's `^=`. `^=` is one literal, so no space goes between `^` and `=`.
+boost = { constant_score | "^" ~ boost_value }
+constant_score = { "^=" ~ boost_value }
 boost_value = @{ number ~ ("." ~ number)? }
 
 // Field name (ASCII-only on purpose; field identifiers stay portable)

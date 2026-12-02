@@ -71,9 +71,26 @@ let query = BooleanQueryBuilder::new()
 | `Must` | ドキュメントが必ずマッチしなければならない | `+term` または `AND` |
 | `Should` | ドキュメントがマッチすべき（スコアをブースト） | `term` または `OR` |
 | `MustNot` | ドキュメントがマッチしてはならない | `-term` または `NOT term` |
-| `Filter` | 必ずマッチする必要があるが、スコアには影響しない | （DSL に相当するものなし） |
+| `Filter` | 必ずマッチする必要があるが、スコアには影響しない | `+term^=0`（[ConstantScoreQuery](#constantscorequery) を参照） |
 
 `Must` 句も `Should` 句も無い `BooleanQuery`（filter だけ、除外だけ、またはその両方）は、boost にかかわらず、どのマッチにもスコア 0 を付けます。Lucene と Elasticsearch の filter、Elasticsearch の除外だけのクエリと同じです。別のクエリの中では何も足さず、`min_score` が 0 より大きいと何も返しません。Issue #1744 までは、1 つのドキュメントに 1 回だけ現れる語のスコアを付けていました（並列検索の filter だけのクエリは 0 でした）。
+
+### ConstantScoreQuery
+
+包むクエリと同じ文書にマッチし、関連度によらず、各マッチをブースト（デフォルト `1.0`）で採点します。Lucene の `ConstantScoreQuery`、Elasticsearch の `constant_score` と同じです（Issue #580）。DSL では、句の後の `^=` が句を包みます。`title:rust^=2` のように書きます（[定数スコア](../query_dsl.md#定数スコア)を参照）。
+
+```rust
+use laurus::lexical::query::ConstantScoreQuery;
+
+// body に "rust" を含む文書は、何回含んでもスコア 2
+let query = ConstantScoreQuery::new(Box::new(TermQuery::new("body", "rust"))).with_boost(2.0);
+```
+
+- **`Filter` の句との違い:** どちらも、持つクエリを採点せずにマッチしますが、`ConstantScoreQuery` はブーストのスコアを付け、`Filter` の句は 0 を足します。ブースト 0 の `ConstantScoreQuery` の `Must` の句は、包むクエリの `Filter` の句として検索されます。どちらも必須で、スコアに何も足さないためです。DSL では `+clause^=0` です。
+- **包むクエリは rewrite しません。** `Filter` の句と同じです。中の `FuzzyQuery` は、採点する fuzzy のように近いタームだけに絞らず、距離内のすべてのタームにマッチします（[FuzzyQuery](#fuzzyquery) を参照）。
+- **ブースト:** 包むクエリに付けたブーストはスコアに効きません。フィールドのブーストは包むクエリに渡るので、定数は変わりません。どちらのブーストも有限で `0` 以上でなければなりません。
+- **ハイライト**は、包むクエリのタームを強調します。
+- **フィルターのキャッシュ:** `Filter` の句の中では、`ConstantScoreQuery` は包むクエリのキーで[フィルターのキャッシュ](#フィルタ結果キャッシュfilter-result-cache)から読まれます。それ以外の所では、キャッシュを通さず、包むクエリでマッチします。キャッシュを通すと、検索のたびにすべてのマッチを読むためです。
 
 ### FuzzyQuery
 
@@ -507,7 +524,7 @@ Lexical 検索結果は **BM25** を使用してスコアリングされます�
 - インデックス全体でタームが希少なほどスコアが上昇する
 - 短いドキュメントは長いドキュメントに対してブーストされる
 
-ワイルドカード・プレフィックス・正規表現・範囲クエリは、代わりに定数スコアです。どのマッチもクエリのブーストの値になります。
+ワイルドカード・プレフィックス・正規表現・範囲クエリは、代わりに定数スコアです。どのマッチもクエリのブーストの値になります。[`ConstantScoreQuery`](#constantscorequery) も、包むクエリによらず、どのマッチもそのブーストの値になります。
 
 スコアが同じヒットは、内部ドキュメント ID の昇順（ドキュメントが書き込まれた順）に返ります。そのため、インデックスが変わらない間は、検索のページどうしが重なりません（Issue #1740）。
 
@@ -639,7 +656,8 @@ posting 走査ではなく単一のルックアップで済ませます。
   キャッシュ可能で、キャッシュ可能な句のみで構成され、かつ少なくとも 1 つの正句
   （Must / Should / Filter）を持つ BooleanQuery も同様です。正句のない BooleanQuery・
   Span クエリ・マルチフィールドクエリは毎回新規評価され（キャッシュされず）、結果は常に
-  正しくなります。
+  正しくなります。`ConstantScoreQuery` は、同じ文書にマッチするので、包むクエリと
+  同じキーを使います。
 
 キャッシュはデフォルトで有効です。インデックス設定で調整・無効化できます。無効にすると、
 filter 句は検索のたびに各セグメントの posting で評価されます。

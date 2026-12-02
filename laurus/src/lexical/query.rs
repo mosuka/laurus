@@ -3,6 +3,7 @@
 pub mod advanced_query;
 pub mod boolean;
 pub mod collector;
+pub mod constant_score;
 pub mod fuzzy;
 pub mod geo;
 pub mod geo3d;
@@ -25,6 +26,7 @@ pub mod wildcard;
 // Re-exports for cleaner API
 pub use advanced_query::AdvancedQuery;
 pub use boolean::{BooleanQuery, BooleanQueryBuilder};
+pub use constant_score::ConstantScoreQuery;
 pub use fuzzy::FuzzyQuery;
 pub use geo::{
     GeoBoundingBox, GeoBoundingBoxQuery, GeoDistanceQuery, GeoPoint, GeoPolygon, GeoPolygonQuery,
@@ -238,7 +240,9 @@ pub trait Query: Send + Sync + Debug {
     /// constant-scored one, the default of all but the fuzzy query, has
     /// nothing to rewrite (Issue #1740).
     /// [`crate::lexical::query::boolean::BooleanQuery`] recurses into its
-    /// scoring clauses.
+    /// scoring clauses. A [`ConstantScoreQuery`] does not rewrite the query
+    /// it wraps, whose score it does not use, so
+    /// a multi-term query there matches every term (Issue #580).
     ///
     /// # Arguments
     ///

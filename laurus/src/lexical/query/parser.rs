@@ -27,6 +27,9 @@
 //!   character literally, `"say \"hi\""` (#1758)
 //! - Boosting: `jakarta^4`; a group's boost multiplies the boosts inside
 //!   it, so `(jakarta^2 apache)^3` boosts `jakarta` by 6 (#1568)
+//! - Constant scores: `jakarta^=2` scores every match 2, whatever its
+//!   relevance, through a [`ConstantScoreQuery`], as Solr's `^=`;
+//!   `+status:active^=0` is a filter (#580)
 //! - Grouping: `(title:hello OR body:world)`
 
 use std::collections::BTreeMap;
@@ -45,6 +48,7 @@ use crate::lexical::core::datetime::parse_datetime_literal;
 use crate::lexical::core::field::NumericType;
 use crate::lexical::query::Query;
 use crate::lexical::query::boolean::{BooleanClause, BooleanQuery, Occur};
+use crate::lexical::query::constant_score::ConstantScoreQuery;
 use crate::lexical::query::fuzzy::FuzzyQuery;
 use crate::lexical::query::geo::{
     GeoBoundingBoxQuery, GeoDistanceQuery, GeoPolygonQuery, GeoPolylineQuery,
@@ -370,11 +374,15 @@ impl LexicalQueryParser {
     /// needs no special case. A product too large for an `f32` is
     /// infinite, which [`Query::validate_boosts`] rejects.
     ///
+    /// A constant score, `( ... )^=2`, wraps the group's query in a
+    /// [`ConstantScoreQuery`] instead (Issue #580), and a boost around that
+    /// multiplies the constant: `(title:hello^=2)^3` scores 6.
+    ///
     /// # Errors
     ///
     /// Returns an error if the group's contents do not parse.
     fn parse_grouped_query(&self, pair: pest::iterators::Pair<Rule>) -> Result<Box<dyn Query>> {
-        let mut boost = 1.0;
+        let mut boost = ClauseBoost::default();
         let mut query: Option<Box<dyn Query>> = None;
 
         for inner_pair in pair.into_inner() {
@@ -390,8 +398,8 @@ impl LexicalQueryParser {
         }
 
         if let Some(mut q) = query {
-            q.set_boost(q.boost() * boost);
-            Ok(q)
+            q.set_boost(q.boost() * boost.multiplier());
+            Ok(boost.apply(q))
         } else {
             Err(LaurusError::parse("Invalid grouped query".to_string()))
         }
@@ -991,7 +999,7 @@ impl LexicalQueryParser {
     ) -> Result<Box<dyn Query>> {
         let mut phrase_content = String::new();
         let mut slop: Option<u32> = None;
-        let mut boost = 1.0;
+        let mut clause_boost = ClauseBoost::default();
 
         for inner_pair in pair.into_inner() {
             match inner_pair.as_rule() {
@@ -1007,13 +1015,14 @@ impl LexicalQueryParser {
                     }
                 }
                 Rule::boost => {
-                    boost = self.parse_boost(inner_pair)?;
+                    clause_boost = self.parse_boost(inner_pair)?;
                 }
                 _ => {}
             }
         }
 
-        self.create_query_over_fields(field, |field_name| {
+        let boost = clause_boost.multiplier();
+        let query = self.create_query_over_fields(field, |field_name| {
             let tokens = self.analyze_tokens(Some(field_name), &phrase_content)?;
             if tokens.is_empty() {
                 // An empty phrase matches nothing and retains the field
@@ -1098,7 +1107,8 @@ impl LexicalQueryParser {
                 bool_query.add_should(clause);
             }
             Ok(Box::new(bool_query))
-        })
+        })?;
+        Ok(clause_boost.apply(query))
     }
 
     fn parse_fuzzy_term(
@@ -1108,7 +1118,7 @@ impl LexicalQueryParser {
     ) -> Result<Box<dyn Query>> {
         let mut term = String::new();
         let mut fuzziness: u32 = 2; // Default fuzziness
-        let mut boost = 1.0;
+        let mut clause_boost = ClauseBoost::default();
 
         for inner_pair in pair.into_inner() {
             match inner_pair.as_rule() {
@@ -1126,13 +1136,14 @@ impl LexicalQueryParser {
                 // The grammar always accepted `term~2^5`; the boost used to
                 // be dropped here (Issue #1550).
                 Rule::boost => {
-                    boost = self.parse_boost(inner_pair)?;
+                    clause_boost = self.parse_boost(inner_pair)?;
                 }
                 _ => {}
             }
         }
 
-        self.create_query_over_fields(field, |field_name| {
+        let boost = clause_boost.multiplier();
+        let query = self.create_query_over_fields(field, |field_name| {
             // ✅ Normalize the term using the analyzer (like Lucene does)
             // This ensures the query term is in the same form as indexed terms
             let terms = self.analyze_term(Some(field_name), &term)?;
@@ -1149,7 +1160,8 @@ impl LexicalQueryParser {
                     .max_edits(fuzziness)
                     .with_boost(boost),
             ))
-        })
+        })?;
+        Ok(clause_boost.apply(query))
     }
 
     fn parse_wildcard_term(
@@ -1158,7 +1170,7 @@ impl LexicalQueryParser {
         field: Option<&str>,
     ) -> Result<Box<dyn Query>> {
         let mut pattern = String::new();
-        let mut boost = 1.0;
+        let mut clause_boost = ClauseBoost::default();
 
         for inner_pair in pair.into_inner() {
             match inner_pair.as_rule() {
@@ -1168,17 +1180,19 @@ impl LexicalQueryParser {
                 // The grammar always accepted `wild*^5`; the boost used to
                 // be dropped here (Issue #1550).
                 Rule::boost => {
-                    boost = self.parse_boost(inner_pair)?;
+                    clause_boost = self.parse_boost(inner_pair)?;
                 }
                 _ => {}
             }
         }
 
-        self.create_query_over_fields(field, |field_name| {
+        let boost = clause_boost.multiplier();
+        let query = self.create_query_over_fields(field, |field_name| {
             Ok(Box::new(
                 WildcardQuery::new(field_name, &pattern)?.with_boost(boost),
             ))
-        })
+        })?;
+        Ok(clause_boost.apply(query))
     }
 
     fn parse_simple_term(
@@ -1187,7 +1201,7 @@ impl LexicalQueryParser {
         field: Option<&str>,
     ) -> Result<Box<dyn Query>> {
         let mut term = String::new();
-        let mut boost = 1.0;
+        let mut clause_boost = ClauseBoost::default();
 
         for inner_pair in pair.into_inner() {
             match inner_pair.as_rule() {
@@ -1196,13 +1210,14 @@ impl LexicalQueryParser {
                     term = discard_escapes(inner_pair.as_str());
                 }
                 Rule::boost => {
-                    boost = self.parse_boost(inner_pair)?;
+                    clause_boost = self.parse_boost(inner_pair)?;
                 }
                 _ => {}
             }
         }
 
-        self.create_query_over_fields(field, |field_name| {
+        let boost = clause_boost.multiplier();
+        let query = self.create_query_over_fields(field, |field_name| {
             let tokens = self.analyze_tokens(Some(field_name), &term)?;
 
             if tokens.is_empty() {
@@ -1259,16 +1274,35 @@ impl LexicalQueryParser {
                 }
                 Ok(Box::new(bool_query))
             }
-        })
+        })?;
+        Ok(clause_boost.apply(query))
     }
 
-    fn parse_boost(&self, pair: pest::iterators::Pair<Rule>) -> Result<f32> {
+    /// Read the boost after a clause: `^b`, which multiplies its score, or
+    /// `^=c`, which scores every match `c` (Issue #580). A value too large
+    /// for an `f32` reads as infinite, which [`Query::validate_boosts`]
+    /// rejects.
+    fn parse_boost(&self, pair: pest::iterators::Pair<Rule>) -> Result<ClauseBoost> {
         for inner_pair in pair.into_inner() {
-            if inner_pair.as_rule() == Rule::boost_value {
-                return Ok(inner_pair.as_str().parse().unwrap_or(1.0));
+            match inner_pair.as_rule() {
+                Rule::boost_value => {
+                    return Ok(ClauseBoost::Multiply(
+                        inner_pair.as_str().parse().unwrap_or(1.0),
+                    ));
+                }
+                Rule::constant_score => {
+                    for value in inner_pair.into_inner() {
+                        if value.as_rule() == Rule::boost_value {
+                            return Ok(ClauseBoost::Constant(
+                                value.as_str().parse().unwrap_or(1.0),
+                            ));
+                        }
+                    }
+                }
+                _ => {}
             }
         }
-        Ok(1.0)
+        Ok(ClauseBoost::default())
     }
 
     fn analyze_term(&self, field: Option<&str>, term: &str) -> Result<Vec<String>> {
@@ -1469,6 +1503,45 @@ fn phrase_graph(tokens: &[Token]) -> PhraseGraph {
     PhraseGraph::Graph {
         direct,
         arcs: others,
+    }
+}
+
+/// The boost after a clause of the DSL (Issue #580).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ClauseBoost {
+    /// `^b`: multiplies the clause's score by `b`.
+    Multiply(f32),
+    /// `^=c`: scores every match of the clause `c`, as Solr's `^=`.
+    Constant(f32),
+}
+
+impl Default for ClauseBoost {
+    /// No boost: a multiplier of 1.
+    fn default() -> Self {
+        ClauseBoost::Multiply(1.0)
+    }
+}
+
+impl ClauseBoost {
+    /// The boost the clause's own query is built with: a constant score
+    /// replaces the score, so its query keeps a boost of 1.
+    fn multiplier(self) -> f32 {
+        match self {
+            ClauseBoost::Multiply(boost) => boost,
+            ClauseBoost::Constant(_) => 1.0,
+        }
+    }
+
+    /// `query` as the clause scores it: wrapped in a [`ConstantScoreQuery`]
+    /// under a constant score, as it is otherwise. A clause over several
+    /// default fields is wrapped whole, so `rust^=2` scores 2.
+    fn apply(self, query: Box<dyn Query>) -> Box<dyn Query> {
+        match self {
+            ClauseBoost::Multiply(_) => query,
+            ClauseBoost::Constant(score) => {
+                Box::new(ConstantScoreQuery::new(query).with_boost(score))
+            }
+        }
     }
 }
 
@@ -1772,6 +1845,130 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The kind of a query, for the tests of `^=`.
+    fn kind_of(query: &dyn Query) -> &'static str {
+        let any = query.as_any();
+        if any.is::<TermQuery>() {
+            "term"
+        } else if any.is::<PhraseQuery>() {
+            "phrase"
+        } else if any.is::<FuzzyQuery>() {
+            "fuzzy"
+        } else if any.is::<WildcardQuery>() {
+            "wildcard"
+        } else if any.is::<BooleanQuery>() {
+            "boolean"
+        } else {
+            "other"
+        }
+    }
+
+    /// Issue #580: `^=` wraps the clause in a `ConstantScoreQuery` of that
+    /// score, after a term, a phrase, a fuzzy or wildcard term and a group.
+    /// A boost inside keeps its place on the wrapped query, where it has no
+    /// effect on the score, and a group's `^` around it multiplies the
+    /// constant.
+    #[test]
+    fn a_constant_score_wraps_the_clause() {
+        let parser = create_test_parser();
+        let mut wrong = Vec::new();
+        for (dsl, constant, inner_kind, inner_boost) in [
+            ("title:hello^=2", 2.0, "term", 1.0),
+            ("title:hello^=0", 0.0, "term", 1.0),
+            ("title:hello^=0.5", 0.5, "term", 1.0),
+            ("title:\"hello world\"^=2", 2.0, "phrase", 1.0),
+            ("title:\"hello world\"~2^=1.5", 1.5, "phrase", 1.0),
+            ("title:hello~^=1", 1.0, "fuzzy", 1.0),
+            ("title:hello~2^=1", 1.0, "fuzzy", 1.0),
+            ("title:hel*^=3", 3.0, "wildcard", 1.0),
+            ("(title:hello OR title:world)^=1", 1.0, "boolean", 1.0),
+            ("(title:hello^=2)^3", 6.0, "term", 1.0),
+            ("(title:hello^2)^=3", 3.0, "term", 2.0),
+        ] {
+            let query = parser.parse(dsl).unwrap();
+            let Some(constant_query) = query.as_any().downcast_ref::<ConstantScoreQuery>() else {
+                wrong.push(format!(
+                    "{dsl}: {}, not constant-scored",
+                    query.description()
+                ));
+                continue;
+            };
+            let inner = constant_query.query();
+            if constant_query.boost() != constant
+                || kind_of(inner) != inner_kind
+                || inner.boost() != inner_boost
+            {
+                wrong.push(format!(
+                    "{dsl}: {} of {} with boost {}, expected {inner_kind} of {constant} with \
+                     boost {inner_boost}",
+                    kind_of(inner),
+                    constant_query.boost(),
+                    inner.boost()
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Issue #580: `+clause^=0` is a required clause holding a
+    /// `ConstantScoreQuery` of 0, which a search rewrites into a filter.
+    #[test]
+    fn a_required_constant_score_of_zero_is_a_must_clause() {
+        let query = create_test_parser()
+            .parse("+title:hello^=0 body:world")
+            .unwrap();
+        let query = query
+            .as_any()
+            .downcast_ref::<BooleanQuery>()
+            .expect("a BooleanQuery");
+        let clauses = query.clauses();
+        assert_eq!(clauses[0].occur, Occur::Must);
+        let constant = clauses[0]
+            .query
+            .as_any()
+            .downcast_ref::<ConstantScoreQuery>()
+            .expect("a ConstantScoreQuery");
+        assert_eq!(constant.boost(), 0.0);
+        assert_eq!(clauses[1].occur, Occur::Should);
+    }
+
+    /// Issue #580: a clause over several default fields is wrapped whole,
+    /// so it scores the constant once, not once per field.
+    #[test]
+    fn a_constant_score_wraps_every_default_field_at_once() {
+        let parser =
+            create_test_parser().with_default_fields(vec!["title".to_string(), "body".to_string()]);
+        let query = parser.parse("hello^=2").unwrap();
+        let constant = query
+            .as_any()
+            .downcast_ref::<ConstantScoreQuery>()
+            .expect("a ConstantScoreQuery");
+        assert_eq!(constant.boost(), 2.0);
+        assert_eq!(kind_of(constant.query()), "boolean");
+        let mut fields = std::collections::HashSet::new();
+        query.collect_field_refs(&mut fields);
+        assert_eq!(
+            fields,
+            std::collections::HashSet::from(["title".to_string(), "body".to_string()])
+        );
+    }
+
+    /// Issue #580: a `^=` with no score, with a space inside it, or with a
+    /// second boost fails to parse, as a second `^` always did.
+    #[test]
+    fn a_malformed_constant_score_fails_to_parse() {
+        let parser = create_test_parser();
+        for dsl in [
+            "title:hello^=",
+            "title:hello^ =2",
+            "title:hello^=2^3",
+            "title:hello^2^=3",
+            "title:hello^=-1",
+        ] {
+            assert!(parser.parse(dsl).is_err(), "{dsl} parsed");
+        }
     }
 
     // ---- Range queries (#1179: datetime bounds) ----

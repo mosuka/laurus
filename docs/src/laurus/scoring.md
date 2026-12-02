@@ -28,6 +28,8 @@ A wildcard, prefix or regexp query is not scored with BM25: every match receives
 
 A `BooleanQuery` without a `Must` or `Should` clause (filters or negations alone) scores every match 0, whatever its boost (Issue #1744; see [BooleanQuery](../concepts/search/lexical_search.md#booleanquery)).
 
+A `ConstantScoreQuery`, or a DSL clause followed by `^=` (`title:rust^=2`), scores every match of the query it wraps its boost, instead of the query's own score (Issue #580). A field boost does not change it. `+clause^=0` requires a clause without adding to the score, as a `Filter` clause does. See [ConstantScoreQuery](../concepts/search/lexical_search.md#constantscorequery) and [Constant Score](../concepts/query_dsl.md#constant-score).
+
 ### Field Boosts
 
 Per-field score multipliers are configured on the search request, not in a separate scoring struct:

@@ -86,6 +86,7 @@ Highlight terms come from the query tree (`Query::collect_highlight_terms`), not
 | `GraphPhraseQuery` | As `PhraseQuery`, for each path through the graph that occurs, such as each member of a multi-word synonym in a quoted value |
 | `PrefixQuery`, `WildcardQuery`, `RegexpQuery`, `FuzzyQuery` | Every token the pattern (or edit distance) matches |
 | `BooleanQuery` | Terms of `Must`, `Should` and `Filter` clauses; `MustNot` clauses are skipped |
+| `ConstantScoreQuery` (DSL `^=`) | Terms of the wrapped query |
 | `AdvancedQuery` | Terms of the core query, filters and post filters; negative filters are skipped |
 | `MultiFieldQuery` | Its text, in each configured field |
 | Span queries (`SpanQueryWrapper`) | Every span term in the wrapped query |
