@@ -6,7 +6,9 @@
 //! and 3D datasets at 10k / 100k / 1M points, and, through a `LexicalStore`
 //! of 100k points (Issue #1596): `GeoPolygonQuery` against
 //! `GeoBoundingBoxQuery` over the same extent, and `GeoPolylineQuery` and
-//! `Geo3dPolylineQuery` against the distance query of their field type.
+//! `Geo3dPolylineQuery` against the distance query of their field type;
+//! and `Geo3dPolygonQuery` against `Geo3dBoundingBoxQuery` over the same
+//! extent (Issue #1761).
 //!
 //! # Running
 //!
@@ -23,6 +25,7 @@
 //! cargo bench --bench bkd_bench -- intersect_counting
 //! cargo bench --bench bkd_bench -- geo_polygon_count
 //! cargo bench --bench bkd_bench -- polyline_count
+//! cargo bench --bench bkd_bench -- geo3d_polygon_count
 //! ```
 //!
 //! Compile-only smoke check (skips the runtime, used by CI):
@@ -43,14 +46,15 @@ use laurus::lexical::index::structures::aabb::AABB;
 use laurus::lexical::index::structures::bkd_tree::{BKDReader, BKDTree, BKDWriter};
 use laurus::lexical::index::structures::visitor::{CellRelation, IntersectVisitor};
 use laurus::lexical::query::{
-    Geo3dDistanceQuery, Geo3dPolyline, Geo3dPolylineQuery, GeoBoundingBoxQuery, GeoDistanceQuery,
-    GeoPoint, GeoPolygonQuery, GeoPolylineQuery, Query,
+    Geo3dBoundingBoxQuery, Geo3dDistanceQuery, Geo3dPolygon, Geo3dPolygonQuery, Geo3dPolyline,
+    Geo3dPolylineQuery, GeoBoundingBoxQuery, GeoDistanceQuery, GeoPoint, GeoPolygonQuery,
+    GeoPolylineQuery, Query,
 };
 use laurus::lexical::{LexicalIndexConfig, LexicalSearchRequest, LexicalStore};
 use laurus::storage::Storage;
 use laurus::storage::memory::{MemoryStorage, MemoryStorageConfig};
 use laurus::util::ecef::wgs84_to_ecef;
-use laurus::{DataValue, Document};
+use laurus::{DataValue, Document, GeoEcefPoint};
 use std::hint::black_box;
 use std::sync::Arc;
 
@@ -442,6 +446,67 @@ fn bench_geo3d_polyline_count(c: &mut Criterion) {
     bench_counts(c, "geo3d_polyline_count", n, &store, &queries);
 }
 
+/// `Geo3dPolygonQuery` against `Geo3dBoundingBoxQuery` over the same
+/// extent (Issue #1761), over the points of [`build_geo3d_store`]: the ECEF
+/// box that holds the surface from 35 to 40 degrees of latitude and 135 to
+/// 140 of longitude, that square as a polygon, the square with a hole, and
+/// regular polygons of 64 and 1,000 sides inside it, as in
+/// [`bench_geo_polygon_count`]. The polygon takes the cells inside it
+/// whole, and the box tests every point of the cells it reaches.
+fn bench_geo3d_polygon_count(c: &mut Criterion) {
+    let n = 100_000;
+    let store = build_geo3d_store(n);
+    let surface = |ring: &[(f64, f64)]| -> Vec<GeoEcefPoint> {
+        ring.iter()
+            .map(|&(lat, lon)| wgs84_to_ecef(lat, lon, 0.0))
+            .collect()
+    };
+    let square = surface(&[(35.0, 135.0), (35.0, 140.0), (40.0, 140.0), (40.0, 135.0)]);
+    let hole = surface(&[(36.0, 136.0), (36.0, 139.0), (39.0, 139.0), (39.0, 136.0)]);
+    // The box of the surface over the square, from a grid of its points.
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    for i in 0..=50 {
+        for j in 0..=50 {
+            let p = wgs84_to_ecef(35.0 + 0.1 * i as f64, 135.0 + 0.1 * j as f64, 0.0);
+            for (d, value) in [p.x, p.y, p.z].into_iter().enumerate() {
+                min[d] = min[d].min(value);
+                max[d] = max[d].max(value);
+            }
+        }
+    }
+    let polygon = |exterior: Vec<GeoEcefPoint>, holes: Vec<Vec<GeoEcefPoint>>| -> Box<dyn Query> {
+        Box::new(Geo3dPolygonQuery::new(
+            "position",
+            Geo3dPolygon::new(exterior, holes).unwrap(),
+        ))
+    };
+    let queries: Vec<(&str, Box<dyn Query>)> = vec![
+        (
+            "geo3d_bbox",
+            Box::new(
+                Geo3dBoundingBoxQuery::new(
+                    "position",
+                    GeoEcefPoint::new(min[0], min[1], min[2]),
+                    GeoEcefPoint::new(max[0], max[1], max[2]),
+                )
+                .unwrap(),
+            ),
+        ),
+        ("polygon_square", polygon(square.clone(), vec![])),
+        ("polygon_square_with_a_hole", polygon(square, vec![hole])),
+        (
+            "polygon_64_sides",
+            polygon(surface(&regular_polygon(37.5, 137.5, 2.5, 64)), vec![]),
+        ),
+        (
+            "polygon_1000_sides",
+            polygon(surface(&regular_polygon(37.5, 137.5, 2.5, 1_000)), vec![]),
+        ),
+    ];
+    bench_counts(c, "geo3d_polygon_count", n, &store, &queries);
+}
+
 criterion_group!(
     benches,
     bench_range_search,
@@ -449,6 +514,7 @@ criterion_group!(
     bench_build,
     bench_geo_polygon_count,
     bench_geo_polyline_count,
-    bench_geo3d_polyline_count
+    bench_geo3d_polyline_count,
+    bench_geo3d_polygon_count
 );
 criterion_main!(benches);
