@@ -3495,6 +3495,123 @@ mod tests {
         assert!(failures.is_empty(), "{failures:#?}");
     }
 
+    /// Both layouts over every storage, each with whether a segment's term
+    /// dictionary reads its `.dict` in place (Issue #550): a mapped file
+    /// does, loose or as a part of a compound container, and an in-memory
+    /// file and a file read without mmap are copied.
+    fn every_storage_and_layout() -> Vec<(StorageCase, bool)> {
+        use crate::storage::file::{FileStorage, FileStorageConfig};
+
+        let mut cases: Vec<(StorageCase, bool)> = Vec::new();
+        for use_compound in [false, true] {
+            let layout = if use_compound { "compound" } else { "loose" };
+            cases.push((
+                (
+                    format!("{layout}, memory"),
+                    Arc::new(MemoryStorage::new(MemoryStorageConfig::default())),
+                    use_compound,
+                    None,
+                ),
+                false,
+            ));
+            for use_mmap in [true, false] {
+                let dir = tempfile::TempDir::new().unwrap();
+                let config = FileStorageConfig {
+                    use_mmap,
+                    ..FileStorageConfig::new(dir.path())
+                };
+                cases.push((
+                    (
+                        format!("{layout}, file, mmap {use_mmap}"),
+                        Arc::new(FileStorage::new(dir.path(), config).unwrap()),
+                        use_compound,
+                        Some(dir),
+                    ),
+                    use_mmap,
+                ));
+            }
+        }
+        cases
+    }
+
+    /// Issue #550: a term dictionary that reads its segment's mapped `.dict`
+    /// in place holds the segment's lease, so the files of a segment that a
+    /// merge replaced stay while the dictionary lives, even once every reader
+    /// of the segment is dropped, and the next writer-side call deletes them
+    /// once the dictionary is dropped too. A dictionary that copied its bytes
+    /// holds no lease: the files go with the last reader, and the dictionary
+    /// keeps reading its copy.
+    ///
+    /// Without the lease, the writer-side call after the readers were
+    /// dropped deleted the files under the dictionaries' mappings.
+    #[test]
+    fn a_term_dictionary_read_in_place_keeps_a_replaced_segments_files_until_it_is_dropped() {
+        use crate::lexical::index::structures::dictionary::BlockTermDictionary;
+
+        let mut failures = Vec::new();
+        for ((layout, storage, use_compound, _dir), in_place) in every_storage_and_layout() {
+            let index = index_over(storage.clone(), use_compound, &["alpha", "beta"]);
+            let sources = segment_files(storage.as_ref());
+            let reader = index.reader().unwrap();
+            let dictionaries: Vec<Arc<BlockTermDictionary>> = reader
+                .as_any()
+                .downcast_ref::<InvertedIndexReader>()
+                .unwrap()
+                .segment_readers()
+                .iter()
+                .map(|segment| segment.read().unwrap().term_dictionary().unwrap().unwrap())
+                .collect();
+
+            index.optimize().unwrap();
+            drop(reader);
+            index.delete_unused_files();
+            let left = segment_files(storage.as_ref());
+            if in_place && !sources.is_subset(&left) {
+                failures.push(format!(
+                    "{layout}: sources of {sources:?} are gone while their dictionaries live: \
+                     {left:?}"
+                ));
+            }
+            if !in_place && !left.is_disjoint(&sources) {
+                failures.push(format!(
+                    "{layout}: sources of {sources:?} are left once their readers are dropped, \
+                     though their dictionaries copied them: {left:?}"
+                ));
+            }
+            for term in ["body:alpha", "body:beta"] {
+                let holding = dictionaries
+                    .iter()
+                    .filter(|dictionary| dictionary.contains_key(term))
+                    .count();
+                if holding != 1 {
+                    failures.push(format!(
+                        "{layout}: {holding} of the dictionaries hold {term}, expected one"
+                    ));
+                }
+            }
+            for dictionary in &dictionaries {
+                let walked = dictionary.iter().count() as u64;
+                if walked != dictionary.len() {
+                    failures.push(format!(
+                        "{layout}: a walk over a dictionary of {} keys met {walked}",
+                        dictionary.len()
+                    ));
+                }
+            }
+
+            drop(dictionaries);
+            index.delete_unused_files();
+            let left = segment_files(storage.as_ref());
+            if !left.is_disjoint(&sources) {
+                failures.push(format!(
+                    "{layout}: sources of {sources:?} are left once their dictionaries are \
+                     dropped: {left:?}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
     /// Issue #1848: an optimize whose deletion of the replaced segments
     /// fails still succeeds, since the merge has been published, and the
     /// files left go at the next open. The merge returned that failure

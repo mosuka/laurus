@@ -2796,6 +2796,7 @@ dependencies = [
  "bitpacking",
  "bytecheck",
  "byteorder",
+ "bytes",
  "candle-core",
  "candle-nn",
  "candle-transformers",

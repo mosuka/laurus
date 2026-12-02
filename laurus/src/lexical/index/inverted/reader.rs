@@ -44,10 +44,10 @@ use crate::lexical::reader::FieldStats;
 use crate::lexical::reader::PostingIterator;
 use crate::lexical::search::searcher::DocValueLookup;
 use crate::maintenance::deletion::DeletionBitmap;
-use crate::storage::Storage;
 use crate::storage::structured::{
     ChecksumStatus, StructReader, ends_in_footer, verify_file_checksum,
 };
+use crate::storage::{LoadingMode, Storage};
 
 /// Default [`InvertedIndexReaderConfig::max_cache_memory`] (128 MiB), shared
 /// with `InvertedIndexConfig` so the index-level default cannot drift from
@@ -444,9 +444,11 @@ pub(crate) struct SegmentCore {
     /// The segment's lease when the index's reader cache opened this core
     /// (Issue #1680): a merge that replaces the segment leaves its files
     /// until every core holding the lease is dropped, since the parts above
-    /// are read from them on first use. `None` for a core opened outside the
-    /// cache (a merge's own reads, a writer's unpublished segments).
-    _lease: Option<Arc<SegmentLease>>,
+    /// are read from them on first use. A term dictionary that reads `.dict`
+    /// in place holds the lease too, so the files also stay until it is
+    /// dropped (Issue #550). `None` for a core opened outside the cache (a
+    /// merge's own reads, a writer's unpublished segments).
+    lease: Option<Arc<SegmentLease>>,
 }
 
 /// Reader for a single segment (schema-less mode).
@@ -496,7 +498,7 @@ pub struct SegmentReader {
 
 impl SegmentCore {
     /// Open the core of the segment `info` describes, holding `lease` (see
-    /// [`Self::_lease`]). Reads nothing but the compound container's part
+    /// [`Self::lease`]). Reads nothing but the compound container's part
     /// table; every part loads on first use.
     fn open(
         info: &SegmentInfo,
@@ -527,7 +529,7 @@ impl SegmentCore {
             loaded: AtomicBool::new(false),
             membership: OnceLock::new(),
             id_filter: OnceLock::new(),
-            _lease: lease,
+            lease,
         })
     }
 
@@ -609,17 +611,29 @@ impl SegmentCore {
         let dict_file = format!("{}.dict", self.key.segment_id);
 
         if let Ok(input) = self.storage.open_input(&dict_file) {
-            let mut reader = StructReader::new(input)?;
             // Bounded by the documents the segment holds, deleted ones
             // included, as the posting decode is (Issue #1235). Not
             // `SegmentReader::doc_count`, which is the live count.
-            let dictionary =
+            //
+            // Under `Lazy` loading the file is mapped, and the dictionary
+            // reads it in place, holding the segment's lease while it can
+            // read it (Issue #550). An `Eager` storage's dictionary copies
+            // the bytes, as the vector rerank sidecar's load does.
+            let dictionary = if self.storage.loading_mode() == LoadingMode::Lazy {
+                BlockTermDictionary::read_from_input_for_segment(
+                    input,
+                    self.key.doc_count,
+                    self.lease.clone(),
+                )
+            } else {
+                let mut reader = StructReader::new(input)?;
                 BlockTermDictionary::read_from_storage_for_segment(&mut reader, self.key.doc_count)
-                    .map_err(|e| {
-                        LaurusError::index(format!(
-                            "Failed to read term dictionary from {dict_file}: {e}"
-                        ))
-                    })?;
+            }
+            .map_err(|e| {
+                LaurusError::index(format!(
+                    "Failed to read term dictionary from {dict_file}: {e}"
+                ))
+            })?;
             *self.term_dictionary.write().unwrap() = Some(Arc::new(dictionary));
         }
 

@@ -13,6 +13,8 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use bytes::Bytes;
+
 use crate::error::Result;
 use crate::lexical::index::structures::dictionary::TermInfo;
 
@@ -23,12 +25,13 @@ use super::block_reader::BlockReader;
 /// [`BlockTermDictionary::seek`](super::BlockTermDictionary::seek) (Issue
 /// #550).
 ///
-/// It holds the dictionary's BlockSection and block index through `Arc`s, so
-/// it does not borrow the dictionary. Past the last key, [`Self::key`] is
-/// `None`.
+/// It shares the dictionary's BlockSection and block index, so it does not
+/// borrow the dictionary. A BlockSection read in place from a mapped file
+/// stays mapped, with the segment's lease, while a cursor over it lives.
+/// Past the last key, [`Self::key`] is `None`.
 pub(crate) struct TermCursor {
     /// The dictionary's BlockSection.
-    blocks: Arc<[u8]>,
+    blocks: Bytes,
     /// The dictionary's block index.
     index: Arc<BlockIndex>,
     /// The number of blocks in the dictionary.
@@ -78,7 +81,7 @@ impl TermCursor {
     /// malformed, which a dictionary's blocks never are: building one
     /// encodes them, and loading one decodes and checks each.
     pub(super) fn seek(
-        blocks: Arc<[u8]>,
+        blocks: Bytes,
         index: Arc<BlockIndex>,
         term_count: u64,
         target: &[u8],
@@ -123,9 +126,13 @@ impl TermCursor {
         // SAFETY: every key of a dictionary is valid UTF-8. The builder
         // takes its keys as `String`s, and loading a dictionary decodes each
         // block's keys as this cursor does, rejecting one that is not valid
-        // UTF-8 (Issue #1235). The BlockSection never changes afterwards,
-        // and the first `key_len` bytes of `key` hold a whole key whenever
-        // this is reached.
+        // UTF-8 (Issue #1235). The BlockSection never changes afterwards: a
+        // heap copy is the dictionary's own, and one read in place is a
+        // mapped `.dict` (Issue #550), a published segment file, which the
+        // index never writes again and, as for every file `FileStorage`
+        // maps, nothing else may write while it is mapped. The first
+        // `key_len` bytes of `key` hold a whole key whenever this is
+        // reached.
         Some(unsafe { std::str::from_utf8_unchecked(key) })
     }
 

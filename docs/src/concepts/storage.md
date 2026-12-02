@@ -86,7 +86,10 @@ configuration flag. When enabled, the OS manages paging between memory
 and disk; the lexical posting decoder (Issue #504) takes a zero-copy
 path through `StorageInput::as_slice`, handing PFOR-bit-packed blocks
 directly to `bitpacking::decompress*` instead of allocating an
-intermediate `Vec<u8>` and copying through `Read`.
+intermediate `Vec<u8>` and copying through `Read`. A lexical segment's
+term dictionary reads its mapped `.dict` in place too, instead of
+copying the file into the heap
+([#550](https://github.com/mosuka/laurus/issues/550)).
 
 **Default is `true` on every platform:** Unix (Linux / macOS / *BSD)
 as of Issue #504 and Windows as of Issue #508. Set the
@@ -105,7 +108,14 @@ meanwhile ([#1488](https://github.com/mosuka/laurus/issues/1488)). On
 NTFS, deleting a mapped file and renaming another file onto its name
 succeed, and the reader keeps reading the old contents until it is
 dropped. Filesystems without NTFS's POSIX-style deletion, such as FAT,
-exFAT and network shares, have not been verified.
+exFAT and network shares, have not been verified. A lexical term
+dictionary keeps its segment's `.dict` mapped too
+([#550](https://github.com/mosuka/laurus/issues/550)). The files of a
+lexical segment that a merge replaced stay until the last reader the
+index built over the segment, and the last term dictionary taken from
+one, are dropped. A lexical reader opened on its own, outside the
+index, holds no such claim on the files, and relies on the deletion
+semantics above, as the vector readers do.
 
 ```rust
 use std::sync::Arc;

@@ -52,7 +52,7 @@ graph LR
 
 | Component | Description |
 | :--- | :--- |
-| **Term Dictionary** | Sorted dictionary of unique terms in the index. Disk format is a Lucene `BlockTreeTermsWriter`-style block-tree (FST over per-block representative terms + front-coded term bytes inside each 128-term block + bit-packed `TermInfo`). In memory the dictionary keeps these bytes and a block index (the first 16 bytes of each block's last term, 24 bytes per block), and no term: `get` finds a term's block through the index, scans it and decodes the term's `TermInfo`, and a cursor walks the terms in order. Supports exact lookup, ordered iteration, and prefix scans. |
+| **Term Dictionary** | Sorted dictionary of unique terms in the index. Disk format is a Lucene `BlockTreeTermsWriter`-style block-tree (FST over per-block representative terms + front-coded term bytes inside each 128-term block + bit-packed `TermInfo`). The dictionary reads these bytes in place from a mapped `.dict`, or from a heap copy otherwise, and keeps in memory only a block index (the first 16 bytes of each block's last term, 24 bytes per block), and no term: `get` finds a term's block through the index, scans it and decodes the term's `TermInfo`, and a cursor walks the terms in order. Supports exact lookup, ordered iteration, and prefix scans. |
 | **Posting Lists** | For each term, a list of document IDs and metadata (term frequency, positions) |
 | **Doc Values** | Column-oriented storage for sort/filter operations on numeric and date fields |
 
@@ -153,7 +153,18 @@ decoder also checks.
 ### Term Dictionary Storage Layers
 
 The dictionary keeps the bytes of its `.dict` and a small block
-index, and no term or `TermInfo` in memory (Issue #550):
+index, and no term or `TermInfo` in memory (Issue #550).
+
+Where the bytes live depends on the storage. When `FileStorage` maps
+the `.dict` (the default), loose or as a part of a compound container,
+the dictionary reads the bytes in place, and the heap it holds is the
+block index alone. A file read without mmap, and an in-memory file of
+`MemoryStorage`, are copied into the heap once. A dictionary that reads
+its file in place holds the segment's lease, so the files of a segment
+that a merge replaced stay until the dictionary is dropped (see
+[Reading After a Commit](#reading-after-a-commit)).
+
+The dictionary is made of two layers:
 
 - **Disk layer** — the `.dict` file uses a Lucene
   `BlockTreeTermsWriter`-style block-tree layout (magic `LTDD`,
@@ -301,7 +312,7 @@ A commit's documents become visible through a new reader, built by the next sear
 - A segment that only gained deletions gets a new reader. The new reader reads the segment's `.delmap` and shares everything else with the old one.
 - A new segment, such as one the commit flushed or a merge wrote, is opened. Its parts load the first time they are used.
 
-The first search or `_id` lookup after a commit therefore reads only what the commit changed, however many documents the other segments hold. A reader built before the commit keeps the segment readers it was built with, so it still sees its own snapshot. A merge or a field rebuild releases the readers of the segments it replaced as soon as it publishes, and closing the index releases them all. Since a segment reader loads its parts from the segment's files when it first uses them, the files of a segment that a merge or a field rebuild replaced stay until the last reader that can read the segment is dropped, such as a searcher a search built before the merge. Dropping that reader deletes nothing, so the search does not pay for the deletion: the next call that holds the index's writer lock deletes the files, such as a commit, `optimize()` or a field change ([#1848](https://github.com/mosuka/laurus/issues/1848)). A commit with nothing to commit does nothing ([#1509](https://github.com/mosuka/laurus/issues/1509)), so once the writes stop, the files wait for the next write. If the process stops first, or the deletion fails, the files stay until the index is next opened, which removes the files of segments the index no longer lists once a sync of the storage succeeds ([#1812](https://github.com/mosuka/laurus/issues/1812)).
+The first search or `_id` lookup after a commit therefore reads only what the commit changed, however many documents the other segments hold. A reader built before the commit keeps the segment readers it was built with, so it still sees its own snapshot. A merge or a field rebuild releases the readers of the segments it replaced as soon as it publishes, and closing the index releases them all. Since a segment reader loads its parts from the segment's files when it first uses them, the files of a segment that a merge or a field rebuild replaced stay until the last reader that can read the segment is dropped, such as a searcher a search built before the merge, and the last term dictionary taken from such a reader that reads the segment's `.dict` in place ([#550](https://github.com/mosuka/laurus/issues/550)). Dropping that reader deletes nothing, so the search does not pay for the deletion: the next call that holds the index's writer lock deletes the files, such as a commit, `optimize()` or a field change ([#1848](https://github.com/mosuka/laurus/issues/1848)). A commit with nothing to commit does nothing ([#1509](https://github.com/mosuka/laurus/issues/1509)), so once the writes stop, the files wait for the next write. If the process stops first, or the deletion fails, the files stay until the index is next opened, which removes the files of segments the index no longer lists once a sync of the storage succeeds ([#1812](https://github.com/mosuka/laurus/issues/1812)).
 
 What the segments have loaded stays in memory from one commit to the next. Before, it was freed at each commit and loaded again by the next search or update. A search loads every segment's term dictionary anyway, so the peak does not change. The memory is no longer released between a commit and the next read.
 
