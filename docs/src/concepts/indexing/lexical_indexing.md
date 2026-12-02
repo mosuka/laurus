@@ -113,19 +113,24 @@ over a dense slice instead of striding across a 40-byte `Posting` struct.
 A posting list of `N ≥ 8` postings carries a Lucene-90-style
 multi-level skip table immediately after the header (introduced in
 the v2 format for `skip_to` performance on seek-heavy workloads, and
-unchanged in v3).
+unchanged in v3). Since Issue #1854, `skip_to` no longer reads it (see
+below); the table stays part of the format.
 Each level stores the "last doc id" of a fixed-stride window over
 `doc_ids`; level 0 has one entry per `SKIP_INTERVAL = 8` postings,
 level 1 covers `8²` postings, and so on until the top level
 collapses to a single entry.
 
-`PostingIterator::skip_to(target)` walks the table top-down: at each
-level a single `partition_point` narrows the search window by a factor
-of `SKIP_INTERVAL`, descends one level, and finishes with a linear
-scan over the bottom-level window of at most 8 postings. Total work
-is `O(log_8 N + SKIP_INTERVAL)` per call — for `N = 1 M` that is
-~25 comparisons, versus the linear `O(N / block_size)` walk the
-single-level `block_cache` paid before.
+`PostingIterator::skip_to(target)` searches the decoded `doc_ids` from
+the iterator's current position (Issue #1854). It stays put when the
+current doc id already reaches the target. Otherwise it gallops: it
+probes the postings 1, 2, 4, … ahead until one reaches the target, then
+binary-searches the last interval. A target `d` postings ahead costs
+about `2 · log2(d)` comparisons, and a far one never more than
+`O(log N)`. A conjunction's targets are mostly a few postings ahead, so
+it no longer pays for a descent of the table from its top level on every
+call, the way the walk of #503 did. Lucene's postings `advance` also
+searches the current block from its position, and reaches for skip data
+only past it.
 
 The table is co-located with the posting list rather than stored in a
 separate file, matching Lucene 9 / Tantivy. Older segments remain
@@ -138,9 +143,12 @@ posting payload itself never has to be probed.
 
 A table read from disk must be exactly the one the writer builds from
 the decoded `doc_ids`. The decoder compares the two in place and
-rejects any other table as a corrupt segment: `skip_to` relies on that
-shape to keep its strides in range, and a wrong entry would skip
-matching documents.
+rejects any other table as a corrupt segment. `skip_to` no longer reads
+the table, so a wrong one could not make it skip a matching document;
+the check stays because the table is part of the format, and a table
+that disagrees with its doc ids shows the posting list is damaged. What
+`skip_to` relies on is that the doc ids strictly ascend, which the
+decoder also checks.
 
 ### Term Dictionary Storage Layers
 
