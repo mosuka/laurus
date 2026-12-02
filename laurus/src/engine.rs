@@ -715,6 +715,11 @@ impl Drop for CommitTimer {
 /// the hash-to-shard mapping cheap and even.
 const ID_LOCK_SHARDS: usize = 64;
 
+/// How many doc ids a warning of [`Engine::warn_missing_documents`] names
+/// (Issue #1821). The rest are counted, so that a read with many missing
+/// documents logs one line of bounded length.
+const MISSING_DOCUMENTS_NAMED: usize = 10;
+
 /// Whether the engine stopped accepting writes, and why (Issue #1492).
 ///
 /// Recorded when a mutation fails at or after its WAL append, or panics
@@ -976,6 +981,10 @@ pub struct Engine {
     /// re-persisted by [`run_commit_ladder`] whenever a commit actually
     /// applied something new; read back by [`Self::stats`].
     commit_generation: CommitGenerationTracker,
+    /// How many warnings [`Self::warn_missing_documents`] logged, so that a
+    /// test can count its own engine's (Issue #1821).
+    #[cfg(test)]
+    missing_document_warnings: std::sync::atomic::AtomicUsize,
 }
 
 impl Drop for Engine {
@@ -3829,7 +3838,9 @@ impl Engine {
     ///
     /// Only fields marked as stored in the schema are included in the
     /// returned documents. If no documents match the given ID, an empty
-    /// `Vec` is returned (not an error).
+    /// `Vec` is returned (not an error). A document the index finds but the
+    /// document store does not hold is left out and logged as a warning
+    /// (Issue #1821).
     ///
     /// # Parameters
     ///
@@ -3846,11 +3857,14 @@ impl Engine {
         #[cfg(test)]
         test_hooks::run_after_ids();
         let mut docs = Vec::with_capacity(doc_ids.len());
+        let mut missing = Vec::new();
         for doc_id in doc_ids {
-            if let Some(doc) = self.get_document_by_internal_id(&pin, doc_id)? {
-                docs.push(doc);
+            match self.get_document_by_internal_id(&pin, doc_id)? {
+                Some(doc) => docs.push(doc),
+                None => missing.push(doc_id),
             }
         }
+        self.warn_missing_documents("get_documents", "they are left out", &missing);
         Ok(docs)
     }
 
@@ -3971,6 +3985,39 @@ impl Engine {
         stored_doc
     }
 
+    /// Log one warning for the doc ids `read` found but the document store
+    /// has no document for (Issue #1821), saying what `read` does with
+    /// them (`outcome`).
+    ///
+    /// A put stores its document before lexical or vector hold its id, a
+    /// read takes a pin before it finds its ids, and a commit drops only the
+    /// documents no reader can find again (Issues #1798, #1822): a missing
+    /// document is a bug. One warning per read, naming the first
+    /// [`MISSING_DOCUMENTS_NAMED`] doc ids, so that a search with many such
+    /// hits logs one line.
+    fn warn_missing_documents(&self, read: &str, outcome: &str, doc_ids: &[u64]) {
+        if doc_ids.is_empty() {
+            return;
+        }
+        #[cfg(test)]
+        self.missing_document_warnings
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let named: Vec<String> = doc_ids
+            .iter()
+            .take(MISSING_DOCUMENTS_NAMED)
+            .map(u64::to_string)
+            .collect();
+        let more = match doc_ids.len().saturating_sub(MISSING_DOCUMENTS_NAMED) {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        log::warn!(
+            "{read}: the document store has no document for {} doc id(s) ({}{more}); {outcome}",
+            doc_ids.len(),
+            named.join(", ")
+        );
+    }
+
     /// Get a document by its internal ID (private helper).
     ///
     /// Retrieves from the document log and filters out non-stored fields.
@@ -4004,7 +4051,9 @@ impl Engine {
     ///
     /// # Returns
     ///
-    /// A map from internal ID to `(external_id, Option<Document>)`.
+    /// A map from internal ID to `(external_id, Option<Document>)`. An id the
+    /// document store has no document for maps to `unknown_<id>` and no
+    /// document, and the ids are named in one warning (Issue #1821).
     fn resolve_ids_and_documents_batch(
         &self,
         pin: &DocumentPin,
@@ -4020,6 +4069,7 @@ impl Engine {
         // one per field per document (#1010).
         let schema = self.schema.read();
         let mut results = HashMap::with_capacity(internal_ids.len());
+        let mut missing = Vec::new();
         for &id in internal_ids {
             // A repeated id keeps what its first turn took out of `fetched`
             // (Issue #1743).
@@ -4043,10 +4093,17 @@ impl Engine {
                     results.insert(id, (external_id, Some(filtered)));
                 }
                 None => {
+                    missing.push(id);
                     results.insert(id, (format!("unknown_{}", id), None));
                 }
             }
         }
+        drop(schema);
+        self.warn_missing_documents(
+            "search",
+            "each is returned as a hit with the id unknown_<doc id> and no document",
+            &missing,
+        );
         Ok(results)
     }
 
@@ -5154,7 +5211,9 @@ impl Engine {
     /// Values come from the lexical DocValues of the search's snapshot. A
     /// hit no DocValues column answers for (its segment predates the column,
     /// or a commit landed between the search and this lookup) is read from
-    /// its stored document, without touching the document cache.
+    /// its stored document, without touching the document cache. A hit the
+    /// document store has no document for has no value, as before, and is
+    /// named in a warning (Issue #1821).
     ///
     /// # Arguments
     ///
@@ -5199,12 +5258,17 @@ impl Engine {
             }
         }
         if !unknown.is_empty() {
-            let mut stored = self
+            let (mut stored, absent) = self
                 .log
                 .get_field_values_batch_pinned(pin, &unknown, field)?;
             for doc_id in unknown {
                 keys.insert(doc_id, stored.remove(&doc_id));
             }
+            self.warn_missing_documents(
+                &format!("grouping by {field}"),
+                "each is grouped as a hit with no value",
+                &absent,
+            );
         }
         Ok(())
     }
@@ -5702,6 +5766,8 @@ impl EngineBuilder {
             schema_persist_hook: self.schema_persist_hook,
             _storage_lock: storage_lock,
             commit_generation,
+            #[cfg(test)]
+            missing_document_warnings: std::sync::atomic::AtomicUsize::new(0),
         };
 
         engine.recover().await?;
@@ -13696,6 +13762,8 @@ mod tests {
             stored < 1500,
             "{stored} documents stored for at most 20 live"
         );
+        // Issue #1821: no read found a hit without its document.
+        assert_eq!(missing_document_warnings(&engine), 0);
     }
 
     // ── Commits leave out dead pending documents (Issue #1822) ──────────
@@ -13879,6 +13947,282 @@ mod tests {
         assert!(
             !engine.log.segments_hold(x),
             "the delete finished: x is dropped"
+        );
+    }
+
+    // ── Warnings for reads that find no document (Issue #1821) ──────────
+
+    /// Captures the warnings this crate's tests log (Issue #1821).
+    ///
+    /// The first test to call [`install`](warnings::install) sets the logger
+    /// of the whole test binary. Tests run in parallel, so a test looks only
+    /// at the warnings naming a doc id no other test uses.
+    mod warnings {
+        use std::sync::{Mutex, Once};
+
+        /// Every warning (and error) logged since the logger was installed.
+        static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+        /// A logger that keeps every warning and error in [`LOGGED`].
+        struct Capture;
+
+        impl log::Log for Capture {
+            fn enabled(&self, metadata: &log::Metadata) -> bool {
+                metadata.level() <= log::Level::Warn
+            }
+
+            fn log(&self, record: &log::Record) {
+                if self.enabled(record.metadata()) {
+                    LOGGED.lock().unwrap().push(record.args().to_string());
+                }
+            }
+
+            fn flush(&self) {}
+        }
+
+        /// Install the capturing logger, once per test binary.
+        pub(super) fn install() {
+            static INSTALL: Once = Once::new();
+            INSTALL.call_once(|| {
+                log::set_logger(&Capture).expect("no other logger in the crate's tests");
+                log::set_max_level(log::LevelFilter::Warn);
+            });
+        }
+
+        /// The warnings logged so far that name `doc_id`.
+        pub(super) fn naming(doc_id: u64) -> Vec<String> {
+            let doc_id = doc_id.to_string();
+            LOGGED
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|warning| warning.contains(&doc_id))
+                .cloned()
+                .collect()
+        }
+    }
+
+    /// How many warnings `engine` logged for reads that found no document.
+    fn missing_document_warnings(engine: &Engine) -> usize {
+        engine.missing_document_warnings.load(Ordering::Relaxed)
+    }
+
+    /// A document with `title` "shared", and a `rank` when one is given.
+    fn shared_doc(rank: Option<i64>) -> Document {
+        let builder = Document::builder().add_text("title", "shared");
+        match rank {
+            Some(rank) => builder.add_integer("rank", rank),
+            None => builder,
+        }
+        .build()
+    }
+
+    /// An engine holding `real` (rank 1), with a `rank` field to group by.
+    async fn ranked_engine() -> Engine {
+        use crate::lexical::core::field::{IntegerOption, TextOption};
+
+        let schema = Schema::builder()
+            .add_text_field("title", TextOption::default())
+            .add_integer_field("rank", IntegerOption::default())
+            .build();
+        let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new(Default::default()));
+        let engine = Engine::new(storage, schema).await.unwrap();
+        engine
+            .put_document("real", shared_doc(Some(1)))
+            .await
+            .unwrap();
+        engine.commit().await.unwrap();
+        engine
+    }
+
+    /// [`ranked_engine`], whose index also finds `ghost` under `doc_id`, a
+    /// document the document store does not hold: the state a lost document
+    /// would leave. `ghost` has no `rank` and a segment of its own, which has
+    /// no `rank` column, so grouping by `rank` reads its stored document.
+    async fn engine_losing_a_document(doc_id: u64) -> Engine {
+        let engine = ranked_engine().await;
+        let mut ghost = shared_doc(None);
+        ghost
+            .fields
+            .insert("_id".to_string(), DataValue::Text("ghost".to_string()));
+        engine.lexical.upsert_document(doc_id, ghost).unwrap();
+        engine.lexical.commit().unwrap();
+        assert!(
+            engine.log.get_document(doc_id).unwrap().is_none(),
+            "precondition: the document store does not hold {doc_id}"
+        );
+        assert_no_rank_column(&engine, doc_id);
+        engine
+    }
+
+    /// Assert that no `rank` DocValues column answers for `doc_id`, so that
+    /// grouping by `rank` reads its stored document.
+    fn assert_no_rank_column(engine: &Engine, doc_id: u64) {
+        use crate::lexical::search::searcher::DocValueLookup;
+        assert_eq!(
+            engine.lexical.doc_values_batch("rank", &[doc_id]).unwrap(),
+            vec![DocValueLookup::Unknown],
+            "precondition: grouping reads the stored document of {doc_id}"
+        );
+    }
+
+    /// A lexical query on `title` for "shared", grouped by `rank` when
+    /// `grouped`.
+    fn shared_request(grouped: bool) -> search::SearchRequest {
+        use crate::lexical::search::searcher::LexicalSearchQuery;
+        let builder = search::SearchRequestBuilder::new()
+            .lexical_query(LexicalSearchQuery::from("title:shared"))
+            .limit(10);
+        if grouped {
+            builder.group_by(search::GroupBy::new("rank")).build()
+        } else {
+            builder.build()
+        }
+    }
+
+    /// Issue #1821: a search hit the document store has no document for is
+    /// returned as before, as `unknown_<doc id>` with no document, and is
+    /// named in a warning.
+    #[tokio::test]
+    async fn a_search_hit_without_its_document_is_logged() {
+        warnings::install();
+        let ghost = 1_821_001;
+        let engine = engine_losing_a_document(ghost).await;
+
+        let mut hits: Vec<(String, bool)> = engine
+            .search(shared_request(false))
+            .await
+            .unwrap()
+            .results
+            .into_iter()
+            .map(|hit| (hit.id, hit.document.is_some()))
+            .collect();
+        hits.sort();
+        assert_eq!(
+            hits,
+            [
+                ("real".to_string(), true),
+                (format!("unknown_{ghost}"), false)
+            ]
+        );
+        assert_eq!(missing_document_warnings(&engine), 1);
+        assert_eq!(
+            warnings::naming(ghost),
+            [format!(
+                "search: the document store has no document for 1 doc id(s) ({ghost}); \
+                 each is returned as a hit with the id unknown_<doc id> and no document"
+            )]
+        );
+    }
+
+    /// Issue #1821: `get_documents` leaves out, as before, a document the
+    /// document store does not hold, and names it in a warning.
+    #[tokio::test]
+    async fn get_documents_logs_a_document_it_leaves_out() {
+        warnings::install();
+        let ghost = 1_821_002;
+        let engine = engine_losing_a_document(ghost).await;
+
+        assert!(engine.get_documents("ghost").await.unwrap().is_empty());
+        assert_eq!(engine.get_documents("real").await.unwrap().len(), 1);
+        assert_eq!(missing_document_warnings(&engine), 1);
+        assert_eq!(
+            warnings::naming(ghost),
+            [format!(
+                "get_documents: the document store has no document for 1 doc id(s) ({ghost}); \
+                 they are left out"
+            )]
+        );
+    }
+
+    /// Issue #1821: grouping by a field read from the stored documents
+    /// groups, as before, a hit the document store has no document for as
+    /// one with no value, and names it in a warning, besides the search's
+    /// warning for the hit.
+    #[tokio::test]
+    async fn grouping_logs_a_hit_without_its_document() {
+        warnings::install();
+        let ghost = 1_821_003;
+        let engine = engine_losing_a_document(ghost).await;
+
+        let mut groups: Vec<(String, Option<DataValue>)> = engine
+            .search(shared_request(true))
+            .await
+            .unwrap()
+            .results
+            .into_iter()
+            .map(|hit| (hit.id, hit.group_key))
+            .collect();
+        groups.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            groups,
+            [
+                ("real".to_string(), Some(DataValue::Int64(1))),
+                (format!("unknown_{ghost}"), None)
+            ]
+        );
+        assert_eq!(missing_document_warnings(&engine), 2);
+        assert_eq!(
+            warnings::naming(ghost),
+            [
+                format!(
+                    "grouping by rank: the document store has no document for 1 doc id(s) \
+                     ({ghost}); each is grouped as a hit with no value"
+                ),
+                format!(
+                    "search: the document store has no document for 1 doc id(s) ({ghost}); \
+                     each is returned as a hit with the id unknown_<doc id> and no document"
+                ),
+            ]
+        );
+    }
+
+    /// Issue #1821: searches, grouped searches and `get_documents` whose
+    /// documents the document store holds log no warning. `other` has no
+    /// `rank` and a segment of its own, so grouping reads its stored
+    /// document, as it reads `ghost`'s in the tests above.
+    #[tokio::test]
+    async fn reads_of_held_documents_log_no_warning() {
+        let engine = ranked_engine().await;
+        engine
+            .put_document("other", shared_doc(None))
+            .await
+            .unwrap();
+        engine.commit().await.unwrap();
+        assert_no_rank_column(&engine, internal_id(&engine, "other"));
+
+        for grouped in [false, true] {
+            let results = engine
+                .search(shared_request(grouped))
+                .await
+                .unwrap()
+                .results;
+            assert_eq!(results.len(), 2);
+            assert!(results.iter().all(|hit| hit.document.is_some()));
+        }
+        assert_eq!(engine.get_documents("real").await.unwrap().len(), 1);
+        assert_eq!(missing_document_warnings(&engine), 0);
+    }
+
+    /// Issue #1821: a warning names the first ten doc ids and counts the
+    /// rest, so that a read with many missing documents logs one line of
+    /// bounded length.
+    #[tokio::test]
+    async fn a_warning_names_ten_doc_ids_and_counts_the_rest() {
+        warnings::install();
+        let engine = ranked_engine().await;
+        let doc_ids: Vec<u64> = (1_821_100..1_821_112).collect();
+
+        engine.warn_missing_documents("search", "outcome", &doc_ids);
+        let named: Vec<String> = doc_ids[..10].iter().map(u64::to_string).collect();
+        assert_eq!(missing_document_warnings(&engine), 1);
+        assert_eq!(
+            warnings::naming(doc_ids[0]),
+            [format!(
+                "search: the document store has no document for 12 doc id(s) ({} and 2 more); \
+                 outcome",
+                named.join(", ")
+            )]
         );
     }
 }

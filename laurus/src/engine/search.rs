@@ -1022,8 +1022,11 @@ pub struct SearchResult {
     ///   score. A candidate the rescorer did not score (beyond the window,
     ///   or with no token vectors) keeps its first-stage score.
     pub score: f32,
-    /// The stored fields of the document, or `None` if the document could
-    /// not be retrieved (e.g. it was deleted between scoring and retrieval).
+    /// The stored fields of the document, or `None` if the document store
+    /// has no document for the hit. A document deleted or merged away
+    /// between scoring and retrieval is still read (Issue #1798), so `None`
+    /// means a bug, and the search logs a warning naming the hit's doc id
+    /// (Issue #1821).
     pub document: Option<crate::data::Document>,
     /// Highlighted fragments per requested field, best fragment first, with
     /// the configured tags applied (e.g. `<mark>Rust</mark>`). Empty when
