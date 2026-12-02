@@ -1,5 +1,5 @@
-//! In-memory rerank storage pool used by the Stage 2 two-stage rerank
-//! flow (Issue #481 Stage 2).
+//! Rerank storage pool used by the Stage 2 two-stage rerank flow (Issue
+//! #481 Stage 2).
 //!
 //! Sibling type to [`super::quantized_storage::QuantizedVectorPool`].
 //! While `QuantizedVectorPool` holds the int8 + meta payload that
@@ -11,14 +11,23 @@
 //! `Arc<RerankStoragePool>`. All fields are immutable after
 //! construction.
 //!
-//! Memory footprint: `dim * bytes_per_element` per vector
-//! (`bytes_per_element` = 4 for [`RerankStorageKind::F32`]) plus
-//! `O(field_count + vector_count)` for the lookup tables.
+//! Where the rows live depends on the storage's loading mode, as for
+//! the `Scalar8Bit` rows (Issue #1463):
+//!
+//! - **Heap** (`Eager`, or an input that cannot expose its bytes): the
+//!   sidecar's payload is copied into one buffer, `dim *
+//!   bytes_per_element` per vector (`bytes_per_element` = 4 for
+//!   [`RerankStorageKind::F32`]).
+//! - **Mapped** (`Lazy`, Issue #1853): the rows are read in place from
+//!   the sidecar's mapped file, so the pool holds no row bytes on the
+//!   heap; the page cache decides what stays resident.
+//!
+//! Either way, the lookup tables take `O(field_count + vector_count)`.
 //!
 //! # Endianness
 //!
-//! The on-disk LRS1 payload is little-endian and the in-memory
-//! [`RerankStoragePool::data`] buffer holds those bytes verbatim. The
+//! The on-disk LRS1 payload is little-endian, and the pool's rows are
+//! those bytes verbatim, copied or mapped. The
 //! [`RerankStoragePool::get_f32_slice`] hot-path accessor reinterprets the bytes
 //! as `&[f32]` via [`std::slice::from_raw_parts`], which is sound
 //! only on little-endian hosts. A `compile_error!` below catches
@@ -37,24 +46,35 @@ use crate::error::{LaurusError, Result};
 use crate::vector::core::quantization::{QuantizedVectorMeta, ScalarQuantParams};
 use crate::vector::core::rerank::RerankStorageKind;
 use crate::vector::index::quantized_storage::QuantizedVectorPool;
+use crate::vector::index::row_pool::MappedRows;
 
-/// In-memory rerank storage for one segment's full-precision vectors.
+/// Where a [`RerankStoragePool`]'s rows live.
+#[derive(Debug)]
+enum Rows {
+    /// Tightly-packed AoS payload copied into the heap: for vector
+    /// position `i`, `data[i * record_size .. (i + 1) * record_size]`.
+    Heap(Vec<u8>),
+    /// Rows read in place from the sidecar's mapped file (Issue #1853).
+    /// The loader checked that the payload starts aligned for the
+    /// element type.
+    Mapped(MappedRows),
+}
+
+/// Rerank storage for one segment's full-precision vectors.
 ///
-/// Index-agnostic (used by HNSW first; Flat / IVF could follow). The
-/// payload layout matches the LRS1 sidecar: `vector_count * dim *
-/// bytes_per_element` bytes laid out as a flat AoS buffer with each
-/// vector stored back-to-back in the same order as the matching LVS1
-/// segment.
+/// Index-agnostic (HNSW, Flat and IVF). The rows match the LRS1
+/// sidecar's payload: `dim * bytes_per_element` bytes per vector, back to
+/// back, in the same order as the matching LVS1 segment. They are copied
+/// into the heap or read in place from the mapped sidecar (see the module
+/// docs).
 #[derive(Debug)]
 pub struct RerankStoragePool {
     /// On-disk encoding of each stored element.
     pub kind: RerankStorageKind,
     /// Vector dimension.
     pub dim: usize,
-    /// Tightly-packed AoS payload: for vector index `i`,
-    /// `data[i * record_size .. (i + 1) * record_size]` holds the
-    /// per-vector bytes in the encoding selected by [`Self::kind`].
-    pub data: Vec<u8>,
+    /// The vectors' bytes, in the encoding selected by [`Self::kind`].
+    rows: Rows,
     /// Per-field doc_id -> vector position.
     ///
     /// Mirrors [`super::quantized_storage::QuantizedVectorPool::field_index`]
@@ -62,11 +82,11 @@ pub struct RerankStoragePool {
     /// the inner `Arc<HashMap<u64, u32>>` once per field, then do an
     /// O(1) `u64` lookup per candidate.
     pub field_index: HashMap<String, Arc<HashMap<u64, u32>>>,
-    /// Total vector count (matches `data.len() / record_size`).
+    /// Total vector count.
     pub vector_count: usize,
-    /// Lazily-derived int8 (SQ) view of [`Self::data`], built on first
-    /// access by [`Self::int8_view`]. See that method for why this is
-    /// derived rather than a second on-disk sidecar (Issue #673).
+    /// Lazily-derived int8 (SQ) view of the rows, built on first access
+    /// by [`Self::int8_view`]. See that method for why this is derived
+    /// rather than a second on-disk sidecar (Issue #673).
     int8_view_cache: OnceLock<Option<Arc<QuantizedVectorPool>>>,
 }
 
@@ -125,7 +145,7 @@ impl RerankStoragePool {
         Self {
             kind,
             dim,
-            data,
+            rows: Rows::Heap(data),
             field_index,
             vector_count,
             int8_view_cache: OnceLock::new(),
@@ -146,7 +166,7 @@ impl RerankStoragePool {
     /// * `kind` - On-disk encoding of each stored element.
     /// * `dim` - Vector dimension.
     /// * `vector_count` - Number of vectors the payload is expected to hold.
-    /// * `payload` - Raw LRS1 payload bytes (becomes [`Self::data`]).
+    /// * `payload` - Raw LRS1 payload bytes (becomes the pool's heap rows).
     /// * `field_assignment` - Per-position `(doc_id, field_name)` pairs,
     ///   ordered by position.
     ///
@@ -181,13 +201,67 @@ impl RerankStoragePool {
                 payload.len()
             )));
         }
+        Ok(Self {
+            kind,
+            dim,
+            rows: Rows::Heap(payload),
+            field_index: Self::field_index_of(vector_count, field_assignment)?,
+            vector_count,
+            int8_view_cache: OnceLock::new(),
+        })
+    }
+
+    /// Build over a sidecar whose rows are read in place from its mapped
+    /// file (Issue #1853), as the loader does for a `Lazy` segment.
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - On-disk encoding of each stored element.
+    /// * `dim` - Vector dimension.
+    /// * `vector_count` - Number of vectors the sidecar holds; `rows` has
+    ///   one row of `dim * bytes_per_element` bytes per position.
+    /// * `rows` - The rows, over the mapped file; their start must be
+    ///   aligned for the element type.
+    /// * `field_assignment` - Per-position `(doc_id, field_name)` pairs,
+    ///   ordered by position.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LaurusError::Index`] if `field_assignment.len()` does not
+    /// equal `vector_count`.
+    pub(crate) fn from_mapped_rows(
+        kind: RerankStorageKind,
+        dim: usize,
+        vector_count: usize,
+        rows: MappedRows,
+        field_assignment: &[(u64, String)],
+    ) -> Result<Self> {
+        Ok(Self {
+            kind,
+            dim,
+            rows: Rows::Mapped(rows),
+            field_index: Self::field_index_of(vector_count, field_assignment)?,
+            vector_count,
+            int8_view_cache: OnceLock::new(),
+        })
+    }
+
+    /// The per-field `doc_id -> position` maps of `field_assignment`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LaurusError::Index`] if `field_assignment.len()` does not
+    /// equal `vector_count`.
+    fn field_index_of(
+        vector_count: usize,
+        field_assignment: &[(u64, String)],
+    ) -> Result<HashMap<String, Arc<HashMap<u64, u32>>>> {
         if field_assignment.len() != vector_count {
             return Err(LaurusError::index(format!(
                 "rerank sidecar field assignment length mismatch: expected {vector_count}, got {}",
                 field_assignment.len()
             )));
         }
-
         let mut by_field: HashMap<String, HashMap<u64, u32>> = HashMap::new();
         for (pos, (doc_id, field)) in field_assignment.iter().enumerate() {
             by_field
@@ -195,20 +269,26 @@ impl RerankStoragePool {
                 .or_default()
                 .insert(*doc_id, pos as u32);
         }
-
-        let field_index: HashMap<String, Arc<HashMap<u64, u32>>> = by_field
+        Ok(by_field
             .into_iter()
             .map(|(field, map)| (field, Arc::new(map)))
-            .collect();
+            .collect())
+    }
 
-        Ok(Self {
-            kind,
-            dim,
-            data: payload,
-            field_index,
-            vector_count,
-            int8_view_cache: OnceLock::new(),
-        })
+    /// Whether the rows are read in place from the mapped sidecar.
+    #[inline]
+    pub fn is_mapped(&self) -> bool {
+        matches!(self.rows, Rows::Mapped(_))
+    }
+
+    /// Heap bytes of the rows: the payload when it was copied, or the
+    /// mapped rows' run table. The lookup tables are not counted, as in
+    /// [`QuantizedVectorPool::heap_size`].
+    pub fn heap_size(&self) -> usize {
+        match &self.rows {
+            Rows::Heap(data) => data.len(),
+            Rows::Mapped(rows) => rows.heap_size(),
+        }
     }
 
     /// Borrow the f32 slice for `(doc_id, field)`.
@@ -235,26 +315,39 @@ impl RerankStoragePool {
     pub fn f32_slice_at(&self, pos: u32) -> &[f32] {
         debug_assert_eq!(self.kind, RerankStorageKind::F32);
         let record_size = Self::record_size(self.dim, self.kind);
-        let start = (pos as usize) * record_size;
-        let end = start + record_size;
-        let bytes = &self.data[start..end];
+        let bytes = match &self.rows {
+            Rows::Heap(data) => {
+                let start = (pos as usize) * record_size;
+                &data[start..start + record_size]
+            }
+            Rows::Mapped(rows) => {
+                // A mapped run maps every position arithmetically, so
+                // bound it here as the heap slice bounds itself.
+                assert!(
+                    (pos as usize) < self.vector_count,
+                    "rerank storage position {pos} out of range for {} vectors",
+                    self.vector_count
+                );
+                rows.row(pos, record_size)
+            }
+        };
         // SAFETY:
-        // - `bytes` is a `&[u8]` slice that originated from a
-        //   `Vec<u8>` whose allocator returns memory aligned to at
-        //   least the alignment of `f32` (the global allocator is at
-        //   least 8-byte aligned).
-        // - `start` is a multiple of `record_size`, which itself is
-        //   `dim * 4`, so the slice start is 4-byte aligned.
+        // - `bytes` starts 4-byte aligned. Heap rows: the buffer is a
+        //   `Vec<u8>` from the global allocator, which aligns to at least
+        //   8 bytes, and `start` is a multiple of `record_size` (`dim *
+        //   4`). Mapped rows: the loader checked that the payload starts
+        //   aligned for `f32` (it falls back to heap rows otherwise), and
+        //   the rows follow it `record_size` bytes apart.
         // - The byte length equals `self.dim * 4`, exactly enough for
         //   `self.dim` `f32` values.
         // - The underlying bytes were written via `f32::to_le_bytes`
-        //   (see `Self::build`) or copied from a little-endian LRS1
-        //   sidecar payload. The host is little-endian (enforced by
-        //   the module-level `compile_error!`), so the bit pattern
-        //   matches `f32`'s native representation.
-        // - The pool is shared via `Arc<Self>`; `&self` lifetime ties
-        //   the returned slice to the pool's borrow, so no aliasing
-        //   with mutable accessors is possible.
+        //   (see `Self::build`), or are a little-endian LRS1 sidecar
+        //   payload, copied or mapped. The host is little-endian
+        //   (enforced by the module-level `compile_error!`), so the bit
+        //   pattern matches `f32`'s native representation.
+        // - The pool is shared via `Arc<Self>`, and mapped rows are read
+        //   only; `&self` lifetime ties the returned slice to the pool's
+        //   borrow, so no aliasing with mutable accessors is possible.
         unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<f32>(), self.dim) }
     }
 
@@ -372,7 +465,8 @@ mod tests {
         );
         assert_eq!(pool.vector_count, 2);
         assert_eq!(pool.dim, 3);
-        assert_eq!(pool.data.len(), 2 * 3 * 4);
+        assert_eq!(pool.heap_size(), 2 * 3 * 4);
+        assert!(!pool.is_mapped());
 
         let v0 = pool.get_f32_slice(10, "embedding").unwrap();
         assert_eq!(v0, &[1.0, 2.0, 3.0]);

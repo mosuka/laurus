@@ -36,6 +36,8 @@ pub(crate) mod row_pool;
 pub mod segment;
 pub mod segmented_field;
 #[cfg(test)]
+mod sidecar_mapped_tests;
+#[cfg(test)]
 mod sq8_mapped_tests;
 pub mod storage;
 pub mod wal;

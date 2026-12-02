@@ -33,10 +33,10 @@ use crate::vector::search::searcher::{
     VectorIndexQuery, VectorIndexQueryResults, VectorIndexSearcher,
 };
 
-const COUNT: u64 = 120;
-const FIELD: &str = "embedding";
+pub(super) const COUNT: u64 = 120;
+pub(super) const FIELD: &str = "embedding";
 
-const METRICS: [DistanceMetric; 5] = [
+pub(super) const METRICS: [DistanceMetric; 5] = [
     DistanceMetric::Cosine,
     DistanceMetric::Euclidean,
     DistanceMetric::Manhattan,
@@ -49,7 +49,7 @@ const METRICS: [DistanceMetric; 5] = [
 const DIMS: [usize; 3] = [16, 64, 100];
 
 /// Deterministic values in `[-2, 2)`.
-fn values(seed: u64, dim: usize) -> Vec<f32> {
+pub(super) fn values(seed: u64, dim: usize) -> Vec<f32> {
     let mut state = seed
         .wrapping_mul(6364136223846793005)
         .wrapping_add(1442695040888963407);
@@ -63,7 +63,7 @@ fn values(seed: u64, dim: usize) -> Vec<f32> {
         .collect()
 }
 
-fn corpus(dim: usize) -> Vec<(u64, String, Vector)> {
+pub(super) fn corpus(dim: usize) -> Vec<(u64, String, Vector)> {
     (0..COUNT)
         .map(|i| (i, FIELD.to_string(), Vector::new(values(i, dim))))
         .collect()
@@ -71,14 +71,14 @@ fn corpus(dim: usize) -> Vec<(u64, String, Vector)> {
 
 /// Queries that are not stored vectors (so they do not sit on the
 /// quantization grid), plus one far outside the trained range.
-fn queries(dim: usize) -> Vec<Vec<f32>> {
+pub(super) fn queries(dim: usize) -> Vec<Vec<f32>> {
     let mut qs: Vec<Vec<f32>> = (0..4).map(|k| values(10_000 + k, dim)).collect();
     qs.push(values(20_000, dim).iter().map(|x| x * 3.0).collect());
     qs
 }
 
 /// Two storages over one directory: mmap (`Lazy`) and buffered (`Eager`).
-fn storages(dir: &TempDir) -> (Arc<dyn Storage>, Arc<dyn Storage>) {
+pub(super) fn storages(dir: &TempDir) -> (Arc<dyn Storage>, Arc<dyn Storage>) {
     let open = |mmap: bool| {
         let mut config = FileStorageConfig::new(dir.path());
         config.use_mmap = mmap;
@@ -91,7 +91,7 @@ fn storages(dir: &TempDir) -> (Arc<dyn Storage>, Arc<dyn Storage>) {
 }
 
 /// The `Scalar8Bit` pool of a reader of any of the three index types.
-fn pool_of(reader: &Arc<dyn VectorIndexReader>) -> Arc<QuantizedVectorPool> {
+pub(super) fn pool_of(reader: &Arc<dyn VectorIndexReader>) -> Arc<QuantizedVectorPool> {
     let any = reader.as_any();
     let vectors = if let Some(r) = any.downcast_ref::<HnswIndexReader>() {
         r.vectors()
@@ -115,7 +115,7 @@ fn check_readers(lazy: &Arc<dyn VectorIndexReader>, eager: &Arc<dyn VectorIndexR
     }
 }
 
-fn assert_same_results(
+pub(super) fn assert_same_results(
     lazy: &VectorIndexQueryResults,
     eager: &VectorIndexQueryResults,
     what: &str,

@@ -2306,7 +2306,9 @@ mod tests {
     /// maps its segments, and the reader keeps reading them. A reader built
     /// over a `FileStorage` with mmap (`Lazy` loading) keeps each segment's
     /// input for its lifetime: Flat, HNSW and IVF read their int8 rows in
-    /// place, and a MultiVector segment reader keeps the whole file. The
+    /// place, as an HNSW field with a rerank sidecar reads the sidecar's
+    /// rows (Issue #1853), and a MultiVector segment reader keeps the whole
+    /// file. The
     /// merge of `optimize` then deletes the files of the segments it
     /// replaced, and a purge, as a Destructive update runs it before the
     /// field is added again, deletes every file of the field. On Windows
@@ -2314,6 +2316,7 @@ mod tests {
     #[test]
     fn a_field_whose_readers_map_its_segments_can_be_merged_and_purged() {
         use crate::storage::file::{FileStorage, FileStorageConfig};
+        use crate::vector::core::rerank::RerankStorageKind;
         use crate::vector::index::config::{
             FlatIndexConfig, HnswIndexConfig, IvfIndexConfig, MultiVectorIndexConfig,
         };
@@ -2330,6 +2333,16 @@ mod tests {
                 "hnsw",
                 VectorIndexTypeConfig::HNSW(HnswIndexConfig {
                     dimension: 2,
+                    ..Default::default()
+                }),
+            ),
+            // With a rerank sidecar, which a `Lazy` reader maps too (Issue
+            // #1853): the merge and the purge delete it while it is mapped.
+            (
+                "hnsw_rerank",
+                VectorIndexTypeConfig::HNSW(HnswIndexConfig {
+                    dimension: 2,
+                    rerank_storage: Some(RerankStorageKind::F32),
                     ..Default::default()
                 }),
             ),

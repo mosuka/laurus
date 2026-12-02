@@ -338,10 +338,19 @@ offset  size  field
 ので、(sidecar position) → (LVS1 position) のマッピングは恒等関数に
 なります。reader（HNSW、Flat、IVF）は、どちらの loading mode でも、
 セグメントを開くときに sidecar を `RerankStoragePool` にロードします。
-`Lazy`（mmap を使う `FileStorage`）ではベクトルの行はマップしたまま
-ですが、sidecar はメモリに読み込むので、`rerank_storage` を有効に
-すると、どちらのモードでもセグメントごとに
-`vector_count * dim * 4` バイトのメモリを使います。
+行をどこに置くかは loading mode で決まります（Issue #1853）。
+
+- `Eager` では sidecar をメモリに写すので、`rerank_storage` を有効に
+  すると、セグメントごとに `vector_count * dim * 4` バイトのメモリを
+  使います。
+- `Lazy`（mmap を使う `FileStorage`）では、ベクトルの行と同じく、
+  sidecar の行もマップしたファイルからその場で読みます。セグメントが
+  ヒープに持つのは引きの表だけで、どの行をメモリに残すかはページ
+  キャッシュが決めます。ファイル全体を 1 つのスライスとして出せない
+  storage の入力では、写す形に戻ります。
+
+reader は生きている間 sidecar のファイルをマップしたまま持つので、
+merge や purge がファイルを消した後も読み続けられます。
 
 sidecar はスキーマの HNSW オプションの `rerank_storage` でフィールド
 ごとに有効化され、その設定はすべての書き込み経路で尊重されます。直接
@@ -353,7 +362,8 @@ sidecar はスキーマの HNSW オプションの `rerank_storage` でフィー
 
 新しい sidecar は末尾に header + payload を対象とする 8 バイトの
 CRC-32 footer を持ち、sidecar を読むすべての経路（searcher のロードと
-writer の再ロード）で検証されます。これにより、ディスク上の静かな破損
+writer の再ロード。`Lazy` ではセグメントを開くときにマップしたバイト列
+の上で）で検証されます。これにより、ディスク上の静かな破損
 が rerank スコアを歪める代わりに拒否されます。header からコンテンツ長
 が一意に決まるため、footer は payload の後ろに残っているバイト数で
 検出されます — footer 導入前に書かれた sidecar は末尾バイトがゼロ
@@ -628,7 +638,9 @@ Stage 3 の rerank は PQ ADC の候補集合を `top_k * rerank_factor` まで
 この int8 ビューは exact 段が読む **同じ LRS1 f32 サイドカーから
 導出**されます（初回利用時に一度だけ遅延学習し、セグメントの生存期間
 中キャッシュされます）— 新たなディスク上サイドカーも、新しい
-フィールド設定も、新しいクエリパラメータも不要です。3段チェーンは
+フィールド設定も、新しいクエリパラメータも不要です。このビューは、
+`Lazy` で sidecar 自体をマップしているときも、ヒープに 1 ベクトル
+あたり「`dim` バイトを 32 の倍数に切り上げた値 + 8」バイトを持ちます。3段チェーンは
 以下すべてを満たすときにクエリごと自動的に有効化されます:
 
 - フィールドが PQ 量子化されている（`ProductQuantization` または
