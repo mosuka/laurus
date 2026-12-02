@@ -1623,6 +1623,35 @@ impl SegmentReader {
     /// Get the posting list for a field and term, with this reader's
     /// deletions applied.
     pub fn postings(&self, field: &str, term: &str) -> Result<Option<Box<dyn PostingIterator>>> {
+        self.postings_from(field, term, None)
+    }
+
+    /// [`Self::postings`] of a term whose [`TermInfo`] the caller has just
+    /// looked up in this segment's dictionary, which is then not looked up a
+    /// second time (Issue #550: a lookup scans a block of the dictionary).
+    ///
+    /// # Arguments
+    ///
+    /// * `field` - The term's field.
+    /// * `term` - The term.
+    /// * `term_info` - The term's entry in this segment's dictionary.
+    pub(crate) fn postings_with_term_info(
+        &self,
+        field: &str,
+        term: &str,
+        term_info: TermInfo,
+    ) -> Result<Option<Box<dyn PostingIterator>>> {
+        self.postings_from(field, term, Some(term_info))
+    }
+
+    /// The body of [`Self::postings`] and [`Self::postings_with_term_info`]:
+    /// `term_info` is looked up in the dictionary when not given.
+    fn postings_from(
+        &self,
+        field: &str,
+        term: &str,
+        term_info: Option<TermInfo>,
+    ) -> Result<Option<Box<dyn PostingIterator>>> {
         // Load postings from storage
         let postings_file = format!("{}.post", self.info.segment_id);
 
@@ -1661,7 +1690,11 @@ impl SegmentReader {
             )));
         }
 
-        if let Some(term_info) = self.term_info(field, term)? {
+        let term_info = match term_info {
+            Some(term_info) => Some(term_info),
+            None => self.term_info(field, term)?,
+        };
+        if let Some(term_info) = term_info {
             let input = self.core.storage.open_input(&postings_file)?;
             let mut reader = StructReader::new(input)?;
 
@@ -2890,10 +2923,16 @@ impl InvertedIndexReader {
             }
             #[cfg(test)]
             test_hooks::record_dictionary_lookup();
-            if dictionary.get(&key).is_none() {
+            let Some(term_info) = dictionary.get(&key).cloned() else {
                 continue;
-            }
-            if let Some(mut postings) = segment.read().unwrap().postings(field, term)? {
+            };
+            // The entry just found, so that `postings` does not look the key
+            // up again (Issue #550).
+            if let Some(mut postings) = segment
+                .read()
+                .unwrap()
+                .postings_with_term_info(field, term, term_info)?
+            {
                 while postings.next()? {
                     doc_ids.push(postings.doc_id());
                 }
@@ -4918,6 +4957,34 @@ mod tests {
             lookups.iter().sum::<usize>() <= lookups.len() + 3,
             "{lookups:?}"
         );
+    }
+
+    /// Issue #550: resolving an existing id scans one dictionary block, in
+    /// the segment that holds it: the postings are read from the entry the
+    /// lookup found, not looked up a second time.
+    #[test]
+    fn live_doc_ids_for_term_reads_the_postings_of_the_entry_it_found() {
+        use crate::lexical::index::LexicalIndex;
+        use crate::lexical::index::structures::dictionary::take_block_scans;
+
+        let ids: Vec<(u64, String)> = (0..300u64).map(|i| (i, format!("id{i:04}"))).collect();
+        let refs: Vec<(u64, &str)> = ids.iter().map(|(doc, id)| (*doc, id.as_str())).collect();
+        let index = index_with_id_segments(&[refs.as_slice()], &[]);
+        let reader = index.reader().unwrap();
+        let inverted = reader
+            .as_any()
+            .downcast_ref::<InvertedIndexReader>()
+            .unwrap();
+
+        take_block_scans();
+        for (doc, id) in &refs {
+            assert_eq!(
+                inverted.live_doc_ids_for_term("_id", id).unwrap(),
+                Some(vec![*doc]),
+                "{id}"
+            );
+            assert_eq!(take_block_scans(), 1, "{id}");
+        }
     }
 
     // ---- Committed `_id` filter, Issue #1420 -------------------------------

@@ -286,8 +286,8 @@ impl TermsEnum for InvertedIndexTermsEnum {
     }
 
     fn seek_exact(&mut self, term: &str) -> Result<bool> {
-        // O(1) point probe via the dictionary's hash index; only an
-        // exact hit repositions the cursor (matching the previous
+        // Point probe via the dictionary's block index (Issue #550); only
+        // an exact hit repositions the cursor (matching the previous
         // implementation, which left the position unchanged on a miss).
         let full_key = format!("{}{}", self.prefix, term);
         if self.dict.get(&full_key).is_none() {

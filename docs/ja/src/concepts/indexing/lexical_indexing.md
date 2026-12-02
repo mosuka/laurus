@@ -52,7 +52,7 @@ graph LR
 
 | コンポーネント | 説明 |
 | :--- | :--- |
-| **Term Dictionary** | インデックス内のユニークなタームのソート済み辞書。**ディスク形式**は Lucene `BlockTreeTermsWriter` 互換のブロックツリー（FST + 128 ターム単位の front-coded ブロック + bit-packed `TermInfo`）でファイルサイズを最小化。**メモリ形式**は load 時に構築する `AHashMap` インデックス + parallel-array 形式のクエリ層で、`get` / `iter` / `find_prefix` を parallel-array 同等のレイテンシで提供。完全一致検索、順序イテレーション、プレフィックススキャンに対応 |
+| **Term Dictionary** | インデックス内のユニークなタームのソート済み辞書。**ディスク形式**は Lucene `BlockTreeTermsWriter` 互換のブロックツリー（FST + 128 ターム単位の front-coded ブロック + bit-packed `TermInfo`）でファイルサイズを最小化。**メモリ形式**は load 時に構築する parallel-array 形式のクエリ層と、各ブロックの最後のタームの先頭 16 バイトを持つ block index（1 ブロック 24 バイト）。`get` は block index でブロックを特定してその中を走査し、`iter` / `find_prefix` は parallel-array 同等のレイテンシで提供。完全一致検索、順序イテレーション、プレフィックススキャンに対応 |
 | **Posting Lists** | 各タームに対する、ドキュメント ID とメタデータ（ターム頻度、位置情報）のリスト |
 | **Doc Values** | 数値フィールドや日付フィールドでのソート/フィルター操作のためのカラム指向ストレージ |
 
@@ -147,16 +147,19 @@ writer が作るものと完全に一致しなければなりません。デコ�
   風のブロックツリーレイアウト（マジック `LTDD`、スキーマ v3）。
   100k ユニーク 5-10 バイトタームのコーパスで `.dict` は ~12.5
   バイト/ターム と、旧 parallel-array 形式比 **約 70% 削減**
-- **メモリ層** — build / load 時に `AHashMap<term, ordinal>` 索引、
-  ordinal indexed の `Vec<String>`、単一コピーの `Arc<[TermInfo]>`
-  を構築。`get` / `iter` / `find_prefix` / `find_range` はすべて
-  この in-memory 構造のみを参照するので、per-query レイテンシは
-  旧 parallel-array 実装と同等（ FST traversal や block 内線形
-  スキャンのコストを払わない）
+- **メモリ層** — build / load 時に block index、ordinal indexed の
+  `Vec<String>`、単一コピーの `Arc<[TermInfo]>` を構築。block index は
+  128 ターム単位のブロックごとに、最後のタームの先頭 16 バイト、
+  ブロックの開始位置、最初のタームの ordinal を持つ（1 ブロック
+  24 バイト）。`get` はそれを二分探索してタームを含みうるブロックを
+  特定し、そのブロックの front-coded タームを走査する。`iter` /
+  `find_prefix` / `find_range` はソート済みのタームと `TermInfo` を
+  参照する
 
-ディスク形式のスクラッチ (FST + BlockSection bytes) は
-[`BlockTermDictionary::write_to_storage`] でセグメントマージ時に
-再エンコードせず再シリアライズするためにのみ保持しています。
+BlockSection bytes は `get` の走査のために保持しています。load 時に
+ブロックと照合する FST とあわせて、
+[`BlockTermDictionary::write_to_storage`] が再エンコードせずに書き
+直す対象でもあります。
 
 ```text
 [Header                ]  マジック "LTDD" + バージョン
@@ -237,7 +240,7 @@ graph TB
 
 | ファイル拡張子 | 内容 |
 | :--- | :--- |
-| `.dict` | Term Dictionary。v3 `LTDD` ブロックツリーレイアウト（FST + 128 ターム単位の front-coded ブロック + bit-packed `TermInfo`）。セグメントを初めて読むときに `AHashMap` バックの in-memory クエリ層へ展開し、セグメントがある間は保持する（「commit 後の読み込み」を参照） |
+| `.dict` | Term Dictionary。v3 `LTDD` ブロックツリーレイアウト（FST + 128 ターム単位の front-coded ブロック + bit-packed `TermInfo`）。セグメントを初めて読むときに in-memory クエリ層と block index へ展開し、セグメントがある間は保持する（「commit 後の読み込み」を参照） |
 | `.post` | Posting Lists（ドキュメント ID、ターム頻度、位置情報）。このファイルを失ったセグメントは、索引の analyzer で stored document をスキャンして term クエリに答え（ヒットのスコアは 0）、警告ログを出す |
 | `.bkd` | 数値・日付・`Geo`（2D）・`Geo3d`（3D ECEF）フィールドの [BKD ツリー](../bkd_tree.md) データ |
 | `.docs` | 格納されたフィールド値（元のドキュメント内容）。チャンク単位（未圧縮で約16KiBまたは128ドキュメントのいずれか早い方）でLZ4圧縮され、圧縮による効果がないチャンクは無圧縮のままフォールバックする（`SDOC` v1、Issue #548） |
