@@ -11,6 +11,7 @@ pub mod matcher;
 pub mod multi_term;
 pub mod parser;
 pub mod phrase;
+mod planar_polygon;
 mod polyline_tree;
 pub mod prefix;
 pub mod range;
