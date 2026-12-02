@@ -830,6 +830,84 @@ pub(crate) mod test_support {
         }
     }
 
+    /// A [`Storage`] over `inner` that counts its listings and its file
+    /// deletions (Issue #1848). `list_files_with_prefix` keeps the trait's
+    /// default, which lists through `list_files`, so it is counted too.
+    #[derive(Debug)]
+    pub(crate) struct CountIo {
+        inner: Arc<dyn Storage>,
+        /// How many listings were made.
+        pub(crate) listings: AtomicUsize,
+        /// How many files were deleted, or asked to be.
+        pub(crate) deletions: AtomicUsize,
+    }
+
+    impl CountIo {
+        /// Count the listings and deletions made through it on `inner`.
+        pub(crate) fn new(inner: Arc<dyn Storage>) -> Self {
+            Self {
+                inner,
+                listings: AtomicUsize::new(0),
+                deletions: AtomicUsize::new(0),
+            }
+        }
+
+        /// The listings and the deletions counted so far.
+        pub(crate) fn counts(&self) -> (usize, usize) {
+            (
+                self.listings.load(Ordering::SeqCst),
+                self.deletions.load(Ordering::SeqCst),
+            )
+        }
+    }
+
+    impl Storage for CountIo {
+        fn loading_mode(&self) -> LoadingMode {
+            self.inner.loading_mode()
+        }
+        fn open_input(&self, name: &str) -> Result<Box<dyn StorageInput>> {
+            self.inner.open_input(name)
+        }
+        fn create_output(&self, name: &str) -> Result<Box<dyn StorageOutput>> {
+            self.inner.create_output(name)
+        }
+        fn create_output_append(&self, name: &str) -> Result<Box<dyn StorageOutput>> {
+            self.inner.create_output_append(name)
+        }
+        fn file_exists(&self, name: &str) -> bool {
+            self.inner.file_exists(name)
+        }
+        fn delete_file(&self, name: &str) -> Result<()> {
+            self.deletions.fetch_add(1, Ordering::SeqCst);
+            self.inner.delete_file(name)
+        }
+        fn list_files(&self) -> Result<Vec<String>> {
+            self.listings.fetch_add(1, Ordering::SeqCst);
+            self.inner.list_files()
+        }
+        fn file_size(&self, name: &str) -> Result<u64> {
+            self.inner.file_size(name)
+        }
+        fn metadata(&self, name: &str) -> Result<FileMetadata> {
+            self.inner.metadata(name)
+        }
+        fn rename_file(&self, old_name: &str, new_name: &str) -> Result<()> {
+            self.inner.rename_file(old_name, new_name)
+        }
+        fn create_temp_output(&self, prefix: &str) -> Result<(String, Box<dyn StorageOutput>)> {
+            self.inner.create_temp_output(prefix)
+        }
+        fn sync(&self) -> Result<()> {
+            self.inner.sync()
+        }
+        fn close(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn lock_manager(&self) -> Option<Arc<dyn LockManager>> {
+            self.inner.lock_manager()
+        }
+    }
+
     /// The bytes of `name` on `storage`.
     pub(crate) fn read_file(storage: &dyn Storage, name: &str) -> Vec<u8> {
         let mut input = storage.open_input(name).unwrap();

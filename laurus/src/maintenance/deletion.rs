@@ -642,9 +642,10 @@ impl DeletionManager {
     /// Only the segments a caller touches are read (Issue #1842). The
     /// lexical writer touches only the live segments it knows, whose files
     /// stay while it holds its lock. Reading every `.delmap` on storage also
-    /// read those of the segments a merge had replaced, which the last
-    /// reader's lease (Issue #1680) deletes at any moment, and failed when
-    /// one went between the listing and the read.
+    /// read those of the segments a merge had replaced, which go once no
+    /// reader holds them (Issue #1680), and failed when one went between the
+    /// listing and the read: the last reader deleted them, at any moment,
+    /// until Issue #1848 moved that deletion to the writer's side.
     ///
     /// # Errors
     ///
@@ -1132,10 +1133,10 @@ mod tests {
     /// Issue #1842: a manager reads a segment's `.delmap` when it first
     /// touches the segment, and no other. The lexical writer touches only
     /// the live segments it knows. The `.delmap` of a segment a merge
-    /// replaced is deleted when its last reader drops the segment's lease
-    /// (Issue #1680), which can happen at any moment; reading every
-    /// `.delmap` on storage failed a put when one went between the listing
-    /// and the read. Here the other bitmap cannot be read at all.
+    /// replaced goes once its last reader drops the segment's lease (Issue
+    /// #1680), which until Issue #1848 deleted it at any moment; reading
+    /// every `.delmap` on storage failed a put when one went between the
+    /// listing and the read. Here the other bitmap cannot be read at all.
     #[test]
     fn a_manager_reads_only_the_bitmaps_of_the_segments_it_touches() {
         let storage: Arc<dyn Storage> =

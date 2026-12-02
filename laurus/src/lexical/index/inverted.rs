@@ -56,7 +56,7 @@ pub mod writer;
 use self::reader::{InvertedIndexReader, InvertedIndexReaderConfig};
 use self::searcher::InvertedIndexSearcher;
 use self::segment::{Membership, SegmentInfo};
-use self::segment_reader_cache::delete_segment_files;
+use self::segment_reader_cache::delete_files_of_segments;
 use self::writer::{DEFAULT_SEGMENT_PREFIX, InvertedIndexWriter, InvertedIndexWriterConfig};
 
 /// Metadata about an inverted index.
@@ -573,16 +573,15 @@ impl InvertedIndex {
             let results = match rewrite(&engine, &managed, &new_segment_ids) {
                 Ok(results) => results,
                 Err(e) => {
-                    for segment_id in &new_segment_ids {
-                        if let Err(cleanup) =
-                            delete_segment_files(self.storage.as_ref(), segment_id)
-                        {
-                            log::warn!(
-                                "cannot delete the files of segment {segment_id}, written by \
-                                 a rewrite of field '{field}' that failed: {cleanup}; they \
-                                 are left for the next open's orphan sweep"
-                            );
-                        }
+                    if let Err(cleanup) =
+                        delete_files_of_segments(self.storage.as_ref(), &new_segment_ids)
+                    {
+                        log::warn!(
+                            "cannot delete every file of the segments {}, written by a \
+                             rewrite of field '{field}' that failed: {cleanup}; what is left \
+                             goes at the next open's orphan sweep",
+                            new_segment_ids.join(", ")
+                        );
                     }
                     return Err(e);
                 }
@@ -634,18 +633,11 @@ impl InvertedIndex {
                 // sweep reclaims. Returning its error would skip the
                 // caller's change to the field and report a rewrite that
                 // took effect as a failed one, so a rebuild would keep the
-                // old analyzer (Issue #1436). A segment some reader can
-                // still read keeps its files until that reader is dropped
-                // (Issue #1680).
-                for segment_id in self.retire_replaced_segments(&source_ids) {
-                    if let Err(e) = delete_segment_files(self.storage.as_ref(), &segment_id) {
-                        log::warn!(
-                            "cannot delete the files of segment {segment_id} replaced by \
-                             rewriting field {field}: {e}; they are left for the next open's \
-                             orphan sweep"
-                        );
-                    }
-                }
+                // old analyzer (Issue #1436), so a failure is only logged. A
+                // segment some reader can still read keeps its files until
+                // that reader is dropped (Issue #1680), and a later
+                // writer-side call deletes them (Issue #1848).
+                self.retire_replaced_segments(&source_ids);
             }
         }
         Ok(())
@@ -1043,12 +1035,12 @@ impl InvertedIndex {
         // Physical cleanup only (#1024): the manifest write above already
         // removed the sources from discovery atomically, so file deletion
         // order no longer matters — anything a crash leaves behind is an
-        // unreferenced orphan the next open's sweep reclaims. A source some
-        // reader can still read keeps its files until that reader is
-        // dropped (Issue #1680).
-        for segment_id in self.retire_replaced_segments(&source_ids) {
-            delete_segment_files(self.storage.as_ref(), &segment_id)?;
-        }
+        // unreferenced orphan the next open's sweep reclaims. The merge has
+        // taken effect, so a failed deletion is logged, not returned (Issue
+        // #1848). A source some reader can still read keeps its files until
+        // that reader is dropped (Issue #1680), and a later writer-side call
+        // deletes them.
+        self.retire_replaced_segments(&source_ids);
         #[cfg(test)]
         segment_reader_cache::test_hooks::run_after_merge();
 
@@ -1066,19 +1058,30 @@ impl InvertedIndex {
 
     /// Release the cached readers of the segments `replaced`, as
     /// [`Self::release_replaced_segment_readers`] does, right after a merge
-    /// or a field rebuild published the manifest without them, and leave
-    /// the files of each one a reader can still read until the last such
-    /// reader is dropped (Issue #1680): a segment reader opens its parts on
-    /// first use, so a searcher built before the publish may read them
-    /// later.
+    /// or a field rebuild published the manifest without them, and delete
+    /// the files of those no reader can read.
     ///
-    /// # Returns
-    ///
-    /// The ids of the replaced segments no reader can read, whose files the
-    /// caller deletes.
-    fn retire_replaced_segments(&self, replaced: &[String]) -> Vec<String> {
+    /// The files of a replaced segment a reader can still read stay until
+    /// the last such reader is dropped (Issue #1680): a segment reader opens
+    /// its parts on first use, so a searcher built before the publish may
+    /// read them later. Dropping that reader only records the segment as
+    /// released, and the next writer-side call deletes its files (Issue
+    /// #1848).
+    fn retire_replaced_segments(&self, replaced: &[String]) {
         let segments = self.segment_manifest.read().segments.clone();
-        self.segment_readers.retire(&segments, replaced)
+        self.segment_readers.retire(&segments, replaced);
+        self.delete_released_segments();
+    }
+
+    /// Delete the files of the replaced segments no reader holds any more
+    /// (Issue #1848): the writer's side of
+    /// [`SegmentReaderCache::delete_released`](segment_reader_cache::SegmentReaderCache::delete_released),
+    /// run by every call that holds the writer lock in a store: a commit's
+    /// automatic merge, an optimize, a field rewrite, a close, and
+    /// [`LexicalIndex::delete_unused_files`]. With nothing released it does
+    /// no I/O.
+    fn delete_released_segments(&self) {
+        self.segment_readers.delete_released(self.storage.as_ref());
     }
 
     /// Sum the on-disk size of every file belonging to `segment_id`.
@@ -1344,6 +1347,9 @@ impl LexicalIndex for InvertedIndex {
         self.closed.store(true, Ordering::SeqCst);
         // A closed index builds no more readers (Issue #1423).
         self.segment_readers.clear();
+        // What a reader dropped after this releases is left to the next
+        // open's orphan sweep (Issue #1848).
+        self.delete_released_segments();
         Ok(())
     }
 
@@ -1387,6 +1393,8 @@ impl LexicalIndex for InvertedIndex {
 
     fn optimize(&self) -> Result<()> {
         self.check_closed()?;
+        // Before the merge, which a single segment skips (Issue #1848).
+        self.delete_released_segments();
         self.force_merge_all()?;
         self.update_metadata()?;
         Ok(())
@@ -1394,6 +1402,7 @@ impl LexicalIndex for InvertedIndex {
 
     fn optimize_within_budget(&self, max_merge_buffer_memory: usize) -> Result<()> {
         self.check_closed()?;
+        self.delete_released_segments();
         self.force_merge_all_within_budget(max_merge_buffer_memory)?;
         self.update_metadata()?;
         Ok(())
@@ -1401,7 +1410,14 @@ impl LexicalIndex for InvertedIndex {
 
     fn maybe_merge(&self) -> Result<()> {
         self.check_closed()?;
+        // Every commit that reaches the store runs this, merging or not
+        // (Issue #1848).
+        self.delete_released_segments();
         self.auto_merge()
+    }
+
+    fn delete_unused_files(&self) {
+        self.delete_released_segments();
     }
 
     fn refresh(&self) -> Result<()> {
@@ -3219,9 +3235,9 @@ mod tests {
     }
 
     /// Issue #1680: a searcher and a reader built before a merge still read
-    /// the segments they were built over once the merge has published, and
-    /// the replaced segments' files are deleted when the last of them is
-    /// dropped.
+    /// the segments they were built over once the merge has published.
+    /// Dropping the last of them deletes nothing, and the next writer-side
+    /// call deletes the replaced segments' files (Issue #1848).
     ///
     /// A segment reader opens its parts on first use, so without the leases
     /// the merge deleted the files under them: a reader that had loaded
@@ -3270,9 +3286,17 @@ mod tests {
                 drop(searcher);
                 drop(reader);
                 let left = segment_files(storage.as_ref());
-                if left.len() != 1 || !left.is_disjoint(&sources) {
+                if !sources.is_subset(&left) || left.len() != sources.len() + 1 {
                     failures.push(format!(
                         "{case}: segments {left:?} are left once the old readers are dropped, \
+                         expected the sources and the merged one"
+                    ));
+                }
+                index.maybe_merge().unwrap();
+                let left = segment_files(storage.as_ref());
+                if left.len() != 1 || !left.is_disjoint(&sources) {
+                    failures.push(format!(
+                        "{case}: segments {left:?} are left after the next automatic merge, \
                          expected only the merged one"
                     ));
                 }
@@ -3302,10 +3326,11 @@ mod tests {
     }
 
     /// Issue #1680: a field rebuild leaves the files of the segments it
-    /// rewrote to a searcher built before it, as a merge does, and they go
-    /// once the searcher is dropped. When the manifest's sync failed after
-    /// the publish, the files stay even then: a crash may bring back the
-    /// manifest that lists them (Issue #1542).
+    /// rewrote to a searcher built before it, as a merge does. Dropping the
+    /// searcher deletes nothing, and a writer-side call deletes them then
+    /// (Issue #1848). When the manifest's sync failed after the publish, the
+    /// files stay even then: a crash may bring back the manifest that lists
+    /// them (Issue #1542).
     #[test]
     fn a_field_rebuild_leaves_the_rewritten_segments_to_a_searcher_built_before() {
         use crate::lexical::core::field::TextOption;
@@ -3343,15 +3368,169 @@ mod tests {
             }
             drop(searcher);
             let left = segment_files(inner.as_ref());
+            if !sources.is_subset(&left) {
+                failures.push(format!(
+                    "{case}: segments {left:?} are left once the searcher is dropped, expected \
+                     every source of {sources:?}"
+                ));
+            }
+            index.delete_unused_files();
+            let left = segment_files(inner.as_ref());
             let sources_left = !left.is_disjoint(&sources);
             if sources_left != sync_fails {
                 failures.push(format!(
-                    "{case}: segments {left:?} are left once the searcher is dropped, sources \
+                    "{case}: segments {left:?} are left after a writer-side call, sources \
                      {sources:?}"
                 ));
             }
         }
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// An index whose config holds `body` as a text field, over `storage`,
+    /// with one segment per body in `bodies`, so that a field rewrite of
+    /// `body` runs.
+    fn index_with_body_field(storage: Arc<dyn Storage>, bodies: &[&str]) -> InvertedIndex {
+        use crate::lexical::core::field::TextOption;
+
+        let mut config = InvertedIndexConfig::default();
+        config
+            .fields
+            .insert("body".to_string(), FieldOption::Text(TextOption::default()));
+        let index = InvertedIndex::create(storage, config).unwrap();
+        let mut writer = index.writer().unwrap();
+        for body in bodies {
+            writer.add_document(doc_with_body(body)).unwrap();
+            writer.commit().unwrap();
+        }
+        index
+    }
+
+    /// Issue #1848: dropping the last reader of a replaced segment deletes
+    /// nothing, and every writer-side call deletes it: the automatic merge a
+    /// commit runs, an optimize (even of one segment, which merges nothing),
+    /// a field rewrite, a close, and `delete_unused_files`.
+    #[test]
+    fn each_writer_side_call_deletes_the_released_segments() {
+        use crate::lexical::core::field::TextOption;
+
+        type Call = fn(&InvertedIndex);
+        let calls: [(&str, Call); 7] = [
+            ("maybe_merge", |index| index.maybe_merge().unwrap()),
+            ("optimize", |index| index.optimize().unwrap()),
+            ("optimize_within_budget", |index| {
+                index.optimize_within_budget(usize::MAX).unwrap()
+            }),
+            ("rebuild_field", |index| {
+                index
+                    .rebuild_field("body", FieldOption::Text(TextOption::default()), None)
+                    .unwrap()
+            }),
+            ("delete_field", |index| index.delete_field("body").unwrap()),
+            ("close", |index| index.close().unwrap()),
+            ("delete_unused_files", |index| index.delete_unused_files()),
+        ];
+        let mut failures = Vec::new();
+        for (call, run) in calls {
+            let storage: Arc<dyn Storage> =
+                Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+            let index = index_with_body_field(storage.clone(), &["alpha", "beta"]);
+            let sources = segment_files(storage.as_ref());
+            let searcher = index.searcher().unwrap();
+            index.optimize().unwrap();
+            drop(searcher);
+            let left = segment_files(storage.as_ref());
+            if !sources.is_subset(&left) {
+                failures.push(format!(
+                    "{call}: dropping the last reader deleted sources of {sources:?}: {left:?}"
+                ));
+            }
+            run(&index);
+            let left = segment_files(storage.as_ref());
+            if !left.is_disjoint(&sources) {
+                failures.push(format!(
+                    "{call}: sources of {sources:?} are left after the call: {left:?}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// Issue #1848: an index dropped while the segments a merge replaced
+    /// are released and not deleted yet leaves their files, and the open's
+    /// orphan sweep removes them, over every storage and layout.
+    #[test]
+    fn released_segments_left_by_a_dropped_index_are_swept_at_the_next_open() {
+        let mut failures = Vec::new();
+        for (layout, storage, use_compound, _dir) in storages_and_layouts() {
+            let index = index_over(storage.clone(), use_compound, &["alpha", "beta"]);
+            let sources = segment_files(storage.as_ref());
+            let searcher = index.searcher().unwrap();
+            index.optimize().unwrap();
+            drop(searcher);
+            drop(index);
+            let left = segment_files(storage.as_ref());
+            if !sources.is_subset(&left) {
+                failures.push(format!(
+                    "{layout}: sources of {sources:?} are gone before the reopen: {left:?}"
+                ));
+            }
+
+            let reopened = InvertedIndex::open(
+                storage.clone(),
+                InvertedIndexConfig {
+                    use_compound,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let left = segment_files(storage.as_ref());
+            if left.len() != 1 || !left.is_disjoint(&sources) {
+                failures.push(format!(
+                    "{layout}: segments {left:?} are left after the reopen, sources {sources:?}"
+                ));
+            }
+            drop(reopened);
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// Issue #1848: an optimize whose deletion of the replaced segments
+    /// fails still succeeds, since the merge has been published, and the
+    /// files left go at the next open. The merge returned that failure
+    /// before.
+    #[test]
+    fn an_optimize_whose_clean_up_fails_succeeds_and_leaves_the_files_to_the_sweep() {
+        use crate::storage::manifest::test_support::FailOn;
+        use std::sync::atomic::Ordering;
+
+        let inner: Arc<dyn Storage> = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let failing = Arc::new(FailOn::delete(inner.clone(), "segment_"));
+        failing.armed.store(false, Ordering::SeqCst);
+        let index = index_over(failing.clone(), false, &["alpha", "beta"]);
+        let sources = segment_files(inner.as_ref());
+
+        failing.armed.store(true, Ordering::SeqCst);
+        index.optimize().unwrap();
+        failing.armed.store(false, Ordering::SeqCst);
+        assert!(
+            failing.failures.load(Ordering::SeqCst) > 0,
+            "the deletion failure was injected"
+        );
+        let left = segment_files(inner.as_ref());
+        assert!(
+            sources.is_subset(&left),
+            "{left:?} lost a source of {sources:?}"
+        );
+        drop(index);
+
+        let _reopened = InvertedIndex::open(inner.clone(), InvertedIndexConfig::default()).unwrap();
+        let left = segment_files(inner.as_ref());
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(
+            left.is_disjoint(&sources),
+            "{left:?} still holds a source of {sources:?}"
+        );
     }
 
     /// Issue #1494: `update_field_option` replaces a base-config field's
