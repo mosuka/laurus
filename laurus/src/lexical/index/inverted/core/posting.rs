@@ -18,10 +18,11 @@ const POSTING_BLOCK_LEN: usize = BitPacker4x::BLOCK_LEN;
 
 /// Branching factor for the multi-level skip table over a posting list
 /// (#503). Matches Lucene 90's `Lucene90PostingsFormat` — every level
-/// has 1/`SKIP_INTERVAL` of the lower level's entries, so seeking via
+/// has 1/`SKIP_INTERVAL` of the lower level's entries. The table is part
+/// of the format (v2 and v3): it is written and checked on read, but
 /// [`InvertedIndexPostingIterator::skip_to`][super::super::reader::InvertedIndexPostingIterator]
-/// reaches O(log_8 N) instead of the linear-scan O(N) that
-/// `block_cache` paid before.
+/// no longer reads it, and gallops over the decoded doc ids instead
+/// (Issue #1854).
 ///
 /// The constant is co-located with the on-disk encoder
 /// ([`PostingList::encode_v2`]) because the writer and reader must
@@ -33,13 +34,10 @@ pub const SKIP_INTERVAL: usize = 8;
 /// Each output level holds the "last doc id" of each `step`-wide window
 /// of `doc_ids`, where `step = SKIP_INTERVAL^(level + 1)`. The function
 /// keeps adding levels until the top one has at most `SKIP_INTERVAL`
-/// entries — at that point a single `partition_point` on the top level
-/// covers the whole posting list.
+/// entries.
 ///
-/// Returns an empty `Vec` when `doc_ids.len() < SKIP_INTERVAL`: the
-/// linear-scan fallback inside `skip_to` is already O(N) ≤ O(SKIP_INTERVAL)
-/// for these short lists, so paying the skip-table build cost is a net
-/// loss.
+/// Returns an empty `Vec` when `doc_ids.len() < SKIP_INTERVAL`, which is
+/// the shape the format gives such a short list.
 ///
 /// # Arguments
 ///
@@ -88,10 +86,12 @@ fn skip_level_shape(n: usize) -> impl Iterator<Item = (usize, usize)> {
 /// Whether `levels` is exactly the table [`build_skip_levels`] builds from
 /// `doc_ids`, compared in place without building it.
 ///
-/// A decoded table must pass this before a reader skips with it (Issue
-/// #1224): `skip_via_levels` derives its strides from the table's level
-/// count and indexes `doc_ids` by its entries, which only a table of this
-/// shape keeps in range, and a wrong entry would skip matching documents.
+/// A decoded table must pass this (Issue #1224). `skip_to` no longer
+/// reads the table (Issue #1854), so a wrong one could not make it skip a
+/// matching document; the check stays because the table is part of the
+/// format, and a table that disagrees with its doc ids shows the posting
+/// list is damaged. What `skip_to` relies on is that the doc ids strictly
+/// ascend, which `check_ascending_doc_ids` checks.
 fn skip_levels_match(levels: &[Vec<u32>], doc_ids: &[u32]) -> bool {
     let mut levels = levels.iter();
     let shape_matches = skip_level_shape(doc_ids.len()).all(|(step, len)| {
@@ -369,9 +369,10 @@ pub struct DecodedPostingList {
     /// metadata — in the latter case the reader path rebuilds the
     /// table on load via [`build_skip_levels`].
     ///
-    /// Must equal `build_skip_levels(&doc_ids)`: the reader's skip walk
-    /// relies on that shape to keep its strides and indices in range. The
-    /// decoder rejects any other table (Issue #1224).
+    /// Must equal `build_skip_levels(&doc_ids)`; the decoder rejects any
+    /// other table as a damaged posting list (Issue #1224). The posting
+    /// iterator does not read it: `skip_to` gallops over `doc_ids`
+    /// (Issue #1854).
     pub skip_levels: Vec<Vec<u32>>,
     /// Total term frequency across all documents.
     pub total_frequency: u64,
@@ -1019,8 +1020,8 @@ impl PostingList {
 
     /// Decode a posting list previously written by [`Self::encode_v2`]
     /// (#503). Reads the on-disk skip levels into
-    /// [`DecodedPostingList::skip_levels`] verbatim; the iterator then
-    /// uses them directly without rebuilding from `doc_ids`.
+    /// [`DecodedPostingList::skip_levels`] verbatim, after checking them
+    /// against `doc_ids` (Issue #1224).
     ///
     /// # Arguments
     ///
@@ -1185,8 +1186,9 @@ impl PostingList {
     /// Decoded doc ids, rejected unless strictly ascending (Issue #1235).
     ///
     /// `add_posting` keeps a list sorted and free of repeats, and the
-    /// readers depend on it: `skip_to` searches the doc ids with
-    /// `partition_point`, and a repeated id would be yielded twice. The
+    /// readers depend on it: `skip_to` gallops over the doc ids and
+    /// binary-searches them (Issue #1854), and a repeated id would be
+    /// yielded twice. The
     /// encoding does not guarantee it: a full block is unpacked with
     /// wrapping deltas, so a corrupt one can descend, and a tail delta of 0
     /// repeats an id.
@@ -2516,9 +2518,7 @@ mod tests {
     // ─────────────────────────────────────────────────────────────
 
     /// `build_skip_levels` must return an empty `Vec` for posting lists
-    /// shorter than `SKIP_INTERVAL` — the tail linear scan in `skip_to`
-    /// is already O(SKIP_INTERVAL) for these cases, so paying the
-    /// skip-table cost is a net loss.
+    /// shorter than `SKIP_INTERVAL`, the shape the format gives them.
     #[test]
     fn test_build_skip_levels_below_interval() {
         for n in 0..SKIP_INTERVAL {
@@ -3374,9 +3374,9 @@ mod tests {
     }
 
     // Issue #1224: a skip table other than the one the writer builds from
-    // the doc ids is rejected — `skip_via_levels` divides by and multiplies
-    // with strides only that shape keeps in range — and delta arithmetic is
-    // checked.
+    // the doc ids is rejected as a damaged posting list, and delta
+    // arithmetic is checked. (The reader's skip walk that once read the
+    // table was replaced by galloping over the doc ids in Issue #1854.)
 
     /// `build_skip_levels` as it was before its loop moved into
     /// `skip_level_shape`, kept as the reference the shape must reproduce.
@@ -3468,7 +3468,9 @@ mod tests {
     }
 
     /// A table of the right shape whose entry is not the window's last doc
-    /// id would make `skip_to` jump past matching documents (Issue #1224).
+    /// id is rejected (Issue #1224): before Issue #1854 it would have made
+    /// `skip_to` jump past matching documents, and it still shows a damaged
+    /// posting list.
     #[test]
     fn a_skip_table_with_a_wrong_entry_is_rejected() {
         let storage = MemoryStorage::new(MemoryStorageConfig::default());
