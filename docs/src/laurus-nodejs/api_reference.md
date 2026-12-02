@@ -594,6 +594,32 @@ A vertex is an `{ x, y, z }` object in metres, as a point in a document is
 written. Throws when the query is built if a vertex is not an `{ x, y, z }`
 object, there is no vertex, or a coordinate is not finite.
 
+### Geo3dPolygonQuery
+
+```typescript
+Geo3dPolygonQuery.withinPolygon(
+  field: string,
+  exterior: { x: number; y: number; z: number }[],
+  holes?: { x: number; y: number; z: number }[][],
+): Geo3dPolygonQuery
+```
+
+Polygon search over a 3D ECEF point field, as `geo3d_polygon` in the
+[query DSL](../concepts/query_dsl.md). Returns documents whose point's direction
+from the Earth's centre is inside the exterior ring and outside every hole,
+whatever its height: a point on the exterior is inside, a point on the edge of a
+hole is outside. Each edge is the plane through the centre and its two vertices,
+so a polygon may cross the antimeridian or hold a pole (see
+[Geo3d concepts](../concepts/geo3d.md)). Every hit scores 1.0.
+
+A vertex is an `{ x, y, z }` object in metres, as a point in a document is
+written; leaving `holes` out, or passing `null` or `undefined`, means no
+holes. A ring is closed if its last vertex is not its first, and the polygon
+has to lie within a hemisphere. Throws when the query is built if a vertex is
+not an `{ x, y, z }` object, a coordinate is not finite, a vertex is the
+centre, a ring has fewer than 3 distinct directions, or the polygon is not
+within a hemisphere.
+
 ### BooleanQuery
 
 ```typescript
@@ -603,7 +629,7 @@ class BooleanQuery {
   //   { Term, Phrase, Fuzzy, Wildcard, NumericRange, DateTimeRange,
   //     GeoDistance, GeoBoundingBox, GeoPolygon, GeoPolyline,
   //     Geo3dDistance, Geo3dBoundingBox, Geo3dNearest, Geo3dPolyline,
-  //     Boolean, Span }:
+  //     Geo3dPolygon, Boolean, Span }:
   mustX(query: X): void;
   shouldX(query: X): void;
   mustNotX(query: X): void;
@@ -615,7 +641,7 @@ takes an instance of a specific query class — for example,
 `mustTerm(new TermQuery("body", "rust"))` or
 `shouldGeo3dNearest(Geo3dNearestQuery.kNearest(...))`.
 
-The Node.js binding exposes 48 per-type methods (16 query types × 3
+The Node.js binding exposes 51 per-type methods (17 query types × 3
 polarities) instead of a single polymorphic `must(query)` because of a
 limitation in `napi-derive`'s validation of `Either<&T, ...>` arguments
 for classes with `js_name` overrides.
@@ -720,7 +746,8 @@ data (not class-instance unions), so they live directly on
 
 For each query type `X` in `{ Term, Phrase, Fuzzy, Wildcard, NumericRange,
 DateTimeRange, GeoDistance, GeoBoundingBox, GeoPolygon, GeoPolyline,
-Geo3dDistance, Geo3dBoundingBox, Geo3dNearest, Geo3dPolyline, Boolean, Span }`,
+Geo3dDistance, Geo3dBoundingBox, Geo3dNearest, Geo3dPolyline, Geo3dPolygon,
+Boolean, Span }`,
 the request exposes:
 
 | Method | Description |
@@ -728,7 +755,7 @@ the request exposes:
 | `setLexicalX(query: X)` | Set the lexical component for an explicit hybrid request. |
 | `setFilterX(query: X)` | Set the post-scoring filter component. |
 
-That is, 32 per-type setters in total (16 lexical + 16 filter), in addition
+That is, 34 per-type setters in total (17 lexical + 17 filter), in addition
 to the DSL, vector, and fusion setters above — for example
 `setLexicalNumericRange(q)` / `setFilterNumericRange(q)` and
 `setLexicalDateTimeRange(q)` / `setFilterDateTimeRange(q)`.

@@ -582,6 +582,30 @@ Geo3dPolylineQuery.withinDistance(
 `{ x, y, z }` のオブジェクトでない、頂点がない、座標が有限でない、のどれかのときは、
 クエリを作る時点で例外を投げます。
 
+### Geo3dPolygonQuery
+
+```typescript
+Geo3dPolygonQuery.withinPolygon(
+  field: string,
+  exterior: { x: number; y: number; z: number }[],
+  holes?: { x: number; y: number; z: number }[][],
+): Geo3dPolygonQuery
+```
+
+3D ECEF 座標フィールドへの多角形の検索で、[クエリ DSL](../concepts/query_dsl.md) の
+`geo3d_polygon` と同じです。地球の中心から見た点の方向が、外周の中にあり、どの穴の
+中にもないドキュメントを、高さによらず返します。外周の上の点はマッチし、穴の辺の上の
+点はマッチしません。各辺は中心と 2 つの頂点を通る平面なので、多角形は日付変更線を
+またげ、極を囲めます（[Geo3d の概念](../concepts/geo3d.md) を参照）。どの一致も点数は
+1.0 です。
+
+頂点は、ドキュメントの点と同じ `{ x, y, z }`（メートル）のオブジェクトです。`holes`
+を省くか、`null` か `undefined` を渡すと穴なしです。環は、最後の頂点が最初の頂点と
+違えば閉じられます。多角形は半球に収まる必要があります。頂点が `{ x, y, z }` の
+オブジェクトでない、座標が有限でない、頂点が中心にある、環の頂点の中心から見た異なる
+方向が 3 つ未満、多角形が半球に収まらない、のどれかのときは、クエリを作る時点で例外を
+投げます。
+
 ### BooleanQuery
 
 ```typescript
@@ -591,7 +615,7 @@ class BooleanQuery {
   //   { Term, Phrase, Fuzzy, Wildcard, NumericRange, DateTimeRange,
   //     GeoDistance, GeoBoundingBox, GeoPolygon, GeoPolyline,
   //     Geo3dDistance, Geo3dBoundingBox, Geo3dNearest, Geo3dPolyline,
-  //     Boolean, Span }
+  //     Geo3dPolygon, Boolean, Span }
   mustX(query: X): void;
   shouldX(query: X): void;
   mustNotX(query: X): void;
@@ -603,8 +627,8 @@ MUST / SHOULD / MUST_NOT 句による複合ブーリアンクエリ。各句は�
 `mustTerm(new TermQuery("body", "rust"))` や
 `shouldGeo3dNearest(Geo3dNearestQuery.kNearest(...))`。
 
-Node.js バインディングは多態 `must(query)` ではなく 48 個の per-type メソッド
-（16 クエリタイプ × 3 極性）を公開しています。これは `js_name` を上書きした
+Node.js バインディングは多態 `must(query)` ではなく 51 個の per-type メソッド
+（17 クエリタイプ × 3 極性）を公開しています。これは `js_name` を上書きした
 クラスに対する `napi-derive` の `Either<&T, ...>` 引数バリデーションの制限を
 回避するためです。
 
@@ -707,7 +731,8 @@ per-type セッターで設定します。`BooleanQuery` 同様、`napi-derive` 
 
 `X` を `{ Term, Phrase, Fuzzy, Wildcard, NumericRange, DateTimeRange,
 GeoDistance, GeoBoundingBox, GeoPolygon, GeoPolyline, Geo3dDistance,
-Geo3dBoundingBox, Geo3dNearest, Geo3dPolyline, Boolean, Span }` の各クエリタイプ
+Geo3dBoundingBox, Geo3dNearest, Geo3dPolyline, Geo3dPolygon, Boolean,
+Span }` の各クエリタイプ
 として、以下のメソッドが公開されています:
 
 | メソッド | 説明 |
@@ -715,7 +740,7 @@ Geo3dBoundingBox, Geo3dNearest, Geo3dPolyline, Boolean, Span }` の各クエリ�
 | `setLexicalX(query: X)` | 明示的なハイブリッドリクエストの Lexical コンポーネントを設定。 |
 | `setFilterX(query: X)` | スコアリング後のフィルタコンポーネントを設定。 |
 
-合計 32 個の per-type セッター（16 lexical + 16 filter）に加え、上記の DSL /
+合計 34 個の per-type セッター（17 lexical + 17 filter）に加え、上記の DSL /
 ベクトル / フュージョンセッターが利用可能です。例:
 `setLexicalNumericRange(q)` / `setFilterNumericRange(q)`、
 `setLexicalDateTimeRange(q)` / `setFilterDateTimeRange(q)`。

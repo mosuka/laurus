@@ -180,6 +180,7 @@ if (Laurus\peek_commit_generation($path) !== $before) {
 | `Geo3dBoundingBoxQuery::withinBox(field, minX, minY, minZ, maxX, maxY, maxZ)` | 3D ECEF 軸並行バウンディングボックス検索 |
 | `Geo3dNearestQuery::kNearest(field, x, y, z, k)` | 3D ECEF k 最近傍検索 |
 | `Geo3dPolylineQuery::withinDistance(field, vertices, distanceM)` | 3D ECEF の折れ線からの距離の検索。頂点は `['x' => ..., 'y' => ..., 'z' => ...]` |
+| `Geo3dPolygonQuery::withinPolygon(field, exterior, holes)` | 3D ECEF の多角形の検索（穴を持てる）。点を地球の中心から見た方向で判定し、高さは問わない。頂点は `['x' => ..., 'y' => ..., 'z' => ...]` |
 | `BooleanQuery` | 複合ブール検索（must/should/mustNot） |
 | `SpanQuery::near(field, terms, slop, ordered)` | 近接検索（スパン） |
 | `VectorQuery(field, vector)` | 事前計算済みベクトルによる類似度検索 |

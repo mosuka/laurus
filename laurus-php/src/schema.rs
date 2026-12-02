@@ -461,8 +461,9 @@ impl PhpSchema {
     ///
     /// Values are submitted as an associative array `["x" => ..., "y" => ...,
     /// "z" => ...]` and are queryable via `Geo3dDistanceQuery`,
-    /// `Geo3dBoundingBoxQuery`, and `Geo3dNearestQuery`. See the conceptual
-    /// docs at `docs/src/concepts/geo3d.md`.
+    /// `Geo3dBoundingBoxQuery`, `Geo3dNearestQuery`, `Geo3dPolylineQuery`
+    /// and `Geo3dPolygonQuery`. See the conceptual docs at
+    /// `docs/src/concepts/geo3d.md`.
     ///
     /// # Arguments
     ///

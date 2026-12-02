@@ -9,7 +9,7 @@ use crate::errors::laurus_err;
 use crate::query::{
     JsDateTimeRangeQuery, JsGeo3dBoundingBoxQuery, JsGeo3dDistanceQuery, JsGeo3dNearestQuery,
     JsQuery, JsTermQuery, JsVectorQuery, JsVectorQueryInner, JsVectorTextQuery, geo_polygon_query,
-    geo_polyline_query, geo3d_polyline_query,
+    geo_polyline_query, geo3d_polygon_query, geo3d_polyline_query,
 };
 use crate::schema::WasmSchema;
 use crate::search::{
@@ -977,6 +977,54 @@ impl WasmIndex {
         let query = JsQuery::Geo3dPolylineQuery(geo3d_polyline_query(
             CONTEXT, field, vertices, distance_m,
         )?);
+        let request = build_lexical_request(&query, limit, offset)?;
+        let response = self.engine.search(request).await.map_err(laurus_err)?;
+        search_response_to_js(response)
+    }
+
+    /// Search using a 3D ECEF polygon query, as `geo3d_polygon` in the DSL
+    /// does (Issue #1844): the documents whose point's direction from the
+    /// Earth's center is inside the polygon, whatever its height.
+    ///
+    /// Each edge is the plane through the center and its two vertices, so a
+    /// polygon may cross the antimeridian or hold a pole; a ring is closed
+    /// if its last vertex is not its first. The polygon has to lie within a
+    /// hemisphere. Every hit scores 1.0.
+    ///
+    /// # Arguments
+    ///
+    /// * `field` - The Geo3d field name.
+    /// * `exterior` - The exterior ring: an array of `{ x, y, z }` objects
+    ///   in ECEF meters, as a point in a document is written.
+    /// * `holes` - An array of rings like `exterior`; `null` or `undefined`
+    ///   for none.
+    /// * `limit` - Maximum number of results (default 10).
+    /// * `offset` - Pagination offset (default 0).
+    ///
+    /// # Returns
+    ///
+    /// A response `{ results }` as `search` returns, without `totalHits`:
+    /// only `search` can ask for a total (Issue #1472).
+    ///
+    /// # Errors
+    ///
+    /// Rejects if `limit` or `offset` is not an integer from 0 to
+    /// 4294967295, a vertex is not an `{ x, y, z }` object, a coordinate is
+    /// not finite, a vertex is the center, a ring has fewer than 3 distinct
+    /// directions, or the polygon is not within a hemisphere.
+    #[wasm_bindgen(js_name = "searchGeo3dPolygon")]
+    pub async fn search_geo3d_polygon(
+        &self,
+        field: String,
+        exterior: JsValue,
+        holes: Option<JsValue>,
+        limit: Option<f64>,
+        offset: Option<f64>,
+    ) -> Result<JsValue, JsValue> {
+        const CONTEXT: &str = "Index.searchGeo3dPolygon";
+        let (limit, offset) = limit_and_offset(CONTEXT, limit, offset)?;
+        let query =
+            JsQuery::Geo3dPolygonQuery(geo3d_polygon_query(CONTEXT, field, exterior, holes)?);
         let request = build_lexical_request(&query, limit, offset)?;
         let response = self.engine.search(request).await.map_err(laurus_err)?;
         search_response_to_js(response)
@@ -2794,6 +2842,21 @@ mod tests {
                 .search_geo3d_polyline(n("p"), segment(), 1.0, Some(10.0), Some(v))
                 .await;
             check(&mut m, "Index.searchGeo3dPolyline", "offset", case, result);
+            let triangle_3d = || {
+                plain(serde_json::json!([
+                    { "x": 6371000.0, "y": 0.0, "z": 0.0 },
+                    { "x": 6371000.0, "y": 100000.0, "z": 0.0 },
+                    { "x": 6371000.0, "y": 0.0, "z": 100000.0 }
+                ]))
+            };
+            let result = index
+                .search_geo3d_polygon(n("p"), triangle_3d(), None, Some(v), None)
+                .await;
+            check(&mut m, "Index.searchGeo3dPolygon", "limit", case, result);
+            let result = index
+                .search_geo3d_polygon(n("p"), triangle_3d(), None, Some(10.0), Some(v))
+                .await;
+            check(&mut m, "Index.searchGeo3dPolygon", "offset", case, result);
             let result = index
                 .search_vector(n("vec"), vec(), Some(v), None, None, None)
                 .await;
@@ -3177,6 +3240,69 @@ mod tests {
         ("p_far", 500.0, 500.0, 0.0),
     ];
 
+    /// The `Geo3d` points around the 3D polygons (Issue #1844), on a
+    /// sphere: latitude, longitude and height in meters. The first polygon
+    /// is `exterior_json` with `holes`, the second spans the antimeridian,
+    /// from longitude 170 to -170 and latitude -10 to 10.
+    const GEO_SHAPE_SURFACE: [(&str, f64, f64, f64); 8] = [
+        ("s_inside", 12.0, 32.0, 0.0),
+        ("s_inside_east", 18.0, 38.0, 0.0),
+        ("s_raised", 12.0, 38.0, 100_000.0),
+        ("s_in_hole", 15.0, 35.0, 0.0),
+        ("s_outside", 25.0, 35.0, 0.0),
+        ("s_date_west", 0.0, 175.0, 0.0),
+        ("s_date_east", 5.0, -175.0, 0.0),
+        ("s_date_far", 0.0, 160.0, 0.0),
+    ];
+
+    const POLYGON_3D_HITS: [&str; 3] = ["s_inside", "s_inside_east", "s_raised"];
+
+    /// The point at a latitude, longitude and height on a sphere.
+    fn ecef(lat: f64, lon: f64, height: f64) -> serde_json::Value {
+        let r = 6_371_000.0 + height;
+        let (lat, lon) = (lat.to_radians(), lon.to_radians());
+        serde_json::json!({
+            "x": r * lat.cos() * lon.cos(),
+            "y": r * lat.cos() * lon.sin(),
+            "z": r * lat.sin()
+        })
+    }
+
+    /// A ring of `(lat, lon)` vertices on a sphere.
+    fn ring(vertices: &[(f64, f64)]) -> serde_json::Value {
+        vertices
+            .iter()
+            .map(|&(lat, lon)| ecef(lat, lon, 0.0))
+            .collect()
+    }
+
+    const EXTERIOR_LAT_LON: [(f64, f64); 4] =
+        [(10.0, 30.0), (10.0, 40.0), (20.0, 40.0), (20.0, 30.0)];
+    const HOLE_LAT_LON: [(f64, f64); 4] = [(14.0, 34.0), (14.0, 36.0), (16.0, 36.0), (16.0, 34.0)];
+    const DATE_LINE_LAT_LON: [(f64, f64); 4] = [
+        (-10.0, 170.0),
+        (-10.0, -170.0),
+        (10.0, -170.0),
+        (10.0, 170.0),
+    ];
+
+    /// The rings of a `geo3d_polygon` in the DSL.
+    fn dsl_rings(rings: &[serde_json::Value]) -> String {
+        rings
+            .iter()
+            .map(|ring| {
+                let coordinates: Vec<String> = ring
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .flat_map(|v| ["x", "y", "z"].map(|k| format!("{:.6}", v[k].as_f64().unwrap())))
+                    .collect();
+                format!("({})", coordinates.join(", "))
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
     fn exterior_json() -> serde_json::Value {
         serde_json::json!([
             { "lat": 10.0, "lon": 30.0 },
@@ -3236,6 +3362,12 @@ mod tests {
         for (id, x, y, z) in GEO_SHAPE_POSITIONS {
             let doc = plain(serde_json::json!({
                 "kind": "cafe", "position": { "x": x, "y": y, "z": z }
+            }));
+            index.put_document(id.to_string(), doc).await.unwrap();
+        }
+        for (id, lat, lon, height) in GEO_SHAPE_SURFACE {
+            let doc = plain(serde_json::json!({
+                "kind": "cafe", "position": ecef(lat, lon, height)
             }));
             index.put_document(id.to_string(), doc).await.unwrap();
         }
@@ -3326,6 +3458,70 @@ mod tests {
     }
 
     #[wasm_bindgen_test]
+    async fn a_geo3d_polygon_with_a_hole() {
+        // Whatever the height: s_raised is 100 km above the surface.
+        let index = geo_shapes_index().await;
+        let response = index
+            .search_geo3d_polygon(
+                "position".into(),
+                plain(ring(&EXTERIOR_LAT_LON)),
+                Some(plain(serde_json::json!([ring(&HOLE_LAT_LON)]))),
+                Some(20.0),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(response_json(response.clone()).get("totalHits").is_none());
+        let mut hits = scored(response);
+        hits.sort_by(|a, b| a.0.cmp(&b.0));
+        let ids: Vec<&str> = hits.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, POLYGON_3D_HITS);
+        assert!(hits.iter().all(|(_, s)| (s - 1.0).abs() < 1e-6), "{hits:?}");
+    }
+
+    #[wasm_bindgen_test]
+    async fn a_geo3d_polygon_without_holes_takes_the_hole() {
+        let index = geo_shapes_index().await;
+        for holes in [
+            None,
+            Some(JsValue::NULL),
+            Some(JsValue::UNDEFINED),
+            Some(plain(serde_json::json!([]))),
+        ] {
+            let response = index
+                .search_geo3d_polygon(
+                    "position".into(),
+                    plain(ring(&EXTERIOR_LAT_LON)),
+                    holes,
+                    Some(20.0),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                sorted_ids(response),
+                ["s_in_hole", "s_inside", "s_inside_east", "s_raised"]
+            );
+        }
+    }
+
+    #[wasm_bindgen_test]
+    async fn a_geo3d_polygon_across_the_antimeridian() {
+        let index = geo_shapes_index().await;
+        let response = index
+            .search_geo3d_polygon(
+                "position".into(),
+                plain(ring(&DATE_LINE_LAT_LON)),
+                None,
+                Some(20.0),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(sorted_ids(response), ["s_date_east", "s_date_west"]);
+    }
+
+    #[wasm_bindgen_test]
     async fn the_dsl_gives_the_same_hits() {
         let index = geo_shapes_index().await;
         let dsl = |q: &str| {
@@ -3372,6 +3568,28 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(ids(polyline_3d), ids(polyline_3d_dsl));
+        for rings in [
+            vec![ring(&EXTERIOR_LAT_LON), ring(&HOLE_LAT_LON)],
+            vec![ring(&DATE_LINE_LAT_LON)],
+        ] {
+            let holes = serde_json::Value::Array(rings[1..].to_vec());
+            let polygon_3d = index
+                .search_geo3d_polygon(
+                    "position".into(),
+                    plain(rings[0].clone()),
+                    Some(plain(holes)),
+                    Some(20.0),
+                    None,
+                )
+                .await
+                .unwrap();
+            let polygon_3d_dsl = dsl(&format!("position:geo3d_polygon({})", dsl_rings(&rings)))
+                .await
+                .unwrap();
+            let polygon_3d = sorted_ids(polygon_3d);
+            assert!(!polygon_3d.is_empty());
+            assert_eq!(polygon_3d, sorted_ids(polygon_3d_dsl));
+        }
     }
 
     #[wasm_bindgen_test]
@@ -3397,6 +3615,47 @@ mod tests {
         };
         let polyline_3d = |vertices: JsValue| {
             index.search_geo3d_polyline("position".into(), vertices, 100.0, None, None)
+        };
+        let polygon_3d = |exterior: serde_json::Value, holes: Option<serde_json::Value>| {
+            index.search_geo3d_polygon(
+                "position".into(),
+                plain(exterior),
+                holes.map(plain),
+                None,
+                None,
+            )
+        };
+        let nan_polygon_3d = || {
+            let mut exterior: Vec<Xyz> = Vec::new();
+            for &(lat, lon) in &EXTERIOR_LAT_LON {
+                let v = ecef(lat, lon, 0.0);
+                exterior.push(Xyz {
+                    x: v["x"].as_f64().unwrap(),
+                    y: v["y"].as_f64().unwrap(),
+                    z: v["z"].as_f64().unwrap(),
+                });
+            }
+            exterior.push(Xyz {
+                x: f64::NAN,
+                y: 0.0,
+                z: 0.0,
+            });
+            index.search_geo3d_polygon(
+                "position".into(),
+                serde_wasm_bindgen::to_value(&exterior).unwrap(),
+                None,
+                None,
+                None,
+            )
+        };
+        let with_vertex = |first: bool, vertex: serde_json::Value| {
+            let mut exterior = ring(&EXTERIOR_LAT_LON).as_array().unwrap().clone();
+            if first {
+                exterior.insert(0, vertex);
+            } else {
+                exterior.push(vertex);
+            }
+            serde_json::Value::Array(exterior)
         };
         use serde_json::json;
         let cases = [
@@ -3475,6 +3734,47 @@ mod tests {
             (
                 "a vertex without its z",
                 polyline_3d(plain(json!([{ "x": 1.0, "y": 2.0 }]))).await,
+            ),
+            (
+                "a 3D exterior of 2 directions",
+                polygon_3d(
+                    json!([
+                        ecef(0.0, 0.0, 0.0),
+                        ecef(0.0, 10.0, 0.0),
+                        ecef(0.0, 0.0, 1000.0)
+                    ]),
+                    None,
+                )
+                .await,
+            ),
+            (
+                "a 3D hole of 2 directions",
+                polygon_3d(
+                    ring(&EXTERIOR_LAT_LON),
+                    Some(json!([ring(&[(15.0, 35.0), (15.0, 36.0)])])),
+                )
+                .await,
+            ),
+            (
+                "a 3D polygon not within a hemisphere",
+                polygon_3d(ring(&[(0.0, 0.0), (0.0, 120.0), (0.0, -120.0)]), None).await,
+            ),
+            (
+                "a 3D polygon vertex at the center",
+                polygon_3d(
+                    with_vertex(true, json!({ "x": 0.0, "y": 0.0, "z": 0.0 })),
+                    None,
+                )
+                .await,
+            ),
+            ("a NaN coordinate of a 3D polygon", nan_polygon_3d().await),
+            (
+                "a 3D polygon vertex without its z",
+                polygon_3d(with_vertex(false, json!({ "x": 1.0, "y": 2.0 })), None).await,
+            ),
+            (
+                "a 3D hole vertex that is a string",
+                polygon_3d(ring(&EXTERIOR_LAT_LON), Some(json!([["1, 2, 3"]]))).await,
             ),
             (
                 "a vertex that is a string",

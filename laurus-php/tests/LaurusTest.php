@@ -1161,6 +1161,25 @@ class LaurusTest extends TestCase
         "p_far" => ["x" => 500.0, "y" => 500.0, "z" => 0.0],
     ];
 
+    // Around the 3D polygons (Issue #1844), on a sphere: latitude,
+    // longitude and height in meters. The first polygon is
+    // GEO_SHAPE_EXTERIOR with GEO_SHAPE_HOLE, the second spans the
+    // antimeridian, from longitude 170 to -170 and latitude -10 to 10.
+    private const GEO_SHAPE_SURFACE = [
+        "s_inside" => [12.0, 32.0, 0.0],
+        "s_inside_east" => [18.0, 38.0, 0.0],
+        "s_raised" => [12.0, 38.0, 100000.0],
+        "s_in_hole" => [15.0, 35.0, 0.0],
+        "s_outside" => [25.0, 35.0, 0.0],
+        "s_date_west" => [0.0, 175.0, 0.0],
+        "s_date_east" => [5.0, -175.0, 0.0],
+        "s_date_far" => [0.0, 160.0, 0.0],
+    ];
+
+    private const GEO_SHAPE_POLYGON_3D_HITS = ["s_inside", "s_inside_east", "s_raised"];
+
+    private const GEO_SHAPE_DATE_LINE_HITS = ["s_date_east", "s_date_west"];
+
     private const GEO_SHAPE_EXTERIOR = [
         ["lat" => 10.0, "lon" => 30.0],
         ["lat" => 10.0, "lon" => 40.0],
@@ -1183,6 +1202,43 @@ class LaurusTest extends TestCase
         ["x" => 1000.0, "y" => 1000.0, "z" => 0.0],
     ];
 
+    /** The point at a latitude, longitude and height on a sphere. */
+    private static function ecef(float $lat, float $lon, float $height = 0.0): array
+    {
+        $r = 6371000.0 + $height;
+        $lat = deg2rad($lat);
+        $lon = deg2rad($lon);
+        return ["x" => $r * cos($lat) * cos($lon), "y" => $r * cos($lat) * sin($lon), "z" => $r * sin($lat)];
+    }
+
+    /** The ring of `lat`/`lon` vertices on a sphere. */
+    private static function ring(array $vertices): array
+    {
+        return array_map(fn ($v) => self::ecef($v["lat"], $v["lon"]), $vertices);
+    }
+
+    /** The rings of a `geo3d_polygon` in the DSL. */
+    private static function dslRings(array ...$rings): string
+    {
+        return implode(", ", array_map(
+            fn ($ring) => "(" . implode(", ", array_merge(...array_map(
+                fn ($v) => [sprintf("%.6f", $v["x"]), sprintf("%.6f", $v["y"]), sprintf("%.6f", $v["z"])],
+                $ring
+            ))) . ")",
+            $rings
+        ));
+    }
+
+    private static function dateLine(): array
+    {
+        return self::ring([
+            ["lat" => -10.0, "lon" => 170.0],
+            ["lat" => -10.0, "lon" => -170.0],
+            ["lat" => 10.0, "lon" => -170.0],
+            ["lat" => 10.0, "lon" => 170.0],
+        ]);
+    }
+
     private function createGeoShapesIndex(): Laurus\Index
     {
         $schema = new Laurus\Schema();
@@ -1196,6 +1252,10 @@ class LaurusTest extends TestCase
         }
         foreach (self::GEO_SHAPE_POSITIONS as $id => $position) {
             $idx->putDocument($id, ["kind" => "cafe", "position" => $position]);
+        }
+        foreach (self::GEO_SHAPE_SURFACE as $id => [$lat, $lon, $height]) {
+            $kind = $id === "s_inside_east" ? "bar" : "cafe";
+            $idx->putDocument($id, ["kind" => $kind, "position" => self::ecef($lat, $lon, $height)]);
         }
         $idx->commit();
         return $idx;
@@ -1218,6 +1278,18 @@ class LaurusTest extends TestCase
         return Laurus\Geo3dPolylineQuery::withinDistance("position", self::GEO_SHAPE_LINE_3D, 100.0);
     }
 
+    private function geo3dPolygon(): Laurus\Geo3dPolygonQuery
+    {
+        return Laurus\Geo3dPolygonQuery::withinPolygon(
+            "position", self::ring(self::GEO_SHAPE_EXTERIOR), [self::ring(self::GEO_SHAPE_HOLE)]
+        );
+    }
+
+    private function geo3dDateLine(): Laurus\Geo3dPolygonQuery
+    {
+        return Laurus\Geo3dPolygonQuery::withinPolygon("position", self::dateLine());
+    }
+
     /** @return array<int, array{0: object, 1: string[]}> each query with its hits, sorted */
     private function geoShapeQueries(): array
     {
@@ -1225,6 +1297,8 @@ class LaurusTest extends TestCase
             [$this->geoPolygon(), ["inside", "inside_east"]],
             [$this->geoPolyline(), ["near_line", "on_line", "past_end"]],
             [$this->geo3dPolyline(), ["p_end", "p_near", "p_on"]],
+            [$this->geo3dPolygon(), self::GEO_SHAPE_POLYGON_3D_HITS],
+            [$this->geo3dDateLine(), self::GEO_SHAPE_DATE_LINE_HITS],
         ];
     }
 
@@ -1233,9 +1307,10 @@ class LaurusTest extends TestCase
     {
         $ids = array_merge(
             array_keys(self::GEO_SHAPE_POINTS),
-            array_keys(self::GEO_SHAPE_POSITIONS)
+            array_keys(self::GEO_SHAPE_POSITIONS),
+            array_keys(self::GEO_SHAPE_SURFACE)
         );
-        $ids = array_values(array_filter($ids, fn ($id) => $id !== "inside_east"));
+        $ids = array_values(array_filter($ids, fn ($id) => !in_array($id, ["inside_east", "s_inside_east"], true)));
         sort($ids);
         return $ids;
     }
@@ -1282,6 +1357,43 @@ class LaurusTest extends TestCase
         }
     }
 
+    public function testGeo3dPolygonQueryWithAHole(): void
+    {
+        // Whatever the height: s_raised is 100 km above the surface.
+        $idx = $this->createGeoShapesIndex();
+        $results = $idx->search($this->geo3dPolygon(), 20)->getResults();
+        $this->assertSame(self::GEO_SHAPE_POLYGON_3D_HITS, $this->idsOf($results));
+        foreach ($results as $result) {
+            $this->assertEqualsWithDelta(1.0, $result->getScore(), 1e-6);
+        }
+    }
+
+    public function testGeo3dPolygonQueryWithoutHolesTakesTheHole(): void
+    {
+        $idx = $this->createGeoShapesIndex();
+        $exterior = self::ring(self::GEO_SHAPE_EXTERIOR);
+        foreach ([
+            Laurus\Geo3dPolygonQuery::withinPolygon("position", $exterior),
+            Laurus\Geo3dPolygonQuery::withinPolygon("position", $exterior, null),
+            Laurus\Geo3dPolygonQuery::withinPolygon("position", $exterior, []),
+        ] as $q) {
+            $this->assertSame(
+                ["s_in_hole", "s_inside", "s_inside_east", "s_raised"],
+                $this->idsOf($idx->search($q, 20)->getResults()),
+                (string) $q
+            );
+        }
+    }
+
+    public function testGeo3dPolygonQueryAcrossTheAntimeridian(): void
+    {
+        $idx = $this->createGeoShapesIndex();
+        $this->assertSame(
+            self::GEO_SHAPE_DATE_LINE_HITS,
+            $this->idsOf($idx->search($this->geo3dDateLine(), 20)->getResults())
+        );
+    }
+
     public function testGeoShapeDslGivesTheSameHits(): void
     {
         $idx = $this->createGeoShapesIndex();
@@ -1300,6 +1412,19 @@ class LaurusTest extends TestCase
         $this->assertSame(
             $ranked($this->geo3dPolyline()),
             $ranked("position:geo3d_polyline((0, 0, 0, 1000, 0, 0, 1000, 1000, 0), 100)")
+        );
+        $ids = fn ($q) => $this->idsOf($idx->search($q, 20)->getResults());
+        $this->assertSame(self::GEO_SHAPE_POLYGON_3D_HITS, $ids($this->geo3dPolygon()));
+        $this->assertSame(
+            $ids($this->geo3dPolygon()),
+            $ids("position:geo3d_polygon(" . self::dslRings(
+                self::ring(self::GEO_SHAPE_EXTERIOR),
+                self::ring(self::GEO_SHAPE_HOLE)
+            ) . ")")
+        );
+        $this->assertSame(
+            $ids($this->geo3dDateLine()),
+            $ids("position:geo3d_polygon(" . self::dslRings(self::dateLine()) . ")")
         );
     }
 
@@ -1387,6 +1512,36 @@ class LaurusTest extends TestCase
                 fn () => Laurus\GeoPolylineQuery::withinDistance("location", [["lat" => 1.0]], 1000.0)],
             "a vertex without its z" => [\ValueError::class,
                 fn () => Laurus\Geo3dPolylineQuery::withinDistance("position", [["x" => 1.0, "y" => 2.0]], 100.0)],
+            "a 3D exterior of 2 directions" => [\ValueError::class, fn () => Laurus\Geo3dPolygonQuery::withinPolygon(
+                "position",
+                [self::ecef(0.0, 0.0), self::ecef(0.0, 10.0), self::ecef(0.0, 0.0, 1000.0)]
+            )],
+            "a 3D hole of 2 directions" => [\ValueError::class, fn () => Laurus\Geo3dPolygonQuery::withinPolygon(
+                "position",
+                self::ring(self::GEO_SHAPE_EXTERIOR),
+                [[self::ecef(15.0, 35.0), self::ecef(15.0, 36.0)]]
+            )],
+            "a 3D polygon not within a hemisphere" => [\ValueError::class, fn () => Laurus\Geo3dPolygonQuery::withinPolygon(
+                "position",
+                [self::ecef(0.0, 0.0), self::ecef(0.0, 120.0), self::ecef(0.0, -120.0)]
+            )],
+            "a 3D polygon vertex at the center" => [\ValueError::class, fn () => Laurus\Geo3dPolygonQuery::withinPolygon(
+                "position",
+                array_merge([["x" => 0.0, "y" => 0.0, "z" => 0.0]], self::ring(self::GEO_SHAPE_EXTERIOR))
+            )],
+            "a NaN coordinate of a 3D polygon" => [\ValueError::class, fn () => Laurus\Geo3dPolygonQuery::withinPolygon(
+                "position",
+                array_merge(self::ring(self::GEO_SHAPE_EXTERIOR), [["x" => NAN, "y" => 0.0, "z" => 0.0]])
+            )],
+            "a 3D polygon vertex without its z" => [\ValueError::class, fn () => Laurus\Geo3dPolygonQuery::withinPolygon(
+                "position",
+                array_merge(self::ring(self::GEO_SHAPE_EXTERIOR), [["x" => 1.0, "y" => 2.0]])
+            )],
+            "a 3D hole that is not an array" => [\TypeError::class, fn () => Laurus\Geo3dPolygonQuery::withinPolygon(
+                "position",
+                self::ring(self::GEO_SHAPE_EXTERIOR),
+                ["a hole"]
+            )],
             "a vertex that is not an array" => [\TypeError::class,
                 fn () => Laurus\GeoPolylineQuery::withinDistance("location", ["10, 30"], 1000.0)],
             "a latitude that is not a number" => [\TypeError::class,
@@ -1422,6 +1577,10 @@ class LaurusTest extends TestCase
         $this->assertSame(
             "Geo3dPolylineQuery.withinDistance(field='position', vertices=3, distanceM=100)",
             (string) $this->geo3dPolyline()
+        );
+        $this->assertSame(
+            "Geo3dPolygonQuery.withinPolygon(field='position', exterior=4 vertices, holes=1)",
+            (string) $this->geo3dPolygon()
         );
     }
 

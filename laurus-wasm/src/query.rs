@@ -7,8 +7,9 @@
 
 use laurus::GeoEcefPoint;
 use laurus::lexical::{
-    DateTimeRangeQuery, Geo3dBoundingBoxQuery, Geo3dDistanceQuery, Geo3dNearestQuery,
-    Geo3dPolyline, Geo3dPolylineQuery, GeoPolygonQuery, GeoPolylineQuery, TermQuery,
+    DateTimeRangeQuery, Geo3dBoundingBoxQuery, Geo3dDistanceQuery, Geo3dNearestQuery, Geo3dPolygon,
+    Geo3dPolygonQuery, Geo3dPolyline, Geo3dPolylineQuery, GeoPolygonQuery, GeoPolylineQuery,
+    TermQuery,
 };
 use laurus::vector::Vector;
 use laurus::vector::store::request::QueryVector;
@@ -33,6 +34,7 @@ pub enum JsQuery {
     GeoPolygonQuery(GeoPolygonQuery),
     GeoPolylineQuery(GeoPolylineQuery),
     Geo3dPolylineQuery(Geo3dPolylineQuery),
+    Geo3dPolygonQuery(Geo3dPolygonQuery),
 }
 
 /// The vector query a search method builds.
@@ -58,6 +60,7 @@ pub fn extract_lexical_query(query: &JsQuery) -> Result<Box<dyn laurus::lexical:
         JsQuery::GeoPolygonQuery(q) => Ok(Box::new(q.clone())),
         JsQuery::GeoPolylineQuery(q) => Ok(Box::new(q.clone())),
         JsQuery::Geo3dPolylineQuery(q) => Ok(Box::new(q.clone())),
+        JsQuery::Geo3dPolygonQuery(q) => Ok(Box::new(q.clone())),
     }
 }
 
@@ -73,7 +76,8 @@ struct GeoVertex {
     lon: f64,
 }
 
-/// A vertex of a `Geo3d` polyline: `{ x, y, z }` in ECEF meters.
+/// A vertex of a `Geo3d` polyline or polygon: `{ x, y, z }` in ECEF
+/// meters.
 #[derive(Deserialize)]
 struct Geo3dVertex {
     x: f64,
@@ -145,6 +149,20 @@ pub fn geo_polyline_query(
     GeoPolylineQuery::within_distance(field, &vertices, distance_m).map_err(laurus_err)
 }
 
+/// The ECEF points of `vertices`, an array of `{ x, y, z }` objects.
+fn ecef_vertices(
+    context: &str,
+    what: &str,
+    vertices: JsValue,
+) -> Result<Vec<GeoEcefPoint>, JsValue> {
+    let vertices: Vec<Geo3dVertex> =
+        vertices_from(context, what, "an array of { x, y, z } objects", vertices)?;
+    Ok(vertices
+        .into_iter()
+        .map(|v| GeoEcefPoint::new(v.x, v.y, v.z))
+        .collect())
+}
+
 /// The polyline query `Index.searchGeo3dPolyline` builds: `vertices` is an
 /// array of `{ x, y, z }` objects in ECEF meters.
 pub fn geo3d_polyline_query(
@@ -153,20 +171,42 @@ pub fn geo3d_polyline_query(
     vertices: JsValue,
     distance_m: f64,
 ) -> Result<Geo3dPolylineQuery, JsValue> {
-    let vertices: Vec<Geo3dVertex> = vertices_from(
-        context,
-        "vertices",
-        "an array of { x, y, z } objects",
-        vertices,
-    )?;
-    let polyline = Geo3dPolyline::new(
-        vertices
-            .into_iter()
-            .map(|v| GeoEcefPoint::new(v.x, v.y, v.z))
-            .collect(),
-    )
-    .map_err(laurus_err)?;
+    let polyline =
+        Geo3dPolyline::new(ecef_vertices(context, "vertices", vertices)?).map_err(laurus_err)?;
     Ok(Geo3dPolylineQuery::new(field, polyline, distance_m))
+}
+
+/// The polygon query `Index.searchGeo3dPolygon` builds: `exterior` is an
+/// array of `{ x, y, z }` objects in ECEF meters, and `holes`, unless it
+/// is missing, `null` or `undefined`, an array of such arrays.
+pub fn geo3d_polygon_query(
+    context: &str,
+    field: String,
+    exterior: JsValue,
+    holes: Option<JsValue>,
+) -> Result<Geo3dPolygonQuery, JsValue> {
+    let exterior = ecef_vertices(context, "exterior", exterior)?;
+    let holes: Vec<Vec<GeoEcefPoint>> = match holes {
+        Some(holes) if !holes.is_null() && !holes.is_undefined() => {
+            let holes: Vec<Vec<Geo3dVertex>> = vertices_from(
+                context,
+                "holes",
+                "an array of arrays of { x, y, z } objects",
+                holes,
+            )?;
+            holes
+                .into_iter()
+                .map(|hole| {
+                    hole.into_iter()
+                        .map(|v| GeoEcefPoint::new(v.x, v.y, v.z))
+                        .collect()
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    let polygon = Geo3dPolygon::new(exterior, holes).map_err(laurus_err)?;
+    Ok(Geo3dPolygonQuery::new(field, polygon))
 }
 
 /// Convert a [`JsVectorQuery`] into a [`VectorSearchQuery`].

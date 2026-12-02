@@ -17,6 +17,7 @@ class TestExplicitNil < Minitest::Test
     { "lat" => 0.0, "lon" => 0.0 }, { "lat" => 0.0, "lon" => 1.0 },
     { "lat" => 1.0, "lon" => 1.0 }, { "lat" => 1.0, "lon" => 0.0 }
   ].freeze
+  TRIANGLE_3D = [TOKYO_TOWER, MT_FUJI, { "x" => -3_916_073.0, "y" => 3_350_553.0, "z" => 3_750_000.0 }].freeze
 
   def setup
     schema = Laurus::Schema.new
@@ -123,6 +124,9 @@ class TestExplicitNil < Minitest::Test
       ["Geo3dNearestQuery max_radius_m:", -> { nearest(max_radius_m: nil) }, -> { nearest }],
       ["GeoPolygonQuery holes:", -> { Laurus::GeoPolygonQuery.within_polygon("g", SQUARE, holes: nil).inspect },
        -> { Laurus::GeoPolygonQuery.within_polygon("g", SQUARE).inspect }],
+      ["Geo3dPolygonQuery holes:",
+       -> { Laurus::Geo3dPolygonQuery.within_polygon("p", TRIANGLE_3D, holes: nil).inspect },
+       -> { Laurus::Geo3dPolygonQuery.within_polygon("p", TRIANGLE_3D).inspect }],
       ["LateInteractionRescore window_size:",
        -> { Laurus::LateInteractionRescore.new("tokens", [[1.0, 0.0]], window_size: nil).inspect },
        -> { Laurus::LateInteractionRescore.new("tokens", [[1.0, 0.0]]).inspect }],

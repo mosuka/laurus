@@ -9,8 +9,9 @@ use laurus::GeoEcefPoint;
 use laurus::lexical::span::{SpanQueryBuilder, SpanQueryWrapper};
 use laurus::lexical::{
     BooleanQuery, DateTimeRangeQuery, FuzzyQuery, Geo3dBoundingBoxQuery, Geo3dDistanceQuery,
-    Geo3dNearestQuery, Geo3dPolyline, Geo3dPolylineQuery, GeoBoundingBoxQuery, GeoDistanceQuery,
-    GeoPolygonQuery, GeoPolylineQuery, NumericRangeQuery, PhraseQuery, TermQuery, WildcardQuery,
+    Geo3dNearestQuery, Geo3dPolygon, Geo3dPolygonQuery, Geo3dPolyline, Geo3dPolylineQuery,
+    GeoBoundingBoxQuery, GeoDistanceQuery, GeoPolygonQuery, GeoPolylineQuery, NumericRangeQuery,
+    PhraseQuery, TermQuery, WildcardQuery,
 };
 use laurus::vector::Vector;
 use laurus::vector::store::request::QueryVector;
@@ -81,6 +82,9 @@ pub fn extract_lexical_query(value: Value) -> Result<Box<dyn laurus::lexical::Qu
         return Ok(Box::new(q.query.clone()));
     }
     if let Ok(q) = <&RbGeo3dPolylineQuery>::try_convert(value) {
+        return Ok(Box::new(q.query.clone()));
+    }
+    if let Ok(q) = <&RbGeo3dPolygonQuery>::try_convert(value) {
         return Ok(Box::new(q.query.clone()));
     }
     if let Ok(q) = <&RbGeo3dDistanceQuery>::try_convert(value) {
@@ -921,6 +925,15 @@ fn lat_lon_vertices(vertices: RArray, what: &str) -> Result<Vec<(f64, f64)>, Err
         .collect())
 }
 
+/// The ECEF points of `vertices`, Hashes with the keys `"x"`, `"y"` and
+/// `"z"`.
+fn ecef_vertices(vertices: RArray, what: &str) -> Result<Vec<GeoEcefPoint>, Error> {
+    Ok(vertex_coordinates(vertices, what, ["x", "y", "z"])?
+        .into_iter()
+        .map(|[x, y, z]| GeoEcefPoint::new(x, y, z))
+        .collect())
+}
+
 // ---------------------------------------------------------------------------
 // GeoPolygonQuery
 // ---------------------------------------------------------------------------
@@ -1066,10 +1079,7 @@ impl RbGeo3dPolylineQuery {
     /// finite, or a vertex has no `"x"`, `"y"` or `"z"`; `TypeError` if a
     /// vertex is not a Hash or a coordinate is not a number.
     fn within_distance(field: String, vertices: RArray, distance_m: f64) -> Result<Self, Error> {
-        let vertices = vertex_coordinates(vertices, "the polyline", ["x", "y", "z"])?
-            .into_iter()
-            .map(|[x, y, z]| GeoEcefPoint::new(x, y, z))
-            .collect();
+        let vertices = ecef_vertices(vertices, "the polyline")?;
         let polyline = Geo3dPolyline::new(vertices).map_err(laurus_err)?;
         Ok(Self {
             query: Geo3dPolylineQuery::new(field, polyline, distance_m),
@@ -1082,6 +1092,78 @@ impl RbGeo3dPolylineQuery {
             self.query.field(),
             self.query.polyline().vertices().len(),
             self.query.distance_m()
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Geo3dPolygonQuery
+// ---------------------------------------------------------------------------
+
+/// 3D ECEF polygon query (`Laurus::Geo3dPolygonQuery`): matches the
+/// documents whose point's direction from the Earth's center is inside a
+/// polygon, with holes, whatever its height, as `geo3d_polygon` in the DSL
+/// does. Each edge is the plane through the center and its two vertices,
+/// and the polygon has to lie within a hemisphere. Every hit scores 1.0.
+#[magnus::wrap(class = "Laurus::Geo3dPolygonQuery")]
+pub struct RbGeo3dPolygonQuery {
+    pub query: Geo3dPolygonQuery,
+}
+
+impl RbGeo3dPolygonQuery {
+    /// Create a 3D polygon query.
+    ///
+    /// # Arguments
+    ///
+    /// * `args` - Positional and keyword arguments:
+    ///   - `field` (String): Geo3d field name.
+    ///   - `exterior` (Array): The exterior ring: Hashes with the keys
+    ///     `"x"`, `"y"` and `"z"` in ECEF meters.
+    ///   - `holes:` (Array, optional): Rings like `exterior`.
+    ///
+    /// # Errors
+    ///
+    /// Raises `ArgumentError` if a coordinate is not finite, a vertex is
+    /// the center, a ring has fewer than 3 distinct directions, the polygon
+    /// is not within a hemisphere, or a vertex has no `"x"`, `"y"` or
+    /// `"z"`; `TypeError` if a vertex is not a Hash or a coordinate is not
+    /// a number.
+    fn within_polygon(args: &[Value]) -> Result<Self, Error> {
+        let args = scan_args::<(String, RArray), (), (), (), RHash, ()>(args)?;
+        let (field, exterior) = args.required;
+        // `Option<Option<_>>`: an explicit `nil` is no holes, as leaving
+        // the keyword out is (Issue #1616).
+        let kwargs =
+            get_kwargs::<_, (), (Option<Option<RArray>>,), ()>(args.keywords, &[], &["holes"])?;
+        let (holes,) = kwargs.optional;
+        let exterior = ecef_vertices(exterior, "the exterior")?;
+        let holes: Vec<Vec<GeoEcefPoint>> = match holes.flatten() {
+            None => Vec::new(),
+            Some(holes) => {
+                let elements: Vec<Value> = holes.into_iter().collect();
+                elements
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, hole)| {
+                        ecef_vertices(RArray::try_convert(hole)?, &format!("hole {i}"))
+                    })
+                    .collect::<Result<_, Error>>()?
+            }
+        };
+        let polygon = Geo3dPolygon::new(exterior, holes).map_err(laurus_err)?;
+        Ok(Self {
+            query: Geo3dPolygonQuery::new(field, polygon),
+        })
+    }
+
+    fn inspect(&self) -> String {
+        let polygon = self.query.polygon();
+        format!(
+            "Geo3dPolygonQuery.within_polygon(field='{}', exterior={} vertices, holes={})",
+            self.query.field(),
+            // The ring is kept closed: its last vertex repeats its first.
+            polygon.exterior().len() - 1,
+            polygon.holes().len()
         )
     }
 }
@@ -1482,6 +1564,15 @@ pub fn define(ruby: &Ruby, module: &RModule) -> Result<(), Error> {
     )?;
     g3d_polyline.define_method("inspect", magnus::method!(RbGeo3dPolylineQuery::inspect, 0))?;
     g3d_polyline.define_method("to_s", magnus::method!(RbGeo3dPolylineQuery::inspect, 0))?;
+
+    // Geo3dPolygonQuery
+    let g3d_polygon = module.define_class("Geo3dPolygonQuery", ruby.class_object())?;
+    g3d_polygon.define_singleton_method(
+        "within_polygon",
+        magnus::function!(RbGeo3dPolygonQuery::within_polygon, -1),
+    )?;
+    g3d_polygon.define_method("inspect", magnus::method!(RbGeo3dPolygonQuery::inspect, 0))?;
+    g3d_polygon.define_method("to_s", magnus::method!(RbGeo3dPolygonQuery::inspect, 0))?;
 
     // BooleanQuery
     let bool_q = module.define_class("BooleanQuery", ruby.class_object())?;

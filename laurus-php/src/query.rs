@@ -18,9 +18,9 @@ use laurus::GeoEcefPoint;
 use laurus::lexical::span::{SpanQueryBuilder, SpanQueryWrapper};
 use laurus::lexical::{
     BooleanQuery, DateTimeRangeQuery, FuzzyQuery, Geo3dBoundingBoxQuery, Geo3dDistanceQuery,
-    Geo3dNearestQuery, Geo3dPolyline, Geo3dPolylineQuery, GeoBoundingBoxQuery, GeoDistanceQuery,
-    GeoPolygonQuery, GeoPolylineQuery, NumericRangeQuery, NumericType, PhraseQuery, TermQuery,
-    WildcardQuery,
+    Geo3dNearestQuery, Geo3dPolygon, Geo3dPolygonQuery, Geo3dPolyline, Geo3dPolylineQuery,
+    GeoBoundingBoxQuery, GeoDistanceQuery, GeoPolygonQuery, GeoPolylineQuery, NumericRangeQuery,
+    NumericType, PhraseQuery, TermQuery, WildcardQuery,
 };
 use laurus::vector::Vector;
 use laurus::vector::store::request::QueryVector;
@@ -113,6 +113,10 @@ pub fn extract_lexical_query(zv: &Zval) -> PhpResult<Box<dyn laurus::lexical::Qu
     }
     if let Some(obj) = <&ZendClassObject<PhpGeo3dPolylineQuery>>::from_zval(zv) {
         let q: &PhpGeo3dPolylineQuery = obj;
+        return Ok(Box::new(q.query.clone()));
+    }
+    if let Some(obj) = <&ZendClassObject<PhpGeo3dPolygonQuery>>::from_zval(zv) {
+        let q: &PhpGeo3dPolygonQuery = obj;
         return Ok(Box::new(q.query.clone()));
     }
     if let Some(obj) = <&ZendClassObject<PhpBooleanQuery>>::from_zval(zv) {
@@ -1002,6 +1006,15 @@ fn lat_lon_vertices(vertices: &ZendHashTable, what: &str) -> PhpResult<Vec<(f64,
         .collect())
 }
 
+/// The ECEF points of `vertices`, arrays with the keys `'x'`, `'y'` and
+/// `'z'`.
+fn ecef_vertices(vertices: &ZendHashTable, what: &str) -> PhpResult<Vec<GeoEcefPoint>> {
+    Ok(vertex_coordinates(vertices, what, ["x", "y", "z"])?
+        .into_iter()
+        .map(|[x, y, z]| GeoEcefPoint::new(x, y, z))
+        .collect())
+}
+
 // ---------------------------------------------------------------------------
 // GeoPolygonQuery
 // ---------------------------------------------------------------------------
@@ -1167,10 +1180,7 @@ impl PhpGeo3dPolylineQuery {
         vertices: &ZendHashTable,
         distanceM: f64,
     ) -> PhpResult<Self> {
-        let vertices = vertex_coordinates(vertices, "the polyline", ["x", "y", "z"])?
-            .into_iter()
-            .map(|[x, y, z]| GeoEcefPoint::new(x, y, z))
-            .collect();
+        let vertices = ecef_vertices(vertices, "the polyline")?;
         let polyline = Geo3dPolyline::new(vertices).map_err(laurus_err)?;
         Ok(Self {
             query: Geo3dPolylineQuery::new(field, polyline, distanceM),
@@ -1184,6 +1194,81 @@ impl PhpGeo3dPolylineQuery {
             self.query.field(),
             self.query.polyline().vertices().len(),
             self.query.distance_m()
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Geo3dPolygonQuery
+// ---------------------------------------------------------------------------
+
+/// 3D ECEF polygon query (`Laurus\Geo3dPolygonQuery`).
+///
+/// Matches the documents whose point's direction from the Earth's center
+/// is inside a polygon, with holes, whatever its height, as
+/// `geo3d_polygon` in the DSL does. Each edge is the plane through the
+/// center and its two vertices, and the polygon has to lie within a
+/// hemisphere. Every hit scores 1.0. Construct via the `withinPolygon`
+/// static factory.
+#[php_class]
+#[php(name = "Laurus\\Geo3dPolygonQuery")]
+pub struct PhpGeo3dPolygonQuery {
+    pub query: Geo3dPolygonQuery,
+}
+
+#[php_impl]
+impl PhpGeo3dPolygonQuery {
+    /// Create a 3D polygon query.
+    ///
+    /// # Arguments
+    ///
+    /// * `field` - Geo3d field name.
+    /// * `exterior` - The exterior ring: arrays with the keys `'x'`, `'y'`
+    ///   and `'z'` in ECEF meters.
+    /// * `holes` - Rings like `exterior` (optional).
+    ///
+    /// # Errors
+    ///
+    /// Throws `\ValueError` if a coordinate is not finite, a vertex is the
+    /// center, a ring has fewer than 3 distinct directions, the polygon is
+    /// not within a hemisphere, or a vertex has no `'x'`, `'y'` or `'z'`;
+    /// `\TypeError` if a vertex is not an array or a coordinate is not a
+    /// float.
+    pub fn within_polygon(
+        field: String,
+        exterior: &ZendHashTable,
+        holes: Option<&ZendHashTable>,
+    ) -> PhpResult<Self> {
+        let exterior = ecef_vertices(exterior, "the exterior")?;
+        let holes: Vec<Vec<GeoEcefPoint>> = match holes {
+            None => Vec::new(),
+            Some(holes) => holes
+                .values()
+                .enumerate()
+                .map(|(i, hole)| {
+                    let what = format!("hole {i}");
+                    let ring = hole.array().ok_or_else(|| {
+                        type_error(format!("{what} must be an array of vertices"))
+                    })?;
+                    ecef_vertices(ring, &what)
+                })
+                .collect::<PhpResult<_>>()?,
+        };
+        let polygon = Geo3dPolygon::new(exterior, holes).map_err(laurus_err)?;
+        Ok(Self {
+            query: Geo3dPolygonQuery::new(field, polygon),
+        })
+    }
+
+    /// Return a string representation.
+    pub fn __to_string(&self) -> String {
+        let polygon = self.query.polygon();
+        format!(
+            "Geo3dPolygonQuery.withinPolygon(field='{}', exterior={} vertices, holes={})",
+            self.query.field(),
+            // The ring is kept closed: its last vertex repeats its first.
+            polygon.exterior().len() - 1,
+            polygon.holes().len()
         )
     }
 }

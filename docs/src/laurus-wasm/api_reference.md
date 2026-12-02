@@ -456,6 +456,30 @@ between its two vertices, a chord below the surface (see
   - `limit`, `offset` (number, optional)
 - **Returns:** `Promise<SearchResponse>`, without `totalHits`
 
+#### `searchGeo3dPolygon(field, exterior, holes?, limit?, offset?)`
+
+Polygon search over a 3D ECEF point field, as `geo3d_polygon` in the
+[query DSL](../concepts/query_dsl.md). Returns documents whose point's direction
+from the Earth's centre is inside the exterior ring and outside every hole,
+whatever its height: a point on the exterior is inside, a point on the edge of a
+hole is outside. Each edge is the plane through the centre and its two vertices,
+so a polygon may cross the antimeridian or hold a pole (see
+[Geo3d concepts](../concepts/geo3d.md)). Every hit scores 1.0.
+
+A vertex is an `{ x, y, z }` object in metres, as a point in a document is
+written. A ring is closed if its last vertex is not its first, and the polygon
+has to lie within a hemisphere. Rejects if a vertex is not an `{ x, y, z }`
+object, a coordinate is not finite, a vertex is the centre, a ring has fewer
+than 3 distinct directions, or the polygon is not within a hemisphere.
+
+- **Parameters:**
+  - `field` (string) -- Geo3d field name.
+  - `exterior` (`{ x, y, z }[]`) -- The exterior ring, in ECEF metres.
+  - `holes` (`{ x, y, z }[][]`, optional) -- Rings like `exterior`; `null` or
+    `undefined` for none.
+  - `limit`, `offset` (number, optional)
+- **Returns:** `Promise<SearchResponse>`, without `totalHits`
+
 #### `stats()`
 
 Return index statistics.
@@ -681,11 +705,12 @@ point. See [Geo3d concepts](../concepts/geo3d.md) for ECEF theory, and
 
 The WASM binding does not expose `GeoPolygonQuery` / `GeoPolylineQuery` /
 `Geo3dDistanceQuery` / `Geo3dBoundingBoxQuery` / `Geo3dNearestQuery` /
-`Geo3dPolylineQuery` as JS classes (wasm-bindgen cannot expose `dyn Query`
-trait objects). Instead, use the `Index.searchGeoPolygon` /
+`Geo3dPolylineQuery` / `Geo3dPolygonQuery` as JS classes (wasm-bindgen cannot
+expose `dyn Query` trait objects). Instead, use the `Index.searchGeoPolygon` /
 `Index.searchGeoPolyline` / `Index.searchGeo3dDistance` /
 `Index.searchGeo3dBoundingBox` / `Index.searchGeo3dNearest` /
-`Index.searchGeo3dPolyline` methods documented above, or the query DSL to
+`Index.searchGeo3dPolyline` / `Index.searchGeo3dPolygon` methods documented
+above, or the query DSL to
 combine them with other clauses.
 
 #### `addBytesField(name, stored?, multiValued?)`

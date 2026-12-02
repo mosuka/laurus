@@ -1,7 +1,9 @@
 /**
- * Integration tests for the polygon and polyline queries (Issue #1596).
+ * Integration tests for the polygon and polyline queries (Issues #1596,
+ * #1844).
  *
- * Covers `GeoPolygonQuery`, `GeoPolylineQuery` and `Geo3dPolylineQuery`:
+ * Covers `GeoPolygonQuery`, `GeoPolylineQuery`, `Geo3dPolylineQuery` and
+ * `Geo3dPolygonQuery`:
  * the hits and their order, the same hits from the DSL, every
  * `BooleanQuery` and `SearchRequest` method that takes them, and the
  * shapes rejected when the query is built.
@@ -21,7 +23,23 @@ import {
   GeoPolygonQuery,
   GeoPolylineQuery,
   Geo3dPolylineQuery,
+  Geo3dPolygonQuery,
 } from "../index.js";
+
+const EARTH_RADIUS_M = 6_371_000;
+
+/** The point at a latitude, longitude and height on a sphere. */
+function ecef(lat, lon, height = 0) {
+  const r = EARTH_RADIUS_M + height;
+  const [phi, lambda] = [(lat * Math.PI) / 180, (lon * Math.PI) / 180];
+  return {
+    x: r * Math.cos(phi) * Math.cos(lambda),
+    y: r * Math.cos(phi) * Math.sin(lambda),
+    z: r * Math.sin(phi),
+  };
+}
+
+const ring = (vertices) => vertices.map(({ lat, lon }) => ecef(lat, lon));
 
 const POINTS = {
   // Around the polygon: latitudes 10 to 20, longitudes 30 to 40, with a
@@ -44,6 +62,17 @@ const POSITIONS = {
   p_near: { x: 1000, y: 500, z: 50 },
   p_end: { x: 1000, y: 1060, z: 0 },
   p_far: { x: 500, y: 500, z: 0 },
+  // Around the 3D polygons, on a sphere. The first polygon is EXTERIOR with
+  // HOLE, the second spans the antimeridian, from longitude 170 to -170 and
+  // latitude -10 to 10.
+  s_inside: ecef(12, 32),
+  s_inside_east: ecef(18, 38),
+  s_raised: ecef(12, 38, 100_000),
+  s_in_hole: ecef(15, 35),
+  s_outside: ecef(25, 35),
+  s_date_west: ecef(0, 175),
+  s_date_east: ecef(5, -175),
+  s_date_far: ecef(0, 160),
 };
 
 const EXTERIOR = [
@@ -68,18 +97,39 @@ const LINE_3D = [
   { x: 1000, y: 1000, z: 0 },
 ];
 
+const DATE_LINE = [
+  { lat: -10, lon: 170 },
+  { lat: -10, lon: -170 },
+  { lat: 10, lon: -170 },
+  { lat: 10, lon: 170 },
+];
+const POLYGON_3D_HITS = ["s_inside", "s_inside_east", "s_raised"];
+const DATE_LINE_HITS = ["s_date_west", "s_date_east"];
+
 const CAFES = new Set(
-  [...Object.keys(POINTS), ...Object.keys(POSITIONS)].filter((id) => id !== "inside_east"),
+  [...Object.keys(POINTS), ...Object.keys(POSITIONS)].filter(
+    (id) => id !== "inside_east" && id !== "s_inside_east",
+  ),
 );
 
 const polygon = () => GeoPolygonQuery.withinPolygon("location", EXTERIOR, [HOLE]);
 const polyline = () => GeoPolylineQuery.withinDistance("location", LINE, 200_000);
 const polyline3d = () => Geo3dPolylineQuery.withinDistance("position", LINE_3D, 100);
+const polygon3d = () =>
+  Geo3dPolygonQuery.withinPolygon("position", ring(EXTERIOR), [ring(HOLE)]);
+const dateLine3d = () => Geo3dPolygonQuery.withinPolygon("position", ring(DATE_LINE));
+
+/** The rings of a `geo3d_polygon` in the DSL. */
+const dslRings = (...rings) =>
+  rings
+    .map((r) => `(${r.flatMap((v) => [v.x, v.y, v.z].map((c) => c.toFixed(6))).join(", ")})`)
+    .join(", ");
 
 const QUERIES = [
   { name: "GeoPolygon", build: polygon, hits: ["inside", "inside_east"] },
   { name: "GeoPolyline", build: polyline, hits: ["on_line", "near_line", "past_end"] },
   { name: "Geo3dPolyline", build: polyline3d, hits: ["p_on", "p_near", "p_end"] },
+  { name: "Geo3dPolygon", build: polygon3d, hits: POLYGON_3D_HITS },
 ];
 
 async function createIndex() {
@@ -93,7 +143,8 @@ async function createIndex() {
     await index.putDocument(id, { kind, location });
   }
   for (const [id, position] of Object.entries(POSITIONS)) {
-    await index.putDocument(id, { kind: "cafe", position });
+    const kind = id === "s_inside_east" ? "bar" : "cafe";
+    await index.putDocument(id, { kind, position });
   }
   await index.commit();
   return index;
@@ -154,6 +205,35 @@ describe("the hits", () => {
     expect(results[2].score).toBeCloseTo(0.4, 5);
   });
 
+  it("a Geo3d polygon with a hole", async () => {
+    // Whatever the height: s_raised is 100 km above the surface.
+    const index = await createIndex();
+    const results = await lexical(index, "Geo3dPolygon", polygon3d());
+    expect(new Set(results.map((r) => r.id))).toEqual(new Set(POLYGON_3D_HITS));
+    for (const r of results) {
+      expect(r.score).toBeCloseTo(1.0, 5);
+    }
+  });
+
+  it.each([
+    ["left out", () => Geo3dPolygonQuery.withinPolygon("position", ring(EXTERIOR))],
+    ["null", () => Geo3dPolygonQuery.withinPolygon("position", ring(EXTERIOR), null)],
+    ["undefined", () => Geo3dPolygonQuery.withinPolygon("position", ring(EXTERIOR), undefined)],
+    ["empty", () => Geo3dPolygonQuery.withinPolygon("position", ring(EXTERIOR), [])],
+  ])("a Geo3d polygon with its holes %s takes the hole", async (_label, build) => {
+    const index = await createIndex();
+    const results = await lexical(index, "Geo3dPolygon", build());
+    expect(new Set(results.map((r) => r.id))).toEqual(
+      new Set([...POLYGON_3D_HITS, "s_in_hole"]),
+    );
+  });
+
+  it("a Geo3d polygon across the antimeridian", async () => {
+    const index = await createIndex();
+    const results = await lexical(index, "Geo3dPolygon", dateLine3d());
+    expect(new Set(results.map((r) => r.id))).toEqual(new Set(DATE_LINE_HITS));
+  });
+
   it("the DSL gives the same hits", async () => {
     const index = await createIndex();
     const dsl = async (q) => (await index.search(q, 20)).results.map((r) => r.id);
@@ -172,6 +252,12 @@ describe("the hits", () => {
     expect(
       await dsl("position:geo3d_polyline((0, 0, 0, 1000, 0, 0, 1000, 1000, 0), 100)"),
     ).toEqual(await objects("Geo3dPolyline", polyline3d()));
+    expect(
+      new Set(await dsl(`position:geo3d_polygon(${dslRings(ring(EXTERIOR), ring(HOLE))})`)),
+    ).toEqual(new Set(await objects("Geo3dPolygon", polygon3d())));
+    expect(new Set(await dsl(`position:geo3d_polygon(${dslRings(ring(DATE_LINE))})`))).toEqual(
+      new Set(await objects("Geo3dPolygon", dateLine3d())),
+    );
   });
 });
 
@@ -290,6 +376,35 @@ describe("rejected when built", () => {
     [
       "a vertex without its z",
       () => Geo3dPolylineQuery.withinDistance("position", [{ x: 1, y: 2 }], 100),
+    ],
+    [
+      "a 3D exterior of 2 directions",
+      () => Geo3dPolygonQuery.withinPolygon("position", [ecef(0, 0), ecef(0, 10), ecef(0, 0, 1000)]),
+    ],
+    [
+      "a 3D hole of 2 directions",
+      () =>
+        Geo3dPolygonQuery.withinPolygon("position", ring(EXTERIOR), [[ecef(15, 35), ecef(15, 36)]]),
+    ],
+    [
+      "a 3D polygon not within a hemisphere",
+      () => Geo3dPolygonQuery.withinPolygon("position", [ecef(0, 0), ecef(0, 120), ecef(0, -120)]),
+    ],
+    [
+      "a 3D polygon vertex at the center",
+      () => Geo3dPolygonQuery.withinPolygon("position", [{ x: 0, y: 0, z: 0 }, ...ring(EXTERIOR)]),
+    ],
+    [
+      "a NaN coordinate of a 3D polygon",
+      () => Geo3dPolygonQuery.withinPolygon("position", [...ring(EXTERIOR), { x: NaN, y: 0, z: 0 }]),
+    ],
+    [
+      "a 3D polygon vertex without its z",
+      () => Geo3dPolygonQuery.withinPolygon("position", [...ring(EXTERIOR), { x: 1, y: 2 }]),
+    ],
+    [
+      "a 3D hole vertex that is not an object",
+      () => Geo3dPolygonQuery.withinPolygon("position", ring(EXTERIOR), [["1, 2, 3"]]),
     ],
     [
       "a latitude that is not a number",

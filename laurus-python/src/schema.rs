@@ -493,9 +493,9 @@ impl PySchema {
     ///
     /// Values are submitted as a dict ``{"x": ..., "y": ..., "z": ...}`` of
     /// floats, read back as the same dict, and are queryable via
-    /// `Geo3dDistanceQuery`, `Geo3dBoundingBoxQuery`, `Geo3dNearestQuery`
-    /// and `Geo3dPolylineQuery`. See the conceptual docs at
-    /// `docs/src/concepts/geo3d.md` for the coordinate system.
+    /// `Geo3dDistanceQuery`, `Geo3dBoundingBoxQuery`, `Geo3dNearestQuery`,
+    /// `Geo3dPolylineQuery` and `Geo3dPolygonQuery`. See the conceptual
+    /// docs at `docs/src/concepts/geo3d.md` for the coordinate system.
     ///
     /// Args:
     ///     multi_valued: When True, the field accepts a list of
