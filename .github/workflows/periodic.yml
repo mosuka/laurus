@@ -14,6 +14,13 @@ env:
   # `--release` and `--profile ci` builds, and local builds, are unchanged.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
+# Every job that runs on a runner sets `timeout-minutes` (Issue #1843):
+# twice the longest of its recent successful runs, rounded up to a multiple
+# of 5 minutes, and at least 10. A hung job then fails within its limit, and
+# its log can be read, instead of running for GitHub's default of 360
+# minutes. A job that calls a reusable workflow cannot set one; the jobs of
+# the called workflow do. scripts/check-job-timeouts.py, in the CI Filters
+# job of regression.yml, checks that every job has one.
 jobs:
   # ============================================================
   # Format code with rustfmt
@@ -21,6 +28,7 @@ jobs:
   format:
     name: Format
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Run checkout
         uses: actions/checkout@v7
@@ -40,6 +48,7 @@ jobs:
   clippy:
     name: Clippy
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Run checkout
         uses: actions/checkout@v7
@@ -94,6 +103,7 @@ jobs:
             target: x86_64-pc-windows-msvc
         toolchain: [stable, beta, nightly]
     runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 90
     steps:
       - name: Run checkout
         uses: actions/checkout@v7
@@ -140,6 +150,7 @@ jobs:
             skip_embedding_features: true
         toolchain: [stable, beta, nightly]
     runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 15
     steps:
       - name: Run checkout
         uses: actions/checkout@v7
@@ -191,6 +202,7 @@ jobs:
             skip_embedding_features: true
         toolchain: [stable, beta, nightly]
     runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 15
     steps:
       - name: Run checkout
         uses: actions/checkout@v7
@@ -242,6 +254,7 @@ jobs:
             skip_embedding_features: true
         toolchain: [stable, beta, nightly]
     runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 15
     steps:
       - name: Run checkout
         uses: actions/checkout@v7
@@ -293,6 +306,7 @@ jobs:
             skip_embedding_features: true
         python: ["3.13"]
     runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 15
     steps:
       - name: Run checkout
         uses: actions/checkout@v7
@@ -348,6 +362,7 @@ jobs:
           - runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
     runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 10
     steps:
       - name: Run checkout
         uses: actions/checkout@v7
@@ -394,6 +409,7 @@ jobs:
             target: aarch64-unknown-linux-gnu
         ruby: ["4.0"]
     runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 10
     steps:
       - name: Run checkout
         uses: actions/checkout@v7
@@ -442,6 +458,7 @@ jobs:
             skip_embedding_features: true
         php: ["8.5"]
     runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 20
     steps:
       - name: Run checkout
         uses: actions/checkout@v7
