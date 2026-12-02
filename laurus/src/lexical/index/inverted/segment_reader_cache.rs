@@ -48,10 +48,12 @@ pub(crate) type SharedSegmentReader = Arc<RwLock<SegmentReader>>;
 ///
 /// Returns the first error from listing or deleting a file.
 pub(crate) fn delete_segment_files(storage: &dyn Storage, segment_id: &str) -> Result<()> {
+    // Listed by prefix, which a `FileStorage` serves without walking the
+    // directories the prefix cannot match: since Issue #1842 the last
+    // reader to drop a replaced segment can be a search, which pays this.
     let prefix = format!("{segment_id}.");
-    let files = storage.list_files()?;
-    for file in files.iter().filter(|f| f.starts_with(&prefix)) {
-        storage.delete_file(file)?;
+    for file in storage.list_files_with_prefix(&prefix)? {
+        storage.delete_file(&file)?;
     }
     Ok(())
 }

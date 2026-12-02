@@ -15,6 +15,13 @@ env:
   # `--release` and `--profile ci` builds, and local builds, are unchanged.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
+# Every job that runs on a runner sets `timeout-minutes` (Issue #1843):
+# twice the longest of its recent successful runs, rounded up to a multiple
+# of 5 minutes, and at least 10. A hung job then fails within its limit, and
+# its log can be read, instead of running for GitHub's default of 360
+# minutes. A job that calls a reusable workflow cannot set one; the jobs of
+# the called workflow do. scripts/check-job-timeouts.py, in the CI Filters
+# job of regression.yml, checks that every job has one.
 jobs:
   # ============================================================
   # Format code with rustfmt
@@ -22,6 +29,7 @@ jobs:
   format:
     name: Format
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Run checkout
         uses: actions/checkout@v7
@@ -41,6 +49,7 @@ jobs:
   clippy:
     name: Clippy
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Run checkout
         uses: actions/checkout@v7
@@ -95,6 +104,7 @@ jobs:
             target: x86_64-pc-windows-msvc
         toolchain: [stable]
     runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 60
     steps:
       - name: Run checkout
         uses: actions/checkout@v7
@@ -141,6 +151,7 @@ jobs:
             skip_embedding_features: true
         toolchain: [stable]
     runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 15
     steps:
       - name: Run checkout
         uses: actions/checkout@v7
@@ -192,6 +203,7 @@ jobs:
             skip_embedding_features: true
         toolchain: [stable]
     runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 15
     steps:
       - name: Run checkout
         uses: actions/checkout@v7
@@ -243,6 +255,7 @@ jobs:
             skip_embedding_features: true
         toolchain: [stable]
     runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 15
     steps:
       - name: Run checkout
         uses: actions/checkout@v7
@@ -294,6 +307,7 @@ jobs:
             skip_embedding_features: true
         python: ["3.13"]
     runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 20
     steps:
       - name: Run checkout
         uses: actions/checkout@v7
@@ -349,6 +363,7 @@ jobs:
           - runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
     runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 10
     steps:
       - name: Run checkout
         uses: actions/checkout@v7
@@ -395,6 +410,7 @@ jobs:
             target: aarch64-unknown-linux-gnu
         ruby: ["4.0"]
     runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 10
     steps:
       - name: Run checkout
         uses: actions/checkout@v7
@@ -444,6 +460,7 @@ jobs:
             skip_embedding_features: true
         php: ["8.5"]
     runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 20
     steps:
       - name: Run checkout
         uses: actions/checkout@v7
@@ -496,6 +513,7 @@ jobs:
   test-wasm:
     name: Test laurus-wasm
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Run checkout
         uses: actions/checkout@v7
@@ -550,6 +568,7 @@ jobs:
         test-php,
       ]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Check that no required job failed or was cancelled
         run: |
@@ -621,6 +640,7 @@ jobs:
             binary: laurus.exe
             archive: zip
     runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 60
     steps:
       - name: Run checkout
         uses: actions/checkout@v7
@@ -720,6 +740,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [test-all]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Run checkout
         uses: actions/checkout@v7
@@ -761,6 +782,7 @@ jobs:
           - runner: windows-11-arm
             target: aarch64
     runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 40
     steps:
       - name: Run checkout
         uses: actions/checkout@v7
@@ -823,6 +845,7 @@ jobs:
           - host: windows-11-arm
             target: aarch64-pc-windows-msvc
     runs-on: ${{ matrix.settings.host }}
+    timeout-minutes: 45
     steps:
       - name: Run checkout
         uses: actions/checkout@v7
@@ -865,6 +888,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [test-all]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
@@ -917,6 +941,7 @@ jobs:
           - runner: macos-15-intel
             target: x86_64-apple-darwin
     runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 20
     steps:
       - name: Run checkout
         uses: actions/checkout@v7
@@ -988,6 +1013,7 @@ jobs:
             ext: dylib
         php: ["8.5"]
     runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 50
     steps:
       - name: Run checkout
         uses: actions/checkout@v7
@@ -1052,6 +1078,7 @@ jobs:
         build-php,
       ]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
@@ -1095,6 +1122,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [create-release]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Run checkout
         uses: actions/checkout@v7
@@ -1150,6 +1178,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [create-release]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Download wheels and sdist
         uses: actions/download-artifact@v8
@@ -1174,6 +1203,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [create-release]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Run checkout
         uses: actions/checkout@v7
@@ -1261,6 +1291,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [create-release]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
@@ -1327,6 +1358,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [create-release]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Run checkout
         uses: actions/checkout@v7

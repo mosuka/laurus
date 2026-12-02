@@ -234,7 +234,7 @@ location:geo_polyline((35.68, 139.76, 35.17, 136.91, 34.69, 135.50), 2000)
 
 ### 3D 地理クエリ（`geo3d_*`）
 
-4 種類の関数形式を `Geo3d`（3D ECEF 直交座標）フィールドに対して使えます。
+5 種類の関数形式を `Geo3d`（3D ECEF 直交座標）フィールドに対して使えます。
 `k` 以外の引数はすべてメートル単位の符号付き浮動小数点数、`k` のみ符号なし整数：
 
 ```text
@@ -242,6 +242,7 @@ position:geo3d_distance(x, y, z, distance_m)
 position:geo3d_bbox(min_x, min_y, min_z, max_x, max_y, max_z)
 position:geo3d_nearest(x, y, z, k)
 position:geo3d_polyline((x, y, z, x, y, z, ...), distance_m)
+position:geo3d_polygon((x, y, z, x, y, z, ...), (x, y, z, ...), ...)
 ```
 
 | 形式 | 動作 |
@@ -250,6 +251,7 @@ position:geo3d_polyline((x, y, z, x, y, z, ...), distance_m)
 | `geo3d_bbox(min_x, min_y, min_z, max_x, max_y, max_z)` | 軸並行 3D ボックスに含まれる格納済みポイントを返す |
 | `geo3d_nearest(x, y, z, k)` | `(x, y, z)` に最も近い `k` 件をユークリッド距離順で返す |
 | `geo3d_polyline((x, y, z, ...), distance_m)` | 頂点 `(x, y, z)`（1 つ以上）を順につないだ線分から `distance_m` メートル以内の格納済みポイントを返す（Issue #1596）。辺は弦なので、長さ `L` の辺の中ほどは地表から約 `L² / 8R` 下を通る（100 km の辺で 196 m）。頂点が 1 つなら `geo3d_distance` と同じ。点数は `1 - d / distance_m`（`d` は最も近い点の距離） |
+| `geo3d_polygon((x, y, z, ...), (x, y, z, ...), ...)` | 地球の中心から見た方向が多角形の内側にある格納済みポイントを、高さによらず返す（Issue #1761）。最初の ring が外周で、ほかは穴。どの ring も 3 つ以上の頂点 `(x, y, z)` で、閉じても閉じなくてもよく、頂点は方向だけを使う。辺は Lucene の spatial3d と同じく、中心と辺の 2 頂点を通る平面の上にある。外周の辺の上の点は一致し、穴の辺の上の点は一致しない。多角形は半球に収まる必要がある。どのヒットも boost で採点する |
 
 例：
 
@@ -265,6 +267,10 @@ position:geo3d_nearest(-3955182, 3350553, 3700276, 10)
 
 # 飛行経路から 500 m 以内（ECEF 座標）
 position:geo3d_polyline((-3955182, 3350553, 3700276, -3940000, 3360000, 3710000), 500)
+
+# 北緯 35〜36 度、東経 139〜140 度の四角形の上空。高さは問わない
+# （角は地表の点。ECEF 座標）
+position:geo3d_polygon((-3947453, 3431469, 3637867, -4006739, 3362054, 3637867, -3957385, 3320640, 3728192, -3898829, 3389200, 3728192))
 ```
 
 > クエリ対象フィールドはスキーマで `Geo3d` として宣言されている必要があります。
@@ -314,7 +320,8 @@ not_op         = @{ "NOT" ~ !keyword_tail }
 field_query    = { field ~ ":" ~ field_value }
 field_value    = { geo3d_query | geo_query | range_query | phrase_query
                  | fuzzy_term | wildcard_term | simple_term }
-geo3d_query    = { geo3d_distance | geo3d_bbox | geo3d_nearest | geo3d_polyline }
+geo3d_query    = { geo3d_distance | geo3d_bbox | geo3d_nearest | geo3d_polyline
+                 | geo3d_polygon }
 geo3d_distance = { ^"geo3d_distance" ~ "(" ~ signed_float ~ "," ~ signed_float
                  ~ "," ~ signed_float ~ "," ~ signed_float ~ ")" }
 geo3d_bbox     = { ^"geo3d_bbox" ~ "(" ~ signed_float ~ "," ~ signed_float
@@ -323,6 +330,7 @@ geo3d_bbox     = { ^"geo3d_bbox" ~ "(" ~ signed_float ~ "," ~ signed_float
 geo3d_nearest  = { ^"geo3d_nearest" ~ "(" ~ signed_float ~ "," ~ signed_float
                  ~ "," ~ signed_float ~ "," ~ unsigned_int ~ ")" }
 geo3d_polyline = { ^"geo3d_polyline" ~ "(" ~ geo_vertices ~ "," ~ signed_float ~ ")" }
+geo3d_polygon  = { ^"geo3d_polygon" ~ "(" ~ geo_vertices ~ ("," ~ geo_vertices)* ~ ")" }
 geo_query      = { geo_distance | geo_bbox | geo_polygon | geo_polyline }
 geo_distance   = { ^"geo_distance" ~ "(" ~ signed_float ~ "," ~ signed_float
                  ~ "," ~ signed_float ~ ")" }

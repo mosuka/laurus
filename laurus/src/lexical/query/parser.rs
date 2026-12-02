@@ -50,7 +50,8 @@ use crate::lexical::query::geo::{
     GeoBoundingBoxQuery, GeoDistanceQuery, GeoPolygonQuery, GeoPolylineQuery,
 };
 use crate::lexical::query::geo3d::{
-    Geo3dBoundingBoxQuery, Geo3dDistanceQuery, Geo3dNearestQuery, Geo3dPolyline, Geo3dPolylineQuery,
+    Geo3dBoundingBoxQuery, Geo3dDistanceQuery, Geo3dNearestQuery, Geo3dPolygon, Geo3dPolygonQuery,
+    Geo3dPolyline, Geo3dPolylineQuery,
 };
 use crate::lexical::query::graph_phrase::{
     GraphPhraseQuery, PhraseArc, complete_paths_with_origins,
@@ -447,10 +448,10 @@ impl LexicalQueryParser {
         Err(LaurusError::parse("Invalid field value".to_string()))
     }
 
-    /// Parse a 3D geo query (`geo3d_distance`, `geo3d_bbox`, or
-    /// `geo3d_nearest`). All three require a target field; the DSL
-    /// rejects bare invocations like `geo3d_distance(...)` without a
-    /// `field:` prefix.
+    /// Parse a 3D geo query (`geo3d_distance`, `geo3d_bbox`,
+    /// `geo3d_nearest`, `geo3d_polyline` or `geo3d_polygon`). Every one
+    /// requires a target field; the DSL rejects bare invocations like
+    /// `geo3d_distance(...)` without a `field:` prefix.
     fn parse_geo3d_query(
         &self,
         pair: pest::iterators::Pair<Rule>,
@@ -470,14 +471,55 @@ impl LexicalQueryParser {
                 Rule::geo3d_bbox => return self.parse_geo3d_bbox(inner, field),
                 Rule::geo3d_nearest => return self.parse_geo3d_nearest(inner, field),
                 Rule::geo3d_polyline => return self.parse_geo3d_polyline(inner, field),
+                Rule::geo3d_polygon => return self.parse_geo3d_polygon(inner, field),
                 _ => {}
             }
         }
         Err(LaurusError::parse(
-            "Invalid 3D geo query \
-             (expected geo3d_distance / geo3d_bbox / geo3d_nearest / geo3d_polyline)"
+            "Invalid 3D geo query (expected geo3d_distance / geo3d_bbox / geo3d_nearest / \
+             geo3d_polyline / geo3d_polygon)"
                 .to_string(),
         ))
+    }
+
+    /// `field:geo3d_polygon((x, y, z, ...), (x, y, z, ...), ...)`: the
+    /// points whose direction from the center is inside the polygon; the
+    /// first ring is the exterior and the others are holes (Issue #1761).
+    fn parse_geo3d_polygon(
+        &self,
+        pair: pest::iterators::Pair<Rule>,
+        field: &str,
+    ) -> Result<Box<dyn Query>> {
+        let mut rings: Vec<Vec<GeoEcefPoint>> = Vec::new();
+        for ring in pair.into_inner() {
+            if ring.as_rule() != Rule::geo_vertices {
+                continue;
+            }
+            let numbers = collect_signed_floats(ring)?;
+            if numbers.len() % 3 != 0 {
+                return Err(LaurusError::parse(format!(
+                    "geo3d_polygon expects x, y and z for each vertex, \
+                     and ring {} has {} numbers",
+                    rings.len(),
+                    numbers.len()
+                )));
+            }
+            rings.push(
+                numbers
+                    .chunks(3)
+                    .map(|xyz| GeoEcefPoint::new(xyz[0], xyz[1], xyz[2]))
+                    .collect(),
+            );
+        }
+        if rings.is_empty() {
+            return Err(LaurusError::parse(
+                "geo3d_polygon expects at least one ring".to_string(),
+            ));
+        }
+        let exterior = rings.remove(0);
+        let polygon = Geo3dPolygon::new(exterior, rings)
+            .map_err(|e| LaurusError::parse(format!("invalid geo3d_polygon arguments: {e}")))?;
+        Ok(Box::new(Geo3dPolygonQuery::new(field, polygon)))
     }
 
     /// `field:geo3d_polyline((x, y, z, ...), distance_m)`: the points within

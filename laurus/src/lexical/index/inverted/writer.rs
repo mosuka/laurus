@@ -438,9 +438,9 @@ pub struct InvertedIndexWriter {
 
     /// Lazily created [`DeletionManager`](crate::maintenance::deletion::DeletionManager)
     /// reused across upserts of already-committed documents (Issue #571).
-    /// Construction loads every `.delmap` bitmap from storage, so building it
-    /// once per writer — and only when an overwrite actually needs it —
-    /// replaces a full bitmap reload per call. Dropped together with
+    /// It reads a segment's `.delmap` when it first deletes from the segment
+    /// (Issue #1842), so building it once per writer — and only when an
+    /// overwrite actually needs it — reads each bitmap once. Dropped together with
     /// [`Self::segment_ranges`] on [`Self::invalidate_segment_cache`] because
     /// a force-merge deletes the segments (and bitmaps) it holds in memory.
     ///
@@ -2598,9 +2598,9 @@ impl InvertedIndexWriter {
 
         if !segments.is_empty() {
             // Create the deletion manager on first use and keep it for the
-            // writer's lifetime (Issue #571): construction reloads every
-            // `.delmap` bitmap from storage, and the fresh-id ingest path
-            // (empty `segments`) never needs it at all.
+            // writer's lifetime (Issue #571): it keeps every `.delmap` it
+            // read, one per segment deleted from (Issue #1842), and the
+            // fresh-id ingest path (empty `segments`) never needs it at all.
             if self.deletion_manager.is_none() {
                 // The deletion log is disabled (Issue #875): nothing replays
                 // it — crash recovery is fully covered by the engine WAL,

@@ -213,6 +213,7 @@ cargo doc --open
 | `Geo3dBoundingBoxQuery::new(field, min, max)?` | 3D ECEF 軸並行バウンディングボックス（どれかの軸で `min` が `max` より大きいと誤り） | [3D 地理検索](../concepts/geo3d.md) を参照 |
 | `Geo3dNearestQuery::new(field, center, k)` | 3D ECEF k-NN | [3D 地理検索](../concepts/geo3d.md) を参照 |
 | `Geo3dPolylineQuery::new(...)` | 3D ECEF の折れ線から距離以内 | [3D 地理検索](../concepts/geo3d.md) を参照 |
+| `Geo3dPolygonQuery::new(field, polygon)` | 3D ECEF の点で、地球の中心から見た方向が穴あきの多角形の内側にあるもの（`Geo3dPolygon::new(exterior, holes)?`） | [3D 地理検索](../concepts/geo3d.md) を参照 |
 | `SpanNearQuery::new(...)` | 近接 | [Lexical Search](../concepts/search.md) を参照 |
 | `PrefixQuery::new(field, prefix)` | 前方一致 | `PrefixQuery::new("body", "pro")` |
 | `RegexpQuery::new(field, pattern)?` | 正規表現一致 | `RegexpQuery::new("body", "^pro.*ing$")?` |

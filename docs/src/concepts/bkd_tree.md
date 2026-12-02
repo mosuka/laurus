@@ -239,7 +239,7 @@ checking every edge.
 
 ### 3D Geographic Queries
 
-Four additional visitors live in [`laurus::lexical::query::geo3d`](geo3d.md)
+Five additional visitors live in [`laurus::lexical::query::geo3d`](geo3d.md)
 and target `Geo3d` (3D ECEF) fields:
 
 | Query | Region tested by `compare` | Per-point check in `visit` |
@@ -248,6 +248,7 @@ and target `Geo3d` (3D ECEF) fields:
 | `Geo3dBoundingBoxQuery` | query AABB vs. cell AABB | point inside query AABB |
 | `Geo3dNearestQuery` (k-NN) | expanding sphere around the query point | distance ≤ current k-th best |
 | `Geo3dPolylineQuery` | each segment vs. cell AABB widened by the distance | Euclidean distance to the segments ≤ distance |
+| `Geo3dPolygonQuery` | the cone from the centre that holds the polygon, then the cell's corners projected from the centre vs. the projected polygon: `Inside`, `Outside` or `Crosses` | the point's direction from the centre inside the polygon |
 
 `Geo3dPolylineQuery` keeps the polyline's segments in a tree of boxes,
 built from the polyline's order when the polyline is built: consecutive
@@ -258,8 +259,22 @@ than the closest segment found so far, so a polyline of many vertices
 measures few of them (Issue #1783). The matches and distances are those of
 measuring every segment.
 
-The same primitive could host any future spatial query — for example, a
-polygon of `Geo3d` points — by writing a new visitor.
+`Geo3dPolygonQuery` reads a polygon by a point's direction from the centre
+(Issue #1761), and projects its rings from the centre onto the plane tangent
+at the direction of the sum of the exterior's vertices, where every edge is
+a straight segment. The projected polygon is the `GeoPolygonQuery`'s planar
+code, its edges indexed the same way, with a tolerance of about 0.1 mm on
+the surface instead of `1e-9` degrees. `compare` returns `Outside` for a
+cell outside the cone from the centre that holds the polygon, and `Crosses`
+for a cell that reaches the plane through the centre at right angles to that
+direction, or holds the centre. Otherwise it projects the cell's eight
+corners, whose images hold the image of the whole cell, and relates their
+bounding rectangle, widened by the rounding of a projection, as
+`GeoPolygonQuery` relates a cell: a cell inside the polygon is taken whole
+through `visit_inside`.
+
+The same primitive could host any future spatial query by writing a new
+visitor.
 
 ## Reader Internals
 

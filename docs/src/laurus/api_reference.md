@@ -215,6 +215,7 @@ The `weight` of each `QueryPayload` and `QueryVector` must be finite and at leas
 | `Geo3dBoundingBoxQuery::new(field, min, max)?` | 3D ECEF axis-aligned box (an error if `min` is above `max` on an axis) | See [3D Geographic Search](../concepts/geo3d.md) |
 | `Geo3dNearestQuery::new(field, center, k)` | 3D ECEF k-NN | See [3D Geographic Search](../concepts/geo3d.md) |
 | `Geo3dPolylineQuery::new(...)` | 3D ECEF within a distance of a polyline | See [3D Geographic Search](../concepts/geo3d.md) |
+| `Geo3dPolygonQuery::new(field, polygon)` | 3D ECEF points whose direction from the Earth's centre is inside a polygon with holes (`Geo3dPolygon::new(exterior, holes)?`) | See [3D Geographic Search](../concepts/geo3d.md) |
 | `SpanNearQuery::new(...)` | Proximity | See [Lexical Search](../concepts/search.md) |
 | `PrefixQuery::new(field, prefix)` | Prefix match | `PrefixQuery::new("body", "pro")` |
 | `RegexpQuery::new(field, pattern)?` | Regex match | `RegexpQuery::new("body", "^pro.*ing$")?` |
