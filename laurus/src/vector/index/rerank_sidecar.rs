@@ -1280,11 +1280,14 @@ mod tests {
                 2,
                 Some("trailing bytes after the checksum footer"),
             ),
+            // The segment's own count stays small: the loaders build a table
+            // per segment vector, and the size check fails before the
+            // header's count is compared with the segment's.
             (
                 "an oversized header".into(),
                 oversized,
                 16,
-                1 << 28,
+                1,
                 Some("declares a"),
             ),
             (
