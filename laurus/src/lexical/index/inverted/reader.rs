@@ -6106,7 +6106,13 @@ mod tests {
             SKIP_INTERVAL - 1,
             SKIP_INTERVAL,
             SKIP_INTERVAL + 1,
+            SKIP_INTERVAL * SKIP_INTERVAL - 1,
             SKIP_INTERVAL * SKIP_INTERVAL,
+            SKIP_INTERVAL * SKIP_INTERVAL + 1,
+            511,
+            513,
+            4_095,
+            4_097,
             5_000,
         ] {
             // Build posting list with doc_id = i * 3 + 7 — gaps + offset
@@ -6185,6 +6191,300 @@ mod tests {
                 "landed before target: current={current} target={target}"
             );
             prev_doc = current;
+        }
+    }
+
+    /// Postings with the given doc ids, each with frequency 1.
+    fn postings_with_doc_ids(
+        doc_ids: &[u64],
+    ) -> Vec<crate::lexical::index::inverted::core::posting::Posting> {
+        doc_ids
+            .iter()
+            .map(|&d| crate::lexical::index::inverted::core::posting::Posting::with_frequency(d, 1))
+            .collect()
+    }
+
+    /// One posting list over `doc_ids`, shared by the iterators of a test so
+    /// that each case takes a fresh iterator without rebuilding the list.
+    fn shared_posting_list(doc_ids: &[u64]) -> Arc<DecodedPostingList> {
+        InvertedIndexPostingIterator::new(postings_with_doc_ids(doc_ids)).data
+    }
+
+    /// An iterator over `data` in the state `cursor + 1` calls of `next()`
+    /// leave it in: the posting at `cursor` consumed (Issue #1854).
+    fn iterator_at(data: &Arc<DecodedPostingList>, cursor: usize) -> InvertedIndexPostingIterator {
+        let mut iter = InvertedIndexPostingIterator::from_decoded_soa_arc(Arc::clone(data));
+        iter.started = true;
+        iter.position = cursor;
+        iter
+    }
+
+    /// The index `skip_to(target)` must land on from `from`: the first
+    /// posting at or after `from` whose doc id is at least `target`, or the
+    /// list's length when there is none. `doc_ids` strictly ascend, so a
+    /// `partition_point` over the suffix finds what a linear scan would.
+    fn expected_landing(doc_ids: &[u64], from: usize, target: u64) -> usize {
+        let from = from.min(doc_ids.len());
+        from + doc_ids[from..].partition_point(|&d| d < target)
+    }
+
+    /// Check one `skip_to(target)` from an iterator whose cursor is at
+    /// `from` against [`expected_landing`]: its return value, the doc id it
+    /// lands on, and the doc id the following `next()` gives, which pins
+    /// the landing position and not only its doc id (Issue #1854).
+    fn check_skip_from(
+        iter: &mut InvertedIndexPostingIterator,
+        doc_ids: &[u64],
+        from: usize,
+        target: u64,
+        label: &str,
+    ) {
+        let want = expected_landing(doc_ids, from, target);
+        let got = iter.skip_to(target).unwrap();
+        assert_eq!(got, want < doc_ids.len(), "{label}: return value");
+        let want_doc = doc_ids.get(want).copied().unwrap_or(u64::MAX);
+        assert_eq!(iter.doc_id(), want_doc, "{label}: landed doc id");
+        let want_next = doc_ids.get(want + 1).copied();
+        assert_eq!(
+            iter.next().unwrap(),
+            want_next.is_some(),
+            "{label}: next() after the landing"
+        );
+        assert_eq!(
+            iter.doc_id(),
+            want_next.unwrap_or(u64::MAX),
+            "{label}: doc id after next()"
+        );
+    }
+
+    /// `skip_to` from every cursor of short lists lands where a scan from
+    /// that cursor would (Issue #1854): from a fresh iterator, from every
+    /// position `next()` reaches, and from the exhausted one, to every doc
+    /// id, the ids beside them, past the end and past `u32`.
+    #[test]
+    fn skip_to_from_every_cursor_matches_the_reference() {
+        let sizes: Vec<usize> = (0..=40).chain(63..=65).chain(127..=129).collect();
+        for n in sizes {
+            let doc_ids: Vec<u64> = (0..n as u64).map(|i| i * 3 + 7).collect();
+            let data = shared_posting_list(&doc_ids);
+            let mut targets = vec![0, u64::from(u32::MAX), u64::from(u32::MAX) + 1, u64::MAX];
+            for &d in &doc_ids {
+                targets.extend([d - 1, d, d + 1]);
+            }
+            if let Some(&last) = doc_ids.last() {
+                targets.push(last + 1000);
+            }
+            for &target in &targets {
+                let mut fresh =
+                    InvertedIndexPostingIterator::from_decoded_soa_arc(Arc::clone(&data));
+                check_skip_from(
+                    &mut fresh,
+                    &doc_ids,
+                    0,
+                    target,
+                    &format!("n={n} fresh target={target}"),
+                );
+                // `p + 1` calls of `next()` leave the cursor at `p`; at
+                // `p == n` the iterator is exhausted.
+                for p in 0..=n {
+                    let mut iter =
+                        InvertedIndexPostingIterator::from_decoded_soa_arc(Arc::clone(&data));
+                    for _ in 0..=p {
+                        iter.next().unwrap();
+                    }
+                    check_skip_from(
+                        &mut iter,
+                        &doc_ids,
+                        p,
+                        target,
+                        &format!("n={n} cursor={p} target={target}"),
+                    );
+                }
+            }
+        }
+    }
+
+    /// `skip_to` on a long list, from cursors near its start, middle and
+    /// end, to targets `d` postings ahead for every `d` around a power of
+    /// two up to 2^17, and to the postings around the edges of the skip
+    /// table's windows (Issue #1854).
+    #[test]
+    fn skip_to_gallop_edges_on_a_long_list() {
+        let n = (1usize << 17) + 3;
+        let doc_ids: Vec<u64> = (0..n as u64).map(|i| i * 3 + 7).collect();
+        let data = shared_posting_list(&doc_ids);
+        let mut distances = vec![0usize, 1, 2];
+        for k in 1..=17 {
+            let power = 1usize << k;
+            distances.extend([power - 1, power, power + 1]);
+        }
+        for p in [0, 1, 7, 8, 9, 4095, n / 2, n - 1025, n - 3, n - 1] {
+            let mut targets = Vec::new();
+            for &d in &distances {
+                match doc_ids.get(p + d) {
+                    Some(&doc) => targets.extend([doc - 1, doc, doc + 1]),
+                    None => targets.push(doc_ids[n - 1] + 1),
+                }
+            }
+            for stride in [8usize, 64, 512, 4096] {
+                let edge = (p / stride + 1) * stride;
+                for i in [edge - 1, edge, edge + 1] {
+                    if let Some(&doc) = doc_ids.get(i) {
+                        targets.push(doc);
+                    }
+                }
+            }
+            for &target in &targets {
+                let mut iter = iterator_at(&data, p);
+                check_skip_from(
+                    &mut iter,
+                    &doc_ids,
+                    p,
+                    target,
+                    &format!("cursor={p} target={target}"),
+                );
+            }
+        }
+    }
+
+    /// A cursor already at or past the target stays put, and `next()` then
+    /// moves past it (Issue #1854): Block-Max-WAND calls `skip_to` without
+    /// checking the current doc id first.
+    #[test]
+    fn skip_to_stays_when_the_cursor_reaches_the_target() {
+        let doc_ids: Vec<u64> = (0..100u64).map(|i| i * 3 + 7).collect();
+        let data = shared_posting_list(&doc_ids);
+        let p = 40;
+        for target in [doc_ids[p], doc_ids[p] - 1, 0] {
+            let mut iter = InvertedIndexPostingIterator::from_decoded_soa_arc(Arc::clone(&data));
+            for _ in 0..=p {
+                iter.next().unwrap();
+            }
+            assert!(iter.skip_to(target).unwrap(), "target={target}");
+            assert_eq!(iter.doc_id(), doc_ids[p], "target={target}");
+            assert!(iter.next().unwrap(), "target={target}");
+            assert_eq!(iter.doc_id(), doc_ids[p + 1], "target={target}");
+        }
+    }
+
+    /// `skip_to` before any `next()` can land on the first posting, and
+    /// `next()` after `skip_to` moves past the landing (Issue #1854).
+    #[test]
+    fn skip_to_before_next_takes_the_first_posting_and_next_moves_past_the_landing() {
+        let doc_ids: Vec<u64> = (0..50u64).map(|i| i * 3 + 7).collect();
+        let data = shared_posting_list(&doc_ids);
+
+        let mut iter = InvertedIndexPostingIterator::from_decoded_soa_arc(Arc::clone(&data));
+        assert!(iter.skip_to(0).unwrap());
+        assert_eq!(iter.doc_id(), doc_ids[0]);
+        assert!(iter.next().unwrap());
+        assert_eq!(iter.doc_id(), doc_ids[1]);
+
+        let mut iter = InvertedIndexPostingIterator::from_decoded_soa_arc(Arc::clone(&data));
+        assert!(iter.skip_to(doc_ids[10]).unwrap());
+        assert_eq!(iter.doc_id(), doc_ids[10]);
+        assert!(iter.next().unwrap());
+        assert_eq!(iter.doc_id(), doc_ids[11]);
+    }
+
+    /// `skip_to` after the iterator is exhausted, and `next()` called once
+    /// more, reports the end without indexing past it (Issue #1854).
+    #[test]
+    fn skip_to_after_exhaustion_is_false() {
+        let doc_ids: Vec<u64> = (0..20u64).map(|i| i * 3 + 7).collect();
+        let mut iter = InvertedIndexPostingIterator::new(postings_with_doc_ids(&doc_ids));
+        while iter.next().unwrap() {}
+        assert!(!iter.next().unwrap());
+        for target in [0, doc_ids[5], u64::MAX] {
+            assert!(!iter.skip_to(target).unwrap(), "target={target}");
+            assert_eq!(iter.doc_id(), u64::MAX, "target={target}");
+        }
+    }
+
+    /// `skip_to` on an empty posting list finds nothing (Issue #1854).
+    #[test]
+    fn skip_to_on_an_empty_list_is_false() {
+        let mut iter = InvertedIndexPostingIterator::new(Vec::new());
+        assert!(!iter.skip_to(0).unwrap());
+        assert_eq!(iter.doc_id(), u64::MAX);
+        assert!(!iter.next().unwrap());
+    }
+
+    /// A target past `u32` exhausts the iterator, while `u32::MAX` itself is
+    /// a doc id `skip_to` lands on (Issue #1854): a check written as
+    /// `>= u32::MAX`, or a target truncated to `u32`, would land wrongly.
+    #[test]
+    fn skip_to_targets_beyond_u32() {
+        let max = u64::from(u32::MAX);
+        let doc_ids = [5, 1u64 << 31, max - 1, max];
+        let data = shared_posting_list(&doc_ids);
+        let fresh = || InvertedIndexPostingIterator::from_decoded_soa_arc(Arc::clone(&data));
+
+        let mut iter = fresh();
+        assert!(iter.skip_to(max).unwrap());
+        assert_eq!(iter.doc_id(), max);
+        for target in [max + 1, u64::MAX, (1u64 << 32) + 5] {
+            let mut iter = fresh();
+            assert!(!iter.skip_to(target).unwrap(), "target={target}");
+            assert_eq!(iter.doc_id(), u64::MAX, "target={target}");
+        }
+    }
+
+    /// A seeded random mix of `next()` and `skip_to` over a list with
+    /// random gaps matches a reference cursor at every step (Issue #1854).
+    /// The targets are up to 2^17 doc ids ahead, and sometimes behind.
+    #[test]
+    fn skip_to_and_next_sequences_match_a_reference_cursor() {
+        use rand::rngs::StdRng;
+        use rand::{RngExt, SeedableRng};
+
+        let mut rng = StdRng::seed_from_u64(1854);
+        let mut doc_ids = Vec::with_capacity(200_000);
+        let mut doc = 0u64;
+        for _ in 0..200_000 {
+            doc += rng.random_range(1..=4u64);
+            doc_ids.push(doc);
+        }
+        let n = doc_ids.len();
+        let data = shared_posting_list(&doc_ids);
+        let fresh = || InvertedIndexPostingIterator::from_decoded_soa_arc(Arc::clone(&data));
+
+        let mut iter = fresh();
+        // `None` until a posting is consumed; then the cursor's index.
+        let mut cursor: Option<usize> = None;
+        for step in 0..50_000 {
+            if rng.random_range(0..4u32) == 0 {
+                let want = cursor.map_or(0, |c| c + 1);
+                assert_eq!(iter.next().unwrap(), want < n, "step {step}: next()");
+                cursor = Some(want);
+            } else {
+                let from = cursor.unwrap_or(0);
+                let base = doc_ids[from.min(n - 1)];
+                let scale = rng.random_range(0..=17u32);
+                let delta = rng.random_range(0..(1u64 << scale));
+                let target = if rng.random_range(0..8u32) == 0 {
+                    base.saturating_sub(delta)
+                } else {
+                    base + delta
+                };
+                let want = expected_landing(&doc_ids, from, target);
+                assert_eq!(
+                    iter.skip_to(target).unwrap(),
+                    want < n,
+                    "step {step}: skip_to({target}) from {from}"
+                );
+                cursor = Some(want);
+            }
+            let at = cursor.unwrap();
+            assert_eq!(
+                iter.doc_id(),
+                doc_ids.get(at).copied().unwrap_or(u64::MAX),
+                "step {step}"
+            );
+            if at >= n {
+                iter = fresh();
+                cursor = None;
+            }
         }
     }
 
