@@ -3008,11 +3008,11 @@ mod tests {
         let mut builder = TermDictionaryBuilder::new();
         for (key, info) in loaded.iter() {
             let key = if key == "title:alpha" {
-                "titlealpha"
+                "titlealpha".to_string()
             } else {
                 key
             };
-            builder.add_term(key.to_string(), info.clone());
+            builder.add_term(key, info);
         }
         storage.delete_file("seg.dict").unwrap();
         reader.set_term_dictionary(Arc::new(builder.build().unwrap()));

@@ -52,7 +52,7 @@ graph LR
 
 | Component | Description |
 | :--- | :--- |
-| **Term Dictionary** | Sorted dictionary of unique terms in the index. Disk format is a Lucene `BlockTreeTermsWriter`-style block-tree (FST over per-block representative terms + front-coded term bytes inside each 128-term block + bit-packed `TermInfo`); in-memory is a parallel-array query layer populated at load time, with a block index (the first 16 bytes of each block's last term, 24 bytes per block) through which `get` finds a term's block and scans it. Disk format minimises file size, the in-memory layer keeps `iter` / prefix-scan at parallel-array speed. Supports exact lookup, ordered iteration, and prefix scans. |
+| **Term Dictionary** | Sorted dictionary of unique terms in the index. Disk format is a Lucene `BlockTreeTermsWriter`-style block-tree (FST over per-block representative terms + front-coded term bytes inside each 128-term block + bit-packed `TermInfo`). In memory the dictionary keeps these bytes and a block index (the first 16 bytes of each block's last term, 24 bytes per block), and no term: `get` finds a term's block through the index, scans it and decodes the term's `TermInfo`, and a cursor walks the terms in order. Supports exact lookup, ordered iteration, and prefix scans. |
 | **Posting Lists** | For each term, a list of document IDs and metadata (term frequency, positions) |
 | **Doc Values** | Column-oriented storage for sort/filter operations on numeric and date fields |
 
@@ -144,31 +144,36 @@ matching documents.
 
 ### Term Dictionary Storage Layers
 
-The dictionary uses a **two-layer** representation that decouples
-on-disk compactness from in-memory query speed:
+The dictionary keeps the bytes of its `.dict` and a small block
+index, and no term or `TermInfo` in memory (Issue #550):
 
 - **Disk layer** — the `.dict` file uses a Lucene
   `BlockTreeTermsWriter`-style block-tree layout (magic `LTDD`,
   schema v3). This produces a compact file: at 100k unique 5-10 byte
   terms a `.dict` is ~12.5 bytes / term, roughly **70 % smaller** than
   the prior parallel-array on-disk format.
-- **In-memory query layer** — at build / load time the dictionary
-  builds a block index, an ordinal-indexed sorted `Vec<String>`, and a
-  single-copy `Arc<[TermInfo]>`. For each 128-term block, the block
-  index keeps the first 16 bytes of the block's last term, where the
-  block starts and its first term's ordinal: 24 bytes per block. `get`
-  binary-searches it for the block that may hold the term and scans
-  that block's front-coded terms. `iter` / `find_prefix` /
-  `find_range` operate on the sorted terms and their `TermInfo`s.
+- **Block index** — built when the dictionary is built or loaded.
+  For each 128-term block it keeps the first 16 bytes of the block's
+  last term, where the block starts and its first term's ordinal: 24
+  bytes per block. `get` binary-searches it for the block that may
+  hold the term, scans that block's front-coded terms, and decodes
+  the term's `TermInfo` from the block.
 
-Multi-term expansion (prefix, wildcard, fuzzy and regexp), merge, the
-`_id` filters and the term enumerator walk the terms with a cursor. It
+`iter` / `find_prefix` / `find_range`, multi-term expansion (prefix,
+wildcard, fuzzy and regexp), merge, the `_id` filters and the term
+enumerator walk the terms with a cursor. It
 finds its block through the same block index as `get`, rebuilds the
 BlockSection's front-coded terms in place into one buffer, and decodes
 a `TermInfo` only for the terms it is asked about. Blocks are read from
 the BlockSection without being copied.
 
-The BlockSection bytes are kept for `get`'s scans and the cursors.
+Loading checks the bytes once, in a pass that keeps no term: every
+block, every key (valid UTF-8, strictly ascending), every entry as a
+lookup decodes it, the term count, and that the FST maps each block's
+last term to the block's start. Lookups and walks then never meet
+malformed bytes.
+
+The BlockSection bytes are kept for the lookups and the cursors.
 With the FST, which is checked against the blocks when the dictionary
 is loaded, they are also what [`BlockTermDictionary::write_to_storage`]
 writes again without re-encoding from scratch.
@@ -255,7 +260,7 @@ graph TB
 
 | File Extension | Contents |
 | :--- | :--- |
-| `.dict` | Term dictionary in the v3 `LTDD` block-tree layout (FST over per-block representative terms + 128-term blocks of front-coded term bytes + bit-packed `TermInfo`). Loaded into an in-memory query layer and a block index the first time the segment is read, and kept for the segment's life (see [Reading After a Commit](#reading-after-a-commit)). |
+| `.dict` | Term dictionary in the v3 `LTDD` block-tree layout (FST over per-block representative terms + 128-term blocks of front-coded term bytes + bit-packed `TermInfo`). Read into memory, checked and given a block index the first time the segment is read, and kept for the segment's life (see [Reading After a Commit](#reading-after-a-commit)). |
 | `.post` | Posting lists (document IDs, term frequencies, positions). A segment missing this file answers term queries by scanning its stored documents with the index analyzer (such hits score 0) and logs a warning |
 | `.bkd` | [BKD tree](../bkd_tree.md) data for numeric, date, `Geo` (2D), and `Geo3d` (3D ECEF) fields |
 | `.docs` | Stored field values (the original document content), chunked (~16 KiB uncompressed, or 128 documents, whichever comes first) and LZ4-compressed per chunk, with a per-chunk raw fallback when compression doesn't help (`SDOC` v1, Issue #548) |

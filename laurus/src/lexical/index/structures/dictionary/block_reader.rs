@@ -1,12 +1,13 @@
 //! In-memory reader and iterator over the BlockSection of a `.dict` file.
 //!
 //! A [`BlockReader`] points to the bytes of a single block within the
-//! BlockSection. It can perform an in-block lookup (linear front-coded
-//! scan) or yield each `(term_bytes, TermInfo)` pair sequentially.
+//! BlockSection, reading its parts in place. It can perform an in-block
+//! lookup (linear front-coded scan), decode the entry at a position, or
+//! yield each `(term_bytes, TermInfo)` pair sequentially.
 //!
-//! [`BlockSectionIter`] walks the entire BlockSection, lazily decoding
-//! one block at a time so that `iter()` does not need to materialise
-//! the whole dictionary into memory.
+//! [`BlockSectionIter`] walks the entire BlockSection, decoding one block
+//! at a time. Loading a dictionary checks every block and every entry with
+//! it, keeping no term (Issue #550).
 //!
 //! # Block layout (within `BlockSection`)
 //!
@@ -383,53 +384,75 @@ impl<'a> BlockSectionIter<'a> {
         Ok(true)
     }
 
-    /// Where the block of the entry last yielded starts within the
-    /// BlockSection, `None` before the first entry and after the last block
-    /// (Issue #550: the block index records each block's start).
-    pub(super) fn current_block_start(&self) -> Option<usize> {
-        self.current.as_ref().map(|block| block.start)
-    }
-
-    /// Decode the next entry, parsing the next block when the current one
-    /// is used up. Returns `Ok(None)` after the last block.
-    fn next_entry(&mut self) -> Result<Option<(String, TermInfo)>> {
+    /// Decode the next entry's key and check its whole entry, parsing the
+    /// next block when the current one is used up, without allocating per
+    /// entry: the key is borrowed from the block's decoder, which allocates
+    /// its buffer once per block (Issue #550). Returns `Ok(None)` after the
+    /// last block.
+    ///
+    /// The key is checked to be UTF-8, and the entry to decode: its fixed
+    /// fields, and its block-max entries against the rules
+    /// [`BlockMaxData::get`] applies. Loading a dictionary checks every
+    /// entry this way, so that a later lookup or walk never fails.
+    ///
+    /// # Returns
+    ///
+    /// The key, the entry's fixed fields, and where the key's block starts
+    /// within the BlockSection.
+    pub(super) fn next_checked(&mut self) -> Result<Option<(&str, FixedTermInfo, usize)>> {
         loop {
             if self.current.is_none() && !self.advance_block()? {
                 return Ok(None);
             }
-            // SAFETY of unwrap: just set in advance_block.
-            let cb = self.current.as_mut().unwrap();
-            if cb.inner >= cb.block_term_count as usize {
-                self.current = None;
-                continue;
+            if self
+                .current
+                .as_ref()
+                .is_some_and(|cb| cb.inner < cb.block_term_count as usize)
+            {
+                break;
             }
-
-            // Single decoder advance per call. Buffer is reused across
-            // calls, so per-step cost is the front-coding decode
-            // (≈ 5–10 ns) rather than a `O(N²)` full-block re-walk.
-            let Some(term_bytes) = cb.decoder.next()? else {
-                return Err(LaurusError::index(format!(
-                    "term dictionary: block yielded {} of its {} terms — segment is corrupted",
-                    cb.inner, cb.block_term_count
-                )));
-            };
-            // The writer's keys are `String`s, so invalid bytes mean
-            // corruption. Replacing them would load the key under a name
-            // the writer never gave it — possibly another key's (Issue
-            // #1235).
-            let term_string = std::str::from_utf8(term_bytes)
-                .map_err(|e| {
-                    LaurusError::index(format!(
-                        "term dictionary: term {:?} is not valid UTF-8 ({e}) — segment is \
-                         corrupted",
-                        String::from_utf8_lossy(term_bytes)
-                    ))
-                })?
-                .to_owned();
-            let info = term_info_at(&cb.term_info_block, &cb.block_max_data, cb.inner)?;
-            cb.inner += 1;
-            return Ok(Some((term_string, info)));
+            self.current = None;
         }
+        let cb = self
+            .current
+            .as_mut()
+            .expect("a block with terms left was just found");
+
+        // Single decoder advance per call. Buffer is reused across
+        // calls, so per-step cost is the front-coding decode
+        // (≈ 5–10 ns) rather than a `O(N²)` full-block re-walk.
+        let Some(term_bytes) = cb.decoder.next()? else {
+            return Err(LaurusError::index(format!(
+                "term dictionary: block yielded {} of its {} terms — segment is corrupted",
+                cb.inner, cb.block_term_count
+            )));
+        };
+        // The writer's keys are `String`s, so invalid bytes mean
+        // corruption. Replacing them would load the key under a name
+        // the writer never gave it — possibly another key's (Issue
+        // #1235).
+        let key = std::str::from_utf8(term_bytes).map_err(|e| {
+            LaurusError::index(format!(
+                "term dictionary: term {:?} is not valid UTF-8 ({e}) — segment is corrupted",
+                String::from_utf8_lossy(term_bytes)
+            ))
+        })?;
+        let fixed = cb.term_info_block.decode_at(cb.inner)?;
+        cb.block_max_data.check_term(cb.inner)?;
+        cb.inner += 1;
+        Ok(Some((key, fixed, cb.start)))
+    }
+
+    /// Decode the next entry whole, as [`Self::next_checked`] checks it.
+    /// Returns `Ok(None)` after the last block.
+    fn next_entry(&mut self) -> Result<Option<(String, TermInfo)>> {
+        let Some((key, _, _)) = self.next_checked()? else {
+            return Ok(None);
+        };
+        let key = key.to_owned();
+        let cb = self.current.as_ref().expect("an entry was just read");
+        let info = term_info_at(&cb.term_info_block, &cb.block_max_data, cb.inner - 1)?;
+        Ok(Some((key, info)))
     }
 }
 

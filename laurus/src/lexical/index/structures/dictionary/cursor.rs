@@ -239,8 +239,8 @@ impl TermCursor {
     ///
     /// [`crate::error::LaurusError::Index`] past the last key, or when the
     /// entry breaks the checks loading runs on every entry (Issue #1224,
-    /// #1235). A loaded dictionary's entries pass them; a built one's are
-    /// those its builder was given.
+    /// #1235), which a dictionary's entries never do: loading checks them,
+    /// and the builder refuses entries that break them.
     pub(crate) fn term_info(&self) -> Result<TermInfo> {
         self.block_reader()?.term_info(self.inner)
     }
