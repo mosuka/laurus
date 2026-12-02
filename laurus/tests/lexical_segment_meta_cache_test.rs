@@ -218,12 +218,13 @@ fn overwrite_committed_docs_reuses_cache_and_manager() {
 }
 
 /// Issue #1842: an overwrite of a committed doc succeeds while the storage
-/// lists a `.delmap` that is gone by the time it would be read. So is the
+/// lists a `.delmap` that is gone by the time it would be read. So was the
 /// `.delmap` of a segment a merge replaced, once the last search that read
-/// the segment drops its lease (Issue #1680), which can happen at any
-/// moment. The `DeletionManager` read every `.delmap` the storage listed,
-/// and the overwrite failed with "File not found"; it reads only the
-/// bitmaps of the segments it deletes from.
+/// the segment dropped its lease (Issue #1680), which deleted it at any
+/// moment until Issue #1848 moved the deletion to the writer's side. The
+/// `DeletionManager` read every `.delmap` the storage listed, and the
+/// overwrite failed with "File not found"; it reads only the bitmaps of the
+/// segments it deletes from.
 #[test]
 fn an_overwrite_ignores_a_delmap_deleted_after_the_listing() {
     use laurus::lexical::index::LexicalIndex;

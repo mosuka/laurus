@@ -1251,7 +1251,8 @@ impl Published {
 ///
 /// A publication whose sync succeeded retires the segments it removed;
 /// once retired, the handle deletes the segment's file when its last
-/// reference drops, as a lexical segment's lease does (Issue #1680).
+/// reference drops, as a lexical segment's lease did (Issue #1680) until
+/// Issue #1848 moved that deletion to the lexical writer's side.
 #[derive(Debug)]
 struct SegmentHandle {
     reader: DocumentSegmentReader,

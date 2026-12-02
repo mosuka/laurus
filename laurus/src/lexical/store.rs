@@ -473,8 +473,10 @@ impl LexicalStore {
         // lookup that took the lock in between would search this pre-commit
         // snapshot with no pending-deletion filter: it would return the
         // superseded copy and miss the version just committed, and a
-        // concurrent put of that `_id` would then leave a duplicate.
-        self.drop_cached_searcher();
+        // concurrent put of that `_id` would then leave a duplicate. The
+        // segments a merge replaced and only that searcher read are deleted
+        // here (Issue #1848).
+        self.drop_cached_searcher_and_delete_unused(&writer_guard);
         drop(writer_guard);
         finished
     }
@@ -600,13 +602,14 @@ impl LexicalStore {
             && let Err(e) = writer.invalidate_segment_cache()
         {
             *writer_guard = None;
-            self.drop_cached_searcher();
+            self.drop_cached_searcher_and_delete_unused(&writer_guard);
             drop(writer_guard);
             merge_result?;
             return Err(e);
         }
-        // Before the writer lock is released, as in `commit` (Issue #1207).
-        self.drop_cached_searcher();
+        // Before the writer lock is released, as in `commit` (Issue #1207),
+        // with the segments only that searcher read (Issue #1848).
+        self.drop_cached_searcher_and_delete_unused(&writer_guard);
         drop(writer_guard);
         merge_result
     }
@@ -821,7 +824,9 @@ impl LexicalStore {
     /// A searcher dropped from the cache while searches run on it stays
     /// valid: a reader's deletions are fixed for its life (Issue #1301),
     /// and a retired segment's files stay until the last reader releases
-    /// its lease (Issue #1680).
+    /// its lease (Issue #1680). Releasing it deletes nothing, so a search
+    /// that drops the last reader pays nothing for the deletion; a later
+    /// call under the writer lock deletes the files (Issue #1848).
     ///
     /// The searcher is built under the write lock, so that one built before
     /// a commit dropped the cache cannot be installed after it. Building it
@@ -849,11 +854,29 @@ impl LexicalStore {
     /// the index's current state.
     ///
     /// The searches running on it keep it. The last holder drops it, which
-    /// can delete a retired segment's files (Issue #1680); here, that runs
-    /// after the cache's lock is released.
+    /// records the retired segments it was the last reader of as released
+    /// (Issues #1680, #1848), after the cache's lock is released; their
+    /// files are deleted by the writer side, as in
+    /// [`Self::drop_cached_searcher_and_delete_unused`].
     fn drop_cached_searcher(&self) {
         let searcher = self.searcher_cache.write().take();
         drop(searcher);
+    }
+
+    /// Drop the cached searcher, as [`Self::drop_cached_searcher`] does, and
+    /// delete the files of the replaced segments no reader holds any more
+    /// (Issue #1848).
+    ///
+    /// For the calls that hold the writer lock, whose guard is `_writer`:
+    /// the cached searcher is often the last reader of the segments a merge
+    /// or a field rewrite has just replaced, and dropping it only records
+    /// them as released.
+    fn drop_cached_searcher_and_delete_unused(
+        &self,
+        _writer: &parking_lot::MutexGuard<'_, Option<Box<dyn LexicalIndexWriter>>>,
+    ) {
+        self.drop_cached_searcher();
+        self.index.delete_unused_files();
     }
 
     /// Count documents matching the request.
@@ -1065,7 +1088,7 @@ impl LexicalStore {
             }
             *writer_guard = None;
             // Before the writer lock is released, as in `commit` (Issue #1207).
-            self.drop_cached_searcher();
+            self.drop_cached_searcher_and_delete_unused(&writer_guard);
         }
 
         Ok(())
@@ -1173,7 +1196,7 @@ impl LexicalStore {
         // and on the error path too (Issue #1424): the commit above emptied
         // the writer, so a searcher built before it would hide the documents
         // that commit published from the `_id` lookup.
-        self.drop_cached_searcher();
+        self.drop_cached_searcher_and_delete_unused(&writer_guard);
         drop(writer_guard);
         rebuilt
     }
@@ -1209,7 +1232,7 @@ impl LexicalStore {
         // the commit above emptied the writer, so a searcher built before it
         // would hide the documents that commit published from the `_id`
         // lookup.
-        self.drop_cached_searcher();
+        self.drop_cached_searcher_and_delete_unused(&writer_guard);
         drop(writer_guard);
         updated
     }
@@ -1274,7 +1297,7 @@ impl LexicalStore {
         // the commit above emptied the writer, so a searcher built before
         // it would hide the documents that commit published from the `_id`
         // lookup.
-        self.drop_cached_searcher();
+        self.drop_cached_searcher_and_delete_unused(&writer_guard);
         drop(writer_guard);
         deleted
     }
@@ -1964,8 +1987,9 @@ mod tests {
 
     /// Issue #1680: a search that runs while `optimize` merges the segments
     /// of the searcher it uses finds every document, instead of nothing or
-    /// an error from the replaced segments' deleted files, and those files
-    /// are gone once the search has dropped its searcher.
+    /// an error from the replaced segments' deleted files. The search's
+    /// searcher is their last reader: dropping it deletes nothing, and the
+    /// next commit deletes them (Issue #1848).
     ///
     /// The commits leave no cached searcher, so the search builds one,
     /// loading nothing yet. A hook, once the search holds it, runs the
@@ -2081,9 +2105,18 @@ mod tests {
                 ));
             }
             let left = segment_ids(storage.as_ref());
+            if !sources.is_subset(&left) || left.len() != sources.len() + 1 {
+                failures.push(format!(
+                    "{case}: segments {left:?} are left once the search has returned, \
+                     expected the sources {sources:?} and the merged one"
+                ));
+            }
+            store.commit().unwrap();
+            let left = segment_ids(storage.as_ref());
             if left.len() != 1 || !left.is_disjoint(&sources) {
                 failures.push(format!(
-                    "{case}: segments {left:?} are left after the optimize, sources {sources:?}"
+                    "{case}: segments {left:?} are left after the next commit, sources \
+                     {sources:?}"
                 ));
             }
             match ids(store.search(LexicalSearchRequest::new(query()).limit(10))) {
@@ -2094,6 +2127,121 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// The ids of the segments with files on `storage`.
+    fn segment_stems(storage: &dyn Storage) -> std::collections::BTreeSet<String> {
+        storage
+            .list_files()
+            .unwrap()
+            .into_iter()
+            .filter(|file| file.starts_with("segment_") || file.starts_with("merged_"))
+            .map(|file| file.split('.').next().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    /// A store over `storage` whose index holds `body` as a text field and
+    /// merges once it has more than 2 segments, all of them at once, with
+    /// one segment for each of `words`.
+    fn store_with_body_field(storage: Arc<dyn Storage>, words: &[&str]) -> LexicalStore {
+        use crate::lexical::core::field::{FieldOption, TextOption};
+        use crate::lexical::index::config::InvertedIndexConfig;
+
+        let mut config = InvertedIndexConfig {
+            max_segments: 2,
+            merge_factor: 10,
+            ..Default::default()
+        };
+        config
+            .fields
+            .insert("body".to_string(), FieldOption::Text(TextOption::default()));
+        let store = LexicalStore::new(storage, LexicalIndexConfig::Inverted(config)).unwrap();
+        for (id, word) in (1..).zip(words) {
+            store
+                .upsert_document(id, create_test_document("t", &format!("{word} shared")))
+                .unwrap();
+            store.commit().unwrap();
+        }
+        store
+    }
+
+    /// Issue #1848: a segment only the store's cached searcher still read is
+    /// gone when the call that replaced it returns. Dropping that searcher,
+    /// its last reader, deletes nothing; the store then deletes the released
+    /// segments under its writer lock. Each case caches a searcher with a
+    /// search before the call.
+    #[test]
+    fn a_writer_side_call_deletes_the_segments_only_the_cached_searcher_read() {
+        use crate::lexical::core::field::{FieldOption, TextOption};
+
+        type Call = fn(&LexicalStore);
+        let calls: [(&str, Call); 4] = [
+            ("optimize", |store| store.optimize().unwrap()),
+            ("a commit that merges", |store| {
+                store
+                    .upsert_document(9, create_test_document("t", "delta shared"))
+                    .unwrap();
+                store.commit().unwrap();
+            }),
+            ("rebuild_field", |store| {
+                store
+                    .rebuild_field("body", FieldOption::Text(TextOption::default()), None)
+                    .unwrap()
+            }),
+            ("delete_field", |store| store.delete_field("body").unwrap()),
+        ];
+        let mut failures = Vec::new();
+        for (call, run) in calls {
+            let storage: Arc<dyn Storage> =
+                Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+            let store = store_with_body_field(storage.clone(), &["alpha", "beta"]);
+            let sources = segment_stems(storage.as_ref());
+            let query = Box::new(TermQuery::new("body", "shared")) as Box<dyn Query>;
+            store
+                .search(LexicalSearchRequest::new(query).limit(10))
+                .unwrap();
+            assert!(
+                store.has_cached_searcher(),
+                "{call}: the search cached a searcher"
+            );
+
+            run(&store);
+            let left = segment_stems(storage.as_ref());
+            if !left.is_disjoint(&sources) {
+                failures.push(format!(
+                    "{call}: sources of {sources:?} are left after the call: {left:?}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// Issue #1848: a store dropped while segments a merge replaced are
+    /// released and not deleted yet leaves their files, and a store opened
+    /// again over the same storage removes them.
+    #[test]
+    fn released_segments_left_by_a_dropped_store_are_swept_when_it_is_opened_again() {
+        let storage: Arc<dyn Storage> =
+            Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let store = store_with_body_field(storage.clone(), &["alpha", "beta"]);
+        let sources = segment_stems(storage.as_ref());
+        let reader = store.reader_for_tests().unwrap();
+        store.optimize().unwrap();
+        drop(reader);
+        let left = segment_stems(storage.as_ref());
+        assert!(
+            sources.is_subset(&left),
+            "{left:?} lost a source of {sources:?} before the reopen"
+        );
+        drop(store);
+
+        let _reopened = store_with_body_field(storage.clone(), &[]);
+        let left = segment_stems(storage.as_ref());
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(
+            left.is_disjoint(&sources),
+            "{left:?} still holds a source of {sources:?}"
+        );
     }
 
     /// Issue #1842: a search started on a thread that is already inside a
