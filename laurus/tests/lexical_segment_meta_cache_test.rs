@@ -34,6 +34,9 @@ struct CountingStorage {
     inner: MemoryStorage,
     list_files_calls: AtomicUsize,
     fail_list_files: std::sync::atomic::AtomicBool,
+    /// A file `list_files` lists although it does not exist, as one deleted
+    /// right after a listing (Issue #1842).
+    phantom_file: std::sync::Mutex<Option<String>>,
 }
 
 impl CountingStorage {
@@ -42,7 +45,12 @@ impl CountingStorage {
             inner: MemoryStorage::new(MemoryStorageConfig::default()),
             list_files_calls: AtomicUsize::new(0),
             fail_list_files: std::sync::atomic::AtomicBool::new(false),
+            phantom_file: std::sync::Mutex::new(None),
         }
+    }
+
+    fn set_phantom_file(&self, name: Option<&str>) {
+        *self.phantom_file.lock().unwrap() = name.map(str::to_string);
     }
 
     fn list_files_count(&self) -> usize {
@@ -78,7 +86,9 @@ impl Storage for CountingStorage {
             return Err(laurus::LaurusError::storage("injected list_files failure"));
         }
         self.list_files_calls.fetch_add(1, Ordering::SeqCst);
-        self.inner.list_files()
+        let mut files = self.inner.list_files()?;
+        files.extend(self.phantom_file.lock().unwrap().clone());
+        Ok(files)
     }
     fn file_size(&self, name: &str) -> Result<u64> {
         self.inner.file_size(name)
@@ -157,10 +167,10 @@ fn fresh_id_upserts_never_rescan_meta_files() {
 }
 
 /// #559 + #571: overwriting committed docs resolves the segment from the
-/// cache (no rescan) and reuses one `DeletionManager` across calls — the
-/// first overwrite pays the manager's single bitmap-loading scan, subsequent
-/// overwrites pay zero. The deletion itself must still land (`.delmap`
-/// exists).
+/// cache (no rescan) and reuses one `DeletionManager` across calls. The
+/// manager lists nothing: it reads a segment's `.delmap` when it first
+/// deletes from it (Issue #1842), so no overwrite lists the storage. The
+/// deletion itself must still land (`.delmap` exists).
 #[test]
 fn overwrite_committed_docs_reuses_cache_and_manager() {
     use laurus::lexical::index::LexicalIndex;
@@ -171,14 +181,14 @@ fn overwrite_committed_docs_reuses_cache_and_manager() {
     let mut writer = index.writer().unwrap();
     let after_construction = counting.list_files_count();
 
-    // First overwrite: the lazily created DeletionManager loads existing
-    // bitmaps once (one list_files); the segment lookup itself is cached.
+    // First overwrite: the lazily created DeletionManager reads only the
+    // seeded segment's bitmap; the segment lookup itself is cached.
     writer.upsert_document(1, doc("one-v2")).unwrap();
     assert_eq!(
         counting.list_files_count(),
-        after_construction + 1,
-        "the first overwrite pays exactly the DeletionManager's one-time \
-         bitmap-loading scan"
+        after_construction,
+        "the first overwrite must not list the storage (until Issue #1842, \
+         the DeletionManager listed it to load every bitmap)"
     );
 
     // Subsequent overwrites: fully served from memory.
@@ -186,7 +196,7 @@ fn overwrite_committed_docs_reuses_cache_and_manager() {
     writer.upsert_document(3, doc("three-v2")).unwrap();
     assert_eq!(
         counting.list_files_count(),
-        after_construction + 1,
+        after_construction,
         "subsequent overwrites must reuse the cached manager and ranges \
          (pre-#864: fresh manager + full .delmap reload per overwrite)"
     );
@@ -204,6 +214,40 @@ fn overwrite_committed_docs_reuses_cache_and_manager() {
         delmaps.len(),
         1,
         "the overwrites must have marked deletions in the seeded segment: {delmaps:?}"
+    );
+}
+
+/// Issue #1842: an overwrite of a committed doc succeeds while the storage
+/// lists a `.delmap` that is gone by the time it would be read. So is the
+/// `.delmap` of a segment a merge replaced, once the last search that read
+/// the segment drops its lease (Issue #1680), which can happen at any
+/// moment. The `DeletionManager` read every `.delmap` the storage listed,
+/// and the overwrite failed with "File not found"; it reads only the
+/// bitmaps of the segments it deletes from.
+#[test]
+fn an_overwrite_ignores_a_delmap_deleted_after_the_listing() {
+    use laurus::lexical::index::LexicalIndex;
+    let counting = Arc::new(CountingStorage::new());
+    let storage: Arc<dyn Storage> = counting.clone();
+    let index = seeded_index(&storage, &[1, 2, 3]);
+
+    let mut writer = index.writer().unwrap();
+    counting.set_phantom_file(Some("replaced.delmap"));
+    let overwrite = writer.upsert_document(1, doc("one-v2"));
+    counting.set_phantom_file(None);
+    overwrite.unwrap();
+
+    writer.flush_deletions().unwrap();
+    let delmaps: Vec<String> = storage
+        .list_files()
+        .unwrap()
+        .into_iter()
+        .filter(|f| f.ends_with(".delmap"))
+        .collect();
+    assert_eq!(
+        delmaps.len(),
+        1,
+        "the overwrite marked its deletion in the seeded segment: {delmaps:?}"
     );
 }
 
@@ -230,14 +274,14 @@ fn mid_life_flush_extends_cache() {
     let after_flush = counting.list_files_count();
 
     // Overwrite a doc that lives in the segment flushed above. The segment
-    // lookup must hit the extended cache; only the lazy DeletionManager
-    // construction may scan (once).
+    // lookup must hit the extended cache, and the lazy DeletionManager reads
+    // only that segment's bitmap, without listing (Issue #1842).
     writer.upsert_document(1, doc("alpha-v2")).unwrap();
     assert_eq!(
         counting.list_files_count(),
-        after_flush + 1,
+        after_flush,
         "the overwrite must resolve the mid-life flushed segment from the \
-         cache, paying only the one-time DeletionManager construction"
+         cache without listing the storage"
     );
 
     // Deletion persistence is deferred (#875): flush, then the flushed
