@@ -236,7 +236,7 @@ impl<P: AsRef<[u8]>> FixedTermInfoBlock<P> {
     /// `max_score_factor_size` of 0 or 32, and sizes the payload from
     /// both. A block that breaks any of these would make
     /// [`Self::decode_at`] shift past 63 bits or read beyond the payload,
-    /// so it is rejected here, once per block (Issue #1224).
+    /// so it is rejected here, each time a block is read (Issue #1224).
     ///
     /// # Errors
     ///
@@ -291,6 +291,7 @@ impl<P: AsRef<[u8]>> FixedTermInfoBlock<P> {
     /// # Panics
     ///
     /// Panics if `inner_offset >= self.term_count`.
+    #[inline(always)]
     pub(super) fn decode_at(&self, inner_offset: usize) -> Result<FixedTermInfo> {
         assert!(
             inner_offset < self.term_count as usize,

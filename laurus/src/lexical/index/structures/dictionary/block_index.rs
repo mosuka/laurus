@@ -139,9 +139,9 @@ impl BlockIndex {
     ///
     /// # Errors
     ///
-    /// [`LaurusError::Index`] when a block it reads is malformed. Every block
-    /// is decoded when a dictionary is built or loaded, so a dictionary never
-    /// meets one.
+    /// [`LaurusError::Index`] when a block it reads is malformed, which a
+    /// dictionary's blocks never are: building one encodes them, and loading
+    /// one decodes and checks each.
     pub(super) fn place(&self, blocks: &[u8], key: &[u8]) -> Result<Place> {
         let key_prefix = prefix16(key);
         // Blocks before `first` end below `key` within their first 16 bytes;

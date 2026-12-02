@@ -84,6 +84,7 @@ impl BlockMaxData {
 
 impl<B: AsRef<[u8]>> BlockMaxData<B> {
     /// The i-th offset, `None` past the last one.
+    #[inline]
     fn offset(&self, i: usize) -> Option<usize> {
         let bytes = self.offsets.as_ref().get(4 * i..4 * i + 4)?;
         Some(u32::from_le_bytes(bytes.try_into().expect("4-byte slice")) as usize)
@@ -139,6 +140,7 @@ impl<B: AsRef<[u8]>> BlockMaxData<B> {
     /// # Panics
     ///
     /// Panics if `inner_offset >= self.term_count()`.
+    #[inline]
     pub(super) fn get(&self, inner_offset: usize) -> Result<Vec<BlockMax>> {
         assert!(
             inner_offset < self.term_count(),

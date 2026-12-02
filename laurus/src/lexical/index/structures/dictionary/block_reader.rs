@@ -257,6 +257,7 @@ impl<'a> BlockReader<'a> {
 
 /// Build a [`TermInfo`] for the entry at `inner_offset` by combining the
 /// bit-packed fixed fields with the variable-length `block_max` array.
+#[inline(always)]
 fn term_info_at(
     term_info_block: &FixedTermInfoBlock<&[u8]>,
     block_max_data: &BlockMaxData<&[u8]>,
@@ -326,7 +327,8 @@ pub(super) struct BlockSectionIter<'a> {
     current: Option<CurrentBlock<'a>>,
 }
 
-/// Owned per-block state held by [`BlockSectionIter`].
+/// Per-block state held by [`BlockSectionIter`], its parts borrowed from
+/// the BlockSection.
 ///
 /// Holds a stateful [`FrontCodingDecoder`] alongside the parsed block
 /// metadata so consecutive `next()` calls advance through the block in

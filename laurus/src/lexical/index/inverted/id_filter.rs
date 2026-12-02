@@ -159,7 +159,7 @@ fn splitmix64(mut x: u64) -> u64 {
 /// # Errors
 ///
 /// Returns what the cursor returns, which a dictionary never does: its
-/// blocks are decoded when it is built or loaded. A filter must not be
+/// blocks are well formed, built or checked when loaded. A filter must not be
 /// left missing a key, so the error is returned rather than the walk cut
 /// short.
 fn for_each_id_key(dictionary: &BlockTermDictionary, mut f: impl FnMut(&str)) -> Result<()> {

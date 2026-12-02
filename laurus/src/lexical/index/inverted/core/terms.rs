@@ -229,7 +229,8 @@ impl InvertedIndexTermsEnum {
     /// Create a new lazy terms enum for a field.
     ///
     /// Seeking the field's first entry cannot fail on a dictionary, whose
-    /// blocks are decoded when it is built or loaded. Should it fail, the
+    /// blocks are well formed (built, or checked when loaded). Should it
+    /// fail, the
     /// first [`TermsEnum::next`] returns the error.
     ///
     /// # Arguments
@@ -338,8 +339,8 @@ impl InvertedIndexTerms {
     /// Create a new Terms instance for a field.
     ///
     /// The statistics are `None` should walking the field's terms fail,
-    /// which a dictionary's cursor never does (its blocks are decoded when
-    /// it is built or loaded).
+    /// which a dictionary's cursor never does (its blocks are well formed:
+    /// built, or checked when loaded).
     pub fn new(field: &str, dict: Arc<BlockTermDictionary>) -> Self {
         let (size, sum_doc_freq, sum_total_term_freq) = match field_statistics(field, &dict) {
             Ok((size, sum_doc_freq, sum_total_term_freq)) => {
@@ -419,10 +420,11 @@ pub struct MergedInvertedIndexTerms {
     field: String,
     /// Per-segment dictionaries (refcount-shared).
     dicts: Vec<Arc<BlockTermDictionary>>,
-    // Pre-computed statistics (field-range-bounded merge pass).
-    size: u64,
-    sum_doc_freq: u64,
-    sum_total_term_freq: u64,
+    // Pre-computed statistics (field-range-bounded merge pass); `None`
+    // should the pass fail.
+    size: Option<u64>,
+    sum_doc_freq: Option<u64>,
+    sum_total_term_freq: Option<u64>,
 }
 
 impl MergedInvertedIndexTerms {
@@ -432,20 +434,16 @@ impl MergedInvertedIndexTerms {
     /// (Issue #845) instead of the previous full walk of every
     /// segment's whole cross-field dictionary into a `BTreeMap`;
     /// [`Terms::iterator`] then hands out fresh lazy merge cursors
-    /// instead of cloning a pre-merged `Vec` per call.
+    /// instead of cloning a pre-merged `Vec` per call. As for
+    /// [`InvertedIndexTerms::new`], the statistics are `None` should the
+    /// pass fail.
     pub fn new(field: &str, dicts: &[Arc<BlockTermDictionary>]) -> Self {
-        let mut stats_cursor = MergedTermsEnum::new(field, dicts);
-        let mut size = 0u64;
-        let mut sum_doc_freq = 0u64;
-        let mut sum_total_term_freq = 0u64;
-        // A merge pass is required for `size`: it counts DISTINCT terms
-        // across segments, which per-segment stats cannot provide.
-        while let Ok(Some(stats)) = stats_cursor.next() {
-            size += 1;
-            // Saturating, as in `InvertedIndexTerms::new` (Issue #1224).
-            sum_doc_freq = sum_doc_freq.saturating_add(stats.doc_freq);
-            sum_total_term_freq = sum_total_term_freq.saturating_add(stats.total_term_freq);
-        }
+        let (size, sum_doc_freq, sum_total_term_freq) = match merged_statistics(field, dicts) {
+            Ok((size, sum_doc_freq, sum_total_term_freq)) => {
+                (Some(size), Some(sum_doc_freq), Some(sum_total_term_freq))
+            }
+            Err(_) => (None, None, None),
+        };
 
         MergedInvertedIndexTerms {
             field: field.to_string(),
@@ -457,21 +455,40 @@ impl MergedInvertedIndexTerms {
     }
 }
 
+/// The number of distinct `field` terms across `dicts` and the sums of their
+/// document and total frequencies.
+///
+/// A merge pass is required for the count: it counts DISTINCT terms across
+/// segments, which per-segment stats cannot provide.
+fn merged_statistics(field: &str, dicts: &[Arc<BlockTermDictionary>]) -> Result<(u64, u64, u64)> {
+    let mut stats_cursor = MergedTermsEnum::new(field, dicts);
+    let mut size = 0u64;
+    let mut sum_doc_freq = 0u64;
+    let mut sum_total_term_freq = 0u64;
+    while let Some(stats) = stats_cursor.next()? {
+        size += 1;
+        // Saturating, as in `InvertedIndexTerms::new` (Issue #1224).
+        sum_doc_freq = sum_doc_freq.saturating_add(stats.doc_freq);
+        sum_total_term_freq = sum_total_term_freq.saturating_add(stats.total_term_freq);
+    }
+    Ok((size, sum_doc_freq, sum_total_term_freq))
+}
+
 impl Terms for MergedInvertedIndexTerms {
     fn iterator(&self) -> Result<Box<dyn TermsEnum>> {
         Ok(Box::new(MergedTermsEnum::new(&self.field, &self.dicts)))
     }
 
     fn size(&self) -> Option<u64> {
-        Some(self.size)
+        self.size
     }
 
     fn sum_doc_freq(&self) -> Option<u64> {
-        Some(self.sum_doc_freq)
+        self.sum_doc_freq
     }
 
     fn sum_total_term_freq(&self) -> Option<u64> {
-        Some(self.sum_total_term_freq)
+        self.sum_total_term_freq
     }
 }
 
@@ -490,24 +507,35 @@ struct MergedTermsEnum {
     heads: Vec<Option<TermStats>>,
     /// Current merged term stats (cached).
     current: Option<TermStats>,
+    /// Why priming a head failed, returned by the next call.
+    error: Option<LaurusError>,
 }
 
 impl MergedTermsEnum {
     /// Build the merge cursor: one field-bounded lazy cursor per
-    /// segment, heads primed with each cursor's first entry.
+    /// segment, heads primed with each cursor's first entry. Should
+    /// priming fail, the first [`TermsEnum::next`] returns the error.
     fn new(field: &str, dicts: &[Arc<BlockTermDictionary>]) -> Self {
         let mut children: Vec<InvertedIndexTermsEnum> = dicts
             .iter()
             .map(|dict| InvertedIndexTermsEnum::new(field, dict))
             .collect();
+        let mut error = None;
         let heads = children
             .iter_mut()
-            .map(|child| child.next().unwrap_or(None))
+            .map(|child| match child.next() {
+                Ok(head) => head,
+                Err(e) => {
+                    error.get_or_insert(e);
+                    None
+                }
+            })
             .collect();
         MergedTermsEnum {
             children,
             heads,
             current: None,
+            error,
         }
     }
 
@@ -549,6 +577,9 @@ impl MergedTermsEnum {
 
 impl TermsEnum for MergedTermsEnum {
     fn next(&mut self) -> Result<Option<TermStats>> {
+        if let Some(error) = self.error.take() {
+            return Err(error);
+        }
         match self.peek_merged() {
             Some(stats) => {
                 self.advance_heads_matching(&stats.term)?;
@@ -566,6 +597,7 @@ impl TermsEnum for MergedTermsEnum {
         // Seek every child, then re-prime its head with the entry the
         // child now points at (child `seek` peeks without consuming, so
         // the following child `next()` pulls exactly that entry).
+        self.error = None;
         for (child, head) in self.children.iter_mut().zip(self.heads.iter_mut()) {
             child.seek(target)?;
             *head = child.next()?;

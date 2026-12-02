@@ -183,7 +183,7 @@ impl TermInfo {
 /// last terms to the same starts, is checked against the blocks when the
 /// dictionary is loaded, and kept to write the dictionary again.
 ///
-/// Enumeration (Issue #550): [`Self::seek`] gives a cursor at the first key
+/// Enumeration (Issue #550): the crate's `seek` gives a cursor at the first key
 /// at or above a target, found through the same block index, which walks the
 /// BlockSection's keys in ascending order and decodes a key's entry only when
 /// asked. The crate's walks over keys (multi-term expansion, merge, the `_id`
@@ -256,8 +256,9 @@ impl BlockTermDictionary {
         let ordinal = self
             .block_index
             .ordinal_of(&self.block_section, term.as_bytes());
-        // Every block was decoded when the dictionary was built or loaded,
-        // so a scan never meets a malformed one.
+        // A dictionary's blocks are well formed: building one encodes them,
+        // and loading one decodes and checks each, so a scan never meets a
+        // malformed one.
         debug_assert!(ordinal.is_ok(), "{ordinal:?}");
         self.term_infos.get(usize::try_from(ordinal.ok()??).ok()?)
     }
@@ -287,9 +288,9 @@ impl BlockTermDictionary {
     ///
     /// # Errors
     ///
-    /// [`LaurusError::Index`] when a block it reads is malformed. Every
-    /// block is decoded when the dictionary is built or loaded, so this
-    /// never happens to a dictionary.
+    /// [`LaurusError::Index`] when a block it reads is malformed, which a
+    /// dictionary's blocks never are: building one encodes them, and loading
+    /// one decodes and checks each.
     pub(crate) fn seek(&self, target: &str) -> Result<TermCursor> {
         TermCursor::seek(
             Arc::clone(&self.block_section),
@@ -1835,6 +1836,31 @@ mod tests {
             targets.push(shorter);
         }
         targets
+    }
+
+    /// Issue #550: a walk over keys whose suffixes take at most 16 bytes
+    /// rebuilds them on the fast path of `advance`, which copies a whole 16
+    /// bytes into a key buffer kept longer than the key: the slow path is
+    /// taken once per block, to enter the next.
+    #[test]
+    fn a_walk_takes_the_slow_path_only_into_the_next_block() {
+        let terms: Vec<String> = (0..10_000).map(|i| format!("body:t{:06}", i * 2)).collect();
+        let (built, loaded) = built_and_loaded(&terms);
+        for (label, dict) in [("built", &built), ("loaded", &loaded)] {
+            let mut cursor = dict.seek("").unwrap();
+            cursor::test_hooks::take_slow_advances();
+            let mut walked = 0;
+            while cursor.key().is_some() {
+                walked += 1;
+                cursor.advance().unwrap();
+            }
+            assert_eq!(walked, terms.len(), "{label}");
+            assert_eq!(
+                cursor::test_hooks::take_slow_advances(),
+                dict.block_count() as usize,
+                "{label}: slow advances"
+            );
+        }
     }
 
     /// Issue #550: a cursor sought to any key is at the first term at or

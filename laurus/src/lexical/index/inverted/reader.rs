@@ -35,6 +35,7 @@ use crate::lexical::index::inverted::segment_reader_cache::{SegmentLease, Segmen
 use crate::lexical::index::structures::bkd_tree::{BKDReader, BKDTree};
 use crate::lexical::index::structures::dictionary::BLOCK_SIZE;
 use crate::lexical::index::structures::dictionary::BlockTermDictionary;
+use crate::lexical::index::structures::dictionary::TermCursor;
 use crate::lexical::index::structures::dictionary::TermInfo;
 use crate::lexical::index::structures::doc_values::DocValuesReader;
 use crate::lexical::index::structures::norms::{NormsColumn, NormsReader};
@@ -703,8 +704,9 @@ impl SegmentCore {
     ///
     /// # Errors
     ///
-    /// Returns an error if `.dict` opens but cannot be parsed. Nothing is
-    /// built then, so the next call tries again.
+    /// Returns an error if `.dict` opens but cannot be parsed, or the walk
+    /// over its `_id` keys fails, which it does not on a dictionary that
+    /// loaded. Nothing is built then, so the next call tries again.
     fn id_filter(&self) -> Result<Option<Arc<SegmentIdFilter>>> {
         if let Some(filter) = self.id_filter.get() {
             return Ok(Some(Arc::clone(filter)));
@@ -713,8 +715,10 @@ impl SegmentCore {
             return Ok(None);
         };
         // Built before it is stored, so that an error is returned and the
-        // next call tries again. Two first calls may both build it; one is
-        // kept.
+        // next call tries again. Two first calls made at once would both
+        // build it, and one would be kept; the engine's upserts make theirs
+        // under the lexical writer's lock (`LexicalStore::find_doc_ids_by_term`),
+        // one at a time.
         let built = Arc::new(SegmentIdFilter::from_dictionary(&dictionary)?);
         let filter = self.id_filter.get_or_init(|| built);
         Ok(Some(Arc::clone(filter)))
@@ -1791,17 +1795,17 @@ impl SegmentReader {
     }
 
     /// Call `f` with each term of `field` that `automaton` matches, in
-    /// ascending order, and its entry in this segment's dictionary (Issue
-    /// #1740). A segment without a dictionary has none.
+    /// ascending order, and a cursor at its key in this segment's dictionary
+    /// (Issue #1740). A segment without a dictionary has none.
     ///
     /// Only the terms with the automaton's prefix are visited, through a
-    /// cursor over the dictionary's blocks, and no term is copied. The entry
-    /// of a term is decoded only when the automaton matches it (Issue #550).
+    /// cursor over the dictionary's blocks, and no term is copied. `f`
+    /// decodes from the cursor what it needs of a term's entry (Issue #550).
     fn for_each_matching_term(
         &self,
         field: &str,
         automaton: &dyn Automaton,
-        mut f: impl FnMut(&str, &TermInfo, &BlockTermDictionary) -> Result<()>,
+        mut f: impl FnMut(&str, &TermCursor, &BlockTermDictionary) -> Result<()>,
     ) -> Result<()> {
         let Some(dictionary) = self.loaded_term_dictionary()? else {
             return Ok(());
@@ -1818,7 +1822,7 @@ impl SegmentReader {
             }
             let term = &key[term_at..];
             if automaton.matches(term) {
-                f(term, &cursor.term_info()?, &dictionary)?;
+                f(term, &cursor, &dictionary)?;
             }
             cursor.advance()?;
         }
@@ -1834,8 +1838,10 @@ impl SegmentReader {
         automaton: &dyn Automaton,
     ) -> Result<Vec<(String, u64)>> {
         let mut terms = Vec::new();
-        self.for_each_matching_term(field, automaton, |term, info, _| {
-            terms.push((term.to_string(), info.doc_frequency));
+        // The frequencies alone: the block-max entries of a term's entry grow
+        // with its postings.
+        self.for_each_matching_term(field, automaton, |term, cursor, _| {
+            terms.push((term.to_string(), cursor.frequencies()?.doc_frequency));
             Ok(())
         })?;
         Ok(terms)
@@ -1884,7 +1890,10 @@ impl SegmentReader {
             batch.clear();
         };
         let mut reader = None;
-        self.for_each_matching_term(field, automaton, |term, info, dictionary| {
+        self.for_each_matching_term(field, automaton, |term, cursor, dictionary| {
+            // The whole entry: the list is checked against its block-max
+            // entries too.
+            let info = &cursor.term_info()?;
             let reader = match &mut reader {
                 Some(reader) => reader,
                 None => {
