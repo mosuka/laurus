@@ -911,12 +911,11 @@ impl HnswIndexReader {
         };
 
         // Stage 2 rerank sidecar (Issue #481), via the shared loader
-        // (#650 PR-2 / #554): loads whenever the sidecar exists,
-        // regardless of loading mode — the old Eager-only gate here never
-        // fired behind the engine (PrefixedStorage misreported Eager until
-        // #554 made it delegate), so "rerank works on mmap" is the
-        // shipped, tested behavior. The pool's vector positions pair with
-        // `vector_ids` (the same order as the LVS1 segment).
+        // (#650 PR-2 / #554): loads whenever the sidecar exists, in either
+        // loading mode — copied into the heap under Eager, its rows read in
+        // place from the mapped file under Lazy (Issue #1853). The pool's
+        // vector positions pair with `vector_ids` (the same order as the
+        // LVS1 segment).
         let rerank_storage = crate::vector::index::rerank_sidecar::load_rerank_sidecar(
             storage.as_ref(),
             &file_name,
@@ -1146,11 +1145,17 @@ impl VectorIndexReader for HnswIndexReader {
             VectorStorage::OwnedPqFastScan(pool) => pool.packed.len() + pool.codebook.len() * 4,
             VectorStorage::Float16(pool) => pool.heap_size(),
         };
+        // The rerank sidecar's rows: its payload when copied, or only the
+        // run table when mapped (Issue #1853).
+        let rerank = self
+            .rerank_storage
+            .as_ref()
+            .map_or(0, |pool| pool.heap_size());
 
         VectorStats {
             vector_count: self.vectors.len(),
             dimension: self.dimension,
-            memory_usage,
+            memory_usage: memory_usage + rerank,
             build_time_ms: 0,
         }
     }

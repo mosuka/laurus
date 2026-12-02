@@ -339,10 +339,20 @@ Vectors are written in the same `(doc_id, field_name)` order as the
 matching LVS1 segment, so a (sidecar position) → (LVS1 position)
 mapping is the identity. The reader (HNSW, Flat or IVF) loads the
 sidecar into a `RerankStoragePool` when it opens the segment, in both
-loading modes. Under `Lazy` (the mmap-backed `FileStorage`) the vector
-rows stay mapped, but the sidecar is read into memory, so enabling
-`rerank_storage` costs `vector_count * dim * 4` bytes of RAM per
-segment in either mode.
+loading modes, and the loading mode decides where its rows live
+(Issue #1853):
+
+- Under `Eager` the sidecar is copied into memory, so enabling
+  `rerank_storage` costs `vector_count * dim * 4` bytes of RAM per
+  segment.
+- Under `Lazy` (the mmap-backed `FileStorage`) its rows are read in
+  place from the mapped file, as the vector rows are, so the segment
+  keeps only its lookup tables on the heap and the page cache decides
+  which rows stay resident. A storage input that cannot expose the
+  whole file as one slice falls back to the copy.
+
+A reader keeps the sidecar's file mapped while it lives, so it keeps
+reading it after a merge or a purge deletes the file.
 
 The sidecar is enabled per field by `rerank_storage` in the schema's
 HNSW options, and that setting is honored on every write path: direct
@@ -355,7 +365,8 @@ per merge.
 
 New sidecars end with an 8-byte CRC-32 footer over the header and
 payload that is verified whenever the sidecar is read (both the
-searcher load and the writer reload), so silent on-disk corruption is
+searcher load and the writer reload, and under `Lazy` over the mapped
+bytes when the segment opens), so silent on-disk corruption is
 rejected instead of skewing rerank scores. Because the header fully
 determines the content length, the footer is detected by the bytes
 remaining after the payload — sidecars written before the footer was
@@ -656,7 +667,9 @@ arrived in, instead of being thrown away unscored.
 The int8 view is **derived from the same LRS1 f32 sidecar** the
 exact stage reads (trained once, lazily, on first use, and cached
 for the segment's lifetime) — no second on-disk sidecar, no new
-per-field configuration, and no new query parameter. The chain
+per-field configuration, and no new query parameter. The view is held
+on the heap, `dim` bytes per vector rounded up to a multiple of 32 plus
+8, also when the sidecar itself is mapped under `Lazy`. The chain
 activates automatically, per query, whenever all of the following
 hold:
 

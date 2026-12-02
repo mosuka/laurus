@@ -329,8 +329,10 @@ impl IvfIndexReader {
         let vector_ids_by_field = build_vector_ids_by_field(&vector_ids, &field_dict);
 
         // Stage 2 rerank sidecar (Issue #481, extended to IVF by #650
-        // PR-2 / #932): read into memory whenever present, in either
-        // loading mode, mirroring HNSW. The pool's positions pair with
+        // PR-2 / #932): loaded whenever present, in either loading mode,
+        // mirroring HNSW — copied into the heap under Eager, its rows read
+        // in place from the mapped file under Lazy (Issue #1853). The
+        // pool's positions pair with
         // `vector_ids` (the cluster-grouped record order the writer also
         // used for the sidecar payload) — an identity mapping.
         let rerank_storage = crate::vector::index::rerank_sidecar::load_rerank_sidecar(

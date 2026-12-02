@@ -481,6 +481,37 @@ pub fn read_sidecar<R: Read>(
     // `vec![0u8; payload_size]` that would abort the process before the
     // CRC footer could report the corruption cleanly.
     let payload_size = header.payload_size()?;
+    content_len(payload_size, file_size)?;
+
+    let mut payload = vec![0u8; payload_size];
+    crc_reader.read_exact(&mut payload)?;
+    let computed = crc_reader.checksum();
+    // The footer must not enter the running CRC, so read it from the
+    // inner reader (the exact use case of `CrcReader::get_mut`).
+    let inner = crc_reader.get_mut();
+    let mut footer = [0u8; FOOTER_SIZE];
+    let trailing = read_up_to(inner, &mut footer)?;
+    check_trailer(
+        &footer[..trailing],
+        || computed,
+        || Ok(read_up_to(inner, &mut [0u8; 1])? != 0),
+    )?;
+    Ok((header, payload))
+}
+
+/// Bound a sidecar's content by the file size before the header is
+/// trusted (Issue #791): the file must hold at least `HEADER_SIZE +
+/// payload_size` bytes.
+///
+/// # Returns
+///
+/// The byte length of the header and the payload.
+///
+/// # Errors
+///
+/// [`LaurusError::Index`] if the content length overflows or exceeds
+/// `file_size`.
+fn content_len(payload_size: usize, file_size: u64) -> Result<u64> {
     let min_content = (HEADER_SIZE as u64)
         .checked_add(payload_size as u64)
         .ok_or_else(|| {
@@ -495,19 +526,39 @@ pub fn read_sidecar<R: Read>(
              {file_size} bytes: .hnsw.f32 file is corrupted"
         )));
     }
+    Ok(min_content)
+}
 
-    let mut payload = vec![0u8; payload_size];
-    crc_reader.read_exact(&mut payload)?;
-    let computed = crc_reader.checksum();
-    // The footer must not enter the running CRC, so read it from the
-    // inner reader (the exact use case of `CrcReader::get_mut`).
-    let inner = crc_reader.get_mut();
-    let mut footer = [0u8; FOOTER_SIZE];
-    let trailing = read_up_to(inner, &mut footer)?;
-    match trailing {
+/// Check what follows a sidecar's payload (Issue #788), shared by the
+/// copying ([`read_sidecar`]) and the mapping ([`map_sidecar`]) loads.
+///
+/// Since the header fully determines the content length, the bytes after
+/// the payload identify the file shape: none is a legacy footer-less
+/// sidecar, whose content is not verified; exactly [`FOOTER_SIZE`] bytes
+/// starting with [`RERANK_SIDECAR_FOOTER_MAGIC`] are a footer, whose
+/// CRC-32 must match the content's; anything else is corruption.
+///
+/// # Arguments
+///
+/// * `footer` - Up to [`FOOTER_SIZE`] bytes that follow the payload.
+/// * `computed` - The CRC-32 of the header and the payload, computed only
+///   when a footer is present.
+/// * `more` - Whether any byte follows the first [`FOOTER_SIZE`] ones.
+///
+/// # Errors
+///
+/// [`LaurusError::Index`] if the checksum does not match the content, the
+/// footer magic is wrong, the footer is truncated, or data trails a valid
+/// footer.
+fn check_trailer(
+    footer: &[u8],
+    computed: impl FnOnce() -> u32,
+    more: impl FnOnce() -> Result<bool>,
+) -> Result<()> {
+    match footer.len() {
         // Legacy sidecar written before Issue #788: no footer, no
         // verification (back-compat).
-        0 => Ok((header, payload)),
+        0 => Ok(()),
         FOOTER_SIZE => {
             let magic = u32::from_le_bytes([footer[0], footer[1], footer[2], footer[3]]);
             if magic != RERANK_SIDECAR_FOOTER_MAGIC {
@@ -516,24 +567,92 @@ pub fn read_sidecar<R: Read>(
                 ));
             }
             let stored = u32::from_le_bytes([footer[4], footer[5], footer[6], footer[7]]);
-            if stored != computed {
+            if stored != computed() {
                 return Err(LaurusError::index(
                     "rerank sidecar checksum mismatch: .hnsw.f32 file is corrupted",
                 ));
             }
-            let mut extra = [0u8; 1];
-            if read_up_to(inner, &mut extra)? != 0 {
+            if more()? {
                 return Err(LaurusError::index(
                     "rerank sidecar has trailing bytes after the checksum footer: \
                      .hnsw.f32 file is corrupted",
                 ));
             }
-            Ok((header, payload))
+            Ok(())
         }
         _ => Err(LaurusError::index(
             "rerank sidecar has a truncated checksum footer: .hnsw.f32 file is corrupted",
         )),
     }
+}
+
+/// Check a sidecar in place on its mapped file and index its rows, for a
+/// `Lazy` segment (Issue #1853): the same checks as [`read_sidecar`], with
+/// the same errors, but over the mapped bytes instead of a copy. The CRC
+/// footer is still verified when the segment opens, as the HNSW segment's
+/// `Lazy` path verifies its own footer.
+///
+/// # Arguments
+///
+/// * `input` - A fresh clone of the sidecar's input (position 0); the
+///   rows keep it, so the file stays mapped while the pool lives.
+/// * `file_size` - The sidecar's byte length.
+///
+/// # Returns
+///
+/// The header and the rows, or `None` when the rows cannot be read in
+/// place: the input does not expose the whole file as one slice, the
+/// payload does not start aligned for its element type, or the sidecar
+/// holds no vector. The caller then copies the sidecar with
+/// [`read_sidecar`].
+///
+/// # Errors
+///
+/// The errors of [`read_sidecar`] for a corrupt sidecar.
+pub(crate) fn map_sidecar(
+    input: Box<dyn crate::storage::StorageInput>,
+    file_size: u64,
+) -> Result<
+    Option<(
+        RerankSidecarHeader,
+        crate::vector::index::row_pool::MappedRows,
+    )>,
+> {
+    let header = {
+        let Some(bytes) = input
+            .as_slice()
+            .filter(|bytes| bytes.len() as u64 == file_size)
+        else {
+            return Ok(None);
+        };
+        let header = RerankSidecarHeader::read_from(&mut &bytes[..])?;
+        let content = content_len(header.payload_size()?, file_size)? as usize;
+        let rest = &bytes[content..];
+        check_trailer(
+            &rest[..rest.len().min(FOOTER_SIZE)],
+            || crc32fast::hash(&bytes[..content]),
+            || Ok(rest.len() > FOOTER_SIZE),
+        )?;
+        let element = header.storage_kind.bytes_per_element();
+        if !(bytes.as_ptr() as usize + HEADER_SIZE).is_multiple_of(element) {
+            return Ok(None);
+        }
+        header
+    };
+    let row_len = header.dim as usize * header.storage_kind.bytes_per_element();
+    let Some(mut builder) = crate::vector::index::row_pool::MappedRowsBuilder::new(input, row_len)?
+    else {
+        return Ok(None);
+    };
+    // The builder takes each row's offset from a seekable stream; the
+    // rows follow the header back to back, so a cursor that only moves
+    // stands in for one.
+    let mut offsets = std::io::Cursor::new([0u8; 0]);
+    offsets.set_position(HEADER_SIZE as u64);
+    for pos in 0..header.vector_count {
+        builder.push(pos, &mut offsets)?;
+    }
+    Ok(builder.build().map(|rows| (header, rows)))
 }
 
 /// Load a segment's optional `.f32` rerank sidecar into a
@@ -544,15 +663,19 @@ pub fn read_sidecar<R: Read>(
 /// A present sidecar whose `dim`/`vector_count` disagree with the segment
 /// fails loudly.
 ///
-/// The sidecar loads regardless of the storage's loading mode. An
-/// Eager-only gate used to sit here "to honor Lazy's memory-savings
-/// promise", but it never actually fired behind the engine: the engine
-/// wraps every store in `PrefixedStorage`, which misreported the trait
-/// default `Eager` until #554 made it delegate — so the shipped, tested
-/// behavior has always been "rerank works on mmap", and honoring the
-/// corrected mode would have silently degraded Stage 2 to Stage 1 in the
-/// default production configuration. Buffering the sidecar is the
-/// documented cost of opting a field into `rerank_storage` (#481).
+/// The sidecar loads in either loading mode: rerank works on mmap. An
+/// Eager-only gate used to sit here, but it never fired behind the
+/// engine, whose `PrefixedStorage` misreported `Eager` until #554 made it
+/// delegate. The mode decides where the rows live instead:
+///
+/// - `Eager` copies the payload into the heap ([`read_sidecar`]).
+/// - `Lazy` reads the rows in place from the mapped file
+///   ([`map_sidecar`], Issue #1853), so a `Lazy` segment holds no sidecar
+///   bytes on the heap, as for its `Scalar8Bit` and `Float16` rows. An
+///   input that cannot expose the whole file as one slice, or a payload
+///   not aligned for its element type, falls back to the copy.
+///
+/// Both verify the CRC footer here, when the segment opens.
 ///
 /// The pool's positions pair with `vector_ids` (the segment's record
 /// order, which the writer also used for the sidecar payload), giving an
@@ -579,33 +702,39 @@ pub(crate) fn load_rerank_sidecar(
     vector_ids: &[(u64, u16)],
     field_dict: &[std::sync::Arc<str>],
 ) -> Result<Option<std::sync::Arc<crate::vector::index::rerank_storage::RerankStoragePool>>> {
+    use crate::vector::index::rerank_storage::RerankStoragePool;
+
     let sidecar_name = format!("{file_name}.f32");
     if !storage.file_exists(&sidecar_name) {
         return Ok(None);
     }
     let mut sidecar_in = storage.open_input(&sidecar_name)?;
     let sidecar_size = sidecar_in.size()?;
-    let (header, payload) = read_sidecar(&mut sidecar_in, sidecar_size)?;
-    if header.dim as usize != dimension {
-        return Err(LaurusError::InvalidOperation(format!(
-            "rerank sidecar dim mismatch: segment uses {dimension}, sidecar uses {}",
-            header.dim
-        )));
-    }
-    if header.vector_count as usize != vector_ids.len() {
-        return Err(LaurusError::InvalidOperation(format!(
-            "rerank sidecar vector_count mismatch: segment has {} vectors, sidecar has {}",
-            vector_ids.len(),
-            header.vector_count
-        )));
-    }
     // Transient rehydration for the pool's String-shaped assignment input
     // (load time only; nothing retained).
     let assignment: Vec<(u64, String)> = vector_ids
         .iter()
         .map(|&(id, fid)| (id, field_dict[fid as usize].to_string()))
         .collect();
-    let pool = crate::vector::index::rerank_storage::RerankStoragePool::from_sidecar_payload(
+
+    if storage.loading_mode() == crate::storage::LoadingMode::Lazy
+        && let Some(input) = sidecar_in.clone_input().ok()
+        && let Some((header, rows)) = map_sidecar(input, sidecar_size)?
+    {
+        check_shape(&header, dimension, vector_ids.len())?;
+        let pool = RerankStoragePool::from_mapped_rows(
+            header.storage_kind,
+            dimension,
+            header.vector_count as usize,
+            rows,
+            &assignment,
+        )?;
+        return Ok(Some(std::sync::Arc::new(pool)));
+    }
+
+    let (header, payload) = read_sidecar(&mut sidecar_in, sidecar_size)?;
+    check_shape(&header, dimension, vector_ids.len())?;
+    let pool = RerankStoragePool::from_sidecar_payload(
         header.storage_kind,
         dimension,
         header.vector_count as usize,
@@ -615,9 +744,33 @@ pub(crate) fn load_rerank_sidecar(
     Ok(Some(std::sync::Arc::new(pool)))
 }
 
+/// Check that a sidecar matches its segment's dimension and vector count.
+///
+/// # Errors
+///
+/// [`LaurusError::InvalidOperation`] on a mismatch.
+fn check_shape(header: &RerankSidecarHeader, dimension: usize, vector_count: usize) -> Result<()> {
+    if header.dim as usize != dimension {
+        return Err(LaurusError::InvalidOperation(format!(
+            "rerank sidecar dim mismatch: segment uses {dimension}, sidecar uses {}",
+            header.dim
+        )));
+    }
+    if header.vector_count as usize != vector_count {
+        return Err(LaurusError::InvalidOperation(format!(
+            "rerank sidecar vector_count mismatch: segment has {vector_count} vectors, sidecar \
+             has {}",
+            header.vector_count
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::Storage;
+    use crate::vector::index::rerank_storage::RerankStoragePool;
     use std::io::Cursor;
 
     fn sample_header() -> RerankSidecarHeader {
@@ -999,5 +1152,311 @@ mod tests {
 
         let err = read_sidecar(&mut Cursor::new(&buf), buf.len() as u64).unwrap_err();
         assert_index_error(err, "declares a");
+    }
+
+    // ── Issue #1853: the mapping load ────────────────────────────────────
+
+    type Loaded =
+        Result<Option<std::sync::Arc<crate::vector::index::rerank_storage::RerankStoragePool>>>;
+
+    /// Load `bytes` as the sidecar of a segment of `count` vectors of
+    /// `dim` dimensions, through a `FileStorage` without mmap (`Eager`,
+    /// the copy) and one with it (`Lazy`, the mapping), over the same file.
+    fn load_both(bytes: &[u8], dim: usize, count: usize) -> [Loaded; 2] {
+        use crate::storage::file::{FileStorage, FileStorageConfig};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("seg.hnsw.f32"), bytes).unwrap();
+        let vector_ids: Vec<(u64, u16)> = (0..count as u64).map(|i| (10 + i, 0)).collect();
+        let field_dict: Vec<std::sync::Arc<str>> = vec![std::sync::Arc::from("f")];
+        [false, true].map(|use_mmap| {
+            let mut config = FileStorageConfig::new(dir.path());
+            config.use_mmap = use_mmap;
+            let storage = FileStorage::new(dir.path(), config).unwrap();
+            assert_eq!(
+                storage.loading_mode() == crate::storage::LoadingMode::Lazy,
+                use_mmap
+            );
+            load_rerank_sidecar(&storage, "seg.hnsw", dim, &vector_ids, &field_dict)
+        })
+    }
+
+    /// A `Lazy` segment reads its sidecar's rows in place, and they are
+    /// the bytes an `Eager` segment copies; the mapped pool's heap is its
+    /// run table alone.
+    #[test]
+    fn a_mapped_sidecar_reads_the_rows_a_copied_one_holds() {
+        let [eager, lazy] = load_both(&sample_sidecar_bytes(), 4, 2);
+        let eager = eager.unwrap().expect("a sidecar");
+        let lazy = lazy.unwrap().expect("a sidecar");
+        assert!(!eager.is_mapped());
+        assert!(lazy.is_mapped());
+        assert_eq!(eager.heap_size(), 2 * 4 * 4);
+        // One run: a start (u32), an offset (u64) and a stride (u64).
+        assert_eq!(lazy.heap_size(), 4 + 8 + 8);
+        for pos in 0..2u32 {
+            let bits = |pool: &RerankStoragePool| -> Vec<u32> {
+                pool.f32_slice_at(pos).iter().map(|v| v.to_bits()).collect()
+            };
+            assert_eq!(bits(&eager), bits(&lazy), "position {pos}");
+        }
+        for doc_id in [10u64, 11] {
+            assert_eq!(
+                eager.get_f32_slice(doc_id, "f"),
+                lazy.get_f32_slice(doc_id, "f")
+            );
+        }
+        assert_eq!(
+            lazy.get_f32_slice(10, "f").unwrap(),
+            &[0.5, -1.5, 2.5, -3.5]
+        );
+    }
+
+    /// A `Lazy` segment checks its mapped sidecar as an `Eager` segment
+    /// checks the copy, when it opens: each corruption fails both with the
+    /// same error, and a legacy sidecar without a footer loads in both.
+    #[test]
+    fn a_mapped_sidecar_is_checked_as_a_copied_one() {
+        let good = sample_sidecar_bytes();
+        let footer_at = good.len() - FOOTER_SIZE;
+        let flip = |at: usize| {
+            let mut buf = good.clone();
+            buf[at] ^= 0xff;
+            buf
+        };
+        let legacy = {
+            let mut buf = Vec::new();
+            RerankSidecarHeader::new(RerankStorageKind::F32, 4, 1)
+                .write_to(&mut buf)
+                .unwrap();
+            for v in [1.0f32, 2.0, 3.0, 4.0] {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            buf
+        };
+        let oversized = {
+            let mut buf = Vec::new();
+            RerankSidecarHeader::new(RerankStorageKind::F32, 16, 1 << 28)
+                .write_to(&mut buf)
+                .unwrap();
+            buf
+        };
+        /// What a case changes, the file, the segment's dimension and vector
+        /// count, and the fragment of the expected error (`None`: loads).
+        type Case = (String, Vec<u8>, usize, usize, Option<&'static str>);
+        let mut cases: Vec<Case> = vec![
+            (
+                "payload byte".into(),
+                flip(HEADER_SIZE + 5),
+                4,
+                2,
+                Some("checksum mismatch"),
+            ),
+            (
+                "reserved header byte".into(),
+                flip(10),
+                4,
+                2,
+                Some("checksum mismatch"),
+            ),
+            (
+                "footer magic".into(),
+                flip(footer_at),
+                4,
+                2,
+                Some("unexpected trailing bytes"),
+            ),
+            (
+                "stored checksum".into(),
+                flip(footer_at + 5),
+                4,
+                2,
+                Some("checksum mismatch"),
+            ),
+            (
+                "a byte after the footer".into(),
+                [good.as_slice(), &[0u8]].concat(),
+                4,
+                2,
+                Some("trailing bytes after the checksum footer"),
+            ),
+            (
+                "an oversized header".into(),
+                oversized,
+                16,
+                1 << 28,
+                Some("declares a"),
+            ),
+            (
+                "a payload one byte short".into(),
+                legacy[..legacy.len() - 1].to_vec(),
+                4,
+                1,
+                Some("declares a"),
+            ),
+            ("a legacy sidecar".into(), legacy, 4, 1, None),
+        ];
+        for keep in 1..FOOTER_SIZE {
+            cases.push((
+                format!("a footer of {keep} bytes"),
+                good[..footer_at + keep].to_vec(),
+                4,
+                2,
+                Some("truncated checksum footer"),
+            ));
+        }
+        let mut wrong = Vec::new();
+        for (what, bytes, dim, count, error) in cases {
+            for (mode, loaded) in ["Eager", "Lazy"]
+                .into_iter()
+                .zip(load_both(&bytes, dim, count))
+            {
+                let ok = match (error, &loaded) {
+                    (None, Ok(Some(_))) => true,
+                    (Some(fragment), Err(LaurusError::Index(msg))) => msg.contains(fragment),
+                    _ => false,
+                };
+                if !ok {
+                    wrong.push(format!("{what}, {mode}: {loaded:?}, expected {error:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A sidecar whose shape does not match its segment fails both loads.
+    #[test]
+    fn a_mapped_sidecar_must_match_its_segment() {
+        let bytes = sample_sidecar_bytes();
+        for (dim, count, fragment) in [(8, 1, "dim mismatch"), (4, 3, "vector_count mismatch")] {
+            for loaded in load_both(&bytes, dim, count) {
+                assert!(
+                    matches!(&loaded, Err(LaurusError::InvalidOperation(m)) if m.contains(fragment)),
+                    "{loaded:?}"
+                );
+            }
+        }
+    }
+
+    /// An input that cannot expose the whole file as one slice is not
+    /// mapped: the loader copies the sidecar instead.
+    #[test]
+    fn an_input_without_a_slice_is_not_mapped() {
+        #[derive(Debug)]
+        struct NoSlice(Cursor<Vec<u8>>);
+        impl Read for NoSlice {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.0.read(buf)
+            }
+        }
+        impl std::io::Seek for NoSlice {
+            fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+                self.0.seek(pos)
+            }
+        }
+        impl crate::storage::StorageInput for NoSlice {
+            fn size(&self) -> Result<u64> {
+                Ok(self.0.get_ref().len() as u64)
+            }
+            fn clone_input(&self) -> Result<Box<dyn crate::storage::StorageInput>> {
+                Ok(Box::new(NoSlice(Cursor::new(self.0.get_ref().clone()))))
+            }
+            fn close(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let bytes = sample_sidecar_bytes();
+        let size = bytes.len() as u64;
+        assert!(
+            map_sidecar(Box::new(NoSlice(Cursor::new(bytes))), size)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// A payload whose start is not aligned for `f32` is not mapped, since
+    /// the pool reads its rows as `&[f32]`; the loader copies it instead.
+    /// The mappings and buffers of today's storages are always aligned, so
+    /// an input that exposes its file one byte off an allocation stands in
+    /// for one that is not.
+    #[test]
+    fn a_payload_not_aligned_for_f32_is_not_mapped() {
+        #[derive(Debug)]
+        struct OneByteOff {
+            /// A leading byte, then the file.
+            padded: Vec<u8>,
+            cursor: Cursor<Vec<u8>>,
+        }
+        impl Read for OneByteOff {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.cursor.read(buf)
+            }
+        }
+        impl std::io::Seek for OneByteOff {
+            fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+                self.cursor.seek(pos)
+            }
+        }
+        impl crate::storage::StorageInput for OneByteOff {
+            fn size(&self) -> Result<u64> {
+                Ok(self.cursor.get_ref().len() as u64)
+            }
+            fn clone_input(&self) -> Result<Box<dyn crate::storage::StorageInput>> {
+                Ok(Box::new(OneByteOff {
+                    padded: self.padded.clone(),
+                    cursor: Cursor::new(self.cursor.get_ref().clone()),
+                }))
+            }
+            fn close(&mut self) -> Result<()> {
+                Ok(())
+            }
+            fn as_slice(&self) -> Option<&[u8]> {
+                Some(&self.padded[1..])
+            }
+        }
+
+        let bytes = sample_sidecar_bytes();
+        let size = bytes.len() as u64;
+        let input = OneByteOff {
+            padded: [&[0u8][..], &bytes].concat(),
+            cursor: Cursor::new(bytes),
+        };
+        let start = crate::storage::StorageInput::as_slice(&input)
+            .unwrap()
+            .as_ptr() as usize
+            + HEADER_SIZE;
+        assert!(!start.is_multiple_of(4), "the payload starts unaligned");
+        assert!(map_sidecar(Box::new(input), size).unwrap().is_none());
+    }
+
+    /// A position past the last vector panics on a mapped pool as on a
+    /// copied one. With one dimension a row is 4 bytes, so the position
+    /// after the last one falls inside the 8-byte footer: only the pool's
+    /// own bound keeps it from reading the footer as a value.
+    #[test]
+    fn a_position_past_the_end_panics_on_a_mapped_pool() {
+        let mut bytes = Vec::new();
+        write_sidecar(&mut bytes, RerankStorageKind::F32, 1, &[1.0, 2.0]).unwrap();
+        for (mode, loaded) in ["Eager", "Lazy"].into_iter().zip(load_both(&bytes, 1, 2)) {
+            let pool = loaded.unwrap().expect("a sidecar");
+            assert_eq!(pool.f32_slice_at(1), &[2.0], "{mode}");
+            let past = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                pool.f32_slice_at(2).to_vec()
+            }));
+            assert!(past.is_err(), "{mode}: read {past:?} past the end");
+        }
+    }
+
+    /// A sidecar of no vector has no row to map; it loads as a copy.
+    #[test]
+    fn an_empty_sidecar_loads_in_both_modes() {
+        let mut bytes = Vec::new();
+        write_sidecar(&mut bytes, RerankStorageKind::F32, 4, &[]).unwrap();
+        for loaded in load_both(&bytes, 4, 0) {
+            let pool = loaded.unwrap().expect("a sidecar");
+            assert_eq!(pool.vector_count, 0);
+            assert!(!pool.is_mapped());
+        }
     }
 }
