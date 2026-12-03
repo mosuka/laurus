@@ -258,7 +258,9 @@ pub trait LexicalIndex: Send + Sync + std::fmt::Debug {
     /// * `option` - The field's new option.
     /// * `analyzer` - The resolved analyzer to re-tokenize `name`'s stored
     ///   values with. `None` when the field is being switched to
-    ///   `indexed: false`, or has no analyzer (non-text field types).
+    ///   `indexed: false`, or has no analyzer (non-text field types). The
+    ///   inverted index uses it only when `option` is indexed, as its writer
+    ///   indexes a field only then (Issue #1868).
     ///
     /// # Errors
     ///
@@ -290,7 +292,8 @@ pub trait LexicalIndex: Send + Sync + std::fmt::Debug {
     /// Replace an existing field's option, without touching its data, for a
     /// `laurus::engine::schema::FieldChangeKind::MetadataOnly` change (Issue
     /// #1494): `stored`, or `indexed`, `doc_values` or `term_vectors` going
-    /// from `true` to `false`.
+    /// from `true` to `false`, except `indexed` on Integer, Float, DateTime
+    /// and Geo fields, which [`Self::rebuild_field`] changes (Issue #1868).
     ///
     /// Writers created afterwards write the field under the new option;
     /// documents already written keep what was written for them. A writer
@@ -301,7 +304,12 @@ pub trait LexicalIndex: Send + Sync + std::fmt::Debug {
     ///
     /// The default implementation always errors, the same as
     /// [`Self::rebuild_field`]. Implementations also error if no field named
-    /// `name` is registered.
+    /// `name` is registered. The inverted index also refuses a change of
+    /// `indexed` on an Integer, Float, DateTime or Geo field, before or after
+    /// the change, with `InvalidArgument`: their queries scan the stored
+    /// documents of a segment without the field's BKD tree, so the change
+    /// must rewrite every segment, or some would keep the tree and the
+    /// others not.
     fn update_field_option(
         &self,
         _name: &str,

@@ -1049,6 +1049,27 @@ impl FieldOption {
         }
     }
 
+    /// Whether this field's queries scan a segment's stored documents when
+    /// the segment holds no BKD tree for the field: Integer, Float,
+    /// DateTime and Geo, whose range and geo queries fall back to the
+    /// stored values (Issue #1600). Geo3d's queries match only through a
+    /// tree, and the other options have none.
+    ///
+    /// A change of `indexed` on such a field rewrites every segment (Issue
+    /// #1868). Applied to the segments written afterwards only, it would
+    /// leave some segments with the field's tree and others without, and
+    /// the whole reader, a segment's view and a merge read those
+    /// differently.
+    pub(crate) fn scans_stored_without_tree(&self) -> bool {
+        matches!(
+            self,
+            FieldOption::Integer(_)
+                | FieldOption::Float(_)
+                | FieldOption::DateTime(_)
+                | FieldOption::Geo(_)
+        )
+    }
+
     /// Whether this field's original value is kept in the stored
     /// document. Unlike [`Self::indexed`], `Bytes` has a real `stored`
     /// setting of its own -- a binary payload can never be indexed, but

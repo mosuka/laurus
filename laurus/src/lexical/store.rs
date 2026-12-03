@@ -1120,7 +1120,13 @@ impl LexicalStore {
     /// * `analyzer` - The field-specific analyzer to register for `name`.
     ///   `None` removes any existing per-field registration (e.g. the
     ///   field is being switched to `indexed: false`, or has no
-    ///   analyzer).
+    ///   analyzer). The rebuild re-derives the field's terms and points
+    ///   with it only when `option` is indexed, as the writer indexes a
+    ///   field only then (Issue #1868).
+    ///
+    /// This is the way to change `indexed` on an Integer, Float, DateTime
+    /// or Geo field, which [`Self::update_field_option`] refuses: the
+    /// rebuild gives every segment the field's BKD tree, or none.
     ///
     /// # Ordering (this is the fix for Issue #1081's race)
     ///
@@ -1208,6 +1214,13 @@ impl LexicalStore {
     /// without touching its data (Issue #1494): `stored`, or `indexed`,
     /// `doc_values` or `term_vectors` going from `true` to `false`.
     ///
+    /// A change of `indexed` on an Integer, Float, DateTime or Geo field is
+    /// not one: their queries scan the stored documents of a segment without
+    /// the field's BKD tree, so applied to the segments written afterwards
+    /// only, it would leave some segments with the tree and others without,
+    /// and the searches that read the whole index would miss the documents
+    /// of the second group (Issue #1868). [`Self::rebuild_field`] makes it.
+    ///
     /// The cached writer was created with the old option, so it is
     /// committed and dropped first, as in [`Self::add_field`] (Issue #875):
     /// the documents it buffers are written under the option they were
@@ -1220,6 +1233,9 @@ impl LexicalStore {
     /// Returns an error if committing the cached writer fails, which keeps
     /// the writer cached with its buffered state and the option unchanged,
     /// as [`Self::commit`] does, or if the index has no field named `name`.
+    /// Returns [`LaurusError::InvalidArgument`](crate::error::LaurusError::InvalidArgument)
+    /// for a change of `indexed` on an Integer, Float, DateTime or Geo
+    /// field, before or after the change; the option is then unchanged.
     pub fn update_field_option(
         &self,
         name: &str,

@@ -511,7 +511,7 @@ pub fn classify_change(old: &FieldOption, new: &FieldOption) -> FieldChangeKind 
         (FieldOption::Text(o), FieldOption::Text(n)) => {
             classify_text(o, n).max(classify_doc_values(o.doc_values, n.doc_values, o.stored))
         }
-        (FieldOption::Integer(o), FieldOption::Integer(n)) => classify_bkd_lexical(
+        (FieldOption::Integer(o), FieldOption::Integer(n)) => classify_scanned_bkd_lexical(
             o.indexed,
             n.indexed,
             o.stored,
@@ -519,7 +519,7 @@ pub fn classify_change(old: &FieldOption, new: &FieldOption) -> FieldChangeKind 
             n.multi_valued,
         )
         .max(classify_doc_values(o.doc_values, n.doc_values, o.stored)),
-        (FieldOption::Float(o), FieldOption::Float(n)) => classify_bkd_lexical(
+        (FieldOption::Float(o), FieldOption::Float(n)) => classify_scanned_bkd_lexical(
             o.indexed,
             n.indexed,
             o.stored,
@@ -535,7 +535,7 @@ pub fn classify_change(old: &FieldOption, new: &FieldOption) -> FieldChangeKind 
             n.multi_valued,
         )
         .max(classify_doc_values(o.doc_values, n.doc_values, o.stored)),
-        (FieldOption::DateTime(o), FieldOption::DateTime(n)) => classify_bkd_lexical(
+        (FieldOption::DateTime(o), FieldOption::DateTime(n)) => classify_scanned_bkd_lexical(
             o.indexed,
             n.indexed,
             o.stored,
@@ -543,7 +543,7 @@ pub fn classify_change(old: &FieldOption, new: &FieldOption) -> FieldChangeKind 
             n.multi_valued,
         )
         .max(classify_doc_values(o.doc_values, n.doc_values, o.stored)),
-        (FieldOption::Geo(o), FieldOption::Geo(n)) => classify_bkd_lexical(
+        (FieldOption::Geo(o), FieldOption::Geo(n)) => classify_scanned_bkd_lexical(
             o.indexed,
             n.indexed,
             o.stored,
@@ -619,7 +619,9 @@ pub fn classify_change(old: &FieldOption, new: &FieldOption) -> FieldChangeKind 
 /// does not consult `indexed` — see `laurus/src/lexical/index/inverted/writer.rs`,
 /// which is the only place `indexed` is read, at document-ingestion time),
 /// so it is metadata-only, matching the same limitation `delete_field`
-/// already has (Issue #1077's investigation).
+/// already has (Issue #1077's investigation). The BKD-backed options whose
+/// queries scan the stored documents of a segment without a tree rebuild
+/// in that direction too: see [`classify_scanned_bkd_lexical`].
 ///
 /// A rebuild needs the field's original values, which only exist when
 /// `old_stored` is `true` (Issue #1081: laurus's lexical rebuild sources
@@ -739,7 +741,8 @@ fn classify_text(old: &TextOption, new: &TextOption) -> FieldChangeKind {
 /// and points from its stored values only; it does not read them back from
 /// the segment's BKD tree, as an ordinary merge does (Issue #758). The
 /// rule is the one [`classify_term_lexical`] applies to Boolean, which
-/// indexes terms only.
+/// indexes terms only. Geo3d uses it as it is; the other four add one rule,
+/// in [`classify_scanned_bkd_lexical`].
 fn classify_bkd_lexical(
     old_indexed: bool,
     new_indexed: bool,
@@ -756,6 +759,41 @@ fn classify_bkd_lexical(
         });
     }
     kind
+}
+
+/// Classification of the BKD-backed options whose queries scan the stored
+/// documents of a segment without the field's tree: Integer, Float,
+/// DateTime and Geo (Issue #1600; Geo3d's queries match only through a
+/// tree). [`classify_bkd_lexical`], with `indexed: true -> false`
+/// rebuilding the field too, whether it is stored or not (Issue #1868).
+///
+/// Applied as metadata only, that change would leave the segments written
+/// before it with the field's tree and those written after it without one,
+/// holding the values only. The whole reader then searches the joined trees
+/// and misses the second group, a segment's view scans it, and a merge
+/// keeps only the trees' points. The rebuild leaves no segment with the
+/// tree, so every segment is scanned alike. It needs no stored value:
+/// turning indexing off only drops the field's terms and points, so it is
+/// `Reindex`, not `Destructive`, for a field that is not stored too.
+fn classify_scanned_bkd_lexical(
+    old_indexed: bool,
+    new_indexed: bool,
+    old_stored: bool,
+    old_multi_valued: bool,
+    new_multi_valued: bool,
+) -> FieldChangeKind {
+    let kind = classify_bkd_lexical(
+        old_indexed,
+        new_indexed,
+        old_stored,
+        old_multi_valued,
+        new_multi_valued,
+    );
+    if old_indexed && !new_indexed {
+        kind.max(FieldChangeKind::Reindex)
+    } else {
+        kind
+    }
 }
 
 /// Classification for the term-only lexical option (`BooleanOption`, since
@@ -1556,6 +1594,18 @@ mod tests {
                 Reindex,
             ),
             (
+                "integer: indexed true->false requires reindex (a segment without a tree is scanned, Issue #1868)",
+                integer(|o| o.indexed(true)),
+                integer(|o| o.indexed(false)),
+                Reindex,
+            ),
+            (
+                "integer: indexed true->false on a stored:false field requires reindex too (dropping the tree needs no stored value, Issue #1868)",
+                integer(|o| o.stored(false).indexed(true)),
+                integer(|o| o.stored(false).indexed(false)),
+                Reindex,
+            ),
+            (
                 "integer: multi_valued false->true is metadata-only",
                 integer(|o| o),
                 integer(|mut o| {
@@ -1609,6 +1659,18 @@ mod tests {
                 Reindex,
             ),
             (
+                "float: indexed true->false requires reindex (a segment without a tree is scanned, Issue #1868)",
+                float(|o| o.indexed(true)),
+                float(|o| o.indexed(false)),
+                Reindex,
+            ),
+            (
+                "float: indexed true->false on a stored:false field requires reindex too (dropping the tree needs no stored value, Issue #1868)",
+                float(|o| o.stored(false).indexed(true)),
+                float(|o| o.stored(false).indexed(false)),
+                Reindex,
+            ),
+            (
                 "float: multi_valued true->false requires reindex",
                 float(|mut o| {
                     o.multi_valued = true;
@@ -1639,6 +1701,12 @@ mod tests {
                 boolean(|o| o.indexed(false)),
                 boolean(|o| o.indexed(true)),
                 Reindex,
+            ),
+            (
+                "boolean: indexed true->false is metadata-only (no query scans its stored values)",
+                boolean(|o| o.indexed(true)),
+                boolean(|o| o.indexed(false)),
+                MetadataOnly,
             ),
             (
                 "boolean: doc_values true->false is metadata-only",
@@ -1688,6 +1756,18 @@ mod tests {
                 Reindex,
             ),
             (
+                "datetime: indexed true->false requires reindex (a segment without a tree is scanned, Issue #1868)",
+                datetime(|o| o.indexed(true)),
+                datetime(|o| o.indexed(false)),
+                Reindex,
+            ),
+            (
+                "datetime: indexed true->false on a stored:false field requires reindex too (dropping the tree needs no stored value, Issue #1868)",
+                datetime(|o| o.stored(false).indexed(true)),
+                datetime(|o| o.stored(false).indexed(false)),
+                Reindex,
+            ),
+            (
                 "datetime: multi_valued false->true is metadata-only",
                 datetime(|o| o),
                 datetime(|mut o| {
@@ -1726,6 +1806,18 @@ mod tests {
                 "geo: indexed false->true requires reindex",
                 geo(|o| o.indexed(false)),
                 geo(|o| o.indexed(true)),
+                Reindex,
+            ),
+            (
+                "geo: indexed true->false requires reindex (a segment without a tree is scanned, Issue #1868)",
+                geo(|o| o.indexed(true)),
+                geo(|o| o.indexed(false)),
+                Reindex,
+            ),
+            (
+                "geo: indexed true->false on a stored:false field requires reindex too (dropping the tree needs no stored value, Issue #1868)",
+                geo(|o| o.stored(false).indexed(true)),
+                geo(|o| o.stored(false).indexed(false)),
                 Reindex,
             ),
             (
@@ -1768,6 +1860,12 @@ mod tests {
                 geo3d(|o| o.indexed(false)),
                 geo3d(|o| o.indexed(true)),
                 Reindex,
+            ),
+            (
+                "geo3d: indexed true->false is metadata-only (its queries never scan stored documents, Issue #1868)",
+                geo3d(|o| o.indexed(true)),
+                geo3d(|o| o.indexed(false)),
+                MetadataOnly,
             ),
             (
                 "geo3d: multi_valued false->true is metadata-only",
@@ -2415,6 +2513,13 @@ mod tests {
     /// `doc_values` and, for text, `term_vectors`, `position_increment_gap`
     /// and `analyzer`. A change between two variants and turning
     /// `multi_valued` off on a BKD-backed variant used to be `Reindex`.
+    ///
+    /// One change is a `Reindex` from a `stored: false` option on purpose
+    /// (Issue #1868): turning `indexed` off on an Integer, Float, DateTime
+    /// or Geo field. The rebuild reads no value; it drops the field's terms
+    /// and tree, and leaves the data the new option describes, so nothing is
+    /// left for `pending_reindex` to record. The check skips those pairs,
+    /// and that it skips some.
     #[test]
     fn no_change_from_an_unstored_lexical_option_is_a_reindex() {
         let flags = [false, true];
@@ -2487,14 +2592,35 @@ mod tests {
         };
         let new_options: Vec<FieldOption> =
             options(false).into_iter().chain(options(true)).collect();
+        // Turning `indexed` off within one of the four variants whose
+        // queries scan a segment without a tree (Issue #1868).
+        let turns_scanned_indexing_off =
+            |old: &FieldOption, new: &FieldOption| match (old.to_lexical(), new.to_lexical()) {
+                (Some(old), Some(new)) => {
+                    std::mem::discriminant(&old) == std::mem::discriminant(&new)
+                        && old.scans_stored_without_tree()
+                        && old.indexed()
+                        && !new.indexed()
+                }
+                _ => false,
+            };
         let mut reindexed = Vec::new();
+        let mut skipped = 0;
         for old in options(false) {
             for new in &new_options {
                 if classify_change(&old, new) == FieldChangeKind::Reindex {
-                    reindexed.push(format!("{old:?} -> {new:?}"));
+                    if turns_scanned_indexing_off(&old, new) {
+                        skipped += 1;
+                    } else {
+                        reindexed.push(format!("{old:?} -> {new:?}"));
+                    }
                 }
             }
         }
+        assert!(
+            skipped > 0,
+            "no pair turned indexing off on a scanned field"
+        );
         assert!(
             reindexed.is_empty(),
             "{} changes from a stored:false option are Reindex, e.g. {:#?}",

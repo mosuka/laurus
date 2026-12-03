@@ -812,7 +812,8 @@ The requested change is classified into one of three kinds, reported as
   an HNSW field's `default_ef_search`).
 - **`Reindex`** — can be rebuilt from the field's already-stored values
   (e.g. a text field's `analyzer` or — while `term_vectors` is on — its
-  `position_increment_gap`, `indexed: false → true`, a stored field's type,
+  `position_increment_gap`, `indexed: false → true`, `indexed: true → false`
+  on an `Integer`, `Float`, `DateTime` or `Geo` field, a stored field's type,
   such as `Text` to `Integer`, an HNSW field's `m`/`ef_construction`, or a
   vector field's index kind among `Hnsw`, `Flat` and `Ivf`).
 - **`Destructive`** — cannot be rebuilt from existing data; applying it
@@ -821,7 +822,8 @@ The requested change is classified into one of three kinds, reported as
   `stored: false` field, or turning `multi_valued` off on a `stored: false`
   field of any lexical type). A lexical field is rebuilt from its stored values only, so every
   change that needs a rebuild of a `stored: false` lexical field is
-  `Destructive` ([#1685](https://github.com/mosuka/laurus/issues/1685)).
+  `Destructive` ([#1685](https://github.com/mosuka/laurus/issues/1685)),
+  except turning `indexed` off, which needs no value.
 
 `Reindex` and `Destructive` changes are rejected unless you explicitly
 pass `UpdateFieldOptions { reindex: true, .. }` — an opt-in gate against
@@ -862,6 +864,19 @@ search. A lexical field's new option (e.g. `stored`, or `indexed` or
 `doc_values` turned off) applies to the documents written after the
 change; the documents written before it keep the option they were
 written with.
+
+Turning `indexed` off on an `Integer`, `Float`, `DateTime` or `Geo` field
+is a `Reindex` instead, whether the field is stored or not
+([#1868](https://github.com/mosuka/laurus/issues/1868)). A range or geo
+query on these fields scans the stored documents of a segment that has no
+BKD tree for the field. Applied to the documents written afterwards only,
+the change would leave segments with the tree and segments without it, and
+a search with a filter, or any search after a merge, would miss the
+documents of the latter. The rebuild removes the field's tree and terms
+from every segment: a stored field's range and geo queries then scan every
+document, and a field that is not stored matches no query, as when it is
+created with `indexed: false`. A `Geo3d` field's queries match only through
+the tree, so turning its `indexed` off stays `MetadataOnly`.
 
 A `Reindex` keeps the deletes and updates made since the last `commit()`:
 a deleted document does not come back in search after the rebuild

@@ -3054,6 +3054,8 @@ impl Engine {
     ///   lexical field's `stored`, `indexed`, `doc_values` and
     ///   `term_vectors` from the next document written, after the lexical
     ///   store commits the documents it buffered under the old option.
+    ///   `indexed` is not metadata only on an Integer, Float, DateTime or
+    ///   Geo field (Issue #1868): see `Reindex`.
     /// - [`FieldChangeKind::Reindex`](schema::FieldChangeKind::Reindex):
     ///   rebuilt in place from the field's existing on-disk data. For a
     ///   **vector** field (e.g. HNSW `m`/`ef_construction`, any index
@@ -3061,8 +3063,9 @@ impl Engine {
     ///   kind among HNSW, Flat and IVF, Issue #1579) this reads
     ///   only the field's own segments, no document-store read. For a
     ///   **lexical** field (e.g. a text field's `analyzer`,
-    ///   `indexed: false -> true`, a change between two lexical types, or
-    ///   `multi_valued: true -> false`) every segment is rebuilt,
+    ///   `indexed: false -> true`, `indexed: true -> false` on an Integer,
+    ///   Float, DateTime or Geo field, a change between two lexical types,
+    ///   or `multi_valued: true -> false`) every segment is rebuilt,
     ///   re-deriving this field from its stored value while every other
     ///   field is carried over unchanged — see
     ///   `crate::lexical::index::inverted::InvertedIndex::rebuild_field`.
