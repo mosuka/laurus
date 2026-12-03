@@ -22,6 +22,7 @@ use crate::vector::index::pq_storage::PqVectorPool;
 use crate::vector::index::quantized_storage::{
     HeapRecords, MappedRecords, QuantizedVectorPool, Records,
 };
+use crate::vector::index::storage::touch_mapped_segment;
 use crate::vector::reader::VectorIndexReader;
 use crate::vector::search::searcher::VectorIndexSearcher;
 use crate::vector::search::searcher::{
@@ -627,22 +628,26 @@ impl VectorIndexSearcher for HnswSearcher {
 
     /// Pre-fault the on-disk vector data into the OS page cache (Issue #677).
     ///
-    /// Only pools that read their rows in place from the mapped file (`Lazy`
-    /// loading: `Scalar8Bit` since Issue #1463, `Float16` since Issue #623)
-    /// benefit: without warming, the first query pays a page fault for every
-    /// candidate row it reads. Touching one byte per page of every row moves
-    /// that cost to startup. Heap pools are already resident after the
-    /// reader load that [`VectorStore::warmup`](crate::vector::VectorStore::warmup)
-    /// forces, so this is a no-op for them. The HNSW graph is always loaded
-    /// into memory eagerly, so only the vector data needs warming. The touch
-    /// is `VectorStorage::touch_mapped_rows`, shared with the Flat and IVF
-    /// searchers (Issue #1485).
+    /// Only data read in place from the mapped files (`Lazy` loading: the
+    /// `Scalar8Bit` rows since Issue #1463, the `Float16` rows since Issue
+    /// #623, the f32 rerank sidecar since Issue #1853) benefits: without
+    /// warming, the first queries pay a page fault for every candidate row
+    /// they read. Touching one byte per page of every row moves that cost to
+    /// startup. Heap pools are already resident after the reader load that
+    /// [`VectorStore::warmup`](crate::vector::VectorStore::warmup) forces, so
+    /// this is a no-op for them. The HNSW graph is always loaded into memory
+    /// eagerly, so only the vector data needs warming. The touch is
+    /// `touch_mapped_segment`, shared with the Flat and IVF searchers
+    /// (Issues #1485 and #663).
     fn warmup(&mut self) -> Result<()> {
         let Some(reader) = self.index_reader.as_any().downcast_ref::<HnswIndexReader>() else {
             return Ok(());
         };
         // Kept live so the page-touching loop is not optimised away.
-        std::hint::black_box(reader.vectors().touch_mapped_rows());
+        std::hint::black_box(touch_mapped_segment(
+            reader.vectors(),
+            reader.rerank_storage().map(Arc::as_ref),
+        ));
         Ok(())
     }
 }

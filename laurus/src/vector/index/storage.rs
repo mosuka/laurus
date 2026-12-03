@@ -8,6 +8,7 @@ use crate::vector::index::f16_storage::F16VectorPool;
 use crate::vector::index::pq_fastscan_storage::PqFastScanPool;
 use crate::vector::index::pq_storage::PqVectorPool;
 use crate::vector::index::quantized_storage::QuantizedVectorPool;
+use crate::vector::index::rerank_storage::RerankStoragePool;
 
 /// Storage for one segment's vectors.
 ///
@@ -105,7 +106,8 @@ impl VectorStorage {
     /// Only the `Scalar8Bit` and `Float16` pools read their rows in place
     /// (`Lazy` loading, Issues #1463 and #623); the PQ codes and the legacy
     /// f32 map are always on the heap. The HNSW, Flat and IVF searchers'
-    /// `warmup` all call this.
+    /// `warmup` all call this through [`touch_mapped_segment`], which also
+    /// touches the segment's f32 rerank sidecar.
     ///
     /// # Returns
     ///
@@ -122,7 +124,7 @@ impl VectorStorage {
         };
         #[cfg(test)]
         if touched.is_some() {
-            warmup_calls::record();
+            warmup_calls::record(warmup_calls::Touched::Rows);
         }
         touched
     }
@@ -226,25 +228,67 @@ impl VectorStorage {
     }
 }
 
-/// Mapped pools touched by [`VectorStorage::touch_mapped_rows`], so that
-/// tests can see that a searcher's warmup reached a segment's rows — the
-/// search results, the same with or without warming, cannot show it
-/// (Issues #1483 and #1485).
+/// Touch the data a segment reads in place from its mapped files, so that a
+/// searcher's warmup faults their pages in before the first query (Issues
+/// #677, #1485 and #663): the f32 rerank sidecar first, then the vector rows.
+///
+/// The rows come last because every hop of a search reads them, while a
+/// query reads only its rerank candidates from the sidecar. When the page
+/// cache cannot hold both, the pages it reclaims first, the least recently
+/// used, are then the sidecar's.
+///
+/// # Arguments
+///
+/// * `vectors` - The segment's vector rows.
+/// * `rerank` - The segment's rerank sidecar, when its field has one.
+///
+/// # Returns
+///
+/// A checksum of the touched bytes, for the caller to keep alive with
+/// `std::hint::black_box`; 0 when nothing is mapped.
+pub(crate) fn touch_mapped_segment(
+    vectors: &VectorStorage,
+    rerank: Option<&RerankStoragePool>,
+) -> u64 {
+    let sidecar = rerank.and_then(RerankStoragePool::touch_mapped_rows);
+    let rows = vectors.touch_mapped_rows();
+    sidecar.unwrap_or(0).wrapping_add(rows.unwrap_or(0))
+}
+
+/// What the warmup touches reached, in order, so that tests can see that a
+/// searcher's warmup reached a segment's mapped data, and in which order —
+/// the search results, the same with or without warming, cannot show it
+/// (Issues #1483, #1485 and #663).
 #[cfg(test)]
 pub(crate) mod warmup_calls {
-    use std::cell::Cell;
+    use std::cell::RefCell;
 
-    thread_local! {
-        static TOUCHED_THIS_THREAD: Cell<usize> = const { Cell::new(0) };
+    /// The mapped data one touch reached.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Touched {
+        /// The `Scalar8Bit` or `Float16` rows of a segment.
+        Rows,
+        /// The f32 rerank sidecar of a segment.
+        Sidecar,
     }
 
-    pub(super) fn record() {
-        TOUCHED_THIS_THREAD.with(|touched| touched.set(touched.get() + 1));
+    thread_local! {
+        static TOUCHED_THIS_THREAD: RefCell<Vec<Touched>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(crate) fn record(touched: Touched) {
+        TOUCHED_THIS_THREAD.with(|log| log.borrow_mut().push(touched));
     }
 
     /// Mapped pools touched on the current thread. Warmup runs on the
     /// calling thread, so tests running at the same time do not add to it.
     pub(crate) fn on_this_thread() -> usize {
-        TOUCHED_THIS_THREAD.with(Cell::get)
+        TOUCHED_THIS_THREAD.with(|log| log.borrow().len())
+    }
+
+    /// What the touches on the current thread reached since the first
+    /// `since` of them, in order.
+    pub(crate) fn since(since: usize) -> Vec<Touched> {
+        TOUCHED_THIS_THREAD.with(|log| log.borrow()[since..].to_vec())
     }
 }

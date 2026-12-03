@@ -291,6 +291,33 @@ impl RerankStoragePool {
         }
     }
 
+    /// Read one byte from every page of every row read in place from the
+    /// mapped sidecar, so the pages are faulted in before the first query
+    /// (searcher warmup, Issue #663), as
+    /// [`QuantizedVectorPool::touch_mapped_rows`] does for the int8 rows.
+    ///
+    /// # Returns
+    ///
+    /// A checksum of the touched bytes, for the caller to keep alive with
+    /// `std::hint::black_box`; `None` when the rows are on the heap, which
+    /// needs no warming.
+    pub(crate) fn touch_mapped_rows(&self) -> Option<u64> {
+        let touched = match &self.rows {
+            Rows::Heap(_) => None,
+            Rows::Mapped(rows) => Some(rows.touch(
+                self.vector_count as u32,
+                Self::record_size(self.dim, self.kind),
+            )),
+        };
+        #[cfg(test)]
+        if touched.is_some() {
+            crate::vector::index::storage::warmup_calls::record(
+                crate::vector::index::storage::warmup_calls::Touched::Sidecar,
+            );
+        }
+        touched
+    }
+
     /// Borrow the f32 slice for `(doc_id, field)`.
     ///
     /// Returns `None` if the key is not present in this segment.

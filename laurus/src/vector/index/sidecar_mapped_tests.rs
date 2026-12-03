@@ -5,7 +5,8 @@
 //! opens them with mmap (`Lazy`, the sidecar's rows read in place) and with
 //! buffered I/O (`Eager`, the sidecar copied to the heap). The rerank stage
 //! must score the same bytes either way, so every reranked result must
-//! match bit for bit.
+//! match bit for bit. A searcher's warmup must fault the mapped sidecar in
+//! (Issue #663).
 
 use std::sync::Arc;
 
@@ -301,6 +302,95 @@ fn a_merge_of_lazy_segments_keeps_their_sidecars_exact() -> Result<()> {
                 );
             }
         }
+    }
+    Ok(())
+}
+
+/// Build one segment of `kind` (`"flat"`, `"ivf"` or `"hnsw"`) with an f32
+/// sidecar in `dir`, and open a searcher on it with mmap (`Lazy`) and one
+/// with buffered I/O (`Eager`).
+fn lazy_and_eager_searchers(
+    kind: &str,
+    dir: &TempDir,
+) -> Result<[Box<dyn VectorIndexSearcher>; 2]> {
+    let (lazy, eager) = storages(dir);
+    let rerank_storage = Some(RerankStorageKind::F32);
+    let searchers = match kind {
+        "flat" => {
+            let config = FlatIndexConfig {
+                dimension: DIM,
+                rerank_storage,
+                ..Default::default()
+            };
+            let index = FlatIndex::create(lazy, "warmup_flat", config.clone())?;
+            let mut writer = index.writer()?;
+            writer.build(corpus(DIM))?;
+            writer.finalize()?;
+            writer.write()?;
+            let eager_index = FlatIndex::open(eager, "warmup_flat", config)?;
+            [index.searcher()?, eager_index.searcher()?]
+        }
+        "ivf" => {
+            let config = IvfIndexConfig {
+                dimension: DIM,
+                n_clusters: 6,
+                n_probe: 3,
+                rerank_storage,
+                ..Default::default()
+            };
+            let index = IvfIndex::create(lazy, "warmup_ivf", config.clone())?;
+            let mut writer = index.writer()?;
+            writer.build(corpus(DIM))?;
+            writer.finalize()?;
+            writer.write()?;
+            let eager_index = IvfIndex::open(eager, "warmup_ivf", config)?;
+            [index.searcher()?, eager_index.searcher()?]
+        }
+        _ => {
+            let config = HnswIndexConfig {
+                dimension: DIM,
+                rerank_storage,
+                ..Default::default()
+            };
+            let index = HnswIndex::create(lazy, "warmup_hnsw", config.clone())?;
+            let mut writer = index.writer()?;
+            writer.build(corpus(DIM))?;
+            writer.finalize()?;
+            writer.write()?;
+            let eager_index = HnswIndex::open(eager, "warmup_hnsw", config)?;
+            [index.searcher()?, eager_index.searcher()?]
+        }
+    };
+    Ok(searchers)
+}
+
+/// A searcher's warmup faults a `Lazy` segment's mapped sidecar in, and
+/// before its rows, so that the rows every hop reads are the most recently
+/// touched; an `Eager` segment has nothing mapped to touch (Issue #663).
+#[test]
+fn a_lazy_warmup_touches_the_sidecar_before_the_rows() -> Result<()> {
+    use crate::vector::index::storage::warmup_calls::{self, Touched};
+
+    for kind in ["flat", "ivf", "hnsw"] {
+        // Declared before the searchers, so the mapped files are dropped first.
+        let dir = TempDir::new()?;
+        let [mut lazy, mut eager] = lazy_and_eager_searchers(kind, &dir)?;
+
+        let before = warmup_calls::on_this_thread();
+        lazy.warmup()?;
+        assert_eq!(
+            warmup_calls::since(before),
+            [Touched::Sidecar, Touched::Rows],
+            "{kind}: Lazy warms the sidecar, then the rows"
+        );
+
+        let before = warmup_calls::on_this_thread();
+        eager.warmup()?;
+        assert_eq!(
+            warmup_calls::since(before),
+            Vec::<Touched>::new(),
+            "{kind}: Eager has nothing mapped"
+        );
     }
     Ok(())
 }

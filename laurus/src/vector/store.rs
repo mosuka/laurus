@@ -995,11 +995,11 @@ impl VectorStore {
     /// (file → memory for `InMemory`, the offset table for `Mmap`) — and then
     /// invokes the searcher's
     /// [`warmup`](crate::vector::search::searcher::VectorIndexSearcher::warmup),
-    /// which pre-faults the vector rows read in place from every segment's
-    /// mapped file into the OS page cache where applicable (`Scalar8Bit` and
-    /// `Float16` rows of HNSW, Flat and IVF fields in `Mmap` mode). This
-    /// moves the searcher-construction and page-fault latency off the first
-    /// query.
+    /// which pre-faults the vector data read in place from every segment's
+    /// mapped files into the OS page cache where applicable (the `Scalar8Bit`
+    /// and `Float16` rows and the f32 rerank sidecar of HNSW, Flat and IVF
+    /// fields in `Mmap` mode). This moves the searcher-construction and
+    /// page-fault latency off the first query.
     ///
     /// Safe to call multiple times and from any index type (a no-op
     /// `warmup` for searchers that do not override it). Typically called once
