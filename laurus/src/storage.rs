@@ -55,6 +55,7 @@ pub mod column;
 pub mod durable;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod file;
+pub(crate) mod in_place;
 pub mod manifest;
 pub mod memory;
 pub(crate) mod platform;
@@ -675,7 +676,10 @@ pub trait StorageInput: Read + Seek + Send + Sync + std::fmt::Debug {
     /// Used by the lexical posting-list decoder (Issue #504) to skip
     /// the `read_exact` copy that mmap-backed readers would otherwise
     /// perform — the zero-copy slice goes straight into the bitpacking
-    /// decode.
+    /// decode. Under `Lazy` loading, a segment's term dictionary keeps the
+    /// input whose slice covers its whole `.dict`, and reads the file in
+    /// place for as long as it lives (Issue #550), so the slice must stay
+    /// the same while the input lives and nothing reads or seeks it.
     fn as_slice(&self) -> Option<&[u8]> {
         None
     }

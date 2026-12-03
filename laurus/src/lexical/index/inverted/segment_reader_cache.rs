@@ -18,12 +18,15 @@
 //! A reader built earlier keeps the segment readers it was built with, so it
 //! still sees exactly its own snapshot.
 //!
-//! A segment reader opens its files only when it first needs a part, and
-//! holds no handle between reads, so that a merge can delete the files of a
-//! segment it replaced, on Windows too. The files of a replaced segment
-//! therefore stay until no reader can read them any more (Issue #1680): each
-//! segment the cache opens gets a [`SegmentLease`], shared by every core of
-//! that segment, and [`SegmentReaderCache::retire`] marks the lease retired.
+//! A segment reader opens its files only when it first needs a part, so a
+//! reader built before a merge may read the files of a segment the merge
+//! replaced. Its term dictionary also keeps `.dict` mapped for as long as it
+//! lives, when `FileStorage` maps the file (Issue #550). The files of a
+//! replaced segment therefore stay until no reader and no term dictionary
+//! can read them any more (Issue #1680): each segment the cache opens gets a
+//! [`SegmentLease`], shared by every core of that segment and by every term
+//! dictionary such a core reads in place, and
+//! [`SegmentReaderCache::retire`] marks the lease retired.
 //!
 //! Dropping the last reader of a retired segment deletes nothing (Issue
 //! #1848): its lease only records the segment as released, and the index's
@@ -90,10 +93,12 @@ pub(crate) fn delete_files_of_segments(
 /// The claim the readers of one segment hold on its files (Issue #1680).
 ///
 /// Every [`SegmentCore`](super::reader::SegmentCore) the cache opens for a
-/// segment holds the segment's lease. Once a merge or a field rewrite has
-/// replaced the segment, [`SegmentReaderCache::retire`] marks the lease
-/// retired, and dropping the last core holding it records the segment as
-/// released, for the writer's side to delete its files (Issue #1848).
+/// segment holds the segment's lease, and so does every term dictionary such
+/// a core reads in place from its `.dict` (Issue #550). Once a merge or a
+/// field rewrite has replaced the segment, [`SegmentReaderCache::retire`]
+/// marks the lease retired, and dropping the last core or dictionary holding
+/// it records the segment as released, for the writer's side to delete its
+/// files (Issue #1848).
 #[derive(Debug)]
 pub(crate) struct SegmentLease {
     segment_id: String,

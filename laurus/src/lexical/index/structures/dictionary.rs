@@ -13,9 +13,11 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use bytes::Bytes;
 use fst::Map as FstMap;
 
 use crate::error::{LaurusError, Result};
+use crate::storage::in_place::{BytesInput, Content, content_in_place};
 use crate::storage::structured::{StructReader, StructWriter};
 use crate::storage::{StorageInput, StorageOutput};
 use crate::util::alloc_bounds::checked_capacity_u64;
@@ -198,9 +200,16 @@ impl TermInfo {
 /// the BlockSection.
 ///
 /// 1. **The disk format** (`fst` + `block_section`): the FST and the
-///    128-term BlockSection written to `.dict`, kept in memory so that
+///    128-term BlockSection written to `.dict`, kept so that
 ///    [`Self::write_to_storage`] can write it again unchanged, and the
-///    BlockSection read by lookups and walks.
+///    BlockSection read by lookups and walks. A segment's reader reads them
+///    in place when its storage maps `.dict` (`Lazy` loading, as
+///    `FileStorage` with mmap does), loose or a part of a compound
+///    container. The dictionary then holds the mapped input, and the
+///    segment's lease, which keeps a replaced segment's files until the
+///    dictionary is dropped (Issue #550). Otherwise, and for a dictionary
+///    read through [`Self::read_from_storage`] or built, they are a heap
+///    buffer.
 /// 2. **The block index** described above.
 ///
 /// Loading checks every block and every entry once, in a pass that keeps
@@ -209,17 +218,18 @@ impl TermInfo {
 /// therefore never meet a malformed block or entry.
 #[derive(Clone, Debug)]
 pub struct BlockTermDictionary {
-    // ----- Disk-format scratch -----
+    // ----- Disk format -----
     /// FST: each block's last term bytes → block start offset within
     /// `block_section`.
-    fst: Arc<FstMap<Vec<u8>>>,
-    /// Concatenated block bytes (one entry per block). Shared via
-    /// `Arc` so that cloning a `BlockTermDictionary` does not copy
-    /// the term data.
-    block_section: Arc<[u8]>,
+    fst: Arc<FstMap<Bytes>>,
+    /// Concatenated block bytes (one entry per block): a part of the
+    /// `.dict` read in place, or a heap buffer (Issue #550; see the type's
+    /// documentation). Cloning it shares the bytes, so cloning a
+    /// `BlockTermDictionary` does not copy the term data.
+    block_section: Bytes,
 
     /// Which block may hold a term, built from `block_section` (Issue
-    /// #550). Shared via `Arc`, as `block_section` is.
+    /// #550). Shared via `Arc`.
     block_index: Arc<block_index::BlockIndex>,
 
     /// Total number of terms across all blocks.
@@ -304,7 +314,7 @@ impl BlockTermDictionary {
     /// dictionary's blocks never are (see the type's documentation).
     pub(crate) fn seek(&self, target: &str) -> Result<TermCursor> {
         TermCursor::seek(
-            Arc::clone(&self.block_section),
+            self.block_section.clone(),
             Arc::clone(&self.block_index),
             self.total_term_count,
             target.as_bytes(),
@@ -398,12 +408,14 @@ impl BlockTermDictionary {
     /// included), the term count, and that the FST maps each block's last
     /// key to the block's start. Lookups and walks then read the bytes
     /// without failing.
+    ///
+    /// The FST and the BlockSection are copied into the heap.
     pub fn read_from_storage<R: StorageInput>(reader: &mut StructReader<R>) -> Result<Self> {
-        Self::read_from_storage_inner(reader, None)
+        Self::read_from_storage_inner(reader, None, None)
     }
 
     /// Read the dictionary of a segment that holds `max_docs` documents
-    /// (Issue #1235).
+    /// (Issue #1235), copying the FST and the BlockSection into the heap.
     ///
     /// On top of [`Self::read_from_storage`]'s checks, a term is rejected
     /// as corruption when:
@@ -425,15 +437,57 @@ impl BlockTermDictionary {
         reader: &mut StructReader<R>,
         max_docs: u64,
     ) -> Result<Self> {
-        Self::read_from_storage_inner(reader, Some(max_docs))
+        Self::read_from_storage_inner(reader, Some(max_docs), None)
     }
 
-    /// The body of [`Self::read_from_storage`] and
-    /// [`Self::read_from_storage_for_segment`]; `max_docs` is the
-    /// segment's document count when the dictionary belongs to one.
+    /// Read the dictionary of a segment that holds `max_docs` documents from
+    /// `input`, its mapped `.dict`, in place (Issue #550), with the checks of
+    /// [`Self::read_from_storage_for_segment`].
+    ///
+    /// When `input` lends the whole file as one slice (a file `FileStorage`
+    /// maps, loose or a part of a compound container over one), the
+    /// dictionary reads the FST and the BlockSection where they lie: it holds
+    /// `input` instead of a copy, and holds `keep` for as long as any of its
+    /// bytes can be read, through the dictionary or a cursor. `keep` is the
+    /// segment's lease, which keeps the segment's files until then.
+    /// Otherwise the bytes are copied and `keep` is dropped. The checks and
+    /// the errors are the same either way.
+    pub(crate) fn read_from_input_for_segment<K: Send + 'static>(
+        input: Box<dyn StorageInput>,
+        max_docs: u64,
+        keep: K,
+    ) -> Result<Self> {
+        Self::read_from_input(input, Some(max_docs), keep)
+    }
+
+    /// Read a dictionary from `input`, in place when it lends the whole
+    /// file, holding `keep` then (see [`Self::read_from_input_for_segment`]);
+    /// `max_docs` as in [`Self::read_from_storage_inner`].
+    fn read_from_input<K: Send + 'static>(
+        input: Box<dyn StorageInput>,
+        max_docs: Option<u64>,
+        keep: K,
+    ) -> Result<Self> {
+        match content_in_place(input, keep)? {
+            Content::InPlace(file) => {
+                let mut reader = StructReader::new(BytesInput::new(file.clone()))?;
+                Self::read_from_storage_inner(&mut reader, max_docs, Some(&file))
+            }
+            Content::Input(input) => {
+                Self::read_from_storage_inner(&mut StructReader::new(input)?, max_docs, None)
+            }
+        }
+    }
+
+    /// The body of [`Self::read_from_storage`],
+    /// [`Self::read_from_storage_for_segment`] and
+    /// [`Self::read_from_input_for_segment`]; `max_docs` is the segment's
+    /// document count when the dictionary belongs to one, and `file` the
+    /// whole file `reader` reads, when the dictionary reads it in place.
     fn read_from_storage_inner<R: StorageInput>(
         reader: &mut StructReader<R>,
         max_docs: Option<u64>,
+        file: Option<&Bytes>,
     ) -> Result<Self> {
         let magic = reader.read_u32()?;
         match magic {
@@ -458,10 +512,10 @@ impl BlockTermDictionary {
         }
 
         let fst_bytes_len = reader.read_u32()? as usize;
-        let fst_bytes = reader.read_raw(fst_bytes_len)?;
+        let fst_bytes = read_part(reader, file, fst_bytes_len)?;
 
         let block_section_len = reader.read_u32()? as usize;
-        let block_section_vec = reader.read_raw(block_section_len)?;
+        let block_section = read_part(reader, file, block_section_len)?;
 
         let total_term_count = reader.read_u64()?;
         let block_count = reader.read_u32()?;
@@ -477,7 +531,6 @@ impl BlockTermDictionary {
             LaurusError::index(format!("FST parse error: {e} — segment is corrupted"))
         })?;
 
-        let block_section: Arc<[u8]> = Arc::from(block_section_vec.into_boxed_slice());
         // Every term costs at least its 4-byte block-max offset, so the
         // count cannot exceed a quarter of the BlockSection (Issue #1220).
         let expected_terms = checked_capacity_u64(
@@ -638,11 +691,11 @@ impl TermDictionaryBuilder {
             let bytes = fst_builder
                 .into_inner()
                 .map_err(|e| LaurusError::index(format!("FST finish error: {e}")))?;
-            let fst = FstMap::new(bytes)
+            let fst = FstMap::new(Bytes::from(bytes))
                 .map_err(|e| LaurusError::index(format!("FST construct error: {e}")))?;
             return Ok(BlockTermDictionary {
                 fst: Arc::new(fst),
-                block_section: Arc::from(Vec::<u8>::new().into_boxed_slice()),
+                block_section: Bytes::new(),
                 block_index: Arc::new(block_index::BlockIndex::default()),
                 total_term_count: 0,
                 block_count: 0,
@@ -720,12 +773,12 @@ impl TermDictionaryBuilder {
         let fst_bytes = fst_builder
             .into_inner()
             .map_err(|e| LaurusError::index(format!("FST finish error: {e}")))?;
-        let fst = FstMap::new(fst_bytes)
+        let fst = FstMap::new(Bytes::from(fst_bytes))
             .map_err(|e| LaurusError::index(format!("FST construct error: {e}")))?;
 
         Ok(BlockTermDictionary {
             fst: Arc::new(fst),
-            block_section: Arc::from(block_section.into_boxed_slice()),
+            block_section: Bytes::from(block_section),
             block_index: Arc::new(index),
             total_term_count,
             block_count,
@@ -748,6 +801,36 @@ impl TermDictionaryBuilder {
 impl Default for TermDictionaryBuilder {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// The next `len` bytes `reader` reads, which its checksum covers either
+/// way: a part of `file`, the whole file `reader` reads, when the
+/// dictionary reads it in place (Issue #550), or a copy.
+///
+/// # Errors
+///
+/// Returns an error if fewer than `len` bytes are left, as
+/// [`StructReader::read_raw`] does.
+fn read_part<R: StorageInput>(
+    reader: &mut StructReader<R>,
+    file: Option<&Bytes>,
+    len: usize,
+) -> Result<Bytes> {
+    let Some(file) = file else {
+        return reader.read_raw(len).map(Bytes::from);
+    };
+    let start = usize::try_from(reader.position())
+        .map_err(|_| LaurusError::index("term dictionary: offset exceeds usize::MAX"))?;
+    // Hashes the bytes where they lie and moves past them.
+    reader.read_raw_with(len, |_| ())?;
+    match start.checked_add(len) {
+        Some(end) if end <= file.len() => Ok(file.slice(start..end)),
+        _ => Err(LaurusError::index(format!(
+            "term dictionary: {len} bytes at offset {start} lie past the end of its \
+             {}-byte file",
+            file.len()
+        ))),
     }
 }
 
@@ -820,7 +903,7 @@ struct FstCheck<'f> {
 
 impl<'f> FstCheck<'f> {
     /// A check of `fst` against a BlockSection of `block_count` blocks.
-    fn new(fst: &'f FstMap<Vec<u8>>, block_count: u32) -> Self {
+    fn new(fst: &'f FstMap<Bytes>, block_count: u32) -> Self {
         Self {
             stream: fst.stream(),
             block_count,
@@ -1087,9 +1170,7 @@ mod tests {
             dict.write_to_storage(&mut writer).unwrap();
             writer.close().unwrap();
         }
-        let input = storage.open_input(path).unwrap();
-        let mut reader = StructReader::new(input).unwrap();
-        let loaded = BlockTermDictionary::read_from_storage(&mut reader).unwrap();
+        let loaded = load_both(storage.as_ref(), path, None).unwrap();
 
         assert_eq!(loaded.posting_format_version(), 3);
         assert!(loaded.get("alpha").is_some());
@@ -1124,9 +1205,7 @@ mod tests {
         let patched = "dict_v2_patched.bin";
         stamp_version(&storage, path, patched, 2);
 
-        let input = storage.open_input(patched).unwrap();
-        let mut reader = StructReader::new(input).unwrap();
-        let loaded = BlockTermDictionary::read_from_storage(&mut reader).unwrap();
+        let loaded = load_both(storage.as_ref(), patched, None).unwrap();
 
         assert_eq!(
             loaded.posting_format_version(),
@@ -1147,9 +1226,7 @@ mod tests {
             loaded.write_to_storage(&mut writer).unwrap();
             writer.close().unwrap();
         }
-        let input = storage.open_input(rewritten).unwrap();
-        let mut reader = StructReader::new(input).unwrap();
-        let again = BlockTermDictionary::read_from_storage(&mut reader).unwrap();
+        let again = load_both(storage.as_ref(), rewritten, None).unwrap();
         assert_eq!(
             again.posting_format_version(),
             2,
@@ -1177,9 +1254,7 @@ mod tests {
         let patched = "dict_v99.bin";
         stamp_version(&storage, path, patched, 99);
 
-        let input = storage.open_input(patched).unwrap();
-        let mut reader = StructReader::new(input).unwrap();
-        let err = BlockTermDictionary::read_from_storage(&mut reader).unwrap_err();
+        let err = load_both(storage.as_ref(), patched, None).unwrap_err();
         assert!(
             err.to_string()
                 .contains("Unsupported BlockTermDictionary version"),
@@ -1503,8 +1578,7 @@ mod tests {
         output.write_all(&bytes).unwrap();
         output.close().unwrap();
 
-        let input = storage.open_input("patched.bin").unwrap();
-        BlockTermDictionary::read_from_storage(&mut StructReader::new(input).unwrap())
+        load_both(storage.as_ref(), "patched.bin", None)
     }
 
     /// Loads dictionary `bytes` as they are, footer untouched.
@@ -1515,9 +1589,55 @@ mod tests {
         let mut output = storage.create_output("raw.bin").unwrap();
         output.write_all(bytes).unwrap();
         output.close().unwrap();
-        BlockTermDictionary::read_from_storage(&mut StructReader::new(
-            storage.open_input("raw.bin").unwrap(),
-        )?)
+        load_both(storage.as_ref(), "raw.bin", None)
+    }
+
+    /// Loads the dictionary file `name` both ways a dictionary reads one: a
+    /// copy of its bytes, and the bytes in place (Issue #550). Checks that
+    /// the two read the same dictionary, or fail with the same error, and
+    /// returns the one read in place. `max_docs` as in
+    /// [`BlockTermDictionary::read_from_storage_inner`].
+    fn load_both(
+        storage: &dyn Storage,
+        name: &str,
+        max_docs: Option<u64>,
+    ) -> Result<BlockTermDictionary> {
+        use crate::storage::in_place::{Content, content_in_place};
+
+        assert!(
+            matches!(
+                content_in_place(storage.open_input(name).unwrap(), ()).unwrap(),
+                Content::InPlace(_)
+            ),
+            "an in-memory file is read in place"
+        );
+        let copied = BlockTermDictionary::read_from_storage_inner(
+            &mut StructReader::new(storage.open_input(name).unwrap()).unwrap(),
+            max_docs,
+            None,
+        );
+        let in_place =
+            BlockTermDictionary::read_from_input(storage.open_input(name).unwrap(), max_docs, ());
+        match (&copied, &in_place) {
+            (Ok(copied), Ok(in_place)) => {
+                assert_eq!(copied.len(), in_place.len());
+                assert_eq!(
+                    copied.posting_format_version(),
+                    in_place.posting_format_version()
+                );
+                assert!(
+                    copied.iter().eq(in_place.iter()),
+                    "the two reads walk different entries"
+                );
+            }
+            (Err(copied), Err(in_place)) => assert_eq!(copied.to_string(), in_place.to_string()),
+            _ => panic!(
+                "one read failed and the other did not: copied {:?}, in place {:?}",
+                copied.as_ref().err(),
+                in_place.as_ref().err()
+            ),
+        }
+        in_place
     }
 
     /// A flipped byte inside the BlockSection fails the checksum before the
@@ -2214,14 +2334,7 @@ mod tests {
     ) -> Result<BlockTermDictionary> {
         let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
         dictionary_bytes(&storage, "dict.bin", terms);
-        let input = storage.open_input("dict.bin").unwrap();
-        let mut reader = StructReader::new(input).unwrap();
-        match max_docs {
-            Some(max_docs) => {
-                BlockTermDictionary::read_from_storage_for_segment(&mut reader, max_docs)
-            }
-            None => BlockTermDictionary::read_from_storage(&mut reader),
-        }
+        load_both(storage.as_ref(), "dict.bin", max_docs)
     }
 
     /// A segment's term occurs in no more documents than the segment
@@ -2301,11 +2414,7 @@ mod tests {
         }
 
         // Read
-        let loaded_dict = {
-            let input = storage.open_input("test_block_dict.bin").unwrap();
-            let mut reader = StructReader::new(input).unwrap();
-            BlockTermDictionary::read_from_storage(&mut reader).unwrap()
-        };
+        let loaded_dict = load_both(storage.as_ref(), "test_block_dict.bin", None).unwrap();
 
         assert_eq!(loaded_dict.len(), original_dict.len());
         assert_eq!(loaded_dict.block_count(), original_dict.block_count());
@@ -2341,9 +2450,7 @@ mod tests {
             writer.close().unwrap();
         }
 
-        let input = storage.open_input("legacy_stdc.bin").unwrap();
-        let mut reader = StructReader::new(input).unwrap();
-        let err = BlockTermDictionary::read_from_storage(&mut reader);
+        let err = load_both(storage.as_ref(), "legacy_stdc.bin", None);
         assert!(err.is_err());
         let msg = format!("{}", err.unwrap_err());
         assert!(
@@ -2364,9 +2471,7 @@ mod tests {
             writer.close().unwrap();
         }
 
-        let input = storage.open_input("legacy_htdc.bin").unwrap();
-        let mut reader = StructReader::new(input).unwrap();
-        let err = BlockTermDictionary::read_from_storage(&mut reader);
+        let err = load_both(storage.as_ref(), "legacy_htdc.bin", None);
         assert!(err.is_err());
         let msg = format!("{}", err.unwrap_err());
         assert!(
@@ -2385,9 +2490,7 @@ mod tests {
             writer.write_u32(0).unwrap();
             writer.close().unwrap();
         }
-        let input = storage.open_input("garbage.bin").unwrap();
-        let mut reader = StructReader::new(input).unwrap();
-        let err = BlockTermDictionary::read_from_storage(&mut reader);
+        let err = load_both(storage.as_ref(), "garbage.bin", None);
         let msg = format!("{}", err.unwrap_err());
         assert!(msg.contains("Invalid term dictionary magic"));
     }
@@ -2402,9 +2505,7 @@ mod tests {
             original_dict.write_to_storage(&mut writer).unwrap();
             writer.close().unwrap();
         }
-        let input = storage.open_input("empty.bin").unwrap();
-        let mut reader = StructReader::new(input).unwrap();
-        let loaded = BlockTermDictionary::read_from_storage(&mut reader).unwrap();
+        let loaded = load_both(storage.as_ref(), "empty.bin", None).unwrap();
         assert!(loaded.is_empty());
         assert_eq!(loaded.block_count(), 0);
     }

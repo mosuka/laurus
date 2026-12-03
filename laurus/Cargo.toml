@@ -27,6 +27,9 @@ bit-vec = "0.10.1"
 bitpacking = "0.9.3"
 bytecheck = "0.8.3"
 byteorder = "1.5.0"
+# Shared bytes that own a mapped file, which a segment's term dictionary
+# reads in place (Issue #550).
+bytes = "1.11.1"
 chrono = { workspace = true }
 crc32fast = "1.5.0"
 csv = "1.4.0"

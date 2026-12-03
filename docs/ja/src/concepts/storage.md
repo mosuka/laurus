@@ -86,7 +86,10 @@ sync の後に中身が変わったディレクトリだけを sync します。
 ページングを管理し、レキシカルの posting デコーダ (Issue #504) は
 `StorageInput::as_slice` 経由の zero-copy パスを取り、PFOR
 ビットパック済みブロックを `bitpacking::decompress*` に直接渡します
-（`Read` 経由の `Vec<u8>` 確保とコピーを省略）。
+（`Read` 経由の `Vec<u8>` 確保とコピーを省略）。レキシカルの
+セグメントの Term Dictionary も、マップした `.dict` をヒープへコピー
+せずにその場で読みます
+（[#550](https://github.com/mosuka/laurus/issues/550)）。
 
 **デフォルトはすべてのプラットフォームで `true`:** Unix (Linux /
 macOS / *BSD) は Issue #504 以降、Windows は Issue #508 以降です。
@@ -106,7 +109,14 @@ Windows は、メモリマップされているファイルの truncate を許�
 マップされているファイルの削除と、別のファイルをその名前へリネーム
 することは成功し、reader は捨てられるまで古い内容を読み続けます。
 NTFS のような POSIX 風の削除を持たないファイルシステム（FAT、exFAT、
-ネットワーク共有など）は確かめていません。
+ネットワーク共有など）は確かめていません。レキシカルの Term Dictionary
+もセグメントの `.dict` をマップしたままにします
+（[#550](https://github.com/mosuka/laurus/issues/550)）。マージが
+置き換えたレキシカルのセグメントのファイルは、インデックスがその
+セグメントについて作った最後の reader と、そこから取り出した最後の
+Term Dictionary が捨てられるまで残ります。インデックスの外で単独に
+開いたレキシカルの reader は、ファイルをこのように押さえないので、
+ベクトルの reader と同じく、上に書いた削除の振る舞いに頼ります。
 
 ```rust
 use std::sync::Arc;
