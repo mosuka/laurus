@@ -21,7 +21,8 @@ use crate::lexical::index::inverted::reader::InvertedIndexReader;
 use crate::lexical::query::Query;
 use crate::lexical::query::boolean::{BooleanQuery, Occur};
 use crate::lexical::query::collector::{
-    Collector, CountCollector, FieldHit, FieldTopK, TopDocsCollector, TopFieldCollector,
+    Collector, CountCollector, FieldHit, FieldTopK, SharedFloor, TopDocsCollector,
+    TopFieldCollector,
 };
 use crate::lexical::query::parser::LexicalQueryParser;
 use crate::lexical::query::synonym::SynonymQuery;
@@ -701,6 +702,11 @@ impl InvertedIndexSearcher {
     /// which lets PR-F's BMW pivot loop fire on the segment's local
     /// `block_max` table. Results are merged into the caller's
     /// collector.
+    ///
+    /// The segments share a floor (Issue #1866): each skips what cannot
+    /// reach the largest k-th best score any of them has reached, and a
+    /// document that ties it is not skipped, so the merged top K is the
+    /// one the segments return without it.
     fn search_per_segment_fanout<C: Collector>(
         &self,
         query: Box<dyn Query>,
@@ -763,6 +769,12 @@ impl InvertedIndexSearcher {
         // collects as before.
         let total_hits_threshold = collector.total_hits_threshold();
         let shared_total = total_hits_threshold.map(|_| Arc::new(AtomicU64::new(0)));
+        // The segments share their floor (Issue #1866): each skips what
+        // cannot reach the largest k-th best score any of them has reached.
+        // It is sound because every segment's hits reach the merge below;
+        // a fanout that left a segment's hits out, such as partial results
+        // at a deadline, could not use it.
+        let shared_floor = Arc::new(SharedFloor::default());
         let segment_min_score = if total_hits_threshold.is_some() {
             collector.min_score()
         } else {
@@ -789,7 +801,8 @@ impl InvertedIndexSearcher {
                 let temp_searcher = InvertedIndexSearcher::from_arc(view_reader);
                 let mut temp_collector =
                     TopDocsCollector::with_min_score(per_segment_k, segment_min_score)
-                        .with_total_hits_threshold(total_hits_threshold);
+                        .with_total_hits_threshold(total_hits_threshold)
+                        .with_shared_floor(Arc::clone(&shared_floor));
                 if let Some(total) = &shared_total {
                     temp_collector = temp_collector.with_shared_total_hits(total.clone());
                 }
@@ -797,12 +810,14 @@ impl InvertedIndexSearcher {
                 // mid-flight too — segments run in parallel, so a single slow
                 // segment would otherwise leave the whole fanout unbounded
                 // (Issue #600).
-                let collected = temp_searcher.search_with_collector_deadline(
+                let mut collected = temp_searcher.search_with_collector_deadline(
                     query.clone_box(),
                     temp_collector,
                     false,
                     deadline,
                 )?;
+                // The segments searched after this one see all it counted.
+                collected.flush_shared_count();
                 Ok((collected.results(), collected.total_hits()))
             })
             .collect();
@@ -3325,6 +3340,175 @@ mod tests {
         let query = should_terms(&["alpha", "beta", "gamma"]);
         for k in [1usize, 3, 10] {
             assert_fanout_top_k_is_exact(&store, query.as_ref(), k, &format!("k {k}"));
+        }
+    }
+
+    // ---- A floor shared by the segments of the fanout, Issue #1866 -------
+
+    /// A store with one segment per batch of `(id, body)` documents,
+    /// committed in order, so that the segments' generations follow the
+    /// batches.
+    fn store_of_batches(batches: &[Vec<(u64, String)>]) -> crate::lexical::store::LexicalStore {
+        use crate::Document;
+        use crate::lexical::store::LexicalStore;
+        use crate::lexical::store::config::LexicalIndexConfig;
+
+        let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let store = LexicalStore::new(storage, LexicalIndexConfig::default()).unwrap();
+        for batch in batches {
+            for (id, body) in batch {
+                let doc = Document::builder().add_text("body", body.as_str()).build();
+                store.upsert_document(*id, doc).unwrap();
+            }
+            store.commit().unwrap();
+        }
+        store
+    }
+
+    /// Runs `f` in a rayon pool of one thread, where the fanout searches the
+    /// segments one after the other, in the order of their generations.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn on_one_thread<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap()
+            .install(f)
+    }
+
+    /// Issue #1866: a segment prunes with the k-th best score an earlier
+    /// segment has shared, before its own heap is full. The first segment
+    /// holds three documents of `alpha` four times; the second, 400 of
+    /// `alpha` once, which all score less. Searched on one thread, the second
+    /// segment collects none of them, through the term loop and through
+    /// block-max OR. The caller's collector counts it: without a total asked
+    /// for, the hits the segments forward (3); with a total up to 1, the
+    /// matches the segments counted (3), which the fanout reports unclipped.
+    /// Without the shared floor the second segment filled its heap before it
+    /// pruned, and both were 6.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_later_segment_prunes_with_the_floor_an_earlier_one_shared() {
+        use crate::Document;
+        use crate::lexical::index::LexicalIndex;
+        use crate::lexical::index::config::InvertedIndexConfig;
+        use crate::lexical::index::inverted::InvertedIndex;
+
+        let storage: Arc<dyn crate::storage::Storage> =
+            Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let index = InvertedIndex::create(storage, InvertedIndexConfig::default()).unwrap();
+        let mut writer = index.writer().unwrap();
+        let add = |writer: &mut Box<dyn crate::lexical::writer::LexicalIndexWriter>, body: &str| {
+            let doc = Document::builder().add_text("body", body).build();
+            writer.add_document(doc).unwrap();
+        };
+        for _ in 0..3 {
+            add(&mut writer, "alpha alpha alpha alpha omega");
+        }
+        writer.commit().unwrap();
+        let weak = format!("alpha omega {}", "filler ".repeat(40));
+        for _ in 0..400 {
+            add(&mut writer, &weak);
+        }
+        writer.commit().unwrap();
+        drop(writer);
+        let reader = index.reader().unwrap();
+        let segments = reader
+            .as_any()
+            .downcast_ref::<InvertedIndexReader>()
+            .unwrap()
+            .segment_count();
+        assert_eq!(segments, 2, "the search fans out over two segments");
+        let searcher = InvertedIndexSearcher::from_arc(reader);
+
+        let queries: [(&str, Box<dyn Query>); 2] = [
+            ("term", Box::new(TermQuery::new("body", "alpha"))),
+            ("should", should_terms(&["alpha", "omega"])),
+        ];
+        for (label, query) in queries {
+            for threshold in [None, Some(1)] {
+                let label = format!("{label}, threshold {threshold:?}");
+                let collected = on_one_thread(|| {
+                    searcher.search_with_collector(
+                        query.clone_box(),
+                        TopDocsCollector::new(3).with_total_hits_threshold(threshold),
+                    )
+                })
+                .unwrap();
+                let mut ids: Vec<u64> = collected.results().iter().map(|hit| hit.doc_id).collect();
+                ids.sort_unstable();
+                assert_eq!(ids, [0, 1, 2], "{label}: the first segment's documents");
+                assert_eq!(
+                    collected.total_hits(),
+                    3,
+                    "{label}: the second segment collected nothing"
+                );
+            }
+        }
+    }
+
+    /// Issue #1866: a document that ties the k-th best score another segment
+    /// shared still ranks first by a lower id, so it is not pruned. The first
+    /// segment holds ids 10 to 14, the second ids 0 to 4, all of the same
+    /// text, and a constant-score query scores them alike, with bounds equal
+    /// to the score: searched on one thread, the top k are exactly ids `0..k`.
+    /// A floor at the shared score itself made the second segment skip them,
+    /// and returned ids from 10.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_tie_in_a_later_segment_with_a_lower_id_still_ranks_first() {
+        use crate::lexical::query::constant_score::ConstantScoreQuery;
+
+        let batch = |ids: std::ops::Range<u64>| {
+            ids.map(|id| (id, "beta gamma".to_string()))
+                .collect::<Vec<_>>()
+        };
+        let store = store_of_batches(&[batch(10..15), batch(0..5)]);
+        assert_eq!(
+            store.stats().unwrap().segment_count,
+            2,
+            "the search fans out over two segments"
+        );
+        let query: Box<dyn Query> = Box::new(
+            ConstantScoreQuery::new(Box::new(TermQuery::new("body", "beta"))).with_boost(2.0),
+        );
+        for k in [1usize, 3] {
+            let results = on_one_thread(|| {
+                store.search(LexicalSearchRequest::new(query.clone_box()).limit(k))
+            })
+            .unwrap();
+            let ids: Vec<u64> = results.hits.iter().map(|hit| hit.doc_id).collect();
+            let expected: Vec<u64> = (0..k as u64).collect();
+            assert_eq!(ids, expected, "k {k}");
+        }
+    }
+
+    /// Issue #1866: with the shared floor, the fanout's top k is still exact,
+    /// with the segments searched one after the other and in parallel.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_fanout_top_k_stays_exact_with_a_shared_floor() {
+        let interleaved = build_interleaved_store(4);
+        let should = should_terms(&["alpha", "beta", "gamma"]);
+        let alpha: Box<dyn Query> = Box::new(TermQuery::new("body", "alpha"));
+        let ties = store_of_batches(&[
+            (10..15).map(|id| (id, "beta gamma".to_string())).collect(),
+            (0..5).map(|id| (id, "beta gamma".to_string())).collect(),
+        ]);
+        let beta: Box<dyn Query> = Box::new(TermQuery::new("body", "beta"));
+        let cases: [(&str, &crate::lexical::store::LexicalStore, &dyn Query); 3] = [
+            ("interleaved should", &interleaved, should.as_ref()),
+            ("interleaved term", &interleaved, alpha.as_ref()),
+            ("ties", &ties, beta.as_ref()),
+        ];
+        for (label, store, query) in cases {
+            for k in [1usize, 3, 10] {
+                let label = format!("{label}, k {k}");
+                on_one_thread(|| {
+                    assert_fanout_top_k_is_exact(store, query, k, &format!("{label}, one thread"))
+                });
+                assert_fanout_top_k_is_exact(store, query, k, &label);
+            }
         }
     }
 

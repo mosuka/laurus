@@ -251,6 +251,18 @@ fn several_segments_count_exactly_up_to_the_threshold_together() {
     check_all(3);
 }
 
+/// Issue #1866: with the segments searched one after the other, a later
+/// segment starts with the floor and the count the earlier ones shared, and
+/// the total is still exact up to the threshold.
+#[test]
+fn several_segments_count_exactly_up_to_the_threshold_on_one_thread() {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap()
+        .install(|| check_all(3));
+}
+
 #[test]
 fn an_empty_query_counts_zero_exactly_when_asked() {
     let searcher = searcher(1);
