@@ -584,8 +584,8 @@ impl VectorIndexSearcher for SegmentFanoutSearcher {
     /// The per-segment searchers are not kept (`search` builds them per
     /// probe), so this builds them here. That is enough for the warming to
     /// last: the HNSW, Flat and IVF searchers' `warmup` pre-faults the
-    /// segment's mapped rows into the OS page cache (Issue #1485), which
-    /// outlives the searcher. Segments are warmed one after another — a
+    /// segment's mapped rows and rerank sidecar into the OS page cache
+    /// (Issues #1485 and #663), which outlives the searcher. Segments are warmed one after another — a
     /// one-time startup pass whose per-segment touch is sequential — and the
     /// first error is returned.
     fn warmup(&mut self) -> Result<()> {

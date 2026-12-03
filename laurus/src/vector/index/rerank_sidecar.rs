@@ -1212,6 +1212,28 @@ mod tests {
         );
     }
 
+    /// Warmup touches a mapped sidecar, up to the last byte of each row,
+    /// and not a copied one, which is already on the heap (Issue #663).
+    #[test]
+    fn warmup_touches_a_mapped_sidecar_only() {
+        use crate::vector::index::storage::warmup_calls::{self, Touched};
+
+        let bytes = sample_sidecar_bytes();
+        let [eager, lazy] = load_both(&bytes, 4, 2);
+        let eager = eager.unwrap().expect("a sidecar");
+        let lazy = lazy.unwrap().expect("a sidecar");
+        let before = warmup_calls::on_this_thread();
+        assert_eq!(eager.touch_mapped_rows(), None);
+        // Each 16-byte row is within a page: its first and last byte.
+        let rows = &bytes[HEADER_SIZE..HEADER_SIZE + 2 * 16];
+        let expected: u64 = rows
+            .chunks(16)
+            .map(|row| row[0] as u64 + row[15] as u64)
+            .sum();
+        assert_eq!(lazy.touch_mapped_rows(), Some(expected));
+        assert_eq!(warmup_calls::since(before), [Touched::Sidecar]);
+    }
+
     /// A `Lazy` segment checks its mapped sidecar as an `Eager` segment
     /// checks the copy, when it opens: each corruption fails both with the
     /// same error, and a legacy sidecar without a footer loads in both.

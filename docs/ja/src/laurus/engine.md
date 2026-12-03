@@ -215,11 +215,18 @@ engine.warmup()?;   // オプション: 初回クエリの latency を起動時�
 
 Vector searcher を先行構築・キャッシュし（reader をロード — `InMemory` は
 ファイル→メモリ、`Mmap` は参照表のみで、ベクトルの行はマップしたファイルからその場で読む）、
-HNSW・Flat・IVF フィールドの `Mmap` モードでは、全セグメントの、その場で読む行
-（既定の `Scalar8Bit` と `Float16`。HNSW の PQ の符号はメモリに読み込まれる）を
-OS page cache に pre-fault します。HNSW グラフと IVF の centroid は常に eager に
-ロードされるため、warming が必要なのは Vector の行のみです。`warmup()` は
-複数回呼んでも安全で、lexical のみのワークロードでは no-op です。
+HNSW・Flat・IVF フィールドの `Mmap` モードでは、全セグメントがその場で読む次のデータを
+OS page cache に pre-fault します。
+
+- 行（既定の `Scalar8Bit` と `Float16`。HNSW の PQ の符号はメモリに読み込まれる）
+- `rerank_storage` を持つフィールドの f32 の rerank sidecar
+
+sidecar は行より先に読みます。page cache に両方が収まらないとき、先に追い出されるのは
+最も長く使われていないページなので、それが行ではなく sidecar のページになるようにするためです。
+行はどのクエリも読みますが、sidecar は rerank の候補の分しか読みません。
+HNSW グラフと IVF の centroid は常に eager にロードされるため、warming が必要なのは
+Vector のデータのみです。`warmup()` は複数回呼んでも安全で、lexical のみのワークロードでは
+no-op です。
 
 ## SearchRequest
 

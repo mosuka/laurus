@@ -349,7 +349,9 @@ loading modes, and the loading mode decides where its rows live
   place from the mapped file, as the vector rows are, so the segment
   keeps only its lookup tables on the heap and the page cache decides
   which rows stay resident. A storage input that cannot expose the
-  whole file as one slice falls back to the copy.
+  whole file as one slice falls back to the copy. `engine.warmup()`
+  faults the mapped sidecar's pages in, before the segment's rows
+  (Issue #663; see [Warmup](../../laurus/engine.md#warmup)).
 
 A reader keeps the sidecar's file mapped while it lives, so it keeps
 reading it after a merge or a purge deletes the file.

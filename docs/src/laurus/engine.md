@@ -217,11 +217,19 @@ engine.warmup()?;   // optional: move first-query latency to startup
 It eagerly builds and caches the vector searcher — loading the reader (file →
 memory for `InMemory`; for `Mmap`, the lookup tables, while the vector rows are
 read in place from the mapped file) — and, for HNSW, Flat and IVF fields in
-`Mmap` mode, pre-faults the rows that are read in place (`Scalar8Bit`, the
-default, and `Float16`; the PQ codes of HNSW are loaded into memory) of every
-segment into the OS page cache. The HNSW graph and the IVF centroids are always
-loaded eagerly, so only the vector rows need warming. `warmup()` is safe to
-call multiple times and is a no-op for lexical-only workloads.
+`Mmap` mode, pre-faults what every segment reads in place into the OS page
+cache:
+
+- the rows (`Scalar8Bit`, the default, and `Float16`; the PQ codes of HNSW are
+  loaded into memory);
+- the f32 rerank sidecar of a field with `rerank_storage`.
+
+The sidecar is touched before the rows. When the page cache cannot hold both,
+the pages it reclaims first, the least recently used, are then the sidecar's,
+which a query reads only for its rerank candidates, rather than the rows,
+which every query reads. The HNSW graph and the IVF centroids are always loaded
+eagerly, so only the vector data needs warming. `warmup()` is safe to call
+multiple times and is a no-op for lexical-only workloads.
 
 ## SearchRequest
 

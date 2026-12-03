@@ -4327,10 +4327,10 @@ impl Engine {
     ///
     /// Delegates to [`VectorStore::warmup`](crate::vector::VectorStore::warmup):
     /// it eagerly builds the cached searcher (loading the reader) and pre-faults
-    /// the vector rows read in place from every segment's mapped file into the
-    /// OS page cache where applicable (`Scalar8Bit` and `Float16` rows of
-    /// HNSW, Flat and IVF fields in `Mmap` mode). Call once after building the
-    /// engine, before serving traffic.
+    /// the vector data read in place from every segment's mapped files into
+    /// the OS page cache where applicable (the `Scalar8Bit` and `Float16` rows
+    /// and the f32 rerank sidecar of HNSW, Flat and IVF fields in `Mmap`
+    /// mode). Call once after building the engine, before serving traffic.
     /// Safe to call multiple times; lexical search needs no warming.
     ///
     /// # Errors
@@ -12466,30 +12466,43 @@ mod tests {
         assert_eq!(scores.scored, 4);
     }
 
-    /// Issues #1483 and #1485: `warmup` pre-faults the mapped rows of every
-    /// segment of every HNSW, Flat and IVF field, and touches nothing when the
-    /// rows are on the heap. Each field's searcher fans out over its sealed
-    /// segments; the fan-out used to keep the trait's no-op `warmup` (#1483),
-    /// and so did the Flat and IVF searchers (#1485). Both kinds of rows read
-    /// in place from `Lazy` segments are covered for each index type
-    /// (`Scalar8Bit`, `Float16`); three commits seal three segments per
-    /// field, below the default `merge_factor` of 10.
+    /// Issues #1483, #1485 and #663: `warmup` pre-faults the mapped rows and
+    /// rerank sidecars of every segment of every HNSW, Flat and IVF field, and
+    /// touches nothing when they are on the heap. Each field's searcher fans
+    /// out over its sealed segments; the fan-out used to keep the trait's
+    /// no-op `warmup` (#1483), and so did the Flat and IVF searchers (#1485).
+    /// Both kinds of rows read in place from `Lazy` segments are covered for
+    /// each index type (`Scalar8Bit`, `Float16`), and so is the f32 rerank
+    /// sidecar (#663); three commits seal three segments per field, below the
+    /// default `merge_factor` of 10.
     #[tokio::test]
     async fn warmup_touches_the_mapped_rows_of_every_segment() {
         use crate::storage::file::FileStorageConfig;
         use crate::storage::{StorageConfig, StorageFactory};
         use crate::vector::core::field::{FlatOption, HnswOption, IvfOption};
         use crate::vector::core::quantization::QuantizationMethod::{Float16, Scalar8Bit};
+        use crate::vector::core::rerank::RerankStorageKind::F32;
         use crate::vector::index::storage::warmup_calls;
         use crate::vector::store::request::QueryVector;
 
         const SEGMENTS: usize = 3;
-        const FIELDS: [&str; 6] = [
-            "hnsw_sq8", "hnsw_f16", "flat_sq8", "flat_f16", "ivf_sq8", "ivf_f16",
+        const FIELDS: [&str; 9] = [
+            "hnsw_sq8",
+            "hnsw_f16",
+            "hnsw_rerank",
+            "flat_sq8",
+            "flat_f16",
+            "flat_rerank",
+            "ivf_sq8",
+            "ivf_f16",
+            "ivf_rerank",
         ];
-        // `Lazy` (mmap) segments read their rows in place, so every pool of
-        // every segment is touched; `Eager` segments copy them to the heap.
-        for (use_mmap, expected) in [(true, FIELDS.len() * SEGMENTS), (false, 0)] {
+        // The fields whose segments also have an f32 rerank sidecar.
+        const SIDECARS: usize = 3;
+        // `Lazy` (mmap) segments read their rows and sidecars in place, so
+        // every pool of every segment is touched; `Eager` segments copy them
+        // to the heap.
+        for (use_mmap, expected) in [(true, (FIELDS.len() + SIDECARS) * SEGMENTS), (false, 0)] {
             // Declared before the engine, so the mapped files are dropped first.
             let dir = tempfile::TempDir::new().unwrap();
             let mut file_config = FileStorageConfig::new(dir.path());
@@ -12498,10 +12511,22 @@ mod tests {
             let schema = Schema::builder()
                 .add_hnsw_field("hnsw_sq8", HnswOption::new(4).quantizer(Scalar8Bit))
                 .add_hnsw_field("hnsw_f16", HnswOption::new(4).quantizer(Float16))
+                .add_hnsw_field(
+                    "hnsw_rerank",
+                    HnswOption::new(4).quantizer(Scalar8Bit).rerank_storage(F32),
+                )
                 .add_flat_field("flat_sq8", FlatOption::new(4).quantizer(Scalar8Bit))
                 .add_flat_field("flat_f16", FlatOption::new(4).quantizer(Float16))
+                .add_flat_field(
+                    "flat_rerank",
+                    FlatOption::new(4).quantizer(Scalar8Bit).rerank_storage(F32),
+                )
                 .add_ivf_field("ivf_sq8", IvfOption::new(4).quantizer(Scalar8Bit))
                 .add_ivf_field("ivf_f16", IvfOption::new(4).quantizer(Float16))
+                .add_ivf_field(
+                    "ivf_rerank",
+                    IvfOption::new(4).quantizer(Scalar8Bit).rerank_storage(F32),
+                )
                 .build();
             let engine = Engine::new(storage, schema).await.unwrap();
             for segment in 0..SEGMENTS {
@@ -12526,8 +12551,8 @@ mod tests {
             assert_eq!(
                 warmup_calls::on_this_thread() - before,
                 expected,
-                "use_mmap = {use_mmap}: warmup must touch the mapped rows of \
-                 every segment of each field, and nothing on the heap"
+                "use_mmap = {use_mmap}: warmup must touch the mapped rows and \
+                 sidecars of every segment of each field, and nothing on the heap"
             );
 
             let request = self::search::SearchRequestBuilder::new()

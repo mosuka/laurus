@@ -444,23 +444,28 @@ impl VectorIndexSearcher for IvfSearcher {
         }
     }
 
-    /// Pre-fault the segment's mapped rows into the OS page cache
-    /// (Issue #1485), as `HnswSearcher::warmup` does.
+    /// Pre-fault the segment's mapped data into the OS page cache
+    /// (Issues #1485 and #663), as `HnswSearcher::warmup` does.
     ///
-    /// `Scalar8Bit` and `Float16` rows of a `Lazy` (mmap) segment are read
-    /// in place from the mapped file (Issues #1463 and #623), so without
-    /// warming the first query pays a page fault for every row page of the
-    /// probed clusters. Touching one byte per page of every row moves that
-    /// cost to startup. Heap pools (`Eager` loading) are already resident,
-    /// so this is a no-op for them. The centroids are always on the heap.
+    /// The `Scalar8Bit` and `Float16` rows and the f32 rerank sidecar of a
+    /// `Lazy` (mmap) segment are read in place from the mapped files (Issues
+    /// #1463, #623 and #1853), so without warming the first queries pay a
+    /// page fault for every page of the probed clusters they read. Touching
+    /// one byte per page of every row moves that cost to startup. Heap pools
+    /// (`Eager` loading) are already resident, so this is a no-op for them.
+    /// The centroids are always on the heap.
     fn warmup(&mut self) -> Result<()> {
         use super::reader::IvfIndexReader;
+        use crate::vector::index::storage::touch_mapped_segment;
 
         let Some(reader) = self.index_reader.as_any().downcast_ref::<IvfIndexReader>() else {
             return Ok(());
         };
         // Kept live so the page-touching loop is not optimised away.
-        std::hint::black_box(reader.vectors().touch_mapped_rows());
+        std::hint::black_box(touch_mapped_segment(
+            reader.vectors(),
+            reader.rerank_storage().map(Arc::as_ref),
+        ));
         Ok(())
     }
 }
