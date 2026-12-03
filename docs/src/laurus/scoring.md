@@ -74,7 +74,7 @@ df          = max(df_f)                        (for the IDF)
 
 Here `w_f` is the field's boost. It acts as a weight inside BM25F: `2.0` counts the field as if its text were indexed twice, rather than multiplying the field's score. Every boost must be finite and greater than `0.0`; any other value makes the search return `InvalidArgument`. Boosts below `1.0` are accepted, although Lucene and Elasticsearch reject them.
 
-As with `TermQuery`, the document frequency covers the whole index, while on a multi-segment index the average length is each segment's own.
+As with `TermQuery`, the document frequency covers the whole index, while on a multi-segment index the average length is each segment's own. A query holding a `Geo3dNearestQuery` is searched over the whole index, so it uses the whole index's average length.
 
 ```rust
 use laurus::lexical::query::advanced_query::{MultiFieldQuery, MultiFieldQueryType};

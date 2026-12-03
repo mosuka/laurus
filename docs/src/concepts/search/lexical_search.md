@@ -592,7 +592,10 @@ largest k-th best score any of them has reached: each segment skips the
 documents that cannot reach it
 ([#1866](https://github.com/mosuka/laurus/issues/1866)). A document that
 ties that score is not skipped, so the top-K is the one the search returns
-without sharing it.
+without sharing it. A query whose matches cannot be decided segment by
+segment, such as one holding a `Geo3dNearestQuery`, is searched over the
+whole index instead
+([#1869](https://github.com/mosuka/laurus/issues/1869)).
 
 When `timeout_ms` is set, the time budget is enforced **cooperatively during**
 the search: the scan loops (including each segment of a multi-segment fanout)

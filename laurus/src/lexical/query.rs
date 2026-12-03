@@ -274,8 +274,10 @@ pub trait Query: Send + Sync + Debug {
     /// queries is `true` only when every one of them is, `MustNot` clauses
     /// and filters included, so such a query overrides this to forward it.
     ///
-    /// The searcher's `count` counts a query for which this is `true`
-    /// segment by segment, in parallel, and any other on the whole reader.
+    /// The searcher's `count`, and its top-K and field-sorted searches over
+    /// two or more segments, run a query segment by segment only when this
+    /// is `true` for it (Issue #1869). They run any other on the whole
+    /// reader.
     fn matches_by_segment(&self) -> bool {
         true
     }

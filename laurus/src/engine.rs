@@ -8813,7 +8813,9 @@ mod tests {
 
     /// Regression test for #480: same as
     /// [`test_geo3d_distance_multi_segment_returns_hits`] but for
-    /// `geo3d_nearest`, which is the query path the demo exercises.
+    /// `geo3d_nearest`, which is the query path the demo exercises. Since
+    /// Issue #1869 this query runs on the whole reader, whose BKD tree joins
+    /// the segments' trees, instead of through the per-segment fanout.
     #[tokio::test]
     async fn test_geo3d_nearest_multi_segment_returns_hits() {
         use crate::data::DataValue;
@@ -8857,7 +8859,7 @@ mod tests {
             hits.len(),
             2,
             "geo3d_nearest must find both docs across two segments; \
-             got {} (bug: per-segment fanout returns no BKD tree)",
+             got {} (bug: the reader returns no BKD tree for them)",
             hits.len()
         );
     }

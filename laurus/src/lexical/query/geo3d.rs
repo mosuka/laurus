@@ -1986,8 +1986,8 @@ impl Query for Geo3dNearestQuery {
     }
 
     /// `false`: the `k` nearest are picked among the reader's documents, so
-    /// each segment of an index would pick its own `k` (Issue #1856; the
-    /// per-segment searches still do, Issue #1869).
+    /// each segment of an index would pick its own `k` (Issues #1856
+    /// and #1869).
     fn matches_by_segment(&self) -> bool {
         false
     }
