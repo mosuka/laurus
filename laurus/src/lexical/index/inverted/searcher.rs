@@ -16,7 +16,7 @@ use crate::analysis::analyzer::standard::StandardAnalyzer;
 use crate::error::{LaurusError, Result};
 use crate::lexical::index::inverted::bmw::{BlockMaxOrExecutor, is_bmw_eligible};
 use crate::lexical::index::inverted::parsed_query_cache::ParsedQueryCache;
-use crate::lexical::index::inverted::per_segment_view::PerSegmentReaderView;
+use crate::lexical::index::inverted::per_segment_view::{PerSegmentReaderView, SegmentViews};
 use crate::lexical::index::inverted::reader::InvertedIndexReader;
 use crate::lexical::query::Query;
 use crate::lexical::query::boolean::{BooleanQuery, Occur};
@@ -895,30 +895,7 @@ impl InvertedIndexSearcher {
             None => query,
         };
 
-        let global_doc_count = inverted_reader.doc_count();
-        let global_max_doc = inverted_reader.max_doc();
-        let global_term_info_fn = {
-            let reader_arc = self.reader.clone();
-            std::sync::Arc::new(
-                move |field: &str,
-                      term: &str|
-                      -> Result<Option<crate::lexical::reader::ReaderTermInfo>> {
-                    reader_arc.term_info(field, term)
-                },
-            )
-        };
-        let global_matching_doc_ids_fn = {
-            let reader_arc = self.reader.clone();
-            std::sync::Arc::new(
-                move |query: &dyn Query| -> Result<Option<Arc<roaring::RoaringTreemap>>> {
-                    match reader_arc.as_any().downcast_ref::<InvertedIndexReader>() {
-                        Some(inverted) => inverted.cached_matching_doc_ids(query),
-                        None => Ok(None),
-                    }
-                },
-            )
-        };
-
+        let views = SegmentViews::new(&self.reader);
         let segments = inverted_reader.segment_readers().to_vec();
 
         // Pruning needs an exact match count from the pruned segments to
@@ -960,14 +937,7 @@ impl InvertedIndexSearcher {
             std::sync::RwLock<crate::lexical::index::inverted::reader::SegmentReader>,
         >|
          -> Result<(Vec<FieldHit>, u64)> {
-            let view = PerSegmentReaderView::new(
-                seg_arc.clone(),
-                global_doc_count,
-                global_max_doc,
-                global_term_info_fn.clone(),
-                global_matching_doc_ids_fn.clone(),
-            );
-            let view_reader: Arc<dyn LexicalIndexReader> = Arc::new(view);
+            let view_reader: Arc<dyn LexicalIndexReader> = Arc::new(views.view(seg_arc));
             let temp_searcher = InvertedIndexSearcher::from_arc(view_reader);
             let temp_collector = TopFieldCollector::with_min_score(
                 limit,
@@ -1018,14 +988,7 @@ impl InvertedIndexSearcher {
                 {
                     // Cannot reach the top-K: count the matches so
                     // `total_hits` stays exact, and skip the rest.
-                    let view = PerSegmentReaderView::new(
-                        (*seg_arc).clone(),
-                        global_doc_count,
-                        global_max_doc,
-                        global_term_info_fn.clone(),
-                        global_matching_doc_ids_fn.clone(),
-                    );
-                    let count = count_matches_only(query.as_ref(), &view)?;
+                    let count = count_matches_only(query.as_ref(), &views.view(seg_arc))?;
                     return Ok((Vec::new(), count));
                 }
                 collect_segment(seg_arc)

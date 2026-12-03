@@ -48,7 +48,9 @@ use roaring::RoaringTreemap;
 use crate::error::Result;
 use crate::lexical::core::document::Document;
 use crate::lexical::index::inverted::core::automaton::Automaton;
-use crate::lexical::index::inverted::reader::{SegmentFieldLengths, SegmentReader};
+use crate::lexical::index::inverted::reader::{
+    InvertedIndexReader, SegmentFieldLengths, SegmentReader,
+};
 use crate::lexical::index::inverted::segment::Membership;
 use crate::lexical::index::structures::bkd_tree::BKDTree;
 use crate::lexical::query::Query;
@@ -72,6 +74,58 @@ type GlobalTermInfoFn = dyn Fn(&str, &str) -> Result<Option<ReaderTermInfo>> + S
 /// the query itself instead of draining the whole index.
 type GlobalMatchingDocIdsFn =
     dyn Fn(&dyn Query) -> Result<Option<Arc<RoaringTreemap>>> + Send + Sync;
+
+/// What the views of one reader's segments share: the whole reader's
+/// `doc_count` and `max_doc`, its term statistics for IDF (#476), and its
+/// cached filter sets (#764). [`Self::view`] makes the
+/// [`PerSegmentReaderView`] of one of the reader's segments.
+#[derive(Clone)]
+pub(crate) struct SegmentViews {
+    doc_count: u64,
+    max_doc: u64,
+    term_info: Arc<GlobalTermInfoFn>,
+    matching_doc_ids: Arc<GlobalMatchingDocIdsFn>,
+}
+
+impl SegmentViews {
+    /// What the views of `reader`'s segments share. `reader` is the
+    /// top-level reader: the views report its `doc_count` and `max_doc`,
+    /// look terms up in it, and read its filter cache when it is an
+    /// [`InvertedIndexReader`] (otherwise each view matches a filter
+    /// itself).
+    pub(crate) fn new(reader: &Arc<dyn LexicalIndexReader>) -> Self {
+        let term_reader = Arc::clone(reader);
+        let cache_reader = Arc::clone(reader);
+        SegmentViews {
+            doc_count: reader.doc_count(),
+            max_doc: reader.max_doc(),
+            term_info: Arc::new(
+                move |field: &str, term: &str| -> Result<Option<ReaderTermInfo>> {
+                    term_reader.term_info(field, term)
+                },
+            ),
+            matching_doc_ids: Arc::new(
+                move |query: &dyn Query| -> Result<Option<Arc<RoaringTreemap>>> {
+                    match cache_reader.as_any().downcast_ref::<InvertedIndexReader>() {
+                        Some(inverted) => inverted.cached_matching_doc_ids(query),
+                        None => Ok(None),
+                    }
+                },
+            ),
+        }
+    }
+
+    /// The view of `segment`, one of the reader's segments.
+    pub(crate) fn view(&self, segment: &Arc<RwLock<SegmentReader>>) -> PerSegmentReaderView {
+        PerSegmentReaderView::new(
+            Arc::clone(segment),
+            self.doc_count,
+            self.max_doc,
+            Arc::clone(&self.term_info),
+            Arc::clone(&self.matching_doc_ids),
+        )
+    }
+}
 
 /// Adapter that exposes a single [`SegmentReader`] as a
 /// [`LexicalIndexReader`] backed by per-segment posting / field data
