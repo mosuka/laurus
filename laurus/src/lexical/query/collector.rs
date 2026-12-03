@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::fmt::Debug;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering as AtomicOrdering};
 
 use crate::error::Result;
 use crate::lexical::query::SearchHit;
@@ -125,6 +125,52 @@ struct SharedCount {
     reached: AtomicBool,
 }
 
+/// The floor the segments of a per-segment fanout share (Issue #1866): just
+/// below the largest k-th best score any of them has reached, as Lucene's
+/// `MaxScoreAccumulator` keeps it for the slices of a search.
+///
+/// A segment's k-th best score is a lower bound of the index's k-th best,
+/// since that segment alone holds k documents at least as good, so every
+/// segment may skip what cannot reach it; and it only rises. A document that
+/// ties it can still rank first, by a lower document id, and the segments'
+/// ids interleave, so the floor is the next float below that score: the
+/// searchers, which skip what is at or below a floor, skip only what scores
+/// strictly less.
+#[derive(Debug, Default)]
+pub(crate) struct SharedFloor {
+    /// The floor's bits; `0`, the bits of `0.0`, until a segment raises it,
+    /// which [`Self::get`] reads as no floor. [`Self::raise`] never stores
+    /// `0.0` or less: the next float below `0.0` is negative, and the bits of
+    /// a negative float, with the sign bit set, would win every later
+    /// `fetch_max` and hold the floor there.
+    bits: AtomicU32,
+}
+
+impl SharedFloor {
+    /// Raise the floor to just below `kth`, a segment's k-th best score. A
+    /// score that is not a finite number above 0 raises nothing.
+    fn raise(&self, kth: f32) {
+        if kth.is_finite() && kth > 0.0 {
+            // Non-negative floats order as their bits do. The floor is read
+            // first, so that a segment below it writes nothing: the segments
+            // run on other threads, and every write takes the floor's cache
+            // line from the threads that read it.
+            let bits = kth.next_down().to_bits();
+            if bits > self.bits.load(AtomicOrdering::Relaxed) {
+                self.bits.fetch_max(bits, AtomicOrdering::Relaxed);
+            }
+        }
+    }
+
+    /// The floor, `NEG_INFINITY` while no segment has raised it.
+    fn get(&self) -> f32 {
+        match self.bits.load(AtomicOrdering::Relaxed) {
+            0 => f32::NEG_INFINITY,
+            bits => f32::from_bits(bits),
+        }
+    }
+}
+
 /// A collector that keeps the top N documents by score.
 #[derive(Debug)]
 pub struct TopDocsCollector {
@@ -147,7 +193,25 @@ pub struct TopDocsCollector {
     /// The count shared with the other segments of a per-segment fanout,
     /// which must reach the threshold before this segment prunes.
     shared: Option<SharedCount>,
+    /// The floor shared with the other segments of a per-segment fanout
+    /// (Issue #1866).
+    floor: Option<Arc<SharedFloor>>,
+    /// The k-th best score this collector last raised `floor` with.
+    published: f32,
+    /// The bits of `floor` as last read.
+    floor_seen: AtomicU32,
+    /// The asks that copy answers before `floor` is read again (see
+    /// [`FLOOR_READ_EVERY`]). These two are atomics only so that the
+    /// collector stays `Sync`; one thread uses them, with relaxed loads and
+    /// stores.
+    floor_left: AtomicU32,
 }
+
+/// How many times [`Collector::min_competitive`] answers with the shared
+/// floor it last read before reading it again (Issue #1866). The searchers
+/// ask once a document, and reading the floor on every one of them, while
+/// the other segments' threads write it, cost more CPU than the floor saved.
+const FLOOR_READ_EVERY: u32 = 32;
 
 /// A scored document for use in the heap.
 #[derive(Debug, Clone)]
@@ -574,7 +638,109 @@ impl TopDocsCollector {
             total_hits_threshold: None,
             prune_after: max_docs as u64,
             shared: None,
+            floor: None,
+            published: f32::NEG_INFINITY,
+            floor_seen: AtomicU32::new(f32::NEG_INFINITY.to_bits()),
+            floor_left: AtomicU32::new(0),
         }
+    }
+
+    /// Share `floor` with the other segments of a per-segment fanout (Issue
+    /// #1866): this collector raises it with its k-th best score once its
+    /// heap is full, and [`Collector::min_competitive`] never returns less
+    /// than it, once the total, if one is asked for, has been counted up to
+    /// its threshold.
+    ///
+    /// # Arguments
+    ///
+    /// * `floor` - The floor the segments share, starting with none.
+    pub(crate) fn with_shared_floor(mut self, floor: Arc<SharedFloor>) -> Self {
+        self.floor = Some(floor);
+        self
+    }
+
+    /// Add the matches counted since the last addition to the count shared
+    /// with the other segments (Issue #1472), so that the segments searched
+    /// after this one see all of them. The fanout calls it when the
+    /// segment's search ends: the count is otherwise added only every
+    /// [`SHARED_COUNT_EVERY`] matches.
+    pub(crate) fn flush_shared_count(&mut self) {
+        if let Some(shared) = &mut self.shared
+            && shared.pending > 0
+        {
+            shared
+                .total
+                .fetch_add(shared.pending, AtomicOrdering::Relaxed);
+            shared.pending = 0;
+        }
+    }
+
+    /// This collector's own floor, which is [`Collector::min_competitive`]
+    /// without a shared floor: `NEG_INFINITY` until the heap is full and the
+    /// total, if one is asked for, is counted up to its threshold; then the
+    /// heap's minimum, the k-th best score.
+    #[inline]
+    fn own_floor(&self) -> f32 {
+        // Every document counted is pushed while the heap has room, so
+        // without a threshold `total_hits < prune_after` is
+        // `hits.len() < max_docs`. With one, nothing is skipped until the
+        // first `threshold` matches are counted (Issue #1472).
+        if self.total_hits < self.prune_after {
+            return f32::NEG_INFINITY;
+        }
+        // In a per-segment fanout, the segments together count up to the
+        // threshold before any of them prunes.
+        if let Some(shared) = &self.shared
+            && !self.shared_count_reached(shared)
+        {
+            return f32::NEG_INFINITY;
+        }
+        self.hits.peek().map(|d| d.score).unwrap_or(self.min_score)
+    }
+
+    /// Whether `shared`, the count the segments of a per-segment fanout
+    /// share, has reached the threshold (Issue #1472), counted with what this
+    /// segment has not added yet. Once it has, the count is not read again.
+    #[inline]
+    fn shared_count_reached(&self, shared: &SharedCount) -> bool {
+        if shared.reached.load(AtomicOrdering::Relaxed) {
+            return true;
+        }
+        let counted = shared.total.load(AtomicOrdering::Relaxed) + shared.pending;
+        if counted < self.total_hits_threshold.unwrap_or(0) {
+            return false;
+        }
+        shared.reached.store(true, AtomicOrdering::Relaxed);
+        true
+    }
+
+    /// [`Collector::min_competitive`] with `floor`, the floor shared with
+    /// the other segments of a per-segment fanout (Issue #1866): the larger
+    /// of it and this collector's own floor. It applies before this
+    /// segment's heap is full, but not before the total, if one is asked
+    /// for, is counted up to its threshold (Issue #1472), by the segments
+    /// together or by this collector alone.
+    fn with_shared_floor_applied(&self, floor: &SharedFloor) -> f32 {
+        let counted = match &self.shared {
+            Some(shared) => self.shared_count_reached(shared),
+            None => self.total_hits_threshold.is_none() || self.total_hits >= self.prune_after,
+        };
+        if !counted {
+            return f32::NEG_INFINITY;
+        }
+        let left = self.floor_left.load(AtomicOrdering::Relaxed);
+        let seen = if left == 0 {
+            let seen = floor.get();
+            self.floor_seen
+                .store(seen.to_bits(), AtomicOrdering::Relaxed);
+            self.floor_left
+                .store(FLOOR_READ_EVERY - 1, AtomicOrdering::Relaxed);
+            seen
+        } else {
+            self.floor_left.store(left - 1, AtomicOrdering::Relaxed);
+            f32::from_bits(self.floor_seen.load(AtomicOrdering::Relaxed))
+        };
+        self.own_floor().max(seen)
     }
 
     /// Count this segment's matches into `total`, which the other segments
@@ -663,6 +829,17 @@ impl Collector for TopDocsCollector {
             }
         }
 
+        // Share the k-th best score with the other segments once the heap is
+        // full, each time it rises (Issue #1866).
+        if let Some(floor) = &self.floor
+            && self.hits.len() == self.max_docs
+            && let Some(kth) = self.hits.peek().map(|doc| doc.score)
+            && kth > self.published
+        {
+            floor.raise(kth);
+            self.published = kth;
+        }
+
         Ok(())
     }
 
@@ -700,6 +877,10 @@ impl Collector for TopDocsCollector {
         self.current_min_score()
     }
 
+    // Inlined into the searchers, which ask once a document: kept to a
+    // test and a call, so that a collector without a shared floor runs the
+    // code it ran before Issue #1866, inlined as it was.
+    #[inline]
     fn min_competitive(&self) -> f32 {
         // The MaxScore early-termination signal: once the heap is full
         // the heap-min equals the K-th best score, and any future doc
@@ -708,26 +889,10 @@ impl Collector for TopDocsCollector {
         // `NEG_INFINITY` so the searcher does not attempt to skip
         // anything before the heap fills; it then looks no bound up
         // either (Issue #1855).
-        //
-        // Every document counted is pushed while the heap has room, so
-        // without a threshold `total_hits < prune_after` is
-        // `hits.len() < max_docs`. With one, nothing is skipped until the
-        // first `threshold` matches are counted (Issue #1472).
-        if self.total_hits < self.prune_after {
-            return f32::NEG_INFINITY;
+        match &self.floor {
+            None => self.own_floor(),
+            Some(floor) => self.with_shared_floor_applied(floor),
         }
-        // In a per-segment fanout, the segments together count up to the
-        // threshold before any of them prunes.
-        if let Some(shared) = &self.shared
-            && !shared.reached.load(AtomicOrdering::Relaxed)
-        {
-            let counted = shared.total.load(AtomicOrdering::Relaxed) + shared.pending;
-            if counted < self.total_hits_threshold.unwrap_or(0) {
-                return f32::NEG_INFINITY;
-            }
-            shared.reached.store(true, AtomicOrdering::Relaxed);
-        }
-        self.hits.peek().map(|d| d.score).unwrap_or(self.min_score)
     }
 
     fn bmw_capable(&self) -> bool {
@@ -753,6 +918,13 @@ impl Collector for TopDocsCollector {
             shared.pending = 0;
             shared.reached.store(false, AtomicOrdering::Relaxed);
         }
+        // The shared floor cannot fall, so a collector that starts over
+        // stops sharing it (Issue #1866).
+        self.floor = None;
+        self.published = f32::NEG_INFINITY;
+        self.floor_seen
+            .store(f32::NEG_INFINITY.to_bits(), AtomicOrdering::Relaxed);
+        self.floor_left.store(0, AtomicOrdering::Relaxed);
     }
 }
 
@@ -1954,6 +2126,135 @@ mod tests {
             first.total_hits() + second.total_hits(),
             SHARED_COUNT_EVERY * 2
         );
+    }
+
+    // ── A floor shared by the segments of a fanout (Issue #1866) ─────────
+
+    /// The shared floor keeps `TopDocsCollector` `Send` and `Sync`, as it
+    /// was before: a `Cell` for the floor's copy made it `!Sync`.
+    #[test]
+    fn a_top_docs_collector_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<TopDocsCollector>();
+    }
+
+    /// A collector of the `k` best documents sharing `floor`.
+    fn sharing(floor: &Arc<SharedFloor>, k: usize) -> TopDocsCollector {
+        TopDocsCollector::new(k).with_shared_floor(Arc::clone(floor))
+    }
+
+    /// A segment prunes with the k-th best score another has reached, from
+    /// its first document on: the floor is the next float below it, so a
+    /// tie passes. Once the segment's own k-th best score is higher, that
+    /// is its floor.
+    #[test]
+    fn a_collector_prunes_with_the_kth_best_score_another_reached() {
+        let floor = Arc::new(SharedFloor::default());
+        let mut first = sharing(&floor, 2);
+        first.collect(1, 5.0).unwrap();
+        assert_eq!(
+            floor.get(),
+            f32::NEG_INFINITY,
+            "nothing before the heap is full"
+        );
+        first.collect(2, 4.0).unwrap();
+
+        let mut second = sharing(&floor, 2);
+        assert_eq!(second.min_competitive(), 4.0f32.next_down());
+        second.collect(3, 6.0).unwrap();
+        second.collect(4, 7.0).unwrap();
+        assert_eq!(second.min_competitive(), 6.0);
+        assert_eq!(floor.get(), 6.0f32.next_down());
+    }
+
+    /// The floor never falls, and a collector reads it again only after
+    /// answering [`FLOOR_READ_EVERY`] asks from the copy it read.
+    #[test]
+    fn the_shared_floor_never_falls_and_is_read_every_so_many_asks() {
+        let floor = Arc::new(SharedFloor::default());
+        let reader = sharing(&floor, 2);
+        assert_eq!(reader.min_competitive(), f32::NEG_INFINITY);
+
+        let mut high = sharing(&floor, 1);
+        high.collect(1, 4.0).unwrap();
+        let mut low = sharing(&floor, 1);
+        low.collect(2, 1.0).unwrap();
+        assert_eq!(
+            floor.get(),
+            4.0f32.next_down(),
+            "a lower score raises nothing"
+        );
+
+        for _ in 1..FLOOR_READ_EVERY {
+            assert_eq!(reader.min_competitive(), f32::NEG_INFINITY);
+        }
+        assert_eq!(reader.min_competitive(), 4.0f32.next_down());
+    }
+
+    /// With a total asked for, the shared floor waits, as the segments' own
+    /// floors do, until the count they share reaches the threshold (Issue
+    /// #1472); a segment that ends its search adds what it counted.
+    #[test]
+    fn the_shared_floor_waits_for_the_threshold() {
+        let floor = Arc::new(SharedFloor::default());
+        let total = Arc::new(AtomicU64::new(0));
+        let new = || {
+            TopDocsCollector::new(2)
+                .with_total_hits_threshold(Some(4))
+                .with_shared_total_hits(total.clone())
+                .with_shared_floor(floor.clone())
+        };
+        let mut first = new();
+        first.collect(1, 5.0).unwrap();
+        first.collect(2, 4.0).unwrap();
+        first.collect(3, 3.0).unwrap();
+        assert_eq!(floor.get(), 4.0f32.next_down());
+
+        let second = new();
+        assert_eq!(
+            second.min_competitive(),
+            f32::NEG_INFINITY,
+            "3 of 4 counted"
+        );
+        first.collect(4, 2.0).unwrap();
+        assert_eq!(second.min_competitive(), f32::NEG_INFINITY, "not added yet");
+        first.flush_shared_count();
+        assert_eq!(total.load(AtomicOrdering::Relaxed), 4);
+        assert_eq!(second.min_competitive(), 4.0f32.next_down());
+    }
+
+    /// A k-th best score of 0, or one that is not a number, raises nothing.
+    /// The next float below 0 is negative, and its bits, with the sign bit
+    /// set, would win every later `fetch_max`, holding the floor below 0,
+    /// where it skips nothing and only makes the searchers look the scorers'
+    /// bounds up.
+    #[test]
+    fn a_kth_best_score_of_zero_or_nan_raises_no_floor() {
+        let floor = Arc::new(SharedFloor::default());
+        let mut zero = sharing(&floor, 1);
+        zero.collect(1, 0.0).unwrap();
+        let mut nan = sharing(&floor, 1);
+        nan.collect(2, f32::NAN).unwrap();
+        assert_eq!(floor.get(), f32::NEG_INFINITY);
+        assert_eq!(sharing(&floor, 1).min_competitive(), f32::NEG_INFINITY);
+    }
+
+    /// A collector that starts over stops sharing the floor, which cannot
+    /// fall back with it.
+    #[test]
+    fn a_reset_collector_stops_sharing_the_floor() {
+        let floor = Arc::new(SharedFloor::default());
+        let mut other = sharing(&floor, 1);
+        other.collect(1, 9.0).unwrap();
+        let mut collector = sharing(&floor, 2);
+        assert_eq!(collector.min_competitive(), 9.0f32.next_down());
+
+        collector.reset();
+        assert_eq!(collector.min_competitive(), f32::NEG_INFINITY);
+        collector.collect(2, 3.0).unwrap();
+        collector.collect(3, 2.0).unwrap();
+        assert_eq!(collector.min_competitive(), 2.0);
+        assert_eq!(floor.get(), 9.0f32.next_down(), "it raises nothing either");
     }
 
     #[test]
