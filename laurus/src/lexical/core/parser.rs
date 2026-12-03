@@ -144,7 +144,7 @@ use crate::error::Result;
 use crate::lexical::core::analyzed::{AnalyzedDocument, field_length_from_terms};
 use crate::lexical::core::document::Document;
 use crate::lexical::core::field::{FieldOption, FieldValue};
-use crate::lexical::index::inverted::writer::analyze_field_value;
+use crate::lexical::index::inverted::writer::{analyze_field_value_for, highlight_offsets_for};
 
 /// A document parser that converts Documents into AnalyzedDocuments.
 ///
@@ -285,6 +285,7 @@ impl DocumentParser {
         let mut field_terms = AHashMap::new();
         let mut stored_fields = AHashMap::new();
         let mut point_values = AHashMap::new();
+        let mut highlight_tokens = AHashMap::new();
 
         for (field_name, field) in &doc.fields {
             // Issue #1114: resolve the schema's (indexed, stored) gate
@@ -304,15 +305,19 @@ impl DocumentParser {
                 // document is indexed exactly like one passed to
                 // `add_document`. Unlike the writer, a field that analyzes
                 // to no terms is still recorded, with length 0.
-                let (terms, points) = analyze_field_value(
+                let (terms, points, record) = analyze_field_value_for(
                     field_name,
                     field,
                     &self.analyzer,
                     self.position_increment_gap(field_name),
+                    highlight_offsets_for(self.fields.get(field_name)),
                 )?;
                 field_terms.insert(field_name.clone(), terms);
                 if !points.is_empty() {
                     point_values.insert(field_name.clone(), points);
+                }
+                if let Some(record) = record {
+                    highlight_tokens.insert(field_name.clone(), record);
                 }
             }
 
@@ -334,6 +339,7 @@ impl DocumentParser {
             stored_fields,
             field_lengths,
             point_values,
+            highlight_tokens,
         })
     }
 }

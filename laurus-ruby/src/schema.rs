@@ -435,6 +435,8 @@ impl RbSchema {
                 position_increment_gap,
                 term_vectors,
                 doc_values,
+                // Not a keyword yet (Issue #596).
+                highlight_offsets: false,
                 analyzer,
             }),
         )

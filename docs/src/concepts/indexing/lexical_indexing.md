@@ -275,6 +275,7 @@ graph TB
     S1 --- F6[".meta (metadata)"]
     S1 --- F7[".norms (field-length norms)"]
     S1 --- F8[".ids (doc ids)"]
+    S1 --- F9[".hlo (highlight tokens)"]
 ```
 
 | File Extension | Contents |
@@ -287,6 +288,7 @@ graph TB
 | `.meta` | Segment metadata (doc count, term count, etc.) |
 | `.norms` | 1-byte-quantised field-length norms (for BM25 scoring), one byte per (document, field). The length is a count of positions, not tokens — a synonym stacked on another token shares its position and is not counted again. Segments written by v0.13.2 or earlier keep their field lengths in `.lens`/`.fstats` instead; a query that scores by field length (a term or phrase query, for example) or a merge over such a segment fails with an error asking you to rebuild the index |
 | `.ids` | The exact set of document IDs the segment holds (a Roaring bitmap). Deletions address global document IDs, and a segment's ID range can contain IDs it does not hold (after a merge of non-adjacent segments, for example), so a deletion checks this set before marking the segment. Readers use it the same way: a segment's live-document count (BM25's document count) is the documents it holds minus their deletions, and a deletion only hides a document in the segment that holds it. Segments written before it existed answer from `.norms` |
+| `.hlo` | Only in a segment with a text field that sets [`highlight_offsets`](../schema_and_fields.md#stored-tokens-for-highlighting) (Issue #596): per document and field, the tokens the analyzer produced (term, position increment and length, byte offsets in the stored text), behind a fixed-width offset table, so highlighting reads one document's tokens instead of analyzing its text again. A merge copies the records of its source segments as they are, and drops those of a field whose schema turned the option off. An older version ignores the part and drops it in its own merges, and highlighting then analyzes the text again |
 
 ### Segment Lifecycle
 

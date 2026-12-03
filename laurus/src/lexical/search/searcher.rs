@@ -6,6 +6,7 @@ use std::sync::Arc;
 use roaring::RoaringTreemap;
 use serde::{Deserialize, Serialize};
 
+use crate::analysis::token::Token;
 use crate::error::Result;
 use crate::lexical::core::field::FieldValue;
 use crate::lexical::query::{LexicalSearchResults, Query};
@@ -368,6 +369,20 @@ pub enum DocValueLookup {
     Unknown,
 }
 
+/// One document's answer from [`LexicalSearcher::highlight_tokens_batch`]
+/// (Issue #596).
+#[derive(Debug, Clone, PartialEq)]
+pub enum HighlightTokensLookup {
+    /// The field's tokens as the analyzer produced them when the document
+    /// was indexed, one list per element of the field's value (one for a
+    /// single value). Their offsets are bytes of that element's stored text.
+    Tokens(Vec<Vec<Token>>),
+    /// No tokens answer for the document: its segment stores none for the
+    /// field, the snapshot does not hold the document, or the searcher keeps
+    /// none. Analyze the stored text instead.
+    Unknown,
+}
+
 /// Trait for lexical search implementations.
 ///
 /// This trait defines the interface for executing searches against lexical indexes.
@@ -422,6 +437,34 @@ pub trait LexicalSearcher: Send + Sync + std::fmt::Debug {
     fn doc_values_batch(&self, field: &str, doc_ids: &[u64]) -> Result<Vec<DocValueLookup>> {
         let _ = field;
         Ok(vec![DocValueLookup::Unknown; doc_ids.len()])
+    }
+
+    /// Look up the stored tokens of `field` for each of `doc_ids`, from this
+    /// searcher's snapshot (Issue #596): what highlighting reads instead of
+    /// analyzing each hit's stored text again.
+    ///
+    /// The default keeps no tokens and answers
+    /// [`Unknown`](HighlightTokensLookup::Unknown) for every id.
+    ///
+    /// # Arguments
+    ///
+    /// * `field` - A field that stores its tokens (`highlight_offsets`).
+    /// * `doc_ids` - The internal document ids to look up.
+    ///
+    /// # Returns
+    ///
+    /// One [`HighlightTokensLookup`] per id.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a segment's stored tokens cannot be read.
+    fn highlight_tokens_batch(
+        &self,
+        field: &str,
+        doc_ids: &[u64],
+    ) -> Result<Vec<HighlightTokensLookup>> {
+        let _ = field;
+        Ok(vec![HighlightTokensLookup::Unknown; doc_ids.len()])
     }
 
     /// Return the set of document ids matching `query`, ignoring score

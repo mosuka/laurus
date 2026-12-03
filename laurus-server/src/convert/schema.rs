@@ -275,6 +275,8 @@ pub fn field_option_from_proto(fo: &v1::FieldOption) -> Result<FieldOption, Stri
                     .unwrap_or(default.position_increment_gap),
                 term_vectors: o.term_vectors.unwrap_or(default.term_vectors),
                 doc_values: o.doc_values.unwrap_or(default.doc_values),
+                // Not in the proto yet (Issue #596): the default.
+                highlight_offsets: default.highlight_offsets,
                 analyzer: o.analyzer.as_ref().and_then(analyzer_spec_from_proto),
             })
         }

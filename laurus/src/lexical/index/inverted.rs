@@ -57,7 +57,9 @@ use self::reader::{InvertedIndexReader, InvertedIndexReaderConfig};
 use self::searcher::InvertedIndexSearcher;
 use self::segment::{Membership, SegmentInfo};
 use self::segment_reader_cache::delete_files_of_segments;
-use self::writer::{DEFAULT_SEGMENT_PREFIX, InvertedIndexWriter, InvertedIndexWriterConfig};
+use self::writer::{
+    DEFAULT_SEGMENT_PREFIX, InvertedIndexWriter, InvertedIndexWriterConfig, highlight_offsets_for,
+};
 
 /// Metadata about an inverted index.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -488,6 +490,7 @@ impl InvertedIndex {
             // Set only when a merge or a field rebuild replays documents.
             field_term_positions: HashMap::new(),
             field_doc_values: HashMap::new(),
+            field_highlight_offsets: HashMap::new(),
         }
     }
 
@@ -554,6 +557,7 @@ impl InvertedIndex {
                 MergeConfig {
                     use_compound: self.config.use_compound,
                     field_doc_values: self.current_field_doc_values(),
+                    field_highlight_offsets: self.current_field_highlight_offsets(),
                     default_doc_values: self.config.store_doc_values,
                     index_analyzer: Some(self.config.analyzer.clone()),
                     ..MergeConfig::default()
@@ -945,6 +949,20 @@ impl InvertedIndex {
         out
     }
 
+    /// Every currently-declared `Text` field's effective `highlight_offsets`
+    /// setting (Issue #596), from the index's current fields. Feeds
+    /// [`MergeConfig::field_highlight_offsets`](self::segment::merge_engine::MergeConfig::field_highlight_offsets),
+    /// so a merge drops the `.hlo` records of a field whose schema turned
+    /// the option off.
+    fn current_field_highlight_offsets(&self) -> HashMap<String, bool> {
+        self.fields
+            .read()
+            .iter()
+            .filter(|(_, option)| matches!(option, FieldOption::Text(_)))
+            .map(|(name, option)| (name.clone(), highlight_offsets_for(Some(option))))
+            .collect()
+    }
+
     /// Merge a set of source segments, producing one or more new segments
     /// (Issue #1164: more than one only when `budget` is reached before
     /// every source has been replayed; `usize::MAX` always produces one,
@@ -999,6 +1017,7 @@ impl InvertedIndex {
             MergeConfig {
                 use_compound: self.config.use_compound,
                 field_doc_values: self.current_field_doc_values(),
+                field_highlight_offsets: self.current_field_highlight_offsets(),
                 default_doc_values: self.config.store_doc_values,
                 index_analyzer: Some(self.config.analyzer.clone()),
                 max_merge_buffer_memory: budget,

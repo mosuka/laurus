@@ -51,7 +51,7 @@ Caused by:
       |
     2 | indexd = false
       | ^^^^^^
-    unknown field `indexd`, expected one of `indexed`, `stored`, `multi_valued`, `position_increment_gap`, `term_vectors`, `doc_values`, `analyzer`
+    unknown field `indexd`, expected one of `indexed`, `stored`, `multi_valued`, `position_increment_gap`, `term_vectors`, `doc_values`, `highlight_offsets`, `analyzer`
 ```
 
 The same rule applies to the `schema.toml` of an existing index. laurus writes only keys it knows there, so an unknown key in it was added by hand or by a newer laurus; such an index does not open, and the error names the file and the key. Here `index/schema.toml` was edited to hold the same `indexd`:
@@ -65,7 +65,7 @@ Caused by:
       |
     2 | indexd = false
       | ^^^^^^
-    unknown field `indexd`, expected one of `indexed`, `stored`, `multi_valued`, `position_increment_gap`, `term_vectors`, `doc_values`, `analyzer`
+    unknown field `indexd`, expected one of `indexed`, `stored`, `multi_valued`, `position_increment_gap`, `term_vectors`, `doc_values`, `highlight_offsets`, `analyzer`
 ```
 
 Remove the key, or open the index with the laurus version that wrote it. A new optional key is written to `schema.toml` only when it is set to something other than its default, so only an index that uses a newer setting stops opening on an older version.
@@ -103,8 +103,9 @@ analyzer = "standard"        # Analyzer for indexing and querying this field
 | `stored` | `bool` | `true` | Stores the original value so it can be returned in results |
 | `multi_valued` | `bool` | `false` | Accept arrays of strings; a term query matches if **any** element contains the term (Lucene-style "any match"); a phrase query never spans two elements unless its slop reaches `position_increment_gap` |
 | `position_increment_gap` | `integer` | `100` | Positions skipped between the elements of a multi-valued field (Lucene `positionIncrementGap`); `0` numbers the elements as if concatenated. Ignored unless `multi_valued = true` |
-| `term_vectors` | `bool` | `true` | Stores term positions, read by phrase and span queries; highlighting always re-tokenizes the stored text and does not use them |
+| `term_vectors` | `bool` | `true` | Stores term positions, read by phrase and span queries; highlighting does not use them |
 | `doc_values` | `bool` | `true` | Copies the value into DocValues, the column-oriented store [sorting](../laurus/faceting.md) and faceting/aggregation read from. Takes effect only when `stored` is also `true` — see [Common option: `doc_values`](#common-option-doc_values) below |
+| `highlight_offsets` | `bool` | `false` | Stores the field's tokens, so a search highlights the field without analyzing each hit's text again. Takes effect only when `indexed` and `stored` are both `true` — see [Stored tokens for highlighting](../concepts/schema_and_fields.md#stored-tokens-for-highlighting) |
 | `analyzer` | `string` or table | *(omit)* | Analyzer used both when indexing and when parsing queries against this field. A string names a built-in analyzer (`"standard"`, `"english"`, `"keyword"`, `"simple"`, `"noop"`) or an entry in [`[analyzers.*]`](#analyzers). A table selects a parameterized built-in preset; today only `{ language = "japanese", mode = "normal", dict = "<path>" }` (see [Text Analysis](../concepts/analysis.md#configuring-per-field-analyzers-from-a-schema)). When omitted, `"standard"` is used |
 
 The interactive generator (`laurus create schema`, see [Generating a Schema](#generating-a-schema)) asks whether a Text field is multi-valued and, when it is, for its position increment gap.

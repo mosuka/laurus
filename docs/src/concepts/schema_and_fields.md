@@ -88,8 +88,9 @@ let opt = TextOption::default()
 | `stored` | `true` | Whether the original value is stored for retrieval |
 | `multi_valued` | `false` | Whether the field accepts arrays of strings (Issue #1175); a term query matches if **any** element contains the term. See [Multi-valued fields](#multi-valued-fields) |
 | `position_increment_gap` | `100` | Positions skipped between the elements of a multi-valued field (Lucene `positionIncrementGap`), so that a phrase query never spans two elements unless its slop reaches the gap; `0` numbers the elements as if concatenated. Ignored unless `multi_valued` is `true` |
-| `term_vectors` | `true` | Whether term positions are stored. Phrase queries of two or more terms and span queries need them; with `false`, a search that runs them on this field is rejected with a query error. Term queries, including a quoted value that analyzes to one token, do not need them, and highlighting always re-tokenizes the stored text |
+| `term_vectors` | `true` | Whether term positions are stored. Phrase queries of two or more terms and span queries need them; with `false`, a search that runs them on this field is rejected with a query error. Term queries, including a quoted value that analyzes to one token, do not need them, and neither does highlighting |
 | `doc_values` | `true` | Whether the value is also copied into DocValues, the column-oriented store [sorting](../laurus/faceting.md) and faceting/aggregation read from |
+| `highlight_offsets` | `false` | Whether the field's tokens are stored for highlighting, so a search highlights it without analyzing each hit's text again. See [Stored tokens for highlighting](#stored-tokens-for-highlighting) |
 
 `doc_values` is not unique to `TextOption` — every lexical field option except
 `BytesOption` carries it (`IntegerOption`, `FloatOption`, `BooleanOption`,
@@ -100,6 +101,30 @@ a DocValues column is written only when `stored` and `doc_values` are both
 `true` (and the value's type isn't `Bytes`); setting `doc_values: false` on a
 field that is never sorted or faceted on shrinks its segment footprint by
 skipping the second copy.
+
+#### Stored tokens for highlighting
+
+[Highlighting](../laurus/highlighting.md) finds a query's terms in each
+returned hit's stored text. By default it runs the field's analyzer over that
+text again, for every hit and every highlighted field, and on long fields that
+analysis takes most of a search's time.
+
+With `highlight_offsets: true` (Issue #596), the writer also stores the tokens
+the analyzer produced: each token's term, its position increment and length, and
+its byte offsets in the stored text. A search then highlights the field from
+those tokens, and the highlights are the same.
+
+- The option takes effect only on a field that is `indexed` and `stored`.
+- The tokens take segment space in proportion to the field's text, so the
+  option is off by default.
+- Turning it on rebuilds the field from its stored values (a reindex); turning
+  it off stops reading the tokens, and the next merge drops them.
+- A hit is analyzed again when its segment has no stored tokens (it was written
+  before the option was on), when it was deleted or replaced after the search
+  ranked it, or when its text is longer than `max_analyzed_chars`.
+- The option is set in a schema file or with `TextOption::highlight_offsets`.
+  The gRPC API, the HTTP gateway, the CLI's `create` wizard and the language
+  bindings do not take it yet.
 
 ### Vector Fields
 

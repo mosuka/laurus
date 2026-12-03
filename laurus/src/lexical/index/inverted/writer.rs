@@ -31,6 +31,9 @@ use crate::lexical::index::structures::doc_id_set::{
     DOC_ID_SET_SUFFIX, load_segment_doc_ids, write_doc_id_set,
 };
 use crate::lexical::index::structures::doc_values;
+use crate::lexical::index::structures::highlight_offsets::{
+    HIGHLIGHT_OFFSETS_SUFFIX, HighlightOffsetsBuilder, RecordEncoder,
+};
 use crate::lexical::index::structures::norms::NormsBuilder;
 use crate::lexical::writer::LexicalIndexWriter;
 
@@ -113,6 +116,17 @@ pub struct InvertedIndexWriterConfig {
     /// document-indexing path, where `Self::stores_doc_values` instead
     /// resolves from `fields` and `store_doc_values`.
     pub field_doc_values: HashMap<String, bool>,
+
+    /// Per-field override for whether to store a field's tokens for
+    /// highlighting (Issue #596), keyed by field name.
+    ///
+    /// Set only when a segment merge or a field rebuild writes documents,
+    /// from the current schema: a merge copies the records a source segment
+    /// has only for a field this map does not set to `false`, and a field
+    /// rebuild derives the target field's records only when this map sets
+    /// it to `true`. Empty in the normal document-indexing path, where
+    /// `Self::stores_highlight_offsets` resolves from `fields`.
+    pub field_highlight_offsets: HashMap<String, bool>,
 }
 
 impl std::fmt::Debug for InvertedIndexWriterConfig {
@@ -142,6 +156,7 @@ impl Default for InvertedIndexWriterConfig {
             fields: HashMap::new(),
             field_term_positions: HashMap::new(),
             field_doc_values: HashMap::new(),
+            field_highlight_offsets: HashMap::new(),
         }
     }
 }
@@ -195,6 +210,36 @@ impl InvertedIndexWriterConfig {
             .and_then(FieldOption::doc_values)
             .unwrap_or(self.store_doc_values)
     }
+
+    /// Resolves whether `field_name`'s tokens are stored for highlighting
+    /// (Issue #596).
+    ///
+    /// Resolution order (most specific wins):
+    /// 1. `field_highlight_offsets[field_name]` — set only when a merge or
+    ///    a field rebuild writes documents, from the current schema.
+    /// 2. `fields[field_name]`, if it is `FieldOption::Text`: its
+    ///    `highlight_offsets`, which takes effect only on a field that is
+    ///    `indexed` and `stored`.
+    /// 3. `false` for every other field: the option has no index-wide
+    ///    default.
+    pub(crate) fn stores_highlight_offsets(&self, field_name: &str) -> bool {
+        if let Some(&override_value) = self.field_highlight_offsets.get(field_name) {
+            return override_value;
+        }
+        highlight_offsets_for(self.fields.get(field_name))
+    }
+}
+
+/// Whether a field with `option` stores its tokens for highlighting
+/// (Issue #596): a `Text` field that sets `highlight_offsets` and is both
+/// `indexed` and `stored`. Shared by the writer and
+/// [`DocumentParser`](crate::lexical::core::parser::DocumentParser), so a
+/// parsed document carries the same records an added one would.
+pub(crate) fn highlight_offsets_for(option: Option<&FieldOption>) -> bool {
+    matches!(
+        option,
+        Some(FieldOption::Text(opt)) if opt.highlight_offsets && opt.indexed && opt.stored
+    )
 }
 
 /// Statistics about the writing process.
@@ -505,8 +550,36 @@ pub(crate) fn analyze_field_value(
     analyzer: &Arc<dyn Analyzer>,
     position_increment_gap: u32,
 ) -> Result<(Vec<AnalyzedTerm>, Vec<Vec<f64>>)> {
+    let (terms, points, _) =
+        analyze_field_value_for(field_name, val, analyzer, position_increment_gap, false)?;
+    Ok((terms, points))
+}
+
+/// A field value's analyzed terms, its BKD points, and its `.hlo` record
+/// (Issue #596): what [`analyze_field_value_for`] returns.
+pub(crate) type AnalyzedValue = (Vec<AnalyzedTerm>, Vec<Vec<f64>>, Option<Vec<u8>>);
+
+/// [`analyze_field_value`], and, with `highlight_offsets`, the `.hlo`
+/// record of a text value's tokens (Issue #596).
+///
+/// The record holds the tokens exactly as the analyzer produced them, one
+/// element per value of a [`DataValue::TextArray`], so the highlighter
+/// finds the same spans in them as in a fresh analysis of the stored text.
+///
+/// # Returns
+///
+/// `(terms, points, record)`, where `record` is `None` without
+/// `highlight_offsets` or for a value that is not text.
+pub(crate) fn analyze_field_value_for(
+    field_name: &str,
+    val: &DataValue,
+    analyzer: &Arc<dyn Analyzer>,
+    position_increment_gap: u32,
+    highlight_offsets: bool,
+) -> Result<AnalyzedValue> {
     let mut terms = Vec::new();
     let mut points = Vec::new();
+    let mut record = None;
     match val {
         DataValue::Text(text) => {
             // Use analyzer from config (can be PerFieldAnalyzer for field-specific analysis)
@@ -517,6 +590,11 @@ pub(crate) fn analyze_field_value(
                     analyzer.analyze(text)?
                 };
             let token_vec: Vec<Token> = tokens.collect();
+            if highlight_offsets {
+                let mut encoder = RecordEncoder::new(1);
+                encoder.push_element(&token_vec);
+                record = Some(encoder.finish());
+            }
             terms = tokens_to_analyzed_terms(token_vec);
         }
 
@@ -709,6 +787,10 @@ pub(crate) fn analyze_field_value(
             // analyzes to no tokens, matching Lucene's per-value
             // `positionIncrementGap`.
             let mut base = 0u32;
+            // The record keeps each element's tokens with offsets in that
+            // element's own text, as the engine highlights element by
+            // element (#1175).
+            let mut encoder = highlight_offsets.then(|| RecordEncoder::new(arr.len()));
             for (idx, text) in arr.iter().enumerate() {
                 if idx > 0 {
                     base = base.saturating_add(position_increment_gap);
@@ -719,7 +801,11 @@ pub(crate) fn analyze_field_value(
                     } else {
                         analyzer.analyze(text)?
                     };
-                let element_terms = tokens_to_analyzed_terms(tokens.collect());
+                let element_tokens: Vec<Token> = tokens.collect();
+                if let Some(encoder) = encoder.as_mut() {
+                    encoder.push_element(&element_tokens);
+                }
+                let element_terms = tokens_to_analyzed_terms(element_tokens);
                 // Positions, not tokens: stacked synonyms share one.
                 let element_span = element_terms
                     .last()
@@ -730,6 +816,7 @@ pub(crate) fn analyze_field_value(
                 }
                 base = base.saturating_add(element_span);
             }
+            record = encoder.map(RecordEncoder::finish);
         }
         // Not lexically indexable: no term representation exists for these.
         // Spelled out rather than a wildcard `_ =>` so a new `DataValue`
@@ -754,7 +841,7 @@ pub(crate) fn analyze_field_value(
             "field '{field_name}': a NaN value cannot be indexed"
         )));
     }
-    Ok((terms, points))
+    Ok((terms, points, record))
 }
 
 /// The position-increment gap [`analyze_field_value`] must use for
@@ -1123,6 +1210,7 @@ impl InvertedIndexWriter {
             stored_fields,
             field_lengths,
             point_values,
+            highlight_tokens,
         } = analyzed_doc;
 
         // The postings are the only consumer of the analyzed terms, so they
@@ -1143,6 +1231,7 @@ impl InvertedIndexWriter {
         let buffered = BufferedDocument {
             stored_fields,
             field_lengths,
+            highlight_tokens,
             seq,
         };
         self.track_buffered(&buffered);
@@ -1345,6 +1434,7 @@ impl InvertedIndexWriter {
         let mut field_terms = AHashMap::new();
         let mut stored_fields = AHashMap::new();
         let mut point_values = AHashMap::new();
+        let mut highlight_tokens = AHashMap::new();
 
         // Process each field in the document
         for (field_name, val) in fields {
@@ -1375,17 +1465,21 @@ impl InvertedIndexWriter {
 
             // Index the field if enabled
             if should_index {
-                let (terms, points) = analyze_field_value(
+                let (terms, points, record) = analyze_field_value_for(
                     field_name,
                     val,
                     &self.config.analyzer,
                     position_increment_gap_for(option),
+                    self.config.stores_highlight_offsets(field_name),
                 )?;
                 if !terms.is_empty() {
                     field_terms.insert(field_name.to_string(), terms);
                 }
                 if !points.is_empty() {
                     point_values.insert(field_name.to_string(), points);
+                }
+                if let Some(record) = record {
+                    highlight_tokens.insert(field_name.to_string(), record);
                 }
             }
 
@@ -1408,6 +1502,7 @@ impl InvertedIndexWriter {
             stored_fields,
             field_lengths,
             point_values,
+            highlight_tokens,
         })
     }
 
@@ -1524,6 +1619,11 @@ impl InvertedIndexWriter {
 
         for (name, value) in &doc.stored_fields {
             bytes += FIELD_OVERHEAD + name.len() + Self::estimate_value_size(value);
+        }
+
+        // The `.hlo` records (Issue #596) stay buffered until the flush too.
+        for (name, record) in &doc.highlight_tokens {
+            bytes += FIELD_OVERHEAD + name.len() + record.capacity();
         }
 
         bytes
@@ -1743,7 +1843,24 @@ impl InvertedIndexWriter {
         self.write_doc_ids(&mut sink, norms.doc_ids())?;
         self.write_doc_values(&mut sink)?;
         self.write_bkd_trees(&mut sink, &point_columns, &live)?;
+        self.write_highlight_offsets(&mut sink, norms.doc_ids())?;
         sink.finish()
+    }
+
+    /// Write the `.hlo` part (Issue #596): the tokens of every field that
+    /// stores them, over the segment's doc ids. A segment none of whose
+    /// documents stores any gets no part.
+    fn write_highlight_offsets(&self, sink: &mut PartSink<'_>, doc_ids: &[u64]) -> Result<()> {
+        let Some(builder) = HighlightOffsetsBuilder::from_buffered(doc_ids, &self.buffered_docs)
+        else {
+            return Ok(());
+        };
+        let output = sink.part(HIGHLIGHT_OFFSETS_SUFFIX)?;
+        let mut writer = StructWriter::new(output);
+        builder.write_to(&mut writer)?;
+        writer.close()?;
+        sink.seal()?;
+        Ok(())
     }
 
     /// Flush the currently buffered documents to a caller-named segment,
