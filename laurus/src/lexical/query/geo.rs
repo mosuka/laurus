@@ -2626,7 +2626,8 @@ pub(crate) fn scores_folded() -> usize {
 
 /// The scores of a geo scorer by document, and the largest of them, the
 /// bound it gives for [`Scorer::max_score`] (Issue #1802). The search loop
-/// asks for that bound at each document, so it is found once, here, rather
+/// asks for that bound at each document once the collector has a score floor
+/// (Issue #1855), so it is found once, here, rather
 /// than at each call, which made a search of `n` hits fold about `n²`
 /// scores. The scores are not exposed, so that nothing folds them again.
 #[derive(Debug)]

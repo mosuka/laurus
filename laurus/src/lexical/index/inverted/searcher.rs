@@ -579,8 +579,15 @@ impl InvertedIndexSearcher {
             // block via `next_block_boundary` is sound (the global
             // `block_max_score_at` cumulative bound, queried right
             // below, still controls the hard `break`).
+            //
+            // While the collector has no floor (`NEG_INFINITY`: its top K
+            // is not full yet, it counts an exact total, or it only counts),
+            // no bound can be at or below it, so nothing can be skipped and
+            // the bound is not looked up at all (Issue #1855). With valid
+            // boosts (finite, at least 0) no bound is `-inf`, so this
+            // changes no result.
             let min_comp = collector.min_competitive();
-            if scorer.current_block_max_score(doc_id) <= min_comp {
+            if min_comp != f32::NEG_INFINITY && scorer.current_block_max_score(doc_id) <= min_comp {
                 // Flush the buffered batch before deciding the skip
                 // target. The skip relies on `block_max_score_at`,
                 // which factors in the K-th score; that score can only
@@ -652,8 +659,12 @@ impl InvertedIndexSearcher {
                 // The K-th score is at its tightest right after the
                 // batch is collected; if the right-cumulative suffix
                 // bound has already fallen below it, no later doc can
-                // enter the top-K.
-                if scorer.block_max_score_at(last_doc) <= collector.min_competitive() {
+                // enter the top-K. Without a floor nothing can be cut, so
+                // the bound is not looked up (Issue #1855). The floor is
+                // read once, as other segments' searches can raise it.
+                let min_comp = collector.min_competitive();
+                if min_comp != f32::NEG_INFINITY && scorer.block_max_score_at(last_doc) <= min_comp
+                {
                     return Ok(collector);
                 }
             }
@@ -5259,5 +5270,107 @@ mod tests {
         assert_eq!(ids1, ids2);
         let stats = searcher.parsed_query_cache_stats();
         assert_eq!(stats.hits, 0, "a disabled cache never hits");
+    }
+
+    /// A query over a fixed list of doc ids whose scorer is a
+    /// [`BoundProbe`], for the tests that the single-term loop looks no
+    /// bound up while the collector has no floor (Issue #1855).
+    #[derive(Debug, Clone)]
+    struct ProbeQuery {
+        docs: Vec<u64>,
+        probe: crate::lexical::query::scorer::BoundProbe,
+    }
+
+    impl ProbeQuery {
+        fn new(docs: Vec<u64>) -> Self {
+            ProbeQuery {
+                docs,
+                probe: Default::default(),
+            }
+        }
+    }
+
+    impl Query for ProbeQuery {
+        fn matcher(
+            &self,
+            _reader: &dyn LexicalIndexReader,
+        ) -> Result<Box<dyn crate::lexical::query::matcher::Matcher>> {
+            Ok(Box::new(
+                crate::lexical::query::matcher::PreComputedMatcher::new(self.docs.clone()),
+            ))
+        }
+        fn scorer(
+            &self,
+            _reader: &dyn LexicalIndexReader,
+        ) -> Result<Box<dyn crate::lexical::query::scorer::Scorer>> {
+            Ok(Box::new(self.probe.clone()))
+        }
+        fn boost(&self) -> f32 {
+            1.0
+        }
+        fn set_boost(&mut self, _boost: f32) {}
+        fn description(&self) -> String {
+            "ProbeQuery".to_string()
+        }
+        fn clone_box(&self) -> Box<dyn Query> {
+            Box::new(self.clone())
+        }
+        fn is_empty(&self, _reader: &dyn LexicalIndexReader) -> Result<bool> {
+            Ok(self.docs.is_empty())
+        }
+        fn cost(&self, _reader: &dyn LexicalIndexReader) -> Result<u64> {
+            Ok(self.docs.len() as u64)
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// #1855: while the collector has no floor (it only counts, or counts
+    /// an exact total), the single-term loop scores every match without
+    /// looking a bound up, per document or per batch.
+    #[test]
+    fn the_regular_loop_reads_no_bound_while_the_collector_has_no_floor() {
+        let searcher = create_test_searcher();
+        let docs: Vec<u64> = (0..200).collect();
+
+        let query = ProbeQuery::new(docs.clone());
+        let probe = query.probe.clone();
+        let count = searcher
+            .search_with_collector(Box::new(query), CountCollector::new())
+            .unwrap();
+        assert_eq!(count.total_hits(), 200);
+        assert_eq!(probe.reads(), Vec::<u64>::new(), "counting only");
+
+        let query = ProbeQuery::new(docs);
+        let probe = query.probe.clone();
+        let top = searcher
+            .search_with_collector(
+                Box::new(query),
+                TopDocsCollector::new(10).with_total_hits_threshold(Some(u64::MAX)),
+            )
+            .unwrap();
+        assert_eq!(top.total_hits(), 200);
+        assert_eq!(probe.reads(), Vec::<u64>::new(), "an exact total");
+    }
+
+    /// #1855: once the top 10 is full the single-term loop looks the bounds
+    /// up again, and cuts the search short; it looks none up before.
+    #[test]
+    fn the_regular_loop_reads_bounds_once_the_collector_has_a_floor() {
+        let searcher = create_test_searcher();
+        let query = ProbeQuery::new((0..200).collect());
+        let probe = query.probe.clone();
+        let top = searcher
+            .search_with_collector(Box::new(query), TopDocsCollector::new(10))
+            .unwrap();
+
+        let reads = probe.reads();
+        assert!(!reads.is_empty(), "no bound was looked up");
+        assert!(
+            reads.iter().all(|&doc_id| doc_id >= 9),
+            "a bound was looked up before the top 10 was full: {reads:?}"
+        );
+        assert!(top.total_hits() < 200, "the search was not cut short");
     }
 }

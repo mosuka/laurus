@@ -234,9 +234,10 @@ fn decode_span(span: &[u8], mut f: impl FnMut(BlockMax)) -> Result<()> {
 ///
 /// The writer emits one entry per 128-posting block in doc-id order, its
 /// factor the largest of the block's BM25 components and at least `0.0`.
-/// Block-Max-WAND binary-searches the doc ids and takes the factors as score
-/// upper bounds, so a doc id out of order, or a NaN or negative factor, would
-/// let it skip matching documents silently. No upper cap is imposed: a
+/// A scorer finds a document's block by these doc ids, which it takes to
+/// ascend, and the searchers take the factors as score upper bounds, so a doc
+/// id out of order, or a NaN or negative factor, would let a search skip
+/// matching documents silently. No upper cap is imposed: a
 /// factor that is too large only loosens the bound.
 #[derive(Default)]
 pub(super) struct EntryRules {
@@ -432,8 +433,8 @@ mod tests {
         }
     }
 
-    /// Block-Max-WAND binary-searches a term's last doc ids, so they must
-    /// be strictly ascending (Issue #1235).
+    /// A scorer finds a document's block by a term's last doc ids, so they
+    /// must be strictly ascending (Issue #1235).
     #[test]
     fn last_doc_ids_that_do_not_ascend_are_rejected() {
         let descending = BlockMaxData::encode(&[vec![bm(10, 1.0), bm(30, 1.0), bm(20, 1.0)]]);
