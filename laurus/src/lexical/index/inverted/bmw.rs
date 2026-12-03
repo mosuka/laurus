@@ -411,4 +411,290 @@ mod tests {
             "a bound was looked up before the top 3 was full: {reads:?}"
         );
     }
+
+    /// The size of the blocks of a [`TableScorer`].
+    const TABLE_BLOCK: usize = 4;
+
+    /// A scorer over one clause's documents for the comparison with a full
+    /// sort (Issue #603). Each document scores a value of its own, so that
+    /// the order in which a document's clause scores are added can change
+    /// its rounding, and the bounds follow blocks of [`TABLE_BLOCK`]
+    /// documents, as a block-max table does.
+    #[derive(Debug, Clone)]
+    struct TableScorer {
+        /// The clause's documents, ascending.
+        docs: Vec<u64>,
+        /// The score of each document of `docs`.
+        scores: Vec<f32>,
+    }
+
+    impl TableScorer {
+        /// The block of the first document at or after `doc_id`, if any.
+        fn block(&self, doc_id: u64) -> Option<usize> {
+            let i = self.docs.partition_point(|&d| d < doc_id);
+            (i < self.docs.len()).then_some(i / TABLE_BLOCK)
+        }
+
+        /// The highest score of the documents from `from` on.
+        fn max_from(&self, from: usize, to: usize) -> f32 {
+            self.scores[from..to].iter().copied().fold(0.0, f32::max)
+        }
+    }
+
+    impl crate::lexical::query::scorer::Scorer for TableScorer {
+        fn score(&self, doc_id: u64, _term_freq: f32, _field_length: Option<f32>) -> f32 {
+            let i = self
+                .docs
+                .binary_search(&doc_id)
+                .expect("a document of the clause");
+            self.scores[i]
+        }
+
+        fn boost(&self) -> f32 {
+            1.0
+        }
+
+        fn set_boost(&mut self, _boost: f32) {}
+
+        fn max_score(&self) -> f32 {
+            self.max_from(0, self.scores.len())
+        }
+
+        /// The highest score from the block on, as the right-cumulative
+        /// maximum of a block-max table.
+        fn block_max_score_at(&self, doc_id: u64) -> f32 {
+            self.block(doc_id)
+                .map_or(0.0, |b| self.max_from(b * TABLE_BLOCK, self.scores.len()))
+        }
+
+        fn current_block_max_score(&self, doc_id: u64) -> f32 {
+            self.block(doc_id).map_or(0.0, |b| {
+                self.max_from(
+                    b * TABLE_BLOCK,
+                    ((b + 1) * TABLE_BLOCK).min(self.scores.len()),
+                )
+            })
+        }
+
+        fn next_block_boundary(&self, doc_id: u64) -> Option<u64> {
+            Some(self.block(doc_id).map_or(u64::MAX, |b| {
+                self.docs[((b + 1) * TABLE_BLOCK).min(self.docs.len()) - 1] + 1
+            }))
+        }
+
+        fn name(&self) -> &'static str {
+            "TableScorer"
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// splitmix64, for cases that are the same on every run.
+    struct Cases(u64);
+
+    impl Cases {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        /// A number in `0..n`.
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+
+        /// One clause list per clause, ascending, with the score of each
+        /// document. A set of shared documents puts several clauses on the
+        /// same documents, and each clause ends at a point of its own.
+        fn case(&mut self) -> Vec<(Vec<u64>, Vec<f32>)> {
+            const DOCS: u64 = 400;
+            let clauses = 2 + self.below(7) as usize;
+            let shared: Vec<u64> = (0..DOCS).filter(|_| self.below(6) == 0).collect();
+            (0..clauses)
+                .map(|_| {
+                    let end = 100 + self.below(DOCS - 100);
+                    let density = 1 + self.below(8);
+                    let docs: Vec<u64> = (0..end)
+                        .filter(|d| {
+                            (shared.binary_search(d).is_ok() && self.below(4) != 0)
+                                || self.below(20) < density
+                        })
+                        .collect();
+                    // Values whose sums round differently by their order.
+                    let scores = docs
+                        .iter()
+                        .map(|_| 0.05 + self.below(10_000) as f32 / 7_919.0)
+                        .collect();
+                    (docs, scores)
+                })
+                .collect()
+        }
+    }
+
+    /// An executor over the clauses of a case.
+    fn table_executor(case: &[(Vec<u64>, Vec<f32>)]) -> BlockMaxOrExecutor {
+        use crate::lexical::query::matcher::{LeafMatcher, PreComputedMatcher};
+        use crate::lexical::query::scorer::LeafScorer;
+
+        let clauses = case
+            .iter()
+            .map(|(docs, scores)| BmwClause {
+                scorer: LeafScorer::Other(Box::new(TableScorer {
+                    docs: docs.clone(),
+                    scores: scores.clone(),
+                })),
+                matcher: LeafMatcher::from_box(Box::new(PreComputedMatcher::new(docs.clone()))),
+            })
+            .collect();
+        BlockMaxOrExecutor { clauses }
+    }
+
+    /// The pivot loop as it was before Issue #603: every iteration sorts all
+    /// the active clauses by their matchers' current documents, and drops the
+    /// ones that ran out. Its order is what the scores are added in, so the
+    /// executor must keep it.
+    fn run_with_a_full_sort<C: Collector>(
+        mut executor: BlockMaxOrExecutor,
+        mut collector: C,
+    ) -> Result<C> {
+        let clauses = &mut executor.clauses;
+        let mut active: Vec<usize> = Vec::with_capacity(clauses.len());
+        for (i, c) in clauses.iter().enumerate() {
+            if !c.matcher.is_exhausted() && c.matcher.doc_id() != u64::MAX {
+                active.push(i);
+            }
+        }
+        loop {
+            if active.is_empty() {
+                break;
+            }
+            active.sort_by_key(|&i| clauses[i].matcher.doc_id());
+            let min_comp = collector.min_competitive();
+            let no_floor = min_comp == f32::NEG_INFINITY;
+            let pivot = if no_floor {
+                Some(0)
+            } else {
+                let mut sum = 0.0_f32;
+                active.iter().position(|&i| {
+                    let doc_id = clauses[i].matcher.doc_id();
+                    sum += clauses[i].scorer.block_max_score_at(doc_id);
+                    sum > min_comp
+                })
+            };
+            let Some(mut last) = pivot else {
+                break;
+            };
+            let pivot_doc = clauses[active[last]].matcher.doc_id();
+            while last + 1 < active.len() && clauses[active[last + 1]].matcher.doc_id() == pivot_doc
+            {
+                last += 1;
+            }
+            let pivot_side = &active[..=last];
+            let competitive = no_floor || {
+                let block_sum: f32 = pivot_side
+                    .iter()
+                    .map(|&i| clauses[i].scorer.current_block_max_score(pivot_doc))
+                    .sum();
+                block_sum > min_comp
+            };
+            if competitive {
+                if clauses[active[0]].matcher.doc_id() == pivot_doc {
+                    let mut total_score = 0.0_f32;
+                    for &i in pivot_side {
+                        let tf = clauses[i].matcher.weighted_term_freq();
+                        total_score += clauses[i].scorer.score(pivot_doc, tf, None);
+                    }
+                    collector.collect(pivot_doc, total_score)?;
+                    if !collector.needs_more() {
+                        break;
+                    }
+                    for &i in pivot_side {
+                        clauses[i].matcher.next()?;
+                    }
+                } else {
+                    for &i in pivot_side {
+                        if clauses[i].matcher.doc_id() < pivot_doc {
+                            clauses[i].matcher.skip_to(pivot_doc)?;
+                        }
+                    }
+                }
+            } else {
+                let mut next = active
+                    .get(last + 1)
+                    .map_or(u64::MAX, |&i| clauses[i].matcher.doc_id());
+                for &i in pivot_side {
+                    if let Some(boundary) = clauses[i].scorer.next_block_boundary(pivot_doc) {
+                        next = next.min(boundary);
+                    }
+                }
+                for &i in pivot_side {
+                    clauses[i].matcher.skip_to(next)?;
+                }
+            }
+            active.retain(|&i| {
+                !clauses[i].matcher.is_exhausted() && clauses[i].matcher.doc_id() != u64::MAX
+            });
+        }
+        Ok(collector)
+    }
+
+    /// Issue #603: the pivot loop returns what the loop that sorts every
+    /// active clause on every iteration returns: the same documents, in the
+    /// same order, with the same scores to the bit, and the same total. The
+    /// cases put three or more clauses on the same documents, so the order
+    /// in which their scores are added shows, and the collectors range from
+    /// a top 1 that prunes at once to a top 1,000 that keeps every match.
+    #[test]
+    fn the_pivot_loop_returns_what_a_full_sort_on_every_iteration_returns() {
+        use crate::lexical::query::collector::TopDocsCollector;
+
+        let mut cases = Cases(603);
+        let mut shared_by_three = 0;
+        let mut pruned = 0;
+        for n in 0..200 {
+            let case = cases.case();
+            let mut on_doc = std::collections::HashMap::<u64, usize>::new();
+            for (docs, _) in &case {
+                for &d in docs {
+                    *on_doc.entry(d).or_default() += 1;
+                }
+            }
+            shared_by_three += on_doc.values().filter(|&&c| c >= 3).count();
+            let matches = on_doc.len() as u64;
+            for k in [1, 5, 20, 1_000] {
+                for threshold in [None, Some(30), Some(u64::MAX)] {
+                    let collector =
+                        || TopDocsCollector::new(k).with_total_hits_threshold(threshold);
+                    let expected =
+                        run_with_a_full_sort(table_executor(&case), collector()).unwrap();
+                    let actual = table_executor(&case).run(collector(), None).unwrap();
+                    let hits = |c: &TopDocsCollector| -> Vec<(u64, u32)> {
+                        c.results()
+                            .iter()
+                            .map(|h| (h.doc_id, h.score.to_bits()))
+                            .collect()
+                    };
+                    let at = format!("case {n}, top {k}, threshold {threshold:?}");
+                    assert_eq!(hits(&actual), hits(&expected), "hits of {at}");
+                    assert_eq!(actual.total_hits(), expected.total_hits(), "total of {at}");
+                    if expected.total_hits() < matches {
+                        pruned += 1;
+                    }
+                }
+            }
+        }
+        // The cases do what they are for: many documents of three clauses or
+        // more, and searches that skip matches (the 1,200 of a top 1, 5 or 20
+        // without an exact total all do).
+        assert!(
+            shared_by_three > 5_000,
+            "{shared_by_three} documents of 3 clauses"
+        );
+        assert!(pruned > 1_000, "{pruned} pruned searches");
+    }
 }
