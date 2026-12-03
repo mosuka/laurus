@@ -1503,6 +1503,13 @@ impl LexicalIndex for InvertedIndex {
     /// the next writer is built with -- the same table
     /// [`Self::rebuild_field`] ends with, without its segment rewrite
     /// (Issue #1494).
+    ///
+    /// A change of `indexed` on a field whose queries scan the stored
+    /// documents of a segment without its BKD tree (Integer, Float, DateTime
+    /// and Geo) is refused: applied to the segments written afterwards only,
+    /// it would leave some segments with the tree and others without, which
+    /// the whole reader, a segment's view and a merge read differently
+    /// (Issue #1868). [`Self::rebuild_field`] makes that change.
     fn update_field_option(&self, name: &str, option: FieldOption) -> Result<()> {
         let mut fields = self.fields.write();
         let Some(slot) = fields.get_mut(name) else {
@@ -1510,6 +1517,14 @@ impl LexicalIndex for InvertedIndex {
                 "Field '{name}' does not exist in the lexical index"
             )));
         };
+        if (slot.scans_stored_without_tree() || option.scans_stored_without_tree())
+            && slot.indexed() != option.indexed()
+        {
+            return Err(LaurusError::invalid_argument(format!(
+                "Changing whether field '{name}' is indexed rewrites every segment, \
+                 so that none keeps a BKD tree the others lack: use rebuild_field"
+            )));
+        }
         *slot = option;
         Ok(())
     }
@@ -1555,6 +1570,14 @@ impl LexicalIndex for InvertedIndex {
         // `None` only for `Bytes` (which has no such flag), so this falls
         // back to the index-wide default in exactly that one case.
         let target_doc_values = option.doc_values().unwrap_or(self.config.store_doc_values);
+
+        // Issue #1868: the rebuild indexes the field only when `option` does,
+        // as the writer does (`InvertedIndexWriter::analyze_fields`). An
+        // analyzer passed with an option that is not indexed would give the
+        // rewritten segments the field's terms and points, and the segments
+        // written afterwards none: a numeric field would then have a BKD tree
+        // in some segments only.
+        let analyzer = analyzer.filter(|_| option.indexed());
 
         // #1683: the stored values are converted to `option` as well, so a
         // change of the field's type rebuilds the documents written before
