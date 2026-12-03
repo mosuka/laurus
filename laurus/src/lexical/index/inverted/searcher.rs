@@ -486,8 +486,17 @@ impl InvertedIndexSearcher {
             None => query,
         };
 
-        // For BooleanQuery with multiple clauses, try to execute sub-queries in parallel
-        if parallel && let Some(boolean_query) = query.as_any().downcast_ref::<BooleanQuery>() {
+        // For BooleanQuery with multiple clauses, try to execute sub-queries
+        // in parallel. Not over two or more segments for a query that does
+        // not match by segment (Issue #1869): its clauses that do would fan
+        // out and score with each segment's average field length, the
+        // others on the whole reader with the index's, so `parallel` would
+        // change the scores. Such a query runs on the whole reader below, as
+        // without `parallel`.
+        if parallel
+            && let Some(boolean_query) = query.as_any().downcast_ref::<BooleanQuery>()
+            && (!self.has_several_segments() || query.matches_by_segment())
+        {
             return self.search_boolean_query_parallel(boolean_query, collector, deadline);
         }
 
@@ -499,17 +508,17 @@ impl InvertedIndexSearcher {
         // segment merge collects the per-segment top-K into the
         // caller's collector.
         //
-        // This gate is a performance choice, not a soundness one
-        // (#1120): a collector that falls through to the cross-segment
-        // matcher-driven path below still scores correctly, because
-        // `InvertedIndexReader::term_info`'s bound is only ever tight,
-        // never unsound, regardless of whether it went through this
-        // fanout.
-        if collector.bmw_capable()
-            && let Some(inverted_reader) =
-                self.reader.as_any().downcast_ref::<InvertedIndexReader>()
-            && inverted_reader.segment_count() >= 2
-        {
+        // The collector's part of this gate is a performance choice, not
+        // a soundness one (#1120): a collector that falls through to the
+        // cross-segment matcher-driven path below still scores correctly,
+        // because `InvertedIndexReader::term_info`'s bound is only ever
+        // tight, never unsound, regardless of whether it went through
+        // this fanout. The query's part is a soundness one (Issue #1869):
+        // a query that does not match by segment, such as the `k` nearest
+        // of a `Geo3dNearestQuery`, would pick its matches among each
+        // segment's documents instead of the index's, so it runs on the
+        // whole reader below, as `count_unscored` counts it.
+        if collector.bmw_capable() && self.has_several_segments() && query.matches_by_segment() {
             return self.search_per_segment_fanout(query, collector, deadline);
         }
 
@@ -706,6 +715,12 @@ impl InvertedIndexSearcher {
     /// `block_max` table. Results are merged into the caller's
     /// collector.
     ///
+    /// Runs only a query that matches by segment
+    /// ([`Query::matches_by_segment`]): its matches on the reader are the
+    /// union of its matches on each segment, as
+    /// [`Self::search_with_collector_deadline`] checks before calling it
+    /// (Issue #1869).
+    ///
     /// The segments share a floor (Issue #1866): each skips what cannot
     /// reach the largest k-th best score any of them has reached, and a
     /// document that ties it is not skipped, so the merged top K is the
@@ -848,7 +863,75 @@ impl InvertedIndexSearcher {
         Ok(collector)
     }
 
+    /// Whether the reader is an [`InvertedIndexReader`] of two or more
+    /// segments, which a search can run segment by segment.
+    fn has_several_segments(&self) -> bool {
+        self.reader
+            .as_any()
+            .downcast_ref::<InvertedIndexReader>()
+            .is_some_and(|r| r.segment_count() >= 2)
+    }
+
+    /// Search sorted by a field: through [`Self::search_field_sorted_fanout`]
+    /// when the reader has two or more segments and the query matches by
+    /// segment, and with a [`TopFieldCollector`] on the whole reader
+    /// otherwise. A query that does not match by segment, such as the `k`
+    /// nearest of a `Geo3dNearestQuery`, would pick its matches among each
+    /// segment's documents instead of the index's (Issue #1869).
+    ///
+    /// # Arguments
+    ///
+    /// * `query` - The query to execute. It is rewritten here against the
+    ///   reader, so that [`Query::matches_by_segment`] is asked of the
+    ///   rewritten query.
+    /// * `field_name` - The sort field.
+    /// * `ascending` - Sort direction.
+    /// * `params` - The search parameters: the limit, the minimum score and
+    ///   whether a `BooleanQuery` may run its clauses in parallel.
+    /// * `deadline` - Optional cooperative deadline.
+    ///
+    /// # Returns
+    ///
+    /// The field-ordered hits and the true total match count.
+    fn search_field_sorted(
+        &self,
+        query: Box<dyn Query>,
+        field_name: &str,
+        ascending: bool,
+        params: &LexicalSearchParams,
+        deadline: Option<Deadline>,
+    ) -> Result<(Vec<SearchHit>, u64)> {
+        let query = match query.rewrite(self.reader.as_ref())? {
+            Some(rewritten) => rewritten,
+            None => query,
+        };
+        if self.has_several_segments() && query.matches_by_segment() {
+            return self.search_field_sorted_fanout(
+                query,
+                field_name,
+                ascending,
+                params.limit,
+                params.min_score,
+                deadline,
+            );
+        }
+        let collector = TopFieldCollector::with_min_score(
+            params.limit,
+            params.min_score,
+            field_name.to_string(),
+            ascending,
+            self.reader.as_ref(),
+        );
+        let collected =
+            self.search_with_collector_deadline(query, collector, params.parallel, deadline)?;
+        Ok((collected.results(), collected.total_hits()))
+    }
+
     /// Field-sorted per-segment fanout (#944 Phase A).
+    ///
+    /// Runs only a query that matches by segment
+    /// ([`Query::matches_by_segment`]), as [`Self::search_field_sorted`]
+    /// chooses (Issue #1869).
     ///
     /// Runs the query independently on every segment with a per-segment
     /// [`TopFieldCollector`] (in parallel off-wasm), then merges the
@@ -870,7 +953,8 @@ impl InvertedIndexSearcher {
     ///
     /// # Arguments
     ///
-    /// * `query` - The query to execute on each segment.
+    /// * `query` - The query to execute on each segment, already rewritten
+    ///   against the top-level reader.
     /// * `field_name` - The sort field.
     /// * `ascending` - Sort direction.
     /// * `limit` - Global top-K (also the per-segment K, so the merge
@@ -897,21 +981,17 @@ impl InvertedIndexSearcher {
             .downcast_ref::<InvertedIndexReader>()
             .expect("search_field_sorted_fanout requires InvertedIndexReader");
 
-        // Query rewrite (Issue #1314), as `search_with_collector_deadline`
-        // already does for the score-sorted path (#613).
-        // Each segment below is searched through a `PerSegmentReaderView`,
-        // which does not see the other segments' postings (so a multi-term
-        // query would pick its top terms, and
-        // `SynonymQuery`/`MultiFieldQuery::CombinedFields` would blend, by
-        // their own segment's document frequency only). Rewriting once
-        // here, against the top-level reader, fixes both; every
-        // downstream use of `query` in this function (and the pruning
-        // branch's `count_matches_only` call) picks it up via closure
-        // capture, so nothing else in this function needs to change.
-        let query = match query.rewrite(self.reader.as_ref())? {
-            Some(rewritten) => rewritten,
-            None => query,
-        };
+        // The caller, `search_field_sorted`, rewrote `query` against the
+        // top-level reader (Issue #1314), as `search_with_collector_deadline`
+        // does for the score-sorted path (#613). Each segment below is
+        // searched through a `PerSegmentReaderView`, which does not see the
+        // other segments' postings (so a multi-term query would pick its top
+        // terms, and `SynonymQuery`/`MultiFieldQuery::CombinedFields` would
+        // blend, by their own segment's document frequency only). Rewritten
+        // once against the top-level reader, every downstream use of
+        // `query` in this function (and the pruning branch's
+        // `count_matches_only` call) picks up the index's terms and
+        // statistics.
 
         let views = SegmentViews::new(&self.reader);
         let segments = inverted_reader.segment_readers().to_vec();
@@ -1258,44 +1338,13 @@ impl InvertedIndexSearcher {
 
         // Create collector based on sort type
         let (mut hits, counted) = match &params.sort_by {
-            SortField::Field { name, order } => {
-                let ascending = matches!(order, SortOrder::Asc);
-                if self
-                    .reader
-                    .as_any()
-                    .downcast_ref::<InvertedIndexReader>()
-                    .is_some_and(|r| r.segment_count() >= 2)
-                {
-                    // Multi-segment: per-segment field-sorted fanout
-                    // (#944 Phase A).
-                    self.search_field_sorted_fanout(
-                        query.clone_box(),
-                        name,
-                        ascending,
-                        params.limit,
-                        params.min_score,
-                        Some(deadline),
-                    )?
-                } else {
-                    // Use TopFieldCollector for field-based sorting
-                    let collector = TopFieldCollector::with_min_score(
-                        params.limit,
-                        params.min_score,
-                        name.clone(),
-                        ascending,
-                        self.reader.as_ref(),
-                    );
-
-                    let result_collector = self.search_with_collector_deadline(
-                        query.clone_box(),
-                        collector,
-                        params.parallel,
-                        Some(deadline),
-                    )?;
-
-                    (result_collector.results(), result_collector.total_hits())
-                }
-            }
+            SortField::Field { name, order } => self.search_field_sorted(
+                query.clone_box(),
+                name,
+                matches!(order, SortOrder::Asc),
+                params,
+                Some(deadline),
+            )?,
             SortField::Score => {
                 // Use TopDocsCollector for score-based sorting
                 let collector = TopDocsCollector::with_min_score(params.limit, params.min_score)
@@ -1398,41 +1447,13 @@ impl InvertedIndexSearcher {
             // Check if we should use field-based sorting during collection
             match &request.params.sort_by {
                 SortField::Field { name, order } => {
-                    let ascending = matches!(order, SortOrder::Asc);
-                    let (mut hits, counted) = if self
-                        .reader
-                        .as_any()
-                        .downcast_ref::<InvertedIndexReader>()
-                        .is_some_and(|r| r.segment_count() >= 2)
-                    {
-                        // Multi-segment: per-segment field-sorted fanout
-                        // (#944 Phase A).
-                        self.search_field_sorted_fanout(
-                            query.clone_box(),
-                            name,
-                            ascending,
-                            request.params.limit,
-                            request.params.min_score,
-                            None,
-                        )?
-                    } else {
-                        // Use TopFieldCollector for field-based sorting
-                        let collector = TopFieldCollector::with_min_score(
-                            request.params.limit,
-                            request.params.min_score,
-                            name.clone(),
-                            ascending,
-                            self.reader.as_ref(),
-                        );
-
-                        let result_collector = self.search_with_collector_parallel(
-                            query.clone_box(),
-                            collector,
-                            request.params.parallel,
-                        )?;
-
-                        (result_collector.results(), result_collector.total_hits())
-                    };
+                    let (mut hits, counted) = self.search_field_sorted(
+                        query.clone_box(),
+                        name,
+                        matches!(order, SortOrder::Asc),
+                        &request.params,
+                        None,
+                    )?;
 
                     // Load documents if requested
                     if request.params.load_documents {
@@ -5860,13 +5881,15 @@ mod tests {
     }
 
     /// A query that matches every live document of the reader it runs on,
-    /// whose scorer is an error, and that records, for each matcher it
-    /// builds, whether the reader was a segment's view: for the count tests
-    /// of Issue #1856. Its clones share the record. It has no cache key, so
-    /// a filter clause holding it builds its matcher too.
+    /// whose scorer is an error unless it was made with [`Self::scored`], and
+    /// that records, for each matcher it builds, whether the reader was a
+    /// segment's view: for the count tests of Issue #1856 and the search
+    /// tests of Issue #1869. Its clones share the record. It has no cache
+    /// key, so a filter clause holding it builds its matcher too.
     #[derive(Debug, Clone)]
     struct RecordingQuery {
         by_segment: bool,
+        score: Option<f32>,
         views: Arc<std::sync::Mutex<Vec<bool>>>,
     }
 
@@ -5874,7 +5897,16 @@ mod tests {
         fn new(by_segment: bool) -> Self {
             RecordingQuery {
                 by_segment,
+                score: None,
                 views: Arc::default(),
+            }
+        }
+
+        /// One that scores every match 1.0, so that a search can run it.
+        fn scored(by_segment: bool) -> Self {
+            RecordingQuery {
+                score: Some(1.0),
+                ..Self::new(by_segment)
             }
         }
 
@@ -5901,9 +5933,14 @@ mod tests {
             &self,
             _reader: &dyn LexicalIndexReader,
         ) -> Result<Box<dyn crate::lexical::query::scorer::Scorer>> {
-            Err(LaurusError::invalid_argument(
-                "RecordingQuery is never scored",
-            ))
+            match self.score {
+                Some(score) => Ok(Box::new(
+                    crate::lexical::query::scorer::ConstantScorer::new(score),
+                )),
+                None => Err(LaurusError::invalid_argument(
+                    "RecordingQuery is never scored",
+                )),
+            }
         }
         fn boost(&self) -> f32 {
             1.0
@@ -5969,8 +6006,6 @@ mod tests {
     /// the filter cache on and off.
     #[test]
     fn count_runs_per_segment_only_when_the_query_matches_by_segment() {
-        use crate::lexical::query::AdvancedQuery;
-        use crate::lexical::query::constant_score::ConstantScoreQuery;
         use crate::lexical::query::geo3d::Geo3dNearestQuery;
         use crate::util::ecef::wgs84_to_ecef;
 
@@ -6006,9 +6041,63 @@ mod tests {
             }
         }
 
-        type Wrap = Box<dyn Fn(Box<dyn Query>) -> Box<dyn Query>>;
+        let holders = query_holders();
+        for (name, wrap) in &holders {
+            let recording = RecordingQuery::new(false);
+            three
+                .count(LexicalSearchRequest::new(wrap(Box::new(recording.clone()))))
+                .unwrap();
+            let got = recording.views();
+            if got.is_empty() || got.contains(&true) {
+                wrong.push(format!(
+                    "{name} holding a query that does not: views {got:?}"
+                ));
+            }
+        }
+
+        for capacity in [1024, 0] {
+            let store = count_fixture(3, capacity);
+            let searcher = InvertedIndexSearcher::from_arc(store.reader_for_tests().unwrap());
+            let nearest = || -> Box<dyn Query> {
+                Box::new(Geo3dNearestQuery::new(
+                    "pos",
+                    wgs84_to_ecef(35.0, 139.0, 0.0),
+                    5,
+                ))
+            };
+            let count =
+                |query: Box<dyn Query>| searcher.count(LexicalSearchRequest::new(query)).unwrap();
+            let all = count(Box::new(TermQuery::new("body", "beta")));
+            let near = count(nearest());
+            let rest = count(Box::new(
+                BooleanQueryBuilder::new()
+                    .should(Box::new(TermQuery::new("body", "beta")))
+                    .must_not(nearest())
+                    .build(),
+            ));
+            if near != 5 || rest + 5 != all {
+                wrong.push(format!(
+                    "Geo3dNearestQuery k = 5, cache {capacity}: alone {near}, excluded from \
+                     {all}: {rest}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A query that holds another, as `QueryHolder` builds it.
+    type QueryHolder = Box<dyn Fn(Box<dyn Query>) -> Box<dyn Query>>;
+
+    /// Each kind of query that holds others, by name: a `BooleanQuery` with
+    /// the held query as a clause of each occur beside a term on `content`, a
+    /// `ConstantScoreQuery`, and an `AdvancedQuery` with it as the core and
+    /// as each kind of filter. For the tests of Issues #1856 and #1869.
+    fn query_holders() -> Vec<(&'static str, QueryHolder)> {
+        use crate::lexical::query::AdvancedQuery;
+        use crate::lexical::query::constant_score::ConstantScoreQuery;
+
         let term = || -> Box<dyn Query> { Box::new(TermQuery::new("content", "hello")) };
-        let holders: Vec<(&str, Wrap)> = vec![
+        vec![
             (
                 "Boolean Should",
                 Box::new(move |q| {
@@ -6058,48 +6147,7 @@ mod tests {
                 "AdvancedQuery post filter",
                 Box::new(move |q| Box::new(AdvancedQuery::new(term()).with_post_filter(q))),
             ),
-        ];
-        for (name, wrap) in &holders {
-            let recording = RecordingQuery::new(false);
-            three
-                .count(LexicalSearchRequest::new(wrap(Box::new(recording.clone()))))
-                .unwrap();
-            let got = recording.views();
-            if got.is_empty() || got.contains(&true) {
-                wrong.push(format!(
-                    "{name} holding a query that does not: views {got:?}"
-                ));
-            }
-        }
-
-        for capacity in [1024, 0] {
-            let store = count_fixture(3, capacity);
-            let searcher = InvertedIndexSearcher::from_arc(store.reader_for_tests().unwrap());
-            let nearest = || -> Box<dyn Query> {
-                Box::new(Geo3dNearestQuery::new(
-                    "pos",
-                    wgs84_to_ecef(35.0, 139.0, 0.0),
-                    5,
-                ))
-            };
-            let count =
-                |query: Box<dyn Query>| searcher.count(LexicalSearchRequest::new(query)).unwrap();
-            let all = count(Box::new(TermQuery::new("body", "beta")));
-            let near = count(nearest());
-            let rest = count(Box::new(
-                BooleanQueryBuilder::new()
-                    .should(Box::new(TermQuery::new("body", "beta")))
-                    .must_not(nearest())
-                    .build(),
-            ));
-            if near != 5 || rest + 5 != all {
-                wrong.push(format!(
-                    "Geo3dNearestQuery k = 5, cache {capacity}: alone {near}, excluded from \
-                     {all}: {rest}"
-                ));
-            }
-        }
-        assert!(wrong.is_empty(), "{wrong:#?}");
+        ]
     }
 
     /// #1856: a match whose score is NaN is counted without a threshold, as
@@ -6153,6 +6201,305 @@ mod tests {
                         "{segments} segments, min_score {min_score}: counted {counted}, \
                          expected {total}"
                     ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    // ---- Geo3dNearestQuery over several segments, Issue #1869 -----------
+
+    /// The store of the tests of Issue #1869: 18 documents whose points lie
+    /// on the meridian of the center, document `i` at `i` thousandths of a
+    /// degree north of it, so that no two are equally far, each with a
+    /// number `n` that orders them otherwise and the text `alpha` followed
+    /// by 0, 4 or 8 words `pad`, as `i % 3` is 0, 1 or 2.
+    ///
+    /// Spread, document `i` goes to segment `i % 3`, so that the index's
+    /// nearest points are spread over the three segments, each segment
+    /// holds six, and each segment's average length of `body` differs from
+    /// the index's. Document 1 is then deleted, and document 7 written again,
+    /// half a thousandth north of the center, in a fourth segment: the
+    /// index's five nearest live points are documents 0, 7, 2, 3 and 4. Not
+    /// spread, the same live documents are in one segment.
+    fn nearest_fixture(spread: bool, capacity: usize) -> crate::lexical::store::LexicalStore {
+        use crate::Document;
+        use crate::lexical::core::field::{FieldOption, Geo3dOption, IntegerOption, TextOption};
+        use crate::lexical::store::LexicalStore;
+        use crate::lexical::store::config::LexicalIndexConfig;
+        use crate::util::ecef::wgs84_to_ecef;
+
+        let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let config = LexicalIndexConfig::builder()
+            .add_field("body", FieldOption::Text(TextOption::default()))
+            .add_field("n", FieldOption::Integer(IntegerOption::default()))
+            .add_field("pos", FieldOption::Geo3d(Geo3dOption::default()))
+            .query_filter_cache_capacity(capacity)
+            .build();
+        let store = LexicalStore::new(storage, config).unwrap();
+        let doc = |i: u64, north: f64| {
+            let ecef = wgs84_to_ecef(35.0 + north, 139.0, 0.0);
+            Document::builder()
+                .add_text(
+                    "body",
+                    format!("alpha{}", " pad".repeat(4 * (i % 3) as usize)),
+                )
+                .add_integer("n", ((i * 7) % 18) as i64)
+                .add_geo_ecef("pos", ecef.x, ecef.y, ecef.z)
+                .build()
+        };
+        let first = |i: u64| doc(i, i as f64 * 0.001);
+        let moved = || doc(7, 0.0005);
+        if spread {
+            for segment in 0..3u64 {
+                for i in (segment..18).step_by(3) {
+                    store.upsert_document(i, first(i)).unwrap();
+                }
+                store.commit().unwrap();
+            }
+            store.delete_document_by_internal_id(1).unwrap();
+            store.upsert_document(7, moved()).unwrap();
+            store.commit().unwrap();
+        } else {
+            for i in (0..18u64).filter(|&i| i != 1) {
+                let document = if i == 7 { moved() } else { first(i) };
+                store.upsert_document(i, document).unwrap();
+            }
+            store.commit().unwrap();
+        }
+        store
+    }
+
+    /// Issue #1869: over four segments, a `Geo3dNearestQuery` finds what it
+    /// finds on one segment, the index's `k` nearest scored against the
+    /// farthest of them, alone and as each kind of clause: the same hits in
+    /// the same order, the same scores where they are the nearest query's
+    /// own, and the same exact total and count. In score order and in field
+    /// order both ways, with `parallel` off and on, with and without a
+    /// timeout (two ways into a field-ordered search), with the filter cache
+    /// on and off, and with 20 hits and an exact total or 3 hits and no
+    /// total, which lets the search prune. Each segment used to keep and
+    /// score its own `k`. Over four segments, `parallel` changes nothing,
+    /// though each segment's average length of `body` differs from the
+    /// index's: such a query runs on the whole reader either way.
+    #[test]
+    fn a_nearest_query_finds_the_index_k_nearest_over_several_segments() {
+        use crate::lexical::query::geo3d::Geo3dNearestQuery;
+        use crate::util::ecef::wgs84_to_ecef;
+
+        fn nearest() -> Box<dyn Query> {
+            Box::new(Geo3dNearestQuery::new(
+                "pos",
+                wgs84_to_ecef(35.0, 139.0, 0.0),
+                5,
+            ))
+        }
+        fn alpha() -> Box<dyn Query> {
+            Box::new(TermQuery::new("body", "alpha"))
+        }
+        fn must() -> Box<dyn Query> {
+            Box::new(
+                BooleanQueryBuilder::new()
+                    .must(alpha())
+                    .must(nearest())
+                    .build(),
+            )
+        }
+        fn should() -> Box<dyn Query> {
+            Box::new(
+                BooleanQueryBuilder::new()
+                    .should(alpha())
+                    .should(nearest())
+                    .build(),
+            )
+        }
+        fn filter() -> Box<dyn Query> {
+            Box::new(
+                BooleanQueryBuilder::new()
+                    .must(alpha())
+                    .filter(nearest())
+                    .build(),
+            )
+        }
+        fn must_not() -> Box<dyn Query> {
+            Box::new(
+                BooleanQueryBuilder::new()
+                    .must(alpha())
+                    .must_not(nearest())
+                    .build(),
+            )
+        }
+        // Each query, and whether its scores are the nearest query's alone,
+        // which the two stores give alike. A term's score is not compared:
+        // the stores hold different deleted documents.
+        type MakeQuery = fn() -> Box<dyn Query>;
+        let queries: [(&str, MakeQuery, bool); 5] = [
+            ("alone", nearest, true),
+            ("must", must, false),
+            ("should", should, false),
+            ("filter", filter, false),
+            ("must_not", must_not, false),
+        ];
+        let ids = |r: &LexicalSearchResults| r.hits.iter().map(|h| h.doc_id).collect::<Vec<_>>();
+        let scores =
+            |r: &LexicalSearchResults| r.hits.iter().map(|h| h.score.to_bits()).collect::<Vec<_>>();
+        let total = |r: &LexicalSearchResults| r.total_hits.as_ref().map(|t| t.value);
+
+        let mut wrong = Vec::new();
+        for capacity in [1024, 0] {
+            let searchers = [true, false].map(|spread| {
+                let reader = nearest_fixture(spread, capacity)
+                    .reader_for_tests()
+                    .unwrap();
+                InvertedIndexSearcher::from_arc(reader)
+            });
+            let segments = searchers.each_ref().map(|s| {
+                s.reader
+                    .as_any()
+                    .downcast_ref::<InvertedIndexReader>()
+                    .unwrap()
+                    .segment_count()
+            });
+            assert_eq!(segments, [4, 1], "the segments of the two stores");
+            let shapes = [(20, TrackTotalHits::Exact), (3, TrackTotalHits::Disabled)];
+            for (name, query, own_scores) in queries {
+                for timeout in [false, true] {
+                    for order in ["score", "n asc", "n desc"] {
+                        for (limit, track) in shapes {
+                            let request = |parallel: bool| {
+                                let mut request = LexicalSearchRequest::new(query())
+                                    .limit(limit)
+                                    .parallel(parallel)
+                                    .track_total_hits(track);
+                                if timeout {
+                                    request = request.timeout_ms(60_000);
+                                }
+                                match order {
+                                    "n asc" => request.sort_by_field_asc("n"),
+                                    "n desc" => request.sort_by_field_desc("n"),
+                                    _ => request,
+                                }
+                            };
+                            // By `parallel` off and on: the four segments' and
+                            // the one segment's results.
+                            let results = [false, true].map(|parallel| {
+                                searchers
+                                    .each_ref()
+                                    .map(|s| s.search(request(parallel)).unwrap())
+                            });
+                            let label = format!(
+                                "{name}, {order}, {limit} hits, timeout {timeout}, \
+                                 cache {capacity}"
+                            );
+                            for (parallel, [got, want]) in [false, true].into_iter().zip(&results) {
+                                let label = format!("{label}, parallel {parallel}");
+                                if name == "alone"
+                                    && order == "score"
+                                    && limit == 20
+                                    && ids(want) != [0, 7, 2, 3, 4]
+                                {
+                                    wrong.push(format!(
+                                        "{label}: one segment gives {:?}, expected \
+                                         [0, 7, 2, 3, 4]",
+                                        ids(want)
+                                    ));
+                                }
+                                if ids(got) != ids(want) {
+                                    wrong.push(format!(
+                                        "{label}: hits {:?}, on one segment {:?}",
+                                        ids(got),
+                                        ids(want)
+                                    ));
+                                } else if own_scores && scores(got) != scores(want) {
+                                    wrong.push(format!(
+                                        "{label}: scores {:?}, on one segment {:?}",
+                                        got.hits.iter().map(|h| h.score).collect::<Vec<_>>(),
+                                        want.hits.iter().map(|h| h.score).collect::<Vec<_>>()
+                                    ));
+                                }
+                                if total(got) != total(want) {
+                                    wrong.push(format!(
+                                        "{label}: total {:?}, on one segment {:?}",
+                                        total(got),
+                                        total(want)
+                                    ));
+                                }
+                            }
+                            let [off, on] = [&results[0][0], &results[1][0]];
+                            if ids(off) != ids(on) || scores(off) != scores(on) {
+                                wrong.push(format!(
+                                    "{label}: over four segments, parallel gives {:?}, \
+                                     serial {:?}",
+                                    on.hits
+                                        .iter()
+                                        .map(|h| (h.doc_id, h.score))
+                                        .collect::<Vec<_>>(),
+                                    off.hits
+                                        .iter()
+                                        .map(|h| (h.doc_id, h.score))
+                                        .collect::<Vec<_>>()
+                                ));
+                            }
+                        }
+                    }
+                }
+                let [got, want] = searchers
+                    .each_ref()
+                    .map(|s| s.count(LexicalSearchRequest::new(query())).unwrap());
+                let searched = searchers[0]
+                    .search(
+                        LexicalSearchRequest::new(query())
+                            .limit(20)
+                            .track_total_hits(TrackTotalHits::Exact),
+                    )
+                    .unwrap();
+                if got != want || Some(got) != total(&searched) {
+                    wrong.push(format!(
+                        "{name}, cache {capacity}: count {got}, on one segment {want}, \
+                         searched {:?}",
+                        total(&searched)
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Issue #1869: a score-ordered or field-ordered search over three
+    /// segments runs a query that does not match by segment on the whole
+    /// reader, never on a segment's view, alone and held by each kind of
+    /// query, searched in parallel or not, as `count` runs it (Issue #1856).
+    /// The same query that matches by segment, alone, runs on the views.
+    #[test]
+    fn a_search_runs_a_query_on_the_views_only_when_it_matches_by_segment() {
+        let three = populated_searcher(3);
+        let mut holders = query_holders();
+        holders.push(("alone", Box::new(|q| q)));
+        let mut wrong = Vec::new();
+        for by_segment in [true, false] {
+            for (name, wrap) in &holders {
+                if by_segment && *name != "alone" {
+                    continue;
+                }
+                for parallel in [false, true] {
+                    for order in ["score", "field"] {
+                        let recording = RecordingQuery::scored(by_segment);
+                        let mut request =
+                            LexicalSearchRequest::new(wrap(Box::new(recording.clone())))
+                                .limit(10)
+                                .parallel(parallel);
+                        if order == "field" {
+                            request = request.sort_by_field_asc("content");
+                        }
+                        three.search(request).unwrap();
+                        let views = recording.views();
+                        if views.is_empty() || views.iter().any(|&view| view != by_segment) {
+                            wrong.push(format!(
+                                "{name}, matches by segment {by_segment}, {order} order, \
+                                 parallel {parallel}: views {views:?}"
+                            ));
+                        }
+                    }
                 }
             }
         }

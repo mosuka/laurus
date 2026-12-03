@@ -190,6 +190,11 @@ A smaller-than-`k` result simply means the index does not contain `k`
 points within `max_radius_m`. Score is normalised so that the closest hit
 gets `1.0` and the farthest hit in the returned set gets `0.0`.
 
+The `k` nearest are those of the whole index, however many segments it
+has: a search holding this query, alone or as a clause, picks them among
+the points of every segment. Such a search therefore runs over the whole
+index, not segment by segment in parallel.
+
 The k-NN visitor never returns `CellRelation::Inside` from `compare` —
 only `Outside` or `Crosses` — so every candidate is delivered to `visit`
 with its exact coordinates, ensuring k-NN ordering uses the true distance.
