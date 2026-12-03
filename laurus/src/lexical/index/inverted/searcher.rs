@@ -24,7 +24,6 @@ use crate::lexical::query::collector::{
     Collector, CountCollector, FieldHit, FieldTopK, TopDocsCollector, TopFieldCollector,
 };
 use crate::lexical::query::parser::LexicalQueryParser;
-use crate::lexical::query::synonym::SynonymQuery;
 use crate::lexical::query::term::TermQuery;
 use crate::lexical::query::{LexicalSearchResults, SearchHit};
 use crate::lexical::reader::LexicalIndexReader;
@@ -255,15 +254,19 @@ fn segment_sort_range(
 /// the current top-K: their matches still have to be counted so
 /// `total_hits` stays the true match count, but none of the per-document
 /// work a full collection performs (term frequency, field length, BM25,
-/// DocValues, heap) is needed (#944).
+/// DocValues, heap) is needed (#944). Used too by
+/// [`InvertedIndexSearcher::count`] for any query counted without a score
+/// threshold (Issue #1856).
 ///
 /// Deleted documents are already filtered at posting-decode level, so
 /// the walk counts live matches only.
 ///
 /// # Arguments
 ///
-/// * `query` - The query to count matches for.
-/// * `reader` - The reader (a per-segment view) to count against.
+/// * `query` - The query to count matches for, already rewritten against
+///   the top-level reader.
+/// * `reader` - The reader to count against: the whole reader, or a
+///   segment's view.
 ///
 /// # Returns
 ///
@@ -1472,8 +1475,20 @@ impl InvertedIndexSearcher {
 
     /// Count documents matching the request.
     ///
-    /// If `min_score` is specified in the request parameters, only documents
-    /// with a score equal to or greater than the threshold are counted.
+    /// With a positive `min_score`, only documents with a score equal to or
+    /// greater than it are counted, so every match is scored, on the whole
+    /// reader. Without one (a `min_score` of 0 or less, or NaN), nothing is
+    /// scored (Issue #1856): the query is rewritten once against this reader,
+    /// as a search rewrites it, and its matches are counted segment by
+    /// segment, in parallel, when
+    /// [`Query::matches_by_segment`] allows it, or on the whole reader
+    /// otherwise. A bare [`TermQuery`] over an index without deletions is
+    /// answered from its document frequency (Issue #610).
+    ///
+    /// Without a threshold, a match whose score would be NaN is counted, as
+    /// a search's exact total counts it, and an error that only scoring
+    /// raises is not returned. The request's `limit`, `sort` and
+    /// `timeout_ms` are not used.
     pub fn count(&self, request: LexicalSearchRequest) -> Result<u64> {
         let lexical_query = request.query;
 
@@ -1499,14 +1514,18 @@ impl InvertedIndexSearcher {
         };
 
         // Issue #1550: reject a boost that is not finite or is negative
-        // before an empty query or the shortcuts below return: every query
-        // but those shortcuts is scored to be counted.
+        // before an empty query or the shortcuts below return, as a search
+        // rejects it, though a count without a threshold scores nothing.
         query.validate_boosts()?;
 
         // Check if query is empty
         if query.is_empty(self.reader.as_ref())? {
             return Ok(0);
         }
+
+        // Only a positive threshold leaves a match out. A NaN one leaves
+        // none out, as the collectors' `score < min_score` does not.
+        let thresholded = request.params.min_score > 0.0;
 
         // O(1) fast path (Issue #610): a bare `TermQuery` with no score
         // threshold over a reader with no deletions equals the term's document
@@ -1515,8 +1534,8 @@ impl InvertedIndexSearcher {
         //
         // All three guards are required for correctness; if any fails we fall
         // through to the slow path, so the fast path can never miscount:
-        // - `min_score <= 0.0`: with a positive threshold each doc's score must
-        //   be computed, so a count cannot come from `doc_freq` alone.
+        // - no threshold: with a positive one each doc's score must be
+        //   computed, so a count cannot come from `doc_freq` alone.
         // - `!has_effective_deletions()`: the term dictionary's `doc_freq`
         //   counts raw postings, including deleted docs, whereas the slow path
         //   filters deletions out, so the two agree only when no document the
@@ -1529,7 +1548,7 @@ impl InvertedIndexSearcher {
         //   dictionary matches through the stored-document scan but is
         //   absent from `doc_freq` (Issue #1196), so only a fully indexed
         //   reader may answer from the dictionary.
-        if request.params.min_score <= 0.0
+        if !thresholded
             && !self.reader.has_effective_deletions()
             && self.reader.term_info_is_authoritative()
             && let Some(term_query) = query.as_any().downcast_ref::<TermQuery>()
@@ -1539,25 +1558,54 @@ impl InvertedIndexSearcher {
                 .term_doc_freq(term_query.field(), term_query.term());
         }
 
-        // A `SynonymQuery` counts the union of its alternatives' postings,
-        // which no dictionary statistic gives: the largest `doc_freq` only
-        // bounds it from below (Issue #1283). With no score threshold, walking
-        // that union without scoring counts what the collector below would
-        // (the same matcher, whose postings drop deleted documents as they
-        // decode) without a field-length read and a BM25 evaluation per match.
-        if request.params.min_score <= 0.0 && query.as_any().is::<SynonymQuery>() {
-            return count_matches_only(query.as_ref(), self.reader.as_ref());
+        if thresholded {
+            let collector = CountCollector::with_min_score(request.params.min_score);
+            return Ok(self.search_with_collector(query, collector)?.total_hits());
         }
+        self.count_unscored(query)
+    }
 
-        // Use count collector with min_score if specified
-        let collector = if request.params.min_score > 0.0 {
-            CountCollector::with_min_score(request.params.min_score)
-        } else {
-            CountCollector::new()
+    /// Count `query`'s matches without scoring them (Issue #1856).
+    ///
+    /// The query is rewritten once against this reader, as
+    /// [`Self::search_with_collector`] rewrites it, so that a multi-term
+    /// query counts the terms a search would score. On an
+    /// [`InvertedIndexReader`] of two or more segments, a query whose
+    /// [`Query::matches_by_segment`] holds is counted on each segment's
+    /// view, in parallel off wasm32, and the counts are summed: the segments
+    /// hold disjoint live documents. Any other is counted on the whole
+    /// reader.
+    ///
+    /// # Arguments
+    ///
+    /// * `query` - The query to count matches for.
+    ///
+    /// # Returns
+    ///
+    /// The number of matching documents, or the first error of a segment,
+    /// in segment order.
+    fn count_unscored(&self, query: Box<dyn Query>) -> Result<u64> {
+        let query = match query.rewrite(self.reader.as_ref())? {
+            Some(rewritten) => rewritten,
+            None => query,
         };
-
-        let result_collector = self.search_with_collector(query, collector)?;
-        Ok(result_collector.total_hits())
+        if query.matches_by_segment()
+            && let Some(inverted_reader) =
+                self.reader.as_any().downcast_ref::<InvertedIndexReader>()
+            && inverted_reader.segment_count() >= 2
+        {
+            let views = SegmentViews::new(&self.reader);
+            let segments = inverted_reader.segment_readers();
+            #[cfg(not(target_arch = "wasm32"))]
+            let segment_iter = segments.par_iter();
+            #[cfg(target_arch = "wasm32")]
+            let segment_iter = segments.iter();
+            let counts: Vec<Result<u64>> = segment_iter
+                .map(|segment| count_matches_only(query.as_ref(), &views.view(segment)))
+                .collect();
+            return counts.into_iter().sum();
+        }
+        count_matches_only(query.as_ref(), self.reader.as_ref())
     }
 }
 
@@ -2713,6 +2761,7 @@ mod tests {
     fn advanced_query_scores_each_document_as_its_core() {
         use crate::Document;
         use crate::lexical::query::AdvancedQuery;
+        use crate::lexical::query::synonym::SynonymQuery;
         use crate::lexical::store::LexicalStore;
         use crate::lexical::store::config::LexicalIndexConfig;
 
@@ -4276,8 +4325,9 @@ mod tests {
 
     /// PR-F follow-up #476 Phase 1: a non-`bmw_capable` collector
     /// (here: `CountCollector`) must skip both the BMW fast path and
-    /// the per-segment fanout, so multi-segment count queries still
-    /// hit the legacy aggregation path.
+    /// the per-segment fanout, so a multi-segment search with it still
+    /// hits the legacy aggregation path. (`count` itself no longer uses a
+    /// collector without a threshold, Issue #1856.)
     #[test]
     fn per_segment_fanout_falls_back_for_count_collector() {
         use crate::lexical::query::boolean::BooleanQueryBuilder;
@@ -4289,7 +4339,11 @@ mod tests {
                 .should(Box::new(TermQuery::new("body", "beta")))
                 .build(),
         );
-        let count = store.count(LexicalSearchRequest::new(query)).unwrap();
+        let searcher = InvertedIndexSearcher::from_arc(store.reader_for_tests().unwrap());
+        let count = searcher
+            .search_with_collector(query, CountCollector::new())
+            .unwrap()
+            .total_hits();
         assert!(count > 0, "count query on multi-seg corpus must hit");
     }
 
@@ -5614,6 +5668,306 @@ mod tests {
                     wrong.push(format!(
                         "{name} on {segments} segments, cache {capacity}: \
                          count {counted}, scored {scored}"
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A query that matches every live document of the reader it runs on,
+    /// whose scorer is an error, and that records, for each matcher it
+    /// builds, whether the reader was a segment's view: for the count tests
+    /// of Issue #1856. Its clones share the record. It has no cache key, so
+    /// a filter clause holding it builds its matcher too.
+    #[derive(Debug, Clone)]
+    struct RecordingQuery {
+        by_segment: bool,
+        views: Arc<std::sync::Mutex<Vec<bool>>>,
+    }
+
+    impl RecordingQuery {
+        fn new(by_segment: bool) -> Self {
+            RecordingQuery {
+                by_segment,
+                views: Arc::default(),
+            }
+        }
+
+        /// For each matcher built so far, whether its reader was a view.
+        fn views(&self) -> Vec<bool> {
+            self.views.lock().unwrap().clone()
+        }
+    }
+
+    impl Query for RecordingQuery {
+        fn matcher(
+            &self,
+            reader: &dyn LexicalIndexReader,
+        ) -> Result<Box<dyn crate::lexical::query::matcher::Matcher>> {
+            self.views
+                .lock()
+                .unwrap()
+                .push(reader.as_any().is::<PerSegmentReaderView>());
+            Ok(Box::new(
+                crate::lexical::query::matcher::PreComputedMatcher::new(reader.live_doc_ids()?),
+            ))
+        }
+        fn scorer(
+            &self,
+            _reader: &dyn LexicalIndexReader,
+        ) -> Result<Box<dyn crate::lexical::query::scorer::Scorer>> {
+            Err(LaurusError::invalid_argument(
+                "RecordingQuery is never scored",
+            ))
+        }
+        fn boost(&self) -> f32 {
+            1.0
+        }
+        fn set_boost(&mut self, _boost: f32) {}
+        fn description(&self) -> String {
+            "RecordingQuery".to_string()
+        }
+        fn clone_box(&self) -> Box<dyn Query> {
+            Box::new(self.clone())
+        }
+        fn is_empty(&self, _reader: &dyn LexicalIndexReader) -> Result<bool> {
+            Ok(false)
+        }
+        fn cost(&self, _reader: &dyn LexicalIndexReader) -> Result<u64> {
+            Ok(0)
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn matches_by_segment(&self) -> bool {
+            self.by_segment
+        }
+    }
+
+    /// #1856: without a threshold, `count` builds no scorer. A query whose
+    /// scorer is an error counts every live document on one segment and on
+    /// three, with a `min_score` of 0 or NaN; with a positive one, which
+    /// scores every match, the error is returned.
+    #[test]
+    fn count_without_a_threshold_builds_no_scorer() {
+        let mut wrong = Vec::new();
+        for segments in [1usize, 3] {
+            let searcher = populated_searcher(segments);
+            let total = 200 * segments as u64;
+            for min_score in [0.0f32, f32::NAN] {
+                let request = LexicalSearchRequest::new(Box::new(RecordingQuery::new(true)))
+                    .min_score(min_score);
+                match searcher.count(request) {
+                    Ok(counted) if counted == total => {}
+                    other => wrong.push(format!(
+                        "{segments} segments, min_score {min_score}: {other:?}, \
+                         expected Ok({total})"
+                    )),
+                }
+            }
+            let request =
+                LexicalSearchRequest::new(Box::new(RecordingQuery::new(true))).min_score(0.5);
+            if let Ok(counted) = searcher.count(request) {
+                wrong.push(format!(
+                    "{segments} segments, min_score 0.5: Ok({counted}), expected the scorer's error"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// #1856: `count` counts a query that matches by segment on each
+    /// segment's view, and on the whole reader a query that does not, one
+    /// that holds such a query in any clause, wrapper or filter, and any
+    /// query on one segment. `Geo3dNearestQuery`, which does not match by
+    /// segment, counts its `k` over three segments, alone and excluded, with
+    /// the filter cache on and off.
+    #[test]
+    fn count_runs_per_segment_only_when_the_query_matches_by_segment() {
+        use crate::lexical::query::AdvancedQuery;
+        use crate::lexical::query::constant_score::ConstantScoreQuery;
+        use crate::lexical::query::geo3d::Geo3dNearestQuery;
+        use crate::util::ecef::wgs84_to_ecef;
+
+        let mut wrong = Vec::new();
+        let three = populated_searcher(3);
+        let one = populated_searcher(1);
+        let views = |searcher: &InvertedIndexSearcher, by_segment: bool| {
+            let recording = RecordingQuery::new(by_segment);
+            searcher
+                .count(LexicalSearchRequest::new(Box::new(recording.clone())))
+                .unwrap();
+            recording.views()
+        };
+        for (what, got, expected) in [
+            (
+                "matching by segment, 3 segments",
+                views(&three, true),
+                vec![true; 3],
+            ),
+            (
+                "not matching by segment, 3 segments",
+                views(&three, false),
+                vec![false],
+            ),
+            (
+                "matching by segment, 1 segment",
+                views(&one, true),
+                vec![false],
+            ),
+        ] {
+            if got != expected {
+                wrong.push(format!("{what}: views {got:?}, expected {expected:?}"));
+            }
+        }
+
+        type Wrap = Box<dyn Fn(Box<dyn Query>) -> Box<dyn Query>>;
+        let term = || -> Box<dyn Query> { Box::new(TermQuery::new("content", "hello")) };
+        let holders: Vec<(&str, Wrap)> = vec![
+            (
+                "Boolean Should",
+                Box::new(move |q| {
+                    Box::new(BooleanQueryBuilder::new().should(term()).should(q).build())
+                }),
+            ),
+            (
+                "Boolean Must",
+                Box::new(move |q| {
+                    Box::new(BooleanQueryBuilder::new().should(term()).must(q).build())
+                }),
+            ),
+            (
+                "Boolean Filter",
+                Box::new(move |q| {
+                    Box::new(BooleanQueryBuilder::new().should(term()).filter(q).build())
+                }),
+            ),
+            (
+                "Boolean MustNot",
+                Box::new(move |q| {
+                    Box::new(
+                        BooleanQueryBuilder::new()
+                            .should(term())
+                            .must_not(q)
+                            .build(),
+                    )
+                }),
+            ),
+            (
+                "ConstantScoreQuery",
+                Box::new(|q| Box::new(ConstantScoreQuery::new(q))),
+            ),
+            (
+                "AdvancedQuery core",
+                Box::new(|q| Box::new(AdvancedQuery::new(q))),
+            ),
+            (
+                "AdvancedQuery filter",
+                Box::new(move |q| Box::new(AdvancedQuery::new(term()).with_filter(q))),
+            ),
+            (
+                "AdvancedQuery negative filter",
+                Box::new(move |q| Box::new(AdvancedQuery::new(term()).with_negative_filter(q))),
+            ),
+            (
+                "AdvancedQuery post filter",
+                Box::new(move |q| Box::new(AdvancedQuery::new(term()).with_post_filter(q))),
+            ),
+        ];
+        for (name, wrap) in &holders {
+            let recording = RecordingQuery::new(false);
+            three
+                .count(LexicalSearchRequest::new(wrap(Box::new(recording.clone()))))
+                .unwrap();
+            let got = recording.views();
+            if got.is_empty() || got.contains(&true) {
+                wrong.push(format!(
+                    "{name} holding a query that does not: views {got:?}"
+                ));
+            }
+        }
+
+        for capacity in [1024, 0] {
+            let store = count_fixture(3, capacity);
+            let searcher = InvertedIndexSearcher::from_arc(store.reader_for_tests().unwrap());
+            let nearest = || -> Box<dyn Query> {
+                Box::new(Geo3dNearestQuery::new(
+                    "pos",
+                    wgs84_to_ecef(35.0, 139.0, 0.0),
+                    5,
+                ))
+            };
+            let count =
+                |query: Box<dyn Query>| searcher.count(LexicalSearchRequest::new(query)).unwrap();
+            let all = count(Box::new(TermQuery::new("body", "beta")));
+            let near = count(nearest());
+            let rest = count(Box::new(
+                BooleanQueryBuilder::new()
+                    .should(Box::new(TermQuery::new("body", "beta")))
+                    .must_not(nearest())
+                    .build(),
+            ));
+            if near != 5 || rest + 5 != all {
+                wrong.push(format!(
+                    "Geo3dNearestQuery k = 5, cache {capacity}: alone {near}, excluded from \
+                     {all}: {rest}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// #1856: a match whose score is NaN is counted without a threshold, as
+    /// a search's exact total counts it. The query is a `BooleanQuery` of
+    /// boost 0 over two constant-score clauses of boost `f32::MAX`: their
+    /// sum overflows to infinity, and infinity times 0 is NaN.
+    #[test]
+    fn count_counts_a_match_whose_score_is_nan() {
+        use crate::lexical::query::constant_score::ConstantScoreQuery;
+
+        let query = || -> Box<dyn Query> {
+            let huge = || -> Box<dyn Query> {
+                Box::new(
+                    ConstantScoreQuery::new(Box::new(TermQuery::new("content", "hello")))
+                        .with_boost(f32::MAX),
+                )
+            };
+            Box::new(
+                BooleanQueryBuilder::new()
+                    .should(huge())
+                    .should(huge())
+                    .build()
+                    .with_boost(0.0),
+            )
+        };
+        let mut wrong = Vec::new();
+        for segments in [1usize, 3] {
+            let searcher = populated_searcher(segments);
+            let total = 200 * segments as u64;
+            let searched = searcher
+                .search_with_collector(
+                    query(),
+                    TopDocsCollector::new(3).with_total_hits_threshold(Some(u64::MAX)),
+                )
+                .unwrap();
+            if !searched.results().iter().all(|hit| hit.score.is_nan()) {
+                wrong.push(format!("{segments} segments: the scores are not NaN"));
+            }
+            if searched.total_hits() != total {
+                wrong.push(format!(
+                    "{segments} segments: the search's exact total is {}, expected {total}",
+                    searched.total_hits()
+                ));
+            }
+            for min_score in [0.0f32, f32::NAN] {
+                let counted = searcher
+                    .count(LexicalSearchRequest::new(query()).min_score(min_score))
+                    .unwrap();
+                if counted != total {
+                    wrong.push(format!(
+                        "{segments} segments, min_score {min_score}: counted {counted}, \
+                         expected {total}"
                     ));
                 }
             }

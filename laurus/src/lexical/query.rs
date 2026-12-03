@@ -229,9 +229,9 @@ pub trait Query: Send + Sync + Debug {
 
     /// Rewrite this query against the reader (Issue #613).
     ///
-    /// Called once by the searcher at the top of query execution,
-    /// against the top-level reader — before the per-segment fanout and
-    /// BMW gates. A multi-term query (prefix / wildcard / fuzzy /
+    /// Called once by the searcher at the top of query execution, and by
+    /// its `count` (Issue #1856), against the top-level reader — before
+    /// the per-segment fanout and BMW gates. A multi-term query (prefix / wildcard / fuzzy /
     /// regexp) whose rewrite method scores its terms overrides this to
     /// lower itself into a `BooleanQuery` of `TermQuery` clauses, whose
     /// document frequencies are the index's, so the subsequent `matcher` +
@@ -258,6 +258,26 @@ pub trait Query: Send + Sync + Debug {
     fn rewrite(&self, reader: &dyn LexicalIndexReader) -> Result<Option<Box<dyn Query>>> {
         let _ = reader;
         Ok(None)
+    }
+
+    /// Whether this query's matches on a reader are the union of its
+    /// matches on each of the reader's segments, each matched through a
+    /// per-segment view (Issue #1856). Asked of the query that
+    /// [`Self::rewrite`] returned against the top-level reader, so a
+    /// multi-term query's scored terms are already the index's.
+    ///
+    /// `true`, the default, when the matcher decides each document from that
+    /// document alone: its terms, positions, values, shapes or distances.
+    /// `false` when it picks documents by comparing them with the index's
+    /// other documents, as the `k` nearest of a [`Geo3dNearestQuery`] are:
+    /// each segment would pick its own `k`. A query that holds other
+    /// queries is `true` only when every one of them is, `MustNot` clauses
+    /// and filters included, so such a query overrides this to forward it.
+    ///
+    /// The searcher's `count` counts a query for which this is `true`
+    /// segment by segment, in parallel, and any other on the whole reader.
+    fn matches_by_segment(&self) -> bool {
+        true
     }
 
     /// Get this query as Any for downcasting.
@@ -764,6 +784,137 @@ mod leaf_field_tests {
                 "{name}::collect_field_refs"
             );
         }
+    }
+
+    /// Issue #1856: every leaf query matches by segment but
+    /// `Geo3dNearestQuery`, and a query that holds it, in any clause, filter
+    /// or wrapper, does not, unrewritten `AdvancedQuery` included.
+    #[test]
+    fn only_a_nearest_query_or_one_holding_it_does_not_match_by_segment() {
+        use crate::lexical::query::fuzzy::FuzzyQuery;
+        use crate::lexical::query::phrase::PhraseQuery;
+        use crate::lexical::query::prefix::PrefixQuery;
+
+        let mut wrong = Vec::new();
+        let mut leaves = leaf_queries("f");
+        leaves.push(("TermQuery", Box::new(TermQuery::new("f", "a"))));
+        leaves.push((
+            "PhraseQuery",
+            Box::new(PhraseQuery::new(
+                "f",
+                vec!["a".to_string(), "b".to_string()],
+            )),
+        ));
+        leaves.push(("PrefixQuery", Box::new(PrefixQuery::new("f", "a"))));
+        leaves.push(("FuzzyQuery", Box::new(FuzzyQuery::new("f", "a"))));
+        for (name, query) in &leaves {
+            let expected = *name != "Geo3dNearestQuery";
+            if query.matches_by_segment() != expected {
+                wrong.push(format!("{name}: expected {expected}"));
+            }
+        }
+
+        let nearest = || -> Box<dyn Query> {
+            Box::new(Geo3dNearestQuery::new(
+                "f",
+                GeoEcefPoint::new(1.0, 1.0, 1.0),
+                3,
+            ))
+        };
+        let term = || -> Box<dyn Query> { Box::new(TermQuery::new("f", "a")) };
+        let holding: Vec<(&str, Box<dyn Query>)> = vec![
+            (
+                "Boolean Should",
+                Box::new(
+                    BooleanQueryBuilder::new()
+                        .should(term())
+                        .should(nearest())
+                        .build(),
+                ),
+            ),
+            (
+                "Boolean Must",
+                Box::new(
+                    BooleanQueryBuilder::new()
+                        .should(term())
+                        .must(nearest())
+                        .build(),
+                ),
+            ),
+            (
+                "Boolean Filter",
+                Box::new(
+                    BooleanQueryBuilder::new()
+                        .should(term())
+                        .filter(nearest())
+                        .build(),
+                ),
+            ),
+            (
+                "Boolean MustNot",
+                Box::new(
+                    BooleanQueryBuilder::new()
+                        .should(term())
+                        .must_not(nearest())
+                        .build(),
+                ),
+            ),
+            (
+                "ConstantScoreQuery",
+                Box::new(ConstantScoreQuery::new(nearest())),
+            ),
+            (
+                "AdvancedQuery core",
+                Box::new(AdvancedQuery::new(nearest())),
+            ),
+            (
+                "AdvancedQuery filter",
+                Box::new(AdvancedQuery::new(term()).with_filter(nearest())),
+            ),
+            (
+                "AdvancedQuery negative filter",
+                Box::new(AdvancedQuery::new(term()).with_negative_filter(nearest())),
+            ),
+            (
+                "AdvancedQuery post filter",
+                Box::new(AdvancedQuery::new(term()).with_post_filter(nearest())),
+            ),
+        ];
+        for (name, query) in &holding {
+            if query.matches_by_segment() {
+                wrong.push(format!("{name} holding Geo3dNearestQuery: expected false"));
+            }
+        }
+        let plain: Vec<(&str, Box<dyn Query>)> = vec![
+            (
+                "Boolean of terms",
+                Box::new(
+                    BooleanQueryBuilder::new()
+                        .should(term())
+                        .must_not(term())
+                        .build(),
+                ),
+            ),
+            (
+                "ConstantScoreQuery of a term",
+                Box::new(ConstantScoreQuery::new(term())),
+            ),
+            (
+                "AdvancedQuery of terms",
+                Box::new(
+                    AdvancedQuery::new(term())
+                        .with_filter(term())
+                        .with_negative_filter(term())
+                        .with_post_filter(term()),
+                ),
+            ),
+        ];
+        for (name, query) in &plain {
+            if !query.matches_by_segment() {
+                wrong.push(format!("{name}: expected true"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// Issue #1635: a query that reads more than one field reports all of

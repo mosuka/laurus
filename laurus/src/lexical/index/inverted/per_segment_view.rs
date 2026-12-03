@@ -1,5 +1,6 @@
 //! Per-segment view of an [`InvertedIndexReader`] for the per-segment
-//! fanout search path (#476 Phase 1).
+//! fanout search path (#476 Phase 1), and for counting a query's matches
+//! segment by segment (Issue #1856).
 //!
 //! [`PerSegmentReaderView`] adapts a [`SegmentReader`] reference into
 //! a [`LexicalIndexReader`] implementation. It forwards posting / field
