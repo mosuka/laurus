@@ -5373,4 +5373,288 @@ mod tests {
         );
         assert!(top.total_hits() < 200, "the search was not cut short");
     }
+
+    /// The words of [`count_fixture`]'s `body` field: `word` and six terms
+    /// one edit from it, so that a fuzzy query's top terms are fewer than
+    /// the terms it matches.
+    const COUNT_WORDS: [&str; 7] = ["word", "ward", "wore", "cord", "lord", "wood", "worm"];
+
+    /// A `LexicalStore` of 120 documents for the count tests of Issue
+    /// #1856, committed as one segment or as three, with the filter cache
+    /// of `capacity` entries (0 for none).
+    ///
+    /// Document `i` holds `body` (`COUNT_WORDS[i % 7] alpha{i % 3} beta`),
+    /// `title` (`t{i % 5}`), the integer `n` (`i`), the geo point `loc` and
+    /// the geo3d point `pos`. Documents 5, 17 (first segment) and 50
+    /// (second) are deleted, and document 3 is written again, as
+    /// `word alpha2 beta`, in the last segment.
+    fn count_fixture(segments: u64, capacity: usize) -> crate::lexical::store::LexicalStore {
+        use crate::Document;
+        use crate::lexical::core::field::{
+            FieldOption, Geo3dOption, GeoOption, IntegerOption, TextOption,
+        };
+        use crate::lexical::store::LexicalStore;
+        use crate::lexical::store::config::LexicalIndexConfig;
+        use crate::util::ecef::wgs84_to_ecef;
+
+        let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let config = LexicalIndexConfig::builder()
+            .add_field("body", FieldOption::Text(TextOption::default()))
+            .add_field("title", FieldOption::Text(TextOption::default()))
+            .add_field("n", FieldOption::Integer(IntegerOption::default()))
+            .add_field("loc", FieldOption::Geo(GeoOption::default()))
+            .add_field("pos", FieldOption::Geo3d(Geo3dOption::default()))
+            .query_filter_cache_capacity(capacity)
+            .build();
+        let store = LexicalStore::new(storage, config).unwrap();
+        let doc = |i: u64, body: String| {
+            let (lat, lon) = (35.0 + (i % 10) as f64 * 0.01, 139.0 + (i % 7) as f64 * 0.01);
+            let ecef = wgs84_to_ecef(lat, lon, 0.0);
+            Document::builder()
+                .add_text("body", body)
+                .add_text("title", format!("t{}", i % 5))
+                .add_integer("n", i as i64)
+                .add_geo("loc", lat, lon)
+                .add_geo_ecef("pos", ecef.x, ecef.y, ecef.z)
+                .build()
+        };
+        let per_segment = 120 / segments;
+        for i in 0..120u64 {
+            let body = format!("{} alpha{} beta", COUNT_WORDS[(i % 7) as usize], i % 3);
+            store.upsert_document(i, doc(i, body)).unwrap();
+            if i + 1 == 120 {
+                store
+                    .upsert_document(3, doc(3, "word alpha2 beta".to_string()))
+                    .unwrap();
+            }
+            if (i + 1) % per_segment == 0 {
+                store.commit().unwrap();
+            }
+        }
+        for id in [5u64, 17, 50] {
+            store.delete_document_by_internal_id(id).unwrap();
+        }
+        store.commit().unwrap();
+        store
+    }
+
+    /// The queries of the count tests of Issue #1856, one of each kind
+    /// `count` serves, over [`count_fixture`]'s fields.
+    fn count_queries() -> Vec<(&'static str, Box<dyn Query>)> {
+        use crate::data::GeoPoint;
+        use crate::lexical::core::field::NumericType;
+        use crate::lexical::query::advanced_query::{
+            AdvancedQuery, MultiFieldQuery, MultiFieldQueryType,
+        };
+        use crate::lexical::query::constant_score::ConstantScoreQuery;
+        use crate::lexical::query::fuzzy::FuzzyQuery;
+        use crate::lexical::query::geo::GeoDistanceQuery;
+        use crate::lexical::query::geo3d::Geo3dNearestQuery;
+        use crate::lexical::query::multi_term::RewriteMethod;
+        use crate::lexical::query::phrase::PhraseQuery;
+        use crate::lexical::query::prefix::PrefixQuery;
+        use crate::lexical::query::range::NumericRangeQuery;
+        use crate::lexical::query::span::{SpanNearQuery, SpanQueryWrapper, SpanTermQuery};
+        use crate::lexical::query::synonym::SynonymQuery;
+        use crate::lexical::query::wildcard::WildcardQuery;
+        use crate::util::ecef::wgs84_to_ecef;
+
+        let term = |t: &str| -> Box<dyn Query> { Box::new(TermQuery::new("body", t)) };
+        let range = || -> Box<dyn Query> {
+            Box::new(NumericRangeQuery::new(
+                "n",
+                NumericType::Integer,
+                Some(10.0),
+                Some(90.0),
+                true,
+                false,
+            ))
+        };
+        let top_one = RewriteMethod::TopTermsScoring { max_expansions: 1 };
+        vec![
+            ("term", term("word")),
+            (
+                "or",
+                Box::new(
+                    BooleanQueryBuilder::new()
+                        .should(term("word"))
+                        .should(term("ward"))
+                        .build(),
+                ),
+            ),
+            (
+                "and",
+                Box::new(
+                    BooleanQueryBuilder::new()
+                        .must(term("word"))
+                        .must(term("alpha0"))
+                        .build(),
+                ),
+            ),
+            (
+                "must_not",
+                Box::new(
+                    BooleanQueryBuilder::new()
+                        .must(term("beta"))
+                        .must_not(term("word"))
+                        .build(),
+                ),
+            ),
+            (
+                "must_not_only",
+                Box::new(BooleanQueryBuilder::new().must_not(term("word")).build()),
+            ),
+            (
+                "filter",
+                Box::new(
+                    BooleanQueryBuilder::new()
+                        .must(term("beta"))
+                        .filter(term("alpha1"))
+                        .build(),
+                ),
+            ),
+            (
+                "minimum_should_match",
+                Box::new(
+                    BooleanQueryBuilder::new()
+                        .should(term("word"))
+                        .should(term("ward"))
+                        .should(term("alpha0"))
+                        .minimum_should_match(2)
+                        .build(),
+                ),
+            ),
+            (
+                "phrase",
+                Box::new(PhraseQuery::new(
+                    "body",
+                    vec!["word".to_string(), "alpha0".to_string()],
+                )),
+            ),
+            (
+                "fuzzy",
+                Box::new(FuzzyQuery::new("body", "word").max_expansions(2)),
+            ),
+            (
+                "prefix",
+                Box::new(PrefixQuery::new("body", "wo").with_rewrite_method(top_one)),
+            ),
+            (
+                "wildcard",
+                Box::new(
+                    WildcardQuery::new("body", "w?r?")
+                        .unwrap()
+                        .with_rewrite_method(top_one),
+                ),
+            ),
+            (
+                "synonym",
+                Box::new(SynonymQuery::new("body", vec!["word", "ward"])),
+            ),
+            ("numeric_range", range()),
+            (
+                "geo_distance",
+                Box::new(GeoDistanceQuery::new(
+                    "loc",
+                    GeoPoint::new(35.0, 139.0),
+                    3_000.0,
+                )),
+            ),
+            (
+                "span",
+                Box::new(SpanQueryWrapper::new(Box::new(SpanNearQuery::new(
+                    "body",
+                    vec![
+                        Box::new(SpanTermQuery::new("body", "word")),
+                        Box::new(SpanTermQuery::new("body", "beta")),
+                    ],
+                    2,
+                    true,
+                )))),
+            ),
+            (
+                "constant_score",
+                Box::new(ConstantScoreQuery::new(term("alpha2"))),
+            ),
+            (
+                "constant_score_boost_0_must",
+                Box::new(
+                    BooleanQueryBuilder::new()
+                        .must(Box::new(
+                            ConstantScoreQuery::new(term("alpha2")).with_boost(0.0),
+                        ))
+                        .should(term("word"))
+                        .build(),
+                ),
+            ),
+            (
+                "advanced",
+                Box::new(
+                    AdvancedQuery::new(term("beta"))
+                        .with_filter(term("alpha0"))
+                        .with_negative_filter(term("word"))
+                        .with_post_filter(range()),
+                ),
+            ),
+            (
+                "multi_field",
+                Box::new(
+                    MultiFieldQuery::new("word".to_string())
+                        .add_field("body".to_string(), 1.0)
+                        .add_field("title".to_string(), 1.0),
+                ),
+            ),
+            (
+                "multi_field_combined",
+                Box::new(
+                    MultiFieldQuery::new("word".to_string())
+                        .add_field("body".to_string(), 1.0)
+                        .add_field("title".to_string(), 2.0)
+                        .query_type(MultiFieldQueryType::CombinedFields),
+                ),
+            ),
+            (
+                "geo3d_nearest",
+                Box::new(Geo3dNearestQuery::new(
+                    "pos",
+                    wgs84_to_ecef(35.0, 139.0, 0.0),
+                    5,
+                )),
+            ),
+        ]
+    }
+
+    /// #1856: `count` counts what the scoring `CountCollector` path counts,
+    /// for every kind of query it serves, on one segment and on three,
+    /// with deletions, a document written again in a later segment, and
+    /// the filter cache on and off.
+    #[test]
+    fn count_matches_the_scored_count_of_every_kind_of_query() {
+        let mut wrong = Vec::new();
+        for (segments, capacity) in [(1u64, 1024), (3, 1024), (3, 0)] {
+            let store = count_fixture(segments, capacity);
+            let reader = store.reader_for_tests().unwrap();
+            let held = reader
+                .as_any()
+                .downcast_ref::<InvertedIndexReader>()
+                .unwrap()
+                .segment_count() as u64;
+            assert_eq!(held, segments, "the fixture's segments");
+            let searcher = InvertedIndexSearcher::from_arc(reader);
+            for ((name, query), (_, again)) in count_queries().into_iter().zip(count_queries()) {
+                let counted = searcher.count(LexicalSearchRequest::new(query)).unwrap();
+                let scored = searcher
+                    .search_with_collector(again, CountCollector::new())
+                    .unwrap()
+                    .total_hits();
+                if counted != scored || counted == 0 {
+                    wrong.push(format!(
+                        "{name} on {segments} segments, cache {capacity}: \
+                         count {counted}, scored {scored}"
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
 }
