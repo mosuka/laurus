@@ -563,6 +563,15 @@ impl Query for BooleanQuery {
             .try_for_each(|clause| clause.query.validate_boosts())
     }
 
+    /// Every clause's, whatever its occur: a `MustNot` or `Filter` clause
+    /// decides which documents match as much as a scoring one (Issue
+    /// #1856).
+    fn matches_by_segment(&self) -> bool {
+        self.clauses
+            .iter()
+            .all(|clause| clause.query.matches_by_segment())
+    }
+
     fn collect_highlight_terms(&self, field: Option<&str>, out: &mut Vec<HighlightTerm>) {
         // A MustNot clause describes what a hit does not contain.
         for clause in &self.clauses {

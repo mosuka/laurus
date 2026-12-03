@@ -389,6 +389,20 @@ impl Query for AdvancedQuery {
         self.lowered().validate_boosts()
     }
 
+    /// The core query's and every filter's, the negative and post filters
+    /// included (Issue #1856). The searcher asks the lowered query, but an
+    /// `AdvancedQuery` inside a `Filter` or `MustNot` clause is not
+    /// rewritten, so it answers for itself.
+    fn matches_by_segment(&self) -> bool {
+        self.core_query.matches_by_segment()
+            && self
+                .filters
+                .iter()
+                .chain(&self.negative_filters)
+                .chain(&self.post_filters)
+                .all(|filter| filter.matches_by_segment())
+    }
+
     fn collect_highlight_terms(&self, field: Option<&str>, out: &mut Vec<HighlightTerm>) {
         // Negative filters describe what a hit does not contain.
         self.core_query.collect_highlight_terms(field, out);

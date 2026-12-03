@@ -379,6 +379,9 @@ pub trait LexicalSearcher: Send + Sync + std::fmt::Debug {
     ///
     /// Returns the number of documents that match the given search request,
     /// applying the min_score threshold if specified in the request parameters.
+    /// Only a positive threshold needs the matches scored; without one, an
+    /// implementation may count them without scoring them, as the inverted
+    /// index's searcher does (Issue #1856).
     fn count(&self, request: LexicalSearchRequest) -> Result<u64>;
 
     /// The live documents whose `field` holds exactly `term`, looked up

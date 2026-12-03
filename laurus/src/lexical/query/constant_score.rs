@@ -161,6 +161,11 @@ impl Query for ConstantScoreQuery {
         self.query.validate_boosts()
     }
 
+    /// The wrapped query's: the two match the same documents (Issue #1856).
+    fn matches_by_segment(&self) -> bool {
+        self.query.matches_by_segment()
+    }
+
     /// The wrapped query's key: the two match the same documents.
     fn cache_key(&self) -> Option<String> {
         self.query.cache_key()

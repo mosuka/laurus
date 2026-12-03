@@ -1985,6 +1985,13 @@ impl Query for Geo3dNearestQuery {
         Some(&self.field)
     }
 
+    /// `false`: the `k` nearest are picked among the reader's documents, so
+    /// each segment of an index would pick its own `k` (Issue #1856; the
+    /// per-segment searches still do, Issue #1869).
+    fn matches_by_segment(&self) -> bool {
+        false
+    }
+
     fn matcher(&self, reader: &dyn LexicalIndexReader) -> Result<Box<dyn Matcher>> {
         Ok(Box::new(Geo3dMatcher::new(self.find_matches(reader)?)))
     }
@@ -3324,10 +3331,10 @@ mod tests {
     }
 
     /// Issue #1802: through one segment of 3,000 points in latitudes 37 to
-    /// 38 and longitudes 137 to 138, a count and a top-10 search of each
-    /// query scored by `Geo3dScorer` fold each match's score once, as the
-    /// scorer is built, where `max_score` folded every match at each
-    /// document.
+    /// 38 and longitudes 137 to 138, a top-10 search of each query scored by
+    /// `Geo3dScorer` folds each match's score once, as the scorer is built,
+    /// where `max_score` folded every match at each document. A count of
+    /// each folds none, as it scores nothing (Issue #1856).
     #[test]
     fn a_geo3d_search_folds_each_score_once() {
         use crate::data::{DataValue, Document};
@@ -3415,9 +3422,9 @@ mod tests {
             if hits < 500 {
                 wrong.push(format!("{name}: only {hits} hits"));
             }
-            if counted == 0 || counted > hits {
+            if counted != 0 {
                 wrong.push(format!(
-                    "{name}: a count of {hits} hits folded {counted} scores"
+                    "{name}: a count of {hits} hits folded {counted} scores, where it scores none"
                 ));
             }
             let before = scores_folded();

@@ -884,6 +884,9 @@ impl LexicalStore {
     /// Uses a cached searcher for improved performance.
     /// If `min_score` is specified in the request parameters, only documents
     /// with a score equal to or greater than the threshold are counted.
+    /// Without a positive `min_score`, the matches are counted without being
+    /// scored, segment by segment in parallel where the query allows it
+    /// (Issue #1856).
     ///
     /// # Arguments
     ///

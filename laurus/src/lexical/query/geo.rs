@@ -5808,8 +5808,9 @@ mod tests {
     }
 
     /// Count `query` over `store`, then search its top 10, and push to
-    /// `wrong` when either folded more scores in [`ScoresByDoc::new`] than
-    /// `limit` (by default the count), or none (no geo scorer was built on
+    /// `wrong` when the count folded any score in [`ScoresByDoc::new`] (a
+    /// count scores nothing, Issue #1856), or the search folded more than
+    /// `limit` (by default the count) or none (no geo scorer was built on
     /// this thread), or the count is under 500, or the search found fewer
     /// than 10. Returns the count.
     fn check_scores_folded(
@@ -5830,9 +5831,9 @@ mod tests {
         if hits < 500 {
             wrong.push(format!("{name}: only {hits} hits"));
         }
-        if counted == 0 || counted > limit {
+        if counted != 0 {
             wrong.push(format!(
-                "{name}: a count of {hits} hits folded {counted} scores, of at most {limit}"
+                "{name}: a count of {hits} hits folded {counted} scores, where it scores none"
             ));
         }
         let before = scores_folded();
@@ -5852,12 +5853,12 @@ mod tests {
         hits
     }
 
-    /// Issue #1802: through one segment of 3,000 points, a count and a
-    /// top-10 search of each query scored by `GeoScorer`, and of a
-    /// `BooleanQuery` of two of them as Must clauses, fold each match's
-    /// score once, as their scorers are built, where `max_score` folded
-    /// every match at each document: about 1.125 times the square of the
-    /// hits.
+    /// Issue #1802: through one segment of 3,000 points, a top-10 search of
+    /// each query scored by `GeoScorer`, and of a `BooleanQuery` of two of
+    /// them as Must clauses, folds each match's score once, as its scorer is
+    /// built, where `max_score` folded every match at each document: about
+    /// 1.125 times the square of the hits. A count of them folds none, as it
+    /// scores nothing (Issue #1856).
     #[test]
     fn a_search_folds_each_geo_score_once() {
         let store = many_hits_store(3_000);
