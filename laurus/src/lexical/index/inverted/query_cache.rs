@@ -24,7 +24,24 @@
 //! which returns `Some(key)` only for queries whose matched set is canonically
 //! identified by the key (and `None` otherwise, bypassing the cache). The
 //! cached set is **score-independent**, so it is sound for filters and counts.
+//!
+//! # Concurrent misses
+//!
+//! The segments of a fanned-out search ask for a filter's set in parallel,
+//! and on a fresh snapshot they all miss at once (Issue
+//! [#1884](https://github.com/mosuka/laurus/issues/1884)).
+//! The cache lets the first of them claim the key and compute the set over
+//! the whole index (`lookup_or_claim`); the others, which find the key
+//! claimed, match the filter on their own segment without waiting for the
+//! set. No caller waits for another, so a claim never blocks a rayon worker
+//! on a set that the same worker might be asked to compute.
+//!
+//! A filter nested in another filter's query has a key of its own. A segment
+//! that matches the outer filter itself may claim the nested one; the caller
+//! computing the outer set then finds the nested key claimed and matches the
+//! nested filter over the whole index without the cache.
 
+use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -74,12 +91,14 @@ pub(crate) fn drain_matcher(mut matcher: Box<dyn Matcher>) -> Result<RoaringTree
 ///
 /// A [`Mutex`] (not an `RwLock`) guards the map because [`LruCache::get`] takes
 /// `&mut self` to update recency; critical sections are a single map probe plus
-/// an [`Arc`] clone. When the configured capacity is zero the cache is disabled
-/// and every operation is a no-op.
+/// an [`Arc`] clone. The same lock guards the keys whose sets are being
+/// computed (Issue #1884). When the configured capacity is
+/// zero the cache is disabled and every operation is a no-op.
 #[derive(Debug)]
 pub struct QueryFilterCache {
-    /// The LRU map, or `None` when caching is disabled (capacity 0).
-    inner: Option<Mutex<LruCache<String, Arc<RoaringTreemap>>>>,
+    /// The map and the claimed keys, or `None` when caching is disabled
+    /// (capacity 0).
+    inner: Option<Mutex<CacheState>>,
     /// Number of lookups that returned a cached set.
     hits: AtomicU64,
     /// Number of lookups that missed (including lookups while disabled).
@@ -101,7 +120,12 @@ impl QueryFilterCache {
     /// * `capacity` - Maximum number of `(query key, doc-id set)` entries to
     ///   retain. The least-recently-used entry is evicted when full.
     pub fn new(capacity: usize) -> Self {
-        let inner = NonZeroUsize::new(capacity).map(|c| Mutex::new(LruCache::sparse(c)));
+        let inner = NonZeroUsize::new(capacity).map(|c| {
+            Mutex::new(CacheState {
+                lru: LruCache::sparse(c),
+                claimed: HashSet::new(),
+            })
+        });
         QueryFilterCache {
             inner,
             hits: AtomicU64::new(0),
@@ -131,7 +155,7 @@ impl QueryFilterCache {
         let hit = self
             .inner
             .as_ref()
-            .and_then(|inner| inner.lock().get(key).cloned());
+            .and_then(|inner| inner.lock().lru.get(key).cloned());
         if hit.is_some() {
             self.hits.fetch_add(1, Ordering::Relaxed);
         } else {
@@ -149,13 +173,58 @@ impl QueryFilterCache {
     /// * `value` - The set of matching document ids for this snapshot.
     pub fn put(&self, key: String, value: Arc<RoaringTreemap>) {
         if let Some(inner) = self.inner.as_ref() {
-            inner.lock().put(key, value);
+            inner.lock().lru.put(key, value);
+        }
+    }
+
+    /// Look `key` up, or claim it for the caller to compute when no other
+    /// caller has claimed it (Issue #1884).
+    ///
+    /// In one lock, this returns the cached set, or claims the key, or finds
+    /// it claimed. The caller that claims it computes the set and puts it
+    /// through the claim; the claim releases the key when it is dropped,
+    /// whether or not a set was put, so a failed computation leaves the key
+    /// to the next caller. A caller that finds the key claimed does not wait
+    /// for the set: it computes what it needs without the cache. Records a
+    /// hit or a miss as [`get`](Self::get) does: a claim and a claimed key
+    /// are misses.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The query's canonical cache key.
+    ///
+    /// # Returns
+    ///
+    /// [`Lookup::Hit`] with the cached set, [`Lookup::Claimed`] with the
+    /// caller's claim, or [`Lookup::Busy`] when another caller holds the
+    /// claim, or the cache is disabled, so no set will be put for this
+    /// caller.
+    pub(crate) fn lookup_or_claim(&self, key: &str) -> Lookup<'_> {
+        let Some(inner) = self.inner.as_ref() else {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            return Lookup::Busy;
+        };
+        let mut state = inner.lock();
+        if let Some(hit) = state.lru.get(key).cloned() {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            return Lookup::Hit(hit);
+        }
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        if state.claimed.insert(key.to_string()) {
+            Lookup::Claimed(FillClaim {
+                state: inner,
+                key: key.to_string(),
+            })
+        } else {
+            Lookup::Busy
         }
     }
 
     /// Number of entries currently cached (0 when disabled).
     pub fn len(&self) -> usize {
-        self.inner.as_ref().map_or(0, |inner| inner.lock().len())
+        self.inner
+            .as_ref()
+            .map_or(0, |inner| inner.lock().lru.len())
     }
 
     /// Returns `true` if the cache holds no entries (or is disabled).
@@ -172,12 +241,68 @@ impl QueryFilterCache {
     }
 }
 
+/// What a [`QueryFilterCache`] guards: the cached sets, and the keys whose
+/// sets a caller has claimed to compute.
+#[derive(Debug)]
+struct CacheState {
+    /// The cached sets by key.
+    lru: LruCache<String, Arc<RoaringTreemap>>,
+    /// The keys claimed through [`QueryFilterCache::lookup_or_claim`] and not
+    /// yet released.
+    claimed: HashSet<String>,
+}
+
+/// What [`QueryFilterCache::lookup_or_claim`] found for a key.
+pub(crate) enum Lookup<'a> {
+    /// The cached set.
+    Hit(Arc<RoaringTreemap>),
+    /// No set, and the key was free: the caller computes the set and puts it
+    /// through the claim.
+    Claimed(FillClaim<'a>),
+    /// No set, and none will be put for this caller: another caller holds
+    /// the key's claim, or the cache is disabled.
+    Busy,
+}
+
+/// A caller's claim to compute a key's set, from
+/// [`QueryFilterCache::lookup_or_claim`]. Dropping it releases the key, after
+/// [`Self::put`] or without it.
+pub(crate) struct FillClaim<'a> {
+    /// The state of the cache that holds the claim.
+    state: &'a Mutex<CacheState>,
+    /// The claimed key.
+    key: String,
+}
+
+impl FillClaim<'_> {
+    /// Cache `value` as the key's set, then release the key.
+    ///
+    /// The set is in the map before the key is released, so a caller that
+    /// looks the key up in between finds the set instead of claiming the key
+    /// again.
+    ///
+    /// # Arguments
+    ///
+    /// * `value` - The set of matching document ids for this snapshot.
+    pub(crate) fn put(self, value: Arc<RoaringTreemap>) {
+        self.state.lock().lru.put(self.key.clone(), value);
+    }
+}
+
+impl Drop for FillClaim<'_> {
+    fn drop(&mut self) {
+        self.state.lock().claimed.remove(&self.key);
+    }
+}
+
 /// Hit / miss counters for a [`QueryFilterCache`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QueryFilterCacheStats {
     /// Number of lookups served from the cache.
     pub hits: u64,
-    /// Number of lookups that had to compute the result.
+    /// Number of lookups that found no cached set: the caller computed the
+    /// result, or matched without the cache while another caller computed
+    /// the set.
     pub misses: u64,
 }
 
@@ -244,5 +369,63 @@ mod tests {
         let got = cache.get("k").expect("entry should be present");
         assert_eq!(got.iter().collect::<Vec<_>>(), vec![1, 2]);
         assert_eq!(cache.len(), 1);
+    }
+
+    /// What `lookup_or_claim` found, without the claim or the set.
+    fn found(lookup: &Lookup<'_>) -> &'static str {
+        match lookup {
+            Lookup::Hit(_) => "hit",
+            Lookup::Claimed(_) => "claimed",
+            Lookup::Busy => "busy",
+        }
+    }
+
+    /// Issue #1884: a missing key is claimed by its first caller only. While
+    /// the claim is held, the key is busy for the others, and another key is
+    /// free; once the claim puts its set, the key is a hit.
+    #[test]
+    fn a_missing_key_is_claimed_once_until_its_set_is_put() {
+        let cache = QueryFilterCache::new(4);
+
+        let claim = cache.lookup_or_claim("k");
+        assert_eq!(found(&claim), "claimed");
+        assert_eq!(found(&cache.lookup_or_claim("k")), "busy");
+        assert_eq!(found(&cache.lookup_or_claim("other")), "claimed");
+        let Lookup::Claimed(claim) = claim else {
+            unreachable!()
+        };
+        claim.put(set(&[1, 2]));
+
+        match cache.lookup_or_claim("k") {
+            Lookup::Hit(got) => assert_eq!(got.iter().collect::<Vec<_>>(), vec![1, 2]),
+            other => panic!("expected a hit, found {}", found(&other)),
+        }
+        assert_eq!(cache.stats().hits, 1);
+        assert_eq!(cache.stats().misses, 3, "a claim and a busy key are misses");
+    }
+
+    /// Issue #1884: a claim dropped without a set, as when computing the set
+    /// failed, releases the key, so the next caller claims it again.
+    #[test]
+    fn a_claim_dropped_without_a_set_releases_the_key() {
+        let cache = QueryFilterCache::new(4);
+
+        let claim = cache.lookup_or_claim("k");
+        assert_eq!(found(&claim), "claimed");
+        drop(claim);
+
+        assert_eq!(found(&cache.lookup_or_claim("k")), "claimed");
+        assert!(cache.is_empty());
+    }
+
+    /// Issue #1884: a disabled cache claims nothing, so its callers compute
+    /// without it.
+    #[test]
+    fn a_disabled_cache_claims_nothing() {
+        let cache = QueryFilterCache::new(0);
+
+        assert_eq!(found(&cache.lookup_or_claim("k")), "busy");
+        assert_eq!(found(&cache.lookup_or_claim("k")), "busy");
+        assert_eq!(cache.stats().misses, 2);
     }
 }

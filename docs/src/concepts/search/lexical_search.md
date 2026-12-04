@@ -688,6 +688,12 @@ walk.
   segment took the whole set: a `BooleanQuery` of filters without a `Must`
   clause returned a document once per segment, and its `MustNot` clauses
   excluded only the segment's own documents.
+- **Computed once on a miss.** On the first run of a fanned-out search, the
+  segments miss the cache at once. The first of them computes the set over
+  the whole index and caches it; the others match the filter on their own
+  documents without waiting for the set. Until
+  Issue #1884 every segment that missed computed the whole set, so a first
+  search on 8 threads computed it up to 8 times.
 - **Safe by construction.** Only queries with a canonical key are cached. Term,
   phrase, prefix, wildcard, regexp, fuzzy, range, geo, and geo3d queries are
   cacheable, as are boolean queries composed entirely of cacheable clauses with
