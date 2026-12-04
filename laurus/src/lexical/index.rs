@@ -333,6 +333,21 @@ pub trait LexicalIndex: Send + Sync + std::fmt::Debug {
         ))
     }
 
+    /// The option each field's data in the index was written with, as the
+    /// index read it when it was opened (Issue #1873), for the caller to
+    /// compare with the options it opened the index with before anything is
+    /// written under them.
+    ///
+    /// `None` when there is nothing to compare: the default, an index created
+    /// by this open, an index that holds no segment, or one whose record an
+    /// earlier build wrote without the options. A field whose recorded option
+    /// cannot be read is left out.
+    fn recorded_field_options(
+        &self,
+    ) -> Option<std::collections::BTreeMap<String, crate::lexical::core::field::FieldOption>> {
+        None
+    }
+
     /// Discard `name`'s data from the index, then register `name` under
     /// `option`, starting empty (Issue #1876): what `Engine::update_field`
     /// does to a field changed from a vector option to a lexical one.

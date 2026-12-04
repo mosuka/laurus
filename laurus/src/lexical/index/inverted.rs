@@ -190,6 +190,23 @@ pub struct InvertedIndex {
     /// the next one reuses for the segments a commit left unchanged (Issue
     /// #1423).
     segment_readers: segment_reader_cache::SegmentReaderCache,
+
+    /// The option each field's data in the segments was written with, as
+    /// [`Self::open`] read it from `segments.json` (Issue #1873), for the
+    /// caller to compare with the options it opened the index with. `None`
+    /// when there is nothing to compare: a created index, an index without
+    /// segments, or a manifest without records, such as one an earlier build
+    /// wrote. The records the next manifest save writes are in
+    /// [`Self::segment_manifest`].
+    recorded_fields: Option<segment_manifest::FieldRecords>,
+}
+
+/// The field records of the field table `fields` (Issue #1873).
+fn records_of_fields(fields: &HashMap<String, FieldOption>) -> segment_manifest::FieldRecords {
+    fields
+        .iter()
+        .map(|(name, option)| (name.clone(), option.clone()))
+        .collect()
 }
 
 impl std::fmt::Debug for InvertedIndex {
@@ -207,6 +224,7 @@ impl InvertedIndex {
     /// Create a new index in the given storage.
     pub fn create(storage: Arc<dyn Storage>, config: InvertedIndexConfig) -> Result<Self> {
         let metadata = IndexMetadata::default();
+        let records = records_of_fields(&config.fields);
 
         let index = InvertedIndex {
             storage,
@@ -217,16 +235,19 @@ impl InvertedIndex {
             segment_manifest: Arc::new(RwLock::new(segment_manifest::ManifestState {
                 segments: Vec::new(),
                 next_generation: 0,
+                fields: records.clone(),
             })),
             id_filter: Arc::new(id_filter::CommittedIdFilter::new()),
             segment_readers: Default::default(),
+            recorded_fields: None,
         };
 
         index.write_metadata()?;
         // An empty manifest from birth (#1021): "manifest present" then
         // reliably means "authoritative record exists", and a fresh index
-        // is never mistaken for a legacy one.
-        segment_manifest::save(index.storage.as_ref(), &[])?;
+        // is never mistaken for a legacy one. It records the fields the
+        // index is created with (Issue #1873).
+        segment_manifest::save(index.storage.as_ref(), &[], &records)?;
         Ok(index)
     }
 
@@ -249,7 +270,7 @@ impl InvertedIndex {
         let loaded = segment_manifest::load(storage.as_ref())?;
         let authoritative = matches!(
             &loaded,
-            Some((version, _)) if *version >= segment_manifest::AUTHORITATIVE_VERSION
+            Some(manifest) if manifest.version >= segment_manifest::AUTHORITATIVE_VERSION
         );
         // One listing serves the lost-manifest guard, the generation-counter
         // seed and the sweep. Taken BEFORE the sweep on purpose: seeding
@@ -257,9 +278,9 @@ impl InvertedIndex {
         // harmless gap), and it is what covers ordinals whose files survive
         // a failed best-effort deletion.
         let files = storage.list_files()?;
-        let segments = match loaded {
-            Some((version, segments)) if version >= segment_manifest::AUTHORITATIVE_VERSION => {
-                segments
+        let (segments, recorded_fields) = match loaded {
+            Some(manifest) if manifest.version >= segment_manifest::AUTHORITATIVE_VERSION => {
+                (manifest.segments, manifest.fields)
             }
             _ => {
                 // Lost-manifest guard (#1024): segment-shaped files with
@@ -282,11 +303,15 @@ impl InvertedIndex {
                         "segments.json is missing but segment files are present; refusing to                          open — restore the manifest (or remove the segment files) instead of                          losing the segments to the next sweep",
                     ));
                 }
-                Self::scan_segment_metas_from(storage.as_ref())?
+                (Self::scan_segment_metas_from(storage.as_ref())?, None)
             }
         };
         let segments = Self::recount_unrecorded_deletions(storage.as_ref(), segments);
         let next_generation = segment_manifest::derive_next_generation(&segments, &files);
+        // Issue #1873: an index without segments holds no data an option
+        // could have been written with, so it takes any option, as a vector
+        // field without segments does (Issue #1547).
+        let recorded_fields = recorded_fields.filter(|_| !segments.is_empty());
 
         // Orphan sweep (#1021): reclaim segment files the manifest does not
         // know — crash-orphaned uncommitted flushes, and the leftovers of a
@@ -302,6 +327,10 @@ impl InvertedIndex {
             Self::sweep_orphans(storage.as_ref(), &segments, &files);
         }
 
+        // The records the next save writes are the configured fields: the
+        // caller compares them with `recorded_fields` before anything writes
+        // under them (Issue #1873).
+        let records = records_of_fields(&config.fields);
         Ok(InvertedIndex {
             storage,
             fields: RwLock::new(config.fields.clone()),
@@ -311,9 +340,11 @@ impl InvertedIndex {
             segment_manifest: Arc::new(RwLock::new(segment_manifest::ManifestState {
                 segments,
                 next_generation,
+                fields: records,
             })),
             id_filter: Arc::new(id_filter::CommittedIdFilter::new()),
             segment_readers: Default::default(),
+            recorded_fields,
         })
     }
 
@@ -503,6 +534,13 @@ impl InvertedIndex {
     /// [`MergeEngine::rebuild_field_across_segments`] does. With no
     /// segment, nothing is rewritten. `field` names the field in the log.
     ///
+    /// `record` is the option `field`'s data is rewritten with, or `None`
+    /// when the rewrite discards it: the manifest that publishes the
+    /// rewritten segments records it, so a crash or a failed sync that brings
+    /// the previous manifest back brings back the previous record with the
+    /// previous segments (Issue #1873). With no segment, it is recorded in
+    /// memory for the next save.
+    ///
     /// [`MergeEngine::rebuild_field_across_segments`]: self::segment::merge_engine::MergeEngine::rebuild_field_across_segments
     ///
     /// # Errors
@@ -523,14 +561,25 @@ impl InvertedIndex {
     fn rewrite_segments(
         &self,
         field: &str,
+        record: Option<&FieldOption>,
         rewrite: impl FnOnce(
             &self::segment::merge_engine::MergeEngine,
             &[self::segment::ManagedSegmentInfo],
             &[String],
         ) -> Result<Vec<self::segment::merge_engine::MergeResult>>,
     ) -> Result<()> {
+        let apply_record = |records: &mut segment_manifest::FieldRecords| match record {
+            Some(option) => {
+                records.insert(field.to_string(), option.clone());
+            }
+            None => {
+                records.remove(field);
+            }
+        };
         let segments = self.load_segments()?;
-        if !segments.is_empty() {
+        if segments.is_empty() {
+            apply_record(&mut self.segment_manifest.write().fields);
+        } else {
             use self::segment::ManagedSegmentInfo;
             use self::segment::merge_engine::{MergeConfig, MergeEngine};
 
@@ -611,11 +660,12 @@ impl InvertedIndex {
             let sync_error = segment_manifest::publish_with_until_published(
                 self.storage.as_ref(),
                 &self.segment_manifest,
-                |list| {
+                |list, records| {
                     list.retain(|entry| !source_ids.contains(&entry.segment_id));
                     for info in new_infos {
                         segment_manifest::upsert_entry(list, info);
                     }
+                    apply_record(records);
                 },
             )?;
 
@@ -1479,6 +1529,11 @@ impl LexicalIndex for InvertedIndex {
                 "Field '{name}' already exists in the lexical index"
             )));
         }
+        // The next manifest save records it (Issue #1873).
+        self.segment_manifest
+            .write()
+            .fields
+            .insert(name.to_string(), option.clone());
         fields.insert(name.to_string(), option);
         Ok(())
     }
@@ -1511,7 +1566,7 @@ impl LexicalIndex for InvertedIndex {
         if !self.fields.read().contains_key(name) {
             return Ok(());
         }
-        self.rewrite_segments(name, |engine, segments, new_segment_ids| {
+        self.rewrite_segments(name, None, |engine, segments, new_segment_ids| {
             engine.discard_field_across_segments(segments, name, new_segment_ids)
         })?;
         self.fields.write().remove(name);
@@ -1526,9 +1581,17 @@ impl LexicalIndex for InvertedIndex {
     /// too: a field changed from a vector option to a lexical one starts
     /// empty. Errors, and a failed sync after the manifest's rename, are as
     /// in [`Self::delete_field`].
+    /// The records `segments.json` held when the index was opened (Issue
+    /// #1873): its segments' manifest records the option each field's data
+    /// was written with, and every save of the manifest writes the fields of
+    /// the segments it publishes.
+    fn recorded_field_options(&self) -> Option<segment_manifest::FieldRecords> {
+        self.recorded_fields.clone()
+    }
+
     fn recreate_field(&self, name: &str, option: FieldOption) -> Result<()> {
         self.check_closed()?;
-        self.rewrite_segments(name, |engine, segments, new_segment_ids| {
+        self.rewrite_segments(name, Some(&option), |engine, segments, new_segment_ids| {
             engine.discard_field_across_segments(segments, name, new_segment_ids)
         })?;
         self.fields.write().insert(name.to_string(), option);
@@ -1561,6 +1624,13 @@ impl LexicalIndex for InvertedIndex {
                  so that none keeps a BKD tree the others lack: use rebuild_field"
             )));
         }
+        // The segments written before and after the change take the same
+        // queries (a change of `indexed` that would not is refused above),
+        // so the next manifest save records the new option (Issue #1873).
+        self.segment_manifest
+            .write()
+            .fields
+            .insert(name.to_string(), option.clone());
         *slot = option;
         Ok(())
     }
@@ -1631,7 +1701,7 @@ impl LexicalIndex for InvertedIndex {
         // change of the field's type rebuilds the documents written before
         // it as documents written after it.
         let mut discarded = 0;
-        self.rewrite_segments(name, |engine, segments, new_segment_ids| {
+        self.rewrite_segments(name, Some(&option), |engine, segments, new_segment_ids| {
             let (results, count) = engine.rebuild_field_across_segments(
                 segments,
                 name,
@@ -2490,11 +2560,16 @@ mod tests {
             deleted_count: None,
             shard_id: 0,
         }];
-        segment_manifest::save(storage.as_ref(), &landed).unwrap();
+        segment_manifest::save(
+            storage.as_ref(),
+            &landed,
+            &segment_manifest::FieldRecords::new(),
+        )
+        .unwrap();
 
         writer.rollback().unwrap();
 
-        let (_, on_storage) = segment_manifest::load(storage.as_ref()).unwrap().unwrap();
+        let on_storage = manifest_on(storage.as_ref());
         assert!(
             on_storage.iter().all(|s| s.segment_id != flushed[0]),
             "the manifest on storage must not list the discarded segment: {on_storage:?}"
@@ -2905,7 +2980,12 @@ mod tests {
                 ..s
             })
             .collect();
-        segment_manifest::save(storage.as_ref(), &unrecorded).unwrap();
+        segment_manifest::save(
+            storage.as_ref(),
+            &unrecorded,
+            &segment_manifest::FieldRecords::new(),
+        )
+        .unwrap();
         drop(index);
 
         let reopened =
@@ -2915,7 +2995,7 @@ mod tests {
         let mut writer = reopened.writer().unwrap();
         writer.add_document(doc_with_body("more")).unwrap();
         writer.commit().unwrap();
-        let (_, on_disk) = segment_manifest::load(storage.as_ref()).unwrap().unwrap();
+        let on_disk = manifest_on(storage.as_ref());
         let first = on_disk.iter().find(|s| s.min_doc_id == 0).unwrap();
         assert_eq!(first.deleted_count, Some(2), "persisted by the next write");
     }
@@ -2924,7 +3004,7 @@ mod tests {
 
     /// The segment manifest on `storage`.
     fn manifest_on(storage: &dyn Storage) -> Vec<SegmentInfo> {
-        segment_manifest::load(storage).unwrap().unwrap().1
+        segment_manifest::load(storage).unwrap().unwrap().segments
     }
 
     /// An index over `storage` whose writer flushes after every second

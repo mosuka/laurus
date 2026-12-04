@@ -879,6 +879,13 @@ The change first commits, as `Engine::commit()` does.
 pass `UpdateFieldOptions { reindex: true, .. }` — an opt-in gate against
 accidentally triggering an expensive rebuild or a data-losing change.
 
+Editing `schema.toml` while the index is closed does not get around it for a
+lexical field: the index records the option each lexical field was written
+with, and opening it under an option that differs by a `Reindex` or
+`Destructive` change fails
+([#1873](https://github.com/mosuka/laurus/issues/1873)). See
+[Editing an existing lexical field](../laurus-cli/schema_format.md#editing-an-existing-lexical-field).
+
 `update_field` waits for the puts already being written, which finish under
 the field's old option. A put that waits for `update_field` is coerced to the
 new option, and a value that cannot be is handled as

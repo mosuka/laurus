@@ -1412,6 +1412,16 @@ impl LexicalStore {
         deleted
     }
 
+    /// The option each field's data in the index was written with, as the
+    /// index read it when the store opened it (Issue #1873; see
+    /// [`LexicalIndex::recorded_field_options`]). `None` when there is
+    /// nothing to compare the configured options with.
+    pub(crate) fn recorded_field_options(
+        &self,
+    ) -> Option<std::collections::BTreeMap<String, crate::lexical::core::field::FieldOption>> {
+        self.index.recorded_field_options()
+    }
+
     /// Register the field `name` under `option`, empty, after discarding
     /// whatever data the segments hold under the name (Issue #1876): what
     /// `Engine::update_field` does to a field changed from a vector option to
@@ -3401,6 +3411,79 @@ mod tests {
             "{:?}",
             hits[0].document
         );
+    }
+
+    /// Issue #1873 — `segments.json` records the option each field was
+    /// written with. A rewrite publishes its field's new record with the
+    /// rewritten segments; a change that rewrites nothing (a field added, a
+    /// metadata-only change) is recorded by the next save.
+    #[test]
+    fn the_manifest_records_each_field_with_the_segments_it_publishes() {
+        use crate::lexical::core::field::{FieldOption, IntegerOption, TextOption};
+        use crate::lexical::index::inverted::segment_manifest;
+
+        let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let integer = |option: IntegerOption| FieldOption::Integer(option);
+        let text = |option: TextOption| FieldOption::Text(option);
+        let recorded = || -> std::collections::BTreeMap<String, FieldOption> {
+            segment_manifest::load(storage.as_ref())
+                .unwrap()
+                .unwrap()
+                .fields
+                .unwrap()
+        };
+        let expect = |fields: &[(&str, FieldOption)]| -> std::collections::BTreeMap<_, _> {
+            fields
+                .iter()
+                .map(|(name, option)| (name.to_string(), option.clone()))
+                .collect()
+        };
+        let config = LexicalIndexConfig::builder()
+            .add_field("n", integer(IntegerOption::default()))
+            .add_field("title", text(TextOption::default()))
+            .build();
+        let store = LexicalStore::new(storage.clone(), config).unwrap();
+        let mut fields = vec![
+            ("n", integer(IntegerOption::default())),
+            ("title", text(TextOption::default())),
+        ];
+        assert_eq!(recorded(), expect(&fields), "the created index");
+        let doc = |id: &str| {
+            Document::builder()
+                .add_text("_id", id)
+                .add_text("title", "rust")
+                .add_field("n", DataValue::Int64(1))
+                .build()
+        };
+
+        store
+            .add_field("w", text(TextOption::default()), None)
+            .unwrap();
+        let not_stored = text(TextOption::default().stored(false));
+        store
+            .update_field_option("title", not_stored.clone())
+            .unwrap();
+        assert_eq!(recorded(), expect(&fields), "nothing was saved yet");
+        store.upsert_document(1, doc("ida")).unwrap();
+        store.commit().unwrap();
+        fields.push(("w", text(TextOption::default())));
+        fields[1].1 = not_stored;
+        assert_eq!(recorded(), expect(&fields), "the commit saves both");
+
+        let not_indexed = integer(IntegerOption::default().indexed(false));
+        store.rebuild_field("n", not_indexed.clone(), None).unwrap();
+        fields[0].1 = not_indexed;
+        assert_eq!(recorded(), expect(&fields), "the rebuild publishes it");
+
+        store
+            .recreate_field("x", integer(IntegerOption::default()), None)
+            .unwrap();
+        fields.push(("x", integer(IntegerOption::default())));
+        assert_eq!(recorded(), expect(&fields), "the recreate publishes it");
+
+        store.delete_field("w").unwrap();
+        fields.retain(|(name, _)| *name != "w");
+        assert_eq!(recorded(), expect(&fields), "the delete publishes it");
     }
 
     /// Issue #1876 — `recreate_field` discards the data the segments hold

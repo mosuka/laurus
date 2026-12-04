@@ -34,17 +34,33 @@
 //! publish manifests out of order (the same argument as
 //! `SegmentManager::save_state_locked`); this is safe only while no other
 //! code path — `Debug` impls included — blocks on this lock.
+//!
+//! # Field records
+//!
+//! The manifest also records the option each lexical field's data in the
+//! listed segments was written with (Issue #1873), as a vector field's
+//! manifest records its `FieldRecord` (Issue #1547). Both are published by
+//! the same write, so a crash, or a failed sync that brings the previous
+//! manifest back, never separates a segment list from the options it was
+//! written with. An open compares them with the configured options before
+//! anything writes under those.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 
+use crate::lexical::core::field::FieldOption;
 use crate::storage::Storage;
 use crate::storage::manifest as manifest_io;
 use crate::{LaurusError, Result};
 
 use super::segment::SegmentInfo;
+
+/// The option each field's data in a manifest's segments was written with,
+/// by field name (Issue #1873).
+pub(crate) type FieldRecords = BTreeMap<String, FieldOption>;
 
 /// Manifest file name inside the lexical storage namespace.
 pub(crate) const MANIFEST_FILE: &str = "segments.json";
@@ -83,18 +99,79 @@ pub(crate) struct ManifestState {
     /// [`reserve_generation`], which is what keeps a surviving writer and
     /// a concurrent merge from minting the same generation.
     pub(crate) next_generation: u64,
+
+    /// The option each field's data in `segments` was written with (Issue
+    /// #1873), saved with every manifest.
+    ///
+    /// The index keeps it equal to the field table its writers are created
+    /// from: a writer writes under the table it was created with, and every
+    /// change of the table first commits and drops the cached writer. A
+    /// rewrite of a field publishes the field's new record together with the
+    /// rewritten segments ([`publish_with_until_published`]); a change that
+    /// rewrites no segment, such as a field added or a metadata-only change,
+    /// changes it in memory, and the next save writes it.
+    pub(crate) fields: FieldRecords,
 }
 
 /// Shared handle to the in-memory manifest state.
 pub(crate) type SharedSegmentManifest = Arc<RwLock<ManifestState>>;
 
-/// Serialized form of [`MANIFEST_FILE`].
-#[derive(Debug, Serialize, Deserialize)]
+/// Serialized form of [`MANIFEST_FILE`], as it is read.
+#[derive(Debug, Deserialize)]
 struct SegmentManifest {
     /// Format version — see [`MANIFEST_VERSION`].
     version: u32,
     /// The committed segments, in publication order.
     segments: Vec<SegmentInfo>,
+    /// The field records (Issue #1873), read entry by entry by
+    /// [`records_of`]: absent from a manifest an earlier build wrote, and
+    /// kept as raw JSON so that an entry this build cannot read counts as no
+    /// record, as a vector field's record does, instead of failing the load.
+    #[serde(default)]
+    fields: Option<serde_json::Value>,
+}
+
+/// Serialized form of [`MANIFEST_FILE`], as it is written.
+#[derive(Debug, Serialize)]
+struct SegmentManifestRef<'a> {
+    version: u32,
+    segments: &'a [SegmentInfo],
+    fields: &'a FieldRecords,
+}
+
+/// A manifest as [`load`] reads it.
+#[derive(Debug, PartialEq)]
+pub(crate) struct LoadedManifest {
+    /// Format version — see [`MANIFEST_VERSION`].
+    pub(crate) version: u32,
+    /// The committed segments, in publication order.
+    pub(crate) segments: Vec<SegmentInfo>,
+    /// The field records, or `None` for a manifest that has none, such as
+    /// one an earlier build wrote (Issue #1873). An entry that cannot be read
+    /// is left out.
+    pub(crate) fields: Option<FieldRecords>,
+}
+
+/// The records of `value`, the manifest's `fields`, skipping an entry this
+/// build cannot read, with a warning (Issue #1873).
+fn records_of(value: Option<serde_json::Value>) -> Option<FieldRecords> {
+    let serde_json::Value::Object(entries) = value? else {
+        log::warn!("the lexical segment manifest's field records cannot be read; they are ignored");
+        return None;
+    };
+    let mut records = FieldRecords::new();
+    for (name, entry) in entries {
+        match serde_json::from_value::<FieldOption>(entry) {
+            Ok(option) => {
+                records.insert(name, option);
+            }
+            Err(e) => log::warn!(
+                "the lexical segment manifest's record of field '{name}' cannot be read, so \
+                 the field's option is not checked against it: {e}"
+            ),
+        }
+    }
+    Some(records)
 }
 
 /// Load the manifest from `storage`.
@@ -105,30 +182,37 @@ struct SegmentManifest {
 ///
 /// # Returns
 ///
-/// `Ok(Some((version, segments)))` when the manifest exists, `Ok(None)`
-/// when it does not (a legacy index — the caller falls back to the
-/// `.meta` scan). Callers must treat a version below
-/// [`AUTHORITATIVE_VERSION`] like an absent manifest for discovery and
-/// sweeping purposes.
+/// `Ok(Some(manifest))` when the manifest exists, `Ok(None)` when it does
+/// not (a legacy index — the caller falls back to the `.meta` scan).
+/// Callers must treat a version below [`AUTHORITATIVE_VERSION`] like an
+/// absent manifest for discovery and sweeping purposes.
 ///
 /// # Errors
 ///
 /// Returns an error if the file exists but is corrupted (checksum
 /// mismatch) or fails to parse — a torn or damaged manifest must surface,
-/// not silently degrade to an empty segment set.
-pub(crate) fn load(storage: &dyn Storage) -> Result<Option<(u32, Vec<SegmentInfo>)>> {
+/// not silently degrade to an empty segment set. Field records that cannot
+/// be read are not an error (see [`LoadedManifest::fields`]).
+pub(crate) fn load(storage: &dyn Storage) -> Result<Option<LoadedManifest>> {
     match manifest_io::load_checksummed_json::<SegmentManifest>(storage, MANIFEST_FILE, None)? {
-        Some((manifest, _format)) => Ok(Some((manifest.version, manifest.segments))),
+        Some((manifest, _format)) => Ok(Some(LoadedManifest {
+            version: manifest.version,
+            segments: manifest.segments,
+            fields: records_of(manifest.fields),
+        })),
         None => Ok(None),
     }
 }
 
-/// Persist `segments` as the new manifest, atomically.
+/// Persist `segments` and the field records `fields` as the new manifest,
+/// atomically.
 ///
 /// # Arguments
 ///
 /// * `storage` - The lexical index's storage.
 /// * `segments` - The complete committed segment set to record.
+/// * `fields` - The option each field's data in `segments` was written
+///   with (Issue #1873).
 ///
 /// # Errors
 ///
@@ -137,8 +221,12 @@ pub(crate) fn load(storage: &dyn Storage) -> Result<Option<(u32, Vec<SegmentInfo
 /// rename leaves the new manifest published, and a crash may still bring
 /// back the previous one; [`save_until_published`] tells the two apart
 /// (Issue #1542).
-pub(crate) fn save(storage: &dyn Storage, segments: &[SegmentInfo]) -> Result<()> {
-    save_until_published(storage, segments)?.map_or(Ok(()), Err)
+pub(crate) fn save(
+    storage: &dyn Storage,
+    segments: &[SegmentInfo],
+    fields: &FieldRecords,
+) -> Result<()> {
+    save_until_published(storage, segments, fields)?.map_or(Ok(()), Err)
 }
 
 /// [`save`], telling a save that published nothing apart from one that
@@ -156,10 +244,12 @@ pub(crate) fn save(storage: &dyn Storage, segments: &[SegmentInfo]) -> Result<()
 pub(crate) fn save_until_published(
     storage: &dyn Storage,
     segments: &[SegmentInfo],
+    fields: &FieldRecords,
 ) -> Result<Option<LaurusError>> {
-    let manifest = SegmentManifest {
+    let manifest = SegmentManifestRef {
         version: MANIFEST_VERSION,
-        segments: segments.to_vec(),
+        segments,
+        fields,
     };
     manifest_io::save_checksummed_json_until_published(storage, MANIFEST_FILE, None, &manifest)
 }
@@ -179,6 +269,8 @@ pub(crate) fn save_until_published(
 /// * `mutate` - Delta to apply to the candidate list. It receives the
 ///   candidate, never the live list.
 ///
+/// The field records are saved as they are in memory (Issue #1873).
+///
 /// # Errors
 ///
 /// Returns the persistence error, leaving memory unchanged. When only the
@@ -195,7 +287,7 @@ where
     let mut guard = shared.write();
     let mut candidate = guard.segments.clone();
     mutate(&mut candidate);
-    save(storage, &candidate)?;
+    save(storage, &candidate, &guard.fields)?;
     guard.segments = candidate;
     Ok(())
 }
@@ -211,7 +303,12 @@ where
 ///
 /// # Arguments
 ///
-/// The same as [`publish_with`].
+/// * `storage` - The lexical index's storage.
+/// * `shared` - The shared in-memory manifest.
+/// * `mutate` - Delta to apply to the candidate list and the candidate
+///   field records, which a rewrite of a field changes together with the
+///   segments it rewrites (Issue #1873). It receives the candidates, never
+///   the live state.
 ///
 /// # Returns
 ///
@@ -228,13 +325,15 @@ pub(crate) fn publish_with_until_published<F>(
     mutate: F,
 ) -> Result<Option<LaurusError>>
 where
-    F: FnOnce(&mut Vec<SegmentInfo>),
+    F: FnOnce(&mut Vec<SegmentInfo>, &mut FieldRecords),
 {
     let mut guard = shared.write();
     let mut candidate = guard.segments.clone();
-    mutate(&mut candidate);
-    let sync_error = save_until_published(storage, &candidate)?;
+    let mut fields = guard.fields.clone();
+    mutate(&mut candidate, &mut fields);
+    let sync_error = save_until_published(storage, &candidate, &fields)?;
     guard.segments = candidate;
+    guard.fields = fields;
     Ok(sync_error)
 }
 
@@ -378,11 +477,123 @@ mod tests {
         assert!(load(&storage).unwrap().is_none(), "no manifest yet");
 
         let segments = vec![seg("segment_000001", 1), seg("merged_2", 2)];
-        save(&storage, &segments).unwrap();
+        save(&storage, &segments, &FieldRecords::new()).unwrap();
         assert_eq!(
             load(&storage).unwrap().unwrap(),
-            (MANIFEST_VERSION, segments)
+            LoadedManifest {
+                version: MANIFEST_VERSION,
+                segments,
+                fields: Some(FieldRecords::new()),
+            }
         );
+    }
+
+    fn records() -> FieldRecords {
+        use crate::lexical::core::field::{IntegerOption, TextOption};
+        FieldRecords::from([
+            (
+                "n".to_string(),
+                FieldOption::Integer(IntegerOption::default().indexed(false)),
+            ),
+            (
+                "title".to_string(),
+                FieldOption::Text(TextOption::default().analyzer("keyword")),
+            ),
+        ])
+    }
+
+    /// Issue #1873 — the field records are saved with the segments and read
+    /// back as they were.
+    #[test]
+    fn field_records_round_trip_through_the_manifest() {
+        let storage = MemoryStorage::new(MemoryStorageConfig::default());
+        save(&storage, &[seg("segment_000001", 1)], &records()).unwrap();
+        assert_eq!(load(&storage).unwrap().unwrap().fields, Some(records()));
+    }
+
+    /// Rewrite the manifest on `storage` with its `fields` replaced by
+    /// `fields`, or removed when it is `None`.
+    fn rewrite_fields(storage: &dyn Storage, fields: Option<serde_json::Value>) {
+        let (mut json, _) =
+            manifest_io::load_checksummed_json::<serde_json::Value>(storage, MANIFEST_FILE, None)
+                .unwrap()
+                .unwrap();
+        let object = json.as_object_mut().unwrap();
+        match fields {
+            Some(fields) => object.insert("fields".to_string(), fields),
+            None => object.remove("fields"),
+        };
+        manifest_io::save_checksummed_json(storage, MANIFEST_FILE, None, &json).unwrap();
+    }
+
+    /// Issue #1873 — a manifest an earlier build wrote has no field records,
+    /// and loads with none.
+    #[test]
+    fn a_manifest_without_field_records_loads_with_none() {
+        let storage = MemoryStorage::new(MemoryStorageConfig::default());
+        let segments = vec![seg("segment_000001", 1)];
+        save(&storage, &segments, &records()).unwrap();
+        rewrite_fields(&storage, None);
+
+        let loaded = load(&storage).unwrap().unwrap();
+        assert_eq!(loaded.segments, segments);
+        assert_eq!(loaded.fields, None);
+    }
+
+    /// Issue #1873 — a record this build cannot read is left out, and the
+    /// others are kept; a `fields` value that is no map counts as no record.
+    /// Neither fails the load.
+    #[test]
+    fn a_field_record_that_cannot_be_read_is_left_out() {
+        let storage = MemoryStorage::new(MemoryStorageConfig::default());
+        save(&storage, &[seg("segment_000001", 1)], &records()).unwrap();
+        let mut fields = serde_json::to_value(records()).unwrap();
+        fields["n"] = serde_json::json!({ "Vector2": { "dimension": 4 } });
+        rewrite_fields(&storage, Some(fields));
+
+        let loaded = load(&storage).unwrap().unwrap();
+        let mut expected = records();
+        expected.remove("n");
+        assert_eq!(loaded.fields, Some(expected));
+
+        rewrite_fields(&storage, Some(serde_json::json!(["n"])));
+        let loaded = load(&storage).unwrap().unwrap();
+        assert_eq!(loaded.fields, None);
+        assert_eq!(loaded.segments, vec![seg("segment_000001", 1)]);
+    }
+
+    /// Issue #1873 — `publish_with` saves the field records in memory with
+    /// the segments, and `publish_with_until_published` publishes a change
+    /// of the records together with the segments.
+    #[test]
+    fn publishing_saves_the_field_records_with_the_segments() {
+        use crate::lexical::core::field::IntegerOption;
+
+        let storage = MemoryStorage::new(MemoryStorageConfig::default());
+        let shared = RwLock::new(ManifestState {
+            segments: Vec::new(),
+            next_generation: 1,
+            fields: records(),
+        });
+        publish_with(&storage, &shared, |list| {
+            upsert_entry(list, seg("segment_000001", 1));
+        })
+        .unwrap();
+        assert_eq!(load(&storage).unwrap().unwrap().fields, Some(records()));
+
+        let rebuilt = FieldOption::Integer(IntegerOption::default());
+        publish_with_until_published(&storage, &shared, |list, fields| {
+            list.retain(|s| s.segment_id != "segment_000001");
+            upsert_entry(list, seg("merged_2", 2));
+            fields.insert("n".to_string(), rebuilt.clone());
+            fields.remove("title");
+        })
+        .unwrap();
+        let expected = FieldRecords::from([("n".to_string(), rebuilt)]);
+        let loaded = load(&storage).unwrap().unwrap();
+        assert_eq!(loaded.segments, vec![seg("merged_2", 2)]);
+        assert_eq!(loaded.fields, Some(expected.clone()));
+        assert_eq!(shared.read().fields, expected);
     }
 
     #[test]
@@ -406,6 +617,7 @@ mod tests {
         let shared = RwLock::new(ManifestState {
             segments: vec![seg("segment_000001", 1)],
             next_generation: 2,
+            fields: FieldRecords::new(),
         });
 
         // A concurrent publication lands first.
@@ -489,6 +701,7 @@ mod tests {
         let shared = RwLock::new(ManifestState {
             segments: vec![seg("segment_000001", 1)],
             next_generation: 2,
+            fields: FieldRecords::new(),
         });
         let err = publish_with(&storage, &shared, |list| {
             upsert_entry(list, seg("segment_000002", 2));
