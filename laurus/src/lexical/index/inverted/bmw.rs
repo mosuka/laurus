@@ -44,6 +44,16 @@ struct BmwClause {
     matcher: crate::lexical::query::matcher::LeafMatcher,
 }
 
+/// A clause of the pivot loop that has not run out, with the document its
+/// matcher is on (Issue #603).
+#[derive(Clone, Copy)]
+struct ActiveClause {
+    /// The document the clause's matcher is on.
+    doc: u64,
+    /// The clause's index in [`BlockMaxOrExecutor::clauses`].
+    index: usize,
+}
+
 /// Block-Max-WAND executor for a Should-only `BooleanQuery`.
 pub(crate) struct BlockMaxOrExecutor {
     clauses: Vec<BmwClause>,
@@ -111,18 +121,32 @@ impl BlockMaxOrExecutor {
     /// are numbers above `-inf` this is what the steps above give; a NaN
     /// bound, which they cannot compare, no longer ends the search.
     ///
+    /// Each active clause carries the document its matcher is on, as
+    /// Lucene's `DisiWrapper` does, and the loop compares those (Issue
+    /// #603). Only the pivot side moves in an iteration, so only its
+    /// matchers are asked again. A stable sort by the carried documents then
+    /// keeps the clauses on one document in the order of the previous
+    /// iteration, which is the order their bounds and scores are added in.
+    ///
     /// `deadline` (Issue #600) is consulted once per
     /// [`crate::lexical::index::inverted::searcher::DEADLINE_CHECK_INTERVAL`]
     /// pivot iterations so a timed search aborts this loop mid-flight rather
     /// than running it to completion.
     pub fn run<C: Collector>(mut self, mut collector: C, deadline: Option<Deadline>) -> Result<C> {
-        // Active clauses (still iterating). Indexed into `self.clauses`.
-        let mut active: Vec<usize> = Vec::with_capacity(self.clauses.len());
-        for (i, c) in self.clauses.iter().enumerate() {
-            if !c.matcher.is_exhausted() && c.matcher.doc_id() != u64::MAX {
-                active.push(i);
+        // The clauses still iterating, with their documents, ascending by
+        // document. The pivot prefix-sum scan below depends on this order.
+        // The sort is stable, so the clauses on one document start in the
+        // query's order.
+        let mut active: Vec<ActiveClause> = Vec::with_capacity(self.clauses.len());
+        for (index, c) in self.clauses.iter().enumerate() {
+            if !c.matcher.is_exhausted() {
+                let doc = c.matcher.doc_id();
+                if doc != u64::MAX {
+                    active.push(ActiveClause { doc, index });
+                }
             }
         }
+        active.sort_by_key(|a| a.doc);
 
         let mut scanned: u64 = 0;
         loop {
@@ -134,10 +158,14 @@ impl BlockMaxOrExecutor {
             if active.is_empty() {
                 break;
             }
-
-            // Sort active clauses ascending by current matcher.doc_id.
-            // The pivot prefix-sum scan below depends on this ordering.
-            active.sort_by_key(|&i| self.clauses[i].matcher.doc_id());
+            // A matcher's document changes only when the loop moves it, and
+            // the loop reads the moved ones again below.
+            debug_assert!(
+                active
+                    .iter()
+                    .all(|a| a.doc == self.clauses[a.index].matcher.doc_id()),
+                "a clause's carried document is not its matcher's"
+            );
 
             let min_comp = collector.min_competitive();
             // Without a floor every bound passes the threshold (Issue #1855).
@@ -150,9 +178,8 @@ impl BlockMaxOrExecutor {
                 Some(0)
             } else {
                 let mut sum = 0.0_f32;
-                active.iter().position(|&i| {
-                    let doc_id = self.clauses[i].matcher.doc_id();
-                    sum += self.clauses[i].scorer.block_max_score_at(doc_id);
+                active.iter().position(|a| {
+                    sum += self.clauses[a.index].scorer.block_max_score_at(a.doc);
                     sum > min_comp
                 })
             };
@@ -160,10 +187,8 @@ impl BlockMaxOrExecutor {
                 break;
             };
             // The pivot side takes every clause sitting on the pivot document.
-            let pivot_doc = self.clauses[active[last]].matcher.doc_id();
-            while last + 1 < active.len()
-                && self.clauses[active[last + 1]].matcher.doc_id() == pivot_doc
-            {
+            let pivot_doc = active[last].doc;
+            while last + 1 < active.len() && active[last + 1].doc == pivot_doc {
                 last += 1;
             }
             let pivot_side = &active[..=last];
@@ -173,33 +198,38 @@ impl BlockMaxOrExecutor {
             let competitive = no_floor || {
                 let block_sum: f32 = pivot_side
                     .iter()
-                    .map(|&i| self.clauses[i].scorer.current_block_max_score(pivot_doc))
+                    .map(|a| {
+                        self.clauses[a.index]
+                            .scorer
+                            .current_block_max_score(pivot_doc)
+                    })
                     .sum();
                 block_sum > min_comp
             };
             if competitive {
-                if self.clauses[active[0]].matcher.doc_id() == pivot_doc {
+                if active[0].doc == pivot_doc {
                     // Every pivot-side clause sits on the pivot document.
                     let mut total_score = 0.0_f32;
-                    for &i in pivot_side {
-                        let tf = self.clauses[i].matcher.weighted_term_freq();
+                    for a in pivot_side {
+                        let clause = &self.clauses[a.index];
+                        let tf = clause.matcher.weighted_term_freq();
                         // Each leaf looks up its own document's field
                         // length (#1287).
-                        total_score += self.clauses[i].scorer.score(pivot_doc, tf, None);
+                        total_score += clause.scorer.score(pivot_doc, tf, None);
                     }
                     collector.collect(pivot_doc, total_score)?;
                     if !collector.needs_more() {
                         break;
                     }
-                    for &i in pivot_side {
-                        self.clauses[i].matcher.next()?;
+                    for a in pivot_side {
+                        self.clauses[a.index].matcher.next()?;
                     }
                 } else {
                     // Bring the clauses lagging behind to the pivot document;
                     // they land on it or past it.
-                    for &i in pivot_side {
-                        if self.clauses[i].matcher.doc_id() < pivot_doc {
-                            self.clauses[i].matcher.skip_to(pivot_doc)?;
+                    for a in pivot_side {
+                        if a.doc < pivot_doc {
+                            self.clauses[a.index].matcher.skip_to(pivot_doc)?;
                         }
                     }
                 }
@@ -208,25 +238,35 @@ impl BlockMaxOrExecutor {
                 // pivot-side blocks ends, or before the next clause starts. A
                 // clause without per-block bounds (`None`) bounds every
                 // document alike, so it does not end the range.
-                let mut next = active
-                    .get(last + 1)
-                    .map_or(u64::MAX, |&i| self.clauses[i].matcher.doc_id());
-                for &i in pivot_side {
-                    if let Some(boundary) = self.clauses[i].scorer.next_block_boundary(pivot_doc) {
+                let mut next = active.get(last + 1).map_or(u64::MAX, |a| a.doc);
+                for a in pivot_side {
+                    if let Some(boundary) =
+                        self.clauses[a.index].scorer.next_block_boundary(pivot_doc)
+                    {
                         next = next.min(boundary);
                     }
                 }
                 debug_assert!(next > pivot_doc, "a skip must move past the pivot");
-                for &i in pivot_side {
-                    self.clauses[i].matcher.skip_to(next)?;
+                for a in pivot_side {
+                    self.clauses[a.index].matcher.skip_to(next)?;
                 }
             }
 
-            // Drop any matcher that exhausted during this iteration.
-            active.retain(|&i| {
-                !self.clauses[i].matcher.is_exhausted()
-                    && self.clauses[i].matcher.doc_id() != u64::MAX
-            });
+            // Only the pivot side moved: ask its matchers for their documents
+            // again (`u64::MAX` once one ran out) and drop the clauses that
+            // ran out. The others still sit on their documents. The sort is
+            // stable, so the clauses on one document keep the order they had
+            // in this iteration, the order their scores are added in.
+            for a in &mut active[..=last] {
+                let matcher = &self.clauses[a.index].matcher;
+                a.doc = if matcher.is_exhausted() {
+                    u64::MAX
+                } else {
+                    matcher.doc_id()
+                };
+            }
+            active.retain(|a| a.doc != u64::MAX);
+            active.sort_by_key(|a| a.doc);
         }
 
         Ok(collector)
@@ -415,17 +455,21 @@ mod tests {
     /// The size of the blocks of a [`TableScorer`].
     const TABLE_BLOCK: usize = 4;
 
-    /// A scorer over one clause's documents for the comparison with a full
-    /// sort (Issue #603). Each document scores a value of its own, so that
-    /// the order in which a document's clause scores are added can change
-    /// its rounding, and the bounds follow blocks of [`TABLE_BLOCK`]
-    /// documents, as a block-max table does.
+    /// A clause of a case for the comparison with a full sort (Issue #603).
     #[derive(Debug, Clone)]
     struct TableScorer {
         /// The clause's documents, ascending.
         docs: Vec<u64>,
-        /// The score of each document of `docs`.
+        /// The score of each document of `docs`. Each document scores a
+        /// value of its own, so that the order in which a document's clause
+        /// scores are added can change its rounding.
         scores: Vec<f32>,
+        /// Whether the bounds follow blocks of [`TABLE_BLOCK`] documents, as
+        /// a block-max table does. Without blocks every bound is the
+        /// clause's highest score and there is no block boundary, as for a
+        /// clause without a block-max table (see
+        /// [`BlockMaxOrExecutor::new`]).
+        blocked: bool,
     }
 
     impl TableScorer {
@@ -435,7 +479,7 @@ mod tests {
             (i < self.docs.len()).then_some(i / TABLE_BLOCK)
         }
 
-        /// The highest score of the documents from `from` on.
+        /// The highest score of the documents `from..to`.
         fn max_from(&self, from: usize, to: usize) -> f32 {
             self.scores[from..to].iter().copied().fold(0.0, f32::max)
         }
@@ -463,11 +507,17 @@ mod tests {
         /// The highest score from the block on, as the right-cumulative
         /// maximum of a block-max table.
         fn block_max_score_at(&self, doc_id: u64) -> f32 {
+            if !self.blocked {
+                return self.max_score();
+            }
             self.block(doc_id)
                 .map_or(0.0, |b| self.max_from(b * TABLE_BLOCK, self.scores.len()))
         }
 
         fn current_block_max_score(&self, doc_id: u64) -> f32 {
+            if !self.blocked {
+                return self.max_score();
+            }
             self.block(doc_id).map_or(0.0, |b| {
                 self.max_from(
                     b * TABLE_BLOCK,
@@ -477,6 +527,9 @@ mod tests {
         }
 
         fn next_block_boundary(&self, doc_id: u64) -> Option<u64> {
+            if !self.blocked {
+                return None;
+            }
             Some(self.block(doc_id).map_or(u64::MAX, |b| {
                 self.docs[((b + 1) * TABLE_BLOCK).min(self.docs.len()) - 1] + 1
             }))
@@ -508,47 +561,67 @@ mod tests {
             self.next() % n
         }
 
-        /// One clause list per clause, ascending, with the score of each
-        /// document. A set of shared documents puts several clauses on the
-        /// same documents, and each clause ends at a point of its own.
-        fn case(&mut self) -> Vec<(Vec<u64>, Vec<f32>)> {
+        /// The clauses of a case. A set of shared documents puts several
+        /// clauses on the same documents, and each clause ends at a point of
+        /// its own.
+        ///
+        /// - Most cases have 2 to 8 clauses. One in ten has 33 to 64, more
+        ///   than the 32 up to which the standard library's unstable sort
+        ///   sorts this element type as a stable sort does, so that only a
+        ///   stable sort keeps the clauses on one document in order.
+        /// - One clause in sixteen matches nothing, so it has run out before
+        ///   the loop starts.
+        /// - One clause in five has no blocks.
+        fn case(&mut self) -> Vec<TableScorer> {
             const DOCS: u64 = 400;
-            let clauses = 2 + self.below(7) as usize;
+            let clauses = if self.below(10) == 0 {
+                33 + self.below(32)
+            } else {
+                2 + self.below(7)
+            };
             let shared: Vec<u64> = (0..DOCS).filter(|_| self.below(6) == 0).collect();
             (0..clauses)
                 .map(|_| {
-                    let end = 100 + self.below(DOCS - 100);
-                    let density = 1 + self.below(8);
-                    let docs: Vec<u64> = (0..end)
-                        .filter(|d| {
-                            (shared.binary_search(d).is_ok() && self.below(4) != 0)
-                                || self.below(20) < density
-                        })
-                        .collect();
+                    let docs: Vec<u64> = if self.below(16) == 0 {
+                        Vec::new()
+                    } else {
+                        let end = 100 + self.below(DOCS - 100);
+                        let density = 1 + self.below(8);
+                        (0..end)
+                            .filter(|d| {
+                                (shared.binary_search(d).is_ok() && self.below(4) != 0)
+                                    || self.below(20) < density
+                            })
+                            .collect()
+                    };
                     // Values whose sums round differently by their order.
                     let scores = docs
                         .iter()
                         .map(|_| 0.05 + self.below(10_000) as f32 / 7_919.0)
                         .collect();
-                    (docs, scores)
+                    let blocked = self.below(5) != 0;
+                    TableScorer {
+                        docs,
+                        scores,
+                        blocked,
+                    }
                 })
                 .collect()
         }
     }
 
     /// An executor over the clauses of a case.
-    fn table_executor(case: &[(Vec<u64>, Vec<f32>)]) -> BlockMaxOrExecutor {
+    fn table_executor(case: &[TableScorer]) -> BlockMaxOrExecutor {
         use crate::lexical::query::matcher::{LeafMatcher, PreComputedMatcher};
         use crate::lexical::query::scorer::LeafScorer;
 
         let clauses = case
             .iter()
-            .map(|(docs, scores)| BmwClause {
-                scorer: LeafScorer::Other(Box::new(TableScorer {
-                    docs: docs.clone(),
-                    scores: scores.clone(),
-                })),
-                matcher: LeafMatcher::from_box(Box::new(PreComputedMatcher::new(docs.clone()))),
+            .map(|clause| BmwClause {
+                scorer: LeafScorer::Other(Box::new(clause.clone())),
+                matcher: LeafMatcher::from_box(Box::new(PreComputedMatcher::new(
+                    clause.docs.clone(),
+                ))),
             })
             .collect();
         BlockMaxOrExecutor { clauses }
@@ -557,7 +630,8 @@ mod tests {
     /// The pivot loop as it was before Issue #603: every iteration sorts all
     /// the active clauses by their matchers' current documents, and drops the
     /// ones that ran out. Its order is what the scores are added in, so the
-    /// executor must keep it.
+    /// executor must keep it. It leaves out the deadline and the
+    /// `debug_assert!`, which change no result.
     fn run_with_a_full_sort<C: Collector>(
         mut executor: BlockMaxOrExecutor,
         mut collector: C,
@@ -656,11 +730,17 @@ mod tests {
         let mut cases = Cases(603);
         let mut shared_by_three = 0;
         let mut pruned = 0;
+        let mut long = 0;
+        let mut empty = 0;
+        let mut unblocked = 0;
         for n in 0..200 {
             let case = cases.case();
+            long += usize::from(case.len() > 32);
+            empty += case.iter().filter(|c| c.docs.is_empty()).count();
+            unblocked += case.iter().filter(|c| !c.blocked).count();
             let mut on_doc = std::collections::HashMap::<u64, usize>::new();
-            for (docs, _) in &case {
-                for &d in docs {
+            for clause in &case {
+                for &d in &clause.docs {
                     *on_doc.entry(d).or_default() += 1;
                 }
             }
@@ -689,12 +769,15 @@ mod tests {
             }
         }
         // The cases do what they are for: many documents of three clauses or
-        // more, and searches that skip matches (the 1,200 of a top 1, 5 or 20
-        // without an exact total all do).
+        // more, searches that skip matches, cases of more than 32 clauses,
+        // and clauses that match nothing or have no blocks.
         assert!(
-            shared_by_three > 5_000,
+            shared_by_three > 10_000,
             "{shared_by_three} documents of 3 clauses"
         );
         assert!(pruned > 1_000, "{pruned} pruned searches");
+        assert!(long >= 10, "{long} cases of more than 32 clauses");
+        assert!(empty >= 50, "{empty} clauses that match nothing");
+        assert!(unblocked >= 200, "{unblocked} clauses without blocks");
     }
 }
