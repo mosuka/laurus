@@ -114,7 +114,10 @@ A posting list of `N ≥ 8` postings carries a Lucene-90-style
 multi-level skip table immediately after the header (introduced in
 the v2 format for `skip_to` performance on seek-heavy workloads, and
 unchanged in v3). Since Issue #1854, `skip_to` no longer reads it (see
-below); the table stays part of the format.
+below); the table stays part of the format, and the writer still writes
+it. The decoder reads it only to check it against the doc ids (see
+below), then drops it: a decoded posting list keeps no table in memory,
+and the posting cache holds none (Issue #1858).
 Each level stores the "last doc id" of a fixed-stride window over
 `doc_ids`; level 0 has one entry per `SKIP_INTERVAL = 8` postings,
 level 1 covers `8²` postings, and so on until the top level
@@ -145,9 +148,9 @@ the engine's filter and a count with `min_score`.
 
 The table is co-located with the posting list rather than stored in a
 separate file, matching Lucene 9 / Tantivy. Older segments remain
-readable: v1 segments (without the on-disk skip table) have it rebuilt
-from `doc_ids` at load time, and v2 segments are read with their
-unconditional weights section intact. Which decoder applies is
+readable: v1 segments, which carry no skip table, are read without one,
+and v2 segments are read with their unconditional weights section
+intact. Which decoder applies is
 determined by the sibling `.dict` file's version — the only
 segment-level file carrying a magic and a version number — so the
 posting payload itself never has to be probed.

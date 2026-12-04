@@ -708,7 +708,7 @@ let config = LexicalIndexConfig::builder()
 ## Posting キャッシュ（Posting Cache）
 
 語の評価ではセグメントの `.post` ファイルから posting list を読み、デコードします
-（varint doc-id、削除フィルタ、skip table）。キャッシュがないと同じ語のクエリごとに read +
+（varint doc-id、削除フィルタ）。キャッシュがないと同じ語のクエリごとに read +
 デコードを繰り返し、クラウド/リモートストレージでは read が支配的になります。各セグメント
 リーダーはデコード済み・削除フィルタ後の posting list を小さくキャッシュし、スナップショット
 内の同一 `(field, term)` 参照を再利用します。

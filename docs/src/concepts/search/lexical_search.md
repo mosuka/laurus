@@ -737,7 +737,7 @@ let config = LexicalIndexConfig::builder()
 ## Posting Cache
 
 Evaluating a term reads its posting list from the segment's `.post` file and decodes it
-(varint doc-ids, deletion filtering, skip table). Without caching, every query for the same
+(varint doc-ids, deletion filtering). Without caching, every query for the same
 term repeats that read + decode — and on cloud/remote storage the read dominates. Each segment
 reader keeps a small cache of decoded, deletion-filtered posting lists, so a repeated
 `(field, term)` lookup within a snapshot reuses the decoded list. The per-term iterator
