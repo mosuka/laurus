@@ -1928,8 +1928,9 @@ mod tests {
     /// Issue #1874: `coerce_for_option` returns what `coerce_value` returns,
     /// value or error, for each lexical option, single- and multi-valued,
     /// and each kind of value; a value it returns borrowed is one that
-    /// `coerce_value` leaves as it is; and each option takes some value
-    /// borrowed.
+    /// `coerce_value` leaves as it is; every value `coerce_value` returns,
+    /// as `Engine` hands the writer, is returned borrowed; and each option
+    /// takes some value borrowed.
     #[test]
     fn coerce_for_option_returns_what_coerce_value_returns() {
         use crate::data::{GeoEcefPoint, GeoPoint};
@@ -2059,6 +2060,14 @@ mod tests {
                                     ));
                                 }
                                 borrowed.insert((kind, multi_valued));
+                            }
+                            // What `coerce_value` returns, as `Engine` hands
+                            // the writer, takes the fast path.
+                            if !matches!(
+                                coerce_for_option("f", &option, want),
+                                Ok(Cow::Borrowed(_))
+                            ) {
+                                wrong.push(format!("{case}: {want:?} is converted again"));
                             }
                         }
                         (Err(got), Err(want)) => {
