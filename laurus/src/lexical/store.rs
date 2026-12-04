@@ -1392,6 +1392,57 @@ impl LexicalStore {
         drop(writer_guard);
         deleted
     }
+
+    /// Register the field `name` under `option`, empty, after discarding
+    /// whatever data the segments hold under the name (Issue #1876): what
+    /// `Engine::update_field` does to a field changed from a vector option to
+    /// a lexical one.
+    ///
+    /// The cached writer is committed and dropped first, as in
+    /// [`Self::delete_field`]. The index then discards the name's data from
+    /// every segment, also when it has not registered the name, and
+    /// registers it (see [`LexicalIndex::recreate_field`]). On success the
+    /// field's analyzer is registered with the `PerFieldAnalyzer` when one
+    /// is given, and any other is unregistered, as in
+    /// [`Self::rebuild_field`]. The writer lock is held throughout.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if committing the cached writer fails, which keeps
+    /// the writer cached, as [`Self::commit`] does, or if the index fails to
+    /// discard the data, which publishes nothing and registers nothing.
+    pub(crate) fn recreate_field(
+        &self,
+        name: &str,
+        option: crate::lexical::core::field::FieldOption,
+        analyzer: Option<Arc<dyn Analyzer>>,
+    ) -> Result<()> {
+        let mut writer_guard = self.writer_cache.lock();
+        if let Some(writer) = writer_guard.as_mut() {
+            writer.commit()?;
+        }
+        *writer_guard = None;
+
+        let recreated = self.index.recreate_field(name, option);
+
+        if recreated.is_ok()
+            && let Ok(index_analyzer) = self.analyzer()
+            && let Some(pfa) = index_analyzer
+                .as_any()
+                .downcast_ref::<crate::analysis::analyzer::per_field::PerFieldAnalyzer>(
+            )
+        {
+            match analyzer {
+                Some(field_analyzer) => pfa.add_analyzer(name, field_analyzer),
+                None => pfa.remove_analyzer(name),
+            }
+        }
+
+        // As in `rebuild_field` (Issues #1207 and #1424).
+        self.drop_cached_searcher_and_delete_unused(&writer_guard);
+        drop(writer_guard);
+        recreated
+    }
 }
 
 /// A point where a test can act in the middle of a search on the same
@@ -3319,6 +3370,147 @@ mod tests {
             "{:?}",
             hits[0].document
         );
+    }
+
+    /// Issue #1876 — `recreate_field` discards the data the segments hold
+    /// under a name the store has not registered, such as data an earlier
+    /// version left there, and registers the name: the field starts empty
+    /// and takes new documents. The other fields keep theirs.
+    #[test]
+    fn recreate_field_discards_data_left_under_a_name_not_registered() {
+        use crate::lexical::core::field::{FieldOption, IntegerOption};
+        use crate::lexical::query::range::NumericRangeQuery;
+        use crate::lexical::search::searcher::DocValueLookup;
+
+        let integer = || FieldOption::Integer(IntegerOption::default());
+        let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let doc = |id: &str, n: i64| {
+            Document::builder()
+                .add_text("_id", id)
+                .add_text("title", "rust programming")
+                .add_field("n", DataValue::Int64(n))
+                .build()
+        };
+        {
+            let config = LexicalIndexConfig::builder()
+                .add_field("title", title_option())
+                .add_field("n", integer())
+                .build();
+            let store = LexicalStore::new(storage.clone(), config).unwrap();
+            store.upsert_document(1, doc("ida", 10)).unwrap();
+            store.commit().unwrap();
+            store.upsert_document(2, doc("idb", 20)).unwrap();
+            store.commit().unwrap();
+        }
+        // Opened without `n`, as after the field was changed to a vector
+        // field by an earlier version.
+        let config = LexicalIndexConfig::builder()
+            .add_field("title", title_option())
+            .build();
+        let store = LexicalStore::new(storage, config).unwrap();
+        let n_range = || -> Box<dyn Query> {
+            Box::new(NumericRangeQuery::i64_range("n", Some(0), Some(100)))
+        };
+
+        store.recreate_field("n", integer(), None).unwrap();
+
+        let mut kept = Vec::new();
+        let doc_values = store.doc_values_batch("n", &[1, 2]).unwrap();
+        if doc_values
+            .iter()
+            .any(|v| matches!(v, DocValueLookup::Value(_)))
+        {
+            kept.push(format!("doc values: {doc_values:?}"));
+        }
+        let in_range = store
+            .search(LexicalSearchRequest::new(n_range()))
+            .unwrap()
+            .hits
+            .len();
+        if in_range != 0 {
+            kept.push(format!("BKD points: {in_range} documents in range"));
+        }
+        let request =
+            LexicalSearchRequest::new(Box::new(TermQuery::new("title", "rust")) as Box<dyn Query>)
+                .load_documents(true);
+        let hits = store.search(request).unwrap().hits;
+        if hits.len() != 2 {
+            kept.push(format!("the title finds {} documents, not 2", hits.len()));
+        }
+        if hits
+            .iter()
+            .any(|hit| hit.document.as_ref().is_some_and(|doc| doc.has_field("n")))
+        {
+            kept.push("the stored value".to_string());
+        }
+        assert!(kept.is_empty(), "left after recreate_field: {kept:#?}");
+
+        store.upsert_document(3, doc("idc", 30)).unwrap();
+        store.commit().unwrap();
+        let found: Vec<u64> = store
+            .search(LexicalSearchRequest::new(n_range()))
+            .unwrap()
+            .hits
+            .iter()
+            .map(|hit| hit.doc_id)
+            .collect();
+        assert_eq!(found, vec![3]);
+    }
+
+    /// Issue #1876 — `recreate_field` registers the analyzer it is given for
+    /// the field, and unregisters the field's analyzer when given none, so
+    /// the documents written afterwards use the index's default analyzer. A
+    /// document written before each call is discarded. The terms are looked
+    /// up as written, so that the query's own analysis cannot hide which
+    /// analyzer indexed them.
+    #[test]
+    fn recreate_field_registers_or_removes_the_field_analyzer() {
+        use crate::analysis::analyzer::per_field::PerFieldAnalyzer;
+        use crate::analysis::analyzer::simple::SimpleAnalyzer;
+        use crate::analysis::analyzer::standard::StandardAnalyzer;
+        use crate::analysis::tokenizer::whitespace::WhitespaceTokenizer;
+        use crate::lexical::core::field::{FieldOption, TextOption};
+
+        let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let config = LexicalIndexConfig::builder()
+            .analyzer(Arc::new(PerFieldAnalyzer::new(Arc::new(
+                StandardAnalyzer::new().unwrap(),
+            ))))
+            .add_field("title", FieldOption::Text(TextOption::default()))
+            .build();
+        let store = LexicalStore::new(storage, config).unwrap();
+        let doc = |title: &str| Document::builder().add_text("title", title).build();
+        let term_hits = |term: &str| -> Vec<u64> {
+            let query = Box::new(TermQuery::new("title", term)) as Box<dyn Query>;
+            let results = store.search(LexicalSearchRequest::new(query)).unwrap();
+            results.hits.iter().map(|hit| hit.doc_id).collect()
+        };
+        store.upsert_document(1, doc("Rust Programming")).unwrap();
+        store.commit().unwrap();
+        assert_eq!(term_hits("rust"), vec![1]);
+
+        // The given analyzer keeps case; the default one lowercases.
+        let keeps_case: Arc<dyn Analyzer> =
+            Arc::new(SimpleAnalyzer::new(Arc::new(WhitespaceTokenizer::new())));
+        store
+            .recreate_field(
+                "title",
+                FieldOption::Text(TextOption::default()),
+                Some(keeps_case),
+            )
+            .unwrap();
+        store.upsert_document(2, doc("Quick Fox")).unwrap();
+        store.commit().unwrap();
+        assert_eq!(term_hits("Quick"), vec![2]);
+        assert_eq!(term_hits("rust"), Vec::<u64>::new());
+
+        store
+            .recreate_field("title", FieldOption::Text(TextOption::default()), None)
+            .unwrap();
+        store.upsert_document(3, doc("Lazy Dog")).unwrap();
+        store.commit().unwrap();
+        assert_eq!(term_hits("lazy"), vec![3]);
+        assert_eq!(term_hits("Quick"), Vec::<u64>::new());
     }
 
     /// Issue #1546 — a `delete_field` whose segment rewrite fails publishes

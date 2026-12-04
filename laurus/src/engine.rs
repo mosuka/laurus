@@ -2769,6 +2769,36 @@ impl Engine {
         Ok(Some(embedder))
     }
 
+    /// Build the per-field analyzer that a lexical field option names, if
+    /// any: a Text field's `analyzer`. `None` means the lexical index's
+    /// default analyzer, which [`LexicalStore::add_field`] uses when given
+    /// no analyzer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the analyzer cannot be resolved from the schema's
+    /// and the engine's analyzers.
+    fn field_analyzer(
+        &self,
+        field: &str,
+        option: &schema::FieldOption,
+    ) -> Result<Option<Arc<dyn Analyzer>>> {
+        let schema::FieldOption::Text(text_opt) = option else {
+            return Ok(None);
+        };
+        let Some(analyzer_spec) = &text_opt.analyzer else {
+            return Ok(None);
+        };
+        let schema = self.schema.read();
+        crate::analysis::analyzer::registry::create_analyzer_from_spec(
+            analyzer_spec,
+            &schema.analyzers,
+            &self.runtime_analyzers,
+        )
+        .map(Some)
+        .map_err(|e| analyzer_resolution_error(field, e))
+    }
+
     /// Dynamically add a new field to the engine at runtime.
     ///
     /// This method registers the field in both the engine schema and the
@@ -2877,21 +2907,7 @@ impl Engine {
 
         // 2. Register in the appropriate store.
         if option.is_lexical() {
-            // Resolve the per-field analyzer if configured.
-            let field_analyzer = if let schema::FieldOption::Text(ref text_opt) = option
-                && let Some(ref analyzer_spec) = text_opt.analyzer
-            {
-                let schema = self.schema.read();
-                let analyzer = crate::analysis::analyzer::registry::create_analyzer_from_spec(
-                    analyzer_spec,
-                    &schema.analyzers,
-                    &self.runtime_analyzers,
-                )
-                .map_err(|e| analyzer_resolution_error(name, e))?;
-                Some(analyzer)
-            } else {
-                None
-            };
+            let field_analyzer = self.field_analyzer(name, &option)?;
 
             let lexical_opt = option
                 .to_lexical()
@@ -3106,7 +3122,14 @@ impl Engine {
     ///   is no separate purge step: the rebuild above leaves the field
     ///   empty for a document that has no stored value to re-derive it
     ///   from, unless the new option indexes the field as the old one did
-    ///   (see below). Either way the field is recorded in
+    ///   (see below). A change between a **lexical and a vector** option
+    ///   moves the field to the other store, empty, and removes it from the
+    ///   store it leaves with its data, as [`Self::delete_field`] does: the
+    ///   lexical data is discarded from every segment, and the vector
+    ///   field's files are deleted. A field that becomes a vector field
+    ///   also leaves [`Schema::default_fields`](schema::Schema::default_fields),
+    ///   where a lexical query cannot match it (Issue #1876). Either way the
+    ///   field is recorded in
     ///   [`Schema::pending_reindex`](schema::Schema::pending_reindex) so
     ///   the loss stays discoverable via `GetSchema`, and this also
     ///   requires `opts.reindex == true` — this crate does not gate
@@ -3132,7 +3155,8 @@ impl Engine {
     /// [`Self::commit`] does, and a `Reindex` keeps every delete and update
     /// made since the last commit (Issue #1527). A `Destructive` change of a
     /// vector field first commits, so recovery never replays a record written
-    /// before the change into the recreated field (Issue #1535).
+    /// before the change into the recreated field (Issue #1535), and so does
+    /// a change between a lexical and a vector option (Issue #1876).
     ///
     /// Blocks concurrently with ingestion via an internal write lock (see
     /// [`Engine`]'s `schema_change_lock`), so a document is never coerced
@@ -3169,7 +3193,8 @@ impl Engine {
     /// - Making the WAL durable before the rebuild, or before a lexical
     ///   `MetadataOnly` change commits the store's writer, fails, as in
     ///   [`Self::flush_wal`], or for a `Destructive` change of a vector
-    ///   field, the commit before it.
+    ///   field or a change between a lexical and a vector option, the commit
+    ///   before it.
     /// - The underlying vector or lexical rebuild/recreate fails, or a store
     ///   refuses a `MetadataOnly` change (the schema then stays as it was).
     ///   A lexical rebuild fails with [`LaurusError::InvalidArgument`] on
@@ -3275,6 +3300,12 @@ impl Engine {
                         "updating field '{name}' requires rebuilding or discarding existing \
                          data (classified as {classification:?}); enable `reindex` to proceed"
                     )));
+                }
+
+                // Issue #1876: the field moves to the other store, and leaves
+                // nothing in the one it leaves.
+                if old_option.is_vector() != option.is_vector() {
+                    return self.change_field_kind(name, option, classification).await;
                 }
 
                 let mut purge = classification == schema::FieldChangeKind::Destructive;
@@ -3433,6 +3464,126 @@ impl Engine {
                 })
             }
         }
+    }
+
+    /// Apply a change of the field `name` between a lexical and a vector
+    /// option, which [`schema::classify_change`] classifies as `Destructive`
+    /// (Issue #1876), for [`Self::update_field`], whose locks the caller
+    /// holds.
+    ///
+    /// The field moves to the other store and starts empty there, and the
+    /// store it leaves keeps nothing of it, as [`Self::delete_field`] would
+    /// leave it. The steps:
+    ///
+    /// 1. Resolve the new option's embedder or analyzer.
+    /// 2. Commit, as [`Self::commit`] does, so the WAL holds no record with
+    ///    a value of the field of the old kind: recovery would replay it into
+    ///    the new field, and after a crash before the schema is saved, back
+    ///    into the field emptied under the old schema.
+    /// 3. Create the field, empty, in the new kind's store: a vector field is
+    ///    recreated as a `Destructive` vector change recreates one, and a
+    ///    lexical field is registered after the name's data is discarded
+    ///    from every lexical segment, also the data an earlier version left.
+    /// 4. Remove the field from the old kind's store: a lexical field with
+    ///    its data from every segment, as [`Self::delete_field`] does, and a
+    ///    vector field with its files.
+    /// 5. Update the schema: the new option, the field in
+    ///    [`Schema::pending_reindex`], and, for a field that becomes a vector
+    ///    field, the field out of [`Schema::default_fields`], as
+    ///    [`Self::delete_field`] does, since a bare term of a lexical query
+    ///    cannot match a vector field.
+    ///
+    /// The new side comes first, so a failure never leaves the schema's
+    /// field without a registration in its store. When removing a lexical
+    /// field fails, the vector field created for it is removed again and the
+    /// error returned: the schema and the lexical data stay as they were.
+    /// Removing a vector field does not fail after the commit of step 2.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if resolving the embedder or analyzer, the commit,
+    /// creating the field in the new store or removing it from the old one
+    /// fails, which leaves the schema unchanged, or if the schema-persist
+    /// hook fails, as in [`Self::update_field`].
+    async fn change_field_kind(
+        &self,
+        name: &str,
+        option: schema::FieldOption,
+        classification: schema::FieldChangeKind,
+    ) -> Result<UpdateFieldOutcome> {
+        // 1. Before anything changes.
+        let (field_embedder, field_analyzer) = if option.is_vector() {
+            (self.field_embedder(name, &option).await?, None)
+        } else {
+            (None, self.field_analyzer(name, &option)?)
+        };
+
+        // 2. Puts and deletes wait on the schema lock, so the commit leaves
+        // the WAL empty.
+        self.commit().await?;
+
+        log::warn!(
+            "update_field: field '{name}' changes between a lexical and a vector option; its \
+             existing data is discarded"
+        );
+
+        if let Some(vector_opt) = option.to_vector() {
+            // 3. The new vector field, empty.
+            let embedder_change = match field_embedder {
+                Some(embedder) => FieldEmbedderChange::Register(embedder),
+                None => FieldEmbedderChange::Keep,
+            };
+            self.vector
+                .rebuild_field(name, &vector_opt, embedder_change, true)
+                .await?;
+            self.clear_embedding_cache();
+
+            // 4. The lexical field and its data. As in `delete_field`
+            // (Issue #1499).
+            self.lexical.set_pending_wal_seq(self.applied.watermark())?;
+            if let Err(e) = self.lexical.delete_field(name) {
+                if let Err(undo) = self.vector.delete_field(name).await {
+                    log::warn!(
+                        "update_field: removing lexical field '{name}' failed, and so did \
+                         removing the vector field created for it: {undo}"
+                    );
+                }
+                self.clear_embedding_cache();
+                return Err(e);
+            }
+        } else {
+            let lexical_opt = option
+                .to_lexical()
+                .expect("is_vector() was false but to_lexical() returned None");
+
+            // 3. The new lexical field, empty. As in `add_field` (Issue
+            // #1499).
+            self.lexical.set_pending_wal_seq(self.applied.watermark())?;
+            self.lexical
+                .recreate_field(name, lexical_opt, field_analyzer)?;
+
+            // 4. The vector field and its files. This fails only when the
+            // store's cached writer fails to commit pending changes, and the
+            // commit above left it none, under the schema lock.
+            self.vector.discard_field(name).await?;
+            self.clear_embedding_cache();
+        }
+
+        // 5. The schema.
+        {
+            let mut schema = self.schema.write();
+            if option.is_vector() {
+                schema.default_fields.retain(|f| f != name);
+            }
+            schema.fields.insert(name.to_string(), option);
+            schema.pending_reindex.insert(name.to_string());
+        }
+        let updated = self.schema.read().clone();
+        self.persist_schema(&updated)?;
+        Ok(UpdateFieldOutcome {
+            classification,
+            schema: updated,
+        })
     }
 
     /// Resolve a [`LexicalSearchQuery`] into a concrete [`Query`] object.
@@ -5777,6 +5928,12 @@ impl EngineBuilder {
     /// deleted field's name there, so a `schema.toml` written then can hold
     /// one.
     ///
+    /// Drops from [`Schema::default_fields`] the names of vector fields, with
+    /// a warning: a lexical query cannot match them, and one there fails
+    /// every lexical query with a bare term. Before Issue #1876,
+    /// [`Engine::update_field`] left a field changed to a vector option
+    /// there.
+    ///
     /// # Errors
     ///
     /// Returns an error if storage initialization, index creation, WAL
@@ -5820,6 +5977,33 @@ impl EngineBuilder {
         self.schema
             .pending_reindex
             .retain(|name| self.schema.fields.contains_key(name));
+
+        // A bare term of a lexical query is searched in every default field,
+        // and a lexical query that names a vector field fails (Issue #1635),
+        // so a vector field there fails every such query. Before Issue #1876,
+        // `update_field` left a field changed to a vector option there. A
+        // name the schema does not have stays: a `Dynamic` put may add it.
+        let vector_defaults: Vec<String> = self
+            .schema
+            .default_fields
+            .iter()
+            .filter(|name| {
+                self.schema
+                    .fields
+                    .get(*name)
+                    .is_some_and(|option| option.is_vector())
+            })
+            .cloned()
+            .collect();
+        if !vector_defaults.is_empty() {
+            log::warn!(
+                "the schema names vector field(s) {vector_defaults:?} in default_fields, \
+                 where a lexical query cannot match them; they are dropped from it"
+            );
+            self.schema
+                .default_fields
+                .retain(|name| !vector_defaults.contains(name));
+        }
 
         let (lexical_config, vector_config) = Engine::split_schema(
             &self.schema,

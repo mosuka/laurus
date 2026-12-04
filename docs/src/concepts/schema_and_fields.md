@@ -852,6 +852,23 @@ The requested change is classified into one of three kinds, reported as
   the field as before, such as turning `doc_values` on, keeps the field's
   terms and points all the same (see below).
 
+A change between a lexical and a vector type, such as `Text` to `Flat`, is
+`Destructive` too, and the field starts empty as its new type
+([#1876](https://github.com/mosuka/laurus/issues/1876)). Nothing of its old
+type is kept, as when the field is deleted:
+
+- The lexical side is rewritten in every segment, which takes time in
+  proportion to the index. A field that leaves it loses its data there, and
+  one that joins it starts without any data an earlier version left under
+  its name.
+- A vector field's files are deleted.
+- A field that becomes a vector field leaves `default_fields`, since a
+  lexical query cannot match it. An index opened with a vector field in
+  `default_fields`, as a schema saved after such a change by an earlier
+  version can have, drops it from the list with a warning.
+
+The change first commits, as `Engine::commit()` does.
+
 `Reindex` and `Destructive` changes are rejected unless you explicitly
 pass `UpdateFieldOptions { reindex: true, .. }` — an opt-in gate against
 accidentally triggering an expensive rebuild or a data-losing change.

@@ -333,6 +333,34 @@ pub trait LexicalIndex: Send + Sync + std::fmt::Debug {
         ))
     }
 
+    /// Discard `name`'s data from the index, then register `name` under
+    /// `option`, starting empty (Issue #1876): what `Engine::update_field`
+    /// does to a field changed from a vector option to a lexical one.
+    ///
+    /// Unlike [`Self::rebuild_field`], nothing is re-derived from the stored
+    /// values: the data is discarded as [`Self::delete_field`] discards it,
+    /// also when `name` is not registered, so that data an earlier version
+    /// left under the name does not come back. The caller commits any writer
+    /// it holds first, since the data is discarded from the segments on
+    /// storage.
+    ///
+    /// # Errors
+    ///
+    /// The default implementation always errors, as [`Self::rebuild_field`]
+    /// does. Implementations also error if discarding the data fails, which
+    /// must leave the index as it was. Once the data without the field is
+    /// published, implementations register `name` and return `Ok`, as
+    /// [`Self::delete_field`] does.
+    fn recreate_field(
+        &self,
+        _name: &str,
+        _option: crate::lexical::core::field::FieldOption,
+    ) -> Result<()> {
+        Err(crate::error::LaurusError::InvalidOperation(
+            "This index implementation does not support recreating fields dynamically".to_string(),
+        ))
+    }
+
     /// Replace an existing field's option, without touching its data, for a
     /// `laurus::engine::schema::FieldChangeKind::MetadataOnly` change (Issue
     /// #1494): `stored`, or `indexed`, `doc_values` or `term_vectors` going
