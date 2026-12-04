@@ -1195,12 +1195,21 @@ impl LexicalStore {
     /// manifest's rename fails: the rebuilt postings are published, so the
     /// failure is logged at `warn`, and the replaced segments' files are
     /// kept until the next open (Issue #1542).
+    ///
+    /// # Returns
+    ///
+    /// The number of live documents whose data of the field was discarded
+    /// for want of a stored value, the documents the writer buffered
+    /// included (Issue #1872). A document without a stored value, such as
+    /// one written while the field was not stored, keeps the field's terms,
+    /// points and norms when `option` indexes the field as the old option
+    /// did, and is counted otherwise. See [`LexicalIndex::rebuild_field`].
     pub fn rebuild_field(
         &self,
         name: &str,
         option: crate::lexical::core::field::FieldOption,
         analyzer: Option<Arc<dyn Analyzer>>,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         // Flush pending writes BEFORE the rebuild (mirrors `optimize()`):
         // the rebuild reads segments straight from storage, so anything
         // still buffered in the cached writer must be durable first, or
@@ -1241,6 +1250,36 @@ impl LexicalStore {
         self.drop_cached_searcher_and_delete_unused(&writer_guard);
         drop(writer_guard);
         rebuilt
+    }
+
+    /// Whether [`Self::rebuild_field`] to `option` would discard a live
+    /// document's data of the field for want of a stored value, read
+    /// without rebuilding (Issue #1872): what a dry run of the change
+    /// reports.
+    ///
+    /// Reads the published segments, skipping the documents the cached
+    /// writer deleted or replaced since its last commit. The documents it
+    /// buffers need no check: it was created with the field's current
+    /// option, so they have a stored value whenever a rebuild that indexes
+    /// the field needs one. The writer lock is held throughout, in the
+    /// order [`Self::rebuild_field`] takes it, so no commit runs meanwhile.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading the segments fails.
+    pub(crate) fn rebuild_would_discard(
+        &self,
+        name: &str,
+        option: &crate::lexical::core::field::FieldOption,
+    ) -> Result<bool> {
+        let writer_guard = self.writer_cache.lock();
+        let pending_deleted = |doc_id| {
+            writer_guard
+                .as_ref()
+                .is_some_and(|writer| writer.is_updated_deleted(doc_id))
+        };
+        self.index
+            .rebuild_would_discard(name, option, &pending_deleted)
     }
 
     /// Apply a `MetadataOnly` change of the field `name` to the open store,
@@ -2238,7 +2277,7 @@ mod tests {
             ("rebuild_field", |store| {
                 store
                     .rebuild_field("body", FieldOption::Text(TextOption::default()), None)
-                    .unwrap()
+                    .unwrap();
             }),
             ("delete_field", |store| store.delete_field("body").unwrap()),
         ];

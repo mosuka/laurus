@@ -236,13 +236,23 @@ pub trait LexicalIndex: Send + Sync + std::fmt::Debug {
     /// segments before atomically publishing them, mirroring how a normal
     /// segment merge already works).
     ///
-    /// The field is re-derived from each document's stored value only: a
-    /// field whose value was never stored on disk has no original
-    /// text/points to rebuild from, and is left empty. Callers gate this
-    /// via `laurus::engine::schema::classify_change`, which classifies
-    /// such a change `Destructive` instead (Issue #1685); the engine still
-    /// calls this for it, which discards the field's data, and records the
-    /// field in the schema's `pending_reindex`.
+    /// The field is re-derived from each document's stored value. A
+    /// document without one, such as a document written while the field was
+    /// not stored, has nothing to re-derive it from (Issue #1872):
+    ///
+    /// - when `option` indexes the field as its old option did (the same
+    ///   type and analysis, so that only `doc_values`, `highlight_offsets`
+    ///   or `stored` differ, or `indexed` is turned on), the document keeps
+    ///   the field's existing terms, points and norms, as a document put
+    ///   under `option` without storing the field would have them;
+    /// - otherwise its data of the field is discarded, and counted in the
+    ///   number returned.
+    ///
+    /// A change whose rebuild discards data is `Destructive`:
+    /// `laurus::engine::schema::classify_change` says so for a field that is
+    /// not stored (Issue #1685), and `Engine::update_field` also for a
+    /// count above zero. The engine records such a field in the schema's
+    /// `pending_reindex`.
     ///
     /// Each document's stored value of the field is converted to `option`
     /// before the field is rebuilt from it (Issue #1683), as a put to a
@@ -261,6 +271,13 @@ pub trait LexicalIndex: Send + Sync + std::fmt::Debug {
     ///   `indexed: false`, or has no analyzer (non-text field types). The
     ///   inverted index uses it only when `option` is indexed, as its writer
     ///   indexes a field only then (Issue #1868).
+    ///
+    /// # Returns
+    ///
+    /// The number of live documents whose data of the field was discarded
+    /// for want of a stored value. A rebuild to an option that does not
+    /// index the field drops every document's terms and points by design,
+    /// and counts none.
     ///
     /// # Errors
     ///
@@ -283,7 +300,34 @@ pub trait LexicalIndex: Send + Sync + std::fmt::Debug {
         _name: &str,
         _option: crate::lexical::core::field::FieldOption,
         _analyzer: Option<Arc<dyn Analyzer>>,
-    ) -> Result<()> {
+    ) -> Result<u64> {
+        Err(crate::error::LaurusError::InvalidOperation(
+            "This index implementation does not support rebuilding fields dynamically".to_string(),
+        ))
+    }
+
+    /// Whether [`Self::rebuild_field`] to `option` would discard the data of
+    /// a live document for want of a stored value, read without rebuilding
+    /// (Issue #1872): what a dry run of the change reports.
+    ///
+    /// `pending_deleted` says which documents are deleted or replaced since
+    /// the last commit, which the published segments do not show yet. A
+    /// document written since then needs no check: it was written under the
+    /// field's current option, so it has a stored value whenever a rebuild
+    /// that indexes the field would need one.
+    ///
+    /// # Errors
+    ///
+    /// The default implementation always errors, as [`Self::rebuild_field`]
+    /// does, so that a dry run on an index that cannot rebuild does not
+    /// report a lossless rebuild. Implementations also error if reading the
+    /// index fails.
+    fn rebuild_would_discard(
+        &self,
+        _name: &str,
+        _option: &crate::lexical::core::field::FieldOption,
+        _pending_deleted: &dyn Fn(u64) -> bool,
+    ) -> Result<bool> {
         Err(crate::error::LaurusError::InvalidOperation(
             "This index implementation does not support rebuilding fields dynamically".to_string(),
         ))

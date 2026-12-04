@@ -723,6 +723,13 @@ impl MergeEngine {
     /// one-element array is unwrapped first and an empty array leaves no
     /// value.
     ///
+    /// `keep_unstored` says whether a document without a stored value of
+    /// `target_field` keeps the field's existing terms, points and norms
+    /// length (Issue #1872): set it when `target_option` indexes them as the
+    /// old option did. Returned besides the results is the number of such
+    /// documents whose data of the field was discarded instead, which is
+    /// what makes the change lose data.
+    ///
     /// # Errors
     ///
     /// Returns the first error encountered and aborts the writer that hit
@@ -747,8 +754,9 @@ impl MergeEngine {
         target_term_vectors: bool,
         target_doc_values: bool,
         target_position_increment_gap: u32,
+        keep_unstored: bool,
         new_segment_ids: &[String],
-    ) -> Result<Vec<MergeResult>> {
+    ) -> Result<(Vec<MergeResult>, u64)> {
         let option = crate::engine::schema::FieldOption::from_lexical(target_option.clone());
         self.rewrite_field_across_segments(
             segments,
@@ -759,6 +767,7 @@ impl MergeEngine {
             highlight_offsets_for(Some(target_option)),
             target_position_increment_gap,
             TargetValue::CoerceTo(&option),
+            keep_unstored,
             new_segment_ids,
         )
     }
@@ -797,14 +806,19 @@ impl MergeEngine {
             false,
             0,
             TargetValue::Discard,
+            false,
             new_segment_ids,
         )
+        .map(|(results, _)| results)
     }
 
     /// The body of [`Self::rebuild_field_across_segments`] and
     /// [`Self::discard_field_across_segments`]. `target_value` says what
-    /// becomes of `target_field`'s stored value (see
-    /// [`Self::reconstruct_segment_with_field_override`]).
+    /// becomes of `target_field`'s stored value, and `keep_unstored` what
+    /// becomes of a document's data without one (see
+    /// [`Self::reconstruct_segment_with_field_override`]). Also returns the
+    /// number of documents whose data of `target_field` was discarded for
+    /// want of a stored value.
     #[allow(clippy::too_many_arguments)]
     fn rewrite_field_across_segments(
         &self,
@@ -816,8 +830,9 @@ impl MergeEngine {
         target_highlight_offsets: bool,
         target_position_increment_gap: u32,
         target_value: TargetValue<'_>,
+        keep_unstored: bool,
         new_segment_ids: &[String],
-    ) -> Result<Vec<MergeResult>> {
+    ) -> Result<(Vec<MergeResult>, u64)> {
         assert_eq!(
             segments.len(),
             new_segment_ids.len(),
@@ -839,11 +854,12 @@ impl MergeEngine {
         let mut doc_values_by_field: HashMap<String, bool> = self.config.field_doc_values.clone();
         doc_values_by_field.insert(target_field.to_string(), target_doc_values);
         let mut results = Vec::with_capacity(segments.len());
+        let mut discarded = 0u64;
 
         for (segment, new_segment_id) in segments.iter().zip(new_segment_ids) {
             let reader = self.open_source_segment(&segment.segment_info)?;
             let deleted = self.load_deleted_docs(&segment.segment_info)?;
-            let reconstructed = self.reconstruct_segment_with_field_override(
+            let (reconstructed, segment_discarded) = self.reconstruct_segment_with_field_override(
                 &reader,
                 &deleted,
                 &mut positions_by_field,
@@ -853,7 +869,9 @@ impl MergeEngine {
                 target_highlight_offsets,
                 target_position_increment_gap,
                 target_value,
+                keep_unstored,
             )?;
+            discarded += segment_discarded;
 
             let doc_count = reconstructed.len() as u64;
             let min_doc_id = reconstructed.iter().map(|(id, _)| *id).min().unwrap_or(0);
@@ -917,7 +935,39 @@ impl MergeEngine {
             });
         }
 
-        Ok(results)
+        Ok((results, discarded))
+    }
+
+    /// Whether a rebuild of `field` that keeps nothing of a document
+    /// without a stored value would discard the data of any live document
+    /// of `segments` (Issue #1872): the read-only check behind a dry run of
+    /// such a rebuild, and behind refusing one called without `reindex`.
+    ///
+    /// Applies the rebuild's test ([`documents_without_stored_value`]) to
+    /// each segment, and stops at the first document it finds. A document
+    /// deleted in a segment's deletion bitmap is left out by the segment
+    /// reader itself, as [`SegmentReader::open`] reads the bitmap;
+    /// `pending_deleted` adds a writer's deletes and updates since its last
+    /// commit, which no bitmap holds yet. The segments are not checked for
+    /// integrity, which reads every part: the rebuild does that.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a segment's norms, stored documents or deletion
+    /// bitmap cannot be read.
+    pub(crate) fn any_document_without_stored_value(
+        &self,
+        segments: &[SegmentInfo],
+        field: &str,
+        pending_deleted: &dyn Fn(u64) -> bool,
+    ) -> Result<bool> {
+        for info in segments {
+            let reader = SegmentReader::open(info.clone(), self.storage.clone())?;
+            if !documents_without_stored_value(&reader, field, pending_deleted, true)?.is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Whether any two of `segments`' doc_id ranges overlap, from
@@ -1109,27 +1159,7 @@ impl MergeEngine {
                             .or_default()
                             .entry(field.to_string())
                             .or_default();
-                        if positions.is_empty() {
-                            // Frequency-only segment: one analyzed term carries
-                            // the whole frequency.
-                            terms.push(AnalyzedTerm {
-                                term: term.to_string(),
-                                position: 0,
-                                frequency: freq as u32,
-                                offset: (0, 0),
-                            });
-                        } else {
-                            // One analyzed term per stored position so the
-                            // rebuilt posting list reproduces the positions.
-                            for pos in positions {
-                                terms.push(AnalyzedTerm {
-                                    term: term.to_string(),
-                                    position: pos as u32,
-                                    frequency: freq as u32,
-                                    offset: (0, 0),
-                                });
-                            }
-                        }
+                        push_replayed_terms(terms, term, positions, freq);
                     }
                 }
                 cursor.advance()?;
@@ -1263,13 +1293,26 @@ impl MergeEngine {
     /// same as [`InvertedIndexWriter::analyze_document`]'s `should_index`
     /// gate for a fresh document.
     ///
-    /// A live document whose stored fields lack `target_field` entirely is
-    /// left with no terms/points for it, exactly as if the field were
-    /// absent from the original document — this function does not
-    /// validate that `target_field` is actually `stored: true` in the
-    /// schema; callers (`InvertedIndex::rebuild_field`, gated by
-    /// `Engine::update_field`'s `classify_change` call) are responsible
-    /// for that.
+    /// A live document whose stored fields lack `target_field` has nothing
+    /// to re-derive the field from. When it has the field's data (a norms
+    /// length; see [`documents_without_stored_value`]), as a document
+    /// written while the field was not stored does, and `analyzer` is
+    /// `Some` (Issue #1872):
+    ///
+    /// - with `keep_unstored`, its existing terms, points and norms length
+    ///   are kept, as a document put under the new option with
+    ///   `stored: false` would have them. The caller sets it when the new
+    ///   option indexes the field as the old one did
+    ///   ([`FieldOption::keeps_index_data_under`](crate::lexical::core::field::FieldOption::keeps_index_data_under)).
+    ///   A document whose kept postings have no positions, for a field
+    ///   whose positions the rebuild stores, is discarded instead: the
+    ///   writer would give it made-up positions;
+    /// - otherwise its data is discarded, and the document is counted in
+    ///   the number this returns besides the documents.
+    ///
+    /// A document without the field, or without its data, is left without
+    /// it. With `analyzer` `None` the new option indexes nothing, so nothing
+    /// is kept or counted (Issue #1868).
     ///
     /// `target_value` says what becomes of `target_field`'s stored value
     /// before anything reads it:
@@ -1305,10 +1348,31 @@ impl MergeEngine {
         target_highlight_offsets: bool,
         target_position_increment_gap: u32,
         target_value: TargetValue<'_>,
-    ) -> Result<Vec<(u64, AnalyzedDocument)>> {
+        keep_unstored: bool,
+    ) -> Result<(Vec<(u64, AnalyzedDocument)>, u64)> {
+        // The live documents with `target_field`'s data and no stored value
+        // to re-derive it from (Issue #1872), read from the segment's stored
+        // documents as written, before any value is converted below: an
+        // empty array that a single-valued option turns into no value is a
+        // stored value, rebuilt with nothing kept. With `analyzer` `None`
+        // the new option indexes nothing, so there is nothing to keep or
+        // count. A deleted document may be in the set (the reader leaves
+        // out only those of the segment's own bitmap); Pass 2 skips it.
+        let unstored = match analyzer {
+            Some(_) => documents_without_stored_value(reader, target_field, &|_| false, false)?,
+            None => RoaringTreemap::new(),
+        };
+        // `target_field`'s existing terms and points are read only to keep
+        // those of such documents, and not at all when there are none.
+        let keep = keep_unstored && !unstored.is_empty();
+        let mut kept_terms: AHashMap<u64, Vec<AnalyzedTerm>> = AHashMap::new();
+        let mut kept_without_positions: AHashSet<u64> = AHashSet::new();
+        let mut kept_points: AHashMap<u64, Vec<Vec<f64>>> = AHashMap::new();
+
         // Pass 1: bucket postings into per-doc analyzed terms, EXCEPT
         // `target_field` — its old postings were built under the previous
-        // analyzer/indexed setting and are stale under the new one.
+        // analyzer/indexed setting and are stale under the new one — unless
+        // they are kept, apart from the others.
         let mut field_terms: AHashMap<u64, AHashMap<String, Vec<AnalyzedTerm>>> = AHashMap::new();
         if let Some(dict) = reader.term_dictionary()? {
             // As in `replay_segment_into_writer`, a cursor and each term's
@@ -1316,7 +1380,8 @@ impl MergeEngine {
             let mut cursor = dict.seek("")?;
             while let Some(term_key) = cursor.key() {
                 let (field, term) = split_term_key(&reader.segment_info().segment_id, term_key)?;
-                if field != target_field
+                let is_target = field == target_field;
+                if (keep || !is_target)
                     && let Some(mut iter) =
                         reader.postings_with_term_info(field, term, cursor.term_info()?)?
                 {
@@ -1326,6 +1391,20 @@ impl MergeEngine {
                         let doc_id = iter.doc_id();
                         let positions = iter.positions()?;
                         let freq = iter.term_freq();
+                        if is_target {
+                            if unstored.contains(doc_id) {
+                                if positions.is_empty() {
+                                    kept_without_positions.insert(doc_id);
+                                }
+                                push_replayed_terms(
+                                    kept_terms.entry(doc_id).or_default(),
+                                    term,
+                                    positions,
+                                    freq,
+                                );
+                            }
+                            continue;
+                        }
                         positions_by_field
                             .entry(field.to_string())
                             .or_insert_with(|| !positions.is_empty());
@@ -1334,23 +1413,7 @@ impl MergeEngine {
                             .or_default()
                             .entry(field.to_string())
                             .or_default();
-                        if positions.is_empty() {
-                            terms.push(AnalyzedTerm {
-                                term: term.to_string(),
-                                position: 0,
-                                frequency: freq as u32,
-                                offset: (0, 0),
-                            });
-                        } else {
-                            for pos in positions {
-                                terms.push(AnalyzedTerm {
-                                    term: term.to_string(),
-                                    position: pos as u32,
-                                    frequency: freq as u32,
-                                    offset: (0, 0),
-                                });
-                            }
-                        }
+                        push_replayed_terms(terms, term, positions, freq);
                     }
                 }
                 cursor.advance()?;
@@ -1359,11 +1422,13 @@ impl MergeEngine {
 
         // BKD points, EXCEPT `target_field` for the same reason (a numeric
         // field switching `indexed: false -> true`, or being re-derived
-        // for consistency, needs fresh points from its stored value).
+        // for consistency, needs fresh points from its stored value) --
+        // unless they are kept, as its postings are.
         let mut points: AHashMap<u64, AHashMap<String, Vec<Vec<f64>>>> = AHashMap::new();
         for field in reader.bkd_field_names()? {
             let field = field.as_str();
-            if field == target_field {
+            let is_target = field == target_field;
+            if is_target && !keep {
                 continue;
             }
             if let Some(tree) = reader.get_bkd_tree(field)? {
@@ -1371,6 +1436,12 @@ impl MergeEngine {
                 tree.intersect(&mut visitor)?;
                 for (doc_id, point) in visitor.entries {
                     if deleted.contains(doc_id) {
+                        continue;
+                    }
+                    if is_target {
+                        if unstored.contains(doc_id) {
+                            kept_points.entry(doc_id).or_default().push(point);
+                        }
                         continue;
                     }
                     points
@@ -1395,6 +1466,7 @@ impl MergeEngine {
         // from one indexed fresh under the new option.
         let highlight = reader.highlight_offsets()?;
         let mut out = Vec::new();
+        let mut discarded = 0u64;
         for doc_id in reader.doc_ids()? {
             if deleted.contains(doc_id) {
                 continue;
@@ -1468,6 +1540,30 @@ impl MergeEngine {
             // `target_field`'s terms/points are already absent (Pass 1/1.5
             // skipped it above), so there is nothing further to do here.
 
+            // A document without a stored value keeps its terms, points and
+            // length, or is counted as discarded (Issue #1872). Postings
+            // without positions are not kept for a field whose positions the
+            // rebuild stores: the writer would give them position 0.
+            let mut kept_length = None;
+            if unstored.contains(doc_id) {
+                let lacks_positions = positions_by_field
+                    .get(target_field)
+                    .copied()
+                    .unwrap_or(false)
+                    && kept_without_positions.contains(&doc_id);
+                if keep && !lacks_positions {
+                    if let Some(terms) = kept_terms.remove(&doc_id) {
+                        analyzed.field_terms.insert(target_field.to_string(), terms);
+                    }
+                    if let Some(pts) = kept_points.remove(&doc_id) {
+                        analyzed.point_values.insert(target_field.to_string(), pts);
+                    }
+                    kept_length = reader.field_length(doc_id, target_field)?;
+                } else {
+                    discarded += 1;
+                }
+            }
+
             let mut indexed_fields: AHashSet<String> =
                 analyzed.field_terms.keys().cloned().collect();
             indexed_fields.extend(recorded_length_fields.iter().cloned());
@@ -1485,6 +1581,8 @@ impl MergeEngine {
                             .get(target_field)
                             .map_or(0, |t| field_length_from_terms(t));
                         analyzed.field_lengths.insert(field_name, len);
+                    } else if let Some(len) = kept_length {
+                        analyzed.field_lengths.insert(field_name, len);
                     }
                 } else if let Some(len) = reader.field_length(doc_id, &field_name)? {
                     analyzed.field_lengths.insert(field_name, len);
@@ -1494,7 +1592,7 @@ impl MergeEngine {
             out.push((doc_id, analyzed));
         }
 
-        Ok(out)
+        Ok((out, discarded))
     }
 
     /// Copy `doc_id`'s `.hlo` records from a source segment's `highlight`
@@ -1670,6 +1768,74 @@ fn split_term_key<'a>(segment_id: &str, term_key: &'a str) -> Result<(&'a str, &
              segment is corrupted"
         ))
     })
+}
+
+/// Append the analyzed terms that make a writer write a source posting of
+/// `term` again: one per stored position, so the rebuilt posting list
+/// reproduces the positions, or one carrying the whole frequency for a
+/// frequency-only posting.
+fn push_replayed_terms(terms: &mut Vec<AnalyzedTerm>, term: &str, positions: Vec<u64>, freq: u64) {
+    if positions.is_empty() {
+        terms.push(AnalyzedTerm {
+            term: term.to_string(),
+            position: 0,
+            frequency: freq as u32,
+            offset: (0, 0),
+        });
+    } else {
+        for pos in positions {
+            terms.push(AnalyzedTerm {
+                term: term.to_string(),
+                position: pos as u32,
+                frequency: freq as u32,
+                offset: (0, 0),
+            });
+        }
+    }
+}
+
+/// The documents of `reader` whose `field` data a field rebuild must keep
+/// or discard, as it cannot re-derive it (Issue #1872): those with a norms
+/// length for the field, so the field was indexed for them, and no stored
+/// value of it.
+///
+/// The writer records a length for every field it gives terms (numeric,
+/// Boolean and geo values give one too), and a merge copies the lengths, so
+/// a length marks the documents with the field's terms or points. A segment
+/// without the field's norms reads no stored document.
+///
+/// A document the segment holds deleted is left out by the reader itself:
+/// [`SegmentReader::field_length`] answers `None` for it. `skip` leaves out
+/// more, such as a writer's deletes since its last commit. With
+/// `first_only`, it stops at the first document found.
+///
+/// Shared by the rebuild and by
+/// [`MergeEngine::any_document_without_stored_value`], so that a dry run
+/// and the rebuild it reports on decide alike.
+fn documents_without_stored_value(
+    reader: &SegmentReader,
+    field: &str,
+    skip: &dyn Fn(u64) -> bool,
+    first_only: bool,
+) -> Result<RoaringTreemap> {
+    let mut found = RoaringTreemap::new();
+    if !reader.norms_field_names()?.iter().any(|name| name == field) {
+        return Ok(found);
+    }
+    for doc_id in reader.doc_ids()? {
+        if skip(doc_id) {
+            continue;
+        }
+        if reader.has_stored_field(doc_id, field)? == Some(false)
+            && reader.field_length(doc_id, field)?.is_some()
+        {
+            found.insert(doc_id);
+            if first_only {
+                break;
+            }
+        }
+    }
+    Ok(found)
 }
 
 #[cfg(test)]
@@ -2665,7 +2831,7 @@ mod tests {
             StandardAnalyzer::new().unwrap(),
         )));
         let engine = MergeEngine::new(MergeConfig::default(), storage.clone());
-        let results = engine
+        let (results, _) = engine
             .rebuild_field_across_segments(
                 &[ManagedSegmentInfo::new(si0)],
                 "body",
@@ -2674,6 +2840,7 @@ mod tests {
                 false,
                 false,
                 crate::lexical::core::field::DEFAULT_POSITION_INCREMENT_GAP,
+                false,
                 &["segment_rebuilt".to_string()],
             )
             .unwrap();
@@ -2692,6 +2859,147 @@ mod tests {
             None,
             "a document that never had target_field must not gain a \
              phantom Some(0) from being in the segment's recorded-length set"
+        );
+    }
+
+    /// Issue #1872: a field rebuild keeps or discards the data of exactly
+    /// the live documents with a norms length of the field and no stored
+    /// value of it, and the read-only check finds exactly those.
+    ///
+    /// One segment holds a document of each kind: with a stored value; a
+    /// term and a length but no stored value; a deleted copy of the
+    /// latter; without the field; with an empty array stored, which the
+    /// single-valued option turns into no value; and with a length of zero
+    /// (a value that analyzed to no token) but no stored value.
+    #[test]
+    fn a_field_rebuild_keeps_or_counts_the_documents_without_a_stored_value() {
+        use crate::analysis::analyzer::standard::StandardAnalyzer;
+        use crate::data::DataValue;
+        use crate::lexical::core::analyzed::{AnalyzedDocument, AnalyzedTerm};
+        use crate::lexical::core::field::{FieldOption, TextOption};
+
+        let storage: Arc<dyn Storage> =
+            Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let mut fields = std::collections::HashMap::new();
+        fields.insert("v".to_string(), FieldOption::Text(TextOption::default()));
+        fields.insert(
+            "other".to_string(),
+            FieldOption::Text(TextOption::default()),
+        );
+        let mut writer = InvertedIndexWriter::new(
+            storage.clone(),
+            InvertedIndexWriterConfig {
+                fields,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut add = |terms: bool, length: Option<u32>, stored: Option<DataValue>| {
+            let mut doc = AnalyzedDocument::new();
+            if terms {
+                doc.field_terms.insert(
+                    "v".to_string(),
+                    vec![AnalyzedTerm::new("alpha".to_string(), 0, 1, (0, 5))],
+                );
+            }
+            if let Some(length) = length {
+                doc.field_lengths.insert("v".to_string(), length);
+            }
+            if let Some(value) = stored {
+                doc.stored_fields.insert("v".to_string(), value);
+            }
+            doc.stored_fields
+                .insert("other".to_string(), DataValue::Text("x".into()));
+            writer.add_analyzed_document(doc).unwrap()
+        };
+        let stored = add(true, Some(1), Some(DataValue::Text("alpha".into())));
+        let unstored = add(true, Some(1), None);
+        let deleted = add(true, Some(1), None);
+        let absent = add(false, None, None);
+        let empty_array = add(true, Some(1), Some(DataValue::TextArray(Vec::new())));
+        let zero_length = add(false, Some(0), None);
+        writer.commit().unwrap();
+        drop(writer);
+
+        let ids = [stored, unstored, deleted, absent, empty_array, zero_length];
+        let info = segment_info(
+            "segment_000000",
+            ids.len() as u64,
+            *ids.iter().min().unwrap(),
+            *ids.iter().max().unwrap(),
+            0,
+        );
+        let reader = SegmentReader::open(info.clone(), storage.clone()).unwrap();
+        let mut deletions = RoaringTreemap::new();
+        deletions.insert(deleted);
+        let analyzer: Arc<dyn Analyzer> = Arc::new(StandardAnalyzer::new().unwrap());
+        let option = crate::engine::schema::FieldOption::Text(TextOption::default());
+        let engine = MergeEngine::new(MergeConfig::default(), storage.clone());
+        let rebuild = |keep_unstored: bool| {
+            let mut positions = HashMap::from([("v".to_string(), true)]);
+            engine
+                .reconstruct_segment_with_field_override(
+                    &reader,
+                    &deletions,
+                    &mut positions,
+                    &mut HashMap::new(),
+                    "v",
+                    Some(&analyzer),
+                    false,
+                    crate::lexical::core::field::DEFAULT_POSITION_INCREMENT_GAP,
+                    TargetValue::CoerceTo(&option),
+                    keep_unstored,
+                )
+                .unwrap()
+        };
+
+        let (_, discarded) = rebuild(false);
+        assert_eq!(discarded, 2, "the unstored and the zero-length documents");
+
+        let (docs, discarded) = rebuild(true);
+        assert_eq!(discarded, 0);
+        let doc = |id: u64| &docs.iter().find(|(doc_id, _)| *doc_id == id).unwrap().1;
+        let terms = |id: u64| {
+            doc(id)
+                .field_terms
+                .get("v")
+                .map(|terms| terms.iter().map(|t| t.term.clone()).collect::<Vec<_>>())
+        };
+        assert!(
+            docs.iter().all(|(id, _)| *id != deleted),
+            "deleted is left out"
+        );
+        assert_eq!(
+            terms(stored),
+            Some(vec!["alpha".to_string()]),
+            "re-analyzed once"
+        );
+        assert_eq!(terms(unstored), Some(vec!["alpha".to_string()]), "kept");
+        assert_eq!(doc(unstored).field_lengths.get("v"), Some(&1), "kept");
+        assert_eq!(doc(zero_length).field_lengths.get("v"), Some(&0), "kept");
+        assert_eq!(terms(empty_array), None, "rebuilt from no value");
+        assert_eq!(terms(absent), None);
+        assert_eq!(doc(absent).field_lengths.get("v"), None);
+
+        // The check reads the deletions from storage, which has none: the
+        // deleted copy is found unless the pending deletions say otherwise.
+        let found_with = |pending: &[u64]| {
+            engine
+                .any_document_without_stored_value(std::slice::from_ref(&info), "v", &|id| {
+                    pending.contains(&id)
+                })
+                .unwrap()
+        };
+        assert!(found_with(&[]));
+        assert!(found_with(&[unstored, zero_length]), "the deleted copy");
+        assert!(!found_with(&[unstored, deleted, zero_length]));
+        assert!(
+            !engine
+                .any_document_without_stored_value(std::slice::from_ref(&info), "other", &|_| {
+                    false
+                })
+                .unwrap(),
+            "every document has a stored value of other"
         );
     }
 
@@ -3119,6 +3427,7 @@ mod tests {
                     false,
                     0,
                     TargetValue::Discard,
+                    false,
                 )
                 .map(|_| ()),
         );
@@ -3173,7 +3482,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(take_block_scans(), 0, "the replay looks no term up");
-        let rebuilt = engine
+        let (rebuilt, _) = engine
             .reconstruct_segment_with_field_override(
                 &reader,
                 &RoaringTreemap::new(),
@@ -3184,6 +3493,7 @@ mod tests {
                 false,
                 0,
                 TargetValue::Discard,
+                false,
             )
             .unwrap();
         assert_eq!(take_block_scans(), 0, "the reconstruction looks no term up");

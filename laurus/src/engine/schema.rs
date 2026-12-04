@@ -467,7 +467,8 @@ pub enum FieldChangeKind {
     MetadataOnly,
     /// Existing on-disk data must be rebuilt, but the values needed to do
     /// so are still available (the document store's stored fields, or —
-    /// for vector fields — the raw vectors already on disk).
+    /// for vector fields — the raw vectors already on disk), or the data a
+    /// document without them already has is kept as it is (Issue #1872).
     Reindex,
     /// The change cannot be applied from existing on-disk data at all.
     /// Applying it discards the field's existing data (e.g. a dimension
@@ -482,6 +483,12 @@ pub enum FieldChangeKind {
 /// touches storage and never fails, so it can be used both to decide how to
 /// apply a change and, with `dry_run`, to report the impact of a
 /// not-yet-applied one.
+///
+/// It reads the two options only, as if every document had the stored value
+/// `old.stored` says. A document written while the field was not stored
+/// has none even after `stored` is turned on, so `update_field` reports a
+/// lexical [`FieldChangeKind::Reindex`] whose rebuild would discard such a
+/// document's data as [`FieldChangeKind::Destructive`] (Issue #1872).
 ///
 /// # Cross-type changes
 ///
