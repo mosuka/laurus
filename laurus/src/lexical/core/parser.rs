@@ -295,6 +295,17 @@ impl DocumentParser {
                 continue;
             };
 
+            // Converted to the field's type as the writer converts it
+            // (Issue #1874), so a parsed document is indexed and stored as
+            // one passed to `add_document`.
+            let converted = match self.fields.get(field_name) {
+                Some(opt) => {
+                    crate::engine::type_coercion::coerce_for_option(field_name, opt, field)?
+                }
+                None => std::borrow::Cow::Borrowed(field),
+            };
+            let field = converted.as_ref();
+
             // Bytes, Vector and Null have no term representation.
             let indexable = !matches!(
                 field,
@@ -322,7 +333,7 @@ impl DocumentParser {
             }
 
             if should_store {
-                stored_fields.insert(field_name.clone(), field.clone());
+                stored_fields.insert(field_name.clone(), converted.into_owned());
             }
         }
 
@@ -519,6 +530,33 @@ mod tests {
             Some(FieldValue::Int64(2024)) => {}
             other => panic!("expected the stored value to survive, got {other:?}"),
         }
+    }
+
+    /// Issue #1874: a field the parser's schema has takes its value converted
+    /// to the field's type, as the writer converts it. The text of a number
+    /// in an Integer field gives the field's point and is stored as the
+    /// number; a text the type cannot take is refused, naming the field.
+    #[test]
+    fn a_declared_field_takes_its_value_converted_to_its_type() {
+        let mut fields = HashMap::new();
+        fields.insert(
+            "year".to_string(),
+            FieldOption::Integer(IntegerOption::default()),
+        );
+        let parser =
+            DocumentParser::new(Arc::new(StandardAnalyzer::new().unwrap())).with_fields(fields);
+
+        let doc = Document::builder().add_text("year", "2024").build();
+        let analyzed = parser.parse(doc).unwrap();
+        assert_eq!(analyzed.point_values.get("year"), Some(&vec![vec![2024.0]]));
+        assert_eq!(
+            analyzed.stored_fields.get("year"),
+            Some(&FieldValue::Int64(2024))
+        );
+
+        let doc = Document::builder().add_text("year", "abc").build();
+        let err = parser.parse(doc).unwrap_err();
+        assert!(err.to_string().contains("'year'"), "{err}");
     }
 
     #[test]

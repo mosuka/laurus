@@ -707,6 +707,12 @@ Coercion errors interact with the policy:
 - `Ignore`: the offending field is dropped; the rest of the document is
   indexed.
 
+A `LexicalStore` used without the `Engine` applies the same rules to the
+fields its schema declares, and returns the error for a value they reject
+([#1874](https://github.com/mosuka/laurus/issues/1874)). It ignores a field
+its schema does not declare, other than a reserved one such as `_id`. A
+`LexicalStore` without a schema indexes every field by its value's own type.
+
 > **⚠️ Warning: silent information loss is possible.**
 >
 > Several coercions throw away information without reporting an error:

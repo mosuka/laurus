@@ -1080,8 +1080,8 @@ impl InvertedIndexWriter {
     pub fn add_document(&mut self, doc: Document) -> Result<u64> {
         self.check_closed()?;
 
-        // Schema-less mode: no validation needed
-        // Analyze the document
+        // Analyze the document, converting the values of the fields the
+        // schema has to their types (Issue #1874)
         let analyzed_doc = self.analyze_document(doc)?;
 
         // Add the analyzed document and return the assigned ID
@@ -1424,9 +1424,18 @@ impl InvertedIndexWriter {
     /// copied into the result as [`Self::upsert_document`] always did, so
     /// borrowing the fields costs no extra allocation.
     ///
+    /// A field the schema has is indexed and stored with its value converted
+    /// to the field's type, by the rules `Engine` converts with (Issue
+    /// #1874). A value `Engine` converted is used as it is. A field the
+    /// schema does not have is skipped, unless the schema is empty or the
+    /// field is reserved (its name starts with `_`); such a field is
+    /// analyzed by its value's own type.
+    ///
     /// # Errors
     ///
-    /// Returns an error if the analyzer fails on a field's value.
+    /// Returns an error if a value of a field the schema has cannot be
+    /// converted to the field's type, naming the field, or if the analyzer
+    /// fails on a field's value.
     pub fn analyze_fields<'a>(
         &self,
         fields: impl IntoIterator<Item = (&'a str, &'a DataValue)>,
@@ -1463,6 +1472,17 @@ impl InvertedIndexWriter {
                 None => (true, true), // Internal or schema-less default
             };
 
+            // A field the schema has takes the value converted to its type,
+            // by the rules `Engine` converts with, or refuses it (Issue
+            // #1874). Without this, a value would be indexed by its own type:
+            // the text of a number in an Integer field gave terms and no BKD
+            // point. A value `Engine` converted is borrowed as it is.
+            let converted = match option {
+                Some(opt) => crate::engine::type_coercion::coerce_for_option(field_name, opt, val)?,
+                None => std::borrow::Cow::Borrowed(val),
+            };
+            let val = converted.as_ref();
+
             // Index the field if enabled
             if should_index {
                 let (terms, points, record) = analyze_field_value_for(
@@ -1483,9 +1503,10 @@ impl InvertedIndexWriter {
                 }
             }
 
-            // Store the field if enabled
+            // Store the field if enabled: a converted value is moved, a
+            // borrowed one copied.
             if should_store {
-                stored_fields.insert(field_name.to_string(), val.clone());
+                stored_fields.insert(field_name.to_string(), converted.into_owned());
             }
         }
 
