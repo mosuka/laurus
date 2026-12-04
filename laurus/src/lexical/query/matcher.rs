@@ -2,6 +2,7 @@
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
+use std::collections::binary_heap::PeekMut;
 use std::fmt::Debug;
 
 use crate::error::Result;
@@ -252,15 +253,26 @@ impl Matcher for PostingMatcher {
     }
 }
 
-/// A helper struct for tracking matchers in the disjunction heap.
+/// A sub-matcher in the disjunction heap, with the document it is on
+/// (Issue #592), as Lucene's `DisiWrapper` carries its iterator's.
 #[derive(Debug)]
 struct MatcherEntry {
+    /// The document `matcher` is on, read again each time it moves.
+    doc: u64,
     matcher: Box<dyn Matcher>,
+}
+
+impl MatcherEntry {
+    /// An entry for `matcher`, with the document it is on now.
+    fn new(matcher: Box<dyn Matcher>) -> Self {
+        let doc = matcher.doc_id();
+        MatcherEntry { doc, matcher }
+    }
 }
 
 impl PartialEq for MatcherEntry {
     fn eq(&self, other: &Self) -> bool {
-        self.matcher.doc_id() == other.matcher.doc_id()
+        self.doc == other.doc
     }
 }
 
@@ -275,11 +287,18 @@ impl PartialOrd for MatcherEntry {
 impl Ord for MatcherEntry {
     fn cmp(&self, other: &Self) -> Ordering {
         // Min-heap: lower doc IDs come first
-        other.matcher.doc_id().cmp(&self.matcher.doc_id())
+        other.doc.cmp(&self.doc)
     }
 }
 
 /// A matcher that implements disjunction (OR) of multiple matchers.
+///
+/// Each heap entry carries its sub-matcher's current document, so the heap
+/// compares numbers instead of asking the sub-matchers (Issue #592). Only the
+/// heap's top moves: the sub-matchers on the current document, on `next`, and
+/// those before the target, on `skip_to`. Each one is moved and its document
+/// read again in place, then sifted down once, as Lucene's
+/// `DisjunctionDISIApproximation` does with `updateTop`.
 #[derive(Debug)]
 pub struct DisjunctionMatcher {
     /// Min-heap of active matchers, ordered by current doc_id.
@@ -290,8 +309,6 @@ pub struct DisjunctionMatcher {
     exhausted: bool,
     /// Total cost estimate.
     cost: u64,
-    /// Reusable buffer for matchers to reinsert during advance operations.
-    reinsert_buffer: Vec<MatcherEntry>,
 }
 
 impl DisjunctionMatcher {
@@ -304,14 +321,11 @@ impl DisjunctionMatcher {
         for matcher in matchers.drain(..) {
             if !matcher.is_exhausted() {
                 cost += matcher.cost();
-                heap.push(MatcherEntry { matcher });
+                heap.push(MatcherEntry::new(matcher));
             }
         }
 
-        let current_doc = heap
-            .peek()
-            .map(|entry| entry.matcher.doc_id())
-            .unwrap_or(u64::MAX);
+        let current_doc = heap.peek().map_or(u64::MAX, |entry| entry.doc);
         let exhausted = heap.is_empty();
 
         DisjunctionMatcher {
@@ -319,7 +333,6 @@ impl DisjunctionMatcher {
             current_doc,
             exhausted,
             cost,
-            reinsert_buffer: Vec::new(),
         }
     }
 
@@ -330,46 +343,40 @@ impl DisjunctionMatcher {
             current_doc: u64::MAX,
             exhausted: true,
             cost: 0,
-            reinsert_buffer: Vec::new(),
         }
     }
 
-    /// Advance to the next document, skipping duplicates.
-    fn advance_to_next_doc(&mut self) -> Result<()> {
-        if self.exhausted {
-            return Ok(());
-        }
-
-        let current_doc = self.current_doc;
-
-        // Reuse buffer to avoid allocation on every call.
-        self.reinsert_buffer.clear();
-
-        // Advance all matchers that are at the current document
-        while let Some(entry) = self.heap.peek() {
-            if entry.matcher.doc_id() == current_doc {
-                let mut entry = self.heap.pop().unwrap();
-                if entry.matcher.next()? && !entry.matcher.is_exhausted() {
-                    self.reinsert_buffer.push(entry);
-                }
-            } else {
+    /// Move the heap's top with `step` while `must_move` holds for its
+    /// document: each moved sub-matcher's document is read again in place and
+    /// the entry sifted down once (Lucene's `updateTop`), and one that ran
+    /// out leaves the heap. Then take the current document from the new top.
+    fn move_top(
+        &mut self,
+        must_move: impl Fn(u64) -> bool,
+        mut step: impl FnMut(&mut dyn Matcher) -> Result<bool>,
+    ) -> Result<()> {
+        while let Some(mut top) = self.heap.peek_mut() {
+            if !must_move(top.doc) {
                 break;
+            }
+            if step(top.matcher.as_mut())? && !top.matcher.is_exhausted() {
+                top.doc = top.matcher.doc_id();
+                // A sub-matcher moves forward, past the condition: one that
+                // did not would be moved again forever.
+                debug_assert!(!must_move(top.doc), "a sub-matcher did not move");
+                // Dropping `top` at the end of the iteration sifts it down.
+            } else {
+                PeekMut::pop(top);
             }
         }
 
-        // Reinsert advanced matchers
-        while let Some(entry) = self.reinsert_buffer.pop() {
-            self.heap.push(entry);
-        }
-
-        // Update current document
         if let Some(entry) = self.heap.peek() {
-            self.current_doc = entry.matcher.doc_id();
+            self.current_doc = entry.doc;
+            self.exhausted = false;
         } else {
             self.current_doc = u64::MAX;
             self.exhausted = true;
         }
-
         Ok(())
     }
 }
@@ -384,7 +391,9 @@ impl Matcher for DisjunctionMatcher {
             return Ok(false);
         }
 
-        self.advance_to_next_doc()?;
+        // Move every sub-matcher on the current document.
+        let current_doc = self.current_doc;
+        self.move_top(|doc| doc == current_doc, |matcher| matcher.next())?;
         Ok(!self.exhausted)
     }
 
@@ -393,30 +402,12 @@ impl Matcher for DisjunctionMatcher {
             return Ok(!self.exhausted);
         }
 
-        // Reuse buffer to avoid allocation on every call.
-        self.reinsert_buffer.clear();
-
-        // Skip all matchers to target or beyond
-        while let Some(mut entry) = self.heap.pop() {
-            if entry.matcher.skip_to(target)? && !entry.matcher.is_exhausted() {
-                self.reinsert_buffer.push(entry);
-            }
-        }
-
-        // Reinsert matchers that successfully skipped
-        while let Some(entry) = self.reinsert_buffer.pop() {
-            self.heap.push(entry);
-        }
-
-        // Update current document
-        if let Some(entry) = self.heap.peek() {
-            self.current_doc = entry.matcher.doc_id();
-            self.exhausted = false;
-        } else {
-            self.current_doc = u64::MAX;
-            self.exhausted = true;
-        }
-
+        // Move the sub-matchers before the target. Those on or past it stay,
+        // as a `skip_to` moves forward to the first document at or after the
+        // target and so would not move them. `AllMatcher`, whose `skip_to`
+        // moves back, matches every document, so it is always on the current
+        // document, before the target, and moves here too.
+        self.move_top(|doc| doc < target, |matcher| matcher.skip_to(target))?;
         Ok(!self.exhausted)
     }
 
@@ -427,7 +418,7 @@ impl Matcher for DisjunctionMatcher {
     fn term_freq(&self) -> u64 {
         let mut total_freq = 0;
         for entry in self.heap.iter() {
-            if entry.matcher.doc_id() == self.current_doc {
+            if entry.doc == self.current_doc {
                 total_freq += entry.matcher.term_freq();
             }
         }
@@ -1246,6 +1237,312 @@ mod tests {
         // Should have no matches
         assert_eq!(conjunction.doc_id(), u64::MAX);
         assert!(conjunction.is_exhausted());
+    }
+
+    /// A heap entry of [`DisjunctionAsItWas`]: only the sub-matcher, so
+    /// every comparison asks both sides for their documents.
+    #[derive(Debug)]
+    struct EntryAsItWas {
+        matcher: Box<dyn Matcher>,
+    }
+
+    impl PartialEq for EntryAsItWas {
+        fn eq(&self, other: &Self) -> bool {
+            self.matcher.doc_id() == other.matcher.doc_id()
+        }
+    }
+
+    impl Eq for EntryAsItWas {}
+
+    impl PartialOrd for EntryAsItWas {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    impl Ord for EntryAsItWas {
+        fn cmp(&self, other: &Self) -> Ordering {
+            other.matcher.doc_id().cmp(&self.matcher.doc_id())
+        }
+    }
+
+    /// The [`DisjunctionMatcher`] as it was before Issue #592: it asks the
+    /// sub-matchers for their documents at every comparison, pops and pushes
+    /// each one it moves, and moves every one on a `skip_to`. The matcher
+    /// must return what this one returns.
+    #[derive(Debug)]
+    struct DisjunctionAsItWas {
+        heap: BinaryHeap<EntryAsItWas>,
+        current_doc: u64,
+        exhausted: bool,
+    }
+
+    impl DisjunctionAsItWas {
+        fn new(matchers: Vec<Box<dyn Matcher>>) -> Self {
+            let mut heap = BinaryHeap::new();
+            for matcher in matchers {
+                if !matcher.is_exhausted() {
+                    heap.push(EntryAsItWas { matcher });
+                }
+            }
+            let current_doc = heap
+                .peek()
+                .map(|entry| entry.matcher.doc_id())
+                .unwrap_or(u64::MAX);
+            let exhausted = heap.is_empty();
+            DisjunctionAsItWas {
+                heap,
+                current_doc,
+                exhausted,
+            }
+        }
+
+        fn settle(&mut self) {
+            if let Some(entry) = self.heap.peek() {
+                self.current_doc = entry.matcher.doc_id();
+            } else {
+                self.current_doc = u64::MAX;
+                self.exhausted = true;
+            }
+        }
+    }
+
+    impl Matcher for DisjunctionAsItWas {
+        fn doc_id(&self) -> u64 {
+            self.current_doc
+        }
+
+        fn next(&mut self) -> Result<bool> {
+            if self.exhausted {
+                return Ok(false);
+            }
+            let current_doc = self.current_doc;
+            let mut reinsert = Vec::new();
+            while let Some(entry) = self.heap.peek() {
+                if entry.matcher.doc_id() == current_doc {
+                    let mut entry = self.heap.pop().unwrap();
+                    if entry.matcher.next()? && !entry.matcher.is_exhausted() {
+                        reinsert.push(entry);
+                    }
+                } else {
+                    break;
+                }
+            }
+            while let Some(entry) = reinsert.pop() {
+                self.heap.push(entry);
+            }
+            self.settle();
+            Ok(!self.exhausted)
+        }
+
+        fn skip_to(&mut self, target: u64) -> Result<bool> {
+            if self.exhausted || target <= self.current_doc {
+                return Ok(!self.exhausted);
+            }
+            let mut reinsert = Vec::new();
+            while let Some(mut entry) = self.heap.pop() {
+                if entry.matcher.skip_to(target)? && !entry.matcher.is_exhausted() {
+                    reinsert.push(entry);
+                }
+            }
+            while let Some(entry) = reinsert.pop() {
+                self.heap.push(entry);
+            }
+            self.settle();
+            Ok(!self.exhausted)
+        }
+
+        fn cost(&self) -> u64 {
+            0
+        }
+
+        fn term_freq(&self) -> u64 {
+            let mut total_freq = 0;
+            for entry in self.heap.iter() {
+                if entry.matcher.doc_id() == self.current_doc {
+                    total_freq += entry.matcher.term_freq();
+                }
+            }
+            total_freq
+        }
+
+        fn is_exhausted(&self) -> bool {
+            self.exhausted
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// A sub-matcher of a case: postings `(doc, frequency)`, or a nested
+    /// disjunction of postings.
+    enum CaseClause {
+        Leaf(Vec<(u64, u32)>),
+        Nested(Vec<Vec<(u64, u32)>>),
+    }
+
+    fn postings_matcher(postings: &[(u64, u32)]) -> Box<dyn Matcher> {
+        use crate::lexical::index::inverted::core::posting::Posting;
+        use crate::lexical::index::inverted::reader::InvertedIndexPostingIterator;
+        Box::new(PostingMatcher::new(Box::new(
+            InvertedIndexPostingIterator::new(
+                postings
+                    .iter()
+                    .map(|&(doc_id, freq)| Posting::with_frequency(doc_id, freq))
+                    .collect(),
+            ),
+        )))
+    }
+
+    /// splitmix64, for cases that are the same on every run.
+    struct Seeded(u64);
+
+    impl Seeded {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+
+        /// The postings of one sub-matcher over documents `0..200`: some of
+        /// the documents every sub-matcher of the case may share, and some
+        /// of its own, each with a frequency of 1 to 4. One in eight is
+        /// empty.
+        fn postings(&mut self, shared: &[u64]) -> Vec<(u64, u32)> {
+            if self.below(8) == 0 {
+                return Vec::new();
+            }
+            let density = 1 + self.below(6);
+            let docs: Vec<u64> = (0..200)
+                .filter(|d| {
+                    (shared.binary_search(d).is_ok() && self.below(3) != 0)
+                        || self.below(20) < density
+                })
+                .collect();
+            docs.into_iter()
+                .map(|d| (d, 1 + self.below(4) as u32))
+                .collect()
+        }
+
+        /// 1 to 8 sub-matchers, one in ten of them a nested disjunction of
+        /// 2 or 3.
+        fn case(&mut self) -> Vec<CaseClause> {
+            let shared: Vec<u64> = (0..200).filter(|_| self.below(5) == 0).collect();
+            (0..1 + self.below(8))
+                .map(|_| {
+                    if self.below(10) == 0 {
+                        CaseClause::Nested(
+                            (0..2 + self.below(2))
+                                .map(|_| self.postings(&shared))
+                                .collect(),
+                        )
+                    } else {
+                        CaseClause::Leaf(self.postings(&shared))
+                    }
+                })
+                .collect()
+        }
+    }
+
+    /// Issue #592: after every `next` and `skip_to`, the matcher returns what
+    /// the matcher as it was returns, and is on the same document with the
+    /// same term frequency. The cases mix empty sub-matchers, documents
+    /// several sub-matchers share, nested disjunctions, and targets at or
+    /// before the current document, a little or far ahead, and past the end.
+    #[test]
+    fn a_disjunction_returns_what_the_disjunction_as_it_was_returns() {
+        let mut seeded = Seeded(592);
+        let (mut shared_steps, mut behind, mut nested, mut empty) = (0, 0, 0, 0);
+        for n in 0..300 {
+            let case = seeded.case();
+            for clause in &case {
+                match clause {
+                    CaseClause::Leaf(p) => empty += usize::from(p.is_empty()),
+                    CaseClause::Nested(_) => nested += 1,
+                }
+            }
+            let build = |old: bool| -> Box<dyn Matcher> {
+                let subs = case
+                    .iter()
+                    .map(|clause| match clause {
+                        CaseClause::Leaf(p) => postings_matcher(p),
+                        CaseClause::Nested(lists) => {
+                            let inner = lists.iter().map(|p| postings_matcher(p)).collect();
+                            if old {
+                                Box::new(DisjunctionAsItWas::new(inner)) as Box<dyn Matcher>
+                            } else {
+                                Box::new(DisjunctionMatcher::new(inner))
+                            }
+                        }
+                    })
+                    .collect();
+                if old {
+                    Box::new(DisjunctionAsItWas::new(subs))
+                } else {
+                    Box::new(DisjunctionMatcher::new(subs))
+                }
+            };
+            let (mut expected, mut actual) = (build(true), build(false));
+            let state = |m: &dyn Matcher| (m.doc_id(), m.term_freq(), m.is_exhausted());
+            assert_eq!(
+                state(actual.as_ref()),
+                state(expected.as_ref()),
+                "case {n}, start"
+            );
+            for step in 0..80 {
+                let doc = expected.doc_id();
+                let (op, got, want) = if seeded.below(3) != 0 {
+                    (
+                        "next".to_string(),
+                        actual.next().unwrap(),
+                        expected.next().unwrap(),
+                    )
+                } else {
+                    let target = match seeded.below(5) {
+                        0 => doc.saturating_sub(seeded.below(4)),
+                        1 => doc.saturating_add(1 + seeded.below(4)),
+                        2 => doc.saturating_add(10 + seeded.below(60)),
+                        3 => 1_000,
+                        _ => doc.saturating_add(seeded.below(3)),
+                    };
+                    behind += usize::from(target <= doc && doc != u64::MAX);
+                    (
+                        format!("skip_to({target})"),
+                        actual.skip_to(target).unwrap(),
+                        expected.skip_to(target).unwrap(),
+                    )
+                };
+                let at = format!("case {n}, step {step}, {op}");
+                assert_eq!(got, want, "return value of {at}");
+                assert_eq!(
+                    state(actual.as_ref()),
+                    state(expected.as_ref()),
+                    "state after {at}"
+                );
+                shared_steps += usize::from(expected.term_freq() > 4);
+            }
+        }
+        // The cases do what they are for: steps on documents several
+        // sub-matchers share (a frequency above 4, the most one has), targets
+        // at or before the current document, nested disjunctions, and empty
+        // sub-matchers.
+        assert!(
+            shared_steps > 1_000,
+            "{shared_steps} steps on a shared document"
+        );
+        assert!(
+            behind > 300,
+            "{behind} targets at or before the current document"
+        );
+        assert!(nested > 100, "{nested} nested disjunctions");
+        assert!(empty > 100, "{empty} empty sub-matchers");
     }
 }
 
