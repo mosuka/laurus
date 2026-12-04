@@ -37,6 +37,8 @@
 //! does not follow the policy: a value that cannot be coerced fails the
 //! rebuild, and nothing changes.
 
+use std::borrow::Cow;
+
 use base64::Engine as _;
 
 use crate::data::DataValue;
@@ -120,6 +122,77 @@ pub(crate) fn coerce_stored_value(
         }
     };
     coerce_value(field_name, option, value).map(Some)
+}
+
+/// [`coerce_value`] for the lexical writer and `DocumentParser`, which hold
+/// a field's lexical option and a borrowed value (Issue #1874), so that a
+/// `LexicalStore` with a schema indexes a document as [`Engine`](crate::Engine)
+/// does.
+///
+/// A value already of `option`'s type is returned borrowed: the option's
+/// single type, or its array type when it is multi-valued, with finite
+/// floats and coordinates. Every value `Engine` converted is one, so a
+/// document that went through `Engine` is not copied again. Any other value
+/// is converted from a copy.
+///
+/// # Errors
+///
+/// Returns what [`coerce_value`] returns for a value that cannot be
+/// coerced.
+pub(crate) fn coerce_for_option<'a>(
+    field_name: &str,
+    option: &crate::lexical::core::field::FieldOption,
+    value: &'a DataValue,
+) -> Result<Cow<'a, DataValue>> {
+    if fits_option(option, value) {
+        return Ok(Cow::Borrowed(value));
+    }
+    let option = FieldOption::from_lexical(option.clone());
+    coerce_value(field_name, &option, value.clone()).map(Cow::Owned)
+}
+
+/// Whether [`coerce_value`] returns `value` unchanged for the lexical
+/// `option`: the option's own type, as an array when it is multi-valued,
+/// with finite numbers. The test of [`coerce_for_option`] checks this
+/// against [`coerce_value`] for every option.
+fn fits_option(option: &crate::lexical::core::field::FieldOption, value: &DataValue) -> bool {
+    use crate::lexical::core::field::FieldOption as Lexical;
+    let typed = match (option, value) {
+        (Lexical::Text(o), DataValue::Text(_)) => !o.multi_valued,
+        (Lexical::Text(o), DataValue::TextArray(_)) => o.multi_valued,
+        (Lexical::Integer(o), DataValue::Int64(_)) => !o.multi_valued,
+        (Lexical::Integer(o), DataValue::Int64Array(_)) => o.multi_valued,
+        (Lexical::Float(o), DataValue::Float64(_)) => !o.multi_valued,
+        (Lexical::Float(o), DataValue::Float64Array(_)) => o.multi_valued,
+        (Lexical::Boolean(o), DataValue::Bool(_)) => !o.multi_valued,
+        (Lexical::Boolean(o), DataValue::BoolArray(_)) => o.multi_valued,
+        (Lexical::DateTime(o), DataValue::DateTime(_)) => !o.multi_valued,
+        (Lexical::DateTime(o), DataValue::DateTimeArray(_)) => o.multi_valued,
+        (Lexical::Geo(o), DataValue::Geo(_)) => !o.multi_valued,
+        (Lexical::Geo(o), DataValue::GeoArray(_)) => o.multi_valued,
+        (Lexical::Geo3d(o), DataValue::GeoEcef(_)) => !o.multi_valued,
+        (Lexical::Geo3d(o), DataValue::GeoEcefArray(_)) => o.multi_valued,
+        (Lexical::Bytes(o), DataValue::Bytes(..)) => !o.multi_valued,
+        (Lexical::Bytes(o), DataValue::BytesArray(_)) => o.multi_valued,
+        _ => false,
+    };
+    typed && is_finite(value)
+}
+
+/// Whether every float and coordinate of `value` is finite, as
+/// [`check_finite`] requires, without building its error.
+fn is_finite(value: &DataValue) -> bool {
+    match value {
+        DataValue::Float64(f) => f.is_finite(),
+        DataValue::Float64Array(arr) => arr.iter().all(|f| f.is_finite()),
+        DataValue::Geo(p) => p.lat.is_finite() && p.lon.is_finite(),
+        DataValue::GeoArray(arr) => arr.iter().all(|p| p.lat.is_finite() && p.lon.is_finite()),
+        DataValue::GeoEcef(p) => p.x.is_finite() && p.y.is_finite() && p.z.is_finite(),
+        DataValue::GeoEcefArray(arr) => arr
+            .iter()
+            .all(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite()),
+        _ => true,
+    }
 }
 
 /// Whether a lexical `option` accepts an array of values per document. A
@@ -1849,6 +1922,160 @@ mod tests {
         assert_eq!(
             coerce_stored_value("f", &multi_integer(), DataValue::Int64Array(vec![7])).unwrap(),
             Some(DataValue::Int64Array(vec![7]))
+        );
+    }
+
+    /// Issue #1874: `coerce_for_option` returns what `coerce_value` returns,
+    /// value or error, for each lexical option, single- and multi-valued,
+    /// and each kind of value; a value it returns borrowed is one that
+    /// `coerce_value` leaves as it is; and each option takes some value
+    /// borrowed.
+    #[test]
+    fn coerce_for_option_returns_what_coerce_value_returns() {
+        use crate::data::{GeoEcefPoint, GeoPoint};
+        use crate::lexical::core::field::{BytesOption, DateTimeOption, FieldOption as Lexical};
+
+        let options = |multi_valued: bool| -> Vec<Lexical> {
+            vec![
+                Lexical::Text(TextOption {
+                    multi_valued,
+                    ..Default::default()
+                }),
+                Lexical::Integer(IntegerOption {
+                    multi_valued,
+                    ..Default::default()
+                }),
+                Lexical::Float(FloatOption {
+                    multi_valued,
+                    ..Default::default()
+                }),
+                Lexical::Boolean(BooleanOption {
+                    multi_valued,
+                    ..Default::default()
+                }),
+                Lexical::DateTime(DateTimeOption {
+                    multi_valued,
+                    ..Default::default()
+                }),
+                Lexical::Geo(GeoOption {
+                    multi_valued,
+                    ..Default::default()
+                }),
+                Lexical::Geo3d(Geo3dOption {
+                    multi_valued,
+                    ..Default::default()
+                }),
+                Lexical::Bytes(BytesOption {
+                    multi_valued,
+                    ..Default::default()
+                }),
+            ]
+        };
+        let now = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let geo = GeoPoint {
+            lat: 35.0,
+            lon: 139.0,
+        };
+        let ecef = GeoEcefPoint {
+            x: 1.0,
+            y: 2.0,
+            z: 3.0,
+        };
+        let values = vec![
+            DataValue::Null,
+            DataValue::Bool(true),
+            DataValue::Int64(42),
+            DataValue::Float64(4.5),
+            DataValue::Float64(f64::NAN),
+            DataValue::Float64(f64::INFINITY),
+            DataValue::Text("42".into()),
+            DataValue::Text("4.5".into()),
+            DataValue::Text("true".into()),
+            DataValue::Text("abc".into()),
+            DataValue::Text(now.to_rfc3339()),
+            DataValue::Bytes(vec![1, 2], None),
+            DataValue::Vector(vec![0.5]),
+            DataValue::DateTime(now),
+            DataValue::Geo(geo),
+            DataValue::Geo(GeoPoint {
+                lat: f64::NAN,
+                lon: 0.0,
+            }),
+            DataValue::GeoEcef(ecef),
+            DataValue::GeoEcef(GeoEcefPoint {
+                x: 1.0,
+                y: f64::NAN,
+                z: 3.0,
+            }),
+            DataValue::Int64Array(vec![1, 2]),
+            DataValue::Int64Array(vec![]),
+            DataValue::Float64Array(vec![1.5]),
+            DataValue::Float64Array(vec![1.5, f64::NAN]),
+            DataValue::Float64Array(vec![1.5, f64::INFINITY]),
+            DataValue::GeoArray(vec![geo]),
+            DataValue::GeoArray(vec![
+                geo,
+                GeoPoint {
+                    lat: 0.0,
+                    lon: f64::NAN,
+                },
+            ]),
+            DataValue::GeoEcefArray(vec![ecef]),
+            DataValue::GeoEcefArray(vec![
+                ecef,
+                GeoEcefPoint {
+                    x: f64::INFINITY,
+                    y: 0.0,
+                    z: 0.0,
+                },
+            ]),
+            DataValue::DateTimeArray(vec![now]),
+            DataValue::BoolArray(vec![true]),
+            DataValue::TextArray(vec!["42".into()]),
+            DataValue::BytesArray(vec![(vec![1], None)]),
+        ];
+
+        let mut borrowed = std::collections::BTreeSet::new();
+        let mut wrong = Vec::new();
+        for multi_valued in [false, true] {
+            for (kind, option) in options(multi_valued).into_iter().enumerate() {
+                for value in &values {
+                    let got = coerce_for_option("f", &option, value);
+                    let want = coerce_value(
+                        "f",
+                        &FieldOption::from_lexical(option.clone()),
+                        value.clone(),
+                    );
+                    let case = format!("{option:?} with {value:?}");
+                    match (&got, &want) {
+                        (Ok(got), Ok(want)) => {
+                            if got.as_ref() != want {
+                                wrong.push(format!("{case}: {got:?}, not {want:?}"));
+                            }
+                            if matches!(got, Cow::Borrowed(_)) {
+                                if want != value {
+                                    wrong.push(format!(
+                                        "{case}: borrowed, but coerce_value gives {want:?}"
+                                    ));
+                                }
+                                borrowed.insert((kind, multi_valued));
+                            }
+                        }
+                        (Err(got), Err(want)) => {
+                            if got.to_string() != want.to_string() {
+                                wrong.push(format!("{case}: {got}, not {want}"));
+                            }
+                        }
+                        _ => wrong.push(format!("{case}: {got:?}, not {want:?}")),
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        assert_eq!(
+            borrowed.len(),
+            16,
+            "options taking a value borrowed: {borrowed:?}"
         );
     }
 }

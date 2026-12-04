@@ -21,7 +21,7 @@ use laurus::lexical::query::{BooleanQueryBuilder, NumericRangeQuery, Query, Term
 use laurus::lexical::{LexicalIndexConfig, LexicalSearchRequest, LexicalStore};
 use laurus::storage::Storage;
 use laurus::storage::memory::{MemoryStorage, MemoryStorageConfig};
-use laurus::{DataValue, Document, LaurusError};
+use laurus::{DataValue, Document, GeoPoint, LaurusError};
 
 /// A store with `v` as `option` and the text field `body`, its segments'
 /// parts written as files of their own, so that the listing shows which
@@ -62,6 +62,22 @@ fn scanned(indexed: bool) -> [FieldOption; 4] {
         FieldOption::DateTime(DateTimeOption::default().indexed(indexed)),
         FieldOption::Geo(GeoOption::default().indexed(indexed)),
     ]
+}
+
+/// A value of `option`'s type, for the options of [`scanned`].
+fn value_of(option: &FieldOption) -> DataValue {
+    match option {
+        FieldOption::Integer(_) => DataValue::Int64(100),
+        FieldOption::Float(_) => DataValue::Float64(100.0),
+        FieldOption::DateTime(_) => {
+            DataValue::DateTime(chrono::DateTime::from_timestamp(100, 0).unwrap())
+        }
+        FieldOption::Geo(_) => DataValue::Geo(GeoPoint {
+            lat: 10.0,
+            lon: 20.0,
+        }),
+        other => panic!("no value for {other:?}"),
+    }
 }
 
 /// Document `i`, with `v` holding `i * 100` and `body` "common".
@@ -138,10 +154,15 @@ fn update_field_option_refuses_a_change_of_indexed_on_a_scanned_field() {
                 matches!(&err, LaurusError::InvalidArgument(m) if m.contains("rebuild_field")),
                 "{old:?}: {err}"
             );
-            // The store converts no value, and the writer makes a point of
-            // an integer whatever the option's type: the segment holds a
+            // A value of the field's type, which the store takes since it
+            // converts what it is given (Issue #1874): the segment holds a
             // tree exactly when the field is still indexed.
-            put(&store, 1..=1);
+            let doc = Document::builder()
+                .add_field("v", value_of(&old))
+                .add_text("body", "common")
+                .build();
+            store.upsert_document(1, doc).unwrap();
+            store.commit().unwrap();
             assert_eq!(!trees(&storage).is_empty(), from, "{old:?}");
         }
     }

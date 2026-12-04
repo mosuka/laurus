@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use laurus::DataValue;
 use laurus::Document;
-use laurus::lexical::core::field::{FieldOption, FloatOption, IntegerOption};
+use laurus::lexical::core::field::{FieldOption, IntegerOption};
 use laurus::lexical::query::NumericRangeQuery;
 use laurus::lexical::{LexicalIndexConfig, LexicalSearchRequest, LexicalStore};
 use laurus::storage::Storage;
@@ -109,20 +109,16 @@ fn count_in_f64_range(store: &LexicalStore, lower: Option<f64>, upper: Option<f6
 /// so if that bound is wrong, a `-0.0`/`+0.0` mix (or `Infinity`, which
 /// pins the same `leaf_min`/`leaf_max` comparison at its widest) makes the
 /// merge itself fail, not just return a slightly wrong query result.
+///
+/// The store has no schema: a `Float` field refuses an infinity, as `Engine`
+/// does (Issue #1604), since a store converts and checks a declared field's
+/// values (Issue #1874). A field no schema declares takes its value as it
+/// is, so infinities still reach the tree, as data written before either
+/// change does.
 #[test]
 fn merge_preserves_bkd_points_with_signed_zero_and_infinity() {
     let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
-    let config = LexicalIndexConfig::builder()
-        .add_field(
-            "v",
-            FieldOption::Float(FloatOption {
-                indexed: true,
-                stored: true,
-                multi_valued: false,
-                doc_values: true,
-            }),
-        )
-        .build();
+    let config = LexicalIndexConfig::builder().build();
     let store = LexicalStore::new(storage, config).unwrap();
 
     // Segment 1: +0.0 then -0.0 then a positive value, in the exact order

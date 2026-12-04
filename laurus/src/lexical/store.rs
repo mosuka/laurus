@@ -152,6 +152,25 @@ impl LexicalStore {
     ///
     /// The caller is responsible for doc_id generation (via [`DocumentLog`](crate::store::log::DocumentLog)).
     /// Changes are not persisted until you call `commit()`.
+    ///
+    /// A field the store's schema declares takes its value converted to the
+    /// field's type, by the rules [`Engine`](crate::Engine) converts with,
+    /// so that the text of a number in an Integer field is indexed and
+    /// stored as the number (Issue #1874). A store with a schema skips a
+    /// field the schema does not declare. A store without a schema indexes
+    /// every field by its value's own type, as any store does a reserved
+    /// field (one whose name starts with `_`). Give such a field values of
+    /// one type: a range reads the text of a number only in a segment that
+    /// has no number for the field, so a field holding both finds its texts
+    /// in some segments and not in others.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LaurusError::InvalidArgument`](crate::LaurusError::InvalidArgument)
+    /// naming the field when a value cannot be converted to its field's
+    /// type, as the text "abc" in an Integer field; the document is not
+    /// indexed. Returns an error if the writer cannot be created, or if
+    /// analyzing or buffering the document fails.
     pub fn upsert_document(&self, internal_id: u64, doc: Document) -> Result<()> {
         let mut guard = self.writer_cache.lock();
         self.cached_writer(&mut guard)?
@@ -3283,19 +3302,29 @@ mod tests {
     /// Issue #1683 — `delete_field` discards a field's values without
     /// converting them: a rebuild converts each stored value to the field's
     /// new option and fails on one it cannot take, but a discard has no new
-    /// option. Here the store holds an array in a single-valued text field
-    /// (a store does not coerce what it is given), which a conversion to the
-    /// field's option would reject.
+    /// option. Here the store holds an array in a single-valued text field,
+    /// which a conversion to the field's option would reject. A store
+    /// converts what it is given since Issue #1874, so the array is written
+    /// while the field is multi-valued, and the store is opened again with
+    /// it single-valued.
     #[test]
     fn delete_field_discards_values_the_field_option_would_not_take() {
         use crate::lexical::core::field::{FieldOption, TextOption};
 
         let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
-        let config = LexicalIndexConfig::builder()
-            .add_field("title", title_option())
-            .add_field("n", FieldOption::Text(TextOption::default()))
-            .build();
-        let store = LexicalStore::new(storage, config).unwrap();
+        let config = |multi_valued| {
+            LexicalIndexConfig::builder()
+                .add_field("title", title_option())
+                .add_field(
+                    "n",
+                    FieldOption::Text(TextOption {
+                        multi_valued,
+                        ..TextOption::default()
+                    }),
+                )
+                .build()
+        };
+        let store = LexicalStore::new(storage.clone(), config(true)).unwrap();
         let document = Document::builder()
             .add_text("_id", "ida")
             .add_text("title", "rust programming")
@@ -3303,6 +3332,8 @@ mod tests {
             .build();
         store.upsert_document(1, document).unwrap();
         store.commit().unwrap();
+        drop(store);
+        let store = LexicalStore::new(storage, config(false)).unwrap();
 
         store.delete_field("n").unwrap();
 

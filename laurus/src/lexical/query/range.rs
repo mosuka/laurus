@@ -551,11 +551,21 @@ impl NumericRangeQuery {
     /// (`Int64Array` / `Float64Array` / `DateTimeArray`) fields are scanned
     /// for any element that satisfies the predicate. A `DateTime`
     /// contributes its BKD point (#1179), so the stored-document fallback
-    /// agrees with the tree. `Text` (and, since #1175, `TextArray`
-    /// element-wise) is parsed as a number because stored docs lose type
-    /// info in some paths. Other variants return `false`. Every number is
-    /// tested by [`Self::contains_numeric`], with the tree's per-point
-    /// check (Issue #1600).
+    /// agrees with the tree. Every number is tested by
+    /// [`Self::contains_numeric`], with the tree's per-point check (Issue
+    /// #1600).
+    ///
+    /// A `Text` (and, since #1175, `TextArray` element-wise) is parsed as a
+    /// number, so that a range on a `Text` field, which never has a tree,
+    /// finds the texts of numbers (Issue #1600). The writer's analysis
+    /// converts a value of a field its schema has to the field's type (Issue
+    /// #1874), so a document it analyzed since then gives a numeric field no
+    /// text and a `Text` field no point, and every segment answers such a
+    /// field the same way. A field can still hold both numbers and texts in
+    /// a store without a schema, in data written before #1874, or through
+    /// a document analyzed elsewhere and added as it is; then a segment
+    /// with the field's tree misses its texts. Other variants return
+    /// `false`.
     fn value_matches_any(&self, val: &crate::data::DataValue) -> bool {
         match val {
             crate::data::DataValue::Int64(i) => self.contains_numeric(*i as f64),
