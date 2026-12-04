@@ -2750,11 +2750,19 @@ impl InvertedIndexReader {
     /// The cached set of `query`, as [`Self::matching_doc_ids`] gives it, when
     /// this reader keeps a query / filter cache.
     ///
+    /// On a miss, the caller that claims the query's key drains the query
+    /// over this reader and caches the set. A caller that finds the key
+    /// claimed by another, such as another segment of the same fanned-out
+    /// search, gets `None` at once, and matches the query itself, instead of
+    /// waiting for the set (Issue #1884).
+    ///
     /// # Returns
     ///
-    /// `None` when the cache is disabled (a capacity of 0): a set would be
-    /// drained and dropped on every call then, so the caller matches the query
-    /// itself instead (Issue #1743).
+    /// `None`, so that the caller matches the query itself instead:
+    ///
+    /// - when the cache is disabled (a capacity of 0): a set would be drained
+    ///   and dropped on every call then (Issue #1743);
+    /// - when another caller is computing the query's set.
     ///
     /// # Errors
     ///
@@ -2763,10 +2771,23 @@ impl InvertedIndexReader {
         &self,
         query: &dyn Query,
     ) -> Result<Option<Arc<RoaringTreemap>>> {
+        use crate::lexical::index::inverted::query_cache::Lookup;
+
         if !self.query_cache.is_enabled() {
             return Ok(None);
         }
-        self.matching_doc_ids(query).map(Some)
+        let Some(key) = query.cache_key() else {
+            return self.matching_doc_ids(query).map(Some);
+        };
+        match self.query_cache.lookup_or_claim(&key) {
+            Lookup::Hit(set) => Ok(Some(set)),
+            Lookup::Claimed(claim) => {
+                let set = Arc::new(self.drain_matching(query)?);
+                claim.put(Arc::clone(&set));
+                Ok(Some(set))
+            }
+            Lookup::Busy => Ok(None),
+        }
     }
 
     /// Return the set of document ids matching `query` within this reader

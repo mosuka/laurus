@@ -761,7 +761,8 @@ impl InvertedIndexSearcher {
         // segment. The set is the whole index's; each view keeps its segment's
         // share (Issue #1743). Without a cache — or, defensively, without an
         // InvertedIndexReader, which the dispatch gate rules out — each view
-        // matches the clause itself.
+        // matches the clause itself, as does a view that finds the set being
+        // computed by another segment (Issue #1884).
         let global_matching_doc_ids_fn = {
             let reader_arc = self.reader.clone();
             std::sync::Arc::new(
@@ -4899,6 +4900,9 @@ mod tests {
     /// Each segment's view takes a filter clause's share from the cache, which
     /// is drained once (Issue #1743); without a cache no set is looked up, on
     /// one segment or several, and the clause is matched by its own matcher.
+    /// On the first search, a segment that finds the set being computed
+    /// matches the clause itself (Issue #1884), so the shares are counted on
+    /// the second.
     #[test]
     fn a_filter_clause_uses_the_cache_on_every_segment_or_none() {
         use crate::lexical::store::LexicalStore;
@@ -6518,5 +6522,208 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The segments of the drain tests of Issue #1884, and the threads of
+    /// the pool they search in: one for each segment, so that the segments
+    /// of a fanned-out search reach the filter cache at once.
+    const DRAIN_SEGMENTS: u64 = 8;
+
+    /// How long a drain of [`DrainCountingQuery`] waits, at most, for a
+    /// segment to match the filter itself.
+    const DRAIN_WAIT: Duration = Duration::from_secs(10);
+
+    /// A filter for the drain tests of Issue #1884: `body:alpha2` under a key
+    /// of its own. It counts the matchers it builds on the whole reader,
+    /// which are the filter cache's drains, and on a segment's view, which
+    /// match the filter on that segment alone. Each matcher on the whole
+    /// reader first waits, up to `wait`, until a view has built one, so that
+    /// on a fanned-out search the drain is still running when the other
+    /// segments reach the cache. Those must match the filter themselves: if
+    /// they waited for the set instead, the drain would wait out `wait` with
+    /// no view built. With `fail_first`, the first matcher on the whole
+    /// reader fails after its wait. Its clones share the counts.
+    #[derive(Debug, Clone)]
+    struct DrainCountingQuery {
+        inner: Arc<dyn Query>,
+        wait: Duration,
+        fail_first: Arc<std::sync::atomic::AtomicBool>,
+        whole: Arc<std::sync::atomic::AtomicUsize>,
+        views: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl DrainCountingQuery {
+        fn new(wait: Duration, fail_first: bool) -> Self {
+            DrainCountingQuery {
+                inner: Arc::new(TermQuery::new("body", "alpha2")),
+                wait,
+                fail_first: Arc::new(fail_first.into()),
+                whole: Arc::default(),
+                views: Arc::default(),
+            }
+        }
+
+        /// The matchers built so far on the whole reader and on a view.
+        fn built(&self) -> (u64, u64) {
+            use std::sync::atomic::Ordering::SeqCst;
+            (
+                self.whole.load(SeqCst) as u64,
+                self.views.load(SeqCst) as u64,
+            )
+        }
+    }
+
+    impl Query for DrainCountingQuery {
+        fn matcher(
+            &self,
+            reader: &dyn LexicalIndexReader,
+        ) -> Result<Box<dyn crate::lexical::query::matcher::Matcher>> {
+            use std::sync::atomic::Ordering::SeqCst;
+            if reader.as_any().is::<PerSegmentReaderView>() {
+                self.views.fetch_add(1, SeqCst);
+            } else {
+                self.whole.fetch_add(1, SeqCst);
+                let started = std::time::Instant::now();
+                while self.views.load(SeqCst) == 0 && started.elapsed() < self.wait {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                if self.fail_first.swap(false, SeqCst) {
+                    return Err(LaurusError::internal("DrainCountingQuery fails this drain"));
+                }
+            }
+            self.inner.matcher(reader)
+        }
+        fn scorer(
+            &self,
+            reader: &dyn LexicalIndexReader,
+        ) -> Result<Box<dyn crate::lexical::query::scorer::Scorer>> {
+            self.inner.scorer(reader)
+        }
+        fn boost(&self) -> f32 {
+            1.0
+        }
+        fn set_boost(&mut self, _boost: f32) {}
+        fn description(&self) -> String {
+            "DrainCountingQuery".to_string()
+        }
+        fn clone_box(&self) -> Box<dyn Query> {
+            Box::new(self.clone())
+        }
+        fn is_empty(&self, reader: &dyn LexicalIndexReader) -> Result<bool> {
+            self.inner.is_empty(reader)
+        }
+        fn cost(&self, reader: &dyn LexicalIndexReader) -> Result<u64> {
+            self.inner.cost(reader)
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn cache_key(&self) -> Option<String> {
+            Some("DrainCountingQuery".to_string())
+        }
+    }
+
+    /// `beta` filtered by `filter` over `store`, asking for every document,
+    /// run on a pool of [`DRAIN_SEGMENTS`] threads; the ids of its hits, in
+    /// order.
+    fn drain_search(
+        store: &crate::lexical::store::LexicalStore,
+        filter: &DrainCountingQuery,
+    ) -> Result<Vec<u64>> {
+        let request = LexicalSearchRequest::new(Box::new(
+            BooleanQueryBuilder::new()
+                .must(Box::new(TermQuery::new("body", "beta")))
+                .filter(Box::new(filter.clone()))
+                .build(),
+        ))
+        .limit(200);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(DRAIN_SEGMENTS as usize)
+            .build()
+            .unwrap();
+        let results = pool.install(|| store.search(request))?;
+        let mut ids: Vec<u64> = results.hits.iter().map(|hit| hit.doc_id).collect();
+        ids.sort_unstable();
+        Ok(ids)
+    }
+
+    /// The hits [`drain_search`] gives over [`count_fixture`] of
+    /// [`DRAIN_SEGMENTS`] segments: the documents with `alpha2`, which are
+    /// those with an `i % 3` of 2 but the deleted 5, 17 and 50, and document
+    /// 3, written again with `alpha2` in the last segment. Checked with the
+    /// filter cache off, where every segment matches the filter itself.
+    fn expected_drain_hits() -> Vec<u64> {
+        let mut expected: Vec<u64> = (0..120u64)
+            .filter(|i| i % 3 == 2 && ![5, 17, 50].contains(i))
+            .chain([3])
+            .collect();
+        expected.sort_unstable();
+        let uncached = count_fixture(DRAIN_SEGMENTS, 0);
+        let filter = DrainCountingQuery::new(DRAIN_WAIT, false);
+        assert_eq!(drain_search(&uncached, &filter).unwrap(), expected);
+        assert_eq!(
+            filter.built(),
+            (0, DRAIN_SEGMENTS),
+            "without the cache, every segment matches the filter itself"
+        );
+        expected
+    }
+
+    /// #1884: on the first run of a fanned-out search, the filter cache has
+    /// one segment drain a missing filter on the whole reader. The others,
+    /// which reach the cache while the set is being computed, match the
+    /// filter on their own segment without waiting for the set, so that the
+    /// search mixes segments that take their share of the set with segments
+    /// that match the filter themselves, over deleted documents and one
+    /// written again. The hits are those of the same search without the
+    /// cache, and the second run reads the cached set without building a
+    /// matcher.
+    #[test]
+    fn a_fanned_out_search_drains_a_missing_filter_once() {
+        let expected = expected_drain_hits();
+        let store = count_fixture(DRAIN_SEGMENTS, 1024);
+        let filter = DrainCountingQuery::new(DRAIN_WAIT, false);
+
+        assert_eq!(drain_search(&store, &filter).unwrap(), expected);
+        let (whole, views) = filter.built();
+        assert_eq!(
+            whole, 1,
+            "the first search drained the filter {whole} times on the whole reader"
+        );
+        assert!(
+            (1..DRAIN_SEGMENTS).contains(&views),
+            "{views} segments matched the filter themselves; none means that \
+             they waited for the set"
+        );
+
+        assert_eq!(drain_search(&store, &filter).unwrap(), expected);
+        assert_eq!(
+            filter.built(),
+            (whole, views),
+            "the second search built a matcher instead of reading the cached set"
+        );
+    }
+
+    /// #1884: a drain that fails releases the filter's key. The fanned-out
+    /// search whose drain failed returns the error. The key is then free, so
+    /// a later lookup claims it again and caches the set, by the end of the
+    /// second search at the latest; the third search reads the set without
+    /// building a matcher.
+    #[test]
+    fn a_failed_drain_leaves_the_filter_to_the_next_search() {
+        let expected = expected_drain_hits();
+        let store = count_fixture(DRAIN_SEGMENTS, 1024);
+        let filter = DrainCountingQuery::new(DRAIN_WAIT, true);
+
+        let failed = drain_search(&store, &filter);
+        assert!(failed.is_err(), "the drain failed, yet: {failed:?}");
+        assert_eq!(drain_search(&store, &filter).unwrap(), expected);
+        let built = filter.built();
+        assert_eq!(drain_search(&store, &filter).unwrap(), expected);
+        assert_eq!(
+            filter.built(),
+            built,
+            "the third search built a matcher instead of reading the cached set"
+        );
     }
 }

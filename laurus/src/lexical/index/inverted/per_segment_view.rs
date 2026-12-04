@@ -71,8 +71,9 @@ type GlobalTermInfoFn = dyn Fn(&str, &str) -> Result<Option<ReaderTermInfo>> + S
 /// query/filter cache, so a filter clause evaluated under this per-segment
 /// fanout view reuses the same cache as the top-level reader. The set is that
 /// of the **whole index**; the view keeps its segment's share of it (Issue
-/// #1743). `None` when the reader keeps no cache, so that each segment matches
-/// the query itself instead of draining the whole index.
+/// #1743). `None` when the reader keeps no cache, or another segment is
+/// computing the set (Issue #1884), so that the segment matches the query
+/// itself instead of draining the whole index or waiting for the set.
 type GlobalMatchingDocIdsFn =
     dyn Fn(&dyn Query) -> Result<Option<Arc<RoaringTreemap>>> + Send + Sync;
 
@@ -186,8 +187,9 @@ impl PerSegmentReaderView {
     /// # Returns
     ///
     /// This segment's documents of the set, or `None` when the reader keeps
-    /// no cache or the segment records no doc ids: the caller then matches
-    /// the query on this view instead.
+    /// no cache, another segment is computing the set (Issue #1884), or the
+    /// segment records no doc ids: the caller then matches the query on this
+    /// view instead.
     ///
     /// # Errors
     ///

@@ -182,8 +182,9 @@ impl Clone for BooleanQuery {
 /// of the whole index, and on the per-segment fanout
 /// [`PerSegmentReaderView`], which gives its segment's share of that set
 /// (Issue #1743), so the set holds only documents the reader's own matchers
-/// could return. Returns `None` when no cache is reachable or kept, so the
-/// caller falls back to the query's normal matcher.
+/// could return. Returns `None` when no cache is reachable or kept, or when
+/// another caller is computing the set (Issue #1884), so the caller falls back
+/// to the query's normal matcher.
 fn cached_filter_doc_ids(
     query: &dyn Query,
     reader: &dyn LexicalIndexReader,
@@ -206,6 +207,8 @@ fn cached_filter_doc_ids(
 /// lists. Any non-Filter clause, an uncacheable query
 /// ([`Query::cache_key`] is `None`), or a reader without a reachable cache
 /// falls back to the query's normal matcher — so behaviour is unchanged there.
+/// So does a cacheable Filter clause whose set another caller is computing
+/// (Issue #1884).
 fn clause_matcher(
     clause: &BooleanClause,
     reader: &dyn LexicalIndexReader,
