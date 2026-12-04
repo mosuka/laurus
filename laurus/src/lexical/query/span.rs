@@ -6,11 +6,11 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-use crate::error::Result;
+use crate::error::{LaurusError, Result};
 use crate::lexical::query::matcher::Matcher;
 use crate::lexical::query::scorer::Scorer;
 use crate::lexical::query::{HighlightTerm, Query};
-use crate::lexical::reader::LexicalIndexReader;
+use crate::lexical::reader::{LexicalIndexReader, PostingIterator};
 
 /// A span represents a term occurrence with position information.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -92,6 +92,210 @@ pub trait SpanQuery: Send + Sync + std::fmt::Debug {
     fn collect_field_names(&self, out: &mut std::collections::HashSet<String>) {
         out.insert(self.field_name().to_string());
     }
+
+    /// A cursor over the spans of the documents of `reader`, asked in
+    /// ascending order of id (Issue #1885).
+    ///
+    /// [`SpanMatcher`] and [`SpanScorer`] ask it for each of their
+    /// candidates, in order. A term's cursor reads the term's postings
+    /// through one iterator, moving it forward, where
+    /// [`get_spans`](Self::get_spans) asks the reader for a new iterator
+    /// for each document; on a reader of several segments, each new one
+    /// looks the term up in every segment and merges their postings. The
+    /// composites' cursors combine their children's cursors.
+    ///
+    /// The default cursor calls [`get_spans`](Self::get_spans) for each
+    /// document, so that a span query implemented elsewhere gives the same
+    /// spans without one of its own.
+    ///
+    /// # Arguments
+    ///
+    /// * `reader` - The reader whose documents the cursor reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the postings of a term cannot be read.
+    fn spans_cursor<'a>(
+        &'a self,
+        reader: &'a dyn LexicalIndexReader,
+    ) -> Result<Box<dyn SpanCursor + 'a>> {
+        Ok(Box::new(PerDocumentCursor {
+            query: self,
+            reader,
+        }))
+    }
+}
+
+/// The spans of documents asked in ascending order of id, from
+/// [`SpanQuery::spans_cursor`] (Issue #1885).
+pub trait SpanCursor {
+    /// The spans of the document `doc_id`, as
+    /// [`SpanQuery::get_spans`] gives them.
+    ///
+    /// Each call asks for a larger `doc_id` than the call before, so that a
+    /// cursor can read its postings forward.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the postings cannot be read, or, for a term's
+    /// cursor, if `doc_id` is not larger than the one asked before.
+    fn spans(&mut self, doc_id: u64) -> Result<Vec<Span>>;
+}
+
+/// The default cursor: the query's [`SpanQuery::get_spans`] for each
+/// document.
+struct PerDocumentCursor<'a, Q: SpanQuery + ?Sized> {
+    /// The query whose spans are asked.
+    query: &'a Q,
+    /// The reader the spans are read from.
+    reader: &'a dyn LexicalIndexReader,
+}
+
+impl<Q: SpanQuery + ?Sized> SpanCursor for PerDocumentCursor<'_, Q> {
+    fn spans(&mut self, doc_id: u64) -> Result<Vec<Span>> {
+        self.query.get_spans(doc_id, self.reader)
+    }
+}
+
+/// A term's cursor: one posting iterator, moved forward over the documents
+/// asked.
+struct TermCursor<'a> {
+    /// The term, which each span carries.
+    term: &'a str,
+    /// The term's postings, or `None` when the term has none or the
+    /// iterator is exhausted. Once `skip_to` returns `false`, the iterator
+    /// is exhausted and is not moved again.
+    postings: Option<Box<dyn PostingIterator>>,
+    /// Whether `postings` is on a posting, after a `skip_to` that returned
+    /// `true`.
+    positioned: bool,
+    /// The document asked last, to keep the ascending order.
+    last: Option<u64>,
+}
+
+impl SpanCursor for TermCursor<'_> {
+    fn spans(&mut self, doc_id: u64) -> Result<Vec<Span>> {
+        if self.last.is_some_and(|last| doc_id <= last) {
+            return Err(LaurusError::internal(format!(
+                "span cursor of term {:?}: document {doc_id} asked after {:?}",
+                self.term, self.last
+            )));
+        }
+        self.last = Some(doc_id);
+        let Some(postings) = self.postings.as_mut() else {
+            return Ok(Vec::new());
+        };
+        // A posting already at or past `doc_id` is where `skip_to` would
+        // land, so it is not asked: the trait does not say that `skip_to`
+        // stays put on it, and an implementation that always moves would
+        // pass it.
+        if !(self.positioned && postings.doc_id() >= doc_id) {
+            if !postings.skip_to(doc_id)? {
+                self.postings = None;
+                return Ok(Vec::new());
+            }
+            self.positioned = true;
+        }
+        if postings.doc_id() != doc_id {
+            return Ok(Vec::new());
+        }
+        Ok(term_spans(self.term, postings.positions()?))
+    }
+}
+
+/// The spans of `term` at `positions`, one position long each.
+fn term_spans(term: &str, positions: Vec<u64>) -> Vec<Span> {
+    positions
+        .into_iter()
+        .map(|pos| {
+            // A valid index can hold position u32::MAX — the writer
+            // saturates positions past a large `position_increment_gap` —
+            // so the end saturates the same way instead of overflowing
+            // (Issue #1224).
+            let start = u32::try_from(pos).unwrap_or(u32::MAX);
+            Span::new(start, start.saturating_add(1), term.to_string())
+        })
+        .collect()
+}
+
+/// A [`SpanNearQuery`]'s cursor: its clauses' cursors.
+struct NearCursor<'a> {
+    /// The query, whose slop and order combine the clauses' spans.
+    query: &'a SpanNearQuery,
+    /// A cursor for each clause, in the clauses' order.
+    clauses: Vec<Box<dyn SpanCursor + 'a>>,
+}
+
+impl SpanCursor for NearCursor<'_> {
+    fn spans(&mut self, doc_id: u64) -> Result<Vec<Span>> {
+        let mut all_clause_spans = Vec::with_capacity(self.clauses.len());
+        for clause in &mut self.clauses {
+            all_clause_spans.push(clause.spans(doc_id)?);
+        }
+        Ok(self.query.near_spans(&all_clause_spans))
+    }
+}
+
+/// A [`SpanContainingQuery`]'s cursor: its big and little queries' cursors.
+struct ContainingCursor<'a> {
+    /// The cursor of the spans that must contain one of `little`'s.
+    big: Box<dyn SpanCursor + 'a>,
+    /// The cursor of the spans to be contained.
+    little: Box<dyn SpanCursor + 'a>,
+}
+
+impl SpanCursor for ContainingCursor<'_> {
+    fn spans(&mut self, doc_id: u64) -> Result<Vec<Span>> {
+        let big_spans = self.big.spans(doc_id)?;
+        let little_spans = self.little.spans(doc_id)?;
+        Ok(containing_spans(&big_spans, &little_spans))
+    }
+}
+
+/// The spans of `big_spans` that contain one of `little_spans`, each once.
+fn containing_spans(big_spans: &[Span], little_spans: &[Span]) -> Vec<Span> {
+    big_spans
+        .iter()
+        .filter(|big_span| {
+            little_spans
+                .iter()
+                .any(|little_span| big_span.contains(little_span))
+        })
+        .cloned()
+        .collect()
+}
+
+/// A [`SpanWithinQuery`]'s cursor: its include and exclude queries'
+/// cursors.
+struct WithinCursor<'a> {
+    /// The largest distance from one of `exclude`'s spans.
+    distance: u32,
+    /// The cursor of the spans to keep.
+    include: Box<dyn SpanCursor + 'a>,
+    /// The cursor of the spans they must be near.
+    exclude: Box<dyn SpanCursor + 'a>,
+}
+
+impl SpanCursor for WithinCursor<'_> {
+    fn spans(&mut self, doc_id: u64) -> Result<Vec<Span>> {
+        let include_spans = self.include.spans(doc_id)?;
+        let exclude_spans = self.exclude.spans(doc_id)?;
+        Ok(within_spans(&include_spans, &exclude_spans, self.distance))
+    }
+}
+
+/// The spans of `include_spans` within `distance` of one of
+/// `exclude_spans`.
+fn within_spans(include_spans: &[Span], exclude_spans: &[Span], distance: u32) -> Vec<Span> {
+    include_spans
+        .iter()
+        .filter(|include_span| {
+            exclude_spans
+                .iter()
+                .any(|exclude_span| include_span.distance_to(exclude_span) <= distance)
+        })
+        .cloned()
+        .collect()
 }
 
 /// A span query that matches a single term.
@@ -131,26 +335,13 @@ impl SpanTermQuery {
 
 impl SpanQuery for SpanTermQuery {
     fn get_spans(&self, doc_id: u64, reader: &dyn LexicalIndexReader) -> Result<Vec<Span>> {
-        let mut spans = Vec::new();
-
-        if let Some(mut iter) = reader.postings(&self.field, &self.term)? {
-            // Skip to the target document
-            if iter.skip_to(doc_id)? && iter.doc_id() == doc_id {
-                // Determine positions if available
-                let positions = iter.positions()?;
-                for pos in positions {
-                    // Span for a single term has length 1. A valid index can
-                    // hold position u32::MAX — the writer saturates positions
-                    // past a large `position_increment_gap` — so the end
-                    // saturates the same way instead of overflowing (Issue
-                    // #1224).
-                    let start = u32::try_from(pos).unwrap_or(u32::MAX);
-                    spans.push(Span::new(start, start.saturating_add(1), self.term.clone()));
-                }
-            }
+        if let Some(mut iter) = reader.postings(&self.field, &self.term)?
+            && iter.skip_to(doc_id)?
+            && iter.doc_id() == doc_id
+        {
+            return Ok(term_spans(&self.term, iter.positions()?));
         }
-
-        Ok(spans)
+        Ok(Vec::new())
     }
 
     fn candidate_doc_ids(&self, reader: &dyn LexicalIndexReader) -> Result<Vec<u64>> {
@@ -175,6 +366,19 @@ impl SpanQuery for SpanTermQuery {
         if !self.term.is_empty() {
             out.push(HighlightTerm::Exact(self.term.clone()));
         }
+    }
+
+    /// One posting iterator for the cursor's documents (Issue #1885).
+    fn spans_cursor<'a>(
+        &'a self,
+        reader: &'a dyn LexicalIndexReader,
+    ) -> Result<Box<dyn SpanCursor + 'a>> {
+        Ok(Box::new(TermCursor {
+            term: &self.term,
+            postings: reader.postings(&self.field, &self.term)?,
+            positioned: false,
+            last: None,
+        }))
     }
 }
 
@@ -248,19 +452,12 @@ impl SpanQuery for SpanNearQuery {
     }
 
     fn get_spans(&self, doc_id: u64, reader: &dyn LexicalIndexReader) -> Result<Vec<Span>> {
-        let mut all_clause_spans = Vec::new();
-
-        // Get spans for each clause
-        for clause in &self.clauses {
-            let clause_spans = clause.get_spans(doc_id, reader)?;
-            all_clause_spans.push(clause_spans);
-        }
-
-        // Find combinations of spans that satisfy the proximity requirements
-        let mut result_spans = Vec::new();
-        self.find_near_spans(&all_clause_spans, 0, Vec::new(), &mut result_spans);
-
-        Ok(result_spans)
+        let all_clause_spans = self
+            .clauses
+            .iter()
+            .map(|clause| clause.get_spans(doc_id, reader))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(self.near_spans(&all_clause_spans))
     }
 
     fn candidate_doc_ids(&self, reader: &dyn LexicalIndexReader) -> Result<Vec<u64>> {
@@ -300,9 +497,34 @@ impl SpanQuery for SpanNearQuery {
             in_order: self.in_order,
         })
     }
+
+    /// The clauses' cursors (Issue #1885).
+    fn spans_cursor<'a>(
+        &'a self,
+        reader: &'a dyn LexicalIndexReader,
+    ) -> Result<Box<dyn SpanCursor + 'a>> {
+        let clauses = self
+            .clauses
+            .iter()
+            .map(|clause| clause.spans_cursor(reader))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Box::new(NearCursor {
+            query: self,
+            clauses,
+        }))
+    }
 }
 
 impl SpanNearQuery {
+    /// The spans combined from one span of each clause, for the
+    /// combinations that satisfy the slop and the order, given each clause's
+    /// spans of one document in `all_clause_spans`.
+    fn near_spans(&self, all_clause_spans: &[Vec<Span>]) -> Vec<Span> {
+        let mut result_spans = Vec::new();
+        self.find_near_spans(all_clause_spans, 0, Vec::new(), &mut result_spans);
+        result_spans
+    }
+
     /// Recursively find combinations of spans that satisfy proximity requirements.
     fn find_near_spans(
         &self,
@@ -435,19 +657,7 @@ impl SpanQuery for SpanContainingQuery {
     fn get_spans(&self, doc_id: u64, reader: &dyn LexicalIndexReader) -> Result<Vec<Span>> {
         let big_spans = self.big.get_spans(doc_id, reader)?;
         let little_spans = self.little.get_spans(doc_id, reader)?;
-
-        let mut result = Vec::new();
-
-        for big_span in &big_spans {
-            for little_span in &little_spans {
-                if big_span.contains(little_span) {
-                    result.push(big_span.clone());
-                    break; // Only add each big span once
-                }
-            }
-        }
-
-        Ok(result)
+        Ok(containing_spans(&big_spans, &little_spans))
     }
 
     fn candidate_doc_ids(&self, reader: &dyn LexicalIndexReader) -> Result<Vec<u64>> {
@@ -472,6 +682,17 @@ impl SpanQuery for SpanContainingQuery {
             big: self.big.clone_box(),
             little: self.little.clone_box(),
         })
+    }
+
+    /// The big and little queries' cursors (Issue #1885).
+    fn spans_cursor<'a>(
+        &'a self,
+        reader: &'a dyn LexicalIndexReader,
+    ) -> Result<Box<dyn SpanCursor + 'a>> {
+        Ok(Box::new(ContainingCursor {
+            big: self.big.spans_cursor(reader)?,
+            little: self.little.spans_cursor(reader)?,
+        }))
     }
 }
 
@@ -533,25 +754,7 @@ impl SpanQuery for SpanWithinQuery {
     fn get_spans(&self, doc_id: u64, reader: &dyn LexicalIndexReader) -> Result<Vec<Span>> {
         let include_spans = self.include.get_spans(doc_id, reader)?;
         let exclude_spans = self.exclude.get_spans(doc_id, reader)?;
-
-        let mut result = Vec::new();
-
-        for include_span in &include_spans {
-            let mut within_distance = false;
-
-            for exclude_span in &exclude_spans {
-                if include_span.distance_to(exclude_span) <= self.distance {
-                    within_distance = true;
-                    break;
-                }
-            }
-
-            if within_distance {
-                result.push(include_span.clone());
-            }
-        }
-
-        Ok(result)
+        Ok(within_spans(&include_spans, &exclude_spans, self.distance))
     }
 
     fn candidate_doc_ids(&self, reader: &dyn LexicalIndexReader) -> Result<Vec<u64>> {
@@ -580,6 +783,18 @@ impl SpanQuery for SpanWithinQuery {
             exclude: self.exclude.clone_box(),
             distance: self.distance,
         })
+    }
+
+    /// The include and exclude queries' cursors (Issue #1885).
+    fn spans_cursor<'a>(
+        &'a self,
+        reader: &'a dyn LexicalIndexReader,
+    ) -> Result<Box<dyn SpanCursor + 'a>> {
+        Ok(Box::new(WithinCursor {
+            distance: self.distance,
+            include: self.include.spans_cursor(reader)?,
+            exclude: self.exclude.spans_cursor(reader)?,
+        }))
     }
 }
 
@@ -625,17 +840,50 @@ impl SpanQueryWrapper {
     }
 }
 
-impl SpanMatcher {
-    pub fn new(span_query: Box<dyn SpanQuery>, reader: &dyn LexicalIndexReader) -> Result<Self> {
-        // Enumerate actual doc_ids from posting lists and check if spans exist.
-        let candidates = span_query.candidate_doc_ids(reader)?;
-        let mut matches = Vec::new();
-        for doc_id in candidates {
-            let spans = span_query.get_spans(doc_id, reader)?;
-            if !spans.is_empty() {
-                matches.push(doc_id);
-            }
+/// Call `found` with each candidate of `span_query` that has spans in
+/// `reader` and their number, in ascending order of id.
+///
+/// The spans are read through one cursor (Issue #1885), which takes the
+/// documents in ascending order, once each. The candidates of the span
+/// queries of this module already are; another implementation's may not be,
+/// so they are sorted and deduplicated first. Without candidates, no cursor
+/// is built, as it would only look its terms up again.
+///
+/// # Errors
+///
+/// Returns an error if reading the candidates or their spans fails.
+fn for_each_span_match(
+    span_query: &dyn SpanQuery,
+    reader: &dyn LexicalIndexReader,
+    mut found: impl FnMut(u64, usize),
+) -> Result<()> {
+    let mut candidates = span_query.candidate_doc_ids(reader)?;
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    candidates.sort_unstable();
+    candidates.dedup();
+    let mut cursor = span_query.spans_cursor(reader)?;
+    for doc_id in candidates {
+        let spans = cursor.spans(doc_id)?;
+        if !spans.is_empty() {
+            found(doc_id, spans.len());
         }
+    }
+    Ok(())
+}
+
+impl SpanMatcher {
+    /// Find the documents of `reader` in which `span_query` has spans.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading the candidates or their spans fails.
+    pub fn new(span_query: Box<dyn SpanQuery>, reader: &dyn LexicalIndexReader) -> Result<Self> {
+        let mut matches = Vec::new();
+        for_each_span_match(span_query.as_ref(), reader, |doc_id, _| {
+            matches.push(doc_id)
+        })?;
 
         // Initialize current_index=0 like PhraseMatcher so that is_exhausted() works correctly from the start.
         let current_doc_id = matches.first().copied().unwrap_or(u64::MAX);
@@ -742,15 +990,10 @@ impl SpanScorer {
         reader: &dyn LexicalIndexReader,
         boost: f32,
     ) -> Result<Self> {
-        // Enumerate actual doc_ids from posting lists and count their spans.
-        let candidates = span_query.candidate_doc_ids(reader)?;
         let mut span_counts = HashMap::new();
-        for doc_id in candidates {
-            let spans = span_query.get_spans(doc_id, reader)?;
-            if !spans.is_empty() {
-                span_counts.insert(doc_id, spans.len());
-            }
-        }
+        for_each_span_match(span_query.as_ref(), reader, |doc_id, count| {
+            span_counts.insert(doc_id, count);
+        })?;
         let max_span_count = span_counts.values().copied().max().unwrap_or(0);
 
         Ok(SpanScorer {
@@ -1151,5 +1394,513 @@ mod tests {
         scorer.set_boost(3.0);
         assert_eq!(scores(&scorer), (450.0, 600.0));
         assert_eq!(scorer.max_score(), 600.0);
+    }
+
+    /// The words of document `i` of [`span_store`]: `alpha` and `beta` in
+    /// four orders and distances, then `gamma` and a second `alpha` in every
+    /// third document, with no `beta` in every fifth, and no `alpha` but
+    /// `delta` in every seventh.
+    fn span_words(i: u64) -> Vec<&'static str> {
+        let mut words = match i % 4 {
+            0 => vec!["alpha", "beta"],
+            1 => vec!["beta", "alpha"],
+            2 => vec!["alpha", "pad", "beta"],
+            _ => vec!["beta", "pad", "pad", "alpha"],
+        };
+        if i.is_multiple_of(3) {
+            words.extend(["gamma", "alpha"]);
+        }
+        if i.is_multiple_of(5) {
+            words.retain(|word| *word != "beta");
+        }
+        if i.is_multiple_of(7) {
+            words.retain(|word| *word != "alpha");
+            words.push("delta");
+        }
+        words
+    }
+
+    /// The words of document 10 once [`span_store`] writes it again.
+    const REWRITTEN_SPAN_WORDS: [&str; 4] = ["beta", "alpha", "pad", "alpha"];
+
+    /// The words of each live document of [`span_store`], by id.
+    fn live_span_words() -> Vec<(u64, Vec<&'static str>)> {
+        (0..60u64)
+            .filter(|i| ![4, 25].contains(i))
+            .map(|i| match i {
+                10 => (i, REWRITTEN_SPAN_WORDS.to_vec()),
+                _ => (i, span_words(i)),
+            })
+            .collect()
+    }
+
+    /// A store of 60 documents of [`span_words`] in `body`, committed in
+    /// `segments` parts, for the tests of Issue #1885. Documents 4 and 25
+    /// are deleted, and document 10 is written again, as
+    /// [`REWRITTEN_SPAN_WORDS`], in the last part.
+    fn span_store(segments: u64) -> crate::lexical::store::LexicalStore {
+        use std::sync::Arc;
+
+        use crate::lexical::core::field::{FieldOption, TextOption};
+        use crate::lexical::index::inverted::reader::InvertedIndexReader;
+        use crate::lexical::store::LexicalStore;
+        use crate::lexical::store::config::LexicalIndexConfig;
+        use crate::storage::memory::{MemoryStorage, MemoryStorageConfig};
+
+        let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let config = LexicalIndexConfig::builder()
+            .add_field("body", FieldOption::Text(TextOption::default()))
+            .build();
+        let store = LexicalStore::new(storage, config).unwrap();
+        let doc = |words: &[&str]| {
+            crate::data::Document::builder()
+                .add_text("body", words.join(" "))
+                .build()
+        };
+        for i in 0..60u64 {
+            store.upsert_document(i, doc(&span_words(i))).unwrap();
+            if i == 59 {
+                store
+                    .upsert_document(10, doc(&REWRITTEN_SPAN_WORDS))
+                    .unwrap();
+            }
+            if (i + 1) % (60 / segments) == 0 {
+                store.commit().unwrap();
+            }
+        }
+        for id in [4u64, 25] {
+            store.delete_document_by_internal_id(id).unwrap();
+        }
+        store.commit().unwrap();
+        let reader = store.reader_for_tests().unwrap();
+        let inverted = reader
+            .as_any()
+            .downcast_ref::<InvertedIndexReader>()
+            .unwrap();
+        assert_eq!(inverted.segment_count() as u64, segments);
+        store
+    }
+
+    fn span_term(term: &str) -> Box<dyn SpanQuery> {
+        Box::new(SpanTermQuery::new("body", term))
+    }
+
+    fn span_near(
+        clauses: Vec<Box<dyn SpanQuery>>,
+        slop: u32,
+        in_order: bool,
+    ) -> Box<dyn SpanQuery> {
+        Box::new(SpanNearQuery::new("body", clauses, slop, in_order))
+    }
+
+    /// A span query of the tests of Issue #1885, with its name and what the
+    /// test expects of its terms.
+    type NamedSpanQuery<T> = (&'static str, Box<dyn SpanQuery>, T);
+
+    /// The span queries of the tests of Issue #1885, one of each type and a
+    /// nested one, each with how many times each of its terms appears in it.
+    fn span_queries() -> Vec<NamedSpanQuery<Vec<(&'static str, usize)>>> {
+        let alpha_beta = || vec![span_term("alpha"), span_term("beta")];
+        vec![
+            ("term", span_term("alpha"), vec![("alpha", 1)]),
+            (
+                "near in order",
+                span_near(alpha_beta(), 0, true),
+                vec![("alpha", 1), ("beta", 1)],
+            ),
+            (
+                "near out of order",
+                span_near(alpha_beta(), 2, false),
+                vec![("alpha", 1), ("beta", 1)],
+            ),
+            (
+                "containing",
+                Box::new(SpanContainingQuery::new(
+                    "body",
+                    span_near(alpha_beta(), 2, true),
+                    span_term("pad"),
+                )),
+                vec![("alpha", 1), ("beta", 1), ("pad", 1)],
+            ),
+            (
+                "within",
+                Box::new(SpanWithinQuery::new(
+                    "body",
+                    span_term("gamma"),
+                    span_term("alpha"),
+                    1,
+                )),
+                vec![("gamma", 1), ("alpha", 1)],
+            ),
+            (
+                "nested",
+                Box::new(SpanWithinQuery::new(
+                    "body",
+                    span_near(vec![span_term("beta"), span_term("alpha")], 3, true),
+                    span_term("gamma"),
+                    2,
+                )),
+                vec![("beta", 1), ("alpha", 1), ("gamma", 1)],
+            ),
+        ]
+    }
+
+    /// A posting iterator that fails when it is moved after it returned
+    /// `false`, which its trait asks no caller to do, and when `skip_to`
+    /// targets a document at or before the posting it is on, where its
+    /// trait does not say whether it stays put or moves on. Its `doc_id` and
+    /// `positions` panic when it is not on a posting, where its trait gives
+    /// them no meaning.
+    #[derive(Debug)]
+    struct StrictPostings {
+        inner: Box<dyn crate::lexical::reader::PostingIterator>,
+        done: bool,
+        /// The document of the posting it is on, after a move that
+        /// returned `true`.
+        on: Option<u64>,
+    }
+
+    impl StrictPostings {
+        fn step(
+            &mut self,
+            target: Option<u64>,
+            step: impl FnOnce(&mut dyn crate::lexical::reader::PostingIterator) -> Result<bool>,
+        ) -> Result<bool> {
+            if self.done {
+                return Err(crate::error::LaurusError::internal(
+                    "a posting iterator was moved after it returned false",
+                ));
+            }
+            if let (Some(target), Some(on)) = (target, self.on)
+                && target <= on
+            {
+                return Err(crate::error::LaurusError::internal(format!(
+                    "skip_to({target}) on a posting iterator already on document {on}"
+                )));
+            }
+            let more = step(self.inner.as_mut())?;
+            self.done = !more;
+            self.on = more.then(|| self.inner.doc_id());
+            Ok(more)
+        }
+    }
+
+    impl crate::lexical::reader::PostingIterator for StrictPostings {
+        fn doc_id(&self) -> u64 {
+            assert!(
+                self.on.is_some(),
+                "doc_id() of an iterator not on a posting"
+            );
+            self.inner.doc_id()
+        }
+        fn term_freq(&self) -> u64 {
+            self.inner.term_freq()
+        }
+        fn positions(&self) -> Result<Vec<u64>> {
+            assert!(
+                self.on.is_some(),
+                "positions() of an iterator not on a posting"
+            );
+            self.inner.positions()
+        }
+        fn next(&mut self) -> Result<bool> {
+            self.step(None, |inner| inner.next())
+        }
+        fn skip_to(&mut self, target: u64) -> Result<bool> {
+            self.step(Some(target), |inner| inner.skip_to(target))
+        }
+        fn cost(&self) -> u64 {
+            self.inner.cost()
+        }
+    }
+
+    /// A reader that counts, by term, the posting iterators asked of the
+    /// reader it wraps, and hands them out as [`StrictPostings`].
+    #[derive(Debug)]
+    struct CountingPostingsReader {
+        inner: std::sync::Arc<dyn LexicalIndexReader>,
+        asked: std::sync::Mutex<HashMap<String, usize>>,
+    }
+
+    impl LexicalIndexReader for CountingPostingsReader {
+        fn doc_count(&self) -> u64 {
+            self.inner.doc_count()
+        }
+        fn max_doc(&self) -> u64 {
+            self.inner.max_doc()
+        }
+        fn is_deleted(&self, doc_id: u64) -> bool {
+            self.inner.is_deleted(doc_id)
+        }
+        fn document(
+            &self,
+            doc_id: u64,
+        ) -> Result<Option<crate::lexical::core::document::Document>> {
+            self.inner.document(doc_id)
+        }
+        fn term_info(
+            &self,
+            field: &str,
+            term: &str,
+        ) -> Result<Option<crate::lexical::reader::ReaderTermInfo>> {
+            self.inner.term_info(field, term)
+        }
+        fn postings(
+            &self,
+            field: &str,
+            term: &str,
+        ) -> Result<Option<Box<dyn crate::lexical::reader::PostingIterator>>> {
+            *self
+                .asked
+                .lock()
+                .unwrap()
+                .entry(term.to_string())
+                .or_default() += 1;
+            Ok(self.inner.postings(field, term)?.map(|inner| {
+                Box::new(StrictPostings {
+                    inner,
+                    done: false,
+                    on: None,
+                }) as Box<dyn crate::lexical::reader::PostingIterator>
+            }))
+        }
+        fn field_stats(&self, field: &str) -> Result<Option<crate::lexical::reader::FieldStats>> {
+            self.inner.field_stats(field)
+        }
+        fn close(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn is_closed(&self) -> bool {
+            false
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// #1885: a span query's matcher and scorer ask the reader for two
+    /// posting iterators per term, one for the candidates and one for the
+    /// spans, however many candidates there are, and only the first when
+    /// there is none. They move no iterator after it returned `false`, nor
+    /// `skip_to` one to a document it is already on or past. This holds on 3
+    /// segments and on 10, whose merged iterators take another form.
+    #[test]
+    fn a_span_matcher_and_scorer_ask_two_postings_per_term() {
+        let mut cases: Vec<NamedSpanQuery<HashMap<String, usize>>> = span_queries()
+            .into_iter()
+            .map(|(name, query, terms)| {
+                let asked = terms
+                    .iter()
+                    .map(|(term, times)| (term.to_string(), 2 * times))
+                    .collect();
+                (name, query, asked)
+            })
+            .collect();
+        cases.push((
+            "absent term",
+            span_term("omega"),
+            HashMap::from([("omega".to_string(), 1)]),
+        ));
+        let mut wrong = Vec::new();
+        for segments in [3u64, 10] {
+            let store = span_store(segments);
+            let reader = store.reader_for_tests().unwrap();
+            for (name, query, expected) in &cases {
+                for part in ["matcher", "scorer"] {
+                    let counting = CountingPostingsReader {
+                        inner: std::sync::Arc::clone(&reader),
+                        asked: Default::default(),
+                    };
+                    let built = match part {
+                        "matcher" => SpanMatcher::new(query.clone_box(), &counting).map(drop),
+                        _ => SpanScorer::new(query.clone_box(), &counting, 1.0).map(drop),
+                    };
+                    let asked = counting.asked.into_inner().unwrap();
+                    if built.is_err() || &asked != expected {
+                        wrong.push(format!(
+                            "{name}, {part}, {segments} segments: {built:?}, asked {asked:?}, \
+                             expected {expected:?}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// #1885: a term's cursor takes the documents in ascending order. A
+    /// document not after the one asked before is an error, not a silent
+    /// answer from an iterator that cannot go back, and the cursor goes on
+    /// from the last document it took.
+    #[test]
+    fn a_term_cursor_refuses_a_document_out_of_order() {
+        let store = span_store(3);
+        let reader = store.reader_for_tests().unwrap();
+        let query = SpanTermQuery::new("body", "alpha");
+        let mut cursor = query.spans_cursor(reader.as_ref()).unwrap();
+
+        assert!(
+            !cursor.spans(6).unwrap().is_empty(),
+            "document 6 holds alpha"
+        );
+        for doc_id in [6, 2] {
+            let spans = cursor.spans(doc_id);
+            assert!(spans.is_err(), "document {doc_id} after 6: {spans:?}");
+        }
+        assert!(
+            !cursor.spans(8).unwrap().is_empty(),
+            "document 8 holds alpha"
+        );
+    }
+
+    /// A span query implemented as another crate would: with the required
+    /// methods only, so that its cursor is the default one, which asks
+    /// `get_spans` for each document. It finds what its term finds.
+    #[derive(Debug, Clone)]
+    struct PlainSpanTerm(SpanTermQuery);
+
+    impl SpanQuery for PlainSpanTerm {
+        fn get_spans(&self, doc_id: u64, reader: &dyn LexicalIndexReader) -> Result<Vec<Span>> {
+            self.0.get_spans(doc_id, reader)
+        }
+        fn candidate_doc_ids(&self, reader: &dyn LexicalIndexReader) -> Result<Vec<u64>> {
+            self.0.candidate_doc_ids(reader)
+        }
+        fn field_name(&self) -> &str {
+            self.0.field_name()
+        }
+        fn clone_box(&self) -> Box<dyn SpanQuery> {
+            Box::new(self.clone())
+        }
+    }
+
+    /// #1885: for every type of span query, and a near holding a span query
+    /// with the default cursor, a cursor gives each candidate the spans
+    /// `get_spans` gives it, and the documents a matcher finds, the scores a
+    /// scorer gives them and the hits of a search, fanned out over the
+    /// segments, are those of `get_spans` over the candidates. This holds
+    /// on one segment, and on 3 and 10 with deleted documents and one
+    /// written again. For a term, a near of adjacent terms and the within
+    /// query, they are also those counted in the documents' words.
+    #[test]
+    fn span_cursors_find_the_spans_get_spans_finds() {
+        use crate::lexical::LexicalSearchRequest;
+
+        let mut queries: Vec<(&str, Box<dyn SpanQuery>)> = span_queries()
+            .into_iter()
+            .map(|(name, query, _)| (name, query))
+            .collect();
+        queries.push((
+            "near of a plain term",
+            span_near(
+                vec![
+                    Box::new(PlainSpanTerm(SpanTermQuery::new("body", "alpha"))),
+                    span_term("beta"),
+                ],
+                1,
+                true,
+            ),
+        ));
+        let words = live_span_words();
+        let counted = |count: &dyn Fn(&[&str]) -> usize| -> Vec<(u64, f32)> {
+            words
+                .iter()
+                .map(|(id, words)| (*id, count(words) as f32))
+                .filter(|&(_, n)| n > 0.0)
+                .collect()
+        };
+        let alphas = counted(&|words| words.iter().filter(|w| **w == "alpha").count());
+        let adjacent = counted(&|words| {
+            words
+                .windows(2)
+                .filter(|pair| pair == &["alpha", "beta"])
+                .count()
+        });
+        // The within query's: each `gamma` within 1 of an `alpha`.
+        let gammas_near_alpha = counted(&|words| {
+            let spans_of = |word: &str| -> Vec<Span> {
+                (0u32..)
+                    .zip(words)
+                    .filter(|(_, w)| **w == word)
+                    .map(|(at, _)| Span::new(at, at + 1, word.to_string()))
+                    .collect()
+            };
+            let alphas = spans_of("alpha");
+            spans_of("gamma")
+                .iter()
+                .filter(|gamma| alphas.iter().any(|alpha| gamma.distance_to(alpha) <= 1))
+                .count()
+        });
+
+        let mut wrong = Vec::new();
+        for segments in [1u64, 3, 10] {
+            let store = span_store(segments);
+            let reader = store.reader_for_tests().unwrap();
+            for (name, query) in &queries {
+                let what = format!("{name}, {segments} segments");
+                let mut candidates = query.candidate_doc_ids(reader.as_ref()).unwrap();
+                candidates.sort_unstable();
+                candidates.dedup();
+                let mut cursor = query.spans_cursor(reader.as_ref()).unwrap();
+                let mut expected = Vec::new();
+                for doc_id in candidates {
+                    let spans = query.get_spans(doc_id, reader.as_ref()).unwrap();
+                    let from_cursor = cursor.spans(doc_id).unwrap();
+                    if from_cursor != spans {
+                        wrong.push(format!(
+                            "{what}, document {doc_id}: cursor {from_cursor:?}, \
+                             get_spans {spans:?}"
+                        ));
+                    }
+                    if !spans.is_empty() {
+                        expected.push((doc_id, spans.len() as f32));
+                    }
+                }
+                if expected.is_empty() {
+                    wrong.push(format!("{what}: nothing matches, so nothing is compared"));
+                }
+                let oracle = match *name {
+                    "term" => Some(&alphas),
+                    "near in order" => Some(&adjacent),
+                    "within" => Some(&gammas_near_alpha),
+                    _ => None,
+                };
+                if let Some(oracle) = oracle
+                    && &expected != oracle
+                {
+                    wrong.push(format!(
+                        "{what}: get_spans {expected:?}, the words {oracle:?}"
+                    ));
+                }
+
+                let mut matcher = SpanMatcher::new(query.clone_box(), reader.as_ref()).unwrap();
+                let scorer = SpanScorer::new(query.clone_box(), reader.as_ref(), 1.0).unwrap();
+                let mut scored = Vec::new();
+                while !matcher.is_exhausted() {
+                    let doc_id = matcher.doc_id();
+                    scored.push((doc_id, scorer.score(doc_id, 1.0, None)));
+                    matcher.next().unwrap();
+                }
+                if scored != expected {
+                    wrong.push(format!("{what}: matched {scored:?}, expected {expected:?}"));
+                }
+
+                let request =
+                    LexicalSearchRequest::new(Box::new(SpanQueryWrapper::new(query.clone_box())))
+                        .limit(100);
+                let mut hits: Vec<(u64, f32)> = store
+                    .search(request)
+                    .unwrap()
+                    .hits
+                    .iter()
+                    .map(|hit| (hit.doc_id, hit.score))
+                    .collect();
+                hits.sort_by_key(|&(doc_id, _)| doc_id);
+                if hits != expected {
+                    wrong.push(format!("{what}: hits {hits:?}, expected {expected:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }
