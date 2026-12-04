@@ -99,6 +99,18 @@ pub trait FieldLengths: Send + Sync + std::fmt::Debug {
     /// The field's length in `doc_id`, or `None` when the document is deleted
     /// or has no value for the field.
     fn get(&self, doc_id: u64) -> Option<u32>;
+
+    /// The lengths of `docs` into `out`, each as [`get`](Self::get) gives it,
+    /// or `avg` where it gives `None`, the length BM25 scores such a document
+    /// with (Issue #588). It fills the first `docs.len().min(out.len())`.
+    ///
+    /// The default calls [`get`](Self::get) for each document. A search reads
+    /// a batch of lengths with one call, instead of one call per document.
+    fn fill_lengths(&self, docs: &[u64], avg: f32, out: &mut [f32]) {
+        for (doc, length) in docs.iter().zip(out.iter_mut()) {
+            *length = self.get(*doc).map_or(avg, |len| len as f32);
+        }
+    }
 }
 
 /// Trait for lexical index readers.
@@ -452,4 +464,47 @@ pub trait PostingIterator: Send + std::fmt::Debug {
     /// Used by query planning to choose efficient execution strategies
     /// (e.g., deciding iteration order for conjunctive queries).
     fn cost(&self) -> u64;
+
+    /// Copy the postings from the current one on into `docs` and `tfs`, each
+    /// document with its term frequency, and move past them, until the
+    /// shorter of the two is full or no posting is left (Issue #588).
+    ///
+    /// Returns how many it copied, and whether a posting is left where it
+    /// stopped: `false` after a [`next()`](Self::next) that returned `false`,
+    /// or at a doc id of `u64::MAX`. Call it where [`doc_id()`](Self::doc_id)
+    /// is valid, as for reading one posting.
+    ///
+    /// The default reads one posting at a time through
+    /// [`doc_id()`](Self::doc_id), [`term_freq()`](Self::term_freq) and
+    /// [`next()`](Self::next). An iterator that holds its postings decoded can
+    /// copy them at once.
+    fn fill_block(&mut self, docs: &mut [u64], tfs: &mut [f32]) -> Result<(usize, bool)> {
+        fill_postings_one_at_a_time(self, docs, tfs)
+    }
+}
+
+/// [`PostingIterator::fill_block`]'s default: read one posting at a time
+/// (Issue #588), so that an iterator that overrides it can fall back on it.
+pub(crate) fn fill_postings_one_at_a_time<I: PostingIterator + ?Sized>(
+    iter: &mut I,
+    docs: &mut [u64],
+    tfs: &mut [f32],
+) -> Result<(usize, bool)> {
+    let capacity = docs.len().min(tfs.len());
+    let mut n = 0;
+    loop {
+        let doc = iter.doc_id();
+        if doc == u64::MAX {
+            return Ok((n, false));
+        }
+        if n == capacity {
+            return Ok((n, true));
+        }
+        docs[n] = doc;
+        tfs[n] = iter.term_freq() as f32;
+        n += 1;
+        if !iter.next()? {
+            return Ok((n, false));
+        }
+    }
 }

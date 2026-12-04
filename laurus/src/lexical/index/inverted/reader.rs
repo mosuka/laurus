@@ -389,6 +389,35 @@ impl crate::lexical::reader::PostingIterator for InvertedIndexPostingIterator {
     fn cost(&self) -> u64 {
         self.data.doc_ids.len() as u64
     }
+
+    /// Copies the postings at once from the decoded doc ids and frequencies,
+    /// and moves the cursor past them (Issue #588). Over a list whose
+    /// frequencies do not match its doc ids, it reads one posting at a time,
+    /// as the trait's default does. So it does before the first `next()`,
+    /// where the trait leaves `doc_id()` undefined and no caller reads.
+    fn fill_block(&mut self, docs: &mut [u64], tfs: &mut [f32]) -> Result<(usize, bool)> {
+        let len = self.data.doc_ids.len();
+        if !self.started || self.data.frequencies.len() != len {
+            return crate::lexical::reader::fill_postings_one_at_a_time(self, docs, tfs);
+        }
+        let start = self.position;
+        if start >= len {
+            return Ok((0, false));
+        }
+        let n = docs.len().min(tfs.len()).min(len - start);
+        let ids = &self.data.doc_ids[start..start + n];
+        let freqs = &self.data.frequencies[start..start + n];
+        for ((doc, tf), (&id, &freq)) in docs
+            .iter_mut()
+            .zip(tfs.iter_mut())
+            .zip(ids.iter().zip(freqs))
+        {
+            *doc = u64::from(id);
+            *tf = freq as f32;
+        }
+        self.position = start + n;
+        Ok((n, self.position < len))
+    }
 }
 
 /// The parts of a segment that its files alone decide (Issue #1423).
@@ -3212,6 +3241,18 @@ impl SegmentFieldLengths {
 impl crate::lexical::reader::FieldLengths for SegmentFieldLengths {
     fn get(&self, doc_id: u64) -> Option<u32> {
         self.segments.iter().find_map(|segment| segment.get(doc_id))
+    }
+
+    /// Looks each document up as [`get`](Self::get) does, in the loop itself
+    /// rather than through a call to `get` per document (Issue #588).
+    fn fill_lengths(&self, docs: &[u64], avg: f32, out: &mut [f32]) {
+        for (doc, length) in docs.iter().zip(out.iter_mut()) {
+            *length = self
+                .segments
+                .iter()
+                .find_map(|segment| segment.get(*doc))
+                .map_or(avg, |len| len as f32);
+        }
     }
 }
 
@@ -6811,6 +6852,70 @@ mod tests {
         }
     }
 
+    /// Issue #588: `fill_block`, which copies from the decoded arrays, copies
+    /// what reading one posting at a time copies (the trait's default), says
+    /// whether a posting is left as that reading does, and leaves the cursor
+    /// where that reading leaves it. From every cursor of a list, with
+    /// buffers of 0 to 9; and before the first `next()`, on an empty list,
+    /// and on a list with fewer frequencies than doc ids, where it reads one
+    /// posting at a time itself.
+    #[test]
+    fn fill_block_copies_what_reading_one_posting_at_a_time_copies() {
+        use crate::lexical::reader::fill_postings_one_at_a_time;
+
+        let postings: Vec<Posting> = (0..40u64)
+            .map(|i| Posting::with_frequency(3 * i + i % 2, 1 + (i % 7) as u32))
+            .collect();
+        let full = InvertedIndexPostingIterator::new(postings).data;
+        let mut short = (*full).clone();
+        short.frequencies.truncate(25);
+        let short = Arc::new(short);
+        let empty = InvertedIndexPostingIterator::new(Vec::new()).data;
+
+        let mut copied = 0;
+        for (label, data) in [("full", &full), ("short", &short), ("empty", &empty)] {
+            let n = data.doc_ids.len();
+            // `None`: before the first `next()`; `Some(c)`: after `c + 1`
+            // calls of `next()`, the last of them past the end when `c == n`.
+            for start in std::iter::once(None).chain((0..=n).map(Some)) {
+                for capacity in 0..10 {
+                    let at = || {
+                        let mut iter =
+                            InvertedIndexPostingIterator::from_decoded_soa_arc(Arc::clone(data));
+                        for _ in 0..start.map_or(0, |c| c + 1) {
+                            iter.next().unwrap();
+                        }
+                        iter
+                    };
+                    let (mut actual, mut expected) = (at(), at());
+                    let (mut docs, mut tfs) = (vec![0u64; capacity], vec![0f32; capacity]);
+                    let (mut want_docs, mut want_tfs) = (docs.clone(), tfs.clone());
+                    let got = actual.fill_block(&mut docs, &mut tfs).unwrap();
+                    let want =
+                        fill_postings_one_at_a_time(&mut expected, &mut want_docs, &mut want_tfs)
+                            .unwrap();
+                    let case = format!("{label} list, start {start:?}, capacity {capacity}");
+                    assert_eq!(got, want, "{case}: count and whether a posting is left");
+                    assert_eq!(docs[..got.0], want_docs[..want.0], "{case}: doc ids");
+                    let bits = |tfs: &[f32]| tfs.iter().map(|tf| tf.to_bits()).collect::<Vec<_>>();
+                    assert_eq!(
+                        bits(&tfs[..got.0]),
+                        bits(&want_tfs[..want.0]),
+                        "{case}: frequencies"
+                    );
+                    assert_eq!(
+                        (actual.position, actual.started, actual.doc_id()),
+                        (expected.position, expected.started, expected.doc_id()),
+                        "{case}: cursor"
+                    );
+                    copied += got.0;
+                }
+            }
+        }
+        // Each list's postings, copied from each cursor in buffers of 1 to 9.
+        assert!(copied > 3_000, "{copied} postings copied");
+    }
+
     // ---- `MergedPostingIterator::skip_to`, Issue #1859 ----------------
 
     /// The term frequency the tests give `child`'s posting of `doc`, so that
@@ -7833,10 +7938,33 @@ mod tests {
         }
     }
 
+    /// Issue #588: `fill_lengths` gives each of `ids` what `get` gives it, or
+    /// the average where `get` gives `None`, over `ids` in batches of 1 to 9.
+    fn assert_fill_lengths_follow_get(
+        lengths: &dyn crate::lexical::reader::FieldLengths,
+        ids: &[u64],
+        what: &str,
+    ) {
+        const AVG: f32 = 12.5;
+        for size in 1..10 {
+            for batch in ids.chunks(size) {
+                let mut out = vec![f32::NAN; batch.len()];
+                lengths.fill_lengths(batch, AVG, &mut out);
+                let got: Vec<u32> = out.iter().map(|length| length.to_bits()).collect();
+                let want: Vec<u32> = batch
+                    .iter()
+                    .map(|&id| lengths.get(id).map_or(AVG, |len| len as f32).to_bits())
+                    .collect();
+                assert_eq!(got, want, "{what}: fill_lengths over {batch:?}");
+            }
+        }
+    }
+
     /// #1298: `SegmentFieldLengths` resolves each segment once, then answers
     /// every lookup as the per-document path does -- across segments, for a
     /// re-added id whose deleted old copy sits in an earlier segment, and for
-    /// a field only some documents have.
+    /// a field only some documents have. Its `fill_lengths` answers as `get`
+    /// does (Issue #588).
     #[test]
     fn field_lengths_match_each_segments_own_lengths() {
         use crate::Document;
@@ -7878,6 +8006,7 @@ mod tests {
             "the fixture must keep a deleted copy of id 5"
         );
 
+        let ids: Vec<u64> = (0..32).collect();
         for field in ["body", "title", "missing"] {
             let lengths = inverted.field_lengths(field).unwrap();
             for id in 0..32u64 {
@@ -7887,9 +8016,11 @@ mod tests {
                     "{field}: doc {id}"
                 );
             }
+            assert_fill_lengths_follow_get(lengths.as_ref(), &ids, field);
             // One segment on its own, as `PerSegmentReaderView` builds it.
             for segment in segments {
                 let lengths = SegmentFieldLengths::new(field, [(0, u64::MAX, segment)]);
+                assert_fill_lengths_follow_get(&lengths, &ids, field);
                 let segment = segment.read().unwrap();
                 for id in 0..32u64 {
                     assert_eq!(
@@ -7971,6 +8102,8 @@ mod tests {
             let expected = (held && !deleted).then(|| (1 + id % 7) as u32);
             assert_eq!(lengths.get(id), expected, "length of doc {id}");
         }
+        let ids: Vec<u64> = (0..=210).collect();
+        assert_fill_lengths_follow_get(lengths.as_ref(), &ids, "body");
         assert_eq!(LexicalIndexReader::doc_count(inverted), 10);
     }
 

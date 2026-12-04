@@ -380,6 +380,110 @@ fn budget_spent(elapsed: Duration, timeout: Duration) -> bool {
     elapsed >= timeout
 }
 
+/// How many documents the default loop scores together, in
+/// [`read_blocks_until_floor`] and in the loop that follows it.
+const BATCH_SIZE: usize = 8;
+
+#[cfg(test)]
+thread_local! {
+    /// The batches [`read_blocks_until_floor`] has read on this thread, so
+    /// that a test can tell it ran (Issue #588).
+    static BLOCK_BATCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Read, score and collect whole batches from `matcher` while `collector`
+/// has no floor, as the default loop of `search_with_collector_deadline`
+/// would one document at a time (Issue #588).
+///
+/// Without a floor (`min_competitive()` is `-inf`) that loop skips nothing,
+/// and on one thread the floor changes only when the loop hands a batch to
+/// the collector. So a batch that starts without a floor is read whole: one
+/// [`Matcher::fill_block`] and one [`FieldLengths::fill_lengths`] call for the
+/// batch, instead of several dynamic calls for each document. It stops before
+/// the first batch that starts with a floor, and the default loop goes on
+/// from there. It calls `deadline` once for each document it reads, with the
+/// running count `scanned` the default loop goes on with.
+///
+/// The per-segment fanout runs it on each segment, where another segment's
+/// search can also raise the floor, which the collectors share (Issue #1866).
+/// This function asks for the floor twice per batch rather than about once
+/// per document, and the collector reads the shared floor again only after a
+/// number of asks, so it can go on reading batches for a while after another
+/// segment raised the floor. It then scores documents the default loop would
+/// have skipped, none of which can enter the top k, and never skips one the
+/// default loop would score.
+///
+/// Returns whether the search is done: the matcher has no document left, the
+/// collector needs no more, or, after a full batch, no later document can beat
+/// the floor (the check the default loop makes after each batch).
+///
+/// It is not inlined: inlined into its caller, it made the searches with a
+/// floor, which run only the default loop, cost up to 1.8% more instructions.
+///
+/// [`Matcher::fill_block`]: crate::lexical::query::matcher::Matcher::fill_block
+/// [`FieldLengths::fill_lengths`]: crate::lexical::reader::FieldLengths::fill_lengths
+#[inline(never)]
+fn read_blocks_until_floor<C: Collector>(
+    matcher: &mut dyn crate::lexical::query::matcher::Matcher,
+    scorer: &dyn crate::lexical::query::scorer::Scorer,
+    collector: &mut C,
+    deadline: Option<Deadline>,
+    field_lengths: Option<&dyn crate::lexical::reader::FieldLengths>,
+    avg_fl: f32,
+    scanned: &mut u64,
+) -> Result<bool> {
+    let mut doc_buf: [u64; BATCH_SIZE] = [0; BATCH_SIZE];
+    let mut tf_buf: [f32; BATCH_SIZE] = [0.0; BATCH_SIZE];
+    let mut fl_buf: [f32; BATCH_SIZE] = [0.0; BATCH_SIZE];
+    let mut score_buf: [f32; BATCH_SIZE] = [0.0; BATCH_SIZE];
+    while collector.min_competitive() == f32::NEG_INFINITY {
+        let (got, more) = matcher.fill_block(&mut doc_buf, &mut tf_buf)?;
+        // `fill_block` fills the buffer unless no document is left, so the
+        // batches start where the default loop's do.
+        debug_assert!(
+            !more || got == BATCH_SIZE,
+            "{got} documents, with some left"
+        );
+        #[cfg(test)]
+        BLOCK_BATCHES.with(|batches| batches.set(batches.get() + 1));
+        for _ in 0..got {
+            if let Some(d) = deadline {
+                d.check(*scanned)?;
+            }
+            *scanned = scanned.wrapping_add(1);
+        }
+        if got > 0 {
+            match field_lengths {
+                Some(lengths) => lengths.fill_lengths(&doc_buf[..got], avg_fl, &mut fl_buf[..got]),
+                None => fl_buf[..got].fill(avg_fl),
+            }
+            scorer.batch_score(
+                &doc_buf[..got],
+                &tf_buf[..got],
+                &fl_buf[..got],
+                &mut score_buf[..got],
+            );
+            for i in 0..got {
+                collector.collect(doc_buf[i], score_buf[i])?;
+                if !collector.needs_more() {
+                    return Ok(true);
+                }
+            }
+        }
+        if !more {
+            return Ok(true);
+        }
+        let min_comp = collector.min_competitive();
+        if got == BATCH_SIZE
+            && min_comp != f32::NEG_INFINITY
+            && scorer.block_max_score_at(doc_buf[got - 1]) <= min_comp
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// A searcher that executes queries against an index reader.
 #[derive(Debug)]
 pub struct InvertedIndexSearcher {
@@ -553,7 +657,11 @@ impl InvertedIndexSearcher {
         // `min_competitive()`, so batching delays them by up to
         // `BATCH_SIZE - 1` docs. The buffer flushes also fire before
         // any per-block skip so the skip target stays accurate.
-        const BATCH_SIZE: usize = 8;
+        //
+        // While the collector has no floor, `read_blocks_until_floor` reads
+        // whole batches first, one call to the matcher for each batch
+        // (Issue #588). This loop goes on from the first batch that starts
+        // with a floor, and is the one that skips.
         let mut doc_buf: [u64; BATCH_SIZE] = [0; BATCH_SIZE];
         let mut tf_buf: [f32; BATCH_SIZE] = [0.0; BATCH_SIZE];
         let mut fl_buf: [f32; BATCH_SIZE] = [0.0; BATCH_SIZE];
@@ -570,6 +678,18 @@ impl InvertedIndexSearcher {
         // clock read (Issue #600). Starts at 0 so the first iteration checks
         // immediately, which makes a zero/expired budget fail fast.
         let mut scanned: u64 = 0;
+
+        if read_blocks_until_floor(
+            matcher.as_mut(),
+            scorer.as_ref(),
+            &mut collector,
+            deadline,
+            field_lengths,
+            avg_fl,
+            &mut scanned,
+        )? {
+            return Ok(collector);
+        }
 
         // Iterate through matching documents
         while !matcher.is_exhausted() {
@@ -2353,6 +2473,209 @@ mod tests {
             self.0.reset()
         }
         // bmw_capable defaults to false → searcher uses the legacy path.
+    }
+
+    /// A collector like [`NonBmwTopDocs`] that reports the floor `f32::MIN`
+    /// where the collector it wraps has none (`-inf`), so the default loop reads one
+    /// document at a time, as it did before Issue #588. The scores' bounds
+    /// the loop compares with the floor are at least 0, so this floor skips
+    /// nothing; once the wrapped collector has a floor, it reports that one,
+    /// and the loop skips as it does.
+    #[derive(Debug)]
+    struct OneDocumentAtATime(TopDocsCollector);
+
+    impl Collector for OneDocumentAtATime {
+        fn collect(&mut self, doc_id: u64, score: f32) -> Result<()> {
+            self.0.collect(doc_id, score)
+        }
+        fn results(&self) -> Vec<crate::lexical::query::SearchHit> {
+            self.0.results()
+        }
+        fn total_hits(&self) -> u64 {
+            self.0.total_hits()
+        }
+        fn needs_more(&self) -> bool {
+            self.0.needs_more()
+        }
+        fn min_score(&self) -> f32 {
+            self.0.min_score()
+        }
+        fn min_competitive(&self) -> f32 {
+            let floor = self.0.min_competitive();
+            if floor == f32::NEG_INFINITY {
+                f32::MIN
+            } else {
+                floor
+            }
+        }
+        fn reset(&mut self) {
+            self.0.reset()
+        }
+    }
+
+    /// Issue #588: reading whole batches while the collector has no floor
+    /// returns what reading one document at a time returns: the same top
+    /// documents, with the same score bits, in the same order, and the same
+    /// total. Over one segment, whose posting iterator copies a batch at
+    /// once, and three, whose merged iterator reads one posting at a time;
+    /// for a term, an AND, an OR with `minimum_should_match` 1, and synonym
+    /// queries with and without weights; with k of 1, 10 and 1000, counting
+    /// no total, up to 5, up to 300 and every match. The first 100 documents
+    /// hold the term with the highest frequency, so a search that stops
+    /// counting soon gets a floor that later blocks fall below.
+    #[test]
+    fn reading_batches_without_a_floor_returns_what_reading_one_document_at_a_time_returns() {
+        use crate::Document;
+        use crate::lexical::query::boolean::BooleanQueryBuilder;
+        use crate::lexical::query::synonym::SynonymQuery;
+        use crate::lexical::store::LexicalStore;
+        use crate::lexical::store::config::LexicalIndexConfig;
+
+        let body = |id: u64| {
+            let mut words = Vec::new();
+            if id.is_multiple_of(2) {
+                let alpha = if id < 100 { 8 } else { 1 + id % 3 };
+                words.extend(std::iter::repeat_n("alpha", alpha as usize));
+            }
+            if id.is_multiple_of(3) {
+                words.push("beta");
+            }
+            if id % 5 < 2 {
+                words.extend(std::iter::repeat_n("gamma", 1 + (id % 3) as usize));
+            }
+            words.extend(std::iter::repeat_n("filler", (id * 7 % 13) as usize));
+            words.join(" ")
+        };
+        let query = |name: &str| -> Box<dyn Query> {
+            let term = |t: &str| Box::new(TermQuery::new("body", t)) as Box<dyn Query>;
+            match name {
+                "term" => term("alpha"),
+                "and" => Box::new(
+                    BooleanQueryBuilder::new()
+                        .must(term("alpha"))
+                        .must(term("gamma"))
+                        .build(),
+                ),
+                "or msm 1" => Box::new(
+                    BooleanQueryBuilder::new()
+                        .should(term("alpha"))
+                        .should(term("beta"))
+                        .should(term("gamma"))
+                        .minimum_should_match(1)
+                        .build(),
+                ),
+                "synonym" => Box::new(SynonymQuery::new("body", vec!["alpha", "gamma"])),
+                _ => Box::new(SynonymQuery::weighted(
+                    "body",
+                    vec![("alpha", 1.0), ("gamma", 0.5)],
+                )),
+            }
+        };
+        let batches = || BLOCK_BATCHES.with(|batches| batches.get());
+
+        let (mut compared, mut skipped) = (0, 0);
+        for segments in [1u64, 3] {
+            let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+            let store = LexicalStore::new(storage, LexicalIndexConfig::default()).unwrap();
+            for id in 0..700u64 {
+                let doc = Document::builder().add_text("body", body(id)).build();
+                store.upsert_document(id, doc).unwrap();
+                if (id + 1) % 700u64.div_ceil(segments) == 0 || id == 699 {
+                    store.commit().unwrap();
+                }
+            }
+            let reader = store.reader_for_tests().unwrap();
+            let count = reader
+                .as_any()
+                .downcast_ref::<InvertedIndexReader>()
+                .unwrap()
+                .segment_count();
+            assert_eq!(count as u64, segments, "segments of the fixture");
+            let searcher = InvertedIndexSearcher::from_arc(reader);
+            for name in ["term", "and", "or msm 1", "synonym", "weighted synonym"] {
+                let matches = searcher
+                    .search_with_collector(
+                        query(name),
+                        TopDocsCollector::new(1).with_total_hits_threshold(Some(u64::MAX)),
+                    )
+                    .unwrap()
+                    .total_hits();
+                for k in [1, 10, 1000] {
+                    for threshold in [None, Some(5), Some(300), Some(u64::MAX)] {
+                        let case = format!(
+                            "{segments} segment(s), {name}, k {k}, threshold {threshold:?}"
+                        );
+                        let collector =
+                            || TopDocsCollector::new(k).with_total_hits_threshold(threshold);
+                        let before = batches();
+                        let batched = searcher
+                            .search_with_collector(query(name), NonBmwTopDocs(collector()))
+                            .unwrap();
+                        let read = batches() - before;
+                        let one = searcher
+                            .search_with_collector(query(name), OneDocumentAtATime(collector()))
+                            .unwrap();
+                        assert_eq!(
+                            batches() - before,
+                            read,
+                            "{case}: one at a time read a batch"
+                        );
+                        let hits = |hits: Vec<SearchHit>| {
+                            hits.iter()
+                                .map(|hit| (hit.doc_id, hit.score.to_bits()))
+                                .collect::<Vec<_>>()
+                        };
+                        assert_eq!(
+                            hits(batched.results()),
+                            hits(one.results()),
+                            "{case}: top documents"
+                        );
+                        assert_eq!(batched.total_hits(), one.total_hits(), "{case}: total");
+                        assert!(read > 0, "{case}: no batch read");
+                        if threshold == Some(u64::MAX) {
+                            assert_eq!(batched.total_hits(), matches, "{case}: every match");
+                            assert!(
+                                read * 8 >= matches,
+                                "{case}: {read} batches for {matches} matches"
+                            );
+                        }
+                        // The floor came and the loop skipped documents.
+                        skipped += usize::from(batched.total_hits() < matches);
+                        compared += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(compared, 2 * 5 * 3 * 4);
+        assert!(skipped >= 6, "{skipped} searches skipped a document");
+    }
+
+    /// Issue #588: the block read checks the deadline as it reads, so a
+    /// search that counts every match stops in its first batch on a spent
+    /// budget instead of reading every match. It calls
+    /// `search_with_collector_deadline` directly, so that the check `search`
+    /// makes after the search cannot hide a missing one.
+    #[test]
+    fn the_block_read_checks_the_deadline() {
+        let searcher = populated_searcher(1);
+        let before = BLOCK_BATCHES.with(|batches| batches.get());
+        let err = searcher
+            .search_with_collector_deadline(
+                Box::new(TermQuery::new("content", "hello")),
+                TopDocsCollector::new(10).with_total_hits_threshold(Some(u64::MAX)),
+                false,
+                Some(Deadline::new(Timer::now(), Duration::ZERO)),
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("timeout"),
+            "expected a timeout error, got: {err}"
+        );
+        assert_eq!(
+            BLOCK_BATCHES.with(|batches| batches.get()) - before,
+            1,
+            "batches read before the timeout"
+        );
     }
 
     /// PR-F: BMW fast path must produce the same top-K (same docs,
