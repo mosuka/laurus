@@ -1564,12 +1564,16 @@ impl LexicalIndex for InvertedIndex {
     /// is published too: that failure is logged at `warn`, and the replaced
     /// segments' files are kept for the sweep, since a crash may bring back
     /// the previous manifest that lists them (Issue #1542).
+    ///
+    /// Returns the number of live documents whose data of the field was
+    /// discarded for want of a stored value (Issue #1872; see
+    /// [`LexicalIndex::rebuild_field`]).
     fn rebuild_field(
         &self,
         name: &str,
         option: FieldOption,
         analyzer: Option<Arc<dyn Analyzer>>,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         self.check_closed()?;
 
         // #1083: `option` is the field's NEW setting. For anything other
@@ -1598,11 +1602,20 @@ impl LexicalIndex for InvertedIndex {
         // in some segments only.
         let analyzer = analyzer.filter(|_| option.indexed());
 
+        // Issue #1872: a document without a stored value keeps the field's
+        // data when `option` indexes it as the old option did.
+        let keep_unstored = self
+            .fields
+            .read()
+            .get(name)
+            .is_some_and(|old| old.keeps_index_data_under(&option));
+
         // #1683: the stored values are converted to `option` as well, so a
         // change of the field's type rebuilds the documents written before
         // it as documents written after it.
+        let mut discarded = 0;
         self.rewrite_segments(name, |engine, segments, new_segment_ids| {
-            engine.rebuild_field_across_segments(
+            let (results, count) = engine.rebuild_field_across_segments(
                 segments,
                 name,
                 &option,
@@ -1610,15 +1623,47 @@ impl LexicalIndex for InvertedIndex {
                 target_term_vectors,
                 target_doc_values,
                 target_position_increment_gap,
+                keep_unstored,
                 new_segment_ids,
-            )
+            )?;
+            discarded = count;
+            Ok(results)
         })?;
 
         // Update the field's option in the index's fields, which the next
         // writer is built with (#1081: also for a field from the config the
         // index was opened with).
         self.fields.write().insert(name.to_string(), option);
-        Ok(())
+        Ok(discarded)
+    }
+
+    /// Whether [`Self::rebuild_field`] to `option` would discard a live
+    /// document's data for want of a stored value (Issue #1872), without
+    /// rebuilding.
+    ///
+    /// No segment is read when `option` does not index the field, or
+    /// indexes it as the old option did: the rebuild then discards nothing
+    /// for want of a stored value. Otherwise each published segment is read
+    /// with the rebuild's own per-document test.
+    fn rebuild_would_discard(
+        &self,
+        name: &str,
+        option: &FieldOption,
+        pending_deleted: &dyn Fn(u64) -> bool,
+    ) -> Result<bool> {
+        self.check_closed()?;
+        let keeps = self
+            .fields
+            .read()
+            .get(name)
+            .is_some_and(|old| old.keeps_index_data_under(option));
+        if !option.indexed() || keeps {
+            return Ok(false);
+        }
+        use self::segment::merge_engine::{MergeConfig, MergeEngine};
+        let segments = self.load_segments()?;
+        MergeEngine::new(MergeConfig::default(), self.storage.clone())
+            .any_document_without_stored_value(&segments, name, pending_deleted)
     }
 }
 
@@ -3466,7 +3511,7 @@ mod tests {
             ("rebuild_field", |index| {
                 index
                     .rebuild_field("body", FieldOption::Text(TextOption::default()), None)
-                    .unwrap()
+                    .unwrap();
             }),
             ("delete_field", |index| index.delete_field("body").unwrap()),
             ("close", |index| index.close().unwrap()),

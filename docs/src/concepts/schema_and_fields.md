@@ -848,7 +848,9 @@ The requested change is classified into one of three kinds, reported as
   field of any lexical type). A lexical field is rebuilt from its stored values only, so every
   change that needs a rebuild of a `stored: false` lexical field is
   `Destructive` ([#1685](https://github.com/mosuka/laurus/issues/1685)),
-  except turning `indexed` off, which needs no value.
+  except turning `indexed` off, which needs no value. A change that indexes
+  the field as before, such as turning `doc_values` on, keeps the field's
+  terms and points all the same (see below).
 
 `Reindex` and `Destructive` changes are rejected unless you explicitly
 pass `UpdateFieldOptions { reindex: true, .. }` — an opt-in gate against
@@ -889,6 +891,24 @@ search. A lexical field's new option (e.g. `stored`, or `indexed` or
 `doc_values` turned off) applies to the documents written after the
 change; the documents written before it keep the option they were
 written with.
+
+Turning `stored` on therefore stores no value of the documents written
+before it, and a later rebuild of the field has none to re-derive them
+from ([#1872](https://github.com/mosuka/laurus/issues/1872)):
+
+- **Kept:** when the new option indexes the field as the old one did,
+  those documents keep their terms, points and norms, and the change stays
+  a `Reindex`. That is a change of `doc_values` or `highlight_offsets`, or
+  turning `indexed` or `multi_valued` on, or `term_vectors` off.
+- **Discarded:** any other rebuild discards their data of the field: a
+  change of `analyzer` or of type, `term_vectors` turned on, a
+  `position_increment_gap` change while positions are stored, or
+  `multi_valued` turned off. `update_field` then reports the change as
+  `Destructive` and records the field in `pending_reindex`.
+
+A dry run reports the same. To find out, it reads the index's stored
+documents, for a change of the second kind. To keep those documents, put
+them again with their values before the change.
 
 Turning `indexed` off on an `Integer`, `Float`, `DateTime` or `Geo` field
 is a `Reindex` instead, whether the field is stored or not

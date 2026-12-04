@@ -3060,7 +3060,9 @@ impl Engine {
     ///
     /// Unlike [`Self::add_field`]/[`Self::delete_field`], a field option
     /// change may or may not require existing on-disk data to be rebuilt.
-    /// [`schema::classify_change`] decides which:
+    /// [`schema::classify_change`] decides which, from the two options, and
+    /// a lexical `Reindex` can turn out `Destructive` from the data (see
+    /// below):
     ///
     /// - [`FieldChangeKind::MetadataOnly`](schema::FieldChangeKind::MetadataOnly):
     ///   applied to the open index at once, with no reopen and no existing
@@ -3101,14 +3103,30 @@ impl Engine {
     ///   kind to or from MultiVector) this physically deletes the
     ///   field's data and recreates it empty under the new option. For a
     ///   **lexical** field (any change on a `stored: false` field) there
-    ///   is no separate purge step: the rebuild above naturally leaves the
-    ///   field empty for every document that has no stored value to
-    ///   re-derive it from. Either way the field is recorded in
+    ///   is no separate purge step: the rebuild above leaves the field
+    ///   empty for a document that has no stored value to re-derive it
+    ///   from, unless the new option indexes the field as the old one did
+    ///   (see below). Either way the field is recorded in
     ///   [`Schema::pending_reindex`](schema::Schema::pending_reindex) so
     ///   the loss stays discoverable via `GetSchema`, and this also
     ///   requires `opts.reindex == true` — this crate does not gate
     ///   destructive changes behind a separate flag; see #1077's design
     ///   discussion.
+    ///
+    /// A document can lack a stored value of a field that is stored now:
+    /// turning `stored` on is metadata only, so the documents written before
+    /// keep none (Issue #1872). A lexical `Reindex` that would discard such
+    /// a document's data is reported as `Destructive` instead, and recorded
+    /// in `pending_reindex`. That happens when the new option indexes the
+    /// field differently: another analyzer, `term_vectors` or
+    /// `position_increment_gap`, type, or `multi_valued: true -> false`.
+    /// When it indexes the field as the old option did, as a change of
+    /// `doc_values` or `highlight_offsets` does, such a document keeps the
+    /// field's terms, points and norms, and the change stays a `Reindex`.
+    /// An applied call classifies from the documents the rebuild discarded;
+    /// a dry run, or a call refused for want of `opts.reindex`, reads the
+    /// lexical segments' stored documents to find whether it would, which
+    /// costs a pass over them for a change of the first kind.
     ///
     /// A `Reindex` or `Destructive` change first makes the WAL durable, as
     /// [`Self::commit`] does, and a `Reindex` keeps every delete and update
@@ -3146,6 +3164,8 @@ impl Engine {
     /// - The change is classified as [`FieldChangeKind::Reindex`](schema::FieldChangeKind::Reindex)
     ///   or [`FieldChangeKind::Destructive`](schema::FieldChangeKind::Destructive)
     ///   and `opts.reindex` is `false`.
+    /// - Reading the lexical segments, to find whether a dry run or a
+    ///   refused call of a lexical `Reindex` would discard data, fails.
     /// - Making the WAL durable before the rebuild, or before a lexical
     ///   `MetadataOnly` change commits the store's writer, fails, as in
     ///   [`Self::flush_wal`], or for a `Destructive` change of a vector
@@ -3189,7 +3209,20 @@ impl Engine {
         schema::validate_field_option(name, &option)?;
         field_embedder_definition(&self.schema.read(), name, &option)?;
 
-        let classification = schema::classify_change(&old_option, &option);
+        let mut classification = schema::classify_change(&old_option, &option);
+
+        // Issue #1872: a lexical rebuild discards the data of a document
+        // without a stored value of the field, such as one written while
+        // the field was not stored, unless the new option indexes the field
+        // as the old one did. A dry run, and a call refused below, read
+        // whether it would; an applied call counts what it did.
+        if classification == schema::FieldChangeKind::Reindex
+            && (opts.dry_run || !opts.reindex)
+            && let Some(lexical_opt) = option.to_lexical()
+            && self.lexical.rebuild_would_discard(name, &lexical_opt)?
+        {
+            classification = schema::FieldChangeKind::Destructive;
+        }
 
         if opts.dry_run {
             return Ok(UpdateFieldOutcome {
@@ -3244,7 +3277,7 @@ impl Engine {
                     )));
                 }
 
-                let purge = classification == schema::FieldChangeKind::Destructive;
+                let mut purge = classification == schema::FieldChangeKind::Destructive;
 
                 // The rebuild writes store state outside the commit ladder:
                 // the stores commit their writers, and a vector rebuild writes
@@ -3264,7 +3297,9 @@ impl Engine {
                     self.log.flush_wal()?;
                 }
 
-                if purge {
+                // A lexical rebuild's loss is known once it has run, and is
+                // logged then, with the number of documents (Issue #1872).
+                if purge && option.is_vector() {
                     log::warn!(
                         "update_field: field '{name}' has a destructive change; its existing \
                          data will be discarded"
@@ -3363,8 +3398,22 @@ impl Engine {
 
                     // As in `add_field` (Issue #1499).
                     self.lexical.set_pending_wal_seq(self.applied.watermark())?;
-                    self.lexical
-                        .rebuild_field(name, lexical_opt, field_analyzer)?;
+                    let discarded =
+                        self.lexical
+                            .rebuild_field(name, lexical_opt, field_analyzer)?;
+                    // Issue #1872: a rebuild that discarded a document's
+                    // data for want of a stored value is what it did.
+                    if discarded > 0 {
+                        purge = true;
+                        classification = schema::FieldChangeKind::Destructive;
+                    }
+                    if purge {
+                        log::warn!(
+                            "update_field: field '{name}' has a destructive change; the data \
+                             of {discarded} document(s) without a stored value of it was \
+                             discarded"
+                        );
+                    }
                 }
 
                 {

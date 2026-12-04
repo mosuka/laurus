@@ -704,7 +704,7 @@ let outcome = engine.update_field(
 
 - **`MetadataOnly`**（メタデータのみ）: 既存データへの影響がなく、常に適用されます（例: HNSW の `default_ef_search`）。
 - **`Reindex`**（再構築が必要）: 保存済みの元データから再構築が可能です（例: text フィールドの `analyzer` 変更、`term_vectors` が有効な text フィールドの `position_increment_gap` 変更、`indexed: false → true`、`Integer`・`Float`・`DateTime`・`Geo` フィールドの `indexed: true → false`、保存するフィールドの型の変更（`Text` から `Integer` など）、HNSW の `m`/`ef_construction` 変更、ベクトルフィールドの `Hnsw`・`Flat`・`Ivf` の間でのインデックスの種類の変更）。
-- **`Destructive`**（破壊的変更）: 元データから再構築できず、既存データを破棄します（例: ベクトルフィールドの `dimension`/`embedder`/`distance` の変更や、インデックスの種類の `MultiVector` との間の変更、`stored: false` フィールドの型変更、`stored: false` なフィールドの `multi_valued` を無効にする変更（lexical のどの型でも））。lexical フィールドは保存された値だけから作り直すので、`stored: false` の lexical フィールドの作り直しが要る変更は、すべて `Destructive` です（[#1685](https://github.com/mosuka/laurus/issues/1685)）。ただし、`indexed` を無効にする変更は値を使わないので除きます。
+- **`Destructive`**（破壊的変更）: 元データから再構築できず、既存データを破棄します（例: ベクトルフィールドの `dimension`/`embedder`/`distance` の変更や、インデックスの種類の `MultiVector` との間の変更、`stored: false` フィールドの型変更、`stored: false` なフィールドの `multi_valued` を無効にする変更（lexical のどの型でも））。lexical フィールドは保存された値だけから作り直すので、`stored: false` の lexical フィールドの作り直しが要る変更は、すべて `Destructive` です（[#1685](https://github.com/mosuka/laurus/issues/1685)）。ただし、`indexed` を無効にする変更は値を使わないので除きます。`doc_values` を有効にする変更のように、フィールドを前と同じに索引する変更では、それでもフィールドのタームとポイントは残ります（後述）。
 
 `Reindex` と `Destructive` は、明示的に `UpdateFieldOptions { reindex: true, .. }` を指定しない限り拒否されます（再構築に時間がかかる、あるいはデータを失うため、意図しない実行を防ぐオプトイン方式です）。
 
@@ -715,6 +715,13 @@ lexical の `Reindex` は、各ドキュメントのそのフィールドの保�
 新しいオプションが受け付けない保存値があると、`DynamicFieldPolicy` にかかわらず、`update_field` は `InvalidArgument` で失敗します。たとえば、`Integer` にするときの `"abc"`、`Geo` にするときの整数、単一値にするときの 2 つ以上の値を持つ配列です。エラーはそのドキュメントの `_id` と値を示し、スキーマもインデックスも変わりません。そのドキュメントを直すか削除してから、`update_field` を呼び直してください。dry run は値を確かめません。ドキュメントストアは put したときの値を保つので、`get_documents` と検索が返すドキュメントは、変換していない値を示します。
 
 `MetadataOnly` の変更は、インデックスを開き直したり `laurus serve` を再起動したりしなくても、開いているインデックスにすぐ効きます（[#1494](https://github.com/mosuka/laurus/issues/1494)）。ベクトルフィールドの新しい `default_ef_search`・`n_probe`・`base_weight` は、次の検索から使われます。lexical フィールドの新しいオプション（例: `stored`、無効にした `indexed`・`doc_values`）は、変更の後に書いたドキュメントに効きます。変更の前に書いたドキュメントは、書いたときのオプションのままです。
+
+そのため、`stored` を有効にしても、その前に書いたドキュメントの値は保存されません。後でそのフィールドを作り直すとき、それらのドキュメントには作り直す元の値がありません（[#1872](https://github.com/mosuka/laurus/issues/1872)）。
+
+- **残す:** 新しいオプションがフィールドを前と同じに索引するときは、それらのドキュメントのターム・ポイント・norms を残し、変更は `Reindex` のままです。`doc_values` や `highlight_offsets` の変更、`indexed` や `multi_valued` を有効にする変更、`term_vectors` を無効にする変更がこれに当たります。
+- **捨てる:** それ以外の作り直しは、それらのドキュメントのそのフィールドのデータを捨てます。`analyzer` や型の変更、`term_vectors` を有効にする変更、positions を保存しているときの `position_increment_gap` の変更、`multi_valued` を無効にする変更がこれに当たります。このとき `update_field` は、変更を `Destructive` と報告し、フィールドを `pending_reindex` に記録します。
+
+dry run も同じ分類を返します。後者の変更では、それを確かめるために、インデックスの保存されたドキュメントを読みます。それらのドキュメントを残したいときは、変更の前に値を付けて put し直してください。
 
 `Integer`・`Float`・`DateTime`・`Geo` フィールドの `indexed` を無効にする変更は、保存するかどうかにかかわらず、`Reindex` です（[#1868](https://github.com/mosuka/laurus/issues/1868)）。これらのフィールドの範囲検索と geo の検索は、そのフィールドの BKD tree を持たないセグメントでは、保存されたドキュメントを走査します。変更の後に書いたドキュメントにだけ効かせると、BKD tree を持つセグメントと持たないセグメントが混ざり、フィルターを付けた検索や、マージの後の検索が、後者のドキュメントを取りこぼします。再構築は、すべてのセグメントからそのフィールドの BKD tree とタームを消します。保存するフィールドの範囲検索と geo の検索は、その後はすべてのドキュメントを走査します。保存しないフィールドは、はじめから `indexed: false` で作ったときと同じく、どの検索にも当たりません。`Geo3d` フィールドの検索は BKD tree でしか当たらないので、`indexed` を無効にする変更は `MetadataOnly` のままです。
 

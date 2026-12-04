@@ -1145,6 +1145,45 @@ impl FieldOption {
             FieldOption::Bytes(opt) => opt.multi_valued,
         }
     }
+
+    /// Whether the terms, BKD points and norms a document was indexed with
+    /// under this option are those `new` would index from the same value
+    /// (Issue #1872).
+    ///
+    /// A field rebuild re-derives the field from each document's stored
+    /// value. A document written while the field was not stored has none,
+    /// so the rebuild keeps its existing data when this holds, and discards
+    /// it otherwise. It holds when `new` indexes the field, of the same
+    /// type, and:
+    ///
+    /// - for a `Text` field, with the same analyzer, without turning
+    ///   `term_vectors` on, and with the same `position_increment_gap`
+    ///   while both store positions. Turning `term_vectors` off keeps the
+    ///   frequencies, as the writer drops positions it does not store;
+    /// - without turning `multi_valued` off, which a document's existing
+    ///   data cannot be checked against.
+    ///
+    /// `doc_values`, `highlight_offsets` and `stored` do not matter: what
+    /// they add is derived from the stored value alone. Neither does
+    /// `indexed: false -> true`: the terms of a document written while the
+    /// field was indexed come from the analyzer it has now, since changing
+    /// the analyzer rebuilds the field. A `new` that does not index the
+    /// field writes no terms or points, so nothing is kept (Issue #1868).
+    pub(crate) fn keeps_index_data_under(&self, new: &FieldOption) -> bool {
+        if !new.indexed() || (self.multi_valued() && !new.multi_valued()) {
+            return false;
+        }
+        match (self, new) {
+            (FieldOption::Text(old), FieldOption::Text(new)) => {
+                old.analyzer == new.analyzer
+                    && (old.term_vectors || !new.term_vectors)
+                    && !(old.term_vectors
+                        && new.term_vectors
+                        && old.position_increment_gap != new.position_increment_gap)
+            }
+            (old, new) => std::mem::discriminant(old) == std::mem::discriminant(new),
+        }
+    }
 }
 
 impl Default for GeoOption {
@@ -1262,5 +1301,159 @@ mod tests {
                 "stored() mismatch for {option:?}"
             );
         }
+    }
+
+    /// Issue #1872: `keeps_index_data_under` holds exactly for the changes
+    /// whose new option indexes a document's value as the old one did.
+    #[test]
+    fn keeps_index_data_under_holds_for_the_changes_that_index_alike() {
+        use FieldOption::{Boolean, Bytes, DateTime, Float, Geo, Geo3d, Integer, Text};
+        let text = TextOption::default;
+        let int = IntegerOption::default;
+        let mut cases: Vec<(&str, FieldOption, FieldOption, bool)> = vec![
+            (
+                "Text doc_values on",
+                Text(text().doc_values(false)),
+                Text(text()),
+                true,
+            ),
+            (
+                "Text highlight_offsets on",
+                Text(text()),
+                Text(text().highlight_offsets(true)),
+                true,
+            ),
+            (
+                "Text stored on",
+                Text(text().stored(false)),
+                Text(text()),
+                true,
+            ),
+            (
+                "Text indexed on",
+                Text(text().indexed(false)),
+                Text(text()),
+                true,
+            ),
+            (
+                "Text multi_valued on",
+                Text(text()),
+                Text(text().multi_valued(true)),
+                true,
+            ),
+            (
+                "Text term_vectors off",
+                Text(text()),
+                Text(text().term_vectors(false)),
+                true,
+            ),
+            (
+                "Text gap without positions",
+                Text(text().term_vectors(false)),
+                Text(text().term_vectors(false).position_increment_gap(7)),
+                true,
+            ),
+            (
+                "Text analyzer",
+                Text(text()),
+                Text(text().analyzer("simple")),
+                false,
+            ),
+            (
+                "Text term_vectors on",
+                Text(text().term_vectors(false)),
+                Text(text()),
+                false,
+            ),
+            (
+                "Text gap with positions",
+                Text(text()),
+                Text(text().position_increment_gap(7)),
+                false,
+            ),
+            (
+                "Text multi_valued off",
+                Text(text().multi_valued(true)),
+                Text(text()),
+                false,
+            ),
+            (
+                "Text indexed off",
+                Text(text()),
+                Text(text().indexed(false)),
+                false,
+            ),
+            (
+                "Integer indexed on",
+                Integer(int().indexed(false)),
+                Integer(int()),
+                true,
+            ),
+            (
+                "Integer indexed off",
+                Integer(int()),
+                Integer(int().indexed(false)),
+                false,
+            ),
+            (
+                "Integer multi_valued off",
+                Integer(IntegerOption {
+                    multi_valued: true,
+                    ..int()
+                }),
+                Integer(int()),
+                false,
+            ),
+            ("Text to Integer", Text(text()), Integer(int()), false),
+            (
+                "Integer to Float",
+                Integer(int()),
+                Float(FloatOption::default()),
+                false,
+            ),
+            (
+                "Bytes",
+                Bytes(BytesOption::default()),
+                Bytes(BytesOption::default()),
+                false,
+            ),
+        ];
+        // Turning `doc_values` on, for every type that has it.
+        for (label, old, new) in [
+            ("Integer", Integer(int().doc_values(false)), Integer(int())),
+            (
+                "Float",
+                Float(FloatOption::default().doc_values(false)),
+                Float(FloatOption::default()),
+            ),
+            (
+                "Boolean",
+                Boolean(BooleanOption::default().doc_values(false)),
+                Boolean(BooleanOption::default()),
+            ),
+            (
+                "DateTime",
+                DateTime(DateTimeOption::default().doc_values(false)),
+                DateTime(DateTimeOption::default()),
+            ),
+            (
+                "Geo",
+                Geo(GeoOption::default().doc_values(false)),
+                Geo(GeoOption::default()),
+            ),
+            (
+                "Geo3d",
+                Geo3d(Geo3dOption::default().doc_values(false)),
+                Geo3d(Geo3dOption::default()),
+            ),
+        ] {
+            cases.push((label, old, new, true));
+        }
+        let wrong: Vec<&str> = cases
+            .iter()
+            .filter(|(_, old, new, keeps)| old.keeps_index_data_under(new) != *keeps)
+            .map(|(label, ..)| *label)
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:?}");
     }
 }

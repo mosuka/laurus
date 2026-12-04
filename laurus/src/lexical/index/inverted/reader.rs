@@ -1555,6 +1555,26 @@ impl SegmentReader {
         Ok(None)
     }
 
+    /// Whether a document's stored fields hold `field`, without cloning any
+    /// value (Issue #1872): `None` for a document this segment does not
+    /// hold. Unlike [`Self::document_fields`], it answers for a deleted
+    /// document too.
+    ///
+    /// A field rebuild asks it of every document, to find those it has no
+    /// stored value to re-derive the field from, together with
+    /// [`Self::field_length`], which answers `None` for a deleted document.
+    pub(crate) fn has_stored_field(&self, doc_id: u64, field: &str) -> Result<Option<bool>> {
+        if self.core.stored_documents.read().unwrap().is_none() {
+            self.core.load_stored_documents()?;
+        }
+
+        let docs = self.core.stored_documents.read().unwrap();
+        Ok(docs
+            .as_ref()
+            .and_then(|documents| documents.get(&doc_id))
+            .map(|doc| doc.fields.contains_key(field)))
+    }
+
     /// This segment's term dictionary, loaded on first use (Issues #1420,
     /// #1423): once loaded, or once the segment has been loaded whole,
     /// `.dict` is not read again.
