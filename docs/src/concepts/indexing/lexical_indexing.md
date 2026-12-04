@@ -132,6 +132,17 @@ call, the way the walk of #503 did. Lucene's postings `advance` also
 searches the current block from its position, and reaches for skip data
 only past it.
 
+A reader over several segments reads a term's postings through one
+iterator over each segment's iterator, in doc id order. Its `skip_to`
+first moves one posting, as `next()` does. If the target is still ahead,
+it moves only the segments' iterators behind the target, each with the
+`skip_to` above, and leaves the others where they are (Issue #1859). A
+target one posting ahead so costs one step, and a far one a gallop for
+each segment behind it; it used to walk the merged postings one at a time.
+The searches that run
+over the whole index rather than segment by segment reach it, such as
+the engine's filter and a count with `min_score`.
+
 The table is co-located with the posting list rather than stored in a
 separate file, matching Lucene 9 / Tantivy. Older segments remain
 readable: v1 segments (without the on-disk skip table) have it rebuilt

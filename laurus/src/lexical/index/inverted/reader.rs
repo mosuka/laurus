@@ -3740,6 +3740,13 @@ impl TermDictionaryAccess for InvertedIndexReader {
 /// - **Heap** for larger segment counts (`> LINEAR_THRESHOLD`). The
 ///   pre-#412 implementation, kept verbatim for big merges where the
 ///   heap's algorithmic edge dominates.
+///
+/// `skip_to` moves by one posting, as `next()` does, and then, if its
+/// target is still ahead, moves only the sub-iterators behind the target,
+/// each with its own `skip_to`, instead of walking the merged postings one
+/// at a time (Issue #1859). The searches that run on a reader over several
+/// segments rather than on each segment, such as the engine's filter, reach
+/// it.
 #[derive(Debug)]
 pub struct MergedPostingIterator {
     /// Storage strategy chosen at construction time based on segment count.
@@ -3800,6 +3807,19 @@ impl Ord for IteratorWrapper {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         // Reverse order for Min-Heap (smallest doc_id at top)
         other.current_doc.cmp(&self.current_doc)
+    }
+}
+
+impl IteratorWrapper {
+    /// Move the sub-iterator to its first posting at or after `target` with
+    /// its own `skip_to`, which gallops, and return whether there is one
+    /// (Issue #1859). Even after an error, `current_doc` ends on the doc id
+    /// the sub-iterator was left on, so that the merged order and
+    /// `term_freq()` keep agreeing with it.
+    fn advance_to(&mut self, target: u64) -> Result<bool> {
+        let moved = self.iter.skip_to(target);
+        self.current_doc = self.iter.doc_id();
+        moved
     }
 }
 
@@ -3970,27 +3990,113 @@ impl crate::lexical::reader::PostingIterator for MergedPostingIterator {
         self.advance()
     }
 
+    /// Advance to the first posting at or after `target` in the merged
+    /// order, staying put when the current one already is; return whether
+    /// there is one.
+    ///
+    /// It first moves by one posting, as `next()` does, which lands when
+    /// `target` is the next posting in the merged order, as it mostly is
+    /// for a dense conjunction, at what `next()` costs. Only when `target`
+    /// is still ahead do the sub-iterators behind it move with their own
+    /// `skip_to`, which gallops over a segment's postings (Issue #1854),
+    /// the one at the minimum while the minimum is behind `target`
+    /// (Issue #1859); those that run out are dropped. The heap form
+    /// advances its top as Lucene's `DisjunctionDISIApproximation.advance`
+    /// does, and the linear form finds its minimum again after each move,
+    /// as `advance` does. A far target so costs a gallop for each
+    /// sub-iterator behind it, where walking the merged postings one at a
+    /// time, the earlier implementation, cost a step for each posting
+    /// before it. A sub-iterator at or past `target` is not touched. Each
+    /// sub-iterator lands on its first posting at or after `target` and
+    /// never moves backwards, so the minimum is the posting the walk would
+    /// reach.
+    ///
+    /// When a sub-iterator's `skip_to` fails, the error is returned, and the
+    /// iterator stays on the minimum of the sub-iterators it still holds,
+    /// each on the doc id it was left on, so that `doc_id()`, `term_freq()`
+    /// and `next()` keep agreeing. A failure in the first posting is
+    /// `advance`'s, which `next()` also takes, and is left as it was.
     fn skip_to(&mut self, target: u64) -> Result<bool> {
-        // Ensure started before skipping
-        if !self.started {
-            self.started = true;
+        self.started = true;
+        // Already at or past the target, or exhausted (`u64::MAX`); else
+        // one posting, which may reach the target.
+        if self.current_doc >= target || !self.advance()? || self.current_doc >= target {
+            return Ok(self.current_doc != u64::MAX);
         }
-
-        // Naive implementation: just call next until we reach or pass target
-        // (call the advancing logic directly, not via next() which checks started)
-        while self.doc_id() < target {
-            if !self.advance()? {
-                return Ok(false);
-            }
-        }
-
-        Ok(self.doc_id() != u64::MAX)
+        self.skip_behind_to(target)
     }
 
     fn cost(&self) -> u64 {
         match &self.inner {
             MergeImpl::Linear { wrappers, .. } => wrappers.iter().map(|w| w.iter.cost()).sum(),
             MergeImpl::Heap(heap) => heap.iter().map(|w| w.iter.cost()).sum(),
+        }
+    }
+}
+
+impl MergedPostingIterator {
+    /// The part of `skip_to` past its first posting, for a `target` still
+    /// ahead (Issue #1859): move the sub-iterators behind `target` with
+    /// their own `skip_to`, the one at the minimum while the minimum is
+    /// behind it.
+    ///
+    /// Kept out of line, so that `skip_to` stays as small as the walk it
+    /// replaced, whose one `advance` a target one posting ahead takes:
+    /// inlined into `skip_to`, this part made a `skip_to` one posting ahead
+    /// take 6 to 44% longer in `posting_merge_bench`'s `skip_to` group.
+    #[inline(never)]
+    fn skip_behind_to(&mut self, target: u64) -> Result<bool> {
+        let mut failed = None;
+        match &mut self.inner {
+            MergeImpl::Linear { wrappers, min_idx } => {
+                while let Some(wrapper) = wrappers.get_mut(*min_idx) {
+                    if wrapper.current_doc >= target {
+                        break;
+                    }
+                    match wrapper.advance_to(target) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            wrappers.swap_remove(*min_idx);
+                        }
+                        Err(error) => failed = Some(error),
+                    }
+                    *min_idx = if wrappers.is_empty() {
+                        0
+                    } else {
+                        find_min_idx(wrappers)
+                    };
+                    if failed.is_some() {
+                        break;
+                    }
+                }
+                self.current_doc = wrappers.get(*min_idx).map_or(u64::MAX, |w| w.current_doc);
+            }
+            MergeImpl::Heap(heap) => {
+                while let Some(mut top) = heap.peek_mut() {
+                    if top.current_doc >= target {
+                        break;
+                    }
+                    // Releasing `top` restores the heap order, also after an
+                    // error: `advance_to` leaves it on its sub-iterator's doc
+                    // id.
+                    match top.advance_to(target) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            std::collections::binary_heap::PeekMut::pop(top);
+                        }
+                        Err(error) => {
+                            failed = Some(error);
+                            break;
+                        }
+                    }
+                }
+                self.current_doc = heap.peek().map_or(u64::MAX, |w| w.current_doc);
+            }
+        }
+
+        match failed {
+            Some(error) => Err(error),
+            None => Ok(self.current_doc != u64::MAX),
         }
     }
 }
@@ -6699,6 +6805,654 @@ mod tests {
                 "step {step}"
             );
             if at >= n {
+                iter = fresh();
+                cursor = None;
+            }
+        }
+    }
+
+    // ---- `MergedPostingIterator::skip_to`, Issue #1859 ----------------
+
+    /// The term frequency the tests give `child`'s posting of `doc`, so that
+    /// `term_freq()` names the child a merged iterator landed on
+    /// (Issue #1859).
+    fn merged_test_freq(child: usize, doc: u64) -> u32 {
+        (child as u32 + 1) * 10_000 + (doc % 10_000) as u32
+    }
+
+    /// The doc ids of `n` children of a merged iterator holding `total`
+    /// postings between them, then one empty child (Issue #1859). The doc
+    /// ids ascend with gaps of 1 to 4 drawn from `seed`, and `layout` says
+    /// how they are dealt:
+    ///
+    /// - `"interleaved"`: the `i`-th posting to child `i % n`;
+    /// - `"runs"`: each child a run of consecutive postings, of 1, 2 or 3
+    ///   shares in turn;
+    /// - `"random"`: the first `n` postings one to each child, the rest
+    ///   each to a child drawn at random.
+    ///
+    /// Each of the `n` children holds a posting when `total` is at least
+    /// `3 * n`.
+    fn merged_test_children(layout: &str, n: usize, total: usize, seed: u64) -> Vec<Vec<u64>> {
+        use rand::rngs::StdRng;
+        use rand::{RngExt, SeedableRng};
+
+        let mut rng = StdRng::seed_from_u64(seed);
+        let mut doc = 0u64;
+        let docs: Vec<u64> = (0..total)
+            .map(|_| {
+                doc += rng.random_range(1..=4u64);
+                doc
+            })
+            .collect();
+        let mut children = vec![Vec::new(); n + 1];
+        match layout {
+            "interleaved" => {
+                for (i, &d) in docs.iter().enumerate() {
+                    children[i % n].push(d);
+                }
+            }
+            "runs" => {
+                let shares: usize = (0..n).map(|c| 1 + c % 3).sum();
+                let mut start = 0;
+                for (c, child) in children.iter_mut().take(n).enumerate() {
+                    let end = if c + 1 == n {
+                        total
+                    } else {
+                        start + total * (1 + c % 3) / shares
+                    };
+                    child.extend_from_slice(&docs[start..end]);
+                    start = end;
+                }
+            }
+            "random" => {
+                for (i, &d) in docs.iter().enumerate() {
+                    let c = if i < n { i } else { rng.random_range(0..n) };
+                    children[c].push(d);
+                }
+            }
+            _ => unreachable!("unknown layout {layout}"),
+        }
+        children
+    }
+
+    /// Each child's posting list, with [`merged_test_freq`] as the
+    /// frequencies, shared by the iterators of a test (Issue #1859).
+    fn merged_test_lists(children: &[Vec<u64>]) -> Vec<Arc<DecodedPostingList>> {
+        children
+            .iter()
+            .enumerate()
+            .map(|(c, ids)| {
+                let postings = ids
+                    .iter()
+                    .map(|&d| Posting::with_frequency(d, merged_test_freq(c, d)))
+                    .collect();
+                InvertedIndexPostingIterator::new(postings).data
+            })
+            .collect()
+    }
+
+    /// A fresh merged iterator over `lists` (Issue #1859).
+    fn merged_test_iterator(lists: &[Arc<DecodedPostingList>]) -> MergedPostingIterator {
+        let iterators = lists
+            .iter()
+            .map(|list| {
+                Box::new(InvertedIndexPostingIterator::from_decoded_soa_arc(
+                    Arc::clone(list),
+                )) as Box<dyn PostingIterator>
+            })
+            .collect();
+        MergedPostingIterator::new(iterators).unwrap()
+    }
+
+    /// The postings `children` hold as `(doc id, term frequency)`, in doc
+    /// id order: what a walk over the merged iterator reads (Issue #1859).
+    fn merged_test_reference(children: &[Vec<u64>]) -> Vec<(u64, u64)> {
+        let mut all: Vec<(u64, u64)> = children
+            .iter()
+            .enumerate()
+            .flat_map(|(c, ids)| {
+                ids.iter()
+                    .map(move |&d| (d, u64::from(merged_test_freq(c, d))))
+            })
+            .collect();
+        all.sort_unstable();
+        all
+    }
+
+    /// Check one `skip_to(target)` of a merged iterator whose cursor is at
+    /// `from` in `reference` (Issue #1859): its return value, the doc id and
+    /// the term frequency it lands on, which name the child, and the doc id
+    /// the following `next()` gives, which pins the landing position.
+    fn check_merged_skip_from(
+        iter: &mut dyn PostingIterator,
+        reference: &[(u64, u64)],
+        from: usize,
+        target: u64,
+        label: &str,
+    ) {
+        let from = from.min(reference.len());
+        let want = from + reference[from..].partition_point(|&(d, _)| d < target);
+        assert_eq!(
+            iter.skip_to(target).unwrap(),
+            want < reference.len(),
+            "{label}: return value"
+        );
+        let (want_doc, want_freq) = reference.get(want).copied().unwrap_or((u64::MAX, 0));
+        assert_eq!(iter.doc_id(), want_doc, "{label}: landed doc id");
+        assert_eq!(iter.term_freq(), want_freq, "{label}: landed child");
+        let want_next = reference.get(want + 1).map(|&(d, _)| d);
+        assert_eq!(
+            iter.next().unwrap(),
+            want_next.is_some(),
+            "{label}: next() after the landing"
+        );
+        assert_eq!(
+            iter.doc_id(),
+            want_next.unwrap_or(u64::MAX),
+            "{label}: doc id after next()"
+        );
+    }
+
+    /// `skip_to` on a merged iterator lands where a walk over the merged
+    /// postings would (Issue #1859): from a fresh iterator, from every
+    /// cursor `next()` reaches and from the exhausted one, to every doc id,
+    /// the ids beside them, past the end and past `u32`. The children are
+    /// laid out three ways, in the linear form (8 children or fewer) and in
+    /// the heap.
+    #[test]
+    fn merged_skip_to_from_every_cursor_matches_a_walk() {
+        for n in [2usize, 3, 8, 9, 20] {
+            for layout in ["interleaved", "runs", "random"] {
+                let children = merged_test_children(layout, n, 4 * n + 7, 1859 + n as u64);
+                assert!(
+                    children[..n].iter().all(|c| !c.is_empty()),
+                    "n={n} {layout}: every child holds a posting"
+                );
+                let lists = merged_test_lists(&children);
+                let reference = merged_test_reference(&children);
+                let mut targets = vec![0, u64::from(u32::MAX), u64::from(u32::MAX) + 1, u64::MAX];
+                for &(d, _) in &reference {
+                    targets.extend([d - 1, d, d + 1]);
+                }
+                targets.push(reference.last().unwrap().0 + 1000);
+                for &target in &targets {
+                    let label = format!("n={n} {layout} target={target}");
+                    let mut fresh = merged_test_iterator(&lists);
+                    assert_eq!(
+                        matches!(fresh.inner, MergeImpl::Heap(_)),
+                        n > LINEAR_THRESHOLD,
+                        "{label}: form"
+                    );
+                    check_merged_skip_from(
+                        &mut fresh,
+                        &reference,
+                        0,
+                        target,
+                        &format!("{label} fresh"),
+                    );
+                    // `p + 1` calls of `next()` leave the cursor at `p`; at
+                    // `p == reference.len()` the iterator is exhausted.
+                    for p in 0..=reference.len() {
+                        let mut iter = merged_test_iterator(&lists);
+                        for _ in 0..=p {
+                            iter.next().unwrap();
+                        }
+                        check_merged_skip_from(
+                            &mut iter,
+                            &reference,
+                            p,
+                            target,
+                            &format!("{label} cursor={p}"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A seeded random mix of `next()` and `skip_to` on a merged iterator
+    /// matches a reference cursor at every step (Issue #1859), in the
+    /// linear form and in the heap. The targets are up to 2^12 doc ids
+    /// ahead, and sometimes behind.
+    #[test]
+    fn merged_skip_to_and_next_sequences_match_a_reference_cursor() {
+        use rand::rngs::StdRng;
+        use rand::{RngExt, SeedableRng};
+
+        for n in [3usize, 8, 9, 20] {
+            for layout in ["interleaved", "runs", "random"] {
+                let children = merged_test_children(layout, n, 20_000, 18_590 + n as u64);
+                let lists = merged_test_lists(&children);
+                let reference = merged_test_reference(&children);
+                let len = reference.len();
+                let mut rng = StdRng::seed_from_u64(1859 * n as u64);
+                let mut iter = merged_test_iterator(&lists);
+                // `None` until a posting is consumed; then the cursor's index.
+                let mut cursor: Option<usize> = None;
+                for step in 0..5_000 {
+                    let label = format!("n={n} {layout} step {step}");
+                    if rng.random_range(0..4u32) == 0 {
+                        let want = cursor.map_or(0, |c| c + 1);
+                        assert_eq!(iter.next().unwrap(), want < len, "{label}: next()");
+                        cursor = Some(want);
+                    } else {
+                        let from = cursor.unwrap_or(0);
+                        let base = reference[from.min(len - 1)].0;
+                        let scale = rng.random_range(0..=12u32);
+                        let delta = rng.random_range(0..(1u64 << scale));
+                        let target = if rng.random_range(0..8u32) == 0 {
+                            base.saturating_sub(delta)
+                        } else {
+                            base + delta
+                        };
+                        let want = from + reference[from..].partition_point(|&(d, _)| d < target);
+                        assert_eq!(
+                            iter.skip_to(target).unwrap(),
+                            want < len,
+                            "{label}: skip_to({target}) from {from}"
+                        );
+                        cursor = Some(want);
+                    }
+                    let at = cursor.unwrap();
+                    let (want_doc, want_freq) = reference.get(at).copied().unwrap_or((u64::MAX, 0));
+                    assert_eq!(iter.doc_id(), want_doc, "{label}: doc id");
+                    assert_eq!(iter.term_freq(), want_freq, "{label}: child");
+                    if at >= len {
+                        iter = merged_test_iterator(&lists);
+                        cursor = None;
+                    }
+                }
+            }
+        }
+    }
+
+    /// A target past `u32` exhausts a merged iterator, while `u32::MAX`
+    /// itself is a doc id `skip_to` lands on, in the linear form and in the
+    /// heap (Issue #1859).
+    #[test]
+    fn merged_skip_to_targets_beyond_u32() {
+        let max = u64::from(u32::MAX);
+        for extra in [0usize, 8] {
+            let mut children = vec![vec![5, max - 1], vec![1u64 << 31, max]];
+            children.extend((0..extra).map(|c| vec![10 + c as u64]));
+            let lists = merged_test_lists(&children);
+            let label = format!("{} children", children.len());
+
+            let mut iter = merged_test_iterator(&lists);
+            assert!(iter.skip_to(max).unwrap(), "{label}");
+            assert_eq!(iter.doc_id(), max, "{label}");
+            assert_eq!(
+                iter.term_freq(),
+                u64::from(merged_test_freq(1, max)),
+                "{label}"
+            );
+            for target in [max + 1, u64::MAX, (1u64 << 32) + 5] {
+                let mut iter = merged_test_iterator(&lists);
+                assert!(!iter.skip_to(target).unwrap(), "{label} target={target}");
+                assert_eq!(iter.doc_id(), u64::MAX, "{label} target={target}");
+                assert!(!iter.next().unwrap(), "{label} target={target}");
+            }
+        }
+    }
+
+    /// The `next()` and `skip_to()` calls a [`CountingChild`] got
+    /// (Issue #1859).
+    #[derive(Debug, Default)]
+    struct ChildCalls {
+        next: std::sync::atomic::AtomicUsize,
+        skip_to: std::sync::atomic::AtomicUsize,
+    }
+
+    /// A child of a merged iterator that counts its `next()` and
+    /// `skip_to()` calls into `calls` (Issue #1859).
+    #[derive(Debug)]
+    struct CountingChild {
+        inner: InvertedIndexPostingIterator,
+        calls: Arc<ChildCalls>,
+    }
+
+    impl PostingIterator for CountingChild {
+        fn doc_id(&self) -> u64 {
+            self.inner.doc_id()
+        }
+
+        fn term_freq(&self) -> u64 {
+            self.inner.term_freq()
+        }
+
+        fn positions(&self) -> Result<Vec<u64>> {
+            self.inner.positions()
+        }
+
+        fn next(&mut self) -> Result<bool> {
+            self.calls.next.fetch_add(1, Ordering::Relaxed);
+            self.inner.next()
+        }
+
+        fn skip_to(&mut self, target: u64) -> Result<bool> {
+            self.calls.skip_to.fetch_add(1, Ordering::Relaxed);
+            self.inner.skip_to(target)
+        }
+
+        fn cost(&self) -> u64 {
+            self.inner.cost()
+        }
+    }
+
+    /// A merged iterator over counting children of `lists`, and the
+    /// children's call counts (Issue #1859).
+    fn counted_merged_iterator(
+        lists: &[Arc<DecodedPostingList>],
+    ) -> (MergedPostingIterator, Vec<Arc<ChildCalls>>) {
+        let calls: Vec<Arc<ChildCalls>> = lists.iter().map(|_| Arc::default()).collect();
+        let iterators = lists
+            .iter()
+            .zip(&calls)
+            .map(|(list, calls)| {
+                Box::new(CountingChild {
+                    inner: InvertedIndexPostingIterator::from_decoded_soa_arc(Arc::clone(list)),
+                    calls: Arc::clone(calls),
+                }) as Box<dyn PostingIterator>
+            })
+            .collect();
+        (MergedPostingIterator::new(iterators).unwrap(), calls)
+    }
+
+    /// The `(next(), skip_to())` calls each child got since the last call,
+    /// which resets them (Issue #1859).
+    fn take_child_calls(calls: &[Arc<ChildCalls>]) -> Vec<(usize, usize)> {
+        calls
+            .iter()
+            .map(|c| {
+                (
+                    c.next.swap(0, Ordering::Relaxed),
+                    c.skip_to.swap(0, Ordering::Relaxed),
+                )
+            })
+            .collect()
+    }
+
+    /// One `skip_to` moves each child behind the target at most once by
+    /// `next()` and once by its own `skip_to`, and leaves the children at
+    /// or past the target alone: it does not walk the postings with
+    /// `next()` (Issue #1859). A target that is the next posting moves one
+    /// child by one `next()` only, which is what `next()` itself costs.
+    /// Checked in the linear form and in the heap, with the children
+    /// interleaved, where every child is behind a far target, and in runs,
+    /// where the children after the target's run are past it.
+    #[test]
+    fn merged_skip_to_moves_each_child_behind_the_target_at_most_once() {
+        for n in [3usize, 8, 9, 12] {
+            for layout in ["interleaved", "runs"] {
+                let children = merged_test_children(layout, n, 400 * n, 1859);
+                let lists = merged_test_lists(&children);
+                let reference = merged_test_reference(&children);
+                let (mut iter, calls) = counted_merged_iterator(&lists);
+                assert_eq!(
+                    matches!(iter.inner, MergeImpl::Heap(_)),
+                    n > LINEAR_THRESHOLD,
+                    "n={n} {layout}: form"
+                );
+                assert!(iter.next().unwrap());
+
+                // The next posting.
+                take_child_calls(&calls);
+                assert!(iter.skip_to(reference[1].0).unwrap(), "n={n} {layout}");
+                assert_eq!(iter.doc_id(), reference[1].0, "n={n} {layout}");
+                let near = take_child_calls(&calls);
+                assert_eq!(
+                    near.iter().map(|&(next, _)| next).sum::<usize>(),
+                    1,
+                    "n={n} {layout}: next() calls to the next posting, {near:?}"
+                );
+                assert_eq!(
+                    near.iter().map(|&(_, skip)| skip).sum::<usize>(),
+                    0,
+                    "n={n} {layout}: skip_to() calls to the next posting, {near:?}"
+                );
+
+                // A far target.
+                let target = if layout == "runs" {
+                    let run = &children[n - 2];
+                    run[run.len() / 2]
+                } else {
+                    reference[reference.len() * 3 / 4].0
+                };
+                // Where each child is before the far target.
+                let before: Vec<u64> = children
+                    .iter()
+                    .map(|ids| {
+                        ids.iter()
+                            .copied()
+                            .find(|&d| d >= reference[1].0)
+                            .unwrap_or(u64::MAX)
+                    })
+                    .collect();
+                assert!(iter.skip_to(target).unwrap(), "n={n} {layout}");
+                assert_eq!(iter.doc_id(), target, "n={n} {layout}");
+                let far = take_child_calls(&calls);
+                for (c, &(next, skip)) in far.iter().enumerate() {
+                    let label = format!("n={n} {layout} child {c}");
+                    if before[c] < target {
+                        assert!(
+                            next <= 1 && skip <= 1 && next + skip >= 1,
+                            "{label}: behind the target, moved by {next} next() and \
+                             {skip} skip_to() calls"
+                        );
+                    } else {
+                        assert_eq!(
+                            (next, skip),
+                            (0, 0),
+                            "{label}: at or past the target, (next(), skip_to()) calls"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A child of a merged iterator whose every `skip_to` moves it by one
+    /// posting and then fails (Issue #1859).
+    #[derive(Debug)]
+    struct FailingChild(InvertedIndexPostingIterator);
+
+    impl PostingIterator for FailingChild {
+        fn doc_id(&self) -> u64 {
+            self.0.doc_id()
+        }
+
+        fn term_freq(&self) -> u64 {
+            self.0.term_freq()
+        }
+
+        fn positions(&self) -> Result<Vec<u64>> {
+            self.0.positions()
+        }
+
+        fn next(&mut self) -> Result<bool> {
+            self.0.next()
+        }
+
+        fn skip_to(&mut self, _target: u64) -> Result<bool> {
+            self.0.next()?;
+            Err(LaurusError::index("a failing child"))
+        }
+
+        fn cost(&self) -> u64 {
+            self.0.cost()
+        }
+    }
+
+    /// When a child's `skip_to` fails, the merged iterator returns the error
+    /// and stays on the minimum of the children it still holds, the failing
+    /// one on the posting its `skip_to` left it on: `doc_id()` and
+    /// `term_freq()` name the same posting, and `next()` goes on from it
+    /// (Issue #1859). In both forms another child runs out before the
+    /// failing one is reached.
+    #[test]
+    fn merged_skip_to_stays_on_a_child_it_holds_when_a_child_fails() {
+        let child = |c: usize, ids: &[u64]| {
+            InvertedIndexPostingIterator::new(
+                ids.iter()
+                    .map(|&d| Posting::with_frequency(d, merged_test_freq(c, d)))
+                    .collect(),
+            )
+        };
+        /// The form, the children, and the `(doc id, child)` the iterator
+        /// is on after the error, then after each `next()`.
+        type Case = (
+            &'static str,
+            Vec<Box<dyn PostingIterator>>,
+            Vec<(u64, usize)>,
+        );
+        let cases: Vec<Case> = vec![
+            // One posting moves the failing child from 2 to 5; child 0 runs
+            // out by `skip_to`; the failing child's `skip_to` moves it to 20.
+            (
+                "linear",
+                vec![
+                    Box::new(child(0, &[3])),
+                    Box::new(FailingChild(child(1, &[2, 5, 20, 30]))),
+                ],
+                vec![(20, 1), (30, 1)],
+            ),
+            // One posting takes child 0 out; child 1 runs out by `skip_to`;
+            // the failing child's `skip_to` moves it from 5 to 7.
+            (
+                "heap",
+                {
+                    let mut children: Vec<Box<dyn PostingIterator>> = vec![
+                        Box::new(child(0, &[3])),
+                        Box::new(child(1, &[4])),
+                        Box::new(FailingChild(child(2, &[5, 7, 20]))),
+                    ];
+                    children.extend((3..11).map(|c| {
+                        Box::new(child(c, &[1_000 + c as u64])) as Box<dyn PostingIterator>
+                    }));
+                    children
+                },
+                vec![(7, 2), (20, 2), (1_003, 3)],
+            ),
+        ];
+        for (form, children, expected) in cases {
+            let mut iter = MergedPostingIterator::new(children).unwrap();
+            assert_eq!(
+                matches!(iter.inner, MergeImpl::Heap(_)),
+                form == "heap",
+                "{form}: form"
+            );
+            assert!(iter.next().unwrap(), "{form}");
+
+            assert!(iter.skip_to(10).is_err(), "{form}: the child's error");
+            for (step, &(doc, child)) in expected.iter().enumerate() {
+                if step > 0 {
+                    assert!(iter.next().unwrap(), "{form}: next() {step}");
+                }
+                assert_eq!(iter.doc_id(), doc, "{form}: doc id, step {step}");
+                assert_eq!(
+                    iter.term_freq(),
+                    u64::from(merged_test_freq(child, doc)),
+                    "{form}: the posting of that doc id, step {step}"
+                );
+            }
+        }
+    }
+
+    /// Over a reader of several segments, a term's `postings()` is a merged
+    /// iterator whose `skip_to` and `next()` follow the segments' own
+    /// postings (Issue #1859). The documents are interleaved over three
+    /// segments, one is deleted, and one is added again in a later segment.
+    #[test]
+    fn merged_postings_of_a_reader_follow_its_segments() {
+        use crate::lexical::index::LexicalIndex;
+        use crate::lexical::reader::LexicalIndexReader;
+        use rand::rngs::StdRng;
+        use rand::{RngExt, SeedableRng};
+
+        let ids: Vec<String> = (0..300u64).map(|i| format!("id{i}")).collect();
+        let mut commits: Vec<Vec<(u64, &str)>> = vec![Vec::new(); 3];
+        for i in 0..300u64 {
+            commits[(i % 3) as usize].push((i, ids[i as usize].as_str()));
+        }
+        // Doc 31 was in the second commit; added again in the third, its
+        // first copy is deleted.
+        commits[2].push((31, "id31"));
+        let commit_refs: Vec<&[(u64, &str)]> = commits.iter().map(Vec::as_slice).collect();
+        let index = index_with_id_segments(&commit_refs, &[30]);
+        let reader = index.reader().unwrap();
+        let inverted = reader
+            .as_any()
+            .downcast_ref::<InvertedIndexReader>()
+            .unwrap();
+        assert!(inverted.segment_count() >= 3, "three segments or more");
+
+        // The reference: what each segment's own postings hold, merged.
+        let mut reference: Vec<(u64, u64)> = Vec::new();
+        for segment in inverted.segment_readers() {
+            if let Some(mut postings) = segment.read().unwrap().postings("body", "alpha").unwrap() {
+                while postings.next().unwrap() {
+                    reference.push((postings.doc_id(), postings.term_freq()));
+                }
+            }
+        }
+        reference.sort_unstable();
+        let docs: Vec<u64> = reference.iter().map(|&(d, _)| d).collect();
+        assert!(!docs.contains(&30), "the deleted document is not a posting");
+        assert_eq!(docs.iter().filter(|&&d| d == 31).count(), 1, "doc 31 once");
+        assert_eq!(docs.len(), 299);
+
+        let fresh = || inverted.postings("body", "alpha").unwrap().unwrap();
+        assert!(
+            format!("{:?}", fresh()).starts_with("MergedPostingIterator"),
+            "a term over several segments reads through the merged iterator"
+        );
+        let mut targets = vec![0, u64::MAX];
+        for &d in &docs {
+            targets.extend([d.saturating_sub(1), d, d + 1]);
+        }
+        for &target in &targets {
+            for from in [0usize, 1, 100, 297, 298, 299] {
+                let mut iter = fresh();
+                for _ in 0..=from {
+                    iter.next().unwrap();
+                }
+                check_merged_skip_from(
+                    iter.as_mut(),
+                    &reference,
+                    from,
+                    target,
+                    &format!("cursor={from} target={target}"),
+                );
+            }
+        }
+
+        let mut rng = StdRng::seed_from_u64(1859);
+        let mut iter = fresh();
+        let mut cursor: Option<usize> = None;
+        for step in 0..2_000 {
+            if rng.random_range(0..3u32) == 0 {
+                let want = cursor.map_or(0, |c| c + 1);
+                assert_eq!(iter.next().unwrap(), want < docs.len(), "step {step}");
+                cursor = Some(want);
+            } else {
+                let from = cursor.unwrap_or(0);
+                let target = docs[from.min(docs.len() - 1)] + rng.random_range(0..64u64);
+                let want = from + docs[from..].partition_point(|&d| d < target);
+                assert_eq!(
+                    iter.skip_to(target).unwrap(),
+                    want < docs.len(),
+                    "step {step}"
+                );
+                cursor = Some(want);
+            }
+            let at = cursor.unwrap();
+            assert_eq!(
+                iter.doc_id(),
+                docs.get(at).copied().unwrap_or(u64::MAX),
+                "step {step}"
+            );
+            if at >= docs.len() {
                 iter = fresh();
                 cursor = None;
             }
