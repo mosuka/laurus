@@ -18,10 +18,12 @@ use crate::lexical::index::inverted::reader::SegmentReader;
 use crate::lexical::index::inverted::segment::SegmentInfo;
 use crate::lexical::index::inverted::segment::{ManagedSegmentInfo, MergeCandidate, MergeStrategy};
 use crate::lexical::index::inverted::writer::{
-    DEFAULT_SEGMENT_PREFIX, InvertedIndexWriter, InvertedIndexWriterConfig, analyze_field_value,
+    DEFAULT_SEGMENT_PREFIX, InvertedIndexWriter, InvertedIndexWriterConfig,
+    analyze_field_value_for, highlight_offsets_for,
 };
 use crate::lexical::index::structures::aabb::AABB;
 use crate::lexical::index::structures::doc_id_set::read_doc_id_set;
+use crate::lexical::index::structures::highlight_offsets::HighlightOffsetsReader;
 use crate::lexical::index::structures::visitor::{CellRelation, IntersectVisitor};
 use crate::storage::Storage;
 
@@ -56,6 +58,21 @@ pub struct MergeConfig {
     /// `MergeConfig::default()`, which makes every field fall through to
     /// pure detection, then [`Self::default_doc_values`].
     pub field_doc_values: HashMap<String, bool>,
+
+    /// The current schema's per-field `highlight_offsets` setting, keyed by
+    /// field name (Issue #596).
+    ///
+    /// A merge copies the `.hlo` records its source segments have, without
+    /// analyzing anything, except for a field this map sets to `false`,
+    /// whose records it drops: the schema turned the option off, which
+    /// needs no rebuild. A field the map does not mention keeps whatever
+    /// records the sources have. A field rebuild sets its target field
+    /// separately, from the target option.
+    ///
+    /// Populated by the caller from the owning index's fields, as
+    /// [`Self::field_doc_values`] is; empty for a bare
+    /// `MergeConfig::default()`.
+    pub field_highlight_offsets: HashMap<String, bool>,
 
     /// Index-wide default for whether a field's value is written to
     /// DocValues, used only for a field neither `field_doc_values` nor
@@ -98,6 +115,7 @@ impl Default for MergeConfig {
             use_compound: crate::lexical::index::inverted::compound::default_use_compound(),
             verify_after_merge: true,
             field_doc_values: HashMap::new(),
+            field_highlight_offsets: HashMap::new(),
             default_doc_values: true,
             index_analyzer: None,
             max_merge_buffer_memory: usize::MAX,
@@ -602,6 +620,7 @@ impl MergeEngine {
             fields: HashMap::new(),
             field_term_positions,
             field_doc_values,
+            field_highlight_offsets: self.config.field_highlight_offsets.clone(),
         })
     }
 
@@ -737,6 +756,7 @@ impl MergeEngine {
             analyzer,
             target_term_vectors,
             target_doc_values,
+            highlight_offsets_for(Some(target_option)),
             target_position_increment_gap,
             TargetValue::CoerceTo(&option),
             new_segment_ids,
@@ -774,6 +794,7 @@ impl MergeEngine {
             None,
             false,
             false,
+            false,
             0,
             TargetValue::Discard,
             new_segment_ids,
@@ -792,6 +813,7 @@ impl MergeEngine {
         analyzer: Option<&Arc<dyn Analyzer>>,
         target_term_vectors: bool,
         target_doc_values: bool,
+        target_highlight_offsets: bool,
         target_position_increment_gap: u32,
         target_value: TargetValue<'_>,
         new_segment_ids: &[String],
@@ -828,6 +850,7 @@ impl MergeEngine {
                 &mut doc_values_by_field,
                 target_field,
                 analyzer,
+                target_highlight_offsets,
                 target_position_increment_gap,
                 target_value,
             )?;
@@ -1158,6 +1181,7 @@ impl MergeEngine {
         let recorded_length_fields = reader.norms_field_names()?;
 
         // Pass 2: assemble and upsert each document this segment owns.
+        let highlight = reader.highlight_offsets()?;
         for doc_id in reader.doc_ids()? {
             // Load-bearing: `doc_ids()` returns every stored key, deleted
             // ones included.
@@ -1190,6 +1214,9 @@ impl MergeEngine {
             // reader's cache (Issue #1163) — moving its fields straight in
             // avoids cloning every value a second time.
             analyzed.stored_fields = stored.fields.into_iter().collect();
+            // The `.hlo` records are copied, not derived again: the
+            // postings replay above has no offsets (Issue #596).
+            self.copy_highlight_records(highlight.as_deref(), doc_id, None, &mut analyzed);
 
             // Field lengths are read back from the segment so BM25 length
             // normalization is preserved, up to the `.norms` quantisation
@@ -1257,6 +1284,10 @@ impl MergeEngine {
     ///   it is dropped, and with it the doc values a flush builds from it,
     ///   so nothing of the field is left in the segment.
     ///
+    /// `target_field`'s `.hlo` records (Issue #596) come from its re-analysis
+    /// when `target_highlight_offsets` is set, and are dropped otherwise;
+    /// every other field's records are copied as a merge copies them.
+    ///
     /// # Errors
     ///
     /// Returns an error if reading the segment fails, if analysis fails,
@@ -1271,6 +1302,7 @@ impl MergeEngine {
         doc_values_by_field: &mut HashMap<String, bool>,
         target_field: &str,
         analyzer: Option<&Arc<dyn Analyzer>>,
+        target_highlight_offsets: bool,
         target_position_increment_gap: u32,
         target_value: TargetValue<'_>,
     ) -> Result<Vec<(u64, AnalyzedDocument)>> {
@@ -1361,6 +1393,7 @@ impl MergeEngine {
         // `InvertedIndexWriter::analyze_document` uses for fresh ingestion
         // (`analyze_field_value`), so a rebuilt field is indistinguishable
         // from one indexed fresh under the new option.
+        let highlight = reader.highlight_offsets()?;
         let mut out = Vec::new();
         for doc_id in reader.doc_ids()? {
             if deleted.contains(doc_id) {
@@ -1405,18 +1438,30 @@ impl MergeEngine {
             // into `field_terms` when re-analysis actually produced terms.
             let target_field_present_for_doc = stored.fields.contains_key(target_field);
 
+            self.copy_highlight_records(
+                highlight.as_deref(),
+                doc_id,
+                Some(target_field),
+                &mut analyzed,
+            );
             if let (Some(analyzer), Some(converted)) = (analyzer, stored.fields.get(target_field)) {
-                let (terms, pts) = analyze_field_value(
+                let (terms, pts, record) = analyze_field_value_for(
                     target_field,
                     converted,
                     analyzer,
                     target_position_increment_gap,
+                    target_highlight_offsets,
                 )?;
                 if !terms.is_empty() {
                     analyzed.field_terms.insert(target_field.to_string(), terms);
                 }
                 if !pts.is_empty() {
                     analyzed.point_values.insert(target_field.to_string(), pts);
+                }
+                if let Some(record) = record {
+                    analyzed
+                        .highlight_tokens
+                        .insert(target_field.to_string(), record);
                 }
             }
             // `analyzer.is_none()` (switching to `indexed: false`):
@@ -1450,6 +1495,37 @@ impl MergeEngine {
         }
 
         Ok(out)
+    }
+
+    /// Copy `doc_id`'s `.hlo` records from a source segment's `highlight`
+    /// part into `analyzed` (Issue #596), as they are.
+    ///
+    /// Skips `except` (a field rebuild's target, whose records come from
+    /// its re-analysis) and every field
+    /// [`MergeConfig::field_highlight_offsets`] sets to `false`: the schema
+    /// turned the option off, and a merge is where its records go.
+    fn copy_highlight_records(
+        &self,
+        highlight: Option<&HighlightOffsetsReader>,
+        doc_id: u64,
+        except: Option<&str>,
+        analyzed: &mut AnalyzedDocument,
+    ) {
+        let Some(highlight) = highlight else {
+            return;
+        };
+        for field in highlight.field_names() {
+            if Some(field) == except
+                || self.config.field_highlight_offsets.get(field) == Some(&false)
+            {
+                continue;
+            }
+            if let Some(record) = highlight.record(field, doc_id) {
+                analyzed
+                    .highlight_tokens
+                    .insert(field.to_string(), record.to_vec());
+            }
+        }
     }
 
     /// Verify the integrity of a merged segment.
@@ -3040,6 +3116,7 @@ mod tests {
                     &mut HashMap::new(),
                     "num",
                     None,
+                    false,
                     0,
                     TargetValue::Discard,
                 )
@@ -3104,6 +3181,7 @@ mod tests {
                 &mut HashMap::new(),
                 "num",
                 None,
+                false,
                 0,
                 TargetValue::Discard,
             )

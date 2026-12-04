@@ -153,8 +153,9 @@ pub fn norm_to_length(norm: u8) -> u32 {
 }
 
 /// `true` when a sorted, deduplicated doc-id slice has no gaps, i.e. the
-/// contiguous slot-map fast path applies.
-fn is_contiguous(sorted_doc_ids: &[u64]) -> bool {
+/// contiguous slot-map fast path applies. The `.hlo` part (Issue #596)
+/// shares it.
+pub(crate) fn is_contiguous(sorted_doc_ids: &[u64]) -> bool {
     match (sorted_doc_ids.first(), sorted_doc_ids.last()) {
         (Some(&min), Some(&max)) => max - min + 1 == sorted_doc_ids.len() as u64,
         _ => true, // empty: vacuously contiguous, no slot map needed either way
@@ -343,8 +344,9 @@ impl NormsBuilder {
 }
 
 /// Maps a segment's (possibly non-contiguous) doc ids to dense array slots.
+/// The `.hlo` part (Issue #596) shares it.
 #[derive(Debug)]
-enum SlotMap {
+pub(crate) enum SlotMap {
     /// `doc_ids` form an unbroken range `min_doc_id..min_doc_id + count`.
     Contiguous { min_doc_id: u64, count: u32 },
     /// Sorted ascending doc ids, resolved by binary search.
@@ -352,8 +354,9 @@ enum SlotMap {
 }
 
 impl SlotMap {
+    /// The slot of `doc_id`, or `None` when the map does not hold it.
     #[inline]
-    fn slot_of(&self, doc_id: u64) -> Option<usize> {
+    pub(crate) fn slot_of(&self, doc_id: u64) -> Option<usize> {
         match self {
             SlotMap::Contiguous { min_doc_id, count } => {
                 let offset = doc_id.checked_sub(*min_doc_id)?;

@@ -305,6 +305,8 @@ impl PySchema {
                 position_increment_gap,
                 term_vectors,
                 doc_values,
+                // Not a parameter yet (Issue #596).
+                highlight_offsets: false,
                 analyzer,
             }),
         )

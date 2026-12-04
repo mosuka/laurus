@@ -55,6 +55,7 @@
 //!     stored_fields,
 //!     field_lengths,
 //!     point_values: AHashMap::new(),
+//!     highlight_tokens: AHashMap::new(),
 //! };
 //!
 //! assert_eq!(analyzed_doc.field_lengths["content"], 2);
@@ -105,6 +106,11 @@ pub struct AnalyzedDocument {
     /// the BKD reader deduplicates `doc_id`s during range search so a
     /// document is reported at most once per query.
     pub point_values: AHashMap<String, Vec<Vec<f64>>>,
+    /// Field name to the field's tokens as highlighting reads them, encoded
+    /// as one `.hlo` record (Issue #596), for the fields that opt into
+    /// [`TextOption::highlight_offsets`](crate::lexical::core::field::TextOption::highlight_offsets).
+    /// Empty for every other field.
+    pub highlight_tokens: AHashMap<String, Vec<u8>>,
 }
 
 /// What an index writer keeps per document of an [`AnalyzedDocument`] once
@@ -123,6 +129,9 @@ pub(crate) struct BufferedDocument {
     /// Field name to field length (distinct positions), as
     /// [`AnalyzedDocument::field_lengths`].
     pub(crate) field_lengths: AHashMap<String, u32>,
+    /// Field name to `.hlo` record, as
+    /// [`AnalyzedDocument::highlight_tokens`] (Issue #596).
+    pub(crate) highlight_tokens: AHashMap<String, Vec<u8>>,
     /// This entry's sequence number since the writer's buffer was last
     /// emptied: the tag its points carry in the point columns, so a flush
     /// can tell the points of entries still buffered from those of entries
@@ -151,6 +160,7 @@ impl AnalyzedDocument {
             stored_fields: AHashMap::new(),
             field_lengths: AHashMap::new(),
             point_values: AHashMap::new(),
+            highlight_tokens: AHashMap::new(),
         }
     }
 

@@ -265,6 +265,8 @@ impl PhpSchema {
                 position_increment_gap: positionIncrementGap,
                 term_vectors: termVectors,
                 doc_values: docValues,
+                // Not a parameter yet (Issue #596).
+                highlight_offsets: false,
                 analyzer: analyzer.map(laurus::AnalyzerSpec::Named),
             }),
         )

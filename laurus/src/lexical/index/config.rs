@@ -93,7 +93,9 @@ pub struct InvertedIndexConfig {
     /// separate structure but section 4 of each posting list, gated per
     /// list by an `any_positions` byte. Nothing else consults them: BM25
     /// reads the posting list's own frequency section, and highlighting
-    /// always re-tokenizes the stored text.
+    /// reads the tokens a field stores with
+    /// [`TextOption::highlight_offsets`](crate::lexical::core::field::TextOption::highlight_offsets),
+    /// or re-tokenizes the stored text.
     ///
     /// This is only the **default**. A `Text` field with an explicit
     /// [`TextOption::term_vectors`](crate::lexical::core::field::TextOption)

@@ -328,6 +328,8 @@ impl WasmSchema {
                     .unwrap_or(laurus::lexical::core::field::DEFAULT_POSITION_INCREMENT_GAP),
                 term_vectors: term_vectors.unwrap_or(true),
                 doc_values: doc_values.unwrap_or(true),
+                // Not a parameter yet (Issue #596).
+                highlight_offsets: false,
                 analyzer: analyzer.map(laurus::AnalyzerSpec::Named),
             }),
         )

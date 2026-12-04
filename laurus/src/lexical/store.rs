@@ -793,6 +793,39 @@ impl LexicalStore {
         self.with_searcher(|searcher| searcher.doc_values_batch(field, doc_ids))
     }
 
+    /// Look up `field`'s stored tokens for each of `doc_ids` from the cached
+    /// searcher's snapshot, the one the search that ranked them used
+    /// (Issue #596).
+    ///
+    /// A commit between that search and this call rebuilds the searcher on
+    /// a newer snapshot. An id it no longer holds live answers
+    /// [`Unknown`](crate::lexical::search::searcher::HighlightTokensLookup::Unknown),
+    /// and highlighting analyzes the stored text instead: an internal id
+    /// names one version of one document, so tokens found for it are
+    /// always the tokens of the text pinned for it.
+    ///
+    /// # Arguments
+    ///
+    /// * `field` - A field that stores its tokens (`highlight_offsets`).
+    /// * `doc_ids` - The internal document ids to look up.
+    ///
+    /// # Returns
+    ///
+    /// One [`HighlightTokensLookup`](crate::lexical::search::searcher::HighlightTokensLookup)
+    /// per id.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if building the searcher fails or a segment's
+    /// stored tokens cannot be read.
+    pub(crate) fn highlight_tokens_batch(
+        &self,
+        field: &str,
+        doc_ids: &[u64],
+    ) -> Result<Vec<crate::lexical::search::searcher::HighlightTokensLookup>> {
+        self.with_searcher(|searcher| searcher.highlight_tokens_batch(field, doc_ids))
+    }
+
     /// Run `f` against the cached searcher, building it first if the cache
     /// is empty. `f` runs without the cache's lock (see [`Self::searcher`]).
     ///

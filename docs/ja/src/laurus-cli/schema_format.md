@@ -51,7 +51,7 @@ Caused by:
       |
     2 | indexd = false
       | ^^^^^^
-    unknown field `indexd`, expected one of `indexed`, `stored`, `multi_valued`, `position_increment_gap`, `term_vectors`, `doc_values`, `analyzer`
+    unknown field `indexd`, expected one of `indexed`, `stored`, `multi_valued`, `position_increment_gap`, `term_vectors`, `doc_values`, `highlight_offsets`, `analyzer`
 ```
 
 既存のインデックスの `schema.toml` にも同じ規則が当たります。laurus はそこに自分の知っているキーしか書かないので、知らないキーがあるなら、手で書き足したか、新しい版の laurus が書いたものです。そのようなインデックスは開けず、エラーはファイルとキーを名指しします。次の例は、`index/schema.toml` に同じ `indexd` を書き足したものです。
@@ -65,7 +65,7 @@ Caused by:
       |
     2 | indexd = false
       | ^^^^^^
-    unknown field `indexd`, expected one of `indexed`, `stored`, `multi_valued`, `position_increment_gap`, `term_vectors`, `doc_values`, `analyzer`
+    unknown field `indexd`, expected one of `indexed`, `stored`, `multi_valued`, `position_increment_gap`, `term_vectors`, `doc_values`, `highlight_offsets`, `analyzer`
 ```
 
 キーを消すか、そのインデックスを書いた版の laurus で開いてください。新しく足す省略可能なキーは、デフォルト値以外を設定したときだけ `schema.toml` に書かれるので、古い版で開けなくなるのは、新しい設定を使ったインデックスだけです。
@@ -103,8 +103,9 @@ analyzer = "standard"        # このフィールドのインデックス時と�
 | `stored` | `bool` | `true` | 結果に返せるよう元の値を保存する |
 | `multi_valued` | `bool` | `false` | 文字列の配列を受け付け、term クエリは**いずれかの要素**がタームを含めばマッチ（Lucene 流の "any match"）。フレーズクエリは slop が `position_increment_gap` に達しない限り 2 つの要素をまたがない |
 | `position_increment_gap` | `integer` | `100` | 多値フィールドの要素間で読み飛ばす位置数（Lucene の `positionIncrementGap`）。`0` にすると要素を連結したものとして付番する。`multi_valued = true` でなければ無視される |
-| `term_vectors` | `bool` | `true` | フレーズクエリ・スパンクエリが読み取るタームの位置を保存する。ハイライトは常に保存済みテキストを再トークナイズするため使用しない |
+| `term_vectors` | `bool` | `true` | フレーズクエリ・スパンクエリが読み取るタームの位置を保存する。ハイライトは使用しない |
 | `doc_values` | `bool` | `true` | 値を DocValues（[ソート](../laurus/faceting.md)・ファセット・集計が読み取る列指向ストア）にもコピーする。`stored` も `true` の場合のみ有効 —— 詳細は後述の [共通オプション: `doc_values`](#共通オプション-doc_values) を参照 |
+| `highlight_offsets` | `bool` | `false` | フィールドのトークンを保存し、検索が hit ごとに本文を解析し直さずにハイライトできるようにする。`indexed` と `stored` の両方が `true` の場合のみ有効 —— 詳細は [ハイライトのためのトークンの保存](../concepts/schema_and_fields.md#ハイライトのためのトークンの保存) を参照 |
 | `analyzer` | `string` またはテーブル | *（省略）* | このフィールドのインデックス時とクエリ解析時の両方で使うアナライザ。文字列は組み込みアナライザ（`"standard"`、`"english"`、`"keyword"`、`"simple"`、`"noop"`）か [`[analyzers.*]`](#アナライザ) の名前を指す。テーブルはパラメータ付きの組み込みプリセットを選び、現在は `{ language = "japanese", mode = "normal", dict = "<path>" }` のみ（[テキスト解析](../concepts/analysis.md#schema-からの-per-field-analyzer-設定) を参照）。省略すると `"standard"` を使う |
 
 対話的なスキーマジェネレータ（`laurus create schema`。[スキーマの生成](#スキーマの生成) を参照）は、Text フィールドについて多値にするかどうかを尋ね、多値にする場合は position increment gap も尋ねます。

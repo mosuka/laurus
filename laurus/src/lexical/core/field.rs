@@ -245,8 +245,9 @@ pub struct TextOption {
     /// a query error. Nothing else uses them — a one-term phrase (including
     /// a quoted DSL value that analyzes to one token) matches from the
     /// posting list, BM25 scores from the posting list's own frequency
-    /// section, and highlighting always re-tokenizes the stored text. Costs
-    /// a small per-posting section on disk.
+    /// section, and highlighting reads the tokens [`Self::highlight_offsets`]
+    /// stores, or re-tokenizes the stored text. Costs a small per-posting
+    /// section on disk.
     #[serde(default = "default_true")]
     pub term_vectors: bool,
 
@@ -264,6 +265,23 @@ pub struct TextOption {
     /// rebuilt or the segment merges.
     #[serde(default = "default_true")]
     pub doc_values: bool,
+
+    /// Whether this field's tokens are stored for highlighting (Issue #596).
+    ///
+    /// With `true`, the writer keeps each document's tokens for this field
+    /// (their terms, position increments and byte offsets in the stored
+    /// text) in a segment part of their own, and
+    /// [`Engine::search`](crate::engine::Engine::search) highlights the
+    /// field from them, instead of running the field's analyzer over the
+    /// stored text of every hit again. The highlights are the same either
+    /// way.
+    ///
+    /// Takes effect only when `indexed` and `stored` are both `true`, and
+    /// is ignored otherwise, as `doc_values` is without `stored`. Off by
+    /// default: the tokens take segment space in proportion to the field's
+    /// text. Turning it on rebuilds the field from its stored values.
+    #[serde(default)]
+    pub highlight_offsets: bool,
 
     /// Analyzer reference for this field. Either a bare name
     /// (e.g. `"standard"`, `"english"`) or a parameterized built-in
@@ -340,6 +358,25 @@ impl TextOption {
         self
     }
 
+    /// Sets whether this field's tokens are stored for highlighting
+    /// (Issue #596).
+    ///
+    /// Takes effect only when `indexed` and `stored` are also `true`; see
+    /// the field's doc comment.
+    ///
+    /// # Arguments
+    ///
+    /// * `highlight_offsets` - `true` to store the tokens, `false` to
+    ///   re-tokenize the stored text when highlighting.
+    ///
+    /// # Returns
+    ///
+    /// The modified `TextOption` for method chaining.
+    pub fn highlight_offsets(mut self, highlight_offsets: bool) -> Self {
+        self.highlight_offsets = highlight_offsets;
+        self
+    }
+
     /// Sets the analyzer for this field.
     ///
     /// Accepts either a bare name (`&str` / `String`) for analyzers that
@@ -408,6 +445,7 @@ impl Default for TextOption {
             position_increment_gap: DEFAULT_POSITION_INCREMENT_GAP,
             term_vectors: true,
             doc_values: true,
+            highlight_offsets: false,
             analyzer: None,
         }
     }

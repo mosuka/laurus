@@ -724,6 +724,19 @@ fn classify_text(old: &TextOption, new: &TextOption) -> FieldChangeKind {
             FieldChangeKind::Destructive
         });
     }
+    // Stored tokens for highlighting (Issue #596) take effect only on an
+    // indexed and stored field. Starting to store them derives them from
+    // the stored values, as an analyzer change does; stopping is
+    // metadata-only, as the engine reads them only where the schema says
+    // so, and the next merge drops them.
+    let stores_tokens = |opt: &TextOption| opt.highlight_offsets && opt.indexed && opt.stored;
+    if !stores_tokens(old) && stores_tokens(new) {
+        kind = kind.max(if old.stored {
+            FieldChangeKind::Reindex
+        } else {
+            FieldChangeKind::Destructive
+        });
+    }
     kind
 }
 
@@ -2537,6 +2550,9 @@ mod tests {
                                         multi_valued,
                                         doc_values,
                                         term_vectors,
+                                        // Varied with `term_vectors`, which
+                                        // takes both values (Issue #596).
+                                        highlight_offsets: term_vectors,
                                         position_increment_gap: gap,
                                         analyzer: analyzer.map(Into::into),
                                     }));
@@ -2708,5 +2724,53 @@ mod tests {
                 "TOML output must be byte-identical across repeated calls"
             );
         }
+    }
+
+    /// Issue #596: starting to store a field's tokens derives them from its
+    /// stored values, a `Reindex`; stopping is metadata-only. The option
+    /// takes effect only on an indexed and stored field, so toggling it on
+    /// any other field changes nothing on disk.
+    #[test]
+    fn highlight_offsets_changes_are_classified_by_what_they_store() {
+        let text = |indexed: bool, stored: bool, highlight_offsets: bool| {
+            FieldOption::Text(
+                TextOption::default()
+                    .indexed(indexed)
+                    .stored(stored)
+                    .highlight_offsets(highlight_offsets),
+            )
+        };
+        assert_eq!(
+            classify_change(&text(true, true, false), &text(true, true, true)),
+            FieldChangeKind::Reindex
+        );
+        assert_eq!(
+            classify_change(&text(true, true, true), &text(true, true, false)),
+            FieldChangeKind::MetadataOnly
+        );
+        assert_eq!(
+            classify_change(&text(false, true, false), &text(false, true, true)),
+            FieldChangeKind::MetadataOnly,
+            "not indexed: no tokens"
+        );
+        assert_eq!(
+            classify_change(&text(true, false, false), &text(true, false, true)),
+            FieldChangeKind::MetadataOnly,
+            "not stored: no tokens"
+        );
+        // A schema without the key reads as `false`.
+        let without: TextOption = serde_json::from_str("{}").unwrap();
+        assert!(!without.highlight_offsets);
+        // An unknown key lists it, as `laurus-cli/schema_format.md` quotes.
+        let unknown = serde_json::from_str::<TextOption>(r#"{"indexd": true}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            unknown.contains(
+                "expected one of `indexed`, `stored`, `multi_valued`, `position_increment_gap`, \
+                 `term_vectors`, `doc_values`, `highlight_offsets`, `analyzer`"
+            ),
+            "{unknown}"
+        );
     }
 }

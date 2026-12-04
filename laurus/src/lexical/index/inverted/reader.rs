@@ -38,11 +38,14 @@ use crate::lexical::index::structures::dictionary::BlockTermDictionary;
 use crate::lexical::index::structures::dictionary::TermCursor;
 use crate::lexical::index::structures::dictionary::TermInfo;
 use crate::lexical::index::structures::doc_values::DocValuesReader;
+use crate::lexical::index::structures::highlight_offsets::{
+    HIGHLIGHT_OFFSETS_SUFFIX, HighlightOffsetsReader, decode_record,
+};
 use crate::lexical::index::structures::norms::{NormsColumn, NormsReader};
 use crate::lexical::query::Query;
 use crate::lexical::reader::FieldStats;
 use crate::lexical::reader::PostingIterator;
-use crate::lexical::search::searcher::DocValueLookup;
+use crate::lexical::search::searcher::{DocValueLookup, HighlightTokensLookup};
 use crate::maintenance::deletion::DeletionBitmap;
 use crate::storage::structured::{
     ChecksumStatus, StructReader, ends_in_footer, verify_file_checksum,
@@ -424,6 +427,11 @@ pub(crate) struct SegmentCore {
     /// DocValues reader for this segment.
     doc_values: RwLock<Option<Arc<DocValuesReader>>>,
 
+    /// The segment's `.hlo` part (Issue #596), loaded on first use: the
+    /// outer `None` until then, the inner `None` when the segment has no
+    /// part. See [`Self::highlight_offsets`].
+    highlight_offsets: RwLock<Option<Option<Arc<HighlightOffsetsReader>>>>,
+
     /// Cached BKD trees: field -> tree. Unfiltered; a reader applies its
     /// deletions when it hands one out.
     bkd_trees: RwLock<AHashMap<String, Arc<dyn BKDTree>>>,
@@ -525,6 +533,7 @@ impl SegmentCore {
             stored_documents: RwLock::new(None),
             norms: RwLock::new(None),
             doc_values: RwLock::new(None),
+            highlight_offsets: RwLock::new(None),
             bkd_trees: RwLock::new(AHashMap::new()),
             loaded: AtomicBool::new(false),
             membership: OnceLock::new(),
@@ -561,7 +570,11 @@ impl SegmentCore {
                 .map(|field| format!("{segment_id}.{field}.bkd")),
         );
         if strict {
-            parts.extend(["dict", "docs", "norms", "ids"].map(|s| format!("{segment_id}.{s}")));
+            // `.hlo` (Issue #596) is checked only where a segment has one.
+            parts.extend(
+                ["dict", "docs", "norms", "ids", HIGHLIGHT_OFFSETS_SUFFIX]
+                    .map(|s| format!("{segment_id}.{s}")),
+            );
         }
 
         let dict = format!("{segment_id}.dict");
@@ -831,6 +844,23 @@ impl SegmentCore {
             return Ok(Arc::clone(norms));
         }
         self.load_norms()
+    }
+
+    /// This segment's `.hlo` part (Issue #596), loaded on first use, or
+    /// `None` when the segment has none: no field of it stores its tokens,
+    /// or it was written before the option existed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the part is corrupt.
+    fn highlight_offsets(&self) -> Result<Option<Arc<HighlightOffsetsReader>>> {
+        if let Some(loaded) = self.highlight_offsets.read().unwrap().as_ref() {
+            return Ok(loaded.clone());
+        }
+        let loaded = HighlightOffsetsReader::load(self.storage.as_ref(), &self.key.segment_id)?
+            .map(Arc::new);
+        *self.highlight_offsets.write().unwrap() = Some(loaded.clone());
+        Ok(loaded)
     }
 
     /// See [`SegmentReader::stored_doc_count`].
@@ -1397,6 +1427,16 @@ impl SegmentReader {
     /// This segment's field-length source, loaded on first use.
     fn norms(&self) -> Result<Arc<NormsReader>> {
         self.core.norms()
+    }
+
+    /// This segment's `.hlo` part (Issue #596), loaded on first use, or
+    /// `None` when the segment has none.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the part is corrupt.
+    pub(crate) fn highlight_offsets(&self) -> Result<Option<Arc<HighlightOffsetsReader>>> {
+        self.core.highlight_offsets()
     }
 
     /// Get field statistics for a specific field.
@@ -2971,6 +3011,65 @@ impl InvertedIndexReader {
                     answers[i] = DocValueLookup::Value(value.clone());
                 } else if segment.membership().holds(doc_id) == Some(true) {
                     answers[i] = DocValueLookup::Absent;
+                }
+            }
+        }
+        Ok(answers)
+    }
+
+    /// Look up `field`'s stored tokens for each of `doc_ids` (Issue #596),
+    /// as [`Self::doc_values_batch`] looks up DocValues: each segment whose
+    /// range holds a still-unanswered id is visited once, and a deleted
+    /// copy does not answer.
+    ///
+    /// # Arguments
+    ///
+    /// * `field` - A field that stores its tokens (`highlight_offsets`).
+    /// * `doc_ids` - The internal document ids to look up.
+    ///
+    /// # Returns
+    ///
+    /// One entry per id: [`Tokens`](HighlightTokensLookup::Tokens) for a
+    /// live document whose segment stores the field's tokens, and
+    /// [`Unknown`](HighlightTokensLookup::Unknown) otherwise, which
+    /// highlights by analyzing the stored text.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the reader is closed, or if a segment's `.hlo`
+    /// part is corrupt.
+    pub fn highlight_tokens_batch(
+        &self,
+        field: &str,
+        doc_ids: &[u64],
+    ) -> Result<Vec<HighlightTokensLookup>> {
+        self.check_closed()?;
+        let mut answers = vec![HighlightTokensLookup::Unknown; doc_ids.len()];
+        for (min_doc_id, max_doc_id, segment) in self.segment_ranges() {
+            let pending: Vec<usize> = (0..doc_ids.len())
+                .filter(|&i| {
+                    matches!(answers[i], HighlightTokensLookup::Unknown)
+                        && (min_doc_id..=max_doc_id).contains(&doc_ids[i])
+                })
+                .collect();
+            if pending.is_empty() {
+                continue;
+            }
+            let segment = segment.read().unwrap();
+            let Some(part) = segment.highlight_offsets()? else {
+                continue;
+            };
+            let deletions = segment.deletions();
+            for i in pending {
+                let doc_id = doc_ids[i];
+                if deletions
+                    .as_ref()
+                    .is_some_and(|deletions| deletions.contains(doc_id))
+                {
+                    continue;
+                }
+                if let Some(record) = part.record(field, doc_id) {
+                    answers[i] = HighlightTokensLookup::Tokens(decode_record(record)?);
                 }
             }
         }

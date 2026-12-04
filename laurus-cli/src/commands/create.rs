@@ -460,6 +460,8 @@ fn prompt_text_option() -> Result<FieldOption> {
         position_increment_gap,
         term_vectors,
         doc_values,
+        // Not asked yet; a schema file can set it (Issue #596).
+        highlight_offsets: false,
         analyzer,
     }))
 }

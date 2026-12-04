@@ -2,6 +2,8 @@ mod applied_seqs;
 #[cfg(test)]
 mod dsl_vector_patterns_tests;
 mod grouping;
+#[cfg(test)]
+mod highlight_offsets_tests;
 pub mod json_document;
 #[cfg(test)]
 mod multi_vector_tests;
@@ -402,13 +404,26 @@ async fn run_commit_ladder(
 /// read that reaches its point.
 #[cfg(test)]
 pub(crate) mod test_hooks {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     type Hook = Box<dyn FnOnce()>;
 
     thread_local! {
         static AFTER_VECTOR_COMMIT: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static AFTER_IDS: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static FROM_STORED_TOKENS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Count one text value highlighted from its stored tokens (Issue
+    /// #596), so a test can tell them from values analyzed again: the
+    /// highlights are the same either way.
+    pub(super) fn record_highlight_from_stored_tokens() {
+        FROM_STORED_TOKENS.with(|count| count.set(count.get() + 1));
+    }
+
+    /// Text values highlighted from stored tokens on this thread so far.
+    pub(crate) fn highlighted_from_stored_tokens() -> usize {
+        FROM_STORED_TOKENS.with(Cell::get)
     }
 
     fn run(slot: &'static std::thread::LocalKey<RefCell<Option<Hook>>>) {
@@ -4972,12 +4987,13 @@ impl Engine {
                 .collect();
             #[cfg(test)]
             test_hooks::run_after_ids();
-            let mut results = self.resolve_hits(&pin, page)?;
+            let (mut results, result_ids) = self.resolve_hits(&pin, page)?;
 
             // 6. Highlighting: after pagination, so the cost is bounded by
-            // `limit × fields` analyzer passes.
+            // `limit × fields` analyzer passes, fewer where the fields store
+            // their tokens (Issue #596).
             if let (Some(options), Some(query)) = (&lexical_options.highlight, &highlight_query) {
-                self.apply_highlights(&mut results, query.as_ref(), options)?;
+                self.apply_highlights(&mut results, &result_ids, query.as_ref(), options)?;
             }
 
             return Ok(self::search::SearchResponse {
@@ -5044,9 +5060,9 @@ impl Engine {
             .iter()
             .flat_map(|group| group.hits.iter().copied())
             .collect();
-        let mut results = self.resolve_hits(&pin, hits)?;
+        let (mut results, result_ids) = self.resolve_hits(&pin, hits)?;
         if let (Some(options), Some(query)) = (&lexical_options.highlight, &highlight_query) {
-            self.apply_highlights(&mut results, query.as_ref(), options)?;
+            self.apply_highlights(&mut results, &result_ids, query.as_ref(), options)?;
         }
 
         // 6. Nest each group's hits under its best one.
@@ -5286,45 +5302,89 @@ impl Engine {
     /// what highlights is what matched. `query` is the user's lexical query
     /// without the request-level `filter_query`.
     ///
+    /// A field that stores its tokens (`highlight_offsets`, Issue #596) is
+    /// highlighted from them, read by `doc_ids` (each result's internal id)
+    /// from the snapshot the search ranked: the highlights are the same, at
+    /// no analysis. A hit whose tokens do not answer (a segment without
+    /// them, a document no longer live there) is analyzed as before.
+    ///
     /// [`Highlighter`]: crate::lexical::search::features::highlight::Highlighter
     fn apply_highlights(
         &self,
         results: &mut [self::search::SearchResult],
+        doc_ids: &[u64],
         query: &dyn crate::lexical::query::Query,
         options: &self::search::HighlightOptions,
     ) -> Result<()> {
+        use crate::analysis::token::Token;
         use crate::lexical::search::features::highlight::Highlighter;
+        use crate::lexical::search::searcher::HighlightTokensLookup;
 
         if options.fields.is_empty() || results.is_empty() {
             return Ok(());
         }
+        debug_assert_eq!(results.len(), doc_ids.len(), "one internal id per result");
 
         // One analyzer lookup per search: `LexicalStore::analyzer` opens a
         // fresh index reader.
         let index_analyzer = self.lexical.analyzer()?;
         let per_field = index_analyzer.as_any().downcast_ref::<PerFieldAnalyzer>();
 
-        let mut highlighters: Vec<(&str, Highlighter)> = Vec::with_capacity(options.fields.len());
+        // Each requested field's highlighter, and the stored tokens of each
+        // result for a field that keeps them (one lookup per field).
+        let mut highlighters: Vec<(&str, Highlighter, Vec<HighlightTokensLookup>)> =
+            Vec::with_capacity(options.fields.len());
         for field in &options.fields {
-            if highlighters.iter().any(|(name, _)| *name == field.as_str()) {
+            if highlighters
+                .iter()
+                .any(|(name, _, _)| *name == field.as_str())
+            {
                 continue;
             }
             let analyzer = per_field
                 .map(|analyzer| analyzer.get_analyzer(field))
                 .unwrap_or_else(|| Arc::clone(&index_analyzer));
+            let stores_tokens = matches!(
+                self.schema.read().fields.get(field.as_str()),
+                Some(schema::FieldOption::Text(opt))
+                    if opt.highlight_offsets && opt.indexed && opt.stored
+            );
+            let tokens = if stores_tokens {
+                self.lexical.highlight_tokens_batch(field, doc_ids)?
+            } else {
+                Vec::new()
+            };
             highlighters.push((
                 field.as_str(),
                 Highlighter::with_shared_analyzer(options.config.clone(), analyzer),
+                tokens,
             ));
         }
 
-        for result in results.iter_mut() {
+        for (i, result) in results.iter_mut().enumerate() {
             let Some(document) = result.document.as_ref() else {
                 continue;
             };
-            for (field, highlighter) in &highlighters {
+            for (field, highlighter, tokens) in &mut highlighters {
                 let Some(value) = document.get(field) else {
                     continue;
+                };
+                // This hit's stored tokens, one list per element of the
+                // value, when its segment keeps them.
+                let stored = match tokens.get_mut(i) {
+                    Some(HighlightTokensLookup::Tokens(elements)) => Some(std::mem::take(elements)),
+                    _ => None,
+                };
+                // From the stored tokens of exactly this text, or by
+                // analyzing it: a text too long for them is cut and
+                // analyzed again.
+                let highlight_one = |text: &str, tokens: Option<Vec<Token>>| match tokens {
+                    Some(tokens) if highlighter.reads_tokens_for(text) => {
+                        #[cfg(test)]
+                        test_hooks::record_highlight_from_stored_tokens();
+                        highlighter.highlight_tokens(query, field, text, tokens)
+                    }
+                    _ => highlighter.highlight(query, field, text),
                 };
                 // A multi-valued text field is highlighted element by
                 // element (#1175), so a fragment can never straddle two
@@ -5335,7 +5395,10 @@ impl Engine {
                 // `Highlighter::highlight` enforces per call.
                 let fragments: Vec<String> = match value {
                     crate::data::DataValue::Text(text) => {
-                        let highlight = highlighter.highlight(query, field, text)?;
+                        let tokens = stored
+                            .filter(|elements| elements.len() == 1)
+                            .and_then(|mut elements| elements.pop());
+                        let highlight = highlight_one(text, tokens)?;
                         highlight
                             .fragments
                             .into_iter()
@@ -5343,9 +5406,15 @@ impl Engine {
                             .collect()
                     }
                     crate::data::DataValue::TextArray(values) => {
+                        // The stored elements line up with the values only
+                        // when there is one per value.
+                        let mut elements = stored
+                            .filter(|elements| elements.len() == values.len())
+                            .map(Vec::into_iter);
                         let mut collected = Vec::new();
                         for text in values {
-                            let highlight = highlighter.highlight(query, field, text)?;
+                            let tokens = elements.as_mut().and_then(Iterator::next);
+                            let highlight = highlight_one(text, tokens)?;
                             if highlight.is_entire_field {
                                 continue;
                             }
@@ -5372,10 +5441,20 @@ impl Engine {
     /// One batch lookup for the whole page. A hit whose id appears twice
     /// keeps only its first position. `pin`, taken before the hits were
     /// obtained, finds the documents merges dropped since (Issue #1798).
-    fn resolve_hits(&self, pin: &DocumentPin, hits: Vec<(u64, f32)>) -> Result<Vec<SearchResult>> {
+    ///
+    /// # Returns
+    ///
+    /// The results, and the internal id of each, in the same order: the ids
+    /// the highlighting reads stored tokens by (Issue #596).
+    fn resolve_hits(
+        &self,
+        pin: &DocumentPin,
+        hits: Vec<(u64, f32)>,
+    ) -> Result<(Vec<SearchResult>, Vec<u64>)> {
         let ids: Vec<u64> = hits.iter().map(|(doc_id, _)| *doc_id).collect();
         let mut resolved = self.resolve_ids_and_documents_batch(pin, &ids)?;
         let mut results = Vec::with_capacity(hits.len());
+        let mut result_ids = Vec::with_capacity(hits.len());
         for (doc_id, score) in hits {
             // `remove` moves the id and document out instead of cloning
             // them per hit (#1010).
@@ -5388,9 +5467,10 @@ impl Engine {
                     group_key: None,
                     inner_hits: Vec::new(),
                 });
+                result_ids.push(doc_id);
             }
         }
-        Ok(results)
+        Ok((results, result_ids))
     }
 
     /// Execute multiple independent search requests in parallel.
@@ -12289,7 +12369,7 @@ mod tests {
         engine.commit().await.unwrap();
         let (a, b) = (internal_id(&engine, "a"), internal_id(&engine, "b"));
 
-        let results = engine
+        let (results, ids) = engine
             .resolve_hits(
                 &engine.log.pin(),
                 vec![(a, 2.0), (a, 1.0), (b, 0.5), (a, 0.1)],
@@ -12300,6 +12380,8 @@ mod tests {
             .map(|r| (r.id.as_str(), r.score, r.document.is_some()))
             .collect();
         assert_eq!(resolved, [("a", 2.0, true), ("b", 0.5, true)]);
+        // The internal ids line up with the results (Issue #596).
+        assert_eq!(ids, [a, b]);
     }
 
     fn internal_id(engine: &Engine, external_id: &str) -> u64 {
