@@ -43,6 +43,44 @@ pub trait Matcher: Send + Debug {
         self.term_freq() as f32
     }
 
+    /// Copy the documents from the current one on into `docs`, each with the
+    /// frequency to score it with ([`weighted_term_freq`](Self::weighted_term_freq))
+    /// into `tfs`, and move past them, until the shorter of the two is full
+    /// or the matcher has no document left (Issue #588).
+    ///
+    /// Returns how many it copied, and whether a document is left where it
+    /// stopped. It is `false` where a caller reading one document at a time
+    /// stops: at an exhausted matcher, at a doc id of `u64::MAX`, or after a
+    /// [`next`](Self::next) that returned `false`.
+    ///
+    /// The default reads one document at a time through those methods. As a
+    /// provided method it is compiled for each matcher type, so a caller
+    /// holding a `Box<dyn Matcher>` makes one dynamic call for a whole batch
+    /// instead of several for each document. [`PostingMatcher`] copies from
+    /// its posting iterator's [`PostingIterator::fill_block`].
+    fn fill_block(&mut self, docs: &mut [u64], tfs: &mut [f32]) -> Result<(usize, bool)> {
+        let capacity = docs.len().min(tfs.len());
+        let mut n = 0;
+        loop {
+            if self.is_exhausted() {
+                return Ok((n, false));
+            }
+            let doc = self.doc_id();
+            if doc == u64::MAX {
+                return Ok((n, false));
+            }
+            if n == capacity {
+                return Ok((n, true));
+            }
+            docs[n] = doc;
+            tfs[n] = self.weighted_term_freq();
+            n += 1;
+            if !self.next()? {
+                return Ok((n, false));
+            }
+        }
+    }
+
     /// Erased self-reference for runtime downcasting (#466).
     /// Used by [`super::scorer::LeafScorer::from_box`] / `LeafMatcher`
     /// dispatch helpers to specialise production hot-path matcher
@@ -248,6 +286,22 @@ impl Matcher for PostingMatcher {
             self.posting_iter.term_freq()
         }
     }
+
+    /// Copies from the posting iterator's
+    /// [`fill_block`](PostingIterator::fill_block) (Issue #588): the term
+    /// frequency is the frequency to score with, as
+    /// [`weighted_term_freq`](Matcher::weighted_term_freq) reads it.
+    fn fill_block(&mut self, docs: &mut [u64], tfs: &mut [f32]) -> Result<(usize, bool)> {
+        if self.exhausted {
+            return Ok((0, false));
+        }
+        let (n, more) = self.posting_iter.fill_block(docs, tfs)?;
+        if !more {
+            self.exhausted = true;
+        }
+        Ok((n, more))
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -1804,15 +1858,17 @@ mod tests {
     }
 
     fn postings_matcher(postings: &[(u64, u32)]) -> Box<dyn Matcher> {
+        Box::new(posting_matcher(postings))
+    }
+
+    fn posting_matcher(postings: &[(u64, u32)]) -> PostingMatcher {
         use crate::lexical::index::inverted::core::posting::Posting;
         use crate::lexical::index::inverted::reader::InvertedIndexPostingIterator;
-        Box::new(PostingMatcher::new(Box::new(
-            InvertedIndexPostingIterator::new(
-                postings
-                    .iter()
-                    .map(|&(doc_id, freq)| Posting::with_frequency(doc_id, freq))
-                    .collect(),
-            ),
+        PostingMatcher::new(Box::new(InvertedIndexPostingIterator::new(
+            postings
+                .iter()
+                .map(|&(doc_id, freq)| Posting::with_frequency(doc_id, freq))
+                .collect(),
         )))
     }
 
@@ -1964,6 +2020,132 @@ mod tests {
         );
         assert!(nested > 100, "{nested} nested disjunctions");
         assert!(empty > 100, "{empty} empty sub-matchers");
+    }
+
+    /// The documents, the bits of the frequencies to score them with, and
+    /// whether a document is left, read one document at a time as the
+    /// default search loop read them before Issue #588.
+    fn read_one_at_a_time(
+        matcher: &mut dyn Matcher,
+        capacity: usize,
+    ) -> (Vec<u64>, Vec<u32>, bool) {
+        let (mut docs, mut tfs) = (Vec::new(), Vec::new());
+        loop {
+            if matcher.is_exhausted() || matcher.doc_id() == u64::MAX {
+                return (docs, tfs, false);
+            }
+            if docs.len() == capacity {
+                return (docs, tfs, true);
+            }
+            docs.push(matcher.doc_id());
+            tfs.push(matcher.weighted_term_freq().to_bits());
+            if !matcher.next().unwrap() {
+                return (docs, tfs, false);
+            }
+        }
+    }
+
+    /// Issue #588: `fill_block` copies what reading one document at a time
+    /// reads, says whether a document is left where that reading stops, and
+    /// leaves the matcher where that reading leaves it. The matchers are a
+    /// posting matcher, which copies from its posting iterator, and matchers
+    /// that take the trait's default: a disjunction, a conjunction, and a
+    /// weighted synonym's, whose frequencies are not whole numbers. Buffers of
+    /// 0 to 9 are mixed with `next` and `skip_to`.
+    #[test]
+    fn fill_block_reads_what_reading_one_document_at_a_time_reads() {
+        use crate::lexical::query::synonym::WeightedSynonymMatcher;
+
+        let mut seeded = Seeded(588);
+        let kinds = ["posting", "disjunction", "conjunction", "weighted synonym"];
+        let (mut full, mut ends, mut weighted, mut empty) = (0, 0, 0, 0);
+        for n in 0..400 {
+            let kind = kinds[n % kinds.len()];
+            let shared: Vec<u64> = (0..200).filter(|_| seeded.below(4) == 0).collect();
+            let lists: Vec<Vec<(u64, u32)>> = (0..1 + seeded.below(3))
+                .map(|_| seeded.postings(&shared))
+                .collect();
+            let weights: Vec<f32> = lists
+                .iter()
+                .map(|_| [0.25, 0.5, 1.0][seeded.below(3) as usize])
+                .collect();
+            let build = || -> Box<dyn Matcher> {
+                let each = || lists.iter().map(|p| postings_matcher(p)).collect();
+                match kind {
+                    "posting" => postings_matcher(&lists[0]),
+                    "disjunction" => Box::new(DisjunctionMatcher::new(each())),
+                    "conjunction" => Box::new(ConjunctionMatcher::new(each())),
+                    _ => Box::new(WeightedSynonymMatcher::new(
+                        lists
+                            .iter()
+                            .zip(&weights)
+                            .map(|(p, &weight)| (posting_matcher(p), weight))
+                            .collect(),
+                    )),
+                }
+            };
+            let (mut actual, mut expected) = (build(), build());
+            empty += usize::from(expected.is_exhausted());
+            let state = |m: &dyn Matcher| {
+                (
+                    m.doc_id(),
+                    m.weighted_term_freq().to_bits(),
+                    m.is_exhausted(),
+                )
+            };
+            for step in 0..60 {
+                let doc = expected.doc_id();
+                let at = format!("case {n} ({kind}), step {step}");
+                match seeded.below(4) {
+                    0 | 1 => {
+                        let capacity = seeded.below(10) as usize;
+                        let (mut docs, mut tfs) = (vec![0u64; capacity], vec![0f32; capacity]);
+                        let (got, more) = actual.fill_block(&mut docs, &mut tfs).unwrap();
+                        let (want_docs, want_tfs, want_more) =
+                            read_one_at_a_time(expected.as_mut(), capacity);
+                        assert_eq!(
+                            docs[..got],
+                            want_docs[..],
+                            "documents of fill_block({capacity}) at {at}"
+                        );
+                        let got_tfs: Vec<u32> = tfs[..got].iter().map(|tf| tf.to_bits()).collect();
+                        assert_eq!(
+                            got_tfs, want_tfs,
+                            "frequencies of fill_block({capacity}) at {at}"
+                        );
+                        assert_eq!(more, want_more, "whether a document is left at {at}");
+                        full += usize::from(capacity > 0 && got == capacity && more);
+                        ends += usize::from(got > 0 && !more);
+                        weighted += tfs[..got].iter().filter(|tf| tf.fract() != 0.0).count();
+                    }
+                    2 => assert_eq!(
+                        actual.next().unwrap(),
+                        expected.next().unwrap(),
+                        "next at {at}"
+                    ),
+                    _ => {
+                        let target = doc.saturating_add(seeded.below(30));
+                        assert_eq!(
+                            actual.skip_to(target).unwrap(),
+                            expected.skip_to(target).unwrap(),
+                            "skip_to({target}) at {at}"
+                        );
+                    }
+                }
+                assert_eq!(
+                    state(actual.as_ref()),
+                    state(expected.as_ref()),
+                    "state after {at}"
+                );
+            }
+        }
+        // The cases do what they are for: full buffers with documents left,
+        // reads that reach the end, frequencies a weight made fractional, and
+        // matchers with no document at all.
+        assert!(full > 1_000, "{full} full buffers");
+        assert!(ends > 100, "{ends} reads that reach the end");
+        assert!(weighted > 100, "{weighted} fractional frequencies");
+        assert!(empty > 10, "{empty} empty matchers");
     }
 }
 
