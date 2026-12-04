@@ -706,6 +706,14 @@ let outcome = engine.update_field(
 - **`Reindex`**（再構築が必要）: 保存済みの元データから再構築が可能です（例: text フィールドの `analyzer` 変更、`term_vectors` が有効な text フィールドの `position_increment_gap` 変更、`indexed: false → true`、`Integer`・`Float`・`DateTime`・`Geo` フィールドの `indexed: true → false`、保存するフィールドの型の変更（`Text` から `Integer` など）、HNSW の `m`/`ef_construction` 変更、ベクトルフィールドの `Hnsw`・`Flat`・`Ivf` の間でのインデックスの種類の変更）。
 - **`Destructive`**（破壊的変更）: 元データから再構築できず、既存データを破棄します（例: ベクトルフィールドの `dimension`/`embedder`/`distance` の変更や、インデックスの種類の `MultiVector` との間の変更、`stored: false` フィールドの型変更、`stored: false` なフィールドの `multi_valued` を無効にする変更（lexical のどの型でも））。lexical フィールドは保存された値だけから作り直すので、`stored: false` の lexical フィールドの作り直しが要る変更は、すべて `Destructive` です（[#1685](https://github.com/mosuka/laurus/issues/1685)）。ただし、`indexed` を無効にする変更は値を使わないので除きます。`doc_values` を有効にする変更のように、フィールドを前と同じに索引する変更では、それでもフィールドのタームとポイントは残ります（後述）。
 
+`Text` から `Flat` のような、lexical の型とベクトルの型の間の変更も `Destructive` で、フィールドは新しい型として空から始まります（[#1876](https://github.com/mosuka/laurus/issues/1876)）。フィールドを削除したときと同じく、古い型のものは何も残りません。
+
+- lexical の側は、すべてのセグメントを書き直すので、インデックスの大きさに比例して時間がかかります。lexical から出ていくフィールドは、そこでのデータを失います。lexical に入るフィールドは、以前の版がその名前で残したデータも持たずに始まります。
+- ベクトルフィールドのファイルは消えます。
+- ベクトルフィールドになるフィールドは、lexical のクエリが当たらないので、`default_fields` から外れます。以前の版でこの変更の後に保存したスキーマのように、`default_fields` にベクトルフィールドがあるインデックスを開くと、そのフィールドを警告とともに一覧から外します。
+
+この変更は、まず `Engine::commit()` と同じく commit します。
+
 `Reindex` と `Destructive` は、明示的に `UpdateFieldOptions { reindex: true, .. }` を指定しない限り拒否されます（再構築に時間がかかる、あるいはデータを失うため、意図しない実行を防ぐオプトイン方式です）。
 
 `update_field` は、書き込み中の put を待ちます。その put は、フィールドの古いオプションのまま終わります。`update_field` を待っている put は、新しいオプションへ変換されます。変換できない値は、[型衝突](#型衝突)で説明する扱いになります（[#1498](https://github.com/mosuka/laurus/issues/1498)）。

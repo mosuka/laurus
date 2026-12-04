@@ -512,7 +512,9 @@ pub enum FieldChangeKind {
 /// a lexical and a vector variant is always
 /// [`FieldChangeKind::Destructive`]: the two subsystems have no shared
 /// "rebuild from existing data" path (vector fields are always stored as
-/// raw vectors; lexical fields honor `stored` independently).
+/// raw vectors; lexical fields honor `stored` independently). Applying it
+/// starts the field empty as the new variant, and discards its data of the
+/// old one from the store it leaves (Issue #1876).
 pub fn classify_change(old: &FieldOption, new: &FieldOption) -> FieldChangeKind {
     match (old, new) {
         (FieldOption::Text(o), FieldOption::Text(n)) => {

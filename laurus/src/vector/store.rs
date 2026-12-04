@@ -1949,6 +1949,60 @@ impl VectorStore {
         Ok(())
     }
 
+    /// Remove a field from the vector store and delete its files (Issue
+    /// #1876): what `Engine::update_field` does to a field changed from a
+    /// vector option to a lexical one.
+    ///
+    /// The field is unregistered as in [`Self::delete_field`], with its base
+    /// weight and field-specific embedder, and its files are deleted at once
+    /// ([`VectorIndex::remove_field`] with `purge: true`), as a
+    /// `Destructive` change of a vector field deletes them. Unlike
+    /// [`Self::delete_field`], a failed commit of the cached writer is
+    /// returned before anything changes: a writer kept with the field's
+    /// buffered vectors would write them back into the emptied directory
+    /// on its next commit.
+    ///
+    /// A failure to delete the files after the field is unregistered is
+    /// logged at `warn` and not returned: the field is gone, and the next
+    /// [`Self::add_field`] of the name deletes what is left (Issue #1535).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if committing the cached writer's pending changes
+    /// fails, which leaves the field registered and the writer cached, or
+    /// if unregistering the field from the underlying index fails.
+    pub(crate) async fn discard_field(&self, name: &str) -> Result<()> {
+        let mut writer_guard = self.writer_cache.lock().await;
+        let flush_result = match writer_guard.as_mut() {
+            Some(writer) if writer.has_pending_changes() => writer.commit(),
+            _ => Ok(()),
+        };
+        // A failed flush may still have sealed other fields' segments, as in
+        // `optimize` (Issue #1435).
+        if let Err(e) = flush_result {
+            drop(writer_guard);
+            self.drop_cached_searcher();
+            return Err(e);
+        }
+        *writer_guard = None;
+
+        let removed = self.index.remove_field(name, false);
+        if removed.is_ok() {
+            self.base_weights.write().remove(name);
+            self.unregister_field_embedder(name);
+            if let Err(e) = self.index.remove_field(name, true) {
+                log::warn!(
+                    "vector field '{name}' was removed, but deleting its files failed; the \
+                     next add of the field deletes them: {e}"
+                );
+            }
+        }
+
+        drop(writer_guard);
+        self.drop_cached_searcher();
+        removed
+    }
+
     /// Remove `name`'s field-specific embedder from the store's
     /// `PerFieldEmbedder`, if the store has one.
     fn unregister_field_embedder(&self, name: &str) {
@@ -3144,6 +3198,64 @@ mod tests {
 
         fixture.store.add_field("a", &option, None).await.unwrap();
         assert_eq!(search_ids(&fixture.store, "a").unwrap(), Vec::<u64>::new());
+    }
+
+    /// The names of the files `storage` holds under `prefix`.
+    fn files_under(storage: &FailingStorage, prefix: &str) -> Vec<String> {
+        let mut files: Vec<String> = storage
+            .list_files()
+            .unwrap()
+            .into_iter()
+            .filter(|name| name.starts_with(prefix))
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// Issue #1876 — `discard_field` commits what the writer buffers, then
+    /// removes the field with its base weight and deletes its files at once,
+    /// where `delete_field` leaves them until the field is added again. The
+    /// other field keeps its documents, the buffered one among them.
+    #[tokio::test]
+    async fn discard_field_removes_the_field_and_deletes_its_files() {
+        let fixture = store_with_stale_searcher().await;
+        assert!(!files_under(&fixture.index_storage, "a/").is_empty());
+
+        fixture.store.discard_field("a").await.unwrap();
+
+        match search_ids(&fixture.store, "a") {
+            Err(LaurusError::InvalidArgument(message))
+                if message.contains("unknown vector field 'a'") => {}
+            other => panic!("a search of the discarded field returned {other:?}"),
+        }
+        assert_eq!(
+            files_under(&fixture.index_storage, "a/"),
+            Vec::<String>::new()
+        );
+        assert!(!fixture.store.base_weights.read().contains_key("a"));
+        assert_eq!(search_ids(&fixture.store, "b").unwrap(), vec![1, 2]);
+    }
+
+    /// Issue #1876 — when the writer cannot commit what it buffers,
+    /// `discard_field` fails before anything changes: the field and its
+    /// files stay, and a later call removes them. A writer kept with the
+    /// field's buffered vectors would write them back into the emptied
+    /// directory on its next commit.
+    #[tokio::test]
+    async fn discard_field_fails_before_anything_changes_while_the_writer_cannot_commit() {
+        let fixture = store_with_stale_searcher().await;
+        *fixture.index_storage.fail_create_prefix.lock() = Some("a/");
+        assert!(fixture.store.discard_field("a").await.is_err());
+        fixture.assert_failure_hit();
+        assert_eq!(search_ids(&fixture.store, "a").unwrap(), vec![1]);
+        assert!(fixture.store.base_weights.read().contains_key("a"));
+
+        fixture.store.discard_field("a").await.unwrap();
+        assert_eq!(
+            files_under(&fixture.index_storage, "a/"),
+            Vec::<String>::new()
+        );
+        assert_eq!(search_ids(&fixture.store, "b").unwrap(), vec![1, 2]);
     }
 
     /// Issue #1500 — a failed auto-compaction drops a retained writer, as a

@@ -1518,6 +1518,23 @@ impl LexicalIndex for InvertedIndex {
         Ok(())
     }
 
+    /// Discard `name`'s data from every segment, as [`Self::delete_field`]
+    /// does, then register `name` under `option` (Issue #1876).
+    ///
+    /// The discard runs also when the index has not registered `name`, so
+    /// the data an earlier version left in the segments under the name goes
+    /// too: a field changed from a vector option to a lexical one starts
+    /// empty. Errors, and a failed sync after the manifest's rename, are as
+    /// in [`Self::delete_field`].
+    fn recreate_field(&self, name: &str, option: FieldOption) -> Result<()> {
+        self.check_closed()?;
+        self.rewrite_segments(name, |engine, segments, new_segment_ids| {
+            engine.discard_field_across_segments(segments, name, new_segment_ids)
+        })?;
+        self.fields.write().insert(name.to_string(), option);
+        Ok(())
+    }
+
     /// Replace `name`'s option in the index's fields (`self.fields`), which
     /// the next writer is built with -- the same table
     /// [`Self::rebuild_field`] ends with, without its segment rewrite
