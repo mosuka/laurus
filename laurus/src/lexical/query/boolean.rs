@@ -853,6 +853,84 @@ mod tests {
         }
     }
 
+    /// A `BooleanQuery` of 2 to 4 `Must` terms finds the documents holding
+    /// every term, as many as there are, in a top-K search, with an exact
+    /// total and in a count, on one segment and on three whose ids
+    /// interleave (Issue #1886).
+    #[test]
+    fn must_terms_find_the_documents_holding_every_term() {
+        use crate::lexical::search::searcher::{LexicalSearchRequest, TrackTotalHits};
+        use crate::lexical::store::LexicalStore;
+        use crate::lexical::store::config::LexicalIndexConfig;
+
+        // `alpha` every 2nd id, `bravo` every 3rd, `charlie` every 5th,
+        // `delta` every 7th; `zulu` in every document. Not stop words, which
+        // the standard analyzer drops.
+        let terms = [("alpha", 2u64), ("bravo", 3), ("charlie", 5), ("delta", 7)];
+        let text = |id: u64| {
+            let mut words: Vec<&str> = terms
+                .iter()
+                .filter(|(_, every)| id.is_multiple_of(*every))
+                .map(|(word, _)| *word)
+                .collect();
+            words.push("zulu");
+            words.join(" ")
+        };
+        for commits in [1u64, 3] {
+            let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+            let store = LexicalStore::new(storage, LexicalIndexConfig::builder().build()).unwrap();
+            for k in 0..commits {
+                for id in (0..600u64).filter(|id| id % commits == k) {
+                    let doc = crate::Document::builder()
+                        .add_text("body", text(id))
+                        .build();
+                    store.upsert_document(id, doc).unwrap();
+                }
+                store.commit().unwrap();
+            }
+            let segments = store.stats().unwrap().segment_count as u64;
+            assert_eq!(segments, commits, "the segments of {commits} commits");
+            for n in 2..=4 {
+                let label = format!("{commits} commits, {n} terms");
+                let want: Vec<u64> = (0..600u64)
+                    .filter(|id| {
+                        terms[..n]
+                            .iter()
+                            .all(|(_, every)| id.is_multiple_of(*every))
+                    })
+                    .collect();
+                let query = || {
+                    let mut builder = BooleanQueryBuilder::new();
+                    for (word, _) in &terms[..n] {
+                        builder = builder.must(Box::new(TermQuery::new("body", *word)));
+                    }
+                    Box::new(builder.build()) as Box<dyn Query>
+                };
+                let results = store
+                    .search(
+                        LexicalSearchRequest::new(query())
+                            .limit(1_000)
+                            .load_documents(false)
+                            .track_total_hits(TrackTotalHits::Exact),
+                    )
+                    .unwrap();
+                let mut got: Vec<u64> = results.hits.iter().map(|hit| hit.doc_id).collect();
+                got.sort_unstable();
+                assert_eq!(got, want, "{label}: the hits");
+                assert_eq!(
+                    results.total_hits.map(|total| total.value),
+                    Some(want.len() as u64),
+                    "{label}: the exact total"
+                );
+                assert_eq!(
+                    store.count(LexicalSearchRequest::new(query())).unwrap(),
+                    want.len() as u64,
+                    "{label}: the count"
+                );
+            }
+        }
+    }
+
     #[test]
     fn test_boolean_clause_creation() {
         let query = Box::new(TermQuery::new("title", "hello"));

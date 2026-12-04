@@ -434,10 +434,30 @@ impl Matcher for DisjunctionMatcher {
 }
 
 /// A matcher that implements conjunction (AND) of multiple matchers.
+///
+/// It is the only one that moves its matchers, so it reads a matcher's
+/// `doc_id()` right after it moves the matcher, keeps it, and aligns the
+/// matchers by comparing the kept documents (Issue #1886). An alignment pass
+/// so reads one document for each matcher it moves. It used to read every
+/// matcher's document twice a pass, to find the largest and the ones behind
+/// it, each read two virtual calls for a posting matcher.
 #[derive(Debug)]
 pub struct ConjunctionMatcher {
     /// The matchers that must all match.
     matchers: Vec<Box<dyn Matcher>>,
+    /// Each matcher's document, as its `doc_id()` returned when the
+    /// conjunction was built or last moved it onto a document (Issue #1886).
+    ///
+    /// While the conjunction is not exhausted, it equals the matcher's
+    /// `doc_id()`, except after a move that returned an error: the matcher
+    /// may then have gone further than its kept document. That document is
+    /// one the matcher held, and it was behind the largest kept document of
+    /// the failed pass. The matchers move only forwards, so the largest kept
+    /// document does not decrease: a later pass that reaches the matcher
+    /// before an alignment finds it behind, moves it with `skip_to` and reads
+    /// it again. `next()` and `skip_to()` move and read the first matcher
+    /// before any pass.
+    docs: Vec<u64>,
     /// Current document ID.
     current_doc: u64,
     /// Whether this matcher is exhausted.
@@ -452,6 +472,7 @@ impl ConjunctionMatcher {
         if matchers.is_empty() {
             return ConjunctionMatcher {
                 matchers: vec![],
+                docs: vec![],
                 current_doc: u64::MAX,
                 exhausted: true,
                 cost: 0,
@@ -459,8 +480,10 @@ impl ConjunctionMatcher {
         }
 
         let cost = matchers.iter().map(|m| m.cost()).sum();
+        let docs = matchers.iter().map(|m| m.doc_id()).collect();
         let mut matcher = ConjunctionMatcher {
             matchers,
+            docs,
             current_doc: 0,
             exhausted: false,
             cost,
@@ -480,7 +503,9 @@ impl ConjunctionMatcher {
         matcher
     }
 
-    /// Advance all matchers to be aligned on the same document.
+    /// Advance all matchers to be aligned on the same document, comparing
+    /// their kept documents (`docs`) and reading a matcher's again only after
+    /// moving it (Issue #1886).
     fn advance_to_alignment(&mut self) -> Result<bool> {
         if self.matchers.is_empty() || self.exhausted {
             return Ok(false);
@@ -489,8 +514,7 @@ impl ConjunctionMatcher {
         loop {
             // Find the maximum doc ID among all matchers
             let mut max_doc = 0;
-            for matcher in &self.matchers {
-                let doc_id = matcher.doc_id();
+            for &doc_id in &self.docs {
                 if doc_id == u64::MAX {
                     self.exhausted = true;
                     return Ok(false);
@@ -502,14 +526,14 @@ impl ConjunctionMatcher {
 
             // Try to advance all matchers to max_doc
             let mut all_aligned = true;
-            for matcher in &mut self.matchers {
-                let doc_id = matcher.doc_id();
-                if doc_id < max_doc {
+            for (matcher, doc_id) in self.matchers.iter_mut().zip(self.docs.iter_mut()) {
+                if *doc_id < max_doc {
                     if !matcher.skip_to(max_doc)? {
                         self.exhausted = true;
                         return Ok(false);
                     }
-                    if matcher.doc_id() != max_doc {
+                    *doc_id = matcher.doc_id();
+                    if *doc_id != max_doc {
                         all_aligned = false;
                     }
                 }
@@ -543,6 +567,7 @@ impl Matcher for ConjunctionMatcher {
             self.current_doc = u64::MAX;
             return Ok(false);
         }
+        self.docs[0] = self.matchers[0].doc_id();
 
         // Realign all matchers
         self.advance_to_alignment()
@@ -559,6 +584,7 @@ impl Matcher for ConjunctionMatcher {
             self.current_doc = u64::MAX;
             return Ok(false);
         }
+        self.docs[0] = self.matchers[0].doc_id();
 
         // Realign all matchers
         self.advance_to_alignment()
@@ -1034,6 +1060,401 @@ mod tests {
 
         assert!(!conjunction.next().unwrap());
         assert!(conjunction.is_exhausted());
+    }
+
+    // ---- `ConjunctionMatcher` keeps its clauses' documents, Issue #1886 ----
+
+    /// A posting matcher over `doc_ids` (Issue #1886).
+    fn conjunction_test_clause(doc_ids: &[u64]) -> Box<dyn Matcher> {
+        let postings = doc_ids
+            .iter()
+            .map(|&d| crate::lexical::index::inverted::core::posting::Posting::new(d))
+            .collect();
+        Box::new(PostingMatcher::new(Box::new(
+            crate::lexical::index::inverted::reader::InvertedIndexPostingIterator::new(postings),
+        )))
+    }
+
+    /// The doc ids of `n` clauses over `1..=2000`, drawn from `seed`
+    /// (Issue #1886). The clauses share a base of about 3% of the ids, so
+    /// that they meet however many there are, and each adds ids at a
+    /// density taken in turn from 95%, 50%, 10% and 2%.
+    fn conjunction_test_sets(n: usize, seed: u64) -> Vec<Vec<u64>> {
+        use rand::rngs::StdRng;
+        use rand::{RngExt, SeedableRng};
+
+        let mut rng = StdRng::seed_from_u64(seed);
+        let base: Vec<bool> = (0..=2000)
+            .map(|_| rng.random_range(0..100u32) < 3)
+            .collect();
+        let densities = [95u32, 50, 10, 2];
+        (0..n)
+            .map(|c| {
+                let density = densities[(c + seed as usize) % densities.len()];
+                (1..=2000u64)
+                    .filter(|&d| base[d as usize] || rng.random_range(0..100u32) < density)
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// The sorted doc ids every set holds (Issue #1886).
+    fn conjunction_test_intersection(sets: &[Vec<u64>]) -> Vec<u64> {
+        sets[0]
+            .iter()
+            .copied()
+            .filter(|d| sets[1..].iter().all(|s| s.binary_search(d).is_ok()))
+            .collect()
+    }
+
+    /// The clauses' doc ids of the conjunction tests (Issue #1886): sets that
+    /// do not overlap, an empty clause, a clause of one document, identical
+    /// clauses, and 2, 3, 5 and 8 drawn clauses.
+    fn conjunction_test_cases() -> Vec<(String, Vec<Vec<u64>>)> {
+        let mut cases = vec![
+            ("disjoint".to_string(), vec![vec![1, 3, 5], vec![2, 4, 6]]),
+            ("an empty clause".to_string(), vec![vec![1, 2, 3], vec![]]),
+            (
+                "a clause of one document".to_string(),
+                vec![(1..=50).collect(), vec![37], (30..=40).collect()],
+            ),
+            (
+                "identical clauses".to_string(),
+                vec![(1..=20).collect(), (1..=20).collect(), (1..=20).collect()],
+            ),
+        ];
+        for n in [2usize, 3, 5, 8] {
+            for seed in 0..4u64 {
+                cases.push((
+                    format!("n={n} seed={seed}"),
+                    conjunction_test_sets(n, 1886 + seed * 17 + n as u64),
+                ));
+            }
+        }
+        cases
+    }
+
+    /// A conjunction over `sets`, each clause a posting matcher (Issue #1886).
+    fn conjunction_over(sets: &[Vec<u64>]) -> ConjunctionMatcher {
+        ConjunctionMatcher::new(sets.iter().map(|s| conjunction_test_clause(s)).collect())
+    }
+
+    /// A conjunction is positioned on the first document every clause holds,
+    /// and `next()` steps through the clauses' intersection in order
+    /// (Issue #1886).
+    #[test]
+    fn conjunction_steps_through_the_intersection_of_its_clauses() {
+        let mut nonempty = 0;
+        for (label, sets) in conjunction_test_cases() {
+            let want = conjunction_test_intersection(&sets);
+            nonempty += usize::from(!want.is_empty());
+            let mut conjunction = conjunction_over(&sets);
+            let mut got = Vec::new();
+            if !conjunction.is_exhausted() {
+                got.push(conjunction.doc_id());
+                while conjunction.next().unwrap() {
+                    got.push(conjunction.doc_id());
+                }
+            }
+            assert_eq!(got, want, "{label}");
+            assert!(conjunction.is_exhausted(), "{label}");
+            assert_eq!(conjunction.doc_id(), u64::MAX, "{label}");
+            assert!(
+                !conjunction.next().unwrap(),
+                "{label}: next() after the end"
+            );
+            assert!(
+                !conjunction.skip_to(0).unwrap(),
+                "{label}: skip_to after the end"
+            );
+        }
+        assert!(nonempty >= 18, "the cases meet: {nonempty}");
+    }
+
+    /// A seeded mix of `next()` and `skip_to` on a conjunction follows a
+    /// reference cursor over the clauses' intersection at every step
+    /// (Issue #1886). A target behind the current document leaves it where
+    /// it is; one past the end exhausts the conjunction.
+    #[test]
+    fn conjunction_skip_to_and_next_sequences_follow_the_intersection() {
+        use rand::rngs::StdRng;
+        use rand::{RngExt, SeedableRng};
+
+        for (label, sets) in conjunction_test_cases() {
+            let want = conjunction_test_intersection(&sets);
+            let mut rng = StdRng::seed_from_u64(1886);
+            let mut conjunction = conjunction_over(&sets);
+            // The index in `want` of the conjunction's document, `want.len()`
+            // once it is exhausted.
+            let mut at = 0usize;
+            for step in 0..400 {
+                let label = format!("{label} step {step}");
+                if rng.random_range(0..3u32) == 0 {
+                    let more = conjunction.next().unwrap();
+                    at = (at + 1).min(want.len());
+                    assert_eq!(more, at < want.len(), "{label}: next()");
+                } else {
+                    let base = want.get(at).copied().unwrap_or(2000);
+                    let delta = rng.random_range(0..300u64);
+                    let target = if rng.random_range(0..5u32) == 0 {
+                        base.saturating_sub(delta)
+                    } else {
+                        base + delta
+                    };
+                    let found = conjunction.skip_to(target).unwrap();
+                    if at < want.len() && target > want[at] {
+                        at += want[at..].partition_point(|&d| d < target);
+                    }
+                    assert_eq!(found, at < want.len(), "{label}: skip_to({target})");
+                }
+                assert_eq!(
+                    conjunction.doc_id(),
+                    want.get(at).copied().unwrap_or(u64::MAX),
+                    "{label}: doc id"
+                );
+                if at >= want.len() {
+                    conjunction = conjunction_over(&sets);
+                    at = 0;
+                }
+            }
+        }
+    }
+
+    /// The calls a [`CountingClause`] got (Issue #1886): its `doc_id()`
+    /// calls, its moves (`next()` and `skip_to()` calls), and the moves that
+    /// landed on a document (returned `Ok(true)`).
+    #[derive(Debug, Default)]
+    struct ClauseCalls {
+        doc_id: std::sync::atomic::AtomicUsize,
+        moves: std::sync::atomic::AtomicUsize,
+        landed: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ClauseCalls {
+        /// Count a move and whether it landed, and return its result.
+        fn moved(&self, result: Result<bool>) -> Result<bool> {
+            use std::sync::atomic::Ordering::Relaxed;
+            self.moves.fetch_add(1, Relaxed);
+            if matches!(result, Ok(true)) {
+                self.landed.fetch_add(1, Relaxed);
+            }
+            result
+        }
+    }
+
+    /// A clause of a conjunction that counts its calls into `calls`
+    /// (Issue #1886).
+    #[derive(Debug)]
+    struct CountingClause {
+        inner: Box<dyn Matcher>,
+        calls: std::sync::Arc<ClauseCalls>,
+    }
+
+    impl Matcher for CountingClause {
+        fn doc_id(&self) -> u64 {
+            self.calls
+                .doc_id
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner.doc_id()
+        }
+
+        fn next(&mut self) -> Result<bool> {
+            self.calls.moved(self.inner.next())
+        }
+
+        fn skip_to(&mut self, target: u64) -> Result<bool> {
+            self.calls.moved(self.inner.skip_to(target))
+        }
+
+        fn cost(&self) -> u64 {
+            self.inner.cost()
+        }
+
+        fn is_exhausted(&self) -> bool {
+            self.inner.is_exhausted()
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// A conjunction reads a clause's document once each time it moves the
+    /// clause onto a document, and at no other time (Issue #1886): after
+    /// `new`, each `next()` and `skip_to()` of the conjunction makes as many
+    /// `doc_id()` calls on its clauses as moves that landed. A move that runs
+    /// a clause out ends the conjunction without a read.
+    #[test]
+    fn conjunction_reads_a_clause_document_once_per_move() {
+        use rand::rngs::StdRng;
+        use rand::{RngExt, SeedableRng};
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let mut moves_seen = 0;
+        for (label, sets) in conjunction_test_cases() {
+            let calls: Vec<std::sync::Arc<ClauseCalls>> =
+                sets.iter().map(|_| std::sync::Arc::default()).collect();
+            let clauses = sets
+                .iter()
+                .zip(&calls)
+                .map(|(set, calls)| {
+                    Box::new(CountingClause {
+                        inner: conjunction_test_clause(set),
+                        calls: std::sync::Arc::clone(calls),
+                    }) as Box<dyn Matcher>
+                })
+                .collect();
+            let mut conjunction = ConjunctionMatcher::new(clauses);
+            let mut rng = StdRng::seed_from_u64(1886);
+            for step in 0..200 {
+                for c in &calls {
+                    c.doc_id.store(0, Relaxed);
+                    c.moves.store(0, Relaxed);
+                    c.landed.store(0, Relaxed);
+                }
+                if rng.random_range(0..2u32) == 0 {
+                    conjunction.next().unwrap();
+                } else {
+                    let target = conjunction
+                        .doc_id()
+                        .saturating_add(rng.random_range(1..100u64));
+                    conjunction.skip_to(target).unwrap();
+                }
+                let reads: usize = calls.iter().map(|c| c.doc_id.load(Relaxed)).sum();
+                let landed: usize = calls.iter().map(|c| c.landed.load(Relaxed)).sum();
+                moves_seen += calls.iter().map(|c| c.moves.load(Relaxed)).sum::<usize>();
+                assert_eq!(
+                    reads, landed,
+                    "{label} step {step}: the clauses' doc_id() calls against their moves \
+                     that landed"
+                );
+                if conjunction.is_exhausted() {
+                    break;
+                }
+            }
+        }
+        assert!(
+            moves_seen > 1000,
+            "the cases move their clauses: {moves_seen}"
+        );
+    }
+
+    /// A clause whose move number `fail_at` (from 1, its `next()` and
+    /// `skip_to()` calls counted together) moves one document and then
+    /// fails, while its other moves work (Issue #1886).
+    #[derive(Debug)]
+    struct FailOnceClause {
+        inner: Box<dyn Matcher>,
+        fail_at: usize,
+        moves: usize,
+    }
+
+    impl FailOnceClause {
+        /// Count a move; fail it after one document if it is the `fail_at`-th.
+        fn fails_now(&mut self) -> Result<()> {
+            self.moves += 1;
+            if self.moves == self.fail_at {
+                self.inner.next()?;
+                return Err(crate::error::LaurusError::index("a clause fails once"));
+            }
+            Ok(())
+        }
+    }
+
+    impl Matcher for FailOnceClause {
+        fn doc_id(&self) -> u64 {
+            self.inner.doc_id()
+        }
+
+        fn next(&mut self) -> Result<bool> {
+            self.fails_now()?;
+            self.inner.next()
+        }
+
+        fn skip_to(&mut self, target: u64) -> Result<bool> {
+            self.fails_now()?;
+            self.inner.skip_to(target)
+        }
+
+        fn cost(&self) -> u64 {
+            self.inner.cost()
+        }
+
+        fn is_exhausted(&self) -> bool {
+            self.inner.is_exhausted()
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// After a clause fails, a conjunction returns the error and goes on: it
+    /// still returns only documents every clause holds, in order
+    /// (Issue #1886). The failing clause has moved one document before it
+    /// failed, so the conjunction's kept document of it is stale. It fails
+    /// as the first clause (in `next()` and `skip_to()`) or as another (in a
+    /// pass), at its first move (in `new`) or a later one, and the
+    /// conjunction then goes on with `next()` and with `skip_to` one past
+    /// its document, whose target the stale document may reach.
+    #[test]
+    fn conjunction_goes_on_with_the_intersection_after_a_clause_fails() {
+        let mut errors_seen = 0;
+        for (label, sets) in conjunction_test_cases() {
+            if sets.len() < 2 {
+                continue;
+            }
+            let want = conjunction_test_intersection(&sets);
+            for (failing, fail_at) in [0usize, 1]
+                .into_iter()
+                .flat_map(|c| [1usize, 2, 3, 5].into_iter().map(move |n| (c, n)))
+            {
+                let label = format!("{label} clause {failing} fails at move {fail_at}");
+                let clauses = sets
+                    .iter()
+                    .enumerate()
+                    .map(|(c, set)| {
+                        if c == failing {
+                            Box::new(FailOnceClause {
+                                inner: conjunction_test_clause(set),
+                                fail_at,
+                                moves: 0,
+                            }) as Box<dyn Matcher>
+                        } else {
+                            conjunction_test_clause(set)
+                        }
+                    })
+                    .collect();
+                let mut conjunction = ConjunctionMatcher::new(clauses);
+                let mut got = Vec::new();
+                if !conjunction.is_exhausted() {
+                    got.push(conjunction.doc_id());
+                }
+                for step in 0..10_000 {
+                    let moved = if step % 2 == 0 {
+                        conjunction.next()
+                    } else {
+                        let target = conjunction.doc_id().saturating_add(1);
+                        conjunction.skip_to(target)
+                    };
+                    match moved {
+                        Ok(true) => got.push(conjunction.doc_id()),
+                        Ok(false) => break,
+                        Err(_) => errors_seen += 1,
+                    }
+                }
+                assert!(conjunction.is_exhausted(), "{label}: runs out");
+                assert!(
+                    got.windows(2).all(|w| w[0] < w[1]),
+                    "{label}: in order, {got:?}"
+                );
+                assert!(
+                    got.iter().all(|d| want.binary_search(d).is_ok()),
+                    "{label}: only the intersection, {got:?}"
+                );
+            }
+        }
+        assert!(errors_seen > 20, "the clauses fail: {errors_seen}");
     }
 
     #[test]
