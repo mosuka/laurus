@@ -185,22 +185,24 @@ impl DocValuesReader {
     /// `.dv` file is not an error -- it loads as an empty reader (no
     /// segment has ever needed DocValues), so a miss on this field stays
     /// O(1).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the `.dv` file exists but cannot be opened
+    /// (Issue #1905: a segment whose DocValues cannot be read is not one
+    /// without them), or its header or directory is invalid.
     pub fn load(storage: Arc<dyn Storage>, segment_name: &str) -> Result<Self> {
         let file_name = format!("{}{}", segment_name, DOC_VALUES_EXTENSION);
 
-        // Try to open the DocValues file
-        let mut input = match storage.open_input(&file_name) {
-            Ok(input) => input,
-            Err(_) => {
-                // If DocValues file doesn't exist, return an empty reader.
-                return Ok(DocValuesReader {
-                    storage,
-                    file_name,
-                    directory: BTreeMap::new(),
-                    cache: RwLock::new(HashMap::new()),
-                });
-            }
-        };
+        if !storage.file_exists(&file_name) {
+            return Ok(DocValuesReader {
+                storage,
+                file_name,
+                directory: BTreeMap::new(),
+                cache: RwLock::new(HashMap::new()),
+            });
+        }
+        let mut input = storage.open_input(&file_name)?;
 
         // Ground truth for the bounds checks below: a header-declared
         // count or length that this file cannot physically back is
