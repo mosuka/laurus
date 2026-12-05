@@ -112,7 +112,10 @@ analysis takes most of a search's time.
 With `highlight_offsets: true` (Issue #596), the writer also stores the tokens
 the analyzer produced: each token's term, its position increment and length, and
 its byte offsets in the stored text. A search then highlights the field from
-those tokens, and the highlights are the same.
+those tokens, and the highlights are the same. The stored tokens list each
+distinct term once, so a query without a phrase is tested against each term
+once rather than each token. Every token is built only for a phrase, which
+needs their positions (Issue #1880).
 
 - The option takes effect only on a field that is `indexed` and `stored`.
 - The tokens take segment space in proportion to the field's text, so the

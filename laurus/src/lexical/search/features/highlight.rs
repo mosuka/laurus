@@ -12,6 +12,7 @@ use crate::analysis::analyzer::standard::StandardAnalyzer;
 use crate::analysis::token::{Token, flatten_token_graph, token_positions};
 use crate::error::Result;
 use crate::lexical::index::inverted::core::automaton::{Automaton, LevenshteinAutomaton};
+use crate::lexical::index::structures::highlight_offsets::StoredTokens;
 use crate::lexical::query::{HighlightTerm, PhraseArc, Query};
 
 /// Configuration for text highlighting.
@@ -253,7 +254,7 @@ impl Highlighter {
         field_name: &str,
         text: &str,
     ) -> Result<FieldHighlight> {
-        self.highlight_from(query, field_name, text, None)
+        self.highlight_from(query, field_name, text, TokenSource::Analyze)
     }
 
     /// Highlight `text` from `tokens`, the tokens the field's analyzer
@@ -283,7 +284,30 @@ impl Highlighter {
         text: &str,
         tokens: Vec<Token>,
     ) -> Result<FieldHighlight> {
-        self.highlight_from(query, field_name, text, Some(tokens))
+        self.highlight_from(query, field_name, text, TokenSource::Tokens(tokens))
+    }
+
+    /// Highlight `text` from `tokens`, its stored tokens as a `.hlo` record
+    /// holds them (Issue #1880): what the engine highlights a hit with.
+    ///
+    /// The highlights are the same as [`Self::highlight_tokens`]'s over
+    /// [`StoredTokens::to_tokens`], without building the tokens unless the
+    /// query has a phrase: whether a token highlights, and its span's score,
+    /// depend only on its text, so each distinct term is tested once. A text
+    /// longer than `max_analyzed_chars` is analyzed again, as by
+    /// [`Self::highlight_tokens`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if analyzing a long text fails.
+    pub(crate) fn highlight_stored<Q: Query + ?Sized>(
+        &self,
+        query: &Q,
+        field_name: &str,
+        text: &str,
+        tokens: &StoredTokens,
+    ) -> Result<FieldHighlight> {
+        self.highlight_from(query, field_name, text, TokenSource::Stored(tokens))
     }
 
     /// Whether [`Self::highlight_tokens`] highlights `text` from the
@@ -295,14 +319,15 @@ impl Highlighter {
         text.len() <= self.config.max_analyzed_chars
     }
 
-    /// The body of [`Self::highlight`] and [`Self::highlight_tokens`]:
-    /// `tokens` are `text`'s, or `None` to analyze it.
+    /// The body of [`Self::highlight`], [`Self::highlight_tokens`] and
+    /// [`Self::highlight_stored`]: `tokens` says where `text`'s tokens come
+    /// from.
     fn highlight_from<Q: Query + ?Sized>(
         &self,
         query: &Q,
         field_name: &str,
         text: &str,
-        tokens: Option<Vec<Token>>,
+        tokens: TokenSource<'_>,
     ) -> Result<FieldHighlight> {
         // Limit text length.
         //
@@ -320,7 +345,7 @@ impl Highlighter {
             // Stored tokens cover the whole text, so a cut text is
             // analyzed again (`highlight_tokens`).
             let cut = text.chars().take(self.config.max_analyzed_chars).collect();
-            (std::borrow::Cow::Owned(cut), None)
+            (std::borrow::Cow::Owned(cut), TokenSource::Analyze)
         };
         let text = text.as_ref();
 
@@ -333,8 +358,9 @@ impl Highlighter {
 
         // Find highlight spans
         let highlight_spans = match tokens {
-            Some(tokens) => self.spans_in_tokens(tokens, &highlight_terms),
-            None => self.find_highlight_spans(text, &highlight_terms)?,
+            TokenSource::Analyze => self.find_highlight_spans(text, &highlight_terms)?,
+            TokenSource::Tokens(tokens) => self.spans_in_tokens(tokens, &highlight_terms),
+            TokenSource::Stored(tokens) => self.spans_in_stored_tokens(tokens, &highlight_terms),
         };
 
         if highlight_spans.is_empty() {
@@ -390,82 +416,81 @@ impl Highlighter {
         tokens: impl IntoIterator<Item = Token>,
         terms: &[HighlightTerm],
     ) -> Vec<HighlightSpan> {
-        let mut exact: HashSet<String> = HashSet::new();
-        let mut min_term_len = usize::MAX;
-        let mut max_term_len = 0usize;
-        let mut phrases: Vec<(Vec<Vec<String>>, u32)> = Vec::new();
-        let mut graph_phrases: Vec<(Vec<PhraseArc>, u32)> = Vec::new();
-        let mut prefixes: Vec<&str> = Vec::new();
-        let mut regexes: Vec<&Regex> = Vec::new();
-        let mut fuzzy: Vec<&LevenshteinAutomaton> = Vec::new();
-        for term in terms {
-            match term {
-                HighlightTerm::Exact(term) => {
-                    let term = term.to_lowercase();
-                    min_term_len = min_term_len.min(term.len());
-                    max_term_len = max_term_len.max(term.len());
-                    exact.insert(term);
-                }
-                HighlightTerm::Phrase { positions, slop } => {
-                    let positions = positions
-                        .iter()
-                        .map(|alternatives| alternatives.iter().map(|t| t.to_lowercase()).collect())
-                        .collect();
-                    phrases.push((positions, *slop));
-                }
-                HighlightTerm::GraphPhrase { arcs, slop } => {
-                    let arcs = arcs
-                        .iter()
-                        .map(|arc| {
-                            let terms = arc.terms.iter().map(|t| t.to_lowercase()).collect();
-                            PhraseArc::new(arc.from, arc.to, terms)
-                        })
-                        .collect();
-                    graph_phrases.push((arcs, *slop));
-                }
-                HighlightTerm::Prefix(prefix) => prefixes.push(prefix),
-                HighlightTerm::Regex(regex) => regexes.push(regex),
-                HighlightTerm::Fuzzy(automaton) => fuzzy.push(automaton),
-            }
+        self.spans_with(tokens, terms.len(), &SpanTerms::new(terms))
+    }
+
+    /// The spans of `terms` in a text's stored tokens (Issue #1880): the
+    /// same as [`Self::spans_in_tokens`] over [`StoredTokens::to_tokens`].
+    ///
+    /// Without a phrase, whether a token highlights and its span's score
+    /// depend only on its text, so each distinct term is tested and scored
+    /// once, and a span is built from the offsets of each token whose term
+    /// highlights. The spans come in token order, as from
+    /// [`Self::spans_in_tokens`], and go through the same stable sort and
+    /// merge. A phrase needs every token's position, so it builds the
+    /// tokens.
+    fn spans_in_stored_tokens(
+        &self,
+        stored: &StoredTokens,
+        terms: &[HighlightTerm],
+    ) -> Vec<HighlightSpan> {
+        let span_terms = SpanTerms::new(terms);
+        if span_terms.has_phrases() {
+            return self.spans_with(stored.to_tokens(), terms.len(), &span_terms);
         }
-
-        // Exact terms are compared lowercased; patterns are tested as the
-        // query wrote them, exactly as the term-dictionary enumeration does.
-        // The length prefilter only gates the hash probe (#408).
-        let matches_token = |candidate: &str| -> bool {
-            let len = candidate.len();
-            (len >= min_term_len && len <= max_term_len && exact.contains(candidate))
-                || prefixes.iter().any(|prefix| candidate.starts_with(prefix))
-                || regexes.iter().any(|regex| regex.is_match(candidate))
-                || fuzzy.iter().any(|automaton| automaton.matches(candidate))
-        };
-
-        // Most analyzers already lowercase, so the `to_lowercase()`
-        // fallback only runs for tokens that still carry uppercase (#408).
+        let scores: Vec<Option<f32>> = (0..stored.term_count())
+            .map(|index| {
+                stored
+                    .term(index)
+                    .filter(|term| span_terms.matches(term))
+                    .map(|term| self.calculate_term_score(term, terms.len()))
+            })
+            .collect();
         let mut spans = Vec::new();
-        let mut buffered: Vec<Token> = Vec::new();
-        for token in tokens {
-            let matched = matches_token(&token.text)
-                || (has_uppercase(&token.text) && matches_token(&token.text.to_lowercase()));
-            if matched {
-                let score = self.calculate_term_score(&token.text, terms.len());
+        for token in stored.tokens() {
+            if let Some(&Some(score)) = scores.get(token.term) {
                 spans.push(HighlightSpan::new(
                     token.start_offset..token.end_offset,
                     true,
                     score,
                 ));
             }
-            if !phrases.is_empty() || !graph_phrases.is_empty() {
+        }
+        spans.sort_by_key(|span| span.range.start);
+        self.merge_overlapping_spans(spans)
+    }
+
+    /// The body of [`Self::spans_in_tokens`]: `term_count` is the number of
+    /// highlight terms `span_terms` was built from, which the span scores
+    /// read.
+    fn spans_with(
+        &self,
+        tokens: impl IntoIterator<Item = Token>,
+        term_count: usize,
+        span_terms: &SpanTerms<'_>,
+    ) -> Vec<HighlightSpan> {
+        let mut spans = Vec::new();
+        let mut buffered: Vec<Token> = Vec::new();
+        for token in tokens {
+            if span_terms.matches(&token.text) {
+                let score = self.calculate_term_score(&token.text, term_count);
+                spans.push(HighlightSpan::new(
+                    token.start_offset..token.end_offset,
+                    true,
+                    score,
+                ));
+            }
+            if span_terms.has_phrases() {
                 buffered.push(token);
             }
         }
 
         // Phrases compare positions as the index stores them.
         let buffered = flatten_token_graph(buffered);
-        for (phrase, slop) in &phrases {
+        for (phrase, slop) in &span_terms.phrases {
             spans.extend(phrase_spans(&buffered, phrase, *slop));
         }
-        for (arcs, slop) in &graph_phrases {
+        for (arcs, slop) in &span_terms.graph_phrases {
             spans.extend(graph_phrase_spans(&buffered, arcs, *slop));
         }
 
@@ -1071,6 +1096,121 @@ fn has_uppercase(s: &str) -> bool {
         s.bytes().any(|b| b.is_ascii_uppercase())
     } else {
         s.chars().any(|c| c.is_uppercase())
+    }
+}
+
+/// Where [`Highlighter::highlight_from`] finds a text's tokens.
+enum TokenSource<'a> {
+    /// Analyze the text.
+    Analyze,
+    /// The text's tokens, in the order the analyzer produced them.
+    Tokens(Vec<Token>),
+    /// The text's stored tokens (Issue #1880).
+    Stored(&'a StoredTokens),
+}
+
+/// A query's highlight terms, sorted for matching tokens: what
+/// [`Highlighter::spans_in_tokens`] and
+/// [`Highlighter::spans_in_stored_tokens`] test each token, or each
+/// distinct term, against.
+struct SpanTerms<'a> {
+    /// The exact terms, lowercased.
+    exact: HashSet<String>,
+    /// The shortest exact term's length in bytes: shorter texts skip the
+    /// hash probe.
+    min_term_len: usize,
+    /// The longest exact term's length in bytes.
+    max_term_len: usize,
+    /// The phrases' positions, each a list of alternatives, lowercased, and
+    /// their slop.
+    phrases: Vec<(Vec<Vec<String>>, u32)>,
+    /// The graph phrases' arcs, lowercased, and their slop.
+    graph_phrases: Vec<(Vec<PhraseArc>, u32)>,
+    /// The prefixes, as the query wrote them.
+    prefixes: Vec<&'a str>,
+    /// The wildcard and regexp patterns.
+    regexes: Vec<&'a Regex>,
+    /// The fuzzy terms' automata.
+    fuzzy: Vec<&'a LevenshteinAutomaton>,
+}
+
+impl<'a> SpanTerms<'a> {
+    /// Sort `terms` by how a token is tested against them.
+    fn new(terms: &'a [HighlightTerm]) -> Self {
+        let mut span_terms = SpanTerms {
+            exact: HashSet::new(),
+            min_term_len: usize::MAX,
+            max_term_len: 0,
+            phrases: Vec::new(),
+            graph_phrases: Vec::new(),
+            prefixes: Vec::new(),
+            regexes: Vec::new(),
+            fuzzy: Vec::new(),
+        };
+        for term in terms {
+            match term {
+                HighlightTerm::Exact(term) => {
+                    let term = term.to_lowercase();
+                    span_terms.min_term_len = span_terms.min_term_len.min(term.len());
+                    span_terms.max_term_len = span_terms.max_term_len.max(term.len());
+                    span_terms.exact.insert(term);
+                }
+                HighlightTerm::Phrase { positions, slop } => {
+                    let positions = positions
+                        .iter()
+                        .map(|alternatives| alternatives.iter().map(|t| t.to_lowercase()).collect())
+                        .collect();
+                    span_terms.phrases.push((positions, *slop));
+                }
+                HighlightTerm::GraphPhrase { arcs, slop } => {
+                    let arcs = arcs
+                        .iter()
+                        .map(|arc| {
+                            let terms = arc.terms.iter().map(|t| t.to_lowercase()).collect();
+                            PhraseArc::new(arc.from, arc.to, terms)
+                        })
+                        .collect();
+                    span_terms.graph_phrases.push((arcs, *slop));
+                }
+                HighlightTerm::Prefix(prefix) => span_terms.prefixes.push(prefix),
+                HighlightTerm::Regex(regex) => span_terms.regexes.push(regex),
+                HighlightTerm::Fuzzy(automaton) => span_terms.fuzzy.push(automaton),
+            }
+        }
+        span_terms
+    }
+
+    /// Whether the query has a phrase or a graph phrase, which match on
+    /// every token's position.
+    fn has_phrases(&self) -> bool {
+        !self.phrases.is_empty() || !self.graph_phrases.is_empty()
+    }
+
+    /// Whether a token with this text highlights on its own, as an exact
+    /// term, a prefix, a pattern or a fuzzy term.
+    ///
+    /// Most analyzers already lowercase, so the `to_lowercase()` fallback
+    /// only runs for a text that still carries uppercase (#408).
+    fn matches(&self, text: &str) -> bool {
+        self.matches_as_written(text)
+            || (has_uppercase(text) && self.matches_as_written(&text.to_lowercase()))
+    }
+
+    /// Exact terms are compared lowercased; patterns are tested as the
+    /// query wrote them, exactly as the term-dictionary enumeration does.
+    /// The length prefilter only gates the hash probe (#408).
+    fn matches_as_written(&self, candidate: &str) -> bool {
+        let len = candidate.len();
+        (len >= self.min_term_len && len <= self.max_term_len && self.exact.contains(candidate))
+            || self
+                .prefixes
+                .iter()
+                .any(|prefix| candidate.starts_with(prefix))
+            || self.regexes.iter().any(|regex| regex.is_match(candidate))
+            || self
+                .fuzzy
+                .iter()
+                .any(|automaton| automaton.matches(candidate))
     }
 }
 
@@ -2120,17 +2260,33 @@ mod tests {
 
     /// Highlighting from the tokens a field stored when it was indexed
     /// (Issue #596), taken through a `.hlo` record, finds the same
-    /// fragments as analyzing the text again: for stacked synonyms, whose
-    /// graph phrases need each token's position length, for phrases with
-    /// and without slop, for the prefix, wildcard, regex and fuzzy terms,
-    /// and for multi-byte text.
+    /// fragments as analyzing the text again, with the same offsets and
+    /// scores: for stacked synonyms, whose graph phrases need each token's
+    /// position length, for phrases with and without slop, for the prefix,
+    /// wildcard, regex and fuzzy terms, and for multi-byte text. Both ways
+    /// agree: from the record's distinct terms (`highlight_stored`, Issue
+    /// #1880), and from the tokens built out of it (`highlight_tokens`).
+    /// The distinct-term way also lowercases a token that carries
+    /// uppercase, scores each span by its own term (the scores pick the
+    /// one fragment kept), and takes a phrase anywhere in the query to the
+    /// tokens.
     #[test]
     fn highlighting_stored_tokens_equals_analyzing_the_text_again() {
-        use crate::lexical::index::structures::highlight_offsets::{decode_record, encode_record};
+        use crate::lexical::index::structures::highlight_offsets::{
+            StoredTokens, decode_record, encode_record,
+        };
         use crate::lexical::query::GraphPhraseQuery;
         use crate::lexical::query::graph_phrase::test_support::arc;
 
         let standard = Highlighter::new(HighlightConfig::default());
+        // One short fragment kept: the spans' scores choose it.
+        let one_fragment = Highlighter::new(HighlightConfig {
+            fragment_size: 20,
+            max_fragments: 1,
+            ..HighlightConfig::default()
+        });
+        let scored = "go first, then a long filler sentence to part the fragments, \
+                      and the compiler last";
         let whitespace =
             Highlighter::with_analyzer(HighlightConfig::default(), whitespace_analyzer());
         let stacking = Highlighter::with_analyzer(HighlightConfig::default(), stacking_analyzer());
@@ -2215,33 +2371,287 @@ mod tests {
                 "吾輩は猫である。名前はまだ無い。猫",
                 Box::new(TermQuery::new("body", "猫")),
             ),
+            // A token with uppercase, which the whitespace analyzer keeps:
+            // it highlights through its lowercase form.
+            (
+                &whitespace,
+                "Rust is fast, RUST is safe, and rust is fun",
+                Box::new(TermQuery::new("body", "rust")),
+            ),
+            // The longer term's span scores higher, so its fragment is the
+            // one kept.
+            (&one_fragment, scored, {
+                let mut query = BooleanQuery::new();
+                query.add_should(Box::new(TermQuery::new("body", "go")));
+                query.add_should(Box::new(TermQuery::new("body", "compiler")));
+                Box::new(query)
+            }),
+            // A phrase beside a term takes the query to the tokens.
+            (&standard, english, {
+                let mut query = BooleanQuery::new();
+                query.add_should(Box::new(TermQuery::new("body", "fast")));
+                query.add_should(Box::new(PhraseQuery::new(
+                    "body",
+                    vec!["rust".into(), "compiler".into()],
+                )));
+                Box::new(query)
+            }),
+            (
+                &standard,
+                english,
+                Box::new(SpanQueryWrapper::new(Box::new(SpanTermQuery::new(
+                    "body", "rust",
+                )))),
+            ),
+            // The synonym stacked on "big" highlights it.
+            (
+                &synonyms,
+                "a big dog barks at a large dog",
+                Box::new(TermQuery::new("body", "large")),
+            ),
         ];
+        let fragments = |h: &FieldHighlight| -> Vec<(String, usize, usize, u32)> {
+            h.fragments
+                .iter()
+                .map(|f| {
+                    (
+                        f.text.clone(),
+                        f.start_offset,
+                        f.end_offset,
+                        f.score.to_bits(),
+                    )
+                })
+                .collect()
+        };
         for (i, (highlighter, text, query)) in cases.iter().enumerate() {
             let tokens: Vec<Token> = highlighter.analyzer.analyze(text).unwrap().collect();
             let stored = decode_record(&encode_record(&[tokens])).unwrap();
-            let [stored]: [Vec<Token>; 1] = stored.try_into().unwrap();
+            let [stored]: [StoredTokens; 1] = stored.try_into().unwrap();
             let fresh = highlighter.highlight(query.as_ref(), "body", text).unwrap();
+            let from_stored = highlighter
+                .highlight_stored(query.as_ref(), "body", text, &stored)
+                .unwrap();
             let from_tokens = highlighter
-                .highlight_tokens(query.as_ref(), "body", text, stored)
+                .highlight_tokens(query.as_ref(), "body", text, stored.to_tokens())
                 .unwrap();
             assert!(
                 !fresh.fragments.is_empty(),
                 "case {i}: something highlights"
             );
-            assert_eq!(
-                marked(&from_tokens.fragments),
-                marked(&fresh.fragments),
-                "case {i}: the marked terms"
-            );
-            let texts = |h: &FieldHighlight| -> Vec<String> {
-                h.fragments.iter().map(|f| f.text.clone()).collect()
-            };
-            assert_eq!(
-                texts(&from_tokens),
-                texts(&fresh),
-                "case {i}: the fragments"
-            );
+            for (how, highlight) in [("stored", &from_stored), ("tokens", &from_tokens)] {
+                assert_eq!(
+                    marked(&highlight.fragments),
+                    marked(&fresh.fragments),
+                    "case {i}, {how}: the marked terms"
+                );
+                assert_eq!(
+                    fragments(highlight),
+                    fragments(&fresh),
+                    "case {i}, {how}: the fragments, their offsets and scores"
+                );
+            }
         }
+        // The cases above hold what they say.
+        let fresh = |highlighter: &Highlighter, text: &str, query: &dyn Query| {
+            marked(
+                &highlighter
+                    .highlight(query, "body", text)
+                    .unwrap()
+                    .fragments,
+            )
+        };
+        assert_eq!(
+            fresh(
+                &whitespace,
+                "Rust is fast, RUST is safe, and rust is fun",
+                &TermQuery::new("body", "rust"),
+            ),
+            ["Rust", "RUST", "rust"]
+        );
+        let mut either = BooleanQuery::new();
+        either.add_should(Box::new(TermQuery::new("body", "go")));
+        either.add_should(Box::new(TermQuery::new("body", "compiler")));
+        assert_eq!(fresh(&one_fragment, scored, &either), ["compiler"]);
+        assert_eq!(
+            fresh(
+                &synonyms,
+                "a big dog barks at a large dog",
+                &TermQuery::new("body", "large"),
+            ),
+            ["big", "large"]
+        );
+    }
+
+    /// A query that highlights terms only never builds the stored tokens
+    /// (Issue #1880): it tests the record's distinct terms. A phrase or a
+    /// graph phrase, alone or in a Boolean, needs every token's position,
+    /// so it builds them once.
+    #[test]
+    fn only_a_phrase_builds_the_stored_tokens() {
+        use crate::lexical::index::structures::highlight_offsets::{
+            decode_record, encode_record, test_hooks,
+        };
+        use crate::lexical::query::GraphPhraseQuery;
+        use crate::lexical::query::graph_phrase::test_support::arc;
+
+        let standard = Highlighter::new(HighlightConfig::default());
+        let whitespace =
+            Highlighter::with_analyzer(HighlightConfig::default(), whitespace_analyzer());
+        let synonyms = synonym_highlighter();
+        let english = "Rust is fast. The rust compiler checks it; rusty tools rest.";
+        let dogs = "a big dog barks at a large dog";
+        let machine = "ml is fun, machine learning is fun";
+        let phrase = || -> Box<dyn Query> {
+            Box::new(PhraseQuery::new(
+                "body",
+                vec!["rust".into(), "compiler".into()],
+            ))
+        };
+        // Highlight `query` in `text` from its stored tokens, and note when
+        // the tokens are not built `expected` times.
+        let mut wrong = Vec::new();
+        let mut check = |name: &str,
+                         highlighter: &Highlighter,
+                         text: &str,
+                         query: Box<dyn Query>,
+                         expected: usize| {
+            let tokens: Vec<Token> = highlighter.analyzer.analyze(text).unwrap().collect();
+            let [stored] =
+                <[_; 1]>::try_from(decode_record(&encode_record(&[tokens])).unwrap()).unwrap();
+            let before = test_hooks::tokens_built();
+            let highlight = highlighter
+                .highlight_stored(query.as_ref(), "body", text, &stored)
+                .unwrap();
+            assert!(
+                !highlight.fragments.is_empty(),
+                "{name}: something highlights"
+            );
+            let built = test_hooks::tokens_built() - before;
+            if built != expected {
+                wrong.push(format!("{name}: built {built} times, expected {expected}"));
+            }
+        };
+        check(
+            "term",
+            &standard,
+            english,
+            Box::new(TermQuery::new("body", "rust")),
+            0,
+        );
+        check(
+            "prefix",
+            &standard,
+            english,
+            Box::new(PrefixQuery::new("body", "rus")),
+            0,
+        );
+        check(
+            "wildcard",
+            &standard,
+            english,
+            Box::new(WildcardQuery::new("body", "r?st").unwrap()),
+            0,
+        );
+        check(
+            "regexp",
+            &standard,
+            english,
+            Box::new(RegexpQuery::new("body", "^ru.*").unwrap()),
+            0,
+        );
+        check(
+            "fuzzy",
+            &standard,
+            english,
+            Box::new(FuzzyQuery::new("body", "rust").max_edits(1)),
+            0,
+        );
+        check(
+            "synonym",
+            &synonyms,
+            dogs,
+            Box::new(TermQuery::new("body", "large")),
+            0,
+        );
+        check(
+            "span term",
+            &standard,
+            english,
+            Box::new(SpanQueryWrapper::new(Box::new(SpanTermQuery::new(
+                "body", "rust",
+            )))),
+            0,
+        );
+        check("phrase", &standard, english, phrase(), 1);
+        check(
+            "graph phrase",
+            &whitespace,
+            machine,
+            Box::new(GraphPhraseQuery::from_arcs(
+                "body",
+                vec![
+                    arc(0, 1, &["machine"]),
+                    arc(0, 2, &["ml"]),
+                    arc(1, 2, &["learning"]),
+                    arc(2, 3, &["is"]),
+                ],
+            )),
+            1,
+        );
+        let mut either = BooleanQuery::new();
+        either.add_should(Box::new(TermQuery::new("body", "fast")));
+        either.add_should(phrase());
+        check(
+            "a Boolean with a phrase",
+            &standard,
+            english,
+            Box::new(either),
+            1,
+        );
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    /// Spans from stored tokens are sorted by where they start before they
+    /// are merged, as spans from tokens are (Issue #1880): a token can start
+    /// before one the analyzer produced ahead of it.
+    #[test]
+    fn spans_from_stored_tokens_are_sorted_as_from_tokens() {
+        use crate::lexical::index::structures::highlight_offsets::StoredTokens;
+
+        let highlighter =
+            Highlighter::with_analyzer(HighlightConfig::default(), whitespace_analyzer());
+        let text = "a big dog";
+        // "dog" ahead of "a", which starts first.
+        let tokens = vec![
+            Token::with_offsets("dog", 0, 6, 9),
+            Token::with_offsets("big", 1, 2, 5),
+            Token::with_offsets("a", 2, 0, 1),
+        ];
+        let stored = StoredTokens::from_tokens(&tokens);
+        let mut query = BooleanQuery::new();
+        query.add_should(Box::new(TermQuery::new("body", "a")));
+        query.add_should(Box::new(TermQuery::new("body", "dog")));
+        let from_stored = highlighter
+            .highlight_stored(&query, "body", text, &stored)
+            .unwrap();
+        let from_tokens = highlighter
+            .highlight_tokens(&query, "body", text, tokens)
+            .unwrap();
+        assert_eq!(marked(&from_tokens.fragments), ["a", "dog"]);
+        let fragments = |h: &FieldHighlight| -> Vec<(String, usize, usize, u32)> {
+            h.fragments
+                .iter()
+                .map(|f| {
+                    (
+                        f.text.clone(),
+                        f.start_offset,
+                        f.end_offset,
+                        f.score.to_bits(),
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(fragments(&from_stored), fragments(&from_tokens));
     }
 
     /// A text longer than `max_analyzed_chars` is cut before analysis, so

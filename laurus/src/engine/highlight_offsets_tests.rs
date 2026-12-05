@@ -145,6 +145,7 @@ const QUERIES: &[&str] = &[
     "body:\"rust compiler\"",
     "body:\"rust checks\"~1",
     "body:rus*",
+    "body:r?st",
     "body:rust~1",
     "tags:alpha",
     "tags:rust",

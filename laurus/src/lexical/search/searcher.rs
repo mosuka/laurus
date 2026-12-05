@@ -6,10 +6,11 @@ use std::sync::Arc;
 use roaring::RoaringTreemap;
 use serde::{Deserialize, Serialize};
 
-use crate::analysis::token::Token;
 use crate::error::Result;
 use crate::lexical::core::field::FieldValue;
 use crate::lexical::query::{LexicalSearchResults, Query};
+
+pub use crate::lexical::index::structures::highlight_offsets::{StoredToken, StoredTokens};
 
 /// Sort order for search results.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -374,9 +375,12 @@ pub enum DocValueLookup {
 #[derive(Debug, Clone, PartialEq)]
 pub enum HighlightTokensLookup {
     /// The field's tokens as the analyzer produced them when the document
-    /// was indexed, one list per element of the field's value (one for a
-    /// single value). Their offsets are bytes of that element's stored text.
-    Tokens(Vec<Vec<Token>>),
+    /// was indexed, one [`StoredTokens`] per element of the field's value
+    /// (one for a single value): the element's distinct terms, and its
+    /// tokens naming them (Issue #1880). Their offsets are bytes of that
+    /// element's stored text. [`StoredTokens::to_tokens`] builds the
+    /// [`Token`](crate::analysis::token::Token)s.
+    Tokens(Vec<StoredTokens>),
     /// No tokens answer for the document: its segment stores none for the
     /// field, the snapshot does not hold the document, or the searcher keeps
     /// none. Analyze the stored text instead.
