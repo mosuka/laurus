@@ -147,8 +147,9 @@ impl Default for InvertedIndexReaderConfig {
 pub struct InvertedIndexPostingIterator {
     /// Shared, immutable decoded posting list backing this iterator. Holds the
     /// SoA arrays (`doc_ids` / `frequencies` / `positions`), which the
-    /// iterator only adds a cursor over, and the multi-level `skip_levels`
-    /// table (#503), which it does not read since Issue #1854.
+    /// iterator only adds a cursor over. It holds no skip table: `skip_to`
+    /// gallops over `doc_ids` (Issue #1854), and the decoder drops the
+    /// on-disk table once it has checked it (Issue #1858).
     ///
     /// The posting cache (#612) stores `Arc<DecodedPostingList>`, so both the
     /// cache-hit and cache-insert paths hand the iterator an `Arc::clone`
@@ -174,8 +175,6 @@ impl InvertedIndexPostingIterator {
     /// [`Self::from_decoded_soa`] in the query hot path to skip this copy.
     pub fn new(postings: Vec<Posting>) -> Self {
         let (doc_ids, frequencies, positions) = Self::soa_from_aos(&postings);
-        let skip_levels =
-            crate::lexical::index::inverted::core::posting::build_skip_levels(&doc_ids);
         // Wrap the AoS-derived arrays in a `DecodedPostingList` so the iterator
         // shares one representation with the SoA hot path. `weights` / `term` /
         // the frequency aggregates are not read by the iterator, so they are
@@ -187,7 +186,6 @@ impl InvertedIndexPostingIterator {
             frequencies,
             weights: Vec::new(),
             positions,
-            skip_levels,
             total_frequency: 0,
             doc_frequency,
         })
@@ -1373,19 +1371,12 @@ impl SegmentReader {
             }
         }
 
-        // After deletion filtering the doc_ids may shrink, so rebuild
-        // the skip table over the surviving entries. This is the same
-        // path #503's load-time fallback exercises.
-        let skip_levels =
-            crate::lexical::index::inverted::core::posting::build_skip_levels(&doc_ids);
-
         Ok(DecodedPostingList {
             term: decoded.term,
             doc_ids,
             frequencies,
             weights: Vec::new(), // weights are not consumed by the iterator API
             positions,
-            skip_levels,
             total_frequency: decoded.total_frequency,
             doc_frequency: decoded.doc_frequency,
         })
@@ -1766,9 +1757,9 @@ impl SegmentReader {
             // intermediate `Vec<Posting>` reassembly and keep the iterator
             // backed by parallel `Vec<u32>` slices. Dispatched by on-disk
             // posting format version: v2 segments carry the multi-level
-            // skip table inline (#503) while v1 segments rebuild it from
-            // `doc_ids` at load time; v3 additionally gates the weights
-            // section on a header byte (#553).
+            // skip table inline (#503), which the decoder checks and drops
+            // (Issue #1858), while v1 segments have none; v3 additionally
+            // gates the weights section on a header byte (#553).
             //
             // Matched exactly rather than with an ordered comparison. A
             // `>=` would route a newer payload into an older decoder,
@@ -6452,19 +6443,15 @@ mod tests {
     /// independent cursors and return identical results.
     #[test]
     fn from_decoded_soa_arc_shares_backing_without_deep_clone() {
-        use crate::lexical::index::inverted::core::posting::{
-            DecodedPostingList, build_skip_levels,
-        };
+        use crate::lexical::index::inverted::core::posting::DecodedPostingList;
 
         let doc_ids = vec![2u32, 4, 6, 8, 10];
-        let skip_levels = build_skip_levels(&doc_ids);
         let shared = Arc::new(DecodedPostingList {
             term: "t".to_string(),
             doc_ids: doc_ids.clone(),
             frequencies: vec![1, 1, 1, 1, 1],
             weights: Vec::new(),
             positions: None,
-            skip_levels,
             total_frequency: 5,
             doc_frequency: 5,
         });

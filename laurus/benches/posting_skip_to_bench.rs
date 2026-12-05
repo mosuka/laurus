@@ -35,7 +35,7 @@ use std::hint::black_box;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 
-use laurus::lexical::index::inverted::core::posting::{DecodedPostingList, build_skip_levels};
+use laurus::lexical::index::inverted::core::posting::DecodedPostingList;
 use laurus::lexical::index::inverted::reader::InvertedIndexPostingIterator;
 use laurus::lexical::reader::PostingIterator;
 
@@ -127,7 +127,6 @@ fn decoded_list(doc_ids: &[u32]) -> Arc<DecodedPostingList> {
         frequencies: vec![1; doc_ids.len()],
         weights: Vec::new(),
         positions: None,
-        skip_levels: build_skip_levels(doc_ids),
         total_frequency: doc_ids.len() as u64,
         doc_frequency: doc_ids.len() as u64,
     })

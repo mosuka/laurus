@@ -86,12 +86,13 @@ fn skip_level_shape(n: usize) -> impl Iterator<Item = (usize, usize)> {
 /// Whether `levels` is exactly the table [`build_skip_levels`] builds from
 /// `doc_ids`, compared in place without building it.
 ///
-/// A decoded table must pass this (Issue #1224). `skip_to` no longer
-/// reads the table (Issue #1854), so a wrong one could not make it skip a
-/// matching document; the check stays because the table is part of the
-/// format, and a table that disagrees with its doc ids shows the posting
-/// list is damaged. What `skip_to` relies on is that the doc ids strictly
-/// ascend, which `check_ascending_doc_ids` checks.
+/// A decoded table must pass this (Issue #1224), and is then dropped (Issue
+/// #1858). `skip_to` no longer reads the table (Issue #1854), so a wrong one
+/// could not make it skip a matching document; the check stays because the
+/// table is part of the format, and a table that disagrees with its doc ids
+/// shows the posting list is damaged, its doc ids included. What `skip_to`
+/// relies on is that the doc ids strictly ascend, which
+/// `check_ascending_doc_ids` checks.
 fn skip_levels_match(levels: &[Vec<u32>], doc_ids: &[u32]) -> bool {
     let mut levels = levels.iter();
     let shape_matches = skip_level_shape(doc_ids.len()).all(|(step, len)| {
@@ -337,6 +338,10 @@ pub struct PostingList {
 /// Doc IDs are kept as `u32` because per-segment doc-id space is bounded to
 /// `u32::MAX` (Lucene / Tantivy convention) — see [`PostingList::encode`] for
 /// the matching invariant on the writer side.
+///
+/// It holds no skip table. The v2 and v3 formats still carry one, but
+/// nothing reads it since `skip_to` gallops over `doc_ids` (Issue #1854),
+/// so the decoder checks it against the doc ids and drops it (Issue #1858).
 #[derive(Debug, Clone)]
 pub struct DecodedPostingList {
     /// The term this posting list represents.
@@ -361,19 +366,6 @@ pub struct DecodedPostingList {
     /// positions for posting `i`: `Some(Vec<u32>)` if positions are present,
     /// `None` otherwise.
     pub positions: Option<Vec<Option<Vec<u32>>>>,
-    /// Multi-level skip table over `doc_ids` (#503). Index 0 is level 0
-    /// (step = [`SKIP_INTERVAL`]); the last index is the top level
-    /// (≤ `SKIP_INTERVAL` entries). Empty when the posting list is too
-    /// short to benefit (`doc_ids.len() < SKIP_INTERVAL`) or when the
-    /// decoder loaded a legacy v1 segment that did not carry skip
-    /// metadata — in the latter case the reader path rebuilds the
-    /// table on load via [`build_skip_levels`].
-    ///
-    /// Must equal `build_skip_levels(&doc_ids)`; the decoder rejects any
-    /// other table as a damaged posting list (Issue #1224). The posting
-    /// iterator does not read it: `skip_to` gallops over `doc_ids`
-    /// (Issue #1854).
-    pub skip_levels: Vec<Vec<u32>>,
     /// Total term frequency across all documents.
     pub total_frequency: u64,
     /// Document frequency (number of documents containing this term).
@@ -381,15 +373,13 @@ pub struct DecodedPostingList {
 }
 
 /// A posting list decoded as far as its doc ids (Issue #1740): the header,
-/// the skip levels and Section 1.
+/// the skip levels' shape and Section 1.
 #[derive(Debug)]
 pub(crate) struct DecodedDocIds {
     /// The `"field:term"` key this posting list represents.
     pub(crate) term: String,
     /// Doc IDs, sorted ascending.
     pub(crate) doc_ids: Vec<u32>,
-    /// The skip table as read; empty in a v1 list, which has none on disk.
-    skip_levels: Vec<Vec<u32>>,
     /// Total term frequency across all documents.
     total_frequency: u64,
     /// Document frequency (number of documents containing this term).
@@ -439,14 +429,12 @@ impl DecodedPostingList {
             }
         }
 
-        let skip_levels = build_skip_levels(&doc_ids);
         DecodedPostingList {
             term: list.term.clone(),
             doc_ids,
             frequencies,
             weights,
             positions,
-            skip_levels,
             total_frequency: list.total_frequency,
             doc_frequency: list.doc_frequency,
         }
@@ -507,8 +495,7 @@ impl DecodedPostingList {
 /// segment-level file carrying a magic and a version (#503).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PostingFormat {
-    /// The original layout: no on-disk skip table (readers rebuild it
-    /// from `doc_ids`), weights always present.
+    /// The original layout: no on-disk skip table, weights always present.
     V1,
     /// Adds the multi-level skip table between the header and Section 1
     /// (#503).
@@ -1019,9 +1006,8 @@ impl PostingList {
     }
 
     /// Decode a posting list previously written by [`Self::encode_v2`]
-    /// (#503). Reads the on-disk skip levels into
-    /// [`DecodedPostingList::skip_levels`] verbatim, after checking them
-    /// against `doc_ids` (Issue #1224).
+    /// (#503). The on-disk skip levels are checked against `doc_ids` (Issue
+    /// #1224), then dropped (Issue #1858).
     ///
     /// # Arguments
     ///
@@ -1259,9 +1245,13 @@ impl PostingList {
             true
         };
 
-        // v2-only section: multi-level skip table. Always present (even
+        // v2-onward section: multi-level skip table. Always present (even
         // for short posting lists where `num_skip_levels = 0`), so the
-        // byte layout stays deterministic.
+        // byte layout stays deterministic. It is read only to be checked
+        // against the doc ids below, then dropped (Issue #1858): nothing
+        // reads it since `skip_to` gallops over the doc ids (Issue #1854),
+        // but a table that disagrees with them shows a damaged posting list,
+        // including some damage to the doc ids themselves.
         let mut disk_skip_levels: Vec<Vec<u32>> = Vec::new();
         if format.has_skip_levels() {
             let num_levels = reader.read_u8()? as usize;
@@ -1331,7 +1321,6 @@ impl PostingList {
         Ok(DecodedDocIds {
             term,
             doc_ids,
-            skip_levels: disk_skip_levels,
             total_frequency,
             doc_frequency,
             any_positions,
@@ -1342,11 +1331,10 @@ impl PostingList {
     /// Shared decoder for every on-disk version.
     ///
     /// The versions differ on two independent axes, both carried by
-    /// [`PostingFormat`]: whether the **Skip levels** section is
-    /// consumed from the input stream (v2 onward; v1 rebuilds the table
-    /// from `doc_ids` at the end instead), and whether the **weights**
-    /// section is gated by an `any_weights` header byte rather than
-    /// always present (v3 onward).
+    /// [`PostingFormat`]: whether the **Skip levels** section is in the
+    /// input stream, to be checked and dropped (v2 onward; v1 has none),
+    /// and whether the **weights** section is gated by an `any_weights`
+    /// header byte rather than always present (v3 onward).
     ///
     /// # Arguments
     ///
@@ -1363,7 +1351,6 @@ impl PostingList {
         let DecodedDocIds {
             term,
             doc_ids,
-            skip_levels: disk_skip_levels,
             total_frequency,
             doc_frequency,
             any_positions,
@@ -1381,7 +1368,6 @@ impl PostingList {
                 } else {
                     None
                 },
-                skip_levels: disk_skip_levels,
                 total_frequency,
                 doc_frequency,
             });
@@ -1478,23 +1464,12 @@ impl PostingList {
             None
         };
 
-        // Issue #503: v2 segments carry skip levels on disk, checked against
-        // the doc ids above; v1 segments do not, so build the table from the
-        // decoded `doc_ids`. Either runs on every decode — each posting-cache
-        // miss — for about n/7 u32s, well under the doc ids' own decode.
-        let skip_levels = if format.has_skip_levels() {
-            disk_skip_levels
-        } else {
-            build_skip_levels(&doc_ids)
-        };
-
         Ok(DecodedPostingList {
             term,
             doc_ids,
             frequencies,
             weights,
             positions,
-            skip_levels,
             total_frequency,
             doc_frequency,
         })
@@ -1845,8 +1820,8 @@ impl TermPostingIndex {
         let mut terms = AHashMap::with_capacity(posting_list_count);
 
         // Dispatch posting-list decode by on-disk version. v1 segments
-        // do not carry skip levels; the SoA decoder rebuilds them at
-        // load time (#503 back-compat fallback). v3 additionally gates
+        // do not carry skip levels; v2 and v3 do, and the SoA decoder
+        // checks them against the doc ids and drops them (Issue #1858). v3 additionally gates
         // the weights section on a header byte (#553).
         //
         // Matched exactly rather than with an ordered comparison: a
@@ -2580,11 +2555,11 @@ mod tests {
     }
 
     /// Encoding via `encode_v2` and decoding via `decode_soa_v2` must
-    /// round-trip every field including the multi-level skip table —
-    /// the on-disk levels must equal the in-memory `build_skip_levels`
-    /// result.
+    /// round-trip every posting, and the bytes must carry the multi-level
+    /// skip table `build_skip_levels` builds, which an older laurus still
+    /// checks (the decoder skips it since Issue #1858).
     #[test]
-    fn test_round_trip_v2_preserves_skip_levels() {
+    fn test_round_trip_v2_writes_the_skip_table() {
         let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
         // Pick a size that triggers ≥ 2 skip levels so the encoder's
         // count varint actually runs.
@@ -2615,23 +2590,17 @@ mod tests {
             assert_eq!(decoded.frequencies[i], posting.frequency, "freq at {i}");
         }
 
-        // Skip levels match what `build_skip_levels` produces.
-        let expected_levels = build_skip_levels(&decoded.doc_ids);
-        assert_eq!(decoded.skip_levels.len(), expected_levels.len());
-        for (i, (got, want)) in decoded
-            .skip_levels
-            .iter()
-            .zip(expected_levels.iter())
-            .enumerate()
-        {
-            assert_eq!(got, want, "level {i} mismatch");
-        }
+        // The written levels are what `build_skip_levels` produces.
+        let mut reader = StructReader::new(storage.open_input(path).unwrap()).unwrap();
+        let written = written_skip_table(&mut reader, false);
+        assert_eq!(written, build_skip_levels(&decoded.doc_ids));
+        assert!(written.len() >= 2, "{} levels", written.len());
     }
 
-    /// Decoding a v1-encoded posting list must still populate
-    /// `skip_levels` (backward-compat fallback rebuilds it at load).
+    /// A v1-encoded posting list, which carries no skip table, decodes its
+    /// postings; no table is built for it (Issue #1858).
     #[test]
-    fn test_v1_decode_populates_skip_levels_fallback() {
+    fn test_v1_decodes_without_a_skip_table() {
         let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
         let n: usize = 1_000;
         let mut original = PostingList::new("v1_compat".to_string());
@@ -2652,8 +2621,8 @@ mod tests {
         let decoded = PostingList::decode_soa(&mut reader).unwrap();
 
         assert_eq!(decoded.len(), n);
-        let expected_levels = build_skip_levels(&decoded.doc_ids);
-        assert_eq!(decoded.skip_levels, expected_levels);
+        let expected: Vec<u32> = (0..n as u32).map(|i| i * 2).collect();
+        assert_eq!(decoded.doc_ids, expected);
     }
 
     /// `TermPostingIndex` v1 segments (no skip levels on disk) must
@@ -2890,7 +2859,6 @@ mod tests {
             frequencies: vec![2, 1, 3],
             weights: Vec::new(),
             positions: None,
-            skip_levels: Vec::new(),
             total_frequency: 6,
             doc_frequency: 3,
         };
@@ -3404,17 +3372,54 @@ mod tests {
         levels
     }
 
-    /// Every table the writer builds matches its doc ids, and the shape
+    /// The skip table an encoded posting list carries, read from its bytes.
+    /// The decoder drops the table once it has checked it (Issue #1858), so
+    /// only the bytes show it. `weight_flag` is whether the format has the
+    /// v3 weights flag.
+    fn written_skip_table(
+        reader: &mut StructReader<Box<dyn StorageInput>>,
+        weight_flag: bool,
+    ) -> Vec<Vec<u32>> {
+        reader.read_string().unwrap(); // term
+        reader.read_varint().unwrap(); // total_frequency
+        reader.read_varint().unwrap(); // doc_frequency
+        reader.read_varint().unwrap(); // n
+        reader.read_u8().unwrap(); // any_positions
+        if weight_flag {
+            reader.read_u8().unwrap(); // any_weights
+        }
+        let levels = reader.read_u8().unwrap();
+        (0..levels)
+            .map(|_| {
+                let len = reader.read_varint().unwrap();
+                (0..len).map(|_| reader.read_u32().unwrap()).collect()
+            })
+            .collect()
+    }
+
+    /// Every table the writer writes matches its doc ids, and the shape
     /// is unchanged by the refactor — through four levels (8^4 = 4096), and
     /// both loop exits: a top level of one entry, and a next level of none
-    /// (Issue #1224).
+    /// (Issue #1224). The decoded list no longer holds the table (Issue
+    /// #1858), so it is read from the bytes `encode_v3` writes, and the
+    /// decoder accepts them.
     #[test]
     fn every_written_skip_table_matches_its_doc_ids() {
+        let storage = MemoryStorage::new(MemoryStorageConfig::default());
         for n in 0..=4200u32 {
             let ids: Vec<u32> = (0..n).map(|i| i * 3 + 1).collect();
-            let levels = build_skip_levels(&ids);
-            assert_eq!(levels, reference_build_skip_levels(&ids), "n = {n}");
-            assert!(skip_levels_match(&levels, &ids), "n = {n}");
+            let expected = reference_build_skip_levels(&ids);
+            assert_eq!(build_skip_levels(&ids), expected, "n = {n}");
+            let mut list = PostingList::new("t".to_string());
+            for &id in &ids {
+                list.add_posting(Posting::with_frequency(u64::from(id), 1));
+            }
+            let mut reader = reader_over(&storage, "written", |w| list.encode_v3(w).unwrap());
+            assert_eq!(written_skip_table(&mut reader, true), expected, "n = {n}");
+            let mut reader = StructReader::new(storage.open_input("written").unwrap()).unwrap();
+            let decoded =
+                PostingList::decode_soa_v3(&mut reader).unwrap_or_else(|e| panic!("n = {n}: {e}"));
+            assert_eq!(decoded.doc_ids, ids, "n = {n}");
         }
     }
 
@@ -3470,7 +3475,8 @@ mod tests {
     /// A table of the right shape whose entry is not the window's last doc
     /// id is rejected (Issue #1224): before Issue #1854 it would have made
     /// `skip_to` jump past matching documents, and it still shows a damaged
-    /// posting list.
+    /// posting list, whose doc ids may be the damaged part. The decoder
+    /// checks the table before it drops it (Issue #1858).
     #[test]
     fn a_skip_table_with_a_wrong_entry_is_rejected() {
         let storage = MemoryStorage::new(MemoryStorageConfig::default());
@@ -3482,6 +3488,22 @@ mod tests {
         assert_corrupted(
             PostingList::decode_soa_v3(&mut reader),
             "its 8 doc ids (level count 1)",
+        );
+    }
+
+    /// A level whose length is not the shape's is rejected (Issue #1224):
+    /// sixteen doc ids make one level of two entries, not one.
+    #[test]
+    fn a_skip_level_of_the_wrong_length_is_rejected() {
+        let storage = MemoryStorage::new(MemoryStorageConfig::default());
+        let mut reader = skip_table_list(&storage, 16, |w| {
+            w.write_u8(1).unwrap(); // num_levels
+            w.write_varint(1).unwrap(); // level_len, not 2
+            w.write_u32(8).unwrap();
+        });
+        assert_corrupted(
+            PostingList::decode_soa_v3(&mut reader),
+            "its 16 doc ids (level count 1)",
         );
     }
 

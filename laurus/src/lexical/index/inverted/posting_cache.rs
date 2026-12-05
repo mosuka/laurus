@@ -2,8 +2,8 @@
 //! [#612](https://github.com/mosuka/laurus/issues/612)).
 //!
 //! Without it, every `SegmentReader::postings` re-opens the segment's `.post`
-//! file, re-decodes the varint posting list, re-applies deletions, and rebuilds
-//! the skip table — on every query. For cloud / remote storage the read alone
+//! file, re-decodes the varint posting list and re-applies deletions — on
+//! every query. For cloud / remote storage the read alone
 //! dominates. [`PostingCache`] memoises the decoded, deletion-filtered
 //! [`DecodedPostingList`] per `(field, term)` so a repeated lookup reuses it.
 //!
@@ -32,17 +32,15 @@ use parking_lot::Mutex;
 use crate::lexical::index::inverted::core::posting::DecodedPostingList;
 
 /// Estimate the heap footprint of a decoded posting list, used for the byte
-/// budget. Approximate — counts the parallel `u32` arrays, the skip table, the
-/// optional positions sidecar, and the term string.
+/// budget. Approximate — counts the parallel `u32` arrays, the optional
+/// positions sidecar, and the term string. A decoded list holds no skip
+/// table (Issue #1858).
 fn estimated_bytes(list: &DecodedPostingList) -> usize {
     let mut bytes = std::mem::size_of::<DecodedPostingList>();
     bytes += list.term.len();
     bytes += list.doc_ids.len() * std::mem::size_of::<u32>();
     bytes += list.frequencies.len() * std::mem::size_of::<u32>();
     bytes += list.weights.len() * std::mem::size_of::<f32>();
-    for level in &list.skip_levels {
-        bytes += level.len() * std::mem::size_of::<u32>();
-    }
     if let Some(positions) = &list.positions {
         for p in positions.iter().flatten() {
             bytes += p.len() * std::mem::size_of::<u32>();
@@ -199,10 +197,45 @@ mod tests {
             frequencies: vec![1; n as usize],
             weights: Vec::new(),
             positions: None,
-            skip_levels: Vec::new(),
             total_frequency: n as u64,
             doc_frequency: n as u64,
         })
+    }
+
+    /// Issue #1858: a list decoded from storage holds no skip table, so its
+    /// estimate is its arrays, positions and term over the struct. On 2,000
+    /// postings, a table would add about 286 entries.
+    #[test]
+    fn a_decoded_list_is_estimated_without_a_skip_table() {
+        use crate::lexical::index::inverted::core::posting::{Posting, PostingList};
+        use crate::storage::Storage;
+        use crate::storage::memory::{MemoryStorage, MemoryStorageConfig};
+        use crate::storage::structured::{StructReader, StructWriter};
+
+        let storage = MemoryStorage::new(MemoryStorageConfig::default());
+        let mut original = PostingList::new("term".to_string());
+        for i in 0..2_000u64 {
+            original.add_posting(Posting::with_positions(i * 3 + 1, vec![0, 2]));
+        }
+        let mut writer = StructWriter::new(storage.create_output("list").unwrap());
+        original.encode_v3(&mut writer).unwrap();
+        writer.close().unwrap();
+        let mut reader = StructReader::new(storage.open_input("list").unwrap()).unwrap();
+        let decoded = PostingList::decode_soa_v3(&mut reader).unwrap();
+
+        let positions: usize = decoded
+            .positions
+            .iter()
+            .flatten()
+            .flatten()
+            .map(|p| p.len())
+            .sum();
+        assert_eq!(positions, 4_000);
+        let arrays = decoded.doc_ids.len() + decoded.frequencies.len() + decoded.weights.len();
+        let expected = std::mem::size_of::<DecodedPostingList>()
+            + decoded.term.len()
+            + 4 * (arrays + positions);
+        assert_eq!(estimated_bytes(&decoded), expected);
     }
 
     #[test]
