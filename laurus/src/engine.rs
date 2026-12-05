@@ -3252,11 +3252,12 @@ impl Engine {
     ///   **vector** field (`dimension`/`distance`/`embedder`, or the index
     ///   kind to or from MultiVector) this physically deletes the
     ///   field's data and recreates it empty under the new option. For a
-    ///   **lexical** field (any change on a `stored: false` field) there
-    ///   is no separate purge step: the rebuild above leaves the field
-    ///   empty for a document that has no stored value to re-derive it
-    ///   from, unless the new option indexes the field as the old one did
-    ///   (see below). A change between a **lexical and a vector** option
+    ///   **lexical** field there is no separate purge step: the rebuild
+    ///   above leaves the field empty for a document that has no stored
+    ///   value to re-derive it from, unless the new option indexes the
+    ///   field as the old one did, and the change is `Destructive` when it
+    ///   does so for a live document (see below). A change between a
+    ///   **lexical and a vector** option
     ///   moves the field to the other store, empty, and removes it from the
     ///   store it leaves with its data, as [`Self::delete_field`] does: the
     ///   lexical data is discarded from every segment, and the vector
@@ -3277,20 +3278,33 @@ impl Engine {
     /// deleted or put again; a call that rebuilds a field checks that, for
     /// every recorded field, before it saves the schema.
     ///
-    /// A document can lack a stored value of a field that is stored now:
-    /// turning `stored` on is metadata only, so the documents written before
-    /// keep none (Issue #1872). A lexical `Reindex` that would discard such
-    /// a document's data is reported as `Destructive` instead, and recorded
-    /// in `pending_reindex`. That happens when the new option indexes the
-    /// field differently: another analyzer, `term_vectors` or
-    /// `position_increment_gap`, type, or `multi_valued: true -> false`.
-    /// When it indexes the field as the old option did, as a change of
-    /// `doc_values` or `highlight_offsets` does, such a document keeps the
-    /// field's terms, points and norms, and the change stays a `Reindex`.
-    /// An applied call classifies from the documents the rebuild discarded;
-    /// a dry run, or a call refused for want of `opts.reindex`, reads the
-    /// lexical segments' stored documents to find whether it would, which
-    /// costs a pass over them for a change of the first kind.
+    /// A change between two lexical options is classified by the data its
+    /// rebuild discards, whether the field is stored or not (Issues #1872
+    /// and #1889). A document has no stored value of a field that is not
+    /// stored, nor of one stored now that was not when it was written:
+    /// turning `stored` on is metadata only. The rebuild discards such a
+    /// document's data when the new option indexes the field differently:
+    /// another analyzer, `term_vectors` or `position_increment_gap`, type, or
+    /// `multi_valued: true -> false`. When it indexes the field as the old
+    /// option did, as a change of `doc_values` or `highlight_offsets` does,
+    /// such a document keeps the field's terms, points and norms. So the
+    /// change is `Destructive`, and recorded in `pending_reindex`, when it
+    /// discards a live document's data, and a `Reindex` otherwise, also for
+    /// a field that is not stored or holds no document. A new option that
+    /// does not index the field drops every document's terms and points, as
+    /// turning `indexed` off does (Issue #1868), and is a `Reindex` too: a
+    /// document put under it would hold none either. One change is
+    /// `Destructive` without discarding anything: turning `indexed` on for
+    /// a field that is not stored, as the documents written while it was
+    /// neither indexed nor stored kept nothing of their values, and nothing
+    /// tells them from documents without the field.
+    ///
+    /// An applied call classifies from the documents the rebuild discarded.
+    /// A dry run, or a call refused for want of `opts.reindex`, reads the
+    /// stored documents of the lexical segments and the documents written
+    /// since the last commit to find whether it would, which costs a pass
+    /// over them for a change of the first kind; it stops at the first such
+    /// document.
     ///
     /// A `Reindex` or `Destructive` change first makes the WAL durable, as
     /// [`Self::commit`] does, and a `Reindex` keeps every delete and update
@@ -3330,7 +3344,7 @@ impl Engine {
     ///   or [`FieldChangeKind::Destructive`](schema::FieldChangeKind::Destructive)
     ///   and `opts.reindex` is `false`.
     /// - Reading the lexical segments, to find whether a dry run or a
-    ///   refused call of a lexical `Reindex` would discard data, fails.
+    ///   refused call of a lexical rebuild would discard data, fails.
     /// - Making the WAL durable before the rebuild, or before a lexical
     ///   `MetadataOnly` change commits the store's writer, fails, as in
     ///   [`Self::flush_wal`], or for a `Destructive` change of a vector
@@ -3380,17 +3394,21 @@ impl Engine {
 
         let mut classification = schema::classify_change(&old_option, &option);
 
-        // Issue #1872: a lexical rebuild discards the data of a document
-        // without a stored value of the field, such as one written while
-        // the field was not stored, unless the new option indexes the field
-        // as the old one did. A dry run, and a call refused below, read
-        // whether it would; an applied call counts what it did.
-        if classification == schema::FieldChangeKind::Reindex
+        // Issues #1872 and #1889: a lexical rebuild is classified by the
+        // data it discards, that of a document without a stored value of
+        // the field, such as one written while the field was not stored,
+        // unless the new option indexes the field as the old one did. A dry
+        // run, and a call refused below, read whether it would; an applied
+        // call counts what it did.
+        let lexical_rebuild = classification != schema::FieldChangeKind::MetadataOnly
+            && old_option.is_lexical()
+            && option.is_lexical();
+        if lexical_rebuild
             && (opts.dry_run || !opts.reindex)
             && let Some(lexical_opt) = option.to_lexical()
-            && self.lexical.rebuild_would_discard(name, &lexical_opt)?
         {
-            classification = schema::FieldChangeKind::Destructive;
+            let discards = self.lexical.rebuild_would_discard(name, &lexical_opt)?;
+            classification = schema::classify_lexical_rebuild(&old_option, &option, discards);
         }
 
         if opts.dry_run {
@@ -3575,17 +3593,23 @@ impl Engine {
                     let discarded =
                         self.lexical
                             .rebuild_field(name, lexical_opt, field_analyzer)?;
-                    // Issue #1872: a rebuild that discarded a document's
-                    // data for want of a stored value is what it did.
+                    // Issues #1872 and #1889: the rebuild is classified by
+                    // the documents whose data it discarded for want of a
+                    // stored value, whether the field is stored or not.
+                    classification =
+                        schema::classify_lexical_rebuild(&old_option, &option, discarded > 0);
+                    purge = classification == schema::FieldChangeKind::Destructive;
                     if discarded > 0 {
-                        purge = true;
-                        classification = schema::FieldChangeKind::Destructive;
-                    }
-                    if purge {
                         log::warn!(
                             "update_field: field '{name}' has a destructive change; the data \
                              of {discarded} document(s) without a stored value of it was \
                              discarded"
+                        );
+                    } else if purge {
+                        log::warn!(
+                            "update_field: field '{name}' has a destructive change; indexing \
+                             it now does not index the documents written while it was neither \
+                             indexed nor stored"
                         );
                     }
                 }

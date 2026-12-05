@@ -16,9 +16,9 @@ use laurus::lexical::{
 };
 use laurus::storage::memory::MemoryStorage;
 use laurus::{
-    BooleanOption, DateTimeOption, Document, Engine, FieldChangeKind, FieldOption, FloatOption,
-    Geo3dOption, GeoEcefPoint, GeoOption, IntegerOption, LaurusError, LexicalSearchQuery, Schema,
-    SearchRequestBuilder, TextOption, UpdateFieldOptions,
+    BooleanOption, BytesOption, DateTimeOption, Document, Engine, FieldChangeKind, FieldOption,
+    FloatOption, Geo3dOption, GeoEcefPoint, GeoOption, IntegerOption, LaurusError,
+    LexicalSearchQuery, Schema, SearchRequestBuilder, TextOption, UpdateFieldOptions,
 };
 
 const REINDEX: UpdateFieldOptions = UpdateFieldOptions {
@@ -589,15 +589,169 @@ async fn dsl_ids(engine: &Engine, dsl: &str) -> Vec<String> {
     .await
 }
 
-/// On a field never stored, turning `doc_values` on keeps every document's
-/// terms and points. `classify_change` still reports it as `Destructive`
-/// from the options alone, which this pins: that over-report is left for a
-/// later change of #1685's rule.
+/// Issue #1889: on a field never stored, turning `doc_values` on keeps every
+/// document's terms and points, of every kind, so the change is a `Reindex`
+/// as a dry run and applied, recorded nowhere, and every document is found
+/// as before. `classify_change` alone calls it `Destructive`.
 #[tokio::test]
-async fn a_field_never_stored_keeps_its_data_and_stays_destructive() {
-    let engine = engine(Kind::Integer.option(false, false)).await;
-    put(&engine, (1..=4).map(|i| (i, Kind::Integer.doc(i)))).await;
-    let outcome = classify_and_apply(&engine, Kind::Integer.option(false, true)).await;
+async fn a_field_never_stored_keeps_its_data_and_is_a_reindex() {
+    let mut wrong = Vec::new();
+    for kind in KINDS {
+        let engine = engine(kind.option(false, false)).await;
+        put(&engine, (1..=4).map(|i| (i, kind.doc(i)))).await;
+        let outcome = classify_and_apply(&engine, kind.option(false, true)).await;
+        if outcome != (FieldChangeKind::Reindex, FieldChangeKind::Reindex, false) {
+            wrong.push(format!("{kind:?}: {outcome:?}"));
+        }
+        let ids = found(&engine, kind.query()).await;
+        if ids != named(1..=4) {
+            wrong.push(format!("{kind:?}: found {ids:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Put `d1`–`d4` with `body` only, and commit them.
+async fn put_without_v(engine: &Engine) {
+    put(
+        engine,
+        (1..=4).map(|i| (i, Document::builder().add_text("body", "common").build())),
+    )
+    .await;
+}
+
+/// Issue #1889: a change of a field that is not stored and holds no
+/// document discards nothing, so it is a `Reindex` and recorded nowhere,
+/// though the index holds documents: an analyzer change of a `Text` field,
+/// and a change of type.
+#[tokio::test]
+async fn a_field_holding_no_document_loses_nothing() {
+    let cases = [
+        (
+            FieldOption::Text(TextOption::default().stored(false)),
+            FieldOption::Text(TextOption::default().stored(false).analyzer("simple")),
+        ),
+        (
+            FieldOption::Integer(IntegerOption::default().stored(false)),
+            FieldOption::Float(FloatOption::default().stored(false)),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (old, new) in cases {
+        let engine = engine(old.clone()).await;
+        put_without_v(&engine).await;
+        let outcome = classify_and_apply(&engine, new.clone()).await;
+        if outcome != (FieldChangeKind::Reindex, FieldChangeKind::Reindex, false) {
+            wrong.push(format!("{old:?} -> {new:?}: {outcome:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Issue #1889: a change of a field never stored to an option that does not
+/// index it drops every document's terms and points, as turning `indexed`
+/// off does (Issue #1868), and is a `Reindex`, recorded nowhere: a document
+/// put under the new option holds none either. So with the documents
+/// committed (a type change to `Bytes`, and `indexed` turned off together
+/// with an analyzer change), and with them written since the last commit
+/// (`indexed` turned off on an `Integer`), where a dry run must not read
+/// the writer's documents either.
+#[tokio::test]
+async fn a_change_to_an_option_that_does_not_index_the_field_is_a_reindex() {
+    let text = || FieldOption::Text(TextOption::default().stored(false));
+    let integer =
+        |indexed| FieldOption::Integer(IntegerOption::default().stored(false).indexed(indexed));
+    let cases = [
+        (
+            "text to bytes",
+            text(),
+            FieldOption::Bytes(BytesOption::default().stored(false)),
+            Kind::Text,
+            true,
+        ),
+        (
+            "text, indexed off and another analyzer",
+            text(),
+            FieldOption::Text(
+                TextOption::default()
+                    .stored(false)
+                    .indexed(false)
+                    .analyzer("simple"),
+            ),
+            Kind::Text,
+            true,
+        ),
+        (
+            "integer, indexed off, not committed",
+            integer(true),
+            integer(false),
+            Kind::Integer,
+            false,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (label, old, new, kind, committed) in cases {
+        let engine = engine(old).await;
+        if committed {
+            put(&engine, (1..=4).map(|i| (i, kind.doc(i)))).await;
+        } else {
+            for i in 1..=4 {
+                engine
+                    .put_document(&format!("d{i}"), kind.doc(i))
+                    .await
+                    .unwrap();
+            }
+        }
+        let outcome = classify_and_apply(&engine, new).await;
+        if outcome != (FieldChangeKind::Reindex, FieldChangeKind::Reindex, false) {
+            wrong.push(format!("{label}: {outcome:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Issue #1889: a Bytes field holds nothing but its stored values, so a
+/// document without one has nothing to lose: turning `multi_valued` off on
+/// a Bytes field never stored is a `Reindex`, recorded nowhere.
+#[tokio::test]
+async fn a_bytes_field_never_stored_has_nothing_to_lose() {
+    let bytes = |multi_valued| {
+        FieldOption::Bytes(
+            BytesOption::default()
+                .stored(false)
+                .multi_valued(multi_valued),
+        )
+    };
+    let engine = engine(bytes(true)).await;
+    put(
+        &engine,
+        (1..=4).map(|i| {
+            let doc = Document::builder()
+                .add_bytes_array("v", vec![(vec![i as u8], None)])
+                .add_text("body", "common")
+                .build();
+            (i, doc)
+        }),
+    )
+    .await;
+    let outcome = classify_and_apply(&engine, bytes(false)).await;
+    assert_eq!(
+        outcome,
+        (FieldChangeKind::Reindex, FieldChangeKind::Reindex, false)
+    );
+}
+
+/// Issue #1889: on a field never stored, a change that cannot keep the
+/// documents' data discards it, and stays `Destructive` and recorded.
+#[tokio::test]
+async fn a_field_never_stored_loses_its_data_to_a_change_that_cannot_keep_it() {
+    let engine = engine(FieldOption::Text(TextOption::default().stored(false))).await;
+    put(&engine, (1..=4).map(|i| (i, Kind::Text.doc(i)))).await;
+    let outcome = classify_and_apply(
+        &engine,
+        FieldOption::Text(TextOption::default().stored(false).analyzer("simple")),
+    )
+    .await;
     assert_eq!(
         outcome,
         (
@@ -606,7 +760,104 @@ async fn a_field_never_stored_keeps_its_data_and_stays_destructive() {
             true
         )
     );
-    assert_eq!(found(&engine, Kind::Integer.query()).await, named(1..=4));
+    assert_eq!(
+        found(&engine, Kind::Text.query()).await,
+        Vec::<String>::new()
+    );
+}
+
+/// Issue #1889: turning `indexed` on for a field that is not stored stays
+/// `Destructive` and recorded, though it discards nothing: the documents
+/// written while the field was neither indexed nor stored kept nothing of
+/// their values, and nothing tells them from documents without the field.
+/// So also on a field that holds no document.
+#[tokio::test]
+async fn turning_indexed_on_for_a_field_not_stored_stays_destructive() {
+    let integer =
+        |indexed| FieldOption::Integer(IntegerOption::default().stored(false).indexed(indexed));
+    let text = |indexed| FieldOption::Text(TextOption::default().stored(false).indexed(indexed));
+    let mut wrong = Vec::new();
+    for (label, old, new, with_v) in [
+        ("integer", integer(false), integer(true), true),
+        ("text", text(false), text(true), true),
+        ("integer, no document", integer(false), integer(true), false),
+    ] {
+        let engine = engine(old).await;
+        if with_v {
+            let kind = if label == "text" {
+                Kind::Text
+            } else {
+                Kind::Integer
+            };
+            put(&engine, (1..=4).map(|i| (i, kind.doc(i)))).await;
+        } else {
+            put_without_v(&engine).await;
+        }
+        let outcome = classify_and_apply(&engine, new).await;
+        if outcome
+            != (
+                FieldChangeKind::Destructive,
+                FieldChangeKind::Destructive,
+                true,
+            )
+        {
+            wrong.push(format!("{label}: {outcome:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Issue #1889: a dry run reads the documents written since the last
+/// commit, which the rebuild commits first. On a field that is not stored,
+/// one such document with the field's data makes an analyzer change
+/// `Destructive` as a dry run and applied; deleted before the commit, it
+/// makes the change a `Reindex` both ways.
+#[tokio::test]
+async fn a_dry_run_reads_the_documents_written_since_the_last_commit() {
+    let new = FieldOption::Text(TextOption::default().stored(false).analyzer("simple"));
+    let mut wrong = Vec::new();
+    for deleted in [false, true] {
+        let engine = engine(FieldOption::Text(TextOption::default().stored(false))).await;
+        put_without_v(&engine).await;
+        engine.put_document("d5", Kind::Text.doc(5)).await.unwrap();
+        if deleted {
+            engine.delete_documents("d5").await.unwrap();
+        }
+        let outcome = classify_and_apply(&engine, new.clone()).await;
+        let expected = if deleted {
+            (FieldChangeKind::Reindex, FieldChangeKind::Reindex, false)
+        } else {
+            (
+                FieldChangeKind::Destructive,
+                FieldChangeKind::Destructive,
+                true,
+            )
+        };
+        if outcome != expected {
+            wrong.push(format!("deleted={deleted}: {outcome:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Issue #1889: refused for want of `reindex`, a change of a field never
+/// stored that keeps every document's data is refused as a `Reindex`.
+#[tokio::test]
+async fn refused_without_reindex_a_lossless_change_of_a_field_never_stored_is_a_reindex() {
+    let engine = engine(Kind::Integer.option(false, false)).await;
+    put(&engine, (1..=4).map(|i| (i, Kind::Integer.doc(i)))).await;
+    let err = engine
+        .update_field(
+            "v",
+            Kind::Integer.option(false, true),
+            UpdateFieldOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, LaurusError::InvalidArgument(m) if m.contains("classified as Reindex")),
+        "{err}"
+    );
 }
 
 /// Turning `highlight_offsets` on keeps the documents without a stored
