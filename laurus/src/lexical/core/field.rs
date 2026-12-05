@@ -1184,6 +1184,22 @@ impl FieldOption {
             (old, new) => std::mem::discriminant(old) == std::mem::discriminant(new),
         }
     }
+
+    /// Whether a field rebuild from `old`, the option the field's data was
+    /// indexed with (`None` for a field the index does not know), to `new`
+    /// can discard the data of a document without a stored value of the
+    /// field: `new` indexes the field, and not as `old` did
+    /// ([`Self::keeps_index_data_under`]).
+    ///
+    /// Decided from the options alone, before any document is read: the
+    /// test a rebuild's dry run makes first (Issue #1889), and the condition
+    /// on which `Engine::update_field` records the field as one that may
+    /// lose its data before the rebuild (Issue #1875). A `new` that does not
+    /// index the field drops every document's terms and points by design,
+    /// and discards none (Issue #1868).
+    pub(crate) fn rebuild_may_discard(old: Option<&FieldOption>, new: &FieldOption) -> bool {
+        new.indexed() && !old.is_some_and(|old| old.keeps_index_data_under(new))
+    }
 }
 
 impl Default for GeoOption {

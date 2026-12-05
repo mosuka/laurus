@@ -2012,6 +2012,27 @@ impl VectorStore {
         }
     }
 
+    /// Check, changing nothing, what [`Self::rebuild_field`] checks of
+    /// `new_option` before anything changes: that it is valid for the field
+    /// `name`, and that the shared PQ codebook it names, if its file exists,
+    /// can be read (Issue #1735).
+    ///
+    /// `Engine::update_field` calls it before it records the field as one
+    /// that may lose its data and saves the schema (Issue #1875), so that
+    /// such an error fails the change with the schema as it was.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error [`Self::rebuild_field`] would return for them.
+    pub(crate) fn check_rebuild_option(
+        &self,
+        name: &str,
+        new_option: &crate::vector::core::field::FieldOption,
+    ) -> Result<()> {
+        new_option.validate(name)?;
+        self.opened_field_config(new_option).map(drop)
+    }
+
     /// Rebuild a field's on-disk data under a new type/option configuration
     /// (Issue #1080: `Engine::update_field`'s `Reindex`/`Destructive`
     /// classified vector changes).

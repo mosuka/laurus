@@ -2834,12 +2834,7 @@ impl InvertedIndexWriter {
         name: &str,
         option: &FieldOption,
     ) -> Result<bool> {
-        let keeps = self
-            .config
-            .fields
-            .get(name)
-            .is_some_and(|old| old.keeps_index_data_under(option));
-        if !option.indexed() || keeps {
+        if !FieldOption::rebuild_may_discard(self.config.fields.get(name), option) {
             return Ok(false);
         }
         if self.buffered_docs.iter().any(|(_, doc)| {

@@ -336,6 +336,30 @@ pub trait LexicalIndex: Send + Sync + std::fmt::Debug {
         ))
     }
 
+    /// Whether [`Self::rebuild_field`] to `option` can discard the data of a
+    /// document without a stored value of the field, decided from the
+    /// field's option in the index and `option` alone, without reading a
+    /// document (Issue #1875): the test [`Self::rebuild_would_discard`]
+    /// makes before it reads any. It holds when `option` indexes the field,
+    /// and not as the field's option in the index does: with another
+    /// analyzer, another type, `term_vectors` turned on, another
+    /// `position_increment_gap` while both store positions, or
+    /// `multi_valued` turned off.
+    ///
+    /// # Errors
+    ///
+    /// The default implementation always errors, as [`Self::rebuild_field`]
+    /// does. Implementations also error if the index is closed.
+    fn rebuild_may_discard(
+        &self,
+        _name: &str,
+        _option: &crate::lexical::core::field::FieldOption,
+    ) -> Result<bool> {
+        Err(crate::error::LaurusError::InvalidOperation(
+            "This index implementation does not support rebuilding fields dynamically".to_string(),
+        ))
+    }
+
     /// The option each field's data in the index was written with, as the
     /// index read it when it was opened (Issue #1873), for the caller to
     /// compare with the options it opened the index with before anything is

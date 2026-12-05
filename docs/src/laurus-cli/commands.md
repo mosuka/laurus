@@ -428,7 +428,9 @@ Applying a `Destructive` change also adds the field to the schema's
 `pending_reindex` list, which `laurus get schema` shows, so you can find the
 fields whose documents need to be indexed again. The field leaves the list
 once every document written before the change has been deleted or put
-again, and committed; a later `Reindex` does not remove it.
+again, and committed; a later `Reindex` does not remove it. The field is
+added, and `schema.toml` saved, before any data is discarded, so a command
+interrupted by a crash or a failed save still leaves it in the list.
 
 `--field-option` replaces the field's whole option: a key you leave out gets
 its default value, not the field's current one. For an Hnsw, Flat or

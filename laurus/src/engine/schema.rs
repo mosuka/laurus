@@ -181,9 +181,12 @@ pub struct Schema {
     /// #1077's investigation), laurus records every destructive change
     /// here so `GetSchema`/`laurus get schema` can surface it instead of
     /// leaving the inconsistency undiscoverable. A field is added when a
-    /// destructive [`FieldChangeKind`] is applied. Deleting the field
-    /// removes it, and building an engine drops the name of any field the
-    /// schema does not have (Issue #1548).
+    /// destructive [`FieldChangeKind`] is applied, before the change
+    /// discards any data: the engine saves the schema with the field here,
+    /// and still with its old option, first, so a crash or a failed save
+    /// during the change leaves a saved schema that reports the field
+    /// (Issue #1875). Deleting the field removes it, and building an engine
+    /// drops the name of any field the schema does not have (Issue #1548).
     ///
     /// A field stays while a document that may have lost its data is live
     /// (Issue #1890): one whose internal id is below the field's

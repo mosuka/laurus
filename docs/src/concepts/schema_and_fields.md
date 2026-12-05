@@ -788,6 +788,9 @@ this hook to replace `schema.toml` atomically and durably; see
 [Durability of the index directory](../laurus/persistence.md#durability-of-the-index-directory)).
 Otherwise, as before, the returned
 `Schema` should be persisted (e.g., to `schema.toml`) by the caller.
+An `update_field` that may discard a field's data calls the hook once more,
+before it discards anything, with the field recorded in `pending_reindex`
+(see [Changing a Field](#changing-a-field)).
 
 ### Removing a Field
 
@@ -1028,6 +1031,24 @@ after each `commit` it is asked for (also those `CommitPolicy::EveryDocs`
 makes), after each `update_field` that rebuilds a field, and when it is
 built; `CommitPolicy::Interval`'s background commits do not check, so the
 field leaves at the next of those instead.
+
+The field is recorded, and the schema saved through the schema-persist hook,
+before the change discards anything
+([#1875](https://github.com/mosuka/laurus/issues/1875)): a `Destructive`
+change of a vector field, a change between a lexical and a vector option, and
+a lexical rebuild whose new option indexes the field, and not as the old one
+did. A crash or a failed save during the change then leaves a saved schema
+that reports the field. That schema still gives the field its old option.
+When the index does not open under it, as after a lexical change that rewrote
+the segments ([#1873](https://github.com/mosuka/laurus/issues/1873)), give the
+field its new option and keep its `pending_reindex` entry. If that first save
+fails, the change fails with nothing changed. A change that turns out to
+discard nothing, such as a lexical rebuild whose documents all have a stored
+value, puts the field's entry back as it was, and so does a step that fails
+with the data as it was. The field can be left recorded although it lost
+nothing: after a crash during the change, a vector rebuild that fails once
+the field's data may be gone, or a call dropped before it ends. It leaves as
+any other field does.
 
 A vector field's registered embedder follows its new `embedder` option
 (Issue #1354): naming one registers it, and removing the name unregisters
