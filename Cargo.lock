@@ -21,9 +21,9 @@ dependencies = [
 
 [[package]]
 name = "ahash"
-version = "0.8.14"
+version = "0.8.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "54dae3d1d7b8956f3506c4e999a74e77f932a59153ccf38ab8cf96db74bb9dc0"
+checksum = "3019c0b8d883a8a17df3129e417ef463c087807d245e8881a31d583dee1c0519"
 dependencies = [
  "cfg-if 1.0.4",
  "const-random",
@@ -602,9 +602,9 @@ dependencies = [
 
 [[package]]
 name = "byteorder"
-version = "1.5.0"
+version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
+checksum = "34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816"
 
 [[package]]
 name = "byteorder-lite"
@@ -614,9 +614,9 @@ checksum = "8f1fe948ff07f4bd06c30984e69f5b4899c516a3ef74f34df92a2df2ab535495"
 
 [[package]]
 name = "bytes"
-version = "1.11.1"
+version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e748733b7cbc798e1434b6ac524f0c1ff2ab456fe201501e6497c8417a4fc33"
+checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "bzip2"
@@ -2693,6 +2693,41 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
+name = "jiff"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "379ed44bd4e16d3926160e2b3a78b79ca0952ef5c037f124f554842ba272ef92"
+dependencies = [
+ "jiff-core",
+ "jiff-static",
+ "log",
+ "portable-atomic",
+ "portable-atomic-util",
+ "serde_core",
+]
+
+[[package]]
+name = "jiff-core"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0df46fc314b4f458aee614afcd8676ed6cb3637413aa359d47d2646cbc038b79"
+dependencies = [
+ "log",
+]
+
+[[package]]
+name = "jiff-static"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "27b729c549d3efb5855b3c80b0ee8ee1850d56330a127382fe2760965741c1f3"
+dependencies = [
+ "jiff-core",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "jni"
 version = "0.21.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3046,9 +3081,9 @@ dependencies = [
 
 [[package]]
 name = "lindera"
-version = "7.1.0"
+version = "7.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "53b6806f763f678decb3aee170b9c558313be9c8d00279f49f7025536e34c7db"
+checksum = "06c867012384b2606e4fdc1bacddf882d11de33fbf765596b456da5ef80db544"
 dependencies = [
  "lindera-analysis",
  "lindera-segmenter",
@@ -3056,9 +3091,9 @@ dependencies = [
 
 [[package]]
 name = "lindera-analysis"
-version = "7.1.0"
+version = "7.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9df87ad6a3486fdcaeae1d1fa26b9235e20390b5679dacac47733a69249698cb"
+checksum = "47abc349746a182e1f358bb98000f4999b8989cc329b6fd8d4d0a76211fd355f"
 dependencies = [
  "anyhow",
  "daachorse 5.0.0",
@@ -3077,18 +3112,18 @@ dependencies = [
 
 [[package]]
 name = "lindera-cc-cedict"
-version = "7.1.0"
+version = "7.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e89ba15fa49c3df225ee5deb5078775b278f95c1fe67a1aeaa3ea05f515b8989"
+checksum = "d1dc8c74c0c1d8ce6a57cfbfd8b0fcae59e14e2edc5b1f9396f5bec68c0ef9b7"
 dependencies = [
  "lindera-dictionary",
 ]
 
 [[package]]
 name = "lindera-crf"
-version = "7.1.0"
+version = "7.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "055198967b956fb9c23d40c8a629ca0be9b4644ec623ad6ba1cf3cc0188484c7"
+checksum = "ef6315eb168b6222b60c5df51b8d14f7e9b2344108139e58416424798c07904c"
 dependencies = [
  "hashbrown 0.17.2",
  "rkyv",
@@ -3096,9 +3131,9 @@ dependencies = [
 
 [[package]]
 name = "lindera-dictionary"
-version = "7.1.0"
+version = "7.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a79ad8ed8499b88da3847361b64ce6fbca1c8c09a41b82c9b58a650f9ab97d98"
+checksum = "e1d5a8d1ba54341270352eb50760492573a70df405e591169b298df49b5e8e3c"
 dependencies = [
  "anyhow",
  "byteorder",
@@ -3130,27 +3165,27 @@ dependencies = [
 
 [[package]]
 name = "lindera-ipadic"
-version = "7.1.0"
+version = "7.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9186819c55107317d8fbe527b7bb18ed7d32117135fe7215dcd374b0c391a31c"
+checksum = "5b0b9104743d9694d577782cd0c5ea3ff743cc4782dc6429aaf746b85ed0bea0"
 dependencies = [
  "lindera-dictionary",
 ]
 
 [[package]]
 name = "lindera-ko-dic"
-version = "7.1.0"
+version = "7.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "156856e3a7ae6e42590b3fb3ee0a7c780483d7b5e0c612314199cd44aacff00a"
+checksum = "11b98012984d0b6c1d46cbbda3845eee5cb1ab7d1f79e9ddb9578ef30b85b52a"
 dependencies = [
  "lindera-dictionary",
 ]
 
 [[package]]
 name = "lindera-segmenter"
-version = "7.1.0"
+version = "7.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4be7642c28e7de78ce1acd7f9083051320f106c15d9ebddee47a5fe5932feb5d"
+checksum = "42b845ff7bef6f2bacd37a0cbecca2086705edc7693500f15af77160e4a635d2"
 dependencies = [
  "anyhow",
  "lindera-cc-cedict",
@@ -4063,6 +4098,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c33a9471896f1c69cecef8d20cbe2f7accd12527ce60845ff44c153bb2a21b49"
 
 [[package]]
+name = "portable-atomic-util"
+version = "0.2.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10ab3eb7f3becc3a1cbc4f2c6f20267996cfc1a6467a873763411b136a122715"
+dependencies = [
+ "portable-atomic",
+]
+
+[[package]]
 name = "potential_utf"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4838,14 +4882,15 @@ dependencies = [
 
 [[package]]
 name = "rmcp"
-version = "3.11.0"
+version = "3.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "391f153431ab68664d946513ea0cb3edbca78eaf99c5a983036cacab6220d85b"
+checksum = "cd5a841e76c67fd1268613d8117baaf6b021019b07bc152b2dca77865865fc2d"
 dependencies = [
  "base64 0.23.1",
  "chrono",
  "futures",
  "indexmap",
+ "jiff",
  "libc",
  "pastey 0.2.1",
  "percent-encoding",
@@ -4867,9 +4912,9 @@ dependencies = [
 
 [[package]]
 name = "rmcp-macros"
-version = "3.11.0"
+version = "3.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3598e3f36f4af2b5219b133baf7d97a2197039225adc3d4acf3dd8805b5a2aef"
+checksum = "770b1a7541a18229dcd4a79c60ef01b0ac44b6559cc93bb1b379df1eaf6cffa4"
 dependencies = [
  "darling 0.24.0",
  "proc-macro2",
