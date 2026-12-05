@@ -718,6 +718,8 @@ let outcome = engine.update_field(
 
 `Reindex` と `Destructive` は、明示的に `UpdateFieldOptions { reindex: true, .. }` を指定しない限り拒否されます（再構築に時間がかかる、あるいはデータを失うため、意図しない実行を防ぐオプトイン方式です）。
 
+lexical フィールドでは、インデックスを閉じている間に `schema.toml` を編集しても、これを避けられません。インデックスは lexical フィールドごとに書いたときの option を記録しており、`Reindex` か `Destructive` の変更で違う option では開けません（[#1873](https://github.com/mosuka/laurus/issues/1873)）。[既存の lexical フィールドを編集する](../laurus-cli/schema_format.md#既存の-lexical-フィールドを編集する)を参照してください。
+
 `update_field` は、書き込み中の put を待ちます。その put は、フィールドの古いオプションのまま終わります。`update_field` を待っている put は、新しいオプションへ変換されます。変換できない値は、[型衝突](#型衝突)で説明する扱いになります（[#1498](https://github.com/mosuka/laurus/issues/1498)）。
 
 lexical の `Reindex` は、各ドキュメントのそのフィールドの保存値を、put と同じ規則（[型衝突](#型衝突)を参照）で新しいオプションへ変換し、変換した値でインデックスを作り直します（[#1683](https://github.com/mosuka/laurus/issues/1683)）。そのため、型を変える前に put したドキュメントも、変えた後に put したドキュメントと同じように、検索・並べ替え・ファセットに使われます。たとえば `Text` から `Integer` に変えると、保存値の `"42"` は整数の `42` になり、範囲検索で見つかります。フィールドを単一値にする（`multi_valued` を無効にする）ときは、1 要素の配列をその値に、空の配列を「値なし」にします。`multi_valued` のフィールドは、値が 1 つでも 1 要素の配列で保存するためです。

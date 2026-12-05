@@ -573,6 +573,20 @@ the manifest, so after such a build has written to the field, the check
 falls back to the segment files again. See
 [Editing an existing vector field](../laurus-cli/schema_format.md#editing-an-existing-vector-field).
 
+The lexical index's `segments.json` records, next to its segment list, the
+option each lexical field's data was written with. Opening the index fails
+under a schema that gives a field an option that differs by a change
+`update_field` makes by rewriting the segments
+([#1873](https://github.com/mosuka/laurus/issues/1873)). Every write of
+`segments.json` carries the record, and an `update_field` that rewrites a
+field publishes its new option with the rewritten segments, before the schema
+is saved: a crash in between makes the next open under the old schema fail,
+instead of reading the rewritten segments as written under the old option. An
+index with no segment opens under any option. A manifest written before the
+record has nothing to check, and the next manifest write adds the record; a
+build older than the record drops it when it rewrites the manifest. See
+[Editing an existing lexical field](../laurus-cli/schema_format.md#editing-an-existing-lexical-field).
+
 Opening refuses a vector field whose `segments.json` is missing or empty
 while segment files are present, or cannot be read, rather than starting the
 field empty and deleting those files

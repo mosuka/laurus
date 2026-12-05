@@ -1305,8 +1305,9 @@ impl Engine {
     /// [`LaurusError::InvalidArgument`](crate::error::LaurusError::InvalidArgument)
     /// if `schema` gives a vector field another dimension or distance than
     /// its files were written with, or an index kind that does not read them
-    /// (Issue #1547); see
-    /// [`EngineBuilder::build`].
+    /// (Issue #1547), or a lexical field an option that differs from the one
+    /// its segments were written with by a change that rewrites them (Issue
+    /// #1873); see [`EngineBuilder::build`].
     pub async fn new(storage: Arc<dyn Storage>, schema: Schema) -> Result<Self> {
         EngineBuilder::new(storage, schema).build().await
     }
@@ -3341,7 +3342,10 @@ impl Engine {
     ///   a document whose stored value the new option cannot take, naming
     ///   the document and the value (Issue #1683).
     /// - A configured schema-persist hook fails (the in-memory schema has
-    ///   already been updated at that point; this is not rolled back).
+    ///   already been updated at that point; this is not rolled back). A
+    ///   lexical rebuild has then recorded the field's new option with the
+    ///   rebuilt segments, so the index does not open under the schema
+    ///   saved before (Issue #1873; see [`EngineBuilder::build`]).
     /// - Writes stopped ([`LaurusError::WritesStopped`], Issue #1492).
     pub async fn update_field(
         &self,
@@ -6094,7 +6098,14 @@ impl EngineBuilder {
     /// if the schema gives a vector field another dimension or distance than
     /// its files were written with, or an index kind that does not read them
     /// (Issue #1547): HNSW, Flat and IVF read each other's, and MultiVector
-    /// only its own (Issue #1579).
+    /// only its own (Issue #1579). Returns
+    /// [`LaurusError::InvalidArgument`](crate::error::LaurusError::InvalidArgument)
+    /// too if the schema gives a lexical field an option that differs from
+    /// the one its segments were written with by a change
+    /// [`Engine::update_field`] makes by rewriting them, one it classifies
+    /// as other than [`FieldChangeKind::MetadataOnly`](schema::FieldChangeKind::MetadataOnly)
+    /// (Issue #1873). An index without segments, a field the index has no
+    /// record of, and an index written before the record are not checked.
     pub async fn build(mut self) -> Result<Engine> {
         // Acquire an exclusive lock on the root storage before doing
         // anything else (Issue #1086): a second `Engine` built over the
@@ -6184,6 +6195,13 @@ impl EngineBuilder {
         // `CommitTimer` (Issue #892) can share them as sub-parts without a
         // reference cycle back to the `Engine`.
         let lexical = Arc::new(LexicalStore::new(lexical_storage, lexical_config)?);
+        // Before anything writes under the schema's options, as the vector
+        // store checks its fields when it opens them (Issue #1547): a lexical
+        // field whose option changed while the index was closed by a change
+        // that rewrites its segments fails the open (Issue #1873).
+        if let Some(recorded) = lexical.recorded_field_options() {
+            schema::check_lexical_field_records(&self.schema, &recorded)?;
+        }
         let vector = Arc::new(VectorStore::new(vector_storage, vector_config)?);
         let docs_since_commit = Arc::new(AtomicU64::new(0));
         let applied = Arc::new(AppliedSeqs::default());

@@ -256,6 +256,28 @@ since the value is then written once (to the stored document) instead of
 twice; the field remains fully searchable and retrievable either way — sorting
 and faceting on it simply fall back to the stored document.
 
+#### Editing an existing lexical field
+
+A change that [`laurus update field`](commands.md#update-field) applies by rewriting a lexical field's segments cannot be made by editing `schema.toml`: the segments written before the edit would keep the old option, and searches would read them differently from those written after it. Such changes are those `laurus update field` classifies as `Reindex` or `Destructive`, for example a `Text` field's `analyzer`, `term_vectors` turned on, the field's type, `indexed` turned on, or turned off on an `Integer`, `Float`, `DateTime` or `Geo` field, `doc_values` turned on, and `multi_valued` turned off. The index's `segments.json` records the option each lexical field was written with, and an index whose `schema.toml` gives a field an option that differs by such a change fails to open (Issue #1873).
+
+For example, with `indexed = false` set on an `Integer` field `v` that holds documents, opening the index fails with:
+
+```text
+Invalid argument: lexical field 'v': its segments were written with Integer(IntegerOption { indexed: true, stored: true, multi_valued: false, doc_values: true }), and the schema gives Integer(IntegerOption { indexed: false, stored: true, multi_valued: false, doc_values: true }), a change that rewrites them (classified as Reindex); open the index with the field as it was written, then apply the change to the open index with update_field and `reindex` enabled
+```
+
+To open the index, set the field back to the option the message says it was written with. Then change it on the open index with [`laurus update field`](commands.md#update-field) and `--reindex`, which rewrites the segments.
+
+A change that rewrites nothing still opens: `stored`, `doc_values` or `term_vectors` turned off, and every other change `laurus update field` classifies as `MetadataOnly`. It applies to the documents written afterwards, and the index records it once it writes under it.
+
+Exceptions:
+
+- An index that holds no segment yet takes any option.
+- An index whose segments hold no data of the field fails all the same: nothing cheap tells that apart.
+- An index written before this check records nothing until its next commit, whichever fields the commit touches, and an edit made before then is not detected. A build older than the record drops it when it rewrites `segments.json`.
+- A change of a named analyzer's definition under `[analyzers]` is not detected: the field's option still names the same analyzer.
+- A field removed from `schema.toml` keeps its data in the segments. Once the index has been written without the field, it has no record of it, and adding the field back under another option is not checked.
+
 ### Vector Fields
 
 Vector fields are indexed for approximate nearest neighbor (ANN) search. They require a `dimension` (the length of each vector) and a `distance` metric.

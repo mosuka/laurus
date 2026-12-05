@@ -254,6 +254,28 @@ multi_valued = false
 削減されます。フィールド自体は引き続き完全に検索・取得可能で、ソートやファセットを行う際は
 単に stored document へフォールバックします。
 
+#### 既存の lexical フィールドを編集する
+
+[`laurus update field`](commands.md#update-field) が lexical フィールドのセグメントを書き直して適用する変更は、`schema.toml` の編集では行えません。編集の前に書いたセグメントは古い option のまま残り、検索はそれを、編集の後に書いたセグメントと違うものとして読むからです。そうした変更は、`laurus update field` が `Reindex` か `Destructive` に分類する変更です。たとえば、`Text` フィールドの `analyzer`、`term_vectors` を有効にする変更、フィールドの型、`indexed` を有効にする変更、`Integer`・`Float`・`DateTime`・`Geo` フィールドの `indexed` を無効にする変更、`doc_values` を有効にする変更、`multi_valued` を無効にする変更です。インデックスの `segments.json` は、lexical フィールドごとに、書いたときの option を記録しています。`schema.toml` がフィールドに、そうした変更で違う option を指定するインデックスは開けません（Issue #1873）。
+
+たとえば、文書を持つ `Integer` フィールド `v` に `indexed = false` を指定すると、インデックスを開くときに次のエラーになります。
+
+```text
+Invalid argument: lexical field 'v': its segments were written with Integer(IntegerOption { indexed: true, stored: true, multi_valued: false, doc_values: true }), and the schema gives Integer(IntegerOption { indexed: false, stored: true, multi_valued: false, doc_values: true }), a change that rewrites them (classified as Reindex); open the index with the field as it was written, then apply the change to the open index with update_field and `reindex` enabled
+```
+
+インデックスを開くには、フィールドを、メッセージが書いたときの option として示す値に戻してください。そのうえで、開いたインデックスに対して、[`laurus update field`](commands.md#update-field) に `--reindex` を付けて変えてください。セグメントが書き直されます。
+
+何も書き直さない変更は、そのまま開けます。`stored`、`doc_values` や `term_vectors` を無効にする変更など、`laurus update field` が `MetadataOnly` に分類する変更です。この変更は、その後に書く文書に効きます。インデックスがその option で書き込むと、記録もその option になります。
+
+例外があります。
+
+- まだセグメントを 1 つも持たないインデックスは、どの option でも開けます。
+- セグメントがそのフィールドのデータを持たないインデックスも、同じく開けません。それを安く見分ける手立てがないためです。
+- この検査より前に書かれたインデックスは、次の commit まで何も記録していません。commit がどのフィールドのものでも、その commit で記録されます。それまでの編集は検出されません。記録より前の build は、`segments.json` を書き直すときに記録を落とします。
+- `[analyzers]` で名前を付けたアナライザの定義の変更は検出されません。フィールドの option は同じ名前を指したままだからです。
+- `schema.toml` から外したフィールドのデータは、セグメントに残ります。そのフィールドなしでインデックスに書き込んだ後は記録も無くなるので、別の option でフィールドを足し直しても検査されません。
+
 ### Vector フィールド
 
 Vector フィールドは近似最近傍探索（ANN: Approximate Nearest Neighbor）用にインデックスされます。`dimension`（各ベクトルの長さ）と `distance` メトリクスの指定が必要です。

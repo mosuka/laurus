@@ -649,6 +649,48 @@ pub fn classify_change(old: &FieldOption, new: &FieldOption) -> FieldChangeKind 
     }
 }
 
+/// Check the lexical fields of `schema` against `recorded`, the option each
+/// field's data in an index's segments was written with (Issue #1873), as
+/// [`Engine`](crate::engine::Engine) does when it opens an existing index.
+///
+/// A difference is taken as a change [`Engine::update_field`] has not
+/// applied: one that [`classify_change`] calls `MetadataOnly` touches no
+/// written data, and the index opens under the schema's option, while any
+/// other would leave the segments written before the open and those written
+/// after it indexed differently, so the open fails. A field that `recorded`
+/// does not hold, such as one added to the schema while the index was
+/// closed, is not checked, nor is a recorded field the schema does not have
+/// as a lexical field.
+///
+/// [`Engine::update_field`]: crate::engine::Engine::update_field
+///
+/// # Errors
+///
+/// Returns [`LaurusError::InvalidArgument`](crate::error::LaurusError::InvalidArgument)
+/// naming the first such field in name order, its recorded and configured
+/// options and the change's classification.
+pub(crate) fn check_lexical_field_records(
+    schema: &Schema,
+    recorded: &std::collections::BTreeMap<String, crate::lexical::core::field::FieldOption>,
+) -> crate::error::Result<()> {
+    for (name, written) in recorded {
+        let Some(configured) = schema.fields.get(name).filter(|option| option.is_lexical()) else {
+            continue;
+        };
+        let written = FieldOption::from_lexical(written.clone());
+        let kind = classify_change(&written, configured);
+        if kind != FieldChangeKind::MetadataOnly {
+            return Err(crate::error::LaurusError::invalid_argument(format!(
+                "lexical field '{name}': its segments were written with {written:?}, and the \
+                 schema gives {configured:?}, a change that rewrites them (classified as \
+                 {kind:?}); open the index with the field as it was written, then apply the \
+                 change to the open index with update_field and `reindex` enabled"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Shared classification for the `indexed` flag of every lexical option.
 /// The BKD-backed options (Integer, Float, Geo, Geo3d, DateTime) layer
 /// their `multi_valued` rule on top of this in [`classify_bkd_lexical`],
