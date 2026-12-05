@@ -987,13 +987,24 @@ impl InvertedIndexWriter {
     /// document that carries it (`MergeEngine::replay_segment_into_writer`):
     /// the setting a buffered document's value is written under can never
     /// change after the document arrives.
-    pub(crate) fn pin_field_doc_values(&mut self, field_name: &str, detect: impl FnOnce() -> bool) {
+    ///
+    /// # Errors
+    ///
+    /// Returns what `detect` returns when it fails, such as a source
+    /// segment's `.dv` that cannot be read (Issue #1905), and pins nothing
+    /// then.
+    pub(crate) fn pin_field_doc_values(
+        &mut self,
+        field_name: &str,
+        detect: impl FnOnce() -> Result<bool>,
+    ) -> Result<()> {
         if !self.config.field_doc_values.contains_key(field_name) {
-            let value = detect();
+            let value = detect()?;
             self.config
                 .field_doc_values
                 .insert(field_name.to_string(), value);
         }
+        Ok(())
     }
 
     /// Shared constructor body behind [`Self::new`] and

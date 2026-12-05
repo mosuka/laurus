@@ -1223,13 +1223,17 @@ impl MergeEngine {
             };
 
             // DocValues detection runs for every live document, owned or
-            // not (Issue #1163): `reader.has_doc_values` is a per-segment,
-            // not per-document, property, so which specific document
-            // triggers it is incidental — but some live document must
-            // trigger it, matching today's exact semantics.
+            // not (Issue #1163): `reader.doc_values_has_field` is a
+            // per-segment, not per-document, property, so which specific
+            // document triggers it is incidental — but some live document
+            // must trigger it, matching today's exact semantics. A `.dv`
+            // that cannot be read fails the merge rather than reading as no
+            // column (Issue #1905).
             for (field_name, value) in &stored.fields {
                 if InvertedIndexWriter::is_doc_values_candidate(value) {
-                    writer.pin_field_doc_values(field_name, || reader.has_doc_values(field_name));
+                    writer.pin_field_doc_values(field_name, || {
+                        reader.doc_values_has_field(field_name)
+                    })?;
                 }
             }
 
@@ -1494,10 +1498,12 @@ impl MergeEngine {
                     // `doc_values` setting, so this never overrides it
                     // with the stale on-disk state (#1047, mirrors
                     // `positions_by_field`'s identical pre-seeding for
-                    // `target_term_vectors`).
-                    doc_values_by_field
-                        .entry(field_name.clone())
-                        .or_insert_with(|| reader.has_doc_values(field_name));
+                    // `target_term_vectors`). A `.dv` that cannot be read
+                    // fails the rebuild (Issue #1905).
+                    if !doc_values_by_field.contains_key(field_name) {
+                        let has_column = reader.doc_values_has_field(field_name)?;
+                        doc_values_by_field.insert(field_name.clone(), has_column);
+                    }
                 }
                 analyzed
                     .stored_fields
@@ -4090,5 +4096,183 @@ mod tests {
             ..segment_info("segment_absent", 1, 0, 0, 0)
         };
         assert!(engine.load_deleted_docs(&info).unwrap().is_empty());
+    }
+
+    /// Source segments on a storage that fails opening a file once armed;
+    /// see [`loose_sources_failing_on`].
+    struct FailingSources {
+        failing: Arc<crate::storage::manifest::test_support::FailOn>,
+        storage: Arc<dyn Storage>,
+        sources: [ManagedSegmentInfo; 2],
+    }
+
+    /// Two loose segments of one document each, `segment_000000` and
+    /// `segment_000001`, on a storage that fails opening every file whose
+    /// name contains `target` once armed, with an error other than a
+    /// missing file. Built disarmed.
+    fn loose_sources_failing_on(target: &'static str) -> FailingSources {
+        use crate::storage::manifest::test_support::FailOn;
+        use std::sync::atomic::Ordering;
+
+        let inner: Arc<dyn Storage> = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let failing = Arc::new(FailOn::open(inner, target));
+        failing.armed.store(false, Ordering::SeqCst);
+        let storage: Arc<dyn Storage> = failing.clone();
+        let mut writer = InvertedIndexWriter::new(
+            storage.clone(),
+            InvertedIndexWriterConfig {
+                use_compound: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let d0 = writer.add_document(text_int_doc("alpha", 10)).unwrap();
+        writer.commit().unwrap();
+        let d1 = writer.add_document(text_int_doc("bravo", 20)).unwrap();
+        writer.commit().unwrap();
+        drop(writer);
+        assert!(storage.file_exists(target), "{target} is a file of its own");
+        FailingSources {
+            failing,
+            storage,
+            sources: [
+                ManagedSegmentInfo::new(segment_info("segment_000000", 1, d0, d0, 0)),
+                ManagedSegmentInfo::new(segment_info("segment_000001", 1, d1, d1, 1)),
+            ],
+        }
+    }
+
+    /// A merge whose source part exists but fails to open fails, rather
+    /// than reading the part as absent and writing a merged segment without
+    /// the source's documents, field lengths or DocValues column (Issue
+    /// #1905). The source check (`check_integrity(false)`) opens none of
+    /// these parts, and only the source's file fails, not the merged
+    /// segment's, which the verification after the merge opens.
+    #[test]
+    fn a_merge_fails_when_a_source_part_fails_to_open() {
+        use std::sync::atomic::Ordering;
+
+        for target in [
+            "segment_000000.docs",
+            "segment_000000.norms",
+            "segment_000000.dv",
+        ] {
+            let fixture = loose_sources_failing_on(target);
+            let engine = MergeEngine::new(MergeConfig::default(), fixture.storage.clone());
+            fixture.failing.armed.store(true, Ordering::SeqCst);
+            let result = engine.merge_segments(
+                &two_segment_candidate(),
+                &fixture.sources,
+                &["merged_1".to_string()],
+            );
+            fixture.failing.armed.store(false, Ordering::SeqCst);
+            let err = match result {
+                Ok(merged) => panic!(
+                    "{target}: the merge succeeded with {:?} documents",
+                    merged
+                        .iter()
+                        .map(|m| m.new_segment.segment_info.doc_count)
+                        .collect::<Vec<_>>()
+                ),
+                Err(err) => err,
+            };
+            assert!(
+                err.to_string().contains("injected failure opening"),
+                "{target}: {err}"
+            );
+
+            let merged = engine
+                .merge_segments(
+                    &two_segment_candidate(),
+                    &fixture.sources,
+                    &["merged_2".to_string()],
+                )
+                .unwrap()
+                .into_iter()
+                .next()
+                .unwrap();
+            assert_eq!(
+                merged.new_segment.segment_info.doc_count, 2,
+                "{target}: once the failure stops"
+            );
+        }
+    }
+
+    /// The dry run of a field change fails when a part it reads exists but
+    /// fails to open, rather than finding no document without a stored
+    /// value (Issue #1905).
+    #[test]
+    fn a_dry_run_fails_when_a_part_fails_to_open() {
+        use std::sync::atomic::Ordering;
+
+        for target in ["segment_000000.docs", "segment_000000.norms"] {
+            let fixture = loose_sources_failing_on(target);
+            let engine = MergeEngine::new(MergeConfig::default(), fixture.storage.clone());
+            let infos = [fixture.sources[0].segment_info.clone()];
+            fixture.failing.armed.store(true, Ordering::SeqCst);
+            let result = engine.any_document_without_stored_value(&infos, "title", &|_| false);
+            fixture.failing.armed.store(false, Ordering::SeqCst);
+            let err = match result {
+                Ok(found) => panic!("{target}: the dry run answered {found}"),
+                Err(err) => err,
+            };
+            assert!(
+                err.to_string().contains("injected failure opening"),
+                "{target}: {err}"
+            );
+            assert!(
+                !engine
+                    .any_document_without_stored_value(&infos, "title", &|_| false)
+                    .unwrap(),
+                "{target}: every document stores its title"
+            );
+        }
+    }
+
+    /// A field rebuild of a segment whose part exists but fails to open
+    /// fails, rather than rebuilding the segment without its documents or
+    /// another field's DocValues column (Issue #1905).
+    #[test]
+    fn a_field_rebuild_fails_when_a_part_fails_to_open() {
+        use std::sync::atomic::Ordering;
+
+        for target in ["segment_000000.docs", "segment_000000.dv"] {
+            let fixture = loose_sources_failing_on(target);
+            let engine = MergeEngine::new(MergeConfig::default(), fixture.storage.clone());
+            let reader = SegmentReader::open(
+                fixture.sources[0].segment_info.clone(),
+                fixture.storage.clone(),
+            )
+            .unwrap();
+            // Drops `title`; `num` keeps the DocValues column the segment
+            // has for it.
+            let rebuild = || {
+                engine.reconstruct_segment_with_field_override(
+                    &reader,
+                    &RoaringTreemap::new(),
+                    &mut HashMap::new(),
+                    &mut HashMap::new(),
+                    "title",
+                    None,
+                    false,
+                    0,
+                    TargetValue::Discard,
+                    false,
+                )
+            };
+            fixture.failing.armed.store(true, Ordering::SeqCst);
+            let result = rebuild();
+            fixture.failing.armed.store(false, Ordering::SeqCst);
+            let err = match result {
+                Ok((docs, _)) => panic!("{target}: rebuilt {} documents", docs.len()),
+                Err(err) => err,
+            };
+            assert!(
+                err.to_string().contains("injected failure opening"),
+                "{target}: {err}"
+            );
+            let (docs, _) = rebuild().unwrap();
+            assert_eq!(docs.len(), 1, "{target}: once the failure stops");
+        }
     }
 }

@@ -658,37 +658,47 @@ impl SegmentCore {
         Ok(())
     }
 
-    /// Load the term dictionary for this segment.
+    /// Load the term dictionary for this segment, unless it has no `.dict`.
+    ///
+    /// Whether `.dict` exists is asked first, so that a `.dict` that exists
+    /// but fails to open is an error, not a segment without a dictionary
+    /// (Issue #1905): a merge would carry none of such a segment's terms.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `.dict` exists but cannot be opened or parsed.
+    /// Nothing is stored then, so the next call tries again.
     fn load_term_dictionary(&self) -> Result<()> {
         let dict_file = format!("{}.dict", self.key.segment_id);
-
-        if let Ok(input) = self.storage.open_input(&dict_file) {
-            // Bounded by the documents the segment holds, deleted ones
-            // included, as the posting decode is (Issue #1235). Not
-            // `SegmentReader::doc_count`, which is the live count.
-            //
-            // Under `Lazy` loading the file is mapped, and the dictionary
-            // reads it in place, holding the segment's lease while it can
-            // read it (Issue #550). An `Eager` storage's dictionary copies
-            // the bytes, as the vector rerank sidecar's load does.
-            let dictionary = if self.storage.loading_mode() == LoadingMode::Lazy {
-                BlockTermDictionary::read_from_input_for_segment(
-                    input,
-                    self.key.doc_count,
-                    self.lease.clone(),
-                )
-            } else {
-                let mut reader = StructReader::new(input)?;
-                BlockTermDictionary::read_from_storage_for_segment(&mut reader, self.key.doc_count)
-            }
-            .map_err(|e| {
-                LaurusError::index(format!(
-                    "Failed to read term dictionary from {dict_file}: {e}"
-                ))
-            })?;
-            *self.term_dictionary.write().unwrap() = Some(Arc::new(dictionary));
+        if !self.storage.file_exists(&dict_file) {
+            return Ok(());
         }
+        let input = self.storage.open_input(&dict_file)?;
 
+        // Bounded by the documents the segment holds, deleted ones included,
+        // as the posting decode is (Issue #1235). Not
+        // `SegmentReader::doc_count`, which is the live count.
+        //
+        // Under `Lazy` loading the file is mapped, and the dictionary reads it
+        // in place, holding the segment's lease while it can read it (Issue
+        // #550). An `Eager` storage's dictionary copies the bytes, as the
+        // vector rerank sidecar's load does.
+        let dictionary = if self.storage.loading_mode() == LoadingMode::Lazy {
+            BlockTermDictionary::read_from_input_for_segment(
+                input,
+                self.key.doc_count,
+                self.lease.clone(),
+            )
+        } else {
+            let mut reader = StructReader::new(input)?;
+            BlockTermDictionary::read_from_storage_for_segment(&mut reader, self.key.doc_count)
+        }
+        .map_err(|e| {
+            LaurusError::index(format!(
+                "Failed to read term dictionary from {dict_file}: {e}"
+            ))
+        })?;
+        *self.term_dictionary.write().unwrap() = Some(Arc::new(dictionary));
         Ok(())
     }
 
@@ -698,11 +708,12 @@ impl SegmentCore {
     ///
     /// # Returns
     ///
-    /// `None` when the segment has no `.dict` or it could not be opened.
+    /// `None` when the segment has no `.dict`.
     ///
     /// # Errors
     ///
-    /// Returns an error if `.dict` opens but cannot be parsed.
+    /// Returns an error if `.dict` exists but cannot be opened or parsed
+    /// (Issue #1905).
     fn loaded_term_dictionary(&self) -> Result<Option<Arc<BlockTermDictionary>>> {
         self.ensure_term_dictionary()?;
         Ok(self.term_dictionary.read().unwrap().clone())
@@ -719,9 +730,9 @@ impl SegmentCore {
     ///
     /// # Errors
     ///
-    /// Returns an error if `.dict` opens but cannot be parsed, or the walk
-    /// over its `_id` keys fails, which it does not on a dictionary that
-    /// loaded. Nothing is built then, so the next call tries again.
+    /// Returns an error if `.dict` exists but cannot be opened or parsed, or
+    /// the walk over its `_id` keys fails, which it does not on a dictionary
+    /// that loaded. Nothing is built then, so the next call tries again.
     fn id_filter(&self) -> Result<Option<Arc<SegmentIdFilter>>> {
         if let Some(filter) = self.id_filter.get() {
             return Ok(Some(Arc::clone(filter)));
@@ -751,18 +762,29 @@ impl SegmentCore {
     /// Load stored documents for this segment into the
     /// `stored_documents` cache.
     ///
-    /// Callers gate on the cache being `None`; after this returns the
+    /// Callers gate on the cache being `None`; after this returns `Ok` the
     /// cache is always `Some` (an empty map when the segment has no
     /// stored-documents file), so misses stay O(1) instead of re-probing
     /// storage on every lookup.
+    ///
+    /// Whether each file exists is asked first, so that one that exists but
+    /// fails to open is an error, not a segment without stored documents
+    /// (Issue #1905): a merge or a field rebuild would carry none of such a
+    /// segment's documents, and a dry run would find none of them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a stored-documents file exists but cannot be
+    /// opened or read. Nothing is cached then, so the next call opens it
+    /// again.
     fn load_stored_documents(&self) -> Result<()> {
         // Primary: typed, chunked, LZ4-compressed `.docs` (Issue #548), which
         // records the real doc_id per document (correct for non-contiguous
         // ids, e.g. merged segments). See
         // `crate::lexical::index::structures::stored_fields` for the format.
         let docs_file = format!("{}.docs", self.key.segment_id);
-        if let Ok(input) = self.storage.open_input(&docs_file) {
-            let mut reader = StructReader::new(input)?;
+        if self.storage.file_exists(&docs_file) {
+            let mut reader = StructReader::new(self.storage.open_input(&docs_file)?)?;
             let documents =
                 crate::lexical::index::structures::stored_fields::StoredFieldsReader::load(
                     &mut reader,
@@ -793,9 +815,8 @@ impl SegmentCore {
             *self.stored_documents.write().unwrap() = Some(documents);
         }
 
-        // No stored-documents file (or the primary `.docs` failed to
-        // open): cache an empty map so later lookups don't re-probe
-        // storage per call.
+        // No stored-documents file: cache an empty map so later lookups
+        // don't re-probe storage per call.
         let mut docs = self.stored_documents.write().unwrap();
         if docs.is_none() {
             *docs = Some(BTreeMap::new());
@@ -966,6 +987,12 @@ impl SegmentReader {
     /// (e.g., `min_doc_id` / `max_doc_id`) without acquiring interior locks.
     pub fn segment_info(&self) -> &SegmentInfo {
         &self.info
+    }
+
+    /// Whether `doc_id` is inside this segment's range of ids, the only ids
+    /// it can hold. Answered from [`SegmentInfo`] alone, without I/O.
+    pub(crate) fn covers(&self, doc_id: u64) -> bool {
+        (self.info.min_doc_id..=self.info.max_doc_id).contains(&doc_id)
     }
 
     /// Open a segment reader (schema-less mode).
@@ -1440,20 +1467,32 @@ impl SegmentReader {
         }
     }
 
-    /// Check if DocValues are available for a field.
-    pub(crate) fn has_doc_values(&self, field: &str) -> bool {
+    /// Whether this segment's DocValues hold a column for `field`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `.dv` exists but cannot be opened or read (Issue
+    /// #1905). A merge decides by this whether the merged segment keeps the
+    /// field's column, so it must not take that as a segment without one.
+    pub(crate) fn doc_values_has_field(&self, field: &str) -> Result<bool> {
         // Load on demand so availability is answered correctly even as
         // the first operation on a fresh reader (#943); previously this
         // reported `false` until something else loaded the cache.
-        if self.core.doc_values.read().unwrap().is_none() && self.core.load_doc_values().is_err() {
-            return false;
+        if self.core.doc_values.read().unwrap().is_none() {
+            self.core.load_doc_values()?;
         }
         let doc_values = self.core.doc_values.read().unwrap();
-        if let Some(reader) = doc_values.as_ref() {
-            reader.has_field(field)
-        } else {
-            false
-        }
+        Ok(doc_values
+            .as_ref()
+            .is_some_and(|reader| reader.has_field(field)))
+    }
+
+    /// Check if DocValues are available for a field: what
+    /// [`Self::doc_values_has_field`] answers, or `false` when the DocValues
+    /// cannot be read. A search then reads the field from the stored
+    /// documents; it is to return the error instead (Issue #1906).
+    pub(crate) fn has_doc_values(&self, field: &str) -> bool {
+        self.doc_values_has_field(field).unwrap_or(false)
     }
 
     /// This segment's field-length source, loaded on first use.
@@ -1613,11 +1652,12 @@ impl SegmentReader {
     ///
     /// # Returns
     ///
-    /// `None` when the segment has no `.dict` or it could not be opened.
+    /// `None` when the segment has no `.dict`.
     ///
     /// # Errors
     ///
-    /// Returns an error if `.dict` opens but cannot be parsed.
+    /// Returns an error if `.dict` exists but cannot be opened or parsed
+    /// (Issue #1905).
     fn loaded_term_dictionary(&self) -> Result<Option<Arc<BlockTermDictionary>>> {
         self.core.loaded_term_dictionary()
     }
@@ -1645,7 +1685,9 @@ impl SegmentReader {
     ///
     /// # Errors
     ///
-    /// Returns an error if `.dict` opens but cannot be parsed.
+    /// Returns an error if `.dict` exists but cannot be opened or parsed, so
+    /// that a merge does not carry a segment over without its terms (Issue
+    /// #1905).
     pub fn term_dictionary(&self) -> Result<Option<Arc<BlockTermDictionary>>> {
         self.loaded_term_dictionary()
     }
@@ -2888,8 +2930,8 @@ impl InvertedIndexReader {
     ///
     /// # Errors
     ///
-    /// Returns an error if a segment's `.dict` opens but cannot be parsed.
-    /// Nothing is cached then, so the next call tries again.
+    /// Returns an error if a segment's `.dict` exists but cannot be opened
+    /// or parsed. Nothing is cached then, so the next call tries again.
     fn term_dictionaries(&self) -> Result<Option<&[Arc<BlockTermDictionary>]>> {
         if let Some(cached) = self.term_dictionaries.get() {
             return Ok(cached.as_deref());
@@ -2920,8 +2962,8 @@ impl InvertedIndexReader {
     ///
     /// # Errors
     ///
-    /// Returns an error if a segment's `.dict` opens but cannot be parsed.
-    /// Nothing is cached then, so the next call tries again.
+    /// Returns an error if a segment's `.dict` exists but cannot be opened
+    /// or parsed. Nothing is cached then, so the next call tries again.
     fn segment_id_filters(&self) -> Result<Option<&[Arc<SegmentIdFilter>]>> {
         if let Some(cached) = self.segment_id_filters.get() {
             return Ok(cached.as_deref());
@@ -3375,10 +3417,17 @@ impl crate::lexical::reader::LexicalIndexReader for InvertedIndexReader {
     fn document(&self, doc_id: u64) -> Result<Option<Document>> {
         self.check_closed()?;
 
-        // Search across all segments
+        // Search the segments whose ids cover the document, as only they can
+        // hold it: the others' stored documents are not loaded. A segment
+        // whose stored documents cannot be read fails the call, rather than
+        // being skipped as one that does not hold the document (Issue
+        // #1905), and fails only the calls for the ids it covers.
         for segment_reader in &self.segment_readers {
             let reader = segment_reader.read().unwrap();
-            if let Ok(Some(doc)) = reader.document(doc_id) {
+            if !reader.covers(doc_id) {
+                continue;
+            }
+            if let Some(doc) = reader.document(doc_id)? {
                 return Ok(Some(doc));
             }
         }
@@ -3393,13 +3442,17 @@ impl crate::lexical::reader::LexicalIndexReader for InvertedIndexReader {
     ) -> Result<Option<std::collections::HashMap<String, crate::data::DataValue>>> {
         self.check_closed()?;
 
-        // Search across all segments — first hit wins, matching
-        // `document()`'s behaviour. The per-segment override clones
-        // only the requested fields, so wide schemas avoid the
-        // whole-document clone (#410).
+        // Search the segments whose ids cover the document — first hit wins,
+        // and a segment that cannot be read fails the call, matching
+        // `document()`'s behaviour. The per-segment override clones only the
+        // requested fields, so wide schemas avoid the whole-document clone
+        // (#410).
         for segment_reader in &self.segment_readers {
             let reader = segment_reader.read().unwrap();
-            if let Ok(Some(fields)) = reader.document_fields(doc_id, field_names) {
+            if !reader.covers(doc_id) {
+                continue;
+            }
+            if let Some(fields) = reader.document_fields(doc_id, field_names)? {
                 return Ok(Some(fields));
             }
         }
@@ -8275,5 +8328,261 @@ mod tests {
                 scorer.block_max_score_at(doc_id)
             );
         }
+    }
+
+    // ---- A part that exists but fails to open, Issue #1905 --------------
+
+    /// An index whose compound container fails to open once armed; see
+    /// [`index_failing_on_its_container`].
+    struct FailingIndex {
+        failing: Arc<crate::storage::manifest::test_support::FailOn>,
+        storage: Arc<dyn crate::storage::Storage>,
+        index: crate::lexical::index::inverted::InvertedIndex,
+        info: SegmentInfo,
+        /// The first document's id.
+        doc_id: u64,
+    }
+
+    /// An index on a `FileStorage` behind a `FailOn` that, once armed,
+    /// fails every open of a file whose name contains `target`, such as a
+    /// compound container (`.cfs`), with an error other than a missing
+    /// file. A `FileStorage` reopens the container for every
+    /// part it reads, so each part of the segment then fails to open, as it
+    /// would when the process runs out of file handles. Two documents, with a
+    /// text field `body` and an integer field `n`, are committed into one
+    /// compound segment. `dir` must outlive the readers.
+    fn index_failing_on_its_container(dir: &std::path::Path, target: &'static str) -> FailingIndex {
+        use crate::lexical::index::LexicalIndex;
+        use crate::lexical::index::inverted::{InvertedIndex, InvertedIndexConfig};
+        use crate::storage::file::{FileStorage, FileStorageConfig};
+        use crate::storage::manifest::test_support::FailOn;
+        use std::sync::atomic::Ordering;
+
+        let inner: Arc<dyn crate::storage::Storage> =
+            Arc::new(FileStorage::new(dir, FileStorageConfig::new(dir)).unwrap());
+        let failing = Arc::new(FailOn::open(inner, target));
+        failing.armed.store(false, Ordering::SeqCst);
+        let storage: Arc<dyn crate::storage::Storage> = failing.clone();
+        let index = InvertedIndex::create(storage.clone(), InvertedIndexConfig::default()).unwrap();
+        let mut writer = index.writer().unwrap();
+        let mut doc_id = None;
+        for (body, n) in [("alpha beta", 1), ("beta gamma", 2)] {
+            let id = writer
+                .add_document(
+                    crate::Document::builder()
+                        .add_text("body", body)
+                        .add_integer("n", n)
+                        .build(),
+                )
+                .unwrap();
+            doc_id.get_or_insert(id);
+        }
+        writer.commit().unwrap();
+        let reader = index.reader().unwrap();
+        let inverted = reader
+            .as_any()
+            .downcast_ref::<InvertedIndexReader>()
+            .unwrap();
+        assert_eq!(inverted.segment_readers().len(), 1);
+        let info = inverted.segment_readers()[0]
+            .read()
+            .unwrap()
+            .segment_info()
+            .clone();
+        assert!(
+            storage.file_exists(&format!("{}.cfs", info.segment_id)),
+            "the segment is a compound one"
+        );
+        FailingIndex {
+            failing,
+            storage,
+            index,
+            info,
+            doc_id: doc_id.unwrap(),
+        }
+    }
+
+    /// A part that exists but fails to open is an error for the call that
+    /// reads it, not a part the segment lacks, and nothing is cached: once
+    /// the failure stops, the same reader reads the part (Issue #1905). Each
+    /// part is read through a fresh reader, which loads it on first use.
+    #[test]
+    fn a_part_that_fails_to_open_is_an_error_and_is_opened_again() {
+        use std::sync::atomic::Ordering;
+
+        type Read = fn(&SegmentReader, u64) -> Result<String>;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let fixture = index_failing_on_its_container(dir.path(), ".cfs");
+        // Each part, a call that reads it, and what the call answered for a
+        // part that failed to open before the fix: the reading of an absent
+        // part.
+        let reads: [(&str, Read, &str); 4] = [
+            (
+                ".docs",
+                |segment, _| segment.doc_ids().map(|ids| format!("{ids:?}")),
+                "[]",
+            ),
+            (
+                ".dict",
+                |segment, _| {
+                    segment
+                        .term_info("body", "beta")
+                        .map(|info| info.is_some().to_string())
+                },
+                "false",
+            ),
+            (
+                ".norms",
+                |segment, _| {
+                    segment.norms_field_names().map(|mut names| {
+                        // In no particular order.
+                        names.sort();
+                        format!("{names:?}")
+                    })
+                },
+                "[]",
+            ),
+            (
+                ".dv",
+                |segment, id| {
+                    segment
+                        .get_doc_value("n", id)
+                        .map(|value| format!("{value:?}"))
+                },
+                "None",
+            ),
+        ];
+        let open = || SegmentReader::open(fixture.info.clone(), fixture.storage.clone()).unwrap();
+        for (part, read, absent) in reads {
+            let expected = read(&open(), fixture.doc_id).unwrap();
+            assert_ne!(
+                expected, absent,
+                "{part}: the segment holds the part's data"
+            );
+
+            let segment = open();
+            let failures = fixture.failing.failures.load(Ordering::SeqCst);
+            fixture.failing.armed.store(true, Ordering::SeqCst);
+            let result = read(&segment, fixture.doc_id);
+            fixture.failing.armed.store(false, Ordering::SeqCst);
+            let err = match result {
+                Ok(read) => panic!("{part}: a part that fails to open is read as {read}"),
+                Err(err) => err,
+            };
+            assert!(
+                err.to_string().contains("injected failure opening"),
+                "{part}: {err}"
+            );
+            assert!(
+                fixture.failing.failures.load(Ordering::SeqCst) > failures,
+                "{part}: the part was opened"
+            );
+            assert_eq!(
+                read(&segment, fixture.doc_id).unwrap(),
+                expected,
+                "{part}: opened again once the failure stops"
+            );
+        }
+    }
+
+    /// The index reader returns a segment's error for a document, rather
+    /// than skipping the segment and answering that no segment holds the
+    /// document (Issue #1905). It asks only the segments whose ids cover
+    /// the document, so a segment that cannot be read does not fail the
+    /// reads of another segment's documents.
+    #[test]
+    fn the_index_reader_returns_a_segment_error_for_a_document() {
+        use crate::lexical::index::LexicalIndex;
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let fixture = index_failing_on_its_container(dir.path(), "segment_000000.cfs");
+        assert_eq!(fixture.info.segment_id, "segment_000000");
+        // A second segment, committed after the first, whose container
+        // does not fail.
+        let mut writer = fixture.index.writer().unwrap();
+        let other = writer
+            .add_document(crate::Document::builder().add_text("body", "delta").build())
+            .unwrap();
+        writer.commit().unwrap();
+        drop(writer);
+        assert!(other > fixture.info.max_doc_id);
+        let reader = fixture.index.reader().unwrap();
+        fixture.failing.armed.store(true, Ordering::SeqCst);
+        let document = reader.document(fixture.doc_id);
+        let fields = reader.document_fields(fixture.doc_id, &["body"]);
+        let other_document = reader.document(other);
+        let other_fields = reader.document_fields(other, &["body"]);
+        fixture.failing.armed.store(false, Ordering::SeqCst);
+        assert!(document.is_err(), "document: {document:?}");
+        assert!(fields.is_err(), "document_fields: {fields:?}");
+        assert!(
+            matches!(other_document, Ok(Some(_))),
+            "the other segment's document: {other_document:?}"
+        );
+        assert!(
+            matches!(other_fields, Ok(Some(_))),
+            "the other segment's fields: {other_fields:?}"
+        );
+        assert!(reader.document(fixture.doc_id).unwrap().is_some());
+        assert!(
+            reader
+                .document_fields(fixture.doc_id, &["body"])
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    /// A part that does not exist keeps its meaning (Issue #1905): a segment
+    /// without `.docs` reads the legacy `.json` mirror, one with neither
+    /// holds no stored document, and one without `.dv`, `.norms` or `.dict`
+    /// has no DocValues, field lengths or term dictionary. None of these is
+    /// an error.
+    #[test]
+    fn a_missing_part_keeps_its_meaning() {
+        use crate::storage::memory::{MemoryStorage, MemoryStorageConfig};
+
+        let info = |segment_id: &str| SegmentInfo {
+            segment_id: segment_id.to_string(),
+            doc_count: 1,
+            min_doc_id: 7,
+            max_doc_id: 7,
+            generation: 0,
+            has_deletions: false,
+            deleted_count: None,
+            shard_id: 0,
+        };
+        let storage: Arc<dyn crate::storage::Storage> =
+            Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        {
+            let docs = vec![crate::Document::builder().add_text("body", "alpha").build()];
+            let mut output = storage.create_output("legacy.json").unwrap();
+            std::io::Write::write_all(
+                &mut output,
+                serde_json::to_string(&docs).unwrap().as_bytes(),
+            )
+            .unwrap();
+            output.close().unwrap();
+        }
+
+        // Only the legacy mirror: its documents take the segment's ids, in
+        // order, from the first.
+        let legacy = SegmentReader::open(info("legacy"), storage.clone()).unwrap();
+        assert_eq!(legacy.doc_ids().unwrap(), vec![7]);
+        assert!(legacy.document(7).unwrap().is_some());
+
+        // Neither file.
+        let bare = SegmentReader::open(info("bare"), storage).unwrap();
+        assert_eq!(bare.doc_ids().unwrap(), Vec::<u64>::new());
+
+        // Only `.docs`.
+        let (storage, info) =
+            docs_only_segment("docs_only", &[(0, vec![("body", text("alpha"))])], false);
+        let segment = SegmentReader::open(info, storage).unwrap();
+        assert!(segment.get_doc_value("body", 0).unwrap().is_none());
+        assert_eq!(segment.norms_field_names().unwrap(), Vec::<String>::new());
+        assert!(segment.term_info("body", "alpha").unwrap().is_none());
+        assert!(!segment.has_term_dictionary());
     }
 }

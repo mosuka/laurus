@@ -618,16 +618,18 @@ impl NormsReader {
     ///
     /// # Errors
     ///
-    /// Returns an error when the file has a foreign magic or version, an
-    /// unknown codec, flag bit or field encoding, or a header, slot map or
-    /// field directory inconsistent with itself or with the file's size —
-    /// see [`NormsHeader`].
+    /// Returns an error when the file exists but cannot be opened (Issue
+    /// #1905: a segment whose lengths cannot be read is not one without
+    /// lengths), or when it has a foreign magic or version, an unknown
+    /// codec, flag bit or field encoding, or a header, slot map or field
+    /// directory inconsistent with itself or with the file's size — see
+    /// [`NormsHeader`].
     pub(crate) fn load(storage: &dyn Storage, segment_id: &str) -> Result<Option<Self>> {
         let file_name = format!("{segment_id}{NORMS_EXTENSION}");
-        let input = match storage.open_input(&file_name) {
-            Ok(input) => input,
-            Err(_) => return Ok(None),
-        };
+        if !storage.file_exists(&file_name) {
+            return Ok(None);
+        }
+        let input = storage.open_input(&file_name)?;
         let mut reader = StructReader::new(input)?;
         let file_size = reader.size();
         let header = NormsHeader::read(&mut reader)?;
