@@ -377,6 +377,11 @@ impl RbSchema {
     ///     For parameterized presets such as the Japanese analyzer
     ///     (which needs a Lindera dictionary path), register a custom
     ///     analyzer via `add_analyzer` and reference it by name.
+    ///   - `highlight_offsets:` (bool, default false): Whether the field's
+    ///     tokens are stored for highlighting, so a search highlights it
+    ///     without analyzing each hit's text again, with the same
+    ///     highlights, at the cost of index space. Takes effect only when
+    ///     `indexed:` and `stored:` are both true.
     ///
     /// # Errors
     ///
@@ -396,6 +401,7 @@ impl RbSchema {
                 Option<Option<String>>,
                 Option<bool>,
                 Option<u32>,
+                Option<bool>,
             ),
             (),
         >(
@@ -409,10 +415,19 @@ impl RbSchema {
                 "analyzer",
                 "multi_valued",
                 "position_increment_gap",
+                "highlight_offsets",
             ],
         )?;
-        let (stored, indexed, term_vectors, doc_values, analyzer, multi_valued, gap) =
-            kwargs.optional;
+        let (
+            stored,
+            indexed,
+            term_vectors,
+            doc_values,
+            analyzer,
+            multi_valued,
+            gap,
+            highlight_offsets,
+        ) = kwargs.optional;
         let stored = stored.unwrap_or(true);
         let indexed = indexed.unwrap_or(true);
         let term_vectors = term_vectors.unwrap_or(true);
@@ -435,8 +450,7 @@ impl RbSchema {
                 position_increment_gap,
                 term_vectors,
                 doc_values,
-                // Not a keyword yet (Issue #596).
-                highlight_offsets: false,
+                highlight_offsets: highlight_offsets.unwrap_or(false),
                 analyzer,
             }),
         )

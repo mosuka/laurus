@@ -294,6 +294,12 @@ impl WasmSchema {
     ///   value to cross an element boundary (default 100; `0` numbers the
     ///   elements as if concatenated). Ignored unless `multi_valued` is
     ///   `true`.
+    /// * `highlight_offsets` - When `true`, the field's tokens are stored
+    ///   for highlighting, so a search highlights it without analyzing each
+    ///   hit's text again, with the same highlights, at the cost of index
+    ///   space (default `false`). Takes effect only when `indexed` and
+    ///   `stored` are both `true`. Appended last so existing positional
+    ///   callers keep working.
     ///
     /// # Errors
     ///
@@ -312,6 +318,7 @@ impl WasmSchema {
         analyzer: Option<String>,
         multi_valued: Option<bool>,
         position_increment_gap: Option<f64>,
+        highlight_offsets: Option<bool>,
     ) -> Result<(), JsValue> {
         let position_increment_gap = optional_unsigned_param(
             "Schema.addTextField",
@@ -328,8 +335,7 @@ impl WasmSchema {
                     .unwrap_or(laurus::lexical::core::field::DEFAULT_POSITION_INCREMENT_GAP),
                 term_vectors: term_vectors.unwrap_or(true),
                 doc_values: doc_values.unwrap_or(true),
-                // Not a parameter yet (Issue #596).
-                highlight_offsets: false,
+                highlight_offsets: highlight_offsets.unwrap_or(false),
                 analyzer: analyzer.map(laurus::AnalyzerSpec::Named),
             }),
         )
@@ -1083,6 +1089,36 @@ mod tests {
     /// The error message of `result`, or `None` if it succeeded.
     fn error_message<T>(result: Result<T, JsValue>) -> Option<String> {
         result.err().map(|e| e.as_string().unwrap_or_default())
+    }
+
+    /// Issue #1879: `addTextField`'s last argument sets the text field's
+    /// `highlight_offsets`, which used to be fixed to `false`, and leaving
+    /// it out keeps the default, `false`.
+    #[wasm_bindgen_test]
+    fn add_text_field_sets_highlight_offsets() {
+        let highlight_offsets = |argument: Option<bool>| {
+            let mut schema = WasmSchema::new();
+            schema
+                .add_text_field(
+                    "body".into(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    argument,
+                )
+                .expect("addTextField must succeed");
+            match schema.inner.fields.get("body") {
+                Some(laurus::FieldOption::Text(option)) => option.highlight_offsets,
+                other => panic!("expected a text field, got {other:?}"),
+            }
+        };
+        assert!(highlight_offsets(Some(true)));
+        assert!(!highlight_offsets(Some(false)));
+        assert!(!highlight_offsets(None));
     }
 
     /// Issue #1700: a key the definition or a component does not take

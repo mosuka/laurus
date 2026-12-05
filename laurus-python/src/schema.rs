@@ -273,13 +273,18 @@ impl PySchema {
     ///         this value to cross an element boundary (default 100; ``0``
     ///         numbers the elements as if concatenated). Ignored unless
     ///         ``multi_valued`` is True.
+    ///     highlight_offsets: When True, the field's tokens are stored for
+    ///         highlighting, so a search highlights it without analyzing
+    ///         each hit's text again, with the same highlights, at the cost
+    ///         of index space (default False). Takes effect only when
+    ///         ``indexed`` and ``stored`` are both True.
     ///
     /// Raises:
     ///     ValueError: if ``name`` starts with ``_`` (other than ``_id``),
     ///         which is reserved for system fields, or if ``analyzer`` is
     ///         neither a str nor a dict, or is a dict that names an
     ///         unsupported ``language`` or lacks a required key.
-    #[pyo3(signature = (name, *, stored=true, indexed=true, term_vectors=true, doc_values=true, multi_valued=false, position_increment_gap=laurus::lexical::core::field::DEFAULT_POSITION_INCREMENT_GAP, analyzer=None))]
+    #[pyo3(signature = (name, *, stored=true, indexed=true, term_vectors=true, doc_values=true, multi_valued=false, position_increment_gap=laurus::lexical::core::field::DEFAULT_POSITION_INCREMENT_GAP, analyzer=None, highlight_offsets=false))]
     #[allow(clippy::too_many_arguments)]
     pub fn add_text_field(
         &mut self,
@@ -292,6 +297,7 @@ impl PySchema {
         multi_valued: bool,
         position_increment_gap: u32,
         analyzer: Option<Py<PyAny>>,
+        highlight_offsets: bool,
     ) -> PyResult<()> {
         let analyzer = analyzer
             .map(|obj| analyzer_spec_from_py(py, obj))
@@ -305,8 +311,7 @@ impl PySchema {
                 position_increment_gap,
                 term_vectors,
                 doc_values,
-                // Not a parameter yet (Issue #596).
-                highlight_offsets: false,
+                highlight_offsets,
                 analyzer,
             }),
         )

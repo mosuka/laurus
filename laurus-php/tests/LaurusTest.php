@@ -4320,4 +4320,37 @@ class LaurusTest extends TestCase
         }
         return [false, null];
     }
+
+    // ── highlightOffsets (Issue #1879) ─────────────────────────────────────
+    //
+    // The option stores a text field's tokens for highlighting (Issue #596).
+    // It used to be fixed to false in the binding; the persisted
+    // schema.toml shows what reached the index. The parameter comes last,
+    // after positionIncrementGap, so earlier positional callers keep working.
+
+    /** The schema.toml of an index whose text field `body` takes `$args`. */
+    private function highlightOffsetsSchemaToml(array $args): string
+    {
+        $dir = sys_get_temp_dir() . "/laurus_highlight_offsets_" . uniqid();
+        mkdir($dir);
+        $schema = new Laurus\Schema();
+        $schema->addTextField("body", ...$args);
+        new Laurus\Index($dir, $schema);
+        return file_get_contents($dir . "/schema.toml");
+    }
+
+    public function testHighlightOffsetsReachesTheIndexSchema(): void
+    {
+        $on = $this->highlightOffsetsSchemaToml([true, true, true, true, null, false, 100, true]);
+        $this->assertStringContainsString("highlight_offsets = true", $on);
+        $off = $this->highlightOffsetsSchemaToml([true, true, true, true, null, false, 100, false]);
+        $this->assertStringContainsString("highlight_offsets = false", $off);
+    }
+
+    public function testHighlightOffsetsDefaultsToFalse(): void
+    {
+        $toml = $this->highlightOffsetsSchemaToml([]);
+        $this->assertStringContainsString("highlight_offsets = false", $toml);
+        $this->assertStringNotContainsString("highlight_offsets = true", $toml);
+    }
 }

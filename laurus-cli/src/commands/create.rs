@@ -378,7 +378,9 @@ fn prompt_field_type_and_options() -> Result<FieldOption> {
     }
 }
 
-/// Prompt for TextOption (indexed, stored, term_vectors, doc_values, analyzer).
+/// Prompt for TextOption (indexed, stored, term_vectors, doc_values,
+/// highlight_offsets for an indexed and stored field, multi_valued and
+/// its position_increment_gap, analyzer).
 fn prompt_text_option() -> Result<FieldOption> {
     let indexed = Confirm::new()
         .with_prompt("Indexed?")
@@ -396,6 +398,16 @@ fn prompt_text_option() -> Result<FieldOption> {
         .with_prompt("Doc values? (needed for sorting/faceting/aggregation)")
         .default(true)
         .interact()?;
+    // Issue #1879: asked only when it takes effect, on an indexed and
+    // stored field (Issue #596).
+    let highlight_offsets = if indexed && stored {
+        Confirm::new()
+            .with_prompt("Store tokens for highlighting? (faster highlights, more index space)")
+            .default(false)
+            .interact()?
+    } else {
+        false
+    };
 
     // #1175: Text is term-only (no BKD points) and has its own wizard, so
     // its multi-valued prompt lives here rather than in the shared
@@ -461,8 +473,7 @@ fn prompt_text_option() -> Result<FieldOption> {
         position_increment_gap,
         term_vectors,
         doc_values,
-        // Not asked yet; a schema file can set it (Issue #596).
-        highlight_offsets: false,
+        highlight_offsets,
         analyzer,
     }))
 }

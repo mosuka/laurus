@@ -228,6 +228,12 @@ impl PhpSchema {
     ///   value to cross an element boundary (default 100; `0` numbers the
     ///   elements as if concatenated). Ignored unless `multiValued` is
     ///   true.
+    /// * `highlightOffsets` - When true, the field's tokens are stored for
+    ///   highlighting, so a search highlights it without analyzing each
+    ///   hit's text again, with the same highlights, at the cost of index
+    ///   space (default: false). Takes effect only when `indexed` and
+    ///   `stored` are both true. Appended last so existing positional
+    ///   callers keep working.
     ///
     /// # Errors
     ///
@@ -240,7 +246,8 @@ impl PhpSchema {
         termVectors = true,
         docValues = true,
         multiValued = false,
-        positionIncrementGap = 100
+        positionIncrementGap = 100,
+        highlightOffsets = false
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn add_text_field(
@@ -253,6 +260,7 @@ impl PhpSchema {
         analyzer: Option<String>,
         multiValued: bool,
         positionIncrementGap: i64,
+        highlightOffsets: bool,
     ) -> PhpResult<()> {
         let positionIncrementGap = u32::try_from(positionIncrementGap)
             .map_err(|_| "positionIncrementGap must be between 0 and 4294967295")?;
@@ -265,8 +273,7 @@ impl PhpSchema {
                 position_increment_gap: positionIncrementGap,
                 term_vectors: termVectors,
                 doc_values: docValues,
-                // Not a parameter yet (Issue #596).
-                highlight_offsets: false,
+                highlight_offsets: highlightOffsets,
                 analyzer: analyzer.map(laurus::AnalyzerSpec::Named),
             }),
         )

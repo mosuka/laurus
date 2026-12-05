@@ -1230,7 +1230,17 @@ mod tests {
     async fn text_index() -> WasmIndex {
         let mut schema = WasmSchema::new();
         schema
-            .add_text_field("body".to_string(), None, None, None, None, None, None, None)
+            .add_text_field(
+                "body".to_string(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
             .expect("addTextField must succeed");
         let index = WasmIndex::create(Some(schema), None, None)
             .await
@@ -1358,12 +1368,14 @@ mod tests {
                 Some("ngram3".to_string()),
                 None,
                 None,
+                None,
             )
             .expect("addTextField must succeed");
         // Default "standard" analyzer: whole-word tokens only.
         schema
             .add_text_field(
                 "plain".to_string(),
+                None,
                 None,
                 None,
                 None,
@@ -1443,6 +1455,7 @@ mod tests {
                 None,
                 None,
                 Some("ngram3".to_string()),
+                None,
                 None,
                 None,
             )
@@ -1589,7 +1602,7 @@ mod tests {
         type AddField = fn(&mut WasmSchema, String) -> Result<(), JsValue>;
         let methods: [(&str, AddField); 12] = [
             ("addTextField", |s, n| {
-                s.add_text_field(n, None, None, None, None, None, None, None)
+                s.add_text_field(n, None, None, None, None, None, None, None, None)
             }),
             ("addIntegerField", |s, n| {
                 s.add_integer_field(n, None, None, None, None)
@@ -1703,6 +1716,7 @@ mod tests {
         schema
             .add_text_field(
                 "title".to_string(),
+                None,
                 None,
                 None,
                 None,
@@ -2279,6 +2293,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
         let config = highlight_object(serde_json::json!({ "type": "callback" }));
@@ -2603,6 +2618,7 @@ mod tests {
                     None,
                     Some(true),
                     Some(v),
+                    None,
                 )
             }),
             ("Schema.addHnswField", "dimension", |s, v| {
@@ -3065,7 +3081,17 @@ mod tests {
     async fn total_hits_index() -> WasmIndex {
         let mut schema = WasmSchema::new();
         schema
-            .add_text_field("body".to_string(), None, None, None, None, None, None, None)
+            .add_text_field(
+                "body".to_string(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
             .expect("addTextField must succeed");
         let index = WasmIndex::create(Some(schema), None, None)
             .await
@@ -3343,7 +3369,17 @@ mod tests {
     async fn geo_shapes_index() -> WasmIndex {
         let mut schema = WasmSchema::new();
         schema
-            .add_text_field("kind".to_string(), None, None, None, None, None, None, None)
+            .add_text_field(
+                "kind".to_string(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
             .unwrap();
         schema
             .add_geo_field("location".to_string(), None, None, None, None)

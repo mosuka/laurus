@@ -637,7 +637,7 @@ for (let i = 0; i < 10000; i++) {
 
 ### メソッド
 
-#### `addTextField(name, stored?, indexed?, termVectors?, docValues?, analyzer?, multiValued?, positionIncrementGap?)`
+#### `addTextField(name, stored?, indexed?, termVectors?, docValues?, analyzer?, multiValued?, positionIncrementGap?, highlightOffsets?)`
 
 全文検索テキストフィールドを追加します。`docValues` は値を DocValues
 （ソート・ファセット・集計が読み取る列指向ストア）にもコピーするかどうかを
@@ -648,6 +648,9 @@ for (let i = 0; i < 10000; i++) {
 文字列の配列を受け付け（Issue #1175）、term クエリは**いずれかの要素**がタームを含めばマッチし、
 フレーズクエリは slop が `positionIncrementGap`（デフォルト `100`。`0` にすると要素を連結したものとして付番）
 に達しない限り 2 つの要素をまたぎません。値は文字列の配列として読み戻されます。
+最後の引数 `highlightOffsets` に `true` を渡すと、フィールドのトークンをハイライトのために
+保存し（Issue #1879）、検索は hit ごとに本文を解析し直さずにハイライトします。効くのは、
+indexed かつ stored のフィールドだけです。
 
 日本語の形態素解析を行う場合は、まず `JapaneseAnalyzer` を IPADIC の
 バイト列から構築し、`addAnalyzer()` で登録してください。

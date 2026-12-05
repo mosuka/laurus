@@ -140,7 +140,7 @@ if (Laurus\peek_commit_generation($path) !== $before) {
 
 | メソッド | 説明 |
 | :--- | :--- |
-| `addTextField(name, stored, indexed, termVectors, docValues, analyzer, multiValued, positionIncrementGap)` | 全文検索可能なテキストフィールド（`analyzer` は組込名: `standard` / `english` / `keyword` / `simple` / `noop`） |
+| `addTextField(name, stored, indexed, termVectors, docValues, analyzer, multiValued, positionIncrementGap, highlightOffsets)` | 全文検索可能なテキストフィールド（`analyzer` は組込名: `standard` / `english` / `keyword` / `simple` / `noop`。`highlightOffsets` はハイライトのためにトークンを保存） |
 | `addIntegerField(name, stored, indexed, multiValued, docValues)` | 整数（i64）フィールド |
 | `addFloatField(name, stored, indexed, multiValued, docValues)` | 浮動小数点（f64）フィールド |
 | `addBooleanField(name, stored, indexed, multiValued, docValues)` | ブーリアンフィールド |

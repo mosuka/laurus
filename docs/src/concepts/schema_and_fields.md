@@ -125,9 +125,11 @@ needs their positions (Issue #1880).
 - A hit is analyzed again when its segment has no stored tokens (it was written
   before the option was on), when it was deleted or replaced after the search
   ranked it, or when its text is longer than `max_analyzed_chars`.
-- The option is set in a schema file or with `TextOption::highlight_offsets`.
-  The gRPC API, the HTTP gateway, the CLI's `create` wizard and the language
-  bindings do not take it yet.
+- The option is set in a schema file, with `TextOption::highlight_offsets`,
+  as `highlight_offsets` of a text option in the gRPC API, the HTTP gateway
+  and MCP, by the CLI's `create schema` wizard (which asks for it on an
+  indexed and stored field), and as the last parameter of each binding's
+  `add_text_field` (Issue #1879).
 
 ### Vector Fields
 

@@ -95,12 +95,13 @@ fn non_booleans() -> [Value; 4] {
 }
 
 /// The boolean keys of a `text` field option.
-const TEXT_KEYS: [&str; 5] = [
+const TEXT_KEYS: [&str; 6] = [
     "indexed",
     "stored",
     "multi_valued",
     "term_vectors",
     "doc_values",
+    "highlight_offsets",
 ];
 
 /// The case in the Issue: a `PATCH /v1/schema/fields/:name` with a
@@ -188,6 +189,36 @@ async fn add_field_answers_400_for_a_non_boolean_field_option_key() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Issue #1879: a text field's `highlight_offsets` goes through the gateway
+/// and the server, and `GET /v1/schema` gives it back: `true` as set, and
+/// `false` for a field that left it out. The gateway used to reject the key,
+/// and the server to drop it.
+#[tokio::test]
+async fn create_index_keeps_highlight_offsets() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = gateway(dir.path().join("data")).await;
+    create_index(
+        &router,
+        json!({
+            "on": {"text": {"indexed": true, "stored": true, "highlight_offsets": true}},
+            "off": {"text": {"indexed": true, "stored": true}},
+        }),
+    )
+    .await;
+    let schema = schema(&router).await;
+    let fields = &schema["schema"]["fields"];
+    assert_eq!(
+        fields["on"]["text"]["highlight_offsets"],
+        json!(true),
+        "{schema}"
+    );
+    assert_eq!(
+        fields["off"]["text"]["highlight_offsets"],
+        json!(false),
+        "{schema}"
+    );
 }
 
 /// `PATCH /v1/schema/fields/:name` with a non-boolean field option key is

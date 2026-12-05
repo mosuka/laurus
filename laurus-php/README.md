@@ -141,7 +141,7 @@ The `Schema` class defines the structure of your index. Use the following method
 
 | Method | Description |
 | :--- | :--- |
-| `addTextField(name, stored, indexed, termVectors, docValues, analyzer, multiValued, positionIncrementGap)` | Full-text searchable text field (`analyzer` is a built-in name: `standard`, `english`, `keyword`, `simple`, `noop`) |
+| `addTextField(name, stored, indexed, termVectors, docValues, analyzer, multiValued, positionIncrementGap, highlightOffsets)` | Full-text searchable text field (`analyzer` is a built-in name: `standard`, `english`, `keyword`, `simple`, `noop`; `highlightOffsets` stores the tokens for highlighting) |
 | `addIntegerField(name, stored, indexed, multiValued, docValues)` | Integer (i64) field |
 | `addFloatField(name, stored, indexed, multiValued, docValues)` | Float (f64) field |
 | `addBooleanField(name, stored, indexed, multiValued, docValues)` | Boolean field |
