@@ -105,7 +105,7 @@ laurus create schema [--output <FILE>]
 
 | 型 | カテゴリ | オプション |
 | :--- | :--- | :--- |
-| `Text` | Lexical | `indexed`, `stored`, `term_vectors` |
+| `Text` | Lexical | `indexed`, `stored`, `term_vectors`, `highlight_offsets`（indexed かつ stored のフィールドで問う） |
 | `Integer` | Lexical | `indexed`, `stored` |
 | `Float` | Lexical | `indexed`, `stored` |
 | `Boolean` | Lexical | `indexed`, `stored` |

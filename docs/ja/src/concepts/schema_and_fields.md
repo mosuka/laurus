@@ -122,9 +122,10 @@ let opt = TextOption::default()
 - 次の hit は、解析し直してハイライトします: セグメントがトークンを持たない（オプションを
   有効にする前に書かれた）、検索が順位を付けた後に削除・置き換えられた、本文が
   `max_analyzed_chars` より長い。
-- このオプションは、スキーマのファイルか `TextOption::highlight_offsets` で設定します。
-  gRPC の API、HTTP ゲートウェイ、CLI の `create` ウィザード、各言語のバインディングは、
-  まだこのオプションを受け付けません。
+- このオプションは、スキーマのファイル、`TextOption::highlight_offsets`、gRPC の API・
+  HTTP ゲートウェイ・MCP の text のオプションの `highlight_offsets`、CLI の
+  `create schema` ウィザード（indexed かつ stored のフィールドで問います）、各言語の
+  バインディングの `add_text_field` の最後の引数で設定します（Issue #1879）。
 
 ### Vector フィールド
 

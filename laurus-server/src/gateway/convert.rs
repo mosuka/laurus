@@ -623,8 +623,10 @@ fn analyzer_spec_to_json(spec: &v1::AnalyzerSpec) -> Option<Value> {
 ///
 /// An omitted or `null` `indexed`, `stored`, `term_vectors` or `doc_values`
 /// is left unset in the proto option, which the server reads as the
-/// engine's default (`true`; Issue #1709 for `indexed` and `stored`). An
-/// omitted or `null` `multi_valued` is `false`, the engine's default too.
+/// engine's default (`true`; Issue #1709 for `indexed` and `stored`). So
+/// is a `text` option's `highlight_offsets`, whose default is `false`
+/// (Issue #1879). An omitted or `null` `multi_valued` is `false`, the
+/// engine's default too.
 ///
 /// # Arguments
 ///
@@ -637,8 +639,9 @@ fn analyzer_spec_to_json(spec: &v1::AnalyzerSpec) -> Option<Value> {
 /// #1524), or has a type whose value is not an object (`{"text": 1}`, or
 /// `{"text": null}` with no other type, which used to read as all defaults;
 /// Issue #1524), or when a key of the option is invalid: a boolean key
-/// (`indexed`, `stored`, `multi_valued`, `term_vectors`, `doc_values`) that
-/// is present and not `null` but not `true` or `false` (Issue #1511; see
+/// (`indexed`, `stored`, `multi_valued`, `term_vectors`, `doc_values`,
+/// `highlight_offsets`) that is present and not `null` but not `true` or
+/// `false` (Issue #1511; see
 /// [`json_optional_bool`]), or an integer, `analyzer` or vector option key
 /// that cannot be read. A `null` `analyzer`, or a `null` type next to
 /// another type, is the same as omitting it. A key other than the type
@@ -709,6 +712,8 @@ pub fn json_to_proto_field_option(json: &Value) -> Result<v1::FieldOption, Strin
                 // engine default, never 0. Anything but an integer that fits
                 // `u32` is rejected rather than read as omitted (#1490).
                 position_increment_gap: json_optional_u32(v, "position_increment_gap")?,
+                // Same tri-state treatment as `term_vectors` (Issue #1879).
+                highlight_offsets: json_optional_bool(v, "highlight_offsets")?,
             })
         }
         "integer" => {
@@ -802,7 +807,7 @@ const FIELD_OPTION_TYPES: [&str; 12] = [
 ];
 
 /// The keys a `text` option takes.
-const TEXT_OPTION_KEYS: [&str; 7] = [
+const TEXT_OPTION_KEYS: [&str; 8] = [
     "indexed",
     "stored",
     "term_vectors",
@@ -810,6 +815,7 @@ const TEXT_OPTION_KEYS: [&str; 7] = [
     "analyzer",
     "multi_valued",
     "position_increment_gap",
+    "highlight_offsets",
 ];
 
 /// The keys an `integer`, `float`, `boolean`, `date_time`, `geo` or `geo3d`
@@ -881,6 +887,10 @@ fn proto_field_option_to_json(opt: &v1::FieldOption) -> Value {
             // default, and `0` is a deliberate, meaningful setting.
             if let Some(gap) = v.position_increment_gap {
                 text_obj["position_increment_gap"] = json!(gap);
+            }
+            // As `term_vectors` (Issue #1879).
+            if let Some(highlight_offsets) = v.highlight_offsets {
+                text_obj["highlight_offsets"] = json!(highlight_offsets);
             }
             if let Some(spec) = v.analyzer.as_ref().and_then(analyzer_spec_to_json) {
                 text_obj["analyzer"] = spec;
@@ -2697,6 +2707,7 @@ mod tests {
                 "multi_valued",
                 "term_vectors",
                 "doc_values",
+                "highlight_offsets",
             ],
         ),
         (
@@ -4741,7 +4752,8 @@ mod tests {
                             "indexed": true, "stored": true, "term_vectors": true, "doc_values": true,
                             "analyzer": {"language": "japanese", "dict": "embedded://ipadic",
                                          "mode": "normal", "user_dict": "user.csv"},
-                            "multi_valued": false, "position_increment_gap": 100}},
+                            "multi_valued": false, "position_increment_gap": 100,
+                            "highlight_offsets": true}},
                         "i": {"integer": lexical},
                         "f": {"float": lexical},
                         "b": {"boolean": lexical},

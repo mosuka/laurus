@@ -1246,6 +1246,27 @@ mod tests {
 
     use super::*;
 
+    /// Issue #1879: `add_field` and `update_field` read `field_option_json`
+    /// into the core `FieldOption` with serde and send it to the server as
+    /// proto. The proto carries a text field's `highlight_offsets` as set,
+    /// where it used to drop it.
+    #[test]
+    fn field_option_json_keeps_highlight_offsets_on_the_way_to_the_server() {
+        use laurus_server::proto::laurus::v1::field_option::Option as Opt;
+
+        for value in [true, false] {
+            let json = format!(r#"{{"Text": {{"highlight_offsets": {value}}}}}"#);
+            let field_option: laurus::FieldOption = serde_json::from_str(&json).unwrap();
+            let proto = laurus_server::convert::schema::field_option_to_proto(&field_option);
+            match proto.option {
+                Some(Opt::Text(text)) => {
+                    assert_eq!(text.highlight_offsets, Some(value), "{json}");
+                }
+                other => panic!("{json}: expected a text option, got {other:?}"),
+            }
+        }
+    }
+
     /// Issue #1707: every tool's input schema, generated from the type its
     /// arguments are read into, is closed (`"additionalProperties": false`),
     /// so every tool, including one added later, rejects an argument it

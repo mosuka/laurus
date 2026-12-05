@@ -160,6 +160,12 @@ message TextOption {
   // as 0, which lets phrases cross element boundaries. `0` is a legal
   // explicit value meaning "number the elements as if concatenated".
   optional uint32 position_increment_gap = 7;
+  // Whether the field's tokens are stored for highlighting (Issue #596),
+  // so a search highlights it without analyzing each hit's text again.
+  // It takes effect only on an indexed and stored field. Unset means "use
+  // the engine's default" (currently `false`), for the same reason as
+  // `term_vectors` above (Issue #1879).
+  optional bool highlight_offsets = 8;
 }
 
 // Reference to an analyzer for a text field.

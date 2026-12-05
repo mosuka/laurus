@@ -640,7 +640,7 @@ Create an empty schema.
 
 ### Methods
 
-#### `addTextField(name, stored?, indexed?, termVectors?, docValues?, analyzer?, multiValued?, positionIncrementGap?)`
+#### `addTextField(name, stored?, indexed?, termVectors?, docValues?, analyzer?, multiValued?, positionIncrementGap?, highlightOffsets?)`
 
 Add a full-text field. `docValues` controls whether the value is also
 copied into DocValues, the column-oriented store sort/facet/aggregation
@@ -652,7 +652,10 @@ name of a runtime analyzer registered via `addAnalyzer()`. Pass
 query then matches if any element contains the term, and a phrase query
 never spans two elements unless its slop reaches `positionIncrementGap`
 (default `100`; `0` numbers the elements as if concatenated). Values are
-read back as an array of strings.
+read back as an array of strings. Pass `true` as `highlightOffsets`, the
+last argument, to store the field's tokens for highlighting (Issue #1879):
+a search then highlights the field without analyzing each hit's text
+again. It takes effect only when the field is indexed and stored.
 
 For Japanese morphological analysis, build a `JapaneseAnalyzer` from
 raw IPADIC bytes and register it with `addAnalyzer()` first; see

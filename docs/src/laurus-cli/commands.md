@@ -105,7 +105,7 @@ The wizard guides you through:
 
 | Type | Category | Options |
 | :--- | :--- | :--- |
-| `Text` | Lexical | `indexed`, `stored`, `term_vectors` |
+| `Text` | Lexical | `indexed`, `stored`, `term_vectors`, `highlight_offsets` (asked for an indexed and stored field) |
 | `Integer` | Lexical | `indexed`, `stored` |
 | `Float` | Lexical | `indexed`, `stored` |
 | `Boolean` | Lexical | `indexed`, `stored` |

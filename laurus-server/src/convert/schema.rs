@@ -160,6 +160,7 @@ pub fn field_option_to_proto(fo: &FieldOption) -> v1::FieldOption {
             doc_values: Some(o.doc_values),
             multi_valued: o.multi_valued,
             position_increment_gap: Some(o.position_increment_gap),
+            highlight_offsets: Some(o.highlight_offsets),
         })),
         FieldOption::Integer(o) => Some(Opt::Integer(v1::IntegerOption {
             indexed: Some(o.indexed),
@@ -265,8 +266,9 @@ pub fn field_option_from_proto(fo: &v1::FieldOption) -> Result<FieldOption, Stri
         // An unset optional value of a lexical option is the core option's
         // default, as an omitted key in `schema.toml` is: `indexed` and
         // `stored` (Issue #1709), `term_vectors` (#1083), `doc_values`
-        // (#1047) and `position_increment_gap` (#1175). Each arm is a struct
-        // literal, so a field added to an option has to be handled here.
+        // (#1047), `position_increment_gap` (#1175) and `highlight_offsets`
+        // (#1879). Each arm is a struct literal, so a field added to an
+        // option has to be handled here.
         Some(Opt::Text(o)) => {
             let default = TextOption::default();
             FieldOption::Text(TextOption {
@@ -278,8 +280,7 @@ pub fn field_option_from_proto(fo: &v1::FieldOption) -> Result<FieldOption, Stri
                     .unwrap_or(default.position_increment_gap),
                 term_vectors: o.term_vectors.unwrap_or(default.term_vectors),
                 doc_values: o.doc_values.unwrap_or(default.doc_values),
-                // Not in the proto yet (Issue #596): the default.
-                highlight_offsets: default.highlight_offsets,
+                highlight_offsets: o.highlight_offsets.unwrap_or(default.highlight_offsets),
                 analyzer: o.analyzer.as_ref().and_then(analyzer_spec_from_proto),
             })
         }
@@ -2010,6 +2011,7 @@ mod tests {
                 doc_values: None,
                 multi_valued: true,
                 position_increment_gap: None,
+                highlight_offsets: None,
             })),
         };
         match field_option_from_proto(&proto) {
@@ -2169,6 +2171,63 @@ mod tests {
             Some(FieldOption::Text(o)) => assert!(
                 o.doc_values,
                 "unset doc_values must default to true, not the proto3 zero-value"
+            ),
+            other => panic!("expected FieldOption::Text, got {other:?}"),
+        }
+    }
+
+    /// Issue #1879: `highlight_offsets` goes through the proto both ways,
+    /// `true` and `false`, and a client that leaves it unset gets the
+    /// engine's default (`false`). It used to be dropped on the way in and
+    /// set to the default on the way back, so a schema written through the
+    /// server lost it. `term_vectors` beside it keeps its own value.
+    #[test]
+    fn highlight_offsets_round_trips_through_proto_and_unset_defaults_to_false() {
+        let text = |highlight_offsets: bool| {
+            FieldOption::Text(TextOption {
+                highlight_offsets,
+                term_vectors: !highlight_offsets,
+                ..Default::default()
+            })
+        };
+        let schema = Schema::builder()
+            .add_field("on", text(true))
+            .add_field("off", text(false))
+            .build();
+
+        let proto = to_proto(&schema);
+        let proto_text = |proto: &v1::Schema, name: &str| -> v1::TextOption {
+            match proto.fields[name].option.as_ref() {
+                Some(v1::field_option::Option::Text(t)) => t.clone(),
+                other => panic!("{name}: unexpected proto option: {other:?}"),
+            }
+        };
+        assert_eq!(proto_text(&proto, "on").highlight_offsets, Some(true));
+        assert_eq!(proto_text(&proto, "off").highlight_offsets, Some(false));
+
+        let back = from_proto(&proto).expect("from_proto must succeed");
+        for (name, expected) in [("on", true), ("off", false)] {
+            match back.fields.get(name) {
+                Some(FieldOption::Text(o)) => {
+                    assert_eq!(o.highlight_offsets, expected, "{name}: highlight_offsets");
+                    assert_eq!(o.term_vectors, !expected, "{name}: term_vectors");
+                }
+                other => panic!("{name}: expected FieldOption::Text, got {other:?}"),
+            }
+        }
+
+        // A client that leaves it unset gets the default, `false`.
+        let mut unset = proto.clone();
+        if let Some(v1::field_option::Option::Text(t)) =
+            unset.fields.get_mut("on").and_then(|f| f.option.as_mut())
+        {
+            t.highlight_offsets = None;
+        }
+        let back = from_proto(&unset).expect("from_proto must succeed");
+        match back.fields.get("on") {
+            Some(FieldOption::Text(o)) => assert!(
+                !o.highlight_offsets,
+                "unset highlight_offsets must default to false"
             ),
             other => panic!("expected FieldOption::Text, got {other:?}"),
         }

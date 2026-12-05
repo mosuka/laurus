@@ -195,6 +195,12 @@ impl JsSchema {
     ///   value to cross an element boundary (default 100; `0` numbers the
     ///   elements as if concatenated). Ignored unless `multiValued` is
     ///   `true`.
+    /// * `highlightOffsets` - When `true`, the field's tokens are stored for
+    ///   highlighting, so a search highlights it without analyzing each
+    ///   hit's text again, with the same highlights, at the cost of index
+    ///   space (default `false`). Takes effect only when `indexed` and
+    ///   `stored` are both `true`. Appended last so existing positional
+    ///   callers keep working.
     ///
     /// # Errors
     ///
@@ -213,6 +219,7 @@ impl JsSchema {
         analyzer: Option<String>,
         multi_valued: Option<bool>,
         position_increment_gap: Option<f64>,
+        highlight_offsets: Option<bool>,
     ) -> Result<()> {
         let position_increment_gap = optional_unsigned_param(
             "Schema.addTextField",
@@ -229,8 +236,7 @@ impl JsSchema {
                     .unwrap_or(laurus::lexical::core::field::DEFAULT_POSITION_INCREMENT_GAP),
                 term_vectors: term_vectors.unwrap_or(true),
                 doc_values: doc_values.unwrap_or(true),
-                // Not a parameter yet (Issue #596).
-                highlight_offsets: false,
+                highlight_offsets: highlight_offsets.unwrap_or(false),
                 analyzer: analyzer.map(laurus::AnalyzerSpec::Named),
             }),
         )
