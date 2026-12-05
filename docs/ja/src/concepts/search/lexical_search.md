@@ -52,6 +52,8 @@ let query = PhraseQuery::from_phrase("body", "machine learning");
 
 フレーズクエリは、ターム位置情報が格納されている必要があります（`TextOption` のデフォルト設定）。多値テキストフィールド（`multi_valued = true`）では、各要素がフィールドの `position_increment_gap`（デフォルト 100）で区切られた 1 本の位置列を共有するため、slop がその gap に達しない限りフレーズが 2 つの要素をまたぐことはありません —— 詳細は [スキーマとフィールド](../schema_and_fields.md) を参照してください。
 
+フレーズクエリは、まず各位置のターム（積み重なったシノニムなどの代わりのタームも含む）をすべて含むドキュメントの共通部分を求め（posting の最も少ない位置が先導します）、そのドキュメントでだけ位置を照らし合わせます（Issue #579）。一致は matcher と scorer で 1 回の計算を共有します。ただし Boolean クエリの中では、Boolean の matcher と scorer のために 2 回求めます。
+
 ### BooleanQuery
 
 複数のクエリをブーリアン論理で結合します。

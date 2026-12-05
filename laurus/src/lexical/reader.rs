@@ -444,6 +444,17 @@ pub trait PostingIterator: Send + std::fmt::Debug {
     /// occurs. Only meaningful if position data was stored during indexing.
     fn positions(&self) -> Result<Vec<u64>>;
 
+    /// Append the term positions within the current document to `out`,
+    /// as [`positions`](Self::positions) returns them, without a vector
+    /// of their own: what a phrase reads, per candidate document, into a
+    /// buffer it reuses (Issue #579).
+    ///
+    /// The default appends what [`positions`](Self::positions) returns.
+    fn positions_into(&self, out: &mut Vec<u64>) -> Result<()> {
+        out.extend(self.positions()?);
+        Ok(())
+    }
+
     /// Advance the iterator to the next posting.
     ///
     /// Returns `Ok(true)` if a next posting exists, or `Ok(false)` if the
