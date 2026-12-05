@@ -181,15 +181,35 @@ pub struct Schema {
     /// #1077's investigation), laurus records every destructive change
     /// here so `GetSchema`/`laurus get schema` can surface it instead of
     /// leaving the inconsistency undiscoverable. A field is added when a
-    /// destructive [`FieldChangeKind`] is applied and is expected to be
-    /// removed once the field has been rebuilt (rebuilding itself is out
-    /// of scope for this phase — see #1080/#1081). Deleting the field
+    /// destructive [`FieldChangeKind`] is applied. Deleting the field
     /// removes it, and building an engine drops the name of any field the
     /// schema does not have (Issue #1548).
     ///
+    /// A field stays while a document that may have lost its data is live
+    /// (Issue #1890): one whose internal id is below the field's
+    /// [`pending_reindex_below`](Self::pending_reindex_below). A rebuild
+    /// re-derives a field from stored values and raw vectors, which such a
+    /// document does not have, so no later change brings its data back.
+    /// Once each of those documents has been deleted or put again, which
+    /// gives it a new id, and committed, the field leaves: the engine checks
+    /// after each [`Engine::commit`] called (not after
+    /// `CommitPolicy::Interval`'s background ones), after each
+    /// [`Engine::update_field`] that rebuilds a field, and when it is built.
+    ///
     /// [`Engine::update_field`]: crate::engine::Engine::update_field
+    /// [`Engine::commit`]: crate::engine::Engine::commit
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub pending_reindex: BTreeSet<String>,
+    /// For each field in [`pending_reindex`](Self::pending_reindex), the
+    /// next internal document id at the change that recorded it (Issue
+    /// #1890): every document that lost the field's data has a smaller id.
+    /// A later change that records the field again keeps the larger id.
+    ///
+    /// A field the schema lists in `pending_reindex` without an id here, as
+    /// one written before #1890 does, gets the next internal id when an
+    /// engine is built over it, which covers every document there is.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pending_reindex_below: BTreeMap<String, u64>,
 }
 
 impl Schema {
@@ -201,11 +221,25 @@ impl Schema {
             default_fields: Vec::new(),
             dynamic_field_policy: DynamicFieldPolicy::default(),
             pending_reindex: BTreeSet::new(),
+            pending_reindex_below: BTreeMap::new(),
         }
     }
 
     pub fn builder() -> SchemaBuilder {
         SchemaBuilder::default()
+    }
+
+    /// Record `name` in [`Self::pending_reindex`], with `below`, the next
+    /// internal document id at the change that discarded its data (Issue
+    /// #1890). A field recorded already keeps the larger id, below which
+    /// every document that lost its data in either change is.
+    pub(crate) fn record_pending_reindex(&mut self, name: &str, below: u64) {
+        self.pending_reindex.insert(name.to_string());
+        let recorded = self
+            .pending_reindex_below
+            .entry(name.to_string())
+            .or_insert(below);
+        *recorded = (*recorded).max(below);
     }
 }
 
@@ -1139,6 +1173,7 @@ impl SchemaBuilder {
             default_fields: self.default_fields,
             dynamic_field_policy: self.dynamic_field_policy,
             pending_reindex: BTreeSet::new(),
+            pending_reindex_below: BTreeMap::new(),
         };
         schema.validate_for_create()?;
         Ok(schema)

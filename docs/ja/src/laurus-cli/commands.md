@@ -413,7 +413,7 @@ laurus update field --name <NAME> --field-option <JSON> [--reindex] [--dry-run]
 | `Reindex` | インデックスにあるデータから作り直す | Hnsw フィールドの `m`・`ef_construction`、ベクトルフィールドの Hnsw・Flat・Ivf の間でのインデックスの種類、Text フィールドの `analyzer` | `--reindex` を付けたときだけ |
 | `Destructive` | 捨てる | ベクトルフィールドの `dimension`・`distance`・`embedder`、MultiVector との間でのインデックスの種類 | `--reindex` を付けたときだけ |
 
-`Destructive` の変更を適用すると、そのフィールドはスキーマの `pending_reindex` にも載ります。`laurus get schema` で表示されるので、ドキュメントを入れ直す必要のあるフィールドを見つけられます。
+`Destructive` の変更を適用すると、そのフィールドはスキーマの `pending_reindex` にも載ります。`laurus get schema` で表示されるので、ドキュメントを入れ直す必要のあるフィールドを見つけられます。変更の前に書いたドキュメントがすべて削除されるか、入れ直されて commit されると、フィールドは一覧から外れます。後の `Reindex` では外れません。
 
 `--field-option` はフィールドのオプション全体を置き換えます。省略したキーは、フィールドの今の値ではなくデフォルト値になります。Hnsw・Flat・MultiVector のフィールドでは `dimension` も同じで、デフォルトは `128` です。384 次元のフィールドで `dimension` を省略すると `Destructive` の変更になります。
 

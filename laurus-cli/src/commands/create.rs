@@ -327,6 +327,7 @@ pub fn build_schema_interactive() -> Result<Schema> {
         default_fields,
         dynamic_field_policy: Default::default(),
         pending_reindex: Default::default(),
+        pending_reindex_below: Default::default(),
     })
 }
 

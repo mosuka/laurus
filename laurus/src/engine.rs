@@ -982,6 +982,12 @@ pub struct Engine {
     /// Optional callback that persists the schema outside the engine's own
     /// storage (Issue #1078). See [`SchemaPersistHook`].
     schema_persist_hook: Option<SchemaPersistHook>,
+    /// Held while [`Self::persist_current_schema`] copies the schema and
+    /// saves the copy (Issue #1890), so that a save never leaves on disk a
+    /// copy older than one already saved. A commit removes fields from
+    /// [`Schema::pending_reindex`] and saves without the schema lock, which
+    /// ingestion holds, alongside a schema change that saves too.
+    schema_save_lock: parking_lot::Mutex<()>,
     /// Exclusive lock on the root storage directory (Issue #1086), held for
     /// the engine's lifetime so a second `Engine` built over the same
     /// storage — another process, or another instance in this one — is
@@ -2498,6 +2504,15 @@ impl Engine {
     /// one that failed. `CommitPolicy::Interval`'s ticks while ingestion is
     /// idle are such commits.
     ///
+    /// After the commit, a field in [`Schema::pending_reindex`] whose
+    /// documents that may have lost its data are all deleted or put again
+    /// leaves it, and the schema is saved (Issue #1890); a failed save is
+    /// logged and fails no commit. This runs for each commit called here,
+    /// `CommitPolicy::EveryDocs`'s among them. `CommitPolicy::Interval`'s
+    /// background ticks do not check, so such a field leaves at the next
+    /// commit called here, the next [`Self::update_field`] that rebuilds a
+    /// field, or the next time the engine is built.
+    ///
     /// # Errors
     ///
     /// Returns an error if flushing the WAL, committing the lexical store,
@@ -2515,7 +2530,16 @@ impl Engine {
             &self.commit_generation,
             &self.write_stop,
         )
-        .await
+        .await?;
+        // Issue #1890: the commit may have deleted the last document that
+        // keeps a field in `pending_reindex`. Without the schema lock, which
+        // a put holds and a schema change committing through here holds
+        // too; the save lock orders the saves.
+        let pending = !self.schema.read().pending_reindex.is_empty();
+        if pending {
+            self.release_and_persist_pending_reindex("a commit");
+        }
+        Ok(())
     }
 
     /// Why the engine stopped accepting writes, or `None` while it accepts
@@ -2717,17 +2741,127 @@ impl Engine {
         Some(patterns)
     }
 
-    /// Persist the current schema via the configured hook, if any (Issue #1078).
+    /// Persist the current schema via the configured hook, if any (Issue
+    /// #1078), and return the copy it saved.
     ///
-    /// No-op when [`EngineBuilder::persist_schema_with`] was not called
-    /// (the caller remains responsible for persisting the schema itself, as
-    /// before). Called by [`Self::add_field`] and [`Self::delete_field`]
-    /// after they update the in-memory schema.
-    fn persist_schema(&self, schema: &Schema) -> Result<()> {
+    /// The hook is not called when [`EngineBuilder::persist_schema_with`]
+    /// was not called (the caller remains responsible for persisting the
+    /// schema itself, as before). Called by the schema changes after they
+    /// update the in-memory schema, and when fields leave
+    /// [`Schema::pending_reindex`].
+    ///
+    /// The copy is taken and saved under [`Self::schema_save_lock`] (Issue
+    /// #1890): a commit saves the schema alongside a schema change, and a
+    /// copy taken before the other's change but saved after it would undo
+    /// that change on disk.
+    fn persist_current_schema(&self) -> Result<Schema> {
+        let _save = self.schema_save_lock.lock();
+        let current = self.schema.read().clone();
         if let Some(hook) = &self.schema_persist_hook {
-            hook(schema)?;
+            hook(&current)?;
         }
-        Ok(())
+        Ok(current)
+    }
+
+    /// Remove from [`Schema::pending_reindex`] each field that no live
+    /// document below its [`Schema::pending_reindex_below`] keeps there
+    /// (Issue #1890), and return the names removed.
+    ///
+    /// Every document that lost a field's data has an id below the field's,
+    /// and the lexical index holds every document. Its liveness bound
+    /// counts no fewer live documents than there are, so a field leaves no
+    /// earlier than the last such document. A field without an id stays. A
+    /// failure to read the liveness leaves every field, with a warning.
+    ///
+    /// Saves nothing: the caller saves the schema.
+    fn release_pending_reindex(&self) -> Vec<String> {
+        let pending: Vec<(String, u64)> = {
+            let schema = self.schema.read();
+            schema
+                .pending_reindex
+                .iter()
+                .filter_map(|name| {
+                    let below = schema.pending_reindex_below.get(name)?;
+                    Some((name.clone(), *below))
+                })
+                .collect()
+        };
+        if pending.is_empty() {
+            return Vec::new();
+        }
+        let liveness = match self.lexical.liveness() {
+            Ok(Some(liveness)) => liveness,
+            Ok(None) => return Vec::new(),
+            Err(e) => {
+                log::warn!("pending_reindex: cannot read which documents are live: {e}");
+                return Vec::new();
+            }
+        };
+        let mut schema = self.schema.write();
+        let mut released = Vec::new();
+        for (name, below) in pending {
+            // A change that recorded the field again since the read gave it
+            // a larger id, which this check did not look at.
+            if liveness.may_hold_live_below(below)
+                || schema.pending_reindex_below.get(&name) != Some(&below)
+            {
+                continue;
+            }
+            schema.pending_reindex.remove(&name);
+            schema.pending_reindex_below.remove(&name);
+            released.push(name);
+        }
+        released
+    }
+
+    /// Check [`Schema::pending_reindex`] when the engine is built, after
+    /// recovery (Issue #1890), and save the schema if that changed it.
+    ///
+    /// A field there without an id in [`Schema::pending_reindex_below`], as
+    /// one written before #1890, gets the next internal id, above every
+    /// document there is: the documents that lost its data are among them.
+    /// Then each field whose documents are gone leaves. A failed save is
+    /// logged: the saved schema is checked again at the next open.
+    fn settle_pending_reindex_on_open(&self) {
+        let filled = {
+            let mut schema = self.schema.write();
+            let next = self.log.next_doc_id();
+            let missing: Vec<String> = schema
+                .pending_reindex
+                .iter()
+                .filter(|name| !schema.pending_reindex_below.contains_key(*name))
+                .cloned()
+                .collect();
+            for name in &missing {
+                schema.pending_reindex_below.insert(name.clone(), next);
+            }
+            !missing.is_empty()
+        };
+        let released = self.release_pending_reindex();
+        if !filled && released.is_empty() {
+            return;
+        }
+        if let Err(e) = self.persist_current_schema() {
+            log::warn!("pending_reindex: saving the schema after opening failed: {e}");
+        }
+    }
+
+    /// [`Self::release_pending_reindex`], then save the schema if it
+    /// removed a field (Issue #1890).
+    ///
+    /// A failed save is logged and nothing else: the saved schema keeps the
+    /// fields, so after a reopen they are checked again and leave then.
+    fn release_and_persist_pending_reindex(&self, after: &str) {
+        let released = self.release_pending_reindex();
+        if released.is_empty() {
+            return;
+        }
+        if let Err(e) = self.persist_current_schema() {
+            log::warn!(
+                "pending_reindex: {released:?} left it after {after}, but saving the schema \
+                 failed: {e}"
+            );
+        }
     }
 
     /// Drop every cached query embedding.
@@ -2946,8 +3080,7 @@ impl Engine {
             schema.fields.insert(name.to_string(), option);
         }
 
-        let updated = self.schema.read().clone();
-        self.persist_schema(&updated)?;
+        let updated = self.persist_current_schema()?;
         Ok(updated)
     }
 
@@ -3064,10 +3197,10 @@ impl Engine {
             // Otherwise the schema keeps reporting the deleted field as
             // having lost its data (Issue #1548).
             schema.pending_reindex.remove(name);
+            schema.pending_reindex_below.remove(name);
         }
 
-        let updated = self.schema.read().clone();
-        self.persist_schema(&updated)?;
+        let updated = self.persist_current_schema()?;
         Ok(updated)
     }
 
@@ -3135,6 +3268,13 @@ impl Engine {
     ///   requires `opts.reindex == true` — this crate does not gate
     ///   destructive changes behind a separate flag; see #1077's design
     ///   discussion.
+    ///
+    /// A later `Reindex` does not remove the field from `pending_reindex`:
+    /// it re-derives the field from stored values and raw vectors, which a
+    /// document that lost the data has not (Issue #1890). The field leaves
+    /// once every document written before the destructive change has been
+    /// deleted or put again; a call that rebuilds a field checks that, for
+    /// every recorded field, before it saves the schema.
     ///
     /// A document can lack a stored value of a field that is stored now:
     /// turning `stored` on is metadata only, so the documents written before
@@ -3283,8 +3423,7 @@ impl Engine {
                     let mut schema = self.schema.write();
                     schema.fields.insert(name.to_string(), option);
                 }
-                let updated = self.schema.read().clone();
-                self.persist_schema(&updated)?;
+                let updated = self.persist_current_schema()?;
                 Ok(UpdateFieldOutcome {
                     classification,
                     schema: updated,
@@ -3450,14 +3589,19 @@ impl Engine {
                 {
                     let mut schema = self.schema.write();
                     schema.fields.insert(name.to_string(), option);
+                    // Ingestion waits on the schema lock, so every document
+                    // that lost the field's data has a smaller id (Issue
+                    // #1890).
                     if purge {
-                        schema.pending_reindex.insert(name.to_string());
-                    } else {
-                        schema.pending_reindex.remove(name);
+                        schema.record_pending_reindex(name, self.log.next_doc_id());
                     }
                 }
-                let updated = self.schema.read().clone();
-                self.persist_schema(&updated)?;
+                // A rebuild re-derives the field from stored values and raw
+                // vectors, so it brings back no data an earlier destructive
+                // change discarded (Issue #1890): the field stays recorded
+                // until no document that lost it is live, as any other.
+                self.release_pending_reindex();
+                let updated = self.persist_current_schema()?;
                 Ok(UpdateFieldOutcome {
                     classification,
                     schema: updated,
@@ -3576,10 +3720,11 @@ impl Engine {
                 schema.default_fields.retain(|f| f != name);
             }
             schema.fields.insert(name.to_string(), option);
-            schema.pending_reindex.insert(name.to_string());
+            // As in `update_field`'s rebuild (Issue #1890).
+            schema.record_pending_reindex(name, self.log.next_doc_id());
         }
-        let updated = self.schema.read().clone();
-        self.persist_schema(&updated)?;
+        self.release_pending_reindex();
+        let updated = self.persist_current_schema()?;
         Ok(UpdateFieldOutcome {
             classification,
             schema: updated,
@@ -5928,6 +6073,12 @@ impl EngineBuilder {
     /// deleted field's name there, so a `schema.toml` written then can hold
     /// one.
     ///
+    /// After recovery, gives a field in `pending_reindex` without an id in
+    /// [`Schema::pending_reindex_below`], as one written before Issue #1890,
+    /// the next internal id, and removes each field whose documents that
+    /// may have lost its data are gone. It saves the schema if that changed
+    /// it, and logs a failure to save.
+    ///
     /// Drops from [`Schema::default_fields`] the names of vector fields, with
     /// a warning: a lexical query cannot match them, and one there fails
     /// every lexical query with a bare term. Before Issue #1876,
@@ -5977,6 +6128,11 @@ impl EngineBuilder {
         self.schema
             .pending_reindex
             .retain(|name| self.schema.fields.contains_key(name));
+        // An id outlives no name (Issue #1890).
+        let pending = self.schema.pending_reindex.clone();
+        self.schema
+            .pending_reindex_below
+            .retain(|name, _| pending.contains(name));
 
         // A bare term of a lexical query is searched in every default field,
         // and a lexical query that names a vector field fails (Issue #1635),
@@ -6080,6 +6236,7 @@ impl EngineBuilder {
             #[cfg(not(target_arch = "wasm32"))]
             _commit_timer: None,
             schema_persist_hook: self.schema_persist_hook,
+            schema_save_lock: parking_lot::Mutex::new(()),
             _storage_lock: storage_lock,
             commit_generation,
             #[cfg(test)]
@@ -6087,6 +6244,7 @@ impl EngineBuilder {
         };
 
         engine.recover().await?;
+        engine.settle_pending_reindex_on_open();
 
         // Start the auto-commit timer for `CommitPolicy::Interval` only now
         // that recovery is done (Issue #1502). A tick during recovery would
@@ -8258,24 +8416,102 @@ mod tests {
     /// names a field that is not in the schema, as a `schema.toml` written
     /// before the fix can after a Destructive change and a `delete_field`,
     /// drops that name and keeps the others.
+    ///
+    /// The index holds a document written before, which may have lost
+    /// `title`'s data and so keeps it recorded (Issue #1890).
     #[tokio::test]
     async fn build_drops_pending_reindex_names_of_fields_not_in_the_schema() {
-        let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new(Default::default()));
-        let mut schema = Schema::builder()
-            .add_field(
-                "title",
-                schema::FieldOption::Text(crate::lexical::core::field::TextOption::default()),
-            )
-            .build();
+        let storage = unlocked_memory_storage();
+        let titled = || {
+            Schema::builder()
+                .add_field(
+                    "title",
+                    schema::FieldOption::Text(crate::lexical::core::field::TextOption::default()),
+                )
+                .build()
+        };
+        {
+            let engine = Engine::new(storage.clone(), titled()).await.unwrap();
+            let doc = Document::builder().add_text("title", "alpha").build();
+            engine.put_document("a", doc).await.unwrap();
+            engine.commit().await.unwrap();
+        }
+        let mut schema = titled();
         schema.pending_reindex.insert("title".to_string());
         schema.pending_reindex.insert("embedding".to_string());
+        // Issue #1890: the id goes with the name; `title` gets one at build.
+        schema
+            .pending_reindex_below
+            .insert("embedding".to_string(), 7);
 
         let engine = Engine::new(storage, schema).await.unwrap();
+        assert_eq!(
+            engine
+                .schema()
+                .pending_reindex_below
+                .keys()
+                .collect::<Vec<_>>(),
+            vec!["title"]
+        );
 
         assert_eq!(
             engine.schema().pending_reindex,
             std::collections::BTreeSet::from(["title".to_string()])
         );
+    }
+
+    /// Issue #1890: a commit checks `pending_reindex` while a put holds the
+    /// schema lock, as a server ingesting all the time has one in flight at
+    /// every commit; the field whose documents were all put again leaves,
+    /// and the schema without it is saved.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_commit_checks_pending_reindex_while_a_put_holds_the_schema_lock() {
+        use crate::lexical::core::field::{FloatOption, IntegerOption};
+
+        let saved = Arc::new(parking_lot::Mutex::new(None::<Schema>));
+        let hook = {
+            let saved = Arc::clone(&saved);
+            move |schema: &Schema| {
+                *saved.lock() = Some(schema.clone());
+                Ok(())
+            }
+        };
+        let schema = Schema::builder()
+            .add_field(
+                "n",
+                schema::FieldOption::Integer(IntegerOption::default().stored(false)),
+            )
+            .build();
+        let engine = Engine::builder(unlocked_memory_storage(), schema)
+            .persist_schema_with(Arc::new(hook))
+            .build()
+            .await
+            .unwrap();
+        for i in 1..=4 {
+            let doc = Document::builder().add_integer("n", i).build();
+            engine.put_document(&format!("d{i}"), doc).await.unwrap();
+        }
+        engine.commit().await.unwrap();
+        let float = schema::FieldOption::Float(FloatOption::default().stored(false));
+        let reindex = UpdateFieldOptions {
+            reindex: true,
+            dry_run: false,
+        };
+        let outcome = engine.update_field("n", float, reindex).await.unwrap();
+        assert_eq!(outcome.classification, schema::FieldChangeKind::Destructive);
+        for i in 1..=4 {
+            let doc = Document::builder().add_float("n", i as f64).build();
+            engine.put_document(&format!("d{i}"), doc).await.unwrap();
+        }
+
+        let in_flight = engine.schema_change_lock.read().await;
+        engine.commit().await.unwrap();
+        drop(in_flight);
+
+        assert!(engine.schema().pending_reindex.is_empty());
+        let saved = saved.lock().clone().unwrap();
+        assert!(saved.pending_reindex.is_empty(), "{saved:?}");
+        assert!(saved.pending_reindex_below.is_empty(), "{saved:?}");
     }
 
     /// Issue #1079: `dry_run: true` reports the classification without

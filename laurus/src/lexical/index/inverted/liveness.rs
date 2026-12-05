@@ -94,6 +94,13 @@ impl LexicalLiveness {
         segments.sort_by_key(|segment| segment.min_doc_id);
         Self { segments }
     }
+
+    /// Whether a document whose id is below `id` may be live (Issue #1890),
+    /// by [`DocLiveness::live_upper_bound`] over `[0, id)`: it counts no
+    /// fewer than there are, so `false` means none is.
+    pub(crate) fn may_hold_live_below(&self, id: u64) -> bool {
+        id > 0 && self.live_upper_bound(0, id - 1) > 0
+    }
 }
 
 impl DocLiveness for LexicalLiveness {
@@ -220,5 +227,39 @@ mod tests {
         assert_eq!(live(&liveness, 1, 6).len(), 6);
         assert_eq!(liveness.live_upper_bound(1, 6), 8);
         assert_eq!(liveness.live_upper_bound(5, 6), 2);
+    }
+
+    /// Issue #1890: `may_hold_live_below(id)` is whether some id below `id`
+    /// may be live, by [`DocLiveness::may_be_live`] id by id: over ranges
+    /// with deletions, a set with a gap and a deleted member, a segment all
+    /// deleted and one of unknown membership.
+    #[test]
+    fn may_hold_live_below_is_whether_an_id_below_may_be_live() {
+        let all: Vec<u64> = (30..=39).collect();
+        let layouts = [
+            vec![
+                segment(0, 9, Membership::Range, &[0, 1, 2]),
+                segment(10, 19, set(&[12, 15]), &[12]),
+                segment(30, 39, Membership::Range, &all),
+                segment(40, 49, Membership::Unknown, &[]),
+            ],
+            vec![
+                segment(0, 9, Membership::Range, &(0..=9).collect::<Vec<_>>()),
+                segment(10, 19, set(&[12, 15]), &[12]),
+            ],
+            vec![segment(30, 39, Membership::Range, &all)],
+            vec![],
+        ];
+        let mut wrong = Vec::new();
+        for (n, segments) in layouts.into_iter().enumerate() {
+            let liveness = LexicalLiveness::new(segments);
+            for id in 0..=55 {
+                let expected = (0..id).any(|below| liveness.may_be_live(below));
+                if liveness.may_hold_live_below(id) != expected {
+                    wrong.push(format!("layout {n}, id {id}: expected {expected}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }

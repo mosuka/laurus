@@ -233,6 +233,7 @@ fn fixture() -> Schema {
         default_fields: vec!["text_named".to_string()],
         dynamic_field_policy: DynamicFieldPolicy::Strict,
         pending_reindex: BTreeSet::from(["flat".to_string()]),
+        pending_reindex_below: BTreeMap::from([("flat".to_string(), 7)]),
     }
 }
 
@@ -266,10 +267,16 @@ fn key_at(path: &[Step], index: usize) -> Option<&str> {
 }
 
 /// Whether the object at `path` is keyed by names the user chose, not by
-/// schema keys: the analyzer, embedder and field maps, and a mapping char
-/// filter's `mapping`.
+/// schema keys: the analyzer, embedder and field maps, the field names of
+/// `pending_reindex_below` (Issue #1890), and a mapping char filter's
+/// `mapping`.
 fn is_name_map(path: &[Step], parent: Option<&Value>) -> bool {
-    if path.len() == 1 && matches!(key_at(path, 0), Some("analyzers" | "embedders" | "fields")) {
+    if path.len() == 1
+        && matches!(
+            key_at(path, 0),
+            Some("analyzers" | "embedders" | "fields" | "pending_reindex_below")
+        )
+    {
         return true;
     }
     matches!(path.last(), Some(Step::Key(key)) if key == "mapping")
