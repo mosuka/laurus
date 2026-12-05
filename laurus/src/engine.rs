@@ -5516,9 +5516,8 @@ impl Engine {
         query: &dyn crate::lexical::query::Query,
         options: &self::search::HighlightOptions,
     ) -> Result<()> {
-        use crate::analysis::token::Token;
         use crate::lexical::search::features::highlight::Highlighter;
-        use crate::lexical::search::searcher::HighlightTokensLookup;
+        use crate::lexical::search::searcher::{HighlightTokensLookup, StoredTokens};
 
         if options.fields.is_empty() || results.is_empty() {
             return Ok(());
@@ -5578,11 +5577,11 @@ impl Engine {
                 // From the stored tokens of exactly this text, or by
                 // analyzing it: a text too long for them is cut and
                 // analyzed again.
-                let highlight_one = |text: &str, tokens: Option<Vec<Token>>| match tokens {
+                let highlight_one = |text: &str, tokens: Option<StoredTokens>| match tokens {
                     Some(tokens) if highlighter.reads_tokens_for(text) => {
                         #[cfg(test)]
                         test_hooks::record_highlight_from_stored_tokens();
-                        highlighter.highlight_tokens(query, field, text, tokens)
+                        highlighter.highlight_stored(query, field, text, &tokens)
                     }
                     _ => highlighter.highlight(query, field, text),
                 };

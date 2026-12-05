@@ -6,8 +6,9 @@
 //! text, and the position increment and position length that number its
 //! position. Without this part the highlighter runs the analyzer over the
 //! stored text of every hit again; with it, the engine reads one record per
-//! hit and field and hands its tokens to the highlighter, which then finds
-//! the same spans.
+//! hit and field and hands its distinct terms and tokens to the highlighter,
+//! which then finds the same spans. The highlighter tests each distinct term
+//! once, and builds every token only for a phrase (Issue #1880).
 //!
 //! # Layout
 //!
@@ -156,18 +157,156 @@ impl RecordEncoder {
     }
 }
 
+/// One element's tokens as a `.hlo` record stores them (Issues #596 and
+/// #1880): the element's distinct terms, each listed once, and its tokens in
+/// the order the analyzer produced them, each naming its term by index.
+///
+/// What a term query highlights in a token depends on the token's text
+/// alone, so the highlighter tests each distinct term once instead of each
+/// token, and builds [`Token`]s ([`Self::to_tokens`]) only when it needs
+/// every token's position: for a phrase. Values of this type come from a
+/// searcher's
+/// [`highlight_tokens_batch`](crate::lexical::search::searcher::LexicalSearcher::highlight_tokens_batch),
+/// which checks each record as it reads it, or from
+/// [`Self::from_tokens`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredTokens {
+    /// The distinct terms, one after another.
+    terms: String,
+    /// Where each term ends in `terms`; a term starts where the previous
+    /// one ends.
+    term_ends: Vec<usize>,
+    /// The tokens, in the order the analyzer produced them. Each names one
+    /// of the terms.
+    tokens: Vec<StoredToken>,
+}
+
+/// One token of [`StoredTokens`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StoredToken {
+    /// The token's text: an index of [`StoredTokens::term`].
+    pub term: usize,
+    /// The token's first byte in the element's stored text.
+    pub start_offset: usize,
+    /// The byte after the token's last in the element's stored text.
+    pub end_offset: usize,
+    /// The positions from the previous token to this one: 0 for a token
+    /// stacked on the previous one, more than 1 past a removed token.
+    pub position_increment: usize,
+    /// The positions the token spans: more than 1 for a multi-word
+    /// synonym.
+    pub position_length: usize,
+}
+
+impl StoredTokens {
+    /// One element's stored tokens from `tokens`, in the order the analyzer
+    /// produced them: the same as a `.hlo` record of them reads back as.
+    /// Each distinct text becomes one term, in the order it first appears.
+    ///
+    /// For a [`LexicalSearcher`](crate::lexical::search::searcher::LexicalSearcher)
+    /// that keeps tokens some other way and answers
+    /// [`highlight_tokens_batch`](crate::lexical::search::searcher::LexicalSearcher::highlight_tokens_batch)
+    /// with them.
+    pub fn from_tokens(tokens: &[Token]) -> Self {
+        let mut stored = StoredTokens {
+            terms: String::new(),
+            term_ends: Vec::new(),
+            tokens: Vec::with_capacity(tokens.len()),
+        };
+        let mut index: AHashMap<&str, usize> = AHashMap::new();
+        for token in tokens {
+            let term = *index.entry(token.text.as_str()).or_insert_with(|| {
+                stored.terms.push_str(&token.text);
+                stored.term_ends.push(stored.terms.len());
+                stored.term_ends.len() - 1
+            });
+            stored.tokens.push(StoredToken {
+                term,
+                start_offset: token.start_offset,
+                end_offset: token.end_offset,
+                position_increment: token.position_increment,
+                position_length: token.position_length,
+            });
+        }
+        stored
+    }
+
+    /// The number of terms listed for the element: its distinct terms, as
+    /// the writer and [`Self::from_tokens`] list them.
+    pub fn term_count(&self) -> usize {
+        self.term_ends.len()
+    }
+
+    /// The distinct term at `index`, or `None` when `index` is not below
+    /// [`Self::term_count`].
+    pub fn term(&self, index: usize) -> Option<&str> {
+        let end = *self.term_ends.get(index)?;
+        let start = match index {
+            0 => 0,
+            _ => self.term_ends[index - 1],
+        };
+        Some(&self.terms[start..end])
+    }
+
+    /// The tokens, in the order the analyzer produced them.
+    pub fn tokens(&self) -> &[StoredToken] {
+        &self.tokens
+    }
+
+    /// Build the element's [`Token`]s: each with its text, byte offsets,
+    /// position increment and position length, and its index in the element
+    /// as its `position` (the highlighter numbers positions from the
+    /// increments and does not read it).
+    pub fn to_tokens(&self) -> Vec<Token> {
+        #[cfg(test)]
+        test_hooks::record_tokens_built();
+        self.tokens
+            .iter()
+            .enumerate()
+            .map(|(position, token)| {
+                let term = self
+                    .term(token.term)
+                    .expect("a stored token names one of its element's terms");
+                Token::with_offsets(term, position, token.start_offset, token.end_offset)
+                    .with_position_increment(token.position_increment)
+                    .with_position_length(token.position_length)
+            })
+            .collect()
+    }
+}
+
+/// Counts what a test asks about the stored tokens (Issue #1880).
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::cell::Cell;
+
+    thread_local! {
+        static TOKENS_BUILT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Count one element's tokens built by `StoredTokens::to_tokens`.
+    pub(super) fn record_tokens_built() {
+        TOKENS_BUILT.with(|count| count.set(count.get() + 1));
+    }
+
+    /// Elements whose tokens were built on this thread so far.
+    pub(crate) fn tokens_built() -> usize {
+        TOKENS_BUILT.with(Cell::get)
+    }
+}
+
 /// Decode a record written by [`encode_record`].
 ///
-/// Each token gets back its text, byte offsets, position increment and
-/// position length. Its `position` is its index in its element: the
-/// highlighter numbers positions from the increments and does not read it.
+/// Each element comes back with its distinct terms, and each token with its
+/// term's index, byte offsets, position increment and position length.
 ///
 /// # Errors
 ///
 /// Returns an error when the record ends early, has bytes left over, names
 /// a term it does not hold, holds a term that is not UTF-8, or codes an
 /// offset outside `0..=usize::MAX`.
-pub(crate) fn decode_record(bytes: &[u8]) -> Result<Vec<Vec<Token>>> {
+pub(crate) fn decode_record(bytes: &[u8]) -> Result<Vec<StoredTokens>> {
     let mut cursor = 0usize;
     let element_count = read_varint(bytes, &mut cursor, CONTAINER)? as usize;
     // Every element takes at least two bytes, so a count beyond the bytes
@@ -179,7 +318,8 @@ pub(crate) fn decode_record(bytes: &[u8]) -> Result<Vec<Vec<Token>>> {
         if term_count > bytes.len() - cursor {
             return Err(corrupted("a term count beyond the record"));
         }
-        let mut terms: Vec<&str> = Vec::with_capacity(term_count);
+        let mut terms = String::new();
+        let mut term_ends = Vec::with_capacity(term_count);
         for _ in 0..term_count {
             let len = read_varint(bytes, &mut cursor, CONTAINER)? as usize;
             let end = cursor
@@ -188,7 +328,8 @@ pub(crate) fn decode_record(bytes: &[u8]) -> Result<Vec<Vec<Token>>> {
                 .ok_or_else(|| corrupted("a term beyond the record"))?;
             let term = std::str::from_utf8(&bytes[cursor..end])
                 .map_err(|_| corrupted("a term that is not UTF-8"))?;
-            terms.push(term);
+            terms.push_str(term);
+            term_ends.push(terms.len());
             cursor = end;
         }
 
@@ -198,11 +339,13 @@ pub(crate) fn decode_record(bytes: &[u8]) -> Result<Vec<Vec<Token>>> {
         }
         let mut tokens = Vec::with_capacity(token_count);
         let mut start = 0i64;
-        for position in 0..token_count {
-            let id = read_varint(bytes, &mut cursor, CONTAINER)? as usize;
-            let term = *terms
-                .get(id)
-                .ok_or_else(|| corrupted("a token naming a term the record does not hold"))?;
+        for _ in 0..token_count {
+            // Compared before the cast, so no id wraps onto a held term
+            // where `usize` is narrower than 64 bits.
+            let term = read_varint(bytes, &mut cursor, CONTAINER)?;
+            if term >= term_count as u64 {
+                return Err(corrupted("a token naming a term the record does not hold"));
+            }
             start = start
                 .checked_add(unzigzag(read_varint(bytes, &mut cursor, CONTAINER)?))
                 .ok_or_else(|| corrupted("a start offset out of range"))?;
@@ -213,15 +356,21 @@ pub(crate) fn decode_record(bytes: &[u8]) -> Result<Vec<Vec<Token>>> {
             else {
                 return Err(corrupted("a negative offset"));
             };
-            let increment = read_varint(bytes, &mut cursor, CONTAINER)? as usize;
-            let length = read_varint(bytes, &mut cursor, CONTAINER)? as usize;
-            tokens.push(
-                Token::with_offsets(term, position, start_offset, end_offset)
-                    .with_position_increment(increment)
-                    .with_position_length(length),
-            );
+            let position_increment = read_varint(bytes, &mut cursor, CONTAINER)? as usize;
+            let position_length = read_varint(bytes, &mut cursor, CONTAINER)? as usize;
+            tokens.push(StoredToken {
+                term: term as usize,
+                start_offset,
+                end_offset,
+                position_increment,
+                position_length,
+            });
         }
-        elements.push(tokens);
+        elements.push(StoredTokens {
+            terms,
+            term_ends,
+            tokens,
+        });
     }
     if cursor != bytes.len() {
         return Err(corrupted("bytes after the record"));
@@ -589,9 +738,55 @@ mod tests {
         let decoded = decode_record(&encode_record(&elements)).unwrap();
         assert_eq!(decoded.len(), 3);
         for (decoded, original) in decoded.iter().zip(&elements) {
-            assert_eq!(kept(decoded), kept(original));
-            let positions: Vec<usize> = decoded.iter().map(|t| t.position).collect();
+            let tokens = decoded.to_tokens();
+            assert_eq!(kept(&tokens), kept(original));
+            let positions: Vec<usize> = tokens.iter().map(|t| t.position).collect();
             assert_eq!(positions, (0..original.len()).collect::<Vec<_>>());
+        }
+    }
+
+    /// A record lists each element's distinct terms once, in the order
+    /// they first appear, and each token names its own text among them
+    /// (Issue #1880): what lets highlighting test a term once for all its
+    /// tokens.
+    #[test]
+    fn each_distinct_term_is_listed_once_and_named_by_its_tokens() {
+        let elements = vec![
+            vec![
+                token("dog", 0, 3, 1, 1),
+                token("big", 4, 7, 1, 1),
+                token("dog", 8, 11, 1, 1),
+                token("Dog", 12, 15, 1, 1),
+                token("big", 16, 19, 1, 1),
+            ],
+            vec![],
+        ];
+        let decoded = decode_record(&encode_record(&elements)).unwrap();
+        let terms = |stored: &StoredTokens| -> Vec<String> {
+            (0..stored.term_count())
+                .map(|index| stored.term(index).unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(terms(&decoded[0]), ["dog", "big", "Dog"]);
+        assert_eq!(decoded[0].term(3), None, "no fourth term");
+        let named: Vec<&str> = decoded[0]
+            .tokens()
+            .iter()
+            .map(|t| decoded[0].term(t.term).unwrap())
+            .collect();
+        assert_eq!(named, ["dog", "big", "dog", "Dog", "big"]);
+        let offsets: Vec<(usize, usize)> = decoded[0]
+            .tokens()
+            .iter()
+            .map(|t| (t.start_offset, t.end_offset))
+            .collect();
+        assert_eq!(offsets, [(0, 3), (4, 7), (8, 11), (12, 15), (16, 19)]);
+        assert_eq!(decoded[1].term_count(), 0);
+        assert!(decoded[1].tokens().is_empty());
+        assert!(decoded[1].to_tokens().is_empty());
+        // Built straight from the tokens, they are the same.
+        for (decoded, original) in decoded.iter().zip(&elements) {
+            assert_eq!(&StoredTokens::from_tokens(original), decoded);
         }
     }
 
@@ -660,7 +855,7 @@ mod tests {
             for (doc_id, field, tokens) in records() {
                 let record = part.record(field, doc_id).expect("a record");
                 assert_eq!(
-                    kept(&decode_record(record).unwrap()[0]),
+                    kept(&decode_record(record).unwrap()[0].to_tokens()),
                     kept(&tokens),
                     "doc {doc_id} {field}, ids {doc_ids:?}"
                 );
@@ -692,7 +887,7 @@ mod tests {
                 .expect("a part");
             assert_eq!(part.is_mapped(), use_mmap);
             let record = decode_record(part.record("body", 11).unwrap()).unwrap();
-            assert_eq!(kept(&record[0]), kept(&records()[1].2));
+            assert_eq!(kept(&record[0].to_tokens()), kept(&records()[1].2));
         }
     }
 
