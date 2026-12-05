@@ -2865,6 +2865,84 @@ impl Engine {
         }
     }
 
+    /// Record the field `name` in [`Schema::pending_reindex`], below the
+    /// next internal id, and save the schema, before a step of a schema
+    /// change that may discard the field's data (Issue #1875). Returns the
+    /// field's entry from before, for [`Self::restore_pending_entry`].
+    ///
+    /// The schema is saved before the data goes, so a crash, or a failed
+    /// save of the changed schema, cannot leave the data discarded and the
+    /// saved schema without the field. The saved schema still has the
+    /// field's old option. The caller holds the schema-change lock, so no
+    /// document is put or deleted meanwhile.
+    ///
+    /// It commits first, so every document below the id is committed: the
+    /// check that releases a field ([`Self::release_pending_reindex`]) reads
+    /// the committed documents only, and a commit running meanwhile would
+    /// otherwise count a document still in a writer as gone, and release
+    /// the field before the change discards that document's data. Where
+    /// the caller has just committed, the commit does nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the commit fails, as in [`Self::commit`], or if
+    /// saving the schema fails, as in [`Self::persist_current_schema`]. The
+    /// field's entry is then as it was, and nothing has been discarded.
+    async fn record_loss_ahead(&self, name: &str) -> Result<Option<u64>> {
+        self.commit().await?;
+        let previous = {
+            let mut schema = self.schema.write();
+            let previous = schema
+                .pending_reindex
+                .contains(name)
+                .then(|| schema.pending_reindex_below.get(name).copied())
+                .flatten();
+            schema.record_pending_reindex(name, self.log.next_doc_id());
+            previous
+        };
+        if let Err(e) = self.persist_current_schema() {
+            Self::restore_pending_entry(&mut self.schema.write(), name, previous);
+            return Err(e);
+        }
+        Ok(previous)
+    }
+
+    /// Put back in `schema` the entry of the field `name` in
+    /// [`Schema::pending_reindex`] that [`Self::record_loss_ahead`]
+    /// returned: the field below `previous` when it was recorded, and out of
+    /// `pending_reindex` otherwise (Issue #1875).
+    ///
+    /// The id is set as it was, not through
+    /// [`Schema::record_pending_reindex`], which keeps the larger one: the
+    /// documents between the two lost nothing. Saves nothing.
+    fn restore_pending_entry(schema: &mut Schema, name: &str, previous: Option<u64>) {
+        match previous {
+            Some(below) => {
+                schema.pending_reindex.insert(name.to_string());
+                schema.pending_reindex_below.insert(name.to_string(), below);
+            }
+            None => {
+                schema.pending_reindex.remove(name);
+                schema.pending_reindex_below.remove(name);
+            }
+        }
+    }
+
+    /// [`Self::restore_pending_entry`] after a step of a schema change
+    /// failed with the field's data as it was, then save the schema, so the
+    /// saved one no longer records a loss that did not happen (Issue
+    /// #1875). A failed save is logged: the field then stays recorded on
+    /// disk, as one that may have lost its data.
+    fn restore_pending_entry_after_failure(&self, name: &str, previous: Option<u64>) {
+        Self::restore_pending_entry(&mut self.schema.write(), name, previous);
+        if let Err(e) = self.persist_current_schema() {
+            log::warn!(
+                "pending_reindex: changing field '{name}' failed with its data as it was, but \
+                 saving the schema without the field recorded failed: {e}"
+            );
+        }
+    }
+
     /// Drop every cached query embedding.
     ///
     /// Called after a vector field is added, deleted or rebuilt: the
@@ -3278,6 +3356,27 @@ impl Engine {
     /// deleted or put again; a call that rebuilds a field checks that, for
     /// every recorded field, before it saves the schema.
     ///
+    /// A change that may discard the field's data records the field in
+    /// `pending_reindex`, and saves the schema through the hook
+    /// [`EngineBuilder::persist_schema_with`] set, before it discards
+    /// anything (Issue #1875). Such a change is a `Destructive` change of a
+    /// vector field, a change between a lexical and a vector option, and a
+    /// lexical rebuild whose new option indexes the field, and not as the
+    /// old one did, or turns `indexed` on for a field that is not stored.
+    /// The schema saved then still has the field's old option. After a
+    /// crash, or a failed save of the changed schema, the saved schema
+    /// records the field: the index reopened under it, or under it with the
+    /// field's new option where the lexical check refuses the old one (Issue
+    /// #1873), reports the field. When nothing was discarded, the field's
+    /// entry is put back as it was: after a lexical rebuild that discarded
+    /// nothing, and after a step that fails with the field's data as it was,
+    /// that is a lexical rebuild, which publishes nothing when it fails, and
+    /// either step of a change between a lexical and a vector option. A
+    /// field can stay recorded although it lost nothing: after a crash
+    /// between that save and the end of the call, after a vector rebuild
+    /// that fails once its data may be gone, and after a call dropped
+    /// meanwhile. It leaves `pending_reindex` as any field does.
+    ///
     /// A change between two lexical options is classified by the data its
     /// rebuild discards, whether the field is stored or not (Issues #1872
     /// and #1889). A document has no stored value of a field that is not
@@ -3310,8 +3409,9 @@ impl Engine {
     /// [`Self::commit`] does, and a `Reindex` keeps every delete and update
     /// made since the last commit (Issue #1527). A `Destructive` change of a
     /// vector field first commits, so recovery never replays a record written
-    /// before the change into the recreated field (Issue #1535), and so does
-    /// a change between a lexical and a vector option (Issue #1876).
+    /// before the change into the recreated field (Issue #1535), and so do
+    /// a change between a lexical and a vector option (Issue #1876) and a
+    /// lexical rebuild that records the field first (Issue #1875).
     ///
     /// Blocks concurrently with ingestion via an internal write lock (see
     /// [`Engine`]'s `schema_change_lock`), so a document is never coerced
@@ -3348,8 +3448,11 @@ impl Engine {
     /// - Making the WAL durable before the rebuild, or before a lexical
     ///   `MetadataOnly` change commits the store's writer, fails, as in
     ///   [`Self::flush_wal`], or for a `Destructive` change of a vector
-    ///   field or a change between a lexical and a vector option, the commit
-    ///   before it.
+    ///   field, a change between a lexical and a vector option or a lexical
+    ///   rebuild that records the field first, the commit before it.
+    /// - Saving the schema with the field recorded in `pending_reindex`,
+    ///   before the data is discarded, fails (Issue #1875). Nothing has been
+    ///   discarded, and the field's entry is as it was.
     /// - The underlying vector or lexical rebuild/recreate fails, or a store
     ///   refuses a `MetadataOnly` change (the schema then stays as it was).
     ///   A lexical rebuild fails with [`LaurusError::InvalidArgument`] on
@@ -3359,7 +3462,10 @@ impl Engine {
     ///   already been updated at that point; this is not rolled back). A
     ///   lexical rebuild has then recorded the field's new option with the
     ///   rebuilt segments, so the index does not open under the schema
-    ///   saved before (Issue #1873; see [`EngineBuilder::build`]).
+    ///   saved before when the change back would rewrite them (Issue #1873;
+    ///   see [`EngineBuilder::build`]). A change that may have discarded the
+    ///   field's data saved the schema with the field recorded before it did
+    ///   (Issue #1875).
     /// - Writes stopped ([`LaurusError::WritesStopped`], Issue #1492).
     pub async fn update_field(
         &self,
@@ -3471,6 +3577,19 @@ impl Engine {
 
                 let mut purge = classification == schema::FieldChangeKind::Destructive;
 
+                // Issue #1875: a lexical rebuild that can discard a
+                // document's data for want of a stored value, or that is
+                // `Destructive` whatever it discards, records the field
+                // before it runs (`record_loss_ahead`, below).
+                let lexical_may_discard = match option.to_lexical() {
+                    Some(lexical_opt) => {
+                        self.lexical.rebuild_may_discard(name, &lexical_opt)?
+                            || schema::classify_lexical_rebuild(&old_option, &option, false)
+                                == schema::FieldChangeKind::Destructive
+                    }
+                    None => false,
+                };
+
                 // The rebuild writes store state outside the commit ladder:
                 // the stores commit their writers, and a vector rebuild writes
                 // the deletion marks and drops the deleted documents' vectors.
@@ -3482,12 +3601,17 @@ impl Engine {
                 // A destructive change of a vector field recreates it empty,
                 // so it commits instead, as `add_field` does (Issue #1535):
                 // recovery would otherwise replay into the new field the puts
-                // the WAL still holds, under the old dimension too.
+                // the WAL still holds, under the old dimension too. A lexical
+                // rebuild that records the field first commits there.
                 if purge && option.is_vector() {
                     self.commit().await?;
-                } else {
+                } else if !lexical_may_discard {
                     self.log.flush_wal()?;
                 }
+                // The field's entry in `pending_reindex` from before a lexical
+                // rebuild that recorded it first, put back if the rebuild
+                // turns out to discard nothing.
+                let mut recorded_ahead = None;
 
                 // A lexical rebuild's loss is known once it has run, and is
                 // logged then, with the number of documents (Issue #1872).
@@ -3515,6 +3639,15 @@ impl Engine {
                     let vector_opt = option
                         .to_vector()
                         .expect("is_vector() was true but to_vector() returned None");
+                    // Issue #1875: the purge discards the field's data, so
+                    // the field is recorded first, once what can fail before
+                    // it has been checked. A rebuild that fails after that
+                    // keeps the record: the purge or the re-creation after it
+                    // may have discarded the data.
+                    if purge {
+                        self.vector.check_rebuild_option(name, &vector_opt)?;
+                        self.record_loss_ahead(name).await?;
+                    }
                     self.vector
                         .rebuild_field(name, &vector_opt, embedder_change, purge)
                         .await?;
@@ -3588,11 +3721,31 @@ impl Engine {
                         )
                     };
 
+                    // Issue #1875: recorded before the rebuild discards
+                    // anything, after the analyzer that can still fail.
+                    if lexical_may_discard {
+                        recorded_ahead = Some(self.record_loss_ahead(name).await?);
+                    }
+
                     // As in `add_field` (Issue #1499).
-                    self.lexical.set_pending_wal_seq(self.applied.watermark())?;
-                    let discarded =
-                        self.lexical
-                            .rebuild_field(name, lexical_opt, field_analyzer)?;
+                    let rebuilt = self
+                        .lexical
+                        .set_pending_wal_seq(self.applied.watermark())
+                        .and_then(|()| {
+                            self.lexical
+                                .rebuild_field(name, lexical_opt, field_analyzer)
+                        });
+                    let discarded = match rebuilt {
+                        Ok(discarded) => discarded,
+                        Err(e) => {
+                            // A failed rebuild published nothing, so the
+                            // field's data is as it was.
+                            if let Some(previous) = recorded_ahead {
+                                self.restore_pending_entry_after_failure(name, previous);
+                            }
+                            return Err(e);
+                        }
+                    };
                     // Issues #1872 and #1889: the rebuild is classified by
                     // the documents whose data it discarded for want of a
                     // stored value, whether the field is stored or not.
@@ -3622,6 +3775,11 @@ impl Engine {
                     // #1890).
                     if purge {
                         schema.record_pending_reindex(name, self.log.next_doc_id());
+                    } else if let Some(previous) = recorded_ahead {
+                        // Issue #1875: the lexical rebuild recorded the field
+                        // first and discarded nothing, so the field's entry
+                        // is put back as it was, with the new option.
+                        Self::restore_pending_entry(&mut schema, name, previous);
                     }
                 }
                 // A rebuild re-derives the field from stored values and raw
@@ -3652,14 +3810,18 @@ impl Engine {
     ///    a value of the field of the old kind: recovery would replay it into
     ///    the new field, and after a crash before the schema is saved, back
     ///    into the field emptied under the old schema.
-    /// 3. Create the field, empty, in the new kind's store: a vector field is
+    /// 3. Record the field in [`Schema::pending_reindex`] and save the
+    ///    schema, still with the field's old option (Issue #1875). A crash
+    ///    or a failed save from here on leaves a saved schema that reports
+    ///    the field.
+    /// 4. Create the field, empty, in the new kind's store: a vector field is
     ///    recreated as a `Destructive` vector change recreates one, and a
     ///    lexical field is registered after the name's data is discarded
     ///    from every lexical segment, also the data an earlier version left.
-    /// 4. Remove the field from the old kind's store: a lexical field with
+    /// 5. Remove the field from the old kind's store: a lexical field with
     ///    its data from every segment, as [`Self::delete_field`] does, and a
     ///    vector field with its files.
-    /// 5. Update the schema: the new option, the field in
+    /// 6. Update the schema: the new option, the field in
     ///    [`Schema::pending_reindex`], and, for a field that becomes a vector
     ///    field, the field out of [`Schema::default_fields`], as
     ///    [`Self::delete_field`] does, since a bare term of a lexical query
@@ -3670,13 +3832,17 @@ impl Engine {
     /// field fails, the vector field created for it is removed again and the
     /// error returned: the schema and the lexical data stay as they were.
     /// Removing a vector field does not fail after the commit of step 2.
+    /// When step 4 or 5 fails, the old side's data is as it was, so the
+    /// field's entry in `pending_reindex` is put back as it was before step
+    /// 3, and the schema saved again.
     ///
     /// # Errors
     ///
     /// Returns an error if resolving the embedder or analyzer, the commit,
-    /// creating the field in the new store or removing it from the old one
-    /// fails, which leaves the schema unchanged, or if the schema-persist
-    /// hook fails, as in [`Self::update_field`].
+    /// saving the schema in step 3, creating the field in the new store or
+    /// removing it from the old one fails, which leaves the schema's options
+    /// unchanged, or if the schema-persist hook fails in step 6, as in
+    /// [`Self::update_field`].
     async fn change_field_kind(
         &self,
         name: &str,
@@ -3699,49 +3865,64 @@ impl Engine {
              existing data is discarded"
         );
 
-        if let Some(vector_opt) = option.to_vector() {
-            // 3. The new vector field, empty.
-            let embedder_change = match field_embedder {
-                Some(embedder) => FieldEmbedderChange::Register(embedder),
-                None => FieldEmbedderChange::Keep,
-            };
-            self.vector
-                .rebuild_field(name, &vector_opt, embedder_change, true)
-                .await?;
-            self.clear_embedding_cache();
+        // 3. The field in `pending_reindex`, and the schema saved, before
+        // anything is discarded (Issue #1875). A failure of step 4 or 5,
+        // such as a PQ codebook that cannot be read, puts the entry back.
+        let previous = self.record_loss_ahead(name).await?;
 
-            // 4. The lexical field and its data. As in `delete_field`
-            // (Issue #1499).
-            self.lexical.set_pending_wal_seq(self.applied.watermark())?;
-            if let Err(e) = self.lexical.delete_field(name) {
-                if let Err(undo) = self.vector.delete_field(name).await {
-                    log::warn!(
-                        "update_field: removing lexical field '{name}' failed, and so did \
-                         removing the vector field created for it: {undo}"
-                    );
-                }
+        let moved: Result<()> = async {
+            if let Some(vector_opt) = option.to_vector() {
+                // 4. The new vector field, empty.
+                let embedder_change = match field_embedder {
+                    Some(embedder) => FieldEmbedderChange::Register(embedder),
+                    None => FieldEmbedderChange::Keep,
+                };
+                self.vector
+                    .rebuild_field(name, &vector_opt, embedder_change, true)
+                    .await?;
                 self.clear_embedding_cache();
-                return Err(e);
+
+                // 5. The lexical field and its data. As in `delete_field`
+                // (Issue #1499).
+                self.lexical.set_pending_wal_seq(self.applied.watermark())?;
+                if let Err(e) = self.lexical.delete_field(name) {
+                    if let Err(undo) = self.vector.delete_field(name).await {
+                        log::warn!(
+                            "update_field: removing lexical field '{name}' failed, and so did \
+                             removing the vector field created for it: {undo}"
+                        );
+                    }
+                    self.clear_embedding_cache();
+                    return Err(e);
+                }
+            } else {
+                let lexical_opt = option
+                    .to_lexical()
+                    .expect("is_vector() was false but to_lexical() returned None");
+
+                // 4. The new lexical field, empty. As in `add_field` (Issue
+                // #1499).
+                self.lexical.set_pending_wal_seq(self.applied.watermark())?;
+                self.lexical
+                    .recreate_field(name, lexical_opt, field_analyzer)?;
+
+                // 5. The vector field and its files. This fails only when the
+                // store's cached writer fails to commit pending changes, and
+                // the commit above left it none, under the schema lock.
+                self.vector.discard_field(name).await?;
+                self.clear_embedding_cache();
             }
-        } else {
-            let lexical_opt = option
-                .to_lexical()
-                .expect("is_vector() was false but to_lexical() returned None");
-
-            // 3. The new lexical field, empty. As in `add_field` (Issue
-            // #1499).
-            self.lexical.set_pending_wal_seq(self.applied.watermark())?;
-            self.lexical
-                .recreate_field(name, lexical_opt, field_analyzer)?;
-
-            // 4. The vector field and its files. This fails only when the
-            // store's cached writer fails to commit pending changes, and the
-            // commit above left it none, under the schema lock.
-            self.vector.discard_field(name).await?;
-            self.clear_embedding_cache();
+            Ok(())
+        }
+        .await;
+        // Neither step discards the old side's data when it fails: creating
+        // the new side does not touch it, and a removal that fails leaves it.
+        if let Err(e) = moved {
+            self.restore_pending_entry_after_failure(name, previous);
+            return Err(e);
         }
 
-        // 5. The schema.
+        // 6. The schema.
         {
             let mut schema = self.schema.write();
             if option.is_vector() {
@@ -8553,6 +8734,37 @@ mod tests {
         let saved = saved.lock().clone().unwrap();
         assert!(saved.pending_reindex.is_empty(), "{saved:?}");
         assert!(saved.pending_reindex_below.is_empty(), "{saved:?}");
+    }
+
+    /// Issue #1875: a field recorded before a change discards its data
+    /// stays recorded through a release, as a commit running meanwhile
+    /// makes, while the only document below its id was put and not yet
+    /// committed. The release reads the committed documents only, so the
+    /// record commits first: otherwise it would count that document as
+    /// gone, and a crash after the change discarded the document's data
+    /// would leave a saved schema without the field.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_field_recorded_before_a_change_stays_while_an_uncommitted_document_is_below_it() {
+        let text = crate::lexical::core::field::TextOption::default().stored(false);
+        let schema = Schema::builder()
+            .add_field("v", schema::FieldOption::Text(text))
+            .build();
+        let engine = Engine::new(unlocked_memory_storage(), schema)
+            .await
+            .unwrap();
+        let doc = || Document::builder().add_text("v", "alpha").build();
+        engine.put_document("d1", doc()).await.unwrap();
+        engine.commit().await.unwrap();
+        engine.delete_documents("d1").await.unwrap();
+        engine.commit().await.unwrap();
+        engine.put_document("d2", doc()).await.unwrap();
+
+        let _schema_change = engine.schema_change_lock.write().await;
+        assert_eq!(engine.record_loss_ahead("v").await.unwrap(), None);
+        let released = engine.release_pending_reindex();
+
+        assert!(released.is_empty(), "{released:?}");
+        assert!(engine.schema().pending_reindex.contains("v"));
     }
 
     /// Issue #1079: `dry_run: true` reports the classification without

@@ -587,6 +587,16 @@ record has nothing to check, and the next manifest write adds the record; a
 build older than the record drops it when it rewrites the manifest. See
 [Editing an existing lexical field](../laurus-cli/schema_format.md#editing-an-existing-lexical-field).
 
+An `update_field` that may discard a field's data first commits, then saves
+the schema with the field in `pending_reindex`, still under its old option,
+and only then discards the data
+([#1875](https://github.com/mosuka/laurus/issues/1875)). A crash after that
+save, or a failed save of the changed schema, leaves a `schema.toml` that
+reports the field: the index opens under it, or, when it refuses the field's
+old lexical option, under it with the new option, and the field is in
+`pending_reindex` either way. When that first save fails, the change fails
+with nothing discarded.
+
 Opening refuses a vector field whose `segments.json` is missing or empty
 while segment files are present, or cannot be read, rather than starting the
 field empty and deleting those files

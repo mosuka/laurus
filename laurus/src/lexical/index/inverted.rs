@@ -1738,19 +1738,25 @@ impl LexicalIndex for InvertedIndex {
         option: &FieldOption,
         pending_deleted: &dyn Fn(u64) -> bool,
     ) -> Result<bool> {
-        self.check_closed()?;
-        let keeps = self
-            .fields
-            .read()
-            .get(name)
-            .is_some_and(|old| old.keeps_index_data_under(option));
-        if !option.indexed() || keeps {
+        if !self.rebuild_may_discard(name, option)? {
             return Ok(false);
         }
         use self::segment::merge_engine::{MergeConfig, MergeEngine};
         let segments = self.load_segments()?;
         MergeEngine::new(MergeConfig::default(), self.storage.clone())
             .any_document_without_stored_value(&segments, name, pending_deleted)
+    }
+
+    /// Whether [`Self::rebuild_field`] to `option` can discard a document's
+    /// data for want of a stored value, from the options alone (Issue
+    /// #1875): `option` against the field's option in the index's fields,
+    /// the one [`Self::rebuild_field`] keeps a document's data by.
+    fn rebuild_may_discard(&self, name: &str, option: &FieldOption) -> Result<bool> {
+        self.check_closed()?;
+        Ok(FieldOption::rebuild_may_discard(
+            self.fields.read().get(name),
+            option,
+        ))
     }
 }
 

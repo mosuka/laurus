@@ -266,6 +266,8 @@ Invalid argument: lexical field 'v': its segments were written with Integer(Inte
 
 インデックスを開くには、フィールドを、メッセージが書いたときの option として示す値に戻してください。そのうえで、開いたインデックスに対して、[`laurus update field`](commands.md#update-field) に `--reindex` を付けて変えてください。セグメントが書き直されます。
 
+`laurus update field` がセグメントを書き直した後に、クラッシュや `schema.toml` の保存の失敗で中断したときは、メッセージが示す option は、コマンドがフィールドを変えようとしていた option です。フィールドをその値にし、`pending_reindex` にフィールドの記録があれば残してください。コマンドは、ドキュメントのデータを捨てる前に、その記録を入れた `schema.toml` を保存します。記録は、変更がデータを捨てたかもしれないことを示すものです（Issue #1875）。
+
 何も書き直さない変更は、そのまま開けます。`stored`、`doc_values` や `term_vectors` を無効にする変更など、`laurus update field` が `MetadataOnly` に分類する変更です。この変更は、その後に書く文書に効きます。インデックスがその option で書き込むと、記録もその option になります。
 
 例外があります。

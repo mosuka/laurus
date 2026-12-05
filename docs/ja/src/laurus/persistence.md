@@ -590,6 +590,15 @@ build は、manifest を書き直すときに記録を落とします。詳し�
 [既存の lexical フィールドを編集する](../laurus-cli/schema_format.md#既存の-lexical-フィールドを編集する)
 を参照してください。
 
+フィールドのデータを捨てうる `update_field` は、まず commit し、次にフィールドを
+`pending_reindex` に入れたスキーマを、option は古いまま保存し、その後でデータを
+捨てます（[#1875](https://github.com/mosuka/laurus/issues/1875)）。この保存の後で
+クラッシュするか、変更後のスキーマの保存に失敗しても、残る `schema.toml` は
+フィールドを記録しています。インデックスはそのスキーマで開くか、古い lexical の
+option を拒むときは、そのスキーマのフィールドを新しい option にすれば開き、どちらでも
+フィールドは `pending_reindex` にあります。最初の保存に失敗したときは、何も捨てずに
+変更が失敗します。
+
 `segments.json` が無いか空なのにセグメントファイルがあるベクトルフィールドと、
 `segments.json` を読めないベクトルフィールドは、空として始めてそのファイルを消す
 のではなく、オープンを拒否します

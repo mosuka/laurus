@@ -10,8 +10,8 @@
 //! vector store with its files: a vector search still found the old
 //! documents, and adding a vector field of the same name failed.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use tempfile::TempDir;
 
@@ -427,23 +427,27 @@ async fn a_put_not_committed_before_the_change_is_kept_across_a_reopen() {
     }
 }
 
-/// A schema hook that fails after the change leaves the old schema saved,
-/// whose field has lost its data (Issue #1875). Reopened under it, the
-/// field holds nothing: the change committed before it discarded the data,
-/// so recovery does not replay a put made before the change into the field
-/// emptied under the old schema, which would bring back that document only.
+/// A schema hook that fails to save the changed schema leaves saved the
+/// schema with the old option that the change saved before it discarded the
+/// data, with the field in `pending_reindex` (Issue #1875). Reopened under
+/// it, the field holds nothing and is reported: the change committed before
+/// it discarded the data, so recovery does not replay a put made before the
+/// change into the field emptied under the old schema, which would bring
+/// back that document only.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_schema_hook_leaves_no_put_to_replay_into_the_emptied_field() {
     for (from, to) in [(integer(), flat()), (flat(), integer())] {
         let what = format!("{from:?} -> {to:?}");
         let dir = TempDir::new().unwrap();
-        let failing = Arc::new(AtomicBool::new(false));
+        let saved = Arc::new(Mutex::new(None::<Schema>));
         let hook = {
-            let failing = Arc::clone(&failing);
-            move |_: &Schema| {
-                if failing.load(Ordering::SeqCst) {
+            let saved = Arc::clone(&saved);
+            let to = format!("{to:?}");
+            move |schema: &Schema| {
+                if format!("{:?}", schema.fields["v"]) == to {
                     return Err(LaurusError::storage("injected failure: save the schema"));
                 }
+                *saved.lock().unwrap() = Some(schema.clone());
                 Ok(())
             }
         };
@@ -455,14 +459,16 @@ async fn a_failed_schema_hook_leaves_no_put_to_replay_into_the_emptied_field() {
         put(&engine, &from, 1..=4).await;
         engine.commit().await.unwrap();
         put(&engine, &from, [5]).await;
-        failing.store(true, Ordering::SeqCst);
         assert!(
             engine.update_field("v", to.clone(), REINDEX).await.is_err(),
             "{what}: the hook's failure was not returned"
         );
         drop(engine);
 
-        let engine = open(&dir, schema(from.clone())).await;
+        let saved = saved.lock().unwrap().clone().unwrap();
+        assert!(saved.pending_reindex.contains("v"), "{what}: {saved:?}");
+        let engine = open(&dir, saved).await;
+        assert!(engine.schema().pending_reindex.contains("v"), "{what}");
         assert_eq!(
             dsl(&engine, "body:common").await,
             Ok(named(1..=5)),
@@ -580,15 +586,28 @@ impl Storage for FailingStorage {
 
 /// When discarding the lexical data fails, the change fails and leaves the
 /// field as it was: lexical, with its documents, and not in the vector
-/// store. Tried again, it succeeds.
+/// store. The field, recorded in `pending_reindex` before anything was
+/// discarded, is out of it again, and so in the schema saved last (Issue
+/// #1875). Tried again, the change succeeds.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_discard_of_the_lexical_data_leaves_the_field_as_it_was() {
     let storage = FailingStorage::new();
-    let engine = Engine::new(storage.clone() as Arc<dyn Storage>, schema(integer()))
+    let saved = Arc::new(Mutex::new(Vec::<Schema>::new()));
+    let hook = {
+        let saved = Arc::clone(&saved);
+        move |schema: &Schema| {
+            saved.lock().unwrap().push(schema.clone());
+            Ok(())
+        }
+    };
+    let engine = Engine::builder(storage.clone() as Arc<dyn Storage>, schema(integer()))
+        .persist_schema_with(Arc::new(hook))
+        .build()
         .await
         .unwrap();
     put(&engine, &integer(), 1..=4).await;
     engine.commit().await.unwrap();
+    saved.lock().unwrap().clear();
 
     storage.armed.store(true, Ordering::SeqCst);
     let failed = engine.update_field("v", flat(), REINDEX).await;
@@ -603,6 +622,10 @@ async fn a_failed_discard_of_the_lexical_data_leaves_the_field_as_it_was() {
         schema.fields["v"]
     );
     assert!(!schema.pending_reindex.contains("v"));
+    let saves = saved.lock().unwrap().clone();
+    assert_eq!(saves.len(), 2, "{saves:#?}");
+    assert!(saves[0].pending_reindex.contains("v"), "{:?}", saves[0]);
+    assert!(!saves[1].pending_reindex.contains("v"), "{:?}", saves[1]);
     assert_eq!(range(&engine).await, Ok(named(1..=4)));
     let in_v = nearest_in_v(&engine).await;
     assert!(unknown_vector_field(&in_v), "{in_v:?}");

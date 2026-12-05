@@ -1311,6 +1311,24 @@ impl LexicalStore {
         }
     }
 
+    /// Whether [`Self::rebuild_field`] to `option` can discard a document's
+    /// data of the field for want of a stored value, decided from the
+    /// options alone, without reading a document (Issue #1875; see
+    /// [`LexicalIndex::rebuild_may_discard`]). `Engine::update_field`
+    /// records the field as one that may lose its data before such a
+    /// rebuild.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the index is closed or cannot rebuild fields.
+    pub(crate) fn rebuild_may_discard(
+        &self,
+        name: &str,
+        option: &crate::lexical::core::field::FieldOption,
+    ) -> Result<bool> {
+        self.index.rebuild_may_discard(name, option)
+    }
+
     /// Apply a `MetadataOnly` change of the field `name` to the open store,
     /// without touching its data (Issue #1494): `stored`, or `indexed`,
     /// `doc_values` or `term_vectors` going from `true` to `false`.

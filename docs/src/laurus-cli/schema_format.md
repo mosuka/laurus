@@ -268,6 +268,8 @@ Invalid argument: lexical field 'v': its segments were written with Integer(Inte
 
 To open the index, set the field back to the option the message says it was written with. Then change it on the open index with [`laurus update field`](commands.md#update-field) and `--reindex`, which rewrites the segments.
 
+When `laurus update field` was interrupted after it rewrote the segments, by a crash or a failed save of `schema.toml`, the option the message names is the one the command was changing the field to. Set the field to it, and keep the field's entry under `pending_reindex` if there is one: the command saves `schema.toml` with that entry before it discards any document's data, and the entry is how the index reports that the change may have discarded some (Issue #1875).
+
 A change that rewrites nothing still opens: `stored`, `doc_values` or `term_vectors` turned off, and every other change `laurus update field` classifies as `MetadataOnly`. It applies to the documents written afterwards, and the index records it once it writes under it.
 
 Exceptions:
