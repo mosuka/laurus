@@ -532,10 +532,14 @@ parsed element-wise under the same rule; on an *undeclared* field,
 however, that array infers a multi-valued `Text` (Issue #1175), not a
 `Boolean` — use JSON booleans for arrays you want inferred as booleans.
 Turning `multi_valued` on for an existing Boolean field is a
-metadata-only change; turning it off requires a reindex when the field is
-`stored`, and is **Destructive** when the field is `stored: false` — a
-rebuild re-derives a lexical field of any type from its stored values
-only ([#1685](https://github.com/mosuka/laurus/issues/1685)).
+metadata-only change; turning it off rebuilds the field, and is
+**Destructive** when the rebuild discards the data of a document without a
+stored value of it, as it does for every document holding the field when
+the field is `stored: false` — a rebuild re-derives a lexical field of
+any type from its stored values only
+([#1685](https://github.com/mosuka/laurus/issues/1685),
+[#1889](https://github.com/mosuka/laurus/issues/1889); see
+[Changing a field](#changing-a-field)).
 
 Text fields accept `multi_valued = true` as well (Issue #1175), together
 with a second option, `position_increment_gap` (default `100`, matching
@@ -578,13 +582,15 @@ multi-valued `DateTime` when every element parses as RFC 3339 and a
 multi-valued `Text` otherwise (e.g. `["rust", "search"]`); a *single*
 string still infers `Text`, never a datetime. Turning `multi_valued` on
 for an existing Text field is a metadata-only change; turning it off
-requires a reindex when the field is `stored` and is **Destructive** when
-it is `stored: false` — like every lexical type, a rebuild has only the
-stored values to rebuild from. Changing `position_increment_gap` requires a reindex when the field
-stores positions (`term_vectors: true`) — `Reindex` when `stored`,
-`Destructive` otherwise — because the existing postings were numbered
-under the old gap; when `term_vectors` is `false` the gap is unobservable
-and the change is metadata-only.
+rebuilds the field, and is **Destructive** when the rebuild discards the
+data of a document without a stored value of it, as it does for every
+document holding the field when it is `stored: false` — like every
+lexical type, a rebuild has only the stored values to rebuild from.
+Changing `position_increment_gap` rebuilds the field when it stores
+positions (`term_vectors: true`), and is `Destructive` on the same terms,
+because the existing postings were numbered under the old gap; when
+`term_vectors` is `false` the gap is unobservable and the change is
+metadata-only.
 
 Bytes fields accept `multi_valued = true` as well (Issue #1176), but the
 mechanism differs from every other multi-valued type, Boolean included:
@@ -603,10 +609,11 @@ declared, a single `Bytes` value or a base64 `Text` string is auto-wrapped
 into a one-element array (a `Text` element is decoded as base64, the same
 rule the scalar field uses), and an empty numeric array (`[]`) is accepted
 as an empty byte-value list. Turning `multi_valued` on for an existing
-Bytes field is a metadata-only change; turning it off requires a reindex
-when the field is `stored`, and is **Destructive** when the field is
-`stored: false` — like every lexical type, a rebuild has only the stored
-values to rebuild from.
+Bytes field is a metadata-only change; turning it off requires a reindex,
+which rebuilds the stored values. A Bytes field holds nothing but its
+stored values, so a document without one has nothing to lose, and the
+change is a `Reindex` whether the field is stored or not
+([#1889](https://github.com/mosuka/laurus/issues/1889)).
 
 Faceting expands every multi-valued type element by element (Issue #1187):
 each integer, float, boolean, datetime or text element becomes its own facet
@@ -851,17 +858,22 @@ The requested change is classified into one of three kinds, reported as
   `position_increment_gap`, `indexed: false → true`, `indexed: true → false`
   on an `Integer`, `Float`, `DateTime` or `Geo` field, a stored field's type,
   such as `Text` to `Integer`, an HNSW field's `m`/`ef_construction`, or a
-  vector field's index kind among `Hnsw`, `Flat` and `Ivf`).
+  vector field's index kind among `Hnsw`, `Flat` and `Ivf`), or keeps the
+  data a document without a stored value already has (e.g. turning
+  `doc_values` on for a `stored: false` field).
 - **`Destructive`** — cannot be rebuilt from existing data; applying it
   discards the field's data (e.g. a vector field's `dimension`/`embedder`/
-  `distance` or its index kind to or from `MultiVector`, a type change on a
-  `stored: false` field, or turning `multi_valued` off on a `stored: false`
-  field of any lexical type). A lexical field is rebuilt from its stored values only, so every
-  change that needs a rebuild of a `stored: false` lexical field is
-  `Destructive` ([#1685](https://github.com/mosuka/laurus/issues/1685)),
-  except turning `indexed` off, which needs no value. A change that indexes
-  the field as before, such as turning `doc_values` on, keeps the field's
-  terms and points all the same (see below).
+  `distance` or its index kind to or from `MultiVector`, or, on a
+  `stored: false` field holding data, a type change or turning
+  `multi_valued` off when the new option indexes the field).
+  A lexical field is rebuilt from its stored values only, so a rebuild of
+  a `stored: false` lexical field discards the data of the documents
+  holding it ([#1685](https://github.com/mosuka/laurus/issues/1685)),
+  unless the change indexes the field as before, such as turning
+  `doc_values` on. A lexical rebuild is `Destructive` when it discards the
+  data of a live document, and a `Reindex` otherwise, whether the field is
+  stored or not, with one exception for turning `indexed` on
+  ([#1889](https://github.com/mosuka/laurus/issues/1889); see below).
 
 A change between a lexical and a vector type, such as `Text` to `Flat`, is
 `Destructive` too, and the field starts empty as its new type
@@ -927,26 +939,46 @@ search. A lexical field's new option (e.g. `stored`, or `indexed` or
 change; the documents written before it keep the option they were
 written with.
 
-Turning `stored` on therefore stores no value of the documents written
-before it, and a later rebuild of the field has none to re-derive them
-from ([#1872](https://github.com/mosuka/laurus/issues/1872)):
+A document therefore has no stored value of a field that is
+`stored: false`, nor of one whose `stored` was turned on after it was
+written, and a rebuild of the field has none to re-derive it from
+([#1872](https://github.com/mosuka/laurus/issues/1872)):
 
 - **Kept:** when the new option indexes the field as the old one did,
-  those documents keep their terms, points and norms, and the change stays
-  a `Reindex`. That is a change of `doc_values` or `highlight_offsets`, or
-  turning `indexed` or `multi_valued` on, or `term_vectors` off.
-- **Discarded:** any other rebuild discards their data of the field: a
+  such a document keeps its terms, points and norms. That is a change of
+  `doc_values` or `highlight_offsets`, or turning `indexed` or
+  `multi_valued` on, or `term_vectors` off. Doc values and stored tokens
+  for highlighting are built from stored values only, so such a document
+  had none to keep.
+- **Discarded:** any other rebuild discards its data of the field: a
   change of `analyzer` or of type, `term_vectors` turned on, a
   `position_increment_gap` change while positions are stored, or
-  `multi_valued` turned off. `update_field` then reports the change as
-  `Destructive` and records the field in `pending_reindex`.
+  `multi_valued` turned off.
+
+`update_field` classifies a lexical rebuild by what it does
+([#1889](https://github.com/mosuka/laurus/issues/1889)): `Destructive`,
+with the field recorded in `pending_reindex`, when it discards the data of
+a live document, and a `Reindex` otherwise. So a change of a `stored: false`
+field is a `Reindex` when it keeps every document's data, or when no
+document holds the field. A change to an option that does not index the
+field, such as a type change to `Bytes`, drops every document's terms and
+points, as turning `indexed` off does, and is a `Reindex` too: a document
+put under the new option would hold none either. One change is `Destructive` without discarding
+anything: turning `indexed` on for a `stored: false` field. A document
+written while the field was neither indexed nor stored kept nothing of its
+value, and nothing in the index tells it from a document without the
+field, so the change is recorded until every document written before it is
+deleted or put again. On a field whose `stored` was turned on later,
+turning `indexed` on is a `Reindex`, and the documents written while the
+field was neither indexed nor stored stay unfound all the same.
 
 A dry run reports the same. To find out, it reads the index's stored
-documents, for a change of the second kind. To keep those documents, put
-them again with their values before the change.
+documents, and the documents written since the last commit, for a change
+of the second kind; it stops at the first document it would discard. To
+keep those documents, put them again with their values before the change.
 
 Turning `indexed` off on an `Integer`, `Float`, `DateTime` or `Geo` field
-is a `Reindex` instead, whether the field is stored or not
+rebuilds it, and is a `Reindex` whether the field is stored or not
 ([#1868](https://github.com/mosuka/laurus/issues/1868)). A range or geo
 query on these fields scans the stored documents of a segment that has no
 BKD tree for the field. Applied to the documents written afterwards only,

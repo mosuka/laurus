@@ -248,11 +248,12 @@ pub trait LexicalIndex: Send + Sync + std::fmt::Debug {
     /// - otherwise its data of the field is discarded, and counted in the
     ///   number returned.
     ///
-    /// A change whose rebuild discards data is `Destructive`:
-    /// `laurus::engine::schema::classify_change` says so for a field that is
-    /// not stored (Issue #1685), and `Engine::update_field` also for a
-    /// count above zero. The engine records such a field in the schema's
-    /// `pending_reindex`.
+    /// `Engine::update_field` classifies the change from the count: a
+    /// rebuild that discards data is `Destructive`, and one that discards
+    /// none is a `Reindex`, whether the field is stored or not (Issues #1872
+    /// and #1889), except that turning `indexed` on for a field that is not
+    /// stored stays `Destructive`. The engine records a `Destructive` field
+    /// in the schema's `pending_reindex`.
     ///
     /// Each document's stored value of the field is converted to `option`
     /// before the field is rebuilt from it (Issue #1683), as a put to a
@@ -311,10 +312,12 @@ pub trait LexicalIndex: Send + Sync + std::fmt::Debug {
     /// (Issue #1872): what a dry run of the change reports.
     ///
     /// `pending_deleted` says which documents are deleted or replaced since
-    /// the last commit, which the published segments do not show yet. A
-    /// document written since then needs no check: it was written under the
-    /// field's current option, so it has a stored value whenever a rebuild
-    /// that indexes the field would need one.
+    /// the last commit, which the published segments do not show yet. The
+    /// documents written since then are not read here: a writer answers for
+    /// them
+    /// ([`LexicalIndexWriter::rebuild_would_discard_uncommitted`]),
+    /// as a field that is not stored gives them no stored value either
+    /// (Issue #1889).
     ///
     /// # Errors
     ///

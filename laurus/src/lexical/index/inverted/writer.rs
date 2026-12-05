@@ -2813,6 +2813,50 @@ impl InvertedIndexWriter {
         self.pending_deletions.contains(&doc_id)
     }
 
+    /// Whether a field rebuild to `option` would discard the data of `name`
+    /// of a document this writer holds since its last commit, for want of a
+    /// stored value (Issue #1889; see
+    /// [`LexicalIndexWriter::rebuild_would_discard_uncommitted`]).
+    ///
+    /// Nothing is read when `option` does not index the field, or indexes it
+    /// as the writer's option of it does, as in
+    /// [`InvertedIndex::rebuild_would_discard`](crate::lexical::index::LexicalIndex::rebuild_would_discard).
+    /// Otherwise the buffered documents are checked first (a delete removes
+    /// a buffered document, so each is live), then each segment flushed and
+    /// not yet published, skipping the documents deleted since the last
+    /// commit, with the rebuild's own test.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading a flushed segment fails.
+    pub(crate) fn rebuild_would_discard_uncommitted(
+        &self,
+        name: &str,
+        option: &FieldOption,
+    ) -> Result<bool> {
+        let keeps = self
+            .config
+            .fields
+            .get(name)
+            .is_some_and(|old| old.keeps_index_data_under(option));
+        if !option.indexed() || keeps {
+            return Ok(false);
+        }
+        if self.buffered_docs.iter().any(|(_, doc)| {
+            doc.field_lengths.contains_key(name) && !doc.stored_fields.contains_key(name)
+        }) {
+            return Ok(true);
+        }
+        // A deleted document is skipped by its id, which names one copy:
+        // `Engine` gives every put a new internal id, so a flushed segment
+        // never holds a second copy of an id another one holds.
+        use crate::lexical::index::inverted::segment::merge_engine::{MergeConfig, MergeEngine};
+        MergeEngine::new(MergeConfig::default(), self.storage.clone())
+            .any_document_without_stored_value(&self.pending_publish, name, &|doc_id| {
+                self.is_updated_deleted(doc_id)
+            })
+    }
+
     /// Find all segments holding the global doc_id.
     /// Returns a list of (segment_id, min_doc_id, max_doc_id).
     ///
@@ -3238,6 +3282,10 @@ impl LexicalIndexWriter for InvertedIndexWriter {
 
     fn is_updated_deleted(&self, doc_id: u64) -> bool {
         InvertedIndexWriter::is_updated_deleted(self, doc_id)
+    }
+
+    fn rebuild_would_discard_uncommitted(&self, name: &str, option: &FieldOption) -> Result<bool> {
+        InvertedIndexWriter::rebuild_would_discard_uncommitted(self, name, option)
     }
 
     fn next_doc_id(&self) -> u64 {
@@ -4892,6 +4940,64 @@ mod tests {
                 wrong.push(format!("{name}: {:?}", result.map(|(_, p)| p)));
             }
         }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Issue #1889: a field rebuild that cannot keep the data of a document
+    /// without a stored value would discard that of a document the writer
+    /// holds since its last commit, in a segment it flushed and has not
+    /// published as well as in its buffer. A deleted document does not
+    /// count, and a change that keeps the data finds none.
+    #[test]
+    fn rebuild_would_discard_uncommitted_reads_the_unpublished_segments_and_the_buffer() {
+        use crate::lexical::core::field::TextOption;
+
+        let unstored = FieldOption::Text(TextOption::default().stored(false));
+        let mut fields = HashMap::new();
+        fields.insert("v".to_string(), unstored);
+        let config = InvertedIndexWriterConfig {
+            max_buffered_docs: 2,
+            fields,
+            ..Default::default()
+        };
+        let mut writer = InvertedIndexWriter::new(memory_storage(), config).unwrap();
+        let doc = || {
+            Document::builder()
+                .add_text("v", "alpha beta")
+                .add_text("body", "common")
+                .build()
+        };
+        let discards = FieldOption::Text(TextOption::default().stored(false).analyzer("simple"));
+        let keeps = FieldOption::Text(TextOption::default().stored(false).doc_values(false));
+
+        writer.upsert_document(1, doc()).unwrap();
+        writer.upsert_document(2, doc()).unwrap();
+        writer.flush_if_full().unwrap();
+        assert_eq!(
+            (writer.pending_publish.len(), writer.buffered_docs.len()),
+            (1, 0),
+            "the two documents are in a flushed, unpublished segment"
+        );
+        let mut wrong = Vec::new();
+        let mut check = |label: &str, writer: &InvertedIndexWriter, option, expected| {
+            let found = writer
+                .rebuild_would_discard_uncommitted("v", option)
+                .unwrap();
+            if found != expected {
+                wrong.push(format!("{label}: {found}"));
+            }
+        };
+        check("unpublished segment", &writer, &discards, true);
+        check("unpublished segment, kept", &writer, &keeps, false);
+
+        writer.delete_document(1).unwrap();
+        writer.delete_document(2).unwrap();
+        check("unpublished segment, deleted", &writer, &discards, false);
+
+        writer.upsert_document(3, doc()).unwrap();
+        assert_eq!(writer.buffered_docs.len(), 1, "the document is buffered");
+        check("buffer", &writer, &discards, true);
+        check("buffer, kept", &writer, &keeps, false);
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }

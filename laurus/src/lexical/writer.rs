@@ -246,6 +246,36 @@ pub trait LexicalIndexWriter: Send + Sync + std::fmt::Debug {
         false
     }
 
+    /// Whether a field rebuild to `option` would discard, for want of a
+    /// stored value, the data of `name` of a document this writer holds
+    /// since its last commit (Issue #1889): one it buffers, or one in a
+    /// segment it flushed and has not published.
+    ///
+    /// [`LexicalIndex::rebuild_would_discard`](crate::lexical::index::LexicalIndex::rebuild_would_discard)
+    /// answers for the published segments; a rebuild commits the writer
+    /// first, so a dry run asks both. The test is the rebuild's: a live
+    /// document with the field's data (a length) and no stored value of it,
+    /// when `option` indexes the field and not as the writer's option of it
+    /// does.
+    ///
+    /// # Errors
+    ///
+    /// The default implementation always errors, as
+    /// [`LexicalIndex::rebuild_would_discard`](crate::lexical::index::LexicalIndex::rebuild_would_discard)'s
+    /// does, so that a dry run on a writer that cannot tell does not report
+    /// a lossless rebuild. Implementations also error if reading a flushed
+    /// segment fails.
+    fn rebuild_would_discard_uncommitted(
+        &self,
+        _name: &str,
+        _option: &crate::lexical::core::field::FieldOption,
+    ) -> Result<bool> {
+        Err(crate::error::LaurusError::InvalidOperation(
+            "This writer cannot tell whether a field rebuild would discard its documents' data"
+                .to_string(),
+        ))
+    }
+
     /// Invalidate any cached view of the committed segments (Issue #864).
     ///
     /// Called by the store after an operation that rewrites segments behind a

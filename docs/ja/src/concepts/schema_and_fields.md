@@ -483,9 +483,9 @@ BKD tree（`Geo` は 2 次元、`Geo3d` は 3 次元）に登録されます。�
 フィールドに対して `Bool` に変換され、`["true", "false"]` のような文字列*配列*も*宣言済み*の多値 `Boolean`
 フィールドに送れば同じ規則で要素ごとにパースされます。しかし*未宣言*のフィールドでは、この配列は `Boolean`
 ではなく多値 `Text` と推論されます（Issue #1175）—— ブールとして推論させたい配列には JSON のブール値を使ってください。
-既存の `Boolean` フィールドで `multi_valued` を有効にする変更は metadata-only です。無効にする変更は、
-フィールドが `stored` なら再インデックス（`Reindex`）が必要で、`stored: false` なら **`Destructive`**
-になります —— どの型の lexical フィールドも、再構築は保存された値だけから作り直すためです（[#1685](https://github.com/mosuka/laurus/issues/1685)）。
+既存の `Boolean` フィールドで `multi_valued` を有効にする変更は metadata-only です。無効にする変更はフィールドを作り直し、
+保存値の無い文書のデータを捨てるときは **`Destructive`** になります。`stored: false` のフィールドでは、そのフィールドを持つすべての文書がこれに当たります。
+どの型の lexical フィールドも、再構築は保存された値だけから作り直すためです（[#1685](https://github.com/mosuka/laurus/issues/1685)、[#1889](https://github.com/mosuka/laurus/issues/1889)。[フィールドの変更](#フィールドの変更)を参照）。
 
 `Text` フィールドも同様に `multi_valued = true` を指定できます（Issue #1175）。あわせて
 `position_increment_gap` オプション（デフォルト `100`。Lucene / Elasticsearch と同じ値）が追加されています。
@@ -505,10 +505,10 @@ BKD tree（`Geo` は 2 次元、`Geo3d` は 3 次元）に登録されます。�
 `Dynamic` ポリシーでは、全要素が文字列である JSON 配列は、全要素が RFC 3339 としてパースできれば多値 `DateTime`、
 そうでなければ多値 `Text` と推論されます（例: `["rust", "search"]`）。*単一*の文字列は従来どおり `Text` と推論され、
 日時と判定されることはありません。既存の `Text` フィールドで `multi_valued` を有効にする変更は metadata-only です。
-無効にする変更は、フィールドが `stored` なら再インデックス（`Reindex`）が必要で、`stored: false` なら
-**`Destructive`** になります —— どの型の lexical フィールドとも同じく、再構築の元になるのは保存された値だけだからです。
-`position_increment_gap` の変更は、フィールドが位置を保存している（`term_vectors: true`）場合に再インデックスが
-必要です（`stored` なら `Reindex`、そうでなければ `Destructive`）。既存の posting は古い gap で付番されているためです。
+無効にする変更はフィールドを作り直し、保存値の無い文書のデータを捨てるときは **`Destructive`** になります。
+`stored: false` のフィールドでは、そのフィールドを持つすべての文書がこれに当たります。どの型の lexical フィールドとも同じく、再構築の元になるのは保存された値だけだからです。
+`position_increment_gap` の変更は、フィールドが位置を保存している（`term_vectors: true`）場合にフィールドを作り直し、
+同じ条件で `Destructive` になります。既存の posting は古い gap で付番されているためです。
 `term_vectors` が `false` なら gap は観測できないため、変更は metadata-only です。
 
 `Bytes` フィールドも同様に `multi_valued = true` を指定できます（Issue #1176）。ただし
@@ -525,9 +525,8 @@ BKD tree（`Geo` は 2 次元、`Geo3d` は 3 次元）に登録されます。�
 base64 の `Text` 文字列は要素 1 個の配列に自動ラップされ（`Text` 要素はスカラーと同じ規則で
 base64 デコードされます）、空の数値配列（`[]`）は空のバイト値リストとして受理されます。
 既存の `Bytes` フィールドで `multi_valued` を有効にする変更は metadata-only です。無効にする
-変更は、フィールドが `stored` なら再インデックス（`Reindex`）が必要で、`stored: false` なら
-**`Destructive`** になります —— どの型の lexical フィールドとも同じく、再構築の元になるのは
-保存された値だけだからです。
+変更は再インデックスが必要で、保存された値を作り直します。`Bytes` フィールドは保存された値しか持たないので、
+保存値の無い文書には失うものがありません。そのため、変更はフィールドが `stored` かどうかに関わらず `Reindex` です（[#1889](https://github.com/mosuka/laurus/issues/1889)）。
 
 ファセット集計はすべての多値型を要素ごとに展開します（Issue #1187）: 整数・浮動小数点・ブール・
 日時・テキストの各要素がそれぞれ独立したファセット値になり（`/` を含むテキスト要素は階層パスになります）、
@@ -709,8 +708,8 @@ let outcome = engine.update_field(
 変更内容は次の3種類に分類され、`outcome.classification` で確認できます。
 
 - **`MetadataOnly`**（メタデータのみ）: 既存データへの影響がなく、常に適用されます（例: HNSW の `default_ef_search`）。
-- **`Reindex`**（再構築が必要）: 保存済みの元データから再構築が可能です（例: text フィールドの `analyzer` 変更、`term_vectors` が有効な text フィールドの `position_increment_gap` 変更、`indexed: false → true`、`Integer`・`Float`・`DateTime`・`Geo` フィールドの `indexed: true → false`、保存するフィールドの型の変更（`Text` から `Integer` など）、HNSW の `m`/`ef_construction` 変更、ベクトルフィールドの `Hnsw`・`Flat`・`Ivf` の間でのインデックスの種類の変更）。
-- **`Destructive`**（破壊的変更）: 元データから再構築できず、既存データを破棄します（例: ベクトルフィールドの `dimension`/`embedder`/`distance` の変更や、インデックスの種類の `MultiVector` との間の変更、`stored: false` フィールドの型変更、`stored: false` なフィールドの `multi_valued` を無効にする変更（lexical のどの型でも））。lexical フィールドは保存された値だけから作り直すので、`stored: false` の lexical フィールドの作り直しが要る変更は、すべて `Destructive` です（[#1685](https://github.com/mosuka/laurus/issues/1685)）。ただし、`indexed` を無効にする変更は値を使わないので除きます。`doc_values` を有効にする変更のように、フィールドを前と同じに索引する変更では、それでもフィールドのタームとポイントは残ります（後述）。
+- **`Reindex`**（再構築が必要）: 保存済みの元データから再構築が可能です（例: text フィールドの `analyzer` 変更、`term_vectors` が有効な text フィールドの `position_increment_gap` 変更、`indexed: false → true`、`Integer`・`Float`・`DateTime`・`Geo` フィールドの `indexed: true → false`、保存するフィールドの型の変更（`Text` から `Integer` など）、HNSW の `m`/`ef_construction` 変更、ベクトルフィールドの `Hnsw`・`Flat`・`Ivf` の間でのインデックスの種類の変更）。保存値の無いドキュメントがすでに持つデータを残す変更もこれに当たります（例: `stored: false` のフィールドの `doc_values` を有効にする変更）。
+- **`Destructive`**（破壊的変更）: 元データから再構築できず、既存データを破棄します（例: ベクトルフィールドの `dimension`/`embedder`/`distance` の変更や、インデックスの種類の `MultiVector` との間の変更、データを持つ `stored: false` フィールドで、新しいオプションがフィールドを索引する型変更や `multi_valued` を無効にする変更）。lexical フィールドは保存された値だけから作り直すので、`stored: false` の lexical フィールドの作り直しは、そのフィールドを持つドキュメントのデータを捨てます（[#1685](https://github.com/mosuka/laurus/issues/1685)）。ただし、`doc_values` を有効にする変更のように、フィールドを前と同じに索引する変更は捨てません。lexical の作り直しは、生きているドキュメントのデータを捨てるときに `Destructive`、それ以外は `Reindex` で、フィールドが保存されているかどうかは問いません。ただし、`indexed` を有効にする変更に例外が 1 つあります（[#1889](https://github.com/mosuka/laurus/issues/1889)。後述）。
 
 `Text` から `Flat` のような、lexical の型とベクトルの型の間の変更も `Destructive` で、フィールドは新しい型として空から始まります（[#1876](https://github.com/mosuka/laurus/issues/1876)）。フィールドを削除したときと同じく、古い型のものは何も残りません。
 
@@ -732,12 +731,16 @@ lexical の `Reindex` は、各ドキュメントのそのフィールドの保�
 
 `MetadataOnly` の変更は、インデックスを開き直したり `laurus serve` を再起動したりしなくても、開いているインデックスにすぐ効きます（[#1494](https://github.com/mosuka/laurus/issues/1494)）。ベクトルフィールドの新しい `default_ef_search`・`n_probe`・`base_weight` は、次の検索から使われます。lexical フィールドの新しいオプション（例: `stored`、無効にした `indexed`・`doc_values`）は、変更の後に書いたドキュメントに効きます。変更の前に書いたドキュメントは、書いたときのオプションのままです。
 
-そのため、`stored` を有効にしても、その前に書いたドキュメントの値は保存されません。後でそのフィールドを作り直すとき、それらのドキュメントには作り直す元の値がありません（[#1872](https://github.com/mosuka/laurus/issues/1872)）。
+そのため、`stored: false` のフィールドの値は保存されません。`stored` を有効にしても、その前に書いたドキュメントの値は保存されません。後でそのフィールドを作り直すとき、それらのドキュメントには作り直す元の値がありません（[#1872](https://github.com/mosuka/laurus/issues/1872)）。
 
-- **残す:** 新しいオプションがフィールドを前と同じに索引するときは、それらのドキュメントのターム・ポイント・norms を残し、変更は `Reindex` のままです。`doc_values` や `highlight_offsets` の変更、`indexed` や `multi_valued` を有効にする変更、`term_vectors` を無効にする変更がこれに当たります。
-- **捨てる:** それ以外の作り直しは、それらのドキュメントのそのフィールドのデータを捨てます。`analyzer` や型の変更、`term_vectors` を有効にする変更、positions を保存しているときの `position_increment_gap` の変更、`multi_valued` を無効にする変更がこれに当たります。このとき `update_field` は、変更を `Destructive` と報告し、フィールドを `pending_reindex` に記録します。
+- **残す:** 新しいオプションがフィールドを前と同じに索引するときは、それらのドキュメントのターム・ポイント・norms を残します。`doc_values` や `highlight_offsets` の変更、`indexed` や `multi_valued` を有効にする変更、`term_vectors` を無効にする変更がこれに当たります。doc values とハイライトのためのトークンは、保存された値だけから作るので、それらのドキュメントはもともと持っていません。
+- **捨てる:** それ以外の作り直しは、それらのドキュメントのそのフィールドのデータを捨てます。`analyzer` や型の変更、`term_vectors` を有効にする変更、positions を保存しているときの `position_increment_gap` の変更、`multi_valued` を無効にする変更がこれに当たります。
 
-dry run も同じ分類を返します。後者の変更では、それを確かめるために、インデックスの保存されたドキュメントを読みます。それらのドキュメントを残したいときは、変更の前に値を付けて put し直してください。
+`update_field` は、lexical の作り直しを、それが何をするかで分類します（[#1889](https://github.com/mosuka/laurus/issues/1889)）。生きているドキュメントのデータを捨てるときは `Destructive` と報告し、フィールドを `pending_reindex` に記録します。それ以外は `Reindex` です。そのため、`stored: false` のフィールドの変更も、すべてのドキュメントのデータを残すときや、フィールドを持つドキュメントが 1 つも無いときは `Reindex` です。フィールドを索引しないオプションへの変更（`Bytes` への型変更など）は、`indexed` を無効にする変更と同じく、すべてのドキュメントのタームとポイントを落とします。これも `Reindex` です。新しいオプションで put したドキュメントも、タームとポイントを持たないためです。
+
+何も捨てないのに `Destructive` になる変更が 1 つあります。`stored: false` のフィールドの `indexed` を有効にする変更です。索引も保存もしない間に書いたドキュメントは、値を何も残していません。インデックスには、それをフィールドを持たないドキュメントと見分ける材料がありません。そのため、この変更は、その前に書いたドキュメントがすべて削除されるか put し直されるまで記録に残ります。`stored` を後から有効にしたフィールドでは、`indexed` を有効にする変更は `Reindex` で、索引も保存もしない間に書いたドキュメントは、やはり見つからないままです。
+
+dry run も同じ分類を返します。捨てる側の変更では、それを確かめるために、インデックスの保存されたドキュメントと、前の commit の後に書いたドキュメントを読みます。捨てるドキュメントが 1 つ見つかった時点で読むのをやめます。それらのドキュメントを残したいときは、変更の前に値を付けて put し直してください。
 
 `Integer`・`Float`・`DateTime`・`Geo` フィールドの `indexed` を無効にする変更は、保存するかどうかにかかわらず、`Reindex` です（[#1868](https://github.com/mosuka/laurus/issues/1868)）。これらのフィールドの範囲検索と geo の検索は、そのフィールドの BKD tree を持たないセグメントでは、保存されたドキュメントを走査します。変更の後に書いたドキュメントにだけ効かせると、BKD tree を持つセグメントと持たないセグメントが混ざり、フィルターを付けた検索や、マージの後の検索が、後者のドキュメントを取りこぼします。再構築は、すべてのセグメントからそのフィールドの BKD tree とタームを消します。保存するフィールドの範囲検索と geo の検索は、その後はすべてのドキュメントを走査します。保存しないフィールドは、はじめから `indexed: false` で作ったときと同じく、どの検索にも当たりません。`Geo3d` フィールドの検索は BKD tree でしか当たらないので、`indexed` を無効にする変更は `MetadataOnly` のままです。
 

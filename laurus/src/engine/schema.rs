@@ -506,7 +506,9 @@ pub enum FieldChangeKind {
     Reindex,
     /// The change cannot be applied from existing on-disk data at all.
     /// Applying it discards the field's existing data (e.g. a dimension
-    /// change, or any change to a field that is not `stored`).
+    /// change, or a rebuild of a lexical field that discards the data of a
+    /// document without a stored value of it; see
+    /// [`Engine::update_field`](crate::engine::Engine::update_field)).
     Destructive,
 }
 
@@ -519,10 +521,16 @@ pub enum FieldChangeKind {
 /// not-yet-applied one.
 ///
 /// It reads the two options only, as if every document had the stored value
-/// `old.stored` says. A document written while the field was not stored
-/// has none even after `stored` is turned on, so `update_field` reports a
-/// lexical [`FieldChangeKind::Reindex`] whose rebuild would discard such a
-/// document's data as [`FieldChangeKind::Destructive`] (Issue #1872).
+/// `old.stored` says, and calls every lexical change that rebuilds a field
+/// that is not stored [`FieldChangeKind::Destructive`], except turning
+/// `indexed` off on an Integer, Float, DateTime or Geo field (Issue #1868).
+/// For a change between
+/// two lexical options, `update_field` then classifies the rebuild by the
+/// data it discards instead (Issues #1872 and #1889; see
+/// [`Engine::update_field`](crate::engine::Engine::update_field)): a
+/// document written while the field was not stored has no stored
+/// value even after `stored` is turned on, and a rebuild of a field that is
+/// not stored can keep every document's data, or find none to keep.
 ///
 /// # Cross-type changes
 ///
@@ -646,6 +654,45 @@ pub fn classify_change(old: &FieldOption, new: &FieldOption) -> FieldChangeKind 
             }
         }
         _ => FieldChangeKind::Destructive,
+    }
+}
+
+/// Classify a rebuild of a lexical field from `old` to `new` by what it does
+/// to the documents (Issues #1872 and #1889), for a change between two
+/// lexical options that [`classify_change`] calls
+/// [`FieldChangeKind::Reindex`] or [`FieldChangeKind::Destructive`].
+///
+/// `discards` says whether the rebuild discards the data of a live
+/// document: one with the field's data and no stored value of it, whose
+/// data `new` does not index as `old` did
+/// ([`FieldOption::keeps_index_data_under`](crate::lexical::core::field::FieldOption::keeps_index_data_under)).
+/// A document without a stored value has no doc values or stored tokens to
+/// lose, since both are built from stored values only.
+///
+/// The rebuild is [`FieldChangeKind::Destructive`] when it discards such
+/// data, and also when `new` turns `indexed` on for a field `old` does not
+/// store: a document written while the field was neither indexed nor
+/// stored kept nothing of its value, and the index cannot tell it from a
+/// document without the field, so it is taken as one the change cannot be
+/// applied to. Otherwise it is [`FieldChangeKind::Reindex`], whether the
+/// field is stored or not: every document either has a stored value to
+/// rebuild from, keeps its data, or has none to lose. A `new` that does not
+/// index the field drops every document's terms and points by design, and
+/// counts none, as turning `indexed` off does (Issue #1868): a document put
+/// under `new` would hold none either.
+pub(crate) fn classify_lexical_rebuild(
+    old: &FieldOption,
+    new: &FieldOption,
+    discards: bool,
+) -> FieldChangeKind {
+    let turns_indexing_on_unstored = match (old.to_lexical(), new.to_lexical()) {
+        (Some(old), Some(new)) => !old.indexed() && new.indexed() && !old.stored(),
+        _ => false,
+    };
+    if discards || turns_indexing_on_unstored {
+        FieldChangeKind::Destructive
+    } else {
+        FieldChangeKind::Reindex
     }
 }
 
@@ -2603,10 +2650,65 @@ mod tests {
         );
     }
 
+    /// Issue #1889: `classify_lexical_rebuild` is `Destructive` when the
+    /// rebuild discards data, or turns `indexed` on for a field that is not
+    /// stored, and `Reindex` otherwise, stored or not.
+    #[test]
+    fn classify_lexical_rebuild_table() {
+        use FieldChangeKind::{Destructive, Reindex};
+
+        let integer = |indexed: bool, stored: bool| {
+            FieldOption::Integer(IntegerOption::default().indexed(indexed).stored(stored))
+        };
+        let text = |indexed: bool, stored: bool| {
+            FieldOption::Text(TextOption::default().indexed(indexed).stored(stored))
+        };
+        let bytes = |stored: bool| FieldOption::Bytes(BytesOption::default().stored(stored));
+        // (old, new, discards, expected)
+        let cases = [
+            // Nothing discarded: a Reindex, stored or not.
+            (integer(true, false), integer(true, false), false, Reindex),
+            (integer(true, true), integer(true, true), false, Reindex),
+            (text(true, false), integer(true, false), false, Reindex),
+            (bytes(false), bytes(false), false, Reindex),
+            // Data discarded: Destructive, stored or not.
+            (
+                integer(true, false),
+                integer(true, false),
+                true,
+                Destructive,
+            ),
+            (integer(true, true), integer(true, true), true, Destructive),
+            // `indexed` turned on for a field not stored: Destructive.
+            (
+                integer(false, false),
+                integer(true, false),
+                false,
+                Destructive,
+            ),
+            (text(false, false), text(true, true), false, Destructive),
+            (integer(false, false), text(true, false), false, Destructive),
+            // ... but not for a stored one, nor turned off.
+            (integer(false, true), integer(true, true), false, Reindex),
+            (integer(true, false), integer(false, false), false, Reindex),
+        ];
+        let wrong: Vec<String> = cases
+            .iter()
+            .filter(|(old, new, discards, expected)| {
+                classify_lexical_rebuild(old, new, *discards) != *expected
+            })
+            .map(|(old, new, discards, expected)| {
+                format!("{old:?} -> {new:?} discards={discards}: expected {expected:?}")
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// Issue #1685: a lexical rebuild re-derives a field from its stored
-    /// values only, so no change from a `stored: false` lexical option can
-    /// be a [`FieldChangeKind::Reindex`]: it would discard the field's data
-    /// without the schema's `pending_reindex` recording it. Every pair of a
+    /// values only, so `classify_change`, which reads the options alone,
+    /// calls no change from a `stored: false` lexical option a
+    /// [`FieldChangeKind::Reindex`]. `Engine::update_field` lowers it from
+    /// the data the rebuild discards (Issue #1889). Every pair of a
     /// `stored: false` old option and a new option is checked, across the
     /// eight lexical variants and their `indexed`, `multi_valued`,
     /// `doc_values` and, for text, `term_vectors`, `position_increment_gap`

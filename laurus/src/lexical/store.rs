@@ -1276,12 +1276,14 @@ impl LexicalStore {
     /// without rebuilding (Issue #1872): what a dry run of the change
     /// reports.
     ///
-    /// Reads the published segments, skipping the documents the cached
-    /// writer deleted or replaced since its last commit. The documents it
-    /// buffers need no check: it was created with the field's current
-    /// option, so they have a stored value whenever a rebuild that indexes
-    /// the field needs one. The writer lock is held throughout, in the
-    /// order [`Self::rebuild_field`] takes it, so no commit runs meanwhile.
+    /// Reads the documents [`Self::rebuild_field`] would rebuild: the
+    /// published segments, skipping the documents the cached writer deleted
+    /// or replaced since its last commit, and then the documents the writer
+    /// holds since that commit, which the rebuild commits first (Issue
+    /// #1889). A field that is not stored gives those none either, so they
+    /// are checked as the published ones are. The writer lock is held
+    /// throughout, in the order [`Self::rebuild_field`] takes it, so no
+    /// commit runs meanwhile.
     ///
     /// # Errors
     ///
@@ -1297,8 +1299,16 @@ impl LexicalStore {
                 .as_ref()
                 .is_some_and(|writer| writer.is_updated_deleted(doc_id))
         };
-        self.index
-            .rebuild_would_discard(name, option, &pending_deleted)
+        if self
+            .index
+            .rebuild_would_discard(name, option, &pending_deleted)?
+        {
+            return Ok(true);
+        }
+        match writer_guard.as_ref() {
+            Some(writer) => writer.rebuild_would_discard_uncommitted(name, option),
+            None => Ok(false),
+        }
     }
 
     /// Apply a `MetadataOnly` change of the field `name` to the open store,
@@ -4136,5 +4146,56 @@ mod tests {
             ),
             "(segments, bytes) the stats count"
         );
+    }
+
+    /// Issue #1889: what a dry run reads of a field that is not stored
+    /// agrees with what the rebuild discards, with the documents written
+    /// since the last commit in a flushed, unpublished segment and in the
+    /// buffer, and with them deleted.
+    #[test]
+    fn rebuild_would_discard_agrees_with_the_rebuild_on_uncommitted_documents() {
+        use crate::analysis::analyzer::simple::SimpleAnalyzer;
+        use crate::analysis::tokenizer::whitespace::WhitespaceTokenizer;
+        use crate::lexical::core::field::{FieldOption, TextOption};
+
+        let unstored = || FieldOption::Text(TextOption::default().stored(false));
+        // Another analyzer, so the rebuild cannot keep the documents' data.
+        let reanalyzed =
+            || FieldOption::Text(TextOption::default().stored(false).analyzer("simple"));
+        let analyzer = || -> Arc<dyn Analyzer> {
+            Arc::new(SimpleAnalyzer::new(Arc::new(WhitespaceTokenizer::new())))
+        };
+        let doc = || {
+            Document::builder()
+                .add_text("v", "alpha beta")
+                .add_text("body", "common")
+                .build()
+        };
+        let mut wrong = Vec::new();
+        for deleted in [false, true] {
+            let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+            let config = LexicalIndexConfig::builder()
+                .add_field("v", unstored())
+                .max_buffered_docs(2)
+                .build();
+            let store = LexicalStore::new(storage, config).unwrap();
+            for id in 1..=3 {
+                store.upsert_document(id, doc()).unwrap();
+            }
+            if deleted {
+                for id in 1..=3 {
+                    store.delete_document_by_internal_id(id).unwrap();
+                }
+            }
+            let would = store.rebuild_would_discard("v", &reanalyzed()).unwrap();
+            let discarded = store
+                .rebuild_field("v", reanalyzed(), Some(analyzer()))
+                .unwrap();
+            let expected = if deleted { (false, 0) } else { (true, 3) };
+            if (would, discarded) != expected {
+                wrong.push(format!("deleted={deleted}: ({would}, {discarded})"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }
