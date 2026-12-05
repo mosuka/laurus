@@ -85,6 +85,9 @@ pub fn from_proto(proto: &v1::Schema) -> Result<Schema, String> {
         default_fields: proto.default_fields.clone(),
         dynamic_field_policy: dynamic_field_policy_from_proto(proto.dynamic_field_policy)?,
         pending_reindex: proto.pending_reindex.iter().cloned().collect(),
+        // The proto lists names only (Issue #1890): building an engine gives
+        // a listed field the next internal id.
+        pending_reindex_below: BTreeMap::new(),
     })
 }
 

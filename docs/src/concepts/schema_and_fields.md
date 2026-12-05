@@ -974,6 +974,17 @@ Solr failure mode where the schema and the index silently drift apart —
 check it via `GetSchema` / `laurus get schema` to find fields whose data
 no longer matches the schema, and re-ingest their documents as needed.
 
+A field stays there while a document written before the change is live
+([#1890](https://github.com/mosuka/laurus/issues/1890)). A later `Reindex`
+does not remove it: a rebuild re-derives the field from stored values and
+raw vectors, which a document that lost its data does not have. The field
+leaves once every document written before the change has been deleted, or
+put again, and committed, or when the field is deleted. The engine checks
+after each `commit` it is asked for (also those `CommitPolicy::EveryDocs`
+makes), after each `update_field` that rebuilds a field, and when it is
+built; `CommitPolicy::Interval`'s background commits do not check, so the
+field leaves at the next of those instead.
+
 A vector field's registered embedder follows its new `embedder` option
 (Issue #1354): naming one registers it, and removing the name unregisters
 the previous one, so the field falls back to the default embedder (text
