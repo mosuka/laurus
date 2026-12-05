@@ -421,8 +421,8 @@ for the full rules):
 | Classification | What happens to the field's data | Example | Applied |
 | :--- | :--- | :--- | :--- |
 | `MetadataOnly` | Nothing | An Hnsw field's `default_ef_search` | Always |
-| `Reindex` | Rebuilt from the data already in the index | An Hnsw field's `m` or `ef_construction`, a vector field's index kind among Hnsw, Flat and Ivf, a Text field's `analyzer` | Only with `--reindex` |
-| `Destructive` | Discarded | A vector field's `dimension`, `distance` or `embedder`, or its index kind to or from MultiVector | Only with `--reindex` |
+| `Reindex` | Rebuilt from the data already in the index, or recreated empty when no document holds data of it | An Hnsw field's `m` or `ef_construction`, a vector field's index kind among Hnsw, Flat and Ivf, a Text field's `analyzer`, a vector field's `dimension` while no document holds a vector of it | Only with `--reindex` |
+| `Destructive` | Discarded | A vector field's `dimension`, `distance` or `embedder`, or its index kind to or from MultiVector, while a document holds a vector of it | Only with `--reindex` |
 
 Applying a `Destructive` change also adds the field to the schema's
 `pending_reindex` list, which `laurus get schema` shows, so you can find the
@@ -435,7 +435,8 @@ interrupted by a crash or a failed save still leaves it in the list.
 `--field-option` replaces the field's whole option: a key you leave out gets
 its default value, not the field's current one. For an Hnsw, Flat or
 MultiVector field this includes `dimension`, which defaults to `128`, so
-leaving it out on a 384-dimensional field is a `Destructive` change.
+leaving it out on a 384-dimensional field holding vectors is a
+`Destructive` change.
 
 The command prints one line whatever `--format` is, and does not print the
 schema. Run `laurus get schema` to see the result.

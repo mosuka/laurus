@@ -241,6 +241,30 @@ pub trait VectorIndexWriter: Send + Sync + std::fmt::Debug {
         true
     }
 
+    /// Whether a live document this writer holds since its last commit
+    /// holds a vector of the field `field` (Issue #1902): with
+    /// [`VectorIndex::holds_live_vector`](crate::vector::index::VectorIndex::holds_live_vector),
+    /// what a change that recreates the field empty would discard, read
+    /// for a dry run, which does not commit.
+    ///
+    /// A document deleted since the commit is not live, also when a soft
+    /// delete left its buffered copy in place.
+    ///
+    /// The default fails: a writer that cannot tell must not have its
+    /// buffered vectors taken as none.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LaurusError::InvalidOperation`](crate::error::LaurusError::InvalidOperation)
+    /// by default, and an error when the field is unknown or its deletions
+    /// cannot be read.
+    fn holds_live_buffered_vector(&self, field: &str) -> Result<bool> {
+        let _ = field;
+        Err(crate::error::LaurusError::InvalidOperation(
+            "this vector writer cannot tell whether it holds a vector of a field".to_string(),
+        ))
+    }
+
     /// Delete documents matching a metadata field value.
     ///
     /// This removes matching documents from the index buffer regarding the filtering criteria.

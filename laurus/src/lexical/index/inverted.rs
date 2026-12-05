@@ -1758,6 +1758,24 @@ impl LexicalIndex for InvertedIndex {
             option,
         ))
     }
+
+    /// Whether a live document of the published segments holds data of
+    /// `name` (Issue #1902), read from each segment's norms and stored
+    /// documents; stops at the first document found.
+    fn field_holds_live_data(
+        &self,
+        name: &str,
+        pending_deleted: &dyn Fn(u64) -> bool,
+    ) -> Result<bool> {
+        self.check_closed()?;
+        use self::segment::merge_engine::{MergeConfig, MergeEngine};
+        let segments = self.load_segments()?;
+        MergeEngine::new(MergeConfig::default(), self.storage.clone()).any_document_with_field_data(
+            &segments,
+            name,
+            pending_deleted,
+        )
+    }
 }
 
 #[cfg(test)]

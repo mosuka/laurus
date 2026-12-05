@@ -933,7 +933,9 @@ let opt = MultiVectorOption::new(128)
 - **Changing or turning off a factor in use is Destructive.** The original
   token vectors are gone once a document is pooled (multi-vector values
   are not kept in the document store), so the field's data is discarded
-  and its documents must be put again.
+  and its documents must be put again. When no live document holds token
+  vectors of the field, there is nothing to discard, and the change is a
+  `Reindex` ([#1902](https://github.com/mosuka/laurus/issues/1902)).
 - **Cost.** Pooling a document of `n` token vectors takes `O(n²)` time and
   memory: about 3 ms for 300 vectors of 128 dimensions, and about 2 s and
   290 MB for the 8,192-vector maximum (Apple M4, release build). Puts made

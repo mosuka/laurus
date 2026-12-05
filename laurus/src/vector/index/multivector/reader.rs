@@ -114,6 +114,17 @@ impl MultiVectorSnapshot {
             .is_some_and(|bitmap| bitmap.is_deleted(doc_id))
     }
 
+    /// Whether a document of the snapshot holds token vectors and is not
+    /// deleted (Issue #1902), stopping at the first one.
+    pub(crate) fn holds_live_document(&self) -> bool {
+        self.segments.iter().any(|segment| {
+            segment
+                .doc_ids()
+                .iter()
+                .any(|doc_id| !self.is_deleted(*doc_id))
+        })
+    }
+
     /// Ids of the documents that hold token vectors, ascending.
     fn live_doc_ids(&self) -> Vec<u64> {
         let mut ids: Vec<u64> = self

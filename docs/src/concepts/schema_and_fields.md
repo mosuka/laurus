@@ -243,15 +243,18 @@ let schema = Schema::builder()
   DSL query.
 - **Schema changes**: changing its dimension, distance or embedder, or
   changing it to or from another vector field type, is a destructive
-  change. Changing `storage` is a **Reindex** change instead — the
+  change while a live document holds token vectors of it, and a Reindex
+  change otherwise; the field is recreated empty either way
+  ([#1902](https://github.com/mosuka/laurus/issues/1902)). Changing
+  `storage` is a **Reindex** change instead — the
   stored values are decoded and re-encoded, so
   `Engine::update_field(.., UpdateFieldOptions { reindex: true, .. })`
   rebuilds the field's existing segments under the new on-disk kind
   (precision a lossy kind already dropped does not come back). Turning
   pooling on (`pool_factor` from 1 to more) is a Reindex change too: the
   stored token vectors are pooled. Changing or turning off a `pool_factor`
-  already in use is destructive, because pooled token vectors cannot be
-  restored. An option the field's index would reject, such as `Binary`
+  already in use is destructive on the same terms, because pooled token
+  vectors cannot be restored. An option the field's index would reject, such as `Binary`
   with `DotProduct` or a `pool_factor` of 0, is rejected before any data
   is touched.
 
@@ -861,14 +864,17 @@ The requested change is classified into one of three kinds, reported as
   `position_increment_gap`, `indexed: false → true`, `indexed: true → false`
   on an `Integer`, `Float`, `DateTime` or `Geo` field, a stored field's type,
   such as `Text` to `Integer`, an HNSW field's `m`/`ef_construction`, or a
-  vector field's index kind among `Hnsw`, `Flat` and `Ivf`), or keeps the
+  vector field's index kind among `Hnsw`, `Flat` and `Ivf`), keeps the
   data a document without a stored value already has (e.g. turning
-  `doc_values` on for a `stored: false` field).
+  `doc_values` on for a `stored: false` field), or finds no data to discard
+  (e.g. a vector field's `dimension` when no live document holds a vector
+  of it).
 - **`Destructive`** — cannot be rebuilt from existing data; applying it
   discards the field's data (e.g. a vector field's `dimension`/`embedder`/
-  `distance` or its index kind to or from `MultiVector`, or, on a
-  `stored: false` field holding data, a type change or turning
-  `multi_valued` off when the new option indexes the field).
+  `distance` or its index kind to or from `MultiVector` while a live
+  document holds a vector of it, or, on a `stored: false` field holding
+  data, a type change or turning `multi_valued` off when the new option
+  indexes the field).
   A lexical field is rebuilt from its stored values only, so a rebuild of
   a `stored: false` lexical field discards the data of the documents
   holding it ([#1685](https://github.com/mosuka/laurus/issues/1685)),
@@ -877,11 +883,27 @@ The requested change is classified into one of three kinds, reported as
   data of a live document, and a `Reindex` otherwise, whether the field is
   stored or not, with one exception for turning `indexed` on
   ([#1889](https://github.com/mosuka/laurus/issues/1889); see below).
+  A change that empties a vector field, and a change between a lexical
+  and a vector type, are classified the same way: `Destructive` when a
+  live document holds the field's data, and a `Reindex` otherwise
+  ([#1902](https://github.com/mosuka/laurus/issues/1902); see below).
 
-A change between a lexical and a vector type, such as `Text` to `Flat`, is
-`Destructive` too, and the field starts empty as its new type
-([#1876](https://github.com/mosuka/laurus/issues/1876)). Nothing of its old
-type is kept, as when the field is deleted:
+A change between a lexical and a vector type, such as `Text` to `Flat`,
+starts the field empty as its new type
+([#1876](https://github.com/mosuka/laurus/issues/1876)). It is
+`Destructive` when a live document holds the field's data in its old type:
+a vector, or terms, points or a stored value of the lexical field.
+Otherwise it is a `Reindex`
+([#1902](https://github.com/mosuka/laurus/issues/1902)), with one
+exception. A lexical field that is neither indexed nor stored, or a `Bytes`
+field that is not stored, kept nothing of the values documents were
+written with, so nothing tells those documents from the others, and none
+of them gets a vector: changing such a field to a vector type is
+`Destructive`, as turning `indexed` on for it is. As there, a field whose
+`stored` was turned on later is not caught: the change is a `Reindex` when
+no document holds a stored value, though the documents written before
+kept nothing either. Nothing of the field's old type is kept, as when the
+field is deleted:
 
 - The lexical side is rewritten in every segment, which takes time in
   proportion to the index. A field that leaves it loses its data there, and
@@ -894,6 +916,16 @@ type is kept, as when the field is deleted:
   version can have, drops it from the list with a warning.
 
 The change first commits, as `Engine::commit()` does.
+
+A change that empties a vector field, or a change between a lexical and a
+vector type, finds out whether a live document holds the field's data from
+the store the field leaves or is recreated in: the vector segments, or the
+lexical segments' norms and stored documents. An applied call reads them
+after its commit. A dry run, and a call refused for want of `reindex`, read
+the documents written since the last commit too, as the applied call would
+commit them first. The read stops at the first document holding the data.
+When the read fails, the change stays `Destructive`, and
+a warning is logged.
 
 `Reindex` and `Destructive` changes are rejected unless you explicitly
 pass `UpdateFieldOptions { reindex: true, .. }` — an opt-in gate against
@@ -1034,10 +1066,11 @@ field leaves at the next of those instead.
 
 The field is recorded, and the schema saved through the schema-persist hook,
 before the change discards anything
-([#1875](https://github.com/mosuka/laurus/issues/1875)): a `Destructive`
-change of a vector field, a change between a lexical and a vector option, and
-a lexical rebuild whose new option indexes the field, and not as the old one
-did. A crash or a failed save during the change then leaves a saved schema
+([#1875](https://github.com/mosuka/laurus/issues/1875)): a change of a vector
+field, or between a lexical and a vector option, that is `Destructive` because
+a live document holds the field's data
+([#1902](https://github.com/mosuka/laurus/issues/1902)), and a lexical rebuild
+whose new option indexes the field, and not as the old one did. A crash or a failed save during the change then leaves a saved schema
 that reports the field. That schema still gives the field its old option.
 When the index does not open under it, as after a lexical change that rewrote
 the segments ([#1873](https://github.com/mosuka/laurus/issues/1873)), give the
@@ -1073,7 +1106,10 @@ them with `update_field` rather than in the schema the index is opened with:
   `Reindex` is: those of its `rerank_storage` when it has one, and otherwise
   those decoded from its `quantizer`.
 - A change of `dimension` or `distance`, or of the kind to or from
-  `MultiVector`, is `Destructive`.
+  `MultiVector`, recreates the field empty under the new option. It is
+  `Destructive` while a live document holds a vector of the field, and a
+  `Reindex` otherwise
+  ([#1902](https://github.com/mosuka/laurus/issues/1902)).
 
 A segment keeps the kind it was written as, as it keeps its quantizer, until a
 merge or a rebuild of the field rewrites it. Segments of another kind than the

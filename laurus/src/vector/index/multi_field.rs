@@ -746,6 +746,18 @@ impl VectorIndex for MultiFieldVectorIndex {
         entry.index.multi_vector_snapshot(field)
     }
 
+    /// The field's own index answers (Issue #1902), so the other fields'
+    /// segments are not read.
+    fn holds_live_vector(&self, field: &str) -> Result<bool> {
+        let fields = self.fields.read();
+        let Some(entry) = fields.get(field) else {
+            return Err(LaurusError::invalid_argument(format!(
+                "unknown vector field '{field}': no index configured for it"
+            )));
+        };
+        entry.index.holds_live_vector(field)
+    }
+
     fn late_interaction_fields(&self) -> BTreeSet<String> {
         self.fields
             .read()
@@ -992,6 +1004,14 @@ impl VectorIndexWriter for MultiFieldWriter {
 
     fn has_pending_changes(&self) -> bool {
         self.writers.values().any(|w| w.has_pending_changes())
+    }
+
+    /// The field's own writer answers (Issue #1902).
+    fn holds_live_buffered_vector(&self, field: &str) -> Result<bool> {
+        self.writers
+            .get(field)
+            .ok_or_else(|| Self::unknown_field(field))?
+            .holds_live_buffered_vector(field)
     }
 
     fn delete_documents(&mut self, field: &str, value: &str) -> Result<usize> {
