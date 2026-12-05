@@ -2045,10 +2045,12 @@ impl VectorStore {
     ///   store's `PerFieldEmbedder` (see [`FieldEmbedderChange`]). Applied
     ///   only after the rebuild succeeds, so a failed rebuild leaves the
     ///   registration as it was.
-    /// * `purge` - `false` for a [`FieldChangeKind::Reindex`]-classified
-    ///   change: rebuilds in place from the field's existing segments via
-    ///   [`VectorIndex::rebuild_field`]. `true` for a
-    ///   [`FieldChangeKind::Destructive`]-classified change: physically
+    /// * `purge` - `false` for a change that `classify_change` classifies as
+    ///   [`FieldChangeKind::Reindex`]: rebuilds in place from the field's
+    ///   existing segments via [`VectorIndex::rebuild_field`]. `true` for
+    ///   one it classifies as [`FieldChangeKind::Destructive`], also when
+    ///   `Engine::update_field` reports it as a `Reindex` for a field
+    ///   holding no vector (Issue #1902): physically
     ///   discards the field's existing data ([`VectorIndex::remove_field`]
     ///   with `purge: true`) and recreates it empty under the new config
     ///   ([`VectorIndex::add_field`]) -- `dimension`/`distance`/`embedder`
@@ -2141,6 +2143,32 @@ impl VectorStore {
         // still search.
         self.drop_cached_searcher();
         rebuilt
+    }
+
+    /// Whether a live document holds a vector of the field `name` (Issue
+    /// #1902): what [`Self::rebuild_field`] with `purge: true`, or
+    /// [`Self::discard_field`], would discard, read without changing
+    /// anything, for `Engine::update_field` to classify such a change.
+    ///
+    /// Reads the field's segments, without the documents its deletion
+    /// bitmap marks, then the vectors the cached writer buffers since its
+    /// last commit, without those deleted since. The writer lock is held
+    /// throughout: a commit holds it from sealing the buffer to publishing
+    /// the segment, so no document moves between the two reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the field is unknown, or if its segments or
+    /// deletions cannot be read.
+    pub(crate) async fn field_holds_live_vector(&self, name: &str) -> Result<bool> {
+        let writer_guard = self.writer_cache.lock().await;
+        if self.index.holds_live_vector(name)? {
+            return Ok(true);
+        }
+        match writer_guard.as_ref() {
+            Some(writer) => writer.holds_live_buffered_vector(name),
+            None => Ok(false),
+        }
     }
 
     /// Apply a [`FieldChangeKind::MetadataOnly`] change of the field `name`
@@ -4519,6 +4547,56 @@ mod tests {
                     "{field}: the first save of segments.json is at {manifest:?} and the first \
                      segment file at {segment:?} of {created:?}"
                 )),
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Issue #1902: `field_holds_live_vector` finds a vector of the field,
+    /// committed or buffered since the last commit, for every index kind,
+    /// and leaves it out once its document is deleted, before or after a
+    /// commit: a soft delete marks the bitmap and leaves the buffered copy.
+    /// A vector of another field does not count.
+    #[tokio::test]
+    async fn field_holds_live_vector_finds_a_live_vector_of_the_field_only() {
+        let fields = field_kinds().map(|(field, _)| field);
+        let mut wrong = Vec::new();
+        for field in fields {
+            let others: Vec<&str> = fields.iter().copied().filter(|f| *f != field).collect();
+            for stage in ["committed", "buffered"] {
+                for deleted in ["live", "deleted", "deleted and committed"] {
+                    let mut builder = VectorIndexConfig::builder();
+                    for (name, option) in field_kinds() {
+                        builder = builder.add_field(name, option).unwrap();
+                    }
+                    let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+                    let store = VectorStore::new(storage, builder.build().unwrap()).unwrap();
+                    store
+                        .upsert_document_by_internal_id(1, field_doc(&others, 1))
+                        .await
+                        .unwrap();
+                    store.commit().await.unwrap();
+                    if store.field_holds_live_vector(field).await.unwrap() {
+                        wrong.push(format!("{field}: the other fields' vectors count"));
+                    }
+                    store
+                        .upsert_document_by_internal_id(2, field_doc(&[field], 2))
+                        .await
+                        .unwrap();
+                    if stage == "committed" {
+                        store.commit().await.unwrap();
+                    }
+                    if deleted != "live" {
+                        store.delete_document_by_internal_id(2).await.unwrap();
+                    }
+                    if deleted == "deleted and committed" {
+                        store.commit().await.unwrap();
+                    }
+                    let holds = store.field_holds_live_vector(field).await.unwrap();
+                    if holds != (deleted == "live") {
+                        wrong.push(format!("{field}, {stage}, {deleted}: {holds}"));
+                    }
+                }
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");

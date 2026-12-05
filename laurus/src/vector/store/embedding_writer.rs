@@ -194,6 +194,10 @@ impl VectorIndexWriter for EmbeddingVectorIndexWriter {
         self.inner.has_pending_changes()
     }
 
+    fn holds_live_buffered_vector(&self, field: &str) -> Result<bool> {
+        self.inner.holds_live_buffered_vector(field)
+    }
+
     fn close(&mut self) -> Result<()> {
         self.inner.close()
     }

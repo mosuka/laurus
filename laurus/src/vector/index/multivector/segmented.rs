@@ -614,6 +614,13 @@ impl VectorIndex for MultiVectorIndex {
         Ok(Arc::new(MultiVectorReaderFacade::new(self.snapshot()?)))
     }
 
+    /// The snapshot's segments, until a document the bitmap does not mark
+    /// (Issue #1902): unlike the facade [`Self::reader`] builds, the ids are
+    /// not collected and sorted first.
+    fn holds_live_vector(&self, _field: &str) -> Result<bool> {
+        Ok(self.snapshot()?.holds_live_document())
+    }
+
     fn writer(&self) -> Result<Box<dyn VectorIndexWriter>> {
         self.check_closed()?;
         Ok(Box::new(MultiVectorWriter {
@@ -1128,6 +1135,18 @@ impl VectorIndexWriter for MultiVectorWriter {
             Some(changed) => changed,
             None => !self.buffer.is_empty(),
         }
+    }
+
+    /// The buffered documents, without those the shared bitmap marks
+    /// deleted (Issue #1902): a soft delete marks the bitmap and leaves the
+    /// buffered copy. This writer serves a single field, so the name is
+    /// ignored, as in [`Self::add_prepared_document_vectors`].
+    fn holds_live_buffered_vector(&self, _field: &str) -> Result<bool> {
+        let bitmap = self.shared.core.bitmap()?;
+        Ok(self
+            .buffer
+            .keys()
+            .any(|doc_id| !bitmap.as_ref().is_some_and(|b| b.is_deleted(*doc_id))))
     }
 
     fn commit(&mut self) -> Result<()> {

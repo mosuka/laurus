@@ -332,6 +332,7 @@ async fn test_add_update_and_delete_a_multi_vector_field() -> Result<()> {
             "a",
             Document::builder()
                 .add_text("title", "first")
+                .add_vector("emb", vec![1.0, 0.0])
                 .add_vector_array(TOKENS, vec![vec![1.0, 2.0]])
                 .build(),
         )
@@ -339,7 +340,8 @@ async fn test_add_update_and_delete_a_multi_vector_field() -> Result<()> {
     engine.commit().await?;
     assert_eq!(stored_tokens(&engine, "a"), Some(vec![1.0, 2.0]));
 
-    // Hnsw -> MultiVector shares no on-disk layout: destructive.
+    // Hnsw -> MultiVector shares no on-disk layout: destructive, as the
+    // field holds a vector (Issue #1902).
     let rejected = engine
         .update_field("emb", tokens_option(), UpdateFieldOptions::default())
         .await;

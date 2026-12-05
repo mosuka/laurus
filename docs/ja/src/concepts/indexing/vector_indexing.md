@@ -874,7 +874,9 @@ let opt = MultiVectorOption::new(128)
 - **使用中の factor を変える、または無効にするのは Destructive です。**
   pooling した後は元のトークンベクトルが残らない（MultiVector の値は文書
   ストアに保存されない）ので、フィールドのデータは捨てられ、文書を入れ直す
-  必要があります。
+  必要があります。生きている文書がこのフィールドのトークンベクトルを持たない
+  ときは、捨てるものが無いので `Reindex` です
+  （[#1902](https://github.com/mosuka/laurus/issues/1902)）。
 - **コスト**: `n` 本のトークンベクトルを持つ文書の pooling は、時間と
   メモリが `O(n²)` です。128 次元 300 本で約 3 ms、上限の 8,192 本で約 2 秒と
   290 MB でした（Apple M4、release ビルド）。同時に put された文書は、

@@ -360,6 +360,32 @@ pub trait LexicalIndex: Send + Sync + std::fmt::Debug {
         ))
     }
 
+    /// Whether a live document of the published segments holds data of the
+    /// field `name`, a length of it (its terms or points) or a stored value
+    /// of it (Issue #1902): what [`Self::delete_field`] would discard, read
+    /// without changing anything, for a change of the field to a vector
+    /// option.
+    ///
+    /// `pending_deleted` says which documents are deleted or replaced since
+    /// the last commit, as in [`Self::rebuild_would_discard`]. The documents
+    /// written since then are not read here: a writer answers for them
+    /// ([`LexicalIndexWriter::field_holds_live_data_uncommitted`]).
+    ///
+    /// # Errors
+    ///
+    /// The default implementation always errors, so that an index that
+    /// cannot tell does not report a field without data. Implementations
+    /// also error if reading the index fails.
+    fn field_holds_live_data(
+        &self,
+        _name: &str,
+        _pending_deleted: &dyn Fn(u64) -> bool,
+    ) -> Result<bool> {
+        Err(crate::error::LaurusError::InvalidOperation(
+            "This index implementation cannot tell whether a field holds data".to_string(),
+        ))
+    }
+
     /// The option each field's data in the index was written with, as the
     /// index read it when it was opened (Issue #1873), for the caller to
     /// compare with the options it opened the index with before anything is

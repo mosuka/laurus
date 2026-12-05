@@ -371,7 +371,8 @@ pub trait VectorIndex: Send + Sync + std::fmt::Debug {
     /// field that opens empty under the configuration it had (Issue #1816):
     /// `Engine::update_field` saves its new schema only once the purge and
     /// the re-add have succeeded, so the schema still names the field, which
-    /// it recorded in its `pending_reindex` before the purge (Issue #1875).
+    /// it recorded in its `pending_reindex` before the purge when a live
+    /// document held a vector of it (Issues #1875 and #1902).
     ///
     /// Defaults to `Ok(())` (a no-op): index types without field boundaries
     /// have nothing to unregister or purge.
@@ -512,6 +513,24 @@ pub trait VectorIndex: Send + Sync + std::fmt::Debug {
     /// above 1 (and a multi-field index routing to one) pools.
     fn token_pooling(&self, _field: &str) -> Option<TokenPooling> {
         None
+    }
+
+    /// Whether a live document of the index's segments holds a vector of
+    /// the field `field` (Issue #1902): what a change that recreates the
+    /// field empty would discard.
+    ///
+    /// The vectors a writer buffers since the last commit are not read;
+    /// [`VectorIndexWriter::holds_live_buffered_vector`] answers for them.
+    ///
+    /// Defaults to whether [`Self::reader`] lists a document id for the
+    /// field, which leaves out the documents the index marks deleted. A
+    /// multi-field index asks the field's own index.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the segments fail to load.
+    fn holds_live_vector(&self, field: &str) -> Result<bool> {
+        Ok(!self.reader()?.doc_ids_for_field(field).is_empty())
     }
 }
 

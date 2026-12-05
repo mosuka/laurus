@@ -1329,6 +1329,38 @@ impl LexicalStore {
         self.index.rebuild_may_discard(name, option)
     }
 
+    /// Whether a live document holds data of the field `name`, a length of
+    /// it (its terms or points) or a stored value of it (Issue #1902): what
+    /// [`Self::delete_field`] would discard, read without changing
+    /// anything, for `Engine::update_field` to classify a change of the
+    /// field to a vector option.
+    ///
+    /// Reads the published segments, skipping the documents the cached
+    /// writer deleted or replaced since its last commit, and then the
+    /// documents the writer holds since that commit, which
+    /// [`Self::delete_field`] commits first. The writer lock is held
+    /// throughout, as in [`Self::rebuild_would_discard`], so no commit runs
+    /// meanwhile.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading the segments fails.
+    pub(crate) fn field_holds_live_data(&self, name: &str) -> Result<bool> {
+        let writer_guard = self.writer_cache.lock();
+        let pending_deleted = |doc_id| {
+            writer_guard
+                .as_ref()
+                .is_some_and(|writer| writer.is_updated_deleted(doc_id))
+        };
+        if self.index.field_holds_live_data(name, &pending_deleted)? {
+            return Ok(true);
+        }
+        match writer_guard.as_ref() {
+            Some(writer) => writer.field_holds_live_data_uncommitted(name),
+            None => Ok(false),
+        }
+    }
+
     /// Apply a `MetadataOnly` change of the field `name` to the open store,
     /// without touching its data (Issue #1494): `stored`, or `indexed`,
     /// `doc_values` or `term_vectors` going from `true` to `false`.
@@ -4212,6 +4244,67 @@ mod tests {
             let expected = if deleted { (false, 0) } else { (true, 3) };
             if (would, discarded) != expected {
                 wrong.push(format!("deleted={deleted}: ({would}, {discarded})"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Issue #1902: `field_holds_live_data` finds a document by a length or
+    /// a stored value of the field, published, in a segment the writer
+    /// flushed and has not published (`max_buffered_docs: 2`), or buffered,
+    /// and leaves it out once it is deleted, before or after a commit.
+    #[test]
+    fn field_holds_live_data_finds_a_length_or_a_stored_value_of_a_live_document() {
+        use crate::lexical::core::field::{FieldOption, TextOption};
+
+        let value = || {
+            Document::builder()
+                .add_text("v", "alpha")
+                .add_text("body", "common")
+                .build()
+        };
+        let body = || Document::builder().add_text("body", "common").build();
+        let mut wrong = Vec::new();
+        for (case, option) in [
+            ("indexed only", TextOption::default().stored(false)),
+            (
+                "stored only",
+                TextOption::default().indexed(false).stored(true),
+            ),
+        ] {
+            for stage in ["published", "flushed", "buffered"] {
+                for deleted in ["live", "deleted", "deleted and committed"] {
+                    let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+                    let config = LexicalIndexConfig::builder()
+                        .add_field("v", FieldOption::Text(option.clone()))
+                        .max_buffered_docs(2)
+                        .build();
+                    let store = LexicalStore::new(storage, config).unwrap();
+                    store.upsert_document(1, body()).unwrap();
+                    store.upsert_document(2, body()).unwrap();
+                    store.commit().unwrap();
+                    store.upsert_document(3, value()).unwrap();
+                    match stage {
+                        "published" => {
+                            store.commit().unwrap();
+                        }
+                        // The second document fills the buffer, which the
+                        // writer flushes to a segment it publishes at the
+                        // next commit.
+                        "flushed" => store.upsert_document(4, body()).unwrap(),
+                        _ => {}
+                    }
+                    if deleted != "live" {
+                        store.delete_document_by_internal_id(3).unwrap();
+                    }
+                    if deleted == "deleted and committed" {
+                        store.commit().unwrap();
+                    }
+                    let holds = store.field_holds_live_data("v").unwrap();
+                    if holds != (deleted == "live") {
+                        wrong.push(format!("{case}, {stage}, {deleted}: {holds}"));
+                    }
+                }
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");

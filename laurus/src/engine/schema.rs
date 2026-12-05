@@ -505,12 +505,16 @@ pub enum FieldChangeKind {
     /// Existing on-disk data must be rebuilt, but the values needed to do
     /// so are still available (the document store's stored fields, or —
     /// for vector fields — the raw vectors already on disk), or the data a
-    /// document without them already has is kept as it is (Issue #1872).
+    /// document without them already has is kept as it is (Issue #1872),
+    /// or no live document holds data the change discards, such as a
+    /// vector field holding no vector recreated under a new dimension
+    /// (Issue #1902).
     Reindex,
     /// The change cannot be applied from existing on-disk data at all.
     /// Applying it discards the field's existing data (e.g. a dimension
-    /// change, or a rebuild of a lexical field that discards the data of a
-    /// document without a stored value of it; see
+    /// change of a vector field a live document holds a vector of, or a
+    /// rebuild of a lexical field that discards the data of a document
+    /// without a stored value of it; see
     /// [`Engine::update_field`](crate::engine::Engine::update_field)).
     Destructive,
 }
@@ -533,7 +537,10 @@ pub enum FieldChangeKind {
 /// [`Engine::update_field`](crate::engine::Engine::update_field)): a
 /// document written while the field was not stored has no stored
 /// value even after `stored` is turned on, and a rebuild of a field that is
-/// not stored can keep every document's data, or find none to keep.
+/// not stored can keep every document's data, or find none to keep. So it
+/// does for a `Destructive` change of a vector field and a change between a
+/// lexical and a vector option, by whether a live document holds the
+/// field's data (Issue #1902): a field holding none loses nothing.
 ///
 /// # Cross-type changes
 ///
@@ -555,11 +562,13 @@ pub enum FieldChangeKind {
 /// rebuild from: per-document token vectors and one
 /// searchable vector per document share no on-disk layout. Changing between
 /// a lexical and a vector variant is always
-/// [`FieldChangeKind::Destructive`]: the two subsystems have no shared
+/// [`FieldChangeKind::Destructive`] here: the two subsystems have no shared
 /// "rebuild from existing data" path (vector fields are always stored as
 /// raw vectors; lexical fields honor `stored` independently). Applying it
 /// starts the field empty as the new variant, and discards its data of the
-/// old one from the store it leaves (Issue #1876).
+/// old one from the store it leaves (Issue #1876); `update_field` reports a
+/// [`FieldChangeKind::Reindex`] when that store holds none, unless the field
+/// is a lexical one that kept nothing of its values (Issue #1902).
 pub fn classify_change(old: &FieldOption, new: &FieldOption) -> FieldChangeKind {
     match (old, new) {
         (FieldOption::Text(o), FieldOption::Text(n)) => {
@@ -660,39 +669,46 @@ pub fn classify_change(old: &FieldOption, new: &FieldOption) -> FieldChangeKind 
     }
 }
 
-/// Classify a rebuild of a lexical field from `old` to `new` by what it does
-/// to the documents (Issues #1872 and #1889), for a change between two
-/// lexical options that [`classify_change`] calls
-/// [`FieldChangeKind::Reindex`] or [`FieldChangeKind::Destructive`].
+/// Classify a change from `old` to `new` by what it does to the documents
+/// (Issues #1872, #1889 and #1902), for a change that [`classify_change`]
+/// calls [`FieldChangeKind::Reindex`] or [`FieldChangeKind::Destructive`]
+/// and that `Engine::update_field` classifies from the data: a rebuild
+/// between two lexical options, a `Destructive` change within the vector
+/// options, and a change between a lexical and a vector option.
 ///
-/// `discards` says whether the rebuild discards the data of a live
-/// document: one with the field's data and no stored value of it, whose
-/// data `new` does not index as `old` did
-/// ([`FieldOption::keeps_index_data_under`](crate::lexical::core::field::FieldOption::keeps_index_data_under)).
-/// A document without a stored value has no doc values or stored tokens to
-/// lose, since both are built from stored values only.
+/// `discards` says whether the change discards the data of a live
+/// document. For a lexical rebuild, that is a document with the field's
+/// data and no stored value of it, whose data `new` does not index as `old`
+/// did
+/// ([`FieldOption::keeps_index_data_under`](crate::lexical::core::field::FieldOption::keeps_index_data_under)):
+/// a document without a stored value has no doc values or stored tokens to
+/// lose, since both are built from stored values only. For the other two,
+/// it is a document holding the field's data in the store the change
+/// empties: a vector, or a length or stored value of a lexical field.
 ///
-/// The rebuild is [`FieldChangeKind::Destructive`] when it discards such
-/// data, and also when `new` turns `indexed` on for a field `old` does not
-/// store: a document written while the field was neither indexed nor
-/// stored kept nothing of its value, and the index cannot tell it from a
-/// document without the field, so it is taken as one the change cannot be
-/// applied to. Otherwise it is [`FieldChangeKind::Reindex`], whether the
-/// field is stored or not: every document either has a stored value to
-/// rebuild from, keeps its data, or has none to lose. A `new` that does not
-/// index the field drops every document's terms and points by design, and
-/// counts none, as turning `indexed` off does (Issue #1868): a document put
-/// under `new` would hold none either.
-pub(crate) fn classify_lexical_rebuild(
+/// The change is [`FieldChangeKind::Destructive`] when it discards such
+/// data, and also when `old` is a lexical option that keeps nothing of a
+/// value, neither indexed nor stored, and `new` indexes the field, as a
+/// lexical option with `indexed` or as a vector option: a document written
+/// under `old` kept nothing of its value, the index cannot tell it from a
+/// document without the field, and it stays unfound under `new`, so it is
+/// taken as one the change cannot be applied to. Otherwise it is
+/// [`FieldChangeKind::Reindex`], whether the field is stored or not: every
+/// document either has the data to rebuild from, keeps its data, or has
+/// none to lose. A lexical `new` that does not index the field drops every
+/// document's terms and points by design, and counts none, as turning
+/// `indexed` off does (Issue #1868): a document put under `new` would hold
+/// none either.
+pub(crate) fn classify_by_data(
     old: &FieldOption,
     new: &FieldOption,
     discards: bool,
 ) -> FieldChangeKind {
-    let turns_indexing_on_unstored = match (old.to_lexical(), new.to_lexical()) {
-        (Some(old), Some(new)) => !old.indexed() && new.indexed() && !old.stored(),
-        _ => false,
-    };
-    if discards || turns_indexing_on_unstored {
+    let indexes_what_old_kept_nothing_of = old
+        .to_lexical()
+        .is_some_and(|old| !old.indexed() && !old.stored())
+        && (new.is_vector() || new.to_lexical().is_some_and(|new| new.indexed()));
+    if discards || indexes_what_old_kept_nothing_of {
         FieldChangeKind::Destructive
     } else {
         FieldChangeKind::Reindex
@@ -2653,11 +2669,12 @@ mod tests {
         );
     }
 
-    /// Issue #1889: `classify_lexical_rebuild` is `Destructive` when the
-    /// rebuild discards data, or turns `indexed` on for a field that is not
-    /// stored, and `Reindex` otherwise, stored or not.
+    /// Issues #1889 and #1902: `classify_by_data` is `Destructive` when the
+    /// change discards data, or makes a lexical field that kept nothing of
+    /// its values indexed, lexically or as a vector field, and `Reindex`
+    /// otherwise, stored or not.
     #[test]
-    fn classify_lexical_rebuild_table() {
+    fn classify_by_data_table() {
         use FieldChangeKind::{Destructive, Reindex};
 
         let integer = |indexed: bool, stored: bool| {
@@ -2667,6 +2684,12 @@ mod tests {
             FieldOption::Text(TextOption::default().indexed(indexed).stored(stored))
         };
         let bytes = |stored: bool| FieldOption::Bytes(BytesOption::default().stored(stored));
+        let hnsw = |dimension: usize| {
+            FieldOption::Hnsw(HnswOption {
+                dimension,
+                ..HnswOption::default()
+            })
+        };
         // (old, new, discards, expected)
         let cases = [
             // Nothing discarded: a Reindex, stored or not.
@@ -2694,11 +2717,26 @@ mod tests {
             // ... but not for a stored one, nor turned off.
             (integer(false, true), integer(true, true), false, Reindex),
             (integer(true, false), integer(false, false), false, Reindex),
+            // Issue #1902: a vector change, by the data alone.
+            (hnsw(2), hnsw(3), false, Reindex),
+            (hnsw(2), hnsw(3), true, Destructive),
+            (hnsw(2), text(true, false), false, Reindex),
+            (hnsw(2), text(false, false), false, Reindex),
+            (hnsw(2), text(true, true), true, Destructive),
+            // Lexical to vector: by the data, unless the lexical option
+            // kept nothing of a value.
+            (text(true, false), hnsw(2), false, Reindex),
+            (text(false, true), hnsw(2), false, Reindex),
+            (integer(true, true), hnsw(2), true, Destructive),
+            (text(false, false), hnsw(2), false, Destructive),
+            (integer(false, false), hnsw(2), false, Destructive),
+            (bytes(false), hnsw(2), false, Destructive),
+            (bytes(true), hnsw(2), false, Reindex),
         ];
         let wrong: Vec<String> = cases
             .iter()
             .filter(|(old, new, discards, expected)| {
-                classify_lexical_rebuild(old, new, *discards) != *expected
+                classify_by_data(old, new, *discards) != *expected
             })
             .map(|(old, new, discards, expected)| {
                 format!("{old:?} -> {new:?} discards={discards}: expected {expected:?}")

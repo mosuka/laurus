@@ -2863,6 +2863,32 @@ impl InvertedIndexWriter {
             })
     }
 
+    /// Whether a live document this writer holds since its last commit
+    /// holds data of `name`, a length or a stored value of it (Issue #1902;
+    /// see [`LexicalIndexWriter::field_holds_live_data_uncommitted`]).
+    ///
+    /// The buffered documents are checked first (a delete removes a
+    /// buffered document, so each is live), then each segment flushed and
+    /// not yet published, skipping the documents deleted since the last
+    /// commit, as in [`Self::rebuild_would_discard_uncommitted`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading a flushed segment fails.
+    pub(crate) fn field_holds_live_data_uncommitted(&self, name: &str) -> Result<bool> {
+        if self.buffered_docs.iter().any(|(_, doc)| {
+            doc.field_lengths.contains_key(name) || doc.stored_fields.contains_key(name)
+        }) {
+            return Ok(true);
+        }
+        use crate::lexical::index::inverted::segment::merge_engine::{MergeConfig, MergeEngine};
+        MergeEngine::new(MergeConfig::default(), self.storage.clone()).any_document_with_field_data(
+            &self.pending_publish,
+            name,
+            &|doc_id| self.is_updated_deleted(doc_id),
+        )
+    }
+
     /// Find all segments holding the global doc_id.
     /// Returns a list of (segment_id, min_doc_id, max_doc_id).
     ///
@@ -3292,6 +3318,10 @@ impl LexicalIndexWriter for InvertedIndexWriter {
 
     fn rebuild_would_discard_uncommitted(&self, name: &str, option: &FieldOption) -> Result<bool> {
         InvertedIndexWriter::rebuild_would_discard_uncommitted(self, name, option)
+    }
+
+    fn field_holds_live_data_uncommitted(&self, name: &str) -> Result<bool> {
+        InvertedIndexWriter::field_holds_live_data_uncommitted(self, name)
     }
 
     fn next_doc_id(&self) -> u64 {

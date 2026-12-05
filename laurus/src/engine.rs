@@ -3302,7 +3302,10 @@ impl Engine {
     ///   `indexed` is not metadata only on an Integer, Float, DateTime or
     ///   Geo field (Issue #1868): see `Reindex`.
     /// - [`FieldChangeKind::Reindex`](schema::FieldChangeKind::Reindex):
-    ///   rebuilt in place from the field's existing on-disk data. For a
+    ///   rebuilt in place from the field's existing on-disk data, or, for a
+    ///   change that empties a field no live document holds data of,
+    ///   recreated empty as a `Destructive` change is (Issue #1902; see
+    ///   below). For a
     ///   **vector** field (e.g. HNSW `m`/`ef_construction`, any index
     ///   kind's `quantizer`/`rerank_storage`, IVF `n_clusters`, or the index
     ///   kind among HNSW, Flat and IVF, Issue #1579) this reads
@@ -3329,7 +3332,9 @@ impl Engine {
     ///   loss — "warn and proceed", see #1077's investigation). For a
     ///   **vector** field (`dimension`/`distance`/`embedder`, or the index
     ///   kind to or from MultiVector) this physically deletes the
-    ///   field's data and recreates it empty under the new option. For a
+    ///   field's data and recreates it empty under the new option; the
+    ///   change is `Destructive` when a live document holds a vector of the
+    ///   field (see below). For a
     ///   **lexical** field there is no separate purge step: the rebuild
     ///   above leaves the field empty for a document that has no stored
     ///   value to re-derive it from, unless the new option indexes the
@@ -3341,8 +3346,10 @@ impl Engine {
     ///   lexical data is discarded from every segment, and the vector
     ///   field's files are deleted. A field that becomes a vector field
     ///   also leaves [`Schema::default_fields`](schema::Schema::default_fields),
-    ///   where a lexical query cannot match it (Issue #1876). Either way the
-    ///   field is recorded in
+    ///   where a lexical query cannot match it (Issue #1876); the change is
+    ///   `Destructive` when a live document holds the field's data in the
+    ///   store it leaves (see below). A `Destructive` change records the
+    ///   field in
     ///   [`Schema::pending_reindex`](schema::Schema::pending_reindex) so
     ///   the loss stays discoverable via `GetSchema`, and this also
     ///   requires `opts.reindex == true` — this crate does not gate
@@ -3359,8 +3366,9 @@ impl Engine {
     /// A change that may discard the field's data records the field in
     /// `pending_reindex`, and saves the schema through the hook
     /// [`EngineBuilder::persist_schema_with`] set, before it discards
-    /// anything (Issue #1875). Such a change is a `Destructive` change of a
-    /// vector field, a change between a lexical and a vector option, and a
+    /// anything (Issue #1875). Such a change is a change of a vector field,
+    /// or between a lexical and a vector option, that the data of the store
+    /// it empties makes `Destructive` (Issue #1902; see below), and a
     /// lexical rebuild whose new option indexes the field, and not as the
     /// old one did, or turns `indexed` on for a field that is not stored.
     /// The schema saved then still has the field's old option. After a
@@ -3405,13 +3413,30 @@ impl Engine {
     /// over them for a change of the first kind; it stops at the first such
     /// document.
     ///
+    /// A change that empties the field, one of a vector field that
+    /// [`schema::classify_change`] calls `Destructive` or one between a
+    /// lexical and a vector option, is classified the same way by the data
+    /// of the store it empties (Issue #1902): `Destructive`, and recorded,
+    /// when a live document holds a vector of the field, or a length or a
+    /// stored value of the lexical field, and a `Reindex` otherwise. The
+    /// field is recreated empty, or moved to the other store, either way,
+    /// after the commit such a change makes first. One such change is
+    /// `Destructive` without discarding anything: a change of a lexical
+    /// field neither indexed nor stored, or a `Bytes` field not stored, to
+    /// a vector option, for the reason above. An applied call reads the
+    /// store after its commit; a dry run, or a call refused for want of
+    /// `opts.reindex`, reads it with the documents written since the last
+    /// commit.
+    ///
     /// A `Reindex` or `Destructive` change first makes the WAL durable, as
     /// [`Self::commit`] does, and a `Reindex` keeps every delete and update
-    /// made since the last commit (Issue #1527). A `Destructive` change of a
-    /// vector field first commits, so recovery never replays a record written
-    /// before the change into the recreated field (Issue #1535), and so do
-    /// a change between a lexical and a vector option (Issue #1876) and a
-    /// lexical rebuild that records the field first (Issue #1875).
+    /// made since the last commit (Issue #1527). A change that recreates a
+    /// vector field empty, one [`schema::classify_change`] calls
+    /// `Destructive` whatever it is then classified as, first commits, so
+    /// recovery never replays a record written before the change into the
+    /// recreated field (Issue #1535), and so do a change between a lexical
+    /// and a vector option (Issue #1876) and a lexical rebuild that records
+    /// the field first (Issue #1875).
     ///
     /// Blocks concurrently with ingestion via an internal write lock (see
     /// [`Engine`]'s `schema_change_lock`), so a document is never coerced
@@ -3444,11 +3469,13 @@ impl Engine {
     ///   or [`FieldChangeKind::Destructive`](schema::FieldChangeKind::Destructive)
     ///   and `opts.reindex` is `false`.
     /// - Reading the lexical segments, to find whether a dry run or a
-    ///   refused call of a lexical rebuild would discard data, fails.
+    ///   refused call of a lexical rebuild would discard data, fails. A
+    ///   failure to read the store a change empties is not an error: the
+    ///   change stays `Destructive`, with a warning.
     /// - Making the WAL durable before the rebuild, or before a lexical
     ///   `MetadataOnly` change commits the store's writer, fails, as in
-    ///   [`Self::flush_wal`], or for a `Destructive` change of a vector
-    ///   field, a change between a lexical and a vector option or a lexical
+    ///   [`Self::flush_wal`], or for a change that recreates a vector field
+    ///   empty, a change between a lexical and a vector option or a lexical
     ///   rebuild that records the field first, the commit before it.
     /// - Saving the schema with the field recorded in `pending_reindex`,
     ///   before the data is discarded, fails (Issue #1875). Nothing has been
@@ -3498,7 +3525,10 @@ impl Engine {
         schema::validate_field_option(name, &option)?;
         field_embedder_definition(&self.schema.read(), name, &option)?;
 
-        let mut classification = schema::classify_change(&old_option, &option);
+        // From the options alone: what the change does to the stores, such
+        // as recreating a vector field empty, follows it.
+        let options_classification = schema::classify_change(&old_option, &option);
+        let mut classification = options_classification;
 
         // Issues #1872 and #1889: a lexical rebuild is classified by the
         // data it discards, that of a document without a stored value of
@@ -3514,7 +3544,22 @@ impl Engine {
             && let Some(lexical_opt) = option.to_lexical()
         {
             let discards = self.lexical.rebuild_would_discard(name, &lexical_opt)?;
-            classification = schema::classify_lexical_rebuild(&old_option, &option, discards);
+            classification = schema::classify_by_data(&old_option, &option, discards);
+        }
+
+        // Issue #1902: a change that empties the field, a `Destructive`
+        // change within the vector options or a change between a lexical
+        // and a vector option, is classified by whether a live document
+        // holds the field's data. A dry run, and a call refused below, read
+        // it now; an applied call reads it after the commit it makes first.
+        let kind_change = old_option.is_vector() != option.is_vector();
+        let empties_field = kind_change
+            || (option.is_vector()
+                && options_classification == schema::FieldChangeKind::Destructive);
+        if empties_field && (opts.dry_run || !opts.reindex) {
+            classification = self
+                .classify_emptying_change(name, &old_option, &option)
+                .await;
         }
 
         if opts.dry_run {
@@ -3571,11 +3616,16 @@ impl Engine {
 
                 // Issue #1876: the field moves to the other store, and leaves
                 // nothing in the one it leaves.
-                if old_option.is_vector() != option.is_vector() {
-                    return self.change_field_kind(name, option, classification).await;
+                if kind_change {
+                    return self.change_field_kind(name, &old_option, option).await;
                 }
 
-                let mut purge = classification == schema::FieldChangeKind::Destructive;
+                // From the options: a change of a vector field they call
+                // `Destructive` recreates it empty, also when it holds no
+                // vector, under a new dimension for one. Whether that is
+                // recorded follows the data (Issue #1902).
+                let recreate = empties_field;
+                let mut record = false;
 
                 // Issue #1875: a lexical rebuild that can discard a
                 // document's data for want of a stored value, or that is
@@ -3584,7 +3634,7 @@ impl Engine {
                 let lexical_may_discard = match option.to_lexical() {
                     Some(lexical_opt) => {
                         self.lexical.rebuild_may_discard(name, &lexical_opt)?
-                            || schema::classify_lexical_rebuild(&old_option, &option, false)
+                            || schema::classify_by_data(&old_option, &option, false)
                                 == schema::FieldChangeKind::Destructive
                     }
                     None => false,
@@ -3603,7 +3653,7 @@ impl Engine {
                 // recovery would otherwise replay into the new field the puts
                 // the WAL still holds, under the old dimension too. A lexical
                 // rebuild that records the field first commits there.
-                if purge && option.is_vector() {
+                if recreate {
                     self.commit().await?;
                 } else if !lexical_may_discard {
                     self.log.flush_wal()?;
@@ -3613,13 +3663,22 @@ impl Engine {
                 // turns out to discard nothing.
                 let mut recorded_ahead = None;
 
-                // A lexical rebuild's loss is known once it has run, and is
-                // logged then, with the number of documents (Issue #1872).
-                if purge && option.is_vector() {
-                    log::warn!(
-                        "update_field: field '{name}' has a destructive change; its existing \
-                         data will be discarded"
-                    );
+                // Issue #1902: after the commit, the field's segments hold
+                // every document, and puts and deletes wait on the schema
+                // lock. A lexical rebuild's loss is known once it has run,
+                // and is logged then, with the number of documents (Issue
+                // #1872).
+                if recreate {
+                    classification = self
+                        .classify_emptying_change(name, &old_option, &option)
+                        .await;
+                    record = classification == schema::FieldChangeKind::Destructive;
+                    if record {
+                        log::warn!(
+                            "update_field: field '{name}' has a destructive change; its existing \
+                             data will be discarded"
+                        );
+                    }
                 }
 
                 if option.is_vector() {
@@ -3639,17 +3698,18 @@ impl Engine {
                     let vector_opt = option
                         .to_vector()
                         .expect("is_vector() was true but to_vector() returned None");
-                    // Issue #1875: the purge discards the field's data, so
-                    // the field is recorded first, once what can fail before
-                    // it has been checked. A rebuild that fails after that
-                    // keeps the record: the purge or the re-creation after it
-                    // may have discarded the data.
-                    if purge {
+                    // Issue #1875: the purge discards the vectors a live
+                    // document holds (Issue #1902), so the field is recorded
+                    // first, once what can fail before it has been checked. A
+                    // rebuild that fails after that keeps the record: the
+                    // purge or the re-creation after it may have discarded
+                    // the data.
+                    if record {
                         self.vector.check_rebuild_option(name, &vector_opt)?;
                         self.record_loss_ahead(name).await?;
                     }
                     self.vector
-                        .rebuild_field(name, &vector_opt, embedder_change, purge)
+                        .rebuild_field(name, &vector_opt, embedder_change, recreate)
                         .await?;
                     self.clear_embedding_cache();
                 } else {
@@ -3749,16 +3809,15 @@ impl Engine {
                     // Issues #1872 and #1889: the rebuild is classified by
                     // the documents whose data it discarded for want of a
                     // stored value, whether the field is stored or not.
-                    classification =
-                        schema::classify_lexical_rebuild(&old_option, &option, discarded > 0);
-                    purge = classification == schema::FieldChangeKind::Destructive;
+                    classification = schema::classify_by_data(&old_option, &option, discarded > 0);
+                    record = classification == schema::FieldChangeKind::Destructive;
                     if discarded > 0 {
                         log::warn!(
                             "update_field: field '{name}' has a destructive change; the data \
                              of {discarded} document(s) without a stored value of it was \
                              discarded"
                         );
-                    } else if purge {
+                    } else if record {
                         log::warn!(
                             "update_field: field '{name}' has a destructive change; indexing \
                              it now does not index the documents written while it was neither \
@@ -3773,7 +3832,7 @@ impl Engine {
                     // Ingestion waits on the schema lock, so every document
                     // that lost the field's data has a smaller id (Issue
                     // #1890).
-                    if purge {
+                    if record {
                         schema.record_pending_reindex(name, self.log.next_doc_id());
                     } else if let Some(previous) = recorded_ahead {
                         // Issue #1875: the lexical rebuild recorded the field
@@ -3796,10 +3855,12 @@ impl Engine {
         }
     }
 
-    /// Apply a change of the field `name` between a lexical and a vector
-    /// option, which [`schema::classify_change`] classifies as `Destructive`
-    /// (Issue #1876), for [`Self::update_field`], whose locks the caller
-    /// holds.
+    /// Apply a change of the field `name` from `old_option` to `option`,
+    /// between a lexical and a vector option, which
+    /// [`schema::classify_change`] classifies as `Destructive` (Issue #1876),
+    /// for [`Self::update_field`], whose locks the caller holds. The
+    /// returned classification is from the data instead (Issue #1902; see
+    /// [`Self::classify_emptying_change`]).
     ///
     /// The field moves to the other store and starts empty there, and the
     /// store it leaves keeps nothing of it, as [`Self::delete_field`] would
@@ -3809,11 +3870,13 @@ impl Engine {
     /// 2. Commit, as [`Self::commit`] does, so the WAL holds no record with
     ///    a value of the field of the old kind: recovery would replay it into
     ///    the new field, and after a crash before the schema is saved, back
-    ///    into the field emptied under the old schema.
-    /// 3. Record the field in [`Schema::pending_reindex`] and save the
-    ///    schema, still with the field's old option (Issue #1875). A crash
-    ///    or a failed save from here on leaves a saved schema that reports
-    ///    the field.
+    ///    into the field emptied under the old schema. Then classify the
+    ///    change from the old kind's store, which holds every document and
+    ///    has discarded nothing yet, and log a warning for a `Destructive`.
+    /// 3. For a `Destructive`, record the field in
+    ///    [`Schema::pending_reindex`] and save the schema, still with the
+    ///    field's old option (Issue #1875). A crash or a failed save from
+    ///    here on leaves a saved schema that reports the field.
     /// 4. Create the field, empty, in the new kind's store: a vector field is
     ///    recreated as a `Destructive` vector change recreates one, and a
     ///    lexical field is registered after the name's data is discarded
@@ -3822,8 +3885,9 @@ impl Engine {
     ///    its data from every segment, as [`Self::delete_field`] does, and a
     ///    vector field with its files.
     /// 6. Update the schema: the new option, the field in
-    ///    [`Schema::pending_reindex`], and, for a field that becomes a vector
-    ///    field, the field out of [`Schema::default_fields`], as
+    ///    [`Schema::pending_reindex`] for a `Destructive`, and, for a field
+    ///    that becomes a vector field, the field out of
+    ///    [`Schema::default_fields`], as
     ///    [`Self::delete_field`] does, since a bare term of a lexical query
     ///    cannot match a vector field.
     ///
@@ -3832,9 +3896,9 @@ impl Engine {
     /// field fails, the vector field created for it is removed again and the
     /// error returned: the schema and the lexical data stay as they were.
     /// Removing a vector field does not fail after the commit of step 2.
-    /// When step 4 or 5 fails, the old side's data is as it was, so the
-    /// field's entry in `pending_reindex` is put back as it was before step
-    /// 3, and the schema saved again.
+    /// When step 4 or 5 fails after step 3 recorded the field, the old
+    /// side's data is as it was, so the field's entry in `pending_reindex`
+    /// is put back as it was before step 3, and the schema saved again.
     ///
     /// # Errors
     ///
@@ -3846,8 +3910,8 @@ impl Engine {
     async fn change_field_kind(
         &self,
         name: &str,
+        old_option: &schema::FieldOption,
         option: schema::FieldOption,
-        classification: schema::FieldChangeKind,
     ) -> Result<UpdateFieldOutcome> {
         // 1. Before anything changes.
         let (field_embedder, field_analyzer) = if option.is_vector() {
@@ -3860,15 +3924,28 @@ impl Engine {
         // the WAL empty.
         self.commit().await?;
 
-        log::warn!(
-            "update_field: field '{name}' changes between a lexical and a vector option; its \
-             existing data is discarded"
-        );
+        // Issue #1902: the old kind's store now holds every document, and
+        // nothing has been discarded yet.
+        let classification = self
+            .classify_emptying_change(name, old_option, &option)
+            .await;
+        let record = classification == schema::FieldChangeKind::Destructive;
+        if record {
+            log::warn!(
+                "update_field: field '{name}' changes between a lexical and a vector option; \
+                 its existing data is discarded"
+            );
+        }
 
         // 3. The field in `pending_reindex`, and the schema saved, before
-        // anything is discarded (Issue #1875). A failure of step 4 or 5,
-        // such as a PQ codebook that cannot be read, puts the entry back.
-        let previous = self.record_loss_ahead(name).await?;
+        // anything is discarded (Issue #1875), when a live document holds
+        // data that will be (Issue #1902). A failure of step 4 or 5, such
+        // as a PQ codebook that cannot be read, puts the entry back.
+        let previous = if record {
+            Some(self.record_loss_ahead(name).await?)
+        } else {
+            None
+        };
 
         let moved: Result<()> = async {
             if let Some(vector_opt) = option.to_vector() {
@@ -3918,7 +3995,9 @@ impl Engine {
         // Neither step discards the old side's data when it fails: creating
         // the new side does not touch it, and a removal that fails leaves it.
         if let Err(e) = moved {
-            self.restore_pending_entry_after_failure(name, previous);
+            if let Some(previous) = previous {
+                self.restore_pending_entry_after_failure(name, previous);
+            }
             return Err(e);
         }
 
@@ -3930,7 +4009,9 @@ impl Engine {
             }
             schema.fields.insert(name.to_string(), option);
             // As in `update_field`'s rebuild (Issue #1890).
-            schema.record_pending_reindex(name, self.log.next_doc_id());
+            if record {
+                schema.record_pending_reindex(name, self.log.next_doc_id());
+            }
         }
         self.release_pending_reindex();
         let updated = self.persist_current_schema()?;
@@ -3938,6 +4019,52 @@ impl Engine {
             classification,
             schema: updated,
         })
+    }
+
+    /// Classify a change of the field `name` from `old` to `new` that empties
+    /// the field, a change within the vector options that
+    /// [`schema::classify_change`] calls `Destructive` or a change between a
+    /// lexical and a vector option, by whether a live document holds the
+    /// field's data in the store the change empties (Issue #1902; see
+    /// [`schema::classify_by_data`]).
+    ///
+    /// A change from a lexical option that keeps nothing of a value to one
+    /// that indexes the field is `Destructive` without reading anything.
+    /// Otherwise the old kind's store is asked: whether a live document
+    /// holds a vector of the field, or a length or stored value of the
+    /// lexical field, in its segments and among the documents its writer
+    /// holds since the last commit.
+    ///
+    /// The read only lowers the classification: when it fails, the change
+    /// stays `Destructive`, as [`schema::classify_change`] calls it, with a
+    /// warning, so a field that may hold data is recorded rather than not,
+    /// as [`Self::release_pending_reindex`] keeps a field it cannot check.
+    /// That also leaves a field a failed change left unregistered in the
+    /// vector store to an applied call, which recreates it.
+    async fn classify_emptying_change(
+        &self,
+        name: &str,
+        old: &schema::FieldOption,
+        new: &schema::FieldOption,
+    ) -> schema::FieldChangeKind {
+        if schema::classify_by_data(old, new, false) == schema::FieldChangeKind::Destructive {
+            return schema::FieldChangeKind::Destructive;
+        }
+        let holds_data = if old.is_vector() {
+            self.vector.field_holds_live_vector(name).await
+        } else {
+            self.lexical.field_holds_live_data(name)
+        };
+        match holds_data {
+            Ok(holds_data) => schema::classify_by_data(old, new, holds_data),
+            Err(e) => {
+                log::warn!(
+                    "update_field: cannot read whether a document holds data of field '{name}', \
+                     so the change is taken as destructive: {e}"
+                );
+                schema::FieldChangeKind::Destructive
+            }
+        }
     }
 
     /// Resolve a [`LexicalSearchQuery`] into a concrete [`Query`] object.
@@ -8421,6 +8548,18 @@ mod tests {
             )
             .build();
         let engine = Engine::new(storage, schema).await.unwrap();
+        // The field holds a vector, so the change discards data and is
+        // Destructive: one holding none would be a Reindex (Issue #1902).
+        engine
+            .put_document(
+                "d",
+                Document::builder()
+                    .add_vector("embedding", vec![1.0, 0.0, 0.0, 0.0])
+                    .build(),
+            )
+            .await
+            .unwrap();
+        engine.commit().await.unwrap();
 
         let new_option = schema::FieldOption::Hnsw(
             crate::vector::core::field::HnswOption::default().dimension(8),
@@ -8555,6 +8694,64 @@ mod tests {
             outcome.schema.pending_reindex.contains("embedding"),
             "a Destructive change must be recorded in pending_reindex"
         );
+    }
+
+    /// Issue #1902: a failure to read whether the field holds data keeps a
+    /// change that empties it `Destructive`, also in a dry run. A field
+    /// that a failed recreation left unregistered in the vector store, as
+    /// `VectorStore::rebuild_field` with `purge` can after removing it, is
+    /// then recreated by the applied call, and recorded.
+    #[tokio::test]
+    async fn a_failed_read_keeps_a_change_that_empties_the_field_destructive() {
+        use crate::vector::core::field::HnswOption;
+
+        let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new(Default::default()));
+        let hnsw =
+            |dimension| schema::FieldOption::Hnsw(HnswOption::default().dimension(dimension));
+        let schema = Schema::builder()
+            .add_field("embedding", hnsw(4))
+            .add_text_field("body", crate::lexical::core::field::TextOption::default())
+            .build();
+        let engine = Engine::new(storage, schema).await.unwrap();
+        // A live document, so a record stays after the commit.
+        engine
+            .put_document("b", Document::builder().add_text("body", "x").build())
+            .await
+            .unwrap();
+        engine.commit().await.unwrap();
+        // As a recreation that failed after removing the field.
+        engine.vector.delete_field("embedding").await.unwrap();
+
+        let dry = UpdateFieldOptions {
+            reindex: false,
+            dry_run: true,
+        };
+        let outcome = engine
+            .update_field("embedding", hnsw(8), dry)
+            .await
+            .unwrap();
+        assert_eq!(outcome.classification, schema::FieldChangeKind::Destructive);
+
+        let applied = UpdateFieldOptions {
+            reindex: true,
+            dry_run: false,
+        };
+        let outcome = engine
+            .update_field("embedding", hnsw(8), applied)
+            .await
+            .unwrap();
+        assert_eq!(outcome.classification, schema::FieldChangeKind::Destructive);
+        assert!(outcome.schema.pending_reindex.contains("embedding"));
+        engine
+            .put_document(
+                "d",
+                Document::builder()
+                    .add_vector("embedding", vec![1.0; 8])
+                    .build(),
+            )
+            .await
+            .unwrap();
+        engine.commit().await.unwrap();
     }
 
     /// Issue #1548: `delete_field` removes the field from `pending_reindex`

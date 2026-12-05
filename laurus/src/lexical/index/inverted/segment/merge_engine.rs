@@ -970,6 +970,45 @@ impl MergeEngine {
         Ok(false)
     }
 
+    /// Whether a live document of `segments` holds data of `field` (Issue
+    /// #1902): a length of it, which the writer records for every value it
+    /// gives terms or points, or a stored value of it, from which doc
+    /// values and stored tokens are built. What discarding the field from
+    /// every segment, as a change of the field to a vector option does,
+    /// would discard.
+    ///
+    /// A document deleted in a segment's deletion bitmap is left out, and
+    /// `pending_deleted` adds a writer's deletes and updates since its last
+    /// commit, as in [`Self::any_document_without_stored_value`]. Stops at
+    /// the first document found.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a segment's norms, stored documents or deletion
+    /// bitmap cannot be read.
+    pub(crate) fn any_document_with_field_data(
+        &self,
+        segments: &[SegmentInfo],
+        field: &str,
+        pending_deleted: &dyn Fn(u64) -> bool,
+    ) -> Result<bool> {
+        for info in segments {
+            let reader = SegmentReader::open(info.clone(), self.storage.clone())?;
+            let has_lengths = reader.norms_field_names()?.iter().any(|name| name == field);
+            for doc_id in reader.doc_ids()? {
+                if pending_deleted(doc_id) || reader.is_deleted(doc_id)? {
+                    continue;
+                }
+                if (has_lengths && reader.field_length(doc_id, field)?.is_some())
+                    || reader.has_stored_field(doc_id, field)? == Some(true)
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// Whether any two of `segments`' doc_id ranges overlap, from
     /// [`SegmentInfo::min_doc_id`]/[`SegmentInfo::max_doc_id`] alone (no
     /// I/O). A segment with `doc_count == 0` is skipped: its `(0, 0)` range

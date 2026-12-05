@@ -468,6 +468,21 @@ impl<B: SegmentedBackend> VectorIndex for SegmentedIndex<B> {
         )))
     }
 
+    /// Each sealed segment's ids of the field, which its reader keeps by
+    /// field, until one the bitmap does not mark (Issue #1902): unlike the
+    /// facade [`Self::reader`] builds, nothing lists every id first.
+    fn holds_live_vector(&self, field: &str) -> Result<bool> {
+        self.check_closed()?;
+        let config = self.config();
+        let (readers, bitmap) = self.shared.sealed_readers_newest_first(&config)?;
+        Ok(readers.iter().any(|reader| {
+            reader
+                .doc_ids_for_field(field)
+                .iter()
+                .any(|doc_id| !bitmap.as_ref().is_some_and(|b| b.is_deleted(*doc_id)))
+        }))
+    }
+
     fn writer(&self) -> Result<Box<dyn VectorIndexWriter>> {
         self.check_closed()?;
 
@@ -922,6 +937,17 @@ impl<B: SegmentedBackend> VectorIndexWriter for SegmentedWriter<B> {
                 !self.inner.vectors().is_empty() || B::writer_tracks_pending_changes(&self.inner)
             }
         }
+    }
+
+    /// The buffered vectors of `field`, without the documents the shared
+    /// bitmap marks deleted (Issue #1902): a soft delete marks the bitmap
+    /// and leaves the buffered copy, and a put clears the mark of the
+    /// document it buffers.
+    fn holds_live_buffered_vector(&self, field: &str) -> Result<bool> {
+        let bitmap = self.shared.core.bitmap()?;
+        Ok(self.inner.vectors().iter().any(|(doc_id, name, _)| {
+            name == field && !bitmap.as_ref().is_some_and(|b| b.is_deleted(*doc_id))
+        }))
     }
 
     fn commit(&mut self) -> Result<()> {

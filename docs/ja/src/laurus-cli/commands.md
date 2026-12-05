@@ -410,12 +410,12 @@ laurus update field --name <NAME> --field-option <JSON> [--reindex] [--dry-run]
 | 分類 | フィールドのデータ | 例 | 適用 |
 | :--- | :--- | :--- | :--- |
 | `MetadataOnly` | 変わらない | Hnsw フィールドの `default_ef_search` | 常に適用 |
-| `Reindex` | インデックスにあるデータから作り直す | Hnsw フィールドの `m`・`ef_construction`、ベクトルフィールドの Hnsw・Flat・Ivf の間でのインデックスの種類、Text フィールドの `analyzer` | `--reindex` を付けたときだけ |
-| `Destructive` | 捨てる | ベクトルフィールドの `dimension`・`distance`・`embedder`、MultiVector との間でのインデックスの種類 | `--reindex` を付けたときだけ |
+| `Reindex` | インデックスにあるデータから作り直す。データを持つドキュメントが無ければ空から作り直す | Hnsw フィールドの `m`・`ef_construction`、ベクトルフィールドの Hnsw・Flat・Ivf の間でのインデックスの種類、Text フィールドの `analyzer`、ベクトルを持つドキュメントが無いベクトルフィールドの `dimension` | `--reindex` を付けたときだけ |
+| `Destructive` | 捨てる | ドキュメントがベクトルを持つベクトルフィールドの `dimension`・`distance`・`embedder`、MultiVector との間でのインデックスの種類 | `--reindex` を付けたときだけ |
 
 `Destructive` の変更を適用すると、そのフィールドはスキーマの `pending_reindex` にも載ります。`laurus get schema` で表示されるので、ドキュメントを入れ直す必要のあるフィールドを見つけられます。変更の前に書いたドキュメントがすべて削除されるか、入れ直されて commit されると、フィールドは一覧から外れます。後の `Reindex` では外れません。フィールドを一覧に載せて `schema.toml` を保存するのは、データを捨てる前です。そのため、クラッシュや保存の失敗でコマンドが中断しても、フィールドは一覧に残ります。
 
-`--field-option` はフィールドのオプション全体を置き換えます。省略したキーは、フィールドの今の値ではなくデフォルト値になります。Hnsw・Flat・MultiVector のフィールドでは `dimension` も同じで、デフォルトは `128` です。384 次元のフィールドで `dimension` を省略すると `Destructive` の変更になります。
+`--field-option` はフィールドのオプション全体を置き換えます。省略したキーは、フィールドの今の値ではなくデフォルト値になります。Hnsw・Flat・MultiVector のフィールドでは `dimension` も同じで、デフォルトは `128` です。ベクトルを持つ 384 次元のフィールドで `dimension` を省略すると `Destructive` の変更になります。
 
 このコマンドは `--format` にかかわらず 1 行だけを出力し、スキーマは出力しません。結果は `laurus get schema` で確認してください。
 

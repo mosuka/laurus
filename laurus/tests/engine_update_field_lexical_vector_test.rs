@@ -228,6 +228,14 @@ async fn change(engine: &Engine, option: FieldOption) -> Schema {
     outcome.schema
 }
 
+/// Change `v`, whose option of the old kind holds no live document's data,
+/// to `option`: a `Reindex`, since it discards nothing (Issue #1902).
+async fn change_holding_nothing(engine: &Engine, option: FieldOption) -> Schema {
+    let outcome = engine.update_field("v", option, REINDEX).await.unwrap();
+    assert_eq!(outcome.classification, FieldChangeKind::Reindex);
+    outcome.schema
+}
+
 // --- lexical to vector ---
 
 /// The lexical data goes with the change: a lexical field of the same name
@@ -289,7 +297,8 @@ async fn a_change_to_a_vector_field_and_back_finds_nothing_of_the_old_data() {
             } else {
                 engine
             };
-            change(&engine, lexical.clone()).await;
+            // The vector field the first change created holds nothing.
+            change_holding_nothing(&engine, lexical.clone()).await;
             let found = match lexical {
                 FieldOption::Integer(_) => range(&engine).await,
                 _ => alpha(&engine).await,
@@ -376,7 +385,8 @@ async fn a_change_to_a_lexical_field_and_back_finds_nothing_of_the_old_vectors()
     let dir = TempDir::new().unwrap();
     let engine = filled(&dir, flat()).await;
     change(&engine, integer()).await;
-    change(&engine, flat()).await;
+    // The lexical field the first change created holds nothing.
+    change_holding_nothing(&engine, flat()).await;
     assert_eq!(nearest_in_v(&engine).await, none());
     put(&engine, &flat(), [9]).await;
     engine.commit().await.unwrap();
@@ -393,7 +403,10 @@ async fn a_change_to_a_lexical_field_discards_data_an_earlier_version_left() {
     // As a schema saved by that version after the change.
     let engine = open(&dir, schema(flat())).await;
 
-    change(&engine, integer()).await;
+    // The vector field holds no vector, and the lexical data the earlier
+    // version left is not the field's under this schema, so discarding it
+    // is not taken as a loss (Issue #1902).
+    change_holding_nothing(&engine, integer()).await;
     assert_eq!(range(&engine).await, none());
     assert_eq!(filtered(&engine).await, none());
 }

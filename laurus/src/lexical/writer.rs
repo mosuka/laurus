@@ -276,6 +276,26 @@ pub trait LexicalIndexWriter: Send + Sync + std::fmt::Debug {
         ))
     }
 
+    /// Whether a live document this writer holds since its last commit, one
+    /// it buffers or one in a segment it flushed and has not published,
+    /// holds data of the field `name`: a length of it (its terms or points)
+    /// or a stored value of it (Issue #1902).
+    ///
+    /// [`LexicalIndex::field_holds_live_data`](crate::lexical::index::LexicalIndex::field_holds_live_data)
+    /// answers for the published segments; discarding the field commits the
+    /// writer first, so a dry run asks both.
+    ///
+    /// # Errors
+    ///
+    /// The default implementation always errors, so that a writer that
+    /// cannot tell does not report a field without data. Implementations
+    /// also error if reading a flushed segment fails.
+    fn field_holds_live_data_uncommitted(&self, _name: &str) -> Result<bool> {
+        Err(crate::error::LaurusError::InvalidOperation(
+            "This writer cannot tell whether a field holds data".to_string(),
+        ))
+    }
+
     /// Invalidate any cached view of the committed segments (Issue #864).
     ///
     /// Called by the store after an operation that rewrites segments behind a
