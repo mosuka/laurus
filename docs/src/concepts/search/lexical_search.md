@@ -52,6 +52,8 @@ let query = PhraseQuery::from_phrase("body", "machine learning");
 
 Phrase queries require term positions to be stored (the default for `TextOption`). On a multi-valued text field (`multi_valued = true`) the elements share one position sequence separated by the field's `position_increment_gap` (default 100), so a phrase never spans two elements unless its slop reaches that gap — see [Schema and Fields](../schema_and_fields.md#multi-valued-fields).
 
+A phrase query first finds the documents that hold a term (or one of its alternatives, such as a stacked synonym) at every one of its positions, led by the position whose terms have the fewest postings, and compares positions only in those documents (Issue #579). Its matcher and scorer share one computation of its matches; inside a Boolean query it is still computed twice, once for the Boolean's matcher and once for its scorer.
+
 ### BooleanQuery
 
 Combines multiple queries with boolean logic.

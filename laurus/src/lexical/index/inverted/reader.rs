@@ -330,6 +330,18 @@ impl crate::lexical::reader::PostingIterator for InvertedIndexPostingIterator {
         }
     }
 
+    fn positions_into(&self, out: &mut Vec<u64>) -> Result<()> {
+        if self.position >= self.data.doc_ids.len() {
+            return Ok(());
+        }
+        if let Some(per_doc) = &self.data.positions
+            && let Some(positions) = &per_doc[self.position]
+        {
+            out.extend(positions.iter().map(|&v| v as u64));
+        }
+        Ok(())
+    }
+
     fn next(&mut self) -> Result<bool> {
         if self.data.doc_ids.is_empty() {
             return Ok(false);
@@ -4046,6 +4058,11 @@ impl crate::lexical::reader::PostingIterator for MergedPostingIterator {
     fn positions(&self) -> Result<Vec<u64>> {
         self.current_wrapper()
             .map_or(Ok(Vec::new()), |w| w.iter.positions())
+    }
+
+    fn positions_into(&self, out: &mut Vec<u64>) -> Result<()> {
+        self.current_wrapper()
+            .map_or(Ok(()), |w| w.iter.positions_into(out))
     }
 
     fn next(&mut self) -> Result<bool> {
