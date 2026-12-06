@@ -30,6 +30,8 @@ pub mod pq_storage;
 pub mod quantized_io;
 pub mod quantized_segment;
 pub mod quantized_storage;
+#[cfg(test)]
+mod read_error_tests;
 pub mod rerank_sidecar;
 pub mod rerank_storage;
 pub(crate) mod row_pool;
@@ -784,7 +786,17 @@ impl ManagedVectorIndex {
     }
 
     /// Create a reader for this index.
-    /// Returns a boxed VectorIndexReader that can be used for searching.
+    ///
+    /// Reads the segment that [`Self::write`] wrote. While none has been
+    /// written (after [`Self::finalize`] and before [`Self::write`]), and for
+    /// a MultiVector index, it answers from the writer's vectors.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the index is not finalized, if the storage cannot
+    /// tell whether the written segment is there, or if the written segment
+    /// fails to load: a segment that cannot be read is not answered from the
+    /// writer's vectors instead (Issue #1921).
     pub fn reader(&self) -> Result<Arc<dyn crate::vector::reader::VectorIndexReader>> {
         let finalized = *self.is_finalized.read();
         if !finalized {
@@ -793,33 +805,29 @@ impl ManagedVectorIndex {
             ));
         }
 
-        // Try loading from storage if available (index was written via write()).
-        if let Some(storage) = &self.storage {
-            let path_guard = self.index_path.read();
-            if let Some(path) = &*path_guard {
-                let storage_result: Result<Arc<dyn crate::vector::reader::VectorIndexReader>> =
-                    match &self.config {
-                        VectorIndexTypeConfig::Flat(c) => {
-                            FlatVectorIndexReader::load(storage.clone(), path, c.distance_metric)
-                                .map(|r| Arc::new(r) as _)
-                        }
-                        VectorIndexTypeConfig::HNSW(c) => {
-                            HnswIndexReader::load(storage.clone(), path, c.distance_metric)
-                                .map(|r| Arc::new(r) as _)
-                        }
-                        VectorIndexTypeConfig::IVF(c) => {
-                            IvfIndexReader::load(storage.clone(), path, c.distance_metric)
-                                .map(|r| Arc::new(r) as _)
-                        }
-                        VectorIndexTypeConfig::MultiVector(_) => {
-                            Err(Self::multi_vector_unsupported())
-                        }
-                    };
-                if let Ok(reader) = storage_result {
-                    return Ok(reader);
+        if let Some(storage) = &self.storage
+            && let Some(path) = &*self.index_path.read()
+        {
+            let written = match &self.config {
+                VectorIndexTypeConfig::Flat(c) => {
+                    Self::load_written(storage, path, flat::segment::LAYOUT.primary, || {
+                        FlatVectorIndexReader::load(storage.clone(), path, c.distance_metric)
+                    })?
                 }
-                // Fall through to in-memory reader if storage load fails
-                // (e.g., finalize() was called but write() was not).
+                VectorIndexTypeConfig::HNSW(c) => {
+                    Self::load_written(storage, path, hnsw::segment::LAYOUT.primary, || {
+                        HnswIndexReader::load(storage.clone(), path, c.distance_metric)
+                    })?
+                }
+                VectorIndexTypeConfig::IVF(c) => {
+                    Self::load_written(storage, path, ivf::segment::LAYOUT.primary, || {
+                        IvfIndexReader::load(storage.clone(), path, c.distance_metric)
+                    })?
+                }
+                VectorIndexTypeConfig::MultiVector(_) => None,
+            };
+            if let Some(reader) = written {
+                return Ok(reader);
             }
         }
 
@@ -831,5 +839,24 @@ impl ManagedVectorIndex {
             self.config.distance_metric(),
         )?;
         Ok(Arc::new(reader))
+    }
+
+    /// The reader `load` loads from the segment written at
+    /// `{path}{primary}`, or `None` when no such file is there.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the storage cannot tell whether the file is
+    /// there, or the error of `load`.
+    fn load_written<R: crate::vector::reader::VectorIndexReader + 'static>(
+        storage: &Arc<dyn Storage>,
+        path: &str,
+        primary: &str,
+        load: impl FnOnce() -> Result<R>,
+    ) -> Result<Option<Arc<dyn crate::vector::reader::VectorIndexReader>>> {
+        if !storage.try_file_exists(&format!("{path}{primary}"))? {
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(load()?)))
     }
 }
