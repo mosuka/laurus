@@ -443,7 +443,9 @@ impl InvertedIndex {
     /// Recount one segment's deletions (Issue #1212): the bits of its
     /// `.delmap` that fall on documents it holds. `Some(0)` without
     /// deletions or without a bitmap, which its readers also treat as none;
-    /// `None` when the bitmap cannot be read.
+    /// `None` when the bitmap cannot be read, or when the doc-id set of a
+    /// segment with gaps cannot be read now (Issue #1909), so that neither
+    /// is persisted as a count.
     fn recount_deletions(storage: &dyn Storage, info: &SegmentInfo) -> Option<u64> {
         if !info.has_deletions {
             return Some(0);
@@ -467,19 +469,36 @@ impl InvertedIndex {
                 return None;
             }
         };
-        let membership = Membership::from_shape(info.min_doc_id, info.max_doc_id, info.doc_count)
-            .unwrap_or_else(|| {
+        let membership = match Membership::from_shape(
+            info.min_doc_id,
+            info.max_doc_id,
+            info.doc_count,
+        ) {
+            Some(membership) => membership,
+            None => {
+                let loaded = crate::lexical::index::structures::doc_id_set::load_segment_doc_ids(
+                    storage,
+                    &info.segment_id,
+                );
+                if let Err(err) = &loaded
+                    && Membership::load_error_may_pass(err)
+                {
+                    log::warn!(
+                        "cannot read the doc-id set of segment {}: {err}; its deletions are left \
+                         uncounted until the index is next opened",
+                        info.segment_id
+                    );
+                    return None;
+                }
                 Membership::from_loaded(
                     &info.segment_id,
                     info.min_doc_id,
                     info.max_doc_id,
                     info.doc_count,
-                    crate::lexical::index::structures::doc_id_set::load_segment_doc_ids(
-                        storage,
-                        &info.segment_id,
-                    ),
+                    loaded,
                 )
-            });
+            }
+        };
         Some(membership.held_deletions(
             &bitmap.into_deleted_docs(),
             info.min_doc_id,

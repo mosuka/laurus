@@ -10,7 +10,7 @@ use std::sync::Arc;
 use roaring::RoaringTreemap;
 use serde::{Deserialize, Serialize};
 
-use crate::error::Result;
+use crate::error::{LaurusError, Result};
 
 /// Information about a segment in the inverted index.
 ///
@@ -100,7 +100,10 @@ pub(crate) enum Membership {
     /// written before it existed).
     Set(Arc<RoaringTreemap>),
     /// Not recorded (a pre-#555 segment), or a recorded set that disagrees
-    /// with the segment and so is not trusted.
+    /// with the segment or fails its checks, and so is not trusted. A set
+    /// that the storage cannot open or read now is unknown for the call
+    /// that meets the failure, and a segment reader's core and a writer do
+    /// not keep it (Issue #1909); see [`Membership::load_error_may_pass`].
     Unknown,
 }
 
@@ -118,13 +121,52 @@ impl Membership {
         }
     }
 
+    /// Whether a failure to load a doc-id set may pass (Issue #1909): the
+    /// storage or the operating system could not open or read the part
+    /// ([`LaurusError::Storage`], or [`LaurusError::Io`] other than an
+    /// unexpected end or invalid data), as when the process runs out of file
+    /// handles. A set that cannot be read now is neither one the segment
+    /// lacks nor one it cannot trust, so nothing derived from it is kept: a
+    /// segment reader's core and a writer answer the call that meets the
+    /// failure with [`Membership::Unknown`] and read the set again on the
+    /// next call, and a deletion count taken then is left uncounted.
+    ///
+    /// Any other error is from a set that reads but fails its checks: a
+    /// wrong magic, version, length or checksum, or a part that ends early
+    /// (an [`std::io::ErrorKind::UnexpectedEof`]). It stays unknown, as a set
+    /// that disagrees with the segment does. A storage error can also come
+    /// from a compound container whose table fails its checks; it is read
+    /// again on each call, and answers with [`Membership::Unknown`] each time.
+    pub(crate) fn load_error_may_pass(err: &LaurusError) -> bool {
+        match err {
+            LaurusError::Storage(_) => true,
+            LaurusError::Io(err) => !matches!(
+                err.kind(),
+                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::InvalidData
+            ),
+            _ => false,
+        }
+    }
+
+    /// Warn that `segment_id`'s doc-id set could not be read, with an error
+    /// that may pass ([`Self::load_error_may_pass`]). Its holder warns once,
+    /// not on every call that reads the set again.
+    pub(crate) fn warn_unreadable(segment_id: &str, err: &LaurusError) {
+        log::warn!(
+            "cannot read the doc-id set of segment {segment_id}: {err}; treating the ids it holds \
+             as unknown until it is read again"
+        );
+    }
+
     /// What a segment holds, from a doc-id set loaded for it.
     ///
     /// The set is trusted only if it matches the segment's recorded count
     /// and range: a wrong set would, for the writer, skip a real copy's
     /// deletion and leave a duplicate, and for the reader, mis-state its
-    /// live documents. A mismatch or a read error is warned about and
-    /// yields [`Membership::Unknown`]; a missing set yields it silently.
+    /// live documents. A mismatch or an error is warned about and yields
+    /// [`Membership::Unknown`]; a missing set yields it silently. A holder
+    /// that keeps the result asks [`Self::load_error_may_pass`] first, and
+    /// keeps nothing for an error that may pass.
     pub(crate) fn from_loaded(
         segment_id: &str,
         min_doc_id: u64,

@@ -472,8 +472,15 @@ pub struct InvertedIndexWriter {
     /// slot map) the first time a deletion's range lookup lands on it with
     /// gaps in its range. `None` records a segment whose set is unavailable
     /// or untrustworthy, which then falls back to range matching. Kept in
-    /// step with [`Self::segment_ranges`].
+    /// step with [`Self::segment_ranges`]. A set the storage cannot open
+    /// or read now is not recorded, so the next lookup reads it again
+    /// (Issue #1909).
     segment_members: AHashMap<String, Membership>,
+
+    /// The segments whose doc-id set failed to read with an error that may
+    /// pass, already warned about, so that the lookups that read it again
+    /// do not warn again (Issue #1909).
+    unreadable_members_warned: AHashSet<String>,
 
     /// Highest `max_doc_id` across [`Self::segment_ranges`] (0 when no
     /// segments exist). Fresh doc IDs handed out by the WAL are strictly
@@ -1080,6 +1087,7 @@ impl InvertedIndexWriter {
             pending_publish: Vec::new(),
             segment_ranges,
             segment_members: AHashMap::new(),
+            unreadable_members_warned: AHashSet::new(),
             max_committed_doc_id,
             deletion_manager: None,
             pending_meta_deletions: AHashSet::new(),
@@ -2549,6 +2557,7 @@ impl InvertedIndexWriter {
             .retain(|range| !dropped_ids.contains(range.segment_id.as_str()));
         for segment_id in &dropped {
             self.segment_members.remove(segment_id);
+            self.unreadable_members_warned.remove(segment_id);
             self.pending_meta_deletions.remove(segment_id);
             if let Some(manager) = &self.deletion_manager {
                 manager.forget_segment(segment_id);
@@ -2935,8 +2944,11 @@ impl InvertedIndexWriter {
     fn segment_holds(&mut self, range: &SegmentRange, doc_id: u64) -> bool {
         // Unknown membership keeps range matching: a set trusted wrongly
         // would skip a real copy's deletion and leave a duplicate, which is
-        // worse than an extra deletion bit.
-        self.segment_membership(range).holds(doc_id).unwrap_or(true)
+        // worse than an extra deletion bit. A set that cannot be read now
+        // counts as unknown for this lookup (Issue #1909).
+        self.segment_membership(range)
+            .and_then(|membership| membership.holds(doc_id))
+            .unwrap_or(true)
     }
 
     /// What the segment described by `range` holds (Issues #1210 / #1212),
@@ -2947,30 +2959,52 @@ impl InvertedIndexWriter {
     /// writer flushed, loaded from `.ids` (or `.norms`) for a committed one.
     /// A set that is missing, unreadable or disagrees with the segment's
     /// recorded count and range yields [`Membership::Unknown`].
-    fn segment_membership(&mut self, range: &SegmentRange) -> Membership {
+    ///
+    /// # Returns
+    ///
+    /// `None` when the storage cannot open or read the set now
+    /// ([`Membership::load_error_may_pass`]): nothing is recorded, so the
+    /// next lookup reads the set again, and the caller decides what the
+    /// lookup answers (Issue #1909).
+    fn segment_membership(&mut self, range: &SegmentRange) -> Option<Membership> {
         if let Some(cached) = self.segment_members.get(&range.segment_id) {
-            return cached.clone();
+            return Some(cached.clone());
         }
         let membership =
-            Membership::from_shape(range.min_doc_id, range.max_doc_id, range.doc_count)
-                .unwrap_or_else(|| {
+            match Membership::from_shape(range.min_doc_id, range.max_doc_id, range.doc_count) {
+                Some(membership) => membership,
+                None => {
+                    let loaded = load_segment_doc_ids(self.storage.as_ref(), &range.segment_id);
+                    if let Err(err) = &loaded
+                        && Membership::load_error_may_pass(err)
+                    {
+                        if self
+                            .unreadable_members_warned
+                            .insert(range.segment_id.clone())
+                        {
+                            Membership::warn_unreadable(&range.segment_id, err);
+                        }
+                        return None;
+                    }
                     Membership::from_loaded(
                         &range.segment_id,
                         range.min_doc_id,
                         range.max_doc_id,
                         range.doc_count,
-                        load_segment_doc_ids(self.storage.as_ref(), &range.segment_id),
+                        loaded,
                     )
-                });
+                }
+            };
         self.segment_members
             .insert(range.segment_id.clone(), membership.clone());
-        membership
+        Some(membership)
     }
 
     /// How many documents of `segment_id` are deleted, as the manifest
     /// records it (Issue #1212): the deletions its bitmap holds for
     /// documents the segment holds. `None` when it cannot be counted — no
-    /// cached range or no bitmap — which the index then recounts.
+    /// cached range, no bitmap, or a doc-id set that cannot be read now
+    /// (Issue #1909) — which the index then recounts.
     fn segment_deletion_count(&mut self, segment_id: &str) -> Option<u64> {
         let range = self
             .segment_ranges
@@ -2978,7 +3012,7 @@ impl InvertedIndexWriter {
             .find(|range| range.segment_id == segment_id)?
             .clone();
         let bitmap = self.deletion_manager.as_ref()?.bitmap(segment_id)?;
-        let membership = self.segment_membership(&range);
+        let membership = self.segment_membership(&range)?;
         Some(membership.held_deletions(
             &bitmap.deleted_docs.read().unwrap(),
             range.min_doc_id,
@@ -3021,6 +3055,7 @@ impl InvertedIndexWriter {
                 .unwrap_or(0);
             drop(state);
             self.segment_members.clear();
+            self.unreadable_members_warned.clear();
             self.deletion_manager = None;
             self.pending_meta_deletions.clear();
             self.flushed_segments.clear();
@@ -3032,6 +3067,7 @@ impl InvertedIndexWriter {
         // record to rebuild from — clear to empty.
         self.segment_ranges = Vec::new();
         self.segment_members.clear();
+        self.unreadable_members_warned.clear();
         self.max_committed_doc_id = 0;
         self.deletion_manager = None;
         self.pending_meta_deletions.clear();
