@@ -323,8 +323,7 @@ enum EntryKind {
     Dir,
     /// A regular file, or a symbolic link to one.
     File,
-    /// Anything else (a socket, a FIFO, a dangling link), or an entry whose
-    /// type cannot be read.
+    /// Anything else: a socket, a FIFO, a dangling link.
     Other,
 }
 
@@ -341,27 +340,40 @@ enum EntryKind {
 /// It differs from those two only for entries a working index directory
 /// does not hold: in a directory that can be read but not searched, a
 /// file's entry is a file here and nothing to them; a file deleted after
-/// the listing is still a file here; and on Windows, a reparse point that
-/// is neither a symbolic link nor a junction is a file here.
-fn entry_kind(entry: &std::fs::DirEntry) -> EntryKind {
-    let Ok(file_type) = entry.file_type() else {
-        return EntryKind::Other;
+/// the listing is still a file here, or `Other` where the file system gives
+/// no type in the listing; and on Windows, a reparse point that is neither
+/// a symbolic link nor a junction is a file here.
+///
+/// # Errors
+///
+/// Returns the error of reading the entry's type, or of looking up the
+/// target of a symbolic link other than a dangling one, which is
+/// [`EntryKind::Other`] (Issue #1914): a link that cannot be followed, such
+/// as one to itself, may stand for a file.
+fn entry_kind(entry: &std::fs::DirEntry) -> std::io::Result<EntryKind> {
+    let file_type = match entry.file_type() {
+        Ok(file_type) => file_type,
+        // Removed since the listing, where the file system gives no type
+        // and the standard library looks the entry up.
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(EntryKind::Other),
+        Err(e) => return Err(e),
     };
     let file_type = if file_type.is_symlink() {
         match std::fs::metadata(entry.path()) {
             Ok(metadata) => metadata.file_type(),
-            Err(_) => return EntryKind::Other,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(EntryKind::Other),
+            Err(e) => return Err(e),
         }
     } else {
         file_type
     };
-    if file_type.is_dir() {
+    Ok(if file_type.is_dir() {
         EntryKind::Dir
     } else if file_type.is_file() {
         EntryKind::File
     } else {
         EntryKind::Other
-    }
+    })
 }
 
 impl FileStorage {
@@ -440,9 +452,22 @@ impl FileStorage {
     /// is a directory or a file as the directory listing tells it (see
     /// [`entry_kind`]), so only a symbolic link costs a `stat`.
     ///
-    /// A directory or an entry that cannot be read, and an entry whose name
-    /// is not UTF-8, is skipped, so the walk itself never fails.
-    fn walk(&self, prefix: &str) -> Vec<String> {
+    /// An entry whose name is not UTF-8, which cannot be a name laurus
+    /// writes, and an entry that is neither a file nor a directory, such as
+    /// a dangling link, a socket or a FIFO, are skipped. A directory removed
+    /// while the walk runs is skipped too.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, naming the path, for a directory the walk reads
+    /// and cannot list, an entry it cannot read, and a symbolic link whose
+    /// target it cannot look up (Issue #1914). Leaving those out answered
+    /// that their files are not there, and a store opened as empty, or
+    /// wrote over, what it could not see.
+    fn walk(&self, prefix: &str) -> Result<Vec<String>> {
+        let list_error = |path: &Path, e: std::io::Error| -> LaurusError {
+            StorageError::IoError(format!("Failed to list {}: {e}", path.display())).into()
+        };
         let mut files = Vec::new();
         // A directory to read, and its name relative to the root ("" for
         // the root itself).
@@ -450,14 +475,15 @@ impl FileStorage {
 
         while let Some((dir, dir_name)) = queue.pop() {
             record_listed_dir(&dir);
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                // Removed since the directory that holds it was read.
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(list_error(&dir, e)),
             };
 
             for entry in entries {
-                let Ok(entry) = entry else {
-                    continue;
-                };
+                let entry = entry.map_err(|e| list_error(&dir, e))?;
                 let file_name = entry.file_name();
                 let Some(entry_name) = file_name.to_str() else {
                     continue;
@@ -476,7 +502,7 @@ impl FileStorage {
                 if !matches && !is_ancestor_of_prefix(&name, prefix) {
                     continue;
                 }
-                match entry_kind(&entry) {
+                match entry_kind(&entry).map_err(|e| list_error(&entry.path(), e))? {
                     EntryKind::Dir => queue.push((entry.path(), name)),
                     EntryKind::File if matches => files.push(name),
                     EntryKind::File | EntryKind::Other => {}
@@ -485,7 +511,7 @@ impl FileStorage {
         }
 
         files.sort();
-        files
+        Ok(files)
     }
 
     /// Check if the storage is closed.
@@ -605,7 +631,7 @@ impl FileStorage {
             for entry in entries.flatten() {
                 // Taken from the listing, with no `stat` of every file
                 // (Issue #1799).
-                if entry_kind(&entry) == EntryKind::Dir {
+                if matches!(entry_kind(&entry), Ok(EntryKind::Dir)) {
                     Self::sync_directory_recursive(&entry.path())?;
                 }
             }
@@ -915,7 +941,7 @@ impl Storage for FileStorage {
 
     fn list_files(&self) -> Result<Vec<String>> {
         self.check_closed()?;
-        Ok(self.walk(""))
+        self.walk("")
     }
 
     /// List the files whose name starts with `prefix`, reading only the
@@ -925,7 +951,7 @@ impl Storage for FileStorage {
     /// not read the other stores' files.
     fn list_files_with_prefix(&self, prefix: &str) -> Result<Vec<String>> {
         self.check_closed()?;
-        Ok(self.walk(prefix))
+        self.walk(prefix)
     }
 
     fn file_size(&self, name: &str) -> Result<u64> {
@@ -2280,6 +2306,64 @@ mod tests {
         assert!(err.contains("loop.bin"), "{err}");
         assert!(!storage.file_exists("loop.bin"));
         assert!(!storage.file_exists("dangling.bin"));
+    }
+
+    /// Issue #1914: a listing reports, naming it, a symbolic link it cannot
+    /// follow and a directory it visits and cannot list, rather than
+    /// leaving their files out; it still skips a dangling link and a name
+    /// that is not UTF-8, which cannot be files laurus wrote, and does not
+    /// visit a directory outside its prefix.
+    #[cfg(unix)]
+    #[test]
+    fn a_listing_reports_what_it_cannot_read() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (temp_dir, storage) = create_test_storage();
+        for name in ["a/here.bin", "b/x.bin"] {
+            let mut output = storage.create_output(name).unwrap();
+            output.write_all(b"data").unwrap();
+            output.close().unwrap();
+        }
+        let a = temp_dir.path().join("a");
+        std::os::unix::fs::symlink("nowhere.bin", a.join("dangling.bin")).unwrap();
+        // APFS refuses a name that is not UTF-8.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            std::fs::write(a.join(std::ffi::OsStr::from_bytes(b"\xff.bin")), b"x").unwrap();
+        }
+        assert_eq!(
+            storage.list_files_with_prefix("a/").unwrap(),
+            vec!["a/here.bin"]
+        );
+
+        std::os::unix::fs::symlink("loop.bin", a.join("loop.bin")).unwrap();
+        let err = storage
+            .list_files_with_prefix("a/")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("a/loop.bin"), "{err}");
+        // Outside the prefix, `a/` is not visited.
+        assert_eq!(
+            storage.list_files_with_prefix("b/").unwrap(),
+            vec!["b/x.bin"]
+        );
+        std::fs::remove_file(a.join("loop.bin")).unwrap();
+
+        let b = temp_dir.path().join("b");
+        std::fs::set_permissions(&b, std::fs::Permissions::from_mode(0o300)).unwrap();
+        // Root passes the permission check, so the case cannot be made.
+        let makes_the_case = std::fs::read_dir(&b).is_err();
+        let under = storage.list_files_with_prefix("b/");
+        let outside = storage.list_files_with_prefix("a/");
+        let all = storage.list_files();
+        std::fs::set_permissions(&b, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if makes_the_case {
+            let err = under.unwrap_err().to_string();
+            assert!(err.contains(&b.display().to_string()), "{err}");
+            assert!(all.is_err(), "{all:?}");
+        }
+        assert_eq!(outside.unwrap(), vec!["a/here.bin"]);
     }
 
     /// Issue #1907: a temporary name that cannot be checked, here a symlink

@@ -548,8 +548,13 @@ impl DeletionLog {
     }
 
     /// Load sequence number from existing log.
+    ///
+    /// A log that the storage cannot check, or that is there and cannot be
+    /// opened, is an error, rather than an empty log whose sequence starts
+    /// again from 0 (Issue #1914).
     fn load_sequence(&self) -> Result<()> {
-        if let Ok(input) = self.storage.open_input(&self.log_path) {
+        if self.storage.try_file_exists(&self.log_path)? {
+            let input = self.storage.open_input(&self.log_path)?;
             let mut reader = StructReader::new(input)?;
             let mut max_sequence = 0;
 
@@ -956,6 +961,34 @@ mod tests {
             .unwrap();
         let reopened_again = DeletionLog::new(storage, log_path.to_string()).unwrap();
         assert_eq!(reopened_again.sequence.load(Ordering::SeqCst), 4);
+    }
+
+    /// Issue #1914: a deletion log whose existence cannot be checked, here
+    /// a symlink to itself, and one that is there and cannot be opened,
+    /// here one with no permissions, fail the log's creation, rather than
+    /// reading as an empty log whose sequence starts again from 0.
+    #[cfg(unix)]
+    #[test]
+    fn a_deletion_log_that_cannot_be_opened_is_an_error() {
+        use crate::storage::file::{FileStorage, FileStorageConfig};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage: Arc<dyn Storage> =
+            Arc::new(FileStorage::new(dir.path(), FileStorageConfig::new(dir.path())).unwrap());
+        std::os::unix::fs::symlink("deletion.log", dir.path().join("deletion.log")).unwrap();
+        let closed = dir.path().join("closed.log");
+        std::fs::write(&closed, b"").unwrap();
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        assert!(DeletionLog::new(Arc::clone(&storage), "deletion.log".to_string()).is_err());
+        // Root opens it anyway, so the case cannot be made there.
+        if std::fs::File::open(&closed).is_err() {
+            assert!(DeletionLog::new(Arc::clone(&storage), "closed.log".to_string()).is_err());
+        }
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let fresh = DeletionLog::new(storage, "other.log".to_string()).unwrap();
+        assert_eq!(fresh.sequence.load(Ordering::SeqCst), 0);
     }
 
     /// v4 (Roaring) `.delmap` round-trips: write then read yields the same
