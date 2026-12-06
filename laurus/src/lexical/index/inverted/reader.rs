@@ -35,6 +35,7 @@ use crate::lexical::index::inverted::segment_reader_cache::{SegmentLease, Segmen
 use crate::lexical::index::structures::bkd_tree::{BKDReader, BKDTree};
 use crate::lexical::index::structures::dictionary::BLOCK_SIZE;
 use crate::lexical::index::structures::dictionary::BlockTermDictionary;
+use crate::lexical::index::structures::dictionary::POSTING_FORMAT_VERSION;
 use crate::lexical::index::structures::dictionary::TermCursor;
 use crate::lexical::index::structures::dictionary::TermInfo;
 use crate::lexical::index::structures::doc_values::DocValuesReader;
@@ -1847,7 +1848,8 @@ impl SegmentReader {
             // posting format version: v2 segments carry the multi-level
             // skip table inline (#503), which the decoder checks and drops
             // (Issue #1858), while v1 segments have none; v3 additionally
-            // gates the weights section on a header byte (#553).
+            // gates the weights section on a header byte (#553), and v4 is
+            // v3 without the table (Issue #1929).
             //
             // Matched exactly rather than with an ordered comparison. A
             // `>=` would route a newer payload into an older decoder,
@@ -1860,7 +1862,7 @@ impl SegmentReader {
                 .unwrap()
                 .as_ref()
                 .map(|dict| dict.posting_format_version())
-                .unwrap_or(3);
+                .unwrap_or(POSTING_FORMAT_VERSION);
             // Capped by the documents the segment holds, deleted ones
             // included — they stay in the postings until
             // `filter_deleted_soa` below — so a corrupt count cannot size
@@ -5992,19 +5994,6 @@ mod tests {
         }
     }
 
-    /// #553 — the production decoder selector, end to end.
-    ///
-    /// `SegmentReader::postings` is the only place that chooses a
-    /// posting decoder for a real segment, and it had **no test at all**
-    /// before this change — which is how the `posting_format >= 2`
-    /// ordered comparison could have survived a format bump and silently
-    /// misparsed v3 payloads.
-    ///
-    /// This drives the whole production path: `InvertedIndexWriter`
-    /// writes a real segment (v3 postings + a v3 dictionary), and the
-    /// reader dispatches on the dictionary version to decode it back.
-    /// The unit tests around `encode_v3` / `decode_soa_v3` never touch
-    /// this wiring.
     /// A posting list cannot hold more postings than its segment has
     /// documents. The reader caps the decode by the segment's document
     /// count — deleted documents included — so a list longer than that is
@@ -6470,6 +6459,19 @@ mod tests {
         assert_eq!(posting_entries(&segment, "body", "alpha"), all);
     }
 
+    /// #553 — the production decoder selector, end to end.
+    ///
+    /// `SegmentReader::postings` is the only place that chooses a
+    /// posting decoder for a real segment, and it had **no test at all**
+    /// before this change — which is how the `posting_format >= 2`
+    /// ordered comparison could have survived a format bump and silently
+    /// misparsed v3 payloads.
+    ///
+    /// This drives the whole production path: `InvertedIndexWriter`
+    /// writes a real segment (v4 postings + a v4 dictionary since Issue
+    /// #1929), and the reader dispatches on the dictionary version to
+    /// decode it back. The unit tests around `encode_v4` /
+    /// `decode_soa_v4` never touch this wiring.
     #[test]
     fn segment_reader_decodes_postings_written_by_the_writer() {
         use crate::lexical::index::LexicalIndex;
@@ -6503,16 +6505,16 @@ mod tests {
         let segment = inverted.segment_readers()[0].clone();
         let segment = segment.read().unwrap();
 
-        // The segment the writer just produced must be stamped v3, or
-        // the dispatch below is not testing what it claims to.
+        // The segment the writer just produced must be stamped v4 (Issue
+        // #1929), or the dispatch below is not testing what it claims to.
         let dict = segment
             .term_dictionary()
             .unwrap()
             .expect("segment must have a term dictionary");
         assert_eq!(
             dict.posting_format_version(),
-            3,
-            "the writer must produce v3 segments"
+            4,
+            "the writer must produce v4 segments"
         );
 
         // "alpha" is in every document; "beta" in the even ones.
@@ -6549,6 +6551,75 @@ mod tests {
             (doc_count / 2) as usize,
             "'beta' is only in the even documents"
         );
+    }
+
+    /// A merge writes v4 too, as it replays the segments into a writer:
+    /// two v4 segments merged by `optimize` make one v4 segment that holds
+    /// every posting, and an index reopened from storage reads it back
+    /// (Issue #1929).
+    #[test]
+    fn merged_and_reopened_segments_are_v4() {
+        use crate::lexical::index::LexicalIndex;
+        use crate::lexical::index::inverted::{InvertedIndex, InvertedIndexConfig};
+        use crate::storage::memory::{MemoryStorage, MemoryStorageConfig};
+
+        // The posting format and the number of "alpha" postings of each
+        // segment, the postings checked to ascend.
+        fn versions_and_alphas(index: &InvertedIndex) -> Vec<(u32, usize)> {
+            let reader = index.reader().unwrap();
+            let inverted = reader
+                .as_any()
+                .downcast_ref::<InvertedIndexReader>()
+                .unwrap();
+            let mut found = Vec::new();
+            for segment in inverted.segment_readers() {
+                let segment = segment.read().unwrap();
+                let version = segment
+                    .term_dictionary()
+                    .unwrap()
+                    .expect("segment must have a term dictionary")
+                    .posting_format_version();
+                let mut iter = segment
+                    .postings("body", "alpha")
+                    .unwrap()
+                    .expect("alpha must have postings");
+                let mut ids = Vec::new();
+                while iter.next().unwrap() {
+                    ids.push(iter.doc_id());
+                }
+                assert!(ids.windows(2).all(|w| w[0] < w[1]), "{ids:?}");
+                found.push((version, ids.len()));
+            }
+            found
+        }
+
+        let storage: Arc<dyn crate::storage::Storage> =
+            Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let index = InvertedIndex::create(storage.clone(), InvertedIndexConfig::default()).unwrap();
+        let mut writer = index.writer().unwrap();
+        // Two commits of 150 documents: two segments, each with lists past
+        // the bit-packed block boundary.
+        for _ in 0..2 {
+            for i in 0..150 {
+                writer
+                    .add_document(
+                        crate::Document::builder()
+                            .add_text("body", if i % 2 == 0 { "alpha beta" } else { "alpha" })
+                            .build(),
+                    )
+                    .unwrap();
+            }
+            writer.commit().unwrap();
+        }
+        drop(writer);
+        assert_eq!(versions_and_alphas(&index), vec![(4, 150), (4, 150)]);
+
+        index.optimize().unwrap();
+        assert_eq!(versions_and_alphas(&index), vec![(4, 300)]);
+
+        drop(index);
+        let reopened = InvertedIndex::open(storage, InvertedIndexConfig::default()).unwrap();
+        assert_eq!(versions_and_alphas(&reopened), vec![(4, 300)]);
     }
 
     #[test]

@@ -1949,13 +1949,12 @@ impl InvertedIndexWriter {
             if let Some(posting_list) = self.inverted_index.get_posting_list(term) {
                 let start_offset = posting_writer.position();
 
-                // Write posting list (v3: on-disk multi-level skip table,
-                // part of the format since #503 though `skip_to` no longer
-                // reads it (Issue #1854), and a weights section
-                // emitted only when some posting deviates from the 1.0
-                // default — which nothing in this writer does, so it is
-                // always omitted (#553)).
-                posting_list.encode_v3(&mut posting_writer)?;
+                // Write posting list (v4: no skip table, as nothing reads
+                // it (Issues #1854, #1929), and a weights section emitted
+                // only when some posting deviates from the 1.0 default —
+                // which nothing in this writer does, so it is always
+                // omitted (#553)). The `.dict` records version 4.
+                posting_list.encode_v4(&mut posting_writer)?;
 
                 let end_offset = posting_writer.position();
                 let length = end_offset - start_offset;

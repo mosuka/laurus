@@ -47,6 +47,9 @@ const LEGACY_MAGIC_STDC: u32 = 0x53544443;
 /// Reading a file with this magic now yields an explicit "rebuild
 /// required" error.
 const LEGACY_MAGIC_HTDC: u32 = 0x48544443;
+/// The posting format a new dictionary records, the one the writer encodes
+/// its posting lists in: v4, without the skip table (Issue #1929).
+pub(crate) const POSTING_FORMAT_VERSION: u32 = 4;
 
 /// One block's max-impact metadata for Block-Max-WAND (#403 PR-C).
 ///
@@ -243,7 +246,8 @@ pub struct BlockTermDictionary {
     /// sibling `.post` file. `1` = legacy (no on-disk skip levels);
     /// `2` = multi-level skip table embedded per posting list (#503);
     /// `3` = the weights section is gated by an `any_weights` header
-    /// byte and omitted when every weight is `1.0` (#553).
+    /// byte and omitted when every weight is `1.0` (#553); `4` = v3
+    /// without the skip table (Issue #1929).
     ///
     /// Because this drives which decoder `SegmentReader::postings`
     /// selects, bumping the posting format **requires** bumping this
@@ -388,7 +392,7 @@ impl BlockTermDictionary {
     ///
     /// ```text
     /// [magic:              u32 = 0x4C544444 "LTDD"]
-    /// [version:            u32 = 1 | 2 | 3]
+    /// [version:            u32 = 1 | 2 | 3 | 4]
     /// [fst_bytes_len:      u32]
     /// [fst_bytes:          u8 × fst_bytes_len]
     /// [block_section_len:  u32]
@@ -505,7 +509,9 @@ impl BlockTermDictionary {
         }
 
         let version = reader.read_u32()?;
-        if !matches!(version, 1..=3) {
+        // The posting formats this build reads (v4 since Issue #1929); a
+        // build from before one refuses it here rather than misreading it.
+        if !matches!(version, 1..=4) {
             return Err(LaurusError::index(format!(
                 "Unsupported BlockTermDictionary version: {version}"
             )));
@@ -564,14 +570,14 @@ impl BlockTermDictionary {
     }
 
     /// Return the on-disk posting-list format version implied by this
-    /// dictionary (#503). Readers dispatch between
-    /// [`super::super::inverted::core::posting::PostingList::decode_soa`]
-    /// (v1) and `decode_soa_v2` (v2) based on this value.
+    /// dictionary (#503): 1 to 4, of which a new dictionary records 4, the
+    /// format without the skip table (Issue #1929). Readers decode each
+    /// posting list by this value.
     pub fn posting_format_version(&self) -> u32 {
         self.posting_format_version
     }
 
-    /// Write the dictionary to storage in the v3 `LTDD` layout.
+    /// Write the dictionary to storage in the `LTDD` layout.
     /// See [`Self::read_from_storage`] for the byte layout.
     pub fn write_to_storage<W: StorageOutput>(&self, writer: &mut StructWriter<W>) -> Result<()> {
         writer.write_u32(MAGIC_LTDD)?;
@@ -583,7 +589,8 @@ impl BlockTermDictionary {
         // (#553).
         //
         // v1 = no on-disk skip levels; v2 = skip table per posting list
-        // (#503); v3 = weights section gated by `any_weights` (#553).
+        // (#503); v3 = weights section gated by `any_weights` (#553);
+        // v4 = v3 without the skip table (Issue #1929).
         writer.write_u32(self.posting_format_version)?;
 
         let fst_bytes = self.fst.as_fst().as_inner();
@@ -700,7 +707,7 @@ impl TermDictionaryBuilder {
                 total_term_count: 0,
                 block_count: 0,
                 // Fresh builds always emit the latest format (#503).
-                posting_format_version: 3,
+                posting_format_version: POSTING_FORMAT_VERSION,
             });
         }
 
@@ -783,7 +790,7 @@ impl TermDictionaryBuilder {
             total_term_count,
             block_count,
             // Fresh builds always emit the latest format (#503).
-            posting_format_version: 3,
+            posting_format_version: POSTING_FORMAT_VERSION,
         })
     }
 
@@ -1150,20 +1157,21 @@ mod tests {
     /// Nothing asserted this value before, which is how the two version
     /// gates could have drifted apart unnoticed.
     #[test]
-    fn fresh_dictionary_stamps_and_round_trips_posting_format_v3() {
+    fn fresh_dictionary_stamps_and_round_trips_posting_format_v4() {
         let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
         let mut builder = TermDictionaryBuilder::new();
         builder.add_term("alpha".to_string(), create_test_term_info(0));
         builder.add_term("beta".to_string(), create_test_term_info(100));
         let dict = builder.build().unwrap();
 
+        // v4 since Issue #1929: the posting format without the skip table.
         assert_eq!(
             dict.posting_format_version(),
-            3,
+            4,
             "fresh builds must emit the current posting format"
         );
 
-        let path = "dict_v3.bin";
+        let path = "dict_v4.bin";
         {
             let output = storage.create_output(path).unwrap();
             let mut writer = StructWriter::new(output);
@@ -1172,14 +1180,14 @@ mod tests {
         }
         let loaded = load_both(storage.as_ref(), path, None).unwrap();
 
-        assert_eq!(loaded.posting_format_version(), 3);
+        assert_eq!(loaded.posting_format_version(), 4);
         assert!(loaded.get("alpha").is_some());
         assert!(loaded.get("beta").is_some());
     }
 
     /// #553 — an existing v2 dictionary must keep loading and must keep
     /// reporting **2**, so its sibling `.post` file is decoded with the
-    /// v2 decoder rather than the v3 one.
+    /// v2 decoder rather than a newer one.
     ///
     /// This is the backward-compatibility guarantee for every index
     /// written before this change. `index-interop` CI cannot cover it —
@@ -1193,8 +1201,8 @@ mod tests {
         let dict = builder.build().unwrap();
 
         // Rewrite the version field in place: everything after the
-        // header is version-independent, so a v3 body with a v2 stamp is
-        // byte-identical to what the previous release produced.
+        // header is version-independent, so a body written now with a v2
+        // stamp is byte-identical to what a v2 release produced.
         let path = "dict_v2.bin";
         {
             let output = storage.create_output(path).unwrap();
@@ -1210,13 +1218,13 @@ mod tests {
         assert_eq!(
             loaded.posting_format_version(),
             2,
-            "a v2 dictionary must not be silently promoted to v3"
+            "a v2 dictionary must not be silently promoted to a newer version"
         );
         assert!(loaded.get("gamma").is_some());
 
         // Re-serialising it must keep the v2 stamp. Writing a literal
         // here instead of the carried version would tell the reader to
-        // use the v3 posting decoder on a sibling `.post` file that is
+        // use a newer posting decoder on a sibling `.post` file that is
         // still v2 — a silent misparse, and the reason
         // `write_to_storage` stamps `self.posting_format_version`.
         let rewritten = "dict_v2_rewritten.bin";
@@ -1230,7 +1238,7 @@ mod tests {
         assert_eq!(
             again.posting_format_version(),
             2,
-            "re-serialising a v2 dictionary must not promote it to v3"
+            "re-serialising a v2 dictionary must not promote it to a newer version"
         );
     }
 
@@ -1251,15 +1259,18 @@ mod tests {
             dict.write_to_storage(&mut writer).unwrap();
             writer.close().unwrap();
         }
-        let patched = "dict_v99.bin";
-        stamp_version(&storage, path, patched, 99);
+        // 5 is the first version past the newest, v4 (Issue #1929).
+        for version in [5, 99] {
+            let patched = format!("dict_v{version}.bin");
+            stamp_version(&storage, path, &patched, version);
 
-        let err = load_both(storage.as_ref(), patched, None).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("Unsupported BlockTermDictionary version"),
-            "unexpected error: {err}"
-        );
+            let err = load_both(storage.as_ref(), &patched, None).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("Unsupported BlockTermDictionary version"),
+                "version {version}: unexpected error: {err}"
+            );
+        }
     }
 
     // ----- BlockTermDictionary tests (#487 PR1) -----
