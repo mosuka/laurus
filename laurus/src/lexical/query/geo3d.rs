@@ -337,8 +337,8 @@ impl Geo3dScorer {
 }
 
 impl Scorer for Geo3dScorer {
-    fn score(&self, doc_id: u64, _term_freq: f32, _field_length: Option<f32>) -> f32 {
-        self.doc_scores.get(doc_id).unwrap_or(0.0) * self.boost
+    fn score(&self, doc_id: u64, _term_freq: f32, _field_length: Option<f32>) -> Result<f32> {
+        Ok(self.doc_scores.get(doc_id).unwrap_or(0.0) * self.boost)
     }
 
     fn boost(&self) -> f32 {
@@ -3323,7 +3323,7 @@ mod tests {
         };
         let mut scorer =
             Geo3dScorer::new(vec![at(1, 0.9), at(1, 0.2), at(2, 0.5), at(3, 0.3)], 2.0);
-        assert_eq!(scorer.score(1, 1.0, None), 0.2 * 2.0);
+        assert_eq!(scorer.score(1, 1.0, None).unwrap(), 0.2 * 2.0);
         assert_eq!(scorer.max_score(), 0.5 * 2.0);
         scorer.set_boost(3.0);
         assert_eq!(scorer.max_score(), 0.5 * 3.0);

@@ -1077,7 +1077,7 @@ mod tests {
         let mut docs = Vec::new();
         while !matcher.is_exhausted() {
             let doc_id = matcher.doc_id();
-            assert!(scorer.score(doc_id, 1.0, None) > 0.0, "{doc_id}");
+            assert!(scorer.score(doc_id, 1.0, None).unwrap() > 0.0, "{doc_id}");
             docs.push(doc_id);
             matcher.next().unwrap();
         }
@@ -1254,8 +1254,12 @@ mod tests {
         let mut scores = Vec::new();
         while !matcher.is_exhausted() {
             let doc_id = matcher.doc_id();
-            let score = scorer.score(doc_id, 1.0, None);
-            assert_eq!(alone.score(doc_id, 1.0, None), score, "doc {doc_id}");
+            let score = scorer.score(doc_id, 1.0, None).unwrap();
+            assert_eq!(
+                alone.score(doc_id, 1.0, None).unwrap(),
+                score,
+                "doc {doc_id}"
+            );
             scores.push((doc_id, score));
             matcher.next().unwrap();
         }

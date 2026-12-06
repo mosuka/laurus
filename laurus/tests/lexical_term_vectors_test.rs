@@ -117,7 +117,7 @@ fn one_term_phrase_query_matches_with_or_without_term_vectors()
         assert_eq!(matcher.doc_id(), 1);
         assert!(!matcher.next()?, "only doc 1 contains 'cat' in {field}");
 
-        scores.push(query.scorer(reader.as_ref())?.score(1, 3.0, None));
+        scores.push(query.scorer(reader.as_ref())?.score(1, 3.0, None).unwrap());
     }
     assert!(scores[0] > 0.0, "the match must score, got {scores:?}");
     assert_eq!(

@@ -258,7 +258,7 @@ impl Query for BooleanQuery {
                         }
                         matchers.push(matcher);
                     }
-                    Box::new(ConjunctionMatcher::new(matchers))
+                    Box::new(ConjunctionMatcher::new(matchers)?)
                 }
             } else {
                 // No required clauses, but we have MUST_NOT clauses and no
@@ -295,7 +295,7 @@ impl Query for BooleanQuery {
                     positive_matcher = Box::new(ConjunctionMatcher::new(vec![
                         positive_matcher,
                         should_matcher,
-                    ]));
+                    ])?);
                 } else if !required_clauses.is_empty() {
                     // SHOULD clauses are exhausted but minimum_should_match requires them
                     // This means no documents can match
@@ -323,7 +323,7 @@ impl Query for BooleanQuery {
                     Ok(Box::new(ConjunctionNotMatcher::new(
                         positive_matcher,
                         negative_matchers,
-                    )))
+                    )?))
                 } else {
                     // All negative matchers are exhausted, just return positive matcher
                     Ok(positive_matcher)
@@ -367,7 +367,7 @@ impl Query for BooleanQuery {
                     Ok(Box::new(ConjunctionNotMatcher::new(
                         positive_matcher,
                         negative_matchers,
-                    )))
+                    )?))
                 } else {
                     Ok(positive_matcher)
                 }
@@ -808,7 +808,7 @@ mod tests {
 
         let scorer = query.scorer(&reader).unwrap();
         // Should create a scorer without error
-        assert!(scorer.score(0, 1.0, None) >= 0.0);
+        assert!(scorer.score(0, 1.0, None).unwrap() >= 0.0);
     }
 
     /// Without a `Must` or `Should` clause every match scores 0, whatever the
@@ -850,8 +850,8 @@ mod tests {
             ),
         ] {
             let scorer = query.scorer(reader).unwrap();
-            assert_eq!(scorer.score(0, 1.0, None), 0.0, "{what}");
-            assert_eq!(scorer.score(7, 3.0, Some(10.0)), 0.0, "{what}");
+            assert_eq!(scorer.score(0, 1.0, None).unwrap(), 0.0, "{what}");
+            assert_eq!(scorer.score(7, 3.0, Some(10.0)).unwrap(), 0.0, "{what}");
             assert_eq!(scorer.max_score(), 0.0, "{what}");
         }
     }

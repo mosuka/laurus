@@ -213,7 +213,8 @@ impl AdvancedQuery {
     /// of a sub-query is not finite or is negative (Issue #1550), or a
     /// [`MultiFieldQuery`]'s `tie_breaker` is outside `[0, 1]` (Issue
     /// #1570): this runs without the searcher, which checks them for a
-    /// search.
+    /// search. It also returns the error of building the matcher and the
+    /// scorer, of a matcher's move, or of the scorer (Issue #1918).
     pub fn execute(&self, reader: &dyn LexicalIndexReader) -> Result<Vec<QueryResult>> {
         self.validate_boosts()?;
         // Build the matcher and scorer in one pass (#999).
@@ -239,7 +240,7 @@ impl AdvancedQuery {
                 break;
             }
 
-            let score = scorer.score(doc_id, matcher.weighted_term_freq(), None);
+            let score = scorer.score(doc_id, matcher.weighted_term_freq(), None)?;
             if score >= min_score {
                 results.push(QueryResult { doc_id, score });
 
@@ -994,8 +995,13 @@ mod tests {
     struct UnitScorer;
 
     impl Scorer for UnitScorer {
-        fn score(&self, _doc_id: u64, _term_freq: f32, _field_length: Option<f32>) -> f32 {
-            1.0
+        fn score(
+            &self,
+            _doc_id: u64,
+            _term_freq: f32,
+            _field_length: Option<f32>,
+        ) -> crate::error::Result<f32> {
+            Ok(1.0)
         }
         fn boost(&self) -> f32 {
             1.0
@@ -2482,5 +2488,64 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    /// A query over fixed documents scored by a `FailingScorer` that fails
+    /// from `fail_at` on (Issue #1918).
+    #[derive(Debug, Clone)]
+    struct FailingScoreQuery {
+        docs: Vec<u64>,
+        fail_at: u64,
+    }
+
+    impl Query for FailingScoreQuery {
+        fn matcher(&self, _reader: &dyn LexicalIndexReader) -> Result<Box<dyn Matcher>> {
+            Ok(Box::new(
+                crate::lexical::query::matcher::PreComputedMatcher::new(self.docs.clone()),
+            ))
+        }
+        fn scorer(&self, _reader: &dyn LexicalIndexReader) -> Result<Box<dyn Scorer>> {
+            Ok(Box::new(crate::lexical::query::scorer::FailingScorer::new(
+                self.fail_at,
+            )))
+        }
+        fn boost(&self) -> f32 {
+            1.0
+        }
+        fn set_boost(&mut self, _boost: f32) {}
+        fn description(&self) -> String {
+            "FailingScoreQuery".to_string()
+        }
+        fn is_empty(&self, _reader: &dyn LexicalIndexReader) -> Result<bool> {
+            Ok(self.docs.is_empty())
+        }
+        fn cost(&self, _reader: &dyn LexicalIndexReader) -> Result<u64> {
+            Ok(self.docs.len() as u64)
+        }
+        fn clone_box(&self) -> Box<dyn Query> {
+            Box::new(self.clone())
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// A scorer's error reaches `execute()`, rather than a hit with a score
+    /// it could not compute (Issue #1918).
+    #[test]
+    fn execute_returns_a_scorer_error() {
+        let reader = TestReader;
+        let query = |fail_at| {
+            AdvancedQuery::new(Box::new(FailingScoreQuery {
+                docs: vec![1, 2, 3],
+                fail_at,
+            }))
+        };
+
+        assert_eq!(query(u64::MAX).execute(&reader).unwrap().len(), 3);
+        match query(2).execute(&reader) {
+            Ok(results) => panic!("{} results, not an error", results.len()),
+            Err(error) => assert!(error.to_string().contains("scoring doc 2 fails"), "{error}"),
+        }
     }
 }

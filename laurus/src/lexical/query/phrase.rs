@@ -494,12 +494,12 @@ impl PhraseScorer {
 }
 
 impl Scorer for PhraseScorer {
-    fn score(&self, doc_id: u64, _term_freq: f32, _field_length: Option<f32>) -> f32 {
+    fn score(&self, doc_id: u64, _term_freq: f32, _field_length: Option<f32>) -> Result<f32> {
         // Use phrase frequency instead of term frequency
         let phrase_freq = self.phrase_doc_freq.get(&doc_id).copied().unwrap_or(0.0);
 
         if phrase_freq == 0.0 {
-            return 0.0;
+            return Ok(0.0);
         }
 
         let idf = self.phrase_idf();
@@ -511,10 +511,10 @@ impl Scorer for PhraseScorer {
         // Final check: ensure score is never NaN
         if score.is_nan() || score.is_infinite() {
             // Return a reasonable default score for phrase matches
-            return self.boost * 1.0;
+            return Ok(self.boost * 1.0);
         }
 
-        score
+        Ok(score)
     }
 
     fn boost(&self) -> f32 {

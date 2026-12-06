@@ -62,8 +62,12 @@ impl LeafScorer {
     /// Per-doc score. Matches the [`Scorer::score`] signature.
     /// Each arm dispatches to a concrete impl which the optimiser
     /// can inline.
+    ///
+    /// # Errors
+    ///
+    /// Returns the scorer's error (see [`Scorer::score`]).
     #[inline(always)]
-    pub fn score(&self, doc_id: u64, term_freq: f32, field_length: Option<f32>) -> f32 {
+    pub fn score(&self, doc_id: u64, term_freq: f32, field_length: Option<f32>) -> Result<f32> {
         match self {
             LeafScorer::BM25(s) => s.score(doc_id, term_freq, field_length),
             LeafScorer::Constant(s) => s.score(doc_id, term_freq, field_length),
@@ -120,7 +124,16 @@ pub trait Scorer: Send + Debug {
     /// * `field_length` - Length of the field (number of tokens). If `None`, a
     ///   scorer that knows its field's per-document lengths looks `doc_id`'s up;
     ///   otherwise it uses the average field length.
-    fn score(&self, doc_id: u64, term_freq: f32, field_length: Option<f32>) -> f32;
+    ///
+    /// # Errors
+    ///
+    /// A scorer that moves matchers of its own to `doc_id` (those of
+    /// [`BooleanScorer`], [`DisjunctionMaxScorer`] and
+    /// [`CombinedFieldsScorer`]) returns the error of such a move, or of a
+    /// clause's scorer, rather than leaving that clause out of the score
+    /// (Issue #1918). A scorer that reads only its arguments and what it was
+    /// built with, as [`BM25Scorer`] does, never returns an error.
+    fn score(&self, doc_id: u64, term_freq: f32, field_length: Option<f32>) -> Result<f32>;
 
     /// Get the boost factor for this scorer.
     fn boost(&self) -> f32;
@@ -244,19 +257,25 @@ pub trait Scorer: Send + Debug {
     /// * `term_freqs` - parallel slice of term frequencies.
     /// * `field_lengths` - parallel slice of per-doc field lengths.
     /// * `out` - destination scratch slice; same length as the inputs.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error of [`Self::score`], with `out` filled up to
+    /// that document (Issue #1918).
     fn batch_score(
         &self,
         doc_ids: &[u64],
         term_freqs: &[f32],
         field_lengths: &[f32],
         out: &mut [f32],
-    ) {
+    ) -> Result<()> {
         debug_assert_eq!(doc_ids.len(), term_freqs.len());
         debug_assert_eq!(doc_ids.len(), field_lengths.len());
         debug_assert_eq!(doc_ids.len(), out.len());
         for i in 0..doc_ids.len() {
-            out[i] = self.score(doc_ids[i], term_freqs[i], Some(field_lengths[i]));
+            out[i] = self.score(doc_ids[i], term_freqs[i], Some(field_lengths[i]))?;
         }
+        Ok(())
     }
 
     /// Average field length the scorer substitutes when it has no length
@@ -672,9 +691,11 @@ impl BM25Scorer {
 }
 
 impl Scorer for BM25Scorer {
-    fn score(&self, doc_id: u64, term_freq: f32, field_length: Option<f32>) -> f32 {
+    /// Never returns an error: it reads only its arguments, and the lengths
+    /// and statistics it was built with.
+    fn score(&self, doc_id: u64, term_freq: f32, field_length: Option<f32>) -> Result<f32> {
         if self.doc_freq == 0 || self.total_docs == 0 || term_freq == 0.0 {
-            return 0.0;
+            return Ok(0.0);
         }
 
         // Standard BM25 formula: score = boost × IDF × TF
@@ -693,7 +714,7 @@ impl Scorer for BM25Scorer {
         };
         let tf = self.tf(term_freq, field_len);
 
-        self.boost * idf * tf
+        Ok(self.boost * idf * tf)
     }
 
     fn boost(&self) -> f32 {
@@ -824,11 +845,12 @@ impl Scorer for BM25Scorer {
         term_freqs: &[f32],
         field_lengths: &[f32],
         out: &mut [f32],
-    ) {
+    ) -> Result<()> {
         // Scalar `score` reads `doc_id` only to look a missing length up, and
         // every slot here carries one, so the SIMD kernel needs no doc ids.
         // Forward to the heap-allocation-free implementation.
         self.batch_score_into(term_freqs, field_lengths, out);
+        Ok(())
     }
 
     fn avg_field_length(&self) -> f32 {
@@ -982,8 +1004,8 @@ impl ConstantScorer {
 }
 
 impl Scorer for ConstantScorer {
-    fn score(&self, _doc_id: u64, _term_freq: f32, _field_length: Option<f32>) -> f32 {
-        self.score * self.boost
+    fn score(&self, _doc_id: u64, _term_freq: f32, _field_length: Option<f32>) -> Result<f32> {
+        Ok(self.score * self.boost)
     }
 
     fn boost(&self) -> f32 {
@@ -1051,24 +1073,23 @@ impl Scorer for BooleanScorer {
     /// Sums the clauses that match `doc_id`. `field_length` is ignored: the
     /// clauses may score different fields, so each looks up its own
     /// document's length (#1287).
-    fn score(&self, doc_id: u64, _term_freq: f32, _field_length: Option<f32>) -> f32 {
+    ///
+    /// A clause whose matcher fails to move to `doc_id`, or whose scorer
+    /// fails, makes the score an error, rather than a clause that does not
+    /// match (Issue #1918).
+    fn score(&self, doc_id: u64, _term_freq: f32, _field_length: Option<f32>) -> Result<f32> {
         let mut total_score = 0.0;
         let mut clauses = self.clauses.borrow_mut();
 
         for (scorer, matcher) in clauses.iter_mut() {
-            // Skip to the target document
-            match matcher.skip_to(doc_id) {
-                Ok(true) if matcher.doc_id() == doc_id => {
-                    // This clause matches the document
-                    let tf = matcher.weighted_term_freq();
-                    total_score += scorer.score(doc_id, tf, None);
-                }
-                _ => {
-                    // This clause doesn't match, contributes zero
-                }
+            // Skip to the target document; a clause that does not hold it
+            // contributes zero.
+            if matcher.skip_to(doc_id)? && matcher.doc_id() == doc_id {
+                let tf = matcher.weighted_term_freq();
+                total_score += scorer.score(doc_id, tf, None)?;
             }
         }
-        total_score * self.boost
+        Ok(total_score * self.boost)
     }
 
     fn boost(&self) -> f32 {
@@ -1194,17 +1215,21 @@ impl Scorer for DisjunctionMaxScorer {
     /// The best matching clause's score plus `tie_breaker` times the sum
     /// of the others. `field_length` is ignored for the same reason as
     /// `BooleanScorer::score` (#1287): each clause scores its own field.
-    fn score(&self, doc_id: u64, _term_freq: f32, _field_length: Option<f32>) -> f32 {
+    ///
+    /// A clause whose matcher fails to move to `doc_id`, or whose scorer
+    /// fails, makes the score an error, as in `BooleanScorer::score` (Issue
+    /// #1918).
+    fn score(&self, doc_id: u64, _term_freq: f32, _field_length: Option<f32>) -> Result<f32> {
         let mut clauses = self.clauses.borrow_mut();
         let mut max_score = 0.0_f32;
         let mut sum_of_others = 0.0_f32;
         let mut matched = false;
 
         for (scorer, matcher) in clauses.iter_mut() {
-            if matches!(matcher.skip_to(doc_id), Ok(true)) && matcher.doc_id() == doc_id {
+            if matcher.skip_to(doc_id)? && matcher.doc_id() == doc_id {
                 matched = true;
                 let tf = matcher.weighted_term_freq();
-                let score = scorer.score(doc_id, tf, None);
+                let score = scorer.score(doc_id, tf, None)?;
                 if score > max_score {
                     sum_of_others += max_score;
                     max_score = score;
@@ -1215,9 +1240,9 @@ impl Scorer for DisjunctionMaxScorer {
         }
 
         if !matched {
-            return 0.0;
+            return Ok(0.0);
         }
-        (max_score + self.tie_breaker * sum_of_others) * self.boost
+        Ok((max_score + self.tie_breaker * sum_of_others) * self.boost)
     }
 
     fn boost(&self) -> f32 {
@@ -1359,13 +1384,15 @@ impl Scorer for CombinedFieldsScorer {
     /// Ignores `term_freq` and `field_length`, as `BooleanScorer::score`
     /// does: the combined values come from every field's own matcher and
     /// lengths.
-    fn score(&self, doc_id: u64, _term_freq: f32, _field_length: Option<f32>) -> f32 {
+    ///
+    /// A field whose matcher fails to move to `doc_id` makes the score an
+    /// error, rather than a field that does not hold the term (Issue #1918).
+    fn score(&self, doc_id: u64, _term_freq: f32, _field_length: Option<f32>) -> Result<f32> {
         let mut fields = self.fields.borrow_mut();
         let mut term_freq = 0.0_f32;
         let mut length = 0.0_f32;
         for field in fields.iter_mut() {
-            if matches!(field.matcher.skip_to(doc_id), Ok(true)) && field.matcher.doc_id() == doc_id
-            {
+            if field.matcher.skip_to(doc_id)? && field.matcher.doc_id() == doc_id {
                 // A field's matcher is always a `TermQuery`'s, never a
                 // weighted synonym's, so its plain frequency is the one to
                 // weight (`Matcher::weighted_term_freq`, Issue #1704).
@@ -1431,8 +1458,8 @@ impl BoundProbe {
 
 #[cfg(test)]
 impl Scorer for BoundProbe {
-    fn score(&self, _doc_id: u64, _term_freq: f32, _field_length: Option<f32>) -> f32 {
-        1.0
+    fn score(&self, _doc_id: u64, _term_freq: f32, _field_length: Option<f32>) -> Result<f32> {
+        Ok(1.0)
     }
 
     fn boost(&self) -> f32 {
@@ -1462,6 +1489,76 @@ impl Scorer for BoundProbe {
 
     fn name(&self) -> &'static str {
         "BoundProbe"
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// A scorer whose `score` fails from `fail_at` on, for the tests that a
+/// scorer's error reaches the search (Issue #1918). Every other document
+/// scores 1. Every bound is `bound`, but the current block's bound at
+/// `drop_at`, which is 0, so that a search with a floor flushes its batch
+/// there; no block boundary is given.
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub(crate) struct FailingScorer {
+    /// Documents from this one on fail to score; `u64::MAX` for none.
+    pub(crate) fail_at: u64,
+    /// Every bound but the one at `drop_at`.
+    pub(crate) bound: f32,
+    /// The document whose current block's bound is 0.
+    pub(crate) drop_at: Option<u64>,
+}
+
+#[cfg(test)]
+impl FailingScorer {
+    /// A scorer that fails from `fail_at` on, with every bound 1.
+    pub(crate) fn new(fail_at: u64) -> Self {
+        FailingScorer {
+            fail_at,
+            bound: 1.0,
+            drop_at: None,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Scorer for FailingScorer {
+    fn score(&self, doc_id: u64, _term_freq: f32, _field_length: Option<f32>) -> Result<f32> {
+        if doc_id >= self.fail_at {
+            return Err(crate::error::LaurusError::index(format!(
+                "scoring doc {doc_id} fails"
+            )));
+        }
+        Ok(1.0)
+    }
+
+    fn boost(&self) -> f32 {
+        1.0
+    }
+
+    fn set_boost(&mut self, _boost: f32) {}
+
+    fn max_score(&self) -> f32 {
+        self.bound
+    }
+
+    fn block_max_score_at(&self, _doc_id: u64) -> f32 {
+        self.bound
+    }
+
+    fn current_block_max_score(&self, doc_id: u64) -> f32 {
+        if self.drop_at == Some(doc_id) {
+            0.0
+        } else {
+            self.bound
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        "FailingScorer"
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -1523,24 +1620,24 @@ mod tests {
     fn test_bm25_scorer_score() {
         let scorer = BM25Scorer::new(10, 100, 50, 10.0, 1000, 1.0);
 
-        let score1 = scorer.score(0, 1.0, None);
-        let score2 = scorer.score(0, 2.0, None);
+        let score1 = scorer.score(0, 1.0, None).unwrap();
+        let score2 = scorer.score(0, 2.0, None).unwrap();
 
         // Higher term frequency should give higher score
         assert!(score2 > score1);
 
         // Zero term frequency should give zero score
-        assert_eq!(scorer.score(0, 0.0, None), 0.0);
+        assert_eq!(scorer.score(0, 0.0, None).unwrap(), 0.0);
     }
 
     #[test]
     fn test_bm25_scorer_boost() {
         let mut scorer = BM25Scorer::new(10, 100, 50, 10.0, 1000, 1.0);
 
-        let original_score = scorer.score(0, 1.0, None);
+        let original_score = scorer.score(0, 1.0, None).unwrap();
 
         scorer.set_boost(2.0);
-        let boosted_score = scorer.score(0, 1.0, None);
+        let boosted_score = scorer.score(0, 1.0, None).unwrap();
 
         assert_eq!(scorer.boost(), 2.0);
         assert_eq!(boosted_score, original_score * 2.0);
@@ -1551,7 +1648,7 @@ mod tests {
         let scorer = BM25Scorer::new(10, 100, 50, 10.0, 1000, 1.0);
 
         let max_score = scorer.max_score();
-        let actual_score = scorer.score(0, 1.0, None);
+        let actual_score = scorer.score(0, 1.0, None).unwrap();
 
         // Max score should be >= actual score
         assert!(max_score >= actual_score);
@@ -1701,8 +1798,8 @@ mod tests {
         #[derive(Debug)]
         struct PairScorer(BM25Scorer, BM25Scorer, f32);
         impl Scorer for PairScorer {
-            fn score(&self, _: u64, _: f32, _: Option<f32>) -> f32 {
-                0.0
+            fn score(&self, _: u64, _: f32, _: Option<f32>) -> Result<f32> {
+                Ok(0.0)
             }
             fn boost(&self) -> f32 {
                 self.2
@@ -1758,8 +1855,8 @@ mod tests {
         #[derive(Debug)]
         struct NoBlockScorer;
         impl Scorer for NoBlockScorer {
-            fn score(&self, _: u64, _: f32, _: Option<f32>) -> f32 {
-                0.0
+            fn score(&self, _: u64, _: f32, _: Option<f32>) -> Result<f32> {
+                Ok(0.0)
             }
             fn boost(&self) -> f32 {
                 1.0
@@ -1785,8 +1882,8 @@ mod tests {
         #[derive(Debug)]
         struct PairWithLegacy(NoBlockScorer, BM25Scorer);
         impl Scorer for PairWithLegacy {
-            fn score(&self, _: u64, _: f32, _: Option<f32>) -> f32 {
-                0.0
+            fn score(&self, _: u64, _: f32, _: Option<f32>) -> Result<f32> {
+                Ok(0.0)
             }
             fn boost(&self) -> f32 {
                 1.0
@@ -1834,9 +1931,9 @@ mod tests {
         assert_eq!(scorer.name(), "Constant");
 
         // Should return the same score for any input
-        assert_eq!(scorer.score(0, 1.0, None), 5.0);
-        assert_eq!(scorer.score(100, 10.0, None), 5.0);
-        assert_eq!(scorer.score(0, 0.0, None), 5.0);
+        assert_eq!(scorer.score(0, 1.0, None).unwrap(), 5.0);
+        assert_eq!(scorer.score(100, 10.0, None).unwrap(), 5.0);
+        assert_eq!(scorer.score(0, 0.0, None).unwrap(), 5.0);
     }
 
     #[test]
@@ -1847,7 +1944,7 @@ mod tests {
         assert_eq!(scorer.boost(), 2.0);
 
         // Should return score * boost
-        assert_eq!(scorer.score(0, 1.0, None), 10.0);
+        assert_eq!(scorer.score(0, 1.0, None).unwrap(), 10.0);
         assert_eq!(scorer.max_score(), 10.0);
     }
 
@@ -1857,11 +1954,11 @@ mod tests {
 
         scorer.set_score_value(3.0);
         assert_eq!(scorer.score_value(), 3.0);
-        assert_eq!(scorer.score(0, 1.0, None), 3.0);
+        assert_eq!(scorer.score(0, 1.0, None).unwrap(), 3.0);
 
         scorer.set_boost(2.0);
         assert_eq!(scorer.boost(), 2.0);
-        assert_eq!(scorer.score(0, 1.0, None), 6.0);
+        assert_eq!(scorer.score(0, 1.0, None).unwrap(), 6.0);
     }
 
     #[test]
@@ -1928,7 +2025,9 @@ mod tests {
         scorer.batch_score_into(&term_freqs, &field_lengths, &mut batched);
 
         for i in 0..term_freqs.len() {
-            let expected = scorer.score(0, term_freqs[i], Some(field_lengths[i]));
+            let expected = scorer
+                .score(0, term_freqs[i], Some(field_lengths[i]))
+                .unwrap();
             // SIMD and scalar paths share the same arithmetic; tolerance
             // covers floating-point reordering between (a/b) and the
             // SIMD pipeline.
@@ -1951,9 +2050,13 @@ mod tests {
         let term_freqs = vec![1.0_f32; 5];
         let field_lengths = vec![10.0_f32; 5];
         let mut out = vec![0.0_f32; 5];
-        scorer.batch_score(&doc_ids, &term_freqs, &field_lengths, &mut out);
+        scorer
+            .batch_score(&doc_ids, &term_freqs, &field_lengths, &mut out)
+            .unwrap();
         for i in 0..5 {
-            let expected = scorer.score(doc_ids[i], term_freqs[i], Some(field_lengths[i]));
+            let expected = scorer
+                .score(doc_ids[i], term_freqs[i], Some(field_lengths[i]))
+                .unwrap();
             assert_eq!(out[i], expected);
         }
     }
@@ -2180,5 +2283,108 @@ mod tests {
             });
             assert_eq!(got, expected, "{what} (doc {doc_id})");
         }
+    }
+
+    /// The clauses of the scorer tests of Issue #1918: one on doc 5 scoring
+    /// 1, and `second`, scored by `second_scorer`.
+    fn clauses_with(
+        second: Box<dyn crate::lexical::query::matcher::Matcher>,
+        second_scorer: Box<dyn Scorer>,
+    ) -> BooleanScorerClauses {
+        use crate::lexical::query::matcher::{FailingMoves, LeafMatcher};
+
+        std::cell::RefCell::new(vec![
+            (
+                LeafScorer::from_box(Box::new(ConstantScorer::new(1.0))),
+                LeafMatcher::from_box(Box::new(FailingMoves::new(vec![5], u64::MAX))),
+            ),
+            (
+                LeafScorer::from_box(second_scorer),
+                LeafMatcher::from_box(second),
+            ),
+        ])
+    }
+
+    /// The scorers that move their clauses to the document they score return
+    /// a clause's move error and a clause's scorer error, rather than
+    /// leaving the clause out of the score (Issue #1918), and so does the
+    /// default `batch_score` over them. With clauses that work, they score
+    /// as before.
+    #[test]
+    fn scorers_return_a_clauses_skip_to_error() {
+        use crate::lexical::query::matcher::{FailingMoves, LeafMatcher};
+
+        // The second clause's move to doc 5 fails, or its scorer does.
+        let holds = || Box::new(FailingMoves::new(vec![5], u64::MAX));
+        let fails_to_move = || Box::new(FailingMoves::new(vec![0, 5], 5));
+        let two = || Box::new(ConstantScorer::new(2.0)) as Box<dyn Scorer>;
+        let fails_to_score = || Box::new(FailingScorer::new(5)) as Box<dyn Scorer>;
+        let expect_error = |name: &str, scored: Result<f32>, want: &str| match scored {
+            Ok(score) => panic!("{name}: scored {score}, not an error"),
+            Err(error) => assert!(error.to_string().contains(want), "{name}: {error}"),
+        };
+
+        let boolean = |second, second_scorer| BooleanScorer {
+            clauses: clauses_with(second, second_scorer),
+            boost: 1.0,
+        };
+        assert_eq!(boolean(holds(), two()).score(5, 0.0, None).unwrap(), 3.0);
+        expect_error(
+            "BooleanScorer, a move",
+            boolean(fails_to_move(), two()).score(5, 0.0, None),
+            "a move to doc 5 fails",
+        );
+        expect_error(
+            "BooleanScorer, a scorer",
+            boolean(holds(), fails_to_score()).score(5, 0.0, None),
+            "scoring doc 5 fails",
+        );
+        let mut out = [0.0_f32];
+        match boolean(fails_to_move(), two()).batch_score(&[5], &[0.0], &[0.0], &mut out) {
+            Ok(()) => panic!("BooleanScorer::batch_score: scored {out:?}, not an error"),
+            Err(error) => assert!(
+                error.to_string().contains("a move to doc 5 fails"),
+                "{error}"
+            ),
+        }
+
+        let dis_max = |second, second_scorer| DisjunctionMaxScorer {
+            clauses: clauses_with(second, second_scorer),
+            tie_breaker: 0.5,
+            boost: 1.0,
+        };
+        assert_eq!(dis_max(holds(), two()).score(5, 0.0, None).unwrap(), 2.5);
+        expect_error(
+            "DisjunctionMaxScorer, a move",
+            dis_max(fails_to_move(), two()).score(5, 0.0, None),
+            "a move to doc 5 fails",
+        );
+        expect_error(
+            "DisjunctionMaxScorer, a scorer",
+            dis_max(holds(), fails_to_score()).score(5, 0.0, None),
+            "scoring doc 5 fails",
+        );
+
+        // Two fields of BM25F weight 1 and average length 3; the second
+        // field's move to doc 5 fails.
+        let combined = |second: Box<FailingMoves>| {
+            let field = |matcher: Box<dyn crate::lexical::query::matcher::Matcher>| CombinedField {
+                weight: 1.0,
+                matcher: LeafMatcher::from_box(matcher),
+                lengths: None,
+                avg_length: 3.0,
+            };
+            CombinedFieldsScorer {
+                bm25: BM25Scorer::new(2, 0, 10, 6.0, 10, 1.0),
+                fields: std::cell::RefCell::new(vec![field(holds()), field(second)]),
+            }
+        };
+        let both = combined(holds()).score(5, 0.0, None).unwrap();
+        assert!((both - 1.682_691_3).abs() < 1e-6, "{both}");
+        expect_error(
+            "CombinedFieldsScorer, a move",
+            combined(fails_to_move()).score(5, 0.0, None),
+            "a move to doc 5 fails",
+        );
     }
 }

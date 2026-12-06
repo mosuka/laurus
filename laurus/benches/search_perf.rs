@@ -98,7 +98,7 @@ fn bench_bm25_scoring(c: &mut Criterion) {
     );
 
     // Sanity check: the probe score must be finite and positive.
-    let probe = scorer.score(0, 3.0, Some(150.0));
+    let probe = scorer.score(0, 3.0, Some(150.0)).unwrap();
     assert!(
         probe.is_finite() && probe > 0.0,
         "BM25Scorer probe score must be finite and positive, got {probe}"
@@ -108,7 +108,11 @@ fn bench_bm25_scoring(c: &mut Criterion) {
         b.iter(|| {
             // Score 1000 documents in a tight loop.
             for doc_id in 0u64..1_000 {
-                black_box(scorer.score(black_box(doc_id), black_box(3.0), black_box(Some(150.0))));
+                black_box(
+                    scorer
+                        .score(black_box(doc_id), black_box(3.0), black_box(Some(150.0)))
+                        .unwrap(),
+                );
             }
         });
     });

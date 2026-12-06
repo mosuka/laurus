@@ -75,7 +75,7 @@ impl Query for TermQuery {
         match reader.postings(&self.field, &self.term)? {
             Some(posting_iter) => {
                 // Create a matcher from the posting iterator
-                Ok(Box::new(PostingMatcher::new(posting_iter)))
+                Ok(Box::new(PostingMatcher::new(posting_iter)?))
             }
             None => {
                 // Term not found in index
@@ -238,7 +238,7 @@ mod tests {
         // Should create a scorer even for non-existent terms
         let scorer = query.scorer(&reader).unwrap();
         // The scorer should handle missing terms gracefully
-        assert!(scorer.score(0, 1.0, None) >= 0.0);
+        assert!(scorer.score(0, 1.0, None).unwrap() >= 0.0);
     }
 
     #[test]
