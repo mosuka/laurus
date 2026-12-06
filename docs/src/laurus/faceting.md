@@ -91,9 +91,11 @@ for facet in results.get_field_facets("category").into_iter().flatten() {
 }
 ```
 
-`collect_doc` returns an error when a facet field has to be read from the
-stored document and that read fails. The collector's counts are incomplete
-after such an error, so discard it.
+`collect_doc` returns an error when a facet field's DocValues, or the stored
+document it has to be read from, cannot be read. DocValues that exist but
+cannot be read are not read as a field without DocValues, which would read
+the value from the stored document instead (Issue #1906). The collector's
+counts are incomplete after such an error, so discard it.
 
 ## Hierarchical facets
 

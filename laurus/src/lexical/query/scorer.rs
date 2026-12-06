@@ -1305,7 +1305,8 @@ impl CombinedFieldsScorer {
     ///
     /// # Errors
     ///
-    /// Returns an error if a field's statistics or postings cannot be read.
+    /// Returns an error if a field's statistics, lengths or postings cannot
+    /// be read.
     pub fn new(
         reader: &dyn crate::lexical::reader::LexicalIndexReader,
         term: &str,
@@ -1330,7 +1331,7 @@ impl CombinedFieldsScorer {
             combined.push(CombinedField {
                 weight,
                 matcher: crate::lexical::query::matcher::LeafMatcher::from_box(matcher),
-                lengths: reader.field_lengths(field),
+                lengths: reader.field_lengths(field)?,
                 avg_length: stats.map_or(0.0, |stats| stats.avg_length as f32),
             });
         }

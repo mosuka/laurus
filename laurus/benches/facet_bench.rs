@@ -157,8 +157,8 @@ impl LexicalIndexReader for MockFacetReader {
     // writer, which stores every field into DocValues). This lets
     // `collect_doc` take the #597 fast path and read facet values directly
     // instead of decoding + cloning the whole document.
-    fn has_doc_values(&self, _field: &str) -> bool {
-        true
+    fn has_doc_values(&self, _field: &str) -> LaurusResult<bool> {
+        Ok(true)
     }
 
     fn get_doc_value(&self, field: &str, doc_id: u64) -> LaurusResult<Option<FieldValue>> {

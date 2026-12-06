@@ -290,9 +290,11 @@ impl LexicalIndexReader for PerSegmentReaderView {
         seg.get_doc_value(field, doc_id)
     }
 
-    fn has_doc_values(&self, field: &str) -> bool {
+    fn has_doc_values(&self, field: &str) -> Result<bool> {
+        // The segment's error when its DocValues cannot be read (Issue
+        // #1906), not a segment without the column.
         let seg = self.segment.read().unwrap();
-        seg.has_doc_values(field)
+        seg.doc_values_has_field(field)
     }
 
     fn term_info_is_authoritative(&self) -> bool {
@@ -380,11 +382,11 @@ impl LexicalIndexReader for PerSegmentReaderView {
         seg.field_stats(field)
     }
 
-    fn field_lengths(&self, field: &str) -> Option<Arc<dyn FieldLengths>> {
-        Some(Arc::new(SegmentFieldLengths::new(
+    fn field_lengths(&self, field: &str) -> Result<Option<Arc<dyn FieldLengths>>> {
+        Ok(Some(Arc::new(SegmentFieldLengths::new(
             field,
             [(0, u64::MAX, &self.segment)],
-        )))
+        )?)))
     }
 
     fn get_bkd_tree(&self, field: &str) -> Result<Option<Arc<dyn BKDTree>>> {

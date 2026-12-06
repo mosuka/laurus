@@ -134,7 +134,7 @@ fn two_segment_tags_index(delete_first_dv: bool) -> (Arc<dyn LexicalIndexReader>
 
     let reader = index.reader().unwrap();
     assert!(
-        reader.has_doc_values("tags"),
+        reader.has_doc_values("tags").unwrap(),
         "a multi-valued text field is written to DocValues like any other stored value"
     );
     (reader, doc_ids)
@@ -209,7 +209,7 @@ fn scalar_datetime_yields_one_label_on_both_paths() {
     storage.delete_file(&dv_files[0]).unwrap();
 
     let reader = index.reader().unwrap();
-    assert!(reader.has_doc_values("ts"));
+    assert!(reader.has_doc_values("ts").unwrap());
     assert_eq!(
         facet(reader.as_ref(), &[first, second], "ts"),
         vec![(path(&["2023-11-14T22:13:20.123456+00:00"]), 2)]

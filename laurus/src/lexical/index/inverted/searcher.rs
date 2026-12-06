@@ -1420,6 +1420,12 @@ impl InvertedIndexSearcher {
     }
 
     /// Load documents in parallel for better performance.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error of a document's read, as
+    /// [`Self::load_documents`] does, rather than leaving that hit without its
+    /// document (Issue #1906).
     fn load_documents_parallel(&self, hits: &mut [SearchHit]) -> Result<()> {
         // Use a parallel iterator to load documents
         #[cfg(not(target_arch = "wasm32"))]
@@ -1435,7 +1441,7 @@ impl InvertedIndexSearcher {
 
         // Update hits with loaded documents
         for (i, (_, doc_result)) in results.into_iter().enumerate() {
-            if let Ok(Some(doc)) = doc_result {
+            if let Some(doc) = doc_result? {
                 hits[i].document = Some(doc);
             }
         }
@@ -4856,7 +4862,7 @@ mod tests {
         );
 
         assert!(
-            view.has_doc_values("popularity"),
+            view.has_doc_values("popularity").unwrap(),
             "view must forward has_doc_values to its segment"
         );
         let value = view.get_doc_value("popularity", 0).unwrap();
