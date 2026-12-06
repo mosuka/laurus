@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use laurus::index_dir::{IndexDirClaim, IndexDirError, SCHEMA_FILE, STORE_DIR};
+use laurus::index_dir::{IndexDirClaim, IndexDirError, STORE_DIR, schema_exists, store_exists};
 use laurus::storage::file::FileStorageConfig;
 use laurus::{CommitPolicy, Engine, LaurusError, Schema, StorageConfig, StorageFactory};
 
@@ -47,6 +47,8 @@ fn schema_persist_hook(index_dir: &Path) -> laurus::SchemaPersistHook {
 /// - Another create or open of `index_dir`, in this process or another, holds
 ///   the directory (Issue #1665).
 /// - `index_dir` has a `store/` but no `schema.toml` (Issue #1560).
+/// - Whether `schema.toml` or `store/` exists cannot be checked, such as
+///   for a permission or a symbolic-link loop (Issue #1913).
 /// - The schema file cannot be read or parsed.
 /// - The index directory cannot be created.
 /// - The engine or storage initialisation fails.
@@ -82,6 +84,8 @@ pub async fn create_index(index_dir: &Path, schema_path: &Path) -> Result<()> {
 /// - Another create or open of `index_dir`, in this process or another, holds
 ///   the directory (Issue #1665).
 /// - `index_dir` has a `store/` but no `schema.toml` (Issue #1560).
+/// - Whether `schema.toml` or `store/` exists cannot be checked, such as
+///   for a permission or a symbolic-link loop (Issue #1913).
 /// - The index directory cannot be created.
 /// - The engine or storage initialisation fails.
 pub async fn create_index_from_schema(index_dir: &Path, schema: Schema) -> Result<()> {
@@ -141,22 +145,25 @@ pub async fn create_index_from_schema(index_dir: &Path, schema: Schema) -> Resul
 /// # Errors
 ///
 /// Returns an error if the index already fully exists, another create or
-/// open holds the directory, the directory, `schema.toml` or `store/` cannot
-/// be created or synced, or engine/storage initialisation fails. Any of
+/// open holds the directory, whether `schema.toml` or `store/` exists
+/// cannot be checked (Issue #1913), the directory, `schema.toml` or
+/// `store/` cannot be created or synced, or engine/storage initialisation
+/// fails. Any of
 /// these failures leaves `index_dir` in the state it was in before this
 /// call -- nothing is left behind to block a retry (Issue #1308, #1587).
 async fn init_index(index_dir: &Path, schema: Schema) -> Result<()> {
-    let schema_path = index_dir.join(SCHEMA_FILE);
     let store_path = index_dir.join(STORE_DIR);
-    let schema_exists = schema_path.exists();
+    // An entry whose existence cannot be checked is an error, not an absent
+    // one (Issue #1913).
+    let schema_existed = schema_exists(index_dir)?;
 
     // Checked before the claim is taken, so that a refused create writes
     // nothing, and again once it is held.
-    if schema_exists && store_path.exists() {
+    if schema_existed && store_exists(index_dir)? {
         bail!(already_exists_message(index_dir));
     }
     laurus::index_dir::check_no_leftover_store(index_dir)?;
-    if !schema_exists {
+    if !schema_existed {
         // Before anything is written, so a rejected schema leaves no
         // schema.toml behind to block the retry.
         schema.validate_for_create()?;
@@ -184,7 +191,7 @@ async fn init_index(index_dir: &Path, schema: Schema) -> Result<()> {
             let config = StorageConfig::File(FileStorageConfig::new(&store_path));
             (schema, StorageFactory::create(config)?)
         } else {
-            if schema_exists {
+            if schema_existed {
                 // schema.toml was there before the claim and is gone now.
                 schema.validate_for_create()?;
             }
@@ -238,7 +245,8 @@ fn already_exists_message(index_dir: &Path) -> String {
 /// # Errors
 ///
 /// Returns an error if:
-/// - No `schema.toml` file is found in `index_dir`.
+/// - No `schema.toml` file is found in `index_dir`, or whether there is one
+///   cannot be checked (Issue #1913).
 /// - Another create or open of `index_dir`, in this process or another, holds
 ///   the directory (Issue #1665).
 /// - The schema file cannot be read or parsed.
@@ -276,8 +284,7 @@ pub async fn open_index_with_commit_policy(
             index_dir.display()
         )
     };
-    let schema_path = index_dir.join(SCHEMA_FILE);
-    if !schema_path.exists() {
+    if !schema_exists(index_dir)? {
         return Err(no_index());
     }
 
@@ -355,6 +362,7 @@ pub fn save_schema(index_dir: &Path, schema: &Schema) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use laurus::index_dir::SCHEMA_FILE;
     use laurus::storage::durable::{SyncEvent, SyncTrace};
 
     /// Issue #1078: `add_field`/`delete_field` must persist `schema.toml`
@@ -1213,5 +1221,28 @@ mod tests {
         let schema_path = dir.path().join(SCHEMA_FILE).display().to_string();
         assert!(printed.contains(&schema_path), "{printed}");
         assert_eq!(printed.matches("os error").count(), 1, "{printed}");
+    }
+
+    /// Issue #1913: an open of a directory whose `schema.toml` cannot be
+    /// checked reports that error, naming the file, rather than "No index
+    /// found".
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_index_directory_that_cannot_be_checked_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let index_dir = dir.path().join("idx");
+        create_index_from_schema(&index_dir, Schema::new())
+            .await
+            .unwrap();
+        let schema = index_dir.join(SCHEMA_FILE);
+        std::fs::remove_file(&schema).unwrap();
+        std::os::unix::fs::symlink(&schema, &schema).unwrap();
+
+        let err = match open_index(&index_dir).await {
+            Ok(_) => panic!("opened an index whose schema.toml cannot be checked"),
+            Err(err) => format!("{err:#}"),
+        };
+        assert!(!err.contains("No index found"), "{err}");
+        assert!(err.contains("schema.toml"), "{err}");
     }
 }

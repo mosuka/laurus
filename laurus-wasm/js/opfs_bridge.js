@@ -74,6 +74,11 @@ export async function opfs_list_files(dir) {
 
 /**
  * Check if a file exists in the index directory.
+ *
+ * Only a `NotFoundError` (the file, or a directory on its path, is
+ * missing) answers `false`. Any other error -- a permission, or an entry
+ * of the wrong kind -- is thrown again, so that the caller does not take a
+ * file it cannot check as absent (Issue #1913).
  * @param {FileSystemDirectoryHandle} dir
  * @param {string} name - File path, may contain "/" separators.
  * @returns {Promise<boolean>}
@@ -83,8 +88,11 @@ export async function opfs_file_exists(dir, name) {
     const { dir: parent, fileName } = await resolvePath(dir, name);
     await parent.getFileHandle(fileName);
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    if (error && error.name === "NotFoundError") {
+      return false;
+    }
+    throw error;
   }
 }
 

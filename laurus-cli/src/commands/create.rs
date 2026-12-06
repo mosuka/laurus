@@ -16,7 +16,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use dialoguer::{Confirm, Input, MultiSelect, Select};
-use laurus::index_dir::{SCHEMA_FILE, STORE_DIR};
+use laurus::index_dir::{schema_exists, store_exists};
 
 use crate::context;
 
@@ -62,7 +62,7 @@ pub async fn run_index(
     // Determine the schema that will actually be persisted, replicating
     // init_index's recovery rule: an existing schema.toml without store/
     // wins over the argument/wizard schema.
-    let schema = if index_dir.join(SCHEMA_FILE).exists() && !index_dir.join(STORE_DIR).exists() {
+    let schema = if schema_exists(index_dir)? && !store_exists(index_dir)? {
         context::read_schema(index_dir)?
     } else {
         match schema_path {

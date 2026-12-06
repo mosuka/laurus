@@ -15,7 +15,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use laurus::index_dir::SCHEMA_FILE;
+use laurus::index_dir::schema_exists;
 use laurus::{Engine, FieldOption, Schema, SearchRequestBuilder};
 use rustyline::DefaultEditor;
 
@@ -186,11 +186,17 @@ pub async fn run(index_dir: &Path, format: OutputFormat) -> Result<()> {
     Ok(())
 }
 
-/// Try to open an existing index. Returns `None` if the index does not exist.
+/// Try to open an existing index. Returns `None` if the index does not exist,
+/// or, with a warning, if it cannot be opened or whether it exists cannot be
+/// checked (Issue #1913).
 async fn try_open_index(index_dir: &Path) -> Option<(Engine, Schema)> {
-    let schema_path = index_dir.join(SCHEMA_FILE);
-    if !schema_path.exists() {
-        return None;
+    match schema_exists(index_dir) {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(e) => {
+            eprintln!("Warning: failed to check for an index: {e}");
+            return None;
+        }
     }
 
     match context::open_index(index_dir).await {
@@ -255,7 +261,7 @@ async fn handle_create(
                 None => {
                     // If schema.toml already exists, use it directly instead
                     // of launching the wizard (recovery for missing store/).
-                    if index_dir.join(SCHEMA_FILE).exists() {
+                    if schema_exists(index_dir)? {
                         let existing = context::read_schema(index_dir)?;
                         context::create_index_from_schema(index_dir, existing).await?;
                     } else {

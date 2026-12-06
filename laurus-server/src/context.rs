@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Context;
-use laurus::index_dir::{IndexDirClaim, IndexDirError, SCHEMA_FILE, STORE_DIR};
+use laurus::index_dir::{IndexDirClaim, IndexDirError, STORE_DIR, schema_exists};
 use laurus::storage::file::FileStorageConfig;
 use laurus::{
     CommitPolicy, Engine, LaurusError, Schema, StorageConfig, StorageFactory, WalSyncPolicy,
@@ -56,7 +56,9 @@ fn schema_persist_hook(data_dir: &Path) -> laurus::SchemaPersistHook {
 /// # Errors
 ///
 /// Returns [`IndexDirError::AlreadyExists`] if an index already exists at
-/// `data_dir` or another call holds its claim, and an error if the
+/// `data_dir` or another call holds its claim, [`IndexDirError::Io`] if
+/// whether `schema.toml` or `store/` exists cannot be checked (Issue
+/// #1913), and an error if the
 /// directory, `schema.toml` or `store/` cannot be created or synced, or if
 /// the engine cannot be initialised. Any of these failures leaves
 /// `data_dir` in the state it was in before this call -- nothing is left
@@ -77,7 +79,7 @@ pub async fn create_index(
     let already_exists = || IndexDirError::AlreadyExists {
         path: data_dir.to_path_buf(),
     };
-    if data_dir.join(SCHEMA_FILE).exists() {
+    if schema_exists(data_dir)? {
         return Err(already_exists());
     }
 
@@ -117,8 +119,13 @@ pub async fn create_index(
 /// Lets a caller distinguish "no index here" from "an index exists but
 /// failed to open" without inspecting the error [`open_index`] returns for
 /// the latter (Issue #1480).
-pub fn index_exists(data_dir: &Path) -> bool {
-    data_dir.join(SCHEMA_FILE).exists()
+///
+/// # Errors
+///
+/// Returns [`IndexDirError::Io`] naming `schema.toml` when its existence
+/// cannot be checked, which is neither of the two (Issue #1913).
+pub fn index_exists(data_dir: &Path) -> Result<bool, IndexDirError> {
+    schema_exists(data_dir)
 }
 
 /// Open an existing index from the given data directory.
@@ -143,9 +150,10 @@ pub fn index_exists(data_dir: &Path) -> bool {
 /// # Errors
 ///
 /// Returns an error if no index exists at `data_dir` (i.e. `schema.toml` is
-/// missing), if another call holds the directory's claim
-/// ([`IndexDirError::InUse`]), if the schema file cannot be read or parsed,
-/// or if the engine fails to initialise.
+/// missing), if whether `schema.toml` exists cannot be checked
+/// ([`IndexDirError::Io`], Issue #1913), if another call holds the
+/// directory's claim ([`IndexDirError::InUse`]), if the schema file cannot
+/// be read or parsed, or if the engine fails to initialise.
 pub async fn open_index(
     data_dir: &Path,
     wal_policy: WalSyncPolicy,
@@ -157,8 +165,7 @@ pub async fn open_index(
             data_dir.display()
         )
     };
-    let schema_path = data_dir.join(SCHEMA_FILE);
-    if !schema_path.exists() {
+    if !schema_exists(data_dir)? {
         return Err(no_index());
     }
     let claim = match IndexDirClaim::acquire_for_open(data_dir) {
@@ -236,6 +243,7 @@ pub fn read_schema(data_dir: &Path) -> anyhow::Result<Schema> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use laurus::index_dir::SCHEMA_FILE;
     use laurus::storage::durable::{SyncEvent, SyncTrace};
 
     /// Issue #1308: a malformed regex parses fine as TOML (it's just a

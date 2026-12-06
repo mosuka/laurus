@@ -146,13 +146,27 @@ pub async fn run(config: &Config) -> anyhow::Result<()> {
 /// RPC. Returns `Err` when an index exists (a `schema.toml` is present) but
 /// fails to open -- a stale lock, an unreadable schema, a failed WAL replay,
 /// etc. -- so the caller aborts startup instead of presenting a non-empty
-/// directory as if it had no index (Issue #1480).
+/// directory as if it had no index (Issue #1480). Returns `Err` too when
+/// whether `schema.toml` exists cannot be checked, which is neither
+/// (Issue #1913).
 async fn open_index_at_startup(
     data_dir: &Path,
     wal_policy: WalSyncPolicy,
     commit_policy: CommitPolicy,
 ) -> anyhow::Result<Option<laurus::Engine>> {
-    if !context::index_exists(data_dir) {
+    // An index directory whose schema.toml cannot be checked fails the
+    // startup, as an index that fails to open does (Issue #1913).
+    let exists = context::index_exists(data_dir).map_err(|e| {
+        tracing::error!(
+            "Failed to check for an index at {}: {e}",
+            data_dir.display()
+        );
+        anyhow::Error::new(e).context(format!(
+            "cannot tell whether {} holds an index",
+            data_dir.display()
+        ))
+    })?;
+    if !exists {
         tracing::info!("No existing index found. Use CreateIndex RPC to create one.");
         return Ok(None);
     }
@@ -469,5 +483,33 @@ mod tests {
             1,
             "the document added before SIGTERM must have been committed on shutdown"
         );
+    }
+
+    /// Issue #1913: a start against a directory whose `schema.toml` cannot
+    /// be checked fails, as for an index that fails to open, rather than
+    /// starting as if the directory held no index.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_index_directory_that_cannot_be_checked_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("idx");
+        context::create_index(
+            &data_dir,
+            &Schema::new(),
+            WalSyncPolicy::default(),
+            CommitPolicy::Manual,
+        )
+        .await
+        .unwrap();
+        let schema = data_dir.join("schema.toml");
+        std::fs::remove_file(&schema).unwrap();
+        std::os::unix::fs::symlink(&schema, &schema).unwrap();
+
+        assert!(context::index_exists(&data_dir).is_err());
+        match open_index_at_startup(&data_dir, WalSyncPolicy::default(), CommitPolicy::Manual).await
+        {
+            Ok(engine) => panic!("started with an index: {}", engine.is_some()),
+            Err(err) => assert!(format!("{err:#}").contains("schema.toml"), "{err:#}"),
+        }
     }
 }

@@ -1232,13 +1232,6 @@ impl InvertedIndex {
             .collect())
     }
 
-    /// Check if an index exists in the given directory.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn exists_in_dir<P: AsRef<Path>>(dir: P) -> bool {
-        let metadata_path = dir.as_ref().join("metadata.json");
-        metadata_path.exists()
-    }
-
     /// Delete an index from the given directory.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn delete_in_dir<P: AsRef<Path>>(dir: P) -> Result<()> {
