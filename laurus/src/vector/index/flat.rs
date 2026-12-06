@@ -103,7 +103,7 @@ impl FlatIndex {
 
     /// Open an existing flat index from storage.
     pub fn open(storage: Arc<dyn Storage>, name: &str, config: FlatIndexConfig) -> Result<Self> {
-        if !storage.file_exists("metadata.json") {
+        if !storage.try_file_exists("metadata.json")? {
             return Err(LaurusError::index("Index does not exist"));
         }
 

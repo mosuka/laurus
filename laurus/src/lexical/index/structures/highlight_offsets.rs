@@ -521,11 +521,12 @@ impl HighlightOffsetsReader {
     ///
     /// # Errors
     ///
-    /// Returns an error when the part's checksum, magic, version, flags,
+    /// Returns an error when the storage cannot tell whether the part exists
+    /// (Issue #1907), and when the part's checksum, magic, version, flags,
     /// slot map or field directory is wrong.
     pub(crate) fn load(storage: &dyn Storage, segment_id: &str) -> Result<Option<Self>> {
         let name = format!("{segment_id}.{HIGHLIGHT_OFFSETS_SUFFIX}");
-        if !storage.file_exists(&name) {
+        if !storage.try_file_exists(&name)? {
             return Ok(None);
         }
         let mut input = storage.open_input(&name)?;

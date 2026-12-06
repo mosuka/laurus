@@ -122,6 +122,10 @@ impl Storage for PrefixedStorage {
         self.inner.file_exists(&self.map_name(name))
     }
 
+    fn try_file_exists(&self, name: &str) -> Result<bool> {
+        self.inner.try_file_exists(&self.map_name(name))
+    }
+
     fn delete_file(&self, name: &str) -> Result<()> {
         self.inner.delete_file(&self.map_name(name))
     }
@@ -289,5 +293,28 @@ mod tests {
                 "{sibling} was read: {dirs:?}"
             );
         }
+    }
+
+    /// Issue #1907: `try_file_exists` answers for the name under the
+    /// prefix, and passes on the inner storage's error for a file it cannot
+    /// check, here a symlink to itself.
+    #[cfg(unix)]
+    #[test]
+    fn try_file_exists_forwards_the_inner_answer_and_error() {
+        use crate::storage::file::{FileStorage, FileStorageConfig};
+        use std::io::Write;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let inner: Arc<dyn Storage> =
+            Arc::new(FileStorage::new(dir.path(), FileStorageConfig::new(dir.path())).unwrap());
+        let storage = PrefixedStorage::new("p", inner);
+        let mut output = storage.create_output("here.bin").unwrap();
+        output.write_all(b"data").unwrap();
+        output.close().unwrap();
+        std::os::unix::fs::symlink("loop.bin", dir.path().join("p").join("loop.bin")).unwrap();
+
+        assert!(storage.try_file_exists("here.bin").unwrap());
+        assert!(!storage.try_file_exists("missing.bin").unwrap());
+        assert!(storage.try_file_exists("loop.bin").is_err());
     }
 }

@@ -618,7 +618,8 @@ impl NormsReader {
     ///
     /// # Errors
     ///
-    /// Returns an error when the file exists but cannot be opened (Issue
+    /// Returns an error when the storage cannot tell whether the file exists
+    /// (Issue #1907), when the file exists but cannot be opened (Issue
     /// #1905: a segment whose lengths cannot be read is not one without
     /// lengths), or when it has a foreign magic or version, an unknown
     /// codec, flag bit or field encoding, or a header, slot map or field
@@ -626,7 +627,7 @@ impl NormsReader {
     /// [`NormsHeader`].
     pub(crate) fn load(storage: &dyn Storage, segment_id: &str) -> Result<Option<Self>> {
         let file_name = format!("{segment_id}{NORMS_EXTENSION}");
-        if !storage.file_exists(&file_name) {
+        if !storage.try_file_exists(&file_name)? {
             return Ok(None);
         }
         let input = storage.open_input(&file_name)?;

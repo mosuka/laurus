@@ -222,6 +222,12 @@ pub trait Storage: Send + Sync + std::fmt::Debug {
     /// Tests whether a file with the given name exists in the storage.
     /// This is a fast operation that doesn't open the file.
     ///
+    /// The answer can be `false` also when the storage cannot tell, as for
+    /// a file whose metadata cannot be read or a closed storage. Code that
+    /// acts on a file's absence, such as reading something as empty,
+    /// creating it, or leaving it in place, asks [`Self::try_file_exists`]
+    /// instead, which reports that as an error (Issue #1907).
+    ///
     /// # Arguments
     ///
     /// * `name` - The name of the file to check (relative to the storage root)
@@ -229,7 +235,8 @@ pub trait Storage: Send + Sync + std::fmt::Debug {
     /// # Returns
     ///
     /// * `true` - If the file exists
-    /// * `false` - If the file doesn't exist
+    /// * `false` - If the file doesn't exist, and possibly when the storage
+    ///   cannot tell
     ///
     /// # Example
     ///
@@ -252,6 +259,57 @@ pub trait Storage: Send + Sync + std::fmt::Debug {
     /// # }
     /// ```
     fn file_exists(&self, name: &str) -> bool;
+
+    /// Whether a file exists, or an error when the storage cannot tell
+    /// (Issue #1907).
+    ///
+    /// [`Self::file_exists`] can answer `false` both for a missing file and
+    /// for one it cannot check, so code that reads the file as empty,
+    /// creates it, or leaves it in place on `false` would act on a file that
+    /// is there. This tells them apart: `Ok(false)` only for a file that is
+    /// not there, or a name under which no file can be.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The name of the file to check (relative to the storage root)
+    ///
+    /// # Returns
+    ///
+    /// * `Ok(true)` - If the file exists
+    /// * `Ok(false)` - If the file doesn't exist
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the storage cannot tell, such as for a file whose
+    /// metadata cannot be read, or if the storage is closed.
+    ///
+    /// The default implementation answers with [`Self::file_exists`], so it
+    /// never errors. A storage that can fail to tell, such as one on a file
+    /// system, overrides it.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use laurus::storage::memory::{MemoryStorage, MemoryStorageConfig};
+    /// use laurus::storage::Storage;
+    /// use std::io::Write;
+    ///
+    /// # fn main() -> laurus::Result<()> {
+    /// let storage = MemoryStorage::new(MemoryStorageConfig::default());
+    ///
+    /// assert!(!storage.try_file_exists("index.bin")?);
+    ///
+    /// let mut output = storage.create_output("index.bin")?;
+    /// output.write_all(b"data")?;
+    /// output.close()?;
+    ///
+    /// assert!(storage.try_file_exists("index.bin")?);
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn try_file_exists(&self, name: &str) -> Result<bool> {
+        Ok(self.file_exists(name))
+    }
 
     /// Delete a file.
     ///

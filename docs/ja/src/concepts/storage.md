@@ -12,6 +12,7 @@ pub trait Storage: Send + Sync + Debug {
     fn open_input(&self, name: &str) -> Result<Box<dyn StorageInput>>;
     fn create_output(&self, name: &str) -> Result<Box<dyn StorageOutput>>;
     fn file_exists(&self, name: &str) -> bool;
+    fn try_file_exists(&self, name: &str) -> Result<bool>;
     fn delete_file(&self, name: &str) -> Result<()>;
     fn list_files(&self) -> Result<Vec<String>>;
     fn file_size(&self, name: &str) -> Result<u64>;
@@ -20,6 +21,8 @@ pub trait Storage: Send + Sync + Debug {
 ```
 
 このインターフェースはファイル指向です。すべてのデータ（インデックスセグメント、メタデータ、WAL エントリ、ドキュメント）は名前付きファイルとして保存され、ストリーミング `StorageInput` / `StorageOutput` ハンドルを通じてアクセスされます。
+
+`file_exists` は、メタデータを読めないファイルのように、バックエンドが確かめられないときも `false` を返すことがあります。インデックスは、ファイルが無いことを理由に何かをする前に在るかを確かめる箇所（セグメントの部品を空として読む前、インデックスを作る前、など）では `try_file_exists` を使い、確かめられないことをエラーとして受け取ります。そのため、そうした箇所で在るのに確かめられないファイルは、無いものとして扱われず、開くときか読むときのエラーになります（[#1907](https://github.com/mosuka/laurus/issues/1907)）。ストレージの一覧は、読めないファイルを今も一覧から外します（[#1914](https://github.com/mosuka/laurus/issues/1914)）。
 
 ## ストレージバックエンド
 

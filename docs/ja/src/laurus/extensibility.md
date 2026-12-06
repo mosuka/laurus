@@ -199,6 +199,11 @@ impl Storage for S3Storage {
         todo!()
     }
 
+    fn try_file_exists(&self, name: &str) -> Result<bool> {
+        // S3が確かめられないとき（リクエストの失敗）は、falseではなくエラーを返す
+        todo!()
+    }
+
     fn delete_file(&self, name: &str) -> Result<()> {
         todo!()
     }
@@ -240,7 +245,7 @@ impl Storage for S3Storage {
 | `open_input(name) -> Result<Box<dyn StorageInput>>` | ファイルを読み取り用にオープン |
 | `create_output(name) -> Result<Box<dyn StorageOutput>>` | ファイルを書き込み用に作成 |
 | `create_output_append(name) -> Result<Box<dyn StorageOutput>>` | ファイルを追記用にオープン |
-| `file_exists(name) -> bool` | ファイルの存在を確認 |
+| `file_exists(name) -> bool` | ファイルの存在を確認（ストレージが確かめられないときも `false`） |
 | `delete_file(name) -> Result<()>` | ファイルを削除 |
 | `list_files() -> Result<Vec<String>>` | すべてのファイルを一覧表示 |
 | `file_size(name) -> Result<u64>` | ファイルサイズをバイト単位で取得 |
@@ -256,6 +261,7 @@ impl Storage for S3Storage {
 | :--- | :--- | :--- |
 | `loading_mode() -> LoadingMode` | `LoadingMode::Eager` | 推奨されるデータロードモード |
 | `list_files_with_prefix(prefix) -> Result<Vec<String>>` | `list_files()` を絞り込む | 名前が `prefix` で始まるファイルを一覧表示。ほかのストレージを包むストレージはこれを中に渡し、包んだストレージの全ファイルを一覧しないようにする |
+| `try_file_exists(name) -> Result<bool>` | `Ok(file_exists(name))` | ファイルが存在するか。ストレージが確かめられないときはエラーを返す。エンジンは、ファイルが無いことを理由に何かをする前に在るかを確かめる箇所で、これを使う。ファイルシステムやネットワークのストアのように確かめられないことがあるストレージは、これを上書きする（デフォルトは「確かめられない」を「無い」と扱うため） |
 
 ## スレッドセーフティ
 

@@ -346,6 +346,8 @@ impl SegmentManager {
     /// corrupted registry must fail the open loudly rather than silently
     /// starting empty (which would orphan, and then sweep, every live
     /// segment) — and if there is no manifest but there are segment files.
+    /// It also returns an error if the storage cannot tell whether the file
+    /// a segment's kind is inferred from exists (Issue #1907).
     pub fn new(
         config: SegmentManagerConfig,
         storage: Arc<dyn Storage>,
@@ -407,17 +409,28 @@ impl SegmentManager {
     /// that does not know the key): the first of the kind `recorded` for the
     /// field, the index's own and the others it can hold whose primary file
     /// exists.
-    fn infer_kind(&self, segment_id: &str, recorded: Option<&str>) -> String {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the storage cannot tell whether a kind's primary
+    /// file exists (Issue #1907): a wrong kind recorded for the segment
+    /// would let a later open's sweep delete its files.
+    fn infer_kind(&self, segment_id: &str, recorded: Option<&str>) -> Result<String> {
         let preferred = recorded.unwrap_or(self.own_kind());
-        std::iter::once(preferred)
-            .chain(
-                self.layouts
-                    .iter()
-                    .map(|layout| -> &str { kind_of_layout(layout) }),
-            )
-            .find(|kind| self.storage.file_exists(&format!("{segment_id}.{kind}")))
-            .unwrap_or(preferred)
-            .to_string()
+        let kinds = std::iter::once(preferred).chain(
+            self.layouts
+                .iter()
+                .map(|layout| -> &str { kind_of_layout(layout) }),
+        );
+        for kind in kinds {
+            if self
+                .storage
+                .try_file_exists(&format!("{segment_id}.{kind}"))?
+            {
+                return Ok(kind.to_string());
+            }
+        }
+        Ok(preferred.to_string())
     }
 
     /// Load the manifest, when `files`, the listing of the storage, names
@@ -489,7 +502,7 @@ impl SegmentManager {
         let mut inferred = HashSet::new();
         let recorded = self.field_record.read().as_ref().map(|r| r.kind.clone());
         for segment in segments.iter_mut().filter(|s| s.kind.is_none()) {
-            segment.kind = Some(self.infer_kind(&segment.segment_id, recorded.as_deref()));
+            segment.kind = Some(self.infer_kind(&segment.segment_id, recorded.as_deref())?);
             inferred.insert(segment.segment_id.clone());
         }
 

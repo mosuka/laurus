@@ -262,7 +262,10 @@ pub(crate) fn write_segment(
     match write_segment_to(storage, &tmp, codec, dimension, docs, fill) {
         Ok(()) => storage.rename_file(&tmp, file_name),
         Err(e) => {
-            if storage.file_exists(&tmp) {
+            // A file that cannot be checked is deleted too: the delete's
+            // result is ignored, and the write's error is the one returned
+            // (Issue #1907).
+            if !matches!(storage.try_file_exists(&tmp), Ok(false)) {
                 let _ = storage.delete_file(&tmp);
             }
             Err(e)

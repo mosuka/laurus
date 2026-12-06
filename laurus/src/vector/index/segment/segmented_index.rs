@@ -349,7 +349,8 @@ impl<B: SegmentedBackend> SegmentedIndex<B> {
         }
 
         let legacy_file = format!("{name}{}", B::LAYOUT.primary);
-        let migrate = storage.file_exists(&legacy_file) && !storage.file_exists("segments.json");
+        let migrate =
+            storage.try_file_exists(&legacy_file)? && !storage.try_file_exists("segments.json")?;
 
         // The manager's orphan sweep only touches `segment_NNNNNN.*` names,
         // so an unmigrated legacy file is never swept.

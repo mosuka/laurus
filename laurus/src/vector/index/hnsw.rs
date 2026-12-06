@@ -134,7 +134,7 @@ impl HnswIndex {
 
     /// Open an existing HNSW index from storage.
     pub fn open(storage: Arc<dyn Storage>, name: &str, config: HnswIndexConfig) -> Result<Self> {
-        if !storage.file_exists("metadata.json") {
+        if !storage.try_file_exists("metadata.json")? {
             return Err(LaurusError::index("Index does not exist"));
         }
 
@@ -288,7 +288,7 @@ impl HnswIndex {
             return Ok(());
         }
         let file = self.delmap_file_name();
-        if self.storage.file_exists(&file) {
+        if self.storage.try_file_exists(&file)? {
             let input = self.storage.open_input(&file)?;
             let mut reader = StructReader::new(input)?;
             *slot = Some(Arc::new(DeletionBitmap::read_from_storage(&mut reader)?));
@@ -353,7 +353,7 @@ impl HnswIndex {
         use std::io::Read;
 
         let file = format!("{}.hnsw", self.name);
-        if !self.storage.file_exists(&file) {
+        if !self.storage.try_file_exists(&file)? {
             return Ok(0);
         }
         let mut input = self.storage.open_input(&file)?;
@@ -408,7 +408,7 @@ impl HnswIndex {
             bitmap.write_to_storage(&mut writer)?;
             writer.close()?;
             self.storage.rename_file(&tmp, &file)?;
-        } else if self.storage.file_exists(&file) {
+        } else if self.storage.try_file_exists(&file)? {
             self.storage.delete_file(&file)?;
         }
         Ok(())

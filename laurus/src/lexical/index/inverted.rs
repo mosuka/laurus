@@ -253,7 +253,7 @@ impl InvertedIndex {
 
     /// Open an existing index from storage.
     pub fn open(storage: Arc<dyn Storage>, config: InvertedIndexConfig) -> Result<Self> {
-        if !storage.file_exists("metadata.json") {
+        if !storage.try_file_exists("metadata.json")? {
             return Err(LaurusError::index("Index does not exist"));
         }
 
@@ -365,8 +365,14 @@ impl InvertedIndex {
     }
 
     /// Open or create an index.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the storage cannot tell whether `metadata.json`
+    /// exists (Issue #1907): creating the index then would write over one
+    /// that is there, and the next open would delete its segments.
     pub fn open_or_create(storage: Arc<dyn Storage>, config: InvertedIndexConfig) -> Result<Self> {
-        if storage.file_exists("metadata.json") {
+        if storage.try_file_exists("metadata.json")? {
             Self::open(storage, config)
         } else {
             Self::create(storage, config)
@@ -449,8 +455,20 @@ impl InvertedIndex {
             return Some(0);
         }
         let name = format!("{}.delmap", info.segment_id);
-        if !storage.file_exists(&name) {
-            return Some(0);
+        // A bitmap that cannot be checked is left uncounted, as one that
+        // cannot be read is below, rather than counted as none (Issue
+        // #1907).
+        match storage.try_file_exists(&name) {
+            Ok(true) => {}
+            Ok(false) => return Some(0),
+            Err(e) => {
+                log::warn!(
+                    "cannot check the deletion bitmap of segment {}: {e}; its deletions are left \
+                     uncounted until the index is next opened",
+                    info.segment_id
+                );
+                return None;
+            }
         }
         let bitmap = storage.open_input(&name).and_then(|input| {
             let mut reader = crate::storage::structured::StructReader::new(input)?;

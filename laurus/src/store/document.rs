@@ -648,7 +648,10 @@ fn merge_run(
             reader,
         }),
         Err(failure) => {
-            if storage.file_exists(&name) {
+            // A file that cannot be checked is deleted too: the delete's
+            // result is ignored, and the merge's error is the one returned
+            // (Issue #1907).
+            if !matches!(storage.try_file_exists(&name), Ok(false)) {
                 let _ = storage.delete_file(&name);
             }
             Err(failure)

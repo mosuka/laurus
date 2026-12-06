@@ -856,7 +856,7 @@ impl HnswIndexConfig {
         let Some(path) = &self.pq_codebook_path else {
             return Ok(());
         };
-        if !storage.file_exists(path) {
+        if !storage.try_file_exists(path)? {
             return Ok(());
         }
         let codebook = crate::vector::index::pq_codebook::read_pq_codebook(storage, path)?;

@@ -705,7 +705,7 @@ pub(crate) fn load_rerank_sidecar(
     use crate::vector::index::rerank_storage::RerankStoragePool;
 
     let sidecar_name = format!("{file_name}.f32");
-    if !storage.file_exists(&sidecar_name) {
+    if !storage.try_file_exists(&sidecar_name)? {
         return Ok(None);
     }
     let mut sidecar_in = storage.open_input(&sidecar_name)?;

@@ -188,13 +188,14 @@ impl DocValuesReader {
     ///
     /// # Errors
     ///
-    /// Returns an error when the `.dv` file exists but cannot be opened
-    /// (Issue #1905: a segment whose DocValues cannot be read is not one
-    /// without them), or its header or directory is invalid.
+    /// Returns an error when the storage cannot tell whether the `.dv` file
+    /// exists (Issue #1907), when it exists but cannot be opened (Issue
+    /// #1905: a segment whose DocValues cannot be read is not one without
+    /// them), or when its header or directory is invalid.
     pub fn load(storage: Arc<dyn Storage>, segment_name: &str) -> Result<Self> {
         let file_name = format!("{}{}", segment_name, DOC_VALUES_EXTENSION);
 
-        if !storage.file_exists(&file_name) {
+        if !storage.try_file_exists(&file_name)? {
             return Ok(DocValuesReader {
                 storage,
                 file_name,

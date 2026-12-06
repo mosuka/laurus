@@ -107,7 +107,7 @@ impl WalManager {
     /// Also updates the internal next_seq to max_seq + 1.
     pub fn read_all(&self) -> Result<Vec<WalRecord>> {
         // If file doesn't exist, return empty
-        if !self.storage.file_exists(&self.path) {
+        if !self.storage.try_file_exists(&self.path)? {
             return Ok(Vec::new());
         }
 

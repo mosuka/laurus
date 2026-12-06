@@ -103,7 +103,10 @@ impl SegmentedCore {
         }
 
         let file = self.delmap_file_name();
-        if self.storage.file_exists(&file) {
+        // A bitmap that cannot be checked is an error, rather than none:
+        // deleted vectors would be found again, and the next delete's
+        // bitmap would replace the file (Issue #1907).
+        if self.storage.try_file_exists(&file)? {
             let input = self.storage.open_input(&file)?;
             let mut reader = StructReader::new(input)?;
             *slot = Some(Arc::new(DeletionBitmap::read_from_storage(&mut reader)?));
@@ -287,7 +290,7 @@ impl SegmentedCore {
             bitmap.write_to_storage(&mut writer)?;
             writer.close()?;
             self.storage.rename_file(&tmp, &file)?;
-        } else if self.storage.file_exists(&file) {
+        } else if self.storage.try_file_exists(&file)? {
             // An upsert can clear every mark; a stale delmap would then
             // hide the committed re-add on reopen.
             self.storage.delete_file(&file)?;

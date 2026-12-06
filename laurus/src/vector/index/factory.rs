@@ -186,7 +186,7 @@ impl VectorIndexFactory {
         // Reverse guard: a segmented directory must not be opened
         // monolithically — the single-file view would silently hide every
         // segment sealed after the migration.
-        if storage.file_exists("segments.json") {
+        if storage.try_file_exists("segments.json")? {
             return Err(crate::error::LaurusError::invalid_config(format!(
                 "index '{name}' uses the segmented layout (segments.json exists) but \
                  `segmented` is disabled; enable it to open this index"
@@ -228,7 +228,7 @@ impl VectorIndexFactory {
         // Reverse guard (#882 review): a segmented directory must not be
         // opened monolithically — the single-file view would silently hide
         // every segment sealed after the migration.
-        if storage.file_exists("segments.json") {
+        if storage.try_file_exists("segments.json")? {
             return Err(crate::error::LaurusError::invalid_config(format!(
                 "index '{name}' uses the segmented layout (segments.json exists) but \
                  `segmented` is disabled; enable it to open this index"
@@ -270,7 +270,7 @@ impl VectorIndexFactory {
         // Reverse guard: a segmented directory must not be opened
         // monolithically — the single-file view would silently hide every
         // segment sealed after the migration.
-        if storage.file_exists("segments.json") {
+        if storage.try_file_exists("segments.json")? {
             return Err(crate::error::LaurusError::invalid_config(format!(
                 "index '{name}' uses the segmented layout (segments.json exists) but \
                  `segmented` is disabled; enable it to open this index"
@@ -335,7 +335,9 @@ impl VectorIndexFactory {
         name: &str,
         config: VectorIndexTypeConfig,
     ) -> Result<Box<dyn VectorIndex>> {
-        let open_only = storage.file_exists("metadata.json");
+        // A `metadata.json` that cannot be checked is an error, rather than
+        // an index to create over it (Issue #1907).
+        let open_only = storage.try_file_exists("metadata.json")?;
         Self::dispatch(storage, name, config, open_only)
     }
 

@@ -199,6 +199,11 @@ impl Storage for S3Storage {
         todo!()
     }
 
+    fn try_file_exists(&self, name: &str) -> Result<bool> {
+        // An error when S3 cannot tell (a failed request), not `false`
+        todo!()
+    }
+
     fn delete_file(&self, name: &str) -> Result<()> {
         todo!()
     }
@@ -240,7 +245,7 @@ impl Storage for S3Storage {
 | `open_input(name) -> Result<Box<dyn StorageInput>>` | Open a file for reading |
 | `create_output(name) -> Result<Box<dyn StorageOutput>>` | Create a file for writing |
 | `create_output_append(name) -> Result<Box<dyn StorageOutput>>` | Open a file for appending |
-| `file_exists(name) -> bool` | Check if a file exists |
+| `file_exists(name) -> bool` | Check if a file exists (`false` also when the storage cannot tell) |
 | `delete_file(name) -> Result<()>` | Delete a file |
 | `list_files() -> Result<Vec<String>>` | List all files |
 | `file_size(name) -> Result<u64>` | Get file size in bytes |
@@ -256,6 +261,7 @@ impl Storage for S3Storage {
 | :--- | :--- | :--- |
 | `loading_mode() -> LoadingMode` | `LoadingMode::Eager` | Preferred data loading mode |
 | `list_files_with_prefix(prefix) -> Result<Vec<String>>` | Filters `list_files()` | List the files whose name starts with `prefix`. A storage that wraps another passes it on, so a listing through it does not list every file |
+| `try_file_exists(name) -> Result<bool>` | `Ok(file_exists(name))` | Whether a file exists, or an error when the storage cannot tell. The engine asks it where it checks for a file before acting on its absence. A storage that can fail to tell, such as a file system or a network store, overrides it: the default takes "cannot tell" as missing |
 
 ## Thread Safety
 
