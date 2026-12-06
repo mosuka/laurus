@@ -19,7 +19,8 @@ const POSTING_BLOCK_LEN: usize = BitPacker4x::BLOCK_LEN;
 /// Branching factor for the multi-level skip table over a posting list
 /// (#503). Matches Lucene 90's `Lucene90PostingsFormat` — every level
 /// has 1/`SKIP_INTERVAL` of the lower level's entries. The table is part
-/// of the format (v2 and v3): it is written and checked on read, but
+/// of the v2 and v3 formats, checked on read, and no longer written: v4
+/// leaves it out (Issue #1929).
 /// [`InvertedIndexPostingIterator::skip_to`][super::super::reader::InvertedIndexPostingIterator]
 /// no longer reads it, and gallops over the decoded doc ids instead
 /// (Issue #1854).
@@ -29,7 +30,9 @@ const POSTING_BLOCK_LEN: usize = BitPacker4x::BLOCK_LEN;
 /// agree on the same interval; bumping it requires a format bump.
 pub const SKIP_INTERVAL: usize = 8;
 
-/// Build the multi-level skip table over a sorted doc-id slice.
+/// Build the multi-level skip table over a sorted doc-id slice: the table
+/// of the v2 and v3 posting formats, which v4 no longer writes (Issue
+/// #1929).
 ///
 /// Each output level holds the "last doc id" of each `step`-wide window
 /// of `doc_ids`, where `step = SKIP_INTERVAL^(level + 1)`. The function
@@ -86,13 +89,13 @@ fn skip_level_shape(n: usize) -> impl Iterator<Item = (usize, usize)> {
 /// Whether `levels` is exactly the table [`build_skip_levels`] builds from
 /// `doc_ids`, compared in place without building it.
 ///
-/// A decoded table must pass this (Issue #1224), and is then dropped (Issue
-/// #1858). `skip_to` no longer reads the table (Issue #1854), so a wrong one
-/// could not make it skip a matching document; the check stays because the
-/// table is part of the format, and a table that disagrees with its doc ids
-/// shows the posting list is damaged, its doc ids included. What `skip_to`
-/// relies on is that the doc ids strictly ascend, which
-/// `check_ascending_doc_ids` checks.
+/// A table decoded from a v2 or v3 posting list must pass this (Issue
+/// #1224), and is then dropped (Issue #1858). `skip_to` no longer reads the
+/// table (Issue #1854), so a wrong one could not make it skip a matching
+/// document; the check stays because a table that disagrees with its doc
+/// ids shows the posting list is damaged, its doc ids included. A v4 list
+/// carries no table (Issue #1929). What `skip_to` relies on is that the doc
+/// ids strictly ascend, which `check_ascending_doc_ids` checks.
 fn skip_levels_match(levels: &[Vec<u32>], doc_ids: &[u32]) -> bool {
     let mut levels = levels.iter();
     let shape_matches = skip_level_shape(doc_ids.len()).all(|(step, len)| {
@@ -339,9 +342,10 @@ pub struct PostingList {
 /// `u32::MAX` (Lucene / Tantivy convention) — see [`PostingList::encode`] for
 /// the matching invariant on the writer side.
 ///
-/// It holds no skip table. The v2 and v3 formats still carry one, but
-/// nothing reads it since `skip_to` gallops over `doc_ids` (Issue #1854),
-/// so the decoder checks it against the doc ids and drops it (Issue #1858).
+/// It holds no skip table. The v2 and v3 formats carry one, but nothing
+/// reads it since `skip_to` gallops over `doc_ids` (Issue #1854), so the
+/// decoder checks it against the doc ids and drops it (Issue #1858), and
+/// v4 no longer writes it (Issue #1929).
 #[derive(Debug, Clone)]
 pub struct DecodedPostingList {
     /// The term this posting list represents.
@@ -484,11 +488,11 @@ impl DecodedPostingList {
 
 /// On-disk version of a single posting-list payload.
 ///
-/// The versions form a ladder: each adds one capability and keeps
-/// everything before it. Carrying the version as a type rather than as a
-/// pair of booleans keeps "what does v2 contain?" answerable in one
-/// place, which matters because the axes are independent — v3 differs
-/// from v2 only in the weights section, and from v1 in both.
+/// The versions differ on two independent axes: whether the multi-level
+/// skip table sits between the header and Section 1 (v2 and v3), and
+/// whether an `any_weights` header byte gates the weights section (v3
+/// and v4). Carrying the version as a type rather than as a pair of
+/// booleans keeps "what does v2 contain?" answerable in one place.
 ///
 /// Which version a segment is in is not recorded in the payload itself.
 /// It comes from the sibling `.dict` file's header, the only
@@ -503,16 +507,22 @@ enum PostingFormat {
     /// Adds the `any_weights` header byte and makes Section 3
     /// conditional on it (#553).
     V3,
+    /// v3 without the skip table (Issue #1929): nothing has read it since
+    /// `skip_to` gallops over the doc ids (Issue #1854), and it took 6-9%
+    /// of a segment's postings.
+    V4,
 }
 
 impl PostingFormat {
-    /// The format a dictionary's posting-format `version` stands for: 1 and 2
-    /// by number, anything else is v3.
+    /// The format a dictionary's posting-format `version` stands for: 1 to
+    /// 3 by number, anything else v4. The dictionary refuses a version it
+    /// does not know before this is asked.
     fn from_version(version: u32) -> Self {
         match version {
             1 => Self::V1,
             2 => Self::V2,
-            _ => Self::V3,
+            3 => Self::V3,
+            _ => Self::V4,
         }
     }
 
@@ -521,7 +531,7 @@ impl PostingFormat {
     ///
     /// # Returns
     ///
-    /// `true` for v2 and later.
+    /// `true` for v2 and v3.
     fn has_skip_levels(self) -> bool {
         matches!(self, Self::V2 | Self::V3)
     }
@@ -531,11 +541,11 @@ impl PostingFormat {
     ///
     /// # Returns
     ///
-    /// `true` for v3 and later. When `false`, Section 3 is
+    /// `true` for v3 and v4. When `false`, Section 3 is
     /// unconditionally present, which is how v1 and v2 payloads are
     /// read.
     fn has_weight_flag(self) -> bool {
-        matches!(self, Self::V3)
+        matches!(self, Self::V3 | Self::V4)
     }
 }
 
@@ -728,7 +738,7 @@ impl PostingList {
     /// Encode the posting list in v2 format, which adds a multi-level
     /// skip table after the header (#503).
     ///
-    /// Superseded by [`Self::encode_v3`] for new segments; kept so that
+    /// Superseded by [`Self::encode_v4`] for new segments; kept so that
     /// v2 payloads can still be produced in round-trip and
     /// backward-compatibility tests.
     ///
@@ -813,13 +823,47 @@ impl PostingList {
         self.encode_header_and_payload(writer, PostingFormat::V3)
     }
 
+    /// Encode the posting list in v4 format, the one the writer uses: v3
+    /// without the skip table (Issue #1929).
+    ///
+    /// ```text
+    /// [term: string]
+    /// [total_frequency: varint]
+    /// [doc_frequency: varint]
+    /// [posting_count N: varint]
+    /// [any_positions: u8]
+    /// [any_weights: u8]
+    ///
+    /// // Sections 1 and 2 — unchanged
+    ///
+    /// // Section 3: weights — only when any_weights == 1
+    /// repeat N times: [weight: f32]
+    ///
+    /// // Section 4: positions — only when any_positions == 1
+    /// ```
+    ///
+    /// Nothing read the table since `skip_to` gallops over the doc ids
+    /// (Issue #1854); the decoder only checked it against them and dropped
+    /// it (Issue #1858). It took one level-count byte per list and a `u32`
+    /// for every eighth posting, and more for the upper levels: about 4/7
+    /// of a byte per posting and 6-9% of a segment's postings. Which
+    /// decoder a reader must use is gated by the sibling `.dict` file's
+    /// version, as for v3.
+    ///
+    /// # Arguments
+    ///
+    /// * `writer` - The structured output writer.
+    pub fn encode_v4<W: StorageOutput>(&self, writer: &mut StructWriter<W>) -> Result<()> {
+        self.encode_header_and_payload(writer, PostingFormat::V4)
+    }
+
     /// Shared encoder for every on-disk version.
     ///
     /// The versions differ on two independent axes, both carried by
     /// [`PostingFormat`]: whether the **Skip levels** section is emitted
-    /// between the header and Section 1 (v2 onward), and whether the
+    /// between the header and Section 1 (v2 and v3), and whether the
     /// **weights** section is gated by an `any_weights` header byte
-    /// rather than written unconditionally (v3 onward).
+    /// rather than written unconditionally (v3 and v4).
     ///
     /// # Arguments
     ///
@@ -1041,9 +1085,23 @@ impl PostingList {
         Self::decode_soa_inner(reader, PostingFormat::V3, None)
     }
 
+    /// Decode a posting list previously written by [`Self::encode_v4`]:
+    /// as [`Self::decode_soa_v3`], with no skip table to read (Issue
+    /// #1929).
+    ///
+    /// # Arguments
+    ///
+    /// * `reader` - The structured input reader positioned at a v4
+    ///   posting-list header.
+    pub fn decode_soa_v4<R: StorageInput>(
+        reader: &mut StructReader<R>,
+    ) -> Result<DecodedPostingList> {
+        Self::decode_soa_inner(reader, PostingFormat::V4, None)
+    }
+
     /// Decode a posting list of a segment that holds `max_postings`
     /// documents (Issue #1220), dispatching on the dictionary's
-    /// posting-format `version`: 1 and 2 by number, anything else as v3.
+    /// posting-format `version`: 1 to 3 by number, anything else as v4.
     ///
     /// A posting list cannot hold more postings than its segment has
     /// documents, so a larger `n` is rejected as corruption before anything
@@ -1245,9 +1303,10 @@ impl PostingList {
             true
         };
 
-        // v2-onward section: multi-level skip table. Always present (even
-        // for short posting lists where `num_skip_levels = 0`), so the
-        // byte layout stays deterministic. It is read only to be checked
+        // v2 and v3 section: multi-level skip table, absent from v4 (Issue
+        // #1929). In v2 and v3 it is always present (even for short
+        // posting lists where `num_skip_levels = 0`), so the byte layout
+        // stays deterministic. It is read only to be checked
         // against the doc ids below, then dropped (Issue #1858): nothing
         // reads it since `skip_to` gallops over the doc ids (Issue #1854),
         // but a table that disagrees with them shows a damaged posting list,
@@ -1332,7 +1391,8 @@ impl PostingList {
     ///
     /// The versions differ on two independent axes, both carried by
     /// [`PostingFormat`]: whether the **Skip levels** section is in the
-    /// input stream, to be checked and dropped (v2 onward; v1 has none),
+    /// input stream, to be checked and dropped (v2 and v3; v1 and v4 have
+    /// none),
     /// and whether the **weights** section is gated by an `any_weights`
     /// header byte rather than always present (v3 onward).
     ///
@@ -2872,6 +2932,71 @@ mod tests {
         );
     }
 
+    /// Issue #1929: a v4 posting list is the same list in v3 without the
+    /// skip table, exactly the table's bytes shorter, and decodes to the
+    /// same doc ids, frequencies, weights and positions. The lengths cover
+    /// a list too short for a table, a one-level table and a multi-level
+    /// one; one list carries positions and one a weight other than 1.0.
+    #[test]
+    fn v4_is_v3_without_the_skip_table() {
+        fn varint_len(mut value: u64) -> u64 {
+            let mut len = 1;
+            while value >= 0x80 {
+                value >>= 7;
+                len += 1;
+            }
+            len
+        }
+        let storage = MemoryStorage::new(MemoryStorageConfig::default());
+        let cases: [(usize, bool, bool); 6] = [
+            (0, false, false),
+            (7, false, false),
+            (8, false, false),
+            (63, true, false),
+            (600, false, false),
+            (600, true, true),
+        ];
+        for (n, with_positions, weighted) in cases {
+            let mut list = PostingList::new(format!("t{n}"));
+            for i in 0..n {
+                let doc_id = i as u64 * 3 + 1;
+                let mut posting = if with_positions {
+                    Posting::with_positions(doc_id, vec![i as u32 % 5, i as u32 % 5 + 4])
+                } else {
+                    Posting::with_frequency(doc_id, (i % 7) as u32 + 1)
+                };
+                if weighted && i == 17 {
+                    posting = posting.with_weight(0.25);
+                }
+                list.add_posting(posting);
+            }
+            let doc_ids: Vec<u32> = list.postings.iter().map(|p| p.doc_id as u32).collect();
+            let table_bytes: u64 = 1 + build_skip_levels(&doc_ids)
+                .iter()
+                .map(|level| varint_len(level.len() as u64) + 4 * level.len() as u64)
+                .sum::<u64>();
+
+            let v3 = format!("v3_{n}_{with_positions}_{weighted}");
+            let v4 = format!("v4_{n}_{with_positions}_{weighted}");
+            let mut v3_reader = reader_over(&storage, &v3, |w| list.encode_v3(w).unwrap());
+            let mut v4_reader = reader_over(&storage, &v4, |w| list.encode_v4(w).unwrap());
+            let v3_len = storage.file_size(&v3).unwrap();
+            let v4_len = storage.file_size(&v4).unwrap();
+            assert_eq!(v3_len - v4_len, table_bytes, "n = {n}");
+
+            let from_v3 = PostingList::decode_soa_v3(&mut v3_reader).unwrap();
+            let from_v4 = PostingList::decode_soa_v4(&mut v4_reader).unwrap();
+            assert_eq!(from_v4.doc_ids, from_v3.doc_ids, "n = {n}");
+            assert_eq!(from_v4.frequencies, from_v3.frequencies, "n = {n}");
+            assert_eq!(from_v4.weights, from_v3.weights, "n = {n}");
+            assert_eq!(from_v4.positions, from_v3.positions, "n = {n}");
+            assert_eq!(from_v4.doc_ids, doc_ids, "n = {n}");
+            if weighted {
+                assert_eq!(from_v4.weights[17], 0.25, "n = {n}");
+            }
+        }
+    }
+
     /// #553 — a v2 payload must keep decoding as v2 after v3 exists,
     /// **and the two formats must be genuinely distinct**.
     ///
@@ -3209,25 +3334,38 @@ mod tests {
         assert_corrupted(PostingList::decode_soa_v3(&mut reader), "bits per value");
     }
 
-    /// The byte bound never rejects a valid list: bare v3 lists (no weights,
-    /// no positions — the smallest encoding) round-trip at block boundaries,
-    /// each alone in its file, so the bound is as tight as it gets.
+    /// The byte bound never rejects a valid list: bare v3 and v4 lists (no
+    /// weights, no positions — v4, without the skip table, is the smallest
+    /// encoding) round-trip at block boundaries, each alone in its file, so
+    /// the bound is as tight as it gets.
     #[test]
-    fn bare_v3_lists_round_trip_under_the_byte_bound() {
+    fn bare_v3_and_v4_lists_round_trip_under_the_byte_bound() {
         let storage = MemoryStorage::new(MemoryStorageConfig::default());
         for n in [1u64, 127, 128, 129, 256, 1000] {
             let mut list = PostingList::new("t".to_string());
             for doc_id in 0..n {
                 list.add_posting(Posting::with_frequency(doc_id, 1));
             }
-            let name = format!("bare_{n}");
-            let mut reader = reader_over(&storage, &name, |w| list.encode_v3(w).unwrap());
-            let decoded = PostingList::decode_soa_v3(&mut reader).unwrap();
-            assert_eq!(decoded.doc_ids.len() as u64, n);
+            for version in [3u32, 4] {
+                let name = format!("bare_{n}_v{version}");
+                let mut reader = reader_over(&storage, &name, |w| {
+                    if version == 3 {
+                        list.encode_v3(w).unwrap();
+                    } else {
+                        list.encode_v4(w).unwrap();
+                    }
+                });
+                let decoded = if version == 3 {
+                    PostingList::decode_soa_v3(&mut reader).unwrap()
+                } else {
+                    PostingList::decode_soa_v4(&mut reader).unwrap()
+                };
+                assert_eq!(decoded.doc_ids.len() as u64, n, "{name}");
 
-            let mut reader = StructReader::new(storage.open_input(&name).unwrap()).unwrap();
-            let decoded = PostingList::decode_soa_for_segment(&mut reader, 3, n).unwrap();
-            assert_eq!(decoded.doc_ids, (0..n as u32).collect::<Vec<_>>());
+                let mut reader = StructReader::new(storage.open_input(&name).unwrap()).unwrap();
+                let decoded = PostingList::decode_soa_for_segment(&mut reader, version, n).unwrap();
+                assert_eq!(decoded.doc_ids, (0..n as u32).collect::<Vec<_>>(), "{name}");
+            }
         }
     }
 
@@ -3248,13 +3386,14 @@ mod tests {
                         Posting::with_frequency(doc_id, 2)
                     });
                 }
-                for version in [1u32, 2, 3] {
+                for version in [1u32, 2, 3, 4] {
                     let name = format!("ids_{n}_{positions}_{version}");
                     let mut reader = reader_over(&storage, &name, |w| {
                         match version {
                             1 => list.encode(w),
                             2 => list.encode_v2(w),
-                            _ => list.encode_v3(w),
+                            3 => list.encode_v3(w),
+                            _ => list.encode_v4(w),
                         }
                         .unwrap()
                     });

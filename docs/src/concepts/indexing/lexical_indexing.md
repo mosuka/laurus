@@ -65,7 +65,7 @@ Each entry in a posting list contains:
 | Document ID | Internal `u64` identifier (per-segment value must fit in `u32`) |
 | Term Frequency | How many times the term appears in this document |
 | Positions (optional) | Where in the document the term appears (needed for phrase queries). The elements of a multi-valued text field share one ascending sequence, separated by the field's `position_increment_gap` |
-| Weight | Score weight for this posting. Defaults to `1.0`, which is what every posting written by Laurus carries; a list in which every weight is `1.0` omits the weights section from disk entirely (v3) |
+| Weight | Score weight for this posting. Defaults to `1.0`, which is what every posting written by Laurus carries; a list in which every weight is `1.0` omits the weights section from disk entirely (v3 and v4) |
 
 ### On-Disk Posting Layout
 
@@ -79,7 +79,7 @@ yields fast SIMD-accelerated decoding through the
 
 ```text
 [term, total_frequency, doc_frequency, posting_count N, any_positions, any_weights]
-[Skip levels              — v2 onward: num_levels + per-level (len + u32 doc_ids)]
+[Skip levels              — v2 and v3 only: num_levels + per-level (len + u32 doc_ids)]
 [Section 1: doc_ids       — N/128 bit-packed blocks + varint tail]
 [Section 2: frequencies   — N/128 bit-packed blocks + varint tail]
 [Section 3: weights       — N raw f32 values (only when any_weights == 1)]
@@ -110,14 +110,18 @@ over a dense slice instead of striding across a 40-byte `Posting` struct.
 
 ### Multi-Level Skip Table
 
-A posting list of `N ≥ 8` postings carries a Lucene-90-style
-multi-level skip table immediately after the header (introduced in
-the v2 format for `skip_to` performance on seek-heavy workloads, and
-unchanged in v3). Since Issue #1854, `skip_to` no longer reads it (see
-below); the table stays part of the format, and the writer still writes
-it. The decoder reads it only to check it against the doc ids (see
-below), then drops it: a decoded posting list keeps no table in memory,
-and the posting cache holds none (Issue #1858).
+A posting list of `N ≥ 8` postings in the v2 and v3 formats carries a
+Lucene-90-style multi-level skip table immediately after the header
+(introduced in the v2 format for `skip_to` performance on seek-heavy
+workloads). Since Issue #1854, `skip_to` no longer reads it (see
+below), and since Issue #1929 the writer no longer writes it: v4, the
+format new segments are written in, is v3 without the table. On
+1,000,000 MS MARCO passages the table was 6.3% of the postings' bytes
+in 10,000-document segments and 9.3% in one segment, and 4.9% of
+the instructions to encode them and 2.7% to decode them. The decoder
+reads the table of a v2 or v3 list only to check it against the doc ids
+(see below), then drops it: a decoded posting list keeps no table in
+memory, and the posting cache holds none (Issue #1858).
 Each level stores the "last doc id" of a fixed-stride window over
 `doc_ids`; level 0 has one entry per `SKIP_INTERVAL = 8` postings,
 level 1 covers `8²` postings, and so on until the top level
@@ -149,20 +153,22 @@ the engine's filter and a count with `min_score`.
 The table is co-located with the posting list rather than stored in a
 separate file, matching Lucene 9 / Tantivy. Older segments remain
 readable: v1 segments, which carry no skip table, are read without one,
-and v2 segments are read with their unconditional weights section
-intact. Which decoder applies is
+v2 segments are read with their unconditional weights section intact,
+and v3 segments with their table checked. Which decoder applies is
 determined by the sibling `.dict` file's version — the only
 segment-level file carrying a magic and a version number — so the
 posting payload itself never has to be probed.
 
-A table read from disk must be exactly the one the writer builds from
-the decoded `doc_ids`. The decoder compares the two in place and
-rejects any other table as a corrupt segment. `skip_to` no longer reads
-the table, so a wrong one could not make it skip a matching document;
-the check stays because the table is part of the format, and a table
-that disagrees with its doc ids shows the posting list is damaged. What
-`skip_to` relies on is that the doc ids strictly ascend, which the
-decoder also checks.
+A table read from a v2 or v3 list must be exactly the one the writer
+built from the decoded `doc_ids`. The decoder compares the two in place
+and rejects any other table as a corrupt segment. `skip_to` no longer
+reads the table, so a wrong one could not make it skip a matching
+document; the check stays because a table that disagrees with its doc
+ids shows the posting list is damaged. A v4 list has no table to check:
+its doc ids are checked to ascend and to end each 128-posting block at
+the block's last doc id in the dictionary, and the whole `.post` file's
+checksum is verified when a merge reads it. What `skip_to` relies on is
+that the doc ids strictly ascend.
 
 ### Term Dictionary Storage Layers
 
@@ -181,8 +187,9 @@ that a merge replaced stay until the dictionary is dropped (see
 The dictionary is made of two layers:
 
 - **Disk layer** — the `.dict` file uses a Lucene
-  `BlockTreeTermsWriter`-style block-tree layout (magic `LTDD`,
-  schema v3). This produces a compact file: at 100k unique 5-10 byte
+  `BlockTreeTermsWriter`-style block-tree layout (magic `LTDD`, and a
+  version that names the posting format of the sibling `.post`: 4 for
+  new segments). This produces a compact file: at 100k unique 5-10 byte
   terms a `.dict` is ~12.5 bytes / term, roughly **70 % smaller** than
   the prior parallel-array on-disk format.
 - **Block index** — built when the dictionary is built or loaded.
@@ -294,7 +301,7 @@ graph TB
 
 | File Extension | Contents |
 | :--- | :--- |
-| `.dict` | Term dictionary in the v3 `LTDD` block-tree layout (FST over per-block representative terms + 128-term blocks of front-coded term bytes + bit-packed `TermInfo`). Read into memory, checked and given a block index the first time the segment is read, and kept for the segment's life (see [Reading After a Commit](#reading-after-a-commit)). |
+| `.dict` | Term dictionary in the `LTDD` block-tree layout (FST over per-block representative terms + 128-term blocks of front-coded term bytes + bit-packed `TermInfo`). Read into memory, checked and given a block index the first time the segment is read, and kept for the segment's life (see [Reading After a Commit](#reading-after-a-commit)). |
 | `.post` | Posting lists (document IDs, term frequencies, positions). A segment missing this file answers term queries by scanning its stored documents with the index analyzer (such hits score 0) and logs a warning |
 | `.bkd` | [BKD tree](../bkd_tree.md) data for numeric, date, `Geo` (2D), and `Geo3d` (3D ECEF) fields |
 | `.docs` | Stored field values (the original document content), chunked (~16 KiB uncompressed, or 128 documents, whichever comes first) and LZ4-compressed per chunk, with a per-chunk raw fallback when compression doesn't help (`SDOC` v1, Issue #548) |
