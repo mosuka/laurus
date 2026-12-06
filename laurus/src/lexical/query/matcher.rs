@@ -209,18 +209,24 @@ pub struct PostingMatcher {
 }
 
 impl PostingMatcher {
-    /// Create a new posting matcher.
-    pub fn new(mut posting_iter: Box<dyn PostingIterator>) -> Self {
+    /// Create a new posting matcher, positioned on the iterator's first
+    /// document.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the iterator's first `next`, rather than a
+    /// matcher with no document (Issue #1918).
+    pub fn new(mut posting_iter: Box<dyn PostingIterator>) -> Result<Self> {
         let cost = posting_iter.cost();
 
         // Position the iterator at the first document
-        let exhausted = !posting_iter.next().unwrap_or(false);
+        let exhausted = !posting_iter.next()?;
 
-        PostingMatcher {
+        Ok(PostingMatcher {
             posting_iter,
             exhausted,
             cost,
-        }
+        })
     }
 
     /// Create an exhausted posting matcher.
@@ -521,16 +527,22 @@ pub struct ConjunctionMatcher {
 }
 
 impl ConjunctionMatcher {
-    /// Create a new conjunction matcher from multiple matchers.
-    pub fn new(matchers: Vec<Box<dyn Matcher>>) -> Self {
+    /// Create a new conjunction matcher from multiple matchers, positioned on
+    /// the first document they all hold.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of a child's move to that first document, rather
+    /// than a matcher with no document (Issue #1918).
+    pub fn new(matchers: Vec<Box<dyn Matcher>>) -> Result<Self> {
         if matchers.is_empty() {
-            return ConjunctionMatcher {
+            return Ok(ConjunctionMatcher {
                 matchers: vec![],
                 docs: vec![],
                 current_doc: u64::MAX,
                 exhausted: true,
                 cost: 0,
-            };
+            });
         }
 
         let cost = matchers.iter().map(|m| m.cost()).sum();
@@ -544,17 +556,12 @@ impl ConjunctionMatcher {
         };
 
         // Advance to the first matching document
-        if let Ok(found) = matcher.advance_to_alignment() {
-            if !found {
-                matcher.exhausted = true;
-                matcher.current_doc = u64::MAX;
-            }
-        } else {
+        if !matcher.advance_to_alignment()? {
             matcher.exhausted = true;
             matcher.current_doc = u64::MAX;
         }
 
-        matcher
+        Ok(matcher)
     }
 
     /// Advance all matchers to be aligned on the same document, comparing
@@ -672,8 +679,14 @@ pub struct ConjunctionNotMatcher {
 }
 
 impl ConjunctionNotMatcher {
-    /// Create a new conjunction-not matcher.
-    pub fn new(positive: Box<dyn Matcher>, negatives: Vec<Box<dyn Matcher>>) -> Self {
+    /// Create a new conjunction-not matcher, positioned on the positive
+    /// matcher's first document that no negative matcher holds.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of a child's move to that first document, rather
+    /// than a matcher with no document (Issue #1918).
+    pub fn new(positive: Box<dyn Matcher>, negatives: Vec<Box<dyn Matcher>>) -> Result<Self> {
         let cost = positive.cost();
         let mut matcher = ConjunctionNotMatcher {
             positive,
@@ -684,17 +697,12 @@ impl ConjunctionNotMatcher {
         };
 
         // Advance to the first valid document
-        if let Ok(found) = matcher.advance_to_next_valid() {
-            if !found {
-                matcher.exhausted = true;
-                matcher.current_doc = u64::MAX;
-            }
-        } else {
+        if !matcher.advance_to_next_valid()? {
             matcher.exhausted = true;
             matcher.current_doc = u64::MAX;
         }
 
-        matcher
+        Ok(matcher)
     }
 
     /// Check if the current document in positive matcher is excluded by any negative matcher.
@@ -825,8 +833,14 @@ pub struct NotMatcher {
 }
 
 impl NotMatcher {
-    /// Create a new NOT matcher.
-    pub fn new(negative: Box<dyn Matcher>, max_doc: u64) -> Self {
+    /// Create a new NOT matcher, positioned on the first document below
+    /// `max_doc` that `negative` does not hold.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the negative matcher's move to that first
+    /// document, rather than a matcher with no document (Issue #1918).
+    pub fn new(negative: Box<dyn Matcher>, max_doc: u64) -> Result<Self> {
         let mut matcher = NotMatcher {
             negative,
             max_doc,
@@ -835,15 +849,11 @@ impl NotMatcher {
         };
 
         // Advance to the first valid document
-        if let Ok(found) = matcher.advance_to_next_valid() {
-            if !found {
-                matcher.exhausted = true;
-            }
-        } else {
+        if !matcher.advance_to_next_valid()? {
             matcher.exhausted = true;
         }
 
-        matcher
+        Ok(matcher)
     }
 
     /// Advance to the next document not matched by the negative matcher.
@@ -994,7 +1004,7 @@ mod tests {
         let posting_iter = Box::new(
             crate::lexical::index::inverted::reader::InvertedIndexPostingIterator::new(postings),
         );
-        let mut matcher = PostingMatcher::new(posting_iter);
+        let mut matcher = PostingMatcher::new(posting_iter).unwrap();
 
         assert_eq!(matcher.doc_id(), 0);
         assert!(!matcher.is_exhausted());
@@ -1054,9 +1064,14 @@ mod tests {
                 weight: 1.0,
             },
         ];
-        let matcher1 = Box::new(PostingMatcher::new(Box::new(
-            crate::lexical::index::inverted::reader::InvertedIndexPostingIterator::new(postings1),
-        )));
+        let matcher1 = Box::new(
+            PostingMatcher::new(Box::new(
+                crate::lexical::index::inverted::reader::InvertedIndexPostingIterator::new(
+                    postings1,
+                ),
+            ))
+            .unwrap(),
+        );
 
         let postings2 = vec![
             crate::lexical::index::inverted::core::posting::Posting {
@@ -1096,11 +1111,16 @@ mod tests {
                 weight: 1.0,
             },
         ];
-        let matcher2 = Box::new(PostingMatcher::new(Box::new(
-            crate::lexical::index::inverted::reader::InvertedIndexPostingIterator::new(postings2),
-        )));
+        let matcher2 = Box::new(
+            PostingMatcher::new(Box::new(
+                crate::lexical::index::inverted::reader::InvertedIndexPostingIterator::new(
+                    postings2,
+                ),
+            ))
+            .unwrap(),
+        );
 
-        let mut conjunction = ConjunctionMatcher::new(vec![matcher1, matcher2]);
+        let mut conjunction = ConjunctionMatcher::new(vec![matcher1, matcher2]).unwrap();
 
         // Should match documents 2, 4, 6 (intersection)
         assert_eq!(conjunction.doc_id(), 2);
@@ -1124,9 +1144,14 @@ mod tests {
             .iter()
             .map(|&d| crate::lexical::index::inverted::core::posting::Posting::new(d))
             .collect();
-        Box::new(PostingMatcher::new(Box::new(
-            crate::lexical::index::inverted::reader::InvertedIndexPostingIterator::new(postings),
-        )))
+        Box::new(
+            PostingMatcher::new(Box::new(
+                crate::lexical::index::inverted::reader::InvertedIndexPostingIterator::new(
+                    postings,
+                ),
+            ))
+            .unwrap(),
+        )
     }
 
     /// The doc ids of `n` clauses over `1..=2000`, drawn from `seed`
@@ -1190,7 +1215,7 @@ mod tests {
 
     /// A conjunction over `sets`, each clause a posting matcher (Issue #1886).
     fn conjunction_over(sets: &[Vec<u64>]) -> ConjunctionMatcher {
-        ConjunctionMatcher::new(sets.iter().map(|s| conjunction_test_clause(s)).collect())
+        ConjunctionMatcher::new(sets.iter().map(|s| conjunction_test_clause(s)).collect()).unwrap()
     }
 
     /// A conjunction is positioned on the first document every clause holds,
@@ -1358,7 +1383,7 @@ mod tests {
                     }) as Box<dyn Matcher>
                 })
                 .collect();
-            let mut conjunction = ConjunctionMatcher::new(clauses);
+            let mut conjunction = ConjunctionMatcher::new(clauses).unwrap();
             let mut rng = StdRng::seed_from_u64(1886);
             for step in 0..200 {
                 for c in &calls {
@@ -1448,12 +1473,16 @@ mod tests {
     /// (Issue #1886). The failing clause has moved one document before it
     /// failed, so the conjunction's kept document of it is stale. It fails
     /// as the first clause (in `next()` and `skip_to()`) or as another (in a
-    /// pass), at its first move (in `new`) or a later one, and the
-    /// conjunction then goes on with `next()` and with `skip_to` one past
-    /// its document, whose target the stale document may reach.
+    /// pass), at its first move or a later one, and the conjunction then
+    /// goes on with `next()` and with `skip_to` one past its document, whose
+    /// target the stale document may reach. A failure inside `new`, at
+    /// whichever of the moves `new` makes, is the constructor's error
+    /// (Issue #1918): the case ends there, and is counted apart from the
+    /// errors of the moves after `new`.
     #[test]
     fn conjunction_goes_on_with_the_intersection_after_a_clause_fails() {
         let mut errors_seen = 0;
+        let mut constructor_errors = 0;
         for (label, sets) in conjunction_test_cases() {
             if sets.len() < 2 {
                 continue;
@@ -1479,7 +1508,13 @@ mod tests {
                         }
                     })
                     .collect();
-                let mut conjunction = ConjunctionMatcher::new(clauses);
+                let mut conjunction = match ConjunctionMatcher::new(clauses) {
+                    Ok(conjunction) => conjunction,
+                    Err(_) => {
+                        constructor_errors += 1;
+                        continue;
+                    }
+                };
                 let mut got = Vec::new();
                 if !conjunction.is_exhausted() {
                     got.push(conjunction.doc_id());
@@ -1508,7 +1543,14 @@ mod tests {
                 );
             }
         }
-        assert!(errors_seen > 20, "the clauses fail: {errors_seen}");
+        assert!(
+            errors_seen > 20,
+            "the clauses fail after new: {errors_seen}"
+        );
+        assert!(
+            constructor_errors > 0,
+            "the clauses fail inside new: {constructor_errors}"
+        );
     }
 
     #[test]
@@ -1552,11 +1594,14 @@ mod tests {
                 weight: 1.0,
             },
         ];
-        let positive = Box::new(PostingMatcher::new(Box::new(
-            crate::lexical::index::inverted::reader::InvertedIndexPostingIterator::new(
-                postings_pos,
-            ),
-        )));
+        let positive = Box::new(
+            PostingMatcher::new(Box::new(
+                crate::lexical::index::inverted::reader::InvertedIndexPostingIterator::new(
+                    postings_pos,
+                ),
+            ))
+            .unwrap(),
+        );
 
         // Negative matcher: documents 1, 3, 5
         let postings_neg = vec![
@@ -1579,13 +1624,16 @@ mod tests {
                 weight: 1.0,
             },
         ];
-        let negative = Box::new(PostingMatcher::new(Box::new(
-            crate::lexical::index::inverted::reader::InvertedIndexPostingIterator::new(
-                postings_neg,
-            ),
-        )));
+        let negative = Box::new(
+            PostingMatcher::new(Box::new(
+                crate::lexical::index::inverted::reader::InvertedIndexPostingIterator::new(
+                    postings_neg,
+                ),
+            ))
+            .unwrap(),
+        );
 
-        let mut conj_not = ConjunctionNotMatcher::new(positive, vec![negative]);
+        let mut conj_not = ConjunctionNotMatcher::new(positive, vec![negative]).unwrap();
 
         // Should match documents 0, 2, 4 (positive minus negative)
         assert_eq!(conj_not.doc_id(), 0);
@@ -1624,13 +1672,16 @@ mod tests {
                 weight: 1.0,
             },
         ];
-        let negative = Box::new(PostingMatcher::new(Box::new(
-            crate::lexical::index::inverted::reader::InvertedIndexPostingIterator::new(
-                postings_neg,
-            ),
-        )));
+        let negative = Box::new(
+            PostingMatcher::new(Box::new(
+                crate::lexical::index::inverted::reader::InvertedIndexPostingIterator::new(
+                    postings_neg,
+                ),
+            ))
+            .unwrap(),
+        );
 
-        let mut not_matcher = NotMatcher::new(negative, 7);
+        let mut not_matcher = NotMatcher::new(negative, 7).unwrap();
 
         // Should match documents 0, 2, 4, 6 (all except 1, 3, 5)
         assert_eq!(not_matcher.doc_id(), 0);
@@ -1651,7 +1702,7 @@ mod tests {
 
     #[test]
     fn test_conjunction_matcher_empty() {
-        let conjunction = ConjunctionMatcher::new(vec![]);
+        let conjunction = ConjunctionMatcher::new(vec![]).unwrap();
         assert_eq!(conjunction.doc_id(), u64::MAX);
         assert!(conjunction.is_exhausted());
     }
@@ -1679,9 +1730,14 @@ mod tests {
                 weight: 1.0,
             },
         ];
-        let matcher1 = Box::new(PostingMatcher::new(Box::new(
-            crate::lexical::index::inverted::reader::InvertedIndexPostingIterator::new(postings1),
-        )));
+        let matcher1 = Box::new(
+            PostingMatcher::new(Box::new(
+                crate::lexical::index::inverted::reader::InvertedIndexPostingIterator::new(
+                    postings1,
+                ),
+            ))
+            .unwrap(),
+        );
 
         let postings2 = vec![
             crate::lexical::index::inverted::core::posting::Posting {
@@ -1703,11 +1759,16 @@ mod tests {
                 weight: 1.0,
             },
         ];
-        let matcher2 = Box::new(PostingMatcher::new(Box::new(
-            crate::lexical::index::inverted::reader::InvertedIndexPostingIterator::new(postings2),
-        )));
+        let matcher2 = Box::new(
+            PostingMatcher::new(Box::new(
+                crate::lexical::index::inverted::reader::InvertedIndexPostingIterator::new(
+                    postings2,
+                ),
+            ))
+            .unwrap(),
+        );
 
-        let conjunction = ConjunctionMatcher::new(vec![matcher1, matcher2]);
+        let conjunction = ConjunctionMatcher::new(vec![matcher1, matcher2]).unwrap();
 
         // Should have no matches
         assert_eq!(conjunction.doc_id(), u64::MAX);
@@ -1870,6 +1931,7 @@ mod tests {
                 .map(|&(doc_id, freq)| Posting::with_frequency(doc_id, freq))
                 .collect(),
         )))
+        .unwrap()
     }
 
     /// splitmix64, for cases that are the same on every run.
@@ -2074,7 +2136,7 @@ mod tests {
                 match kind {
                     "posting" => postings_matcher(&lists[0]),
                     "disjunction" => Box::new(DisjunctionMatcher::new(each())),
-                    "conjunction" => Box::new(ConjunctionMatcher::new(each())),
+                    "conjunction" => Box::new(ConjunctionMatcher::new(each()).unwrap()),
                     _ => Box::new(WeightedSynonymMatcher::new(
                         lists
                             .iter()
@@ -2146,6 +2208,103 @@ mod tests {
         assert!(ends > 100, "{ends} reads that reach the end");
         assert!(weighted > 100, "{weighted} fractional frequencies");
         assert!(empty > 10, "{empty} empty matchers");
+    }
+
+    /// Postings whose every move fails (Issue #1918).
+    #[derive(Debug)]
+    struct FailingPostings;
+
+    impl PostingIterator for FailingPostings {
+        fn doc_id(&self) -> u64 {
+            u64::MAX
+        }
+
+        fn term_freq(&self) -> u64 {
+            0
+        }
+
+        fn positions(&self) -> Result<Vec<u64>> {
+            Ok(vec![])
+        }
+
+        fn next(&mut self) -> Result<bool> {
+            Err(crate::error::LaurusError::index("the postings fail"))
+        }
+
+        fn skip_to(&mut self, _target: u64) -> Result<bool> {
+            Err(crate::error::LaurusError::index("the postings fail"))
+        }
+
+        fn cost(&self) -> u64 {
+            1
+        }
+    }
+
+    /// Each constructor returns the error of a child's first move, rather
+    /// than a matcher with no document (Issue #1918). The children sit
+    /// where the constructor has to move them; with children that move, the
+    /// same constructors stand on the documents expected.
+    #[test]
+    fn constructors_return_a_childs_first_move_error() {
+        use crate::lexical::index::inverted::core::posting::Posting;
+        use crate::lexical::index::inverted::reader::InvertedIndexPostingIterator;
+
+        let moves = |docs: &[u64], fail_at: u64| -> Box<dyn Matcher> {
+            Box::new(FailingMoves::new(docs.to_vec(), fail_at))
+        };
+        let expect_error = |name: &str, built: Result<u64>, want: &str| match built {
+            Ok(doc) => panic!("{name}: built on doc {doc}, not an error"),
+            Err(error) => assert!(error.to_string().contains(want), "{name}: {error}"),
+        };
+
+        // The posting matcher moves its iterator to the first document.
+        let postings = vec![Posting {
+            doc_id: 3,
+            frequency: 1,
+            positions: Some(vec![]),
+            weight: 1.0,
+        }];
+        let posting =
+            PostingMatcher::new(Box::new(InvertedIndexPostingIterator::new(postings))).unwrap();
+        assert_eq!(posting.doc_id(), 3);
+        expect_error(
+            "PostingMatcher::new",
+            PostingMatcher::new(Box::new(FailingPostings)).map(|m| m.doc_id()),
+            "the postings fail",
+        );
+
+        // The conjunction moves the child on doc 0 to doc 5.
+        let conjunction =
+            ConjunctionMatcher::new(vec![moves(&[0, 5, 7], u64::MAX), moves(&[5, 7], u64::MAX)])
+                .unwrap();
+        assert_eq!(conjunction.doc_id(), 5);
+        expect_error(
+            "ConjunctionMatcher::new",
+            ConjunctionMatcher::new(vec![moves(&[0, 5, 7], 5), moves(&[5, 7], u64::MAX)])
+                .map(|m| m.doc_id()),
+            "a move to doc 5 fails",
+        );
+
+        // The negative child on doc 0 moves to the positive child's doc 1.
+        let not =
+            ConjunctionNotMatcher::new(moves(&[1, 2, 3], u64::MAX), vec![moves(&[0, 1], u64::MAX)])
+                .unwrap();
+        assert_eq!(not.doc_id(), 2);
+        expect_error(
+            "ConjunctionNotMatcher::new",
+            ConjunctionNotMatcher::new(moves(&[1, 2, 3], u64::MAX), vec![moves(&[0, 1], 1)])
+                .map(|m| m.doc_id()),
+            "a move to doc 1 fails",
+        );
+
+        // The negative child holds doc 0, so the matcher moves it to doc 1.
+        let dense_not = NotMatcher::new(moves(&[0, 1], u64::MAX), 10).unwrap();
+        assert_eq!(dense_not.doc_id(), 2);
+        expect_error(
+            "NotMatcher::new",
+            NotMatcher::new(moves(&[0, 1], 1), 10).map(|m| m.doc_id()),
+            "a move to doc 1 fails",
+        );
     }
 }
 
@@ -2243,6 +2402,79 @@ impl Matcher for PreComputedMatcher {
     fn is_exhausted(&self) -> bool {
         self.exhausted
     }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// A matcher over fixed documents whose moves fail once they would land on a
+/// document at or after `fail_at`, for the tests that a child's move error
+/// reaches the search (Issue #1918). It is positioned on its first document
+/// when built, as every matcher is, without a move.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct FailingMoves {
+    /// The documents, ascending.
+    docs: Vec<u64>,
+    /// The index of the current document in `docs`.
+    position: usize,
+    /// A move that would land on this document or a later one fails.
+    fail_at: u64,
+}
+
+#[cfg(test)]
+impl FailingMoves {
+    /// A matcher over `docs` (ascending), on its first one.
+    pub(crate) fn new(docs: Vec<u64>, fail_at: u64) -> Self {
+        FailingMoves {
+            docs,
+            position: 0,
+            fail_at,
+        }
+    }
+
+    /// Land on `docs[position]`, unless that document is at or after
+    /// `fail_at`.
+    fn land(&mut self, position: usize) -> Result<bool> {
+        if self
+            .docs
+            .get(position)
+            .is_some_and(|&doc| doc >= self.fail_at)
+        {
+            return Err(crate::error::LaurusError::index(format!(
+                "a move to doc {} fails",
+                self.docs[position]
+            )));
+        }
+        self.position = position;
+        Ok(position < self.docs.len())
+    }
+}
+
+#[cfg(test)]
+impl Matcher for FailingMoves {
+    fn doc_id(&self) -> u64 {
+        self.docs.get(self.position).copied().unwrap_or(u64::MAX)
+    }
+
+    fn next(&mut self) -> Result<bool> {
+        self.land((self.position + 1).min(self.docs.len()))
+    }
+
+    fn skip_to(&mut self, target: u64) -> Result<bool> {
+        let from = self.position.min(self.docs.len());
+        let position = from + self.docs[from..].partition_point(|&doc| doc < target);
+        self.land(position)
+    }
+
+    fn cost(&self) -> u64 {
+        self.docs.len() as u64
+    }
+
+    fn is_exhausted(&self) -> bool {
+        self.position >= self.docs.len()
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }

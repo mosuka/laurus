@@ -8412,7 +8412,9 @@ mod tests {
             );
 
             let field_length = segment.field_length(doc_id, "body").unwrap().unwrap();
-            let score = scorer.score(doc_id, tf as f32, Some(field_length as f32));
+            let score = scorer
+                .score(doc_id, tf as f32, Some(field_length as f32))
+                .unwrap();
 
             assert!(
                 score <= scorer.max_score() + 1e-4,

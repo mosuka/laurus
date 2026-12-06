@@ -53,7 +53,7 @@ fn bench_scalar(c: &mut Criterion) {
             b.iter(|| {
                 let mut acc = 0.0_f32;
                 for i in 0..n {
-                    acc += scorer.score(i as u64, tf[i], Some(fl[i]));
+                    acc += scorer.score(i as u64, tf[i], Some(fl[i])).unwrap();
                 }
                 black_box(acc)
             });
@@ -94,7 +94,7 @@ fn bench_simd_batch_dyn(c: &mut Criterion) {
         group.throughput(criterion::Throughput::Elements(n as u64));
         group.bench_with_input(BenchmarkId::from_parameter(n), &n, |b, _| {
             b.iter(|| {
-                scorer.batch_score(&doc_ids, &tf, &fl, &mut out);
+                scorer.batch_score(&doc_ids, &tf, &fl, &mut out).unwrap();
                 black_box(&out);
             });
         });

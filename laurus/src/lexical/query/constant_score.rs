@@ -266,16 +266,19 @@ mod tests {
         let query = ConstantScoreQuery::new(Box::new(FixedQuery::of(&[2, 5, 9])));
         assert_eq!(matched(&query, &reader), vec![2, 5, 9]);
         let scorer = query.scorer(&reader).unwrap();
-        assert_eq!(scorer.score(5, 3.0, Some(10.0)), 1.0);
+        assert_eq!(scorer.score(5, 3.0, Some(10.0)).unwrap(), 1.0);
         assert_eq!(scorer.max_score(), 1.0);
 
         let boosted = query.clone().with_boost(2.5);
         let scorer = boosted.scorer(&reader).unwrap();
-        assert_eq!(scorer.score(9, 1.0, None), 2.5);
+        assert_eq!(scorer.score(9, 1.0, None).unwrap(), 2.5);
         assert_eq!(scorer.max_score(), 2.5);
 
         let zero = query.with_boost(0.0);
-        assert_eq!(zero.scorer(&reader).unwrap().score(2, 1.0, None), 0.0);
+        assert_eq!(
+            zero.scorer(&reader).unwrap().score(2, 1.0, None).unwrap(),
+            0.0
+        );
     }
 
     /// Issue #580: its cache key is the wrapped query's, since both match

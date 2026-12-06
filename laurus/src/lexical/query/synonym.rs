@@ -178,7 +178,7 @@ impl Query for SynonymQuery {
             let mut survivors: Vec<(PostingMatcher, f32)> = Vec::with_capacity(self.terms.len());
             for (i, term) in self.terms.iter().enumerate() {
                 if let Some(posting_iter) = reader.postings(&self.field, term)? {
-                    survivors.push((PostingMatcher::new(posting_iter), self.weight(i)));
+                    survivors.push((PostingMatcher::new(posting_iter)?, self.weight(i)));
                 }
             }
             // The surviving alternatives may all weigh 1 (the lighter ones
@@ -199,7 +199,7 @@ impl Query for SynonymQuery {
         let mut matchers: Vec<Box<dyn Matcher>> = Vec::with_capacity(self.terms.len());
         for term in &self.terms {
             if let Some(posting_iter) = reader.postings(&self.field, term)? {
-                matchers.push(Box::new(PostingMatcher::new(posting_iter)));
+                matchers.push(Box::new(PostingMatcher::new(posting_iter)?));
             }
         }
         Ok(unweighted_matcher(matchers))
@@ -560,7 +560,7 @@ mod tests {
         assert!(matcher.is_exhausted() || matcher.doc_id() == u64::MAX);
 
         let scorer = query.scorer(&reader).unwrap();
-        assert!(scorer.score(0, 1.0, None) >= 0.0);
+        assert!(scorer.score(0, 1.0, None).unwrap() >= 0.0);
     }
 
     #[test]
@@ -599,6 +599,7 @@ mod tests {
                 .map(|&(doc_id, freq)| Posting::with_frequency(doc_id, freq))
                 .collect(),
         )))
+        .unwrap()
     }
 
     /// A reader over one segment of `docs`, each in the field `title`.
@@ -629,7 +630,9 @@ mod tests {
             let doc_id = matcher.doc_id();
             scores.push((
                 doc_id,
-                scorer.score(doc_id, matcher.weighted_term_freq(), None),
+                scorer
+                    .score(doc_id, matcher.weighted_term_freq(), None)
+                    .unwrap(),
             ));
             matcher.next().unwrap();
         }
@@ -722,7 +725,8 @@ mod tests {
         let positive =
             WeightedSynonymMatcher::new(vec![(posting_matcher(&[(1, 2), (3, 1)]), 0.25)]);
         let negative = posting_matcher(&[(3, 1)]);
-        let matcher = ConjunctionNotMatcher::new(Box::new(positive), vec![Box::new(negative)]);
+        let matcher =
+            ConjunctionNotMatcher::new(Box::new(positive), vec![Box::new(negative)]).unwrap();
         assert_eq!(matcher.doc_id(), 1);
         assert_eq!(matcher.term_freq(), 2);
         assert_eq!(matcher.weighted_term_freq(), 0.5);
@@ -849,7 +853,7 @@ mod tests {
         .unwrap();
         let dis_max_scores: Vec<(u64, f32)> = own
             .iter()
-            .map(|&(doc_id, _)| (doc_id, dis_max.score(doc_id, 0.0, None)))
+            .map(|&(doc_id, _)| (doc_id, dis_max.score(doc_id, 0.0, None).unwrap()))
             .collect();
         assert_eq!(dis_max_scores, own, "DisjunctionMaxScorer");
 

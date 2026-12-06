@@ -1006,10 +1006,11 @@ impl SpanScorer {
 }
 
 impl Scorer for SpanScorer {
-    fn score(&self, doc_id: u64, _term_freq: f32, _field_length: Option<f32>) -> f32 {
-        self.span_counts
+    fn score(&self, doc_id: u64, _term_freq: f32, _field_length: Option<f32>) -> Result<f32> {
+        Ok(self
+            .span_counts
             .get(&doc_id)
-            .map_or(0.0, |&count| count as f32 * self.boost)
+            .map_or(0.0, |&count| count as f32 * self.boost))
     }
 
     fn boost(&self) -> f32 {
@@ -1387,7 +1388,12 @@ mod tests {
 
         let span_query = Box::new(SpanTermQuery::new("content", "world"));
         let mut scorer = SpanScorer::new(span_query, reader.as_ref(), 2.0).unwrap();
-        let scores = |scorer: &SpanScorer| (scorer.score(0, 1.0, None), scorer.score(1, 1.0, None));
+        let scores = |scorer: &SpanScorer| {
+            (
+                scorer.score(0, 1.0, None).unwrap(),
+                scorer.score(1, 1.0, None).unwrap(),
+            )
+        };
         assert_eq!(scores(&scorer), (300.0, 400.0));
         assert_eq!(scorer.max_score(), 400.0);
 
@@ -1878,7 +1884,7 @@ mod tests {
                 let mut scored = Vec::new();
                 while !matcher.is_exhausted() {
                     let doc_id = matcher.doc_id();
-                    scored.push((doc_id, scorer.score(doc_id, 1.0, None)));
+                    scored.push((doc_id, scorer.score(doc_id, 1.0, None).unwrap()));
                     matcher.next().unwrap();
                 }
                 if scored != expected {

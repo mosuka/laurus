@@ -651,8 +651,8 @@ impl Scorer for RangeScorer {
     /// query produced different scores for the same document depending on
     /// surrounding queries; constant scoring keeps range query semantics
     /// predictable and aligns with the dynamic-schema spec.
-    fn score(&self, _doc_id: u64, _value: f32, _field_length: Option<f32>) -> f32 {
-        self.boost
+    fn score(&self, _doc_id: u64, _value: f32, _field_length: Option<f32>) -> Result<f32> {
+        Ok(self.boost)
     }
 
     fn boost(&self) -> f32 {
@@ -2119,7 +2119,7 @@ mod tests {
             "scorer() must not probe stored documents"
         );
         assert_eq!(scorer.max_score(), query.boost());
-        assert_eq!(scorer.score(0, 1.0, None), query.boost());
+        assert_eq!(scorer.score(0, 1.0, None).unwrap(), query.boost());
     }
 
     /// #994 regression: the BKD-less matcher fallback must probe only

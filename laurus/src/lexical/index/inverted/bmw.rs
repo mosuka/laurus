@@ -215,7 +215,7 @@ impl BlockMaxOrExecutor {
                         let tf = clause.matcher.weighted_term_freq();
                         // Each leaf looks up its own document's field
                         // length (#1287).
-                        total_score += clause.scorer.score(pivot_doc, tf, None);
+                        total_score += clause.scorer.score(pivot_doc, tf, None)?;
                     }
                     collector.collect(pivot_doc, total_score)?;
                     if !collector.needs_more() {
@@ -486,12 +486,12 @@ mod tests {
     }
 
     impl crate::lexical::query::scorer::Scorer for TableScorer {
-        fn score(&self, doc_id: u64, _term_freq: f32, _field_length: Option<f32>) -> f32 {
+        fn score(&self, doc_id: u64, _term_freq: f32, _field_length: Option<f32>) -> Result<f32> {
             let i = self
                 .docs
                 .binary_search(&doc_id)
                 .expect("a document of the clause");
-            self.scores[i]
+            Ok(self.scores[i])
         }
 
         fn boost(&self) -> f32 {
@@ -681,7 +681,7 @@ mod tests {
                     let mut total_score = 0.0_f32;
                     for &i in pivot_side {
                         let tf = clauses[i].matcher.weighted_term_freq();
-                        total_score += clauses[i].scorer.score(pivot_doc, tf, None);
+                        total_score += clauses[i].scorer.score(pivot_doc, tf, None).unwrap();
                     }
                     collector.collect(pivot_doc, total_score)?;
                     if !collector.needs_more() {
@@ -779,5 +779,40 @@ mod tests {
         assert!(long >= 10, "{long} cases of more than 32 clauses");
         assert!(empty >= 50, "{empty} clauses that match nothing");
         assert!(unblocked >= 200, "{unblocked} clauses without blocks");
+    }
+
+    /// A clause whose scorer fails makes the search fail, rather than
+    /// leaving the clause out of the score (Issue #1918).
+    #[test]
+    fn a_clause_scorer_error_reaches_the_search() {
+        use crate::lexical::query::collector::TopDocsCollector;
+        use crate::lexical::query::matcher::{LeafMatcher, PreComputedMatcher};
+        use crate::lexical::query::scorer::{FailingScorer, LeafScorer};
+
+        let executor = |fail_at: u64| BlockMaxOrExecutor {
+            clauses: vec![
+                BmwClause {
+                    scorer: LeafScorer::Other(Box::new(FailingScorer::new(u64::MAX))),
+                    matcher: LeafMatcher::from_box(Box::new(PreComputedMatcher::new(vec![
+                        1, 3, 5,
+                    ]))),
+                },
+                BmwClause {
+                    scorer: LeafScorer::Other(Box::new(FailingScorer::new(fail_at))),
+                    matcher: LeafMatcher::from_box(Box::new(PreComputedMatcher::new(vec![
+                        3, 4, 5,
+                    ]))),
+                },
+            ],
+        };
+
+        let top = executor(u64::MAX)
+            .run(TopDocsCollector::new(10), None)
+            .unwrap();
+        assert_eq!(top.results().len(), 4);
+        match executor(4).run(TopDocsCollector::new(10), None) {
+            Ok(top) => panic!("{} hits, not an error", top.results().len()),
+            Err(error) => assert!(error.to_string().contains("scoring doc 4 fails"), "{error}"),
+        }
     }
 }

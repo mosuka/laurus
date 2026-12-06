@@ -114,7 +114,10 @@ fn test_span_query_wrapper_boost_multiplies_the_score() -> Result<(), Box<dyn st
         let wrapper =
             SpanQueryWrapper::new(Box::new(SpanTermQuery::new("content", "world"))).boost(boost);
         // Doc 0 ("hello world") holds one span of "world".
-        Ok(wrapper.scorer(reader.as_ref())?.score(0, 1.0, None))
+        Ok(wrapper
+            .scorer(reader.as_ref())?
+            .score(0, 1.0, None)
+            .unwrap())
     };
 
     let unboosted = score(1.0)?;

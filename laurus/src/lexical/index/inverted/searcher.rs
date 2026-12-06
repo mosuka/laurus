@@ -462,7 +462,7 @@ fn read_blocks_until_floor<C: Collector>(
                 &tf_buf[..got],
                 &fl_buf[..got],
                 &mut score_buf[..got],
-            );
+            )?;
             for i in 0..got {
                 collector.collect(doc_buf[i], score_buf[i])?;
                 if !collector.needs_more() {
@@ -731,7 +731,7 @@ impl InvertedIndexSearcher {
                         &tf_buf[..n],
                         &fl_buf[..n],
                         &mut score_buf[..n],
-                    );
+                    )?;
                     for i in 0..n {
                         collector.collect(doc_buf[i], score_buf[i])?;
                         if !collector.needs_more() {
@@ -778,7 +778,7 @@ impl InvertedIndexSearcher {
                     &tf_buf[..n],
                     &fl_buf[..n],
                     &mut score_buf[..n],
-                );
+                )?;
                 let last_doc = doc_buf[n - 1];
                 for i in 0..n {
                     collector.collect(doc_buf[i], score_buf[i])?;
@@ -816,7 +816,7 @@ impl InvertedIndexSearcher {
                 &tf_buf[..n],
                 &fl_buf[..n],
                 &mut score_buf[..n],
-            );
+            )?;
             for i in 0..n {
                 collector.collect(doc_buf[i], score_buf[i])?;
                 if !collector.needs_more() {
@@ -2876,7 +2876,9 @@ mod tests {
         // this reference scorer's field length too.
         let reference_scorer = make_query(2.0).scorer(searcher.reader().as_ref()).unwrap();
         for (doc, bmw_score) in bmw_boosted_hits.iter() {
-            let reference_score = reference_scorer.score(*doc, 0.0, Some(BODY_LEN as f32));
+            let reference_score = reference_scorer
+                .score(*doc, 0.0, Some(BODY_LEN as f32))
+                .unwrap();
             assert!(
                 (bmw_score - reference_score).abs() < 1e-4,
                 "doc {doc}: BMW score {bmw_score} != BooleanQuery::scorer score {reference_score}"
@@ -3094,7 +3096,9 @@ mod tests {
                 .results();
             assert!(hits.len() >= 10);
             for hit in &hits {
-                let want = bm25.score(hit.doc_id, 1.0, Some(length(hit.doc_id) as f32));
+                let want = bm25
+                    .score(hit.doc_id, 1.0, Some(length(hit.doc_id) as f32))
+                    .unwrap();
                 assert!(
                     (hit.score - want).abs() <= want * 1e-5,
                     "doc {} scored {}, but its length gives {want}",
@@ -4383,7 +4387,7 @@ mod tests {
             }
 
             for (doc_id, tf, field_length) in docs {
-                let score = scorer.score(doc_id, tf, Some(field_length));
+                let score = scorer.score(doc_id, tf, Some(field_length)).unwrap();
                 assert!(
                     score <= scorer.max_score() + 1e-4,
                     "term_in_segment_b={term_in_segment_b}, doc {doc_id}: score {score} \
@@ -7053,6 +7057,163 @@ mod tests {
             filter.built(),
             built,
             "the third search built a matcher instead of reading the cached set"
+        );
+    }
+
+    /// The clause of a [`ClauseErrorQuery`]: its documents, through a
+    /// `FailingMoves` whose move to `fail_at` fails, scored 1 by a
+    /// `FailingScorer` whose bounds are 2 but at `drop_at` (Issue #1918).
+    #[derive(Debug, Clone)]
+    struct FailingClause {
+        docs: Vec<u64>,
+        fail_at: u64,
+        drop_at: Option<u64>,
+    }
+
+    impl Query for FailingClause {
+        fn matcher(
+            &self,
+            _reader: &dyn LexicalIndexReader,
+        ) -> Result<Box<dyn crate::lexical::query::matcher::Matcher>> {
+            Ok(Box::new(crate::lexical::query::matcher::FailingMoves::new(
+                self.docs.clone(),
+                self.fail_at,
+            )))
+        }
+        fn scorer(
+            &self,
+            _reader: &dyn LexicalIndexReader,
+        ) -> Result<Box<dyn crate::lexical::query::scorer::Scorer>> {
+            Ok(Box::new(crate::lexical::query::scorer::FailingScorer {
+                fail_at: u64::MAX,
+                bound: 2.0,
+                drop_at: self.drop_at,
+            }))
+        }
+        fn boost(&self) -> f32 {
+            1.0
+        }
+        fn set_boost(&mut self, _boost: f32) {}
+        fn description(&self) -> String {
+            "FailingClause".to_string()
+        }
+        fn clone_box(&self) -> Box<dyn Query> {
+            Box::new(self.clone())
+        }
+        fn is_empty(&self, _reader: &dyn LexicalIndexReader) -> Result<bool> {
+            Ok(self.docs.is_empty())
+        }
+        fn cost(&self, _reader: &dyn LexicalIndexReader) -> Result<u64> {
+            Ok(self.docs.len() as u64)
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// A query whose matcher holds its clause's documents and whose scorer
+    /// is a `BooleanScorer` over the clause, so that the clause moves only
+    /// as documents are scored (Issue #1918).
+    #[derive(Debug, Clone)]
+    struct ClauseErrorQuery {
+        clause: FailingClause,
+    }
+
+    impl Query for ClauseErrorQuery {
+        fn matcher(
+            &self,
+            _reader: &dyn LexicalIndexReader,
+        ) -> Result<Box<dyn crate::lexical::query::matcher::Matcher>> {
+            Ok(Box::new(
+                crate::lexical::query::matcher::PreComputedMatcher::new(self.clause.docs.clone()),
+            ))
+        }
+        fn scorer(
+            &self,
+            reader: &dyn LexicalIndexReader,
+        ) -> Result<Box<dyn crate::lexical::query::scorer::Scorer>> {
+            Ok(Box::new(crate::lexical::query::scorer::BooleanScorer::new(
+                reader,
+                vec![Box::new(self.clause.clone())],
+            )?))
+        }
+        fn boost(&self) -> f32 {
+            1.0
+        }
+        fn set_boost(&mut self, _boost: f32) {}
+        fn description(&self) -> String {
+            "ClauseErrorQuery".to_string()
+        }
+        fn clone_box(&self) -> Box<dyn Query> {
+            Box::new(self.clone())
+        }
+        fn is_empty(&self, _reader: &dyn LexicalIndexReader) -> Result<bool> {
+            Ok(self.clause.docs.is_empty())
+        }
+        fn cost(&self, _reader: &dyn LexicalIndexReader) -> Result<u64> {
+            Ok(self.clause.docs.len() as u64)
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// A clause's move error reaches the search, rather than a hit that
+    /// leaves the clause out of its score (Issue #1918). The top 4 is full
+    /// after the first batch, so the clause fails while the search reads
+    /// batches without a floor, in a full batch of the regular loop, in the
+    /// batch it flushes before a skip (the clause's bound drops at doc 13),
+    /// and in its last part batch.
+    #[test]
+    fn a_search_returns_a_clauses_error() {
+        let searcher = create_test_searcher();
+        let docs: Vec<u64> = (0..38).collect();
+        assert_eq!(
+            BATCH_SIZE, 8,
+            "the cases below are laid out for batches of 8"
+        );
+        let search = |fail_at: u64, drop_at: Option<u64>| {
+            searcher.search_with_collector(
+                Box::new(ClauseErrorQuery {
+                    clause: FailingClause {
+                        docs: docs.clone(),
+                        fail_at,
+                        drop_at,
+                    },
+                }),
+                TopDocsCollector::new(4),
+            )
+        };
+
+        for drop_at in [None, Some(13)] {
+            let top = search(u64::MAX, drop_at).unwrap();
+            assert_eq!(top.results().len(), 4, "drop at {drop_at:?}");
+            assert!(
+                top.results().iter().all(|hit| hit.score == 1.0),
+                "drop at {drop_at:?}"
+            );
+        }
+
+        let mut missed = Vec::new();
+        for (label, fail_at, drop_at) in [
+            ("in the first batch, before a floor", 3, None),
+            ("in a full batch", 11, None),
+            ("in the batch flushed before a skip", 11, Some(13)),
+            ("in the last part batch", 37, None),
+        ] {
+            match search(fail_at, drop_at) {
+                Ok(top) => missed.push(format!("{label}: {} hits", top.results().len())),
+                Err(error) => assert!(
+                    error
+                        .to_string()
+                        .contains(&format!("a move to doc {fail_at} fails")),
+                    "{label}: {error}"
+                ),
+            }
+        }
+        assert!(
+            missed.is_empty(),
+            "the error did not reach the search: {missed:?}"
         );
     }
 }
