@@ -2,8 +2,11 @@
 //! store's merges to drop the others (Issue #1798).
 //!
 //! A snapshot copies, per segment, its range, what it holds and its deleted
-//! documents, all of which a segment reader fixes for its life. It holds no
-//! segment reader, so it keeps no replaced segment's files (Issue #1680).
+//! documents, all of which a segment reader fixes for its life, except a
+//! doc-id set that cannot be read when the snapshot is taken: the snapshot
+//! then takes the segment's ids as unknown, which keeps more documents
+//! (Issue #1909). It holds no segment reader, so it keeps no replaced
+//! segment's files (Issue #1680).
 
 use std::sync::Arc;
 

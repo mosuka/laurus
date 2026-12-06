@@ -480,8 +480,13 @@ pub(crate) struct SegmentCore {
 
     /// What the segment holds, resolved once (Issue #1211) — see
     /// [`Self::membership`]. It depends only on the segment's files, so the
-    /// answer cannot go stale.
+    /// answer cannot go stale. Left empty while the doc-id set cannot be
+    /// read (Issue #1909).
     membership: OnceLock<Membership>,
+
+    /// Whether a failure to read the doc-id set has been warned about, so
+    /// that the calls that read it again do not warn again (Issue #1909).
+    membership_warned: AtomicBool,
 
     /// A Bloom filter over the segment's `_id` keys, built from its term
     /// dictionary on the first `_id` lookup that reaches it (Issue #550) —
@@ -576,6 +581,7 @@ impl SegmentCore {
             bkd_trees: RwLock::new(AHashMap::new()),
             loaded: AtomicBool::new(false),
             membership: OnceLock::new(),
+            membership_warned: AtomicBool::new(false),
             id_filter: OnceLock::new(),
             lease,
         })
@@ -846,22 +852,49 @@ impl SegmentCore {
 
     /// See [`SegmentReader::membership`].
     fn membership(&self) -> &Membership {
-        self.membership.get_or_init(|| {
-            let key = &self.key;
-            Membership::from_shape(key.min_doc_id, key.max_doc_id, key.doc_count)
-                .unwrap_or_else(|| {
-                    Membership::from_loaded(
+        /// What a call answers while the doc-id set cannot be read.
+        static UNREADABLE: Membership = Membership::Unknown;
+
+        if let Some(membership) = self.membership.get() {
+            return membership;
+        }
+        let key = &self.key;
+        let membership = match Membership::from_shape(key.min_doc_id, key.max_doc_id, key.doc_count)
+        {
+            Some(membership) => membership,
+            None => {
+                let loaded =
+                    crate::lexical::index::structures::doc_id_set::load_doc_ids_from_segment_storage(
+                        self.storage.as_ref(),
                         &key.segment_id,
-                        key.min_doc_id,
-                        key.max_doc_id,
-                        key.doc_count,
-                        crate::lexical::index::structures::doc_id_set::load_doc_ids_from_segment_storage(
-                            self.storage.as_ref(),
-                            &key.segment_id,
-                        ),
-                    )
-                })
-        })
+                    );
+                // A set the storage cannot open or read now is not kept as
+                // unknown: the next call reads it again (Issue #1909).
+                if let Err(err) = &loaded
+                    && Membership::load_error_may_pass(err)
+                {
+                    if !self.membership_warned.swap(true, Ordering::Relaxed) {
+                        Membership::warn_unreadable(&key.segment_id, err);
+                    }
+                    return &UNREADABLE;
+                }
+                Membership::from_loaded(
+                    &key.segment_id,
+                    key.min_doc_id,
+                    key.max_doc_id,
+                    key.doc_count,
+                    loaded,
+                )
+            }
+        };
+        self.membership.get_or_init(|| membership)
+    }
+
+    /// Whether [`Self::membership`] has settled: false while the doc-id set
+    /// cannot be read, so that a value derived from it then is not kept
+    /// either (Issue #1909).
+    fn membership_is_settled(&self) -> bool {
+        self.membership.get().is_some()
     }
 
     /// Load this segment's field-length/statistics source (#555), its
@@ -1273,6 +1306,8 @@ impl SegmentReader {
     /// part existed — through the segment's own storage (the compound facade
     /// windows the part without copying the container). A set that
     /// disagrees with the segment's recorded count and range is not trusted.
+    /// A set the storage cannot open or read now is unknown for this call
+    /// only: the next call reads it again (Issue #1909).
     pub(crate) fn membership(&self) -> &Membership {
         self.core.membership()
     }
@@ -1280,7 +1315,8 @@ impl SegmentReader {
     /// What this segment holds live, for the document store's merges (Issue
     /// #1798): its range, what it holds and its deletions, all fixed for the
     /// reader's life. A segment with gaps reads its doc-id set here if no
-    /// read has yet.
+    /// read has yet; if it cannot be read now, the snapshot takes the ids it
+    /// holds as unknown (Issue #1909).
     pub(crate) fn liveness(&self) -> SegmentLiveness {
         SegmentLiveness {
             min_doc_id: self.info.min_doc_id,
@@ -2258,21 +2294,28 @@ impl SegmentReader {
     /// When the segment's membership is unknown, the value is an upper bound
     /// that never under-counts: at most `width − doc_count` bits can sit on
     /// ids the segment does not hold, so at least `bits − gaps` deletions are
-    /// real. Computed once per reader.
+    /// real. Computed once per reader, except while the segment's doc-id set
+    /// cannot be read: the bound is answered then, not kept, and a later call
+    /// counts again (Issue #1909).
     pub fn doc_count(&self) -> u64 {
-        *self.live_doc_count.get_or_init(|| {
-            let info = &self.info;
-            let Some(deleted_docs) = self.deletions() else {
-                return info.doc_count;
-            };
-            let deleted = self.membership().held_deletions(
-                deleted_docs.ids(),
-                info.min_doc_id,
-                info.max_doc_id,
-                info.doc_count,
-            );
-            info.doc_count.saturating_sub(deleted)
-        })
+        if let Some(count) = self.live_doc_count.get() {
+            return *count;
+        }
+        let info = &self.info;
+        let Some(deleted_docs) = self.deletions() else {
+            return *self.live_doc_count.get_or_init(|| info.doc_count);
+        };
+        let deleted = self.membership().held_deletions(
+            deleted_docs.ids(),
+            info.min_doc_id,
+            info.max_doc_id,
+            info.doc_count,
+        );
+        let count = info.doc_count.saturating_sub(deleted);
+        if self.core.membership_is_settled() {
+            return *self.live_doc_count.get_or_init(|| count);
+        }
+        count
     }
 
     /// Get BKD Tree for a field, loading it if necessary.
@@ -8584,5 +8627,325 @@ mod tests {
         assert_eq!(segment.norms_field_names().unwrap(), Vec::<String>::new());
         assert!(segment.term_info("body", "alpha").unwrap().is_none());
         assert!(!segment.has_term_dictionary());
+    }
+
+    // ---- A doc-id set that fails to read, Issue #1909 -------------------
+
+    /// An index on a `FileStorage` behind a `FailOn` that, once armed, fails
+    /// every open of `segment_000001.cfs` with an error other than a missing
+    /// file. `segment_000000` holds ids 1 and 2. `segment_000001` holds id 1
+    /// again, re-added, and id 5, so its range `[1, 5]` has gaps and it
+    /// answers which ids it holds from its doc-id set. The upsert marks the
+    /// old copy of id 1 deleted in `segment_000000`. Built disarmed; `dir`
+    /// must outlive the index.
+    fn index_with_a_re_added_id(
+        dir: &std::path::Path,
+    ) -> (
+        Arc<crate::storage::manifest::test_support::FailOn>,
+        crate::lexical::index::inverted::InvertedIndex,
+    ) {
+        use crate::lexical::index::LexicalIndex;
+        use crate::lexical::index::inverted::{InvertedIndex, InvertedIndexConfig};
+        use crate::storage::file::{FileStorage, FileStorageConfig};
+        use crate::storage::manifest::test_support::FailOn;
+        use std::sync::atomic::Ordering;
+
+        let inner: Arc<dyn crate::storage::Storage> =
+            Arc::new(FileStorage::new(dir, FileStorageConfig::new(dir)).unwrap());
+        let failing = Arc::new(FailOn::open(inner, "segment_000001.cfs"));
+        failing.armed.store(false, Ordering::SeqCst);
+        let storage: Arc<dyn crate::storage::Storage> = failing.clone();
+        let index = InvertedIndex::create(storage, InvertedIndexConfig::default()).unwrap();
+        let doc = |body: &str| crate::Document::builder().add_text("body", body).build();
+        let mut writer = index.writer().unwrap();
+        writer.upsert_document(1, doc("old")).unwrap();
+        writer.upsert_document(2, doc("two")).unwrap();
+        writer.commit().unwrap();
+        writer.upsert_document(1, doc("new")).unwrap();
+        writer.upsert_document(5, doc("five")).unwrap();
+        writer.commit().unwrap();
+        drop(writer);
+
+        let reader = index.reader().unwrap();
+        let inverted = reader
+            .as_any()
+            .downcast_ref::<InvertedIndexReader>()
+            .unwrap();
+        let shapes: Vec<(String, u64, u64, u64)> = inverted
+            .segment_readers()
+            .iter()
+            .map(|segment| {
+                let info = segment.read().unwrap().segment_info().clone();
+                (
+                    info.segment_id,
+                    info.min_doc_id,
+                    info.max_doc_id,
+                    info.doc_count,
+                )
+            })
+            .collect();
+        assert_eq!(
+            shapes,
+            [
+                ("segment_000000".to_string(), 1, 2, 2),
+                ("segment_000001".to_string(), 1, 5, 2),
+            ]
+        );
+        (failing, index)
+    }
+
+    /// A doc-id set that fails to open is not taken as unknown for the life
+    /// of the segment's core (Issue #1909). The call that meets the failure
+    /// answers as for an unknown set, so the deleted old copy decides (Issue
+    /// #1211); once the failure stops, the next call reads the set again, on
+    /// the same reader and on a new one, which shares the core.
+    #[test]
+    fn a_doc_id_set_that_fails_to_open_is_read_again() {
+        use crate::lexical::index::LexicalIndex;
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let (failing, index) = index_with_a_re_added_id(dir.path());
+        let reader = index.reader().unwrap();
+        let failures = failing.failures.load(Ordering::SeqCst);
+        failing.armed.store(true, Ordering::SeqCst);
+        let while_failing = reader.is_deleted(1);
+        failing.armed.store(false, Ordering::SeqCst);
+        assert!(
+            failing.failures.load(Ordering::SeqCst) > failures,
+            "the doc-id set was read"
+        );
+        assert!(
+            while_failing,
+            "the call that meets the failure takes the ids as unknown"
+        );
+        assert!(!reader.is_deleted(1), "the same reader reads the set again");
+        assert!(!index.reader().unwrap().is_deleted(1), "a new reader too");
+    }
+
+    /// A doc-id set that opens but fails its checks is a set the segment
+    /// cannot trust, and stays unknown for the core's life, as before (Issue
+    /// #1211): only a failure to open or read the set is retried (Issue
+    /// #1909).
+    #[test]
+    fn a_doc_id_set_that_fails_its_checks_stays_unknown() {
+        use crate::lexical::index::inverted::writer::{
+            InvertedIndexWriter, InvertedIndexWriterConfig,
+        };
+        use crate::storage::memory::{MemoryStorage, MemoryStorageConfig};
+
+        let storage: Arc<dyn crate::storage::Storage> =
+            Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let mut writer = InvertedIndexWriter::new(
+            storage.clone(),
+            InvertedIndexWriterConfig {
+                use_compound: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let doc = |body: &str| crate::Document::builder().add_text("body", body).build();
+        writer.upsert_document(1, doc("one")).unwrap();
+        writer.upsert_document(5, doc("five")).unwrap();
+        writer.flush_buffered_to_segment("gappy").unwrap();
+        drop(writer);
+        let info = SegmentInfo {
+            segment_id: "gappy".to_string(),
+            doc_count: 2,
+            min_doc_id: 1,
+            max_doc_id: 5,
+            generation: 0,
+            has_deletions: false,
+            deleted_count: None,
+            shard_id: 0,
+        };
+        let write = |bytes: &[u8]| {
+            let mut output = storage.create_output("gappy.ids").unwrap();
+            std::io::Write::write_all(&mut output, bytes).unwrap();
+            output.close().unwrap();
+        };
+        let mut valid = Vec::new();
+        std::io::Read::read_to_end(&mut storage.open_input("gappy.ids").unwrap(), &mut valid)
+            .unwrap();
+        let is_set = |segment: &SegmentReader| matches!(segment.membership(), Membership::Set(_));
+        assert!(is_set(
+            &SegmentReader::open(info.clone(), storage.clone()).unwrap()
+        ));
+
+        // A payload byte changed, so the checksum no longer matches; and the
+        // set cut short, which reads as an unexpected end of the part.
+        let mut changed = valid.clone();
+        let middle = changed.len() / 2;
+        changed[middle] ^= 0xff;
+        let cut = valid[..3].to_vec();
+        for (corruption, bytes) in [("a changed byte", changed), ("cut short", cut)] {
+            write(&bytes);
+            let segment = SegmentReader::open(info.clone(), storage.clone()).unwrap();
+            assert!(
+                matches!(segment.membership(), Membership::Unknown),
+                "{corruption}"
+            );
+
+            write(&valid);
+            assert!(
+                matches!(segment.membership(), Membership::Unknown),
+                "{corruption}: kept for the core's life"
+            );
+            assert!(
+                is_set(&SegmentReader::open(info.clone(), storage.clone()).unwrap()),
+                "{corruption}: a new core reads the restored set"
+            );
+        }
+    }
+
+    /// A writer does not keep, for its life, the unknown membership that a
+    /// failure to open a segment's doc-id set gives (Issue #1909). The
+    /// deletion that meets the failure marks the segment, as a writer marks
+    /// a segment whose ids are unknown (Issue #1211); once the failure stops,
+    /// the next deletion reads the set again, and leaves the segment
+    /// unmarked for an id it does not hold.
+    #[test]
+    fn a_writer_reads_a_doc_id_set_again_after_it_fails_to_open() {
+        use crate::lexical::index::LexicalIndex;
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let (failing, index) = index_with_a_re_added_id(dir.path());
+        let mut writer = index.writer().unwrap();
+        let failures = failing.failures.load(Ordering::SeqCst);
+        failing.armed.store(true, Ordering::SeqCst);
+        let deleted = writer.delete_document(3);
+        failing.armed.store(false, Ordering::SeqCst);
+        deleted.unwrap();
+        assert!(
+            failing.failures.load(Ordering::SeqCst) > failures,
+            "segment_000001's doc-id set was read"
+        );
+        writer.delete_document(4).unwrap();
+        writer.commit().unwrap();
+        drop(writer);
+
+        let reader = index.reader().unwrap();
+        let inverted = reader
+            .as_any()
+            .downcast_ref::<InvertedIndexReader>()
+            .unwrap();
+        let found = inverted
+            .segment_readers()
+            .iter()
+            .find(|segment| segment.read().unwrap().segment_info().segment_id == "segment_000001")
+            .unwrap();
+        let segment = found.read().unwrap();
+        assert!(
+            segment.is_deleted(3).unwrap(),
+            "the deletion that met the failure marked the segment"
+        );
+        assert!(
+            !segment.is_deleted(4).unwrap(),
+            "the next deletion read the set again"
+        );
+    }
+
+    /// Delete id 5 in the index of [`index_with_a_re_added_id`], held by
+    /// `segment_000001`, and commit, while the doc-id set reads.
+    fn delete_five(index: &crate::lexical::index::inverted::InvertedIndex) {
+        use crate::lexical::index::LexicalIndex;
+
+        let mut writer = index.writer().unwrap();
+        writer.delete_document(5).unwrap();
+        writer.commit().unwrap();
+    }
+
+    /// Run `check` on a reader of `index`'s `segment_000001`.
+    fn with_segment_000001<T>(
+        index: &crate::lexical::index::inverted::InvertedIndex,
+        check: impl FnOnce(&SegmentReader) -> T,
+    ) -> T {
+        use crate::lexical::index::LexicalIndex;
+
+        let reader = index.reader().unwrap();
+        let inverted = reader
+            .as_any()
+            .downcast_ref::<InvertedIndexReader>()
+            .unwrap();
+        let found = inverted
+            .segment_readers()
+            .iter()
+            .find(|segment| segment.read().unwrap().segment_info().segment_id == "segment_000001")
+            .unwrap();
+        check(&found.read().unwrap())
+    }
+
+    /// A commit made while a segment's doc-id set cannot be read leaves its
+    /// deletion count unrecorded, for the next open to count, rather than
+    /// recording the bound an unknown membership gives (Issue #1909).
+    #[test]
+    fn a_commit_leaves_a_deletion_count_uncounted_while_the_doc_id_set_fails() {
+        use crate::lexical::index::LexicalIndex;
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let (failing, index) = index_with_a_re_added_id(dir.path());
+        let mut writer = index.writer().unwrap();
+        failing.armed.store(true, Ordering::SeqCst);
+        let deleted = writer.delete_document(5);
+        let committed = writer.commit();
+        failing.armed.store(false, Ordering::SeqCst);
+        deleted.unwrap();
+        committed.unwrap();
+        drop(writer);
+
+        let (has_deletions, deleted_count) = with_segment_000001(&index, |segment| {
+            let info = segment.segment_info();
+            (info.has_deletions, info.deleted_count)
+        });
+        assert!(has_deletions);
+        assert_eq!(deleted_count, None, "left for the next open to count");
+    }
+
+    /// A segment's live count taken while its doc-id set cannot be read is
+    /// the bound an unknown membership gives, and is not kept: once the set
+    /// reads, the count is exact (Issue #1909).
+    #[test]
+    fn a_segment_counts_its_live_documents_again_after_its_doc_id_set_fails() {
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let (failing, index) = index_with_a_re_added_id(dir.path());
+        delete_five(&index);
+        let (while_failing, after) = with_segment_000001(&index, |segment| {
+            failing.armed.store(true, Ordering::SeqCst);
+            let while_failing = segment.doc_count();
+            failing.armed.store(false, Ordering::SeqCst);
+            (while_failing, segment.doc_count())
+        });
+        // Range [1, 5] with two documents has three gaps, so the one bit is
+        // not counted while the ids the segment holds are unknown.
+        assert_eq!(while_failing, 2, "the bound");
+        assert_eq!(after, 1, "the two documents it holds, minus 5");
+    }
+
+    /// The recount of a segment's deletions when the index opens leaves them
+    /// uncounted while the doc-id set cannot be read, as it does for a
+    /// deletion bitmap that cannot be read, rather than giving the bound of
+    /// an unknown membership (Issue #1909).
+    #[test]
+    fn a_recount_leaves_deletions_uncounted_while_the_doc_id_set_fails() {
+        use crate::lexical::index::inverted::InvertedIndex;
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let (failing, index) = index_with_a_re_added_id(dir.path());
+        delete_five(&index);
+        let info = with_segment_000001(&index, |segment| segment.segment_info().clone());
+        assert!(info.has_deletions);
+        failing.armed.store(true, Ordering::SeqCst);
+        let while_failing = InvertedIndex::recount_deletions(failing.as_ref(), &info);
+        failing.armed.store(false, Ordering::SeqCst);
+        assert_eq!(while_failing, None);
+        assert_eq!(
+            InvertedIndex::recount_deletions(failing.as_ref(), &info),
+            Some(1)
+        );
     }
 }
