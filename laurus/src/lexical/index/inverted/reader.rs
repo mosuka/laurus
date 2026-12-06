@@ -8086,7 +8086,7 @@ mod tests {
                 index.searcher().unwrap().search(request)
             };
             // Each query scores through its own path: BM25 over per-document
-            // lengths, or a phrase score over the field's average length.
+            // lengths, for a term and, since Issue #579, for a phrase too.
             let term = || Box::new(TermQuery::new("body", "alpha")) as Box<dyn Query>;
             let phrase = || {
                 Box::new(PhraseQuery::new(

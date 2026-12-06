@@ -252,7 +252,8 @@ pub trait Query: Send + Sync + Debug {
     ///
     /// `Ok(Some(query))` with the rewritten query, or `Ok(None)` when
     /// this query has nothing to rewrite (the default — zero cost for
-    /// term / phrase / range queries) or the reader does not support
+    /// term and range queries; a phrase query freezes its statistics
+    /// here, Issue #579) or the reader does not support
     /// term enumeration (the caller keeps the original query, whose
     /// `matcher` / `scorer` fallback behavior is unchanged).
     fn rewrite(&self, reader: &dyn LexicalIndexReader) -> Result<Option<Box<dyn Query>>> {

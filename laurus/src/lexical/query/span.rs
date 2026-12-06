@@ -963,8 +963,7 @@ pub struct SpanScorer {
     // Scorer::score(doc_id, ...) does NOT take reader.
     // So SpanScorer CANNOT call `get_spans(doc_id, reader)`.
     // This implies `SpanScorer` must ALSO pre-calculate scores or have access to pre-calculated data?
-    // PhraseScorer calculates `phrase_doc_freq` map upfront!
-    // So `SpanScorer` must behave similarly: Pre-calculate everything in `new`.
+    // So `SpanScorer` pre-calculates everything in `new`.
     /// The number of spans of each matching document, counted in `new`.
     span_counts: HashMap<u64, usize>,
     /// The largest of `span_counts`, `0` when nothing matches.

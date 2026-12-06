@@ -479,23 +479,24 @@ async fn a_weighted_synonym_on_an_index_time_synonym_field_keeps_the_ranking() -
 
 /// Issue #1704: a quoted value through a multi-word synonym weighs each
 /// path by its tokens' boosts. With query-time-only synonyms (`plain`), the
-/// document matching `ml is` (the original words, product 1) ranks above
-/// the one matching `machine learning is` (0.8 × 1), which an
-/// unweighted graph phrase scores the same.
+/// document matching `machine learning is` (0.8 × 1) scores below what an
+/// unweighted graph phrase gives it, and below the one matching `ml is`
+/// (the original words, product 1), whose score does not move. An
+/// unweighted graph phrase scores the two by their lengths alone, as a
+/// phrase's score reads each document's own length (Issue #579).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_weighted_graph_phrase_ranks_the_original_words_path_first() -> Result<()> {
     let engine = engine().await?;
 
     let unweighted = scores(&engine, syn_analyzer(), "plain:\"ml is\"").await?;
-    assert!(
-        (score_in(&unweighted, "ml") - score_in(&unweighted, "machine_learning")).abs() < 1e-6,
-        "unweighted, both paths score alike: {unweighted:?}"
-    );
-
     let weighted = scores(&engine, weighted_syn_analyzer(0.8), "plain:\"ml is\"").await?;
     let (ml, machine_learning) = (
         score_in(&weighted, "ml"),
         score_in(&weighted, "machine_learning"),
+    );
+    assert!(
+        machine_learning < score_in(&unweighted, "machine_learning"),
+        "the synonym's path weighs less: {weighted:?} {unweighted:?}"
     );
     assert!(
         machine_learning < ml,

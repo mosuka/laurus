@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::error::{LaurusError, Result};
 use crate::lexical::query::matcher::Matcher;
-use crate::lexical::query::phrase::{PhraseMatch, PhraseMatcher, PhraseScorer, next_in_window};
+use crate::lexical::query::phrase::{PhraseMatch, PhraseMatcher, PhraseStats, next_in_window};
 use crate::lexical::query::scorer::{BM25Scorer, Scorer};
 use crate::lexical::query::{HighlightTerm, Query, check_query_boost, is_valid_boost};
 use crate::lexical::reader::LexicalIndexReader;
@@ -126,8 +126,6 @@ pub struct GraphPhraseQuery {
     arcs: Vec<PhraseArc>,
     /// The last node, which every path ends at.
     last: u32,
-    /// The most arcs on one path, as the index lays the graph out.
-    longest: usize,
     /// The boost factor for this query.
     boost: f32,
     /// The largest gap allowed after each position, as in `PhraseQuery`.
@@ -138,6 +136,10 @@ pub struct GraphPhraseQuery {
     /// The largest product of the arc boosts over the paths, which
     /// multiplies the score; 1 without arc boosts.
     path_factor: f32,
+    /// The graph's statistics, frozen by [`Query::rewrite`] against the
+    /// whole index (Issue #579), as `PhraseQuery` freezes its own; `None`
+    /// finds them from the reader the scorer is built on.
+    stats: Option<PhraseStats>,
 }
 
 impl GraphPhraseQuery {
@@ -167,24 +169,15 @@ impl GraphPhraseQuery {
             "arcs must be complete_paths' output"
         );
 
-        // Arcs are sorted by `from`, so every arc into a node comes before
-        // the arcs leaving it.
-        let mut depth = vec![0usize; last as usize + 1];
-        for arc in &arcs {
-            let through = depth[arc.from as usize] + 1;
-            let reached = &mut depth[arc.to as usize];
-            *reached = (*reached).max(through);
-        }
-
         GraphPhraseQuery {
             field: field.into(),
             arcs,
             last,
-            longest: depth[last as usize],
             boost: 1.0,
             slop: 0,
             arc_boosts: None,
             path_factor: 1.0,
+            stats: None,
         }
     }
 
@@ -203,7 +196,7 @@ impl GraphPhraseQuery {
             return self;
         }
         // Arcs are sorted by `from`, so every arc into a node comes before
-        // the arcs leaving it, as for the depth in `from_arcs`.
+        // the arcs leaving it.
         let mut best = vec![0.0_f32; self.last as usize + 1];
         best[0] = 1.0;
         for (arc, &boost) in self.arcs.iter().zip(&boosts) {
@@ -372,59 +365,50 @@ impl GraphPhraseQuery {
         Ok(matches)
     }
 
-    /// A phrase scorer over `matches`, like `PhraseQuery`'s, with the
-    /// length boost of the longest path.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the field's statistics cannot be read, such as
-    /// from a corrupt or pre-`.norms` segment.
-    fn scorer_for(
-        &self,
-        reader: &dyn LexicalIndexReader,
-        matches: &[PhraseMatch],
-    ) -> Result<Box<dyn Scorer>> {
-        let total_docs = reader.doc_count();
-        if total_docs == 0 {
-            return Ok(Box::new(BM25Scorer::new(0, 0, 0, 1.0, 1, self.boost)));
+    /// The graph's statistics: frozen ones, or else those of `reader`
+    /// (Issue #579). The IDF is the largest sum of IDFs along a path, an
+    /// arc's alternatives counting as one term of their largest document
+    /// frequency, as in `PhraseQuery`. The document frequency is the
+    /// largest, over the paths, of the smallest along the path: 0 exactly
+    /// when no path has every arc's term in the index.
+    fn statistics(&self, reader: &dyn LexicalIndexReader) -> Result<PhraseStats> {
+        if let Some(stats) = self.stats {
+            return Ok(stats);
         }
-        let avg_field_length = reader.field_statistics(&self.field)?.avg_field_length;
-        Ok(Box::new(PhraseScorer::new(
-            matches,
-            total_docs,
-            avg_field_length,
-            self.score_boost(),
-        )))
-    }
-
-    /// A phrase scorer over each document's weighted phrase frequency, as
-    /// [`scorer_for`](Self::scorer_for), with the largest path product
-    /// multiplied into the boost (Issue #1704).
-    ///
-    /// # Errors
-    ///
-    /// As [`scorer_for`](Self::scorer_for).
-    fn weighted_scorer_for(
-        &self,
-        reader: &dyn LexicalIndexReader,
-        freqs: Vec<(u64, f32)>,
-    ) -> Result<Box<dyn Scorer>> {
         let total_docs = reader.doc_count();
-        if total_docs == 0 {
-            return Ok(Box::new(BM25Scorer::new(0, 0, 0, 1.0, 1, self.boost)));
+        let nodes = self.last as usize + 1;
+        // Arcs are sorted by `from`, so every arc into a node comes before
+        // the arcs leaving it: each node's best is final when its arcs out
+        // are read. `None` marks a node no path reaches.
+        let mut idf: Vec<Option<f32>> = vec![None; nodes];
+        let mut doc_freq = vec![0_u64; nodes];
+        idf[0] = Some(0.0);
+        doc_freq[0] = u64::MAX;
+        for arc in &self.arcs {
+            let Some(before) = idf[arc.from as usize] else {
+                continue;
+            };
+            let mut arc_doc_freq = 0_u64;
+            for term in &arc.terms {
+                if let Some(info) = reader.term_info(&self.field, term)? {
+                    arc_doc_freq = arc_doc_freq.max(info.doc_freq);
+                }
+            }
+            // A path through an arc with no term in the index matches
+            // nothing, so it decides neither statistic.
+            if arc_doc_freq == 0 {
+                continue;
+            }
+            let through = before + BM25Scorer::compute_idf(arc_doc_freq, total_docs);
+            let to = arc.to as usize;
+            idf[to] = Some(idf[to].map_or(through, |best| best.max(through)));
+            doc_freq[to] = doc_freq[to].max(doc_freq[arc.from as usize].min(arc_doc_freq));
         }
-        let avg_field_length = reader.field_statistics(&self.field)?.avg_field_length;
-        Ok(Box::new(PhraseScorer::from_phrase_freqs(
-            freqs,
-            total_docs,
-            avg_field_length,
-            self.score_boost() * self.path_factor,
-        )))
-    }
-
-    /// The query's boost with the length boost of the longest path.
-    fn score_boost(&self) -> f32 {
-        self.boost * (1.0 + 0.2 * (self.longest as f32 - 1.0))
+        let last = self.last as usize;
+        Ok(PhraseStats {
+            idf: idf[last].unwrap_or(0.0),
+            doc_freq: if last == 0 { 0 } else { doc_freq[last] },
+        })
     }
 }
 
@@ -550,33 +534,58 @@ fn complete_anchors<O: AsRef<[u64]>, W: PathWeight>(
 }
 
 impl Query for GraphPhraseQuery {
+    /// A matcher over the graph's matches, each reporting its weighted
+    /// phrase frequency for a weighted graph (Issue #1704).
     fn matcher(&self, reader: &dyn LexicalIndexReader) -> Result<Box<dyn Matcher>> {
+        if self.arc_boosts.is_some() {
+            let (matches, freqs) = self.weighted_matches(reader)?;
+            let weights = freqs.into_iter().map(|(_, freq)| freq).collect();
+            return Ok(Box::new(PhraseMatcher::from_weighted_matches(
+                matches, weights,
+            )));
+        }
         Ok(Box::new(PhraseMatcher::from_matches(
             self.find_matches(reader)?,
         )))
     }
 
+    /// The phrase's BM25 scorer, as `PhraseQuery`'s, with the graph's
+    /// statistics, and the largest path product multiplied into the boost
+    /// (Issue #1704). It needs none of the graph's matches.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the arcs' terms, or the field's statistics or
+    /// lengths, cannot be read.
     fn scorer(&self, reader: &dyn LexicalIndexReader) -> Result<Box<dyn Scorer>> {
-        if self.arc_boosts.is_some() {
-            let (_, freqs) = self.weighted_matches(reader)?;
-            return self.weighted_scorer_for(reader, freqs);
+        if reader.doc_count() == 0 {
+            return Ok(Box::new(BM25Scorer::new(0, 0, 0, 1.0, 1, self.boost)));
         }
-        let matches = self.find_matches(reader)?;
-        self.scorer_for(reader, &matches)
+        Ok(Box::new(self.statistics(reader)?.scorer(
+            reader,
+            &self.field,
+            self.boost * self.path_factor,
+        )?))
     }
 
-    fn matcher_scorer(
-        &self,
-        reader: &dyn LexicalIndexReader,
-    ) -> Result<(Box<dyn Matcher>, Box<dyn Scorer>)> {
-        if self.arc_boosts.is_some() {
-            let (matches, freqs) = self.weighted_matches(reader)?;
-            let scorer = self.weighted_scorer_for(reader, freqs)?;
-            return Ok((Box::new(PhraseMatcher::from_matches(matches)), scorer));
+    /// Freeze the graph's statistics against `reader`, the whole index's
+    /// reader, before a search splits by segment, as `PhraseQuery` does
+    /// (Issue #579). A frozen query, or one rewritten against a reader that
+    /// is not an inverted index's, stays as it is.
+    fn rewrite(&self, reader: &dyn LexicalIndexReader) -> Result<Option<Box<dyn Query>>> {
+        if self.stats.is_some() {
+            return Ok(None);
         }
-        let matches = self.find_matches(reader)?;
-        let scorer = self.scorer_for(reader, &matches)?;
-        Ok((Box::new(PhraseMatcher::from_matches(matches)), scorer))
+        if reader
+            .as_any()
+            .downcast_ref::<crate::lexical::index::inverted::reader::InvertedIndexReader>()
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let mut rewritten = self.clone();
+        rewritten.stats = Some(self.statistics(reader)?);
+        Ok(Some(Box::new(rewritten)))
     }
 
     /// Check the query's boost (Issue #1550), each arc's token boost, which
@@ -1057,10 +1066,11 @@ mod tests {
         }
     }
 
-    /// Matched documents score above zero, with the length boost of the
-    /// longest path (`[machine][learning][is]`, three positions).
+    /// Matched documents score above zero, with the query's boost alone:
+    /// the length boost of the longest path is gone (Issue #579), as a
+    /// phrase's score has none in Lucene.
     #[test]
-    fn matched_docs_score_with_the_longest_paths_length() {
+    fn matched_docs_score_with_the_query_boost() {
         let analyzer = stacking_analyzer(&[&["ml", "machine learning"]]);
         let reader = index(
             Arc::new(analyzer),
@@ -1068,16 +1078,13 @@ mod tests {
         );
         let query = ml_is().with_boost(2.0);
         let (mut matcher, scorer) = query.matcher_scorer(reader.as_ref()).unwrap();
-        assert!(
-            (scorer.boost() - 2.0 * 1.4).abs() < 1e-6,
-            "{}",
-            scorer.boost()
-        );
+        assert_eq!(scorer.boost(), 2.0);
 
         let mut docs = Vec::new();
         while !matcher.is_exhausted() {
             let doc_id = matcher.doc_id();
-            assert!(scorer.score(doc_id, 1.0, None).unwrap() > 0.0, "{doc_id}");
+            let freq = matcher.weighted_term_freq();
+            assert!(scorer.score(doc_id, freq, None).unwrap() > 0.0, "{doc_id}");
             docs.push(doc_id);
             matcher.next().unwrap();
         }
@@ -1201,14 +1208,16 @@ mod tests {
     /// Issue #1704: with query-time synonyms weighed by `with_boost`, the
     /// document matching the original words' path scores above the one
     /// matching only the synonym's lighter path, which an unweighted graph
-    /// phrase scores the same.
+    /// phrase scores the same. Both documents are four words long, so their
+    /// lengths, which a phrase's score reads (Issue #579), do not tell them
+    /// apart.
     #[test]
     fn a_weighted_graph_phrase_ranks_the_heavier_path_first() {
         use crate::lexical::query::parser::LexicalQueryParser;
 
         let reader = index(
             Arc::new(whitespace_analyzer()),
-            &["ml is fun", "machine learning is fun"],
+            &["ml is so fun", "machine learning is fun"],
         );
         let scores = |boost: Option<f32>| {
             let mut dict = SynonymDictionary::new(None).unwrap();
@@ -1246,7 +1255,8 @@ mod tests {
         );
     }
 
-    /// Each matching document's score, from `matcher_scorer`, checked to
+    /// Each matching document's score, from `matcher_scorer`, of the
+    /// frequency its matcher reports, as a search scores it, checked to
     /// equal `scorer`'s.
     fn graph_scores(graph: &GraphPhraseQuery, reader: &dyn LexicalIndexReader) -> Vec<(u64, f32)> {
         let (mut matcher, scorer) = graph.matcher_scorer(reader).unwrap();
@@ -1254,9 +1264,10 @@ mod tests {
         let mut scores = Vec::new();
         while !matcher.is_exhausted() {
             let doc_id = matcher.doc_id();
-            let score = scorer.score(doc_id, 1.0, None).unwrap();
+            let freq = matcher.weighted_term_freq();
+            let score = scorer.score(doc_id, freq, None).unwrap();
             assert_eq!(
-                alone.score(doc_id, 1.0, None).unwrap(),
+                alone.score(doc_id, freq, None).unwrap(),
                 score,
                 "doc {doc_id}"
             );
@@ -1356,5 +1367,124 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    /// Issue #579: a graph phrase scores with the phrase's BM25, with the
+    /// largest sum of IDFs along a path: here `machine learning is`, of
+    /// three terms, over `ml is`. A path through a term the index lacks
+    /// decides nothing, though its other terms would weigh more: `absent
+    /// zebra is` against `ml is`.
+    #[test]
+    fn a_graph_phrase_scores_with_its_heaviest_paths_idf() {
+        let texts = [
+            "ml is fun",
+            "machine learning is fun",
+            "ml was fun",
+            "zebra is fun",
+            "a filler",
+            "b filler",
+            "c filler",
+            "d filler",
+        ];
+        let reader = index(Arc::new(whitespace_analyzer()), &texts);
+        let idf = |term: &str| {
+            let doc_freq = reader
+                .term_info("body", term)
+                .unwrap()
+                .map_or(0, |info| info.doc_freq);
+            BM25Scorer::compute_idf(doc_freq, reader.doc_count())
+        };
+        let longer = idf("machine") + idf("learning") + idf("is");
+        let shorter = idf("ml") + idf("is");
+        let unmatchable = idf("zebra") + idf("is");
+        assert!(longer > shorter, "{longer} {shorter}");
+        assert!(unmatchable > shorter, "{unmatchable} {shorter}");
+
+        let lengths = reader.field_lengths("body").unwrap().expect("lengths");
+        let avg = reader.field_statistics("body").unwrap().avg_field_length as f32;
+        let check = |arcs: Vec<PhraseArc>, phrase_idf: f32, docs: Vec<u64>| {
+            let scores = graph_scores(&GraphPhraseQuery::from_arcs("body", arcs), reader.as_ref());
+            assert_eq!(scores.iter().map(|&(doc, _)| doc).collect::<Vec<_>>(), docs);
+            for &(doc_id, score) in &scores {
+                let len = lengths.get(doc_id).unwrap() as f32;
+                let norm = 1.0 - 0.75 + 0.75 * (len / avg);
+                let want = phrase_idf * 2.2 / (1.0 + 1.2 * norm);
+                assert!(
+                    (score - want).abs() <= 1e-5 * want,
+                    "doc {doc_id}: {score} against {want}"
+                );
+            }
+        };
+        check(ml_is_arcs(), longer, vec![0, 1]);
+        check(
+            vec![
+                arc(0, 1, &["absent"]),
+                arc(0, 2, &["ml"]),
+                arc(1, 2, &["zebra"]),
+                arc(2, 3, &["is"]),
+            ],
+            shorter,
+            vec![0],
+        );
+    }
+
+    /// Issue #579: a graph phrase's statistics, frozen against the whole
+    /// index, keep its IDF alike in every segment. The heavier path's terms,
+    /// `machine learning`, are in the first segment only: a segment's own
+    /// view would take `ml is` as the heaviest path in the second, and score
+    /// the two identical `ml is so fun` documents differently. Every
+    /// document is four words long, so the segments' average lengths are
+    /// the same.
+    #[test]
+    fn a_graph_phrase_scores_alike_in_every_segment() {
+        use crate::lexical::index::inverted::searcher::InvertedIndexSearcher;
+        use crate::lexical::query::collector::{Collector, TopDocsCollector};
+
+        let storage = Arc::new(crate::storage::memory::MemoryStorage::new(
+            crate::storage::memory::MemoryStorageConfig::default(),
+        ));
+        let config = crate::lexical::index::config::InvertedIndexConfig {
+            analyzer: Arc::new(whitespace_analyzer()),
+            ..Default::default()
+        };
+        let index =
+            crate::lexical::index::inverted::InvertedIndex::create(storage, config).unwrap();
+        let segments: [&[&str]; 2] = [
+            &[
+                "ml is so fun",
+                "machine learning is fun",
+                "a b c d",
+                "e f g h",
+            ],
+            &["ml is so fun", "i j k l", "m n o p", "q r s t"],
+        ];
+        for texts in segments {
+            let mut writer = index.writer().unwrap();
+            for text in texts {
+                writer
+                    .add_document(
+                        crate::data::Document::builder()
+                            .add_text("body", *text)
+                            .build(),
+                    )
+                    .unwrap();
+            }
+            writer.commit().unwrap();
+        }
+        let hits = InvertedIndexSearcher::from_arc(index.reader().unwrap())
+            .search_with_collector(
+                Box::new(GraphPhraseQuery::from_arcs("body", ml_is_arcs())),
+                TopDocsCollector::new(10),
+            )
+            .unwrap()
+            .results();
+        let score_of = |doc_id: u64| {
+            hits.iter()
+                .find(|hit| hit.doc_id == doc_id)
+                .unwrap_or_else(|| panic!("doc {doc_id} in {hits:?}"))
+                .score
+        };
+        assert_eq!(hits.len(), 3, "{hits:?}");
+        assert_eq!(score_of(0), score_of(4), "{hits:?}");
     }
 }
