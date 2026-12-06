@@ -410,7 +410,7 @@ Every other option of a vector field may still change in `schema.toml` while the
 Exceptions:
 
 - A field that holds no vector yet takes any kind, `dimension` and `distance`.
-- An index written before this check records nothing until the next commit that changes the index, whichever fields the change touches. Until then, opening it fails only on what its segment files show, another `dimension` or a change of kind to or from `MultiVector`, and a change of `distance` is not detected.
+- An index written before this check records nothing until the next commit that changes the index, whichever fields the change touches. Until then, opening it fails only on what its segment files show, another `dimension` or a change of kind to or from `MultiVector`, and a change of `distance` is not detected. An open that cannot read a segment file's header does not record anything, so the next open checks the files again (Issue #1921).
 - An index that an earlier build opened under a changed `dimension`, and that then took documents, holds segments of both, so no option opens it. Remove the field from `schema.toml`, open the index, and add the field again with `laurus add field`, which starts it empty.
 
 ## Distance Metrics

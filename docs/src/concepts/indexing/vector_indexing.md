@@ -1097,6 +1097,13 @@ segments:
   temp-file + fsync + atomic rename, and the manifest carries the WAL
   checkpoint published only after all covered state is durable — see
   [Persistence](../../laurus/persistence.md).
+- **Read errors**: loading a segment file that is there but cannot be read
+  fails, rather than loading the segment as if a part were missing. An HNSW
+  segment whose graph block cannot be read does not load as a segment
+  without a graph: without its graph, a search scans every vector and
+  applies no search filter
+  ([#1921](https://github.com/mosuka/laurus/issues/1921)). Only a file that
+  ends before the graph block loads as a segment without a graph.
 
 ### Writer retention across commits (monolithic layout only)
 

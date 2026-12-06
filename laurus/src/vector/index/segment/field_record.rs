@@ -10,7 +10,9 @@
 //! edit, and `Engine::new` opens the field under whatever schema it gets.
 //! [`FieldRecord`] keeps the kind, the dimension and the distance in the
 //! field's `segments.json`, beside the kind of each segment, and
-//! [`check_field_record`] fails the open when the config disagrees.
+//! [`check_field_record`] fails the open when the config disagrees. A field
+//! without a record is checked against its segments' headers, and an open
+//! that cannot read one of them records nothing (Issue #1921).
 //!
 //! Every other option may change between opens and is left out on purpose:
 //! the quantizer and its parameters, HNSW `m` and `ef_construction`, IVF
@@ -117,21 +119,38 @@ fn recorded_mismatch(
     ))
 }
 
-/// Why the segments of a field that has no record cannot be opened as
-/// `configured`, if their files prove it (an index written before Issue
-/// #1547, or a manifest an older build saved again).
+/// What the files of a field that has no record prove about `configured`
+/// ([`unrecorded_mismatch`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Evidence {
+    /// The files prove that the field cannot be opened as `configured`, for
+    /// this reason.
+    Mismatch(String),
+    /// A segment header could not be read, so the files prove nothing
+    /// about that segment.
+    Incomplete,
+    /// Nothing in the files disagrees with `configured`.
+    Consistent,
+}
+
+/// What the segments of a field that has no record prove about
+/// `configured` (an index written before Issue #1547, or a manifest an older
+/// build saved again).
 ///
 /// Only evidence fails the open: a segment of a kind that `configured`'s
 /// does not read, or a segment header that reads and gives another
 /// dimension. A segment with no file, or whose header does not read, is left
-/// to fail where it is read, as before. The distance is recorded nowhere
-/// else, so it is accepted.
+/// to fail where it is read, as before. A header that does not read makes
+/// the answer [`Evidence::Incomplete`], so that the open records nothing it
+/// could not check (Issue #1921). The distance is recorded nowhere else, so
+/// it is accepted.
 fn unrecorded_mismatch(
     manager: &SegmentManager,
     storage: &dyn Storage,
     configured: &FieldRecord,
     read_dimension: impl Fn(&str, &str) -> Result<usize>,
-) -> Option<String> {
+) -> Evidence {
+    let mut evidence = Evidence::Consistent;
     for segment in manager.list_segments() {
         let kind = manager.kind_of(&segment);
         let file = |kind: &str| storage.try_file_exists(&format!("{}.{kind}", segment.segment_id));
@@ -155,7 +174,7 @@ fn unrecorded_mismatch(
             continue;
         };
         if !reads(&configured.kind, written_as) {
-            return Some(format!(
+            return Evidence::Mismatch(format!(
                 "its files were written with kind {}, so it cannot be opened with kind {}",
                 schema_name(written_as),
                 schema_name(&configured.kind)
@@ -164,21 +183,24 @@ fn unrecorded_mismatch(
         let primary = format!("{}.{written_as}", segment.segment_id);
         match read_dimension(written_as, &primary) {
             Ok(dimension) if dimension != configured.dimension => {
-                return Some(format!(
+                return Evidence::Mismatch(format!(
                     "its files were written with dimension {dimension}, so it cannot be \
                      opened with dimension {}",
                     configured.dimension
                 ));
             }
             Ok(_) => {}
-            Err(e) => log::warn!(
-                "cannot read the dimension of vector segment '{primary}' to check it \
-                 against the configured {}: {e}",
-                configured.dimension
-            ),
+            Err(e) => {
+                log::warn!(
+                    "cannot read the dimension of vector segment '{primary}' to check it \
+                     against the configured {}, so the field's options are not recorded: {e}",
+                    configured.dimension
+                );
+                evidence = Evidence::Incomplete;
+            }
         }
     }
-    None
+    evidence
 }
 
 /// Check that a field's segments can be read as `configured`, and record
@@ -190,9 +212,11 @@ fn unrecorded_mismatch(
 /// with a record must match it in dimension and distance, and each of its
 /// segments must be of a kind that `configured`'s reads. A field with
 /// segments but no record is checked against what its files prove; see
-/// [`unrecorded_mismatch`]. `read_dimension` reads the dimension from the
-/// header of a primary segment file, given the kind of the segment and the
-/// file.
+/// [`unrecorded_mismatch`]. When a segment header of such a field cannot be
+/// read, the open goes on but records nothing, so that the next open checks
+/// the header again rather than trusting a record it could not check (Issue
+/// #1921). `read_dimension` reads the dimension from the header of a
+/// primary segment file, given the kind of the segment and the file.
 ///
 /// # Errors
 ///
@@ -206,12 +230,17 @@ pub(crate) fn check_field_record(
     read_dimension: impl Fn(&str, &str) -> Result<usize>,
 ) -> Result<()> {
     if !manager.list_segments().is_empty() {
-        let reason = match manager.field_record() {
-            Some(recorded) => recorded_mismatch(manager, &recorded, &configured),
-            None => unrecorded_mismatch(manager, storage, &configured, read_dimension),
-        };
-        if let Some(reason) = reason {
-            return Err(LaurusError::invalid_argument(reason));
+        match manager.field_record() {
+            Some(recorded) => {
+                if let Some(reason) = recorded_mismatch(manager, &recorded, &configured) {
+                    return Err(LaurusError::invalid_argument(reason));
+                }
+            }
+            None => match unrecorded_mismatch(manager, storage, &configured, read_dimension) {
+                Evidence::Mismatch(reason) => return Err(LaurusError::invalid_argument(reason)),
+                Evidence::Incomplete => return Ok(()),
+                Evidence::Consistent => {}
+            },
         }
     }
     manager.set_field_record(configured);
@@ -441,13 +470,15 @@ mod tests {
 
         // No evidence: no file of any kind, a header that does not read, or
         // a matching header (whatever the distance, which no file records).
+        // A header that does not read leaves the config unrecorded, for the
+        // next open to check again (Issue #1921).
         type ReadDimension = fn(&str, &str) -> Result<usize>;
         let unreadable: ReadDimension = |_, _| Err(LaurusError::index("truncated header"));
         let matching: ReadDimension = |_, _| Ok(8);
-        for (file, read_dimension) in [
-            (None, matching),
-            (Some("segment_000000.hnsw"), unreadable),
-            (Some("segment_000000.hnsw"), matching),
+        for (file, read_dimension, recorded) in [
+            (None, matching, true),
+            (Some("segment_000000.hnsw"), unreadable, false),
+            (Some("segment_000000.hnsw"), matching, true),
         ] {
             let storage = memory_storage();
             let manager = new_manager(&storage, None, true);
@@ -462,7 +493,39 @@ mod tests {
                 read_dimension,
             )
             .unwrap();
-            assert_eq!(manager.field_record(), Some(configured));
+            assert_eq!(
+                manager.field_record(),
+                recorded.then_some(configured),
+                "{file:?}"
+            );
         }
+    }
+
+    /// A header that does not read does not stop the check: a later segment
+    /// whose header gives another dimension still fails the open (Issue
+    /// #1921).
+    #[test]
+    fn an_unreadable_header_leaves_the_other_segments_checked() {
+        let storage = memory_storage();
+        let manager = new_manager(&storage, None, true);
+        manager
+            .add_segment(ManagedSegmentInfo::new("segment_000001".into(), 2, 2, 0))
+            .unwrap();
+        write_file(&storage, "segment_000000.hnsw");
+        write_file(&storage, "segment_000001.hnsw");
+        let reason = rejection(check_field_record(
+            &manager,
+            storage.as_ref(),
+            hnsw(8, DistanceMetric::DotProduct),
+            |_, file| match file {
+                "segment_000000.hnsw" => Err(LaurusError::index("truncated header")),
+                _ => Ok(4),
+            },
+        ));
+        assert_eq!(
+            reason,
+            "its files were written with dimension 4, so it cannot be opened with dimension 8"
+        );
+        assert_eq!(manager.field_record(), None);
     }
 }

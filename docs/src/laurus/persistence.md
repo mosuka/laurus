@@ -568,9 +568,11 @@ kind than the schema's, which the field reads like its own, and the next open
 removes the segment files that `segments.json` does not list, of either kind.
 A manifest written before the record existed is checked against what the
 segment files show (their kind and dimension), and the next manifest write
-adds the record. A build older than the record drops it when it rewrites
-the manifest, so after such a build has written to the field, the check
-falls back to the segment files again. See
+adds the record. An open that cannot read a segment's header still opens,
+but adds no record, so the next open checks the files again
+([#1921](https://github.com/mosuka/laurus/issues/1921)). A build older than
+the record drops it when it rewrites the manifest, so after such a build has
+written to the field, the check falls back to the segment files again. See
 [Editing an existing vector field](../laurus-cli/schema_format.md#editing-an-existing-vector-field).
 
 The lexical index's `segments.json` records, next to its segment list, the

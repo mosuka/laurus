@@ -228,6 +228,23 @@ impl HnswIndexReader {
         Ok(Arc::from(unique))
     }
 
+    /// Read the `has_graph` flag that starts a graph block, and answer
+    /// whether a graph follows (the flag is `1`).
+    ///
+    /// The writer has always written the flag, `1` or `0`. An input that
+    /// ends before it has no graph block, and answers `false`; any other
+    /// read error is returned, rather than loading the segment without its
+    /// graph, which would search every vector and apply no filter (Issue
+    /// #1921).
+    fn read_graph_flag(input: &mut dyn crate::storage::StorageInput) -> Result<bool> {
+        let mut has_graph_buf = [0u8; 1];
+        match input.read_exact(&mut has_graph_buf) {
+            Ok(()) => Ok(has_graph_buf[0] == 1),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Parse a v1 (doc_id-encoded) graph block and translate it to
     /// ordinals (Issue #686 back-compat path).
     ///
@@ -248,7 +265,8 @@ impl HnswIndexReader {
     ///
     /// # Returns
     ///
-    /// The ordinal graph, or `None` when the block is absent.
+    /// The ordinal graph, or `None` when the block is absent; the error of
+    /// a read that fails ([`Self::read_graph_flag`]).
     fn read_graph_block_v1(
         input: &mut dyn crate::storage::StorageInput,
         file_size: u64,
@@ -257,8 +275,7 @@ impl HnswIndexReader {
         use crate::util::alloc_bounds::{checked_capacity, checked_capacity_u64};
         use ahash::AHashMap;
 
-        let mut has_graph_buf = [0u8; 1];
-        if input.read_exact(&mut has_graph_buf).is_err() || has_graph_buf[0] != 1 {
+        if !Self::read_graph_flag(input)? {
             return Ok(None);
         }
 
@@ -383,7 +400,8 @@ impl HnswIndexReader {
     /// # Returns
     ///
     /// The ordinal graph, or `None` when the block is absent; an error
-    /// on any count/ordinal inconsistency (corrupt segment).
+    /// on any count/ordinal inconsistency (corrupt segment), and the error
+    /// of a read that fails ([`Self::read_graph_flag`]).
     fn read_graph_block_v2(
         input: &mut dyn crate::storage::StorageInput,
         file_size: u64,
@@ -391,8 +409,7 @@ impl HnswIndexReader {
     ) -> Result<Option<Arc<OrdinalHnswGraph>>> {
         use crate::util::alloc_bounds::checked_capacity;
 
-        let mut has_graph_buf = [0u8; 1];
-        if input.read_exact(&mut has_graph_buf).is_err() || has_graph_buf[0] != 1 {
+        if !Self::read_graph_flag(input)? {
             return Ok(None);
         }
 
@@ -2134,5 +2151,64 @@ mod ordinal_migration_tests {
                 assert!(in_field, "doc {} leaked into field {field}", r.doc_id);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod graph_flag_tests {
+    //! Issue #1921: a read of the graph flag that fails is an error, not a
+    //! segment without a graph; an input that ends before the flag has no
+    //! graph block.
+
+    use super::*;
+    use crate::storage::memory::{MemoryStorage, MemoryStorageConfig};
+    use crate::vector::index::read_error_tests::FailReadInput;
+    use std::io::Write;
+
+    type ReadGraphBlock = fn(
+        &mut dyn crate::storage::StorageInput,
+        u64,
+        Arc<[u64]>,
+    ) -> Result<Option<Arc<OrdinalHnswGraph>>>;
+
+    /// An input over `bytes` whose `fail_at`-th read fails.
+    fn input(bytes: &[u8], fail_at: usize) -> FailReadInput {
+        let storage = MemoryStorage::new(MemoryStorageConfig::default());
+        let mut out = storage.create_output("graph").unwrap();
+        out.write_all(bytes).unwrap();
+        out.flush_and_sync().unwrap();
+        FailReadInput::new(storage.open_input("graph").unwrap(), fail_at)
+    }
+
+    #[test]
+    fn a_failed_read_of_the_graph_flag_is_an_error() {
+        let blocks: [(&str, ReadGraphBlock); 2] = [
+            ("v1", HnswIndexReader::read_graph_block_v1),
+            ("v2", HnswIndexReader::read_graph_block_v2),
+        ];
+        let mut wrong = Vec::new();
+        for (version, read_graph_block) in blocks {
+            let doc_ids: Arc<[u64]> = Arc::from(vec![0u64]);
+            for (case, bytes, fail_at, expected_error) in [
+                ("a failed read", &[1u8][..], 1, true),
+                ("the input ends before the flag", &[][..], usize::MAX, false),
+                ("the flag says no graph", &[0u8][..], usize::MAX, false),
+            ] {
+                let mut input = input(bytes, fail_at);
+                let read = read_graph_block(&mut input, bytes.len() as u64, doc_ids.clone());
+                let as_expected = if expected_error {
+                    read.is_err()
+                } else {
+                    matches!(read, Ok(None))
+                };
+                if !as_expected {
+                    wrong.push(format!(
+                        "{version}, {case}: {:?}",
+                        read.map(|g| g.is_some())
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }
