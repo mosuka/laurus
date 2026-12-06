@@ -415,7 +415,7 @@ impl BM25Scorer {
     const DEFAULT_B: f32 = 0.75;
 
     /// Compute the IDF (Inverse Document Frequency) value.
-    fn compute_idf(doc_freq: u64, total_docs: u64) -> f32 {
+    pub(crate) fn compute_idf(doc_freq: u64, total_docs: u64) -> f32 {
         if doc_freq == 0 || total_docs == 0 {
             return 0.0;
         }
@@ -587,6 +587,14 @@ impl BM25Scorer {
     /// the average length there.
     pub fn with_field_lengths(mut self, lengths: Option<Arc<dyn FieldLengths>>) -> Self {
         self.lengths = lengths;
+        self
+    }
+
+    /// Score with `idf` in place of the IDF of the document frequency the
+    /// scorer was built with. A phrase scores with the sum of its positions'
+    /// IDFs, as Lucene and Tantivy score one (Issue #579).
+    pub(crate) fn with_idf(mut self, idf: f32) -> Self {
+        self.cached_idf = idf;
         self
     }
 

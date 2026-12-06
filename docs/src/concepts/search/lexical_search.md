@@ -547,6 +547,18 @@ Lexical search results are scored using **BM25**. The score reflects how relevan
 
 Wildcard, prefix, regexp and range queries are constant-scored instead: every match receives the query's boost. So does every match of a [`ConstantScoreQuery`](#constantscorequery), whatever the query it wraps.
 
+### Phrase Scores
+
+A phrase query scores with BM25 too, as Lucene and Tantivy score one ([#579](https://github.com/mosuka/laurus/issues/579)):
+
+- Its IDF is the sum of its positions' IDFs. A position with alternative terms (synonyms stacked on a word) counts as one term of their largest document frequency, as a synonym query blends its terms.
+- Its term frequency is the document's phrase frequency. A match within the slop weighs `1 / (1 + slack)`, where the slack is how far its last term is past where an exact match would end; an exact match weighs 1.
+- Its length is the document's own field length, as for a term.
+
+The IDF is found once against the whole index before a search runs, so it does not depend on the segment a document is in. It does not depend on the documents the phrase matches either, so a phrase finds no match up front: it checks its candidates' positions as the search moves through them, and reads none of the candidates the search skips, such as those an `AND` with a rarer term jumps over. From each document that term holds, it still checks its candidates up to its own next match.
+
+A quoted value through a multi-word synonym (a graph phrase) scores the same way, with the largest sum of IDFs along one of its paths; a path through a term the index lacks is left out, as it can match nothing. Its sloppy matches each count 1, as several of its paths can complete at one place with different slacks.
+
 Hits with the same score are returned in ascending order of their internal document ids, the order in which the documents were written, so the pages of a search do not overlap while the index does not change (Issue #1740).
 
 ### Field Boosts
