@@ -76,7 +76,7 @@ impl FlatIndexWriter {
     ) -> Result<Self> {
         let path = path.into();
         let file_name = format!("{}.flat", path);
-        if storage.file_exists(&file_name) {
+        if storage.try_file_exists(&file_name)? {
             return Self::load(index_config, writer_config, storage, &path);
         }
 

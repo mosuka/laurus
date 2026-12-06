@@ -375,13 +375,20 @@ impl FileStorage {
     ///
     /// # Errors
     ///
-    /// Returns an error if a directory cannot be created or synced, or if
-    /// `directory` exists but is not a directory.
+    /// Returns an error if a directory cannot be checked (Issue #1907),
+    /// created or synced, or if `directory` exists but is not a directory.
     pub fn new<P: AsRef<Path>>(directory: P, config: FileStorageConfig) -> Result<Self> {
         let directory = directory.as_ref().to_path_buf();
 
-        // Create directory if it doesn't exist
-        if !directory.exists() {
+        // Create directory if it doesn't exist. One that cannot be checked
+        // is an error, rather than a directory to create (Issue #1907).
+        let exists = directory.try_exists().map_err(|e| {
+            LaurusError::storage(format!(
+                "Failed to check directory {}: {e}",
+                directory.display()
+            ))
+        })?;
+        if !exists {
             durable::create_dir_all(&directory)
                 .map_err(|e| LaurusError::storage(format!("Failed to create directory: {e}")))?;
         }
@@ -517,22 +524,36 @@ impl FileStorage {
     /// directories are locked, so a thread that finds a directory already
     /// there also finds its creation remembered, and a sync it runs makes
     /// that creation durable too.
+    ///
+    /// A directory on the way that cannot be checked is an error, rather
+    /// than one to create (Issue #1907). After the creation, one that cannot
+    /// be checked is remembered as created: a sync of a directory that was
+    /// there costs only the sync, while forgetting a created one would leave
+    /// its entry not durable.
     fn create_parent_dirs(&self, path: &Path) -> Result<()> {
         let Some(parent) = path.parent() else {
             return Ok(());
         };
+        let check_error = |dir: &Path, e: std::io::Error| {
+            LaurusError::storage(format!("Failed to check directory {dir:?}: {e}"))
+        };
         let mut pending = self.pending();
-        if parent.exists() {
+        if parent.try_exists().map_err(|e| check_error(parent, e))? {
             return Ok(());
         }
-        let missing: Vec<PathBuf> = parent
-            .ancestors()
-            .take_while(|dir| !dir.exists())
-            .map(Path::to_path_buf)
-            .collect();
+        let mut missing: Vec<PathBuf> = Vec::new();
+        for dir in parent.ancestors() {
+            if dir.try_exists().map_err(|e| check_error(dir, e))? {
+                break;
+            }
+            missing.push(dir.to_path_buf());
+        }
         let created = std::fs::create_dir_all(parent);
         // Remember what was created even when a deeper directory failed.
-        for dir in missing.iter().filter(|dir| dir.exists()) {
+        for dir in missing
+            .iter()
+            .filter(|dir| !matches!(dir.try_exists(), Ok(false)))
+        {
             pending.dirs.insert(dir.clone());
             pending.dirs.insert(durable::parent_dir(dir).to_path_buf());
         }
@@ -568,8 +589,14 @@ impl FileStorage {
     /// which Windows documents to persist the entries on NTFS (Issue #1667).
     /// The file contents are made durable by the `sync_all()` in
     /// `FileOutput::close()`.
+    ///
+    /// A missing directory has nothing to sync. One that cannot be checked
+    /// is an error, rather than one left unsynced (Issue #1907).
     fn sync_directory_recursive(dir: &Path) -> Result<()> {
-        if !dir.exists() {
+        let exists = dir.try_exists().map_err(|e| {
+            LaurusError::storage(format!("Failed to check directory {:?}: {}", dir, e))
+        })?;
+        if !exists {
             return Ok(());
         }
 
@@ -818,6 +845,36 @@ impl Storage for FileStorage {
         self.file_path(name).exists()
     }
 
+    /// Whether `name` exists, from [`Path::try_exists`]: an error, rather
+    /// than `false`, when its metadata cannot be read, as for a file in a
+    /// directory without search permission or a symlink loop (Issue #1907).
+    /// A dangling symlink is `Ok(false)`, as [`Self::open_input`] reports it
+    /// not found.
+    ///
+    /// A path that cannot name a file is `Ok(false)` too: one with a
+    /// component that is a file, one the file system cannot represent (too
+    /// long, or with a character it refuses), and one with a NUL byte. No
+    /// file can be there, and asking for one with such a name, as a query
+    /// on a field whose name makes such a path does, is not a failure.
+    fn try_file_exists(&self, name: &str) -> Result<bool> {
+        self.check_closed()?;
+        match self.file_path(name).try_exists() {
+            Ok(exists) => Ok(exists),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::NotADirectory | ErrorKind::InvalidFilename | ErrorKind::InvalidInput
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(StorageError::IoError(format!(
+                "Failed to check whether file {name} exists: {e}"
+            ))
+            .into()),
+        }
+    }
+
     /// Delete `name` from the storage directory.
     ///
     /// # Concurrency
@@ -831,6 +888,12 @@ impl Storage for FileStorage {
     /// NTFS, and the input keeps reading the old bytes until it is dropped
     /// (Issue #1488). See `Self::evict_mmap` for the full lifetime
     /// contract.
+    ///
+    /// A missing file is not an error. The file is removed without asking
+    /// first whether it exists, and only `NotFound` counts as missing
+    /// (Issue #1907): `Path::exists` answers `false` for a file whose
+    /// metadata cannot be read, which left such a file in place and
+    /// returned `Ok`.
     fn delete_file(&self, name: &str) -> Result<()> {
         self.check_closed()?;
 
@@ -839,10 +902,12 @@ impl Storage for FileStorage {
         self.evict_mmap(name);
 
         let path = self.file_path(name);
-        if path.exists() {
-            std::fs::remove_file(&path)
-                .map_err(|e| StorageError::IoError(format!("Failed to delete file: {e}")))?;
-            self.mark_changed(&path);
+        match std::fs::remove_file(&path) {
+            Ok(()) => self.mark_changed(&path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(StorageError::IoError(format!("Failed to delete file: {e}")).into());
+            }
         }
 
         Ok(())
@@ -945,7 +1010,10 @@ impl Storage for FileStorage {
 
         loop {
             temp_name = format!("{prefix}_{counter}.tmp");
-            if !self.file_exists(&temp_name) {
+            // A name that cannot be checked is skipped, as a taken one is
+            // (Issue #1907): a file may be there, such as one deleted on
+            // Windows while another handle still holds it open.
+            if matches!(self.try_file_exists(&temp_name), Ok(false)) {
                 break;
             }
             counter += 1;
@@ -1006,10 +1074,15 @@ impl Storage for FileStorage {
                 .then_with(|| a.cmp(b))
         });
         for (i, dir) in dirs.iter().enumerate() {
-            if !dir.exists() {
-                continue;
-            }
-            if let Err(e) = durable::sync_dir(dir) {
+            // A directory removed since has nothing to sync. One that cannot
+            // be checked fails the sync, as one that cannot be synced does,
+            // rather than being left unsynced (Issue #1907).
+            let synced = match dir.try_exists() {
+                Ok(false) => continue,
+                Ok(true) => durable::sync_dir(dir),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = synced {
                 self.pending().dirs.extend(dirs[i..].iter().cloned());
                 return Err(LaurusError::storage(format!(
                     "Failed to sync directory {:?}: {}",
@@ -2184,6 +2257,109 @@ mod tests {
         // Operations should fail after close
         let result = storage.create_output("test.txt");
         assert!(result.is_err());
+    }
+
+    /// Issue #1907: `try_file_exists` tells a missing file from one whose
+    /// existence cannot be checked, here a symlink to itself, where
+    /// `file_exists` answers `false` for both. A dangling symlink is missing,
+    /// as `open_input` reports it not found.
+    #[cfg(unix)]
+    #[test]
+    fn try_file_exists_reports_a_file_it_cannot_check() {
+        let (temp_dir, storage) = create_test_storage();
+        let mut output = storage.create_output("here.bin").unwrap();
+        output.write_all(b"data").unwrap();
+        output.close().unwrap();
+        std::os::unix::fs::symlink("loop.bin", temp_dir.path().join("loop.bin")).unwrap();
+        std::os::unix::fs::symlink("nowhere.bin", temp_dir.path().join("dangling.bin")).unwrap();
+
+        assert!(storage.try_file_exists("here.bin").unwrap());
+        assert!(!storage.try_file_exists("missing.bin").unwrap());
+        assert!(!storage.try_file_exists("dangling.bin").unwrap());
+        let err = storage.try_file_exists("loop.bin").unwrap_err().to_string();
+        assert!(err.contains("loop.bin"), "{err}");
+        assert!(!storage.file_exists("loop.bin"));
+        assert!(!storage.file_exists("dangling.bin"));
+    }
+
+    /// Issue #1907: a temporary name that cannot be checked, here a symlink
+    /// to itself, is skipped as a taken one is, rather than failing the
+    /// creation: a file may be there, as one deleted on Windows while
+    /// another handle holds it open is.
+    #[cfg(unix)]
+    #[test]
+    fn create_temp_output_skips_a_name_it_cannot_check() {
+        let (temp_dir, storage) = create_test_storage();
+        std::os::unix::fs::symlink("test_0.tmp", temp_dir.path().join("test_0.tmp")).unwrap();
+
+        let (name, _output) = storage.create_temp_output("test").unwrap();
+
+        assert_eq!(name, "test_1.tmp");
+    }
+
+    /// Issue #1907: a path that cannot name a file is missing, as
+    /// `file_exists` answers, rather than an error: one under a component
+    /// that is a file, one with a name too long for the file system, and one
+    /// with a NUL byte. A query on a field whose name makes such a path
+    /// asks for one.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_cannot_name_a_file_is_missing() {
+        let (_temp_dir, storage) = create_test_storage();
+        let mut output = storage.create_output("here.bin").unwrap();
+        output.write_all(b"data").unwrap();
+        output.close().unwrap();
+
+        for name in ["here.bin/inside.bin", &"x".repeat(300), "a\0b"] {
+            assert!(!storage.try_file_exists(name).unwrap(), "{name:?}");
+            assert!(!storage.file_exists(name), "{name:?}");
+        }
+    }
+
+    /// Issue #1907: a file in a directory without search permission can be
+    /// neither checked nor deleted, so `try_file_exists` and `delete_file`
+    /// return the error and the file stays; `delete_file` used to return
+    /// `Ok` and leave it. A missing file is still deleted with `Ok`.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_checked_is_not_taken_as_missing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (temp_dir, storage) = create_test_storage();
+        let mut output = storage.create_output("sub/a.bin").unwrap();
+        output.write_all(b"data").unwrap();
+        output.close().unwrap();
+        let sub = temp_dir.path().join("sub");
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // Root passes the permission check, so the case cannot be made.
+        let makes_the_case = sub.join("a.bin").try_exists().is_err();
+        let exists = storage.try_file_exists("sub/a.bin");
+        let deleted = storage.delete_file("sub/a.bin");
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        if makes_the_case {
+            assert!(exists.is_err(), "{exists:?}");
+            assert!(deleted.is_err(), "{deleted:?}");
+            assert!(sub.join("a.bin").exists(), "the file stays");
+        }
+        assert!(storage.delete_file("missing.bin").is_ok());
+    }
+
+    /// Issue #1907: a closed storage cannot tell, so `try_file_exists`
+    /// returns the error `open_input` returns, where `file_exists` answers
+    /// `false`.
+    #[test]
+    fn try_file_exists_on_a_closed_storage_is_an_error() {
+        let (_temp_dir, mut storage) = create_test_storage();
+        let mut output = storage.create_output("here.bin").unwrap();
+        output.write_all(b"data").unwrap();
+        output.close().unwrap();
+        storage.close().unwrap();
+
+        assert!(!storage.file_exists("here.bin"));
+        let err = storage.try_file_exists("here.bin").unwrap_err().to_string();
+        let open = storage.open_input("here.bin").err().unwrap().to_string();
+        assert_eq!(err, open);
     }
 
     #[test]

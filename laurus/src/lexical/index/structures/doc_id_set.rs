@@ -124,11 +124,11 @@ pub(crate) fn load_doc_ids_from_segment_storage(
     segment_id: &str,
 ) -> Result<Option<RoaringTreemap>> {
     let ids = format!("{segment_id}.{DOC_ID_SET_SUFFIX}");
-    if storage.file_exists(&ids) {
+    if storage.try_file_exists(&ids)? {
         return decode(storage.open_input(&ids)?, segment_id).map(Some);
     }
     let norms = format!("{segment_id}.norms");
-    if storage.file_exists(&norms) {
+    if storage.try_file_exists(&norms)? {
         return super::norms::read_doc_ids_from(storage.open_input(&norms)?).map(Some);
     }
     Ok(None)

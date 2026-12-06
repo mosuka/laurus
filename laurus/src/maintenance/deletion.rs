@@ -844,7 +844,10 @@ impl DeletionManager {
     /// Returns an error if the `.delmap` cannot be read or is corrupted.
     fn load_bitmap(&self, segment_id: &str) -> Result<Option<DeletionBitmap>> {
         let file = format!("{segment_id}.delmap");
-        if !self.storage.file_exists(&file) {
+        // A bitmap that cannot be checked is an error, rather than none: a
+        // fresh one would be written over it at the next flush, losing the
+        // segment's deletions (Issue #1907).
+        if !self.storage.try_file_exists(&file)? {
             return Ok(None);
         }
         let mut reader = StructReader::new(self.storage.open_input(&file)?)?;
@@ -1398,5 +1401,32 @@ mod tests {
         retried.initialize_segment("seg001", 0, 999).unwrap();
         assert!(retried.is_deleted("seg001", 5));
         assert!(retried.is_deleted("seg001", 6));
+    }
+
+    /// Issue #1907: a `.delmap` that cannot be checked, here a symlink to
+    /// itself, fails `initialize_segment`, rather than starting an empty
+    /// bitmap that the next flush would write over the file, losing the
+    /// segment's deletions.
+    #[cfg(unix)]
+    #[test]
+    fn a_delmap_that_cannot_be_checked_fails_initialize_segment() {
+        use crate::storage::file::{FileStorage, FileStorageConfig};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage: Arc<dyn Storage> =
+            Arc::new(FileStorage::new(dir.path(), FileStorageConfig::new(dir.path())).unwrap());
+        let delmap = dir.path().join("seg001.delmap");
+        std::os::unix::fs::symlink("seg001.delmap", &delmap).unwrap();
+        let manager = DeletionManager::new(DeletionConfig::default(), storage).unwrap();
+
+        assert!(manager.initialize_segment("seg001", 0, 999).is_err());
+        assert!(manager.bitmap("seg001").is_none());
+        assert!(manager.flush().unwrap().is_empty());
+        assert!(
+            std::fs::symlink_metadata(&delmap)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
     }
 }

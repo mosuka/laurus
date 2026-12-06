@@ -594,7 +594,7 @@ impl HnswIndexWriter {
     ) -> Result<Self> {
         let path = path.into();
         let file_name = format!("{}.hnsw", path);
-        if storage.file_exists(&file_name) {
+        if storage.try_file_exists(&file_name)? {
             return Self::load(index_config, writer_config, storage, &path);
         }
 
@@ -942,7 +942,7 @@ impl HnswIndexWriter {
         // re-emitted sidecar does not slowly bleed precision through
         // repeated dequant -> requantize round-trips.
         let sidecar_name = format!("{}.f32", file_name);
-        if storage.file_exists(&sidecar_name) {
+        if storage.try_file_exists(&sidecar_name)? {
             let mut sidecar_in = storage.open_input(&sidecar_name)?;
             let sidecar_size = sidecar_in.size()?;
             let (header, payload) = read_sidecar(&mut sidecar_in, sidecar_size)?;

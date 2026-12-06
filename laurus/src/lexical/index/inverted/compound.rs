@@ -376,14 +376,15 @@ fn read_part_table(input: &mut Box<dyn StorageInput>, container: &str) -> Result
 /// # Errors
 ///
 /// Returns an error when the container exists but is invalid, or the
-/// part cannot be opened.
+/// part cannot be opened, and when the storage cannot tell whether the
+/// container or the part exists (Issue #1907).
 pub(crate) fn open_part(
     storage: &dyn Storage,
     segment_id: &str,
     suffix: &str,
 ) -> Result<Option<Box<dyn StorageInput>>> {
     let container = container_name(segment_id);
-    if storage.file_exists(&container) {
+    if storage.try_file_exists(&container)? {
         let mut input = storage.open_input(&container)?;
         let parts = read_part_table(&mut input, &container)?;
         let Some(entry) = parts.into_iter().find(|p| p.suffix == suffix) else {
@@ -400,7 +401,7 @@ pub(crate) fn open_part(
         })));
     }
     let loose = format!("{segment_id}.{suffix}");
-    if storage.file_exists(&loose) {
+    if storage.try_file_exists(&loose)? {
         return Ok(Some(storage.open_input(&loose)?));
     }
     Ok(None)
@@ -429,10 +430,13 @@ impl CompoundSegmentStorage {
     ///
     /// Returns an error when the container exists but its trailer or table
     /// is invalid — a referenced-but-torn container must surface, not
-    /// degrade to "no parts".
+    /// degrade to "no parts" — and when the storage cannot tell whether the
+    /// container exists (Issue #1907).
     pub(crate) fn try_open(inner: Arc<dyn Storage>, segment_id: &str) -> Result<Option<Arc<Self>>> {
         let container = container_name(segment_id);
-        if !inner.file_exists(&container) {
+        // A container that cannot be checked is an error, rather than a
+        // segment read as loose with every part missing (Issue #1907).
+        if !inner.try_file_exists(&container)? {
             return Ok(None);
         }
         let mut input = inner.open_input(&container)?;
@@ -527,6 +531,16 @@ impl Storage for CompoundSegmentStorage {
 
     fn file_exists(&self, name: &str) -> bool {
         self.entry_for(name).is_some() || self.inner.file_exists(name)
+    }
+
+    /// A part of the container is there from its table, with no file
+    /// system call; any other name is the inner storage's answer, error
+    /// included (Issue #1907).
+    fn try_file_exists(&self, name: &str) -> Result<bool> {
+        if self.entry_for(name).is_some() {
+            return Ok(true);
+        }
+        self.inner.try_file_exists(name)
     }
 
     fn delete_file(&self, name: &str) -> Result<()> {
@@ -1123,5 +1137,40 @@ mod tests {
             }
             other => panic!("expected an Index error, got {other:?}"),
         }
+    }
+
+    /// Issue #1907: a container that cannot be checked, here a symlink to
+    /// itself, fails `try_open`, rather than reading the segment as loose
+    /// with every part missing. Once open, the facade answers a part from
+    /// its table, with no file of that name, and passes on the inner
+    /// storage's answer for any other name, error included.
+    #[cfg(unix)]
+    #[test]
+    fn a_container_or_a_file_that_cannot_be_checked_is_an_error() {
+        use crate::storage::file::{FileStorage, FileStorageConfig};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage: Arc<dyn Storage> =
+            Arc::new(FileStorage::new(dir.path(), FileStorageConfig::new(dir.path())).unwrap());
+        let mut writer = CompoundSegmentWriter::create(storage.as_ref(), "segment_000009").unwrap();
+        let mut p = writer.begin_part("a").unwrap();
+        p.write_all(b"AAAA").unwrap();
+        writer.end_part().unwrap();
+        writer.finish().unwrap();
+        let link = |name: &str| std::os::unix::fs::symlink(name, dir.path().join(name)).unwrap();
+        link("segment_000009.delmap");
+        link(&container_name("segment_000010"));
+
+        assert!(
+            CompoundSegmentStorage::try_open(Arc::clone(&storage), "segment_000010").is_err(),
+            "an unreadable container must not read as a loose segment"
+        );
+        let facade = CompoundSegmentStorage::try_open(storage, "segment_000009")
+            .unwrap()
+            .expect("container must be detected");
+        assert!(!dir.path().join("segment_000009.a").exists());
+        assert!(facade.try_file_exists("segment_000009.a").unwrap());
+        assert!(!facade.try_file_exists("segment_000009.b").unwrap());
+        assert!(facade.try_file_exists("segment_000009.delmap").is_err());
     }
 }

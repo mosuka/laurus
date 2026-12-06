@@ -1092,7 +1092,9 @@ impl MergeEngine {
             return Ok(RoaringTreemap::new());
         }
         let bitmap_file = format!("{}.delmap", segment_info.segment_id);
-        if !self.storage.file_exists(&bitmap_file) {
+        // A bitmap that cannot be checked is an error, rather than no
+        // deletions, which the merge would publish again (Issue #1907).
+        if !self.storage.try_file_exists(&bitmap_file)? {
             return Ok(RoaringTreemap::new());
         }
         let mut reader = StructReader::new(self.storage.open_input(&bitmap_file)?)?;

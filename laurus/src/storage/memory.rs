@@ -260,6 +260,14 @@ impl Storage for MemoryStorage {
         files.contains_key(name)
     }
 
+    /// Whether `name` is held, or [`StorageError::StorageClosed`] once the
+    /// storage is closed, where [`Self::file_exists`] answers `false`
+    /// (Issue #1907).
+    fn try_file_exists(&self, name: &str) -> Result<bool> {
+        self.check_closed()?;
+        Ok(self.files.read().contains_key(name))
+    }
+
     fn delete_file(&self, name: &str) -> Result<()> {
         self.check_closed()?;
 
@@ -332,7 +340,9 @@ impl Storage for MemoryStorage {
 
         loop {
             temp_name = format!("{prefix}_{counter}.tmp");
-            if !self.file_exists(&temp_name) {
+            // A name that cannot be checked is skipped, as a taken one is
+            // (Issue #1907).
+            if matches!(self.try_file_exists(&temp_name), Ok(false)) {
                 break;
             }
             counter += 1;
@@ -1038,6 +1048,24 @@ mod tests {
         // Operations should fail after close
         let result = storage.create_output("test.txt");
         assert!(result.is_err());
+    }
+
+    /// Issue #1907: a closed storage cannot tell, so `try_file_exists`
+    /// returns an error where `file_exists` answers `false`; before that, it
+    /// answers as `file_exists` does.
+    #[test]
+    fn try_file_exists_on_a_closed_storage_is_an_error() {
+        let mut storage = MemoryStorage::default();
+        let mut output = storage.create_output("here.bin").unwrap();
+        output.write_all(b"data").unwrap();
+        output.close().unwrap();
+        assert!(storage.try_file_exists("here.bin").unwrap());
+        assert!(!storage.try_file_exists("missing.bin").unwrap());
+
+        storage.close().unwrap();
+
+        assert!(!storage.file_exists("here.bin"));
+        assert!(storage.try_file_exists("here.bin").is_err());
     }
 
     #[test]

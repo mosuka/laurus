@@ -624,11 +624,11 @@ impl SegmentCore {
 
         let dict = format!("{segment_id}.dict");
         let mut footed = strict
-            || (self.storage.file_exists(&dict)
+            || (self.storage.try_file_exists(&dict)?
                 && ends_in_footer(self.storage.open_input(&dict)?)?);
         let mut legacy_part = None;
         for part in parts {
-            if !self.storage.file_exists(&part) {
+            if !self.storage.try_file_exists(&part)? {
                 continue;
             }
             match verify_file_checksum(self.storage.open_input(&part)?)? {
@@ -676,7 +676,7 @@ impl SegmentCore {
     /// Nothing is stored then, so the next call tries again.
     fn load_term_dictionary(&self) -> Result<()> {
         let dict_file = format!("{}.dict", self.key.segment_id);
-        if !self.storage.file_exists(&dict_file) {
+        if !self.storage.try_file_exists(&dict_file)? {
             return Ok(());
         }
         let input = self.storage.open_input(&dict_file)?;
@@ -789,7 +789,7 @@ impl SegmentCore {
         // ids, e.g. merged segments). See
         // `crate::lexical::index::structures::stored_fields` for the format.
         let docs_file = format!("{}.docs", self.key.segment_id);
-        if self.storage.file_exists(&docs_file) {
+        if self.storage.try_file_exists(&docs_file)? {
             let mut reader = StructReader::new(self.storage.open_input(&docs_file)?)?;
             let documents =
                 crate::lexical::index::structures::stored_fields::StoredFieldsReader::load(
@@ -804,7 +804,7 @@ impl SegmentCore {
         // it). Doc ids are assigned positionally — valid only for the
         // contiguous ids those legacy segments used.
         let json_file = format!("{}.json", self.key.segment_id);
-        if self.storage.file_exists(&json_file) {
+        if self.storage.try_file_exists(&json_file)? {
             let mut input = self.storage.open_input(&json_file)?;
             let mut json_data = String::new();
             std::io::Read::read_to_string(&mut input, &mut json_data)?;
@@ -912,10 +912,13 @@ impl SegmentCore {
         if let Some(reader) = NormsReader::load(self.storage.as_ref(), segment_id)? {
             return Ok(self.store_norms(reader));
         }
-        if ["lens", "fstats"]
-            .iter()
-            .any(|suffix| self.storage.file_exists(&format!("{segment_id}.{suffix}")))
-        {
+        let mut legacy = false;
+        for suffix in ["lens", "fstats"] {
+            legacy |= self
+                .storage
+                .try_file_exists(&format!("{segment_id}.{suffix}"))?;
+        }
+        if legacy {
             return Err(LaurusError::index(format!(
                 "Segment {segment_id} stores its field lengths in .lens/.fstats, the format \
                  before .norms (v0.13.2 or earlier). Pre-release format changes do not support \
@@ -959,7 +962,7 @@ impl SegmentCore {
     /// See [`SegmentReader::stored_doc_count`].
     fn stored_doc_count(&self) -> Result<Option<u64>> {
         let docs_file = format!("{}.docs", self.key.segment_id);
-        if !self.storage.file_exists(&docs_file) {
+        if !self.storage.try_file_exists(&docs_file)? {
             return Ok(None);
         }
         let input = self.storage.open_input(&docs_file)?;
@@ -980,7 +983,7 @@ impl SegmentCore {
 
         // Try to open file
         let bkd_file = format!("{}.{}.bkd", self.key.segment_id, field);
-        if self.storage.file_exists(&bkd_file) {
+        if self.storage.try_file_exists(&bkd_file)? {
             let reader = BKDReader::open(self.storage.clone(), &bkd_file)?;
             let tree: Arc<dyn BKDTree> = Arc::new(reader);
 
@@ -1270,7 +1273,9 @@ impl SegmentReader {
             return Ok(None);
         }
         let bitmap_file = format!("{}.delmap", info.segment_id);
-        if !storage.file_exists(&bitmap_file) {
+        // A bitmap that cannot be checked is an error, rather than no
+        // deletions, which would bring deleted documents back (Issue #1907).
+        if !storage.try_file_exists(&bitmap_file)? {
             return Ok(None);
         }
         let mut reader = StructReader::new(storage.open_input(&bitmap_file)?)?;
@@ -1788,7 +1793,7 @@ impl SegmentReader {
         // Load postings from storage
         let postings_file = format!("{}.post", self.info.segment_id);
 
-        if !self.core.storage.file_exists(&postings_file) {
+        if !self.core.storage.try_file_exists(&postings_file)? {
             // No postings part: answer from the stored documents. Warn once
             // per reader instance, not per term. The index keeps a segment's
             // reader across commits until the segment's deletions change
@@ -1992,7 +1997,7 @@ impl SegmentReader {
         const LONG: usize = 1 << 10;
 
         let postings_file = format!("{}.post", self.info.segment_id);
-        if !self.core.storage.file_exists(&postings_file) {
+        if !self.core.storage.try_file_exists(&postings_file)? {
             // No postings part: `postings` answers from the stored documents
             // (Issue #1196).
             let mut docs = RoaringTreemap::new();

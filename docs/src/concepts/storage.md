@@ -12,6 +12,7 @@ pub trait Storage: Send + Sync + Debug {
     fn open_input(&self, name: &str) -> Result<Box<dyn StorageInput>>;
     fn create_output(&self, name: &str) -> Result<Box<dyn StorageOutput>>;
     fn file_exists(&self, name: &str) -> bool;
+    fn try_file_exists(&self, name: &str) -> Result<bool>;
     fn delete_file(&self, name: &str) -> Result<()>;
     fn list_files(&self) -> Result<Vec<String>>;
     fn file_size(&self, name: &str) -> Result<u64>;
@@ -20,6 +21,8 @@ pub trait Storage: Send + Sync + Debug {
 ```
 
 This interface is file-oriented: all data (index segments, metadata, WAL entries, documents) is stored as named files accessed through streaming `StorageInput` / `StorageOutput` handles.
+
+`file_exists` can answer `false` also when the backend cannot tell, such as for a file whose metadata cannot be read. Where the index asks whether a file exists before acting on its absence, for example before reading a segment part as empty or creating an index, it asks `try_file_exists`, which returns that as an error. Such a file that is there but cannot be checked then fails the open or the read, rather than being taken as missing ([#1907](https://github.com/mosuka/laurus/issues/1907)). A listing of the storage still leaves out a file it cannot read ([#1914](https://github.com/mosuka/laurus/issues/1914)).
 
 ## Storage Backends
 

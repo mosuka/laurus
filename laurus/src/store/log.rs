@@ -682,7 +682,9 @@ impl DocumentLog {
         }
 
         // Inspect the existing file (if any) before opening the append handle.
-        let existing_size = if self.wal_storage.file_exists(&self.wal_path) {
+        // One that cannot be checked is an error, rather than a WAL to start
+        // with a fresh header (Issue #1907).
+        let existing_size = if self.wal_storage.try_file_exists(&self.wal_path)? {
             self.wal_storage.open_input(&self.wal_path)?.size()?
         } else {
             0
@@ -1201,7 +1203,9 @@ impl DocumentLog {
     /// Returns an error if the WAL has a version this build does not know
     /// (Issue #1507), or reading it fails.
     fn read_wal(&self) -> Result<(Vec<LogRecord>, Option<u64>)> {
-        if !self.wal_storage.file_exists(&self.wal_path) {
+        // A WAL that cannot be checked is an error, rather than an empty
+        // one whose records are never replayed (Issue #1907).
+        if !self.wal_storage.try_file_exists(&self.wal_path)? {
             // Even with an empty WAL, sync next_doc_id with doc_store.
             let store_next = self.doc_store.read().next_doc_id();
             self.set_next_doc_id(store_next);
@@ -1568,7 +1572,9 @@ impl DocumentLog {
     /// costs only disk space, and the next open sweeps it (see
     /// [`Self::sweep_temp_files`]).
     fn delete_temp_file(&self, name: &str) {
-        if !self.wal_storage.file_exists(name) {
+        // A file that cannot be checked is deleted too, and a failure logged
+        // (Issue #1907).
+        if matches!(self.wal_storage.try_file_exists(name), Ok(false)) {
             return;
         }
         if let Err(error) = self.wal_storage.delete_file(name) {

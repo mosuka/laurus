@@ -134,18 +134,22 @@ fn unrecorded_mismatch(
 ) -> Option<String> {
     for segment in manager.list_segments() {
         let kind = manager.kind_of(&segment);
-        let exists = |kind: &str| storage.file_exists(&format!("{}.{kind}", segment.segment_id));
+        let file = |kind: &str| storage.try_file_exists(&format!("{}.{kind}", segment.segment_id));
         // The manager infers a kind that its index reads, so the file of
-        // one that it does not read shows only here.
+        // one that it does not read shows only here. A file of the
+        // manager's kind that cannot be checked counts as there, so that it
+        // fails where it is read, with the real error; one of another kind
+        // counts only when it is there, as only evidence fails the open
+        // (Issue #1907).
         let multi_vector = kind_of_layout(&crate::vector::index::multivector::LAYOUT);
-        let written_as = if exists(kind) {
+        let written_as = if !matches!(file(kind), Ok(false)) {
             Some(kind)
         } else {
             SegmentKind::ALL
                 .into_iter()
                 .map(SegmentKind::name)
                 .chain([multi_vector])
-                .find(|other| exists(other))
+                .find(|other| matches!(file(other), Ok(true)))
         };
         let Some(written_as) = written_as else {
             continue;
