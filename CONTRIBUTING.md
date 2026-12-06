@@ -182,7 +182,7 @@ The types a schema is read into (`Schema`, the field options, the analyzer and e
 - Every such type sets `#[serde(deny_unknown_fields)]`. A unit variant of an internally tagged enum ignores extra keys even then, so it also sets `#[serde(deserialize_with = "super::no_parameters::deserialize")]`.
 - A new variant goes into the fixture of `laurus/tests/schema_unknown_keys_test.rs`; `fixture_holds_every_variant` fails until it does.
 - Removing or renaming a key keeps the old one readable (`#[serde(alias = "...")]` or a migration): a persisted `schema.toml` with it would otherwise no longer open.
-- A new optional key is left out of the serialized schema while it has its default value (`skip_serializing_if`), so that an older laurus can still open an index that does not use the new setting.
+- Until the first stable release, an older laurus need not open a `schema.toml` that a newer one wrote, so a new key may be written at its default value (Issue #1927). The other way stays: a newer laurus opens what an older one wrote.
 
 ### Server Config Types
 
