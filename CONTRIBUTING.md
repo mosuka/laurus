@@ -175,18 +175,23 @@ python3 scripts/check-rustdoc.py --package laurus # Check some crates only
 - `crossbeam` for concurrent data structures
 - `Arc` for shared ownership across async boundaries
 
+### Compatibility
+
+Until the first stable release (1.0), laurus keeps no compatibility between its versions, in either direction: a newer laurus need not read an index, a `schema.toml` or a config file that an older one wrote, nor an older laurus one that a newer one wrote. A change may require rebuilding the index, and the reader of an old format may be removed.
+
+What a build does not read must fail with an error that says so and what to rebuild, as a lexical segment with `.lens`/`.fstats` field lengths does since #1453, rather than being read as something else or as empty. Each format change is recorded for the release notes in #1040.
+
 ### Schema Types
 
 The types a schema is read into (`Schema`, the field options, the analyzer and embedder definitions and their components, `QuantizationMethod`) are the one place that decides which keys a schema may have. Every entry point (`schema.toml`, the server, the CLI, MCP and the bindings) reads through them, and a persisted `schema.toml` is read by the same rules, so an unknown key is an error everywhere (Issue #1700).
 
 - Every such type sets `#[serde(deny_unknown_fields)]`. A unit variant of an internally tagged enum ignores extra keys even then, so it also sets `#[serde(deserialize_with = "super::no_parameters::deserialize")]`.
 - A new variant goes into the fixture of `laurus/tests/schema_unknown_keys_test.rs`; `fixture_holds_every_variant` fails until it does.
-- Removing or renaming a key keeps the old one readable (`#[serde(alias = "...")]` or a migration): a persisted `schema.toml` with it would otherwise no longer open.
-- Until the first stable release, an older laurus need not open a `schema.toml` that a newer one wrote, so a new key may be written at its default value (Issue #1927). The other way stays: a newer laurus opens what an older one wrote.
+- Removing or renaming a key needs no alias or migration (see [Compatibility](#compatibility)): a persisted `schema.toml` that still has it fails to open with an error that names the key. A new key may be written at its default value (Issue #1927).
 
 ### Server Config Types
 
-The types the server's config file is read into (`laurus-server/src/config.rs`) set `#[serde(deny_unknown_fields)]` too, so a misspelled key stops the server from starting, with an error that names the file and the key, instead of leaving the setting at its default (Issue #1708). Removing or renaming a key keeps the old one readable (`#[serde(alias = "...")]`, or a field that is still read); otherwise a config file that has it no longer starts the server. A key that never took effect may instead be rejected with an error that says what to use, as `[index] data_dir` is, which `laurus serve` always overrode with `--index-dir` (Issue #1718).
+The types the server's config file is read into (`laurus-server/src/config.rs`) set `#[serde(deny_unknown_fields)]` too, so a misspelled key stops the server from starting, with an error that names the file and the key, instead of leaving the setting at its default (Issue #1708). Removing or renaming a key needs no alias (see [Compatibility](#compatibility)): a config file that still has it stops the server with an error that names the key. A removed key may instead be rejected with an error that says what to use, as `[index] data_dir` is, which `laurus serve` always overrode with `--index-dir` (Issue #1718).
 
 ## Module Organization
 
