@@ -217,7 +217,8 @@ async fn an_open_whose_sync_fails_deletes_nothing() {
 /// The open, with `sync` working, deletes every planted file, each after a
 /// sync that succeeded. The sync need not be the store's own: the engine
 /// opens the lexical store first, and the first sync of a storage makes
-/// every directory durable. That each store syncs before it deletes is held
+/// durable every directory it can list, the stores' own included. That each
+/// store syncs before it deletes is held
 /// by [`an_open_whose_sync_fails_deletes_nothing`].
 #[tokio::test(flavor = "multi_thread")]
 async fn an_open_deletes_unnamed_files_after_a_sync() {

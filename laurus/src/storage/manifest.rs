@@ -228,7 +228,8 @@ pub fn save_checksummed_until_published(
 /// names, and a crash may still bring that one back. The sync makes the
 /// manifest durable before they are deleted. The first sync of a
 /// [`FileStorage`](crate::storage::file::FileStorage) walks every directory
-/// under its root, so it also covers a rename that a previous process did
+/// under its root that it can list (Issue #1920), and the store has just
+/// listed its own, so it also covers a rename that a previous process did
 /// not sync.
 ///
 /// With nothing to delete, nothing is synced, so an open with nothing to

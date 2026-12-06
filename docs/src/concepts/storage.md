@@ -80,7 +80,16 @@ a file created, renamed or deleted there, or a directory created in it
 after `new` syncs every directory under the root, for what an earlier
 process left unsynced. This relies on every change under the root going
 through the one `FileStorage`, which an engine shares between its
-components.
+components. The first `sync()` does not go into a directory below the root
+that it cannot list for lack of permission, unless the storage changed
+something in it or under it since `new`
+([#1920](https://github.com/mosuka/laurus/issues/1920)). It syncs that
+directory if it can, which Windows may allow, and otherwise leaves it out,
+with a warning either way. Such a directory, for example the `lost+found`
+of a mount point used as the root, no longer stops every write. A
+directory of the index that cannot be listed still fails the open of the
+store that lists it, and one that the storage changed still fails the
+sync.
 
 ### FileStorage with Memory Mapping
 
