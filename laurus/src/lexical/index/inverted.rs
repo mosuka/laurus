@@ -47,6 +47,8 @@ pub(crate) mod point_columns;
 pub mod posting_cache;
 pub mod query_cache;
 pub mod reader;
+#[cfg(test)]
+mod search_read_error_tests;
 pub mod searcher;
 pub mod segment;
 pub(crate) mod segment_manifest;

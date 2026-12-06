@@ -237,7 +237,7 @@ fn facet_falls_back_when_a_segments_dv_file_is_missing() {
 
     let reader = index.reader().unwrap();
     assert!(
-        reader.has_doc_values("brand"),
+        reader.has_doc_values("brand").unwrap(),
         "segment 1 still has the brand column, so this stays true index-wide"
     );
 

@@ -1473,7 +1473,8 @@ impl SegmentReader {
     ///
     /// Returns an error if `.dv` exists but cannot be opened or read (Issue
     /// #1905). A merge decides by this whether the merged segment keeps the
-    /// field's column, so it must not take that as a segment without one.
+    /// field's column, and a search whether to read the field's DocValues,
+    /// so neither must take that as a segment without one (Issue #1906).
     pub(crate) fn doc_values_has_field(&self, field: &str) -> Result<bool> {
         // Load on demand so availability is answered correctly even as
         // the first operation on a fresh reader (#943); previously this
@@ -1485,14 +1486,6 @@ impl SegmentReader {
         Ok(doc_values
             .as_ref()
             .is_some_and(|reader| reader.has_field(field)))
-    }
-
-    /// Check if DocValues are available for a field: what
-    /// [`Self::doc_values_has_field`] answers, or `false` when the DocValues
-    /// cannot be read. A search then reads the field from the stored
-    /// documents; it is to return the error instead (Issue #1906).
-    pub(crate) fn has_doc_values(&self, field: &str) -> bool {
-        self.doc_values_has_field(field).unwrap_or(false)
     }
 
     /// This segment's field-length source, loaded on first use.
@@ -2660,12 +2653,34 @@ impl InvertedIndexReader {
     /// means "the term matches nothing". `TermQuery::is_empty` and the
     /// `count` fast path consult this before trusting the dictionary.
     /// Vacuously `true` for a reader with no segments.
+    ///
+    /// The answer is kept for the reader's life once every segment's
+    /// dictionary has loaded or one is known to be absent. A `.dict` that
+    /// fails to load answers `false` without being kept, as the reader's
+    /// collection of the segments' dictionaries keeps nothing then: the
+    /// search takes the path that reads `.dict` again and returns its error,
+    /// and a later call asks again, so the fast paths come back once it loads
+    /// (Issue #1906).
     pub fn term_info_is_authoritative(&self) -> bool {
-        *self.term_info_complete.get_or_init(|| {
-            self.segment_readers
-                .iter()
-                .all(|segment| segment.read().unwrap().has_term_dictionary())
-        })
+        if let Some(&complete) = self.term_info_complete.get() {
+            return complete;
+        }
+        let mut unread = false;
+        for segment in &self.segment_readers {
+            match segment.read().unwrap().loaded_term_dictionary() {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    let _ = self.term_info_complete.set(false);
+                    return false;
+                }
+                Err(_) => unread = true,
+            }
+        }
+        if unread {
+            return false;
+        }
+        let _ = self.term_info_complete.set(true);
+        true
     }
 
     /// Create a new advanced index reader (schema-less mode).
@@ -3214,9 +3229,14 @@ impl InvertedIndexReader {
     /// # Returns
     ///
     /// `Ok(Some(length))` if found, `Ok(None)` otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the reader is closed, or a segment that can hold
+    /// `doc_id` has a `.norms` that exists but cannot be read (Issue #1906).
     pub fn field_length(&self, doc_id: u64, field: &str) -> Result<Option<u32>> {
         self.check_closed()?;
-        Ok(segment_field_length(self.segment_ranges(), doc_id, field))
+        segment_field_length(self.segment_ranges(), doc_id, field)
     }
 
     /// Each segment with the `[min_doc_id, max_doc_id]` range its cached
@@ -3234,21 +3254,23 @@ impl InvertedIndexReader {
 /// `doc_id`'s length of `field`, from the first segment whose range holds
 /// `doc_id` and that has a live value for it. The range check skips a segment
 /// without taking its lock; a deleted copy (the old copy of a re-added id)
-/// yields no value, so the search moves on to the live one.
+/// yields no value, so the search moves on to the live one. A segment whose
+/// lengths cannot be read fails the lookup rather than being skipped (Issue
+/// #1906).
 fn segment_field_length<'a>(
     segments: impl Iterator<Item = (u64, u64, &'a Arc<RwLock<SegmentReader>>)>,
     doc_id: u64,
     field: &str,
-) -> Option<u32> {
+) -> Result<Option<u32>> {
     for (min_doc_id, max_doc_id, segment) in segments {
         if doc_id < min_doc_id || doc_id > max_doc_id {
             continue;
         }
-        if let Ok(Some(length)) = segment.read().unwrap().field_length(doc_id, field) {
-            return Some(length);
+        if let Some(length) = segment.read().unwrap().field_length(doc_id, field)? {
+            return Ok(Some(length));
         }
     }
-    None
+    Ok(None)
 }
 
 /// The per-document lengths of one field across a set of segments (#1287).
@@ -3296,31 +3318,35 @@ impl SegmentLengths {
 
 impl SegmentFieldLengths {
     /// Lengths of `field` across `segments`, each given with the doc id range
-    /// it can hold. A segment no lookup could find a length in is left out:
-    /// one whose length source fails to load, or one with no column for
-    /// `field`. Leaving out a segment that fails to load is safe only
-    /// because a scorer reads `field_stats` first, which reports that
-    /// failure (such as a pre-`.norms` segment's rebuild error).
+    /// it can hold. A segment with no column for `field` is left out, as no
+    /// lookup could find a length in it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a segment's error when its length source fails to load, such
+    /// as a `.norms` that exists but cannot be opened or a pre-`.norms`
+    /// segment's rebuild error, rather than leaving the segment out, which
+    /// would score its documents with the average length (Issue #1906).
     pub(crate) fn new<'a>(
         field: &str,
         segments: impl IntoIterator<Item = (u64, u64, &'a Arc<RwLock<SegmentReader>>)>,
-    ) -> Self {
-        let segments = segments
-            .into_iter()
-            .filter_map(|(min_doc_id, max_doc_id, segment)| {
-                let segment = segment.read().unwrap();
-                let norms = segment.norms().ok()?;
-                let column = norms.column(field)?;
-                Some(SegmentLengths {
-                    min_doc_id,
-                    max_doc_id,
-                    deletions: segment.deletions(),
-                    norms,
-                    column,
-                })
-            })
-            .collect();
-        SegmentFieldLengths { segments }
+    ) -> Result<Self> {
+        let mut lengths = Vec::new();
+        for (min_doc_id, max_doc_id, segment) in segments {
+            let segment = segment.read().unwrap();
+            let norms = segment.norms()?;
+            let Some(column) = norms.column(field) else {
+                continue;
+            };
+            lengths.push(SegmentLengths {
+                min_doc_id,
+                max_doc_id,
+                deletions: segment.deletions(),
+                norms,
+                column,
+            });
+        }
+        Ok(SegmentFieldLengths { segments: lengths })
     }
 }
 
@@ -3775,11 +3801,18 @@ impl crate::lexical::reader::LexicalIndexReader for InvertedIndexReader {
     /// old/new segments, or a field with `doc_values: false`), so
     /// `has_doc_values() == true` index-wide does not guarantee this
     /// specific document's segment has it.
+    ///
+    /// Only the segments whose ids cover the document are asked, as only
+    /// they can hold it, and a segment whose DocValues cannot be read fails
+    /// the call rather than being skipped (Issue #1906), as `document` does
+    /// (Issue #1905): it fails only the calls for the ids it covers.
     fn get_doc_value(&self, field: &str, doc_id: u64) -> Result<Option<FieldValue>> {
-        // Search across all segments
         for segment_lock in &self.segment_readers {
             let segment = segment_lock.read().unwrap();
-            if let Ok(Some(value)) = segment.get_doc_value(field, doc_id) {
+            if !segment.covers(doc_id) {
+                continue;
+            }
+            if let Some(value) = segment.get_doc_value(field, doc_id)? {
                 return Ok(Some(value));
             }
         }
@@ -3792,20 +3825,34 @@ impl crate::lexical::reader::LexicalIndexReader for InvertedIndexReader {
     /// can disagree (Issue #1047), so a caller must still fall back to
     /// the stored document on an `Ok(None)` miss from `get_doc_value`
     /// rather than treating this method's `true` as a per-doc guarantee.
-    fn has_doc_values(&self, field: &str) -> bool {
-        // Check if any segment has DocValues for this field
-        self.segment_readers.iter().any(|seg_lock| {
-            let seg = seg_lock.read().unwrap();
-            seg.has_doc_values(field)
-        })
+    ///
+    /// `true` when a segment whose DocValues can be read has the column,
+    /// whatever the others answer. Otherwise the error of a segment whose
+    /// DocValues cannot be read, since it may have the column (Issue #1906),
+    /// so the answer does not depend on the order of the segments.
+    fn has_doc_values(&self, field: &str) -> Result<bool> {
+        let mut unread = None;
+        for segment_lock in &self.segment_readers {
+            match segment_lock.read().unwrap().doc_values_has_field(field) {
+                Ok(true) => return Ok(true),
+                Ok(false) => {}
+                Err(e) => {
+                    unread.get_or_insert(e);
+                }
+            }
+        }
+        unread.map_or(Ok(false), Err)
     }
 
-    fn field_lengths(&self, field: &str) -> Option<Arc<dyn crate::lexical::reader::FieldLengths>> {
-        self.check_closed().ok()?;
-        Some(Arc::new(SegmentFieldLengths::new(
+    fn field_lengths(
+        &self,
+        field: &str,
+    ) -> Result<Option<Arc<dyn crate::lexical::reader::FieldLengths>>> {
+        self.check_closed()?;
+        Ok(Some(Arc::new(SegmentFieldLengths::new(
             field,
             self.segment_ranges(),
-        )))
+        )?)))
     }
 
     fn get_bkd_tree(&self, field: &str) -> Result<Option<Arc<dyn BKDTree>>> {
@@ -5791,11 +5838,11 @@ mod tests {
         let segment = inverted.segment_readers()[0].read().unwrap();
 
         assert!(
-            segment.has_doc_values("title"),
+            segment.doc_values_has_field("title").unwrap(),
             "a field without doc_values: false must get a column"
         );
         assert!(
-            !segment.has_doc_values("internal_note"),
+            !segment.doc_values_has_field("internal_note").unwrap(),
             "doc_values: false must keep the field out of the segment's \
              DocValues directory entirely"
         );
@@ -7922,7 +7969,9 @@ mod tests {
         assert!(reader.norms_field_names().unwrap().is_empty());
         let segment = Arc::new(RwLock::new(reader));
         assert_eq!(
-            SegmentFieldLengths::new("body", [(0, 0, &segment)]).get(0),
+            SegmentFieldLengths::new("body", [(0, 0, &segment)])
+                .unwrap()
+                .get(0),
             None
         );
     }
@@ -8106,7 +8155,7 @@ mod tests {
 
         let ids: Vec<u64> = (0..32).collect();
         for field in ["body", "title", "missing"] {
-            let lengths = inverted.field_lengths(field).unwrap();
+            let lengths = inverted.field_lengths(field).unwrap().unwrap();
             for id in 0..32u64 {
                 assert_eq!(
                     lengths.get(id),
@@ -8117,7 +8166,7 @@ mod tests {
             assert_fill_lengths_follow_get(lengths.as_ref(), &ids, field);
             // One segment on its own, as `PerSegmentReaderView` builds it.
             for segment in segments {
-                let lengths = SegmentFieldLengths::new(field, [(0, u64::MAX, segment)]);
+                let lengths = SegmentFieldLengths::new(field, [(0, u64::MAX, segment)]).unwrap();
                 assert_fill_lengths_follow_get(&lengths, &ids, field);
                 let segment = segment.read().unwrap();
                 for id in 0..32u64 {
@@ -8130,10 +8179,10 @@ mod tests {
             }
         }
 
-        let body = inverted.field_lengths("body").unwrap();
+        let body = inverted.field_lengths("body").unwrap().unwrap();
         assert_eq!(body.get(5), Some(33), "the live copy of a re-added id");
         assert_eq!(body.get(6), Some(7));
-        let title = inverted.field_lengths("title").unwrap();
+        let title = inverted.field_lengths("title").unwrap().unwrap();
         assert_eq!(title.get(3), Some(5));
         assert_eq!(title.get(4), None);
     }
@@ -8188,7 +8237,7 @@ mod tests {
             .collect();
         assert_eq!(bitsets, vec![(200, true), (5, false)]);
 
-        let lengths = inverted.field_lengths("body").unwrap();
+        let lengths = inverted.field_lengths("body").unwrap().unwrap();
         for id in 0..=210u64 {
             let held = id == 5 || (200..210).contains(&id);
             let deleted = id == 100 || id == 203;

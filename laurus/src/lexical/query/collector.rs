@@ -352,12 +352,14 @@ pub struct TopFieldCollector<'a> {
     /// Reference to the index reader for accessing field values.
     reader: &'a dyn crate::lexical::reader::LexicalIndexReader,
     /// Whether ANY segment has a DocValues column for `field_name`,
-    /// resolved once at construction (Issue #1053). `field_name` is fixed
-    /// for the whole collector's lifetime, so caching this here -- rather
-    /// than re-probing per document -- avoids paying a lock-guarded
-    /// `has_doc_values` check on every hit for no benefit; mirrors the
-    /// same per-field caching `FacetCollector::collect_doc` does for the
-    /// same reason (#597).
+    /// resolved once, by the first document that needs its value (Issue
+    /// #1053). `field_name` is fixed for the whole collector's lifetime, so
+    /// caching this here -- rather than re-probing per document -- avoids
+    /// paying a lock-guarded `has_doc_values` check on every hit for no
+    /// benefit; mirrors the same per-field caching
+    /// `FacetCollector::collect_doc` does for the same reason (#597). It is
+    /// resolved in `collect`, not at construction, so that the error of a
+    /// DocValues read reaches the search (Issue #1906). `None` until then.
     ///
     /// This is index-wide, not per-document: `InvertedIndexReader::
     /// has_doc_values` is `any(...)` across segments (Issue #1047), so
@@ -365,7 +367,7 @@ pub struct TopFieldCollector<'a> {
     /// every doc -- a segment lacking the column entirely (mixed old/new
     /// segments, or a field with `doc_values: false`) still needs the
     /// stored-document fallback per miss. See [`Self::get_field_value`].
-    has_dv: bool,
+    has_dv: Option<bool>,
 }
 
 impl<'a> TopFieldCollector<'a> {
@@ -387,14 +389,13 @@ impl<'a> TopFieldCollector<'a> {
         ascending: bool,
         reader: &'a dyn crate::lexical::reader::LexicalIndexReader,
     ) -> Self {
-        let has_dv = reader.has_doc_values(&field_name);
         TopFieldCollector {
             min_score,
             field_name,
             top_k: FieldTopK::new(max_docs, ascending),
             total_hits: 0,
             reader,
-            has_dv,
+            has_dv: None,
         }
     }
 
@@ -411,19 +412,33 @@ impl<'a> TopFieldCollector<'a> {
     /// fallback for the same absent-column case. Uses `document_fields`
     /// rather than `document` to avoid cloning every field of a
     /// wide-schema document just to read one.
-    fn get_field_value(&self, doc_id: u64) -> crate::lexical::core::field::FieldValue {
+    ///
+    /// # Errors
+    ///
+    /// Returns the reader's error when the DocValues or the stored document
+    /// cannot be read (Issue #1906), rather than ranking the document as
+    /// one without a value.
+    fn get_field_value(&mut self, doc_id: u64) -> Result<crate::lexical::core::field::FieldValue> {
         use crate::lexical::core::field::FieldValue;
 
-        if self.has_dv
-            && let Ok(Some(value)) = self.reader.get_doc_value(&self.field_name, doc_id)
-        {
-            return value;
+        let has_dv = match self.has_dv {
+            Some(has_dv) => has_dv,
+            None => {
+                let has_dv = self.reader.has_doc_values(&self.field_name)?;
+                self.has_dv = Some(has_dv);
+                has_dv
+            }
+        };
+        if has_dv && let Some(value) = self.reader.get_doc_value(&self.field_name, doc_id)? {
+            return Ok(value);
         }
 
-        match self.reader.document_fields(doc_id, &[&self.field_name]) {
-            Ok(Some(mut fields)) => fields.remove(&self.field_name).unwrap_or(FieldValue::Null),
-            _ => FieldValue::Null,
-        }
+        Ok(
+            match self.reader.document_fields(doc_id, &[&self.field_name])? {
+                Some(mut fields) => fields.remove(&self.field_name).unwrap_or(FieldValue::Null),
+                None => FieldValue::Null,
+            },
+        )
     }
 
     /// Consume the collector, yielding its top-K best-first together with
@@ -450,7 +465,7 @@ impl<'a> Collector for TopFieldCollector<'a> {
         }
 
         // Get field value during collection (Lucene-style)
-        let value = self.get_field_value(doc_id);
+        let value = self.get_field_value(doc_id)?;
         self.top_k.push(FieldHit {
             doc_id,
             score,
@@ -1418,11 +1433,11 @@ mod tests {
         ) -> Result<Option<crate::lexical::core::field::FieldValue>> {
             Ok(self.values.get(&doc_id).cloned())
         }
-        fn has_doc_values(&self, _field: &str) -> bool {
+        fn has_doc_values(&self, _field: &str) -> Result<bool> {
             // This mock exists to exercise the DocValues path -- see
             // `DocFallbackMockReader` below for the stored-document
             // fallback path (Issue #1053).
-            true
+            Ok(true)
         }
     }
 
@@ -1824,8 +1839,8 @@ mod tests {
         fn as_any(&self) -> &dyn std::any::Any {
             self
         }
-        fn has_doc_values(&self, _field: &str) -> bool {
-            true
+        fn has_doc_values(&self, _field: &str) -> Result<bool> {
+            Ok(true)
         }
         // `get_doc_value` deliberately left at the trait's default
         // (`Ok(None)`): every lookup misses, as if this doc's segment

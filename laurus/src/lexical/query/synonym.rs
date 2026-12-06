@@ -229,7 +229,7 @@ impl Query for SynonymQuery {
                     reader.doc_count(),
                     self.boost,
                 )
-                .with_field_lengths(reader.field_lengths(&self.field));
+                .with_field_lengths(reader.field_lengths(&self.field)?);
                 Ok(Box::new(scorer))
             }
             _ => {

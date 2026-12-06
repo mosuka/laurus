@@ -40,8 +40,8 @@ fn has_doc_values_is_correct_on_a_fresh_reader() {
     let reader = index.reader().unwrap();
 
     assert!(
-        reader.has_doc_values("popularity"),
+        reader.has_doc_values("popularity").unwrap(),
         "doc values exist on disk — a fresh reader must report them"
     );
-    assert!(!reader.has_doc_values("no_such_field"));
+    assert!(!reader.has_doc_values("no_such_field").unwrap());
 }

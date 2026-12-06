@@ -455,10 +455,12 @@ impl FacetCollector {
     ///
     /// # Errors
     ///
-    /// Returns the reader's error when a facet field has to be read from
-    /// the stored document and that read fails. Fields collected earlier in
-    /// the same call are already counted by then, so the collector holds
-    /// partial counts afterwards and should be discarded.
+    /// Returns the reader's error when a facet field's DocValues, or the
+    /// stored document it has to be read from, cannot be read (Issue #1906:
+    /// DocValues that cannot be read are not read as a field without them).
+    /// Fields collected earlier in the same call are already counted by
+    /// then, so the collector holds partial counts afterwards and should be
+    /// discarded.
     pub fn collect_doc(&mut self, doc_id: u64, reader: &dyn LexicalIndexReader) -> Result<()> {
         // One generation per document: `Slot::bump` refuses a second
         // increment of the same key in the same generation.
@@ -478,7 +480,7 @@ impl FacetCollector {
                 .facet_fields
                 .iter()
                 .map(|f| reader.has_doc_values(f))
-                .collect();
+                .collect::<Result<_>>()?;
         }
 
         // Fetched lazily and cached for the rest of this call (#409: at
@@ -514,9 +516,11 @@ impl FacetCollector {
                 // document would. A hit that yields no path (a geo value,
                 // an empty array, `Null`) is final: the stored document
                 // holds the same value, so there is nothing to fall back to.
-                let dv_hit = has_dv
-                    .then(|| reader.get_doc_value(field_name, doc_id).ok().flatten())
-                    .flatten();
+                let dv_hit = if has_dv {
+                    reader.get_doc_value(field_name, doc_id)?
+                } else {
+                    None
+                };
 
                 if let Some(value) = dv_hit {
                     push_facet_paths(&value, &mut paths);
@@ -1029,8 +1033,8 @@ mod tests {
         fn as_any(&self) -> &dyn Any {
             self
         }
-        fn has_doc_values(&self, field: &str) -> bool {
-            self.dv_fields.contains(field)
+        fn has_doc_values(&self, field: &str) -> Result<bool> {
+            Ok(self.dv_fields.contains(field))
         }
         fn get_doc_value(&self, field: &str, doc_id: u64) -> Result<Option<FieldValue>> {
             if !self.dv_fields.contains(field) || self.dv_miss_doc_ids.contains(&doc_id) {

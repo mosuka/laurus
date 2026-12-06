@@ -531,10 +531,15 @@ impl NumericRangeQuery {
     /// # Returns
     ///
     /// The number of documents with at least one value in this range.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reader's error when a stored document cannot be read
+    /// (Issue #1906), rather than counting it as a document out of range.
     pub fn count_matching_documents(&self, reader: &dyn LexicalIndexReader) -> Result<u64> {
         let mut count = 0u64;
         for doc_id in scan_doc_ids(reader)? {
-            if let Ok(Some(doc)) = reader.document(doc_id)
+            if let Some(doc) = reader.document(doc_id)?
                 && let Some(val) = doc.get(&self.field)
                 && self.value_matches_any(val)
             {
@@ -704,11 +709,13 @@ impl Query for NumericRangeQuery {
         // is recorded at most once per query. The predicate is shared with
         // `count_matching_documents` so the two can never disagree, and it
         // compares numbers with the BKD tree's per-point check, so a
-        // segment without a tree matches what a tree would (Issue #1600).
+        // segment without a tree matches what a tree would (Issue #1600). A
+        // stored document that cannot be read fails the query rather than
+        // not matching (Issue #1906).
         let mut matching_docs = Vec::new();
 
         for doc_id in scan_doc_ids(reader)? {
-            if let Ok(Some(doc)) = reader.document(doc_id)
+            if let Some(doc) = reader.document(doc_id)?
                 && let Some(val) = doc.get(&self.field)
                 && self.value_matches_any(val)
             {
@@ -1536,6 +1543,86 @@ mod tests {
         StoredValueReader {
             docs: (1u64..).zip(values).collect(),
         }
+    }
+
+    /// Reader that lists documents 1 and 2 and cannot read either, with no
+    /// BKD tree, so a range query takes the stored-document scan.
+    #[derive(Debug)]
+    struct UnreadableDocumentReader;
+
+    impl LexicalIndexReader for UnreadableDocumentReader {
+        fn doc_count(&self) -> u64 {
+            2
+        }
+        fn max_doc(&self) -> u64 {
+            3
+        }
+        fn is_deleted(&self, _doc_id: u64) -> bool {
+            false
+        }
+        fn document(
+            &self,
+            doc_id: u64,
+        ) -> crate::error::Result<Option<crate::lexical::core::document::Document>> {
+            Err(crate::error::LaurusError::storage(format!(
+                "document {doc_id} cannot be read"
+            )))
+        }
+        fn doc_ids(&self) -> crate::error::Result<Vec<u64>> {
+            Ok(vec![1, 2])
+        }
+        fn term_info(
+            &self,
+            _field: &str,
+            _term: &str,
+        ) -> crate::error::Result<Option<crate::lexical::reader::ReaderTermInfo>> {
+            Ok(None)
+        }
+        fn postings(
+            &self,
+            _field: &str,
+            _term: &str,
+        ) -> crate::error::Result<Option<Box<dyn crate::lexical::reader::PostingIterator>>>
+        {
+            Ok(None)
+        }
+        fn field_stats(
+            &self,
+            _field: &str,
+        ) -> crate::error::Result<Option<crate::lexical::reader::FieldStats>> {
+            Ok(None)
+        }
+        fn close(&mut self) -> crate::error::Result<()> {
+            Ok(())
+        }
+        fn is_closed(&self) -> bool {
+            false
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// Issue #1906: the stored-document scan returns the error of a document
+    /// it cannot read, rather than taking it as a document out of the range,
+    /// in `count_matching_documents` and in the matcher alike. On an index,
+    /// the scan's list of document ids reads every stored document first and
+    /// returns such an error itself, so a reader that fails here only is a
+    /// mock.
+    #[test]
+    fn scan_returns_the_error_of_a_document_it_cannot_read() {
+        let reader = UnreadableDocumentReader;
+        let query = NumericRangeQuery::i64_range("v", Some(0), Some(10));
+        let mut wrong = Vec::new();
+        let counted = query.count_matching_documents(&reader);
+        if !matches!(&counted, Err(e) if e.to_string().contains("cannot be read")) {
+            wrong.push(format!("count_matching_documents: {counted:?}"));
+        }
+        let matched = query.matcher(&reader).map(drain);
+        if !matches!(&matched, Err(e) if e.to_string().contains("cannot be read")) {
+            wrong.push(format!("matcher: {matched:?}"));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// The `(name, query, documents)` cases whose scan over `reader` does

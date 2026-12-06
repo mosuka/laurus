@@ -306,9 +306,15 @@ pub trait LexicalIndexReader: Send + Sync + std::fmt::Debug {
 
     /// Per-document lengths of `field`, for a scorer to keep (#1287). The
     /// default is `None`, which leaves scorers on the field's average length.
-    fn field_lengths(&self, field: &str) -> Option<Arc<dyn FieldLengths>> {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the lengths cannot be read (Issue #1906),
+    /// rather than lengths that leave some documents out, which would be
+    /// scored with the average length.
+    fn field_lengths(&self, field: &str) -> Result<Option<Arc<dyn FieldLengths>>> {
         let _ = field;
-        None
+        Ok(None)
     }
 
     /// Get document frequency for a specific term in a field.
@@ -365,10 +371,16 @@ pub trait LexicalIndexReader: Send + Sync + std::fmt::Debug {
     }
 
     /// Check if DocValues are available for a field.
-    fn has_doc_values(&self, field: &str) -> bool {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the DocValues that would answer cannot be read
+    /// (Issue #1906): a reader that cannot tell does not answer `false`,
+    /// which would read the field from the stored documents instead.
+    fn has_doc_values(&self, field: &str) -> Result<bool> {
         // Default implementation returns false
         let _ = field;
-        false
+        Ok(false)
     }
 
     /// Get all document IDs available in the index.

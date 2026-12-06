@@ -90,9 +90,10 @@ for facet in results.get_field_facets("category").into_iter().flatten() {
 }
 ```
 
-ファセットのフィールドを stored document から読む必要があり、その読み取りに失敗すると、
-`collect_doc` はエラーを返します。エラーの後はコレクターの件数が不完全なので、そのコレクターは
-破棄してください。
+ファセットのフィールドの DocValues、または読む必要がある stored document の読み取りに失敗すると、
+`collect_doc` はエラーを返します。存在するのに読めない DocValues を、DocValues の無いフィールドとして
+読んで stored document から値を読むことはしません（Issue #1906）。エラーの後はコレクターの件数が
+不完全なので、そのコレクターは破棄してください。
 
 ## 階層的ファセット
 

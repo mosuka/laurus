@@ -2560,11 +2560,11 @@ mod tests {
                 SegmentReader::open(result.new_segment.segment_info.clone(), storage.clone())
                     .unwrap();
             assert!(
-                merged.has_doc_values(dv_field),
+                merged.doc_values_has_field(dv_field).unwrap(),
                 "{dv_field} must keep its DocValues column after merge"
             );
             assert!(
-                !merged.has_doc_values(nodv_field),
+                !merged.doc_values_has_field(nodv_field).unwrap(),
                 "{nodv_field} must not have a DocValues column after merge"
             );
         };
@@ -2605,7 +2605,8 @@ mod tests {
         assert!(
             SegmentReader::open(si0.clone(), storage.clone())
                 .unwrap()
-                .has_doc_values("notes"),
+                .doc_values_has_field("notes")
+                .unwrap(),
             "sanity: the source segment must have the column before the merge"
         );
 
@@ -2639,12 +2640,12 @@ mod tests {
         let merged =
             SegmentReader::open(result.new_segment.segment_info.clone(), storage.clone()).unwrap();
         assert!(
-            !merged.has_doc_values("notes"),
+            !merged.doc_values_has_field("notes").unwrap(),
             "the current schema's doc_values: false must win over the \
              source segment's on-disk column"
         );
         assert!(
-            merged.has_doc_values("title"),
+            merged.doc_values_has_field("title").unwrap(),
             "a field the schema doesn't mention still detects from the source segment"
         );
     }
@@ -2708,7 +2709,7 @@ mod tests {
         let merged =
             SegmentReader::open(result.new_segment.segment_info.clone(), storage.clone()).unwrap();
         assert!(
-            merged.has_doc_values("extra"),
+            merged.doc_values_has_field("extra").unwrap(),
             "segment_000000 having no value for \"extra\" at all must not be \
              misread as an opt-out; segment_000001's real column must still win"
         );
