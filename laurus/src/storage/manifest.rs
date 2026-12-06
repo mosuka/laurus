@@ -305,33 +305,37 @@ pub fn load_checksummed_json<T: DeserializeOwned>(
 /// # Returns
 ///
 /// The payload and which on-disk form it was in, or `None` when the file is
-/// absent or empty. An error opening the file is read as its absence too, so
-/// a caller that acts on the absence, such as an open that would delete the
-/// files a manifest names, takes the listed variant instead,
-/// [`load_listed_checksummed`].
+/// absent or empty. Whether it is absent comes from
+/// [`Storage::try_file_exists`]: a file that is there and cannot be opened,
+/// or whose existence the storage cannot check, is an error (Issue #1914).
+/// Reading those as the file's absence let the caller act as if nothing
+/// had been saved, as a commit counter starting again from 0 did.
 ///
 /// # Errors
 ///
-/// Returns [`LaurusError`] if the file cannot be read or its checksum does not
+/// Returns [`LaurusError`] if the storage cannot tell whether the file
+/// exists, or the file cannot be opened or read, or its checksum does not
 /// match.
 pub fn load_checksummed(
     storage: &dyn Storage,
     name: &str,
     magic: Option<u32>,
 ) -> Result<Option<(Vec<u8>, ManifestFormat)>> {
-    let Ok(input) = storage.open_input(name) else {
+    if !storage.try_file_exists(name)? {
         return Ok(None);
-    };
+    }
+    let input = storage.open_input(name)?;
     read_checksummed(storage, name, magic, input)
 }
 
 /// [`load_checksummed`], for a file the caller saw in a listing of the
-/// storage (Issues #1798, #1816): an error opening it is returned, rather
-/// than read as the file's absence.
+/// storage (Issues #1798, #1816): the file is opened without asking first
+/// whether it exists, and an error opening it is returned.
 ///
-/// For a caller to whom "nothing persisted yet" and "persisted but
-/// unreadable" call for different actions, such as an open that would
-/// otherwise delete the files the manifest names.
+/// For a caller that decides from the same listing what else is there,
+/// such as an open whose sweep deletes the files the manifest does not
+/// name. The listing reports what it cannot read (Issue #1914), so the
+/// manifest it lists is the one the open reads.
 ///
 /// # Arguments
 ///
@@ -356,8 +360,9 @@ pub fn load_listed_checksummed(
 }
 
 /// [`load_checksummed_json`], for a file the caller saw in a listing of the
-/// storage (Issue #1798): an error opening it is returned, rather than read
-/// as the file's absence. See [`load_listed_checksummed`].
+/// storage (Issue #1798): the file is opened without asking first whether
+/// it exists, and an error opening it is returned. See
+/// [`load_listed_checksummed`].
 ///
 /// # Arguments
 ///
@@ -987,6 +992,37 @@ mod tests {
         save_checksummed_json(storage.as_ref(), "m.json", None, &sample()).unwrap();
         assert!(!storage.file_exists("m.json.tmp"));
         assert!(storage.file_exists("m.json"));
+    }
+
+    /// Issue #1914: a file whose existence cannot be checked, here a symlink
+    /// to itself, and a file that is there and cannot be opened, here one
+    /// with no permissions, are errors, not "nothing persisted"; a missing
+    /// one still reads as `None`.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_opened_is_an_error() {
+        use crate::storage::file::{FileStorage, FileStorageConfig};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage = FileStorage::new(dir.path(), FileStorageConfig::new(dir.path())).unwrap();
+        std::os::unix::fs::symlink("m.json", dir.path().join("m.json")).unwrap();
+        save_checksummed_json(&storage, "closed.json", None, &sample()).unwrap();
+        let closed = dir.path().join("closed.json");
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let err = load_checksummed_json::<Sample>(&storage, "m.json", None).unwrap_err();
+        assert!(err.to_string().contains("m.json"), "{err}");
+        // Root opens it anyway, so the case cannot be made there.
+        if std::fs::File::open(&closed).is_err() {
+            assert!(load_checksummed_json::<Sample>(&storage, "closed.json", None).is_err());
+        }
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            load_checksummed_json::<Sample>(&storage, "missing.json", None)
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// Absent and empty files both read back as "nothing persisted".

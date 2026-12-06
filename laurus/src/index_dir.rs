@@ -885,9 +885,10 @@ fn open_claimed(
 /// Returns [`IndexDirError::NotAnIndexDirectory`] if `index_dir` has no
 /// `schema.toml` -- unlike [`open_or_create`], this function never creates
 /// one. Returns [`IndexDirError::Core`] if the persisted file exists but is
-/// corrupt (checksum mismatch or malformed JSON), and [`IndexDirError::Io`]
-/// if the metadata of `schema.toml` or `store/` cannot be read for a reason
-/// other than its absence (Issue #1913).
+/// corrupt (checksum mismatch or malformed JSON), or if whether it exists
+/// cannot be checked or it cannot be opened (Issue #1914), and
+/// [`IndexDirError::Io`] if the metadata of `schema.toml` or `store/` cannot
+/// be read for a reason other than its absence (Issue #1913).
 pub fn peek_commit_generation(index_dir: &Path) -> Result<u64, IndexDirError> {
     let schema_path = index_dir.join(SCHEMA_FILE);
     if !entry_metadata(&schema_path)?.is_some_and(|metadata| metadata.is_file()) {
