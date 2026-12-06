@@ -214,7 +214,8 @@ struct MmapFileMetadata {
 /// directories under the root going through one `FileStorage`, which the
 /// engine shares between its components; the first sync after
 /// [`FileStorage::new`] syncs every directory, for what an earlier process
-/// left unsynced.
+/// left unsynced, except one below the root that it cannot list for lack of
+/// permission and that holds nothing this storage changed (Issue #1920).
 #[derive(Debug)]
 pub struct FileStorage {
     /// The root directory for storage.
@@ -607,7 +608,9 @@ impl FileStorage {
         Ok(file)
     }
 
-    /// Recursively sync a directory and its subdirectories.
+    /// Recursively sync a directory and its subdirectories, children before
+    /// parents: the walk of the first sync after [`FileStorage::new`], for
+    /// what an earlier process left unsynced (Issue #1696).
     ///
     /// Syncing a directory flushes its entries (file creation, rename,
     /// delete) to disk: on Unix by opening it and calling `sync_all()`, and on
@@ -616,24 +619,95 @@ impl FileStorage {
     /// The file contents are made durable by the `sync_all()` in
     /// `FileOutput::close()`.
     ///
-    /// A missing directory has nothing to sync. One that cannot be checked
-    /// is an error, rather than one left unsynced (Issue #1907).
-    fn sync_directory_recursive(dir: &Path) -> Result<()> {
-        let exists = dir.try_exists().map_err(|e| {
-            LaurusError::storage(format!("Failed to check directory {:?}: {}", dir, e))
-        })?;
-        if !exists {
-            return Ok(());
-        }
+    /// A missing directory has nothing to sync. One that cannot be listed
+    /// for another reason is an error, rather than one left unsynced (Issue
+    /// #1907), and so are an entry that cannot be read, and the type of an
+    /// entry that cannot be read for another reason than permission, other
+    /// than a symbolic link's target: a link that cannot be followed, such
+    /// as one to itself, is not a directory here. An entry whose type is
+    /// hidden for lack of permission is walked as one that may be a
+    /// directory.
+    ///
+    /// The one exception is a directory below the root, `is_root` being
+    /// false, that cannot be listed for lack of permission, including one in
+    /// a directory that can be listed but not searched, and has no directory
+    /// of `pending`, those this storage changed, at or under it (Issue
+    /// #1920). The walk does not go into it: it syncs the directory itself
+    /// if it can, which only Windows allows, where flushing a directory
+    /// needs other rights than listing it, and otherwise leaves it out. A
+    /// warning names it either way. Nothing this storage wrote is in it, so
+    /// a foreign directory such as a mount point's `lost+found` no longer
+    /// fails every sync. One of the index's own fails the store's listing
+    /// when the store opens (Issue #1914), and a change in it makes it
+    /// pending, so it fails here. A failed sync of a directory that can be
+    /// listed is never left out: the sweep of an open relies on the first
+    /// sync to make durable every directory a store could list (Issue
+    /// #1812).
+    fn sync_directory_recursive(
+        dir: &Path,
+        is_root: bool,
+        pending: &BTreeSet<PathBuf>,
+    ) -> Result<()> {
+        let list_error = |path: &Path, e: std::io::Error| -> LaurusError {
+            StorageError::IoError(format!("Failed to list {}: {e}", path.display())).into()
+        };
+
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            // Missing, or removed since the directory that holds it was read.
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e)
+                if e.kind() == ErrorKind::PermissionDenied
+                    && !is_root
+                    && !pending.iter().any(|changed| changed.starts_with(dir)) =>
+            {
+                // On Windows, flushing a directory needs other rights than
+                // listing it, so one that cannot be listed may still be
+                // synced. On Unix both need the same open.
+                match durable::sync_dir(dir) {
+                    Ok(()) => log::warn!(
+                        "{} cannot be listed ({e}): the first sync of the storage syncs it, \
+                         but leaves out the directories in it",
+                        dir.display()
+                    ),
+                    Err(synced) if synced.kind() == ErrorKind::PermissionDenied => log::warn!(
+                        "{} cannot be listed ({e}) or synced ({synced}) and holds nothing \
+                         this storage changed, so the first sync of the storage leaves it out",
+                        dir.display()
+                    ),
+                    Err(synced) => {
+                        return Err(LaurusError::storage(format!(
+                            "Failed to sync directory {:?}: {}",
+                            dir, synced
+                        )));
+                    }
+                }
+                return Ok(());
+            }
+            Err(e) => return Err(list_error(dir, e)),
+        };
 
         // Sync subdirectories first (depth-first).
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                // Taken from the listing, with no `stat` of every file
-                // (Issue #1799).
-                if matches!(entry_kind(&entry), Ok(EntryKind::Dir)) {
-                    Self::sync_directory_recursive(&entry.path())?;
+        for entry in entries {
+            let entry = entry.map_err(|e| list_error(dir, e))?;
+            // Taken from the listing, with no `stat` of every file (Issue
+            // #1799).
+            match entry_kind(&entry) {
+                Ok(EntryKind::Dir) => {
+                    Self::sync_directory_recursive(&entry.path(), false, pending)?
                 }
+                Ok(EntryKind::File | EntryKind::Other) => {}
+                // A type hidden for lack of permission, as a symbolic link's
+                // target in a directory that cannot be searched, or any
+                // entry of such a directory where the file system gives no
+                // type in the listing: the entry is walked as one that may
+                // be a directory, and its listing then fails for lack of
+                // permission too, under the rule above.
+                Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                    Self::sync_directory_recursive(&entry.path(), false, pending)?
+                }
+                Err(_) if entry.file_type().is_ok_and(|kind| kind.is_symlink()) => {}
+                Err(e) => return Err(list_error(&entry.path(), e)),
             }
         }
 
@@ -1061,9 +1135,11 @@ impl Storage for FileStorage {
     /// The names of the files created, renamed or removed under the root
     /// survive a crash once this returns. The directories are synced
     /// children before parents, as the full walk of the first sync after
-    /// [`FileStorage::new`] does. A directory whose sync fails is synced
-    /// again by the next sync, and a directory that no longer exists is
-    /// skipped.
+    /// [`FileStorage::new`] does. That walk leaves out a directory below the
+    /// root that it cannot list for lack of permission and that holds no
+    /// changed directory, such as a mount point's `lost+found` (Issue
+    /// #1920). A directory whose sync fails is synced again by the next
+    /// sync, and a directory that no longer exists is skipped.
     fn sync(&self) -> Result<()> {
         self.check_closed()?;
 
@@ -1080,8 +1156,9 @@ impl Storage for FileStorage {
         };
 
         if walk_all {
-            // The walk covers every pending directory too.
-            if let Err(e) = Self::sync_directory_recursive(&self.directory) {
+            // The walk covers every pending directory too: it leaves out none
+            // of them, nor any directory that holds one.
+            if let Err(e) = Self::sync_directory_recursive(&self.directory, true, &dirs) {
                 let mut pending = self.pending();
                 pending.walk_all = true;
                 pending.dirs.extend(dirs);
@@ -1772,6 +1849,232 @@ mod tests {
         let trace = durable::SyncTrace::start();
         storage.sync().unwrap();
         assert_eq!(synced_dirs(&trace, temp_dir.path()), ["sub", "."]);
+    }
+
+    /// Set the permission bits of `path`.
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// Whether this process is denied a directory of mode `000`. Root is
+    /// not, so the cases of a directory that cannot be listed cannot be
+    /// made there.
+    #[cfg(unix)]
+    fn permissions_apply() -> bool {
+        let probe = TempDir::new().unwrap();
+        let dir = probe.path().join("probe");
+        std::fs::create_dir(&dir).unwrap();
+        set_mode(&dir, 0o000);
+        let denied = std::fs::read_dir(&dir).is_err();
+        set_mode(&dir, 0o700);
+        denied
+    }
+
+    /// Issue #1920: the first sync leaves out a directory below the root
+    /// that it cannot list for lack of permission and that holds nothing
+    /// the storage changed, rather than failing, and every later sync with
+    /// it: one of mode `000`, one of `0300`, the subdirectory of one of
+    /// `0400` (which is listed and synced, but cannot be searched), and a
+    /// symlink to a directory of mode `000` outside the root. Each is tried
+    /// once, as Windows may sync a directory it cannot list, which Unix
+    /// cannot.
+    #[cfg(unix)]
+    #[test]
+    fn the_first_sync_leaves_out_a_foreign_directory_it_cannot_list() {
+        if !permissions_apply() {
+            eprintln!("permissions do not apply to this process; skipping");
+            return;
+        }
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path();
+        let outside = TempDir::new().unwrap();
+        for name in ["f", "g", "h/s", "kept"] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+        }
+        std::os::unix::fs::symlink(outside.path(), root.join("l")).unwrap();
+        let storage = FileStorage::new(root, FileStorageConfig::new(root)).unwrap();
+        let modes = [("f", 0o000), ("g", 0o300), ("h", 0o400)];
+        for (name, mode) in modes {
+            set_mode(&root.join(name), mode);
+        }
+        set_mode(outside.path(), 0o000);
+
+        let trace = durable::SyncTrace::start();
+        let first = storage.sync();
+        let second = storage.sync();
+        let mut synced = synced_dirs(&trace, root);
+        drop(trace);
+        for (name, _) in modes {
+            set_mode(&root.join(name), 0o700);
+        }
+        set_mode(outside.path(), 0o700);
+
+        first.unwrap();
+        second.unwrap();
+        synced.sort();
+        // Every directory the walk reached, each tried once, by the first
+        // sync only; nothing under `f`, `g`, `h/s` or `l` is reached.
+        assert_eq!(synced, [".", "f", "g", "h", "h/s", "kept", "l"]);
+    }
+
+    /// Issue #1920: a symbolic link whose target cannot be looked up for
+    /// lack of permission is walked as a directory, so one the storage
+    /// wrote into through it fails the first sync, naming it, rather than
+    /// being passed over as a link that cannot be followed.
+    #[cfg(unix)]
+    #[test]
+    fn the_first_sync_fails_on_a_changed_directory_behind_a_link_it_cannot_follow() {
+        if !permissions_apply() {
+            eprintln!("permissions do not apply to this process; skipping");
+            return;
+        }
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path();
+        let outside = TempDir::new().unwrap();
+        std::fs::create_dir(outside.path().join("t")).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("t"), root.join("l")).unwrap();
+        let storage = FileStorage::new(root, FileStorageConfig::new(root)).unwrap();
+        write_file(&storage, "l/x", b"x");
+        set_mode(outside.path(), 0o600);
+        let failed = storage.sync();
+        set_mode(outside.path(), 0o700);
+
+        let err = failed.unwrap_err().to_string();
+        assert!(err.contains(&root.join("l").display().to_string()), "{err}");
+    }
+
+    /// Issue #1920: a directory the storage changed is not left out: one it
+    /// cannot list fails the first sync, naming it, and the next sync walks
+    /// again.
+    #[cfg(unix)]
+    #[test]
+    fn the_first_sync_fails_on_a_changed_directory_it_cannot_list() {
+        if !permissions_apply() {
+            eprintln!("permissions do not apply to this process; skipping");
+            return;
+        }
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path();
+        let storage = FileStorage::new(root, FileStorageConfig::new(root)).unwrap();
+        write_file(&storage, "a/x", b"x");
+        let a = root.join("a");
+        set_mode(&a, 0o300);
+        let failed = storage.sync();
+        set_mode(&a, 0o700);
+
+        let err = failed.unwrap_err().to_string();
+        assert!(err.contains(&a.display().to_string()), "{err}");
+        let trace = durable::SyncTrace::start();
+        storage.sync().unwrap();
+        let mut synced = synced_dirs(&trace, root);
+        synced.sort();
+        assert_eq!(synced, [".", "a"]);
+    }
+
+    /// Issue #1920: nor is a directory that holds a changed one: with `p`
+    /// searchable but not listable, a file written into `p/q` fails the
+    /// first sync, naming `p`, since the walk cannot reach `p/q`.
+    #[cfg(unix)]
+    #[test]
+    fn the_first_sync_fails_on_a_directory_that_holds_a_changed_one() {
+        if !permissions_apply() {
+            eprintln!("permissions do not apply to this process; skipping");
+            return;
+        }
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path();
+        std::fs::create_dir_all(root.join("p").join("q")).unwrap();
+        let storage = FileStorage::new(root, FileStorageConfig::new(root)).unwrap();
+        write_file(&storage, "p/q/x", b"x");
+        let p = root.join("p");
+        set_mode(&p, 0o100);
+        let failed = storage.sync();
+        set_mode(&p, 0o700);
+
+        let err = failed.unwrap_err().to_string();
+        assert!(err.contains(&p.display().to_string()), "{err}");
+    }
+
+    /// Issue #1920: the root is never left out: one that cannot be listed
+    /// fails the first sync, with nothing written before it.
+    #[cfg(unix)]
+    #[test]
+    fn the_first_sync_fails_on_a_root_it_cannot_list() {
+        if !permissions_apply() {
+            eprintln!("permissions do not apply to this process; skipping");
+            return;
+        }
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path();
+        let storage = FileStorage::new(root, FileStorageConfig::new(root)).unwrap();
+        set_mode(root, 0o300);
+        let failed = storage.sync();
+        set_mode(root, 0o700);
+
+        let err = failed.unwrap_err().to_string();
+        assert!(err.contains(&root.display().to_string()), "{err}");
+    }
+
+    /// Issue #1920, on Windows: a foreign directory denied to everyone the
+    /// rights to list it and to flush it (`RD`, `WD`, `AD`), as `System
+    /// Volume Information` at a drive's root is, is left out of the first
+    /// sync, which passes; one denied only the right to list it is synced,
+    /// as flushing it needs other rights.
+    #[cfg(windows)]
+    #[test]
+    fn the_first_sync_leaves_out_a_foreign_directory_it_cannot_list_or_flush() {
+        // Removes the denies, also when an assertion fails, so that the
+        // temporary directory can be removed.
+        struct Allow(Vec<PathBuf>);
+        impl Drop for Allow {
+            fn drop(&mut self) {
+                for dir in &self.0 {
+                    let _ = std::process::Command::new("icacls")
+                        .arg(dir)
+                        .args(["/remove:d", "*S-1-1-0"])
+                        .output();
+                }
+            }
+        }
+
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path();
+        let mut allow = Allow(Vec::new());
+        // `*S-1-1-0` is Everyone, `RD` is `FILE_LIST_DIRECTORY`, `WD` is
+        // `FILE_ADD_FILE` and `AD` is `FILE_ADD_SUBDIRECTORY`.
+        for (name, rights) in [
+            ("denied_all", "*S-1-1-0:(RD,WD,AD)"),
+            ("denied_list", "*S-1-1-0:(RD)"),
+        ] {
+            let dir = root.join(name);
+            std::fs::create_dir(&dir).unwrap();
+            let output = std::process::Command::new("icacls")
+                .arg(&dir)
+                .args(["/deny", rights])
+                .output()
+                .unwrap();
+            allow.0.push(dir.clone());
+            assert!(output.status.success(), "icacls failed: {output:?}");
+            if std::fs::read_dir(&dir).is_ok() {
+                // A process whose backup privilege is enabled bypasses the
+                // ACL.
+                eprintln!("the ACL is not enforced for this process; skipping");
+                return;
+            }
+        }
+        std::fs::create_dir(root.join("kept")).unwrap();
+        let storage = FileStorage::new(root, FileStorageConfig::new(root)).unwrap();
+
+        let trace = durable::SyncTrace::start();
+        storage.sync().unwrap();
+        let mut synced = synced_dirs(&trace, root);
+        synced.sort();
+        assert_eq!(synced, [".", "denied_all", "denied_list", "kept"]);
+        drop(trace);
+        // The directory denied only the listing is one Windows can flush.
+        durable::sync_dir(&root.join("denied_list")).unwrap();
     }
 
     /// Issue #1086: `Storage::lock_manager()` must actually be wired to

@@ -303,12 +303,10 @@ async fn a_dangling_link_and_a_foreign_file_are_still_skipped() {
 
 /// U7: an unreadable entry beside the stores whose name starts with a
 /// store's, as a backup `documents.bak/`, is outside every store's
-/// namespace, so it fails neither the open nor the reads; and a symlink
-/// to itself there fails no commit either.
-///
-/// A directory there that cannot be opened still fails the first commit,
-/// at `FileStorage`'s first sync, which opens every directory under its
-/// root (Issue #1920); so it is made readable again before the commit.
+/// namespace, so it fails neither the open, nor the reads, nor a commit,
+/// which `FileStorage`'s first sync no longer fails on a directory it
+/// cannot list (Issue #1920); and a symlink to itself there fails none of
+/// them either.
 #[tokio::test]
 async fn an_unreadable_sibling_of_a_store_is_not_listed() {
     let dir = TempDir::new().unwrap();
@@ -322,12 +320,11 @@ async fn an_unreadable_sibling_of_a_store_is_not_listed() {
     }
 
     assert_complete(dir.path()).await;
-
-    drop(backup);
     let engine = Engine::new(storage(dir.path()), schema()).await.unwrap();
     let doc = Document::builder().add_text("body", "beta").build();
     engine.put_document("n0", doc).await.unwrap();
     engine.commit().await.unwrap();
     drop(engine);
     assert_complete(dir.path()).await;
+    drop(backup);
 }
