@@ -47,6 +47,25 @@
 //! that another call created or opened. A call that cannot take the lock
 //! fails at once: a create with [`IndexDirError::AlreadyExists`], an open
 //! with [`IndexDirError::InUse`].
+//!
+//! # Entries that cannot be checked (Issue #1913)
+//!
+//! Whether `schema.toml`, `store/` and the pre-Issue-1059 layout's marker
+//! exist is asked with [`Path::try_exists`], or with [`std::fs::metadata`]
+//! where their kind matters. An entry whose existence cannot be checked --
+//! its metadata cannot be read for a reason other than its absence, such as
+//! a permission or a symbolic-link loop -- is reported as
+//! [`IndexDirError::Io`] naming it, never taken as absent: an unreadable
+//! `schema.toml` would read as a directory without an index, and an
+//! unreadable `store/` as one a rollback may remove. A path whose parent is
+//! a file is absent. [`schema_exists`] and [`store_exists`] give `laurus-cli`
+//! and `laurus-server` the same answer.
+//!
+//! An [`IndexDirClaim`] records whether an entry by each name was there
+//! before it, a symbolic link counting whether or not its target exists, so
+//! its rollback removes only what the claim created. `FileStorage::new`
+//! checks `store/` again when it opens or creates the store; a store that
+//! changes between the two checks is not covered.
 
 use std::fs::{File, TryLockError};
 use std::io;
@@ -262,7 +281,8 @@ impl IndexDirClaim {
     ///
     /// Returns [`IndexDirError::AlreadyExists`] if another call holds the
     /// lock, and [`IndexDirError::Io`] if the directory or the lock file
-    /// cannot be created or locked.
+    /// cannot be created or locked, or whether `schema.toml` or `store/`
+    /// exists cannot be checked (Issue #1913).
     pub fn acquire_for_create(index_dir: &Path) -> Result<Self, IndexDirError> {
         Self::acquire(index_dir, ClaimPurpose::Create)
     }
@@ -277,7 +297,8 @@ impl IndexDirClaim {
     /// `schema.toml`, before or after the lock is taken (a failed create
     /// may have removed it meanwhile), [`IndexDirError::InUse`] if another
     /// call holds the lock, and [`IndexDirError::Io`] if the lock file
-    /// cannot be created or locked.
+    /// cannot be created or locked, or whether `schema.toml` or `store/`
+    /// exists cannot be checked (Issue #1913).
     pub fn acquire_for_open(index_dir: &Path) -> Result<Self, IndexDirError> {
         Self::acquire(index_dir, ClaimPurpose::Open)
     }
@@ -297,7 +318,7 @@ impl IndexDirClaim {
                     })?
                 }
                 ClaimPurpose::Open => {
-                    if !index_dir.join(SCHEMA_FILE).exists() {
+                    if !schema_exists(index_dir)? {
                         return Err(not_an_index_directory(index_dir));
                     }
                     false
@@ -323,13 +344,28 @@ impl IndexDirClaim {
                 continue;
             }
 
+            // Asked before the claim is built, so that an entry whose
+            // existence cannot be checked fails the claim rather than being
+            // recorded as absent -- which `rollback` would then remove as its
+            // own -- and an entry that is there, such as a dangling symbolic
+            // link, is recorded as there (Issue #1913). The lock is released
+            // before the error returns, as `Drop for IndexDirClaim` does.
+            let present = entry_present(&index_dir.join(SCHEMA_FILE))
+                .and_then(|schema| Ok((schema, entry_present(&index_dir.join(STORE_DIR))?)));
+            let (schema_existed, store_existed) = match present {
+                Ok(present) => present,
+                Err(err) => {
+                    let _ = lock.unlock();
+                    return Err(err);
+                }
+            };
             let claim = Self {
                 index_dir: index_dir.to_path_buf(),
                 lock: Some(lock),
                 created_dir,
                 created_lock_file,
-                schema_existed: index_dir.join(SCHEMA_FILE).exists(),
-                store_existed: index_dir.join(STORE_DIR).exists(),
+                schema_existed,
+                store_existed,
             };
             if purpose == ClaimPurpose::Open && !claim.schema_existed {
                 // A failed create's rollback removed schema.toml meanwhile.
@@ -521,6 +557,89 @@ fn remove_best_effort(path: &Path, is_dir: bool) {
     }
 }
 
+/// Whether `error`, from reading an entry's metadata, means the entry is
+/// absent: it is not found, or a component of its path is a file (Issue
+/// #1913).
+fn is_absence(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
+
+/// `path`'s metadata, following symbolic links; `None` when it is absent
+/// (Issue #1913).
+///
+/// # Errors
+///
+/// Returns [`IndexDirError::Io`] naming `path` when its metadata cannot be
+/// read for a reason other than its absence, such as a permission or a
+/// symbolic-link loop.
+fn entry_metadata(path: &Path) -> Result<Option<std::fs::Metadata>, IndexDirError> {
+    match std::fs::metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if is_absence(&error) => Ok(None),
+        Err(error) => Err(IndexDirError::Io {
+            path: path.to_path_buf(),
+            error,
+        }),
+    }
+}
+
+/// Whether `path` exists, following symbolic links (Issue #1913).
+///
+/// # Errors
+///
+/// Returns [`IndexDirError::Io`] naming `path` when its existence cannot be
+/// checked, rather than taking it as absent as [`Path::exists`] does.
+fn entry_exists(path: &Path) -> Result<bool, IndexDirError> {
+    Ok(entry_metadata(path)?.is_some())
+}
+
+/// Whether an entry named `path` is there, for what a claim's rollback may
+/// remove as its own: a symbolic link counts whether or not its target
+/// exists (Issue #1913).
+///
+/// # Errors
+///
+/// Returns [`IndexDirError::Io`] naming `path` when it is there but cannot
+/// be followed (see [`entry_exists`]), or when even the entry itself cannot
+/// be checked.
+fn entry_present(path: &Path) -> Result<bool, IndexDirError> {
+    if entry_exists(path)? {
+        return Ok(true);
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if is_absence(&error) => Ok(false),
+        Err(error) => Err(IndexDirError::Io {
+            path: path.to_path_buf(),
+            error,
+        }),
+    }
+}
+
+/// Whether `index_dir` has a `schema.toml`, i.e. holds an index.
+///
+/// # Errors
+///
+/// Returns [`IndexDirError::Io`] naming `schema.toml` when its existence
+/// cannot be checked, such as when its metadata cannot be read for want of
+/// a permission (Issue #1913).
+pub fn schema_exists(index_dir: &Path) -> Result<bool, IndexDirError> {
+    entry_exists(&index_dir.join(SCHEMA_FILE))
+}
+
+/// Whether `index_dir` has a `store/`.
+///
+/// # Errors
+///
+/// Returns [`IndexDirError::Io`] naming `store` when its existence cannot be
+/// checked (Issue #1913).
+pub fn store_exists(index_dir: &Path) -> Result<bool, IndexDirError> {
+    entry_exists(&index_dir.join(STORE_DIR))
+}
+
 fn not_an_index_directory(index_dir: &Path) -> IndexDirError {
     IndexDirError::NotAnIndexDirectory {
         path: index_dir.to_path_buf(),
@@ -568,9 +687,11 @@ mod test_hooks {
 /// # Errors
 ///
 /// Returns [`IndexDirError::LeftoverStore`] when `schema.toml` is absent and
-/// `store` exists, whether it is a directory or not.
+/// `store` exists, whether it is a directory or not, and
+/// [`IndexDirError::Io`] when the existence of either cannot be checked
+/// (Issue #1913).
 pub fn check_no_leftover_store(index_dir: &Path) -> Result<(), IndexDirError> {
-    if !index_dir.join(SCHEMA_FILE).exists() && index_dir.join(STORE_DIR).exists() {
+    if !schema_exists(index_dir)? && store_exists(index_dir)? {
         return Err(IndexDirError::LeftoverStore {
             path: index_dir.to_path_buf(),
         });
@@ -664,12 +785,13 @@ fn parse_schema_file(schema_path: &Path, content: &str) -> Result<Schema, IndexD
 /// Besides the errors the module docs describe, returns
 /// [`IndexDirError::AlreadyExists`] when a create, or
 /// [`IndexDirError::InUse`] when an open, finds another call holding the
-/// claim.
+/// claim, and [`IndexDirError::Io`] when the existence of `schema.toml`,
+/// `store/` or the pre-Issue-1059 marker cannot be checked (Issue #1913).
 pub fn open_or_create(
     index_dir: &Path,
     schema: Option<Schema>,
 ) -> Result<(Schema, Arc<dyn Storage>, IndexDirClaim), IndexDirError> {
-    if index_dir.join(SCHEMA_FILE).exists() {
+    if schema_exists(index_dir)? {
         match IndexDirClaim::acquire_for_open(index_dir) {
             Ok(claim) => return open_claimed(claim, schema),
             // A failed create's rollback removed it meanwhile: create one.
@@ -703,7 +825,7 @@ pub fn open_or_create(
 /// Refuse a create over the pre-Issue-1059 flat layout or a `store/` left
 /// without `schema.toml`.
 fn check_create_preconditions(index_dir: &Path) -> Result<(), IndexDirError> {
-    if index_dir.join(LEGACY_LAYOUT_MARKER).exists() {
+    if entry_exists(&index_dir.join(LEGACY_LAYOUT_MARKER))? {
         return Err(IndexDirError::LegacyFlatLayout {
             path: index_dir.to_path_buf(),
         });
@@ -763,17 +885,19 @@ fn open_claimed(
 /// Returns [`IndexDirError::NotAnIndexDirectory`] if `index_dir` has no
 /// `schema.toml` -- unlike [`open_or_create`], this function never creates
 /// one. Returns [`IndexDirError::Core`] if the persisted file exists but is
-/// corrupt (checksum mismatch or malformed JSON).
+/// corrupt (checksum mismatch or malformed JSON), and [`IndexDirError::Io`]
+/// if the metadata of `schema.toml` or `store/` cannot be read for a reason
+/// other than its absence (Issue #1913).
 pub fn peek_commit_generation(index_dir: &Path) -> Result<u64, IndexDirError> {
     let schema_path = index_dir.join(SCHEMA_FILE);
-    if !schema_path.is_file() {
+    if !entry_metadata(&schema_path)?.is_some_and(|metadata| metadata.is_file()) {
         return Err(IndexDirError::NotAnIndexDirectory {
             path: index_dir.to_path_buf(),
         });
     }
 
     let store_path = index_dir.join(STORE_DIR);
-    if !store_path.is_dir() {
+    if !entry_metadata(&store_path)?.is_some_and(|metadata| metadata.is_dir()) {
         // schema.toml was written but no Engine has been built over this
         // directory yet, so there's nothing to read -- and constructing a
         // `FileStorage` here would create an empty `store/` as a side
@@ -1748,5 +1872,130 @@ mod tests {
         drop((held, held_empty));
         let _ = open_or_create(dir.path(), None).unwrap();
         let _ = open_or_create(empty.path(), None).unwrap();
+    }
+
+    // ---- An entry that cannot be checked, Issue #1913 -------------------
+
+    /// Replace `path` with a symbolic link to itself. Following it fails
+    /// with a loop (`ELOOP`), for root too, so whether it exists cannot be
+    /// checked.
+    #[cfg(unix)]
+    fn make_loop(path: &Path) {
+        if path.is_dir() {
+            std::fs::remove_dir_all(path).unwrap();
+        } else if std::fs::symlink_metadata(path).is_ok() {
+            std::fs::remove_file(path).unwrap();
+        }
+        std::os::unix::fs::symlink(path, path).unwrap();
+        assert!(path.try_exists().is_err(), "{} is a loop", path.display());
+    }
+
+    /// Assert that `result` is an [`IndexDirError::Io`] at `at`.
+    #[cfg(unix)]
+    fn expect_io_at<T>(result: Result<T, IndexDirError>, at: &Path) {
+        match result {
+            Err(IndexDirError::Io { path, .. }) => assert_eq!(path, at),
+            Err(err) => panic!("expected an I/O error at {}, got: {err}", at.display()),
+            Ok(_) => panic!("expected an I/O error at {}, got Ok", at.display()),
+        }
+    }
+
+    /// An index directory entry whose existence cannot be checked is an
+    /// error naming it, not an entry the directory lacks (Issue #1913):
+    /// `schema.toml` is not taken as missing (which advised removing the
+    /// `store/`), the legacy marker is not missed, and a `store/` is not
+    /// taken as missing.
+    #[cfg(unix)]
+    #[test]
+    fn an_entry_that_cannot_be_checked_is_an_error() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _ = open_or_create(dir.path(), None).unwrap();
+        let schema = dir.path().join(SCHEMA_FILE);
+        make_loop(&schema);
+        expect_io_at(open_or_create(dir.path(), None), &schema);
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let marker = dir.path().join(LEGACY_LAYOUT_MARKER);
+        make_loop(&marker);
+        expect_io_at(open_or_create(dir.path(), Some(Schema::new())), &marker);
+        assert!(
+            !dir.path().join(STORE_DIR).exists(),
+            "nothing was created over the old layout"
+        );
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = dir.path().join(STORE_DIR);
+        make_loop(&store);
+        expect_io_at(check_no_leftover_store(dir.path()), &store);
+    }
+
+    /// An open of an index whose `store/` cannot be checked fails and
+    /// removes nothing (Issue #1913). It used to take the store as missing,
+    /// try to create it, and roll that back by removing the `store` entry,
+    /// so a later open created an empty one.
+    #[cfg(unix)]
+    #[test]
+    fn an_open_does_not_remove_a_store_it_cannot_check() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _ = open_or_create(dir.path(), None).unwrap();
+        let store = dir.path().join(STORE_DIR);
+        make_loop(&store);
+        expect_io_at(open_or_create(dir.path(), None), &store);
+        assert!(
+            std::fs::symlink_metadata(&store).is_ok(),
+            "the failed open removed nothing"
+        );
+    }
+
+    /// `peek_commit_generation` reports an entry it cannot check, rather
+    /// than answering that the directory is not an index or has generation
+    /// 0 (Issue #1913).
+    #[cfg(unix)]
+    #[test]
+    fn peek_commit_generation_reports_an_entry_it_cannot_check() {
+        for entry in [SCHEMA_FILE, STORE_DIR] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let _ = open_or_create(dir.path(), None).unwrap();
+            let path = dir.path().join(entry);
+            make_loop(&path);
+            expect_io_at(peek_commit_generation(dir.path()), &path);
+        }
+    }
+
+    /// An open of an index whose `store` is a dangling symbolic link fails
+    /// and removes nothing (Issue #1913). The link's target does not exist,
+    /// so the store reads as absent, but the entry is there: the claim used
+    /// to take it as one it would create, and its rollback removed it.
+    #[cfg(unix)]
+    #[test]
+    fn an_open_does_not_remove_a_dangling_store() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _ = open_or_create(dir.path(), None).unwrap();
+        let store = dir.path().join(STORE_DIR);
+        std::fs::remove_dir_all(&store).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("unmounted"), &store).unwrap();
+        assert!(open_or_create(dir.path(), None).is_err());
+        assert!(
+            std::fs::symlink_metadata(&store).is_ok(),
+            "the failed open removed nothing"
+        );
+    }
+
+    /// A directory whose parent is a file holds no index, as before (Issue
+    /// #1913): a component that is not a directory makes the entry absent,
+    /// not one that cannot be checked.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_under_a_file_is_not_an_index_directory() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        let index_dir = file.join("idx");
+        assert!(matches!(
+            peek_commit_generation(&index_dir),
+            Err(IndexDirError::NotAnIndexDirectory { .. })
+        ));
+        assert!(!schema_exists(&index_dir).unwrap());
+        check_no_leftover_store(&index_dir).unwrap();
     }
 }
