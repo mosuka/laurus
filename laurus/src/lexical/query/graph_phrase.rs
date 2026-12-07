@@ -1416,7 +1416,7 @@ pub(crate) mod test_support {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::{BTreeMap, BTreeSet, HashSet};
     use std::sync::Arc;
 
@@ -2165,7 +2165,11 @@ mod tests {
     /// Issue #1936: whether `matcher`, after a move that returned `moved`,
     /// is on `want` with its frequency and the bits of its weighted
     /// frequency, or past the last match when `want` is `None`.
-    fn landed_on(matcher: &dyn Matcher, want: Option<(u64, u32, f32)>, moved: bool) -> bool {
+    pub(crate) fn landed_on(
+        matcher: &dyn Matcher,
+        want: Option<(u64, u32, f32)>,
+        moved: bool,
+    ) -> bool {
         match want {
             None => !moved && matcher.doc_id() == u64::MAX,
             Some((doc, count, weight)) => {
@@ -2179,7 +2183,7 @@ mod tests {
 
     /// Issue #1936: what `matcher`, made on its first match and moved by a
     /// random mix of `next` and `skip_to`, got wrong against `reference`.
-    fn confirmed_moves_disagree(
+    pub(crate) fn confirmed_moves_disagree(
         matcher: &mut dyn Matcher,
         reference: &[(u64, u32, f32)],
         rng: &mut Lcg,
@@ -2219,6 +2223,83 @@ mod tests {
             }
         }
         None
+    }
+
+    /// Issue #1936: drive the two-phase `matcher`, not moved to a match,
+    /// through 40 random moves against `reference`, its matches with their
+    /// frequencies: an approximate move lands at or past its target and
+    /// never past the next match; `approximation_on_doc` and `matches` move
+    /// no document; `approximation_on_doc` is true on every match, and what
+    /// `candidate` says when it is given; `matches` is true exactly on a
+    /// match, with its frequencies; `next` and `skip_to` land on the next
+    /// match, whatever the state they start from. Returns the moves made,
+    /// or the first that disagrees.
+    pub(crate) fn two_phase_moves_disagree(
+        matcher: &mut dyn Matcher,
+        reference: &[(u64, u32, f32)],
+        candidate: Option<&dyn Fn(u64) -> bool>,
+        rng: &mut Lcg,
+    ) -> std::result::Result<usize, String> {
+        let first = |from: u64| reference.iter().find(|found| found.0 >= from).copied();
+        let bound = |from: u64| first(from).map_or(u64::MAX, |found| found.0);
+        let mut moves = 0;
+        for step in 0..40 {
+            let doc = matcher.doc_id();
+            if doc == u64::MAX {
+                break;
+            }
+            moves += 1;
+            let fault = match rng.below(6) {
+                0 => {
+                    let got = matcher.approximate_next().unwrap();
+                    (got <= doc || got > bound(doc + 1) || got != matcher.doc_id())
+                        .then(|| format!("approximate_next from {doc} to {got}"))
+                }
+                1 => {
+                    let target = doc.saturating_sub(2) + rng.below(6);
+                    let got = matcher.approximate_advance(target).unwrap();
+                    let right = if doc >= target {
+                        got == doc
+                    } else {
+                        got >= target && got <= bound(target)
+                    };
+                    (!right || got != matcher.doc_id())
+                        .then(|| format!("approximate_advance({target}) from {doc} to {got}"))
+                }
+                2 => {
+                    let on = matcher.approximation_on_doc().unwrap();
+                    ((!on && bound(doc) == doc)
+                        || candidate.is_some_and(|candidate| candidate(doc) != on)
+                        || matcher.doc_id() != doc)
+                        .then(|| format!("approximation_on_doc on {doc}: {on}"))
+                }
+                3 => {
+                    let found = matcher.matches().unwrap();
+                    let want = first(doc).filter(|found| found.0 == doc);
+                    let right = matcher.doc_id() == doc
+                        && match want {
+                            None => !found,
+                            Some(_) => landed_on(&*matcher, want, found),
+                        };
+                    (!right).then(|| format!("matches on {doc}: {found}"))
+                }
+                4 => {
+                    let moved = matcher.next().unwrap();
+                    (!landed_on(&*matcher, first(doc + 1), moved))
+                        .then(|| format!("next from {doc} to {}", matcher.doc_id()))
+                }
+                _ => {
+                    let target = doc.saturating_sub(2) + rng.below(6);
+                    let moved = matcher.skip_to(target).unwrap();
+                    (!landed_on(&*matcher, first(target.max(doc)), moved))
+                        .then(|| format!("skip_to({target}) from {doc} to {}", matcher.doc_id()))
+                }
+            };
+            if let Some(fault) = fault {
+                return Err(format!("step {step}: {fault}"));
+            }
+        }
+        Ok(moves)
     }
 
     /// Issue #1936: a graph phrase's matcher lands on the matches the walk
@@ -2288,69 +2369,15 @@ mod tests {
                 };
                 let query = random_graph_query(&mut rng, arcs);
                 let reference = reference_matches(&query, reader.as_ref());
-                let first = |from: u64| reference.iter().find(|found| found.0 >= from).copied();
-                let bound = |from: u64| first(from).map_or(u64::MAX, |found| found.0);
                 let counting = CountingReader::new(reader.clone());
                 let mut matcher = query
                     .two_phase_matcher(&counting)
                     .unwrap()
                     .unwrap_or_else(|| panic!("{}: no two-phase matcher", query.description()));
                 assert!(matcher.is_two_phase(), "{}", query.description());
-                for step in 0..40 {
-                    let doc = matcher.doc_id();
-                    if doc == u64::MAX {
-                        break;
-                    }
-                    moves += 1;
-                    let fault = match rng.below(6) {
-                        0 => {
-                            let got = matcher.approximate_next().unwrap();
-                            (got <= doc || got > bound(doc + 1) || got != matcher.doc_id())
-                                .then(|| format!("approximate_next from {doc} to {got}"))
-                        }
-                        1 => {
-                            let target = doc.saturating_sub(2) + rng.below(6);
-                            let got = matcher.approximate_advance(target).unwrap();
-                            let right = if doc >= target {
-                                got == doc
-                            } else {
-                                got >= target && got <= bound(target)
-                            };
-                            (!right || got != matcher.doc_id()).then(|| {
-                                format!("approximate_advance({target}) from {doc} to {got}")
-                            })
-                        }
-                        2 => {
-                            let on = matcher.approximation_on_doc().unwrap();
-                            ((!on && bound(doc) == doc) || matcher.doc_id() != doc)
-                                .then(|| format!("approximation_on_doc on {doc}: {on}"))
-                        }
-                        3 => {
-                            let found = matcher.matches().unwrap();
-                            let want = first(doc).filter(|found| found.0 == doc);
-                            let right = matcher.doc_id() == doc
-                                && match want {
-                                    None => !found,
-                                    Some(_) => landed_on(matcher.as_ref(), want, found),
-                                };
-                            (!right).then(|| format!("matches on {doc}: {found}"))
-                        }
-                        4 => {
-                            let moved = matcher.next().unwrap();
-                            (!landed_on(matcher.as_ref(), first(doc + 1), moved))
-                                .then(|| format!("next from {doc} to {}", matcher.doc_id()))
-                        }
-                        _ => {
-                            let target = doc.saturating_sub(2) + rng.below(6);
-                            let moved = matcher.skip_to(target).unwrap();
-                            (!landed_on(matcher.as_ref(), first(target.max(doc)), moved)).then(
-                                || format!("skip_to({target}) from {doc} to {}", matcher.doc_id()),
-                            )
-                        }
-                    };
-                    if let Some(fault) = fault {
-                        panic!("case {case} step {step}, {}: {fault}", query.description());
-                    }
+                match two_phase_moves_disagree(matcher.as_mut(), &reference, None, &mut rng) {
+                    Ok(made) => moves += made,
+                    Err(fault) => panic!("case {case}, {}: {fault}", query.description()),
                 }
             }
         }
@@ -2411,7 +2438,9 @@ mod tests {
     /// a conjunction, the graph phrase checks exactly the documents that
     /// hold the other clause and all the terms of one of its paths (0, 1
     /// and 5), not "t y w", whose boundaries agree but where no path has
-    /// all its terms, and the results are the brute force's.
+    /// all its terms, and the results are the brute force's. The
+    /// disjunction's other term, `u`, is in the index but in no document
+    /// with `t`.
     #[test]
     fn a_graph_phrase_checks_only_where_every_clause_agrees() {
         let texts = ["t x y", "t w z", "t y w", "t x", "x y", "t y x", "u x y"];
@@ -2431,7 +2460,7 @@ mod tests {
         };
         let or_in_and = {
             let mut or = BooleanQuery::new();
-            or.add_should(term("absent"));
+            or.add_should(term("u"));
             or.add_should(Box::new(crossing_graph()));
             let mut query = BooleanQuery::new();
             query.add_must(term("t"));
@@ -2553,11 +2582,12 @@ mod tests {
     #[derive(Debug, Clone)]
     struct OracleGraph(GraphPhraseQuery);
 
-    /// The matches of an [`OracleGraph`], with their frequencies.
+    /// The matches of an [`OracleGraph`], or of another reference, with
+    /// their frequencies, from the one at `index` on.
     #[derive(Debug)]
-    struct OracleMatcher {
-        matches: Vec<(u64, u32, f32)>,
-        index: usize,
+    pub(crate) struct OracleMatcher {
+        pub(crate) matches: Vec<(u64, u32, f32)>,
+        pub(crate) index: usize,
     }
 
     impl Matcher for OracleMatcher {
