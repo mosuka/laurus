@@ -96,7 +96,7 @@ AND（`Must` 句と `Filter` 句、および `minimum_should_match` の下の `S
 - span クエリも二相です（Issue #1936）。span は、near クエリでは句ごとに、containing・within クエリでは両側に span が要ります。そのため近似は、span クエリのタームを全部含むドキュメントです。位置を読むのはそうしたドキュメントでだけで、タームごとに 1 回読んで span を作ります。laurus の外で実装した span クエリ（`span_plan` を返さない `SpanQuery`）と、それを含む span クエリは、今までどおり matcher を作るときに一致を全部求めます。
 - geo クエリは、matcher を作るときに一致を全部求めるので、二相ではありません。
 
-`Should` 句だけを 2 つ以上持ち、`minimum_should_match` の無い Boolean クエリで、句がどれもターム・同義語・フレーズなら、`parallel` でない上位 k 件の検索は Boolean の scorer の代わりに Block-Max WAND で走ります（Issue #1936）。フレーズの句は、Lucene の WAND と同じく、位置を確かめながら一致から一致へ動かします。そして、句の点数の上限を足しても上位 k に届かないドキュメントを飛ばします。フレーズの上限は BM25 の上限 `boost × (位置ごとの IDF の和) × (k1 + 1)` で、どの block でも同じです。
+`Should` 句だけを 2 つ以上持ち、`minimum_should_match` の無い Boolean クエリで、句がどれもターム・同義語・フレーズ・グラフのフレーズなら、`parallel` でない上位 k 件の検索は Boolean の scorer の代わりに Block-Max WAND で走ります（Issue #1936）。フレーズの句は、Lucene の WAND と同じく、位置を確かめながら一致から一致へ動かします。そして、句の点数の上限を足しても上位 k に届かないドキュメントを飛ばします。フレーズの上限は BM25 の上限 `boost × (位置ごとの IDF の和) × (k1 + 1)` で、どの block でも同じです。グラフのフレーズの上限も同じ式で、IDF は道に沿った和の最大です。boost には、道に沿ったブーストの積の最大が掛かります。
 
 ### ConstantScoreQuery
 
