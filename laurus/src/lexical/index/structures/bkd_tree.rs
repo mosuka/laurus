@@ -433,7 +433,12 @@ impl BitWriter {
 }
 
 /// Mirrors [`BitWriter`]; reads back exactly the sequence of `write` calls
-/// that produced `data`.
+/// that produced `data`, one value at a time.
+///
+/// Test-only since Issue #1932: the reader unpacks a whole section at once
+/// with [`unpack_bits`], and the tests check it against this one-value-at-a-
+/// time reference.
+#[cfg(test)]
 struct BitReader<'a> {
     data: &'a [u8],
     byte_pos: usize,
@@ -441,6 +446,7 @@ struct BitReader<'a> {
     acc_bits: u32,
 }
 
+#[cfg(test)]
 impl<'a> BitReader<'a> {
     fn new(data: &'a [u8]) -> Self {
         BitReader {
@@ -453,9 +459,7 @@ impl<'a> BitReader<'a> {
 
     /// Read and return the next `width` bits (`0` for `width == 0`, no bytes
     /// consumed). The caller must supply a `data` slice with enough bytes
-    /// for every `read` it intends to make — callers in this module size it
-    /// exactly via [`packed_byte_len`], validated up-front by
-    /// [`BKDReader::read_leaf_fixed_header`].
+    /// for every `read` it intends to make.
     fn read(&mut self, width: u8) -> u64 {
         while self.acc_bits < width as u32 {
             self.acc |= (self.data[self.byte_pos] as u128) << self.acc_bits;
@@ -467,6 +471,137 @@ impl<'a> BitReader<'a> {
         self.acc >>= width as u32;
         self.acc_bits -= width as u32;
         v
+    }
+}
+
+/// Unpack `out.len()` values of `width` bits each from `section`, laid out
+/// as [`BitWriter`] writes them: LSB-first, value `i` in bits
+/// `[i * width, (i + 1) * width)` (Issue #1932).
+///
+/// This replaces reading one value at a time through a byte-wise
+/// accumulator, which cost about 16 + 2 x `width` instructions per value:
+/// widths 1 to 64 each get a loop of their own ([`unpack_fixed`]), in which
+/// every group of eight values sits at fixed offsets and shifts.
+///
+/// # Errors
+///
+/// A `width` above 64, or a `section` shorter than the
+/// `ceil(out.len() * width / 8)` bytes the values take, is reported as a
+/// corrupted segment rather than read out of bounds.
+fn unpack_bits(section: &[u8], width: u8, out: &mut [u64]) -> Result<()> {
+    if width > 64 {
+        return Err(crate::error::LaurusError::index(format!(
+            "BKD leaf: a packed section of width {width} exceeds 64 bits — segment is corrupted"
+        )));
+    }
+    let needed = out
+        .len()
+        .checked_mul(width as usize)
+        .map(|bits| bits.div_ceil(8));
+    if needed.is_none_or(|needed| section.len() < needed) {
+        return Err(crate::error::LaurusError::index(format!(
+            "BKD leaf: a packed section of {} values of {width} bits has only {} bytes — \
+             segment is corrupted",
+            out.len(),
+            section.len()
+        )));
+    }
+    if width == 0 {
+        out.fill(0);
+        return Ok(());
+    }
+    // One monomorphized loop per width, so that each group of eight values
+    // has constant offsets and shifts. The literals are listed once. Every
+    // width that reaches here, 1 to 64, has an arm; the width-generic loop
+    // behind `_` is only what a width left out of the list would get.
+    macro_rules! dispatch {
+        ($($w:literal)*) => {
+            match width {
+                $($w => unpack_fixed::<$w>(section, out),)*
+                _ => unpack_simple(section, width, out),
+            }
+        };
+    }
+    dispatch!(
+        1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32
+        33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61
+        62 63 64
+    );
+    Ok(())
+}
+
+/// [`unpack_bits`] for one `W` in `1..=64`, after its checks.
+///
+/// Eight values of `W` bits fill exactly `W` bytes, so group `g` starts on
+/// byte `g * W` and its value `j` on bit `j * W` of the group. Every group
+/// whose loads stay inside `section` is unpacked with those constant
+/// offsets; the groups after it, and the values that do not fill a group,
+/// go through [`unpack_simple`], from the byte the first of them starts on.
+#[inline(always)]
+fn unpack_fixed<const W: usize>(section: &[u8], out: &mut [u64]) {
+    let mask = u64::MAX >> (64 - W);
+    // The bytes a group's loads reach from its start: its last value starts
+    // on bit 7 * W, and is loaded with 8 bytes (9 above 56 bits, where the
+    // value and its shift no longer fit in a `u64`).
+    let reach = 7 * W / 8 + if W <= 56 { 8 } else { 9 };
+    let (groups, _) = out.as_chunks_mut::<8>();
+    let safe = if section.len() >= reach {
+        groups.len().min((section.len() - reach) / W + 1)
+    } else {
+        0
+    };
+    for (group, values) in groups.iter_mut().take(safe).enumerate() {
+        let bytes = &section[group * W..group * W + reach];
+        for (j, value) in values.iter_mut().enumerate() {
+            let bit = j * W;
+            *value = load_bits(&bytes[bit / 8..], (bit % 8) as u32, W) & mask;
+        }
+    }
+    unpack_simple(&section[safe * W..], W as u8, &mut out[safe * 8..]);
+}
+
+/// [`unpack_bits`] for any `width` in `1..=64`, one value at a time:
+/// value `i` is loaded from byte `i * width / 8`, shifted by the bits before
+/// it in that byte, and masked. A load that would pass the end of `section`
+/// reads a zero-padded copy of the bytes left instead.
+///
+/// `section` must hold the `ceil(out.len() * width / 8)` bytes the values
+/// take, as [`unpack_bits`] checks.
+fn unpack_simple(section: &[u8], width: u8, out: &mut [u64]) {
+    let width = width as usize;
+    let mask = u64::MAX >> (64 - width);
+    let load = if width <= 56 { 8 } else { 9 };
+    for (i, value) in out.iter_mut().enumerate() {
+        let bit = i * width;
+        let byte = bit / 8;
+        let shift = (bit % 8) as u32;
+        let bits = if byte + load <= section.len() {
+            load_bits(&section[byte..], shift, width)
+        } else {
+            // Fewer than `load` bytes are left from `byte`, the value's
+            // first byte, which lies inside `section` (bit < len * 8).
+            let mut padded = [0u8; 16];
+            let rest = &section[byte..];
+            padded[..rest.len()].copy_from_slice(rest);
+            load_bits(&padded, shift, width)
+        };
+        *value = bits & mask;
+    }
+}
+
+/// The bits of `bytes` from bit `shift` (below 8) on, little-endian, for a
+/// value of `width` bits: 8 bytes hold it up to 56 bits, and a ninth one is
+/// added above that. The caller masks the result to `width` bits.
+#[inline(always)]
+fn load_bits(bytes: &[u8], shift: u32, width: usize) -> u64 {
+    let mut first = [0u8; 8];
+    first.copy_from_slice(&bytes[..8]);
+    let low = u64::from_le_bytes(first);
+    if width <= 56 {
+        low >> shift
+    } else {
+        let wide = u128::from(low) | (u128::from(bytes[8]) << 64);
+        (wide >> shift) as u64
     }
 }
 
@@ -1063,9 +1198,11 @@ impl BKDReader {
     /// child's AABB; leaves either short-circuit (Outside / Inside) or
     /// stream every (doc_id, point) candidate through `visitor.visit`.
     ///
-    /// The `scratch` buffer is reused across every leaf visited in this
+    /// The `scratch` buffers are reused across every leaf visited in this
     /// query, so steady-state queries on similarly-sized leaves run
-    /// allocation-free after the first `Crosses` leaf.
+    /// allocation-free after the first leaf of each kind: the first leaf
+    /// read grows the unpacked values (Issue #1932), the first `Crosses`
+    /// leaf the decoded points.
     fn intersect_subtree<R: StorageInput>(
         &self,
         reader: &mut StructReader<R>,
@@ -1087,14 +1224,14 @@ impl BKDReader {
 
         match visitor.compare(&left_aabb) {
             CellRelation::Outside => {}
-            CellRelation::Inside => self.collect_subtree(reader, left_offset, visitor)?,
+            CellRelation::Inside => self.collect_subtree(reader, left_offset, visitor, scratch)?,
             CellRelation::Crosses => {
                 self.intersect_subtree(reader, left_offset, visitor, scratch)?
             }
         }
         match visitor.compare(&right_aabb) {
             CellRelation::Outside => {}
-            CellRelation::Inside => self.collect_subtree(reader, right_offset, visitor)?,
+            CellRelation::Inside => self.collect_subtree(reader, right_offset, visitor, scratch)?,
             CellRelation::Crosses => {
                 self.intersect_subtree(reader, right_offset, visitor, scratch)?
             }
@@ -1105,10 +1242,12 @@ impl BKDReader {
     /// Walk a leaf at `offset`, classifying it via `visitor.compare` on the
     /// stored leaf AABB and dispatching points accordingly.
     ///
-    /// On `Crosses`, leaf points are decoded into the caller-supplied
-    /// `scratch.points` buffer (grown only on the first leaf large enough
-    /// to need it), so steady-state queries on similarly-sized leaves run
-    /// allocation-free after the first `Crosses` leaf.
+    /// Every packed section is unpacked into the caller-supplied
+    /// `scratch.values` buffer (Issue #1932), and on `Crosses` the leaf's
+    /// points are decoded into `scratch.points`; both grow only on the
+    /// first leaf large enough to need them, so steady-state queries on
+    /// similarly-sized leaves run allocation-free after the first leaf of
+    /// each kind.
     fn intersect_leaf<R: StorageInput>(
         &self,
         reader: &mut StructReader<R>,
@@ -1129,17 +1268,28 @@ impl BKDReader {
             CellRelation::Outside => Ok(()),
             CellRelation::Inside => {
                 Self::skip_points(reader, &leaf_header)?;
-                Self::decode_doc_ids_and_dispatch(reader, &leaf_header, None, num_dims, visitor)
+                Self::decode_doc_ids_and_dispatch(
+                    reader,
+                    &leaf_header,
+                    None,
+                    num_dims,
+                    visitor,
+                    &mut scratch.values,
+                )
             }
             CellRelation::Crosses => {
-                let points_buf = scratch.point_slice(leaf_header.count * num_dims);
-                Self::decode_points_into(reader, &leaf_header, num_dims, points_buf)?;
+                // Separate fields, so that the points stay borrowed while
+                // the doc ids are unpacked through `values`.
+                let IntersectScratch { points, values } = scratch;
+                let points_buf = grown(points, leaf_header.count * num_dims);
+                Self::decode_points_into(reader, &leaf_header, num_dims, points_buf, values)?;
                 Self::decode_doc_ids_and_dispatch(
                     reader,
                     &leaf_header,
                     Some(&*points_buf),
                     num_dims,
                     visitor,
+                    values,
                 )
             }
         }
@@ -1147,15 +1297,18 @@ impl BKDReader {
 
     /// Walk a subtree whose root the caller has already classified as
     /// `Inside`. No `compare` calls are made — every doc is reported via
-    /// `visit_inside` and the leaf point bytes are skipped entirely.
+    /// `visit_inside` and the leaf point bytes are skipped entirely. The
+    /// doc ids of every leaf are unpacked through the query's `scratch`
+    /// (Issue #1932).
     fn collect_subtree<R: StorageInput>(
         &self,
         reader: &mut StructReader<R>,
         offset: u64,
         visitor: &mut dyn IntersectVisitor,
+        scratch: &mut IntersectScratch,
     ) -> Result<()> {
         if offset < self.header.index_start_offset {
-            return self.collect_leaf(reader, offset, visitor);
+            return self.collect_leaf(reader, offset, visitor, scratch);
         }
         let num_dims = self.header.num_dims as usize;
         reader.seek(SeekFrom::Start(offset))?;
@@ -1166,8 +1319,8 @@ impl BKDReader {
         reader.seek(SeekFrom::Current(aabb_bytes as i64))?;
         let left_offset = reader.read_u64()?;
         let right_offset = reader.read_u64()?;
-        self.collect_subtree(reader, left_offset, visitor)?;
-        self.collect_subtree(reader, right_offset, visitor)?;
+        self.collect_subtree(reader, left_offset, visitor, scratch)?;
+        self.collect_subtree(reader, right_offset, visitor, scratch)?;
         Ok(())
     }
 
@@ -1179,6 +1332,7 @@ impl BKDReader {
         reader: &mut StructReader<R>,
         offset: u64,
         visitor: &mut dyn IntersectVisitor,
+        scratch: &mut IntersectScratch,
     ) -> Result<()> {
         reader.seek(SeekFrom::Start(offset))?;
         let num_dims = self.header.num_dims as usize;
@@ -1189,7 +1343,14 @@ impl BKDReader {
             self.header.block_size,
         )?;
         Self::skip_points(reader, &leaf_header)?;
-        Self::decode_doc_ids_and_dispatch(reader, &leaf_header, None, num_dims, visitor)
+        Self::decode_doc_ids_and_dispatch(
+            reader,
+            &leaf_header,
+            None,
+            num_dims,
+            visitor,
+            &mut scratch.values,
+        )
     }
 
     /// Read a leaf's fixed-size header fields (`count`, AABB, doc_id
@@ -1276,6 +1437,7 @@ impl BKDReader {
         header: &LeafHeader,
         num_dims: usize,
         points_buf: &mut [f64],
+        values: &mut Vec<u64>,
     ) -> Result<()> {
         let count = header.count;
         for d in 0..num_dims {
@@ -1290,13 +1452,15 @@ impl BKDReader {
                 }
                 continue;
             }
-            reader.read_raw_with(len, |raw: &[u8]| {
-                let mut bit_reader = BitReader::new(raw);
-                for i in 0..count {
-                    let delta = bit_reader.read(bits);
-                    points_buf[i * num_dims + d] = sortable_u64_to_f64(base.wrapping_add(delta));
-                }
-            })?;
+            // Grown only for a section of nonzero length: a value takes at
+            // least one bit, so the section's bytes, which the file holds
+            // (`checked_len` in `read_leaf_fixed_header`), bound its size
+            // to at most 64 values per byte, not a header's `count` alone.
+            let deltas = grown(values, count);
+            reader.read_raw_with(len, |raw: &[u8]| unpack_bits(raw, bits, deltas))??;
+            for (i, &delta) in deltas.iter().enumerate() {
+                points_buf[i * num_dims + d] = sortable_u64_to_f64(base.wrapping_add(delta));
+            }
         }
         Ok(())
     }
@@ -1304,58 +1468,65 @@ impl BKDReader {
     /// Decode a leaf's packed doc_id section and report each doc id via
     /// `visitor.visit` (when `points_buf` is `Some`, i.e. the `Crosses`
     /// path) or `visitor.visit_inside` (the `Inside` path, `points_buf`
-    /// is `None`).
+    /// is `None`). The deltas are unpacked into `values`, the query's
+    /// reused buffer, in one pass (Issue #1932).
     fn decode_doc_ids_and_dispatch<R: StorageInput>(
         reader: &mut StructReader<R>,
         header: &LeafHeader,
         points_buf: Option<&[f64]>,
         num_dims: usize,
         visitor: &mut dyn IntersectVisitor,
+        values: &mut Vec<u64>,
     ) -> Result<()> {
         let count = header.count;
         let base = header.doc_id_base;
         let bits = header.doc_id_bits;
         let len = header.doc_id_section_len;
 
-        let dispatch = |visitor: &mut dyn IntersectVisitor, doc_id: u64, i: usize| match points_buf
-        {
-            Some(buf) => visitor.visit(doc_id, &buf[i * num_dims..(i + 1) * num_dims]),
-            None => visitor.visit_inside(doc_id),
-        };
-
         if len == 0 {
             // bits == 0: every doc_id in this leaf equals doc_id_base.
             for i in 0..count {
-                dispatch(visitor, base, i);
+                match points_buf {
+                    Some(buf) => visitor.visit(base, &buf[i * num_dims..(i + 1) * num_dims]),
+                    None => visitor.visit_inside(base),
+                }
             }
             return Ok(());
         }
 
-        reader.read_raw_with(len, |raw: &[u8]| -> Result<()> {
-            let mut bit_reader = BitReader::new(raw);
-            let mut running = base;
-            for i in 0..count {
-                let delta = bit_reader.read(bits);
-                // Issue #1142: doc_ids are packed as consecutive deltas
-                // (value i is `doc_id[i-1] + delta`, with `doc_id[-1] :=
-                // base`), so decoding accumulates rather than adding to a
-                // fixed anchor. The very first delta is always 0 by
-                // construction (the leaf's smallest doc_id, sorted to
-                // position 0, has nothing before it to differ from) --
-                // a nonzero value here can only mean the file is
-                // corrupted or was written by a non-conforming encoder,
-                // since a conforming writer can never produce one.
-                if i == 0 && delta != 0 {
-                    return Err(crate::error::LaurusError::index(
-                        "BKD leaf: first packed doc_id delta must be 0 — segment is corrupted"
-                            .to_string(),
-                    ));
+        // Grown only for a section of nonzero length, as in
+        // `decode_points_into`.
+        let deltas = grown(values, count);
+        reader.read_raw_with(len, |raw: &[u8]| unpack_bits(raw, bits, deltas))??;
+        // Issue #1142: doc_ids are packed as consecutive deltas (value i is
+        // `doc_id[i-1] + delta`, with `doc_id[-1] := base`), so decoding
+        // accumulates rather than adding to a fixed anchor. The very first
+        // delta is always 0 by construction (the leaf's smallest doc_id,
+        // sorted to position 0, has nothing before it to differ from) -- a
+        // nonzero value here can only mean the file is corrupted or was
+        // written by a non-conforming encoder, since a conforming writer can
+        // never produce one. It is checked before any doc id is reported.
+        if deltas.first().is_some_and(|&delta| delta != 0) {
+            return Err(crate::error::LaurusError::index(
+                "BKD leaf: first packed doc_id delta must be 0 — segment is corrupted".to_string(),
+            ));
+        }
+        let mut running = base;
+        match points_buf {
+            Some(buf) => {
+                for (i, &delta) in deltas.iter().enumerate() {
+                    running = running.wrapping_add(delta);
+                    visitor.visit(running, &buf[i * num_dims..(i + 1) * num_dims]);
                 }
-                running = running.wrapping_add(delta);
-                dispatch(visitor, running, i);
             }
-            Ok(())
-        })?
+            None => {
+                for &delta in deltas.iter() {
+                    running = running.wrapping_add(delta);
+                    visitor.visit_inside(running);
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1379,30 +1550,37 @@ struct LeafHeader {
     doc_id_section_len: usize,
 }
 
-/// Per-query scratch buffer reused across every leaf visited by
-/// [`BKDReader::intersect`]. Holding the buffer outside the recursion lets
-/// `Crosses` leaves reuse the same allocation instead of allocating a fresh
-/// `Vec<f64>` of `count * num_dims` floats per leaf.
+/// Per-query scratch buffers reused across every leaf visited by
+/// [`BKDReader::intersect`]. Holding them outside the recursion lets leaves
+/// reuse the same allocations instead of allocating fresh ones per leaf.
 struct IntersectScratch {
-    /// Backing storage for leaf point bytes. Grown on demand to the largest
-    /// leaf encountered, never shrunk during one query.
+    /// Backing storage for a `Crosses` leaf's decoded points. Grown on
+    /// demand to the largest leaf encountered, never shrunk during one
+    /// query.
     points: Vec<f64>,
+    /// Backing storage for one packed section's unpacked values: a
+    /// dimension's point deltas or the doc id deltas (Issue #1932). Grown
+    /// like `points`.
+    values: Vec<u64>,
 }
 
 impl IntersectScratch {
     fn new() -> Self {
-        IntersectScratch { points: Vec::new() }
-    }
-
-    /// Return a mutable slice with at least `len` elements, growing the
-    /// backing buffer with `Vec::resize` if needed. Returned slice always
-    /// has exactly `len` elements.
-    fn point_slice(&mut self, len: usize) -> &mut [f64] {
-        if self.points.len() < len {
-            self.points.resize(len, 0.0);
+        IntersectScratch {
+            points: Vec::new(),
+            values: Vec::new(),
         }
-        &mut self.points[..len]
     }
+}
+
+/// The first `len` elements of `buf`, growing it with `Vec::resize` if it
+/// is shorter. Never shrinks it, so a buffer reused across leaves allocates
+/// only for the largest one.
+fn grown<T: Copy + Default>(buf: &mut Vec<T>, len: usize) -> &mut [T] {
+    if buf.len() < len {
+        buf.resize(len, T::default());
+    }
+    &mut buf[..len]
 }
 
 impl BKDTree for BKDReader {
@@ -2105,7 +2283,8 @@ mod tests {
         // -INFINITY..+INFINITY: in sortable-u64 space that's the full
         // width, i.e. `bits_needed(...) == 64` for this dimension — the
         // exact boundary a naive `1u64 << width` bit-packer would panic on
-        // (see `BitWriter`/`BitReader`'s `u128` accumulator).
+        // (see `BitWriter`'s `u128` accumulator, and the mask and ninth
+        // byte of `unpack_bits` above 56 bits).
         let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
         let points: Vec<f64> = vec![f64::NEG_INFINITY, -10.0, 0.0, 10.0, f64::INFINITY];
         let doc_ids: Vec<u64> = vec![100, 200, 300, 400, 500];
@@ -2195,6 +2374,320 @@ mod tests {
         let mut r = BitReader::new(&bytes);
         assert_eq!(r.read(64), 0);
         assert_eq!(r.read(64), u64::MAX);
+    }
+
+    // ---- Issue #1932: bulk unpacking ----
+
+    /// `count` values of `width` bits for the unpacking tests: every value
+    /// at the maximum (`pattern` 0), pseudo-random ones (1), or 0 and the
+    /// maximum in turn (2).
+    fn unpack_test_values(width: u8, count: usize, pattern: usize) -> Vec<u64> {
+        let max = if width == 0 {
+            0
+        } else {
+            u64::MAX >> (64 - width)
+        };
+        let mut state = 0x9E37_79B9_7F4A_7C15u64 ^ (u64::from(width) << 32) ^ count as u64;
+        (0..count)
+            .map(|i| match pattern {
+                0 => max,
+                1 => {
+                    state = state
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    (state ^ (state >> 29)) & max
+                }
+                _ => {
+                    if i % 2 == 0 {
+                        0
+                    } else {
+                        max
+                    }
+                }
+            })
+            .collect()
+    }
+
+    /// `values` packed by [`BitWriter`] at `width` bits each.
+    fn pack_test_values(values: &[u64], width: u8) -> Vec<u8> {
+        let mut writer = BitWriter::new();
+        for &value in values {
+            writer.write(value, width);
+        }
+        writer.finish()
+    }
+
+    /// The counts the unpacking tests use: every count up to 64, so that
+    /// every tail after 0 to 7 groups of eight values is covered, and the
+    /// counts around a group's and a leaf's size.
+    fn unpack_test_counts() -> impl Iterator<Item = usize> {
+        (1..=64).chain([127, 128, 129, 311, 312, 313, 511, 512])
+    }
+
+    /// Issue #1932: `unpack_bits`, and the width-generic loop it falls back
+    /// to, return what the one-value-at-a-time `BitReader` returns, for
+    /// every width, every tail and three kinds of values.
+    #[test]
+    fn unpack_bits_matches_bit_reader_for_every_width_and_count() {
+        let mut out = Vec::new();
+        for width in 0..=64u8 {
+            for count in unpack_test_counts() {
+                for pattern in 0..3 {
+                    let what = format!("width {width}, count {count}, pattern {pattern}");
+                    let values = unpack_test_values(width, count, pattern);
+                    let bytes = pack_test_values(&values, width);
+                    let mut reader = BitReader::new(&bytes);
+                    let expected: Vec<u64> = (0..count).map(|_| reader.read(width)).collect();
+                    assert_eq!(expected, values, "BitReader, {what}");
+
+                    out.clear();
+                    out.resize(count, u64::MAX);
+                    unpack_bits(&bytes, width, &mut out).unwrap();
+                    assert_eq!(out, expected, "unpack_bits, {what}");
+                    if width > 0 {
+                        out.fill(u64::MAX);
+                        unpack_simple(&bytes, width, &mut out);
+                        assert_eq!(out, expected, "unpack_simple, {what}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Issue #1932: a section one byte shorter than its values take, and a
+    /// width above 64, are refused as corruption rather than read out of
+    /// bounds.
+    #[test]
+    fn unpack_bits_refuses_a_short_section_and_a_width_above_64() {
+        for width in 1..=64u8 {
+            for count in unpack_test_counts() {
+                let bytes = pack_test_values(&unpack_test_values(width, count, 1), width);
+                let mut out = vec![0; count];
+                let err = unpack_bits(&bytes[..bytes.len() - 1], width, &mut out).unwrap_err();
+                let msg = format!("{err:?}");
+                assert!(
+                    msg.contains("corrupted"),
+                    "width {width}, count {count}: {msg}"
+                );
+            }
+        }
+        let err = unpack_bits(&[0u8; 9], 65, &mut [0; 1]).unwrap_err();
+        let msg = format!("{err:?}");
+        assert!(msg.contains("exceeds 64"), "{msg}");
+    }
+
+    /// Visitor that answers `Inside` for every cell, so that a one-leaf tree
+    /// is read through `intersect_leaf`'s `Inside` arm and a tree of many
+    /// leaves through `collect_subtree` / `collect_leaf`. Records every doc
+    /// id reported.
+    #[derive(Default)]
+    struct InsideIdsVisitor {
+        doc_ids: Vec<u64>,
+    }
+
+    impl IntersectVisitor for InsideIdsVisitor {
+        fn compare(&self, _cell: &AABB) -> CellRelation {
+            CellRelation::Inside
+        }
+        fn visit_inside(&mut self, doc_id: u64) {
+            self.doc_ids.push(doc_id);
+        }
+        fn visit(&mut self, _doc_id: u64, _point: &[f64]) {
+            unreachable!("compare always returns Inside");
+        }
+    }
+
+    /// Issue #1932: for every width 0 to 64, a one-leaf tree whose doc id
+    /// gaps and point deltas both take that width comes back through both
+    /// leaf paths as written, stably sorted by doc id.
+    #[test]
+    fn a_leaf_of_every_width_round_trips_through_both_paths() {
+        let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        // From -inf up to 2^63 above it, sortable values are -inf or
+        // finite: no NaN, which the writer refuses.
+        let low = f64_to_sortable_u64(f64::NEG_INFINITY);
+        // Doc ids start here rather than at 0, so that a leaf's doc ids
+        // must be summed from its `doc_id_base`.
+        let first_doc_id = 1u64 << 40;
+        for width in 0..=64u8 {
+            // `bits_needed(top) == width`.
+            let top = if width == 0 { 0 } else { 1u64 << (width - 1) };
+            for count in [1usize, 7, 8, 9, 63, 64, 65, 511, 512] {
+                let what = format!("width {width}, count {count}");
+                // Doc ids 1 apart (all equal at width 0), the last `top`
+                // above the one before; point deltas from 0 to `top`. In
+                // reverse, so that the writer's sort by doc id has work.
+                let mut doc_ids: Vec<u64> = (0..count as u64)
+                    .map(|i| first_doc_id + if width == 0 { 7 } else { i })
+                    .collect();
+                if count >= 2 && width > 0 {
+                    doc_ids[count - 1] = doc_ids[count - 2] + top;
+                }
+                let deltas: Vec<u64> = (0..count as u64)
+                    .map(|i| match i {
+                        0 => top,
+                        1 => 0,
+                        _ => i.wrapping_mul(2_654_435_761) % (top + 1),
+                    })
+                    .collect();
+                doc_ids.reverse();
+                let points: Vec<f64> = deltas
+                    .iter()
+                    .rev()
+                    .map(|&delta| sortable_u64_to_f64(low + delta))
+                    .collect();
+                if count >= 2 {
+                    let max_gap = doc_ids
+                        .iter()
+                        .rev()
+                        .collect::<Vec<_>>()
+                        .windows(2)
+                        .map(|pair| pair[1] - pair[0])
+                        .max()
+                        .unwrap();
+                    assert_eq!(bits_needed(max_gap), width, "doc ids, {what}");
+                    assert_eq!(bits_needed(top), width, "points, {what}");
+                }
+
+                let name = format!("width_{width}_{count}.bkd");
+                let mut writer = BKDWriter::new(storage.create_output(&name).unwrap(), 1);
+                writer.write(&points, &doc_ids).unwrap();
+                writer.finish().unwrap();
+
+                let mut expected: Vec<(u64, u64)> = doc_ids
+                    .iter()
+                    .zip(&points)
+                    .map(|(&doc_id, point)| (doc_id, point.to_bits()))
+                    .collect();
+                expected.sort_by_key(|&(doc_id, _)| doc_id);
+
+                let reader = BKDReader::open(storage.clone(), &name).unwrap();
+                let mut inside = InsideIdsVisitor::default();
+                reader.intersect(&mut inside).unwrap();
+                let expected_ids: Vec<u64> = expected.iter().map(|&(doc_id, _)| doc_id).collect();
+                assert_eq!(inside.doc_ids, expected_ids, "Inside, {what}");
+
+                let mut crosses = CollectAllVisitor::default();
+                reader.intersect(&mut crosses).unwrap();
+                let mut got: Vec<(u64, u64)> = crosses
+                    .entries
+                    .iter()
+                    .map(|(doc_id, point)| (*doc_id, point[0].to_bits()))
+                    .collect();
+                let got_ids: Vec<u64> = got.iter().map(|&(doc_id, _)| doc_id).collect();
+                assert_eq!(got_ids, expected_ids, "Crosses doc ids, {what}");
+                // The points of one doc id keep the order the writer had
+                // them in, not the input's, so they are compared as a set.
+                got.sort_unstable();
+                expected.sort_unstable();
+                assert_eq!(got, expected, "Crosses points, {what}");
+            }
+        }
+    }
+
+    /// Issue #1932: a tree of many leaves, of different sizes and widths,
+    /// reports every doc id and point through `collect_subtree` /
+    /// `collect_leaf` (every cell `Inside`) and through `intersect_leaf`
+    /// (every cell `Crosses`), with one buffer reused across its leaves.
+    #[test]
+    fn leaves_of_different_sizes_and_widths_share_the_query_buffer() {
+        let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let mut state = 12_345u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            state >> 11
+        };
+        let n = 1000u64;
+        // Values and doc id gaps of very different magnitudes, so that the
+        // leaves' widths differ.
+        let points: Vec<f64> = (0..n).map(|i| (next() >> (i % 50)) as f64).collect();
+        let mut doc_id = 0u64;
+        let doc_ids: Vec<u64> = (0..n)
+            .map(|i| {
+                doc_id += 1u64 << (i % 40);
+                doc_id
+            })
+            .collect();
+        let mut writer =
+            BKDWriter::new(storage.create_output("mixed.bkd").unwrap(), 1).with_block_size(16);
+        writer.write(&points, &doc_ids).unwrap();
+        writer.finish().unwrap();
+
+        let reader = BKDReader::open(storage.clone(), "mixed.bkd").unwrap();
+        assert!(
+            reader.header.root_node_offset >= reader.header.index_start_offset,
+            "the root must be an internal node, for the Inside walk to reach collect_leaf"
+        );
+        let mut inside = InsideIdsVisitor::default();
+        reader.intersect(&mut inside).unwrap();
+        inside.doc_ids.sort_unstable();
+        assert_eq!(inside.doc_ids, doc_ids);
+
+        let mut crosses = CollectAllVisitor::default();
+        reader.intersect(&mut crosses).unwrap();
+        let mut got: Vec<(u64, u64)> = crosses
+            .entries
+            .iter()
+            .map(|(doc_id, point)| (*doc_id, point[0].to_bits()))
+            .collect();
+        got.sort_unstable();
+        let mut expected: Vec<(u64, u64)> = doc_ids
+            .iter()
+            .zip(&points)
+            .map(|(&doc_id, point)| (doc_id, point.to_bits()))
+            .collect();
+        expected.sort_unstable();
+        assert_eq!(got, expected);
+    }
+
+    /// Issue #1932: a nonzero first doc id delta is refused on the
+    /// `collect_leaf` path too: a leaf of a tree of many leaves, reached
+    /// through an `Inside` subtree, whose first delta was changed after it
+    /// was written.
+    #[test]
+    fn a_nonzero_leading_doc_id_delta_is_refused_on_the_collect_leaf_path() {
+        use std::io::{Read, Write};
+
+        let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        // Constant points take no bytes, so each leaf's doc id section
+        // directly follows its fixed fields.
+        let points = vec![5.0; 64];
+        let doc_ids: Vec<u64> = (0..64).map(|i| i * 3).collect();
+        let mut writer =
+            BKDWriter::new(storage.create_output("multi.bkd").unwrap(), 1).with_block_size(16);
+        writer.write(&points, &doc_ids).unwrap();
+        writer.finish().unwrap();
+
+        let mut bytes = Vec::new();
+        storage
+            .open_input("multi.bkd")
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        // The first leaf follows the header: count (4 bytes), leaf_min and
+        // leaf_max (8 each), doc_id_base (8), doc_id_bits (1), then its doc
+        // id section, whose lowest bit is the first delta's.
+        let header_size = BKDWriter::<Box<dyn StorageOutput>>::header_size(1) as usize;
+        assert!(
+            bytes[header_size + 28] > 0,
+            "the leaf must pack its doc ids"
+        );
+        bytes[header_size + 29] |= 0x01;
+        let mut output = storage.create_output("multi.bkd").unwrap();
+        output.write_all(&bytes).unwrap();
+        output.close().unwrap();
+
+        let reader = BKDReader::open(storage.clone(), "multi.bkd").unwrap();
+        assert!(reader.header.root_node_offset >= reader.header.index_start_offset);
+        let mut visitor = InsideIdsVisitor::default();
+        let err = reader.intersect(&mut visitor).unwrap_err();
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("first packed doc_id delta"),
+            "unexpected error: {msg}"
+        );
     }
 
     #[test]
@@ -2624,8 +3117,9 @@ mod tests {
         // so `checked_len` alone would let it through — isolating this test
         // to the dedicated `doc_id_bits <= 64` check, not the general
         // packed-length bound (see `rejects_leaf_whose_packed_length_overruns_the_file`
-        // for that one). Without the dedicated check, `BitReader::read(200)`
-        // would panic on `1u128 << 200` (shift amount >= 128).
+        // for that one). Without the dedicated check, `unpack_bits` would
+        // still refuse the width (Issue #1932), with a less specific
+        // message.
         let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
         write_hand_crafted_single_leaf_file(
             &storage,
