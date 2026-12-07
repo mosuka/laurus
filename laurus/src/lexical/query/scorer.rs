@@ -1037,6 +1037,23 @@ impl Scorer for ConstantScorer {
     }
 }
 
+/// A clause's matcher and scorer, for a scorer that asks the matcher only
+/// about the documents it scores, by its approximation (Issue #579): the
+/// clause's two-phase matcher, not moved to a match, with its scorer, or
+/// else its matcher and scorer from one pass (#996).
+fn clause_matcher_scorer(
+    reader: &dyn crate::lexical::reader::LexicalIndexReader,
+    query: &dyn Query,
+) -> Result<(
+    Box<dyn crate::lexical::query::matcher::Matcher>,
+    Box<dyn Scorer>,
+)> {
+    match query.two_phase_matcher(reader)? {
+        Some(matcher) => Ok((matcher, query.scorer(reader)?)),
+        None => query.matcher_scorer(reader),
+    }
+}
+
 /// A scorer that combines multiple scorers by summing their scores.
 #[derive(Debug)]
 pub struct BooleanScorer {
@@ -1062,9 +1079,12 @@ impl BooleanScorer {
     ) -> Result<Self> {
         let mut clauses = Vec::with_capacity(queries.len());
         for query in queries {
-            // One pass per clause (#996): queries with an expensive
-            // shared candidate computation build both from a single run.
-            let (matcher, scorer) = query.matcher_scorer(reader)?;
+            // A clause's matcher is only asked about the documents scored,
+            // by its approximation (Issue #579), so a two-phase one need not
+            // be on a match when made. Otherwise one pass per clause (#996):
+            // queries with an expensive shared candidate computation build
+            // both from a single run.
+            let (matcher, scorer) = clause_matcher_scorer(reader, query.as_ref())?;
             clauses.push((
                 LeafScorer::from_box(scorer),
                 crate::lexical::query::matcher::LeafMatcher::from_box(matcher),
@@ -1090,9 +1110,10 @@ impl Scorer for BooleanScorer {
         let mut clauses = self.clauses.borrow_mut();
 
         for (scorer, matcher) in clauses.iter_mut() {
-            // Skip to the target document; a clause that does not hold it
-            // contributes zero.
-            if matcher.skip_to(doc_id)? && matcher.doc_id() == doc_id {
+            // Move the clause's approximation to the target document and
+            // confirm it there only (Issue #579); a clause that does not
+            // match it contributes zero.
+            if matcher.approximate_advance(doc_id)? == doc_id && matcher.matches()? {
                 let tf = matcher.weighted_term_freq();
                 total_score += scorer.score(doc_id, tf, None)?;
             }
@@ -1195,8 +1216,9 @@ pub struct DisjunctionMaxScorer {
 unsafe impl Send for DisjunctionMaxScorer {}
 
 impl DisjunctionMaxScorer {
-    /// Create a new dis-max scorer. Mirrors [`BooleanScorer::new`]: one
-    /// matcher/scorer pass per clause (#996).
+    /// Create a new dis-max scorer. Mirrors [`BooleanScorer::new`]: a
+    /// clause's two-phase matcher, or one matcher/scorer pass per clause
+    /// (#996).
     pub fn new(
         reader: &dyn crate::lexical::reader::LexicalIndexReader,
         queries: Vec<Box<dyn Query>>,
@@ -1205,7 +1227,7 @@ impl DisjunctionMaxScorer {
     ) -> Result<Self> {
         let mut clauses = Vec::with_capacity(queries.len());
         for query in queries {
-            let (matcher, scorer) = query.matcher_scorer(reader)?;
+            let (matcher, scorer) = clause_matcher_scorer(reader, query.as_ref())?;
             clauses.push((
                 LeafScorer::from_box(scorer),
                 crate::lexical::query::matcher::LeafMatcher::from_box(matcher),
@@ -1234,7 +1256,8 @@ impl Scorer for DisjunctionMaxScorer {
         let mut matched = false;
 
         for (scorer, matcher) in clauses.iter_mut() {
-            if matcher.skip_to(doc_id)? && matcher.doc_id() == doc_id {
+            // As in `BooleanScorer::score` (Issue #579).
+            if matcher.approximate_advance(doc_id)? == doc_id && matcher.matches()? {
                 matched = true;
                 let tf = matcher.weighted_term_freq();
                 let score = scorer.score(doc_id, tf, None)?;

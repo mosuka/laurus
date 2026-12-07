@@ -347,12 +347,15 @@ impl PhraseSlot {
 /// none of the candidates a move skips. No match is found before the search
 /// asks for one.
 ///
-/// A conjunction asks each of its matchers for a matching document, not
-/// for a candidate, so inside one the phrase still checks its candidates
-/// from each document the other clauses hold up to its own next match.
-/// Checking only the documents that every clause's approximation holds, as
-/// Lucene does, needs an approximation phase in the matchers themselves
-/// (Issue #579's option C).
+/// It is two-phase (see [`Matcher::is_two_phase`], Issue #579's option C):
+/// a conjunction, an exclusion or a scorer moves it by its approximation and
+/// checks its positions only where every clause's approximation agrees. An
+/// approximate move moves each slot once, and when they do not line up it
+/// stops on the first document past the target that a slot is on, a lower
+/// bound of the next candidate, as Tantivy's `seek_danger` does;
+/// [`Matcher::approximation_on_doc`] moves the slots behind it there.
+/// [`TwoPhasePhraseMatcher::approximate`] makes one that is not moved to
+/// its first match, for such a consumer.
 ///
 /// Unlike [`PhraseMatcher`], it reads the positions of a one-term phrase
 /// too, so it matches nothing in a field indexed without them;
@@ -374,15 +377,26 @@ pub struct TwoPhasePhraseMatcher {
     buffers: Vec<Vec<u64>>,
     /// Maximum distance between the phrase's terms (0 for an exact phrase).
     slop: u32,
-    /// The current match, or `u64::MAX` once there is none left.
+    /// The current match, or `u64::MAX` once there is none left. After an
+    /// approximate move, a candidate or a lower bound of the next one, not
+    /// confirmed (Issue #579).
     doc: u64,
-    /// The current match's number of phrase matches.
+    /// Whether `doc` is a confirmed match.
+    confirmed: bool,
+    /// Whether every slot is on `doc`, which makes it a candidate.
+    aligned: bool,
+    /// The current match's number of phrase matches; 0 while `doc` is not
+    /// confirmed.
     count: u32,
-    /// The current match's weighted phrase frequency.
+    /// The current match's weighted phrase frequency; 0 while `doc` is not
+    /// confirmed.
     weight: f32,
     /// The documents of the position with the fewest: an upper bound on
     /// the phrase's matches.
     cost: u64,
+    /// The expected cost of checking a candidate's positions (see
+    /// [`Matcher::match_cost`]).
+    match_cost: f32,
 }
 
 impl TwoPhasePhraseMatcher {
@@ -403,6 +417,52 @@ impl TwoPhasePhraseMatcher {
         positions: &[Vec<String>],
         slop: u32,
     ) -> Result<Self> {
+        let mut matcher = Self::unpositioned(reader, field, positions, slop)?;
+        if matcher.doc != u64::MAX {
+            matcher.seek_from(matcher.doc)?;
+        }
+        Ok(matcher)
+    }
+
+    /// Create a matcher for a consumer that moves it in two phases (see
+    /// [`Matcher::is_two_phase`]): on its first candidate, or a lower bound
+    /// of it, not moved to its first match, whose positions it reads only
+    /// when asked (Issue #579).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a term's postings cannot be read.
+    pub fn approximate(
+        reader: &dyn LexicalIndexReader,
+        field: &str,
+        positions: &[Vec<String>],
+        slop: u32,
+    ) -> Result<Self> {
+        let mut matcher = Self::unpositioned(reader, field, positions, slop)?;
+        if matcher.doc != u64::MAX {
+            matcher.approximate_from(matcher.doc)?;
+        }
+        Ok(matcher)
+    }
+
+    /// The matcher with `match_cost` as the expected cost of checking a
+    /// candidate's positions (see [`Matcher::match_cost`]). The default is
+    /// 256 for each of the phrase's terms, the fixed part of Lucene's cost
+    /// of a term's positions.
+    pub fn with_match_cost(mut self, match_cost: f32) -> Self {
+        self.match_cost = match_cost;
+        self
+    }
+
+    /// The matcher with its slots on their first postings, on the first
+    /// document of the slot with the fewest, or with no document when a
+    /// position has no term in the index.
+    fn unpositioned(
+        reader: &dyn LexicalIndexReader,
+        field: &str,
+        positions: &[Vec<String>],
+        slop: u32,
+    ) -> Result<Self> {
         let mut slots = Vec::with_capacity(positions.len());
         let mut matchable = !positions.is_empty();
         for alternatives in positions {
@@ -417,31 +477,40 @@ impl TwoPhasePhraseMatcher {
         let mut order: Vec<usize> = (0..slots.len()).collect();
         order.sort_by_key(|&slot| slots[slot].cost);
         let cost = order.first().map_or(0, |&slot| slots[slot].cost);
+        let doc = match order.first() {
+            Some(&first) if matchable => slots[first].doc(),
+            _ => u64::MAX,
+        };
         let buffers = vec![Vec::new(); slots.len()];
-        let mut matcher = TwoPhasePhraseMatcher {
+        let terms: usize = positions.iter().map(Vec::len).sum();
+        Ok(TwoPhasePhraseMatcher {
             slots,
             order,
             buffers,
             slop,
-            doc: u64::MAX,
+            doc,
+            confirmed: false,
+            aligned: false,
             count: 0,
             weight: 0.0,
             cost,
-        };
-        if matchable {
-            let first = matcher.slots[matcher.order[0]].doc();
-            matcher.seek_from(first)?;
-        }
-        Ok(matcher)
+            match_cost: DEFAULT_TERM_POSITIONS_COST * terms as f32,
+        })
     }
 
-    /// Move to the first match at or after `target`, or past the last one.
+    /// Move to the first match at or after `target`, or past the last one,
+    /// writing the matcher's fields only where it ends. An error leaves it
+    /// on its document, in the state it was in there: a confirmed match
+    /// stays one, and one not confirmed is confirmed again from its slots.
     fn seek_from(&mut self, mut target: u64) -> Result<bool> {
+        if !self.confirmed {
+            // The slots are about to move off the document.
+            self.aligned = false;
+        }
         loop {
             if target == u64::MAX {
                 self.doc = u64::MAX;
-                self.count = 0;
-                self.weight = 0.0;
+                self.unconfirm();
                 return Ok(false);
             }
             // Move every slot to `target` or past it; a slot past it moves
@@ -458,33 +527,92 @@ impl TwoPhasePhraseMatcher {
             if !aligned {
                 continue;
             }
-
-            // Confirm the candidate. A slot without positions here (a
-            // document indexed without them) rules it out; the rest are not
-            // read.
-            #[cfg(test)]
-            test_hooks::record_candidate_checked();
-            let mut complete = true;
-            for (slot, buffer) in self.slots.iter().zip(&mut self.buffers) {
-                slot.positions_into(target, buffer)?;
-                if buffer.is_empty() {
-                    complete = false;
-                    break;
-                }
-            }
-            if complete {
-                let (count, weight) = PhraseMatcher::phrase_frequency(&self.buffers, self.slop);
-                if count > 0 {
-                    self.doc = target;
-                    self.count = count;
-                    self.weight = weight;
-                    return Ok(true);
-                }
+            if let Some((count, weight)) = self.phrase_frequency_at(target)? {
+                self.doc = target;
+                self.confirmed = true;
+                self.aligned = true;
+                self.count = count;
+                self.weight = weight;
+                return Ok(true);
             }
             target = target.saturating_add(1);
         }
     }
+
+    /// Move the approximation to `target` or past it: each slot once, the
+    /// slot with the fewest postings first. On the first slot past
+    /// `target`, stop there, on a lower bound of the next candidate, with
+    /// the slots after it not moved (Issue #579). The document is not
+    /// confirmed.
+    fn approximate_from(&mut self, target: u64) -> Result<u64> {
+        self.unconfirm();
+        if target == u64::MAX {
+            self.doc = u64::MAX;
+            return Ok(u64::MAX);
+        }
+        for &slot in &self.order {
+            let doc = self.slots[slot].advance_to(target)?;
+            if doc != target {
+                self.doc = doc;
+                return Ok(doc);
+            }
+        }
+        self.doc = target;
+        self.aligned = true;
+        Ok(target)
+    }
+
+    /// Whether every slot is on `doc`, moving the slots behind it there; a
+    /// slot that goes past it leaves `doc` as it is, a lower bound still.
+    fn align_on_doc(&mut self) -> Result<bool> {
+        if self.aligned {
+            return Ok(true);
+        }
+        let target = self.doc;
+        for &slot in &self.order {
+            if self.slots[slot].advance_to(target)? != target {
+                return Ok(false);
+            }
+        }
+        self.aligned = true;
+        Ok(true)
+    }
+
+    /// The phrase frequency and weight of `doc`, on which every slot is,
+    /// read from its positions, or `None` when they hold no match. A slot
+    /// without positions there (a document indexed without them) rules it
+    /// out; the rest are not read.
+    #[inline(always)]
+    fn phrase_frequency_at(&mut self, doc: u64) -> Result<Option<(u32, f32)>> {
+        #[cfg(test)]
+        test_hooks::record_candidate_checked();
+        for (slot, buffer) in self.slots.iter().zip(&mut self.buffers) {
+            slot.positions_into(doc, buffer)?;
+            if buffer.is_empty() {
+                return Ok(None);
+            }
+        }
+        let (count, weight) = PhraseMatcher::phrase_frequency(&self.buffers, self.slop);
+        Ok((count > 0).then_some((count, weight)))
+    }
+
+    /// Forget the current document's confirmation, its alignment and its
+    /// frequencies.
+    fn unconfirm(&mut self) {
+        self.confirmed = false;
+        self.aligned = false;
+        self.count = 0;
+        self.weight = 0.0;
+    }
 }
+
+/// The fixed part of the cost of a term's positions in a candidate, as
+/// Lucene's `PhraseQuery.TERM_POSNS_SEEK_OPS_PER_DOC`.
+const DEFAULT_TERM_POSITIONS_COST: f32 = 256.0;
+
+/// The cost of each of a term's positions in a candidate, as Lucene's
+/// `PhraseQuery.TERM_OPS_PER_POS`.
+const TERM_POSITION_COST: f32 = 7.0;
 
 impl Matcher for TwoPhasePhraseMatcher {
     fn doc_id(&self) -> u64 {
@@ -498,14 +626,70 @@ impl Matcher for TwoPhasePhraseMatcher {
         self.seek_from(self.doc + 1)
     }
 
+    /// Move to the first match at or after `target`. On a document not
+    /// confirmed, at or past `target`, the search starts from that
+    /// document.
     fn skip_to(&mut self, target: u64) -> Result<bool> {
         if self.doc == u64::MAX {
             return Ok(false);
         }
-        if self.doc >= target {
+        if self.doc >= target && self.confirmed {
             return Ok(true);
         }
-        self.seek_from(target)
+        self.seek_from(target.max(self.doc))
+    }
+
+    fn is_two_phase(&self) -> bool {
+        true
+    }
+
+    fn approximate_next(&mut self) -> Result<u64> {
+        if self.doc == u64::MAX {
+            return Ok(u64::MAX);
+        }
+        self.approximate_from(self.doc + 1)
+    }
+
+    fn approximate_advance(&mut self, target: u64) -> Result<u64> {
+        if self.doc >= target {
+            return Ok(self.doc);
+        }
+        self.approximate_from(target)
+    }
+
+    fn approximation_on_doc(&mut self) -> Result<bool> {
+        if self.doc == u64::MAX {
+            return Ok(false);
+        }
+        if self.confirmed {
+            return Ok(true);
+        }
+        self.align_on_doc()
+    }
+
+    fn matches(&mut self) -> Result<bool> {
+        if self.doc == u64::MAX {
+            return Ok(false);
+        }
+        if self.confirmed {
+            return Ok(true);
+        }
+        if !self.align_on_doc()? {
+            return Ok(false);
+        }
+        match self.phrase_frequency_at(self.doc)? {
+            Some((count, weight)) => {
+                self.confirmed = true;
+                self.count = count;
+                self.weight = weight;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    fn match_cost(&self) -> f32 {
+        self.match_cost
     }
 
     fn cost(&self) -> u64 {
@@ -699,6 +883,10 @@ pub(crate) struct PhraseStats {
     /// the positions' document frequencies. It is 0 exactly when the phrase
     /// can match nothing, a position having no term in the index.
     pub(crate) doc_freq: u64,
+    /// The expected cost of checking a candidate's positions (Issue #579),
+    /// as Lucene's: for each term in the index, 256 plus 7 for each of its
+    /// occurrences in a document that holds it, on average.
+    pub(crate) match_cost: f32,
 }
 
 impl PhraseStats {
@@ -800,11 +988,13 @@ impl PhraseQuery {
         let total_docs = reader.doc_count();
         let mut idf = 0.0_f32;
         let mut smallest = u64::MAX;
+        let mut match_cost = 0.0_f32;
         for alternatives in &self.positions {
             let mut doc_freq = 0_u64;
             for term in alternatives {
                 if let Some(info) = reader.term_info(&self.field, term)? {
                     doc_freq = doc_freq.max(info.doc_freq);
+                    match_cost += term_positions_cost(info.total_freq, info.doc_freq);
                 }
             }
             idf += BM25Scorer::compute_idf(doc_freq, total_docs);
@@ -817,8 +1007,27 @@ impl PhraseQuery {
             } else {
                 smallest
             },
+            match_cost,
         })
     }
+
+    /// The expected cost of checking a candidate's positions: the frozen
+    /// one, or else the default of [`TwoPhasePhraseMatcher::with_match_cost`].
+    fn match_cost(&self) -> Option<f32> {
+        self.stats.map(|stats| stats.match_cost)
+    }
+}
+
+/// The cost of a term's positions in a document that holds it, as Lucene's
+/// `PhraseQuery.termPositionsCost`: 256, plus 7 for each of its occurrences
+/// there, on average.
+fn term_positions_cost(total_freq: u64, doc_freq: u64) -> f32 {
+    let occurrences = if doc_freq == 0 {
+        0.0
+    } else {
+        total_freq as f32 / doc_freq as f32
+    };
+    DEFAULT_TERM_POSITIONS_COST + occurrences * TERM_POSITION_COST
 }
 
 impl Query for PhraseQuery {
@@ -834,13 +1043,36 @@ impl Query for PhraseQuery {
                 &self.positions,
                 self.slop,
             )?)),
-            _ => Ok(Box::new(TwoPhasePhraseMatcher::new(
-                reader,
-                &self.field,
-                &self.positions,
-                self.slop,
-            )?)),
+            _ => {
+                let mut matcher =
+                    TwoPhasePhraseMatcher::new(reader, &self.field, &self.positions, self.slop)?;
+                if let Some(match_cost) = self.match_cost() {
+                    matcher = matcher.with_match_cost(match_cost);
+                }
+                Ok(Box::new(matcher))
+            }
         }
+    }
+
+    /// A [`TwoPhasePhraseMatcher`] not moved to its first match (Issue
+    /// #579), for a consumer that moves it in two phases; `None` for a
+    /// phrase of no position or of one term, whose matcher is not
+    /// two-phase.
+    fn two_phase_matcher(
+        &self,
+        reader: &dyn LexicalIndexReader,
+    ) -> Result<Option<Box<dyn Matcher>>> {
+        match self.positions.as_slice() {
+            [] => return Ok(None),
+            [alternatives] if alternatives.len() == 1 => return Ok(None),
+            _ => {}
+        }
+        let mut matcher =
+            TwoPhasePhraseMatcher::approximate(reader, &self.field, &self.positions, self.slop)?;
+        if let Some(match_cost) = self.match_cost() {
+            matcher = matcher.with_match_cost(match_cost);
+        }
+        Ok(Some(Box::new(matcher)))
     }
 
     /// The phrase's BM25 scorer (see [Scoring](PhraseQuery#scoring)), which
@@ -1078,6 +1310,124 @@ mod tests {
         matches
     }
 
+    /// The documents that hold a term of every position (Issue #579): a
+    /// two-phase phrase matcher's candidates.
+    fn reference_candidates(
+        reader: &dyn LexicalIndexReader,
+        field: &str,
+        positions: &[Vec<String>],
+    ) -> Vec<u64> {
+        let mut docs: Option<std::collections::BTreeSet<u64>> = None;
+        for alternatives in positions {
+            let mut slot = std::collections::BTreeSet::new();
+            for term in alternatives {
+                if let Some(mut iter) = reader.postings(field, term).unwrap() {
+                    while iter.next().unwrap() {
+                        slot.insert(iter.doc_id());
+                    }
+                }
+            }
+            docs = Some(match docs {
+                None => slot,
+                Some(docs) => docs.intersection(&slot).copied().collect(),
+            });
+        }
+        docs.unwrap_or_default().into_iter().collect()
+    }
+
+    /// Issue #579: drive the matcher that `PhraseQuery::two_phase_matcher`
+    /// gives for `phrase` on `reader` through 40 random moves, against the
+    /// reference on `oracle`: an approximate move lands at or past its
+    /// target and never past the next candidate; `approximation_on_doc`
+    /// tells the candidates and `matches` the matches, moving no document,
+    /// with a match's frequencies; `next` and `skip_to` land on the next
+    /// match, with its frequencies, from whatever state. Returns the first
+    /// move that disagrees, if any.
+    fn two_phase_moves_disagree(
+        reader: &dyn LexicalIndexReader,
+        oracle: &dyn LexicalIndexReader,
+        phrase: &[Vec<String>],
+        slop: u32,
+        rng: &mut Lcg,
+    ) -> Option<String> {
+        let query = PhraseQuery::from_positions("body", phrase.to_vec()).with_slop(slop);
+        let mut matcher = query.two_phase_matcher(reader).unwrap()?;
+        let candidates = reference_candidates(oracle, "body", phrase);
+        let matches = reference_matches(oracle, "body", phrase, slop);
+        let first_candidate = |from: u64| {
+            candidates
+                .get(candidates.partition_point(|&d| d < from))
+                .copied()
+                .unwrap_or(u64::MAX)
+        };
+        let first_match = |from: u64| matches.get(matches.partition_point(|m| m.0 < from));
+        let same_frequencies = |matcher: &dyn Matcher, want: &(u64, u32, Vec<u64>, f32)| {
+            matcher.term_freq() == u64::from(want.1)
+                && (matcher.weighted_term_freq() - want.3).abs() <= 1e-5
+        };
+        let lands_on =
+            |matcher: &dyn Matcher, moved: bool, want: Option<&(u64, u32, Vec<u64>, f32)>| {
+                match want {
+                    None => !moved && matcher.doc_id() == u64::MAX,
+                    Some(want) => {
+                        moved && matcher.doc_id() == want.0 && same_frequencies(matcher, want)
+                    }
+                }
+            };
+        for step in 0..40 {
+            let doc = matcher.doc_id();
+            if doc == u64::MAX {
+                return None;
+            }
+            let fault = match rng.next() % 6 {
+                0 => {
+                    let got = matcher.approximate_next().unwrap();
+                    (got != matcher.doc_id() || got <= doc || got > first_candidate(doc + 1))
+                        .then(|| format!("approximate_next from {doc} to {got}"))
+                }
+                1 => {
+                    let target = doc.saturating_sub(2) + rng.next() % 8;
+                    let got = matcher.approximate_advance(target).unwrap();
+                    let right = if doc >= target {
+                        got == doc
+                    } else {
+                        got >= target && got <= first_candidate(target)
+                    };
+                    (!right || got != matcher.doc_id())
+                        .then(|| format!("approximate_advance({target}) from {doc} to {got}"))
+                }
+                2 => {
+                    let on = matcher.approximation_on_doc().unwrap();
+                    (on != candidates.binary_search(&doc).is_ok() || matcher.doc_id() != doc)
+                        .then(|| format!("approximation_on_doc on {doc}: {on}"))
+                }
+                3 => {
+                    let found = matcher.matches().unwrap();
+                    let want = first_match(doc).filter(|m| m.0 == doc);
+                    let right = found == want.is_some()
+                        && matcher.doc_id() == doc
+                        && want.is_none_or(|want| same_frequencies(matcher.as_ref(), want));
+                    (!right).then(|| format!("matches on {doc}: {found}"))
+                }
+                4 => {
+                    let moved = matcher.next().unwrap();
+                    (!lands_on(matcher.as_ref(), moved, first_match(doc + 1)))
+                        .then(|| format!("next from {doc} to {}", matcher.doc_id()))
+                }
+                _ => {
+                    let target = doc.saturating_sub(2) + rng.next() % 8;
+                    let moved = matcher.skip_to(target).unwrap();
+                    (!lands_on(matcher.as_ref(), moved, first_match(target.max(doc))))
+                        .then(|| format!("skip_to({target}) from {doc} to {}", matcher.doc_id()))
+                }
+            };
+            if let Some(fault) = fault {
+                return Some(format!("step {step}: {fault}"));
+            }
+        }
+        None
+    }
+
     /// A small seeded generator for the random documents.
     struct Lcg(u64);
 
@@ -1100,7 +1450,9 @@ mod tests {
     /// or one rare and one common, so that one runs out before the other),
     /// and synonyms stacked at index time, which give an alternative's
     /// positions twice. The new matching reads through a reader that fails
-    /// on a call its posting iterators' trait does not allow.
+    /// on a call its posting iterators' trait does not allow. The two-phase
+    /// view of a matcher made for a two-phase consumer follows the
+    /// reference too (Issue #579 C).
     #[test]
     fn phrase_matches_equal_the_reference_on_random_documents() {
         let vocabulary = ["a", "b", "c", "d", "e"];
@@ -1219,6 +1571,11 @@ mod tests {
                         matcher.skip_to(target).unwrap();
                         at = expected.partition_point(|m| m.0 < target);
                     }
+                }
+                if let Some(fault) =
+                    two_phase_moves_disagree(&checked, reader.as_ref(), phrase, slop, &mut rng)
+                {
+                    wrong.push(format!("two-phase view {phrase:?} slop {slop}: {fault}"));
                 }
                 if !expected.is_empty() {
                     with_matches += 1;
@@ -1996,5 +2353,679 @@ mod tests {
             "{hits:?}"
         );
         assert_eq!(hits[0].score, hits[1].score, "{hits:?}");
+    }
+
+    /// Issue #579 C: run `query`'s matcher over `reader` to its end and,
+    /// with `score`, its scorer on each document it lands on; the
+    /// documents and the candidates whose positions were read, from the
+    /// matcher's and the scorer's construction on.
+    fn run_counted(
+        query: &dyn Query,
+        reader: &dyn LexicalIndexReader,
+        score: bool,
+    ) -> (Vec<u64>, usize) {
+        let before = test_hooks::candidates_checked();
+        let mut matcher = query.matcher(reader).unwrap();
+        let scorer = score.then(|| query.scorer(reader).unwrap());
+        let mut docs = Vec::new();
+        while !matcher.is_exhausted() && matcher.doc_id() != u64::MAX {
+            let doc = matcher.doc_id();
+            docs.push(doc);
+            if let Some(scorer) = &scorer {
+                scorer
+                    .score(doc, matcher.weighted_term_freq(), None)
+                    .unwrap();
+            }
+            if !matcher.next().unwrap() {
+                break;
+            }
+        }
+        (docs, test_hooks::candidates_checked() - before)
+    }
+
+    fn term(word: &str) -> Box<dyn Query> {
+        Box::new(crate::lexical::query::TermQuery::new("body", word))
+    }
+
+    fn phrase(words: &[&str]) -> Box<dyn Query> {
+        Box::new(PhraseQuery::new(
+            "body",
+            words.iter().map(|w| w.to_string()).collect(),
+        ))
+    }
+
+    fn boolean(
+        clauses: Vec<(crate::lexical::query::boolean::Occur, Box<dyn Query>)>,
+    ) -> Box<dyn Query> {
+        let mut query = crate::lexical::query::BooleanQuery::new();
+        for (occur, clause) in clauses {
+            query.add_clause(crate::lexical::query::boolean::BooleanClause::new(
+                clause, occur,
+            ));
+        }
+        Box::new(query)
+    }
+
+    /// Issue #579 C: inside a conjunction, an exclusion, a disjunction in a
+    /// conjunction, a nested conjunction or exclusion, and a scorer (a
+    /// `BooleanScorer`'s optional clause and a `DisjunctionMaxScorer`), the
+    /// phrase "x y" reads the positions of exactly the documents where
+    /// every clause's approximation agrees, which a brute-force reading of
+    /// the documents gives for each shape, and the matches are the
+    /// brute force's. Before option C, every one of these read more.
+    #[test]
+    fn a_phrase_checks_only_where_every_clause_agrees() {
+        use crate::lexical::query::boolean::Occur::{Must, MustNot, Should};
+
+        let mut rng = Lcg(5792);
+        let words = [
+            "x", "x", "x", "y", "y", "y", "t", "u", "u", "a", "b", "c", "d", "e", "f", "g",
+        ];
+        let texts: Vec<String> = (0..300)
+            .map(|_| {
+                let len = 3 + rng.next() % 7;
+                (0..len)
+                    .map(|_| words[(rng.next() % words.len() as u64) as usize])
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let reader = index(Arc::new(whitespace_analyzer()), &refs);
+        let tokens: Vec<Vec<&str>> = texts.iter().map(|t| t.split(' ').collect()).collect();
+        let has = |doc: usize, word: &str| tokens[doc].contains(&word);
+        let xy = |doc: usize| tokens[doc].windows(2).any(|w| w == ["x", "y"]);
+        let docs_where = |keep: &dyn Fn(usize) -> bool| -> Vec<u64> {
+            (0..tokens.len())
+                .filter(|&d| keep(d))
+                .map(|d| d as u64)
+                .collect()
+        };
+        let count = |keep: &dyn Fn(usize) -> bool| docs_where(keep).len();
+        let candidate = |d: usize| has(d, "x") && has(d, "y");
+
+        // (shape, query, score, expected documents, expected checks)
+        type Case = (&'static str, Box<dyn Query>, bool, Vec<u64>, usize);
+        let cases: Vec<Case> = vec![
+            (
+                "\"x y\" AND t",
+                boolean(vec![(Must, phrase(&["x", "y"])), (Must, term("t"))]),
+                false,
+                docs_where(&|d| has(d, "t") && xy(d)),
+                count(&|d| has(d, "t") && candidate(d)),
+            ),
+            (
+                "t AND (u OR \"x y\")",
+                boolean(vec![
+                    (Must, term("t")),
+                    (
+                        Must,
+                        boolean(vec![(Should, term("u")), (Should, phrase(&["x", "y"]))]),
+                    ),
+                ]),
+                false,
+                docs_where(&|d| has(d, "t") && (has(d, "u") || xy(d))),
+                count(&|d| has(d, "t") && !has(d, "u") && candidate(d)),
+            ),
+            (
+                "t AND NOT \"x y\"",
+                boolean(vec![(Must, term("t")), (MustNot, phrase(&["x", "y"]))]),
+                false,
+                docs_where(&|d| has(d, "t") && !xy(d)),
+                count(&|d| has(d, "t") && candidate(d)),
+            ),
+            (
+                "+t \"x y\" (scored)",
+                boolean(vec![(Must, term("t")), (Should, phrase(&["x", "y"]))]),
+                true,
+                docs_where(&|d| has(d, "t")),
+                count(&|d| has(d, "t") && candidate(d)),
+            ),
+            (
+                "t AND (u AND \"x y\")",
+                boolean(vec![
+                    (Must, term("t")),
+                    (
+                        Must,
+                        boolean(vec![(Must, term("u")), (Must, phrase(&["x", "y"]))]),
+                    ),
+                ]),
+                false,
+                docs_where(&|d| has(d, "t") && has(d, "u") && xy(d)),
+                count(&|d| has(d, "t") && has(d, "u") && candidate(d)),
+            ),
+            (
+                "t AND (u AND NOT \"x y\")",
+                boolean(vec![
+                    (Must, term("t")),
+                    (
+                        Must,
+                        boolean(vec![(Must, term("u")), (MustNot, phrase(&["x", "y"]))]),
+                    ),
+                ]),
+                false,
+                docs_where(&|d| has(d, "t") && has(d, "u") && !xy(d)),
+                count(&|d| has(d, "t") && has(d, "u") && candidate(d)),
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (shape, query, score, want_docs, want_checks) in &cases {
+            let (docs, checks) = run_counted(query.as_ref(), reader.as_ref(), *score);
+            if &docs != want_docs || checks != *want_checks {
+                wrong.push(format!(
+                    "{shape}: {} documents (want {}), {checks} checked (want {want_checks})",
+                    docs.len(),
+                    want_docs.len()
+                ));
+            }
+        }
+
+        // A dis-max scorer of a term and the phrase, on the term's documents.
+        let before = test_hooks::candidates_checked();
+        let dis_max = crate::lexical::query::scorer::DisjunctionMaxScorer::new(
+            reader.as_ref(),
+            vec![term("t"), phrase(&["x", "y"])],
+            0.1,
+            1.0,
+        )
+        .unwrap();
+        for doc in docs_where(&|d| has(d, "t")) {
+            dis_max.score(doc, 1.0, None).unwrap();
+        }
+        let checks = test_hooks::candidates_checked() - before;
+        let want = count(&|d| has(d, "t") && candidate(d));
+        if checks != want {
+            wrong.push(format!("dis-max: {checks} checked (want {want})"));
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+        // The shapes are not empty, and their checks are fewer than the
+        // phrase's candidates.
+        assert!(count(&|d| has(d, "t") && xy(d)) >= 5);
+        assert!(count(&|d| has(d, "t") && !has(d, "u") && candidate(d)) >= 5);
+        assert!(count(&|d| has(d, "t") && has(d, "u") && candidate(d)) >= 3);
+        assert!(count(&candidate) > 2 * count(&|d| has(d, "t") && candidate(d)));
+    }
+
+    /// Issue #579 C: a phrase written first in a conjunction, plain or
+    /// nested, reads no positions when the matcher and the scorer are made,
+    /// nor afterwards, when the conjunction's other term is never in a
+    /// document with the phrase's terms, though the phrase has 30
+    /// candidates and 5 matches. Before option C, both the conjunction's
+    /// phrase and the scorer's read their candidates up to their first
+    /// match when they were made.
+    #[test]
+    fn a_phrase_in_a_conjunction_reads_no_positions_when_made() {
+        use crate::lexical::query::boolean::Occur::Must;
+
+        let mut texts = Vec::new();
+        texts.extend((0..30).map(|i| format!("y x u {i}")));
+        texts.extend((0..5).map(|i| format!("x y u {i}")));
+        texts.extend((0..5).map(|i| format!("lone a {i}")));
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let reader = index(Arc::new(whitespace_analyzer()), &refs);
+        for (shape, query) in [
+            (
+                "\"x y\" AND lone",
+                boolean(vec![(Must, phrase(&["x", "y"])), (Must, term("lone"))]),
+            ),
+            (
+                "lone AND (u AND \"x y\")",
+                boolean(vec![
+                    (Must, term("lone")),
+                    (
+                        Must,
+                        boolean(vec![(Must, phrase(&["x", "y"])), (Must, term("u"))]),
+                    ),
+                ]),
+            ),
+        ] {
+            let (docs, checks) = run_counted(query.as_ref(), reader.as_ref(), true);
+            assert_eq!(docs, Vec::<u64>::new(), "{shape}");
+            assert_eq!(checks, 0, "{shape}: candidates checked");
+        }
+    }
+
+    /// Issue #579 C: of two phrases in a conjunction, the one whose
+    /// positions cost less to check is checked first, by the match costs
+    /// `rewrite` freezes: "x y" (two terms once a document) before "v w"
+    /// ("v" twice), though "v w" comes first. "x y" fails on 20 documents
+    /// where "v w" matches, so checking it first reads 20 fewer.
+    #[test]
+    fn the_cheaper_phrase_is_checked_first() {
+        use crate::lexical::query::boolean::Occur::Must;
+
+        let mut texts = Vec::new();
+        texts.extend((0..20).map(|i| format!("y x v v w {i}")));
+        texts.extend((0..20).map(|i| format!("x y v v w {i}")));
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let reader = index(Arc::new(whitespace_analyzer()), &refs);
+        let query = boolean(vec![
+            (Must, phrase(&["v", "w"])),
+            (Must, phrase(&["x", "y"])),
+        ]);
+        let query = query.rewrite(reader.as_ref()).unwrap().unwrap_or(query);
+        let (docs, checks) = run_counted(query.as_ref(), reader.as_ref(), false);
+        assert_eq!(docs, (20..40).collect::<Vec<u64>>());
+        // "x y" on all 40, "v w" on the 20 where "x y" matches.
+        assert_eq!(checks, 60);
+    }
+
+    /// Issue #579 C: a conjunction asks every two-phase clause whether its
+    /// terms are on the document before it checks any positions. Each
+    /// document with `t` and the rare "w" of "v w" is followed by one with
+    /// `t`, "x y" and "v" only: "v w", asked for the first, stops on the
+    /// second, a lower bound that the other clauses meet with its terms not
+    /// lined up. No positions are read there, though "x y" checks first,
+    /// costing less ("v" is mostly twice in a document).
+    #[test]
+    fn a_conjunction_lines_up_every_phrase_before_any_check() {
+        use crate::lexical::query::boolean::Occur::Must;
+
+        let mut texts = Vec::new();
+        for i in 0..10 {
+            texts.push(format!("t w {i}"));
+            texts.push(format!("t x y v {i}"));
+        }
+        // "v" common and mostly twice in a document; "x y" on more
+        // documents than "w", so that "v w" comes before it.
+        texts.extend((0..30).map(|i| format!("v v a {i}")));
+        texts.extend((0..10).map(|i| format!("x y b {i}")));
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let reader = index(Arc::new(whitespace_analyzer()), &refs);
+        let query = boolean(vec![
+            (Must, term("t")),
+            (Must, phrase(&["x", "y"])),
+            (Must, phrase(&["v", "w"])),
+        ]);
+        let query = query.rewrite(reader.as_ref()).unwrap().unwrap_or(query);
+        let (docs, checks) = run_counted(query.as_ref(), reader.as_ref(), false);
+        assert_eq!(docs, Vec::<u64>::new());
+        assert_eq!(checks, 0, "candidates checked");
+    }
+
+    /// Issue #579 C: a query whose phrases are matched without their
+    /// two-phase view, as before option C: its matcher hides it, and it has
+    /// no two-phase matcher.
+    #[derive(Debug)]
+    struct HideTwoPhase(Box<dyn Query>);
+
+    impl Query for HideTwoPhase {
+        fn matcher(&self, reader: &dyn LexicalIndexReader) -> Result<Box<dyn Matcher>> {
+            Ok(Box::new(HiddenMatcher(self.0.matcher(reader)?)))
+        }
+
+        fn scorer(&self, reader: &dyn LexicalIndexReader) -> Result<Box<dyn Scorer>> {
+            self.0.scorer(reader)
+        }
+
+        fn boost(&self) -> f32 {
+            self.0.boost()
+        }
+
+        fn set_boost(&mut self, boost: f32) {
+            self.0.set_boost(boost);
+        }
+
+        fn description(&self) -> String {
+            self.0.description()
+        }
+
+        fn clone_box(&self) -> Box<dyn Query> {
+            Box::new(HideTwoPhase(self.0.clone_box()))
+        }
+
+        fn is_empty(&self, reader: &dyn LexicalIndexReader) -> Result<bool> {
+            self.0.is_empty(reader)
+        }
+
+        fn cost(&self, reader: &dyn LexicalIndexReader) -> Result<u64> {
+            self.0.cost(reader)
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// A matcher that forwards the confirmed moves only, so that it is not
+    /// two-phase.
+    #[derive(Debug)]
+    struct HiddenMatcher(Box<dyn Matcher>);
+
+    impl Matcher for HiddenMatcher {
+        fn doc_id(&self) -> u64 {
+            self.0.doc_id()
+        }
+
+        fn next(&mut self) -> Result<bool> {
+            self.0.next()
+        }
+
+        fn skip_to(&mut self, target: u64) -> Result<bool> {
+            self.0.skip_to(target)
+        }
+
+        fn cost(&self) -> u64 {
+            self.0.cost()
+        }
+
+        fn is_exhausted(&self) -> bool {
+            self.0.is_exhausted()
+        }
+
+        fn term_freq(&self) -> u64 {
+            self.0.term_freq()
+        }
+
+        fn weighted_term_freq(&self) -> f32 {
+            self.0.weighted_term_freq()
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// A random query for the oracle test.
+    #[derive(Clone, Debug)]
+    enum Recipe {
+        Term(&'static str),
+        Phrase(Vec<Vec<&'static str>>, u32),
+        Constant(Box<Recipe>),
+        Bool(Vec<(crate::lexical::query::boolean::Occur, Recipe)>, usize),
+    }
+
+    impl Recipe {
+        fn random(rng: &mut Lcg, depth: u32) -> Recipe {
+            use crate::lexical::query::boolean::Occur::{Filter, Must, MustNot, Should};
+            let words = ["a", "b", "c", "d", "e"];
+            let word = |rng: &mut Lcg| words[(rng.next() % 5) as usize];
+            let roll = rng.next() % 10;
+            if depth == 0 || roll < 3 {
+                return if rng.next().is_multiple_of(3) {
+                    Recipe::Term(word(rng))
+                } else {
+                    let n = 2 + (rng.next() % 2) as usize;
+                    let positions = (0..n)
+                        .map(|_| {
+                            let mut alternatives = vec![word(rng)];
+                            if rng.next().is_multiple_of(5) {
+                                alternatives.push(word(rng));
+                            }
+                            alternatives
+                        })
+                        .collect();
+                    Recipe::Phrase(positions, (rng.next() % 3) as u32)
+                };
+            }
+            if roll == 3 {
+                return Recipe::Constant(Box::new(Recipe::random(rng, depth - 1)));
+            }
+            let n = 2 + (rng.next() % 3) as usize;
+            let mut clauses: Vec<(crate::lexical::query::boolean::Occur, Recipe)> = (0..n)
+                .map(|_| {
+                    let occur = match rng.next() % 6 {
+                        0 | 1 => Must,
+                        2 | 3 => Should,
+                        4 => MustNot,
+                        _ => Filter,
+                    };
+                    (occur, Recipe::random(rng, depth - 1))
+                })
+                .collect();
+            if clauses.iter().all(|(occur, _)| *occur == MustNot) {
+                clauses[0].0 = Should;
+            }
+            let minimum = usize::from(rng.next().is_multiple_of(3));
+            Recipe::Bool(clauses, minimum)
+        }
+
+        /// The query, its phrases hidden as not two-phase with `hide`.
+        fn build(&self, hide: bool) -> Box<dyn Query> {
+            match self {
+                Recipe::Term(word) => term(word),
+                Recipe::Phrase(positions, slop) => {
+                    let query = PhraseQuery::from_positions(
+                        "body",
+                        positions
+                            .iter()
+                            .map(|alternatives| {
+                                alternatives.iter().map(|w| w.to_string()).collect()
+                            })
+                            .collect(),
+                    )
+                    .with_slop(*slop);
+                    if hide {
+                        Box::new(HideTwoPhase(Box::new(query)))
+                    } else {
+                        Box::new(query)
+                    }
+                }
+                Recipe::Constant(inner) => Box::new(
+                    crate::lexical::query::constant_score::ConstantScoreQuery::new(
+                        inner.build(hide),
+                    ),
+                ),
+                Recipe::Bool(clauses, minimum) => {
+                    let mut query = crate::lexical::query::BooleanQuery::new()
+                        .with_minimum_should_match(*minimum);
+                    for (occur, clause) in clauses {
+                        query.add_clause(crate::lexical::query::boolean::BooleanClause::new(
+                            clause.build(hide),
+                            *occur,
+                        ));
+                    }
+                    Box::new(query)
+                }
+            }
+        }
+
+        /// Whether the document of `tokens` matches, read by brute force.
+        fn matches(&self, tokens: &[&str]) -> bool {
+            use crate::lexical::query::boolean::Occur::{Filter, Must, MustNot, Should};
+            match self {
+                Recipe::Term(word) => tokens.contains(word),
+                Recipe::Phrase(positions, slop) => {
+                    let slots: Vec<Vec<u64>> = positions
+                        .iter()
+                        .map(|alternatives| {
+                            (0..tokens.len() as u64)
+                                .filter(|&p| alternatives.contains(&tokens[p as usize]))
+                                .collect()
+                        })
+                        .collect();
+                    slots.iter().all(|slot| !slot.is_empty())
+                        && !PhraseMatcher::find_phrase_positions(&slots, *slop).is_empty()
+                }
+                Recipe::Constant(inner) => inner.matches(tokens),
+                Recipe::Bool(clauses, minimum) => {
+                    let of = |want: crate::lexical::query::boolean::Occur| {
+                        clauses.iter().filter(move |(occur, _)| *occur == want)
+                    };
+                    let required: Vec<&Recipe> =
+                        of(Must).chain(of(Filter)).map(|(_, r)| r).collect();
+                    let should: Vec<&Recipe> = of(Should).map(|(_, r)| r).collect();
+                    if of(MustNot).any(|(_, r)| r.matches(tokens)) {
+                        return false;
+                    }
+                    if !required.iter().all(|r| r.matches(tokens)) {
+                        return false;
+                    }
+                    let any_should = should.iter().any(|r| r.matches(tokens));
+                    if required.is_empty() {
+                        should.is_empty() || any_should
+                    } else {
+                        *minimum == 0 || should.is_empty() || any_should
+                    }
+                }
+            }
+        }
+    }
+
+    /// The documents `query`'s matcher lands on, with the score of each by
+    /// its scorer.
+    fn matched_scores(query: &dyn Query, reader: &dyn LexicalIndexReader) -> Vec<(u64, u32)> {
+        let mut matcher = query.matcher(reader).unwrap();
+        let scorer = query.scorer(reader).unwrap();
+        let mut hits = Vec::new();
+        while !matcher.is_exhausted() && matcher.doc_id() != u64::MAX {
+            let doc = matcher.doc_id();
+            let score = scorer
+                .score(doc, matcher.weighted_term_freq(), None)
+                .unwrap();
+            hits.push((doc, score.to_bits()));
+            if !matcher.next().unwrap() {
+                break;
+            }
+        }
+        hits
+    }
+
+    /// Issue #579 C: random boolean queries of terms, phrases (with slop
+    /// and alternatives at a position) and constant-score wrappers, nested,
+    /// with `Must`, `Should`, `MustNot` and `Filter` clauses and
+    /// `minimum_should_match`, match the documents a brute-force reading
+    /// gives, on random documents with deleted ones; and they match and
+    /// score them as the same queries whose phrases are not two-phase, down
+    /// to the scores' bits.
+    #[test]
+    fn two_phase_queries_match_the_oracle_and_score_as_before() {
+        let mut rng = Lcg(5793);
+        let words = ["a", "b", "c", "d", "e"];
+        let texts: Vec<String> = (0..250)
+            .map(|_| {
+                let len = 1 + rng.next() % 9;
+                (0..len)
+                    .map(|_| words[(rng.next() % 5) as usize])
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+        let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let config = InvertedIndexConfig {
+            analyzer: Arc::new(whitespace_analyzer()),
+            ..Default::default()
+        };
+        let index = InvertedIndex::create(storage, config).unwrap();
+        let mut writer = index.writer().unwrap();
+        let ids: Vec<u64> = texts
+            .iter()
+            .map(|text| {
+                writer
+                    .add_document(Document::builder().add_text("body", text.as_str()).build())
+                    .unwrap()
+            })
+            .collect();
+        writer.commit().unwrap();
+        let mut writer = index.writer().unwrap();
+        let deleted: Vec<u64> = ids.iter().copied().step_by(9).collect();
+        for id in &deleted {
+            writer.delete_document(*id).unwrap();
+        }
+        writer.commit().unwrap();
+        let reader = index.reader().unwrap();
+        let tokens: Vec<Vec<&str>> = texts.iter().map(|t| t.split(' ').collect()).collect();
+
+        let mut wrong = Vec::new();
+        let mut matched = 0;
+        for case in 0..400 {
+            let recipe = Recipe::random(&mut rng, 2);
+            let want: Vec<u64> = ids
+                .iter()
+                .zip(&tokens)
+                .filter(|(id, doc)| !deleted.contains(id) && recipe.matches(doc))
+                .map(|(id, _)| *id)
+                .collect();
+            let two_phase = matched_scores(recipe.build(false).as_ref(), reader.as_ref());
+            let before = matched_scores(recipe.build(true).as_ref(), reader.as_ref());
+            let docs: Vec<u64> = two_phase.iter().map(|hit| hit.0).collect();
+            if docs != want {
+                wrong.push(format!("case {case} {recipe:?}: {docs:?} != {want:?}"));
+            } else if two_phase != before {
+                wrong.push(format!("case {case} {recipe:?}: scores differ"));
+            }
+            matched += usize::from(!want.is_empty());
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} wrong: {:?}",
+            wrong.len(),
+            &wrong[..wrong.len().min(3)]
+        );
+        assert!(matched >= 150, "{matched} of 400 queries match a document");
+    }
+
+    /// Issue #579 C: the random queries of
+    /// `two_phase_queries_match_the_oracle_and_score_as_before`, searched
+    /// through the searcher over six segments, one commit each, with
+    /// deleted documents, find the documents a brute-force reading gives.
+    #[test]
+    fn two_phase_queries_match_the_oracle_over_segments() {
+        use crate::lexical::index::inverted::searcher::InvertedIndexSearcher;
+        use crate::lexical::query::collector::{Collector, TopDocsCollector};
+
+        let mut rng = Lcg(5794);
+        let words = ["a", "b", "c", "d", "e"];
+        let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let config = InvertedIndexConfig {
+            analyzer: Arc::new(whitespace_analyzer()),
+            ..Default::default()
+        };
+        let index = InvertedIndex::create(storage, config).unwrap();
+        let mut docs: Vec<(u64, String)> = Vec::new();
+        for _segment in 0..6 {
+            let mut writer = index.writer().unwrap();
+            for _ in 0..40 {
+                let len = 1 + rng.next() % 9;
+                let text = (0..len)
+                    .map(|_| words[(rng.next() % 5) as usize])
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let id = writer
+                    .add_document(Document::builder().add_text("body", text.as_str()).build())
+                    .unwrap();
+                docs.push((id, text));
+            }
+            writer.commit().unwrap();
+        }
+        let deleted: Vec<u64> = docs.iter().map(|(id, _)| *id).step_by(7).collect();
+        let mut writer = index.writer().unwrap();
+        for id in &deleted {
+            writer.delete_document(*id).unwrap();
+        }
+        writer.commit().unwrap();
+        let searcher = InvertedIndexSearcher::from_arc(index.reader().unwrap());
+
+        let mut wrong = Vec::new();
+        let mut matched = 0;
+        for case in 0..200 {
+            let recipe = Recipe::random(&mut rng, 2);
+            let want: Vec<u64> = docs
+                .iter()
+                .filter(|(id, text)| {
+                    !deleted.contains(id) && recipe.matches(&text.split(' ').collect::<Vec<_>>())
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            let mut found: Vec<u64> = searcher
+                .search_with_collector(recipe.build(false), TopDocsCollector::new(1_000))
+                .unwrap()
+                .results()
+                .iter()
+                .map(|hit| hit.doc_id)
+                .collect();
+            found.sort_unstable();
+            if found != want {
+                wrong.push(format!("case {case} {recipe:?}: {found:?} != {want:?}"));
+            }
+            matched += usize::from(!want.is_empty());
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} wrong: {:?}",
+            wrong.len(),
+            &wrong[..wrong.len().min(3)]
+        );
+        assert!(matched >= 80, "{matched} of 200 queries match a document");
     }
 }

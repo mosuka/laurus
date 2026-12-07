@@ -296,6 +296,14 @@ impl Query for AdvancedQuery {
         self.lowered().matcher(reader)
     }
 
+    /// The lowered query's two-phase matcher (Issue #579).
+    fn two_phase_matcher(
+        &self,
+        reader: &dyn LexicalIndexReader,
+    ) -> Result<Option<Box<dyn Matcher>>> {
+        self.lowered().two_phase_matcher(reader)
+    }
+
     fn scorer(&self, reader: &dyn LexicalIndexReader) -> Result<Box<dyn Scorer>> {
         self.lowered().scorer(reader)
     }

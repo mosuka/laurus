@@ -43,6 +43,97 @@ pub trait Matcher: Send + Debug {
         self.term_freq() as f32
     }
 
+    /// Whether this matcher has a two-phase view (Issue #579), as Lucene's
+    /// `TwoPhaseIterator`: an approximation, moved by
+    /// [`approximate_next`](Self::approximate_next) and
+    /// [`approximate_advance`](Self::approximate_advance), which is cheaper to
+    /// move than the matches themselves, and [`matches`](Self::matches), which
+    /// tells whether a candidate is a match. A phrase's approximation is the
+    /// documents where all its terms are, and `matches` reads their positions.
+    ///
+    /// A consumer that only needs to know whether a document matches, such as
+    /// a conjunction, an exclusion or a scorer, moves its children by their
+    /// approximations and confirms a document only where they all agree; a
+    /// conjunction confirms its two-phase children cheapest
+    /// [`match_cost`](Self::match_cost) first. A matcher without a
+    /// two-phase view keeps the defaults, under which its approximation is
+    /// its matches.
+    ///
+    /// The contract of the two-phase methods:
+    ///
+    /// - An approximate move lands on a candidate, or on a lower bound of the
+    ///   next candidate, never past it, and returns that document (`u64::MAX`
+    ///   once there is none left). A phrase whose terms do not line up stops
+    ///   on such a lower bound, as Tantivy's `seek_danger` does, rather than
+    ///   moving its terms until they do;
+    ///   [`approximation_on_doc`](Self::approximation_on_doc) then tells
+    ///   whether the document is a candidate.
+    /// - `approximation_on_doc` and `matches` never move
+    ///   [`doc_id`](Self::doc_id), so that a consumer that keeps a child's
+    ///   document, as a disjunction's heap does, stays right. `matches` is
+    ///   right without `approximation_on_doc` before it.
+    /// - [`term_freq`](Self::term_freq) and
+    ///   [`weighted_term_freq`](Self::weighted_term_freq) hold on a confirmed
+    ///   match only: after [`next`](Self::next) or [`skip_to`](Self::skip_to)
+    ///   returned `true`, or after `matches` did.
+    /// - `next` and `skip_to` land on a confirmed match from any state, as
+    ///   Lucene's `TwoPhaseIterator.asDocIdSetIterator` does: `next` moves
+    ///   past the current document, and `skip_to` confirms the current one
+    ///   first when it is not confirmed and at or past its target.
+    /// - A matcher that returned an error is not used again: the error ends
+    ///   the search, and what the matcher's methods would return after it
+    ///   is not specified.
+    /// - A wrapper forwards all of these methods or none of them: forwarding
+    ///   the approximate moves without `matches` would report every
+    ///   candidate as a match.
+    fn is_two_phase(&self) -> bool {
+        false
+    }
+
+    /// Move the approximation to its next document, and return it, or
+    /// `u64::MAX` once there is none left (see
+    /// [`is_two_phase`](Self::is_two_phase)). The default is
+    /// [`next`](Self::next).
+    fn approximate_next(&mut self) -> Result<u64> {
+        if self.next()? {
+            Ok(self.doc_id())
+        } else {
+            Ok(u64::MAX)
+        }
+    }
+
+    /// Move the approximation to a document at or past `target`, and return
+    /// it, or `u64::MAX` once there is none left (see
+    /// [`is_two_phase`](Self::is_two_phase)). A matcher already at or past
+    /// `target` does not move. The default is [`skip_to`](Self::skip_to).
+    fn approximate_advance(&mut self, target: u64) -> Result<u64> {
+        if self.skip_to(target)? {
+            Ok(self.doc_id())
+        } else {
+            Ok(u64::MAX)
+        }
+    }
+
+    /// Whether the approximation's current document is a candidate, a cheap
+    /// check that does not move [`doc_id`](Self::doc_id) (see
+    /// [`is_two_phase`](Self::is_two_phase)). The default is `true`.
+    fn approximation_on_doc(&mut self) -> Result<bool> {
+        Ok(true)
+    }
+
+    /// Whether the approximation's current document is a match, the costly
+    /// check, which does not move [`doc_id`](Self::doc_id) (see
+    /// [`is_two_phase`](Self::is_two_phase)). The default is `true`.
+    fn matches(&mut self) -> Result<bool> {
+        Ok(true)
+    }
+
+    /// The expected cost of [`matches`](Self::matches), in the units of
+    /// Lucene's `TwoPhaseIterator.matchCost`. The default is `0.0`.
+    fn match_cost(&self) -> f32 {
+        0.0
+    }
+
     /// Copy the documents from the current one on into `docs`, each with the
     /// frequency to score it with ([`weighted_term_freq`](Self::weighted_term_freq))
     /// into `tfs`, and move past them, until the shorter of the two is full
@@ -359,6 +450,18 @@ impl Ord for MatcherEntry {
 /// those before the target, on `skip_to`. Each one is moved and its document
 /// read again in place, then sifted down once, as Lucene's
 /// `DisjunctionDISIApproximation` does with `updateTop`.
+///
+/// With a two-phase sub-matcher it is two-phase itself (Issue #579), as
+/// Lucene's `DisjunctionScorer`: its approximation is the union of its
+/// sub-matchers' approximations, and a document matches when a sub-matcher
+/// on it does. Its `next` and `skip_to` still move the sub-matchers by their
+/// confirmed moves: a phrase's approximation stops on lower bounds, so a
+/// union of approximations would visit documents that no sub-matcher
+/// matches. Made by [`new`](Self::new), on its sub-matchers' matches, and
+/// moved by confirmed moves only, as a top-level disjunction is, it runs as
+/// before; made by [`approximate`](Self::approximate), from sub-matchers
+/// not moved to a match, or once moved by its approximation, it asks the
+/// sub-matchers on a document whether they match before it lands there.
 #[derive(Debug)]
 pub struct DisjunctionMatcher {
     /// Min-heap of active matchers, ordered by current doc_id.
@@ -369,18 +472,40 @@ pub struct DisjunctionMatcher {
     exhausted: bool,
     /// Total cost estimate.
     cost: u64,
+    /// Whether a sub-matcher is two-phase, which makes this one two-phase.
+    two_phase: bool,
+    /// Whether every sub-matcher is on a confirmed match: so until an
+    /// approximate move, unless made from sub-matchers not on a match.
+    settled: bool,
+    /// Whether `current_doc` is a confirmed match. Always so while
+    /// `settled`.
+    confirmed: bool,
 }
 
 impl DisjunctionMatcher {
-    /// Create a new disjunction matcher from multiple matchers.
+    /// Create a disjunction of matchers not moved to a match, as
+    /// [`Query::two_phase_matcher`](crate::lexical::query::Query::two_phase_matcher)
+    /// gives (Issue #579), for a consumer that moves it in two phases: on
+    /// the first document of a sub-matcher's approximation, not confirmed.
+    pub fn approximate(matchers: Vec<Box<dyn Matcher>>) -> Self {
+        let mut disjunction = Self::new(matchers);
+        disjunction.settled = !disjunction.two_phase;
+        disjunction.confirmed = disjunction.settled;
+        disjunction
+    }
+
+    /// Create a new disjunction matcher from multiple matchers, each on its
+    /// first match.
     pub fn new(mut matchers: Vec<Box<dyn Matcher>>) -> Self {
         let mut heap = BinaryHeap::new();
         let mut cost = 0;
+        let mut two_phase = false;
 
         // Initialize heap with all non-empty matchers
         for matcher in matchers.drain(..) {
             if !matcher.is_exhausted() {
                 cost += matcher.cost();
+                two_phase |= matcher.is_two_phase();
                 heap.push(MatcherEntry::new(matcher));
             }
         }
@@ -393,6 +518,9 @@ impl DisjunctionMatcher {
             current_doc,
             exhausted,
             cost,
+            two_phase,
+            settled: true,
+            confirmed: true,
         }
     }
 
@@ -403,6 +531,9 @@ impl DisjunctionMatcher {
             current_doc: u64::MAX,
             exhausted: true,
             cost: 0,
+            two_phase: false,
+            settled: true,
+            confirmed: true,
         }
     }
 
@@ -429,7 +560,39 @@ impl DisjunctionMatcher {
                 PeekMut::pop(top);
             }
         }
+        self.settle();
+        Ok(())
+    }
 
+    /// [`move_top`](Self::move_top) with the sub-matchers' approximate moves,
+    /// whose documents they return (Issue #579).
+    fn move_top_approximate(
+        &mut self,
+        must_move: impl Fn(u64) -> bool,
+        mut step: impl FnMut(&mut dyn Matcher) -> Result<u64>,
+    ) -> Result<()> {
+        // Not settled from the first step on: an error in a later step
+        // leaves the sub-matchers moved before it on their approximations.
+        self.settled = false;
+        self.confirmed = false;
+        while let Some(mut top) = self.heap.peek_mut() {
+            if !must_move(top.doc) {
+                break;
+            }
+            let doc = step(top.matcher.as_mut())?;
+            if doc == u64::MAX {
+                PeekMut::pop(top);
+            } else {
+                top.doc = doc;
+                debug_assert!(!must_move(top.doc), "a sub-matcher did not move");
+            }
+        }
+        self.settle();
+        Ok(())
+    }
+
+    /// Take the current document from the heap's top.
+    fn settle(&mut self) {
         if let Some(entry) = self.heap.peek() {
             self.current_doc = entry.doc;
             self.exhausted = false;
@@ -437,7 +600,81 @@ impl DisjunctionMatcher {
             self.current_doc = u64::MAX;
             self.exhausted = true;
         }
-        Ok(())
+    }
+
+    /// Whether a sub-matcher on the current document passes `check`
+    /// (`approximation_on_doc` or `matches`): one that is not two-phase
+    /// passes either at once, the heap's top looked at first; otherwise the
+    /// two-phase ones are asked, the top first, as Lucene's disjunction
+    /// counts its verified matches before it checks any. Asking moves no
+    /// document, so the heap's order holds.
+    fn any_on_current(
+        &mut self,
+        mut check: impl FnMut(&mut dyn Matcher) -> Result<bool>,
+    ) -> Result<bool> {
+        let current = self.current_doc;
+        match self.heap.peek() {
+            None => return Ok(false),
+            Some(top) if !top.matcher.is_two_phase() => return Ok(true),
+            Some(_) => {}
+        }
+        if self
+            .heap
+            .iter()
+            .any(|entry| entry.doc == current && !entry.matcher.is_two_phase())
+        {
+            return Ok(true);
+        }
+        let others = self.heap.len() > 1;
+        if let Some(mut top) = self.heap.peek_mut()
+            && check(top.matcher.as_mut())?
+        {
+            return Ok(true);
+        }
+        if !others {
+            return Ok(false);
+        }
+        // The others on the current document: rare, as the top is a
+        // sub-matcher on its match unless the disjunction moved its
+        // approximation. The heap is taken apart to ask them, and put back
+        // whatever they answer.
+        let mut entries = std::mem::take(&mut self.heap).into_vec();
+        let mut outcome = Ok(false);
+        for entry in entries
+            .iter_mut()
+            .skip(1)
+            .filter(|entry| entry.doc == current)
+        {
+            match check(entry.matcher.as_mut()) {
+                Ok(false) => {}
+                other => {
+                    outcome = other;
+                    break;
+                }
+            }
+        }
+        self.heap = BinaryHeap::from(entries);
+        outcome
+    }
+
+    /// After the sub-matchers' confirmed moves in a disjunction that is not
+    /// settled, the first document that matches, from the current one: a
+    /// document where no sub-matcher matches, only two-phase ones that are
+    /// not confirmed being there, is left by their confirmed moves. Out of
+    /// line, so that a settled disjunction's moves stay as they were.
+    #[inline(never)]
+    fn confirm_unsettled(&mut self) -> Result<bool> {
+        self.confirmed = false;
+        loop {
+            if self.exhausted {
+                return Ok(false);
+            }
+            if self.matches()? {
+                return Ok(true);
+            }
+            let current_doc = self.current_doc;
+            self.move_top(|doc| doc == current_doc, |matcher| matcher.next())?;
+        }
     }
 }
 
@@ -454,12 +691,21 @@ impl Matcher for DisjunctionMatcher {
         // Move every sub-matcher on the current document.
         let current_doc = self.current_doc;
         self.move_top(|doc| doc == current_doc, |matcher| matcher.next())?;
-        Ok(!self.exhausted)
+        if self.settled {
+            return Ok(!self.exhausted);
+        }
+        self.confirm_unsettled()
     }
 
     fn skip_to(&mut self, target: u64) -> Result<bool> {
-        if self.exhausted || target <= self.current_doc {
-            return Ok(!self.exhausted);
+        if self.exhausted {
+            return Ok(false);
+        }
+        if target <= self.current_doc {
+            if self.settled || self.confirmed {
+                return Ok(true);
+            }
+            return self.confirm_unsettled();
         }
 
         // Move the sub-matchers before the target. Those on or past it stay,
@@ -468,13 +714,88 @@ impl Matcher for DisjunctionMatcher {
         // moves back, matches every document, so it is always on the current
         // document, before the target, and moves here too.
         self.move_top(|doc| doc < target, |matcher| matcher.skip_to(target))?;
-        Ok(!self.exhausted)
+        if self.settled {
+            return Ok(!self.exhausted);
+        }
+        self.confirm_unsettled()
+    }
+
+    fn is_two_phase(&self) -> bool {
+        self.two_phase
+    }
+
+    fn approximate_next(&mut self) -> Result<u64> {
+        if self.exhausted {
+            return Ok(u64::MAX);
+        }
+        if !self.two_phase {
+            self.next()?;
+            return Ok(self.current_doc);
+        }
+        let current_doc = self.current_doc;
+        self.move_top_approximate(
+            |doc| doc == current_doc,
+            |matcher| matcher.approximate_next(),
+        )?;
+        Ok(self.current_doc)
+    }
+
+    fn approximate_advance(&mut self, target: u64) -> Result<u64> {
+        if self.exhausted {
+            return Ok(u64::MAX);
+        }
+        if target <= self.current_doc {
+            return Ok(self.current_doc);
+        }
+        if !self.two_phase {
+            self.skip_to(target)?;
+            return Ok(self.current_doc);
+        }
+        self.move_top_approximate(
+            |doc| doc < target,
+            |matcher| matcher.approximate_advance(target),
+        )?;
+        Ok(self.current_doc)
+    }
+
+    fn approximation_on_doc(&mut self) -> Result<bool> {
+        if self.exhausted {
+            return Ok(false);
+        }
+        if self.confirmed {
+            return Ok(true);
+        }
+        self.any_on_current(|matcher| matcher.approximation_on_doc())
+    }
+
+    fn matches(&mut self) -> Result<bool> {
+        if self.exhausted {
+            return Ok(false);
+        }
+        if self.confirmed {
+            return Ok(true);
+        }
+        let found = self.any_on_current(|matcher| matcher.matches())?;
+        self.confirmed = found;
+        Ok(found)
+    }
+
+    fn match_cost(&self) -> f32 {
+        self.heap
+            .iter()
+            .map(|entry| entry.matcher.match_cost())
+            .sum()
     }
 
     fn cost(&self) -> u64 {
         self.cost
     }
 
+    /// The sum of the term frequencies of the sub-matchers on the current
+    /// document, as each reports its own: a phrase not confirmed there
+    /// reports none, and a compound sub-matcher its own `term_freq`. A
+    /// two-phase disjunction confirmed by its first matching sub-matcher has
+    /// not asked the others.
     fn term_freq(&self) -> u64 {
         let mut total_freq = 0;
         for entry in self.heap.iter() {
@@ -495,35 +816,57 @@ impl Matcher for DisjunctionMatcher {
 
 /// A matcher that implements conjunction (AND) of multiple matchers.
 ///
-/// It is the only one that moves its matchers, so it reads a matcher's
-/// `doc_id()` right after it moves the matcher, keeps it, and aligns the
-/// matchers by comparing the kept documents (Issue #1886). An alignment pass
-/// so reads one document for each matcher it moves. It used to read every
-/// matcher's document twice a pass, to find the largest and the ones behind
-/// it, each read two virtual calls for a posting matcher.
+/// It leads with its cheapest matcher that is not two-phase, or with its
+/// cheapest one when every one is (Issue #579): a phrase's approximation
+/// stops on lower bounds, which would make a poor lead, as Tantivy keeps a
+/// phrase from leading. Only the lead moves on its own; the others are asked
+/// for the lead's document by their approximations
+/// ([`Matcher::approximate_advance`]), and one past it moves the lead there.
+/// Where every approximation is on the same document, it asks its two-phase
+/// matchers [`Matcher::approximation_on_doc`], then [`Matcher::matches`],
+/// cheapest [`Matcher::match_cost`] first, as Lucene's `ConjunctionDISI`
+/// does: a phrase reads positions only where every clause's terms are.
+///
+/// It keeps the document each move returned (Issue #1886) and compares the
+/// kept documents, so it reads no matcher's `doc_id()` after a move.
+///
+/// With a two-phase matcher it is two-phase itself, for a conjunction nested
+/// in another: its approximation is its matchers' aligned approximations,
+/// and `matches` confirms them.
 #[derive(Debug)]
 pub struct ConjunctionMatcher {
-    /// The matchers that must all match.
+    /// The matchers that must all match, the lead first.
     matchers: Vec<Box<dyn Matcher>>,
-    /// Each matcher's document, as its `doc_id()` returned when the
-    /// conjunction was built or last moved it onto a document (Issue #1886).
+    /// Each matcher's document, as the conjunction was built or the last
+    /// move of the matcher returned it (Issue #1886).
     ///
     /// While the conjunction is not exhausted, it equals the matcher's
     /// `doc_id()`, except after a move that returned an error: the matcher
     /// may then have gone further than its kept document. That document is
-    /// one the matcher held, and it was behind the largest kept document of
-    /// the failed pass. The matchers move only forwards, so the largest kept
-    /// document does not decrease: a later pass that reaches the matcher
-    /// before an alignment finds it behind, moves it with `skip_to` and reads
-    /// it again. `next()` and `skip_to()` move and read the first matcher
-    /// before any pass.
+    /// one the matcher held, or a lower bound of its next candidate, and it
+    /// was behind the lead's document of the failed pass. A later pass finds
+    /// it behind the lead again, moves it with
+    /// [`approximate_advance`](Matcher::approximate_advance), which does not
+    /// move a matcher already past its target, and keeps the document that
+    /// returns. `next()` and `skip_to()` move the lead before any pass.
     docs: Vec<u64>,
+    /// Whether every matcher is on `current_doc`: not from a move of the
+    /// lead until the alignment that follows ends. After an error the
+    /// matchers may be on later documents than `current_doc`, so
+    /// `approximation_on_doc` and `matches` answer `false` and `skip_to`
+    /// aligns them again from the lead's document.
+    aligned: bool,
     /// Current document ID.
     current_doc: u64,
     /// Whether this matcher is exhausted.
     exhausted: bool,
     /// Total cost estimate.
     cost: u64,
+    /// The indexes of the two-phase matchers, cheapest `match_cost` first.
+    two_phase: Vec<usize>,
+    /// Whether `current_doc` is a confirmed match: every two-phase matcher
+    /// matches it. Always so with no two-phase matcher.
+    confirmed: bool,
 }
 
 impl ConjunctionMatcher {
@@ -535,75 +878,177 @@ impl ConjunctionMatcher {
     /// Returns the error of a child's move to that first document, rather
     /// than a matcher with no document (Issue #1918).
     pub fn new(matchers: Vec<Box<dyn Matcher>>) -> Result<Self> {
+        let mut matcher = Self::unaligned(matchers);
+        if !matcher.exhausted {
+            let lead = matcher.docs[0];
+            if !matcher.advance_confirmed(lead)? {
+                matcher.exhaust();
+            }
+        }
+        Ok(matcher)
+    }
+
+    /// Create a conjunction for a consumer that moves it in two phases (see
+    /// [`Matcher::is_two_phase`]): on the first document every matcher's
+    /// approximation is on, not confirmed (Issue #579). One whose matchers
+    /// are none two-phase is on its first match, as [`new`](Self::new)
+    /// would be.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of a child's move to that first document.
+    pub fn approximate(matchers: Vec<Box<dyn Matcher>>) -> Result<Self> {
+        let mut matcher = Self::unaligned(matchers);
+        if !matcher.exhausted {
+            let lead = matcher.docs[0];
+            if !matcher.align(lead)? {
+                matcher.exhaust();
+            }
+        }
+        Ok(matcher)
+    }
+
+    /// The conjunction of `matchers`, sorted, before any alignment.
+    fn unaligned(mut matchers: Vec<Box<dyn Matcher>>) -> Self {
         if matchers.is_empty() {
-            return Ok(ConjunctionMatcher {
+            return ConjunctionMatcher {
                 matchers: vec![],
                 docs: vec![],
                 current_doc: u64::MAX,
                 exhausted: true,
                 cost: 0,
-            });
+                two_phase: vec![],
+                confirmed: true,
+                aligned: true,
+            };
         }
 
         let cost = matchers.iter().map(|m| m.cost()).sum();
+        // A stable sort: matchers alike keep the clauses' order.
+        matchers.sort_by_key(|m| (m.is_two_phase(), m.cost()));
+        let mut two_phase: Vec<usize> = (0..matchers.len())
+            .filter(|&i| matchers[i].is_two_phase())
+            .collect();
+        two_phase.sort_by(|&a, &b| {
+            matchers[a]
+                .match_cost()
+                .total_cmp(&matchers[b].match_cost())
+        });
         let docs = matchers.iter().map(|m| m.doc_id()).collect();
-        let mut matcher = ConjunctionMatcher {
+        ConjunctionMatcher {
             matchers,
             docs,
             current_doc: 0,
             exhausted: false,
             cost,
-        };
-
-        // Advance to the first matching document
-        if !matcher.advance_to_alignment()? {
-            matcher.exhausted = true;
-            matcher.current_doc = u64::MAX;
+            two_phase,
+            confirmed: false,
+            aligned: false,
         }
-
-        Ok(matcher)
     }
 
-    /// Advance all matchers to be aligned on the same document, comparing
-    /// their kept documents (`docs`) and reading a matcher's again only after
-    /// moving it (Issue #1886).
-    fn advance_to_alignment(&mut self) -> Result<bool> {
-        if self.matchers.is_empty() || self.exhausted {
-            return Ok(false);
-        }
+    /// Move the lead to its next approximate document, and return it; the
+    /// conjunction is not aligned until the next alignment ends.
+    fn lead_next(&mut self) -> Result<u64> {
+        self.aligned = false;
+        self.confirmed = false;
+        self.matchers[0].approximate_next()
+    }
 
-        loop {
-            // Find the maximum doc ID among all matchers
-            let mut max_doc = 0;
-            for &doc_id in &self.docs {
-                if doc_id == u64::MAX {
-                    self.exhausted = true;
-                    return Ok(false);
-                }
-                if doc_id > max_doc {
-                    max_doc = doc_id;
-                }
+    /// Move the lead to an approximate document at or past `target`, and
+    /// return it; the conjunction is not aligned until the next alignment
+    /// ends.
+    fn lead_advance(&mut self, target: u64) -> Result<u64> {
+        self.aligned = false;
+        self.confirmed = false;
+        self.matchers[0].approximate_advance(target)
+    }
+
+    /// Mark the conjunction exhausted.
+    fn exhaust(&mut self) {
+        self.exhausted = true;
+        self.current_doc = u64::MAX;
+    }
+
+    /// From `doc`, the document the lead's last move returned, the first
+    /// document every matcher's approximation is on: a matcher behind it
+    /// moves to it by its approximation, and one past it moves the lead
+    /// there. The document is confirmed only with no two-phase matcher.
+    ///
+    /// Returns `false` once a matcher has no document left.
+    fn align(&mut self, mut doc: u64) -> Result<bool> {
+        self.aligned = false;
+        self.confirmed = false;
+        let (lead, others) = self
+            .matchers
+            .split_first_mut()
+            .expect("an empty conjunction is exhausted");
+        let (lead_doc, other_docs) = self
+            .docs
+            .split_first_mut()
+            .expect("an empty conjunction is exhausted");
+        'pass: loop {
+            *lead_doc = doc;
+            if doc == u64::MAX {
+                self.exhausted = true;
+                self.current_doc = u64::MAX;
+                return Ok(false);
             }
-
-            // Try to advance all matchers to max_doc
-            let mut all_aligned = true;
-            for (matcher, doc_id) in self.matchers.iter_mut().zip(self.docs.iter_mut()) {
-                if *doc_id < max_doc {
-                    if !matcher.skip_to(max_doc)? {
+            for (other, other_doc) in others.iter_mut().zip(other_docs.iter_mut()) {
+                if *other_doc < doc {
+                    *other_doc = other.approximate_advance(doc)?;
+                }
+                if *other_doc > doc {
+                    if *other_doc == u64::MAX {
                         self.exhausted = true;
+                        self.current_doc = u64::MAX;
                         return Ok(false);
                     }
-                    *doc_id = matcher.doc_id();
-                    if *doc_id != max_doc {
-                        all_aligned = false;
-                    }
+                    doc = lead.approximate_advance(*other_doc)?;
+                    continue 'pass;
                 }
             }
+            self.current_doc = doc;
+            self.confirmed = self.two_phase.is_empty();
+            self.aligned = true;
+            return Ok(true);
+        }
+    }
 
-            if all_aligned {
-                self.current_doc = max_doc;
+    /// Whether the current document is a match: every two-phase matcher's
+    /// approximation is on it, then every one matches it, cheapest first.
+    fn confirm(&mut self) -> Result<bool> {
+        if self.confirmed {
+            return Ok(true);
+        }
+        if !self.aligned {
+            return Ok(false);
+        }
+        for &i in &self.two_phase {
+            if !self.matchers[i].approximation_on_doc()? {
+                return Ok(false);
+            }
+        }
+        for &i in &self.two_phase {
+            if !self.matchers[i].matches()? {
+                return Ok(false);
+            }
+        }
+        self.confirmed = true;
+        Ok(true)
+    }
+
+    /// From `doc`, the document the lead's last move returned, the first
+    /// document every matcher matches.
+    fn advance_confirmed(&mut self, mut doc: u64) -> Result<bool> {
+        loop {
+            if !self.align(doc)? {
+                return Ok(false);
+            }
+            if self.confirm()? {
                 return Ok(true);
             }
+            doc = self.lead_next()?;
         }
     }
 }
@@ -618,37 +1063,88 @@ impl Matcher for ConjunctionMatcher {
     }
 
     fn next(&mut self) -> Result<bool> {
-        if self.exhausted || self.matchers.is_empty() {
+        if self.exhausted {
             return Ok(false);
         }
-
-        // Advance the first matcher
-        if !self.matchers[0].next()? {
-            self.exhausted = true;
-            self.current_doc = u64::MAX;
-            return Ok(false);
-        }
-        self.docs[0] = self.matchers[0].doc_id();
-
-        // Realign all matchers
-        self.advance_to_alignment()
+        let doc = self.lead_next()?;
+        self.advance_confirmed(doc)
     }
 
     fn skip_to(&mut self, target: u64) -> Result<bool> {
-        if self.exhausted || target <= self.current_doc {
-            return Ok(!self.exhausted && self.current_doc >= target);
-        }
-
-        // Skip the first matcher to target
-        if !self.matchers[0].skip_to(target)? {
-            self.exhausted = true;
-            self.current_doc = u64::MAX;
+        if self.exhausted {
             return Ok(false);
         }
-        self.docs[0] = self.matchers[0].doc_id();
+        if target <= self.current_doc && self.aligned {
+            // The current document, aligned, is at or past the target: it
+            // is the one if it matches.
+            if self.confirm()? {
+                return Ok(true);
+            }
+            let doc = self.lead_next()?;
+            return self.advance_confirmed(doc);
+        }
+        // Past the current document, or after an error left the matchers
+        // apart: from the lead's document, which does not move when it is
+        // already at or past the target.
+        let doc = self.lead_advance(target)?;
+        self.advance_confirmed(doc)
+    }
 
-        // Realign all matchers
-        self.advance_to_alignment()
+    fn is_two_phase(&self) -> bool {
+        !self.two_phase.is_empty()
+    }
+
+    fn approximate_next(&mut self) -> Result<u64> {
+        if self.exhausted {
+            return Ok(u64::MAX);
+        }
+        let doc = self.lead_next()?;
+        self.align(doc)?;
+        Ok(self.doc_id())
+    }
+
+    fn approximate_advance(&mut self, target: u64) -> Result<u64> {
+        if self.exhausted {
+            return Ok(u64::MAX);
+        }
+        if target <= self.current_doc && self.aligned {
+            return Ok(self.current_doc);
+        }
+        let doc = self.lead_advance(target)?;
+        self.align(doc)?;
+        Ok(self.doc_id())
+    }
+
+    fn approximation_on_doc(&mut self) -> Result<bool> {
+        if self.exhausted {
+            return Ok(false);
+        }
+        if self.confirmed {
+            return Ok(true);
+        }
+        if !self.aligned {
+            return Ok(false);
+        }
+        for &i in &self.two_phase {
+            if !self.matchers[i].approximation_on_doc()? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn matches(&mut self) -> Result<bool> {
+        if self.exhausted {
+            return Ok(false);
+        }
+        self.confirm()
+    }
+
+    fn match_cost(&self) -> f32 {
+        self.two_phase
+            .iter()
+            .map(|&i| self.matchers[i].match_cost())
+            .sum()
     }
 
     fn cost(&self) -> u64 {
@@ -664,6 +1160,13 @@ impl Matcher for ConjunctionMatcher {
 }
 
 /// A matcher that excludes documents matched by negative matchers.
+///
+/// It moves a negative matcher by its approximation and confirms it on the
+/// positive matcher's document only (Issue #579). With a two-phase positive
+/// or negative matcher it is two-phase itself, as Lucene's `ReqExclScorer`:
+/// its approximation is the positive matcher's, and `matches` confirms the
+/// positive matcher and checks the negative ones. Its `next` and `skip_to`
+/// move the positive matcher by its confirmed moves, as a disjunction's do.
 #[derive(Debug)]
 pub struct ConjunctionNotMatcher {
     /// The positive matcher (documents must match this).
@@ -676,6 +1179,13 @@ pub struct ConjunctionNotMatcher {
     exhausted: bool,
     /// Total cost estimate.
     cost: u64,
+    /// Whether the positive matcher or a negative one is two-phase.
+    two_phase: bool,
+    /// Whether a negative matcher is two-phase: the exclusion is then
+    /// checked after the positive matcher's confirmation, not before.
+    negatives_two_phase: bool,
+    /// Whether `current_doc` is a confirmed match.
+    confirmed: bool,
 }
 
 impl ConjunctionNotMatcher {
@@ -687,33 +1197,60 @@ impl ConjunctionNotMatcher {
     /// Returns the error of a child's move to that first document, rather
     /// than a matcher with no document (Issue #1918).
     pub fn new(positive: Box<dyn Matcher>, negatives: Vec<Box<dyn Matcher>>) -> Result<Self> {
-        let cost = positive.cost();
-        let mut matcher = ConjunctionNotMatcher {
-            positive,
-            negatives,
-            current_doc: 0,
-            exhausted: false,
-            cost,
-        };
-
-        // Advance to the first valid document
-        if !matcher.advance_to_next_valid()? {
+        let mut matcher = Self::unconfirmed(positive, negatives);
+        if !matcher.exhausted && !matcher.advance_from_current()? {
             matcher.exhausted = true;
             matcher.current_doc = u64::MAX;
         }
-
         Ok(matcher)
     }
 
-    /// Check if the current document in positive matcher is excluded by any negative matcher.
+    /// Create an exclusion for a consumer that moves it in two phases (see
+    /// [`Matcher::is_two_phase`]): on the positive matcher's document, not
+    /// confirmed (Issue #579). One whose matchers are none two-phase is on
+    /// its first match, as [`new`](Self::new) would be.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of a child's move to that first document.
+    pub fn approximate(
+        positive: Box<dyn Matcher>,
+        negatives: Vec<Box<dyn Matcher>>,
+    ) -> Result<Self> {
+        if !(positive.is_two_phase() || negatives.iter().any(|n| n.is_two_phase())) {
+            return Self::new(positive, negatives);
+        }
+        Ok(Self::unconfirmed(positive, negatives))
+    }
+
+    /// The exclusion on the positive matcher's document, not confirmed.
+    fn unconfirmed(positive: Box<dyn Matcher>, negatives: Vec<Box<dyn Matcher>>) -> Self {
+        let cost = positive.cost();
+        let negatives_two_phase = negatives.iter().any(|n| n.is_two_phase());
+        let two_phase = positive.is_two_phase() || negatives_two_phase;
+        let current_doc = positive.doc_id();
+        ConjunctionNotMatcher {
+            exhausted: current_doc == u64::MAX || positive.is_exhausted(),
+            positive,
+            negatives,
+            current_doc,
+            cost,
+            two_phase,
+            negatives_two_phase,
+            confirmed: false,
+        }
+    }
+
+    /// Check if the current document in positive matcher is excluded by any
+    /// negative matcher: each one behind it moves to it by its
+    /// approximation, and one on it is asked whether it matches.
     fn is_excluded(&mut self, doc_id: u64) -> Result<bool> {
         for negative in &mut self.negatives {
-            // Skip negative matcher to the document
-            if negative.doc_id() < doc_id {
-                negative.skip_to(doc_id)?;
+            let mut at = negative.doc_id();
+            if at < doc_id {
+                at = negative.approximate_advance(doc_id)?;
             }
-            // If negative matcher is at the same document, it's excluded
-            if negative.doc_id() == doc_id {
+            if at == doc_id && negative.matches()? {
                 return Ok(true);
             }
         }
@@ -738,6 +1275,7 @@ impl ConjunctionNotMatcher {
 
             if !self.is_excluded(doc_id)? {
                 self.current_doc = doc_id;
+                self.confirmed = true;
                 return Ok(true);
             }
 
@@ -748,6 +1286,31 @@ impl ConjunctionNotMatcher {
                 return Ok(false);
             }
         }
+    }
+
+    /// From the positive matcher's current document, which a two-phase one
+    /// may not have confirmed, the first valid document.
+    fn advance_from_current(&mut self) -> Result<bool> {
+        if self.positive.is_two_phase() {
+            let doc = self.positive.doc_id();
+            if doc == u64::MAX || !self.positive.skip_to(doc)? {
+                self.exhausted = true;
+                self.current_doc = u64::MAX;
+                return Ok(false);
+            }
+        }
+        self.advance_to_next_valid()
+    }
+
+    /// Take `doc`, the positive matcher's approximate document, as the
+    /// current one, not confirmed.
+    fn approximately_on(&mut self, doc: u64) -> u64 {
+        self.current_doc = doc;
+        self.confirmed = false;
+        if doc == u64::MAX {
+            self.exhausted = true;
+        }
+        doc
     }
 }
 
@@ -777,8 +1340,14 @@ impl Matcher for ConjunctionNotMatcher {
     }
 
     fn skip_to(&mut self, target: u64) -> Result<bool> {
-        if self.exhausted || target <= self.current_doc {
-            return Ok(!self.exhausted && self.current_doc >= target);
+        if self.exhausted {
+            return Ok(false);
+        }
+        if target <= self.current_doc {
+            if self.confirmed {
+                return Ok(true);
+            }
+            return self.advance_from_current();
         }
 
         // Skip positive matcher to target
@@ -790,6 +1359,76 @@ impl Matcher for ConjunctionNotMatcher {
 
         // Find next valid document
         self.advance_to_next_valid()
+    }
+
+    fn is_two_phase(&self) -> bool {
+        self.two_phase
+    }
+
+    fn approximate_next(&mut self) -> Result<u64> {
+        if self.exhausted {
+            return Ok(u64::MAX);
+        }
+        if !self.two_phase {
+            self.next()?;
+            return Ok(self.doc_id());
+        }
+        let doc = self.positive.approximate_next()?;
+        Ok(self.approximately_on(doc))
+    }
+
+    fn approximate_advance(&mut self, target: u64) -> Result<u64> {
+        if self.exhausted {
+            return Ok(u64::MAX);
+        }
+        if target <= self.current_doc {
+            return Ok(self.current_doc);
+        }
+        if !self.two_phase {
+            self.skip_to(target)?;
+            return Ok(self.doc_id());
+        }
+        let doc = self.positive.approximate_advance(target)?;
+        Ok(self.approximately_on(doc))
+    }
+
+    fn approximation_on_doc(&mut self) -> Result<bool> {
+        if self.exhausted {
+            return Ok(false);
+        }
+        if self.confirmed {
+            return Ok(true);
+        }
+        self.positive.approximation_on_doc()
+    }
+
+    fn matches(&mut self) -> Result<bool> {
+        if self.exhausted {
+            return Ok(false);
+        }
+        if self.confirmed {
+            return Ok(true);
+        }
+        let doc = self.current_doc;
+        // The cheaper check first: the exclusion when no negative matcher
+        // is two-phase, the positive matcher's otherwise.
+        let found = if self.negatives_two_phase {
+            self.positive.matches()? && !self.is_excluded(doc)?
+        } else {
+            let excluded = self.is_excluded(doc)?;
+            !excluded && self.positive.matches()?
+        };
+        self.confirmed = found;
+        Ok(found)
+    }
+
+    fn match_cost(&self) -> f32 {
+        self.positive.match_cost()
+            + self
+                .negatives
+                .iter()
+                .map(|negative| negative.match_cost())
+                .sum::<f32>()
     }
 
     fn cost(&self) -> u64 {
@@ -1935,6 +2574,7 @@ mod tests {
     }
 
     /// splitmix64, for cases that are the same on every run.
+    #[derive(Debug)]
     struct Seeded(u64);
 
     impl Seeded {
@@ -2306,6 +2946,487 @@ mod tests {
             "a move to doc 1 fails",
         );
     }
+
+    /// Issue #579: a two-phase matcher over given candidates and matches,
+    /// for the compound matchers' tests. Its approximate moves stop, at
+    /// random, on a lower bound of the next candidate rather than on the
+    /// candidate, as a phrase's do when its terms do not line up. It is made
+    /// as `Query::two_phase_matcher` makes one: on its first candidate, or a
+    /// lower bound of it, not confirmed. It fails once, on the method and
+    /// document of `fail`, if any, or with `fail_from` on the first call of
+    /// the method at or past the document.
+    #[derive(Debug)]
+    struct FakeTwoPhase {
+        candidates: Vec<u64>,
+        matches: Vec<u64>,
+        doc: u64,
+        confirmed: bool,
+        rng: Seeded,
+        fail: Option<(&'static str, u64)>,
+        fail_from: bool,
+    }
+
+    impl FakeTwoPhase {
+        fn new(candidates: Vec<u64>, matches: Vec<u64>, seed: u64) -> Self {
+            let mut fake = FakeTwoPhase {
+                candidates,
+                matches,
+                doc: 0,
+                confirmed: false,
+                rng: Seeded(seed),
+                fail: None,
+                fail_from: false,
+            };
+            fake.doc = fake.land(0);
+            fake
+        }
+
+        fn failing(mut self, method: &'static str, doc: u64) -> Self {
+            self.fail = Some((method, doc));
+            self
+        }
+
+        fn failing_from(mut self, method: &'static str, doc: u64) -> Self {
+            self.fail = Some((method, doc));
+            self.fail_from = true;
+            self
+        }
+
+        /// Fail if this is the call to fail, once: `at` is the target of
+        /// an approximate advance, and the current document otherwise.
+        fn check_fail(&mut self, method: &'static str, at: u64) -> Result<()> {
+            let fails = match self.fail {
+                Some((m, doc)) => m == method && (at == doc || (self.fail_from && at > doc)),
+                None => false,
+            };
+            if fails {
+                self.fail = None;
+                return Err(crate::error::LaurusError::query(format!(
+                    "{method} fails on {at}"
+                )));
+            }
+            Ok(())
+        }
+
+        fn first_at_or_after(docs: &[u64], target: u64) -> u64 {
+            docs.get(docs.partition_point(|&d| d < target))
+                .copied()
+                .unwrap_or(u64::MAX)
+        }
+
+        /// The next candidate at or after `target`, or at random a document
+        /// between `target` and it.
+        fn land(&mut self, target: u64) -> u64 {
+            let candidate = Self::first_at_or_after(&self.candidates, target);
+            if candidate == u64::MAX || candidate == target || self.rng.below(2) == 0 {
+                return candidate;
+            }
+            target + self.rng.below(candidate - target)
+        }
+    }
+
+    impl Matcher for FakeTwoPhase {
+        fn doc_id(&self) -> u64 {
+            self.doc
+        }
+
+        fn next(&mut self) -> Result<bool> {
+            if self.doc == u64::MAX {
+                return Ok(false);
+            }
+            self.doc = Self::first_at_or_after(&self.matches, self.doc + 1);
+            self.confirmed = true;
+            Ok(self.doc != u64::MAX)
+        }
+
+        fn skip_to(&mut self, target: u64) -> Result<bool> {
+            if self.doc == u64::MAX {
+                return Ok(false);
+            }
+            if self.doc >= target && self.confirmed {
+                return Ok(true);
+            }
+            self.doc = Self::first_at_or_after(&self.matches, target.max(self.doc));
+            self.confirmed = true;
+            Ok(self.doc != u64::MAX)
+        }
+
+        fn cost(&self) -> u64 {
+            self.candidates.len() as u64
+        }
+
+        fn is_exhausted(&self) -> bool {
+            self.doc == u64::MAX
+        }
+
+        fn term_freq(&self) -> u64 {
+            u64::from(self.confirmed)
+        }
+
+        fn is_two_phase(&self) -> bool {
+            true
+        }
+
+        fn approximate_next(&mut self) -> Result<u64> {
+            if self.doc == u64::MAX {
+                return Ok(u64::MAX);
+            }
+            self.check_fail("approximate_next", self.doc)?;
+            self.doc = self.land(self.doc + 1);
+            self.confirmed = false;
+            Ok(self.doc)
+        }
+
+        fn approximate_advance(&mut self, target: u64) -> Result<u64> {
+            if self.doc >= target {
+                return Ok(self.doc);
+            }
+            self.check_fail("approximate_advance", target)?;
+            self.doc = self.land(target);
+            self.confirmed = false;
+            Ok(self.doc)
+        }
+
+        fn approximation_on_doc(&mut self) -> Result<bool> {
+            self.check_fail("approximation_on_doc", self.doc)?;
+            Ok(self.doc != u64::MAX && self.candidates.binary_search(&self.doc).is_ok())
+        }
+
+        fn matches(&mut self) -> Result<bool> {
+            self.check_fail("matches", self.doc)?;
+            let found = self.doc != u64::MAX && self.matches.binary_search(&self.doc).is_ok();
+            self.confirmed |= found;
+            Ok(found)
+        }
+
+        fn match_cost(&self) -> f32 {
+            10.0
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// Issue #579: a random tree of conjunctions, disjunctions and
+    /// exclusions over fake two-phase matchers and posting matchers, built
+    /// for confirmed moves or, with `approximate`, for a two-phase
+    /// consumer, with the documents it matches and whether it is on its
+    /// first match. Half of the disjunctions are made from sub-matchers on
+    /// their matches (`DisjunctionMatcher::new`), the others from
+    /// sub-matchers made for a two-phase consumer; a compound's other
+    /// sub-matchers are made, at random, on their first match or not. A
+    /// third of the fake two-phase matchers fail once, on the first call of
+    /// a random method at or past a random document, which the tree's
+    /// construction may reach: the error is then returned.
+    fn random_compound(
+        rng: &mut Seeded,
+        depth: u32,
+        approximate: bool,
+    ) -> Result<(Box<dyn Matcher>, Vec<u64>, bool)> {
+        const UNIVERSE: u64 = 200;
+        const METHODS: [&str; 4] = [
+            "approximate_next",
+            "approximate_advance",
+            "approximation_on_doc",
+            "matches",
+        ];
+        let leaf = |rng: &mut Seeded| -> (Box<dyn Matcher>, Vec<u64>, bool) {
+            let density = 2 + rng.below(6);
+            let docs: Vec<u64> = (0..UNIVERSE).filter(|_| rng.below(density) == 0).collect();
+            if rng.below(2) == 0 {
+                (conjunction_test_clause(&docs), docs, true)
+            } else {
+                let matches: Vec<u64> =
+                    docs.iter().copied().filter(|_| rng.below(3) != 0).collect();
+                let seed = rng.next();
+                let mut fake = FakeTwoPhase::new(docs, matches.clone(), seed);
+                if rng.below(3) == 0 {
+                    let method = METHODS[rng.below(METHODS.len() as u64) as usize];
+                    fake = fake.failing_from(method, rng.below(UNIVERSE));
+                }
+                if !approximate {
+                    let first = fake.doc_id();
+                    fake.skip_to(first).unwrap();
+                }
+                (Box::new(fake), matches, !approximate)
+            }
+        };
+        if depth == 0 || rng.below(3) == 0 {
+            return Ok(leaf(rng));
+        }
+        let kind = rng.below(3);
+        // A disjunction for confirmed moves made from sub-matchers on their
+        // matches, half of the time.
+        let settled_disjunction = kind == 1 && !approximate && rng.below(2) == 0;
+        let n = 2 + rng.below(2) as usize;
+        let mut children = Vec::with_capacity(n);
+        for _ in 0..n {
+            let child_approximate = !settled_disjunction && rng.below(3) != 0;
+            children.push(random_compound(rng, depth - 1, child_approximate)?);
+        }
+        if settled_disjunction {
+            // A disjunction built for confirmed moves may still be made
+            // from sub-matchers not on a match: move it to its first match
+            // by a confirmed move, as `DisjunctionMatcher::new` requires.
+            for (matcher, _, positioned) in children.iter_mut() {
+                if !*positioned {
+                    let doc = matcher.doc_id();
+                    matcher.skip_to(doc)?;
+                    *positioned = true;
+                }
+            }
+        }
+        let has = |docs: &Vec<u64>, doc: u64| docs.binary_search(&doc).is_ok();
+        match kind {
+            0 => {
+                let docs: Vec<u64> = (0..UNIVERSE)
+                    .filter(|&d| children.iter().all(|(_, c, _)| has(c, d)))
+                    .collect();
+                let matchers = children.into_iter().map(|(m, _, _)| m).collect();
+                let matcher = if approximate {
+                    ConjunctionMatcher::approximate(matchers)?
+                } else {
+                    ConjunctionMatcher::new(matchers)?
+                };
+                let positioned = !approximate || !matcher.is_two_phase();
+                Ok((Box::new(matcher), docs, positioned))
+            }
+            1 => {
+                let docs: Vec<u64> = (0..UNIVERSE)
+                    .filter(|&d| children.iter().any(|(_, c, _)| has(c, d)))
+                    .collect();
+                let matchers = children.into_iter().map(|(m, _, _)| m).collect();
+                let matcher = if settled_disjunction {
+                    DisjunctionMatcher::new(matchers)
+                } else {
+                    DisjunctionMatcher::approximate(matchers)
+                };
+                let positioned = settled_disjunction || !matcher.is_two_phase();
+                Ok((Box::new(matcher), docs, positioned))
+            }
+            _ => {
+                let mut children = children.into_iter();
+                let (positive, positive_docs, _) = children.next().unwrap();
+                let negatives: Vec<(Box<dyn Matcher>, Vec<u64>, bool)> = children.collect();
+                let docs: Vec<u64> = positive_docs
+                    .iter()
+                    .copied()
+                    .filter(|&d| !negatives.iter().any(|(_, n, _)| has(n, d)))
+                    .collect();
+                let negatives = negatives.into_iter().map(|(m, _, _)| m).collect();
+                let matcher = if approximate {
+                    ConjunctionNotMatcher::approximate(positive, negatives)?
+                } else {
+                    ConjunctionNotMatcher::new(positive, negatives)?
+                };
+                let positioned = !approximate || !matcher.is_two_phase();
+                Ok((Box::new(matcher), docs, positioned))
+            }
+        }
+    }
+
+    /// Issue #579: one random move or check of `matcher`, on `doc`, among
+    /// the two-phase contract's, and what it got wrong against `docs`, the
+    /// documents it matches. Keeps `confirmed`.
+    fn random_step(
+        matcher: &mut dyn Matcher,
+        rng: &mut Seeded,
+        docs: &[u64],
+        doc: u64,
+        confirmed: &mut bool,
+    ) -> Result<Option<String>> {
+        let first_match = |from: u64| FakeTwoPhase::first_at_or_after(docs, from);
+        let is_match = |doc: u64| docs.binary_search(&doc).is_ok();
+        Ok(match rng.below(6) {
+            0 => {
+                let got = matcher.approximate_next()?;
+                *confirmed = false;
+                (got != matcher.doc_id() || got <= doc || got > first_match(doc + 1))
+                    .then(|| format!("approximate_next from {doc} to {got}"))
+            }
+            1 => {
+                let target = doc.saturating_sub(3) + rng.below(10);
+                let got = matcher.approximate_advance(target)?;
+                if got != doc {
+                    *confirmed = false;
+                }
+                let right = if doc >= target {
+                    got == doc
+                } else {
+                    got >= target && got <= first_match(target)
+                };
+                (!right || got != matcher.doc_id())
+                    .then(|| format!("approximate_advance({target}) from {doc} to {got}"))
+            }
+            2 => {
+                let on = matcher.approximation_on_doc()?;
+                ((!on && is_match(doc)) || matcher.doc_id() != doc)
+                    .then(|| format!("approximation_on_doc on {doc}: {on}"))
+            }
+            3 => {
+                let found = matcher.matches()?;
+                *confirmed |= found;
+                (found != is_match(doc) || matcher.doc_id() != doc)
+                    .then(|| format!("matches on {doc}: {found}"))
+            }
+            4 => {
+                let moved = matcher.next()?;
+                *confirmed = moved;
+                let want = first_match(doc + 1);
+                (moved != (want != u64::MAX) || matcher.doc_id() != want)
+                    .then(|| format!("next from {doc} to {}", matcher.doc_id()))
+            }
+            _ => {
+                let target = doc.saturating_sub(3) + rng.below(10);
+                let moved = matcher.skip_to(target)?;
+                *confirmed = moved;
+                let want = first_match(target.max(doc));
+                (moved != (want != u64::MAX) || matcher.doc_id() != want)
+                    .then(|| format!("skip_to({target}) from {doc} to {}", matcher.doc_id()))
+            }
+        })
+    }
+
+    /// Issue #579: conjunctions, disjunctions and exclusions of two-phase
+    /// matchers, whose approximations stop on lower bounds, and of posting
+    /// matchers, nested, built for confirmed moves and for two-phase
+    /// consumers, follow the two-phase contract under a random mix of
+    /// moves: an approximate move lands at or past its target and never
+    /// past the next match; `approximation_on_doc` and `matches` move no
+    /// document, and `matches` is true exactly on a match; `next` and
+    /// `skip_to` land on the next match, whatever the state they start
+    /// from, including a disjunction of matchers made not on a match. Some
+    /// fake matchers fail once: the error reaches the caller, from the
+    /// construction or from a move or check, and ends the case, as it ends
+    /// a search.
+    #[test]
+    fn compound_matchers_follow_the_two_phase_contract() {
+        let mut rng = Seeded(579);
+        let mut wrong = Vec::new();
+        let mut moves = 0;
+        // Set from a run: about half of the count it saw.
+        const MIN_ERRORS: u32 = 32;
+        let mut errors = 0;
+        for case in 0..300 {
+            let approximate = case % 2 == 1;
+            let Ok((mut matcher, docs, positioned)) = random_compound(&mut rng, 2, approximate)
+            else {
+                errors += 1;
+                continue;
+            };
+            let first_match = |from: u64| FakeTwoPhase::first_at_or_after(&docs, from);
+            let mut confirmed = positioned;
+            if confirmed && matcher.doc_id() != first_match(0) {
+                wrong.push(format!(
+                    "case {case}: made on {}, not {}",
+                    matcher.doc_id(),
+                    first_match(0)
+                ));
+                continue;
+            }
+            for step in 0..60 {
+                let doc = matcher.doc_id();
+                if doc == u64::MAX {
+                    break;
+                }
+                moves += 1;
+                let fault =
+                    match random_step(matcher.as_mut(), &mut rng, &docs, doc, &mut confirmed) {
+                        Ok(fault) => fault,
+                        Err(_) => {
+                            errors += 1;
+                            break;
+                        }
+                    };
+                if let Some(fault) = fault {
+                    wrong.push(format!(
+                        "case {case} step {step} (confirmed {confirmed}): {fault}"
+                    ));
+                    break;
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} wrong: {:?}",
+            wrong.len(),
+            &wrong[..wrong.len().min(5)]
+        );
+        assert!(moves >= 5_000, "{moves} moves");
+        assert!(errors >= MIN_ERRORS, "{errors} errors");
+    }
+
+    /// Issue #579: an error from a two-phase matcher's approximate move or
+    /// check reaches the caller of the compound around it: a conjunction,
+    /// a disjunction made not on a match, which asks its sub-matchers
+    /// `matches`, and a disjunction made from sub-matchers on their
+    /// matches, moved approximately.
+    #[test]
+    fn a_two_phase_error_reaches_the_caller() {
+        let candidates: Vec<u64> = (0..40).collect();
+        let matches: Vec<u64> = (0..40).filter(|d| d % 4 == 1).collect();
+        for method in ["approximate_advance", "approximation_on_doc", "matches"] {
+            // A conjunction with a posting matcher, which leads.
+            let fake = FakeTwoPhase::new(candidates.clone(), matches.clone(), 1).failing(method, 8);
+            let mut conjunction = ConjunctionMatcher::new(vec![
+                conjunction_test_clause(&(0..40).collect::<Vec<_>>()),
+                Box::new(fake),
+            ])
+            .unwrap();
+            assert_eq!(conjunction.doc_id(), 1, "{method}");
+            let failed = [5, 6, 7, 8]
+                .into_iter()
+                .any(|target| conjunction.skip_to(target).is_err());
+            assert!(failed, "{method}: no error reached the caller");
+        }
+
+        // The failing sub-matcher is asked `matches` on its first
+        // candidate, 0.
+        let failing =
+            FakeTwoPhase::new(candidates.clone(), matches.clone(), 2).failing("matches", 0);
+        let other = FakeTwoPhase::new(vec![3, 30], vec![30], 3);
+        let mut disjunction =
+            DisjunctionMatcher::approximate(vec![Box::new(failing), Box::new(other)]);
+        assert!(
+            disjunction.skip_to(0).is_err(),
+            "a disjunction made not on a match"
+        );
+
+        let mut a = FakeTwoPhase::new(vec![1, 2, 5], vec![1, 5], 4);
+        a.skip_to(a.doc_id()).unwrap();
+        let mut b = FakeTwoPhase::new(vec![1, 7], vec![1, 7], 5).failing("approximate_next", 1);
+        b.skip_to(b.doc_id()).unwrap();
+        let mut disjunction = DisjunctionMatcher::new(vec![Box::new(a), Box::new(b)]);
+        assert!(
+            disjunction.approximate_next().is_err(),
+            "a disjunction made from sub-matchers on their matches"
+        );
+    }
+
+    /// Issue #579: a conjunction leads with a matcher that is not
+    /// two-phase, though a two-phase one costs less, as a two-phase
+    /// matcher's approximation stops on lower bounds; with only two-phase
+    /// matchers, it leads with the cheapest.
+    #[test]
+    fn a_conjunction_leads_with_a_matcher_that_is_not_two_phase() {
+        let cheap: Vec<u64> = (0..10).collect();
+        let costly: Vec<u64> = (0..100).collect();
+        let conjunction = ConjunctionMatcher::new(vec![
+            Box::new(FakeTwoPhase::new(cheap.clone(), cheap.clone(), 1)),
+            conjunction_test_clause(&costly),
+        ])
+        .unwrap();
+        assert!(!conjunction.matchers[0].is_two_phase());
+        assert_eq!(conjunction.doc_id(), 0);
+
+        let conjunction = ConjunctionMatcher::new(vec![
+            Box::new(FakeTwoPhase::new(costly.clone(), costly.clone(), 2)),
+            Box::new(FakeTwoPhase::new(cheap.clone(), cheap, 3)),
+        ])
+        .unwrap();
+        assert_eq!(conjunction.matchers[0].cost(), 10);
+    }
 }
 
 /// A matcher that works with pre-computed document IDs.
@@ -2554,6 +3675,28 @@ impl LeafMatcher {
             LeafMatcher::Empty(m) => m.skip_to(target),
             LeafMatcher::All(m) => m.skip_to(target),
             LeafMatcher::Other(m) => m.skip_to(target),
+        }
+    }
+
+    /// [`Matcher::approximate_advance`].
+    #[inline(always)]
+    pub fn approximate_advance(&mut self, target: u64) -> Result<u64> {
+        match self {
+            LeafMatcher::Posting(m) => m.approximate_advance(target),
+            LeafMatcher::Empty(m) => m.approximate_advance(target),
+            LeafMatcher::All(m) => m.approximate_advance(target),
+            LeafMatcher::Other(m) => m.approximate_advance(target),
+        }
+    }
+
+    /// [`Matcher::matches`].
+    #[inline(always)]
+    pub fn matches(&mut self) -> Result<bool> {
+        match self {
+            LeafMatcher::Posting(m) => m.matches(),
+            LeafMatcher::Empty(m) => m.matches(),
+            LeafMatcher::All(m) => m.matches(),
+            LeafMatcher::Other(m) => m.matches(),
         }
     }
 
