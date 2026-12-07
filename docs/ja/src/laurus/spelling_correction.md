@@ -1,6 +1,6 @@
 # スペル修正
 
-Laurus には 2 つのスペル修正器があります。`DirectSpellChecker` は、インデックスが持つタームから修正候補を提案します。`SpellingCorrector` は、独自の辞書でクエリの単語を修正し、「もしかして？（Did you mean?）」機能を提供します。
+Laurus は、インデックスが持つタームから、スペルの修正候補を提案します。`DirectSpellChecker` は 1 つの単語の修正候補を提案し、`SpellCorrectedSearchEngine` はクエリの単語を修正して、修正したクエリで検索します。
 
 ## インデックスのタームからの修正候補
 
@@ -72,149 +72,68 @@ assert_eq!(suggestions[0].freq, 2);
 - 移植したのは、Lucene の内部の編集距離だけです。Elasticsearch の `string_distance` が選ぶ、Lucene のほかの `StringDistance` は移植していません。修正候補の順の比較は、Lucene は任意のものを受け取りますが、Laurus には組み込みの 2 つしかありません。
 - `num_sug` か `max_inspections` が 0 のときは、修正候補を返しません。Lucene はこのとき例外で止まります。
 
-## SpellingCorrector
+## スペル修正つきの検索
 
-スペル修正器は、編集距離（Levenshtein距離（Levenshtein Distance））と単語頻度データを組み合わせて修正候補を提案します。以下の機能をサポートしています。
+`SpellCorrectedSearchEngine` は、クエリで検索し、見つかったドキュメントが少なすぎるときは、クエリの単語をインデックスのタームで修正して、修正したクエリで検索します。手順は Solr の spell-check コンポーネントと collation に沿っています。
 
-- **単語レベルの候補提案** -- 個々の誤入力単語を修正
-- **自動修正** -- 高信頼度の修正を自動的に適用
-- **「もしかして？」** -- ユーザーに代替クエリを提案
-- **クエリ学習** -- ユーザーのクエリから学習して候補を改善
-- **カスタム辞書** -- 独自の単語リストを使用
-
-## 基本的な使い方
-
-### SpellingCorrector
+1. 書かれたとおりのクエリで検索します。
+2. 見つかったドキュメントの数が strategy の許す数より少なければ（デフォルトでは 10 未満）、クエリの各単語をクエリパーサーと同じく解析し、`DirectSpellChecker` が各トークンの修正候補を、そのフィールドのタームから提案します。
+3. 各トークンを最もよい修正候補で置き換え、クエリ文字列から collation を 1 つ作ります。
+4. collation で 1 回検索し、ドキュメントが見つかったときだけ残します。書かれたとおりのクエリで見つかったドキュメントが `min_results_for_suggestions` 未満で、`retry_with_correction` が有効なら、collation の検索結果を返します。そうでなければ、collation を「もしかして」の提案にします。
 
 ```rust
-use laurus::spelling::corrector::SpellingCorrector;
+use std::sync::Arc;
 
-// 組み込みの英語辞書で修正器を作成
-let mut corrector = SpellingCorrector::new();
+use laurus::Document;
+use laurus::lexical::search::features::spell_correct::SpellCorrectedSearchEngine;
+use laurus::lexical::store::LexicalStore;
+use laurus::lexical::store::config::LexicalIndexConfig;
+use laurus::storage::memory::{MemoryStorage, MemoryStorageConfig};
 
-// クエリを修正
-let result = corrector.correct("programing langauge");
-
-// 候補が利用可能か確認
-if result.has_suggestions() {
-    for (word, suggestions) in &result.word_suggestions {
-        println!("'{}' -> {:?}", word, suggestions);
-    }
+let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+let store = LexicalStore::new(storage, LexicalIndexConfig::default())?;
+for (id, title) in [(1, "search engine"), (2, "search index")] {
+    store.upsert_document(id, Document::builder().add_text("title", title).build())?;
 }
+store.commit()?;
 
-// 最良の修正済みクエリを取得
-if let Some(corrected) = result.query() {
-    println!("Corrected: {}", corrected);
-}
+let engine = SpellCorrectedSearchEngine::new(store);
+let results = engine.search_with_correction("serch engne", "title")?;
+assert_eq!(results.collation.as_deref(), Some("search engine"));
+assert!(results.used_correction);
+assert_eq!(results.results.hits.len(), 2);
 ```
 
-### 「もしかして？」
+`search_with_correction` は、[Query DSL](../concepts/query_dsl.md) のクエリを受け取ります。クエリの単純なタームとフレーズを、それぞれのフィールドで調べ、フィールドの無いタームはデフォルトのフィールドで調べます。`-` や `NOT` の下のターム、ファジー、ワイルドカード、範囲、地理の値、エスケープを含むタームとフレーズは調べません。`search_field_with_correction` は、1 つのフィールドで検索するテキストを、`LexicalQueryParser::parse_field` と同じ読み方で受け取ります。単語の代わりに置くと文法が別の意味に読む修正候補（単純なタームの中の `:` を含むものなど）は、collation に入れません。
 
-`DidYouMean` ラッパーは検索UIに適した高レベルのインターフェースを提供します。
+### 検索の設定
 
-```rust
-use laurus::spelling::corrector::{SpellingCorrector, DidYouMean};
-
-let corrector = SpellingCorrector::new();
-let mut did_you_mean = DidYouMean::new(corrector);
-
-if let Some(suggestion) = did_you_mean.suggest("programing") {
-    println!("Did you mean: {}?", suggestion);
-}
-```
-
-## 設定
-
-`CorrectorConfig` を使用して動作をカスタマイズできます。
-
-```rust
-use laurus::spelling::corrector::{CorrectorConfig, SpellingCorrector};
-
-let config = CorrectorConfig {
-    max_distance: 2,              // 最大編集距離（デフォルト: 2）
-    max_suggestions: 5,           // 単語あたりの最大候補数（デフォルト: 5）
-    min_frequency: 1,             // 最小単語頻度しきい値（デフォルト: 1）
-    auto_correct: false,          // 自動修正を有効化（デフォルト: false）
-    auto_correct_threshold: 0.8,  // 自動修正の信頼度しきい値（デフォルト: 0.8）
-    use_index_terms: true,        // インデックスの単語を辞書として使用（デフォルト: true）
-    learn_from_queries: true,     // ユーザーのクエリから学習（デフォルト: true）
-};
-```
-
-### 設定オプション
-
-| オプション | 型 | デフォルト | 説明 |
+| `SpellCorrectedSearchConfig` のフィールド | デフォルト | Solr | 説明 |
 | :--- | :--- | :--- | :--- |
-| `max_distance` | `usize` | `2` | 候補提案のための最大Levenshtein編集距離 |
-| `max_suggestions` | `usize` | `5` | 単語あたりの最大候補数 |
-| `min_frequency` | `u32` | `1` | 候補として提案されるために必要な辞書内の最小頻度 |
-| `auto_correct` | `bool` | `false` | trueの場合、しきい値を超える修正を自動的に適用 |
-| `auto_correct_threshold` | `f64` | `0.8` | 自動修正に必要な信頼度スコア（0.0--1.0） |
-| `use_index_terms` | `bool` | `true` | 検索インデックスの単語を辞書として使用 |
-| `learn_from_queries` | `bool` | `true` | ユーザーの検索クエリから新しい単語を学習 |
+| `enabled` | `true` | `spellcheck` | スペル修正をするか |
+| `strategy` | `OnLowResults { threshold: 10 }` | `spellcheck.maxResultsForSuggest` | 修正候補を求める場合。`Always`、`Never`、またはクエリで見つかったドキュメントがしきい値より少ないとき。Solr は、見つかったドキュメントが `maxResultsForSuggest` 以下のときに求め、設定が無ければ常に求める |
+| `checker` | `DirectSpellChecker::default()` | スペルチェッカーの設定 | 修正候補の選び方。トークンは解析済みなので、小文字への変換は切る |
+| `suggest_mode` | `WhenNotInIndex` | `spellcheck.onlyMorePopular`、`spellcheck.alternativeTermCount` | トークンが修正候補を得る場合。`Always` では、Solr と同じく、インデックスにあるトークンはそれ自身を最初の修正候補にするので、正しい綴りの単語はそのまま残る |
+| `suggestion_count` | `1` | `spellcheck.count` | トークンごとに返す修正候補の数の上限。collation には最もよいものを使う |
+| `retry_with_correction` | `true` | — | 書かれたとおりのクエリで見つかったドキュメントが `min_results_for_suggestions` 未満のとき、collation の検索結果を返すか |
+| `min_results_for_suggestions` | `2` | — | 書かれたとおりのクエリの検索結果を残すのに必要なドキュメントの数 |
+| `show_did_you_mean` | `true` | — | 検索結果が書かれたとおりのクエリのものであるとき、collation を `did_you_mean` として返すか |
 
-## CorrectionResult
+### 結果
 
-`correct()` メソッドは詳細な情報を含む `CorrectionResult` を返します。
+| `SpellCorrectedSearchResults` のフィールド | 説明 |
+| :--- | :--- |
+| `results` | 検索結果。`used_correction` なら collation のもの、そうでなければ書かれたとおりのクエリのもの |
+| `suggestions` | 調べた各トークンについて、クエリの中の順に、フィールド、解析した形のトークン、クエリの中のバイトのオフセット、修正候補 |
+| `collation` | 各トークンを最もよい修正候補で置き換えたクエリ。クエリが変わり、変わったクエリでドキュメントが見つかったときだけ |
+| `used_correction` | `results` が collation のものか |
+| `did_you_mean` | 検索結果が書かれたとおりのクエリのもので、`show_did_you_mean` が有効なときの collation |
 
-| フィールド | 型 | 説明 |
-| :--- | :--- | :--- |
-| `original` | `String` | 元のクエリ文字列 |
-| `corrected` | `Option<String>` | 修正済みクエリ（自動修正が適用された場合） |
-| `word_suggestions` | `HashMap<String, Vec<Suggestion>>` | 誤入力単語ごとにグループ化された候補 |
-| `confidence` | `f64` | 全体の信頼度スコア（0.0--1.0） |
-| `auto_corrected` | `bool` | 自動修正が適用されたかどうか |
+### Solr との違い
 
-### ヘルパーメソッド
-
-| メソッド | 戻り値 | 説明 |
-| :--- | :--- | :--- |
-| `has_suggestions()` | `bool` | いずれかの単語に候補がある場合true |
-| `best_suggestion()` | `Option<&Suggestion>` | 最もスコアの高い単一の候補 |
-| `query()` | `Option<String>` | 修正が行われた場合の修正済みクエリ文字列 |
-| `should_show_did_you_mean()` | `bool` | 「もしかして？」プロンプトを表示すべきかどうか |
-
-## カスタム辞書
-
-組み込みの英語辞書の代わりに独自の辞書を提供できます。
-
-```rust
-use laurus::spelling::corrector::SpellingCorrector;
-use laurus::spelling::dictionary::SpellingDictionary;
-
-// カスタム辞書を構築
-let mut dictionary = SpellingDictionary::new();
-dictionary.add_word("elasticsearch", 100);
-dictionary.add_word("lucene", 80);
-dictionary.add_word("laurus", 90);
-
-let corrector = SpellingCorrector::with_dictionary(dictionary);
-```
-
-## インデックス単語からの学習
-
-`use_index_terms` が有効な場合、修正器は検索インデックスの単語から学習できます。
-
-```rust
-let mut corrector = SpellingCorrector::new();
-
-// インデックスの単語を修正器に提供
-let index_terms = vec!["rust", "programming", "search", "engine"];
-corrector.learn_from_terms(&index_terms);
-```
-
-これにより、ドメイン固有の語彙が組み込まれ、候補の品質が向上します。
-
-## 統計情報
-
-`stats()` で修正器の状態を監視できます。
-
-```rust
-let stats = corrector.stats();
-println!("Dictionary words: {}", stats.dictionary_words);
-println!("Total frequency: {}", stats.dictionary_total_frequency);
-println!("Learned queries: {}", stats.queries_learned);
-```
+- Laurus は、クエリパーサーの文法そのものでクエリの単語を見つけます。Solr の `SpellingQueryConverter` は正規表現を使います。`-` や `NOT` の下のタームは調べません。クエリが除く単語を修正しても、見つかるドキュメントは増えないためです。
+- collation は 1 つだけで、1 回だけ検索して確かめます（Solr の `spellcheck.maxCollations` 1 と `spellcheck.maxCollationTries` 1）。Solr のデフォルトの `spellcheck.maxCollationTries` 0 では、collation を検索せずに返します。
+- `retry_with_correction` が有効なとき、Laurus は collation の検索結果を返します。Solr は collation を返すだけです。
 
 ## 次のステップ
 

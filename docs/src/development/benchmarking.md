@@ -12,7 +12,7 @@ The benchmark suite lives in [`laurus/benches/`](https://github.com/mosuka/lauru
 | `distance_bench.rs` | `DistanceMetric::distance` for cosine, Euclidean, Manhattan, dot product (single dimension today; sweep tracked in #424) |
 | `lexical_search_bench.rs` | End-to-end lexical search through `Engine::search` for term, boolean, phrase, fuzzy, and DSL queries |
 | `search_perf.rs` | Posting iterator `skip_to`, `BM25Scorer::score`, SIMD batch scoring, compact posting conversion |
-| `spell_correction_bench.rs` | `SpellingCorrector::correct` with a fresh corrector per iteration (cold-state measurement) |
+| `spell_correction_bench.rs` | `DirectSpellChecker` suggestions from a 5,000-document index, and a `SpellCorrectedSearchEngine` search that corrects a misspelled query |
 | `synonym_bench.rs` | `SynonymDictionary::get_synonyms` lookup at 100 / 1k / 10k groups, plus build cost |
 | `text_analysis_bench.rs` | `StandardAnalyzer::analyze` single-document and batch (100 docs) |
 | `vector_search_bench.rs` | Flat / IVF / HNSW construction and search at 1k / 5k vectors, dim 128, top-10; plus a large-K IVF case (512 / 2048 clusters) for the cluster-selection path (#668) |

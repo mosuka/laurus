@@ -120,7 +120,7 @@ laurus は Criterion を素の Rust 関数形式で使います。理由:
 | `highlight_bench`             | Phase 3        | 独自 setup     | Highlighter |
 | `mutation_bench`              | Phase 2 相当   | n/a           | Update / delete スループット |
 | `search_perf`                 | Phase 3        | 独自 setup     | 旧エントリポイント |
-| `spell_correction_bench`     | Phase 3        | n/a           | スペル補正 |
+| `spell_correction_bench`     | Phase 3        | 独自 setup     | インデックスのタームからのスペル補正 |
 | `store_fetch_bench`           | Phase 2 相当   | 独自 setup     | Document store fetch |
 | `synonym_bench`               | Phase 3        | n/a           | Synonym 展開 |
 | `text_analysis_bench`         | Microbench     | n/a           | Analyzer パイプライン |

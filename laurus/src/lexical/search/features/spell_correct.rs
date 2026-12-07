@@ -1,118 +1,151 @@
-//! Spell-corrected search functionality that integrates spelling correction with search.
+//! Spell-corrected search: a lexical search that, when its query finds too
+//! few documents, suggests corrections for the query's words from the
+//! index's own terms and searches the corrected query (Issue #598).
+//!
+//! It follows Solr's spell-check component with collation:
+//!
+//! 1. The query is searched as written.
+//! 2. If it finds fewer documents than [`SpellCorrectStrategy`] asks for
+//!    (the role of Solr's `spellcheck.maxResultsForSuggest`), each word of
+//!    the query is analyzed as the query parser analyzes it, and
+//!    [`DirectSpellChecker`] suggests corrections for each token from the
+//!    terms of its field (Solr's `DirectSolrSpellChecker`), all from one
+//!    snapshot of the index.
+//! 3. The best suggestion of each token replaces the token in the query
+//!    string, giving one collation (Solr's `spellcheck.collate` with
+//!    `spellcheck.maxCollations` 1).
+//! 4. The collation is searched once, and kept only if it finds documents
+//!    (`spellcheck.maxCollationTries` 1). It then becomes the "did you mean"
+//!    suggestion, or, with [`SpellCorrectedSearchConfig::retry_with_correction`],
+//!    the search whose results are returned.
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
-use crate::lexical::query::LexicalSearchResults;
+use crate::lexical::query::parser::{LexicalQueryParser, SpellingToken, reads_as_plain_term};
+use crate::lexical::query::{LexicalSearchResults, Query};
 use crate::lexical::search::searcher::{LexicalSearchRequest, TrackTotalHits};
 use crate::lexical::store::LexicalStore;
+use crate::spelling::{DirectSpellChecker, SuggestMode, SuggestWord};
 
 /// The value of a search's total, 0 when it counted none (Issue #1472).
 fn total_value(results: &LexicalSearchResults) -> u64 {
     results.total_hits.map_or(0, |total| total.value)
 }
-use crate::spelling::corrector::{
-    CorrectionResult, CorrectorConfig, DidYouMean, SpellingCorrector,
-};
+
+/// The suggestions for one token of a query, as Solr reports them per
+/// token.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TermSuggestions {
+    /// The field whose terms the token was checked against.
+    pub field: String,
+    /// The token, as analyzed.
+    pub token: String,
+    /// The byte offset in the query string where the token starts.
+    pub start: usize,
+    /// The byte offset in the query string where the token ends.
+    pub end: usize,
+    /// The suggested words, best first; none if the token needs no
+    /// correction or has none.
+    pub words: Vec<SuggestWord>,
+}
 
 /// Search results with spelling correction information.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpellCorrectedSearchResults {
-    /// The original search results.
+    /// The results: those of the collation if [`Self::used_correction`],
+    /// else those of the query as written.
     pub results: LexicalSearchResults,
-    /// Spelling correction information.
-    pub correction: CorrectionResult,
-    /// Whether the search was performed with the corrected query.
+    /// The suggestions for each token of the query that was checked, in the
+    /// order of the query string. Empty when no correction was asked for.
+    pub suggestions: Vec<TermSuggestions>,
+    /// The query with each token replaced by its best suggestion, if that
+    /// changed the query and the changed query finds documents.
+    pub collation: Option<String>,
+    /// Whether [`Self::results`] are those of the collation.
     pub used_correction: bool,
-    /// "Did you mean?" suggestion if available.
+    /// The collation, to show as "did you mean", when the results are those
+    /// of the query as written and
+    /// [`SpellCorrectedSearchConfig::show_did_you_mean`] is set.
     pub did_you_mean: Option<String>,
 }
 
 impl SpellCorrectedSearchResults {
-    /// Create new spell-corrected search results.
-    pub fn new(results: LexicalSearchResults, correction: CorrectionResult) -> Self {
+    /// Results of the query as written, with no correction.
+    pub fn new(results: LexicalSearchResults) -> Self {
         SpellCorrectedSearchResults {
             results,
-            correction,
+            suggestions: Vec::new(),
+            collation: None,
             used_correction: false,
             did_you_mean: None,
         }
     }
 
-    /// Get the query that was actually used for search.
-    pub fn effective_query(&self) -> &str {
-        self.correction.query()
-    }
-
-    /// Check if any spelling corrections were suggested.
+    /// Whether any token of the query has a suggestion.
     pub fn has_suggestions(&self) -> bool {
-        self.correction.has_suggestions()
-    }
-
-    /// Check if auto-correction was applied.
-    pub fn was_auto_corrected(&self) -> bool {
-        self.correction.auto_corrected
-    }
-
-    /// Check if a "Did you mean?" suggestion should be shown.
-    pub fn should_show_did_you_mean(&self) -> bool {
-        self.did_you_mean.is_some() || self.correction.should_show_did_you_mean()
-    }
-
-    /// Get the correction confidence score.
-    pub fn correction_confidence(&self) -> f64 {
-        self.correction.confidence
+        self.suggestions.iter().any(|s| !s.words.is_empty())
     }
 }
 
-/// Strategy controlling when [`SpellCorrectedSearchEngine`] invokes the
-/// expensive [`SpellingCorrector::correct`] edit-distance scan (#411).
+/// Strategy controlling when [`SpellCorrectedSearchEngine`] asks for
+/// suggestions (#411), the role of Solr's `spellcheck.maxResultsForSuggest`.
 ///
-/// The corrector walks the term dictionary on every call; for queries
-/// that already return plenty of hits the work is wasted. The default
-/// `OnLowResults { threshold: 10 }` skips the corrector entirely for
-/// healthy queries and runs it only when the original search returns
-/// fewer than 10 hits.
+/// Asking costs a walk of the terms near each word of the query, then a
+/// search of the corrected query; for queries that already return plenty
+/// of hits the work is wasted. The default `OnLowResults { threshold: 10 }`
+/// asks only when the original search returns fewer than 10 hits. (Solr
+/// asks when the query finds at most `maxResultsForSuggest` documents, so
+/// `OnLowResults { threshold: n }` is its `n − 1`; and with the parameter
+/// unset, Solr always asks.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SpellCorrectStrategy {
-    /// Always invoke the corrector. Byte-identical to pre-#411 behaviour.
+    /// Always ask for suggestions.
     Always,
-    /// Invoke the corrector only when the original search returned
-    /// fewer than `threshold` hits. The default strategy.
+    /// Ask for suggestions only when the original search returned fewer
+    /// than `threshold` hits. The default strategy.
     OnLowResults { threshold: u64 },
-    /// Never invoke the corrector. The "no spell correction" path,
-    /// useful for benchmarking and for users who prefer the
-    /// engine-level `enabled = false` toggle's semantics without
-    /// paying the wrapper construction cost.
+    /// Never ask for suggestions.
     Never,
 }
 
 impl Default for SpellCorrectStrategy {
     fn default() -> Self {
-        // Skip the corrector for any query that already returns at
-        // least 10 hits — the typo-free common case in production
-        // workloads.
+        // Skip suggestions for any query that already returns at least 10
+        // hits — the typo-free common case in production workloads.
         SpellCorrectStrategy::OnLowResults { threshold: 10 }
     }
 }
 
 /// Configuration for spell-corrected search.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct SpellCorrectedSearchConfig {
-    /// Whether to enable spell correction.
+    /// Whether to correct spelling at all.
     pub enabled: bool,
-    /// Configuration for the spelling corrector.
-    pub corrector_config: CorrectorConfig,
-    /// Whether to retry search with corrected query if original query has no results.
+    /// How suggestions are chosen. The tokens passed to it are already
+    /// analyzed, so it is used with lowercasing off, as Elasticsearch's term
+    /// suggester does.
+    pub checker: DirectSpellChecker,
+    /// When a token gets suggestions. The default,
+    /// [`SuggestMode::WhenNotInIndex`], is Solr's and Elasticsearch's;
+    /// [`SuggestMode::MorePopular`] also corrects a misspelling that some
+    /// documents hold.
+    pub suggest_mode: SuggestMode,
+    /// The most suggestions reported per token (Solr's `spellcheck.count`).
+    /// The default is 1. The collation uses the best of them.
+    pub suggestion_count: usize,
+    /// Whether to return the collation's results when the query as written
+    /// finds fewer than [`Self::min_results_for_suggestions`] documents.
     pub retry_with_correction: bool,
-    /// Whether to show "Did you mean?" for poor results with low confidence.
-    pub show_did_you_mean: bool,
-    /// Minimum number of results before suggesting corrections.
+    /// How many documents the query as written must find for its results
+    /// to be kept over the collation's.
     pub min_results_for_suggestions: usize,
-    /// Gating strategy for [`SpellingCorrector::correct`] (#411).
-    /// Defaults to `OnLowResults { threshold: 10 }`.
-    #[serde(default)]
+    /// Whether to report the collation as "did you mean" when the results
+    /// are those of the query as written.
+    pub show_did_you_mean: bool,
+    /// When to ask for suggestions (#411). Defaults to
+    /// `OnLowResults { threshold: 10 }`.
     pub strategy: SpellCorrectStrategy,
 }
 
@@ -120,54 +153,62 @@ impl Default for SpellCorrectedSearchConfig {
     fn default() -> Self {
         SpellCorrectedSearchConfig {
             enabled: true,
-            corrector_config: CorrectorConfig::default(),
+            checker: DirectSpellChecker::default(),
+            suggest_mode: SuggestMode::WhenNotInIndex,
+            suggestion_count: 1,
             retry_with_correction: true,
-            show_did_you_mean: true,
             min_results_for_suggestions: 2,
+            show_did_you_mean: true,
             strategy: SpellCorrectStrategy::default(),
         }
     }
 }
 
-/// A search engine wrapper that provides spell correction capabilities.
+/// A lexical search that corrects the spelling of its query from the
+/// index's own terms (see the [module documentation](self)).
+///
+/// # Example
+///
+/// ```
+/// use std::sync::Arc;
+///
+/// use laurus::Document;
+/// use laurus::lexical::search::features::spell_correct::SpellCorrectedSearchEngine;
+/// use laurus::lexical::store::LexicalStore;
+/// use laurus::lexical::store::config::LexicalIndexConfig;
+/// use laurus::storage::memory::{MemoryStorage, MemoryStorageConfig};
+///
+/// let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+/// let store = LexicalStore::new(storage, LexicalIndexConfig::default())?;
+/// for (id, title) in [(1, "search engine"), (2, "search index")] {
+///     store.upsert_document(id, Document::builder().add_text("title", title).build())?;
+/// }
+/// store.commit()?;
+///
+/// let engine = SpellCorrectedSearchEngine::new(store);
+/// let results = engine.search_with_correction("serch engne", "title")?;
+/// assert_eq!(results.collation.as_deref(), Some("search engine"));
+/// assert!(results.used_correction);
+/// assert_eq!(results.results.hits.len(), 2);
+/// # Ok::<(), laurus::LaurusError>(())
+/// ```
 pub struct SpellCorrectedSearchEngine {
-    /// The underlying search engine.
+    /// The store searched and corrected against.
     engine: LexicalStore,
-    /// The spelling corrector.
-    corrector: SpellingCorrector,
-    /// Configuration for spell-corrected search.
+    /// Spell correction configuration.
     config: SpellCorrectedSearchConfig,
-    /// "Did you mean?" functionality.
-    did_you_mean: DidYouMean,
 }
 
 impl SpellCorrectedSearchEngine {
-    /// Create a new spell-corrected search engine.
+    /// Create a spell-corrected search over `engine` with the default
+    /// configuration.
     pub fn new(engine: LexicalStore) -> Self {
-        let corrector = SpellingCorrector::new();
-        let config = SpellCorrectedSearchConfig::default();
-        let did_you_mean = DidYouMean::new(SpellingCorrector::new());
-
-        SpellCorrectedSearchEngine {
-            engine,
-            corrector,
-            config,
-            did_you_mean,
-        }
+        Self::with_config(engine, SpellCorrectedSearchConfig::default())
     }
 
-    /// Create a new spell-corrected search engine with custom configuration.
+    /// Create a spell-corrected search over `engine` with `config`.
     pub fn with_config(engine: LexicalStore, config: SpellCorrectedSearchConfig) -> Self {
-        let mut corrector = SpellingCorrector::new();
-        corrector.set_config(config.corrector_config.clone());
-        let did_you_mean = DidYouMean::new(SpellingCorrector::new());
-
-        SpellCorrectedSearchEngine {
-            engine,
-            corrector,
-            config,
-            did_you_mean,
-        }
+        SpellCorrectedSearchEngine { engine, config }
     }
 
     /// Get the underlying search engine.
@@ -180,140 +221,165 @@ impl SpellCorrectedSearchEngine {
         &mut self.engine
     }
 
-    /// Update the spell correction configuration.
+    /// The spell correction configuration.
+    pub fn spell_config(&self) -> &SpellCorrectedSearchConfig {
+        &self.config
+    }
+
+    /// Replace the spell correction configuration.
     pub fn set_spell_config(&mut self, config: SpellCorrectedSearchConfig) {
-        self.corrector.set_config(config.corrector_config.clone());
         self.config = config;
     }
 
-    /// Search with spell correction for a query string.
+    /// Search `query_str`, in the syntax of [`LexicalQueryParser::parse`],
+    /// correcting its spelling.
+    ///
+    /// The plain terms and phrases of the query are checked, each in its
+    /// field, a term with no field in `default_field`; a term under a `-` or
+    /// `NOT` is not, nor a fuzzy, wildcard, range or geo value, nor a term or
+    /// phrase with an escape.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query cannot be parsed, or a search or a
+    /// terms dictionary cannot be read.
     pub fn search_with_correction(
-        &mut self,
+        &self,
         query_str: &str,
         default_field: &str,
     ) -> Result<SpellCorrectedSearchResults> {
-        use crate::lexical::query::parser::LexicalQueryParser;
-
-        // Get analyzer from engine
-        let analyzer = self.engine.analyzer()?;
-
-        if !self.config.enabled {
-            // Spell correction disabled, perform normal search
-            let parser = LexicalQueryParser::new(analyzer).with_default_field(default_field);
-            let query = parser.parse(query_str)?;
-            let results = self.engine.search(LexicalSearchRequest::new(query))?;
-            let correction = CorrectionResult::new(query_str.to_string());
-            return Ok(SpellCorrectedSearchResults::new(results, correction));
-        }
-
-        // Run the original query **first** so the strategy gate
-        // below can decide whether the corrector is even worth
-        // invoking (#411). The corrector walks the term dictionary on
-        // every call, which is wasted work whenever the original
-        // query already returns enough hits.
-        let parser = LexicalQueryParser::new(analyzer).with_default_field(default_field);
-        let query = parser.parse(query_str)?;
-        let original_results = self
-            .engine
-            .search(LexicalSearchRequest::new(query).track_total_hits(self.track_total_hits()))?;
-
-        let should_correct = self.should_invoke_corrector(total_value(&original_results));
-        let correction = if should_correct {
-            self.corrector.correct(query_str)
-        } else {
-            CorrectionResult::new(query_str.to_string())
-        };
-
-        // Decide whether to use correction
-        let should_use_correction = self.should_use_correction(&original_results, &correction);
-
-        let (final_results, used_correction) = if should_use_correction {
-            // Use the corrected query
-            let corrected_query = correction.query();
-            let query = parser.parse(corrected_query)?;
-            let corrected_results = self.engine.search(LexicalSearchRequest::new(query))?;
-            (corrected_results, true)
-        } else {
-            (original_results, false)
-        };
-
-        // Generate "Did you mean?" suggestion if appropriate, but only
-        // when we actually ran the corrector — otherwise the engine
-        // never produced suggestions to surface.
-        let did_you_mean = if should_correct && self.config.show_did_you_mean && !used_correction {
-            self.did_you_mean.suggest(query_str)
-        } else {
-            None
-        };
-
-        let mut spell_results = SpellCorrectedSearchResults::new(final_results, correction);
-        spell_results.used_correction = used_correction;
-        spell_results.did_you_mean = did_you_mean;
-
-        Ok(spell_results)
+        let parser =
+            LexicalQueryParser::new(self.engine.analyzer()?).with_default_field(default_field);
+        self.search_corrected(
+            query_str,
+            |query: &str| parser.parse(query),
+            || parser.spelling_tokens(query_str),
+        )
     }
 
-    /// Search with spell correction for a field-specific query.
+    /// Search `query_str` in `field`, as [`LexicalQueryParser::parse_field`]
+    /// reads it, correcting its spelling.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query cannot be parsed, or a search or a
+    /// terms dictionary cannot be read.
     pub fn search_field_with_correction(
-        &mut self,
+        &self,
         field: &str,
         query_str: &str,
     ) -> Result<SpellCorrectedSearchResults> {
-        use crate::lexical::query::parser::LexicalQueryParser;
+        let parser = LexicalQueryParser::new(self.engine.analyzer()?);
+        self.search_corrected(
+            query_str,
+            |query: &str| parser.parse_field(field, query),
+            || parser.field_spelling_tokens(field, query_str),
+        )
+    }
 
-        // Get analyzer from engine
-        let analyzer = self.engine.analyzer()?;
-
+    /// The flow of the [module documentation](self): `parse` reads a query
+    /// string, `tokens` gives the tokens of `query_str` to check.
+    fn search_corrected(
+        &self,
+        query_str: &str,
+        parse: impl Fn(&str) -> Result<Box<dyn Query>>,
+        tokens: impl FnOnce() -> Result<Vec<SpellingToken>>,
+    ) -> Result<SpellCorrectedSearchResults> {
         if !self.config.enabled {
-            // Spell correction disabled, perform normal search
-            let parser = LexicalQueryParser::new(analyzer);
-            let query = parser.parse_field(field, query_str)?;
-            let results = self.engine.search(LexicalSearchRequest::new(query))?;
-            let correction = CorrectionResult::new(query_str.to_string());
-            return Ok(SpellCorrectedSearchResults::new(results, correction));
+            let results = self
+                .engine
+                .search(LexicalSearchRequest::new(parse(query_str)?))?;
+            return Ok(SpellCorrectedSearchResults::new(results));
         }
 
-        // Run the original query first; gate the corrector on the
-        // result count (see `search_with_correction` for the full
-        // rationale, #411).
-        let parser = LexicalQueryParser::new(analyzer);
-        let query = parser.parse_field(field, query_str)?;
-        let original_results = self
-            .engine
-            .search(LexicalSearchRequest::new(query).track_total_hits(self.track_total_hits()))?;
+        // The original query first, so that the strategy can decide whether
+        // suggestions are worth asking for (#411).
+        let original = self.engine.search(
+            LexicalSearchRequest::new(parse(query_str)?).track_total_hits(self.track_total_hits()),
+        )?;
+        let total = total_value(&original);
+        let mut results = SpellCorrectedSearchResults::new(original);
+        if !self.should_suggest(total) {
+            return Ok(results);
+        }
 
-        let should_correct = self.should_invoke_corrector(total_value(&original_results));
-        let correction = if should_correct {
-            self.corrector.correct(query_str)
-        } else {
-            CorrectionResult::new(query_str.to_string())
+        let tokens = tokens()?;
+        results.suggestions = self.suggest(&tokens)?;
+        let Some(collation) = collate(query_str, &tokens, &results.suggestions) else {
+            return Ok(results);
         };
-
-        // Decide whether to use correction
-        let should_use_correction = self.should_use_correction(&original_results, &correction);
-
-        let (final_results, used_correction) = if should_use_correction {
-            // Use the corrected query
-            let corrected_query = correction.query();
-            let query = parser.parse_field(field, corrected_query)?;
-            let corrected_results = self.engine.search(LexicalSearchRequest::new(query))?;
-            (corrected_results, true)
-        } else {
-            (original_results, false)
+        // Solr's `maxCollationTries` 1: the collation is kept only if it
+        // finds documents. One that the grammar cannot read is dropped, and
+        // so is one whose search fails, as Solr logs and drops it: the search
+        // as written has succeeded.
+        let Ok(query) = parse(&collation) else {
+            return Ok(results);
         };
-
-        // Generate "Did you mean?" suggestion if appropriate.
-        let did_you_mean = if should_correct && self.config.show_did_you_mean && !used_correction {
-            self.did_you_mean.suggest(query_str)
-        } else {
-            None
+        let corrected = match self.engine.search(LexicalSearchRequest::new(query)) {
+            Ok(corrected) => corrected,
+            Err(err) => {
+                log::warn!("searching the spelling collation {collation:?} failed: {err}");
+                return Ok(results);
+            }
         };
+        if corrected.hits.is_empty() {
+            return Ok(results);
+        }
+        if self.config.retry_with_correction
+            && total < self.config.min_results_for_suggestions as u64
+        {
+            results.results = corrected;
+            results.used_correction = true;
+        } else if self.config.show_did_you_mean {
+            results.did_you_mean = Some(collation.clone());
+        }
+        results.collation = Some(collation);
+        Ok(results)
+    }
 
-        let mut spell_results = SpellCorrectedSearchResults::new(final_results, correction);
-        spell_results.used_correction = used_correction;
-        spell_results.did_you_mean = did_you_mean;
-
-        Ok(spell_results)
+    /// The suggestions for each of `tokens`, all from one snapshot.
+    ///
+    /// In [`SuggestMode::Always`], a token that the index holds is its own
+    /// first suggestion, as Solr's `DirectSolrSpellChecker` makes it with
+    /// `spellcheck.alternativeTermCount`, so that the collation keeps a
+    /// correctly spelled word. Its score is 1, a word's score against
+    /// itself (Solr leaves it unset).
+    fn suggest(&self, tokens: &[SpellingToken]) -> Result<Vec<TermSuggestions>> {
+        let checker = self.config.checker.clone().with_lower_case_terms(false);
+        let mode = self.config.suggest_mode;
+        let count = self.config.suggestion_count;
+        let words = self.engine.with_index_reader(|reader| {
+            tokens
+                .iter()
+                .map(|token| {
+                    let mut words =
+                        checker.suggest_similar(reader, &token.field, &token.text, count, mode)?;
+                    if mode == SuggestMode::Always {
+                        let freq = reader.term_doc_freq(&token.field, &token.text)?;
+                        if freq > 0 && !words.iter().any(|word| word.string == token.text) {
+                            let own = SuggestWord {
+                                string: token.text.clone(),
+                                score: 1.0,
+                                freq,
+                            };
+                            words.insert(0, own);
+                        }
+                    }
+                    Ok(words)
+                })
+                .collect::<Result<Vec<_>>>()
+        })?;
+        let mut words = words.unwrap_or_default().into_iter();
+        Ok(tokens
+            .iter()
+            .map(|token| TermSuggestions {
+                field: token.field.clone(),
+                token: token.text.clone(),
+                start: token.start,
+                end: token.end,
+                words: words.next().unwrap_or_default(),
+            })
+            .collect())
     }
 
     /// How many matches the original query must count for the two
@@ -339,194 +405,121 @@ impl SpellCorrectedSearchEngine {
         }
     }
 
-    /// Decide whether to invoke the (expensive) spelling corrector
-    /// based on the configured [`SpellCorrectStrategy`] and the
-    /// original query's hit count (#411).
-    fn should_invoke_corrector(&self, original_total_hits: u64) -> bool {
+    /// Whether to ask for suggestions, by the configured
+    /// [`SpellCorrectStrategy`] and the original query's hit count (#411).
+    fn should_suggest(&self, original_total_hits: u64) -> bool {
         match self.config.strategy {
             SpellCorrectStrategy::Always => true,
             SpellCorrectStrategy::Never => false,
             SpellCorrectStrategy::OnLowResults { threshold } => original_total_hits < threshold,
         }
     }
-
-    /// Check if a word is correctly spelled.
-    pub fn is_word_correct(&self, word: &str) -> bool {
-        self.corrector.is_correct(word)
-    }
-
-    /// Get spelling suggestions for a word.
-    pub fn suggest_word(&self, word: &str) -> Vec<crate::spelling::suggest::Suggestion> {
-        self.corrector.suggest_word(word)
-    }
-
-    /// Learn from the index terms to improve spelling correction.
-    ///
-    /// This method extracts terms from the search index and adds them to the
-    /// spelling correction dictionary. This allows the corrector to prioritize
-    /// terms that actually exist in the index when making suggestions.
-    ///
-    /// # Implementation Note
-    ///
-    /// Currently this is a placeholder. To implement this functionality:
-    ///
-    /// ```ignore
-    /// // 1. Get the index reader
-    /// let reader = self.engine.reader()?;
-    ///
-    /// // 2. Enumerate all terms from all fields
-    /// for field in ["title", "content", "tags"] {
-    ///     if let Some(terms) = reader.terms(field)? {
-    ///         let mut iter = terms.iterator()?;
-    ///         let term_pairs = std::iter::from_fn(|| {
-    ///             iter.next().ok().flatten().map(|stats| {
-    ///                 (stats.term, stats.doc_freq as u32)
-    ///             })
-    ///         });
-    ///         self.corrector.learn_from_terms(term_pairs)?;
-    ///     }
-    /// }
-    /// ```
-    pub fn learn_from_index(&mut self) -> Result<()> {
-        // TODO: Implement term enumeration from the index
-        // This requires access to LexicalIndexReader.terms() API which returns
-        // an iterator over all terms in a field.
-        Ok(())
-    }
-
-    /// Get statistics about the spelling corrector.
-    pub fn corrector_stats(&self) -> crate::spelling::corrector::CorrectorStats {
-        self.corrector.stats()
-    }
-
-    /// Clear the query learning history.
-    pub fn clear_query_history(&mut self) {
-        self.corrector.clear_query_history();
-    }
-
-    /// Decide whether to use the spelling correction based on search results and correction quality.
-    fn should_use_correction(
-        &self,
-        original_results: &LexicalSearchResults,
-        correction: &CorrectionResult,
-    ) -> bool {
-        // Don't use correction if auto-correction is disabled and no corrections suggested
-        if !correction.has_suggestions() {
-            return false;
-        }
-
-        // If auto-correction was applied, use it
-        if correction.auto_corrected {
-            return true;
-        }
-
-        // If retry with correction is enabled and original query has poor results
-        if self.config.retry_with_correction {
-            // Use correction if original query has few results and correction confidence is high
-            let has_few_results =
-                total_value(original_results) < self.config.min_results_for_suggestions as u64;
-            let high_confidence = correction.confidence > 0.7;
-
-            if has_few_results && high_confidence {
-                return true;
-            }
-        }
-
-        false
-    }
 }
 
-/// Utility functions for spell-corrected search.
-pub struct SpellSearchUtils;
-
-impl SpellSearchUtils {
-    /// Extract search terms from a query string for spell checking.
-    pub fn extract_search_terms(query_str: &str) -> Vec<String> {
-        // Common stop words to filter out
-        let stop_words = [
-            "and", "or", "not", "the", "is", "a", "an", "in", "on", "at", "to", "for", "of",
-            "with", "by",
-        ];
-
-        // Simple extraction - split on common query operators and whitespace
-        query_str
-            .split(&[':', '(', ')', '"', '+', '-', ' ', '\t', '\n'][..])
-            .filter_map(|term| {
-                let cleaned = term.trim().to_lowercase();
-                if cleaned.len() > 2
-                    && cleaned.chars().all(|c| c.is_alphabetic())
-                    && !stop_words.contains(&cleaned.as_str())
-                {
-                    Some(cleaned)
-                } else {
-                    None
-                }
-            })
-            .collect()
-    }
-
-    /// Create a corrected query string from the original and correction results.
-    pub fn build_corrected_query(original: &str, correction: &CorrectionResult) -> String {
-        if let Some(corrected) = &correction.corrected {
-            corrected.clone()
-        } else {
-            // Build a partially corrected query
-            let mut result = original.to_string();
-
-            for (original_word, suggestions) in &correction.word_suggestions {
-                if let Some(best_suggestion) = suggestions.first()
-                    && best_suggestion.score > 0.6
-                {
-                    result = result.replace(original_word, &best_suggestion.word);
-                }
-            }
-
-            result
+/// `query_str` with each token replaced by its best suggestion (Solr's
+/// collation), or `None` if that leaves the query as it is.
+///
+/// A token stacked on the one before it (position increment 0, such as a
+/// synonym) is skipped, as Solr's collator skips it, and so is any token
+/// over text an earlier token covers. A token whose best suggestion is the
+/// token itself is kept. A suggestion is put in only where the grammar
+/// reads it as the same kind of text: in a phrase, one without a quote or a
+/// backslash; in a plain term, a plain term with no escape that does not
+/// start with `-` (which would prohibit the clause) and is not an operator.
+fn collate(
+    query_str: &str,
+    tokens: &[SpellingToken],
+    suggestions: &[TermSuggestions],
+) -> Option<String> {
+    let mut collation = String::with_capacity(query_str.len());
+    let mut at = 0;
+    let mut covered = 0;
+    for (token, suggestion) in tokens.iter().zip(suggestions) {
+        if token.position_increment == 0 || token.start < covered {
+            continue;
         }
+        covered = token.end;
+        let Some(best) = suggestion.words.first() else {
+            continue;
+        };
+        if best.string == token.text || !fits(&best.string, token.in_phrase) {
+            continue;
+        }
+        collation.push_str(&query_str[at..token.start]);
+        collation.push_str(&best.string);
+        at = token.end;
     }
+    collation.push_str(&query_str[at..]);
+    (collation != query_str).then_some(collation)
+}
 
-    /// Format "Did you mean?" suggestion for display.
-    pub fn format_did_you_mean(_original: &str, suggestion: &str) -> String {
-        format!("Did you mean: \"{suggestion}\"?")
+/// Whether `word` reads as the same kind of text where a token stood
+/// ([`collate`]).
+fn fits(word: &str, in_phrase: bool) -> bool {
+    if in_phrase {
+        return !word.contains(['"', '\\']);
     }
+    reads_as_plain_term(word) && !word.starts_with('-') && !matches!(word, "AND" | "OR" | "NOT")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::lexical::store::config::LexicalIndexConfig;
-    use crate::storage::file::{FileStorage, FileStorageConfig};
     use std::sync::Arc;
-    use tempfile::TempDir;
 
-    /// `should_invoke_corrector` must honour each [`SpellCorrectStrategy`]
-    /// (#411). Validated without spinning up a real engine — the
-    /// helper depends only on `self.config.strategy` and the input
-    /// `total_hits` value, so we synthesise a wrapper directly.
+    use super::*;
+    use crate::data::Document;
+    use crate::lexical::store::config::LexicalIndexConfig;
+    use crate::storage::memory::{MemoryStorage, MemoryStorageConfig};
+
+    /// A store whose documents hold `(body, title)` pairs, committed.
+    fn store(docs: &[(&str, &str)]) -> LexicalStore {
+        let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let store = LexicalStore::new(storage, LexicalIndexConfig::default()).unwrap();
+        for (id, (body, title)) in (1..).zip(docs) {
+            let doc = Document::builder()
+                .add_text("body", *body)
+                .add_text("title", *title)
+                .build();
+            store.upsert_document(id, doc).unwrap();
+        }
+        store.commit().unwrap();
+        store
+    }
+
+    fn engine() -> SpellCorrectedSearchEngine {
+        SpellCorrectedSearchEngine::new(store(&[
+            ("hello world", "greeting"),
+            ("hello there", "greeting"),
+            ("world peace", "politics"),
+        ]))
+    }
+
+    fn words(results: &SpellCorrectedSearchResults) -> Vec<(String, Option<String>)> {
+        results
+            .suggestions
+            .iter()
+            .map(|s| (s.token.clone(), s.words.first().map(|w| w.string.clone())))
+            .collect()
+    }
+
+    /// `should_suggest` must honour each [`SpellCorrectStrategy`] (#411).
     #[test]
-    fn strategy_gates_corrector_invocation() {
-        let temp_dir = TempDir::new().unwrap();
-        let config = LexicalIndexConfig::default();
-        let storage = Arc::new(
-            FileStorage::new(temp_dir.path(), FileStorageConfig::new(temp_dir.path())).unwrap(),
-        );
-        let engine = LexicalStore::new(storage, config).unwrap();
-
-        let mut wrapper = SpellCorrectedSearchEngine::new(engine);
+    fn strategy_gates_the_suggestions() {
+        let mut wrapper = engine();
 
         wrapper.config.strategy = SpellCorrectStrategy::Always;
-        assert!(wrapper.should_invoke_corrector(0));
-        assert!(wrapper.should_invoke_corrector(1_000_000));
+        assert!(wrapper.should_suggest(0));
+        assert!(wrapper.should_suggest(1_000_000));
 
         wrapper.config.strategy = SpellCorrectStrategy::Never;
-        assert!(!wrapper.should_invoke_corrector(0));
-        assert!(!wrapper.should_invoke_corrector(1_000_000));
+        assert!(!wrapper.should_suggest(0));
+        assert!(!wrapper.should_suggest(1_000_000));
 
         wrapper.config.strategy = SpellCorrectStrategy::OnLowResults { threshold: 10 };
-        assert!(wrapper.should_invoke_corrector(0)); // below threshold
-        assert!(wrapper.should_invoke_corrector(9));
-        assert!(!wrapper.should_invoke_corrector(10)); // at threshold (exclusive)
-        assert!(!wrapper.should_invoke_corrector(50));
+        assert!(wrapper.should_suggest(0)); // below threshold
+        assert!(wrapper.should_suggest(9));
+        assert!(!wrapper.should_suggest(10)); // at threshold (exclusive)
+        assert!(!wrapper.should_suggest(50));
     }
 
     /// Issue #1472: the gate counts the original query's matches exactly up
@@ -535,13 +528,11 @@ mod tests {
     /// with many matches looked like one with few and was corrected.
     #[test]
     fn the_low_results_gate_counts_the_matches_up_to_its_threshold() {
-        use crate::data::Document;
-        use crate::storage::memory::{MemoryStorage, MemoryStorageConfig};
-
         let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
         let engine = LexicalStore::new(storage, LexicalIndexConfig::default()).unwrap();
         // 128 short documents with `alpha` four times, then 1,000 long ones
-        // with it once: a top-10 search prunes the later blocks.
+        // with it once: a top-10 search prunes the later blocks. One more
+        // holds `hello`, the correction of `helo`.
         let filler: String = (0..40).map(|i| format!(" filler{i}")).collect();
         for i in 0..1_128u64 {
             let body = if i < 128 {
@@ -553,172 +544,363 @@ mod tests {
                 .upsert_document(i, Document::builder().add_text("body", body).build())
                 .unwrap();
         }
+        engine
+            .upsert_document(2_000, Document::builder().add_text("body", "hello").build())
+            .unwrap();
         engine.commit().unwrap();
         let mut spell_engine = SpellCorrectedSearchEngine::new(engine);
         spell_engine.config.retry_with_correction = false;
-        // `helo` matches nothing and has a correction; `alpha` matches all
-        // 1,128 documents.
-        let mut corrected = |threshold: u64| {
+        // `helo` matches nothing and has a correction; `alpha` matches 1,128
+        // documents.
+        let mut suggested = |threshold: u64| {
             spell_engine.config.strategy = SpellCorrectStrategy::OnLowResults { threshold };
             spell_engine
                 .search_with_correction("alpha helo", "body")
                 .unwrap()
-                .correction
                 .has_suggestions()
         };
-        // Control: more than the matches, so the corrector runs.
-        assert!(
-            corrected(5_000),
-            "the corrector suggests nothing for `helo`"
-        );
-        // Fewer than the matches: no correction.
-        assert!(!corrected(500));
+        // Control: more than the matches, so suggestions are asked for.
+        assert!(suggested(5_000), "nothing is suggested for `helo`");
+        // Fewer than the matches: none.
+        assert!(!suggested(500));
     }
 
     #[test]
     fn default_strategy_is_on_low_results_threshold_10() {
-        // Documents the chosen default for the audit's
-        // "default strategy decided in the PR review" criterion.
         let cfg = SpellCorrectedSearchConfig::default();
         assert_eq!(
             cfg.strategy,
             SpellCorrectStrategy::OnLowResults { threshold: 10 }
         );
-    }
-
-    #[allow(dead_code)]
-    #[test]
-    fn test_spell_corrected_search_engine_creation() {
-        let temp_dir = TempDir::new().unwrap();
-        let config = LexicalIndexConfig::default();
-        let storage = Arc::new(
-            FileStorage::new(temp_dir.path(), FileStorageConfig::new(temp_dir.path())).unwrap(),
-        );
-        let engine = LexicalStore::new(storage, config).unwrap();
-        let spell_engine = SpellCorrectedSearchEngine::new(engine);
-
-        assert!(spell_engine.config.enabled);
-        assert!(spell_engine.config.retry_with_correction);
+        assert_eq!(cfg.suggest_mode, SuggestMode::WhenNotInIndex);
+        assert_eq!(cfg.suggestion_count, 1);
     }
 
     #[test]
-    fn test_spell_corrected_search_disabled() {
-        let temp_dir = TempDir::new().unwrap();
-        let engine_config = LexicalIndexConfig::default();
-        let storage = Arc::new(
-            FileStorage::new(temp_dir.path(), FileStorageConfig::new(temp_dir.path())).unwrap(),
-        );
-        let engine = LexicalStore::new(storage, engine_config).unwrap();
+    fn a_disabled_search_corrects_nothing() {
+        let mut wrapper = engine();
+        wrapper.config.enabled = false;
+        let results = wrapper.search_with_correction("helo", "body").unwrap();
+        assert!(results.results.hits.is_empty());
+        assert!(results.suggestions.is_empty());
+        assert_eq!(results.collation, None);
+        assert!(!results.used_correction);
+    }
 
-        let spell_config = SpellCorrectedSearchConfig {
-            enabled: false,
+    /// A query that finds too few documents is searched again corrected, the
+    /// tokens' places in the query string reported, its capitals replaced.
+    #[test]
+    fn a_query_that_finds_too_few_documents_is_corrected_and_searched_again() {
+        let results = engine()
+            .search_with_correction("Helo wrld", "body")
+            .unwrap();
+        assert_eq!(
+            words(&results),
+            [
+                ("helo".to_string(), Some("hello".to_string())),
+                ("wrld".to_string(), Some("world".to_string())),
+            ]
+        );
+        assert_eq!(
+            (results.suggestions[0].start, results.suggestions[0].end),
+            (0, 4)
+        );
+        assert_eq!(
+            (results.suggestions[1].start, results.suggestions[1].end),
+            (5, 9)
+        );
+        assert_eq!(results.collation.as_deref(), Some("hello world"));
+        assert!(results.used_correction);
+        assert_eq!(results.results.hits.len(), 3);
+        assert_eq!(results.did_you_mean, None);
+    }
+
+    /// Without retrying, the collation is the "did you mean" and the results
+    /// are those of the query as written.
+    #[test]
+    fn without_retrying_the_collation_is_did_you_mean() {
+        let mut wrapper = engine();
+        wrapper.config.retry_with_correction = false;
+        let results = wrapper.search_with_correction("helo", "body").unwrap();
+        assert!(results.results.hits.is_empty());
+        assert!(!results.used_correction);
+        assert_eq!(results.did_you_mean.as_deref(), Some("hello"));
+        assert_eq!(results.collation.as_deref(), Some("hello"));
+    }
+
+    /// A collation that finds nothing is not reported (Solr's
+    /// `maxCollationTries`): "hello" and "peace" are in no document together.
+    #[test]
+    fn a_collation_that_finds_nothing_is_dropped() {
+        let results = engine()
+            .search_with_correction("+helo +peaec", "body")
+            .unwrap();
+        assert!(results.has_suggestions());
+        assert_eq!(results.collation, None);
+        assert_eq!(results.did_you_mean, None);
+        assert!(!results.used_correction);
+        assert!(results.results.hits.is_empty());
+    }
+
+    /// A prohibited word is not checked, nor a fuzzy or wildcard one; a
+    /// word the index holds gets no suggestion.
+    #[test]
+    fn only_the_words_a_search_looks_for_are_checked() {
+        let results = engine()
+            .search_with_correction("world -helo", "body")
+            .unwrap();
+        assert_eq!(words(&results), [("world".to_string(), None)]);
+        assert_eq!(results.collation, None);
+
+        let results = engine()
+            .search_with_correction("helo~1 wrl*", "body")
+            .unwrap();
+        assert!(results.suggestions.is_empty());
+    }
+
+    /// A field's term is checked in that field, and a phrase's words are
+    /// replaced inside its quotes.
+    #[test]
+    fn fields_and_phrases_are_corrected_in_place() {
+        let results = engine()
+            .search_with_correction("title:greting", "body")
+            .unwrap();
+        assert_eq!(results.suggestions[0].field, "title");
+        assert_eq!(results.collation.as_deref(), Some("title:greeting"));
+        assert!(results.used_correction);
+
+        let results = engine()
+            .search_with_correction("\"helo wrld\"^2", "body")
+            .unwrap();
+        assert_eq!(results.collation.as_deref(), Some("\"hello world\"^2"));
+        assert_eq!(results.results.hits.len(), 1);
+    }
+
+    #[test]
+    fn a_field_search_is_corrected_as_one_value() {
+        let results = engine()
+            .search_field_with_correction("body", "helo wrld")
+            .unwrap();
+        assert_eq!(results.collation.as_deref(), Some("hello world"));
+        assert!(results.used_correction);
+        // The phrase "hello world" is in one document.
+        assert_eq!(results.results.hits.len(), 1);
+    }
+
+    /// `MorePopular` corrects a misspelling that a document holds.
+    #[test]
+    fn more_popular_corrects_a_misspelling_the_index_holds() {
+        let mut wrapper = SpellCorrectedSearchEngine::new(store(&[
+            ("hello world", "a"),
+            ("hello there", "a"),
+            ("helo typo", "a"),
+        ]));
+        wrapper.config.retry_with_correction = false;
+        let results = wrapper.search_with_correction("helo", "body").unwrap();
+        assert!(!results.has_suggestions());
+
+        wrapper.config.suggest_mode = SuggestMode::MorePopular;
+        let results = wrapper.search_with_correction("helo", "body").unwrap();
+        assert_eq!(results.did_you_mean.as_deref(), Some("hello"));
+    }
+
+    /// The tokens are checked as the field's analyzer leaves them, not
+    /// lowercased again, as Elasticsearch's term suggester does: a field
+    /// that keeps capitals gets suggestions with capitals.
+    #[test]
+    fn the_tokens_are_checked_as_analyzed() {
+        use crate::analysis::analyzer::keyword::KeywordAnalyzer;
+        use crate::lexical::index::config::InvertedIndexConfig;
+
+        let config = InvertedIndexConfig {
+            analyzer: Arc::new(KeywordAnalyzer::new()),
             ..Default::default()
         };
-
-        let mut spell_engine = SpellCorrectedSearchEngine::with_config(engine, spell_config);
-
-        let results = spell_engine
-            .search_with_correction("hello world", "title")
+        let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let store = LexicalStore::new(storage, LexicalIndexConfig::Inverted(config)).unwrap();
+        store
+            .upsert_document(1, Document::builder().add_text("name", "Hello").build())
             .unwrap();
+        store.commit().unwrap();
+        let wrapper = SpellCorrectedSearchEngine::new(store);
+        let results = wrapper.search_with_correction("Helo", "name").unwrap();
+        assert_eq!(
+            words(&results),
+            [("Helo".to_string(), Some("Hello".to_string()))]
+        );
+        assert_eq!(results.collation.as_deref(), Some("Hello"));
+    }
 
-        assert!(!results.has_suggestions());
+    fn token(start: usize, end: usize, in_phrase: bool) -> SpellingToken {
+        SpellingToken {
+            field: "body".to_string(),
+            text: String::new(),
+            start,
+            end,
+            in_phrase,
+            position_increment: 1,
+        }
+    }
+
+    /// A token stacked on the one before it, as a synonym is.
+    fn stacked(start: usize, end: usize) -> SpellingToken {
+        SpellingToken {
+            position_increment: 0,
+            ..token(start, end, false)
+        }
+    }
+
+    fn suggestion(word: Option<&str>) -> TermSuggestions {
+        TermSuggestions {
+            field: "body".to_string(),
+            token: String::new(),
+            start: 0,
+            end: 0,
+            words: word
+                .map(|w| SuggestWord {
+                    string: w.to_string(),
+                    score: 0.75,
+                    freq: 1,
+                })
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    /// A suggestion that the grammar would read as something else is left
+    /// out of the collation, and of two tokens over the same text only the
+    /// first is replaced.
+    #[test]
+    fn the_collation_keeps_the_query_readable() {
+        let query = "abcd efgh";
+        let first = [token(0, 4, false), token(5, 9, false)];
+        // A Devanagari vowel sign is alphabetic but not a letter of the
+        // grammar (`LETTER`), so the grammar cannot read "कि" as a term.
+        for bad in ["a:b", "-ab", "AND", "a b", "", "कि"] {
+            assert_eq!(
+                collate(query, &first, &[suggestion(Some(bad)), suggestion(None)]),
+                None,
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            collate(
+                query,
+                &first,
+                &[suggestion(Some("ab-c'd")), suggestion(None)]
+            )
+            .as_deref(),
+            Some("ab-c'd efgh")
+        );
+        // In a phrase, anything but a quote or a backslash.
+        let phrase = [token(1, 5, true)];
+        assert_eq!(
+            collate("\"abcd\"", &phrase, &[suggestion(Some("a:b c"))]).as_deref(),
+            Some("\"a:b c\"")
+        );
+        assert_eq!(
+            collate("\"abcd\"", &phrase, &[suggestion(Some("a\"b"))]),
+            None
+        );
+        // A synonym stacked on a token is never put in, whether or not the
+        // token itself has a suggestion, as Solr's collator skips it.
+        let synonyms = [token(0, 4, false), stacked(0, 4)];
+        assert_eq!(
+            collate(
+                "abcd",
+                &synonyms,
+                &[suggestion(Some("abce")), suggestion(Some("abcf"))]
+            )
+            .as_deref(),
+            Some("abce")
+        );
+        assert_eq!(
+            collate(
+                "abcd",
+                &synonyms,
+                &[suggestion(None), suggestion(Some("abcf"))]
+            ),
+            None
+        );
+        // A stacked token is skipped even where its offsets do not overlap
+        // the token before it.
+        assert_eq!(
+            collate(
+                "abcd efgh",
+                &[token(0, 4, false), stacked(5, 9)],
+                &[suggestion(None), suggestion(Some("xy"))]
+            ),
+            None
+        );
+        // Nor is a token over text an earlier token covers.
+        let overlapping = [token(0, 4, false), token(2, 4, false)];
+        assert_eq!(
+            collate(
+                "abcd",
+                &overlapping,
+                &[suggestion(None), suggestion(Some("xy"))]
+            ),
+            None
+        );
+        // A token whose best suggestion is itself is kept, and a collation
+        // that leaves the query as it is is none.
+        let mut own = token(0, 4, false);
+        own.text = "abcd".to_string();
+        assert_eq!(collate("abcd", &[own], &[suggestion(Some("abcd"))]), None);
+    }
+
+    /// The query's results are kept when it finds
+    /// `min_results_for_suggestions` documents, and the collation is then
+    /// the "did you mean"; without `show_did_you_mean`, it is not.
+    #[test]
+    fn enough_results_are_kept_and_the_collation_shown_if_asked() {
+        let mut wrapper = SpellCorrectedSearchEngine::new(store(&[
+            ("hello world", "a"),
+            ("hello there", "a"),
+            ("hello again", "a"),
+            ("helo typo", "a"),
+            ("helo again", "a"),
+        ]));
+        wrapper.config.suggest_mode = SuggestMode::MorePopular;
+        // "helo" is in 2 of 5 documents, more than the default 1% allows.
+        wrapper.config.checker = DirectSpellChecker::default()
+            .with_max_query_frequency(0.5)
+            .unwrap();
+        // "helo" is in 2 documents, "hello" in 3: 2 is not below 2.
+        let results = wrapper.search_with_correction("helo", "body").unwrap();
+        assert_eq!(results.results.hits.len(), 2);
         assert!(!results.used_correction);
-        assert_eq!(results.effective_query(), "hello world");
+        assert_eq!(results.collation.as_deref(), Some("hello"));
+        assert_eq!(results.did_you_mean.as_deref(), Some("hello"));
+
+        wrapper.config.show_did_you_mean = false;
+        let results = wrapper.search_with_correction("helo", "body").unwrap();
+        assert_eq!(results.collation.as_deref(), Some("hello"));
+        assert_eq!(results.did_you_mean, None);
     }
 
+    /// In `Always`, a word the index holds is its own first suggestion, as
+    /// in Solr, so a correctly spelled word is kept; a misspelling is still
+    /// corrected.
     #[test]
-    fn test_spell_corrected_search_with_typos() {
-        let temp_dir = TempDir::new().unwrap();
-        let config = LexicalIndexConfig::default();
-        let storage = Arc::new(
-            FileStorage::new(temp_dir.path(), FileStorageConfig::new(temp_dir.path())).unwrap(),
-        );
-        let engine = LexicalStore::new(storage, config).unwrap();
-        let mut spell_engine = SpellCorrectedSearchEngine::new(engine);
+    fn always_keeps_a_correctly_spelled_word() {
+        let mut wrapper = engine();
+        wrapper.config.suggest_mode = SuggestMode::Always;
+        wrapper.config.suggestion_count = 2;
+        let results = wrapper.search_with_correction("hello", "body").unwrap();
+        let words: Vec<&str> = results.suggestions[0]
+            .words
+            .iter()
+            .map(|w| w.string.as_str())
+            .collect();
+        assert_eq!(words.first(), Some(&"hello"));
+        assert_eq!(results.collation, None);
+        // Written with a capital, the word is still its own suggestion: the
+        // query is not rewritten to lower case.
+        let results = wrapper.search_with_correction("Hello", "body").unwrap();
+        assert_eq!(results.collation, None);
 
-        // Test with a query that might have typos
-        let results = spell_engine
-            .search_with_correction("helo wrld", "title")
-            .unwrap();
-
-        // Should have some correction information
-        assert_eq!(results.correction.original, "helo wrld");
-        // Exact behavior depends on the dictionary and suggestion quality
-    }
-
-    #[test]
-    fn test_word_correction_check() {
-        let temp_dir = TempDir::new().unwrap();
-        let config = LexicalIndexConfig::default();
-        let storage = Arc::new(
-            FileStorage::new(temp_dir.path(), FileStorageConfig::new(temp_dir.path())).unwrap(),
-        );
-        let engine = LexicalStore::new(storage, config).unwrap();
-        let spell_engine = SpellCorrectedSearchEngine::new(engine);
-
-        // Test with common words
-        assert!(spell_engine.is_word_correct("hello")); // Should be in built-in dictionary
-        assert!(spell_engine.is_word_correct("the")); // Should be in built-in dictionary
-
-        // Test with likely typos
-        let suggestions = spell_engine.suggest_word("helo");
-        // Should get some suggestions (exact results depend on dictionary)
-        assert!(!suggestions.is_empty() || !spell_engine.is_word_correct("hello"));
-    }
-
-    #[test]
-    fn test_spell_search_utils() {
-        let terms = SpellSearchUtils::extract_search_terms("title:hello AND body:world");
-        assert!(terms.contains(&"title".to_string()));
-        assert!(terms.contains(&"hello".to_string()));
-        assert!(terms.contains(&"body".to_string()));
-        assert!(terms.contains(&"world".to_string()));
-        assert!(!terms.contains(&"and".to_string())); // Should be filtered out
-
-        let corrected = SpellSearchUtils::build_corrected_query(
-            "original query",
-            &CorrectionResult::new("original query".to_string()),
-        );
-        assert_eq!(corrected, "original query");
-
-        let did_you_mean = SpellSearchUtils::format_did_you_mean("helo", "hello");
-        assert_eq!(did_you_mean, "Did you mean: \"hello\"?");
-    }
-
-    #[test]
-    fn test_spell_corrected_results() {
-        use crate::lexical::query::LexicalSearchResults;
-
-        let results = LexicalSearchResults {
-            hits: vec![],
-            total_hits: Some(crate::lexical::search::searcher::TotalHits::exact(0)),
-            max_score: 0.0,
-            // search_time field doesn't exist in SearchResults
-        };
-
-        let correction = CorrectionResult::new("test query".to_string());
-        let spell_results = SpellCorrectedSearchResults::new(results, correction);
-
-        assert_eq!(spell_results.effective_query(), "test query");
-        assert!(!spell_results.has_suggestions());
-        assert!(!spell_results.was_auto_corrected());
-        assert!(!spell_results.used_correction);
-        assert_eq!(spell_results.correction_confidence(), 1.0);
-    }
-
-    #[test]
-    fn test_corrector_stats() {
-        let temp_dir = TempDir::new().unwrap();
-        let config = LexicalIndexConfig::default();
-        let storage = Arc::new(
-            FileStorage::new(temp_dir.path(), FileStorageConfig::new(temp_dir.path())).unwrap(),
-        );
-        let engine = LexicalStore::new(storage, config).unwrap();
-        let spell_engine = SpellCorrectedSearchEngine::new(engine);
-
-        let stats = spell_engine.corrector_stats();
-        assert!(stats.dictionary_words > 0);
-        assert!(stats.dictionary_total_frequency > 0);
-        assert_eq!(stats.queries_learned, 0); // Initially empty
+        let results = wrapper.search_with_correction("helo", "body").unwrap();
+        assert_eq!(results.collation.as_deref(), Some("hello"));
     }
 }

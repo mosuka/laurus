@@ -168,7 +168,7 @@ warrant a dedicated harness. Single-shot perf benches don't need it.
 | `highlight_bench`             | Phase 3        | (own setup)| Highlighter |
 | `mutation_bench`              | Phase 2-like   | n/a        | Update / delete throughput |
 | `search_perf`                 | Phase 3        | (own setup)| Legacy entrypoint |
-| `spell_correction_bench`      | Phase 3        | n/a        | Spelling suggestion |
+| `spell_correction_bench`      | Phase 3        | (own setup)| Spelling suggestion from index terms |
 | `store_fetch_bench`           | Phase 2-like   | (own setup)| Document store fetch |
 | `synonym_bench`               | Phase 3        | n/a        | Synonym expansion |
 | `text_analysis_bench`         | Microbench     | n/a        | Analyzer pipeline |

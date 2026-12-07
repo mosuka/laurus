@@ -850,9 +850,31 @@ impl LexicalStore {
         num_sug: usize,
         mode: crate::spelling::SuggestMode,
     ) -> Result<Vec<crate::spelling::SuggestWord>> {
+        Ok(self
+            .with_index_reader(|reader| {
+                checker.suggest_similar(reader, field, text, num_sug, mode)
+            })?
+            .unwrap_or_default())
+    }
+
+    /// Calls `f` with the index reader of the snapshot [`Self::search`]
+    /// sees, so that several reads see one snapshot (Issue #598).
+    ///
+    /// # Returns
+    ///
+    /// What `f` returns, or `None` if the searcher is not backed by an
+    /// index reader.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the searcher cannot be built, or `f`'s error.
+    pub(crate) fn with_index_reader<R>(
+        &self,
+        f: impl FnOnce(&dyn crate::lexical::reader::LexicalIndexReader) -> Result<R>,
+    ) -> Result<Option<R>> {
         self.with_searcher(|searcher| match searcher.index_reader() {
-            Some(reader) => checker.suggest_similar(reader.as_ref(), field, text, num_sug, mode),
-            None => Ok(Vec::new()),
+            Some(reader) => f(reader.as_ref()).map(Some),
+            None => Ok(None),
         })
     }
 

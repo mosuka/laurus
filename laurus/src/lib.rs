@@ -50,10 +50,10 @@
 //! - Column-oriented storage for efficient filtering and range queries on scalar fields
 //!
 //! ### Spelling Correction / "Did You Mean?" Suggestions
-//! - Levenshtein-distance based spelling correction
-//! - "Did you mean?" suggestions powered by index term frequencies
-//! - Configurable auto-correction thresholds and maximum edit distances
-//! - Query history learning for improved suggestion quality
+//! - Suggestions drawn from the index's own terms, a port of Apache Lucene's
+//!   `DirectSpellChecker`: no separate dictionary to build or keep in sync
+//! - Spell-corrected search that corrects a query's words and searches the
+//!   corrected query, in the shape of Solr's collation
 
 // Core modules
 pub mod analysis;

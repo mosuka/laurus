@@ -1,14 +1,12 @@
-//! Spelling correction and suggestion utilities for Laurus.
+//! Spelling suggestions drawn from the index's own terms (Issue #598).
 //!
-//! This module powers typo tolerance across the lexical pipeline by providing
-//! dictionary builders, edit-distance based correction, and "Did you mean?"
-//! suggestion helpers that can be surfaced in UI flows or auto-correct logic.
+//! [`DirectSpellChecker`] suggests corrections for a word from the terms of
+//! a field, as Apache Lucene's `DirectSpellChecker` does: there is no
+//! dictionary of its own to build or keep in sync. To correct the words of
+//! a query and search the corrected query, see
+//! [`SpellCorrectedSearchEngine`](crate::lexical::search::features::spell_correct::SpellCorrectedSearchEngine).
 
-pub mod corrector;
-pub mod dictionary;
 pub mod direct_spell_checker;
-pub mod suggest;
-pub mod typo_patterns;
 
 pub use direct_spell_checker::{
     DirectSpellChecker, SuggestMode, SuggestWord, SuggestWordComparator,

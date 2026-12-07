@@ -27,6 +27,8 @@
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashSet};
 
+use serde::{Deserialize, Serialize};
+
 use crate::error::{LaurusError, Result};
 use crate::lexical::index::inverted::core::automaton::LevenshteinAutomaton;
 use crate::lexical::reader::LexicalIndexReader;
@@ -64,7 +66,7 @@ pub enum SuggestWordComparator {
 }
 
 /// A suggested correction, as Lucene's `SuggestWord`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SuggestWord {
     /// The suggested word, a term of the field.
     pub string: String,

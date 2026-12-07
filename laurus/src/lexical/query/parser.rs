@@ -195,15 +195,7 @@ impl LexicalQueryParser {
     /// `field:query_str` expression cannot be parsed. This delegates to
     /// [`parse()`](Self::parse), so the same error conditions apply.
     pub fn parse_field(&self, field: &str, query_str: &str) -> Result<Box<dyn Query>> {
-        // Handle phrase queries specially (preserve quotes).
-        // Escape embedded double quotes to prevent query injection.
-        let full_query = if query_str.contains(' ') && !query_str.starts_with('"') {
-            let escaped = query_str.replace('"', "\\\"");
-            format!("{field}:\"{escaped}\"")
-        } else {
-            format!("{field}:{query_str}")
-        };
-        self.parse(&full_query)
+        self.parse(&field_query_string(field, query_str).0)
     }
 
     /// Parses a query string into a [`Query`] object.
@@ -1326,6 +1318,261 @@ impl LexicalQueryParser {
         };
         Ok(token_stream.collect())
     }
+
+    /// The tokens of `query_str` whose spelling a corrector checks, each
+    /// with its field and its place in `query_str` (Issue #598).
+    ///
+    /// They are the tokens this parser searches for, analyzed as it
+    /// analyzes them: those of a plain term (`term_query` or a field's
+    /// `simple_term`) and those of a phrase. The grammar alone decides what is
+    /// a term, so a field name, a boost or a slop is not one, nor is an
+    /// operator (`AND`, `OR`, `NOT`) unless the grammar reads it as a term (a
+    /// trailing one). Left out are:
+    ///
+    /// - every term a prohibited clause (`-` or `NOT`) holds, itself or a
+    ///   group around it: correcting a term the query excludes cannot find
+    ///   more documents;
+    /// - fuzzy and wildcard terms, ranges and geo values, which are not
+    ///   matched as written;
+    /// - a term or phrase with an escape, whose tokens' offsets do not map
+    ///   back onto the query string without it.
+    ///
+    /// A term with no field is checked in the first default field.
+    ///
+    /// # Arguments
+    ///
+    /// * `query_str` - The query string, in the syntax [`Self::parse`] reads.
+    ///
+    /// # Returns
+    ///
+    /// The tokens, in the order of the query string.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the grammar cannot read `query_str`, if a term
+    /// has no field and the parser no default field, or if analysis fails,
+    /// as [`Self::parse`] does.
+    pub(crate) fn spelling_tokens(&self, query_str: &str) -> Result<Vec<SpellingToken>> {
+        let pairs = QueryStringParser::parse(Rule::query, query_str)
+            .map_err(|e| LaurusError::parse(format!("Parse error: {e}")))?;
+        let mut spans = Vec::new();
+        for pair in pairs {
+            collect_spelling_spans(pair, &mut spans);
+        }
+        let mut tokens = Vec::new();
+        for span in spans {
+            let field = match span.field {
+                Some(field) => field,
+                None => self
+                    .default_fields
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| LaurusError::parse("No field specified".to_string()))?,
+            };
+            self.push_spelling_tokens(
+                &field,
+                query_str,
+                span.start,
+                span.end,
+                span.in_phrase,
+                &mut tokens,
+            )?;
+        }
+        Ok(tokens)
+    }
+
+    /// The tokens of `text` whose spelling a corrector checks, when `text`
+    /// is searched in `field` with [`Self::parse_field`] (Issue #598).
+    ///
+    /// They are the [`Self::spelling_tokens`] of the query string
+    /// [`Self::parse_field`] builds, so `text` is read as it is there: a text
+    /// with a space is a phrase, and one without is read by the grammar (a
+    /// wildcard or fuzzy term is not checked, nor a slop or boost after a
+    /// quoted phrase). A text whose quotes that query string escapes gives
+    /// none, as a phrase with an escape does.
+    ///
+    /// # Arguments
+    ///
+    /// * `field` - The field `text` is searched in.
+    /// * `text` - The text, as given to [`Self::parse_field`].
+    ///
+    /// # Returns
+    ///
+    /// The tokens, in the order of `text`, their offsets in `text`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if [`Self::parse_field`] cannot read `text`, or if
+    /// analysis fails.
+    pub(crate) fn field_spelling_tokens(
+        &self,
+        field: &str,
+        text: &str,
+    ) -> Result<Vec<SpellingToken>> {
+        let (query, at) = field_query_string(field, text);
+        let mut tokens = self.spelling_tokens(&query)?;
+        if query.get(at..at + text.len()) != Some(text) {
+            // Escaped quotes: the text is not in the query string as given.
+            tokens.clear();
+        }
+        tokens.retain(|token| token.start >= at && token.end <= at + text.len());
+        for token in &mut tokens {
+            token.start -= at;
+            token.end -= at;
+        }
+        Ok(tokens)
+    }
+
+    /// Adds the tokens of `query_str[start..end]`, analyzed for `field`, to
+    /// `tokens`, their offsets in `query_str`.
+    fn push_spelling_tokens(
+        &self,
+        field: &str,
+        query_str: &str,
+        start: usize,
+        end: usize,
+        in_phrase: bool,
+        tokens: &mut Vec<SpellingToken>,
+    ) -> Result<()> {
+        let text = &query_str[start..end];
+        for token in self.analyze_tokens(Some(field), text)? {
+            // An offset that does not fall on the text's characters cannot
+            // be replaced in the query string.
+            if token.start_offset >= token.end_offset
+                || token.end_offset > text.len()
+                || !text.is_char_boundary(token.start_offset)
+                || !text.is_char_boundary(token.end_offset)
+            {
+                continue;
+            }
+            tokens.push(SpellingToken {
+                field: field.to_string(),
+                text: token.text,
+                start: start + token.start_offset,
+                end: start + token.end_offset,
+                in_phrase,
+                position_increment: token.position_increment,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// A token of a query string whose spelling a corrector checks
+/// ([`LexicalQueryParser::spelling_tokens`], Issue #598).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SpellingToken {
+    /// The field whose terms the token is checked against.
+    pub(crate) field: String,
+    /// The token as analyzed, as the field's terms are.
+    pub(crate) text: String,
+    /// The byte offset in the query string where the token's text starts.
+    pub(crate) start: usize,
+    /// The byte offset in the query string where the token's text ends.
+    pub(crate) end: usize,
+    /// Whether the token is in a phrase (`"…"`) rather than a plain term.
+    pub(crate) in_phrase: bool,
+    /// The analyzer's position increment: 0 for a token stacked on the one
+    /// before it, such as a synonym.
+    pub(crate) position_increment: usize,
+}
+
+/// The query string [`LexicalQueryParser::parse_field`] reads for `text` in
+/// `field`, and the byte offset in it where `text` starts.
+///
+/// A text with a space that does not start with a quote is quoted, its own
+/// quotes escaped (so that it cannot end the phrase early); any other text
+/// follows `field:` as it is.
+fn field_query_string(field: &str, text: &str) -> (String, usize) {
+    if text.contains(' ') && !text.starts_with('"') {
+        let escaped = text.replace('"', "\\\"");
+        (format!("{field}:\"{escaped}\""), field.len() + 2)
+    } else {
+        (format!("{field}:{text}"), field.len() + 1)
+    }
+}
+
+/// Whether the grammar reads `word` as a plain term with no escape
+/// (`unescaped_term`), all of it (Issue #598).
+pub(crate) fn reads_as_plain_term(word: &str) -> bool {
+    QueryStringParser::parse(Rule::unescaped_term, word)
+        .ok()
+        .and_then(|mut pairs| pairs.next())
+        .is_some_and(|pair| pair.as_span().end() == word.len())
+}
+
+/// The text of a plain term or phrase in a query string, for
+/// [`LexicalQueryParser::spelling_tokens`].
+struct SpellingSpan {
+    field: Option<String>,
+    start: usize,
+    end: usize,
+    in_phrase: bool,
+}
+
+/// Adds the spans of the plain terms and phrases under `pair` to `spans`,
+/// leaving out prohibited clauses ([`LexicalQueryParser::spelling_tokens`]).
+fn collect_spelling_spans(pair: pest::iterators::Pair<Rule>, spans: &mut Vec<SpellingSpan>) {
+    match pair.as_rule() {
+        Rule::prohibited_clause => {}
+        Rule::field_query => {
+            let mut field = None;
+            for inner in pair.into_inner() {
+                match inner.as_rule() {
+                    Rule::field => field = Some(inner.as_str().to_string()),
+                    Rule::field_value => collect_value_span(inner, field.clone(), spans),
+                    _ => {}
+                }
+            }
+        }
+        Rule::term_query => {
+            for inner in pair.into_inner() {
+                if inner.as_rule() == Rule::field_value {
+                    collect_value_span(inner, None, spans);
+                }
+            }
+        }
+        _ => {
+            for inner in pair.into_inner() {
+                collect_spelling_spans(inner, spans);
+            }
+        }
+    }
+}
+
+/// Adds the span of the plain term or phrase that `value` (a `field_value`)
+/// holds, if it holds one without an escape.
+fn collect_value_span(
+    value: pest::iterators::Pair<Rule>,
+    field: Option<String>,
+    spans: &mut Vec<SpellingSpan>,
+) {
+    for inner in value.into_inner() {
+        let (text, in_phrase) = match inner.as_rule() {
+            Rule::simple_term => (
+                inner.into_inner().find(|p| p.as_rule() == Rule::term),
+                false,
+            ),
+            Rule::phrase_query => (
+                inner
+                    .into_inner()
+                    .find(|p| p.as_rule() == Rule::phrase_content),
+                true,
+            ),
+            _ => continue,
+        };
+        if let Some(text) = text
+            && !text.as_str().contains('\\')
+        {
+            let span = text.as_span();
+            spans.push(SpellingSpan {
+                field: field.clone(),
+                start: span.start(),
+                end: span.end(),
+                in_phrase,
+            });
+        }
+    }
 }
 
 /// `term` without the backslash of each escape, as Lucene's
@@ -1808,6 +2055,135 @@ mod tests {
     fn create_test_parser() -> LexicalQueryParser {
         let analyzer = Arc::new(StandardAnalyzer::new().unwrap());
         LexicalQueryParser::new(analyzer)
+    }
+
+    // ---- Spelling tokens (#598) ----
+
+    /// `(field, token, text of the query at its offsets, in a phrase)` of
+    /// each spelling token of `query`, for a parser whose default field is
+    /// `body`.
+    fn spelling(query: &str) -> Vec<(String, String, String, bool)> {
+        create_test_parser()
+            .with_default_field("body")
+            .spelling_tokens(query)
+            .unwrap()
+            .into_iter()
+            .map(|t| {
+                (
+                    t.field,
+                    t.text,
+                    query[t.start..t.end].to_string(),
+                    t.in_phrase,
+                )
+            })
+            .collect()
+    }
+
+    fn token(
+        field: &str,
+        text: &str,
+        raw: &str,
+        in_phrase: bool,
+    ) -> (String, String, String, bool) {
+        (
+            field.to_string(),
+            text.to_string(),
+            raw.to_string(),
+            in_phrase,
+        )
+    }
+
+    /// The plain terms and phrases a search looks for are checked, each in
+    /// its field and at its place in the query; operators, field names,
+    /// boosts and slops are not.
+    #[test]
+    fn spelling_tokens_are_the_terms_and_phrases_searched_for() {
+        assert_eq!(
+            spelling("title:Helo AND \"wrld peace\"~2^3 OR (cats +dogz)"),
+            [
+                token("title", "helo", "Helo", false),
+                token("body", "wrld", "wrld", true),
+                token("body", "peace", "peace", true),
+                token("body", "cats", "cats", false),
+                token("body", "dogz", "dogz", false),
+            ]
+        );
+    }
+
+    /// A prohibited term is not checked, itself or in a group, nor a fuzzy,
+    /// wildcard, range or geo value, nor a term with an escape.
+    #[test]
+    fn spelling_tokens_leave_out_what_is_not_matched_as_written() {
+        assert_eq!(
+            spelling(
+                "kept -gone NOT away -(lost +found) fuzy~1 wild* a\\:b [a TO b] price:[1 TO 2]"
+            ),
+            [token("body", "kept", "kept", false)]
+        );
+        assert_eq!(
+            spelling("location:geo_distance(35.6, 139.7, 1000) kept"),
+            [token("body", "kept", "kept", false)]
+        );
+        assert_eq!(
+            spelling("point:geo3d_distance(1, 2, 3, 4) kept \"esc \\\"aped\\\"\""),
+            [token("body", "kept", "kept", false)]
+        );
+        // A boost is not part of its term.
+        assert_eq!(spelling("helo^2"), [token("body", "helo", "helo", false)]);
+    }
+
+    /// A term with no field needs a default field, as parsing does.
+    #[test]
+    fn spelling_tokens_need_a_default_field_for_a_bare_term() {
+        assert!(create_test_parser().spelling_tokens("helo").is_err());
+        assert_eq!(
+            create_test_parser()
+                .spelling_tokens("title:helo")
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    /// A field search's text is one value of the field, read as a phrase
+    /// when it has a space, as `parse_field` reads it.
+    #[test]
+    fn field_spelling_tokens_read_the_text_as_parse_field_does() {
+        let parser = create_test_parser();
+        let tokens = parser.field_spelling_tokens("body", "Helo wrld").unwrap();
+        let found: Vec<_> = tokens
+            .iter()
+            .map(|t| (t.text.as_str(), t.start, t.end, t.in_phrase))
+            .collect();
+        assert_eq!(found, [("helo", 0, 4, true), ("wrld", 5, 9, true)]);
+        let tokens = parser.field_spelling_tokens("body", "helo").unwrap();
+        assert!(!tokens[0].in_phrase);
+        // Without a space, the grammar reads the text: a wildcard or fuzzy
+        // term is not checked, nor the slop after a quoted phrase.
+        for text in ["helo*", "helo~1"] {
+            assert!(
+                parser
+                    .field_spelling_tokens("body", text)
+                    .unwrap()
+                    .is_empty(),
+                "{text}"
+            );
+        }
+        let tokens = parser
+            .field_spelling_tokens("body", "\"helo wrld\"~1000")
+            .unwrap();
+        let found: Vec<_> = tokens
+            .iter()
+            .map(|t| (t.text.as_str(), t.start, t.end))
+            .collect();
+        assert_eq!(found, [("helo", 1, 5), ("wrld", 6, 10)]);
+        // A quote inside a text with a space is escaped there: no tokens.
+        assert!(
+            parser
+                .field_spelling_tokens("body", "say \"helo\"")
+                .unwrap()
+                .is_empty()
+        );
     }
 
     // ---- Group boosts (#1568) ----

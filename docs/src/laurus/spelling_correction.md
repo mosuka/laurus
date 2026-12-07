@@ -1,6 +1,6 @@
 # Spelling Correction
 
-Laurus has two spelling correctors. `DirectSpellChecker` suggests corrections from the terms the index holds. `SpellingCorrector` corrects query words against a dictionary of its own and provides "Did you mean?" functionality.
+Laurus suggests spelling corrections from the terms the index holds. `DirectSpellChecker` suggests corrections for one word; `SpellCorrectedSearchEngine` corrects the words of a query and searches the correction.
 
 ## Suggestions from the Index
 
@@ -72,149 +72,68 @@ A document frequency is summed across segments and counts deleted documents unti
 - Only Lucene's internal edit distance is ported. Lucene's other `StringDistance` measures, which Elasticsearch's `string_distance` selects, are not. Of the comparators, Lucene takes any; Laurus offers its two built-in ones.
 - A `num_sug` or `max_inspections` of 0 gives no suggestions, where Lucene fails with an exception.
 
-## SpellingCorrector
+## Spell-Corrected Search
 
-The spelling corrector uses edit distance (Levenshtein distance) combined with word frequency data to suggest corrections. It supports:
+`SpellCorrectedSearchEngine` searches a query and, when the query finds too few documents, corrects its words from the index's terms and searches the correction. It follows Solr's spell-check component with collation:
 
-- **Word-level suggestions** — correct individual misspelled words
-- **Auto-correction** — automatically apply high-confidence corrections
-- **"Did you mean?"** — suggest alternative queries to the user
-- **Query learning** — improve suggestions by learning from user queries
-- **Custom dictionaries** — use your own word lists
-
-## Basic Usage
-
-### SpellingCorrector
+1. The query is searched as written.
+2. If it finds fewer documents than the strategy allows (by default, fewer than 10), each word of the query is analyzed as the query parser analyzes it, and `DirectSpellChecker` suggests corrections for each token from the terms of its field.
+3. The best suggestion of each token replaces the token in the query string, giving one collation.
+4. The collation is searched once and kept only if it finds documents. If the query as written found fewer than `min_results_for_suggestions` documents and `retry_with_correction` is set, the collation's results are returned. Otherwise the collation is the "did you mean" suggestion.
 
 ```rust
-use laurus::spelling::corrector::SpellingCorrector;
+use std::sync::Arc;
 
-// Create a corrector with the built-in English dictionary
-let mut corrector = SpellingCorrector::new();
+use laurus::Document;
+use laurus::lexical::search::features::spell_correct::SpellCorrectedSearchEngine;
+use laurus::lexical::store::LexicalStore;
+use laurus::lexical::store::config::LexicalIndexConfig;
+use laurus::storage::memory::{MemoryStorage, MemoryStorageConfig};
 
-// Correct a query
-let result = corrector.correct("programing langauge");
-
-// Check if suggestions are available
-if result.has_suggestions() {
-    for (word, suggestions) in &result.word_suggestions {
-        println!("'{}' -> {:?}", word, suggestions);
-    }
+let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+let store = LexicalStore::new(storage, LexicalIndexConfig::default())?;
+for (id, title) in [(1, "search engine"), (2, "search index")] {
+    store.upsert_document(id, Document::builder().add_text("title", title).build())?;
 }
+store.commit()?;
 
-// Get the best corrected query
-if let Some(corrected) = result.query() {
-    println!("Corrected: {}", corrected);
-}
+let engine = SpellCorrectedSearchEngine::new(store);
+let results = engine.search_with_correction("serch engne", "title")?;
+assert_eq!(results.collation.as_deref(), Some("search engine"));
+assert!(results.used_correction);
+assert_eq!(results.results.hits.len(), 2);
 ```
 
-### "Did You Mean?"
+`search_with_correction` takes a query in the [Query DSL](../concepts/query_dsl.md). It checks the plain terms and phrases of the query, each in its field, and a term with no field in the default field. It does not check a term under `-` or `NOT`, a fuzzy, wildcard, range or geo value, or a term or phrase with an escape. `search_field_with_correction` takes a text searched in one field, as `LexicalQueryParser::parse_field` reads it. A suggestion that the grammar would read differently in place of the word, such as one with a `:` in a plain term, is left out of the collation.
 
-The `DidYouMean` wrapper provides a higher-level interface for search UIs:
+### Configuration
 
-```rust
-use laurus::spelling::corrector::{SpellingCorrector, DidYouMean};
-
-let corrector = SpellingCorrector::new();
-let mut did_you_mean = DidYouMean::new(corrector);
-
-if let Some(suggestion) = did_you_mean.suggest("programing") {
-    println!("Did you mean: {}?", suggestion);
-}
-```
-
-## Configuration
-
-Use `CorrectorConfig` to customize behavior:
-
-```rust
-use laurus::spelling::corrector::{CorrectorConfig, SpellingCorrector};
-
-let config = CorrectorConfig {
-    max_distance: 2,              // Maximum edit distance (default: 2)
-    max_suggestions: 5,           // Max suggestions per word (default: 5)
-    min_frequency: 1,             // Minimum word frequency threshold (default: 1)
-    auto_correct: false,          // Enable auto-correction (default: false)
-    auto_correct_threshold: 0.8,  // Confidence threshold for auto-correction (default: 0.8)
-    use_index_terms: true,        // Use indexed terms as dictionary (default: true)
-    learn_from_queries: true,     // Learn from user queries (default: true)
-};
-```
-
-### Configuration Options
-
-| Option | Type | Default | Description |
+| `SpellCorrectedSearchConfig` field | Default | Solr | Description |
 | :--- | :--- | :--- | :--- |
-| `max_distance` | `usize` | `2` | Maximum Levenshtein edit distance for candidate suggestions |
-| `max_suggestions` | `usize` | `5` | Maximum number of suggestions returned per word |
-| `min_frequency` | `u32` | `1` | Minimum frequency a word must have in the dictionary to be suggested |
-| `auto_correct` | `bool` | `false` | When true, automatically apply corrections above the threshold |
-| `auto_correct_threshold` | `f64` | `0.8` | Confidence score (0.0–1.0) required for auto-correction |
-| `use_index_terms` | `bool` | `true` | Use terms from the search index as dictionary words |
-| `learn_from_queries` | `bool` | `true` | Learn new words from user search queries |
+| `enabled` | `true` | `spellcheck` | Whether to correct spelling at all |
+| `strategy` | `OnLowResults { threshold: 10 }` | `spellcheck.maxResultsForSuggest` | When to ask for suggestions: `Always`, `Never`, or when the query finds fewer documents than the threshold. Solr asks when the query finds at most `maxResultsForSuggest` documents, and always when it is unset |
+| `checker` | `DirectSpellChecker::default()` | the spell checker's settings | How suggestions are chosen; lowercasing is turned off, since the tokens are already analyzed |
+| `suggest_mode` | `WhenNotInIndex` | `spellcheck.onlyMorePopular`, `spellcheck.alternativeTermCount` | When a token gets suggestions. In `Always`, a token that the index holds is its own first suggestion, as in Solr, so that a correctly spelled word is kept |
+| `suggestion_count` | `1` | `spellcheck.count` | The most suggestions reported per token; the collation uses the best |
+| `retry_with_correction` | `true` | — | Whether to return the collation's results when the query as written finds fewer than `min_results_for_suggestions` documents |
+| `min_results_for_suggestions` | `2` | — | How many documents the query as written must find for its results to be kept |
+| `show_did_you_mean` | `true` | — | Whether to report the collation as `did_you_mean` when the results are those of the query as written |
 
-## CorrectionResult
+### Results
 
-The `correct()` method returns a `CorrectionResult` with detailed information:
+| `SpellCorrectedSearchResults` field | Description |
+| :--- | :--- |
+| `results` | The results: those of the collation if `used_correction`, else those of the query as written |
+| `suggestions` | For each token checked, in the order of the query: its field, the token as analyzed, its byte offsets in the query, and its suggestions |
+| `collation` | The query with each token replaced by its best suggestion, if that changed the query and the changed query finds documents |
+| `used_correction` | Whether `results` are those of the collation |
+| `did_you_mean` | The collation, when the results are those of the query as written and `show_did_you_mean` is set |
 
-| Field | Type | Description |
-| :--- | :--- | :--- |
-| `original` | `String` | The original query string |
-| `corrected` | `Option<String>` | The corrected query (if auto-correction was applied) |
-| `word_suggestions` | `HashMap<String, Vec<Suggestion>>` | Suggestions grouped by misspelled word |
-| `confidence` | `f64` | Overall confidence score (0.0–1.0) |
-| `auto_corrected` | `bool` | Whether auto-correction was applied |
+### Differences from Solr
 
-### Helper Methods
-
-| Method | Returns | Description |
-| :--- | :--- | :--- |
-| `has_suggestions()` | `bool` | True if any word has suggestions |
-| `best_suggestion()` | `Option<&Suggestion>` | The single highest-scoring suggestion |
-| `query()` | `Option<String>` | The corrected query string, if corrections were made |
-| `should_show_did_you_mean()` | `bool` | Whether to display a "Did you mean?" prompt |
-
-## Custom Dictionaries
-
-You can provide your own dictionary instead of using the built-in English one:
-
-```rust
-use laurus::spelling::corrector::SpellingCorrector;
-use laurus::spelling::dictionary::SpellingDictionary;
-
-// Build a custom dictionary
-let mut dictionary = SpellingDictionary::new();
-dictionary.add_word("elasticsearch", 100);
-dictionary.add_word("lucene", 80);
-dictionary.add_word("laurus", 90);
-
-let corrector = SpellingCorrector::with_dictionary(dictionary);
-```
-
-## Learning from Index Terms
-
-When `use_index_terms` is enabled, the corrector can learn from terms in your search index:
-
-```rust
-let mut corrector = SpellingCorrector::new();
-
-// Feed index terms to the corrector
-let index_terms = vec!["rust", "programming", "search", "engine"];
-corrector.learn_from_terms(&index_terms);
-```
-
-This improves suggestion quality by incorporating domain-specific vocabulary.
-
-## Statistics
-
-Monitor the corrector's state with `stats()`:
-
-```rust
-let stats = corrector.stats();
-println!("Dictionary words: {}", stats.dictionary_words);
-println!("Total frequency: {}", stats.dictionary_total_frequency);
-println!("Learned queries: {}", stats.queries_learned);
-```
+- Laurus finds the words of a query with the query parser's own grammar, where Solr's `SpellingQueryConverter` uses a regular expression. A term under `-` or `NOT` is not checked, since correcting a word the query excludes cannot find more documents.
+- There is one collation, tried once (Solr's `spellcheck.maxCollations` 1 and `spellcheck.maxCollationTries` 1). Solr's default, `spellcheck.maxCollationTries` 0, reports collations without searching them.
+- With `retry_with_correction`, Laurus returns the collation's results. Solr only reports collations.
 
 ## Next Steps
 
