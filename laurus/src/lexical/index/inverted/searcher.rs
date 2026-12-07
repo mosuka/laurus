@@ -1834,6 +1834,10 @@ impl crate::lexical::search::searcher::LexicalSearcher for InvertedIndexSearcher
         let bitmap = crate::lexical::index::inverted::query_cache::drain_matcher(matcher)?;
         Ok(Arc::new(bitmap))
     }
+
+    fn index_reader(&self) -> Option<Arc<dyn LexicalIndexReader>> {
+        Some(Arc::clone(&self.reader))
+    }
 }
 
 #[cfg(test)]

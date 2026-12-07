@@ -6,5 +6,10 @@
 
 pub mod corrector;
 pub mod dictionary;
+pub mod direct_spell_checker;
 pub mod suggest;
 pub mod typo_patterns;
+
+pub use direct_spell_checker::{
+    DirectSpellChecker, SuggestMode, SuggestWord, SuggestWordComparator,
+};

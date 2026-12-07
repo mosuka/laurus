@@ -786,6 +786,76 @@ impl LexicalStore {
         self.with_searcher(|searcher| searcher.search(request))
     }
 
+    /// Spelling suggestions for `text` from the terms of `field`, read from
+    /// the snapshot [`Self::search`] sees (Issue #598).
+    ///
+    /// There is no separate dictionary to rebuild: a document's words are
+    /// suggested once it is committed, as searches find it then, and a
+    /// deleted document's words still count until a merge removes them, as
+    /// in Lucene. See [`DirectSpellChecker::suggest_similar`] for how the
+    /// suggestions are chosen.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use laurus::Document;
+    /// use laurus::lexical::store::LexicalStore;
+    /// use laurus::lexical::store::config::LexicalIndexConfig;
+    /// use laurus::spelling::{DirectSpellChecker, SuggestMode};
+    /// use laurus::storage::memory::{MemoryStorage, MemoryStorageConfig};
+    ///
+    /// let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+    /// let store = LexicalStore::new(storage, LexicalIndexConfig::default())?;
+    /// for (id, title) in [(1, "search engine"), (2, "search index")] {
+    ///     store.upsert_document(id, Document::builder().add_text("title", title).build())?;
+    /// }
+    /// store.commit()?;
+    ///
+    /// let checker = DirectSpellChecker::default();
+    /// let suggestions =
+    ///     store.suggest_similar(&checker, "title", "serch", 5, SuggestMode::WhenNotInIndex)?;
+    /// assert_eq!(suggestions[0].string, "search");
+    /// assert_eq!(suggestions[0].freq, 2);
+    /// # Ok::<(), laurus::LaurusError>(())
+    /// ```
+    ///
+    /// # Arguments
+    ///
+    /// * `checker` - The settings to suggest with.
+    /// * `field` - The field whose terms are suggested.
+    /// * `text` - The word to suggest corrections for, as indexed (already
+    ///   analyzed), unless the checker lowercases it.
+    /// * `num_sug` - The most suggestions to return.
+    /// * `mode` - When to suggest; see [`SuggestMode`].
+    ///
+    /// # Returns
+    ///
+    /// The suggestions, best first, or none if the searcher cannot
+    /// enumerate terms.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the searcher cannot be built or a dictionary
+    /// cannot be read.
+    ///
+    /// [`DirectSpellChecker::suggest_similar`]: crate::spelling::DirectSpellChecker::suggest_similar
+    /// [`SuggestMode`]: crate::spelling::SuggestMode
+    pub fn suggest_similar(
+        &self,
+        checker: &crate::spelling::DirectSpellChecker,
+        field: &str,
+        text: &str,
+        num_sug: usize,
+        mode: crate::spelling::SuggestMode,
+    ) -> Result<Vec<crate::spelling::SuggestWord>> {
+        self.with_searcher(|searcher| match searcher.index_reader() {
+            Some(reader) => checker.suggest_similar(reader.as_ref(), field, text, num_sug, mode),
+            None => Ok(Vec::new()),
+        })
+    }
+
     /// The DocValues value of `field` for each of `doc_ids`, in the same
     /// order, read through the cached searcher so it sees the same snapshot
     /// as [`Self::search`] (Issue #1297).
