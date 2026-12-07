@@ -128,11 +128,12 @@ pub const BKD_MAGIC: u32 = 0x54444B42;
 /// Header (fixed-prefix + 2 * num_dims * 8 bytes):
 ///   magic               u32
 ///   version             u32
-///   num_dims            u32
+///   num_dims            u32   (1..=MAX_DIMS, checked on open)
 ///   bytes_per_dim       u32   (always 8 today: f64)
 ///   total_point_count   u64
 ///   num_blocks          u64
-///   block_size          u32   (max points per leaf; bounds a leaf's `count`)
+///   block_size          u32   (max points per leaf; bounds a leaf's `count`;
+///                              1..=MAX_BLOCK_SIZE, checked on open)
 ///   global_min          [f64; num_dims]
 ///   global_max          [f64; num_dims]
 ///   index_start_offset  u64
@@ -167,18 +168,41 @@ pub const BKD_MAGIC: u32 = 0x54444B42;
 /// ```
 pub const BKD_VERSION: u32 = 4;
 
+/// The most points a BKD leaf may hold: the writer's default, and the
+/// largest `block_size` the writer accepts and the reader opens (Issue
+/// #1937).
+///
+/// A leaf whose dimensions are all constant and whose doc ids are all equal
+/// takes no packed bytes, so the bytes a file holds cannot bound such a
+/// leaf's count; this constant does, where a header's own `block_size` could
+/// claim anything.
+pub const MAX_BLOCK_SIZE: usize = 512;
+
+/// The most dimensions a BKD tree may have, as in Lucene (Issue #1937). The
+/// index uses 1 to 3.
+pub const MAX_DIMS: u32 = 16;
+
+/// The deepest a tree walk may go (Issue #1937). The writer splits by
+/// position, so fewer than 2^32 points make at most 32 levels of internal
+/// nodes (a walk counts only those); a walk deeper
+/// than this can only follow a corrupt tree.
+const MAX_DEPTH: u32 = 64;
+
 /// BKD Tree File Header
 #[derive(Debug, Clone)]
 pub struct BKDFileHeader {
     pub magic: u32,
     pub version: u32,
+    /// Dimensions of every point: 1 to [`MAX_DIMS`], refused otherwise when
+    /// the tree is opened (Issue #1937).
     pub num_dims: u32,
     pub bytes_per_dim: u32,
     pub total_point_count: u64,
     pub num_blocks: u64,
     /// Max points per leaf, as configured on the writer (`BKDWriter::
-    /// with_block_size`, default 512). Bounds a leaf's `count` on read
-    /// (Issue #1142).
+    /// with_block_size`, default and maximum [`MAX_BLOCK_SIZE`]). Bounds a
+    /// leaf's `count` on read (Issue #1142); a value outside 1 to
+    /// [`MAX_BLOCK_SIZE`] is refused when the tree is opened (Issue #1937).
     pub block_size: u32,
     pub min_values: Vec<f64>,
     pub max_values: Vec<f64>,
@@ -649,19 +673,29 @@ fn load_bits(bytes: &[u8], shift: u32, width: usize) -> u64 {
 }
 
 impl<W: StorageOutput> BKDWriter<W> {
+    /// A writer of a `num_dims`-dimensional tree, with leaves of up to
+    /// [`MAX_BLOCK_SIZE`] points.
+    ///
+    /// `num_dims` must be 1 to [`MAX_DIMS`]; another value is refused by
+    /// [`Self::write`], before anything is allocated or written for it.
     pub fn new(writer: W, num_dims: u32) -> Self {
         BKDWriter {
             writer: StructWriter::new(writer),
-            block_size: 512,
+            block_size: MAX_BLOCK_SIZE,
             num_blocks: 0,
             num_dims,
-            min_values: vec![f64::MAX; num_dims as usize],
-            max_values: vec![f64::MIN; num_dims as usize],
+            // Sized by `write` once `num_dims` is checked (Issue #1937).
+            min_values: Vec::new(),
+            max_values: Vec::new(),
             index_nodes: Vec::new(),
         }
     }
 
-    /// Set custom block size
+    /// Set the most points a leaf may hold.
+    ///
+    /// `block_size` must be 1 to [`MAX_BLOCK_SIZE`], the largest leaf a
+    /// reader opens; another value is refused by [`Self::write`] (Issue
+    /// #1937).
     pub fn with_block_size(mut self, block_size: usize) -> Self {
         self.block_size = block_size;
         self
@@ -695,7 +729,13 @@ impl<W: StorageOutput> BKDWriter<W> {
     /// # Returns
     /// `Ok(())` on success, otherwise a `LaurusError::index` describing the
     /// dimensional mismatch, the NaN position, or an underlying I/O error.
+    ///
+    /// # Errors
+    /// `LaurusError::invalid_argument` when `block_size` is not 1 to
+    /// [`MAX_BLOCK_SIZE`] or `num_dims` is not 1 to [`MAX_DIMS`], before
+    /// anything is written (Issue #1937).
     pub fn write(&mut self, points: &[f64], doc_ids: &[u64]) -> Result<()> {
+        self.check_config()?;
         let point_count = self.check_buffers(points, doc_ids)?;
         self.write_permuted(points, doc_ids, (0..point_count).collect())
     }
@@ -720,10 +760,30 @@ impl<W: StorageOutput> BKDWriter<W> {
         doc_ids: &[u64],
         keep: impl Fn(usize) -> bool,
     ) -> Result<()> {
+        self.check_config()?;
         let point_count = self.check_buffers(points, doc_ids)?;
         let mut order: Vec<u32> = (0..point_count).filter(|&i| keep(i as usize)).collect();
         order.sort_by_key(|&i| doc_ids[i as usize]);
         self.write_permuted(points, doc_ids, order)
+    }
+
+    /// Check that `block_size` and `num_dims` are within what a reader opens
+    /// (Issue #1937), before any I/O: a tree written with others could not
+    /// be read back.
+    fn check_config(&self) -> Result<()> {
+        if !(1..=MAX_BLOCK_SIZE).contains(&self.block_size) {
+            return Err(crate::error::LaurusError::invalid_argument(format!(
+                "BKD block_size {} is outside 1..={MAX_BLOCK_SIZE}",
+                self.block_size
+            )));
+        }
+        if !(1..=MAX_DIMS).contains(&self.num_dims) {
+            return Err(crate::error::LaurusError::invalid_argument(format!(
+                "BKD num_dims {} is outside 1..={MAX_DIMS}",
+                self.num_dims
+            )));
+        }
+        Ok(())
     }
 
     /// Check that `points` holds `num_dims` coordinates per doc id, and that
@@ -759,6 +819,10 @@ impl<W: StorageOutput> BKDWriter<W> {
         mut indices: Vec<u32>,
     ) -> Result<()> {
         let num_dims = self.num_dims as usize;
+        // The header's global bounds, one per dimension, allocated only now
+        // that `check_config` has bounded `num_dims` (Issue #1937).
+        self.min_values = vec![f64::MAX; num_dims];
+        self.max_values = vec![f64::MIN; num_dims];
 
         if indices.is_empty() {
             // An empty tree is its header alone.
@@ -863,15 +927,11 @@ impl<W: StorageOutput> BKDWriter<W> {
         4 + 4 + 4 + 4 + 8 + 8 + 4 + (num_dims as u64 * 8 * 2) + 8 + 8
     }
 
-    /// Returns the on-disk byte size of one internal index node.
-    ///
-    /// Each dimension contributes 32 bytes (left_min, left_max, right_min,
-    /// right_max — four f64 values per dimension) on top of the fixed 28-byte
-    /// split / offset header, matching the layout documented on
-    /// [`BKD_VERSION`].
+    /// Returns the on-disk byte size of one internal index node; see
+    /// [`index_node_size`].
     #[inline]
     fn node_size(num_dims: u32) -> u64 {
-        28 + 32 * num_dims as u64
+        index_node_size(num_dims)
     }
 
     /// Recursively build a subtree, writing leaves on the fly and recording
@@ -1178,15 +1238,34 @@ impl BKDReader {
                 "Unsupported BKD bytes_per_dim: {bytes_per_dim} (expected 8) — segment is corrupted"
             )));
         }
+        // Issue #1937: the writer refuses other dimension counts, so this
+        // bounds every per-dimension allocation and loop below by a constant.
+        if !(1..=MAX_DIMS).contains(&num_dims) {
+            return Err(crate::error::LaurusError::index(format!(
+                "BKD header: num_dims {num_dims} is outside 1..={MAX_DIMS} — segment is corrupted"
+            )));
+        }
         // Each dimension contributes at least 8 bytes to `min_values` and 8
         // to `max_values` before the header is fully read; bound `num_dims`
         // against the file's remaining bytes so a corrupted header can't
-        // drive a multi-gigabyte `Vec::with_capacity` below.
+        // drive a multi-gigabyte `Vec::with_capacity` below. The `MAX_DIMS`
+        // check above already bounds that allocation (Issue #1937); this one
+        // stays for its clearer message on a truncated header.
         let available = reader.size().saturating_sub(reader.position());
         let num_dims = checked_capacity(num_dims as usize, 16, available, "BKD num_dims")? as u32;
         let total_point_count = reader.read_u64()?;
         let num_blocks = reader.read_u64()?;
         let block_size = reader.read_u32()?;
+        // Issue #1937: a leaf's `count` is checked against `block_size`, and
+        // a leaf of zero-width sections takes no bytes, so `block_size` is
+        // what bounds the buffers and loops a leaf drives. The writer refuses
+        // a larger one, so a header claiming one is corrupt.
+        if !(1..=MAX_BLOCK_SIZE as u64).contains(&u64::from(block_size)) {
+            return Err(crate::error::LaurusError::index(format!(
+                "BKD header: block_size {block_size} is outside 1..={MAX_BLOCK_SIZE} — segment \
+                 is corrupted"
+            )));
+        }
         let mut min_values = Vec::with_capacity(num_dims as usize);
         for _ in 0..num_dims {
             min_values.push(reader.read_f64()?);
@@ -1250,12 +1329,14 @@ impl BKDReader {
         &self,
         reader: &mut StructReader<R>,
         offset: u64,
+        depth: u32,
         visitor: &mut dyn IntersectVisitor,
         scratch: &mut IntersectScratch,
     ) -> Result<()> {
         if offset < self.header.index_start_offset {
             return self.intersect_leaf(reader, offset, visitor, scratch);
         }
+        Self::enter_internal_node(depth, scratch)?;
         let num_dims = self.header.num_dims as usize;
         reader.seek(SeekFrom::Start(offset))?;
         let _split_dim = reader.read_u32()?;
@@ -1264,20 +1345,69 @@ impl BKDReader {
         let right_aabb = Self::read_child_aabb(reader, num_dims)?;
         let left_offset = reader.read_u64()?;
         let right_offset = reader.read_u64()?;
+        self.check_child_offset(offset, left_offset)?;
+        self.check_child_offset(offset, right_offset)?;
 
+        let child_depth = depth + 1;
         match visitor.compare(&left_aabb) {
             CellRelation::Outside => {}
-            CellRelation::Inside => self.collect_subtree(reader, left_offset, visitor, scratch)?,
+            CellRelation::Inside => {
+                self.collect_subtree(reader, left_offset, child_depth, visitor, scratch)?
+            }
             CellRelation::Crosses => {
-                self.intersect_subtree(reader, left_offset, visitor, scratch)?
+                self.intersect_subtree(reader, left_offset, child_depth, visitor, scratch)?
             }
         }
         match visitor.compare(&right_aabb) {
             CellRelation::Outside => {}
-            CellRelation::Inside => self.collect_subtree(reader, right_offset, visitor, scratch)?,
-            CellRelation::Crosses => {
-                self.intersect_subtree(reader, right_offset, visitor, scratch)?
+            CellRelation::Inside => {
+                self.collect_subtree(reader, right_offset, child_depth, visitor, scratch)?
             }
+            CellRelation::Crosses => {
+                self.intersect_subtree(reader, right_offset, child_depth, visitor, scratch)?
+            }
+        }
+        Ok(())
+    }
+
+    /// Enter an internal node `depth` levels down from the root (the root
+    /// is 1), refusing a walk deeper than [`MAX_DEPTH`] or one that visits
+    /// more internal nodes than the file can hold (Issue #1937).
+    ///
+    /// A correct tree has at most 32 levels of internal nodes and each of them is
+    /// visited at most once per walk, so neither limit refuses one. A
+    /// corrupt one could otherwise recurse until the stack overflows, or
+    /// reach a node shared by many parents along 2^depth paths.
+    fn enter_internal_node(depth: u32, scratch: &mut IntersectScratch) -> Result<()> {
+        if depth > MAX_DEPTH {
+            return Err(crate::error::LaurusError::index(format!(
+                "BKD tree: the walk goes deeper than {MAX_DEPTH} levels — segment is corrupted"
+            )));
+        }
+        scratch.nodes_left = scratch.nodes_left.checked_sub(1).ok_or_else(|| {
+            crate::error::LaurusError::index(
+                "BKD tree: the walk visits more internal nodes than the file holds — segment is \
+                 corrupted"
+                    .to_string(),
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Refuse a child of the internal node at `parent` that is an internal
+    /// node but does not lie after its parent (Issue #1937).
+    ///
+    /// The writer reserves a node's slot before building its children and
+    /// lays the nodes out in that order, so in a correct tree an internal
+    /// child always lies after its parent; a child at or before it would
+    /// make the walk go round in a cycle. A leaf (below
+    /// `index_start_offset`) may lie anywhere.
+    fn check_child_offset(&self, parent: u64, child: u64) -> Result<()> {
+        if child >= self.header.index_start_offset && child <= parent {
+            return Err(crate::error::LaurusError::index(format!(
+                "BKD tree: internal node at {child} does not lie after its parent at {parent} — \
+                 segment is corrupted"
+            )));
         }
         Ok(())
     }
@@ -1323,7 +1453,7 @@ impl BKDReader {
             CellRelation::Crosses => {
                 // Separate fields, so that the points stay borrowed while
                 // the doc ids are unpacked through `values`.
-                let IntersectScratch { points, values } = scratch;
+                let IntersectScratch { points, values, .. } = scratch;
                 let points_buf = grown(points, points_len(leaf_header.count, num_dims)?);
                 Self::decode_points_into(reader, &leaf_header, num_dims, points_buf, values)?;
                 Self::decode_doc_ids_and_dispatch(
@@ -1347,12 +1477,14 @@ impl BKDReader {
         &self,
         reader: &mut StructReader<R>,
         offset: u64,
+        depth: u32,
         visitor: &mut dyn IntersectVisitor,
         scratch: &mut IntersectScratch,
     ) -> Result<()> {
         if offset < self.header.index_start_offset {
             return self.collect_leaf(reader, offset, visitor, scratch);
         }
+        Self::enter_internal_node(depth, scratch)?;
         let num_dims = self.header.num_dims as usize;
         reader.seek(SeekFrom::Start(offset))?;
         let _split_dim = reader.read_u32()?;
@@ -1362,8 +1494,10 @@ impl BKDReader {
         reader.seek(SeekFrom::Current(aabb_bytes as i64))?;
         let left_offset = reader.read_u64()?;
         let right_offset = reader.read_u64()?;
-        self.collect_subtree(reader, left_offset, visitor, scratch)?;
-        self.collect_subtree(reader, right_offset, visitor, scratch)?;
+        self.check_child_offset(offset, left_offset)?;
+        self.check_child_offset(offset, right_offset)?;
+        self.collect_subtree(reader, left_offset, depth + 1, visitor, scratch)?;
+        self.collect_subtree(reader, right_offset, depth + 1, visitor, scratch)?;
         Ok(())
     }
 
@@ -1613,13 +1747,18 @@ struct IntersectScratch {
     /// dimension's point deltas or the doc id deltas (Issue #1932). Grown
     /// like `points`.
     values: Vec<u64>,
+    /// How many more internal nodes the walk may visit: at first, the most
+    /// the file can hold (Issue #1937).
+    nodes_left: u64,
 }
 
 impl IntersectScratch {
-    fn new() -> Self {
+    /// Scratch for a walk that may visit up to `nodes_left` internal nodes.
+    fn new(nodes_left: u64) -> Self {
         IntersectScratch {
             points: Vec::new(),
             values: Vec::new(),
+            nodes_left,
         }
     }
 }
@@ -1634,6 +1773,18 @@ fn points_len(count: usize, num_dims: usize) -> Result<usize> {
              corrupted"
         ))
     })
+}
+
+/// The on-disk byte size of one internal index node.
+///
+/// Each dimension contributes 32 bytes (left_min, left_max, right_min,
+/// right_max — four f64 values per dimension) on top of the fixed 28-byte
+/// split / offset header, matching the layout documented on
+/// [`BKD_VERSION`]. Shared by the writer, which lays the nodes out, and the
+/// reader, which bounds a walk by the nodes a file can hold (Issue #1937).
+#[inline]
+fn index_node_size(num_dims: u32) -> u64 {
+    28 + 32 * num_dims as u64
 }
 
 /// The first `len` elements of `buf`, growing it with `Vec::resize` if it
@@ -1666,12 +1817,17 @@ impl BKDTree for BKDReader {
         let input = self.storage.open_input(&self.path)?;
         let mut reader = StructReader::new(input)?;
         let root_offset = self.header.root_node_offset;
-        let mut scratch = IntersectScratch::new();
+        // The most internal nodes the file can hold (Issue #1937): they lie
+        // between `index_start_offset` and the end, and a node (60 bytes or
+        // more) is larger than the footer, so the floor counts them exactly.
+        let node_capacity = reader.size().saturating_sub(self.header.index_start_offset)
+            / index_node_size(self.header.num_dims);
+        let mut scratch = IntersectScratch::new(node_capacity);
         if root_offset < self.header.index_start_offset {
             // Single-leaf tree: the root "address" is just past the header.
             self.intersect_leaf(&mut reader, root_offset, visitor, &mut scratch)
         } else {
-            self.intersect_subtree(&mut reader, root_offset, visitor, &mut scratch)
+            self.intersect_subtree(&mut reader, root_offset, 1, visitor, &mut scratch)
         }
     }
 }
@@ -2839,6 +2995,309 @@ mod tests {
         assert!(msg.contains("corrupted"), "{msg}");
     }
 
+    // ---- Issue #1937: limits and the tree walk ----
+
+    /// Issue #1937: a header whose `block_size` or `num_dims` lies outside
+    /// what the writer accepts is refused when the tree is opened, before
+    /// any walk could size a buffer or loop by it.
+    #[test]
+    fn open_refuses_a_block_size_or_dimension_count_out_of_range() {
+        let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        // The last one also declares a zero-width leaf of `u32::MAX` points,
+        // which a walk would otherwise report `u32::MAX` times.
+        for block_size in [0u32, 513, u32::MAX] {
+            let name = format!("block_size_{block_size}.bkd");
+            let count = block_size.max(1);
+            write_hand_crafted_single_leaf_file(
+                &storage,
+                &name,
+                1,
+                u64::from(count),
+                block_size,
+                &[0.0],
+                &[0.0],
+                count,
+                0,
+                0,
+                &[],
+                &[],
+            );
+            let err = BKDReader::open(storage.clone(), &name).unwrap_err();
+            let msg = format!("{err:?}");
+            assert!(msg.contains("block_size"), "{name}: {msg}");
+        }
+        for num_dims in [0u32, 17] {
+            let name = format!("num_dims_{num_dims}.bkd");
+            let bounds = vec![0.0; num_dims as usize];
+            write_hand_crafted_single_leaf_file(
+                &storage,
+                &name,
+                num_dims,
+                1,
+                512,
+                &bounds,
+                &bounds,
+                1,
+                0,
+                0,
+                &[],
+                &[],
+            );
+            let err = BKDReader::open(storage.clone(), &name).unwrap_err();
+            let msg = format!("{err:?}");
+            assert!(msg.contains("num_dims"), "{name}: {msg}");
+        }
+
+        // The largest of each opens and reads.
+        write_hand_crafted_single_leaf_file(
+            &storage,
+            "largest_leaf.bkd",
+            1,
+            512,
+            512,
+            &[0.0],
+            &[0.0],
+            512,
+            9,
+            0,
+            &[],
+            &[],
+        );
+        let reader = BKDReader::open(storage.clone(), "largest_leaf.bkd").unwrap();
+        let mut inside = InsideIdsVisitor::default();
+        reader.intersect(&mut inside).unwrap();
+        assert_eq!(inside.doc_ids, vec![9; 512]);
+        let bounds = [0.0; 16];
+        write_hand_crafted_single_leaf_file(
+            &storage,
+            "most_dims.bkd",
+            16,
+            1,
+            512,
+            &bounds,
+            &bounds,
+            1,
+            9,
+            0,
+            &[],
+            &[],
+        );
+        BKDReader::open(storage.clone(), "most_dims.bkd").unwrap();
+    }
+
+    /// Issue #1937: the writer refuses a `block_size` or `num_dims` that a
+    /// reader would not open, through both of its entry points and for an
+    /// empty tree too, before anything is written.
+    #[test]
+    fn the_writer_refuses_a_block_size_or_dimension_count_out_of_range() {
+        let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let refused = |block_size: usize, num_dims: u32, what: &str| {
+            for points_per_tree in [0u64, 3] {
+                for sorted in [false, true] {
+                    let doc_ids: Vec<u64> = (0..points_per_tree).collect();
+                    let points = vec![1.0; doc_ids.len() * num_dims as usize];
+                    let mut writer =
+                        BKDWriter::new(storage.create_output("refused.bkd").unwrap(), num_dims)
+                            .with_block_size(block_size);
+                    let result = if sorted {
+                        writer.write_sorted_by_doc_id(&points, &doc_ids, |_| true)
+                    } else {
+                        writer.write(&points, &doc_ids)
+                    };
+                    let msg = format!("{:?}", result.unwrap_err());
+                    assert!(
+                        msg.contains(what),
+                        "block_size {block_size}, num_dims {num_dims}, {points_per_tree} \
+                         points, sorted {sorted}: {msg}"
+                    );
+                }
+            }
+        };
+        refused(0, 1, "block_size");
+        refused(513, 1, "block_size");
+        refused(512, 0, "num_dims");
+        refused(512, 17, "num_dims");
+
+        // The largest of each writes, and the reader opens it.
+        let mut writer =
+            BKDWriter::new(storage.create_output("largest.bkd").unwrap(), 16).with_block_size(512);
+        writer.write(&[1.0; 32], &[0, 1]).unwrap();
+        writer.finish().unwrap();
+        BKDReader::open(storage.clone(), "largest.bkd").unwrap();
+    }
+
+    /// Issue #1937: write a one-dimensional tree of one leaf (one point at
+    /// 0.0, of doc id 7, which packs to no bytes) followed by `nodes`
+    /// internal nodes, the first of them the root. Each node's children are
+    /// `None`, the leaf, or `Some(j)`, internal node `j`.
+    fn write_hand_crafted_tree(
+        storage: &Arc<MemoryStorage>,
+        path: &str,
+        nodes: &[[Option<usize>; 2]],
+    ) {
+        use crate::storage::structured::StructWriter;
+        let mut writer = StructWriter::new(storage.create_output(path).unwrap());
+        let leaf_offset = BKDWriter::<Box<dyn StorageOutput>>::header_size(1);
+        // count, leaf_min, leaf_max, doc_id_base and doc_id_bits.
+        let index_start = leaf_offset + 4 + 8 + 8 + 8 + 1;
+        let offset_of = |child: Option<usize>| {
+            child.map_or(leaf_offset, |j| index_start + j as u64 * index_node_size(1))
+        };
+
+        writer.write_u32(BKD_MAGIC).unwrap();
+        writer.write_u32(BKD_VERSION).unwrap();
+        writer.write_u32(1).unwrap(); // num_dims
+        writer.write_u32(8).unwrap(); // bytes_per_dim
+        writer.write_u64(1).unwrap(); // total_point_count
+        writer.write_u64(1).unwrap(); // num_blocks
+        writer.write_u32(512).unwrap(); // block_size
+        writer.write_f64(0.0).unwrap(); // global min
+        writer.write_f64(0.0).unwrap(); // global max
+        writer.write_u64(index_start).unwrap();
+        writer.write_u64(offset_of(Some(0))).unwrap(); // root
+
+        writer.write_u32(1).unwrap(); // count
+        writer.write_f64(0.0).unwrap(); // leaf_min
+        writer.write_f64(0.0).unwrap(); // leaf_max
+        writer.write_u64(7).unwrap(); // doc_id_base
+        writer.write_u8(0).unwrap(); // doc_id_bits
+
+        for &[left, right] in nodes {
+            writer.write_u32(0).unwrap(); // split_dim
+            writer.write_f64(0.0).unwrap(); // split_value
+            for _ in 0..4 {
+                writer.write_f64(0.0).unwrap(); // the children's AABBs
+            }
+            writer.write_u64(offset_of(left)).unwrap();
+            writer.write_u64(offset_of(right)).unwrap();
+        }
+        writer.close().unwrap();
+    }
+
+    /// The hits of a walk of the tree at `path` with every cell `Crosses`
+    /// (`intersect_subtree`) and with every cell `Inside` (the root, then
+    /// `collect_subtree`), or the error each returns.
+    fn walk_hand_crafted_tree(
+        storage: &Arc<MemoryStorage>,
+        path: &str,
+    ) -> [std::result::Result<usize, String>; 2] {
+        let reader = BKDReader::open(storage.clone(), path).unwrap();
+        let mut crosses = CollectAllVisitor::default();
+        let mut inside = InsideIdsVisitor::default();
+        [
+            reader
+                .intersect(&mut crosses)
+                .map(|()| crosses.entries.len())
+                .map_err(|err| format!("{err:?}")),
+            reader
+                .intersect(&mut inside)
+                .map(|()| inside.doc_ids.len())
+                .map_err(|err| format!("{err:?}")),
+        ]
+    }
+
+    /// A chain of `len` internal nodes, each one's left child the next and
+    /// its right child the leaf; the last one's both children the leaf.
+    fn chain_of_nodes(len: usize) -> Vec<[Option<usize>; 2]> {
+        (0..len)
+            .map(|i| [(i + 1 < len).then_some(i + 1), None])
+            .collect()
+    }
+
+    /// Issue #1937: well-formed trees, as deep as a walk may go, return
+    /// every hit through both walks.
+    #[test]
+    fn a_tree_walk_returns_every_hit_of_a_well_formed_tree() {
+        let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        write_hand_crafted_tree(&storage, "two_nodes.bkd", &[[Some(1), None], [None, None]]);
+        assert_eq!(
+            walk_hand_crafted_tree(&storage, "two_nodes.bkd"),
+            [Ok(3), Ok(3)]
+        );
+        write_hand_crafted_tree(&storage, "chain_64.bkd", &chain_of_nodes(64));
+        assert_eq!(
+            walk_hand_crafted_tree(&storage, "chain_64.bkd"),
+            [Ok(65), Ok(65)]
+        );
+    }
+
+    /// Issue #1937: an internal node whose child is itself, or a node before
+    /// it, is refused rather than recursed into until the stack overflows.
+    #[test]
+    fn a_tree_walk_refuses_an_internal_child_that_does_not_lie_after_its_parent() {
+        let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        // A node whose child is itself, and one whose child is the node
+        // before it: both would make the walk go round a cycle.
+        let cycles: [&[[Option<usize>; 2]]; 2] = [
+            &[[Some(1), None], [Some(1), None]],
+            &[[Some(1), None], [Some(0), None]],
+        ];
+        for (i, nodes) in cycles.into_iter().enumerate() {
+            let name = format!("cycle_{i}.bkd");
+            write_hand_crafted_tree(&storage, &name, nodes);
+            for result in walk_hand_crafted_tree(&storage, &name) {
+                let msg = result.unwrap_err();
+                assert!(
+                    msg.contains("does not lie after its parent"),
+                    "{name}: {msg}"
+                );
+            }
+        }
+    }
+
+    /// Issue #1937: the deepest and most node-heavy tree the writer builds,
+    /// with `block_size` 1 and a point count that splits unevenly, passes
+    /// every check of the walk and returns every point through both walks.
+    #[test]
+    fn the_deepest_tree_the_writer_builds_passes_the_walk_checks() {
+        let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let n = 1001u64;
+        let points: Vec<f64> = (0..n).map(|i| i as f64).collect();
+        let doc_ids: Vec<u64> = (0..n).collect();
+        let mut writer =
+            BKDWriter::new(storage.create_output("deepest.bkd").unwrap(), 1).with_block_size(1);
+        writer.write(&points, &doc_ids).unwrap();
+        writer.finish().unwrap();
+
+        let reader = BKDReader::open(storage.clone(), "deepest.bkd").unwrap();
+        let mut crosses = CollectAllVisitor::default();
+        reader.intersect(&mut crosses).unwrap();
+        let mut got: Vec<u64> = crosses.entries.iter().map(|(doc_id, _)| *doc_id).collect();
+        got.sort_unstable();
+        assert_eq!(got, doc_ids);
+        let mut inside = InsideIdsVisitor::default();
+        reader.intersect(&mut inside).unwrap();
+        inside.doc_ids.sort_unstable();
+        assert_eq!(inside.doc_ids, doc_ids);
+    }
+
+    /// Issue #1937: a walk deeper than 64 levels is refused.
+    #[test]
+    fn a_tree_walk_refuses_more_than_64_levels() {
+        let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        write_hand_crafted_tree(&storage, "chain_65.bkd", &chain_of_nodes(65));
+        for result in walk_hand_crafted_tree(&storage, "chain_65.bkd") {
+            let msg = result.unwrap_err();
+            assert!(msg.contains("deeper than 64 levels"), "{msg}");
+        }
+    }
+
+    /// Issue #1937: a walk that visits more internal nodes than the file
+    /// holds is refused: two nodes, the first with the second as both of
+    /// its children, so that the second would be visited twice.
+    #[test]
+    fn a_tree_walk_refuses_more_internal_nodes_than_the_file_holds() {
+        let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        write_hand_crafted_tree(&storage, "shared.bkd", &[[Some(1), Some(1)], [None, None]]);
+        for result in walk_hand_crafted_tree(&storage, "shared.bkd") {
+            let msg = result.unwrap_err();
+            assert!(
+                msg.contains("more internal nodes than the file holds"),
+                "{msg}"
+            );
+        }
+    }
+
     // ---- Issue #549: leaf format round trips ----
 
     /// Visitor that forces every leaf through the `Crosses` path (mirroring
@@ -3277,18 +3736,19 @@ mod tests {
     #[test]
     fn rejects_leaf_whose_packed_length_overruns_the_file() {
         let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
-        // leaf_min=0.0, leaf_max=1.0 gives a wide bit width; count=1_000_000
-        // claims a multi-megabyte packed section, but the file only
-        // actually contains a handful of bytes after the header.
+        // leaf_min=0.0, leaf_max=1.0 gives a wide bit width (62 bits); a
+        // count of 512, the largest leaf a header may declare (Issue #1937),
+        // claims a packed section of about 4 KB, but the file only actually
+        // contains a handful of bytes after the header.
         write_hand_crafted_single_leaf_file(
             &storage,
             "overrun.bkd",
             1,
-            1_000_000,
-            1_000_000,
+            512,
+            512,
             &[0.0],
             &[1.0],
-            1_000_000,
+            512,
             0,
             0,
             &[0u8; 4],
@@ -3332,6 +3792,13 @@ mod tests {
         let err = reader.intersect(&mut visitor).unwrap_err();
         let msg = format!("{err:?}");
         assert!(msg.contains("block_size"), "unexpected error: {msg}");
+        // On the `Inside` path too, where a leaf of zero-width sections is
+        // reported without any buffer (Issue #1937).
+        let mut inside = InsideIdsVisitor::default();
+        let err = reader.intersect(&mut inside).unwrap_err();
+        let msg = format!("{err:?}");
+        assert!(msg.contains("block_size"), "unexpected error: {msg}");
+        assert!(inside.doc_ids.is_empty());
     }
 
     /// Issue #1142: the first packed doc_id delta must always be 0 by
