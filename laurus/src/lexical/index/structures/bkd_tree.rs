@@ -13,7 +13,7 @@ use super::visitor::{CellRelation, IntersectVisitor, RangeQueryVisitor};
 use crate::error::Result;
 use crate::storage::structured::{StructReader, StructWriter};
 use crate::storage::{Storage, StorageInput, StorageOutput};
-use crate::util::alloc_bounds::{checked_capacity, checked_len};
+use crate::util::alloc_bounds::{checked_capacity, checked_len_u64};
 use std::io::SeekFrom;
 use std::sync::Arc;
 
@@ -354,10 +354,53 @@ fn bits_needed(v: u64) -> u8 {
     (64 - v.leading_zeros()) as u8
 }
 
-/// Byte length of a packed run of `count` values at `bits` bits each.
+/// The byte lengths of a leaf's packed sections, in file order.
+#[derive(Debug, PartialEq, Eq)]
+struct PackedSectionLens {
+    /// One per dimension.
+    points: Vec<u64>,
+    /// The doc id deltas.
+    doc_ids: u64,
+    /// All of them together.
+    total: u64,
+}
+
+/// The byte lengths of a leaf of `count` points whose dimensions take
+/// `point_bits` bits each and whose doc id deltas take `doc_id_bits`, or
+/// `None` when a length or their total does not fit in a `u64` (Issue
+/// #1933).
+fn packed_section_lens(
+    count: u64,
+    point_bits: &[u8],
+    doc_id_bits: u8,
+) -> Option<PackedSectionLens> {
+    let points = point_bits
+        .iter()
+        .map(|&bits| packed_byte_len(count, bits))
+        .collect::<Option<Vec<u64>>>()?;
+    let doc_ids = packed_byte_len(count, doc_id_bits)?;
+    let total = points
+        .iter()
+        .try_fold(doc_ids, |total, &len| total.checked_add(len))?;
+    Some(PackedSectionLens {
+        points,
+        doc_ids,
+        total,
+    })
+}
+
+/// Byte length of a packed run of `count` values at `bits` bits each, or
+/// `None` when `count * bits` does not fit in a `u64`.
+///
+/// Computed in `u64` rather than `usize`, so that a corrupt leaf's count
+/// cannot wrap the product into a small, plausible length on a 32-bit
+/// target (Issue #1933); the caller narrows the result to `usize` only after
+/// comparing it with the bytes the file holds.
 #[inline]
-fn packed_byte_len(count: usize, bits: u8) -> usize {
-    (count * bits as usize).div_ceil(8)
+fn packed_byte_len(count: u64, bits: u8) -> Option<u64> {
+    count
+        .checked_mul(u64::from(bits))
+        .map(|total_bits| total_bits.div_ceil(8))
 }
 
 /// Validates that `len` (a point/doc_id count) fits in `u32`, the width
@@ -1281,7 +1324,7 @@ impl BKDReader {
                 // Separate fields, so that the points stay borrowed while
                 // the doc ids are unpacked through `values`.
                 let IntersectScratch { points, values } = scratch;
-                let points_buf = grown(points, leaf_header.count * num_dims);
+                let points_buf = grown(points, points_len(leaf_header.count, num_dims)?);
                 Self::decode_points_into(reader, &leaf_header, num_dims, points_buf, values)?;
                 Self::decode_doc_ids_and_dispatch(
                     reader,
@@ -1392,18 +1435,26 @@ impl BKDReader {
 
         let mut point_base = Vec::with_capacity(num_dims);
         let mut point_bits = Vec::with_capacity(num_dims);
-        let mut point_section_lens = Vec::with_capacity(num_dims);
         for d in 0..num_dims {
             let (base, bits) = dim_point_bits(leaf_aabb.min()[d], leaf_aabb.max()[d]);
             point_base.push(base);
             point_bits.push(bits);
-            point_section_lens.push(packed_byte_len(count, bits));
         }
-        let doc_id_section_len = packed_byte_len(count, doc_id_bits);
 
-        let total_packed_len: usize = point_section_lens.iter().sum::<usize>() + doc_id_section_len;
+        // In `u64`, and compared with the bytes left before it is narrowed to
+        // `usize`, so that a 32-bit target cannot wrap a corrupt count into a
+        // length that fits (Issue #1933).
+        let Some(lens) = packed_section_lens(count as u64, &point_bits, doc_id_bits) else {
+            return Err(crate::error::LaurusError::index(format!(
+                "BKD leaf: the packed sections of {count} points overflow a u64 — segment is \
+                 corrupted"
+            )));
+        };
         let available = reader.size().saturating_sub(reader.position());
-        checked_len(total_packed_len, available, "BKD leaf packed data")?;
+        checked_len_u64(lens.total, available, "BKD leaf packed data")?;
+        // Every section is at most the total, which now fits in `usize`.
+        let point_section_lens: Vec<usize> = lens.points.iter().map(|&len| len as usize).collect();
+        let doc_id_section_len = lens.doc_ids as usize;
 
         Ok(LeafHeader {
             count,
@@ -1571,6 +1622,18 @@ impl IntersectScratch {
             values: Vec::new(),
         }
     }
+}
+
+/// The number of `f64`s a `Crosses` leaf's decoded points take, `count *
+/// num_dims`, refused as a corrupted segment when it does not fit in
+/// `usize`, as it may not on a 32-bit target (Issue #1933).
+fn points_len(count: usize, num_dims: usize) -> Result<usize> {
+    count.checked_mul(num_dims).ok_or_else(|| {
+        crate::error::LaurusError::index(format!(
+            "BKD leaf: {count} points of {num_dims} dimensions do not fit in memory — segment is \
+             corrupted"
+        ))
+    })
 }
 
 /// The first `len` elements of `buf`, growing it with `Vec::resize` if it
@@ -2729,6 +2792,51 @@ mod tests {
         assert_eq!(bits_needed(255), 8);
         assert_eq!(bits_needed(256), 9);
         assert_eq!(bits_needed(u64::MAX), 64);
+    }
+
+    // ---- Issue #1933: lengths that overflow ----
+
+    /// Issue #1933: a leaf's packed lengths are computed in `u64` and
+    /// checked, so a product, or a total of sections, that does not fit is
+    /// refused rather than wrapped into a small length; the largest leaf a
+    /// header can declare still gets its exact lengths.
+    #[test]
+    fn packed_section_lens_refuse_an_overflow_and_keep_the_largest_leaf() {
+        // The largest count a leaf can declare (a `u32`), at the widest
+        // width, in three dimensions.
+        let largest = u64::from(u32::MAX);
+        let section = (largest * 64).div_ceil(8);
+        assert_eq!(
+            packed_section_lens(largest, &[64, 64, 64], 64),
+            Some(PackedSectionLens {
+                points: vec![section; 3],
+                doc_ids: section,
+                total: section * 4,
+            })
+        );
+
+        // A count whose product with the width overflows.
+        assert_eq!(packed_byte_len(u64::MAX / 32, 64), None);
+        assert_eq!(packed_section_lens(u64::MAX / 32, &[1], 64), None);
+        assert_eq!(packed_section_lens(u64::MAX / 32, &[64], 0), None);
+
+        // Sections that each fit, about 2^61 bytes, but whose total of nine
+        // does not.
+        let count = u64::MAX / 64;
+        assert!(packed_byte_len(count, 64).is_some());
+        assert!(packed_section_lens(count, &[64; 6], 64).is_some());
+        assert_eq!(packed_section_lens(count, &[64; 8], 64), None);
+    }
+
+    /// Issue #1933: the length of a `Crosses` leaf's points buffer is
+    /// refused as corruption when `count * num_dims` overflows `usize`.
+    #[test]
+    fn points_len_refuses_an_overflow() {
+        assert_eq!(points_len(512, 3).unwrap(), 1536);
+        assert_eq!(points_len(0, 3).unwrap(), 0);
+        let err = points_len(usize::MAX / 2, 3).unwrap_err();
+        let msg = format!("{err:?}");
+        assert!(msg.contains("corrupted"), "{msg}");
     }
 
     // ---- Issue #549: leaf format round trips ----
