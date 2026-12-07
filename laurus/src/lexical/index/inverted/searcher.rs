@@ -3510,6 +3510,302 @@ mod tests {
         }
     }
 
+    /// Issue #1936: one clause of a Should-only `BooleanQuery` on `body`.
+    #[derive(Clone, Copy, Debug)]
+    enum PhraseOrClause {
+        /// A `TermQuery`.
+        Term(&'static str),
+        /// A `SynonymQuery` of its terms.
+        Synonym(&'static [&'static str]),
+        /// A `PhraseQuery` of one term per position, with a slop.
+        Phrase(&'static [&'static str], u32),
+        /// A `PhraseQuery` whose positions each hold alternative terms.
+        Alternatives(&'static [&'static [&'static str]]),
+    }
+
+    /// Issue #1936: Should-only disjunctions with phrase clauses: exact and
+    /// sloppy phrases, alternatives at a position, a phrase of one term and
+    /// one whose term the index lacks, beside terms and synonyms.
+    fn phrase_ors() -> Vec<Vec<PhraseOrClause>> {
+        use PhraseOrClause::*;
+        vec![
+            vec![Phrase(&["red", "green"], 0), Term("blue")],
+            vec![Phrase(&["red", "green"], 0), Phrase(&["green", "blue"], 0)],
+            vec![Phrase(&["red", "blue"], 2), Term("green")],
+            vec![Alternatives(&[&["red", "blue"], &["green"]]), Term("blue")],
+            vec![
+                Phrase(&["red", "green"], 0),
+                Synonym(&["blue", "green"]),
+                Term("red"),
+            ],
+            vec![Phrase(&["red", "absent"], 0), Term("blue")],
+            vec![Phrase(&["green"], 0), Term("red")],
+            vec![
+                Phrase(&["green", "red", "blue"], 1),
+                Phrase(&["blue", "blue"], 0),
+            ],
+        ]
+    }
+
+    /// Issue #1936: a Should-only `BooleanQuery` on `body` of `clauses`,
+    /// boosted by `boost`.
+    fn should_phrase_clauses(clauses: &[PhraseOrClause], boost: f32) -> Box<dyn Query> {
+        use crate::lexical::query::phrase::PhraseQuery;
+        use crate::lexical::query::synonym::SynonymQuery;
+
+        let words = |terms: &[&str]| terms.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+        let mut builder = BooleanQueryBuilder::new();
+        for clause in clauses {
+            let query: Box<dyn Query> = match *clause {
+                PhraseOrClause::Term(term) => Box::new(TermQuery::new("body", term)),
+                PhraseOrClause::Synonym(terms) => {
+                    Box::new(SynonymQuery::new("body", terms.to_vec()))
+                }
+                PhraseOrClause::Phrase(terms, slop) => {
+                    Box::new(PhraseQuery::new("body", words(terms)).with_slop(slop))
+                }
+                PhraseOrClause::Alternatives(positions) => Box::new(PhraseQuery::from_positions(
+                    "body",
+                    positions.iter().map(|terms| words(terms)).collect(),
+                )),
+            };
+            builder = builder.should(query);
+        }
+        let mut query = builder.build();
+        query.set_boost(boost);
+        Box::new(query)
+    }
+
+    /// Issue #1936: 2,000 documents on `body`, in `segments` segments, whose
+    /// words are drawn from weights that change every 100 documents, so that
+    /// the terms' and the phrases' frequencies, from none to many, change
+    /// from block to block; in some stretches, documents end with "red
+    /// green" repeated.
+    fn build_phrase_block_store(seed: u64, segments: u64) -> crate::lexical::store::LexicalStore {
+        use crate::Document;
+        use crate::lexical::store::LexicalStore;
+        use crate::lexical::store::config::LexicalIndexConfig;
+
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as u32
+        };
+
+        const WORDS: [&str; 4] = ["red", "green", "blue", "filler"];
+        const DOCS: u64 = 2000;
+        const STRETCH: u64 = 100;
+        let per_segment = DOCS.div_ceil(segments);
+        let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let store = LexicalStore::new(storage, LexicalIndexConfig::default()).unwrap();
+        let mut weights = [0u32; 4];
+        let mut repeat = 0u32;
+        for id in 0..DOCS {
+            if id % STRETCH == 0 {
+                for weight in weights.iter_mut().take(3) {
+                    *weight = [0, 1, 5, 20, 60][(next() % 5) as usize];
+                }
+                weights[3] = 40;
+                repeat = [0, 0, 3, 10][(next() % 4) as usize];
+            }
+            let total: u32 = weights.iter().sum();
+            let mut words: Vec<&str> = (0..3 + next() % 30)
+                .map(|_| {
+                    let mut pick = next() % total;
+                    let mut word = 0;
+                    while pick >= weights[word] {
+                        pick -= weights[word];
+                        word += 1;
+                    }
+                    WORDS[word]
+                })
+                .collect();
+            if repeat > 0 && next() % 4 == 0 {
+                for _ in 0..1 + next() % repeat {
+                    words.extend(["red", "green"]);
+                }
+            }
+            let doc = Document::builder()
+                .add_text("body", words.join(" "))
+                .build();
+            store.upsert_document(id, doc).unwrap();
+            if (id + 1) % per_segment == 0 && id + 1 < DOCS {
+                store.commit().unwrap();
+            }
+        }
+        store.commit().unwrap();
+        store
+    }
+
+    /// Issue #1936: a Should-only `BooleanQuery` with `PhraseQuery` clauses --
+    /// exact and sloppy phrases, alternatives at a position, a phrase of one
+    /// term -- runs on Block-Max WAND: a phrase's scorer bounds its scores,
+    /// as a `SynonymQuery`'s does, and its matcher reports the frequency the
+    /// scorer scores.
+    #[test]
+    fn bmw_takes_phrase_clauses() {
+        let store = build_phrase_block_store(0, 1);
+        let reader = store.reader_for_tests().unwrap();
+        for clauses in phrase_ors() {
+            let query = should_phrase_clauses(&clauses, 1.0);
+            // The searcher builds the executor from the rewritten query.
+            let query = query.rewrite(reader.as_ref()).unwrap().unwrap_or(query);
+            let boolean = is_bmw_eligible(query.as_ref())
+                .unwrap_or_else(|| panic!("{clauses:?}: not eligible for BMW"));
+            assert!(
+                BlockMaxOrExecutor::new(boolean, reader.as_ref()).is_ok(),
+                "{clauses:?}: the query must run on BMW"
+            );
+        }
+    }
+
+    /// Issue #1936: with phrase clauses, Block-Max WAND returns the top k
+    /// exhaustive scoring does, across corpora, boosts and k.
+    #[test]
+    fn bmw_top_k_is_exact_with_phrase_clauses() {
+        for seed in [0u64, 1, 2, 3] {
+            let store = build_phrase_block_store(seed, 1);
+            let searcher = InvertedIndexSearcher::from_arc(store.reader_for_tests().unwrap());
+            for clauses in phrase_ors() {
+                for boost in [1.0f32, 2.5] {
+                    let query = should_phrase_clauses(&clauses, boost);
+                    for k in [1usize, 3, 10] {
+                        let label = format!("seed {seed}, {clauses:?}, boost {boost}, k {k}");
+                        assert_bmw_top_k_is_exact(&searcher, query.as_ref(), k, &label);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Issue #1936: the same inside the per-segment fanout.
+    #[test]
+    fn fanout_top_k_is_exact_with_phrase_clauses() {
+        for seed in [0u64, 1] {
+            let store = build_phrase_block_store(seed, 4);
+            for clauses in phrase_ors() {
+                let query = should_phrase_clauses(&clauses, 1.0);
+                for k in [1usize, 3, 10] {
+                    let label = format!("seed {seed}, {clauses:?}, k {k}");
+                    assert_fanout_top_k_is_exact(&store, query.as_ref(), k, &label);
+                }
+            }
+        }
+    }
+
+    /// Issue #1936: once the top k holds documents that score above a
+    /// phrase clause's bound, Block-Max WAND skips, unchecked, the phrase's
+    /// candidates that no other clause holds. "red green" is in most
+    /// documents, so its IDFs and its bound are low; "gold", many times, is
+    /// in every 50th document only. A search for the top 3 checks fewer
+    /// candidates than one whose k no heap fills, and that one fewer than
+    /// the matcher-driven path, which checks a matching phrase twice (its
+    /// matcher's and its scorer's own).
+    #[test]
+    fn bmw_skips_phrase_candidates_that_cannot_reach_the_top_k() {
+        use crate::Document;
+        use crate::lexical::query::phrase::test_hooks::candidates_checked;
+        use crate::lexical::store::LexicalStore;
+        use crate::lexical::store::config::LexicalIndexConfig;
+
+        let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let store = LexicalStore::new(storage, LexicalIndexConfig::default()).unwrap();
+        for id in 0..1000u64 {
+            let text = if id % 50 == 0 {
+                "gold gold gold gold gold filler".to_string()
+            } else {
+                format!("red green {}", "filler ".repeat(1 + (id % 7) as usize))
+            };
+            let doc = Document::builder().add_text("body", text).build();
+            store.upsert_document(id, doc).unwrap();
+        }
+        store.commit().unwrap();
+        let searcher = InvertedIndexSearcher::from_arc(store.reader_for_tests().unwrap());
+        let query = || {
+            should_phrase_clauses(
+                &[
+                    PhraseOrClause::Phrase(&["red", "green"], 0),
+                    PhraseOrClause::Term("gold"),
+                ],
+                1.0,
+            )
+        };
+        let checked = |k: usize, bmw: bool| {
+            let before = candidates_checked();
+            if bmw {
+                searcher
+                    .search_with_collector(query(), TopDocsCollector::new(k))
+                    .unwrap();
+            } else {
+                searcher
+                    .search_with_collector(query(), NonBmwTopDocs(TopDocsCollector::new(k)))
+                    .unwrap();
+            }
+            candidates_checked() - before
+        };
+        let pruned = checked(3, true);
+        let unpruned = checked(1_000_000, true);
+        let regular = checked(3, false);
+        assert!(
+            pruned < unpruned,
+            "BMW checked {pruned} candidates for the top 3, {unpruned} unpruned"
+        );
+        assert!(
+            unpruned < regular,
+            "BMW checked {unpruned} candidates unpruned, the matcher-driven path {regular}"
+        );
+    }
+
+    /// Issue #1936: a phrase's BM25 bound, which Block-Max WAND prunes with,
+    /// holds and is nearly reached: a short document repeating the phrase,
+    /// among long ones, scores at most the phrase scorer's `max_score()`,
+    /// and above 95% of it, so that a bound even 5% too low fails here.
+    #[test]
+    fn a_phrase_scores_up_to_its_bmw_bound() {
+        use crate::Document;
+        use crate::lexical::query::phrase::PhraseQuery;
+        use crate::lexical::store::LexicalStore;
+        use crate::lexical::store::config::LexicalIndexConfig;
+
+        let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let store = LexicalStore::new(storage, LexicalIndexConfig::default()).unwrap();
+        for id in 0..200u64 {
+            let doc = Document::builder()
+                .add_text("body", "filler ".repeat(200))
+                .build();
+            store.upsert_document(id, doc).unwrap();
+        }
+        let doc = Document::builder()
+            .add_text("body", "red green ".repeat(30))
+            .build();
+        store.upsert_document(200, doc).unwrap();
+        store.commit().unwrap();
+        let reader = store.reader_for_tests().unwrap();
+        let phrase: Box<dyn Query> = Box::new(PhraseQuery::new(
+            "body",
+            vec!["red".to_string(), "green".to_string()],
+        ));
+        let phrase = phrase.rewrite(reader.as_ref()).unwrap().unwrap_or(phrase);
+        let bound = phrase.scorer(reader.as_ref()).unwrap().max_score();
+        let searcher = InvertedIndexSearcher::from_arc(reader);
+        let hits = searcher
+            .search_with_collector(phrase.clone_box(), TopDocsCollector::new(1))
+            .unwrap()
+            .results();
+        assert_eq!(hits.len(), 1);
+        let score = hits[0].score;
+        assert!(
+            score <= bound,
+            "the phrase scored {score}, above its bound {bound}"
+        );
+        assert!(
+            score > 0.95 * bound,
+            "the phrase scored {score}, not within 5% of its bound {bound}"
+        );
+    }
+
     /// #1283: the same inside the per-segment fanout.
     #[test]
     fn fanout_runs_clauses_without_block_max_metadata() {

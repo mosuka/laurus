@@ -94,6 +94,8 @@ AND（`Must` 句と `Filter` 句、および `minimum_should_match` の下の `S
 - Boolean クエリの中に入れ子にした OR・AND・除外は、句のどれかが二相なら、それ自身も二相です。
 - span・グラフのフレーズ・geo のクエリは、matcher を作るときに一致を全部求めるので、二相ではありません。
 
+`Should` 句だけを 2 つ以上持ち、`minimum_should_match` の無い Boolean クエリで、句がどれもターム・同義語・フレーズなら、`parallel` でない上位 k 件の検索は Boolean の scorer の代わりに Block-Max WAND で走ります（Issue #1936）。フレーズの句は、Lucene の WAND と同じく、位置を確かめながら一致から一致へ動かします。そして、句の点数の上限を足しても上位 k に届かないドキュメントを飛ばします。フレーズの上限は BM25 の上限 `boost × (位置ごとの IDF の和) × (k1 + 1)` で、どの block でも同じです。
+
 ### ConstantScoreQuery
 
 包むクエリと同じ文書にマッチし、関連度によらず、各マッチをブースト（デフォルト `1.0`）で採点します。Lucene の `ConstantScoreQuery`、Elasticsearch の `constant_score` と同じです（Issue #580）。DSL では、句の後の `^=` が句を包みます。`title:rust^=2` のように書きます（[定数スコア](../query_dsl.md#定数スコア)を参照）。

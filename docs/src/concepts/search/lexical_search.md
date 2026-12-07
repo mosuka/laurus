@@ -94,6 +94,8 @@ A conjunction (the `Must` and `Filter` clauses, and the `Should` clauses under `
 - A disjunction, a conjunction or an exclusion nested in a Boolean query is two-phase when one of its clauses is.
 - Span, graph-phrase and geo queries find all their matches when their matcher is made, so they are not two-phase.
 
+A top-k search, not `parallel`, of a Boolean query of two or more `Should` clauses alone, with no `minimum_should_match`, each a term, a synonym or a phrase, runs on Block-Max WAND instead of the Boolean's scorer (Issue #1936). It moves a phrase clause from match to match, checking positions as it goes, as Lucene's WAND does, and skips the documents whose clauses' score bounds cannot reach the top k. A phrase's bound is BM25's, `boost × (the sum of its positions' IDFs) × (k1 + 1)`, the same in every block.
+
 ### ConstantScoreQuery
 
 Matches what the query it wraps matches, and scores each match its boost, `1.0` by default, whatever the relevance, as Lucene's `ConstantScoreQuery` and Elasticsearch's `constant_score` do (Issue #580). In the DSL, `^=` after a clause wraps it: `title:rust^=2` (see [Constant Score](../query_dsl.md#constant-score)).
