@@ -209,9 +209,14 @@ fn cached_filter_doc_ids(
 /// falls back to the query's normal matcher — so behaviour is unchanged there.
 /// So does a cacheable Filter clause whose set another caller is computing
 /// (Issue #1884).
+///
+/// With `two_phase`, for a consumer that moves the matcher in two phases
+/// (Issue #579), a clause not served from the cache gives its two-phase
+/// matcher, not moved to a match, when it has one.
 fn clause_matcher(
     clause: &BooleanClause,
     reader: &dyn LexicalIndexReader,
+    two_phase: bool,
 ) -> Result<Box<dyn Matcher>> {
     if clause.occur == Occur::Filter
         && clause.query.cache_key().is_some()
@@ -220,11 +225,63 @@ fn clause_matcher(
         let doc_ids: Vec<u64> = bitmap.iter().collect();
         return Ok(Box::new(PreComputedMatcher::new(doc_ids)));
     }
-    clause.query.matcher(reader)
+    if two_phase {
+        two_phase_or_matcher(clause.query.as_ref(), reader)
+    } else {
+        clause.query.matcher(reader)
+    }
 }
 
-impl Query for BooleanQuery {
-    fn matcher(&self, reader: &dyn LexicalIndexReader) -> Result<Box<dyn Matcher>> {
+/// The conjunction of `matchers`: with `two_phase`, not moved to a match
+/// (Issue #579).
+fn conjunction(matchers: Vec<Box<dyn Matcher>>, two_phase: bool) -> Result<Box<dyn Matcher>> {
+    Ok(Box::new(if two_phase {
+        ConjunctionMatcher::approximate(matchers)?
+    } else {
+        ConjunctionMatcher::new(matchers)?
+    }))
+}
+
+/// The exclusion of `negatives` from `positive`: with `two_phase`, not moved
+/// to a match (Issue #579).
+fn exclusion(
+    positive: Box<dyn Matcher>,
+    negatives: Vec<Box<dyn Matcher>>,
+    two_phase: bool,
+) -> Result<Box<dyn Matcher>> {
+    Ok(Box::new(if two_phase {
+        ConjunctionNotMatcher::approximate(positive, negatives)?
+    } else {
+        ConjunctionNotMatcher::new(positive, negatives)?
+    }))
+}
+
+/// The query's two-phase matcher, not moved to a match, for a consumer that
+/// moves it in two phases (Issue #579), or else its matcher.
+fn two_phase_or_matcher(
+    query: &dyn Query,
+    reader: &dyn LexicalIndexReader,
+) -> Result<Box<dyn Matcher>> {
+    match query.two_phase_matcher(reader)? {
+        Some(matcher) => Ok(matcher),
+        None => query.matcher(reader),
+    }
+}
+
+impl BooleanQuery {
+    /// The query's matcher: with `two_phase`, for a consumer that moves it
+    /// in two phases (Issue #579), not moved to a match (see
+    /// [`Query::two_phase_matcher`]); otherwise on its first match.
+    ///
+    /// Either way, a conjunction's clauses, the excluded clauses and the
+    /// `Should` clauses under `minimum_should_match` are their two-phase
+    /// matchers, which the conjunction, the exclusion and the disjunction
+    /// move in two phases.
+    fn build_matcher(
+        &self,
+        reader: &dyn LexicalIndexReader,
+        two_phase: bool,
+    ) -> Result<Box<dyn Matcher>> {
         if self.clauses.is_empty() {
             return Ok(Box::new(EmptyMatcher::new()));
         }
@@ -247,18 +304,18 @@ impl Query for BooleanQuery {
             let mut positive_matcher = if !required_clauses.is_empty() {
                 if required_clauses.len() == 1 {
                     // Single required clause
-                    clause_matcher(required_clauses[0], reader)?
+                    clause_matcher(required_clauses[0], reader, two_phase)?
                 } else {
                     // Multiple required clauses - use ConjunctionMatcher
                     let mut matchers = Vec::new();
                     for clause in &required_clauses {
-                        let matcher = clause_matcher(clause, reader)?;
+                        let matcher = clause_matcher(clause, reader, true)?;
                         if matcher.is_exhausted() {
                             return Ok(Box::new(EmptyMatcher::new()));
                         }
                         matchers.push(matcher);
                     }
-                    Box::new(ConjunctionMatcher::new(matchers)?)
+                    conjunction(matchers, two_phase)?
                 }
             } else {
                 // No required clauses, but we have MUST_NOT clauses and no
@@ -278,7 +335,7 @@ impl Query for BooleanQuery {
             if self.minimum_should_match > 0 && !should_clauses.is_empty() {
                 let mut should_matchers = Vec::new();
                 for clause in &should_clauses {
-                    let matcher = clause.query.matcher(reader)?;
+                    let matcher = two_phase_or_matcher(clause.query.as_ref(), reader)?;
                     if !matcher.is_exhausted() {
                         should_matchers.push(matcher);
                     }
@@ -288,14 +345,12 @@ impl Query for BooleanQuery {
                     let should_matcher = if should_matchers.len() == 1 {
                         should_matchers.into_iter().next().unwrap()
                     } else {
-                        Box::new(DisjunctionMatcher::new(should_matchers))
+                        Box::new(DisjunctionMatcher::approximate(should_matchers))
                     };
 
                     // Combine MUST and SHOULD with ConjunctionMatcher
-                    positive_matcher = Box::new(ConjunctionMatcher::new(vec![
-                        positive_matcher,
-                        should_matcher,
-                    ])?);
+                    positive_matcher =
+                        conjunction(vec![positive_matcher, should_matcher], two_phase)?;
                 } else if !required_clauses.is_empty() {
                     // SHOULD clauses are exhausted but minimum_should_match requires them
                     // This means no documents can match
@@ -307,7 +362,7 @@ impl Query for BooleanQuery {
             if !must_not_clauses.is_empty() {
                 let mut negative_matchers = Vec::new();
                 for clause in &must_not_clauses {
-                    let matcher = clause.query.matcher(reader)?;
+                    let matcher = two_phase_or_matcher(clause.query.as_ref(), reader)?;
                     if !matcher.is_exhausted() {
                         negative_matchers.push(matcher);
                     }
@@ -320,10 +375,7 @@ impl Query for BooleanQuery {
                     // exclusions. #997 removed the dense `NotMatcher` path,
                     // which walked `0..max_doc()` and broke multi-segment
                     // MustNot-only results.
-                    Ok(Box::new(ConjunctionNotMatcher::new(
-                        positive_matcher,
-                        negative_matchers,
-                    )?))
+                    exclusion(positive_matcher, negative_matchers, two_phase)
                 } else {
                     // All negative matchers are exhausted, just return positive matcher
                     Ok(positive_matcher)
@@ -336,7 +388,11 @@ impl Query for BooleanQuery {
             // SHOULD clauses (possibly with MUST_NOT)
             let mut should_matchers = Vec::new();
             for clause in &should_clauses {
-                let matcher = clause.query.matcher(reader)?;
+                let matcher = if two_phase {
+                    two_phase_or_matcher(clause.query.as_ref(), reader)?
+                } else {
+                    clause.query.matcher(reader)?
+                };
                 if !matcher.is_exhausted() {
                     should_matchers.push(matcher);
                 }
@@ -348,6 +404,8 @@ impl Query for BooleanQuery {
 
             let positive_matcher = if should_matchers.len() == 1 {
                 should_matchers.into_iter().next().unwrap()
+            } else if two_phase {
+                Box::new(DisjunctionMatcher::approximate(should_matchers))
             } else {
                 Box::new(DisjunctionMatcher::new(should_matchers))
             };
@@ -356,7 +414,7 @@ impl Query for BooleanQuery {
             if !must_not_clauses.is_empty() {
                 let mut negative_matchers = Vec::new();
                 for clause in &must_not_clauses {
-                    let matcher = clause.query.matcher(reader)?;
+                    let matcher = two_phase_or_matcher(clause.query.as_ref(), reader)?;
                     if !matcher.is_exhausted() {
                         negative_matchers.push(matcher);
                     }
@@ -364,10 +422,7 @@ impl Query for BooleanQuery {
 
                 if !negative_matchers.is_empty() {
                     // Combine SHOULD (positive) with MUST_NOT (negative)
-                    Ok(Box::new(ConjunctionNotMatcher::new(
-                        positive_matcher,
-                        negative_matchers,
-                    )?))
+                    exclusion(positive_matcher, negative_matchers, two_phase)
                 } else {
                     Ok(positive_matcher)
                 }
@@ -377,6 +432,22 @@ impl Query for BooleanQuery {
         } else {
             Ok(Box::new(EmptyMatcher::new()))
         }
+    }
+}
+
+impl Query for BooleanQuery {
+    fn matcher(&self, reader: &dyn LexicalIndexReader) -> Result<Box<dyn Matcher>> {
+        self.build_matcher(reader, false)
+    }
+
+    /// The query's matcher for a consumer that moves it in two phases (Issue
+    /// #579): the conjunction, exclusion or disjunction of its clauses'
+    /// two-phase matchers, not moved to a match.
+    fn two_phase_matcher(
+        &self,
+        reader: &dyn LexicalIndexReader,
+    ) -> Result<Option<Box<dyn Matcher>>> {
+        Ok(Some(self.build_matcher(reader, true)?))
     }
 
     /// The scorer of the `Must` and `Should` clauses, which sums their scores.

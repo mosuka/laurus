@@ -52,7 +52,7 @@ let query = PhraseQuery::from_phrase("body", "machine learning");
 
 Phrase queries require term positions to be stored (the default for `TextOption`). On a multi-valued text field (`multi_valued = true`) the elements share one position sequence separated by the field's `position_increment_gap` (default 100), so a phrase never spans two elements unless its slop reaches that gap — see [Schema and Fields](../schema_and_fields.md#multi-valued-fields).
 
-A phrase query first finds the documents that hold a term (or one of its alternatives, such as a stacked synonym) at every one of its positions, led by the position whose terms have the fewest postings, and compares positions only in those documents (Issue #579). Its matcher and scorer share one computation of its matches; inside a Boolean query it is still computed twice, once for the Boolean's matcher and once for its scorer.
+A phrase query first finds the documents that hold a term (or one of its alternatives, such as a stacked synonym) at every one of its positions, led by the position whose terms have the fewest postings, and compares positions only in those documents (Issue #579). Inside a Boolean query it reads the positions only of the documents where every clause agrees, but for the exceptions under [Two-phase matching](#two-phase-matching).
 
 ### BooleanQuery
 
@@ -76,6 +76,23 @@ let query = BooleanQueryBuilder::new()
 | `Filter` | MUST match, but does not affect score | `+term^=0` (see [ConstantScoreQuery](#constantscorequery)) |
 
 A `BooleanQuery` without a `Must` or `Should` clause — filters alone, negations alone, or both — gives every match the score 0, whatever its boost, as Lucene and Elasticsearch score filters and Elasticsearch a negation alone. Inside another query it adds nothing, and with a `min_score` above 0 it finds nothing. Until Issue #1744 it scored each match as a term that one document has once, except for filters alone in a parallel search, which scored 0.
+
+#### Two-phase matching
+
+A clause whose matches cost more to confirm than to find, such as a phrase, is matched in two phases inside a Boolean query, as Lucene's `TwoPhaseIterator` does (Issue #579):
+
+- **The approximation** is the cheap part: for a phrase, the documents that hold a term of each of its positions.
+- **The check** is the costly part: the phrase's positions in one of those documents.
+
+A conjunction (the `Must` and `Filter` clauses, and the `Should` clauses under `minimum_should_match`), an exclusion (the `MustNot` clauses) and the Boolean's scorer move such a clause by its approximation. They check it only on a document where every clause's approximation agrees, and a conjunction checks its two-phase clauses cheapest first. A phrase `AND` a term thus reads the positions of the documents that hold the term and all of the phrase's terms, and of no others, but for these exceptions:
+
+- A `parallel` search of a Boolean query searches each clause on its own, so a phrase there reads all its candidates.
+- A cacheable `Filter` clause that is not in the [filter result cache](#filter-result-cache) yet is read in full.
+- The Boolean's scorer keeps a matcher of its own for each clause, so the positions of a document that matches are read twice: once to find it and once to score it.
+
+- A conjunction leads with a clause that is not two-phase, when it has one.
+- A disjunction, a conjunction or an exclusion nested in a Boolean query is two-phase when one of its clauses is.
+- Span, graph-phrase and geo queries find all their matches when their matcher is made, so they are not two-phase.
 
 ### ConstantScoreQuery
 
@@ -555,7 +572,7 @@ A phrase query scores with BM25 too, as Lucene and Tantivy score one ([#579](htt
 - Its term frequency is the document's phrase frequency. A match within the slop weighs `1 / (1 + slack)`, where the slack is how far its last term is past where an exact match would end; an exact match weighs 1.
 - Its length is the document's own field length, as for a term.
 
-The IDF is found once against the whole index before a search runs, so it does not depend on the segment a document is in. It does not depend on the documents the phrase matches either, so a phrase finds no match up front: it checks its candidates' positions as the search moves through them, and reads none of the candidates the search skips, such as those an `AND` with a rarer term jumps over. From each document that term holds, it still checks its candidates up to its own next match.
+The IDF is found once against the whole index before a search runs, so it does not depend on the segment a document is in. It does not depend on the documents the phrase matches either, so a phrase finds no match up front: it checks its candidates' positions as the search moves through them, and reads none of the candidates the search skips. Inside a Boolean query it checks only the documents where every clause agrees, but for the exceptions under [Two-phase matching](#two-phase-matching).
 
 A quoted value through a multi-word synonym (a graph phrase) scores the same way, with the largest sum of IDFs along one of its paths; a path through a term the index lacks is left out, as it can match nothing. Its sloppy matches each count 1, as several of its paths can complete at one place with different slacks.
 

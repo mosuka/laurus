@@ -408,6 +408,9 @@ impl GraphPhraseQuery {
         Ok(PhraseStats {
             idf: idf[last].unwrap_or(0.0),
             doc_freq: if last == 0 { 0 } else { doc_freq[last] },
+            // A graph phrase finds its matches up front: its matcher is not
+            // two-phase, and nothing reads this cost (Issue #579).
+            match_cost: 0.0,
         })
     }
 }

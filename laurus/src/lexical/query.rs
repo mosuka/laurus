@@ -164,6 +164,21 @@ pub trait Query: Send + Sync + Debug {
     /// Create a scorer for this query.
     fn scorer(&self, reader: &dyn LexicalIndexReader) -> Result<Box<dyn Scorer>>;
 
+    /// A matcher for a consumer that moves it in two phases (see
+    /// [`Matcher::is_two_phase`]), which need not be on a match when it is
+    /// made: a phrase's is not moved to its first match, which the consumer
+    /// may never ask about (Issue #579).
+    ///
+    /// The default is `None`: the consumer then uses
+    /// [`matcher`](Query::matcher), or [`matcher_scorer`](Query::matcher_scorer)
+    /// for queries that build both from one computation (#996).
+    fn two_phase_matcher(
+        &self,
+        _reader: &dyn LexicalIndexReader,
+    ) -> Result<Option<Box<dyn Matcher>>> {
+        Ok(None)
+    }
+
     /// Create the matcher and scorer for this query in one pass.
     ///
     /// The default implementation builds them independently via

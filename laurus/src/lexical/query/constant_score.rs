@@ -98,6 +98,14 @@ impl Query for ConstantScoreQuery {
         self.query.matcher(reader)
     }
 
+    /// The wrapped query's two-phase matcher (Issue #579).
+    fn two_phase_matcher(
+        &self,
+        reader: &dyn LexicalIndexReader,
+    ) -> Result<Option<Box<dyn Matcher>>> {
+        self.query.two_phase_matcher(reader)
+    }
+
     fn scorer(&self, _reader: &dyn LexicalIndexReader) -> Result<Box<dyn Scorer>> {
         Ok(Box::new(ConstantScorer::with_boost(1.0, self.boost)))
     }
