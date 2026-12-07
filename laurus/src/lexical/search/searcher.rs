@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::Result;
 use crate::lexical::core::field::FieldValue;
 use crate::lexical::query::{LexicalSearchResults, Query};
+use crate::lexical::reader::LexicalIndexReader;
 
 pub use crate::lexical::index::structures::highlight_offsets::{StoredToken, StoredTokens};
 
@@ -502,5 +503,18 @@ pub trait LexicalSearcher: Send + Sync + std::fmt::Debug {
             bitmap.insert(hit.doc_id);
         }
         Ok(Arc::new(bitmap))
+    }
+
+    /// The index reader this searcher searches, so that a caller can read
+    /// the terms of the same snapshot its searches see (Issue #598).
+    ///
+    /// The default implementation returns `None`, for a searcher that is
+    /// not backed by a [`LexicalIndexReader`].
+    ///
+    /// # Returns
+    ///
+    /// The reader, or `None`.
+    fn index_reader(&self) -> Option<Arc<dyn LexicalIndexReader>> {
+        None
     }
 }
