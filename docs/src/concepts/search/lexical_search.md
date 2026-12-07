@@ -93,7 +93,8 @@ A conjunction (the `Must` and `Filter` clauses, and the `Should` clauses under `
 - A conjunction leads with a clause that is not two-phase, when it has one.
 - A disjunction, a conjunction or an exclusion nested in a Boolean query is two-phase when one of its clauses is.
 - A graph phrase (a quoted value through a multi-word synonym) is two-phase too (Issue #1936). Its approximation is the documents that hold, for every boundary between two neighboring nodes of its graph, a term of an arc spanning it, among the arcs on a path whose terms are all in the index; on such a document, a walk over the arcs that looks only at which terms it holds keeps out a document where no path has all its terms, and only then are positions read, each term's once.
-- Span and geo queries find all their matches when their matcher is made, so they are not two-phase.
+- A span query is two-phase too (Issue #1936). A span needs a span of every clause of a near query and of both sides of a containing or a within query, so its approximation is the documents that hold every term of the span query; only on such a document are positions read, each term's once, to make the spans. A span query implemented outside laurus (a `SpanQuery` that gives no `span_plan`), or one holding such a query, still finds all its matches when its matcher is made.
+- Geo queries find all their matches when their matcher is made, so they are not two-phase.
 
 A top-k search, not `parallel`, of a Boolean query of two or more `Should` clauses alone, with no `minimum_should_match`, each a term, a synonym or a phrase, runs on Block-Max WAND instead of the Boolean's scorer (Issue #1936). It moves a phrase clause from match to match, checking positions as it goes, as Lucene's WAND does, and skips the documents whose clauses' score bounds cannot reach the top k. A phrase's bound is BM25's, `boost × (the sum of its positions' IDFs) × (k1 + 1)`, the same in every block.
 
@@ -556,6 +557,8 @@ let query = SpanQueryWrapper::new(Box::new(near)).boost(2.0);
 ```
 
 A span query is searched through a `SpanQueryWrapper`, and its boost goes there: it multiplies the score. The span queries inside (`SpanTermQuery`, `SpanNearQuery`, `SpanContainingQuery`, `SpanWithinQuery`) have no boost of their own, as in Lucene, since they only supply positions. They had a `boost` setter that changed nothing until Issue #1569 removed it.
+
+A document scores its number of spans times the boost. The scorer does not count the spans up front, so it reports no upper bound of the scores, as Lucene's span scorer reports none (but 0 for a boost of 0): where a span query is scored, a top-k search cannot skip a document because its score bound is below the k-th best score (Issue #1936).
 
 ## Scoring
 
