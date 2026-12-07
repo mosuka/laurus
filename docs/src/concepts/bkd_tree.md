@@ -55,6 +55,13 @@ bound a leaf's `count` on read — Issue #1142), the **per-axis global
 min/max** for the whole tree, and offsets to the index region and the root
 node.
 
+`block_size` must be 1 to 512 (`MAX_BLOCK_SIZE`) and `num_dims` 1 to 16
+(`MAX_DIMS`, as in Lucene). The writer refuses other values, and the reader
+refuses a header that claims them as a corrupted segment (Issue #1937). A
+leaf whose dimensions are all constant and whose doc ids are all equal takes
+no packed bytes, so the file's size cannot bound its `count`: `block_size`
+does, and the cap keeps a corrupt header from claiming more.
+
 ### Leaf Block Layout
 
 Each leaf block stores the points that fall inside its subtree, bit-packed
@@ -135,6 +142,16 @@ right_offset        u64                       — file offset of right child
 > split value. They make `Inside` / `Outside` pruning a constant-time
 > rectangle test instead of a recursive descent.
 
+The writer reserves a node's slot before it builds the node's children, and
+writes the nodes in that order, so an internal node's internal children
+always lie after it. It splits by position, so fewer than 2^32 points make
+at most 32 levels of internal nodes. A walk relies on both (Issue #1937): it
+refuses a child that is an internal node but does not lie after its parent,
+a walk deeper than 64 levels, and a walk that visits more internal nodes
+than the file can hold. A correct tree never trips them; a corrupt one cannot make the
+walk go round a cycle, overflow the stack, or reach a shared node along
+2^depth paths.
+
 ## Build Algorithm
 
 `BKDWriter::write` builds the tree from a flat row-major point buffer plus a
@@ -146,7 +163,7 @@ heuristic:
    lower dimension index for determinism).
 3. Sort the index permutation by that axis and split at the median.
 4. Recurse on the two halves until a subtree fits in `block_size` points
-   (default `512`); emit it as a leaf.
+   (default and maximum `512`); emit it as a leaf.
 5. Back-patch each parent's `left_offset` / `right_offset` once the children
    have been flushed.
 
@@ -289,6 +306,9 @@ one for a leaf's unpacked values (Issue #1932) and one for the decoded points
 of a `Crosses` leaf. Each grows to the size of the largest leaf encountered
 and is then reused for every subsequent leaf, so a query touches the
 allocator at most a handful of times regardless of how many leaves it visits.
+The scratch also counts down the internal nodes the walk may still visit,
+from the most the file can hold: the bytes past the index start divided by
+the node size (Issue #1937).
 
 Single-leaf trees (very small fields) are handled as a special case: the
 "root offset" points directly at the only leaf and the reader skips the
