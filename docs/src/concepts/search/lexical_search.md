@@ -92,7 +92,8 @@ A conjunction (the `Must` and `Filter` clauses, and the `Should` clauses under `
 
 - A conjunction leads with a clause that is not two-phase, when it has one.
 - A disjunction, a conjunction or an exclusion nested in a Boolean query is two-phase when one of its clauses is.
-- Span, graph-phrase and geo queries find all their matches when their matcher is made, so they are not two-phase.
+- A graph phrase (a quoted value through a multi-word synonym) is two-phase too (Issue #1936). Its approximation is the documents that hold, for every boundary between two neighboring nodes of its graph, a term of an arc spanning it, among the arcs on a path whose terms are all in the index; on such a document, a walk over the arcs that looks only at which terms it holds keeps out a document where no path has all its terms, and only then are positions read, each term's once.
+- Span and geo queries find all their matches when their matcher is made, so they are not two-phase.
 
 A top-k search, not `parallel`, of a Boolean query of two or more `Should` clauses alone, with no `minimum_should_match`, each a term, a synonym or a phrase, runs on Block-Max WAND instead of the Boolean's scorer (Issue #1936). It moves a phrase clause from match to match, checking positions as it goes, as Lucene's WAND does, and skips the documents whose clauses' score bounds cannot reach the top k. A phrase's bound is BM25's, `boost × (the sum of its positions' IDFs) × (k1 + 1)`, the same in every block.
 

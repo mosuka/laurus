@@ -17,10 +17,6 @@ use crate::lexical::reader::{LexicalIndexReader, PostingIterator};
 pub struct PhraseMatcher {
     /// Matching document IDs with phrase frequencies.
     matches: Vec<PhraseMatch>,
-    /// Each match's weighted phrase frequency, for a weighted graph phrase
-    /// (Issue #1704), in the order of `matches`; `None` weighs each match's
-    /// `phrase_freq` as it is.
-    weights: Option<Vec<f32>>,
     /// Current position in the matches.
     current_index: usize,
     /// Current document ID.
@@ -63,20 +59,9 @@ impl PhraseMatcher {
 
         PhraseMatcher {
             matches,
-            weights: None,
             current_index: 0,
             current_doc_id,
         }
-    }
-
-    /// Create a matcher over matches already found, sorted by document ID,
-    /// whose frequencies to score with are `weights`, one per match in the
-    /// same order: a weighted graph phrase's (Issue #1704).
-    pub(crate) fn from_weighted_matches(matches: Vec<PhraseMatch>, weights: Vec<f32>) -> Self {
-        debug_assert_eq!(matches.len(), weights.len());
-        let mut matcher = Self::from_matches(matches);
-        matcher.weights = Some(weights);
-        matcher
     }
 
     /// Find all documents containing the phrase, in document order.
@@ -608,7 +593,7 @@ impl TwoPhasePhraseMatcher {
 
 /// The fixed part of the cost of a term's positions in a candidate, as
 /// Lucene's `PhraseQuery.TERM_POSNS_SEEK_OPS_PER_DOC`.
-const DEFAULT_TERM_POSITIONS_COST: f32 = 256.0;
+pub(crate) const DEFAULT_TERM_POSITIONS_COST: f32 = 256.0;
 
 /// The cost of each of a term's positions in a candidate, as Lucene's
 /// `PhraseQuery.TERM_OPS_PER_POS`.
@@ -737,7 +722,7 @@ pub(crate) mod test_hooks {
     }
 
     /// Count one candidate whose positions a `TwoPhasePhraseMatcher` checks.
-    pub(super) fn record_candidate_checked() {
+    pub(crate) fn record_candidate_checked() {
         CANDIDATES_CHECKED.with(|count| count.set(count.get() + 1));
     }
 
@@ -769,13 +754,9 @@ impl Matcher for PhraseMatcher {
             .map_or(0, |phrase_match| u64::from(phrase_match.phrase_freq))
     }
 
-    /// The current match's weighted phrase frequency, for a weighted graph
-    /// phrase (Issue #1704), or its phrase frequency.
+    /// The current match's phrase frequency.
     fn weighted_term_freq(&self) -> f32 {
-        match &self.weights {
-            Some(weights) => weights.get(self.current_index).copied().unwrap_or(0.0),
-            None => self.term_freq() as f32,
-        }
+        self.term_freq() as f32
     }
 
     fn doc_id(&self) -> u64 {
@@ -1021,7 +1002,7 @@ impl PhraseQuery {
 /// The cost of a term's positions in a document that holds it, as Lucene's
 /// `PhraseQuery.termPositionsCost`: 256, plus 7 for each of its occurrences
 /// there, on average.
-fn term_positions_cost(total_freq: u64, doc_freq: u64) -> f32 {
+pub(crate) fn term_positions_cost(total_freq: u64, doc_freq: u64) -> f32 {
     let occurrences = if doc_freq == 0 {
         0.0
     } else {
@@ -1173,7 +1154,7 @@ impl Query for PhraseQuery {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -1686,13 +1667,13 @@ mod tests {
     /// A reader that hands out its postings as [`CountingPositions`],
     /// counting the moves and position reads by term.
     #[derive(Debug)]
-    struct CountingReader {
+    pub(crate) struct CountingReader {
         inner: Arc<dyn LexicalIndexReader>,
         counts: std::sync::Mutex<HashMap<String, Arc<TermCounts>>>,
     }
 
     impl CountingReader {
-        fn new(inner: Arc<dyn LexicalIndexReader>) -> Self {
+        pub(crate) fn new(inner: Arc<dyn LexicalIndexReader>) -> Self {
             CountingReader {
                 inner,
                 counts: std::sync::Mutex::new(HashMap::new()),
@@ -1709,11 +1690,11 @@ mod tests {
             })
         }
 
-        fn reads(&self, term: &str) -> usize {
+        pub(crate) fn reads(&self, term: &str) -> usize {
             self.count(term, |counts| &counts.reads)
         }
 
-        fn moves(&self, term: &str) -> usize {
+        pub(crate) fn moves(&self, term: &str) -> usize {
             self.count(term, |counts| &counts.moves)
         }
     }
