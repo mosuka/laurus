@@ -110,6 +110,12 @@ points when the query region is fully outside (`Outside`) or fully inside
 (`Inside`) the leaf; on `Inside`, the packed point sections are skipped with
 a single seek and only `doc_ids` are decoded.
 
+A packed section is unpacked in one pass rather than one value at a time
+(Issue #1932): eight values of width `w` fill exactly `w` bytes, so each
+width has a loop of its own in which every group of eight values sits at
+fixed offsets and shifts, and the values land in a buffer the query reuses
+for every leaf it reads.
+
 ### Internal Index Node Layout
 
 Internal nodes carry both the split decision and the per-child AABB:
@@ -278,8 +284,9 @@ visitor.
 
 ## Reader Internals
 
-`BKDReader::intersect` uses a single per-query scratch buffer
-(`IntersectScratch`) that grows to the size of the largest leaf encountered
+`BKDReader::intersect` uses per-query scratch buffers (`IntersectScratch`):
+one for a leaf's unpacked values (Issue #1932) and one for the decoded points
+of a `Crosses` leaf. Each grows to the size of the largest leaf encountered
 and is then reused for every subsequent leaf, so a query touches the
 allocator at most a handful of times regardless of how many leaves it visits.
 
