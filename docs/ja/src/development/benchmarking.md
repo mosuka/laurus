@@ -12,7 +12,7 @@
 | `distance_bench.rs` | `DistanceMetric::distance` の cosine / Euclidean / Manhattan / dot product（現状は単一次元、次元スイープは #424 で対応予定） |
 | `lexical_search_bench.rs` | `Engine::search` 経由のエンドツーエンド lexical 検索（term / boolean / phrase / fuzzy / DSL） |
 | `search_perf.rs` | Posting iterator の `skip_to`、`BM25Scorer::score`、SIMD バッチスコアリング、コンパクト posting 変換 |
-| `spell_correction_bench.rs` | `SpellingCorrector::correct`、各イテレーションごとに fresh corrector を渡す cold-state 計測 |
+| `spell_correction_bench.rs` | 5,000 ドキュメントのインデックスからの `DirectSpellChecker` の修正候補と、誤ったクエリを修正する `SpellCorrectedSearchEngine` の検索 |
 | `synonym_bench.rs` | `SynonymDictionary::get_synonyms` のルックアップ（100 / 1k / 10k グループ）と構築コスト |
 | `text_analysis_bench.rs` | `StandardAnalyzer::analyze` のシングルドキュメントとバッチ（100 ドキュメント）解析 |
 | `vector_search_bench.rs` | Flat / IVF / HNSW の構築と検索（1k / 5k ベクタ、dim 128、top-10）。加えてクラスタ選択パス用の大 K IVF ケース（512 / 2048 クラスタ、#668） |

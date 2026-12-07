@@ -15,7 +15,7 @@ graph TB
     LIB --> embedding["embedding\nCandle BERT, OpenAI\nCLIP, Precomputed"]
     LIB --> storage["storage\nMemory, File, Mmap\nColumnStorage"]
     LIB --> store["store\nDocumentLog (WAL)"]
-    LIB --> spelling["spelling\nSpelling Correction\nSuggestion Engine"]
+    LIB --> spelling["spelling\nDirectSpellChecker\n(suggestions from index terms)"]
     LIB --> util["util\nShared helpers and macros"]
     LIB --> data["data\nDataValue, Document"]
     LIB --> error["error\nLaurusError, Result"]
@@ -66,7 +66,7 @@ laurus = { version = "0.13", features = ["embeddings-all"] }
 - [Scoring & Ranking](laurus/scoring.md) -- BM25, TF-IDF, and vector similarity scoring
 - [Faceting](laurus/faceting.md) -- Hierarchical facet search
 - [Highlighting](laurus/highlighting.md) -- Search result highlighting
-- [Spelling Correction](laurus/spelling_correction.md) -- Spelling suggestions and auto-correction
+- [Spelling Correction](laurus/spelling_correction.md) -- Spelling suggestions from the index's terms, and spell-corrected search
 - [ID Management](laurus/id_management.md) -- Dual-tiered document identity
 - [Persistence & WAL](laurus/persistence.md) -- Write-ahead logging and durability
 - [Deletions & Compaction](laurus/deletions.md) -- Logical deletion and space reclamation

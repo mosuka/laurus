@@ -15,7 +15,7 @@ graph TB
     LIB --> embedding["embedding\nCandle BERT, OpenAI\nCLIP, Precomputed"]
     LIB --> storage["storage\nMemory, File, Mmap\nColumnStorage"]
     LIB --> store["store\nDocumentLog (WAL)"]
-    LIB --> spelling["spelling\nSpelling Correction\nSuggestion Engine"]
+    LIB --> spelling["spelling\nDirectSpellChecker\n(インデックスのタームからの修正候補)"]
     LIB --> util["util\n共通ヘルパとマクロ"]
     LIB --> data["data\nDataValue, Document"]
     LIB --> error["error\nLaurusError, Result"]
@@ -66,7 +66,7 @@ laurus = { version = "0.13", features = ["embeddings-all"] }
 - [スコアリングとランキング](laurus/scoring.md) -- BM25、TF-IDF、およびベクトル類似度スコアリング
 - [ファセット](laurus/faceting.md) -- 階層的なファセット検索
 - [ハイライト](laurus/highlighting.md) -- 検索結果のハイライト表示
-- [スペル修正](laurus/spelling_correction.md) -- スペル候補の提案と自動修正
+- [スペル修正](laurus/spelling_correction.md) -- インデックスのタームからのスペル候補の提案と、スペル修正つきの検索
 - [ID管理](laurus/id_management.md) -- 二層構造のドキュメントID管理
 - [永続化とWAL](laurus/persistence.md) -- Write-Ahead Loggingとデータの耐久性
 - [削除とコンパクション](laurus/deletions.md) -- 論理削除と領域の再利用
