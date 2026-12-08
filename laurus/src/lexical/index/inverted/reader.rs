@@ -18,7 +18,7 @@ use crate::analysis::analyzer::standard::StandardAnalyzer;
 use crate::error::{LaurusError, Result};
 use crate::lexical::core::document::Document;
 use crate::lexical::core::field::FieldValue;
-use crate::lexical::index::inverted::core::automaton::Automaton;
+use crate::lexical::index::inverted::core::automaton::{Automaton, TermCheck};
 use crate::lexical::index::inverted::core::posting::{DecodedPostingList, Posting, PostingList};
 use crate::lexical::index::inverted::core::terms::{
     InvertedIndexTerms, MergedInvertedIndexTerms, TermDictionaryAccess, Terms,
@@ -1970,6 +1970,12 @@ impl SegmentReader {
     /// Only the terms with the automaton's prefix are visited, through a
     /// cursor over the dictionary's blocks, and no term is copied. `f`
     /// decodes from the cursor what it needs of a term's entry (Issue #550).
+    ///
+    /// With the automaton's walker, the terms under a prefix it rejects are
+    /// passed over unread, and each term is checked from what it shares with
+    /// the term checked before it (Issue #1946). A key is compared with the
+    /// start of the range only where the front coding does not tell that it
+    /// is in range.
     fn for_each_matching_term(
         &self,
         field: &str,
@@ -1985,15 +1991,40 @@ impl SegmentReader {
             start.push_str(&prefix);
         }
         let mut cursor = dictionary.seek(&start)?;
+        let mut walker = automaton.walker();
+        let start_len = start.len();
         while let Some(key) = cursor.key() {
-            if !key.starts_with(&start) {
-                break;
+            // A key that shares at least `start` with the key before it
+            // starts with it too. The key before was either compared with
+            // `start` and kept, or shares it, or was passed over by a skip:
+            // then this key shares less than the skip's depth with it, so a
+            // depth below `start` brings this key to the comparison.
+            let shared = cursor.shared();
+            if shared < start_len {
+                #[cfg(test)]
+                test_hooks::record_bound_check();
+                if !key.starts_with(&start) {
+                    break;
+                }
             }
             let term = &key[term_at..];
-            if automaton.matches(term) {
-                f(term, &cursor, &dictionary)?;
+            let check = match walker.as_deref_mut() {
+                // Both keys start with `start`, so they share at least
+                // that; the term starts after the field's `term_at` bytes.
+                Some(walker) => walker.check(term, shared.max(start_len) - term_at),
+                None if automaton.matches(term) => TermCheck::Match,
+                None => TermCheck::NoMatch,
+            };
+            match check {
+                TermCheck::Match => {
+                    f(term, &cursor, &dictionary)?;
+                    cursor.advance()?;
+                }
+                // Every term with that prefix is rejected too. A longer
+                // prefix, which a walker must not tell, is not trusted.
+                TermCheck::Dead(len) if len <= term.len() => cursor.skip_prefix(term_at + len)?,
+                _ => cursor.advance()?,
             }
-            cursor.advance()?;
         }
         Ok(())
     }
@@ -4429,6 +4460,19 @@ pub(crate) mod test_hooks {
 
     thread_local! {
         static DICTIONARY_LOOKUPS: Cell<usize> = const { Cell::new(0) };
+        static BOUND_CHECKS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// One key compared with the start of the range a term walk covers
+    /// (Issue #1946).
+    pub(super) fn record_bound_check() {
+        BOUND_CHECKS.with(|count| count.set(count.get() + 1));
+    }
+
+    /// The keys term walks compared with the start of their range on this
+    /// thread since the last call, which resets the count.
+    pub(super) fn take_bound_checks() -> usize {
+        BOUND_CHECKS.with(|count| count.replace(0))
     }
 
     /// One segment dictionary looked up by `live_doc_ids_for_term`.
@@ -5664,6 +5708,12 @@ mod tests {
     /// under one of 16 bytes or more, whose blocks the block index cannot
     /// tell apart; the documents of the matches are those of their
     /// postings; and no term is looked up.
+    ///
+    /// Issue #1946: fuzzy expansion passes over the terms under a prefix its
+    /// automaton rejects, so it runs over 0 to 3 edits (3 has no walker),
+    /// fixed prefixes of 0 to 3 characters, both transposition settings, a
+    /// multibyte pattern and one too long for the automaton, among terms of
+    /// multibyte characters and terms longer than 16 bytes.
     #[test]
     fn expansion_matches_a_brute_force_pass_over_every_term() {
         use crate::lexical::index::LexicalIndex;
@@ -5687,7 +5737,13 @@ mod tests {
                     .collect::<Vec<_>>()
                     .join(" ")
             };
-            let (body, long) = (words(6), words(6));
+            let (mut body, mut long) = (words(6), words(6));
+            // Multibyte words and words longer than 16 bytes, made of the
+            // same letters as the others.
+            let mut word = lcg_word(&mut state);
+            word = word.replace('a', "é").replace('b', "日");
+            body = format!("{body} {word} {}", lcg_word(&mut state).repeat(5));
+            long = format!("{long} {word}");
             writer
                 .add_document(
                     crate::Document::builder()
@@ -5714,21 +5770,25 @@ mod tests {
                 Box::new(PrefixAutomaton::new(prefix)),
             ));
         }
-        for (pattern, edits, prefix_length) in [
-            ("abcd", 1, 0),
-            ("abcd", 2, 0),
-            ("cab", 1, 1),
-            ("ddde", 2, 2),
-        ] {
-            automata.push((
-                format!("fuzzy {pattern}~{edits}, prefix {prefix_length}"),
-                Box::new(LevenshteinAutomaton::new(
-                    pattern,
-                    edits,
-                    prefix_length,
-                    true,
-                )),
-            ));
+        let too_long = "abcde".repeat(26);
+        for pattern in ["abcd", "cab", "ddde", "é日c", too_long.as_str()] {
+            for edits in 0..=3 {
+                for prefix_length in 0..=3 {
+                    for transpositions in [true, false] {
+                        automata.push((
+                            format!(
+                                "fuzzy {pattern}~{edits}, prefix {prefix_length}, transpositions {transpositions}"
+                            ),
+                            Box::new(LevenshteinAutomaton::new(
+                                pattern,
+                                edits,
+                                prefix_length,
+                                transpositions,
+                            )),
+                        ));
+                    }
+                }
+            }
         }
         for pattern in ["a.c.*", "[bd]+", ".*e", "ab(c|d)e?"] {
             automata.push((
@@ -5748,6 +5808,10 @@ mod tests {
                 })
                 .collect();
             assert!(terms.len() > 3 * 128, "{field}: {} terms", terms.len());
+            assert!(
+                terms.iter().any(|(term, _)| term.contains('日')),
+                "{field}: multibyte terms"
+            );
             for (label, automaton) in &automata {
                 let expected: Vec<(String, u64)> = terms
                     .iter()
@@ -5784,6 +5848,254 @@ mod tests {
             }
         }
         assert!(matched > 1_000, "the automata match terms: {matched}");
+        let body_terms = dictionary
+            .iter()
+            .filter(|(key, _)| key.starts_with("body:") && key.len() > "body:".len() + 16)
+            .count();
+        assert!(body_terms > 0, "terms longer than 16 bytes");
+    }
+
+    /// A reader over one segment of 300 documents whose `body` holds 8
+    /// words of [`lcg_word`].
+    fn lcg_reader() -> Arc<dyn crate::lexical::LexicalIndexReader> {
+        use crate::lexical::index::LexicalIndex;
+        use crate::lexical::index::inverted::{InvertedIndex, InvertedIndexConfig};
+        use crate::storage::memory::{MemoryStorage, MemoryStorageConfig};
+
+        let storage: Arc<dyn crate::storage::Storage> =
+            Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let index = InvertedIndex::create(storage, InvertedIndexConfig::default()).unwrap();
+        let mut writer = index.writer().unwrap();
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        for _ in 0..300 {
+            let body = (0..8)
+                .map(|_| lcg_word(&mut state))
+                .collect::<Vec<_>>()
+                .join(" ");
+            writer
+                .add_document(crate::Document::builder().add_text("body", body).build())
+                .unwrap();
+        }
+        writer.commit().unwrap();
+        index.reader().unwrap()
+    }
+
+    /// Issue #1946: a fuzzy walk checks fewer terms than the field holds,
+    /// passing over those under a prefix its automaton rejects; compares a
+    /// key with the start of its range only where the front coding does not
+    /// tell that the key is in range; and runs the automaton over fewer
+    /// characters than checking the same terms afresh does, resuming from
+    /// what a term shares with the term checked before it. It finds what a
+    /// brute-force pass finds.
+    #[test]
+    fn a_fuzzy_walk_skips_dead_prefixes_and_resumes() {
+        use std::sync::Mutex;
+
+        use crate::lexical::index::inverted::core::automaton::{
+            self, Automaton, LevenshteinAutomaton, TermCheck, TermWalker,
+        };
+
+        /// Records the terms its walker checks.
+        struct Recording {
+            inner: LevenshteinAutomaton,
+            checked: Mutex<Vec<String>>,
+        }
+        impl Automaton for Recording {
+            fn matches(&self, candidate: &str) -> bool {
+                self.inner.matches(candidate)
+            }
+            fn initial_seek_term(&self) -> Option<String> {
+                self.inner.initial_seek_term()
+            }
+            fn walker(&self) -> Option<Box<dyn TermWalker + '_>> {
+                Some(Box::new(RecordingWalker {
+                    inner: self.inner.walker()?,
+                    checked: &self.checked,
+                }))
+            }
+        }
+        struct RecordingWalker<'a> {
+            inner: Box<dyn TermWalker + 'a>,
+            checked: &'a Mutex<Vec<String>>,
+        }
+        impl TermWalker for RecordingWalker<'_> {
+            fn check(&mut self, candidate: &str, shared: usize) -> TermCheck {
+                self.checked.lock().unwrap().push(candidate.to_string());
+                self.inner.check(candidate, shared)
+            }
+        }
+
+        let reader = lcg_reader();
+        let inverted = reader
+            .as_any()
+            .downcast_ref::<InvertedIndexReader>()
+            .unwrap();
+        assert_eq!(inverted.segment_readers().len(), 1);
+        let segment = inverted.segment_readers()[0].read().unwrap();
+        let dictionary = segment.term_dictionary().unwrap().unwrap();
+        let terms: Vec<(String, u64)> = dictionary
+            .iter()
+            .filter_map(|(key, info)| {
+                key.strip_prefix("body:")
+                    .map(|term| (term.to_string(), info.doc_frequency))
+            })
+            .collect();
+        assert!(terms.len() > 3 * 128, "{} terms", terms.len());
+        for (pattern, edits, prefix_length) in [("abcd", 1, 0), ("abcd", 2, 0), ("cab", 1, 1)] {
+            let label = format!("{pattern}~{edits}, prefix {prefix_length}");
+            let recording = Recording {
+                inner: LevenshteinAutomaton::new(pattern, edits, prefix_length, true),
+                checked: Mutex::new(Vec::new()),
+            };
+            let expected: Vec<(String, u64)> = terms
+                .iter()
+                .filter(|(term, _)| recording.inner.matches(term))
+                .cloned()
+                .collect();
+            test_hooks::take_bound_checks();
+            automaton::test_hooks::take_steps();
+            assert_eq!(
+                segment.matching_terms("body", &recording).unwrap(),
+                expected,
+                "{label}"
+            );
+            let bound_checks = test_hooks::take_bound_checks();
+            let steps = automaton::test_hooks::take_steps();
+            let checked = recording.checked.into_inner().unwrap();
+            assert!(
+                checked.len() < terms.len(),
+                "{label}: {} terms checked of {}",
+                checked.len(),
+                terms.len()
+            );
+            assert!(
+                bound_checks <= dictionary.block_count() as usize + 2,
+                "{label}: {bound_checks} keys compared with the start, {} blocks",
+                dictionary.block_count()
+            );
+            let mut fresh = recording.inner.walker().unwrap();
+            for term in &checked {
+                fresh.check(term, 0);
+            }
+            let fresh_steps = automaton::test_hooks::take_steps();
+            assert!(
+                steps < fresh_steps,
+                "{label}: {steps} characters run, {fresh_steps} afresh"
+            );
+        }
+    }
+
+    /// Issue #1946: a walker that tells a dead prefix longer than the term,
+    /// which it must not, is not trusted: the walk moves on to the next
+    /// term instead of skipping.
+    #[test]
+    fn a_dead_prefix_past_the_term_is_not_trusted() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::lexical::index::inverted::core::automaton::{Automaton, TermCheck, TermWalker};
+
+        /// Matches nothing, and tells each term dead past its end.
+        struct PastTheEnd {
+            checked: AtomicUsize,
+        }
+        impl Automaton for PastTheEnd {
+            fn matches(&self, _: &str) -> bool {
+                false
+            }
+            fn initial_seek_term(&self) -> Option<String> {
+                None
+            }
+            fn walker(&self) -> Option<Box<dyn TermWalker + '_>> {
+                Some(Box::new(PastTheEndWalker(&self.checked)))
+            }
+        }
+        struct PastTheEndWalker<'a>(&'a AtomicUsize);
+        impl TermWalker for PastTheEndWalker<'_> {
+            fn check(&mut self, candidate: &str, _: usize) -> TermCheck {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                TermCheck::Dead(candidate.len() + 1)
+            }
+        }
+
+        let reader = lcg_reader();
+        let inverted = reader
+            .as_any()
+            .downcast_ref::<InvertedIndexReader>()
+            .unwrap();
+        let segment = inverted.segment_readers()[0].read().unwrap();
+        let dictionary = segment.term_dictionary().unwrap().unwrap();
+        let terms = dictionary
+            .iter()
+            .filter(|(key, _)| key.starts_with("body:"))
+            .count();
+        let automaton = PastTheEnd {
+            checked: AtomicUsize::new(0),
+        };
+        assert_eq!(
+            segment.matching_terms("body", &automaton).unwrap(),
+            Vec::new()
+        );
+        assert_eq!(automaton.checked.load(Ordering::Relaxed), terms);
+    }
+
+    /// Issue #1946: a walker may tell a dead prefix shorter than the
+    /// automaton's fixed prefix. The skip then lands past the walk's range,
+    /// and the walk ends there, at the comparison with the range's start,
+    /// instead of checking the terms after it.
+    #[test]
+    fn a_dead_prefix_shorter_than_the_range_ends_the_walk() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::lexical::index::inverted::core::automaton::{Automaton, TermCheck, TermWalker};
+
+        /// Matches nothing under "ab", and tells each term dead after its
+        /// first byte.
+        struct ShortDead {
+            checked: AtomicUsize,
+        }
+        impl Automaton for ShortDead {
+            fn matches(&self, _: &str) -> bool {
+                false
+            }
+            fn initial_seek_term(&self) -> Option<String> {
+                Some("ab".to_string())
+            }
+            fn walker(&self) -> Option<Box<dyn TermWalker + '_>> {
+                Some(Box::new(ShortDeadWalker(&self.checked)))
+            }
+        }
+        struct ShortDeadWalker<'a>(&'a AtomicUsize);
+        impl TermWalker for ShortDeadWalker<'_> {
+            fn check(&mut self, _: &str, _: usize) -> TermCheck {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                TermCheck::Dead(1)
+            }
+        }
+
+        let reader = lcg_reader();
+        let inverted = reader
+            .as_any()
+            .downcast_ref::<InvertedIndexReader>()
+            .unwrap();
+        let segment = inverted.segment_readers()[0].read().unwrap();
+        let dictionary = segment.term_dictionary().unwrap().unwrap();
+        let under = |prefix: &str| {
+            dictionary
+                .iter()
+                .filter(|(key, _)| key.starts_with(prefix))
+                .count()
+        };
+        assert!(under("body:ab") > 0 && under("body:b") > 0);
+        let automaton = ShortDead {
+            checked: AtomicUsize::new(0),
+        };
+        assert_eq!(
+            segment.matching_terms("body", &automaton).unwrap(),
+            Vec::new()
+        );
+        // The first term under "ab"; the skip past "a" lands on a term
+        // under "b", which the walk does not check.
+        assert_eq!(automaton.checked.load(Ordering::Relaxed), 1);
     }
 
     // ---- Committed `_id` filter, Issue #1420 -------------------------------

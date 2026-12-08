@@ -11,7 +11,7 @@ use regex_syntax::hir::Look;
 use regex_syntax::hir::literal::{ExtractKind, Extractor};
 
 use crate::error::Result;
-use crate::lexical::index::inverted::core::levenshtein_dfa::{LevenshteinDfa, MAX_DFA_EDITS};
+use crate::lexical::index::inverted::core::levenshtein_dfa::{DEAD, LevenshteinDfa, MAX_DFA_EDITS};
 use crate::util::levenshtein::distance_within;
 
 /// The most characters after the fixed prefix that a
@@ -32,6 +32,51 @@ pub trait Automaton: Send + Sync {
     /// first term with this prefix and ends after the last one. A prefix that
     /// a matching term does not have would drop that term.
     fn initial_seek_term(&self) -> Option<String>;
+
+    /// A walker that checks the terms of a term dictionary's walk one after
+    /// another, and tells which terms the walk can pass over unread (Issue
+    /// #1946), or `None`, the default, for the walk to call
+    /// [`Self::matches`] on each term.
+    fn walker(&self) -> Option<Box<dyn TermWalker + '_>> {
+        None
+    }
+}
+
+/// Checks the terms of a walk over a term dictionary, in ascending order,
+/// for an [`Automaton`] (Issue #1946).
+///
+/// The walk calls the walker instead of [`Automaton::matches`], so its
+/// `Match` and `NoMatch` must agree with `matches`, and it may tell
+/// `Dead(n)` only if `matches` rejects every string that starts with the
+/// term's first `n` bytes.
+///
+/// A walker may keep what it learned of the terms it checked: a term that
+/// shares its first bytes with the term checked before it can be checked
+/// from there.
+pub trait TermWalker {
+    /// What the automaton says of `candidate`.
+    ///
+    /// # Arguments
+    ///
+    /// * `candidate` - The term.
+    /// * `shared` - A number of leading bytes `candidate` is known to share
+    ///   with the candidate of the previous call: 0 is always right, and the
+    ///   first call's is not read.
+    fn check(&mut self, candidate: &str, shared: usize) -> TermCheck;
+}
+
+/// What a [`TermWalker`] says of a term (Issue #1946).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TermCheck {
+    /// The automaton matches it.
+    Match,
+    /// The automaton does not match it.
+    NoMatch,
+    /// The automaton matches no string that starts with the term's first
+    /// this many bytes, at most its length: the walk passes over the terms
+    /// with that prefix unread.
+    Dead(usize),
 }
 
 /// An automaton that matches the strings with a prefix.
@@ -217,6 +262,113 @@ impl Automaton for LevenshteinAutomaton {
     fn initial_seek_term(&self) -> Option<String> {
         self.pattern_prefix.clone()
     }
+
+    /// On the deterministic automaton, a `LevenshteinWalker`; through the
+    /// dynamic program, which has no dead state to tell, none.
+    fn walker(&self) -> Option<Box<dyn TermWalker + '_>> {
+        if !self.uses_dfa() {
+            return None;
+        }
+        Some(Box::new(LevenshteinWalker::new(
+            self.dfa(),
+            self.pattern_prefix.as_deref().unwrap_or(""),
+            self.suffix.len(),
+            self.max_edits,
+        )))
+    }
+}
+
+/// The [`TermWalker`] of a [`LevenshteinAutomaton`] on its deterministic
+/// automaton (Issue #1946).
+///
+/// It keeps the automaton's states along the rest (past the fixed prefix)
+/// of the term it checked last, at its character boundaries, so that a term
+/// that shares a prefix with it runs the automaton from there. A term the
+/// automaton dies on is `Dead` up to the end of the character it died on.
+struct LevenshteinWalker<'a> {
+    /// The automaton of the pattern's rest.
+    dfa: &'a LevenshteinDfa,
+    /// The fixed prefix, which a match starts with.
+    prefix: &'a str,
+    /// At each character boundary `r` up to `valid` of the rest of the term
+    /// checked last, the state after its first `r` bytes. `states[0]` is the
+    /// initial state.
+    states: Box<[u32]>,
+    /// How many leading bytes of the rest of the term checked last have
+    /// their states in `states`; `None` before the first term and after one
+    /// without the prefix.
+    valid: Option<usize>,
+}
+
+impl<'a> LevenshteinWalker<'a> {
+    /// A walker over `dfa`, built for a rest of `chars` characters and
+    /// `max_edits` edits, after `prefix`.
+    fn new(dfa: &'a LevenshteinDfa, prefix: &'a str, chars: usize, max_edits: u32) -> Self {
+        // Each character read takes every position of the nondeterministic
+        // automaton one step further along the rest or one edit up, so the
+        // automaton is dead after `chars + max_edits + 1` characters, which
+        // take at most 4 bytes each.
+        let mut states = vec![0; 4 * (chars + max_edits as usize + 1) + 1].into_boxed_slice();
+        states[0] = dfa.initial();
+        LevenshteinWalker {
+            dfa,
+            prefix,
+            states,
+            valid: None,
+        }
+    }
+
+    /// The rest of `candidate` past the fixed prefix, forgetting the states
+    /// when it has no fixed prefix.
+    #[cold]
+    fn enter<'c>(&mut self, candidate: &'c str) -> Option<&'c str> {
+        let rest = candidate.strip_prefix(self.prefix);
+        if rest.is_none() {
+            self.valid = None;
+        }
+        rest
+    }
+}
+
+impl TermWalker for LevenshteinWalker<'_> {
+    fn check(&mut self, candidate: &str, shared: usize) -> TermCheck {
+        let prefix_len = self.prefix.len();
+        // The rest, and how far into it the states of the term checked last
+        // hold for this one too.
+        let (rest, resume) = match (self.valid, candidate.get(prefix_len..)) {
+            (Some(valid), Some(rest)) if shared >= prefix_len => {
+                let mut resume = (shared - prefix_len).min(valid).min(rest.len());
+                // A boundary of this rest is one of the last rest's too, as
+                // they share the bytes before it.
+                while !rest.is_char_boundary(resume) {
+                    resume -= 1;
+                }
+                (rest, resume)
+            }
+            _ => match self.enter(candidate) {
+                Some(rest) => (rest, 0),
+                None => return TermCheck::NoMatch,
+            },
+        };
+        let mut state = self.states[resume];
+        for (at, c) in rest[resume..].char_indices() {
+            #[cfg(test)]
+            test_hooks::record_step();
+            state = self.dfa.step(state, c);
+            let end = resume + at + c.len_utf8();
+            if state == DEAD {
+                self.valid = Some(resume + at);
+                return TermCheck::Dead(prefix_len + end);
+            }
+            self.states[end] = state;
+        }
+        self.valid = Some(rest.len());
+        if self.dfa.distance_of(state).is_some() {
+            TermCheck::Match
+        } else {
+            TermCheck::NoMatch
+        }
+    }
 }
 
 /// An automaton backed by a regular expression.
@@ -286,9 +438,31 @@ impl Automaton for RegexAutomaton {
     }
 }
 
+/// Counts what the tests cannot see from outside (Issue #1946).
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::cell::Cell;
+
+    thread_local! {
+        static STEPS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// One character a `LevenshteinWalker` ran its automaton over.
+    pub(super) fn record_step() {
+        STEPS.with(|count| count.set(count.get() + 1));
+    }
+
+    /// The characters walkers ran their automata over on this thread since
+    /// the last call, which resets the count.
+    pub(crate) fn take_steps() -> usize {
+        STEPS.with(|count| count.replace(0))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lexical::index::inverted::core::levenshtein_dfa::Run;
 
     /// The distance of the whole strings by a plain dynamic program:
     /// Levenshtein, or with `transpositions` optimal string alignment.
@@ -400,6 +574,181 @@ mod tests {
         let automaton = LevenshteinAutomaton::new(&at_limit, 2, 0, true);
         assert_eq!(automaton.distance(&at_limit), Some(0));
         assert!(automaton.dfa.get().is_some());
+    }
+
+    /// How the walks of [`a_walker_checks_each_term_as_a_fresh_run_does`]
+    /// tell a walker what a term shares with the term before it.
+    #[derive(Debug, Clone, Copy)]
+    enum Shared {
+        /// The length of the common prefix.
+        Exact,
+        /// Nothing.
+        Zero,
+        /// One byte less, often inside a character.
+        OneLess,
+        /// Half of it.
+        Half,
+    }
+
+    /// The length of the common prefix of `a` and `b`, in bytes.
+    fn common(a: &str, b: &str) -> usize {
+        a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count()
+    }
+
+    /// Issue #1946: a walker over the terms in byte order says of each what
+    /// a fresh run of the deterministic automaton over it says, however
+    /// much of the term before it it is told the term shares (the exact
+    /// common prefix, none, one byte less, half, and nonsense on the first
+    /// term), whether it is given every term or skips past each `Dead`
+    /// prefix as a dictionary walk does, over terms with and without the
+    /// fixed prefix and of characters of 1 to 3 bytes; and every term that
+    /// starts with a `Dead` prefix is rejected.
+    #[test]
+    fn a_walker_checks_each_term_as_a_fresh_run_does() {
+        let mut terms = strings(&['a', 'b', 'é', 'ê', '日'], 4);
+        terms.sort();
+        let mut checked = 0usize;
+        for pattern in ["", "a", "ab", "éa", "a日b", "abéb"] {
+            for max_edits in 0..=2 {
+                for prefix_length in 0..=2 {
+                    for transpositions in [false, true] {
+                        let automaton = LevenshteinAutomaton::new(
+                            pattern,
+                            max_edits,
+                            prefix_length,
+                            transpositions,
+                        );
+                        let prefix: String = pattern.chars().take(prefix_length).collect();
+                        let fresh = |term: &str| match term.strip_prefix(prefix.as_str()) {
+                            None => TermCheck::NoMatch,
+                            Some(rest) => match automaton.dfa().run(rest) {
+                                Run::Within(_) => TermCheck::Match,
+                                Run::TooFar => TermCheck::NoMatch,
+                                Run::Dead(len) => TermCheck::Dead(prefix.len() + len),
+                            },
+                        };
+                        // Matches by the plain dynamic program, independent of the
+                        // automaton.
+                        let matches = |term: &str| {
+                            term.starts_with(prefix.as_str())
+                                && reference(pattern, term, transpositions) <= max_edits as usize
+                        };
+                        let expected: Vec<TermCheck> = terms.iter().map(|t| fresh(t)).collect();
+                        for (term, check) in terms.iter().zip(&expected) {
+                            assert_eq!(
+                                *check == TermCheck::Match,
+                                matches(term),
+                                "{pattern:?} {max_edits} {prefix_length} {transpositions}: {term:?}"
+                            );
+                            if let TermCheck::Dead(len) = *check {
+                                let dead = &term.as_bytes()[..len];
+                                for other in terms.iter().filter(|t| t.as_bytes().starts_with(dead))
+                                {
+                                    assert!(
+                                        !matches(other),
+                                        "{pattern:?} {max_edits} {prefix_length} {transpositions}: {term:?} is dead after {len} bytes, {other:?} matches"
+                                    );
+                                }
+                            }
+                        }
+                        for shared in [Shared::Exact, Shared::Zero, Shared::OneLess, Shared::Half] {
+                            for skip in [false, true] {
+                                let context = format!(
+                                    "{pattern:?} {max_edits} {prefix_length} {transpositions}, {shared:?}, skip {skip}"
+                                );
+                                let mut walker = automaton.walker().expect("a walker");
+                                let mut previous: Option<&str> = None;
+                                let mut at = 0;
+                                while at < terms.len() {
+                                    let term = terms[at].as_str();
+                                    let told = match previous {
+                                        None => 12_345,
+                                        Some(previous) => {
+                                            let exact = common(previous, term);
+                                            match shared {
+                                                Shared::Exact => exact,
+                                                Shared::Zero => 0,
+                                                Shared::OneLess => exact.saturating_sub(1),
+                                                Shared::Half => exact / 2,
+                                            }
+                                        }
+                                    };
+                                    let check = walker.check(term, told);
+                                    assert_eq!(check, expected[at], "{context}: {term:?}");
+                                    checked += 1;
+                                    previous = Some(term);
+                                    at = match check {
+                                        TermCheck::Dead(len) if skip => {
+                                            let dead = &term.as_bytes()[..len];
+                                            terms.partition_point(|t| {
+                                                t.as_str() <= term || t.as_bytes().starts_with(dead)
+                                            })
+                                        }
+                                        _ => at + 1,
+                                    };
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 100_000, "{checked}");
+    }
+
+    /// Issue #1946: a walker keeps a state at the end of each character of
+    /// up to 4 bytes, for terms that stay within the distance for as many
+    /// characters as the automaton allows: the pattern's and its edits'.
+    #[test]
+    fn a_walker_keeps_the_states_of_four_byte_characters() {
+        let mut terms = strings(&['\u{1d51e}', '\u{1d51f}', 'a'], 5);
+        terms.sort();
+        let pattern = "\u{1d51e}\u{1d51f}";
+        for max_edits in 0..=2 {
+            for transpositions in [false, true] {
+                let automaton = LevenshteinAutomaton::new(pattern, max_edits, 0, transpositions);
+                let mut walker = automaton.walker().expect("a walker");
+                let mut previous = "";
+                let mut longest = 0;
+                for term in &terms {
+                    let distance = reference(pattern, term, transpositions);
+                    let check = walker.check(term, common(previous, term));
+                    assert_eq!(
+                        check == TermCheck::Match,
+                        distance <= max_edits as usize,
+                        "{max_edits} {transpositions}: {term:?}"
+                    );
+                    if check == TermCheck::Match {
+                        longest = longest.max(term.chars().count());
+                    }
+                    previous = term;
+                }
+                // A match of the pattern's 2 characters and every edit an
+                // insertion: the walker kept that many 4-byte states.
+                assert_eq!(
+                    longest,
+                    2 + max_edits as usize,
+                    "{max_edits} {transpositions}"
+                );
+            }
+        }
+    }
+
+    /// Issue #1946: the dynamic program, above 2 edits or past 128
+    /// characters after the fixed prefix, has no dead state to tell, so
+    /// there is no walker, and asking for one builds no automaton.
+    #[test]
+    fn the_dynamic_program_has_no_walker() {
+        let long = "a".repeat(MAX_DFA_SUFFIX_CHARS + 1);
+        for automaton in [
+            LevenshteinAutomaton::new("abcd", 3, 0, true),
+            LevenshteinAutomaton::new(long.as_str(), 1, 0, true),
+        ] {
+            assert!(automaton.walker().is_none());
+            assert!(!automaton.has_built_dfa());
+        }
+        let automaton = LevenshteinAutomaton::new(long.as_str(), 1, 1, true);
+        assert!(automaton.walker().is_some());
     }
 
     /// Clones share the deterministic automaton, whichever of them builds

@@ -67,7 +67,7 @@ A document frequency is summed across segments and counts deleted documents unti
 
 ### Differences from Lucene
 
-- Lucene intersects a Levenshtein automaton with the terms dictionary. Laurus walks the terms that share the fixed prefix and computes each one's edit distance. The candidates are the same.
+- Lucene intersects a Levenshtein automaton with the terms dictionary, seeking to the next string the automaton can accept. Laurus walks the terms that share the fixed prefix, checks each with a Levenshtein automaton, and passes over the terms under a prefix the automaton rejects by their front-coded lengths, without seeking; a word of more than 128 characters after the fixed prefix is checked with a dynamic program instead. The candidates are the same.
 - Lucene's `FuzzyTermsEnum` stops enumerating terms at an edit distance once the kept candidates all score higher than such a term could. That only saves work, since the check on the lowest kept score drops such a term anyway, and Laurus leaves it out. That the suggestions are the same is reasoned from Lucene's source, not checked by running Lucene.
 - Only Lucene's internal edit distance is ported. Lucene's other `StringDistance` measures, which Elasticsearch's `string_distance` selects, are not. Of the comparators, Lucene takes any; Laurus offers its two built-in ones.
 - A `num_sug` or `max_inspections` of 0 gives no suggestions, where Lucene fails with an exception.
