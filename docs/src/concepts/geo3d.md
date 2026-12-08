@@ -116,8 +116,16 @@ so external code can reference the exact values laurus uses.
 
 Five query types target `Geo3d` fields. All five are
 [`IntersectVisitor`](bkd_tree.md#query-the-intersectvisitor-protocol) implementations
-on top of the shared 3D BKD-Tree, and read only the field's BKD-Tree: a
+on top of the shared 3D BKD-Tree, and need the field's BKD-Tree: a
 `Geo3d` field that is stored but not indexed matches none of them.
+
+In a Boolean query whose lead, a more selective required clause, has few
+documents against the points a walk would match, the sphere, box, polyline
+and polygon queries check the lead's documents from the field's DocValues
+instead of walking the tree, in the segments with a tree, with the same
+matches and scores (Issue #1951); see
+[Lexical Search](search/lexical_search.md#geodistancequery--geoboundingboxquery).
+`Geo3dNearestQuery` always walks the tree.
 
 ### Sphere (radius) — `Geo3dDistanceQuery`
 

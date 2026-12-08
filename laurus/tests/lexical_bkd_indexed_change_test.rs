@@ -10,6 +10,11 @@
 //! the whole index (a `count` with a threshold, a cached filter) then missed
 //! the documents of the second group, and a merge kept only the trees'
 //! points, so that every search missed them.
+//!
+//! A change of `indexed` on a Geo3d field is refused too (Issue #1951): its
+//! queries check documents from DocValues beside the tree, and a merge of
+//! segments with and without the tree would write a column holding values
+//! whose points no tree holds.
 
 use std::sync::Arc;
 
@@ -17,11 +22,12 @@ use laurus::analysis::analyzer::standard::StandardAnalyzer;
 use laurus::lexical::core::field::{
     DateTimeOption, FieldOption, FloatOption, Geo3dOption, GeoOption, IntegerOption, TextOption,
 };
+use laurus::lexical::query::geo3d::Geo3dDistanceQuery;
 use laurus::lexical::query::{BooleanQueryBuilder, NumericRangeQuery, Query, TermQuery};
 use laurus::lexical::{LexicalIndexConfig, LexicalSearchRequest, LexicalStore};
 use laurus::storage::Storage;
 use laurus::storage::memory::{MemoryStorage, MemoryStorageConfig};
-use laurus::{DataValue, Document, GeoPoint, LaurusError};
+use laurus::{DataValue, Document, GeoEcefPoint, GeoPoint, LaurusError};
 
 /// A store with `v` as `option` and the text field `body`, its segments'
 /// parts written as files of their own, so that the listing shows which
@@ -64,7 +70,14 @@ fn scanned(indexed: bool) -> [FieldOption; 4] {
     ]
 }
 
-/// A value of `option`'s type, for the options of [`scanned`].
+/// A Geo3d field, whose queries check documents from DocValues beside the
+/// tree (Issue #1951), so that a change of its `indexed` is refused too.
+fn geo3d(indexed: bool) -> FieldOption {
+    FieldOption::Geo3d(Geo3dOption::default().indexed(indexed))
+}
+
+/// A value of `option`'s type, for the options of [`scanned`] and
+/// [`geo3d`].
 fn value_of(option: &FieldOption) -> DataValue {
     match option {
         FieldOption::Integer(_) => DataValue::Int64(100),
@@ -76,6 +89,7 @@ fn value_of(option: &FieldOption) -> DataValue {
             lat: 10.0,
             lon: 20.0,
         }),
+        FieldOption::Geo3d(_) => DataValue::GeoEcef(GeoEcefPoint::new(1.0, 2.0, 3.0)),
         other => panic!("no value for {other:?}"),
     }
 }
@@ -141,13 +155,16 @@ fn found_by_path(store: &LexicalStore) -> Vec<(&'static str, usize)> {
     ]
 }
 
-/// `update_field_option` refuses to change `indexed` on the four options,
-/// in either direction, and the option stays: the next segment holds a tree
-/// exactly when the field was indexed. Text and Geo3d change as before.
+/// `update_field_option` refuses to change `indexed` on the four options
+/// and on Geo3d (Issue #1951), in either direction, and the option stays:
+/// the next segment holds a tree exactly when the field was indexed. Text
+/// changes as before.
 #[test]
 fn update_field_option_refuses_a_change_of_indexed_on_a_scanned_field() {
     for from in [true, false] {
-        for (old, new) in scanned(from).into_iter().zip(scanned(!from)) {
+        let olds = scanned(from).into_iter().chain([geo3d(from)]);
+        let news = scanned(!from).into_iter().chain([geo3d(!from)]);
+        for (old, new) in olds.zip(news) {
             let (store, storage) = store(old.clone(), 1024);
             let err = store.update_field_option("v", new).unwrap_err();
             assert!(
@@ -167,21 +184,10 @@ fn update_field_option_refuses_a_change_of_indexed_on_a_scanned_field() {
         }
     }
 
-    for (old, new) in [
-        (
-            FieldOption::Text(TextOption::default()),
-            FieldOption::Text(TextOption::default().indexed(false)),
-        ),
-        (
-            FieldOption::Geo3d(Geo3dOption::default()),
-            FieldOption::Geo3d(Geo3dOption::default().indexed(false)),
-        ),
-    ] {
-        let (store, _) = store(old.clone(), 1024);
-        store
-            .update_field_option("v", new)
-            .unwrap_or_else(|e| panic!("{old:?}: {e}"));
-    }
+    let (store, _) = store(FieldOption::Text(TextOption::default()), 1024);
+    store
+        .update_field_option("v", FieldOption::Text(TextOption::default().indexed(false)))
+        .unwrap_or_else(|e| panic!("Text: {e}"));
 }
 
 /// `rebuild_field` to `indexed: false`, even with an analyzer, leaves no
@@ -220,5 +226,56 @@ fn rebuild_field_to_not_indexed_leaves_no_tree_and_every_path_finds_every_docume
         for (path, found) in found_by_path(&store) {
             assert_eq!(found, 8, "cache {filter_cache}, merged, {path}");
         }
+    }
+}
+
+/// Issue #1951: `rebuild_field` of a Geo3d field to `indexed: false` leaves
+/// no segment with a tree, before and after a merge with the segments
+/// written afterwards, so that no merged segment keeps a tree beside a
+/// column of values whose points the tree does not hold. Its queries, which
+/// match only through a tree, then match nothing, alone or after a term.
+#[test]
+fn rebuild_field_of_geo3d_to_not_indexed_leaves_no_tree() {
+    let put_points = |store: &LexicalStore, ids: std::ops::RangeInclusive<u64>| {
+        for i in ids {
+            let doc = Document::builder()
+                .add_field(
+                    "v",
+                    DataValue::GeoEcef(GeoEcefPoint::new(i as f64, 0.0, 0.0)),
+                )
+                .add_text("body", "common")
+                .build();
+            store.upsert_document(i, doc).unwrap();
+        }
+        store.commit().unwrap();
+    };
+    let (store, storage) = store(geo3d(true), 1024);
+    put_points(&store, 1..=4);
+    assert_eq!(trees(&storage).len(), 1, "the first segment has a tree");
+
+    store.rebuild_field("v", geo3d(false), None).unwrap();
+    put_points(&store, 5..=8);
+    assert_eq!(trees(&storage), Vec::<String>::new());
+    store.optimize().unwrap();
+    assert_eq!(trees(&storage), Vec::<String>::new(), "merged");
+
+    let sphere = || -> Box<dyn Query> {
+        Box::new(Geo3dDistanceQuery::new(
+            "v",
+            GeoEcefPoint::new(4.0, 0.0, 0.0),
+            100.0,
+        ))
+    };
+    let after_a_term = BooleanQueryBuilder::new()
+        .must(Box::new(TermQuery::new("body", "common")))
+        .must(sphere())
+        .build();
+    let queries: [(&str, Box<dyn Query>); 2] = [
+        ("alone", sphere()),
+        ("after a term", Box::new(after_a_term)),
+    ];
+    for (name, query) in queries {
+        let found = store.count(LexicalSearchRequest::new(query)).unwrap();
+        assert_eq!(found, 0, "{name}");
     }
 }

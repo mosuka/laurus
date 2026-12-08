@@ -1092,12 +1092,6 @@ impl FieldOption {
     /// DateTime and Geo, whose range and geo queries fall back to the
     /// stored values (Issue #1600). Geo3d's queries match only through a
     /// tree, and the other options have none.
-    ///
-    /// A change of `indexed` on such a field rewrites every segment (Issue
-    /// #1868). Applied to the segments written afterwards only, it would
-    /// leave some segments with the field's tree and others without, and
-    /// the whole reader, a segment's view and a merge read those
-    /// differently.
     pub(crate) fn scans_stored_without_tree(&self) -> bool {
         matches!(
             self,
@@ -1106,6 +1100,25 @@ impl FieldOption {
                 | FieldOption::DateTime(_)
                 | FieldOption::Geo(_)
         )
+    }
+
+    /// Whether a change of `indexed` on this field rewrites every segment
+    /// (Issue #1868). Applied to the segments written afterwards only, it
+    /// would leave some segments with the field's tree and others without
+    /// it but with the field's values, which a query reads beside the tree:
+    ///
+    /// - the stored documents that the queries of the fields of
+    ///   [`scans_stored_without_tree`](Self::scans_stored_without_tree)
+    ///   scan in a segment without the tree, which the whole reader, a
+    ///   segment's view and a merge read differently;
+    /// - the DocValues from which a Geo3d query checks the documents of a
+    ///   more selective clause (Issue #1951), which a merge of the two kinds
+    ///   of segments would write for documents whose points no tree holds.
+    ///   The check trusts a segment's column only when it holds as many
+    ///   points as the tree, which a column holding values without points
+    ///   could match while holding other points.
+    pub(crate) fn rewrites_segments_on_indexed_change(&self) -> bool {
+        self.scans_stored_without_tree() || matches!(self, FieldOption::Geo3d(_))
     }
 
     /// Whether this field's original value is kept in the stored

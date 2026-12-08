@@ -94,7 +94,7 @@ A conjunction (the `Must` and `Filter` clauses, and the `Should` clauses under `
 - A disjunction, a conjunction or an exclusion nested in a Boolean query is two-phase when one of its clauses is.
 - A graph phrase (a quoted value through a multi-word synonym) is two-phase too (Issue #1936). Its approximation is the documents that hold, for every boundary between two neighboring nodes of its graph, a term of an arc spanning it, among the arcs on a path whose terms are all in the index; on such a document, a walk over the arcs that looks only at which terms it holds keeps out a document where no path has all its terms, and only then are positions read, each term's once.
 - A span query is two-phase too (Issue #1936). A span needs a span of every clause of a near query and of both sides of a containing or a within query, so its approximation is the documents that hold every term of the span query; only on such a document are positions read, each term's once, to make the spans. A span query implemented outside laurus (a `SpanQuery` that gives no `span_plan`), or one holding such a query, still finds all its matches when its matcher is made.
-- Geo queries find all their matches when their matcher is made, so they are not two-phase, but for a `GeoDistanceQuery`, `GeoBoundingBoxQuery`, `GeoPolygonQuery` or `GeoPolylineQuery` that is a `Must`, `Should` or uncached `Filter` clause of a Boolean query with a `Must` or `Filter` clause (Issue #1951). When another clause leads with few enough documents against the points its walk of the BKD tree would match, it checks that clause's documents one at a time from DocValues instead, and is two-phase then; see [GeoDistanceQuery / GeoBoundingBoxQuery](#geodistancequery--geoboundingboxquery).
+- Geo queries find all their matches when their matcher is made, so they are not two-phase, but for a `GeoDistanceQuery`, `GeoBoundingBoxQuery`, `GeoPolygonQuery`, `GeoPolylineQuery` or one of their `Geo3d` counterparts (`Geo3dDistanceQuery`, `Geo3dBoundingBoxQuery`, `Geo3dPolygonQuery`, `Geo3dPolylineQuery`) that is a `Must`, `Should` or uncached `Filter` clause of a Boolean query with a `Must` or `Filter` clause (Issue #1951). When another clause leads with few enough documents against the points its walk of the BKD tree would match, it checks that clause's documents one at a time from DocValues instead, and is two-phase then; see [GeoDistanceQuery / GeoBoundingBoxQuery](#geodistancequery--geoboundingboxquery).
 
 A top-k search, not `parallel`, of a Boolean query of two or more `Should` clauses alone, with no `minimum_should_match`, each a term, a synonym, a phrase or a graph phrase, runs on Block-Max WAND instead of the Boolean's scorer (Issue #1936). It moves a phrase clause from match to match, checking positions as it goes, as Lucene's WAND does, and skips the documents whose clauses' score bounds cannot reach the top k. A phrase's bound is BM25's, `boost × (the sum of its positions' IDFs) × (k1 + 1)`, the same in every block. A graph phrase's is the same, with the largest sum of IDFs along a path, and its boost times the largest product of the boosts along a path.
 
@@ -325,8 +325,9 @@ whose documents carry the field, or a field configured
 documents actually present in that segment.
 
 In a Boolean query with a `Must` or `Filter` clause, a clause of
-`GeoDistanceQuery`, `GeoBoundingBoxQuery`, `GeoPolygonQuery` or
-`GeoPolylineQuery` compares the documents of its lead, the cheapest of the
+`GeoDistanceQuery`, `GeoBoundingBoxQuery`, `GeoPolygonQuery`,
+`GeoPolylineQuery` or one of their `Geo3d` counterparts compares the
+documents of its lead, the cheapest of the
 other required clauses, with an estimate of the points its walk of the BKD
 tree would match: those of the cells the walk takes whole and half of those
 of the leaves it crosses, read from the tree's internal nodes without its
@@ -337,13 +338,15 @@ the estimate times the shape's documents per point, the geo clause does not
 walk the tree: it checks only the lead's documents, reading each one's
 points from the field's DocValues and testing them as its walk does, as
 Lucene's `IndexOrDocValuesQuery` does. The documents per point are 1 for a
-circle and a box, 1/4 for a polygon, whose walk takes the cells inside it
-whole without testing their points, and 2 for a polyline, whose walk takes
-no cell whole and tests every point of the leaves it crosses. Otherwise,
+circle, a `Geo` box, a sphere and a `Geo3d` polyline, whose walks score
+every point by its distance, 1/4 for a polygon and a `Geo3d` box, whose
+walks take the cells inside them whole without testing their points, and 2
+for a `Geo` polyline, whose walk takes no cell whole and tests every point
+of the leaves it crosses at a higher cost than the others. Otherwise,
 and when no other required clause leads it, it walks the tree. Either way
 it matches the same documents with the same scores. The check needs the field's DocValues, which
-a `Geo` field writes when it is stored and has `doc_values` (both the
-default), holding the same points as the tree in every segment; a segment
+a `Geo` or `Geo3d` field writes when it is stored and has `doc_values`
+(both the default), holding the same points as the tree in every segment; a segment
 whose column lacks some, as after the field's `stored` was changed and
 segments were merged, keeps the walk. The first query that takes the check
 reads, as its matcher is made, the whole column of every segment with a
@@ -493,9 +496,14 @@ let q = Geo3dNearestQuery::new("position", centre, 10)
 | `Geo3dNearestQuery` | Normalised so the closest hit is `1.0`, the farthest in the returned set is `0.0`. |
 
 Geo3d queries require the field to be indexed (`indexed = true`, the
-default): they run entirely on the field's BKD tree and return no hits
-from segments that lack one — there is no stored-document fallback for
-3D queries.
+default): they need the field's BKD tree and return no hits from segments
+that lack one — there is no stored-document fallback for 3D queries. In a
+Boolean query, a `Geo3dDistanceQuery` or a `Geo3dBoundingBoxQuery` may
+check the documents of a more selective clause from DocValues instead, in
+the segments with a tree; see
+[GeoDistanceQuery / GeoBoundingBoxQuery](#geodistancequery--geoboundingboxquery).
+`Geo3dNearestQuery` always walks the tree, as it needs the nearest
+documents of the whole index.
 
 ### Geo3dPolylineQuery
 
@@ -528,7 +536,9 @@ the other 3D queries it reads the field's BKD tree only; a cell is pruned
 when no segment meets it widened by the distance on every side. The
 segments are kept in a tree of boxes, so a cell and a point reach only the
 segments near them, with the results of checking every segment
-(Issue #1783).
+(Issue #1783). In a Boolean query, the polyline may check the documents of
+a more selective clause from DocValues instead; see
+[GeoDistanceQuery / GeoBoundingBoxQuery](#geodistancequery--geoboundingboxquery).
 
 ### Geo3dPolygonQuery
 
@@ -567,8 +577,11 @@ and every hit scores the boost, as `GeoPolygonQuery`'s. The polygon has to
 lie within a hemisphere; one around a pole or across the antimeridian needs
 nothing special. Like the other 3D queries it reads the field's BKD tree
 only. A cell's corners are projected from the centre onto a plane where
-every edge is straight, and a cell inside the polygon is taken whole. See
-[3D Geographic Search](../geo3d.md) for the details.
+every edge is straight, and a cell inside the polygon is taken whole. In a
+Boolean query, the polygon may check the documents of a more selective
+clause from DocValues instead; see
+[GeoDistanceQuery / GeoBoundingBoxQuery](#geodistancequery--geoboundingboxquery).
+See [3D Geographic Search](../geo3d.md) for the details.
 
 ### SpanQuery
 

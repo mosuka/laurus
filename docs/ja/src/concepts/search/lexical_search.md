@@ -94,7 +94,7 @@ AND（`Must` 句と `Filter` 句、および `minimum_should_match` の下の `S
 - Boolean クエリの中に入れ子にした OR・AND・除外は、句のどれかが二相なら、それ自身も二相です。
 - グラフのフレーズ（複数語の同義語を通る引用符の値）も二相です（Issue #1936）。近似は、グラフの隣り合う節の間の区切りごとに、その区切りをまたぐ辺（どのタームもインデックスにある道の上の辺）のタームのどれかを含むドキュメントです。そうしたドキュメントでは、どのタームを含むかだけを見て辺をたどり、どの道もタームがそろわないドキュメントを除きます。位置を読むのはその後で、タームごとに 1 回です。
 - span クエリも二相です（Issue #1936）。span は、near クエリでは句ごとに、containing・within クエリでは両側に span が要ります。そのため近似は、span クエリのタームを全部含むドキュメントです。位置を読むのはそうしたドキュメントでだけで、タームごとに 1 回読んで span を作ります。laurus の外で実装した span クエリ（`span_plan` を返さない `SpanQuery`）と、それを含む span クエリは、今までどおり matcher を作るときに一致を全部求めます。
-- geo クエリは、matcher を作るときに一致を全部求めるので、二相ではありません。ただし、`Must` 句か `Filter` 句のある Boolean クエリの、`Must` 句・`Should` 句・キャッシュから読まない `Filter` 句の `GeoDistanceQuery`・`GeoBoundingBoxQuery`・`GeoPolygonQuery`・`GeoPolylineQuery` は別です（Issue #1951）。BKD tree をたどってマッチする点の数に比べて十分に少ないドキュメントのほかの句が先頭に立つと、その句のドキュメントを 1 件ずつ DocValues で確かめ、そのときは二相です。[GeoDistanceQuery / GeoBoundingBoxQuery](#geodistancequery--geoboundingboxquery) を参照してください。
+- geo クエリは、matcher を作るときに一致を全部求めるので、二相ではありません。ただし、`Must` 句か `Filter` 句のある Boolean クエリの、`Must` 句・`Should` 句・キャッシュから読まない `Filter` 句の `GeoDistanceQuery`・`GeoBoundingBoxQuery`・`GeoPolygonQuery`・`GeoPolylineQuery` と、その `Geo3d` 版（`Geo3dDistanceQuery`・`Geo3dBoundingBoxQuery`・`Geo3dPolygonQuery`・`Geo3dPolylineQuery`）は別です（Issue #1951）。BKD tree をたどってマッチする点の数に比べて十分に少ないドキュメントのほかの句が先頭に立つと、その句のドキュメントを 1 件ずつ DocValues で確かめ、そのときは二相です。[GeoDistanceQuery / GeoBoundingBoxQuery](#geodistancequery--geoboundingboxquery) を参照してください。
 
 `Should` 句だけを 2 つ以上持ち、`minimum_should_match` の無い Boolean クエリで、句がどれもターム・同義語・フレーズ・グラフのフレーズなら、`parallel` でない上位 k 件の検索は Boolean の scorer の代わりに Block-Max WAND で走ります（Issue #1936）。フレーズの句は、Lucene の WAND と同じく、位置を確かめながら一致から一致へ動かします。そして、句の点数の上限を足しても上位 k に届かないドキュメントを飛ばします。フレーズの上限は BM25 の上限 `boost × (位置ごとの IDF の和) × (k1 + 1)` で、どの block でも同じです。グラフのフレーズの上限も同じ式で、IDF は道に沿った和の最大です。boost には、道に沿ったブーストの積の最大が掛かります。
 
@@ -323,7 +323,8 @@ BKD tree があればそれを使用し、座標は tree 自体から直接読�
 実際に存在する保存済みドキュメントのみを走査するフォールバックを使用します。
 
 `Must` 句か `Filter` 句のある Boolean クエリでは、`GeoDistanceQuery`・
-`GeoBoundingBoxQuery`・`GeoPolygonQuery`・`GeoPolylineQuery` の句は、
+`GeoBoundingBoxQuery`・`GeoPolygonQuery`・`GeoPolylineQuery` と、その
+`Geo3d` 版の句は、
 ほかの必須の句のうち最も安い句（先頭）のドキュメントの数と、BKD tree を
 たどってマッチする点の数の見積もりを比べます（Issue #1951）。見積もりは、
 tree をたどるときにまとめて取るセルの点をすべてと、通る葉の点の半分を数えた
@@ -333,13 +334,16 @@ tree をたどるときにまとめて取るセルの点をすべてと、通る
 形ごとの係数を掛けた数より少なければ、geo の句は tree をたどらず、先頭の句の
 ドキュメントだけを、それぞれの点をフィールドの DocValues から読み、tree を
 たどるときと同じ判定で確かめます。Lucene の `IndexOrDocValuesQuery` と同じ
-考え方です。係数は、円と箱が 1、内側のセルを点を判定せずにまとめて取る
-多角形が 1/4、セルをまとめて取らず、通る葉の点をすべて判定する折れ線が 2 です。
+考え方です。係数は、どの点も距離で採点する円・`Geo` の箱・球・`Geo3d` の
+折れ線が 1、内側のセルを点を判定せずにまとめて取る多角形と `Geo3d` の箱が
+1/4、セルをまとめて取らず、通る葉の点をすべて、ほかより高い費用で判定する
+`Geo` の折れ線が 2 です。
 そうでないとき、またほかに先頭となる必須の句が無いときは、tree を
 たどります。
 どちらでも、同じドキュメントに同じスコアでマッチします。確かめには
-フィールドの DocValues が要ります。`Geo` フィールドは、保存し（stored）、
-`doc_values` があるとき（どちらも既定）に DocValues を書きます。また、どの
+フィールドの DocValues が要ります。`Geo` と `Geo3d` のフィールドは、
+保存し（stored）、`doc_values` があるとき（どちらも既定）に DocValues を
+書きます。また、どの
 セグメントでも列が tree と同じ点を持つ必要があります。フィールドの `stored` を
 変えた後にマージしたときのように、列に欠けた点があるセグメントでは、tree を
 たどります。確かめを使う最初のクエリは、matcher を作るときに、そのフィールドの
@@ -480,9 +484,13 @@ let q = Geo3dNearestQuery::new("position", centre, 10)
 | `Geo3dNearestQuery` | 最も近いヒットが `1.0`、返却された集合内で最も遠いヒットが `0.0` となるよう正規化 |
 
 geo3d クエリはフィールドがインデックスされていること（`indexed = true`、
-デフォルト）を必要とします。これらは完全にフィールドの BKD tree 上で動作し、
+デフォルト）を必要とします。これらはフィールドの BKD tree を必要とし、
 BKD tree を持たないセグメントからはヒットを返しません — 3D クエリには
-保存済みドキュメントへのフォールバックはありません。
+保存済みドキュメントへのフォールバックはありません。Boolean クエリでは、
+`Geo3dDistanceQuery` と `Geo3dBoundingBoxQuery` は、より絞り込む句の
+ドキュメントを、tree のあるセグメントで DocValues から確かめることが
+あります。[GeoDistanceQuery / GeoBoundingBoxQuery](#geodistancequery--geoboundingboxquery) を参照してください。`Geo3dNearestQuery` は、
+索引全体から最も近いドキュメントを求めるので、常に tree をたどります。
 
 ### Geo3dPolylineQuery
 
@@ -513,7 +521,9 @@ let query = Geo3dPolylineQuery::new("position", path, 500.0);
 クエリと同じくフィールドの BKD ツリーだけを読み、どの線分も、距離だけ四方に
 広げたセルと交わらなければ、そのセルを刈ります。線分は箱の木に入れてあるので、
 セルと点は近くの線分だけを調べ、結果は全部の線分を調べるときと同じです
-（Issue #1783）。
+（Issue #1783）。Boolean クエリでは、より絞り込む句のドキュメントを
+DocValues から確かめることがあります。
+[GeoDistanceQuery / GeoBoundingBoxQuery](#geodistancequery--geoboundingboxquery) を参照してください。
 
 ### Geo3dPolygonQuery
 
@@ -548,7 +558,9 @@ let query = Geo3dPolygonQuery::new("position", polygon);
 で採点します。多角形は半球に収まる必要があり、極を囲む多角形や日付変更線を
 またぐ多角形も特別な扱いは要りません。ほかの 3D クエリと同じくフィールドの
 BKD ツリーだけを読みます。セルの角を、どの辺も直線になる平面に中心から射影
-し、多角形の内側にあるセルは丸ごと取ります。詳しくは
+し、多角形の内側にあるセルは丸ごと取ります。Boolean クエリでは、より
+絞り込む句のドキュメントを DocValues から確かめることがあります。
+[GeoDistanceQuery / GeoBoundingBoxQuery](#geodistancequery--geoboundingboxquery) を参照してください。詳しくは
 [3D 地理検索](../geo3d.md) を参照してください。
 
 ### SpanQuery

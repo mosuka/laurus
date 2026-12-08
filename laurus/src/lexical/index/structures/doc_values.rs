@@ -57,6 +57,9 @@ pub struct FieldDocValues {
     /// The 2-D geo points the values hold, deleted documents' included:
     /// one per `Geo`, each element of a `GeoArray` (Issue #1951).
     geo_points: u64,
+    /// The 3-D (ECEF) points the values hold, deleted documents' included:
+    /// one per `GeoEcef`, each element of a `GeoEcefArray` (Issue #1951).
+    ecef_points: u64,
 }
 
 impl FieldDocValues {
@@ -75,6 +78,14 @@ impl FieldDocValues {
     /// same points; this count against the tree's tells.
     pub(crate) fn geo_points(&self) -> u64 {
         self.geo_points
+    }
+
+    /// The 3-D (ECEF) points the column's values hold, deleted documents'
+    /// included: one per [`FieldValue::GeoEcef`], each element of a
+    /// [`FieldValue::GeoEcefArray`] (Issue #1951), counted as
+    /// [`geo_points`](Self::geo_points) is and for the same check.
+    pub(crate) fn ecef_points(&self) -> u64 {
+        self.ecef_points
     }
 
     /// Get the number of values
@@ -342,19 +353,22 @@ impl DocValuesReader {
             rkyv::from_bytes::<Vec<(u64, FieldValue)>, rkyv::rancor::Error>(&data).map_err(
                 |e| LaurusError::Index(format!("Failed to deserialize DocValues: {}", e)),
             )?;
-        let geo_points = values_vec
-            .iter()
-            .map(|(_, value)| match value {
-                FieldValue::Geo(_) => 1,
-                FieldValue::GeoArray(points) => points.len() as u64,
-                _ => 0,
-            })
-            .sum();
+        let (mut geo_points, mut ecef_points) = (0_u64, 0_u64);
+        for (_, value) in &values_vec {
+            match value {
+                FieldValue::Geo(_) => geo_points += 1,
+                FieldValue::GeoArray(points) => geo_points += points.len() as u64,
+                FieldValue::GeoEcef(_) => ecef_points += 1,
+                FieldValue::GeoEcefArray(points) => ecef_points += points.len() as u64,
+                _ => {}
+            }
+        }
         let values = values_vec.into_iter().collect();
         let fdv = Arc::new(FieldDocValues {
             field_name: field_name.to_string(),
             values,
             geo_points,
+            ecef_points,
         });
 
         self.cache

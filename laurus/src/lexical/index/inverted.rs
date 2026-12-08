@@ -1635,12 +1635,14 @@ impl LexicalIndex for InvertedIndex {
     /// [`Self::rebuild_field`] ends with, without its segment rewrite
     /// (Issue #1494).
     ///
-    /// A change of `indexed` on a field whose queries scan the stored
-    /// documents of a segment without its BKD tree (Integer, Float, DateTime
-    /// and Geo) is refused: applied to the segments written afterwards only,
-    /// it would leave some segments with the tree and others without, which
-    /// the whole reader, a segment's view and a merge read differently
-    /// (Issue #1868). [`Self::rebuild_field`] makes that change.
+    /// A change of `indexed` on a field whose queries read its values beside
+    /// its BKD tree (Integer, Float, DateTime and Geo, which scan the stored
+    /// documents of a segment without the tree, and Geo3d, which checks
+    /// documents from DocValues) is refused: applied to the segments written
+    /// afterwards only, it would leave some segments with the tree and
+    /// others without, which the whole reader, a segment's view and a merge
+    /// read differently (Issues #1868 and #1951). [`Self::rebuild_field`]
+    /// makes that change.
     fn update_field_option(&self, name: &str, option: FieldOption) -> Result<()> {
         let mut fields = self.fields.write();
         let Some(slot) = fields.get_mut(name) else {
@@ -1648,7 +1650,8 @@ impl LexicalIndex for InvertedIndex {
                 "Field '{name}' does not exist in the lexical index"
             )));
         };
-        if (slot.scans_stored_without_tree() || option.scans_stored_without_tree())
+        if (slot.rewrites_segments_on_indexed_change()
+            || option.rewrites_segments_on_indexed_change())
             && slot.indexed() != option.indexed()
         {
             return Err(LaurusError::invalid_argument(format!(

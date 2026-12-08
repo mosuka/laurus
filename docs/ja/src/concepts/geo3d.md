@@ -116,8 +116,16 @@ let (lat, lon, height) = ecef_to_wgs84(&p);
 
 `Geo3d` フィールドを対象とするクエリは 5 種類ある。いずれも 3D BKD-Tree
 を共有する [`IntersectVisitor`](bkd_tree.md#intersectvisitor-プロトコル)
-の実装で、フィールドの BKD-Tree だけを読む。保存するがインデックスしない
+の実装で、フィールドの BKD-Tree を必要とする。保存するがインデックスしない
 `Geo3d` フィールドには、どのクエリも一致しない。
+
+Boolean クエリで、より絞り込む必須の句が先頭に立ち、そのドキュメントが、
+tree をたどってマッチする点に比べて少ないとき、球・箱・折れ線・多角形の
+クエリは、tree をたどらずに、先頭の句のドキュメントをフィールドの
+DocValues から確かめる。tree のあるセグメントで確かめ、マッチとスコアは
+たどるときと同じになる（Issue #1951）。
+[Lexical 検索](search/lexical_search.md#geodistancequery--geoboundingboxquery)
+を参照。`Geo3dNearestQuery` は常に tree をたどる。
 
 ### 球（半径） — `Geo3dDistanceQuery`
 
