@@ -94,7 +94,7 @@ AND（`Must` 句と `Filter` 句、および `minimum_should_match` の下の `S
 - Boolean クエリの中に入れ子にした OR・AND・除外は、句のどれかが二相なら、それ自身も二相です。
 - グラフのフレーズ（複数語の同義語を通る引用符の値）も二相です（Issue #1936）。近似は、グラフの隣り合う節の間の区切りごとに、その区切りをまたぐ辺（どのタームもインデックスにある道の上の辺）のタームのどれかを含むドキュメントです。そうしたドキュメントでは、どのタームを含むかだけを見て辺をたどり、どの道もタームがそろわないドキュメントを除きます。位置を読むのはその後で、タームごとに 1 回です。
 - span クエリも二相です（Issue #1936）。span は、near クエリでは句ごとに、containing・within クエリでは両側に span が要ります。そのため近似は、span クエリのタームを全部含むドキュメントです。位置を読むのはそうしたドキュメントでだけで、タームごとに 1 回読んで span を作ります。laurus の外で実装した span クエリ（`span_plan` を返さない `SpanQuery`）と、それを含む span クエリは、今までどおり matcher を作るときに一致を全部求めます。
-- geo クエリは、matcher を作るときに一致を全部求めるので、二相ではありません。ただし、`Must` 句か `Filter` 句のある Boolean クエリの、`Must` 句・`Should` 句・キャッシュから読まない `Filter` 句の `GeoDistanceQuery` は別です（Issue #1951）。BKD tree をたどって訪れる点の数より少ないドキュメントの句が先頭に立つと、その句のドキュメントを 1 件ずつ DocValues で確かめ、そのときは二相です。[GeoDistanceQuery / GeoBoundingBoxQuery](#geodistancequery--geoboundingboxquery) を参照してください。
+- geo クエリは、matcher を作るときに一致を全部求めるので、二相ではありません。ただし、`Must` 句か `Filter` 句のある Boolean クエリの、`Must` 句・`Should` 句・キャッシュから読まない `Filter` 句の `GeoDistanceQuery`・`GeoBoundingBoxQuery`・`GeoPolygonQuery`・`GeoPolylineQuery` は別です（Issue #1951）。BKD tree をたどってマッチする点の数に比べて十分に少ないドキュメントのほかの句が先頭に立つと、その句のドキュメントを 1 件ずつ DocValues で確かめ、そのときは二相です。[GeoDistanceQuery / GeoBoundingBoxQuery](#geodistancequery--geoboundingboxquery) を参照してください。
 
 `Should` 句だけを 2 つ以上持ち、`minimum_should_match` の無い Boolean クエリで、句がどれもターム・同義語・フレーズ・グラフのフレーズなら、`parallel` でない上位 k 件の検索は Boolean の scorer の代わりに Block-Max WAND で走ります（Issue #1936）。フレーズの句は、Lucene の WAND と同じく、位置を確かめながら一致から一致へ動かします。そして、句の点数の上限を足しても上位 k に届かないドキュメントを飛ばします。フレーズの上限は BM25 の上限 `boost × (位置ごとの IDF の和) × (k1 + 1)` で、どの block でも同じです。グラフのフレーズの上限も同じ式で、IDF は道に沿った和の最大です。boost には、道に沿ったブーストの積の最大が掛かります。
 
@@ -322,13 +322,21 @@ BKD tree があればそれを使用し、座標は tree 自体から直接読�
 `indexed = false, stored = true` と設定されたフィールド）では、そのセグメントに
 実際に存在する保存済みドキュメントのみを走査するフォールバックを使用します。
 
-`Must` 句か `Filter` 句のある Boolean クエリでは、`GeoDistanceQuery` の句は、
-必須の句のうち最も安い句（AND の先頭）のドキュメントの数と、BKD tree を
-たどって訪れる点の数の見積もりを比べます（Issue #1951）。見積もりは、tree の
-葉を読まずに内部の節から求めます。先頭の句のほうが少なければ、距離の句は
-tree をたどらず、先頭の句のドキュメントだけを、それぞれの点をフィールドの
-DocValues から読んで確かめます。Lucene の `IndexOrDocValuesQuery` と同じ
-考え方です。そうでないとき、また自身が先頭のときは、tree をたどります。
+`Must` 句か `Filter` 句のある Boolean クエリでは、`GeoDistanceQuery`・
+`GeoBoundingBoxQuery`・`GeoPolygonQuery`・`GeoPolylineQuery` の句は、
+ほかの必須の句のうち最も安い句（先頭）のドキュメントの数と、BKD tree を
+たどってマッチする点の数の見積もりを比べます（Issue #1951）。見積もりは、
+tree をたどるときにまとめて取るセルの点をすべてと、通る葉の点の半分を数えた
+もので、tree の葉を読まずに内部の節から求めます。DocValues で確かめる geo の
+句はほかの句の先頭にならないので、geo の句どうしは見積もりの小さい順に
+決めます。先頭の句のドキュメントの数が、見積もりに
+形ごとの係数を掛けた数より少なければ、geo の句は tree をたどらず、先頭の句の
+ドキュメントだけを、それぞれの点をフィールドの DocValues から読み、tree を
+たどるときと同じ判定で確かめます。Lucene の `IndexOrDocValuesQuery` と同じ
+考え方です。係数は、円と箱が 1、内側のセルを点を判定せずにまとめて取る
+多角形が 1/4、セルをまとめて取らず、通る葉の点をすべて判定する折れ線が 2 です。
+そうでないとき、またほかに先頭となる必須の句が無いときは、tree を
+たどります。
 どちらでも、同じドキュメントに同じスコアでマッチします。確かめには
 フィールドの DocValues が要ります。`Geo` フィールドは、保存し（stored）、
 `doc_values` があるとき（どちらも既定）に DocValues を書きます。また、どの
@@ -388,6 +396,9 @@ Lucene の多角形のクエリと同じく、どの一致も boost の値（指
 BKD ツリーを使うときは、多角形の中のセルを点ごとに判定せずにまとめて取り、
 辺が通るセルの点だけを 1 つずつ判定します。そのフィールドの BKD ツリーを
 持たないセグメントは、ほかの地理クエリと同じく保存済みドキュメントを走査します。
+Boolean クエリの中では、より絞り込む句のドキュメントを DocValues で確かめる
+こともあります。[GeoDistanceQuery / GeoBoundingBoxQuery](#geodistancequery--geoboundingboxquery)
+を参照してください。
 
 ### GeoPolylineQuery
 
@@ -428,7 +439,10 @@ BKD ツリーを使うときは、どの辺の範囲とも離れたセルを刈�
 辺は球面の円と大円の帯の木に入れてあるので、セルと点は、長くほぼ平行な
 辺の組でも近くの辺だけを調べ、結果は全部の辺を調べるときと同じです
 （Issue #1783、#1793）。そのフィールドの BKD
-ツリーを持たないセグメントは、保存済みドキュメントを走査します。
+ツリーを持たないセグメントは、保存済みドキュメントを走査します。Boolean
+クエリの中では、より絞り込む句のドキュメントを DocValues で確かめることも
+あります。[GeoDistanceQuery / GeoBoundingBoxQuery](#geodistancequery--geoboundingboxquery)
+を参照してください。
 
 ### Geo3dDistanceQuery / Geo3dBoundingBoxQuery / Geo3dNearestQuery
 
