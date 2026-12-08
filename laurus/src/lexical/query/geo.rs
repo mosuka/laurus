@@ -13,6 +13,9 @@ use crate::error::Result;
 use crate::lexical::index::structures::aabb::AABB;
 use crate::lexical::index::structures::visitor::{CellRelation, IntersectVisitor};
 use crate::lexical::query::Query;
+use crate::lexical::query::geo_doc_values::{
+    PointCheck, doc_values_matcher_scorer, doc_values_pay,
+};
 use crate::lexical::query::matcher::{Matcher, PreComputedMatcher};
 use crate::lexical::query::planar_polygon::{PlanarPolygon, PlanarTolerance, ring_bounds};
 use crate::lexical::query::polyline_tree::{PolylineTree, Volume};
@@ -461,6 +464,81 @@ impl GeoDistanceQuery {
     }
 }
 
+/// The relation of the closed box from `min` to `max` (`[lat, lon]`) to the
+/// cell from `cell_min` to `cell_max`, for an estimate of the points a walk
+/// visits (Issue #1951).
+fn relate_box(cell_min: &[f64], cell_max: &[f64], min: [f64; 2], max: [f64; 2]) -> CellRelation {
+    if (0..2).any(|dim| cell_max[dim] < min[dim] || cell_min[dim] > max[dim]) {
+        CellRelation::Outside
+    } else if (0..2).all(|dim| cell_min[dim] >= min[dim] && cell_max[dim] <= max[dim]) {
+        CellRelation::Inside
+    } else {
+        CellRelation::Crosses
+    }
+}
+
+/// About how many points the walks of `bounds` visit on `reader`'s tree of
+/// `field`, one walk per longitude range as
+/// [`GeoDistanceQuery::find_matches`] makes them (Issue #1951), or `None`
+/// when the field has no DocValues, which a check needs, or no tree, or the
+/// tree cannot tell.
+fn cap_bounds_estimate(
+    reader: &dyn LexicalIndexReader,
+    field: &str,
+    bounds: &CapBounds,
+) -> Result<Option<u64>> {
+    if !reader.has_doc_values(field)? {
+        return Ok(None);
+    }
+    let Some(tree) = reader.get_bkd_tree(field)? else {
+        return Ok(None);
+    };
+    let mut estimate = 0_u64;
+    for &(min_lon, max_lon) in &bounds.lon_ranges {
+        let (min, max) = ([bounds.min_lat, min_lon], [bounds.max_lat, max_lon]);
+        let Some(points) = tree
+            .estimate_point_count(&|cell_min, cell_max| relate_box(cell_min, cell_max, min, max))?
+        else {
+            return Ok(None);
+        };
+        estimate = estimate.saturating_add(points);
+    }
+    Ok(Some(estimate))
+}
+
+/// The test of a [`GeoDistanceQuery`] on a document's points, for its check
+/// from DocValues (Issue #1951): that of [`GeoDistanceQuery::find_matches`],
+/// in the bounds of the cap and within the radius, ranked by distance.
+#[derive(Debug)]
+struct DistanceCheck {
+    center: GeoPoint,
+    distance_m: f64,
+    bounds: CapBounds,
+}
+
+impl PointCheck for DistanceCheck {
+    fn best_rank(&self, value: &crate::data::DataValue) -> Option<f64> {
+        let mut best: Option<f64> = None;
+        for point in stored_geo_points(value) {
+            if !self.bounds.contains(&point) {
+                continue;
+            }
+            let distance = self.center.distance_to(&point);
+            if distance <= self.distance_m {
+                best = Some(match best {
+                    Some(best) if best.total_cmp(&distance).is_le() => best,
+                    _ => distance,
+                });
+            }
+        }
+        best
+    }
+
+    fn score(&self, rank: f64) -> f32 {
+        distance_score(rank, self.distance_m)
+    }
+}
+
 /// The score of a match at `distance` metres of a query reaching `radius`
 /// metres: `1` at distance 0, falling linearly to `0` at the radius.
 fn distance_score(distance: f64, radius: f64) -> f32 {
@@ -673,6 +751,41 @@ impl Query for GeoDistanceQuery {
             Box::new(GeoMatcher::new(matches.clone())),
             Box::new(GeoScorer::new(matches, self.boost)),
         ))
+    }
+
+    /// The points in the bounds of the cap, which the walks of
+    /// [`find_matches`](Self::find_matches) visit (Issue #1951).
+    fn index_cost_estimate(&self, reader: &dyn LexicalIndexReader) -> Result<Option<u64>> {
+        cap_bounds_estimate(reader, &self.field, &self.cap_bounds())
+    }
+
+    /// A check of each document's points from DocValues, with the test and
+    /// the score of [`find_matches`](Self::find_matches) (Issue #1951),
+    /// when every segment's column holds the points of its tree. Its scores
+    /// are at most 1, at the center, before the boost.
+    fn doc_values_matcher_scorer(
+        &self,
+        reader: &dyn LexicalIndexReader,
+        lead_cost: u64,
+        index_estimate: u64,
+    ) -> Result<Option<crate::lexical::query::MatcherScorer>> {
+        if !doc_values_pay(lead_cost, index_estimate) {
+            return Ok(None);
+        }
+        let Some(values) = reader.point_doc_values(&self.field)? else {
+            return Ok(None);
+        };
+        if !values.hold_the_trees_geo_points() {
+            return Ok(None);
+        }
+        let check = DistanceCheck {
+            center: self.center,
+            distance_m: self.distance_m,
+            bounds: self.cap_bounds(),
+        };
+        Ok(Some(doc_values_matcher_scorer(
+            values, check, self.boost, 1.0,
+        )))
     }
 
     fn boost(&self) -> f32 {
@@ -6491,5 +6604,818 @@ mod tests {
             wrong.len(),
             &wrong[..wrong.len().min(10)]
         );
+    }
+}
+
+/// Issue #1951: a distance clause that checks a conjunction's lead from
+/// DocValues finds the documents of its walk of the tree, with the same
+/// scores, and it walks no tree when a selective clause leads.
+#[cfg(test)]
+mod doc_values_tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::data::{DataValue, Document};
+    use crate::lexical::core::field::{FieldOption, GeoOption, TextOption};
+    use crate::lexical::index::inverted::per_segment_view::{PerSegmentReaderView, SegmentViews};
+    use crate::lexical::index::inverted::reader::InvertedIndexReader;
+    use crate::lexical::index::structures::bkd_tree::test_hooks::{estimates, walks};
+    use crate::lexical::query::BooleanQuery;
+    use crate::lexical::query::boolean::{BooleanClause, Occur};
+    use crate::lexical::query::geo_doc_values::test_hooks::{documents_checked, matchers_made};
+    use crate::lexical::query::graph_phrase::test_support::Lcg;
+    use crate::lexical::query::graph_phrase::tests::two_phase_moves_disagree;
+    use crate::lexical::query::term::TermQuery;
+    use crate::lexical::reader::PointDocValues;
+    use crate::lexical::{LexicalIndexConfig, LexicalSearchRequest, LexicalStore};
+    use crate::storage::memory::{MemoryStorage, MemoryStorageConfig};
+
+    /// What a batch of [`new_store`] does to a document.
+    enum Op {
+        /// Put `id` with the words of the text and, if any, a location.
+        Put(u64, String, Option<DataValue>),
+        /// Delete `id`.
+        Delete(u64),
+    }
+
+    /// A store of `location`, a `Geo` field of `option`, and `body`, a text
+    /// field, with each batch committed as a segment of its own.
+    fn new_store(option: GeoOption, batches: Vec<Vec<Op>>) -> LexicalStore {
+        let storage: Arc<dyn crate::storage::Storage> =
+            Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let config = LexicalIndexConfig::builder()
+            .add_field("location", FieldOption::Geo(option))
+            .add_field("body", FieldOption::Text(TextOption::default()))
+            .build();
+        let store = LexicalStore::new(storage, config).unwrap();
+        for batch in batches {
+            for op in batch {
+                match op {
+                    Op::Put(id, body, location) => {
+                        let mut doc = Document::builder().add_text("body", body);
+                        if let Some(location) = location {
+                            doc = doc.add_field("location", location);
+                        }
+                        store.upsert_document(id, doc.build()).unwrap();
+                    }
+                    Op::Delete(id) => store.delete_document_by_internal_id(id).unwrap(),
+                }
+            }
+            store.commit().unwrap();
+        }
+        store
+    }
+
+    /// A `Geo` field that holds several points per document (Issue #1174).
+    fn multi_valued() -> GeoOption {
+        GeoOption {
+            multi_valued: true,
+            ..GeoOption::default()
+        }
+    }
+
+    /// The store's reader, and a view of each of its segments.
+    fn readers(store: &LexicalStore) -> (Arc<dyn LexicalIndexReader>, Vec<PerSegmentReaderView>) {
+        let reader = store.reader_for_tests().unwrap();
+        let views = SegmentViews::new(&reader);
+        let segments = reader
+            .as_any()
+            .downcast_ref::<InvertedIndexReader>()
+            .unwrap()
+            .segment_readers()
+            .iter()
+            .map(|segment| views.view(segment))
+            .collect();
+        (reader, segments)
+    }
+
+    /// A random number in `[0, 1)`.
+    fn uniform(rng: &mut Lcg) -> f64 {
+        rng.below(1 << 30) as f64 / (1_u64 << 30) as f64
+    }
+
+    /// The centers of the random queries of
+    /// [`doc_values_find_the_distance_matches_and_score_bits_of_the_index`]:
+    /// in the middle of the points, near the north pole and on it, near the
+    /// antimeridian and on it, and near the south pole on it. A cap of
+    /// radius 0 on the pole or on the antimeridian holds points at distance
+    /// 0 that its bounds, and so the walk, leave out: the pole at another
+    /// longitude, and the antimeridian at the other sign.
+    const CENTERS: [(f64, f64); 6] = [
+        (37.5, 137.5),
+        (89.95, 10.0),
+        (90.0, 10.0),
+        (0.0, 179.95),
+        (0.0, 180.0),
+        (-89.95, -179.99),
+    ];
+
+    /// A random point: mostly in latitudes 37 to 38 and longitudes 137 to
+    /// 138, some near a pole or the antimeridian, some on the north pole or
+    /// on the antimeridian at -180, and some exactly on one of [`CENTERS`].
+    fn random_point(rng: &mut Lcg) -> GeoPoint {
+        match rng.below(12) {
+            10 => GeoPoint::new(90.0, -180.0 + 360.0 * uniform(rng)),
+            11 => GeoPoint::new(0.0, -180.0),
+            0 => GeoPoint::new(89.9 + 0.1 * uniform(rng), -180.0 + 360.0 * uniform(rng)),
+            1 => GeoPoint::new(-90.0 + 0.1 * uniform(rng), -180.0 + 360.0 * uniform(rng)),
+            2 => {
+                let lon = if rng.below(2) == 0 {
+                    179.9 + 0.1 * uniform(rng)
+                } else {
+                    -180.0 + 0.1 * uniform(rng)
+                };
+                GeoPoint::new(-1.0 + 2.0 * uniform(rng), lon)
+            }
+            3 => {
+                let (lat, lon) = CENTERS[rng.below(CENTERS.len() as u64) as usize];
+                GeoPoint::new(lat, lon)
+            }
+            _ => GeoPoint::new(37.0 + uniform(rng), 137.0 + uniform(rng)),
+        }
+    }
+
+    /// A random location: none, one point, or two or three.
+    fn random_location(rng: &mut Lcg) -> Option<DataValue> {
+        match rng.below(6) {
+            0 => None,
+            1 => {
+                let count = 2 + rng.below(2);
+                Some(DataValue::GeoArray(
+                    (0..count).map(|_| random_point(rng)).collect(),
+                ))
+            }
+            _ => Some(DataValue::Geo(random_point(rng))),
+        }
+    }
+
+    /// The words of a random text: "every", and "rare" in about 1 in 40,
+    /// "mid" in 1 in 6 and "common" in 1 in 2.
+    fn random_body(rng: &mut Lcg) -> String {
+        let mut words = vec!["every"];
+        for (word, one_in) in [("rare", 40), ("mid", 6), ("common", 2)] {
+            if rng.below(one_in) == 0 {
+                words.push(word);
+            }
+        }
+        words.join(" ")
+    }
+
+    /// `segments` batches of `per_segment` new ids each, with random texts
+    /// and locations; from the second on, each also puts three earlier ids
+    /// again, with new texts and locations, and deletes two.
+    fn random_batches(rng: &mut Lcg, segments: u64, per_segment: u64) -> Vec<Vec<Op>> {
+        (0..segments)
+            .map(|segment| {
+                let mut batch: Vec<Op> = (segment * per_segment..(segment + 1) * per_segment)
+                    .map(|id| Op::Put(id, random_body(rng), random_location(rng)))
+                    .collect();
+                if segment > 0 {
+                    for _ in 0..3 {
+                        let id = rng.below(segment * per_segment);
+                        batch.push(Op::Put(id, random_body(rng), random_location(rng)));
+                    }
+                    for _ in 0..2 {
+                        batch.push(Op::Delete(rng.below(segment * per_segment)));
+                    }
+                }
+                batch
+            })
+            .collect()
+    }
+
+    /// Issue #1951: on random points (several per document, near the poles
+    /// and the antimeridian, some equal) in six segments with deletions and
+    /// ids put again, the check from DocValues of a distance query, of
+    /// radii 0, negative, NaN, small to the whole sphere, and of random
+    /// boosts, finds what its walk of the tree finds, on the whole reader
+    /// and on each segment's view: its two-phase moves land on the walk's
+    /// matches, and asked about every id in turn, it matches exactly them,
+    /// with the bits of the walk's scores.
+    #[test]
+    fn doc_values_find_the_distance_matches_and_score_bits_of_the_index() {
+        const RADII: [f64; 9] = [
+            0.0,
+            -1.0,
+            f64::NAN,
+            1.0,
+            20_000.0,
+            80_000.0,
+            600_000.0,
+            3_000_000.0,
+            21_000_000.0,
+        ];
+        let mut rng = Lcg(1951);
+        let store = new_store(multi_valued(), random_batches(&mut rng, 6, 40));
+        let (reader, views) = readers(&store);
+        assert_eq!(views.len(), 6, "the premise: a segment per batch");
+        let mut wrong = Vec::new();
+        let (mut matched, mut scored) = (0, 0);
+        for (c, &(lat, lon)) in CENTERS.iter().enumerate() {
+            for (r, &radius) in RADII.iter().enumerate() {
+                let boost = [1.0, 0.5, 2.5][(c + r) % 3];
+                let query = GeoDistanceQuery::new("location", GeoPoint::new(lat, lon), radius)
+                    .with_boost(boost);
+                let mut targets: Vec<(String, &dyn LexicalIndexReader)> =
+                    vec![("the reader".to_string(), reader.as_ref())];
+                for (i, view) in views.iter().enumerate() {
+                    targets.push((format!("segment {i}"), view));
+                }
+                for (name, target) in targets {
+                    let label = format!("{name}, center {c}, radius {radius}");
+                    let matches = query.find_matches(target).unwrap();
+                    let index_scorer = GeoScorer::new(matches.clone(), boost);
+                    let mut reference: Vec<(u64, u32, f32)> = matches
+                        .iter()
+                        .map(|found| (found.doc_id, 1, found.relevance_score))
+                        .collect();
+                    reference.sort_by_key(|found| found.0);
+                    matched += reference.len();
+
+                    let check = || {
+                        query
+                            .doc_values_matcher_scorer(target, 0, u64::MAX)
+                            .unwrap()
+                            .expect("the field has DocValues")
+                    };
+                    for _ in 0..3 {
+                        let (mut matcher, _) = check();
+                        if let Err(fault) = two_phase_moves_disagree(
+                            matcher.as_mut(),
+                            &reference,
+                            Some(&|_: u64| true),
+                            &mut rng,
+                        ) {
+                            wrong.push(format!("{label}: {fault}"));
+                        }
+                    }
+
+                    let (mut matcher, scorer) = check();
+                    for id in 0..260 {
+                        let doc = matcher.approximate_advance(id).unwrap();
+                        if doc != id {
+                            // Before the first id or past the last its
+                            // segments can hold.
+                            if reference.iter().any(|found| found.0 >= id && found.0 < doc) {
+                                wrong.push(format!("{label}: advanced from {id} to {doc}"));
+                            }
+                            if doc == u64::MAX {
+                                break;
+                            }
+                            continue;
+                        }
+                        let found = matcher.matches().unwrap();
+                        let want = reference.iter().any(|found| found.0 == id);
+                        if found != want {
+                            wrong.push(format!("{label}: {id} matches {found}, want {want}"));
+                        } else if found {
+                            scored += 1;
+                            let got = scorer
+                                .score(id, matcher.weighted_term_freq(), None)
+                                .unwrap();
+                            let want = index_scorer.score(id, 1.0, None).unwrap();
+                            if got.to_bits() != want.to_bits() {
+                                wrong.push(format!("{label}: {id} scores {got}, want {want}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            matched > 1_000 && scored > 1_000,
+            "the premise: {matched} matches, {scored} scored"
+        );
+        assert!(
+            wrong.is_empty(),
+            "{} wrong: {:#?}",
+            wrong.len(),
+            &wrong[..wrong.len().min(10)]
+        );
+    }
+
+    /// A distance query that keeps its walk of the tree (Issue #1951): it
+    /// forwards every method but `index_cost_estimate` and
+    /// `doc_values_matcher_scorer`, whose defaults leave it on its index.
+    #[derive(Debug, Clone)]
+    struct IndexOnly(GeoDistanceQuery);
+
+    impl Query for IndexOnly {
+        fn field(&self) -> Option<&str> {
+            Query::field(&self.0)
+        }
+
+        fn matcher(&self, reader: &dyn LexicalIndexReader) -> Result<Box<dyn Matcher>> {
+            self.0.matcher(reader)
+        }
+
+        fn scorer(&self, reader: &dyn LexicalIndexReader) -> Result<Box<dyn Scorer>> {
+            self.0.scorer(reader)
+        }
+
+        fn matcher_scorer(
+            &self,
+            reader: &dyn LexicalIndexReader,
+        ) -> Result<(Box<dyn Matcher>, Box<dyn Scorer>)> {
+            self.0.matcher_scorer(reader)
+        }
+
+        fn boost(&self) -> f32 {
+            self.0.boost()
+        }
+
+        fn set_boost(&mut self, boost: f32) {
+            self.0.set_boost(boost);
+        }
+
+        fn clone_box(&self) -> Box<dyn Query> {
+            Box::new(self.clone())
+        }
+
+        fn description(&self) -> String {
+            self.0.description()
+        }
+
+        fn is_empty(&self, reader: &dyn LexicalIndexReader) -> Result<bool> {
+            self.0.is_empty(reader)
+        }
+
+        fn cost(&self, reader: &dyn LexicalIndexReader) -> Result<u64> {
+            self.0.cost(reader)
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn cache_key(&self) -> Option<String> {
+            self.0.cache_key()
+        }
+    }
+
+    /// A random boolean query of one to four clauses, each a term of `body`
+    /// or a distance query around a random point of the area, and each
+    /// `Must`, `Should`, `Filter` or `MustNot`, a quarter of them with a
+    /// `minimum_should_match` of 1; and the same with each distance query
+    /// in [`IndexOnly`]. Whether a distance clause is in it is the third.
+    fn random_boolean(rng: &mut Lcg) -> (BooleanQuery, BooleanQuery, bool) {
+        let msm = if rng.below(4) == 0 { 1 } else { 0 };
+        let mut query = BooleanQuery::new().with_minimum_should_match(msm);
+        let mut oracle = BooleanQuery::new().with_minimum_should_match(msm);
+        let mut geo = false;
+        for _ in 0..1 + rng.below(4) {
+            let occur = [
+                Occur::Must,
+                Occur::Must,
+                Occur::Should,
+                Occur::Filter,
+                Occur::MustNot,
+            ][rng.below(5) as usize];
+            let boost = [1.0, 0.5, 2.0][rng.below(3) as usize];
+            let (clause, same): (Box<dyn Query>, Box<dyn Query>) = if rng.below(2) == 0 {
+                let word = ["rare", "mid", "common", "every"][rng.below(4) as usize];
+                let term = TermQuery::new("body", word).with_boost(boost);
+                (Box::new(term.clone()), Box::new(term))
+            } else {
+                geo = true;
+                let radius = [5_000.0, 30_000.0, 80_000.0, 200_000.0][rng.below(4) as usize];
+                let center = GeoPoint::new(37.0 + uniform(rng), 137.0 + uniform(rng));
+                let distance = GeoDistanceQuery::new("location", center, radius).with_boost(boost);
+                (Box::new(distance.clone()), Box::new(IndexOnly(distance)))
+            };
+            query.add_clause(BooleanClause::new(clause, occur));
+            oracle.add_clause(BooleanClause::new(same, occur));
+        }
+        (query, oracle, geo)
+    }
+
+    /// The documents and the bits of the scores of the top `limit` of `query`.
+    fn top_hits(store: &LexicalStore, query: &dyn Query, limit: usize) -> Vec<(u64, u32)> {
+        store
+            .search(LexicalSearchRequest::new(query.clone_box()).limit(limit))
+            .unwrap()
+            .hits
+            .iter()
+            .map(|hit| (hit.doc_id, hit.score.to_bits()))
+            .collect()
+    }
+
+    /// How many documents `query` matches.
+    fn count(store: &LexicalStore, query: &dyn Query) -> u64 {
+        store
+            .count(LexicalSearchRequest::new(query.clone_box()))
+            .unwrap()
+    }
+
+    /// Issue #1951: random boolean queries of terms and distance clauses
+    /// over five segments with deletions and ids put again give the
+    /// documents, the bits of the scores and the counts of the same queries
+    /// whose distance clauses keep their walks, through the searcher's
+    /// fanout over the segments. Made on the whole reader, a good part of
+    /// them check a distance clause from DocValues, and a good part keep
+    /// every walk; made on the segments' views, as the fanout makes them, a
+    /// good part check from DocValues too.
+    #[test]
+    fn conjunctions_with_a_geo_clause_score_as_before_over_segments() {
+        let mut rng = Lcg(19_510);
+        let store = new_store(multi_valued(), random_batches(&mut rng, 5, 120));
+        let (reader, views) = readers(&store);
+        assert_eq!(views.len(), 5, "the premise: a segment per batch");
+        let mut wrong = Vec::new();
+        let (mut checked, mut walked, mut checked_on_views) = (0, 0, 0);
+        for case in 0..200 {
+            let (query, oracle, geo) = random_boolean(&mut rng);
+            let made = matchers_made();
+            query.matcher(reader.as_ref()).unwrap();
+            query.scorer(reader.as_ref()).unwrap();
+            if matchers_made() > made {
+                checked += 1;
+            } else if geo {
+                walked += 1;
+            }
+            let made = matchers_made();
+            for view in &views {
+                query.matcher(view).unwrap();
+                query.scorer(view).unwrap();
+            }
+            if matchers_made() > made {
+                checked_on_views += 1;
+            }
+            let label = format!("case {case}: {}", query.description());
+            if top_hits(&store, &query, 1_000) != top_hits(&store, &oracle, 1_000) {
+                wrong.push(format!("{label}: the hits differ"));
+            }
+            let (got, want) = (count(&store, &query), count(&store, &oracle));
+            if got != want {
+                wrong.push(format!("{label}: counts {got}, want {want}"));
+            }
+        }
+        assert!(
+            checked >= 20 && walked >= 20 && checked_on_views >= 20,
+            "the premise: {checked} queries checked from DocValues, {walked} walked, \
+             {checked_on_views} checked on the views"
+        );
+        assert!(
+            wrong.is_empty(),
+            "{} wrong: {:#?}",
+            wrong.len(),
+            &wrong[..wrong.len().min(10)]
+        );
+    }
+
+    /// One segment of 3,000 documents: `body` has "rare" in every 300th (10
+    /// of them), "common" in every other (1,500), and "every" in all;
+    /// `location`, a `Geo` field of `option`, a random point in latitudes 37
+    /// to 38 and longitudes 137 to 138.
+    fn lead_store(option: GeoOption) -> LexicalStore {
+        let mut rng = Lcg(3_000);
+        let batch = (0..3_000)
+            .map(|id| {
+                let mut body = vec!["every"];
+                if id % 300 == 0 {
+                    body.push("rare");
+                }
+                if id % 2 == 0 {
+                    body.push("common");
+                }
+                let point = GeoPoint::new(37.0 + uniform(&mut rng), 137.0 + uniform(&mut rng));
+                Op::Put(id, body.join(" "), Some(DataValue::Geo(point)))
+            })
+            .collect();
+        new_store(option, vec![batch])
+    }
+
+    /// `word` of `body` and a distance of `radius` around (37.5, 137.5) as
+    /// `Must` clauses, the distance in [`IndexOnly`] for `index_only`.
+    fn term_and_distance(word: &str, radius: f64, index_only: bool) -> BooleanQuery {
+        let distance = GeoDistanceQuery::new("location", GeoPoint::new(37.5, 137.5), radius);
+        let mut query = BooleanQuery::new();
+        query.add_must(Box::new(TermQuery::new("body", word)));
+        if index_only {
+            query.add_must(Box::new(IndexOnly(distance)));
+        } else {
+            query.add_must(Box::new(distance));
+        }
+        query
+    }
+
+    /// What this thread did while `f` ran: the walks of BKD trees, their
+    /// estimates, the DocValues matchers made and the documents they
+    /// checked; and `f`'s result.
+    fn counted<T>(f: impl FnOnce() -> T) -> (T, [usize; 4]) {
+        let before = [walks(), estimates(), matchers_made(), documents_checked()];
+        let result = f();
+        let after = [walks(), estimates(), matchers_made(), documents_checked()];
+        (result, std::array::from_fn(|i| after[i] - before[i]))
+    }
+
+    /// Issue #1951: a rare term (10 documents) leading a distance clause of
+    /// about 2,400 points walks no tree, counted or searched for its top 10:
+    /// the distance clause checks the term's documents from DocValues, and
+    /// the results are those of its walk. The walk counts once and
+    /// searches twice, where the Boolean scorer makes the clause again.
+    #[test]
+    fn a_rare_lead_does_not_walk_the_tree() {
+        let store = lead_store(GeoOption::default());
+        let query = term_and_distance("rare", 50_000.0, false);
+        let oracle = term_and_distance("rare", 50_000.0, true);
+
+        let (got, [walked, estimated, made, checked]) = counted(|| count(&store, &query));
+        assert_eq!(walked, 0, "walks of a count");
+        assert!(
+            estimated >= 1 && made >= 1,
+            "{estimated} estimates, {made} made"
+        );
+        assert!((1..=10).contains(&checked), "{checked} documents checked");
+        let (want, [walked, ..]) = counted(|| count(&store, &oracle));
+        assert_eq!(walked, 1, "the premise: the walks of the oracle's count");
+        assert!(want > 0 && got == want, "counts {got}, want {want}");
+
+        let (got, [walked, _, made, checked]) = counted(|| top_hits(&store, &query, 10));
+        assert_eq!(walked, 0, "walks of a search");
+        assert!(made >= 2, "{made} made");
+        assert!((1..=20).contains(&checked), "{checked} documents checked");
+        let (want, [walked, ..]) = counted(|| top_hits(&store, &oracle, 10));
+        assert_eq!(walked, 2, "the premise: the walks of the oracle's search");
+        assert_eq!(got, want);
+    }
+
+    /// Issue #1951: a distance clause of a few points, which leads a common
+    /// term (1,500 documents), keeps its walk of the tree.
+    #[test]
+    fn a_geo_clause_that_leads_keeps_the_tree() {
+        let store = lead_store(GeoOption::default());
+        let query = term_and_distance("common", 2_000.0, false);
+        let oracle = term_and_distance("common", 2_000.0, true);
+        let (got, [walked, estimated, made, _]) = counted(|| count(&store, &query));
+        assert_eq!((walked, made), (1, 0), "walks and DocValues matchers made");
+        assert!(estimated >= 1, "{estimated} estimates");
+        assert_eq!(got, count(&store, &oracle));
+        let (got, [walked, _, made, _]) = counted(|| top_hits(&store, &query, 10));
+        assert_eq!((walked, made), (2, 0), "walks and DocValues matchers made");
+        assert_eq!(got, top_hits(&store, &oracle, 10));
+    }
+
+    /// Issue #1951: a distance query alone, or as a `Should` clause with no
+    /// clause that every match must match, walks its tree and estimates
+    /// nothing.
+    #[test]
+    fn a_lone_geo_query_keeps_the_tree() {
+        let store = lead_store(GeoOption::default());
+        let distance = GeoDistanceQuery::new("location", GeoPoint::new(37.5, 137.5), 50_000.0);
+        let (hits, [walked, estimated, made, _]) = counted(|| count(&store, &distance));
+        assert!(hits > 1_000, "{hits} hits");
+        assert_eq!(
+            (walked, estimated, made),
+            (1, 0, 0),
+            "walks, estimates, made"
+        );
+
+        let mut either = BooleanQuery::new();
+        either.add_should(Box::new(TermQuery::new("body", "rare")));
+        either.add_should(Box::new(distance));
+        let (_, [walked, estimated, made, _]) = counted(|| top_hits(&store, &either, 10));
+        assert!(walked >= 1, "{walked} walks");
+        assert_eq!(
+            (estimated, made),
+            (0, 0),
+            "estimates and DocValues matchers made"
+        );
+    }
+
+    /// Issue #1951: a distance clause on a field without DocValues, or not
+    /// stored (DocValues are written from the stored values), keeps its
+    /// walk of the tree under a rare lead, and finds what it finds with
+    /// them.
+    #[test]
+    fn a_field_without_doc_values_keeps_the_tree() {
+        let query = term_and_distance("rare", 50_000.0, false);
+        let want = count(&lead_store(GeoOption::default()), &query);
+        for (what, option) in [
+            ("doc_values(false)", GeoOption::default().doc_values(false)),
+            ("stored(false)", GeoOption::default().stored(false)),
+        ] {
+            let store = lead_store(option);
+            let (got, [walked, estimated, made, _]) = counted(|| count(&store, &query));
+            assert_eq!(
+                (walked, estimated, made),
+                (1, 0, 0),
+                "{what}: walks, estimates, DocValues matchers made"
+            );
+            assert_eq!(got, want, "{what}");
+        }
+    }
+
+    /// Issue #1951: `point_doc_values` holds the segments whose tree
+    /// indexes the field, each with its own deletions: an id put again in a
+    /// later segment has the later value only, a deleted id none, an id of
+    /// a segment without the field none. Without DocValues, or without
+    /// stored values, a reader gives none, nor does a segment's view.
+    #[test]
+    fn point_doc_values_hold_the_segments_with_a_tree() {
+        let at = |lat: f64| Some(DataValue::Geo(GeoPoint::new(lat, 137.0)));
+        let put = |id: u64, location: Option<DataValue>| Op::Put(id, "every".to_string(), location);
+        let batches = || {
+            vec![
+                (0..5).map(|id| put(id, at(id as f64))).collect(),
+                (5..10).map(|id| put(id, None)).collect(),
+                (10..15).map(|id| put(id, at(id as f64))).collect(),
+                vec![Op::Delete(2), put(12, at(50.0))],
+            ]
+        };
+        let store = new_store(GeoOption::default(), batches());
+        let (reader, views) = readers(&store);
+        assert_eq!(views.len(), 4, "the premise: a segment per batch");
+        let values = reader.point_doc_values("location").unwrap().unwrap();
+        let lats = |values: &PointDocValues, id: u64| {
+            let mut lats = Vec::new();
+            values.for_each_live_value(id, |value| match value {
+                DataValue::Geo(point) => lats.push(point.lat),
+                other => panic!("{other:?}"),
+            });
+            lats
+        };
+        for (id, want) in [
+            (0, vec![0.0]),
+            (2, vec![]),
+            (4, vec![4.0]),
+            (7, vec![]),
+            (12, vec![50.0]),
+            (14, vec![14.0]),
+            (99, vec![]),
+        ] {
+            assert_eq!(lats(&values, id), want, "id {id}");
+        }
+        assert_eq!(values.id_span(), Some((0, 14)));
+        let spans: Vec<Option<(u64, u64)>> = views
+            .iter()
+            .map(|view| {
+                view.point_doc_values("location")
+                    .unwrap()
+                    .unwrap()
+                    .id_span()
+            })
+            .collect();
+        assert_eq!(
+            spans,
+            vec![Some((0, 4)), None, Some((10, 14)), Some((12, 12))]
+        );
+        assert_eq!(
+            lats(&views[2].point_doc_values("location").unwrap().unwrap(), 12),
+            vec![] as Vec<f64>
+        );
+        assert!(
+            reader
+                .point_doc_values("body")
+                .unwrap()
+                .unwrap()
+                .id_span()
+                .is_none()
+        );
+
+        for option in [
+            GeoOption::default().doc_values(false),
+            GeoOption::default().stored(false),
+        ] {
+            let store = new_store(option, batches());
+            let (reader, views) = readers(&store);
+            assert!(reader.point_doc_values("location").unwrap().is_none());
+            assert!(views[0].point_doc_values("location").unwrap().is_none());
+        }
+    }
+
+    /// Issue #1951: the trees of a reader estimate the sum of their
+    /// segments' points in a box, the points of deleted documents
+    /// included, and so does each segment's view for its own.
+    #[test]
+    fn the_trees_of_a_reader_estimate_the_sum_of_their_segments() {
+        let at = |lat: f64| Some(DataValue::Geo(GeoPoint::new(lat, 137.0)));
+        let batches = vec![
+            (0..40)
+                .map(|id| Op::Put(id, "every".to_string(), at(id as f64)))
+                .collect(),
+            (40..70)
+                .map(|id| Op::Put(id, "every".to_string(), at(id as f64)))
+                .collect(),
+            vec![Op::Delete(3), Op::Delete(45)],
+        ];
+        let store = new_store(GeoOption::default(), batches);
+        let (reader, views) = readers(&store);
+        let everything = |cell_min: &[f64], cell_max: &[f64]| {
+            relate_box(cell_min, cell_max, [-90.0, -180.0], [90.0, 180.0])
+        };
+        let estimate = |reader: &dyn LexicalIndexReader| {
+            reader
+                .get_bkd_tree("location")
+                .unwrap()
+                .unwrap()
+                .estimate_point_count(&everything)
+                .unwrap()
+        };
+        assert_eq!(estimate(reader.as_ref()), Some(70));
+        let per_segment: Vec<Option<u64>> = views[..2].iter().map(|view| estimate(view)).collect();
+        assert_eq!(per_segment, vec![Some(40), Some(30)]);
+    }
+
+    /// Issue #1951: rounding can put a point one step of `f64` past the
+    /// bounds of a cap while its haversine distance is within the radius
+    /// (about 1 in 100 random caps has one on a latitude edge). The walk
+    /// visits only the points in the bounds, so it leaves such a point out,
+    /// and so does the check from DocValues.
+    #[test]
+    fn a_point_just_past_the_caps_bounds_matches_neither_way() {
+        let center = GeoPoint::new(1.6995650638612858, -141.37016659746877);
+        let radius = 161907.0649147622;
+        let past = GeoPoint::new(0.2434998475739649, -141.37016659746877);
+        let query = GeoDistanceQuery::new("location", center, radius);
+        assert!(
+            center.distance_to(&past) <= radius && !query.cap_bounds().contains(&past),
+            "the premise: within the radius, past the bounds"
+        );
+        let batch = [(0, past), (1, center)]
+            .into_iter()
+            .map(|(id, point)| Op::Put(id, "every".to_string(), Some(DataValue::Geo(point))))
+            .collect();
+        let store = new_store(GeoOption::default(), vec![batch]);
+        let (reader, _) = readers(&store);
+        let found: Vec<u64> = query
+            .find_matches(reader.as_ref())
+            .unwrap()
+            .iter()
+            .map(|found| found.doc_id)
+            .collect();
+        assert_eq!(found, vec![1], "the walk");
+        let (mut matcher, _) = query
+            .doc_values_matcher_scorer(reader.as_ref(), 0, u64::MAX)
+            .unwrap()
+            .unwrap();
+        let checked: Vec<bool> = (0..2)
+            .map(|id| {
+                assert_eq!(matcher.approximate_advance(id).unwrap(), id);
+                matcher.matches().unwrap()
+            })
+            .collect();
+        assert_eq!(checked, vec![false, true], "the check from DocValues");
+    }
+
+    /// Issue #1951: a merge copies a segment's points from its tree and
+    /// writes its column from the stored values. Documents put while
+    /// `location` was not stored keep their points but have no values once
+    /// merged with documents put after `stored` was turned on, so the merged
+    /// segment's column holds fewer points than its tree. A rare term AND a
+    /// distance query then keeps the walk and finds every document, where
+    /// a check from the column would miss the first ones.
+    #[test]
+    fn a_merged_segment_whose_column_lacks_points_keeps_the_tree() {
+        let put = |ids: std::ops::Range<u64>| -> Vec<Op> {
+            ids.map(|id| {
+                let body = if id % 10 == 0 { "every rare" } else { "every" };
+                let point = GeoPoint::new(37.5 + (id % 7) as f64 * 0.001, 137.5);
+                Op::Put(id, body.to_string(), Some(DataValue::Geo(point)))
+            })
+            .collect()
+        };
+        let store = new_store(GeoOption::default().stored(false), vec![put(0..100)]);
+        store
+            .update_field_option("location", FieldOption::Geo(GeoOption::default()))
+            .unwrap();
+        for op in put(100..200) {
+            if let Op::Put(id, body, Some(location)) = op {
+                let doc = Document::builder()
+                    .add_text("body", body)
+                    .add_field("location", location);
+                store.upsert_document(id, doc.build()).unwrap();
+            }
+        }
+        store.commit().unwrap();
+        store.optimize().unwrap();
+        let (reader, views) = readers(&store);
+        assert_eq!(views.len(), 1, "the premise: one merged segment");
+        let values = reader.point_doc_values("location").unwrap().unwrap();
+        assert!(
+            !values.hold_the_trees_geo_points(),
+            "the premise: the column lacks the first documents' points"
+        );
+
+        let query = term_and_distance("rare", 50_000.0, false);
+        let oracle = term_and_distance("rare", 50_000.0, true);
+        let (got, [walked, estimated, made, _]) = counted(|| count(&store, &query));
+        assert!(estimated >= 1, "{estimated} estimates");
+        assert_eq!((walked, made), (1, 0), "walks and DocValues matchers made");
+        assert_eq!(got, 20);
+        assert_eq!(got, count(&store, &oracle));
+    }
+
+    /// Issue #1951: the scorer of a Boolean query whose `Must` term matches
+    /// nothing scores no document, so its distance clause neither walks its
+    /// tree nor loads its column, though the term's cost of 0 is below any
+    /// estimate. The matcher stops at the term.
+    #[test]
+    fn a_conjunction_with_a_must_clause_matching_nothing_neither_walks_nor_checks() {
+        let store = lead_store(GeoOption::default());
+        let query = term_and_distance("absent", 50_000.0, false);
+        let (hits, [walked, _, made, _]) = counted(|| top_hits(&store, &query, 10));
+        assert!(hits.is_empty());
+        assert_eq!((walked, made), (0, 0), "walks and DocValues matchers made");
     }
 }

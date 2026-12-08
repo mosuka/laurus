@@ -7,6 +7,7 @@ pub mod constant_score;
 pub mod fuzzy;
 pub mod geo;
 pub mod geo3d;
+mod geo_doc_values;
 pub mod graph_phrase;
 pub mod matcher;
 pub mod multi_term;
@@ -156,6 +157,10 @@ pub enum HighlightTerm {
     Fuzzy(LevenshteinAutomaton),
 }
 
+/// A query's matcher and its scorer, made together, as
+/// [`Query::doc_values_matcher_scorer`] gives them (Issue #1951).
+pub(crate) type MatcherScorer = (Box<dyn Matcher>, Box<dyn Scorer>);
+
 /// Trait for search queries.
 pub trait Query: Send + Sync + Debug {
     /// Create a matcher for this query.
@@ -201,6 +206,59 @@ pub trait Query: Send + Sync + Debug {
         reader: &dyn LexicalIndexReader,
     ) -> Result<(Box<dyn Matcher>, Box<dyn Scorer>)> {
         Ok((self.matcher(reader)?, self.scorer(reader)?))
+    }
+
+    /// About how many points this query's index would visit on `reader`,
+    /// for a query that can instead check the documents a conjunction's
+    /// lead gives it one at a time, from DocValues (Issue #1951), as
+    /// Lucene's `IndexOrDocValuesQuery` does.
+    ///
+    /// A conjunction that finds one compares it with the cost of its
+    /// cheapest clause, its lead, and passes both to
+    /// [`doc_values_matcher_scorer`](Query::doc_values_matcher_scorer).
+    ///
+    /// The default is `None`: the query has one way to match. A geo query
+    /// answers `None` too when its field has no DocValues or no BKD tree on
+    /// `reader`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the field's DocValues or tree cannot be read.
+    fn index_cost_estimate(&self, reader: &dyn LexicalIndexReader) -> Result<Option<u64>> {
+        let _ = reader;
+        Ok(None)
+    }
+
+    /// A matcher and a scorer that check, from DocValues, only the
+    /// documents they are asked about (Issue #1951), for a conjunction whose
+    /// lead gives about `lead_cost` documents, where this query's index
+    /// would visit about `index_estimate` points (its
+    /// [`index_cost_estimate`](Query::index_cost_estimate)).
+    ///
+    /// The matcher is two-phase and not moved to a match (see
+    /// [`Matcher::is_two_phase`]): its approximation is every id its
+    /// segments can hold, and its `matches` checks one. Its cost is the
+    /// number of those ids, so a conjunction moves it after the clauses
+    /// that are not two-phase and, in practice, after the others too. Its
+    /// scorer scores what the query's own scorer does, from the frequency
+    /// the matcher gives.
+    ///
+    /// The default is `None`, as is a query for which the check does not
+    /// pay against the index, or whose `reader` cannot give DocValues that
+    /// hold the same points as its index: the conjunction then uses the
+    /// query's usual matcher.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the field's DocValues cannot be read.
+    fn doc_values_matcher_scorer(
+        &self,
+        reader: &dyn LexicalIndexReader,
+        lead_cost: u64,
+        index_estimate: u64,
+    ) -> Result<Option<MatcherScorer>> {
+        let _ = (reader, lead_cost, index_estimate);
+        Ok(None)
     }
 
     /// Get the boost factor for this query, which multiplies its score. A

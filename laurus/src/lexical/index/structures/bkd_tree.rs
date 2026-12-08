@@ -67,6 +67,31 @@ pub trait BKDTree: Send + Sync + std::fmt::Debug {
         None
     }
 
+    /// About how many points lie in the cells `relate` takes in, reading no
+    /// leaf (Issue #1951): what a walk of [`intersect`](Self::intersect) by a
+    /// visitor whose `compare` relates cells as `relate` does would collect,
+    /// for a query that chooses between walking the tree and checking the
+    /// documents another clause gives it one at a time.
+    ///
+    /// `relate` takes a cell's per-dimension minimum and maximum. A cell it
+    /// calls `Inside` counts all its points, one it calls `Outside` none,
+    /// and one it calls `Crosses` half of them, when it is a leaf or when
+    /// the walk has read as many internal nodes as it may. The points of
+    /// documents deleted since the tree was written count too.
+    ///
+    /// The default is `None`: the tree cannot tell without a walk.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the tree's index cannot be read or is corrupted.
+    fn estimate_point_count(
+        &self,
+        relate: &dyn Fn(&[f64], &[f64]) -> CellRelation,
+    ) -> Result<Option<u64>> {
+        let _ = relate;
+        Ok(None)
+    }
+
     /// Axis-aligned range search returning the matching doc ids in sorted
     /// and deduplicated order.
     ///
@@ -187,6 +212,13 @@ pub const MAX_DIMS: u32 = 16;
 /// nodes (a walk counts only those); a walk deeper
 /// than this can only follow a corrupt tree.
 const MAX_DEPTH: u32 = 64;
+
+/// The most internal nodes [`BKDTree::estimate_point_count`] reads on a
+/// [`BKDReader`] (Issue #1951). Past it, a crossing subtree counts half its
+/// points without being read. A tree of 1,000,000 points in leaves of
+/// [`MAX_BLOCK_SIZE`] has about 2,000 internal nodes, and a query region
+/// crosses only those along its boundary.
+const ESTIMATE_NODE_BUDGET: u64 = 512;
 
 /// BKD Tree File Header
 #[derive(Debug, Clone)]
@@ -1370,6 +1402,85 @@ impl BKDReader {
         Ok(())
     }
 
+    /// The estimate of [`BKDTree::estimate_point_count`] for the internal
+    /// node at `offset`, which holds `count` points, `depth` levels down
+    /// from the root (the root is 1), reading at most `nodes_left` more
+    /// internal nodes (Issue #1951).
+    ///
+    /// The writer splits a node's points by position, `count / 2` to the
+    /// left child and the rest to the right, so each child's count follows
+    /// from its parent's without a count on disk. A child below
+    /// `index_start_offset` is a leaf, which is never read.
+    ///
+    /// The node is read at once, as the bytes laid out on [`BKD_VERSION`],
+    /// and its children's boxes stay on the stack: the walk allocates
+    /// nothing.
+    fn estimate_subtree<R: StorageInput>(
+        &self,
+        reader: &mut StructReader<R>,
+        offset: u64,
+        count: u64,
+        depth: u32,
+        relate: &dyn Fn(&[f64], &[f64]) -> CellRelation,
+        nodes_left: &mut u64,
+    ) -> Result<u64> {
+        if *nodes_left == 0 {
+            return Ok(count.div_ceil(2));
+        }
+        if depth > MAX_DEPTH {
+            return Err(crate::error::LaurusError::index(format!(
+                "BKD tree: the walk goes deeper than {MAX_DEPTH} levels — segment is corrupted"
+            )));
+        }
+        *nodes_left -= 1;
+        let num_dims = self.header.num_dims as usize;
+        // left_min, left_max, right_min, right_max, after the split
+        // dimension (u32) and value (f64).
+        let mut boxes = [0.0_f64; 4 * MAX_DIMS as usize];
+        reader.seek(SeekFrom::Start(offset))?;
+        let node_size = index_node_size(self.header.num_dims) as usize;
+        let (left_offset, right_offset) = reader.read_raw_with(node_size, |bytes| {
+            // 12 bytes of split, 32 per dimension of boxes, then 2 offsets.
+            let (words, _) = bytes[12..].as_chunks::<8>();
+            for (value, word) in boxes.iter_mut().zip(&words[..4 * num_dims]) {
+                *value = f64::from_le_bytes(*word);
+            }
+            let offsets = &words[4 * num_dims..];
+            (
+                u64::from_le_bytes(offsets[0]),
+                u64::from_le_bytes(offsets[1]),
+            )
+        })?;
+        self.check_child_offset(offset, left_offset)?;
+        self.check_child_offset(offset, right_offset)?;
+
+        let (left_box, right_box) = boxes[..4 * num_dims].split_at(2 * num_dims);
+        let left_count = count / 2;
+        let mut estimate = 0;
+        for (cell, child, child_count) in [
+            (left_box, left_offset, left_count),
+            (right_box, right_offset, count - left_count),
+        ] {
+            let (min, max) = cell.split_at(num_dims);
+            estimate += match relate(min, max) {
+                CellRelation::Outside => 0,
+                CellRelation::Inside => child_count,
+                CellRelation::Crosses if child < self.header.index_start_offset => {
+                    child_count.div_ceil(2)
+                }
+                CellRelation::Crosses => self.estimate_subtree(
+                    reader,
+                    child,
+                    child_count,
+                    depth + 1,
+                    relate,
+                    nodes_left,
+                )?,
+            };
+        }
+        Ok(estimate)
+    }
+
     /// Enter an internal node `depth` levels down from the root (the root
     /// is 1), refusing a walk deeper than [`MAX_DEPTH`] or one that visits
     /// more internal nodes than the file can hold (Issue #1937).
@@ -1810,7 +1921,39 @@ impl BKDTree for BKDReader {
         Some((min, max, self.header.total_point_count))
     }
 
+    /// Walks the internal nodes from the root down, reading no leaf, and
+    /// at most 512 of them (Issue #1951).
+    fn estimate_point_count(
+        &self,
+        relate: &dyn Fn(&[f64], &[f64]) -> CellRelation,
+    ) -> Result<Option<u64>> {
+        #[cfg(test)]
+        test_hooks::record_estimate();
+        let total = self.header.total_point_count;
+        if total == 0 {
+            return Ok(Some(0));
+        }
+        let root_offset = self.header.root_node_offset;
+        let estimate = match relate(&self.header.min_values, &self.header.max_values) {
+            CellRelation::Outside => 0,
+            CellRelation::Inside => total,
+            CellRelation::Crosses if root_offset < self.header.index_start_offset => {
+                // Single-leaf tree.
+                total.div_ceil(2)
+            }
+            CellRelation::Crosses => {
+                let input = self.storage.open_input(&self.path)?;
+                let mut reader = StructReader::new(input)?;
+                let mut nodes_left = ESTIMATE_NODE_BUDGET;
+                self.estimate_subtree(&mut reader, root_offset, total, 1, relate, &mut nodes_left)?
+            }
+        };
+        Ok(Some(estimate))
+    }
+
     fn intersect(&self, visitor: &mut dyn IntersectVisitor) -> Result<()> {
+        #[cfg(test)]
+        test_hooks::record_walk();
         if self.header.total_point_count == 0 {
             return Ok(());
         }
@@ -1829,6 +1972,38 @@ impl BKDTree for BKDReader {
         } else {
             self.intersect_subtree(&mut reader, root_offset, 1, visitor, &mut scratch)
         }
+    }
+}
+
+/// Counts the walks and estimates of [`BKDReader`]s on this thread, for the
+/// tests of which path a query takes (Issue #1951).
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::cell::Cell;
+
+    thread_local! {
+        static WALKS: Cell<usize> = const { Cell::new(0) };
+        static ESTIMATES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Count one call of `BKDReader::intersect`.
+    pub(super) fn record_walk() {
+        WALKS.with(|count| count.set(count.get() + 1));
+    }
+
+    /// Calls of `BKDReader::intersect` on this thread so far.
+    pub(crate) fn walks() -> usize {
+        WALKS.with(Cell::get)
+    }
+
+    /// Count one call of `BKDReader::estimate_point_count`.
+    pub(super) fn record_estimate() {
+        ESTIMATES.with(|count| count.set(count.get() + 1));
+    }
+
+    /// Calls of `BKDReader::estimate_point_count` on this thread so far.
+    pub(crate) fn estimates() -> usize {
+        ESTIMATES.with(Cell::get)
     }
 }
 
@@ -3966,5 +4141,238 @@ mod tests {
 
         assert!(direct.contains("doc index 0 dim 0"), "{direct}");
         assert_eq!(direct, copy);
+    }
+
+    /// Issue #1951: write the 2-D `points`, the `i`th of doc id `i`, in
+    /// leaves of at most `block_size`, as `name`, and open the tree.
+    fn estimate_tree(
+        storage: &Arc<MemoryStorage>,
+        name: &str,
+        points: &[[f64; 2]],
+        block_size: usize,
+    ) -> BKDReader {
+        let flat: Vec<f64> = points.iter().flatten().copied().collect();
+        let doc_ids: Vec<u64> = (0..points.len() as u64).collect();
+        let output = storage.create_output(name).unwrap();
+        let mut writer = BKDWriter::new(output, 2).with_block_size(block_size);
+        writer.write(&flat, &doc_ids).unwrap();
+        writer.finish().unwrap();
+        BKDReader::open(storage.clone(), name).unwrap()
+    }
+
+    /// Issue #1951: the relation of the closed box from `min` to `max` to
+    /// the cell from `cell_min` to `cell_max`.
+    fn relate_to_box(
+        cell_min: &[f64],
+        cell_max: &[f64],
+        min: [f64; 2],
+        max: [f64; 2],
+    ) -> CellRelation {
+        if (0..2).any(|d| cell_max[d] < min[d] || cell_min[d] > max[d]) {
+            CellRelation::Outside
+        } else if (0..2).all(|d| cell_min[d] >= min[d] && cell_max[d] <= max[d]) {
+            CellRelation::Inside
+        } else {
+            CellRelation::Crosses
+        }
+    }
+
+    /// Issue #1951: the estimate of `tree` for the box from `min` to `max`.
+    fn box_estimate(tree: &BKDReader, min: [f64; 2], max: [f64; 2]) -> Option<u64> {
+        tree.estimate_point_count(&|cell_min, cell_max| relate_to_box(cell_min, cell_max, min, max))
+            .unwrap()
+    }
+
+    /// Issue #1951: a walk by the box from `min` to `max` that counts the
+    /// points of the cells inside it and those of the leaves it crosses.
+    struct BoxCountingVisitor {
+        min: [f64; 2],
+        max: [f64; 2],
+        inside: u64,
+        crossed: u64,
+    }
+
+    impl IntersectVisitor for BoxCountingVisitor {
+        fn compare(&self, cell: &AABB) -> CellRelation {
+            relate_to_box(cell.min(), cell.max(), self.min, self.max)
+        }
+
+        fn visit_inside(&mut self, _doc_id: u64) {
+            self.inside += 1;
+        }
+
+        fn visit(&mut self, _doc_id: u64, _point: &[f64]) {
+            self.crossed += 1;
+        }
+    }
+
+    /// Issue #1951: 17 points on a line in leaves of 16 make a root of a
+    /// left leaf of 8 (x from 0 to 7) and a right one of 9 (x from 8 to 16),
+    /// the writer's split by position. A leaf inside the box counts all its
+    /// points, a crossed one half (rounded up), one outside none, and so do
+    /// a single-leaf tree and an empty one.
+    #[test]
+    fn an_estimate_counts_inside_subtrees_whole_and_crossing_leaves_half() {
+        let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let points: Vec<[f64; 2]> = (0..17).map(|x| [x as f64, 0.0]).collect();
+        let tree = estimate_tree(&storage, "line.bkd", &points, 16);
+        assert_eq!(tree.header().num_blocks, 2, "the premise: two leaves");
+        let (low, high) = (-1.0, 1.0);
+        for (min_x, max_x, want, what) in [
+            (0.0, 7.5, 8, "the left leaf inside, the right outside"),
+            (0.0, 10.0, 8 + 5, "the left leaf inside, the right crossed"),
+            (3.0, 12.0, 4 + 5, "both leaves crossed"),
+            (-1.0, 20.0, 17, "the root inside"),
+            (30.0, 40.0, 0, "the root outside"),
+        ] {
+            assert_eq!(
+                box_estimate(&tree, [min_x, low], [max_x, high]),
+                Some(want),
+                "{what}"
+            );
+        }
+
+        let leaf = estimate_tree(&storage, "leaf.bkd", &points[..9], 16);
+        assert_eq!(box_estimate(&leaf, [0.0, low], [3.0, high]), Some(5));
+        assert_eq!(box_estimate(&leaf, [-1.0, low], [9.0, high]), Some(9));
+        let empty = estimate_tree(&storage, "empty.bkd", &[], 16);
+        assert_eq!(box_estimate(&empty, [0.0, low], [3.0, high]), Some(0));
+    }
+
+    /// Issue #1951: on random trees and boxes, the estimate counts every
+    /// point of the cells the walk takes in whole, and at least half and at
+    /// most all of those of the leaves it crosses.
+    #[test]
+    fn an_estimate_lies_between_the_points_inside_and_those_of_the_crossed_leaves() {
+        let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let mut state = 1951_u64;
+        let mut next = move |n: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % n
+        };
+        let mut wrong = Vec::new();
+        let (mut inside_seen, mut crossed_seen) = (0, 0);
+        for case in 0..60 {
+            let count = next(400);
+            // Every third tree repeats a few points many times.
+            let points: Vec<[f64; 2]> = (0..count)
+                .map(|_| {
+                    if case % 3 == 0 {
+                        [next(4) as f64, next(4) as f64]
+                    } else {
+                        [next(10_000) as f64 / 100.0, next(10_000) as f64 / 100.0]
+                    }
+                })
+                .collect();
+            let block_size = 1 + next(9) as usize;
+            let tree = estimate_tree(&storage, &format!("{case}.bkd"), &points, block_size);
+            for _ in 0..10 {
+                let (x, y) = (next(100) as f64, next(100) as f64);
+                let (min, max) = ([x, y], [x + next(60) as f64, y + next(60) as f64]);
+                let estimate = box_estimate(&tree, min, max).unwrap();
+                let mut walk = BoxCountingVisitor {
+                    min,
+                    max,
+                    inside: 0,
+                    crossed: 0,
+                };
+                tree.intersect(&mut walk).unwrap();
+                inside_seen += walk.inside;
+                crossed_seen += walk.crossed;
+                if estimate < walk.inside
+                    || estimate > walk.inside + walk.crossed
+                    || 2 * (estimate - walk.inside) < walk.crossed
+                {
+                    wrong.push(format!(
+                        "case {case}, {count} points in leaves of {block_size}, box {min:?} to \
+                         {max:?}: estimate {estimate}, {} inside, {} crossed",
+                        walk.inside, walk.crossed
+                    ));
+                }
+            }
+        }
+        assert!(
+            inside_seen > 1_000 && crossed_seen > 1_000,
+            "the premise: {inside_seen} points inside, {crossed_seen} crossed"
+        );
+        assert!(
+            wrong.is_empty(),
+            "{} wrong: {:#?}",
+            wrong.len(),
+            &wrong[..wrong.len().min(10)]
+        );
+    }
+
+    /// Issue #1951: a tree of 4,096 points in leaves of one has 4,095
+    /// internal nodes. Crossing them all, a walk without a budget would
+    /// count each leaf's point; the estimate reads 512 of them and counts
+    /// half of each subtree it does not read.
+    #[test]
+    fn an_estimate_reads_at_most_its_budget_of_internal_nodes() {
+        let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let points: Vec<[f64; 2]> = (0..4_096).map(|i| [i as f64, (i % 64) as f64]).collect();
+        let tree = estimate_tree(&storage, "budget.bkd", &points, 1);
+        let estimate = tree
+            .estimate_point_count(&|_, _| CellRelation::Crosses)
+            .unwrap()
+            .unwrap();
+        assert!(
+            (2_048..4_096).contains(&estimate),
+            "estimate {estimate} of 4,096 points"
+        );
+    }
+
+    /// Issue #1951: the estimate reads only the header and the internal
+    /// nodes: with every leaf's bytes overwritten, it gives what it gave,
+    /// where a walk fails on the first leaf.
+    #[test]
+    fn an_estimate_reads_no_leaf() {
+        use std::io::{Read, Write};
+
+        let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let points: Vec<[f64; 2]> = (0..300)
+            .map(|i| [(i * 37 % 100) as f64, (i * 61 % 100) as f64])
+            .collect();
+        let tree = estimate_tree(&storage, "whole.bkd", &points, 4);
+        let mut bytes = Vec::new();
+        storage
+            .open_input("whole.bkd")
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        let leaves_start = BKDWriter::<Box<dyn crate::storage::StorageOutput>>::header_size(2);
+        let leaves_end = tree.header().index_start_offset;
+        assert!(leaves_end > leaves_start + 100, "the premise: leaves");
+        bytes[leaves_start as usize..leaves_end as usize].fill(0xFF);
+        let mut output = storage.create_output("broken.bkd").unwrap();
+        output.write_all(&bytes).unwrap();
+        output.flush_and_sync().unwrap();
+        drop(output);
+        let broken = BKDReader::open(storage.clone(), "broken.bkd").unwrap();
+
+        for (min, max) in [
+            ([0.0, 0.0], [100.0, 100.0]),
+            ([10.0, 20.0], [55.0, 70.0]),
+            ([40.0, 40.0], [42.0, 43.0]),
+            ([-5.0, -5.0], [3.0, 120.0]),
+        ] {
+            assert_eq!(
+                box_estimate(&broken, min, max),
+                box_estimate(&tree, min, max),
+                "box {min:?} to {max:?}"
+            );
+        }
+        let mut walk = BoxCountingVisitor {
+            min: [10.0, 20.0],
+            max: [55.0, 70.0],
+            inside: 0,
+            crossed: 0,
+        };
+        assert!(
+            broken.intersect(&mut walk).is_err(),
+            "the premise: a walk reads the leaves"
+        );
     }
 }

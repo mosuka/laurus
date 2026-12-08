@@ -1483,6 +1483,42 @@ impl SegmentReader {
         }
     }
 
+    /// Add this segment's share of `field`'s point DocValues to `values`
+    /// (Issue #1951): its column of `field`, its range of ids and its
+    /// deletions, when its BKD tree indexes `field`. A segment without a
+    /// tree for `field` adds nothing, as a walk of the trees finds none of
+    /// its documents.
+    ///
+    /// Returns `false` when the segment has a tree for `field` but no
+    /// column of it: its points can then be found only by the walk.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the segment's tree or DocValues cannot be read.
+    pub(crate) fn add_point_doc_values(
+        &self,
+        field: &str,
+        values: &mut crate::lexical::reader::PointDocValues,
+    ) -> Result<bool> {
+        let Some(tree) = self.get_bkd_tree(field)? else {
+            return Ok(true);
+        };
+        let Some(column) = self.doc_values_column(field)? else {
+            return Ok(false);
+        };
+        // The raw tree's count, deleted documents' points included, as the
+        // column holds deleted documents' values.
+        let tree_points = tree.value_range(0).map_or(0, |(_, _, points)| points);
+        values.push(
+            self.info.min_doc_id,
+            self.info.max_doc_id,
+            column,
+            self.deletions(),
+            tree_points,
+        );
+        Ok(true)
+    }
+
     /// Get a DocValues field value for a document.
     pub(crate) fn get_doc_value(&self, field: &str, doc_id: u64) -> Result<Option<FieldValue>> {
         // Mirror `document()`: a soft-deleted doc (e.g. the pre-upsert
@@ -2385,6 +2421,22 @@ impl BKDTree for MultiSegmentBKDTree {
         }
         Ok(())
     }
+
+    /// The sum of the segments' estimates (Issue #1951), or `None` when one
+    /// of them cannot tell.
+    fn estimate_point_count(
+        &self,
+        relate: &dyn Fn(&[f64], &[f64]) -> crate::lexical::index::structures::visitor::CellRelation,
+    ) -> Result<Option<u64>> {
+        let mut estimate = 0_u64;
+        for tree in &self.trees {
+            let Some(points) = tree.estimate_point_count(relate)? else {
+                return Ok(None);
+            };
+            estimate = estimate.saturating_add(points);
+        }
+        Ok(Some(estimate))
+    }
 }
 
 /// Lock-free snapshot of every segment deletion bitmap that has any
@@ -2475,6 +2527,15 @@ impl BKDTree for DeletionFilteringBKDTree {
             snapshot: &self.snapshot,
         };
         self.inner.intersect(&mut wrapped)
+    }
+
+    /// The inner tree's estimate (Issue #1951), which counts the points of
+    /// deleted documents too, as the trait allows.
+    fn estimate_point_count(
+        &self,
+        relate: &dyn Fn(&[f64], &[f64]) -> crate::lexical::index::structures::visitor::CellRelation,
+    ) -> Result<Option<u64>> {
+        self.inner.estimate_point_count(relate)
     }
 }
 
@@ -3892,6 +3953,26 @@ impl crate::lexical::reader::LexicalIndexReader for InvertedIndexReader {
             }
         }
         unread.map_or(Ok(false), Err)
+    }
+
+    /// Each segment's share of `field`'s point DocValues (Issue #1951), or
+    /// `None` when a segment whose tree indexes `field` has no column of it.
+    fn point_doc_values(
+        &self,
+        field: &str,
+    ) -> Result<Option<crate::lexical::reader::PointDocValues>> {
+        self.check_closed()?;
+        let mut values = crate::lexical::reader::PointDocValues::new();
+        for segment_lock in &self.segment_readers {
+            if !segment_lock
+                .read()
+                .unwrap()
+                .add_point_doc_values(field, &mut values)?
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some(values))
     }
 
     fn field_lengths(

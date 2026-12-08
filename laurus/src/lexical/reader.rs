@@ -4,10 +4,115 @@ use crate::error::Result;
 use crate::lexical::core::document::Document;
 use crate::lexical::core::field::FieldValue;
 use crate::lexical::index::inverted::core::automaton::Automaton;
+use crate::lexical::index::inverted::deleted_docs::DeletedDocs;
 use crate::lexical::index::structures::bkd_tree::BKDTree;
 use crate::lexical::index::structures::dictionary::BlockMax;
+use crate::lexical::index::structures::doc_values::FieldDocValues;
 use roaring::RoaringTreemap;
 use std::sync::Arc;
+
+/// A point field's DocValues over the segments whose BKD tree indexes the
+/// field (Issue #1951), from [`LexicalIndexReader::point_doc_values`].
+///
+/// A geo query in a conjunction led by a more selective clause checks the
+/// documents that clause gives it from these, one at a time, instead of
+/// walking the tree. Only the crate's readers make them, and only its
+/// queries read them.
+#[derive(Debug, Clone)]
+pub struct PointDocValues {
+    /// One entry per segment whose tree indexes the field.
+    segments: Vec<SegmentPointValues>,
+}
+
+/// One segment's share of [`PointDocValues`].
+#[derive(Debug, Clone)]
+struct SegmentPointValues {
+    /// The segment's range of ids, the only ids it can hold.
+    min_doc_id: u64,
+    max_doc_id: u64,
+    /// The segment's column of the field, which holds its deleted
+    /// documents too.
+    column: Arc<FieldDocValues>,
+    /// The segment's deleted documents, if it has any.
+    deleted: Option<Arc<DeletedDocs>>,
+    /// The points the segment's tree of the field holds, deleted
+    /// documents' included.
+    tree_points: u64,
+}
+
+impl PointDocValues {
+    /// No segment's.
+    pub(crate) fn new() -> Self {
+        PointDocValues {
+            segments: Vec::new(),
+        }
+    }
+
+    /// Add a segment holding the ids `min_doc_id..=max_doc_id`, with its
+    /// column of the field, its deleted documents, and the points its tree
+    /// of the field holds.
+    pub(crate) fn push(
+        &mut self,
+        min_doc_id: u64,
+        max_doc_id: u64,
+        column: Arc<FieldDocValues>,
+        deleted: Option<Arc<DeletedDocs>>,
+        tree_points: u64,
+    ) {
+        self.segments.push(SegmentPointValues {
+            min_doc_id,
+            max_doc_id,
+            column,
+            deleted,
+            tree_points,
+        });
+    }
+
+    /// Whether each segment's column holds as many 2-D geo points as its
+    /// tree does, so that a check of a document's points from the columns
+    /// finds what a walk of the trees finds.
+    ///
+    /// They can differ: a merge copies the points from the trees and
+    /// writes the column from the stored values, so a document stored
+    /// while the field's `stored` was off keeps its point but has no value
+    /// once its segment is merged; and a writer given the same id twice
+    /// before a flush keeps both versions' points but the last value.
+    pub(crate) fn hold_the_trees_geo_points(&self) -> bool {
+        self.segments
+            .iter()
+            .all(|segment| segment.column.geo_points() == segment.tree_points)
+    }
+
+    /// Call `f` with `doc_id`'s value in each segment that holds the
+    /// document live: the values a walk of the segments' trees, each
+    /// filtered by its own segment's deletions, would give the document's
+    /// points from.
+    pub(crate) fn for_each_live_value(&self, doc_id: u64, mut f: impl FnMut(&FieldValue)) {
+        for segment in &self.segments {
+            if doc_id < segment.min_doc_id || doc_id > segment.max_doc_id {
+                continue;
+            }
+            if segment
+                .deleted
+                .as_ref()
+                .is_some_and(|deleted| deleted.contains(doc_id))
+            {
+                continue;
+            }
+            if let Some(value) = segment.column.get(doc_id) {
+                f(value);
+            }
+        }
+    }
+
+    /// The smallest and the largest id the segments can hold, or `None`
+    /// without a segment.
+    pub(crate) fn id_span(&self) -> Option<(u64, u64)> {
+        let first = self.segments.iter().map(|s| s.min_doc_id).min()?;
+        let last = self.segments.iter().map(|s| s.max_doc_id).max()?;
+        Some((first, last))
+    }
+}
 
 /// Information about a term in the index.
 #[derive(Debug, Clone)]
@@ -381,6 +486,22 @@ pub trait LexicalIndexReader: Send + Sync + std::fmt::Debug {
         // Default implementation returns false
         let _ = field;
         Ok(false)
+    }
+
+    /// `field`'s DocValues over the segments whose BKD tree indexes it
+    /// (Issue #1951), for a geo query that checks the documents a more
+    /// selective clause gives it instead of walking the tree.
+    ///
+    /// The default is `None`, as is a reader with a segment whose tree
+    /// indexes `field` but which has no DocValues column of it: the query
+    /// then walks the tree.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a segment's tree or DocValues cannot be read.
+    fn point_doc_values(&self, field: &str) -> Result<Option<PointDocValues>> {
+        let _ = field;
+        Ok(None)
     }
 
     /// Get all document IDs available in the index.
