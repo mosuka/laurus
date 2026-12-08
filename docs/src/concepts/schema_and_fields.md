@@ -1022,8 +1022,12 @@ a search with a filter, or any search after a merge, would miss the
 documents of the latter. The rebuild removes the field's tree and terms
 from every segment: a stored field's range and geo queries then scan every
 document, and a field that is not stored matches no query, as when it is
-created with `indexed: false`. A `Geo3d` field's queries match only through
-the tree, so turning its `indexed` off stays `MetadataOnly`.
+created with `indexed: false`. Turning a `Geo3d` field's `indexed` off
+rebuilds it too ([#1951](https://github.com/mosuka/laurus/issues/1951)).
+Its queries match only through the tree, but in a Boolean query they may
+check the documents of a more selective clause from the field's DocValues,
+and a merge of segments with and without the tree would write a column
+holding values whose points no tree holds.
 
 A `Reindex` keeps the deletes and updates made since the last `commit()`:
 a deleted document does not come back in search after the rebuild

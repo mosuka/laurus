@@ -68,19 +68,27 @@ impl PointDocValues {
         });
     }
 
-    /// Whether each segment's column holds as many 2-D geo points as its
-    /// tree does, so that a check of a document's points from the columns
-    /// finds what a walk of the trees finds.
+    /// Whether each segment's column holds as many geo points of
+    /// `dimensions` dimensions as its tree does, so that a check of a
+    /// document's points from the columns finds what a walk of the trees
+    /// finds: 2-D points for 2 (`Geo`), 3-D (ECEF) points for 3 (`Geo3d`),
+    /// and never for any other number, of no geo query.
     ///
     /// They can differ: a merge copies the points from the trees and
     /// writes the column from the stored values, so a document stored
     /// while the field's `stored` was off keeps its point but has no value
-    /// once its segment is merged; and a writer given the same id twice
-    /// before a flush keeps both versions' points but the last value.
-    pub(crate) fn hold_the_trees_geo_points(&self) -> bool {
+    /// once its segment is merged; a writer given the same id twice before
+    /// a flush keeps both versions' points but the last value; and the
+    /// column of a field of the other kind of points holds none of them.
+    pub(crate) fn hold_the_trees_points(&self, dimensions: usize) -> bool {
+        let points = match dimensions {
+            2 => FieldDocValues::geo_points,
+            3 => FieldDocValues::ecef_points,
+            _ => return false,
+        };
         self.segments
             .iter()
-            .all(|segment| segment.column.geo_points() == segment.tree_points)
+            .all(|segment| points(&segment.column) == segment.tree_points)
     }
 
     /// Call `f` with `doc_id`'s value in each segment that holds the

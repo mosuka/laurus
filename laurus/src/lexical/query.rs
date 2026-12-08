@@ -219,7 +219,8 @@ pub trait Query: Send + Sync + Debug {
     ///
     /// The default is `None`: the query has one way to match. A geo query
     /// answers `None` too when its field has no DocValues or no BKD tree on
-    /// `reader`, or the tree has other than two dimensions.
+    /// `reader`, or the tree has other dimensions than its points: two for
+    /// a `Geo` query, three for a `Geo3d` one.
     ///
     /// # Errors
     ///

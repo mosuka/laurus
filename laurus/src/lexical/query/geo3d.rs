@@ -40,16 +40,19 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::data::GeoEcefPoint;
+use crate::data::{DataValue, GeoEcefPoint};
 use crate::error::Result;
 use crate::lexical::index::structures::aabb::AABB;
-use crate::lexical::index::structures::visitor::{CellRelation, IntersectVisitor};
-use crate::lexical::query::Query;
+use crate::lexical::index::structures::visitor::{CellRelation, IntersectVisitor, value_in_range};
 use crate::lexical::query::geo::ScoresByDoc;
+use crate::lexical::query::geo_doc_values::{
+    PointCheck, checked_from_doc_values, closer, related_estimate,
+};
 use crate::lexical::query::matcher::{Matcher, PreComputedMatcher};
 use crate::lexical::query::planar_polygon::{PlanarPolygon, PlanarTolerance};
 use crate::lexical::query::polyline_tree::{PolylineTree, Volume};
 use crate::lexical::query::scorer::{ConstantScorer, Scorer};
+use crate::lexical::query::{MatcherScorer, Query};
 use crate::lexical::reader::LexicalIndexReader;
 
 /// A 3D distance (sphere) query against an ECEF-typed field.
@@ -135,15 +138,10 @@ fn scored_matches(hits: Vec<SphereHit>, radius: f64) -> Vec<Geo3dMatch> {
         .into_iter()
         .map(|hit| {
             let distance = hit.distance_sq.sqrt();
-            let score = if radius <= 0.0 {
-                0.0
-            } else {
-                (1.0 - distance / radius).clamp(0.0, 1.0) as f32
-            };
             Geo3dMatch {
                 doc_id: hit.doc_id,
                 distance_m: distance,
-                score,
+                score: sphere_score(distance, radius),
             }
         })
         .collect();
@@ -159,6 +157,23 @@ fn scored_matches(hits: Vec<SphereHit>, radius: f64) -> Vec<Geo3dMatch> {
     // Final order: distance ascending.
     matches.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
     matches
+}
+
+/// The score of a match at `distance` metres of a query reaching `radius`
+/// metres, before the boost: `1 - distance / radius`, clamped to `[0, 1]`,
+/// and `0` for a radius of 0 or less or NaN, as a 2-D
+/// [`GeoDistanceQuery`](super::geo::GeoDistanceQuery)'s. Shared by the walks
+/// of [`Geo3dDistanceQuery`] and [`Geo3dPolylineQuery`] and their checks
+/// from DocValues (Issue #1951), so that both give the same bits. A NaN
+/// radius scored NaN before, which the walk's bound of the scores, the
+/// largest that is not NaN, did not cover, while the check's bound of 1
+/// does.
+fn sphere_score(distance: f64, radius: f64) -> f32 {
+    if radius.is_nan() || radius <= 0.0 {
+        0.0
+    } else {
+        (1.0 - distance / radius).clamp(0.0, 1.0) as f32
+    }
 }
 
 /// A document matched by a [`Geo3dDistanceQuery`], with its distance to
@@ -204,13 +219,21 @@ struct SphereHit {
 
 impl SphereVisitor {
     fn new(center: GeoEcefPoint, radius: f64) -> Self {
-        let radius_clamped = radius.max(0.0);
         Self {
             center: [center.x, center.y, center.z],
-            radius_sq: radius_clamped * radius_clamped,
+            radius_sq: floored_radius(radius).1,
             hits: Vec::new(),
         }
     }
+}
+
+/// A query's distance as its walk takes it, floored at 0 (a negative or a
+/// NaN distance is 0), and its square: the walks of [`Geo3dDistanceQuery`]
+/// and [`Geo3dPolylineQuery`] and their checks from DocValues and
+/// estimates (Issue #1951) take the same.
+fn floored_radius(radius: f64) -> (f64, f64) {
+    let floored = radius.max(0.0);
+    (floored, floored * floored)
 }
 
 impl IntersectVisitor for SphereVisitor {
@@ -390,6 +413,42 @@ impl Query for Geo3dDistanceQuery {
             Box::new(Geo3dMatcher::new(matches.clone())),
             Box::new(Geo3dScorer::new(matches, self.boost)),
         ))
+    }
+
+    /// The points within the sphere, those of the cells inside it whole,
+    /// which the walk of [`find_matches`](Self::find_matches) measures one
+    /// by one (Issue #1951).
+    fn index_cost_estimate(&self, reader: &dyn LexicalIndexReader) -> Result<Option<u64>> {
+        let center = [self.center.x, self.center.y, self.center.z];
+        let (_, radius_sq) = floored_radius(self.distance_m);
+        related_estimate(reader, &self.field, ECEF_DIMENSIONS, &|min, max| {
+            sphere_relation(min, max, &center, radius_sq)
+        })
+    }
+
+    /// A check of each document's points from DocValues, with the test and
+    /// the score of [`find_matches`](Self::find_matches) (Issue #1951),
+    /// when every segment's column holds the points of its tree. Its scores
+    /// are at most 1, at the center, before the boost.
+    fn doc_values_matcher_scorer(
+        &self,
+        reader: &dyn LexicalIndexReader,
+        lead_cost: u64,
+        index_estimate: u64,
+    ) -> Result<Option<MatcherScorer>> {
+        checked_from_doc_values(
+            reader,
+            &self.field,
+            lead_cost,
+            index_estimate,
+            self.boost,
+            1.0,
+            || SphereCheck {
+                center: self.center,
+                radius_sq: floored_radius(self.distance_m).1,
+                distance_m: self.distance_m,
+            },
+        )
     }
 
     fn boost(&self) -> f32 {
@@ -656,8 +715,14 @@ impl Geo3dPolyline {
     /// The segments of a node of the tree whose box is away from the
     /// widened cell are not clipped.
     fn meets_cell(&self, cell: &AABB, distance_m: f64) -> bool {
+        self.meets_box(cell.min(), cell.max(), distance_m)
+    }
+
+    /// [`meets_cell`](Self::meets_cell) for the cell from `min` to `max`, of
+    /// three dimensions, as a walk and an estimate of the points it visits
+    /// (Issue #1951) relate cells.
+    fn meets_box(&self, min: &[f64], max: &[f64], distance_m: f64) -> bool {
         let reach = distance_m + CELL_SLACK_M;
-        let (min, max) = (cell.min(), cell.max());
         let low = [min[0] - reach, min[1] - reach, min[2] - reach];
         let high = [max[0] + reach, max[1] + reach, max[2] + reach];
         let slack = self.slack(&[low[0], low[1], low[2], high[0], high[1], high[2]]);
@@ -744,11 +809,11 @@ impl<'a> Geo3dPolylineVisitor<'a> {
     /// A visitor for the points within `radius` of `polyline`; a negative
     /// radius is 0, as in [`SphereVisitor`].
     fn new(polyline: &'a Geo3dPolyline, radius: f64) -> Self {
-        let radius_clamped = radius.max(0.0);
+        let (distance_m, radius_sq) = floored_radius(radius);
         Geo3dPolylineVisitor {
             polyline,
-            distance_m: radius_clamped,
-            radius_sq: radius_clamped * radius_clamped,
+            distance_m,
+            radius_sq,
             hits: Vec::new(),
             #[cfg(test)]
             visited: 0,
@@ -819,8 +884,8 @@ impl IntersectVisitor for Geo3dPolylineVisitor<'_> {
 pub struct Geo3dPolylineQuery {
     /// Field containing 3D ECEF coordinates.
     field: String,
-    /// The polyline.
-    polyline: Geo3dPolyline,
+    /// The polyline, shared with its check from DocValues (Issue #1951).
+    polyline: Arc<Geo3dPolyline>,
     /// The maximum distance from the polyline, in metres.
     distance_m: f64,
     /// Boost factor applied to the final score.
@@ -834,7 +899,7 @@ impl Geo3dPolylineQuery {
     pub fn new<F: Into<String>>(field: F, polyline: Geo3dPolyline, distance_m: f64) -> Self {
         Geo3dPolylineQuery {
             field: field.into(),
-            polyline,
+            polyline: Arc::new(polyline),
             distance_m,
             boost: 1.0,
         }
@@ -900,6 +965,46 @@ impl Query for Geo3dPolylineQuery {
             Box::new(Geo3dMatcher::new(matches.clone())),
             Box::new(Geo3dScorer::new(matches, self.boost)),
         ))
+    }
+
+    /// The points of the leaves whose cells a segment of the polyline comes
+    /// within the distance of, which the walk of
+    /// [`find_matches`](Self::find_matches) measures one by one (Issue
+    /// #1951): it takes no cell whole.
+    fn index_cost_estimate(&self, reader: &dyn LexicalIndexReader) -> Result<Option<u64>> {
+        let (distance_m, _) = floored_radius(self.distance_m);
+        related_estimate(reader, &self.field, ECEF_DIMENSIONS, &|min, max| {
+            if self.polyline.meets_box(min, max, distance_m) {
+                CellRelation::Crosses
+            } else {
+                CellRelation::Outside
+            }
+        })
+    }
+
+    /// A check of each document's points from DocValues, with the test and
+    /// the score of [`find_matches`](Self::find_matches) (Issue #1951),
+    /// when every segment's column holds the points of its tree. Its scores
+    /// are at most 1, on the polyline, before the boost.
+    fn doc_values_matcher_scorer(
+        &self,
+        reader: &dyn LexicalIndexReader,
+        lead_cost: u64,
+        index_estimate: u64,
+    ) -> Result<Option<MatcherScorer>> {
+        checked_from_doc_values(
+            reader,
+            &self.field,
+            lead_cost,
+            index_estimate,
+            self.boost,
+            1.0,
+            || Polyline3dCheck {
+                polyline: Arc::clone(&self.polyline),
+                radius_sq: floored_radius(self.distance_m).1,
+                distance_m: self.distance_m,
+            },
+        )
     }
 
     fn boost(&self) -> f32 {
@@ -1191,6 +1296,13 @@ impl Geo3dPolygon {
     }
 
     /// [`contains`](Self::contains) for the coordinates of a BKD point.
+    ///
+    /// Always inlined, as [`relate`](Self::relate) is: the walk's visitor
+    /// calls both for every point and cell, and once the check from
+    /// DocValues and the estimate (Issue #1951) called them too, the
+    /// compiler stopped inlining them there, and the walk of a small
+    /// polygon took about half as long again.
+    #[inline(always)]
     fn contains_xyz(&self, p: [f64; 3]) -> bool {
         let w = self.frame.depth(p);
         // A NaN depth projects nowhere either.
@@ -1204,7 +1316,9 @@ impl Geo3dPolygon {
     /// How a cell of the BKD, the box from `min` to `max`, relates to the
     /// polygon: `Inside` only when every point of it is inside by
     /// [`contains`](Self::contains), `Outside` only when none is, and
-    /// `Crosses` otherwise.
+    /// `Crosses` otherwise. Always inlined, as
+    /// [`contains_xyz`](Self::contains_xyz) is.
+    #[inline(always)]
     fn relate(&self, min: &[f64], max: &[f64]) -> CellRelation {
         let c = self.frame.c;
         // The largest `|x| + |y| + |z|` of a corner, the scale of the
@@ -1424,8 +1538,8 @@ impl IntersectVisitor for Geo3dPolygonVisitor<'_> {
 pub struct Geo3dPolygonQuery {
     /// Field containing 3D ECEF coordinates.
     field: String,
-    /// The polygon.
-    polygon: Geo3dPolygon,
+    /// The polygon, shared with its check from DocValues (Issue #1951).
+    polygon: Arc<Geo3dPolygon>,
     /// Boost factor applied to every match's score.
     boost: f32,
 }
@@ -1435,7 +1549,7 @@ impl Geo3dPolygonQuery {
     pub fn new<F: Into<String>>(field: F, polygon: Geo3dPolygon) -> Self {
         Geo3dPolygonQuery {
             field: field.into(),
-            polygon,
+            polygon: Arc::new(polygon),
             boost: 1.0,
         }
     }
@@ -1484,6 +1598,38 @@ impl Query for Geo3dPolygonQuery {
 
     fn scorer(&self, _reader: &dyn LexicalIndexReader) -> Result<Box<dyn Scorer>> {
         Ok(Box::new(ConstantScorer::with_boost(1.0, self.boost)))
+    }
+
+    /// The points of the cells the walk of
+    /// [`find_doc_ids`](Self::find_doc_ids) takes whole, inside the
+    /// polygon, and of the leaves it crosses (Issue #1951).
+    fn index_cost_estimate(&self, reader: &dyn LexicalIndexReader) -> Result<Option<u64>> {
+        related_estimate(reader, &self.field, ECEF_DIMENSIONS, &|min, max| {
+            self.polygon.relate(min, max)
+        })
+    }
+
+    /// A check of each document's points from DocValues, with the test of
+    /// [`find_doc_ids`](Self::find_doc_ids) (Issue #1951), when every
+    /// segment's column holds the points of its tree. A match scores 1
+    /// before the boost, as the query's scorer.
+    fn doc_values_matcher_scorer(
+        &self,
+        reader: &dyn LexicalIndexReader,
+        lead_cost: u64,
+        index_estimate: u64,
+    ) -> Result<Option<MatcherScorer>> {
+        checked_from_doc_values(
+            reader,
+            &self.field,
+            lead_cost,
+            index_estimate,
+            self.boost,
+            1.0,
+            || Polygon3dCheck {
+                polygon: Arc::clone(&self.polygon),
+            },
+        )
     }
 
     fn boost(&self) -> f32 {
@@ -1614,6 +1760,16 @@ impl Geo3dBoundingBoxQuery {
         self.max
     }
 
+    /// The corners' coordinates, the box's per-axis minimum and maximum, as
+    /// its range search and its check from DocValues (Issue #1951) take
+    /// them.
+    fn corners(&self) -> ([f64; 3], [f64; 3]) {
+        (
+            [self.min.x, self.min.y, self.min.z],
+            [self.max.x, self.max.y, self.max.z],
+        )
+    }
+
     /// Run the query against `reader` and return the matches in
     /// doc-id-ascending order. Every match has `distance_m = 0.0` and
     /// `score = 1.0` — see the type docs for the rationale.
@@ -1621,8 +1777,9 @@ impl Geo3dBoundingBoxQuery {
         let Some(bkd) = reader.get_bkd_tree(&self.field)? else {
             return Ok(Vec::new());
         };
-        let mins = [Some(self.min.x), Some(self.min.y), Some(self.min.z)];
-        let maxs = [Some(self.max.x), Some(self.max.y), Some(self.max.z)];
+        let (low, high) = self.corners();
+        let mins = low.map(Some);
+        let maxs = high.map(Some);
         // Closed bounds on both ends: a point sitting exactly on a face
         // of the box is a hit (consistent with the constructor's
         // tolerance for degenerate boxes).
@@ -1665,6 +1822,40 @@ impl Query for Geo3dBoundingBoxQuery {
             Box::new(Geo3dMatcher::new(matches.clone())),
             Box::new(Geo3dScorer::new(matches, self.boost)),
         ))
+    }
+
+    /// The points of the cells the range search of
+    /// [`find_matches`](Self::find_matches) takes whole, inside the box,
+    /// and of the leaves it crosses (Issue #1951).
+    fn index_cost_estimate(&self, reader: &dyn LexicalIndexReader) -> Result<Option<u64>> {
+        let (low, high) = self.corners();
+        related_estimate(reader, &self.field, ECEF_DIMENSIONS, &|min, max| {
+            closed_box_relation(min, max, &low, &high)
+        })
+    }
+
+    /// A check of each document's points from DocValues, with the test of
+    /// [`find_matches`](Self::find_matches) (Issue #1951), when every
+    /// segment's column holds the points of its tree. A match scores 1
+    /// before the boost, as the query's scorer.
+    fn doc_values_matcher_scorer(
+        &self,
+        reader: &dyn LexicalIndexReader,
+        lead_cost: u64,
+        index_estimate: u64,
+    ) -> Result<Option<MatcherScorer>> {
+        checked_from_doc_values(
+            reader,
+            &self.field,
+            lead_cost,
+            index_estimate,
+            self.boost,
+            1.0,
+            || {
+                let (low, high) = self.corners();
+                Box3dCheck { low, high }
+            },
+        )
     }
 
     fn boost(&self) -> f32 {
@@ -2060,6 +2251,210 @@ impl Query for Geo3dNearestQuery {
             "geo3dnear|{:?}|{:?}|{}|{:?}|{:?}",
             self.field, self.center, self.k, self.initial_radius_m, self.max_radius_m
         ))
+    }
+}
+
+/// The dimensions of a `Geo3d` field's points, ECEF coordinates, which its
+/// tree's cells have and its queries' checks test (Issue #1951).
+const ECEF_DIMENSIONS: usize = 3;
+
+/// The 3D points of a `Geo3d` field's value, as its tree holds them: one
+/// for a `GeoEcef`, each element of a `GeoEcefArray`, none for any other.
+fn ecef_points(value: &DataValue) -> impl Iterator<Item = [f64; 3]> + '_ {
+    let points: &[GeoEcefPoint] = match value {
+        DataValue::GeoEcef(point) => std::slice::from_ref(point),
+        DataValue::GeoEcefArray(points) => points,
+        _ => &[],
+    };
+    points.iter().map(|point| [point.x, point.y, point.z])
+}
+
+/// How the cell from `min` to `max` relates to the sphere of `radius_sq`
+/// around `center`, for an estimate of the points the walk of a
+/// [`Geo3dDistanceQuery`] measures (Issue #1951): outside as the walk prunes
+/// it, by the squared distance of its nearest point, summed as
+/// [`AABB::min_distance_sq_to_point`] sums it; inside when its farthest
+/// point is within the radius; crossed otherwise.
+fn sphere_relation(min: &[f64], max: &[f64], center: &[f64; 3], radius_sq: f64) -> CellRelation {
+    let (mut nearest_sq, mut farthest_sq) = (0.0, 0.0);
+    for (dim, &p) in center.iter().enumerate() {
+        let (lo, hi) = (min[dim], max[dim]);
+        let near = if p < lo {
+            lo - p
+        } else if p > hi {
+            p - hi
+        } else {
+            0.0
+        };
+        nearest_sq += near * near;
+        let far = (p - lo).abs().max((p - hi).abs());
+        farthest_sq += far * far;
+    }
+    if nearest_sq > radius_sq {
+        CellRelation::Outside
+    } else if farthest_sq <= radius_sq {
+        CellRelation::Inside
+    } else {
+        CellRelation::Crosses
+    }
+}
+
+/// How the cell from `min` to `max` relates to the closed box from `low` to
+/// `high`, as the range search of a [`Geo3dBoundingBoxQuery`] relates it,
+/// for an estimate of the points it visits (Issue #1951).
+fn closed_box_relation(min: &[f64], max: &[f64], low: &[f64; 3], high: &[f64; 3]) -> CellRelation {
+    if (0..3).any(|dim| max[dim] < low[dim] || min[dim] > high[dim]) {
+        CellRelation::Outside
+    } else if (0..3).all(|dim| min[dim] >= low[dim] && max[dim] <= high[dim]) {
+        CellRelation::Inside
+    } else {
+        CellRelation::Crosses
+    }
+}
+
+/// The test of a [`Geo3dDistanceQuery`] on a document's points, for its
+/// check from DocValues (Issue #1951): that of
+/// [`Geo3dDistanceQuery::find_matches`], within the floored radius, ranked
+/// by the distance to the center.
+#[derive(Debug)]
+struct SphereCheck {
+    center: GeoEcefPoint,
+    /// The square of the distance floored at 0, as the walk takes it.
+    radius_sq: f64,
+    /// The distance as given, which scores a match.
+    distance_m: f64,
+}
+
+impl PointCheck for SphereCheck {
+    /// One per point, as a 2-D circle's: the walk takes no cell whole and
+    /// measures every point of the cells it does not prune. It took 101 to
+    /// 115 ns per estimated point and the check 88 to 136 ns per document
+    /// of a lead of 333,000 of 1,000,000, for which the check paid below
+    /// 0.93 (one segment) and 1.6 (ten) documents per point, and below 2.4
+    /// and 1.5 for a lead of 20,000.
+    const CANDIDATES_PER_INDEX_POINT: (u64, u64) = (1, 1);
+
+    const DIMENSIONS: usize = ECEF_DIMENSIONS;
+
+    fn best_rank(&self, value: &DataValue) -> Option<f64> {
+        let mut best: Option<f64> = None;
+        for point in ecef_points(value) {
+            let distance_sq = point_distance_sq(&point, &self.center);
+            if distance_sq <= self.radius_sq {
+                best = closer(best, distance_sq.sqrt());
+            }
+        }
+        best
+    }
+
+    fn score(&self, rank: f64) -> f32 {
+        sphere_score(rank, self.distance_m)
+    }
+}
+
+/// The test of a [`Geo3dBoundingBoxQuery`] on a document's points, for its
+/// check from DocValues (Issue #1951): that of its range search, every
+/// coordinate within the box, both ends included. Every match ranks and
+/// scores alike.
+#[derive(Debug)]
+struct Box3dCheck {
+    low: [f64; 3],
+    high: [f64; 3],
+}
+
+impl PointCheck for Box3dCheck {
+    /// A quarter per point, as a 2-D polygon's: the range search takes the
+    /// cells inside the box whole, neither testing nor scoring their
+    /// points, and took 25 to 36 ns per estimated point. For a lead of
+    /// 333,000 of 1,000,000 the check did not pay even at 0.58 documents per
+    /// point, the fewest measured (3.1 and 2.0 times the walk, one and ten
+    /// segments); for a lead of 20,000 it paid below 0.31 and 0.85.
+    const CANDIDATES_PER_INDEX_POINT: (u64, u64) = (1, 4);
+
+    const DIMENSIONS: usize = ECEF_DIMENSIONS;
+
+    fn best_rank(&self, value: &DataValue) -> Option<f64> {
+        ecef_points(value)
+            .any(|point| {
+                (0..3).all(|dim| {
+                    value_in_range(point[dim], self.low[dim], self.high[dim], true, true)
+                })
+            })
+            .then_some(0.0)
+    }
+
+    fn score(&self, _rank: f64) -> f32 {
+        1.0
+    }
+}
+
+/// The test of a [`Geo3dPolygonQuery`] on a document's points, for its check
+/// from DocValues (Issue #1951): that of
+/// [`Geo3dPolygonQuery::find_doc_ids`], a point whose direction is inside the
+/// polygon. Every match ranks and scores alike.
+#[derive(Debug)]
+struct Polygon3dCheck {
+    polygon: Arc<Geo3dPolygon>,
+}
+
+impl PointCheck for Polygon3dCheck {
+    /// A quarter per point, as a 2-D polygon's: the walk takes the cells
+    /// inside the polygon whole, neither testing nor scoring their points,
+    /// and took 32 to 56 ns per estimated point. For a lead of 333,000 of
+    /// 1,000,000 the check did not pay even at 0.58 documents per point,
+    /// the fewest measured (2.9 and 1.6 times the walk, one and ten
+    /// segments); for a lead of 20,000 it paid below 0.60 and 1.06.
+    const CANDIDATES_PER_INDEX_POINT: (u64, u64) = (1, 4);
+
+    const DIMENSIONS: usize = ECEF_DIMENSIONS;
+
+    fn best_rank(&self, value: &DataValue) -> Option<f64> {
+        ecef_points(value)
+            .any(|point| self.polygon.contains_xyz(point))
+            .then_some(0.0)
+    }
+
+    fn score(&self, _rank: f64) -> f32 {
+        1.0
+    }
+}
+
+/// The test of a [`Geo3dPolylineQuery`] on a document's points, for its
+/// check from DocValues (Issue #1951): that of
+/// [`Geo3dPolylineQuery::find_matches`], within the floored distance of the
+/// polyline, ranked by that distance.
+#[derive(Debug)]
+struct Polyline3dCheck {
+    polyline: Arc<Geo3dPolyline>,
+    /// The square of the distance floored at 0, as the walk takes it.
+    radius_sq: f64,
+    /// The distance as given, which scores a match.
+    distance_m: f64,
+}
+
+impl PointCheck for Polyline3dCheck {
+    /// One per point, unlike a 2-D polyline's two: the walk takes no cell
+    /// whole and measures every point of the leaves it crosses, but each
+    /// costs less than a 2-D polyline's: 115 to 238 ns per estimated point
+    /// for 3 and 40 edges. The check paid below 0.78 to 0.92 (one segment)
+    /// and 1.4 to 1.8 (ten) documents per point for a lead of 333,000 of
+    /// 1,000,000.
+    const CANDIDATES_PER_INDEX_POINT: (u64, u64) = (1, 1);
+
+    const DIMENSIONS: usize = ECEF_DIMENSIONS;
+
+    fn best_rank(&self, value: &DataValue) -> Option<f64> {
+        let mut best: Option<f64> = None;
+        for point in ecef_points(value) {
+            if let Some(distance_sq) = self.polyline.distance_sq_within(&point, self.radius_sq) {
+                best = closer(best, distance_sq.sqrt());
+            }
+        }
+        best
+    }
+
+    fn score(&self, rank: f64) -> f32 {
+        sphere_score(rank, self.distance_m)
     }
 }
 
@@ -3955,5 +4350,1219 @@ mod tests {
             found.len()
         );
         assert!(inside > 0, "no cell was taken whole");
+    }
+}
+
+/// The tests of the geo3d queries' checks from DocValues and of their
+/// estimates (Issue #1951).
+#[cfg(test)]
+mod doc_values_tests {
+    use super::*;
+    use crate::data::GeoPoint;
+    use crate::lexical::LexicalStore;
+    use crate::lexical::core::field::{FieldOption, FloatOption, Geo3dOption, GeoOption};
+    use crate::lexical::query::BooleanQuery;
+    use crate::lexical::query::geo::{
+        GeoBoundingBoxQuery, GeoDistanceQuery, GeoPolygonQuery, GeoPolylineQuery,
+    };
+    use crate::lexical::query::geo_doc_values::test_hooks::matchers_made;
+    use crate::lexical::query::geo_doc_values::test_support::{
+        self as support, MakeShape, Op, RelationCounting, check_against_walk, count, counted,
+        random_boolean, readers, targets, term_and, top_hits, uniform,
+    };
+    use crate::lexical::query::graph_phrase::test_support::Lcg;
+    use crate::lexical::query::term::TermQuery;
+    use crate::util::ecef::wgs84_to_ecef;
+
+    /// A store of `location`, a `Geo3d` field of `option`, and `body`, a
+    /// text field, with each batch committed as a segment of its own.
+    fn new_store(option: Geo3dOption, batches: Vec<Vec<Op>>) -> LexicalStore {
+        support::new_store(FieldOption::Geo3d(option), batches)
+    }
+
+    /// A `Geo3d` field that holds several points per document.
+    fn multi_valued() -> Geo3dOption {
+        Geo3dOption {
+            multi_valued: true,
+            ..Geo3dOption::default()
+        }
+    }
+
+    /// A point of the points' area: latitudes 37 to 38, longitudes 137 to
+    /// 138, heights 0 to 10 km.
+    fn in_area(rng: &mut Lcg) -> GeoEcefPoint {
+        wgs84_to_ecef(
+            37.0 + uniform(rng),
+            137.0 + uniform(rng),
+            10_000.0 * uniform(rng),
+        )
+    }
+
+    /// The centers of the random spheres and of the boxes of size 0: in the
+    /// points' area on the surface and 5 km up, near the north pole, and the
+    /// Earth's center.
+    fn centers() -> [GeoEcefPoint; 4] {
+        [
+            wgs84_to_ecef(37.5, 137.5, 0.0),
+            wgs84_to_ecef(37.5, 137.5, 5_000.0),
+            wgs84_to_ecef(89.95, 10.0, 0.0),
+            GeoEcefPoint::new(0.0, 0.0, 0.0),
+        ]
+    }
+
+    /// A random point: mostly in the points' area, some near the north
+    /// pole, some exactly on one of [`centers`], some 0.5 m from one of the
+    /// first two, within a distance of 1 m that a walk floors at 0, and
+    /// some far out in space, 10,000 to 100,000 km above the area. (A
+    /// document whose coordinate is not finite is refused when stored.)
+    fn random_point(rng: &mut Lcg) -> GeoEcefPoint {
+        match rng.below(12) {
+            3 => {
+                let center = centers()[rng.below(2) as usize];
+                GeoEcefPoint::new(center.x + 0.5, center.y, center.z)
+            }
+            0 => wgs84_to_ecef(
+                89.9 + 0.1 * uniform(rng),
+                -180.0 + 360.0 * uniform(rng),
+                1_000.0 * uniform(rng),
+            ),
+            1 => centers()[rng.below(4) as usize],
+            2 => wgs84_to_ecef(
+                37.0 + uniform(rng),
+                137.0 + uniform(rng),
+                1e7 + 9e7 * uniform(rng),
+            ),
+            _ => in_area(rng),
+        }
+    }
+
+    /// A random location: none, one point, or two or three.
+    fn random_location(rng: &mut Lcg) -> Option<DataValue> {
+        match rng.below(6) {
+            0 => None,
+            1 => {
+                let count = 2 + rng.below(2);
+                Some(DataValue::GeoEcefArray(
+                    (0..count).map(|_| random_point(rng)).collect(),
+                ))
+            }
+            _ => Some(DataValue::GeoEcef(random_point(rng))),
+        }
+    }
+
+    /// `segments` batches of [`support::random_batches`] with the locations
+    /// of [`random_location`].
+    fn random_batches(rng: &mut Lcg, segments: u64, per_segment: u64) -> Vec<Vec<Op>> {
+        support::random_batches(rng, segments, per_segment, random_location)
+    }
+
+    /// The corners of a box around `center`, of half sides of up to `reach`
+    /// metres.
+    fn around(rng: &mut Lcg, center: GeoEcefPoint, reach: f64) -> (GeoEcefPoint, GeoEcefPoint) {
+        let half = [
+            reach * uniform(rng),
+            reach * uniform(rng),
+            reach * uniform(rng),
+        ];
+        (
+            GeoEcefPoint::new(center.x - half[0], center.y - half[1], center.z - half[2]),
+            GeoEcefPoint::new(center.x + half[0], center.y + half[1], center.z + half[2]),
+        )
+    }
+
+    /// The smallest box that holds the corners of latitudes `min_lat` to
+    /// `max_lat` and longitudes `min_lon` to `max_lon` at heights 0 and 10
+    /// km.
+    fn ecef_box(min_lat: f64, min_lon: f64, max_lat: f64, max_lon: f64) -> Geo3dBoundingBoxQuery {
+        let mut low = [f64::INFINITY; 3];
+        let mut high = [f64::NEG_INFINITY; 3];
+        for lat in [min_lat, max_lat] {
+            for lon in [min_lon, max_lon] {
+                for height in [0.0, 10_000.0] {
+                    let corner = wgs84_to_ecef(lat, lon, height);
+                    for (dim, value) in [corner.x, corner.y, corner.z].into_iter().enumerate() {
+                        low[dim] = low[dim].min(value);
+                        high[dim] = high[dim].max(value);
+                    }
+                }
+            }
+        }
+        Geo3dBoundingBoxQuery::new(
+            "location",
+            GeoEcefPoint::new(low[0], low[1], low[2]),
+            GeoEcefPoint::new(high[0], high[1], high[2]),
+        )
+        .unwrap()
+    }
+
+    /// A random box: around a point of the points' area, of size 0 on one
+    /// of [`centers`], from a point of the area to infinity, or the whole
+    /// space.
+    fn random_box(rng: &mut Lcg) -> Geo3dBoundingBoxQuery {
+        let (min, max) = match rng.below(6) {
+            0 => {
+                let center = centers()[rng.below(4) as usize];
+                (center, center)
+            }
+            1 => (
+                GeoEcefPoint::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+                GeoEcefPoint::new(f64::INFINITY, f64::INFINITY, f64::INFINITY),
+            ),
+            2 => (
+                in_area(rng),
+                GeoEcefPoint::new(f64::INFINITY, f64::INFINITY, f64::INFINITY),
+            ),
+            _ => {
+                let center = in_area(rng);
+                around(rng, center, 50_000.0)
+            }
+        };
+        Geo3dBoundingBoxQuery::new("location", min, max).unwrap()
+    }
+
+    /// A polygon query of 3 to 8 vertices on the surface, on a circle of
+    /// `radius` degrees around (`lat`, `lon`), and half the time a hole of a
+    /// third of the radius.
+    fn regular_polygon(rng: &mut Lcg, lat: f64, lon: f64, radius: f64) -> Geo3dPolygonQuery {
+        let ring = |rng: &mut Lcg, radius: f64| -> Vec<GeoEcefPoint> {
+            let sides = 3 + rng.below(6);
+            let turn = uniform(rng);
+            (0..sides)
+                .map(|i| {
+                    let angle = std::f64::consts::TAU * (i as f64 + turn) / sides as f64;
+                    wgs84_to_ecef(lat + radius * angle.sin(), lon + radius * angle.cos(), 0.0)
+                })
+                .collect()
+        };
+        let exterior = ring(rng, radius);
+        let holes = if rng.below(2) == 0 {
+            vec![ring(rng, radius / 3.0)]
+        } else {
+            vec![]
+        };
+        Geo3dPolygonQuery::new("location", Geo3dPolygon::new(exterior, holes).unwrap())
+    }
+
+    /// A polyline query from (`lat`, `lon`, `height`) through 1 to 4 edges
+    /// or 20 to 40, each a random step of up to 0.05 degrees and 1 km in
+    /// height, within `distance_m` metres.
+    fn random_walk_polyline(
+        rng: &mut Lcg,
+        (lat, lon, height): (f64, f64, f64),
+        distance_m: f64,
+    ) -> Geo3dPolylineQuery {
+        let edges = if rng.below(2) == 0 {
+            1 + rng.below(4)
+        } else {
+            20 + rng.below(21)
+        };
+        let (mut lat, mut lon, mut height) = (lat, lon, height);
+        let mut vertices = vec![wgs84_to_ecef(lat, lon, height)];
+        for _ in 0..edges {
+            lat += 0.1 * uniform(rng) - 0.05;
+            lon += 0.1 * uniform(rng) - 0.05;
+            height = (height + 2_000.0 * uniform(rng) - 1_000.0).max(0.0);
+            vertices.push(wgs84_to_ecef(lat, lon, height));
+        }
+        Geo3dPolylineQuery::new(
+            "location",
+            Geo3dPolyline::new(vertices).unwrap(),
+            distance_m,
+        )
+    }
+
+    /// A latitude, a longitude and a height of the points' area.
+    fn area_start(rng: &mut Lcg) -> (f64, f64, f64) {
+        (
+            37.0 + uniform(rng),
+            137.0 + uniform(rng),
+            10_000.0 * uniform(rng),
+        )
+    }
+
+    /// The makers of random boxes ([`random_box`]), polygons with holes,
+    /// and polylines of a few edges or many within distances of 0,
+    /// negative, NaN and up to 80 km, those of a distance of 0 or less or
+    /// NaN starting on the first of [`centers`], by name.
+    fn random_shapes() -> [(&'static str, MakeShape); 3] {
+        [
+            ("box", |rng| Box::new(random_box(rng))),
+            ("polygon", |rng| {
+                let (lat, lon) = (37.0 + uniform(rng), 137.0 + uniform(rng));
+                let radius = 0.05 + 0.8 * uniform(rng);
+                Box::new(regular_polygon(rng, lat, lon, radius))
+            }),
+            ("polyline", |rng| {
+                let distance =
+                    [0.0, -1.0, f64::NAN, 1.0, 2_000.0, 20_000.0, 80_000.0][rng.below(7) as usize];
+                let start = if distance > 0.0 {
+                    area_start(rng)
+                } else {
+                    (37.5, 137.5, 0.0)
+                };
+                Box::new(random_walk_polyline(rng, start, distance))
+            }),
+        ]
+    }
+
+    /// Issue #1951: on random ECEF points (several per document, near the
+    /// north pole, some on the spheres' centers, some far out in space) in
+    /// six segments with deletions and ids put again, the
+    /// check from DocValues of spheres of radii 0, negative, NaN, and small
+    /// to the whole Earth, and of random boxes, polygons and polylines, of
+    /// random boosts, finds what its walk of the tree finds, on the whole
+    /// reader and on each segment's view: its two-phase moves land on the
+    /// walk's matches, and asked about every id in turn, it matches exactly
+    /// them, with the bits of the walk's scores. The boxes have a size of
+    /// 0, infinite bounds or the whole space; the polygons have holes; the
+    /// polylines within a distance of 0 or less or NaN start on a center.
+    #[test]
+    fn doc_values_find_the_matches_and_score_bits_of_the_walk_of_each_shape() {
+        const RADII: [f64; 8] = [
+            0.0,
+            -1.0,
+            f64::NAN,
+            1.0,
+            1_000.0,
+            30_000.0,
+            200_000.0,
+            13_000_000.0,
+        ];
+        let mut rng = Lcg(19_515);
+        let store = new_store(multi_valued(), random_batches(&mut rng, 6, 40));
+        let (reader, views) = readers(&store);
+        assert_eq!(views.len(), 6, "the premise: a segment per batch");
+        let mut wrong = Vec::new();
+        let mut seen: Vec<(&str, usize, usize)> = Vec::new();
+        let (mut matched, mut scored) = (0, 0);
+        for (c, center) in centers().into_iter().enumerate() {
+            for (r, &radius) in RADII.iter().enumerate() {
+                let query = Geo3dDistanceQuery::new("location", center, radius)
+                    .with_boost([1.0, 0.5, 2.5][(c + r) % 3]);
+                for (name, target) in targets(reader.as_ref(), &views) {
+                    let label = format!("sphere {c}, radius {radius}, {name}");
+                    let (found, checked) =
+                        check_against_walk(&label, &query, target, 260, &mut rng, &mut wrong);
+                    matched += found;
+                    scored += checked;
+                }
+            }
+        }
+        seen.push(("sphere", matched, scored));
+        for (name, make) in random_shapes() {
+            let (mut matched, mut scored) = (0, 0);
+            for case in 0..40 {
+                let mut query = make(&mut rng);
+                query.set_boost([1.0, 0.5, 2.5][case % 3]);
+                for (target_name, target) in targets(reader.as_ref(), &views) {
+                    let label = format!("{name} case {case}, {target_name}");
+                    let (found, checked) = check_against_walk(
+                        &label,
+                        query.as_ref(),
+                        target,
+                        260,
+                        &mut rng,
+                        &mut wrong,
+                    );
+                    matched += found;
+                    scored += checked;
+                }
+            }
+            seen.push((name, matched, scored));
+        }
+        assert!(
+            seen.iter()
+                .all(|&(_, matched, scored)| matched > 300 && scored > 300),
+            "the premise: matches and ids scored of each shape: {seen:?}"
+        );
+        assert!(
+            wrong.is_empty(),
+            "{} wrong: {:#?}",
+            wrong.len(),
+            &wrong[..wrong.len().min(10)]
+        );
+    }
+
+    /// The points a walk that relates the cells of `tree` as `relate` does
+    /// takes whole, and those of the leaves it crosses.
+    fn relation_counts(
+        tree: &dyn crate::lexical::index::structures::bkd_tree::BKDTree,
+        relate: &dyn Fn(&[f64], &[f64]) -> CellRelation,
+    ) -> (u64, u64) {
+        let mut visitor = RelationCounting {
+            relate,
+            inside: 0,
+            crossed: 0,
+        };
+        tree.intersect(&mut visitor).unwrap();
+        (visitor.inside, visitor.crossed)
+    }
+
+    /// A relation of a cell, from its least to its greatest corner, to a shape.
+    type Relation<'a> = Box<dyn Fn(&[f64], &[f64]) -> CellRelation + 'a>;
+
+    /// The relation of a cell to `query`'s shape that its estimate takes,
+    /// for a geo3d query of each shape.
+    fn estimate_relation(query: &dyn Query) -> Relation<'_> {
+        let any = query.as_any();
+        if let Some(sphere) = any.downcast_ref::<Geo3dDistanceQuery>() {
+            let center = [sphere.center.x, sphere.center.y, sphere.center.z];
+            let (_, radius_sq) = floored_radius(sphere.distance_m);
+            Box::new(move |min, max| sphere_relation(min, max, &center, radius_sq))
+        } else if let Some(bounding_box) = any.downcast_ref::<Geo3dBoundingBoxQuery>() {
+            let (low, high) = bounding_box.corners();
+            Box::new(move |min, max| closed_box_relation(min, max, &low, &high))
+        } else if let Some(polygon) = any.downcast_ref::<Geo3dPolygonQuery>() {
+            Box::new(|min, max| polygon.polygon.relate(min, max))
+        } else if let Some(polyline) = any.downcast_ref::<Geo3dPolylineQuery>() {
+            let (reach, _) = floored_radius(polyline.distance_m);
+            Box::new(move |min, max| {
+                if polyline.polyline.meets_box(min, max, reach) {
+                    CellRelation::Crosses
+                } else {
+                    CellRelation::Outside
+                }
+            })
+        } else {
+            panic!("not a geo3d query: {}", query.description())
+        }
+    }
+
+    /// Issue #1951: as
+    /// [`doc_values_find_the_matches_and_score_bits_of_the_walk_of_each_shape`],
+    /// on two segments of 2,000 documents, whose trees have several leaves,
+    /// so that the walks prune the leaves apart from a shape, and take the
+    /// cells inside a box or a polygon whole, without testing their points,
+    /// while the check tests every point. Its shapes are larger, to hold
+    /// whole cells.
+    #[test]
+    fn doc_values_find_what_a_walk_finds_over_the_leaves_it_prunes_and_takes_whole() {
+        let mut rng = Lcg(19_516);
+        let store = new_store(multi_valued(), random_batches(&mut rng, 2, 2_000));
+        let (reader, views) = readers(&store);
+        assert_eq!(views.len(), 2, "the premise: a segment per batch");
+        let tree = reader.get_bkd_tree("location").unwrap().unwrap();
+        let (_, total) = relation_counts(tree.as_ref(), &|_, _| CellRelation::Crosses);
+        let shapes: [(&str, MakeShape); 4] = [
+            ("sphere", |rng| {
+                let center = in_area(rng);
+                let radius = 5_000.0 + 60_000.0 * uniform(rng);
+                Box::new(Geo3dDistanceQuery::new("location", center, radius))
+            }),
+            ("box", |rng| {
+                let center = in_area(rng);
+                let (min, max) = around(rng, center, 100_000.0);
+                Box::new(Geo3dBoundingBoxQuery::new("location", min, max).unwrap())
+            }),
+            ("polygon", |rng| {
+                let (lat, lon) = (37.0 + uniform(rng), 137.0 + uniform(rng));
+                let radius = 0.3 + 1.5 * uniform(rng);
+                Box::new(regular_polygon(rng, lat, lon, radius))
+            }),
+            ("polyline", |rng| {
+                let start = area_start(rng);
+                let distance = 2_000.0 + 28_000.0 * uniform(rng);
+                Box::new(random_walk_polyline(rng, start, distance))
+            }),
+        ];
+        let mut wrong = Vec::new();
+        let mut seen: Vec<(&str, usize, usize, u64, u64)> = Vec::new();
+        for (name, make) in shapes {
+            let (mut matched, mut scored, mut pruned, mut taken_whole) = (0, 0, 0, 0);
+            for case in 0..30 {
+                let mut query = make(&mut rng);
+                query.set_boost([1.0, 0.5, 2.5][case % 3]);
+                let walk_relation: Option<Relation<'_>> = match name {
+                    "box" | "polygon" => Some(estimate_relation(query.as_ref())),
+                    _ => None,
+                };
+                if let Some(relate) = walk_relation {
+                    let (inside, crossed) = relation_counts(tree.as_ref(), relate.as_ref());
+                    taken_whole += inside;
+                    pruned += total - inside - crossed;
+                }
+                for (target_name, target) in targets(reader.as_ref(), &views) {
+                    let label = format!("{name} case {case}, {target_name}");
+                    let (found, checked) = check_against_walk(
+                        &label,
+                        query.as_ref(),
+                        target,
+                        4_010,
+                        &mut rng,
+                        &mut wrong,
+                    );
+                    matched += found;
+                    scored += checked;
+                }
+            }
+            seen.push((name, matched, scored, pruned, taken_whole));
+        }
+        assert!(
+            seen.iter()
+                .all(|&(_, matched, scored, _, _)| matched > 300 && scored > 300)
+                && seen
+                    .iter()
+                    .filter(|seen| seen.0 == "box" || seen.0 == "polygon")
+                    .all(|&(_, _, _, pruned, taken_whole)| pruned > 0 && taken_whole > 0),
+            "the premise: matches, ids scored, and of the walks of the boxes and the \
+             polygons over {total} points, those pruned and taken whole: {seen:?}"
+        );
+        assert!(
+            wrong.is_empty(),
+            "{} wrong: {:#?}",
+            wrong.len(),
+            &wrong[..wrong.len().min(10)]
+        );
+    }
+
+    /// Issue #1951: on 20,000 random points of the points' area in one
+    /// segment (about 40 leaves), the estimate of random spheres, boxes,
+    /// polygons and polylines counts every point of the cells a walk with
+    /// the shape's relation takes whole, and at least half and at most all
+    /// of those of the leaves it crosses: a sphere's by the nearest and the
+    /// farthest point of a cell, a box's as its range search relates cells,
+    /// a polygon's as [`Geo3dPolygon::relate`] tells, a polyline's as its
+    /// visitor relates cells, never taking one whole, within a distance
+    /// floored at 0 as its walk takes it.
+    #[test]
+    fn each_shapes_estimate_lies_between_the_points_its_walk_takes_and_crosses() {
+        let mut rng = Lcg(19_517);
+        let batch = (0..20_000)
+            .map(|id| {
+                let point = in_area(&mut rng);
+                Op::Put(id, "every".to_string(), Some(DataValue::GeoEcef(point)))
+            })
+            .collect();
+        let store = new_store(Geo3dOption::default(), vec![batch]);
+        let (reader, _) = readers(&store);
+        let tree = reader.get_bkd_tree("location").unwrap().unwrap();
+        let mut wrong = Vec::new();
+        let mut seen = [(0_u64, 0_u64); 4];
+        for _ in 0..30 {
+            let center = in_area(&mut rng);
+            let radius = match rng.below(6) {
+                0 => [f64::NAN, -1.0][rng.below(2) as usize],
+                _ => 10_000.0 + 70_000.0 * uniform(&mut rng),
+            };
+            let sphere: Box<dyn Query> =
+                Box::new(Geo3dDistanceQuery::new("location", center, radius));
+            let center = in_area(&mut rng);
+            let (min, max) = around(&mut rng, center, 60_000.0);
+            let bounding_box: Box<dyn Query> =
+                Box::new(Geo3dBoundingBoxQuery::new("location", min, max).unwrap());
+            let (lat, lon, height) = area_start(&mut rng);
+            let radius = 0.1 + 0.5 * uniform(&mut rng);
+            let polygon: Box<dyn Query> = Box::new(regular_polygon(&mut rng, lat, lon, radius));
+            let distance = [f64::NAN, -1.0, 2_000.0, 10_000.0, 30_000.0][rng.below(5) as usize];
+            let polyline: Box<dyn Query> =
+                Box::new(random_walk_polyline(&mut rng, (lat, lon, height), distance));
+            for (shape, query) in [sphere, bounding_box, polygon, polyline]
+                .into_iter()
+                .enumerate()
+            {
+                let (inside, crossed) =
+                    relation_counts(tree.as_ref(), estimate_relation(query.as_ref()).as_ref());
+                seen[shape].0 += inside;
+                seen[shape].1 += crossed;
+                let estimate = query
+                    .index_cost_estimate(reader.as_ref())
+                    .unwrap()
+                    .expect("an estimate");
+                if estimate < inside
+                    || estimate > inside + crossed
+                    || 2 * (estimate - inside) < crossed
+                {
+                    wrong.push(format!(
+                        "{}: estimate {estimate}, {inside} inside, {crossed} crossed",
+                        query.description()
+                    ));
+                }
+            }
+        }
+        assert!(
+            seen[0].0 > 0
+                && seen[1].0 > 0
+                && seen[2].0 > 0
+                && seen.iter().all(|&(_, crossed)| crossed > 0),
+            "the premise: points inside and crossed of the sphere, box, polygon and \
+             polyline: {seen:?}"
+        );
+        assert!(
+            wrong.is_empty(),
+            "{} wrong: {:#?}",
+            wrong.len(),
+            &wrong[..wrong.len().min(10)]
+        );
+    }
+
+    /// Issue #1951: on random cells around random spheres, of radii 0,
+    /// negative and NaN, which the walk floors at 0, and small to large,
+    /// the relation a sphere's estimate takes prunes exactly the cells its
+    /// walk prunes, by their nearest point, and takes a cell inside exactly
+    /// when its farthest corner is within the radius; and on random boxes,
+    /// some equal to the cell, some of size 0 on a corner of it, the
+    /// relation a box's estimate takes is that of its range search.
+    #[test]
+    fn the_estimates_relate_cells_as_the_walks_do() {
+        use crate::lexical::index::structures::visitor::RangeQueryVisitor;
+
+        let mut rng = Lcg(19_520);
+        let mut wrong = Vec::new();
+        let (mut spheres, mut boxes) = ([0_usize; 3], [0_usize; 3]);
+        let index = |relation: CellRelation| match relation {
+            CellRelation::Outside => 0,
+            CellRelation::Inside => 1,
+            CellRelation::Crosses => 2,
+        };
+        for case in 0..3_000 {
+            let corner = in_area(&mut rng);
+            let (low, high) = around(&mut rng, corner, 30_000.0);
+            let (min, max) = ([low.x, low.y, low.z], [high.x, high.y, high.z]);
+            let cell = AABB::new(min.to_vec(), max.to_vec()).unwrap();
+
+            let center = in_area(&mut rng);
+            let radius = [0.0, -1.0, f64::NAN, 5_000.0, 20_000.0, 60_000.0, 100_000.0]
+                [rng.below(7) as usize];
+            let visitor = SphereVisitor::new(center, radius);
+            let farthest_sq = (0..8)
+                .map(|i| {
+                    let corner = [
+                        if i & 1 == 0 { min[0] } else { max[0] },
+                        if i & 2 == 0 { min[1] } else { max[1] },
+                        if i & 4 == 0 { min[2] } else { max[2] },
+                    ];
+                    point_distance_sq(&corner, &center)
+                })
+                .fold(0.0, f64::max);
+            let want = if visitor.compare(&cell) == CellRelation::Outside {
+                CellRelation::Outside
+            } else if farthest_sq <= visitor.radius_sq {
+                CellRelation::Inside
+            } else {
+                CellRelation::Crosses
+            };
+            let (_, radius_sq) = floored_radius(radius);
+            let got = sphere_relation(&min, &max, &visitor.center, radius_sq);
+            spheres[index(want)] += 1;
+            if got != want {
+                wrong.push(format!("sphere case {case}: {got:?}, want {want:?}"));
+            }
+
+            let (box_low, box_high) = match rng.below(4) {
+                0 => (min, max),
+                1 => (min, min),
+                _ => {
+                    let corner = in_area(&mut rng);
+                    let (low, high) = around(&mut rng, corner, 40_000.0);
+                    ([low.x, low.y, low.z], [high.x, high.y, high.z])
+                }
+            };
+            let want = RangeQueryVisitor::new(&box_low.map(Some), &box_high.map(Some), true, true)
+                .compare(&cell);
+            let got = closed_box_relation(&min, &max, &box_low, &box_high);
+            boxes[index(want)] += 1;
+            if got != want {
+                wrong.push(format!("box case {case}: {got:?}, want {want:?}"));
+            }
+        }
+        assert!(
+            spheres.iter().chain(&boxes).all(|&seen| seen > 50),
+            "the premise: cells outside, inside and crossed of the spheres {spheres:?} \
+             and of the boxes {boxes:?}"
+        );
+        assert!(
+            wrong.is_empty(),
+            "{} wrong: {:#?}",
+            wrong.len(),
+            &wrong[..wrong.len().min(10)]
+        );
+    }
+
+    /// One segment of 600 documents with `location`, a field of `option`
+    /// holding `value(id)`.
+    fn store_of(option: FieldOption, value: impl Fn(u64) -> DataValue) -> LexicalStore {
+        let batch = (0..600)
+            .map(|id| Op::Put(id, "every".to_string(), Some(value(id))))
+            .collect();
+        support::new_store(option, vec![batch])
+    }
+
+    /// The dimensions of the cells of the tree of `location` in `store`.
+    fn tree_dimensions(store: &LexicalStore) -> usize {
+        let (reader, _) = readers(store);
+        let tree = reader.get_bkd_tree("location").unwrap().unwrap();
+        let dimensions = std::cell::Cell::new(0);
+        tree.estimate_point_count(&|min, _max| {
+            dimensions.set(min.len());
+            CellRelation::Crosses
+        })
+        .unwrap();
+        dimensions.get()
+    }
+
+    /// Issue #1951: a geo3d query of each shape on a `Geo` field, whose tree
+    /// has two dimensions, or on a numeric field, of one, gives no estimate
+    /// and no check from DocValues, rather than relating cells of fewer
+    /// dimensions as cells of three and indexing past them; and a 2D geo
+    /// query of each shape on a `Geo3d` field gives neither. Their walks
+    /// expect their own dimensions and are not run here.
+    #[test]
+    fn a_geo_query_on_a_field_of_other_dimensions_gives_no_estimate_nor_check() {
+        let lat = |id: u64| 37.0 + id as f64 / 600.0;
+        let geo = store_of(FieldOption::Geo(GeoOption::default()), |id| {
+            DataValue::Geo(GeoPoint::new(lat(id), 137.5))
+        });
+        let numeric = store_of(FieldOption::Float(FloatOption::default()), |id| {
+            DataValue::Float64(id as f64)
+        });
+        let ecef = store_of(FieldOption::Geo3d(Geo3dOption::default()), |id| {
+            DataValue::GeoEcef(wgs84_to_ecef(lat(id), 137.5, 0.0))
+        });
+        assert_eq!(
+            [
+                tree_dimensions(&geo),
+                tree_dimensions(&numeric),
+                tree_dimensions(&ecef)
+            ],
+            [2, 1, 3],
+            "the premise: the dimensions of the trees"
+        );
+        let lat_lon_shapes: Vec<(&str, Box<dyn Query>)> = vec![
+            (
+                "distance",
+                Box::new(GeoDistanceQuery::new(
+                    "location",
+                    GeoPoint::new(37.5, 137.5),
+                    50_000.0,
+                )),
+            ),
+            (
+                "box",
+                Box::new(
+                    GeoBoundingBoxQuery::within_bounding_box("location", 37.0, 137.0, 38.0, 138.0)
+                        .unwrap(),
+                ),
+            ),
+            (
+                "polygon",
+                Box::new(
+                    GeoPolygonQuery::within_polygon(
+                        "location",
+                        &[(37.0, 137.0), (37.0, 138.0), (38.0, 137.5)],
+                        &[],
+                    )
+                    .unwrap(),
+                ),
+            ),
+            (
+                "polyline",
+                Box::new(
+                    GeoPolylineQuery::within_distance(
+                        "location",
+                        &[(37.0, 137.5), (38.0, 137.5)],
+                        10_000.0,
+                    )
+                    .unwrap(),
+                ),
+            ),
+        ];
+        let cases = [
+            ("geo3d", large_shapes(), "a Geo field", &geo),
+            ("geo3d", large_shapes(), "a numeric field", &numeric),
+            ("2D", lat_lon_shapes, "a Geo3d field", &ecef),
+        ];
+        for (kind, shapes, field, store) in cases {
+            let (reader, _) = readers(store);
+            for (name, shape) in &shapes {
+                assert_eq!(
+                    shape.index_cost_estimate(reader.as_ref()).unwrap(),
+                    None,
+                    "{kind} {name} on {field}: an estimate"
+                );
+                assert!(
+                    shape
+                        .doc_values_matcher_scorer(reader.as_ref(), 0, u64::MAX)
+                        .unwrap()
+                        .is_none(),
+                    "{kind} {name} on {field}: a check from DocValues"
+                );
+            }
+        }
+    }
+
+    /// Issue #1951: the columns of a `Geo3d` field hold the 3D points of its
+    /// trees, one per `GeoEcef` and each element of a `GeoEcefArray`, over
+    /// segments with deletions and ids put again, on the whole reader and
+    /// each segment's view; they hold none of the 2D points a `Geo` query
+    /// checks. Those of a `Geo` field hold its 2D points and none of the 3D
+    /// ones; and no other number of dimensions holds.
+    #[test]
+    fn the_columns_of_a_geo3d_field_hold_the_trees_ecef_points() {
+        let mut rng = Lcg(19_518);
+        let ecef = new_store(multi_valued(), random_batches(&mut rng, 3, 50));
+        let geo = store_of(FieldOption::Geo(GeoOption::default()), |id| {
+            DataValue::Geo(GeoPoint::new(37.0 + id as f64 / 600.0, 137.5))
+        });
+        let mut checked = 0;
+        for (field, store, want) in [
+            ("Geo3d", &ecef, [false, false, true, false]),
+            ("Geo", &geo, [false, true, false, false]),
+        ] {
+            let (reader, views) = readers(store);
+            for (name, target) in targets(reader.as_ref(), &views) {
+                let values = target.point_doc_values("location").unwrap().unwrap();
+                let holds: Vec<bool> = (1..=4)
+                    .map(|dimensions| values.hold_the_trees_points(dimensions))
+                    .collect();
+                assert_eq!(holds, want, "{field}, {name}");
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 6, "the premise: three segments and one");
+    }
+
+    /// Issue #1951: a merge copies a segment's points from its tree and
+    /// writes its column from the stored values. Documents put while
+    /// `location` was not stored keep their points but have no values once
+    /// merged with documents put after `stored` was turned on, so the merged
+    /// segment's column holds fewer points than its tree. A rare term AND a
+    /// sphere then keeps the walk and finds every document, where a check
+    /// from the column would miss the first ones.
+    #[test]
+    fn a_merged_segment_whose_column_lacks_points_keeps_the_tree() {
+        let put = |ids: std::ops::Range<u64>| -> Vec<Op> {
+            ids.map(|id| {
+                let body = if id.is_multiple_of(10) {
+                    "every rare"
+                } else {
+                    "every"
+                };
+                let point = wgs84_to_ecef(37.5 + (id % 7) as f64 * 0.001, 137.5, 0.0);
+                Op::Put(id, body.to_string(), Some(DataValue::GeoEcef(point)))
+            })
+            .collect()
+        };
+        let store = new_store(Geo3dOption::default().stored(false), vec![put(0..100)]);
+        store
+            .update_field_option("location", FieldOption::Geo3d(Geo3dOption::default()))
+            .unwrap();
+        for op in put(100..200) {
+            if let Op::Put(id, body, Some(location)) = op {
+                let doc = crate::data::Document::builder()
+                    .add_text("body", body)
+                    .add_field("location", location);
+                store.upsert_document(id, doc.build()).unwrap();
+            }
+        }
+        store.commit().unwrap();
+        store.optimize().unwrap();
+        let (reader, views) = readers(&store);
+        assert_eq!(views.len(), 1, "the premise: one merged segment");
+        let values = reader.point_doc_values("location").unwrap().unwrap();
+        assert!(
+            !values.hold_the_trees_points(3),
+            "the premise: the column lacks the first documents' points"
+        );
+
+        let sphere = Geo3dDistanceQuery::new("location", wgs84_to_ecef(37.5, 137.5, 0.0), 50_000.0);
+        let query = term_and("rare", &sphere, false);
+        let oracle = term_and("rare", &sphere, true);
+        let (got, [walked, estimated, made, _]) = counted(|| count(&store, &query));
+        assert!(estimated >= 1, "{estimated} estimates");
+        assert_eq!((walked, made), (1, 0), "walks and DocValues matchers made");
+        assert_eq!(got, 20);
+        assert_eq!(got, count(&store, &oracle));
+    }
+
+    /// One segment of 3,000 documents: `body` has "rare" in every 300th (10
+    /// of them), "common" in every other (1,500), and "every" in all;
+    /// `location`, a `Geo3d` field of `option`, a random point of the
+    /// points' area.
+    fn lead_store(option: Geo3dOption) -> LexicalStore {
+        let mut rng = Lcg(3_000);
+        let batch = (0..3_000_u64)
+            .map(|id| {
+                let mut body = vec!["every"];
+                if id.is_multiple_of(300) {
+                    body.push("rare");
+                }
+                if id.is_multiple_of(2) {
+                    body.push("common");
+                }
+                let point = in_area(&mut rng);
+                Op::Put(id, body.join(" "), Some(DataValue::GeoEcef(point)))
+            })
+            .collect();
+        new_store(option, vec![batch])
+    }
+
+    /// A geo3d query of each shape that holds most of [`lead_store`]'s
+    /// points, by name.
+    fn large_shapes() -> Vec<(&'static str, Box<dyn Query>)> {
+        let surface = |points: &[(f64, f64)]| -> Vec<GeoEcefPoint> {
+            points
+                .iter()
+                .map(|&(lat, lon)| wgs84_to_ecef(lat, lon, 0.0))
+                .collect()
+        };
+        vec![
+            (
+                "sphere",
+                Box::new(Geo3dDistanceQuery::new(
+                    "location",
+                    wgs84_to_ecef(37.5, 137.5, 5_000.0),
+                    50_000.0,
+                )),
+            ),
+            ("box", Box::new(ecef_box(37.05, 137.05, 37.95, 137.95))),
+            (
+                "polygon",
+                Box::new(Geo3dPolygonQuery::new(
+                    "location",
+                    Geo3dPolygon::new(
+                        surface(&[
+                            (37.05, 137.05),
+                            (37.05, 137.95),
+                            (37.95, 137.95),
+                            (37.95, 137.05),
+                        ]),
+                        vec![],
+                    )
+                    .unwrap(),
+                )),
+            ),
+            (
+                "polyline",
+                Box::new(Geo3dPolylineQuery::new(
+                    "location",
+                    Geo3dPolyline::new(vec![
+                        wgs84_to_ecef(37.0, 137.5, 5_000.0),
+                        wgs84_to_ecef(37.5, 137.6, 5_000.0),
+                        wgs84_to_ecef(38.0, 137.5, 5_000.0),
+                    ])
+                    .unwrap(),
+                    35_000.0,
+                )),
+            ),
+        ]
+    }
+
+    /// A geo3d query of each shape that holds a few of [`lead_store`]'s
+    /// points at most, by name.
+    fn small_shapes() -> Vec<(&'static str, Box<dyn Query>)> {
+        vec![
+            (
+                "sphere",
+                Box::new(Geo3dDistanceQuery::new(
+                    "location",
+                    wgs84_to_ecef(37.5, 137.5, 5_000.0),
+                    2_000.0,
+                )),
+            ),
+            ("box", Box::new(ecef_box(37.5, 137.5, 37.52, 137.52))),
+            (
+                "polygon",
+                Box::new(Geo3dPolygonQuery::new(
+                    "location",
+                    Geo3dPolygon::new(
+                        vec![
+                            wgs84_to_ecef(37.5, 137.5, 0.0),
+                            wgs84_to_ecef(37.5, 137.52, 0.0),
+                            wgs84_to_ecef(37.52, 137.51, 0.0),
+                        ],
+                        vec![],
+                    )
+                    .unwrap(),
+                )),
+            ),
+            (
+                "polyline",
+                Box::new(Geo3dPolylineQuery::new(
+                    "location",
+                    Geo3dPolyline::new(vec![
+                        wgs84_to_ecef(37.5, 137.5, 5_000.0),
+                        wgs84_to_ecef(37.51, 137.51, 5_000.0),
+                    ])
+                    .unwrap(),
+                    200.0,
+                )),
+            ),
+        ]
+    }
+
+    /// Issue #1951: a geo3d clause of each shape checks from DocValues when
+    /// its lead has fewer documents than the estimate times its documents
+    /// per point, one for a sphere and a polyline and a quarter for a box
+    /// and a polygon, and keeps its tree from there.
+    #[test]
+    fn each_shape_checks_from_doc_values_below_its_documents_per_point() {
+        let store = lead_store(Geo3dOption::default());
+        let (reader, _) = readers(&store);
+        let mut names = Vec::new();
+        for (name, shape) in large_shapes() {
+            // The lead that stops paying against an estimate of 12,000.
+            let threshold = match name {
+                "box" | "polygon" => 3_000,
+                _ => 12_000,
+            };
+            for (lead, checks) in [(threshold - 1, true), (threshold, false)] {
+                let got = shape
+                    .doc_values_matcher_scorer(reader.as_ref(), lead, 12_000)
+                    .unwrap()
+                    .is_some();
+                assert_eq!(
+                    got, checks,
+                    "{name}: a lead of {lead}, an estimate of 12,000"
+                );
+            }
+            names.push(name);
+        }
+        assert_eq!(names, ["sphere", "box", "polygon", "polyline"]);
+    }
+
+    /// Issue #1951: a rare term (10 documents) leading a geo3d clause of
+    /// each shape that holds most of the points walks no tree, counted or
+    /// searched for its top 10: the geo3d clause checks the term's
+    /// documents from DocValues, and the results are those of its walk. The
+    /// walk counts once and searches twice, where the Boolean scorer makes
+    /// the clause again.
+    #[test]
+    fn a_rare_lead_does_not_walk_the_tree() {
+        let store = lead_store(Geo3dOption::default());
+        for (name, shape) in large_shapes() {
+            let query = term_and("rare", shape.as_ref(), false);
+            let oracle = term_and("rare", shape.as_ref(), true);
+
+            let (got, [walked, estimated, made, checked]) = counted(|| count(&store, &query));
+            assert_eq!(walked, 0, "{name}: walks of a count");
+            assert!(
+                estimated >= 1 && made >= 1,
+                "{name}: {estimated} estimates, {made} made"
+            );
+            assert!(
+                (1..=10).contains(&checked),
+                "{name}: {checked} documents checked"
+            );
+            let (want, [walked, ..]) = counted(|| count(&store, &oracle));
+            assert_eq!(
+                walked, 1,
+                "{name}: the premise: the walks of the oracle's count"
+            );
+            assert!(want > 0 && got == want, "{name}: counts {got}, want {want}");
+
+            let (got, [walked, _, made, checked]) = counted(|| top_hits(&store, &query, 10));
+            assert_eq!(walked, 0, "{name}: walks of a search");
+            assert!(made >= 2, "{name}: {made} made");
+            assert!(
+                (1..=20).contains(&checked),
+                "{name}: {checked} documents checked"
+            );
+            let (want, [walked, ..]) = counted(|| top_hits(&store, &oracle, 10));
+            assert_eq!(
+                walked, 2,
+                "{name}: the premise: the walks of the oracle's search"
+            );
+            assert_eq!(got, want, "{name}");
+        }
+    }
+
+    /// Issue #1951: a geo3d clause of each shape that holds a few points,
+    /// which leads a common term (1,500 documents), keeps its walk of the
+    /// tree; so does one alone, or a `Should` clause with no clause that
+    /// every match must match, which estimates nothing; and so does one on
+    /// a field without DocValues, or not stored, under a rare lead, finding
+    /// what it finds with them.
+    #[test]
+    fn a_geo3d_clause_keeps_the_tree_where_no_check_pays_or_can_be_made() {
+        let store = lead_store(Geo3dOption::default());
+        for (name, shape) in small_shapes() {
+            let query = term_and("common", shape.as_ref(), false);
+            let oracle = term_and("common", shape.as_ref(), true);
+            let (got, [walked, estimated, made, _]) = counted(|| count(&store, &query));
+            assert_eq!(
+                (walked, made),
+                (1, 0),
+                "{name} leading: walks and DocValues matchers made"
+            );
+            assert!(estimated >= 1, "{name} leading: {estimated} estimates");
+            assert_eq!(got, count(&store, &oracle), "{name} leading");
+            let (got, [walked, _, made, _]) = counted(|| top_hits(&store, &query, 10));
+            assert_eq!(
+                (walked, made),
+                (2, 0),
+                "{name} leading: walks and DocValues matchers made"
+            );
+            assert_eq!(got, top_hits(&store, &oracle, 10), "{name} leading");
+        }
+
+        for (name, shape) in large_shapes() {
+            let (hits, [walked, estimated, made, _]) = counted(|| count(&store, shape.as_ref()));
+            assert!(hits > 1_000, "{name} alone: {hits} hits");
+            assert_eq!(
+                (walked, estimated, made),
+                (1, 0, 0),
+                "{name} alone: walks, estimates, made"
+            );
+            let mut either = BooleanQuery::new();
+            either.add_should(Box::new(TermQuery::new("body", "rare")));
+            either.add_should(shape.clone_box());
+            let (_, [walked, estimated, made, _]) = counted(|| top_hits(&store, &either, 10));
+            assert!(walked >= 1, "{name} as Should: {walked} walks");
+            assert_eq!(
+                (estimated, made),
+                (0, 0),
+                "{name} as Should: estimates and DocValues matchers made"
+            );
+        }
+
+        let without = [
+            (
+                "doc_values(false)",
+                lead_store(Geo3dOption::default().doc_values(false)),
+            ),
+            (
+                "stored(false)",
+                lead_store(Geo3dOption::default().stored(false)),
+            ),
+        ];
+        for (name, shape) in large_shapes() {
+            let query = term_and("rare", shape.as_ref(), false);
+            let want = count(&store, &query);
+            for (what, store) in &without {
+                let (got, [walked, estimated, made, _]) = counted(|| count(store, &query));
+                assert_eq!(
+                    (walked, estimated, made),
+                    (1, 0, 0),
+                    "{name}, {what}: walks, estimates, DocValues matchers made"
+                );
+                assert_eq!(got, want, "{name}, {what}");
+            }
+        }
+    }
+
+    /// The makers of random geo3d queries of each shape in the points'
+    /// area, by name: spheres of 5 to 200 km, boxes of half sides of up to
+    /// 60 km, pentagons to octagons, and polylines of a few edges or many
+    /// within 2 to 80 km; and a fifth of the spheres and the polylines on
+    /// the first of [`centers`] within a distance of 0, negative or NaN, and
+    /// a fifth of the boxes of size 0 on one of [`centers`].
+    fn area_shapes() -> Vec<(&'static str, MakeShape)> {
+        vec![
+            ("sphere", |rng| {
+                let (center, radius) = if rng.below(5) == 0 {
+                    (centers()[0], [0.0, -1.0, f64::NAN][rng.below(3) as usize])
+                } else {
+                    let center = in_area(rng);
+                    let radius = [5_000.0, 30_000.0, 80_000.0, 200_000.0][rng.below(4) as usize];
+                    (center, radius)
+                };
+                Box::new(Geo3dDistanceQuery::new("location", center, radius))
+            }),
+            ("box", |rng| {
+                let (min, max) = if rng.below(5) == 0 {
+                    let center = centers()[rng.below(4) as usize];
+                    (center, center)
+                } else {
+                    let center = in_area(rng);
+                    around(rng, center, 60_000.0)
+                };
+                Box::new(Geo3dBoundingBoxQuery::new("location", min, max).unwrap())
+            }),
+            ("polygon", |rng| {
+                let (lat, lon) = (37.0 + uniform(rng), 137.0 + uniform(rng));
+                let radius = 0.05 + 0.5 * uniform(rng);
+                Box::new(regular_polygon(rng, lat, lon, radius))
+            }),
+            ("polyline", |rng| {
+                let (start, distance) = if rng.below(5) == 0 {
+                    (
+                        (37.5, 137.5, 0.0),
+                        [0.0, -1.0, f64::NAN][rng.below(3) as usize],
+                    )
+                } else {
+                    let start = area_start(rng);
+                    let distance = [2_000.0, 10_000.0, 30_000.0, 80_000.0][rng.below(4) as usize];
+                    (start, distance)
+                };
+                Box::new(random_walk_polyline(rng, start, distance))
+            }),
+        ]
+    }
+
+    /// Issue #1951: random boolean queries of terms and geo3d clauses of
+    /// each shape over five segments with deletions and ids put again give
+    /// the documents, the bits of the scores and the counts of the same
+    /// queries whose geo3d clauses keep their walks, through the searcher's
+    /// fanout over the segments. For each shape, made on the whole reader,
+    /// some of them check a geo3d clause from DocValues, and some keep
+    /// every walk; made on the segments' views, as the fanout makes them,
+    /// some check from DocValues too.
+    #[test]
+    fn conjunctions_with_a_geo3d_clause_score_as_before_over_segments() {
+        let mut rng = Lcg(19_519);
+        let store = new_store(multi_valued(), random_batches(&mut rng, 5, 120));
+        let (reader, views) = readers(&store);
+        assert_eq!(views.len(), 5, "the premise: a segment per batch");
+        let mut wrong = Vec::new();
+        for (name, shape) in area_shapes() {
+            let (mut checked, mut walked, mut checked_on_views) = (0, 0, 0);
+            for case in 0..80 {
+                let (query, oracle, geo) = random_boolean(&mut rng, shape);
+                let made = matchers_made();
+                query.matcher(reader.as_ref()).unwrap();
+                query.scorer(reader.as_ref()).unwrap();
+                if matchers_made() > made {
+                    checked += 1;
+                } else if geo {
+                    walked += 1;
+                }
+                let made = matchers_made();
+                for view in &views {
+                    query.matcher(view).unwrap();
+                    query.scorer(view).unwrap();
+                }
+                if matchers_made() > made {
+                    checked_on_views += 1;
+                }
+                let label = format!("{name} case {case}: {}", query.description());
+                for limit in [10, 1_000] {
+                    if top_hits(&store, &query, limit) != top_hits(&store, &oracle, limit) {
+                        wrong.push(format!("{label}: the top {limit} hits differ"));
+                    }
+                }
+                let (got, want) = (count(&store, &query), count(&store, &oracle));
+                if got != want {
+                    wrong.push(format!("{label}: counts {got}, want {want}"));
+                }
+            }
+            if checked < 5 || walked < 5 || checked_on_views < 5 {
+                wrong.push(format!(
+                    "the premise, {name}: {checked} queries checked from DocValues, {walked} \
+                     walked, {checked_on_views} checked on the views"
+                ));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} wrong: {:#?}",
+            wrong.len(),
+            &wrong[..wrong.len().min(10)]
+        );
+    }
+
+    /// Issue #1951: a geo3d match scores 1 at distance 0, falling linearly
+    /// to 0 at the query's distance, and 0 for a distance of 0 or less or
+    /// NaN; the walks take a negative or NaN distance as 0.
+    #[test]
+    fn sphere_score_and_the_floored_radius() {
+        assert_eq!(sphere_score(0.0, 10.0), 1.0);
+        assert_eq!(sphere_score(5.0, 10.0), 0.5);
+        assert_eq!(sphere_score(20.0, 10.0), 0.0);
+        assert_eq!(sphere_score(0.0, 0.0), 0.0);
+        assert_eq!(sphere_score(0.0, -1.0), 0.0);
+        assert_eq!(sphere_score(0.0, f64::NAN).to_bits(), 0.0_f32.to_bits());
+        assert_eq!(floored_radius(3.0), (3.0, 9.0));
+        assert_eq!(floored_radius(-1.0), (0.0, 0.0));
+        assert_eq!(floored_radius(f64::NAN), (0.0, 0.0));
     }
 }
