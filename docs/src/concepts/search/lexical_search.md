@@ -129,6 +129,8 @@ let query = FuzzyQuery::new("body", "programing");  // default max_edits = 2
 
 The closest terms are scored, 50 by default, as in Lucene. A term counts as close by `1 - distance / length of the shorter term`, in characters and at least `0`: `1` for the exact term, which is never dropped. Among equally close terms the most frequent come first. That value is also the factor of the term's score, and every term is scored with the document frequency of the most frequent of them, so how rare a term is plays no part in its score.
 
+The terms within the distance are found with a Levenshtein automaton built from the query term on first use and kept with the query, as Lucene's `FuzzyTermsEnum` finds them: up to 2 edits, it checks a term of the field that has the fixed prefix by reading its characters once, without a dynamic program per term. Above 2 edits, which Lucene refuses, and for a query term of more than 128 characters after the fixed prefix, whose automaton would take longer to build than the terms take to check, a dynamic program checks each term. Either way, the terms and their distances are the same.
+
 `max_expansions` sets the number of terms, at least 1, and `with_rewrite_method` the scoring; they are one setting, of which the later call wins:
 
 | `RewriteMethod` | Score | Hits of a search for the query |

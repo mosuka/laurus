@@ -3,20 +3,23 @@
 //! This module provides the automata that decide which terms a prefix,
 //! wildcard, regexp or fuzzy query matches.
 
+use std::fmt;
+use std::sync::{Arc, OnceLock};
+
+use regex::Regex;
 use regex_syntax::hir::Look;
 use regex_syntax::hir::literal::{ExtractKind, Extractor};
 
 use crate::error::Result;
-use crate::util::levenshtein::{
-    damerau_levenshtein_distance_threshold, levenshtein_distance_threshold,
-};
+use crate::lexical::index::inverted::core::levenshtein_dfa::{LevenshteinDfa, MAX_DFA_EDITS};
+use crate::util::levenshtein::distance_within;
 
-/// A simple Levenshtein automaton for fuzzy string matching.
-///
-/// This is a simplified implementation that checks if a candidate string
-/// is within the specified edit distance from the pattern.
-///
-use regex::Regex;
+/// The most characters after the fixed prefix that a
+/// [`LevenshteinAutomaton`] builds a deterministic automaton for. The
+/// automaton grows with them: at 2 edits, 3 to 21 states per character (16
+/// for distinct characters, 21 for "ab" repeated), so at this limit at most
+/// about 2,700 states, 100 KiB and 1.5 ms to build (Issue #1946).
+const MAX_DFA_SUFFIX_CHARS: usize = 128;
 
 /// A trait for finite automata used in term filtering.
 pub trait Automaton: Send + Sync {
@@ -57,11 +60,22 @@ impl Automaton for PrefixAutomaton {
     }
 }
 
-/// A simple Levenshtein automaton for fuzzy string matching.
+/// Matches the strings within an edit distance of a pattern that start with
+/// its first `prefix_length` characters, and gives their distance.
 ///
-/// This is a simplified implementation that checks if a candidate string
-/// is within the specified edit distance from the pattern.
-#[derive(Debug, Clone)]
+/// The distance is the Levenshtein distance, or with transpositions the
+/// optimal string alignment distance, over characters. Once the fixed
+/// prefix is equal, the distance of the whole strings is that of the rest.
+/// Up to 2 edits and a rest of at most 128 characters, the rest is run
+/// through a deterministic Levenshtein automaton of the pattern's rest,
+/// built on first use by this automaton or any of its clones and shared by
+/// all of them, as Apache Lucene's `FuzzyTermsEnum` runs its
+/// `LevenshteinAutomata` (Issue #1946). Otherwise it goes through a dynamic
+/// program that allocates nothing per candidate: Lucene refuses more than 2
+/// edits, and the automaton of a longer rest takes more time and memory to
+/// build than the program needs, since the program rejects most candidates
+/// of a long pattern by their length alone.
+#[derive(Clone)]
 pub struct LevenshteinAutomaton {
     /// The pattern string to match against
     pattern: String,
@@ -70,12 +84,32 @@ pub struct LevenshteinAutomaton {
     /// every `matches` call — that allocation showed up as a per-term hot
     /// spot (see #530).
     pattern_prefix: Option<String>,
+    /// The characters of `pattern` after the fixed prefix.
+    suffix: Vec<char>,
     /// Maximum edit distance
     max_edits: u32,
     /// Minimum prefix length that must match exactly
     prefix_length: usize,
     /// Whether to use Damerau-Levenshtein (transpositions count as 1 edit)
     transpositions: bool,
+    /// The automaton of `suffix`, up to 2 edits, built on first use. Clones
+    /// share the cell, so that one built by any of them serves all: a
+    /// query's highlighter clones the automaton for every value it
+    /// highlights.
+    dfa: Arc<OnceLock<LevenshteinDfa>>,
+}
+
+impl fmt::Debug for LevenshteinAutomaton {
+    /// The settings, without the characters and the deterministic
+    /// automaton they are derived into, which can take thousands of lines.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LevenshteinAutomaton")
+            .field("pattern", &self.pattern)
+            .field("max_edits", &self.max_edits)
+            .field("prefix_length", &self.prefix_length)
+            .field("transpositions", &self.transpositions)
+            .finish_non_exhaustive()
+    }
 }
 
 impl LevenshteinAutomaton {
@@ -92,12 +126,15 @@ impl LevenshteinAutomaton {
         } else {
             None
         };
+        let suffix = pattern.chars().skip(prefix_length).collect();
         LevenshteinAutomaton {
             pattern,
             pattern_prefix,
+            suffix,
             max_edits,
             prefix_length,
             transpositions,
+            dfa: Arc::new(OnceLock::new()),
         }
     }
 
@@ -128,24 +165,47 @@ impl LevenshteinAutomaton {
     /// `None` if the automaton does not match `candidate`: the distance is
     /// above the maximum, or the required prefix differs.
     pub fn distance(&self, candidate: &str) -> Option<usize> {
-        // Check prefix requirement against the precomputed prefix.
-        if let Some(prefix) = &self.pattern_prefix
-            && !candidate.starts_with(prefix.as_str())
-        {
-            return None;
-        }
-
-        // Calculate edit distance using the threshold-aware variants. They use
-        // a 2-row (or 3-row for Damerau) sliding buffer instead of the full
-        // N × M matrix, terminate early when the per-row minimum exceeds the
-        // threshold, and avoid heap allocations for the matrix on the
-        // non-matching majority of candidates.
-        let threshold = self.max_edits as usize;
-        if self.transpositions {
-            damerau_levenshtein_distance_threshold(&self.pattern, candidate, threshold)
+        // Check prefix requirement against the precomputed prefix; the
+        // distance is then that of the rest.
+        let rest = match &self.pattern_prefix {
+            Some(prefix) => candidate.strip_prefix(prefix.as_str())?,
+            None => candidate,
+        };
+        if self.uses_dfa() {
+            self.dfa().distance(rest.chars())
         } else {
-            levenshtein_distance_threshold(&self.pattern, candidate, threshold)
+            distance_within(
+                &self.suffix,
+                rest,
+                self.max_edits as usize,
+                self.transpositions,
+            )
         }
+    }
+
+    /// Whether candidates are checked by the deterministic automaton: up to
+    /// [`MAX_DFA_EDITS`] edits and [`MAX_DFA_SUFFIX_CHARS`] characters after
+    /// the fixed prefix.
+    fn uses_dfa(&self) -> bool {
+        self.max_edits <= MAX_DFA_EDITS && self.suffix.len() <= MAX_DFA_SUFFIX_CHARS
+    }
+
+    /// The automaton of the pattern's rest, built on first use.
+    fn dfa(&self) -> &LevenshteinDfa {
+        self.dfa
+            .get_or_init(|| LevenshteinDfa::new(&self.suffix, self.max_edits, self.transpositions))
+    }
+
+    /// Whether `other` shares this automaton's deterministic automaton.
+    #[cfg(test)]
+    pub(crate) fn shares_dfa_with(&self, other: &LevenshteinAutomaton) -> bool {
+        Arc::ptr_eq(&self.dfa, &other.dfa)
+    }
+
+    /// Whether the deterministic automaton has been built.
+    #[cfg(test)]
+    pub(crate) fn has_built_dfa(&self) -> bool {
+        self.dfa.get().is_some()
     }
 }
 
@@ -229,6 +289,155 @@ impl Automaton for RegexAutomaton {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The distance of the whole strings by a plain dynamic program:
+    /// Levenshtein, or with `transpositions` optimal string alignment.
+    fn reference(a: &str, b: &str, transpositions: bool) -> usize {
+        let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+        let mut d = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+        for (i, row) in d.iter_mut().enumerate() {
+            row[0] = i;
+        }
+        for (j, cell) in d[0].iter_mut().enumerate() {
+            *cell = j;
+        }
+        for i in 1..=a.len() {
+            for j in 1..=b.len() {
+                let cost = usize::from(a[i - 1] != b[j - 1]);
+                let mut best = (d[i - 1][j] + 1)
+                    .min(d[i][j - 1] + 1)
+                    .min(d[i - 1][j - 1] + cost);
+                if transpositions && i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1]
+                {
+                    best = best.min(d[i - 2][j - 2] + 1);
+                }
+                d[i][j] = best;
+            }
+        }
+        d[a.len()][b.len()]
+    }
+
+    /// Every string over `alphabet` of length 0 to `max_len`.
+    fn strings(alphabet: &[char], max_len: usize) -> Vec<String> {
+        let mut all = vec![String::new()];
+        let mut last = vec![String::new()];
+        for _ in 0..max_len {
+            let longer: Vec<String> = last
+                .iter()
+                .flat_map(|s| alphabet.iter().map(move |c| format!("{s}{c}")))
+                .collect();
+            all.extend(longer.iter().cloned());
+            last = longer;
+        }
+        all
+    }
+
+    /// The distance of every pair of short strings, for fixed prefixes of 0
+    /// to 3 characters and 0 to 4 edits: the reference distance of the whole
+    /// strings when the prefix is equal and the distance is within the
+    /// edits, else none. Up to 2 edits it comes from the deterministic
+    /// automaton, above from the dynamic program (Issue #1946).
+    #[test]
+    fn the_distance_is_that_of_the_whole_strings_through_both_paths() {
+        let patterns = strings(&['a', 'b', 'c'], 4);
+        let candidates = strings(&['a', 'b', 'c', 'd'], 5);
+        let mut checked = 0usize;
+        for transpositions in [false, true] {
+            for max_edits in 0..=4 {
+                for prefix_length in 0..=3 {
+                    for pattern in &patterns {
+                        let automaton = LevenshteinAutomaton::new(
+                            pattern,
+                            max_edits,
+                            prefix_length,
+                            transpositions,
+                        );
+                        let prefix: String = pattern.chars().take(prefix_length).collect();
+                        for candidate in &candidates {
+                            let distance = reference(pattern, candidate, transpositions);
+                            let expected = (candidate.starts_with(&prefix)
+                                && distance <= max_edits as usize)
+                                .then_some(distance);
+                            assert_eq!(
+                                automaton.distance(candidate),
+                                expected,
+                                "pattern {pattern:?} candidate {candidate:?} max_edits {max_edits} prefix {prefix_length} transpositions {transpositions}"
+                            );
+                            assert_eq!(automaton.matches(candidate), expected.is_some());
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 2 * 5 * 4 * 121 * 1365);
+    }
+
+    /// A pattern whose rest after the fixed prefix is longer than the limit
+    /// is checked by the dynamic program, with no automaton built; at the
+    /// limit, the automaton is built.
+    #[test]
+    fn a_long_pattern_is_checked_without_building_an_automaton() {
+        let long: String = "ab".repeat(MAX_DFA_SUFFIX_CHARS / 2) + "c";
+        assert_eq!(long.chars().count(), MAX_DFA_SUFFIX_CHARS + 1);
+        let mut typo: Vec<char> = long.chars().collect();
+        typo.swap(0, 1);
+        typo.pop();
+        let typo: String = typo.into_iter().collect();
+        let expected = reference(&long, &typo, true);
+        assert!(expected <= 2, "{expected}");
+
+        let automaton = LevenshteinAutomaton::new(&long, 2, 0, true);
+        assert_eq!(automaton.distance(&typo), Some(expected));
+        assert!(automaton.dfa.get().is_none());
+
+        // The fixed prefix does not count.
+        let automaton = LevenshteinAutomaton::new(&long, 2, 1, true);
+        assert_eq!(automaton.distance(&long), Some(0));
+        assert!(automaton.dfa.get().is_some());
+
+        let at_limit: String = long.chars().take(MAX_DFA_SUFFIX_CHARS).collect();
+        let automaton = LevenshteinAutomaton::new(&at_limit, 2, 0, true);
+        assert_eq!(automaton.distance(&at_limit), Some(0));
+        assert!(automaton.dfa.get().is_some());
+    }
+
+    /// Clones share the deterministic automaton, whichever of them builds
+    /// it and whether it was built before or after the clone.
+    #[test]
+    fn clones_share_the_automaton_whichever_builds_it() {
+        let automaton = LevenshteinAutomaton::new("hello", 2, 0, true);
+        let before = automaton.clone();
+        assert!(!automaton.has_built_dfa());
+        assert_eq!(before.distance("helo"), Some(1));
+        assert!(automaton.has_built_dfa());
+        let after = automaton.clone();
+        assert!(automaton.shares_dfa_with(&before));
+        assert!(automaton.shares_dfa_with(&after));
+        assert_eq!(after.distance("hallo"), Some(1));
+
+        // A new automaton of the same settings has its own.
+        let other = LevenshteinAutomaton::new("hello", 2, 0, true);
+        assert!(!automaton.shares_dfa_with(&other));
+        assert!(!other.has_built_dfa());
+    }
+
+    /// A fixed prefix of multibyte characters is compared by characters,
+    /// through both paths.
+    #[test]
+    fn a_multibyte_prefix_is_compared_by_characters() {
+        for max_edits in [1, 3] {
+            let automaton = LevenshteinAutomaton::new("übermäßig", max_edits, 2, true);
+            assert_eq!(automaton.distance("übermäßig"), Some(0));
+            assert_eq!(automaton.distance("übermäsig"), Some(1));
+            assert_eq!(automaton.distance("übremäßig"), Some(1));
+            assert_eq!(automaton.distance("ub"), None);
+            // Within the distance, but the prefix differs.
+            assert_eq!(automaton.distance("ubermäßig"), None);
+            // The prefix is equal, the rest too far.
+            assert_eq!(automaton.distance("übär"), None);
+        }
+    }
 
     #[test]
     fn test_levenshtein_automaton() {

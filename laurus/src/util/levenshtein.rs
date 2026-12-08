@@ -4,6 +4,7 @@
 //! that can be used for various purposes including fuzzy matching, spell correction,
 //! similarity scoring, and more.
 
+use std::cell::RefCell;
 use std::cmp::min;
 
 /// Calculate the Levenshtein distance between two strings.
@@ -60,71 +61,11 @@ pub fn levenshtein_distance(s1: &str, s2: &str) -> usize {
 /// Calculate Levenshtein distance with a maximum threshold for early termination.
 /// Returns None if the distance exceeds the threshold, which can be more efficient
 /// for filtering candidates.
-#[allow(clippy::needless_range_loop)]
+///
+/// It allocates nothing once this thread has computed a distance between
+/// strings as long (Issue #1946): the characters and rows are kept per thread.
 pub fn levenshtein_distance_threshold(s1: &str, s2: &str, threshold: usize) -> Option<usize> {
-    let len1 = s1.chars().count();
-    let len2 = s2.chars().count();
-
-    // Early termination if length difference exceeds threshold
-    if len1.abs_diff(len2) > threshold {
-        return None;
-    }
-
-    if len1 == 0 {
-        return if len2 <= threshold { Some(len2) } else { None };
-    }
-    if len2 == 0 {
-        return if len1 <= threshold { Some(len1) } else { None };
-    }
-
-    let s1_chars: Vec<char> = s1.chars().collect();
-    let s2_chars: Vec<char> = s2.chars().collect();
-
-    // Use only two rows for space optimization
-    let mut prev_row = vec![0; len2 + 1];
-    let mut curr_row = vec![0; len2 + 1];
-
-    // Initialize first row
-    for j in 0..=len2 {
-        prev_row[j] = j;
-    }
-
-    for i in 1..=len1 {
-        curr_row[0] = i;
-        let mut min_in_row = i;
-
-        for j in 1..=len2 {
-            let cost = if s1_chars[i - 1] == s2_chars[j - 1] {
-                0
-            } else {
-                1
-            };
-
-            curr_row[j] = min(
-                min(
-                    prev_row[j] + 1,     // deletion
-                    curr_row[j - 1] + 1, // insertion
-                ),
-                prev_row[j - 1] + cost, // substitution
-            );
-
-            min_in_row = min(min_in_row, curr_row[j]);
-        }
-
-        // Early termination if minimum in row exceeds threshold
-        if min_in_row > threshold {
-            return None;
-        }
-
-        std::mem::swap(&mut prev_row, &mut curr_row);
-    }
-
-    let distance = prev_row[len2];
-    if distance <= threshold {
-        Some(distance)
-    } else {
-        None
-    }
+    with_both(s1, s2, |a, b, rows| within(a, b, threshold, false, rows))
 }
 
 /// Calculate Damerau-Levenshtein distance, which also considers transpositions.
@@ -190,43 +131,140 @@ pub fn damerau_levenshtein_distance(s1: &str, s2: &str) -> usize {
 
 /// Calculate Damerau-Levenshtein distance with a maximum threshold for early
 /// termination. Mirrors [`levenshtein_distance_threshold`] but additionally
-/// handles transpositions (adjacent character swaps count as a single edit).
+/// handles transpositions (adjacent character swaps count as a single edit),
+/// as optimal string alignment: swapped characters are not edited again.
 ///
 /// Returns `None` if the distance exceeds the threshold.
 ///
-/// Uses a 3-row sliding buffer (instead of the full N×M matrix used by
-/// [`damerau_levenshtein_distance`]) because the transposition rule needs to
-/// reference `matrix[i-2][j-2]`. This drops working set to O(min(N, M)) and
-/// enables early termination when the per-row minimum exceeds the threshold.
-#[allow(clippy::needless_range_loop)]
+/// It uses a 3-row sliding buffer, terminates early when a row's minimum
+/// exceeds the threshold, and allocates nothing once this thread has
+/// computed a distance between strings as long (Issue #1946).
 pub fn damerau_levenshtein_distance_threshold(
     s1: &str,
     s2: &str,
     threshold: usize,
 ) -> Option<usize> {
-    let len1 = s1.chars().count();
-    let len2 = s2.chars().count();
+    with_both(s1, s2, |a, b, rows| within(a, b, threshold, true, rows))
+}
+
+/// The scratch of the threshold distances, kept per thread so that a
+/// distance allocates nothing once it has grown to its strings' lengths
+/// (Issue #1946): before, each call collected both strings into new vectors
+/// and allocated its rows, which took most of a fuzzy enumeration's time.
+#[derive(Default)]
+struct Scratch {
+    a: Vec<char>,
+    b: Vec<char>,
+    rows: [Vec<usize>; 3],
+}
+
+impl Scratch {
+    /// The most elements a buffer keeps between calls. One long string
+    /// would otherwise keep its memory on the thread for good; a longer one
+    /// allocates per call, as every call did before.
+    const KEPT_CAPACITY: usize = 1024;
+
+    /// Releases what the buffers hold beyond [`Self::KEPT_CAPACITY`].
+    fn trim(&mut self) {
+        fn trim<T>(buffer: &mut Vec<T>) {
+            if buffer.capacity() > Scratch::KEPT_CAPACITY {
+                buffer.clear();
+                buffer.shrink_to(Scratch::KEPT_CAPACITY);
+            }
+        }
+        trim(&mut self.a);
+        trim(&mut self.b);
+        for row in &mut self.rows {
+            trim(row);
+        }
+    }
+}
+
+thread_local! {
+    static SCRATCH: RefCell<Scratch> = RefCell::new(Scratch::default());
+}
+
+/// Calls `f` with the characters of `s1` and `s2` and the rows, from this
+/// thread's scratch.
+fn with_both<R>(
+    s1: &str,
+    s2: &str,
+    f: impl FnOnce(&[char], &[char], &mut [Vec<usize>; 3]) -> R,
+) -> R {
+    SCRATCH.with(|scratch| {
+        let mut scratch = scratch.borrow_mut();
+        let Scratch { a, b, rows } = &mut *scratch;
+        a.clear();
+        a.extend(s1.chars());
+        b.clear();
+        b.extend(s2.chars());
+        let result = f(a, b, rows);
+        scratch.trim();
+        result
+    })
+}
+
+/// The distance between `pattern`, already split into characters, and
+/// `candidate`, if it is at most `threshold`: Levenshtein, or with
+/// `transpositions` optimal string alignment. It allocates nothing once
+/// this thread's scratch has grown (Issue #1946).
+///
+/// # Arguments
+///
+/// * `pattern` - The pattern's characters.
+/// * `candidate` - The candidate.
+/// * `threshold` - The largest distance to report.
+/// * `transpositions` - Whether a swap of two adjacent characters is one
+///   edit.
+///
+/// # Returns
+///
+/// The distance, or `None` if it is above `threshold`.
+pub(crate) fn distance_within(
+    pattern: &[char],
+    candidate: &str,
+    threshold: usize,
+    transpositions: bool,
+) -> Option<usize> {
+    SCRATCH.with(|scratch| {
+        let mut scratch = scratch.borrow_mut();
+        let Scratch { b, rows, .. } = &mut *scratch;
+        b.clear();
+        b.extend(candidate.chars());
+        let result = within(pattern, b, threshold, transpositions, rows);
+        scratch.trim();
+        result
+    })
+}
+
+/// The threshold dynamic program over `a` and `b` in three rows: two for
+/// Levenshtein, a third for the transpositions of optimal string alignment.
+#[allow(clippy::needless_range_loop)]
+fn within(
+    a: &[char],
+    b: &[char],
+    threshold: usize,
+    transpositions: bool,
+    rows: &mut [Vec<usize>; 3],
+) -> Option<usize> {
+    let (len1, len2) = (a.len(), b.len());
 
     // Early termination if length difference exceeds threshold
     if len1.abs_diff(len2) > threshold {
         return None;
     }
-
     if len1 == 0 {
-        return if len2 <= threshold { Some(len2) } else { None };
+        return (len2 <= threshold).then_some(len2);
     }
     if len2 == 0 {
-        return if len1 <= threshold { Some(len1) } else { None };
+        return (len1 <= threshold).then_some(len1);
     }
 
-    let s1_chars: Vec<char> = s1.chars().collect();
-    let s2_chars: Vec<char> = s2.chars().collect();
-
-    // Use three rows: prev2 (i-2), prev (i-1), curr (i).
-    let mut prev2_row = vec![0usize; len2 + 1];
-    let mut prev_row = vec![0usize; len2 + 1];
-    let mut curr_row = vec![0usize; len2 + 1];
-
+    let [prev2_row, prev_row, curr_row] = rows;
+    for row in [&mut *prev2_row, &mut *prev_row, &mut *curr_row] {
+        row.clear();
+        row.resize(len2 + 1, 0);
+    }
     // Initialize first row (i = 0)
     for j in 0..=len2 {
         prev_row[j] = j;
@@ -237,30 +275,20 @@ pub fn damerau_levenshtein_distance_threshold(
         let mut min_in_row = i;
 
         for j in 1..=len2 {
-            let cost = if s1_chars[i - 1] == s2_chars[j - 1] {
-                0
-            } else {
-                1
-            };
-
-            curr_row[j] = min(
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut value = min(
                 min(
                     prev_row[j] + 1,     // deletion
                     curr_row[j - 1] + 1, // insertion
                 ),
                 prev_row[j - 1] + cost, // substitution
             );
-
-            // Check for transposition (needs i >= 2 and j >= 2)
-            if i > 1
-                && j > 1
-                && s1_chars[i - 1] == s2_chars[j - 2]
-                && s1_chars[i - 2] == s2_chars[j - 1]
-            {
-                curr_row[j] = min(curr_row[j], prev2_row[j - 2] + cost);
+            // Transposition (needs i >= 2 and j >= 2)
+            if transpositions && i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                value = min(value, prev2_row[j - 2] + cost);
             }
-
-            min_in_row = min(min_in_row, curr_row[j]);
+            curr_row[j] = value;
+            min_in_row = min(min_in_row, value);
         }
 
         // Early termination if minimum in row exceeds threshold
@@ -268,19 +296,15 @@ pub fn damerau_levenshtein_distance_threshold(
             return None;
         }
 
-        // Rotate rows: prev2 <- prev <- curr; reuse the old prev2 buffer as
-        // the next curr to avoid reallocating.
-        std::mem::swap(&mut prev2_row, &mut prev_row);
-        std::mem::swap(&mut prev_row, &mut curr_row);
+        // Rotate rows: prev2 <- prev <- curr; the old prev2 becomes the next
+        // curr.
+        std::mem::swap(prev2_row, prev_row);
+        std::mem::swap(prev_row, curr_row);
     }
 
     // After the final swap, `prev_row` holds the last computed row.
     let distance = prev_row[len2];
-    if distance <= threshold {
-        Some(distance)
-    } else {
-        None
-    }
+    (distance <= threshold).then_some(distance)
 }
 
 /// A matcher that pre-stores a query string for calculating Levenshtein distance
@@ -336,6 +360,78 @@ impl LevenshteinMatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A long string does not keep its memory on the thread: after each
+    /// call, every buffer of the scratch is back within its kept capacity.
+    #[test]
+    fn a_long_string_does_not_keep_its_memory() {
+        let (long, other) = ("a".repeat(5_000), "b".repeat(5_000));
+        let kept = || {
+            SCRATCH.with(|scratch| {
+                let scratch = scratch.borrow();
+                [scratch.a.capacity(), scratch.b.capacity()]
+                    .into_iter()
+                    .chain(scratch.rows.iter().map(Vec::capacity))
+                    .all(|capacity| capacity <= Scratch::KEPT_CAPACITY)
+            })
+        };
+        assert_eq!(levenshtein_distance_threshold(&long, &other, 2), None);
+        assert!(kept());
+        assert_eq!(
+            damerau_levenshtein_distance_threshold(&long, &other, 2),
+            None
+        );
+        assert!(kept());
+        let pattern: Vec<char> = long.chars().collect();
+        assert_eq!(distance_within(&pattern, &other, 2, true), None);
+        assert!(kept());
+        // Short strings still reuse the kept buffers.
+        assert_eq!(
+            levenshtein_distance_threshold("kitten", "sitting", 3),
+            Some(3)
+        );
+        assert!(kept());
+    }
+
+    /// The threshold distances reuse one scratch per thread (Issue #1946):
+    /// alternating long and short pairs, every threshold gives the full
+    /// distance when it is within it, so no call sees another's rows.
+    #[test]
+    fn the_threshold_distances_reuse_their_scratch_without_carrying_values() {
+        let pairs = [
+            ("internationalization", "internationalisation"),
+            ("ab", "ba"),
+            ("kitten", "sitting"),
+            ("", "abc"),
+            ("search", "serach"),
+            ("a", ""),
+            ("abcdefghijklmnopqrstuvwxyz", "bacdefghijklmnopqrstuvwxzy"),
+            ("x", "y"),
+        ];
+        for round in 0..3 {
+            for (a, b) in pairs {
+                for threshold in 0..=4 {
+                    let lev = levenshtein_distance(a, b);
+                    assert_eq!(
+                        levenshtein_distance_threshold(a, b, threshold),
+                        (lev <= threshold).then_some(lev),
+                        "round {round} {a:?} {b:?} {threshold}"
+                    );
+                    let osa = damerau_levenshtein_distance(a, b);
+                    assert_eq!(
+                        damerau_levenshtein_distance_threshold(a, b, threshold),
+                        (osa <= threshold).then_some(osa),
+                        "round {round} {a:?} {b:?} {threshold}"
+                    );
+                    let pattern: Vec<char> = a.chars().collect();
+                    assert_eq!(
+                        distance_within(&pattern, b, threshold, true),
+                        (osa <= threshold).then_some(osa)
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_levenshtein_distance() {

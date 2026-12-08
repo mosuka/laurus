@@ -6,5 +6,6 @@
 //! - Term enumeration and statistics
 
 pub mod automaton;
+pub(crate) mod levenshtein_dfa;
 pub mod posting;
 pub mod terms;
