@@ -205,7 +205,9 @@ enumerator walk the terms with a cursor. It
 finds its block through the same block index as `get`, rebuilds the
 BlockSection's front-coded terms in place into one buffer, and decodes
 a `TermInfo` only for the terms it is asked about. Blocks are read from
-the BlockSection without being copied.
+the BlockSection without being copied. A fuzzy walk passes over the
+terms under a prefix its automaton rejects by their front-coded lengths,
+without rebuilding them (Issue #1946).
 
 Loading checks the bytes once, in a pass that keeps no term: every
 block, every key (valid UTF-8, strictly ascending), every entry as a

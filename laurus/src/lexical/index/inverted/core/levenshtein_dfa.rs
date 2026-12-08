@@ -27,7 +27,7 @@ pub(crate) const MAX_DFA_EDITS: u32 = 2;
 
 /// The state with no position left: no continuation of the candidate is
 /// within the distance.
-const DEAD: u32 = 0;
+pub(crate) const DEAD: u32 = 0;
 
 /// The distance of a state that does not accept at the end of a candidate.
 const NO_DISTANCE: u8 = u8::MAX;
@@ -199,23 +199,75 @@ impl LevenshteinDfa {
     ///
     /// The exact distance, or `None` if it is above `max_edits`.
     pub(crate) fn distance(&self, chars: impl Iterator<Item = char>) -> Option<usize> {
-        let mut state = self.states[self.initial as usize];
+        let mut state = self.initial();
         for c in chars {
-            let start = state.start as usize;
-            let next = self.arcs[start..start + state.len as usize]
-                .iter()
-                .find(|&&(ch, _)| ch == c)
-                .map_or(state.other, |&(_, next)| next);
-            if next == DEAD {
+            state = self.step(state, c);
+            if state == DEAD {
                 return None;
             }
-            state = self.states[next as usize];
         }
-        match state.distance {
+        self.distance_of(state)
+    }
+
+    /// The state before any character.
+    #[inline]
+    pub(crate) fn initial(&self) -> u32 {
+        self.initial
+    }
+
+    /// The state `state` moves to on `c`: [`DEAD`] when no continuation is
+    /// within the distance any more (Issue #1946).
+    #[inline]
+    pub(crate) fn step(&self, state: u32, c: char) -> u32 {
+        let state = &self.states[state as usize];
+        let start = state.start as usize;
+        self.arcs[start..start + state.len as usize]
+            .iter()
+            .find(|&&(ch, _)| ch == c)
+            .map_or(state.other, |&(_, next)| next)
+    }
+
+    /// The distance of a candidate that ends in `state`, if it is within
+    /// the distance.
+    #[inline]
+    pub(crate) fn distance_of(&self, state: u32) -> Option<usize> {
+        match self.states[state as usize].distance {
             NO_DISTANCE => None,
             distance => Some(distance as usize),
         }
     }
+
+    /// Runs `candidate` through the automaton from its start: the reference
+    /// the walker of a [`LevenshteinAutomaton`] is checked against.
+    ///
+    /// [`LevenshteinAutomaton`]: super::automaton::LevenshteinAutomaton
+    #[cfg(test)]
+    pub(crate) fn run(&self, candidate: &str) -> Run {
+        let mut state = self.initial();
+        for (at, c) in candidate.char_indices() {
+            state = self.step(state, c);
+            if state == DEAD {
+                return Run::Dead(at + c.len_utf8());
+            }
+        }
+        match self.distance_of(state) {
+            Some(distance) => Run::Within(distance),
+            None => Run::TooFar,
+        }
+    }
+}
+
+/// Where a candidate leaves a [`LevenshteinDfa`] run from its start.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Run {
+    /// Within the distance, at this distance.
+    Within(usize),
+    /// Read to its end, too far.
+    TooFar,
+    /// Dead after this many bytes: every string that starts with them is too
+    /// far.
+    Dead(usize),
 }
 
 /// The word and settings the subset construction works on.

@@ -1995,6 +1995,41 @@ mod tests {
         );
         shared.sort();
         sets.push(("25 shared bytes".to_string(), shared));
+        // Issue #1946: lengths of two bytes, suffixes longer than the 16
+        // bytes `advance` copies at once, multibyte characters, and a field
+        // that ends at a block's last key.
+        sets.push((
+            "nested prefixes past 128 bytes".to_string(),
+            (1..=200)
+                .map(|n| format!("body:{}", "a".repeat(n)))
+                .collect(),
+        ));
+        sets.push((
+            "long suffixes".to_string(),
+            (0..300)
+                .map(|i| format!("body:{i:03}{}", "z".repeat(i % 40)))
+                .collect(),
+        ));
+        let letters = ['a', 'é', 'ê', '日'];
+        let mut multibyte: Vec<String> = Vec::new();
+        for a in letters {
+            for b in letters {
+                for c in letters {
+                    for d in letters {
+                        multibyte.push(format!("body:{a}{b}{c}{d}"));
+                    }
+                }
+            }
+        }
+        multibyte.sort();
+        sets.push(("multibyte siblings".to_string(), multibyte));
+        sets.push((
+            "a field ending at a block boundary".to_string(),
+            (0..term_info_block::BLOCK_TERM_COUNT)
+                .map(|i| format!("body:t{i:03}"))
+                .chain((0..100).map(|i| format!("title:t{i:03}")))
+                .collect(),
+        ));
         sets
     }
 
@@ -2037,6 +2072,135 @@ mod tests {
                 cursor::test_hooks::take_slow_advances(),
                 dict.block_count() as usize,
                 "{label}: slow advances"
+            );
+        }
+    }
+
+    /// Issue #1946: from any key, `skip_prefix(depth)` lands on the first
+    /// later key that does not start with the key's first `depth` bytes,
+    /// with its ordinal and entry, as a partition of the sorted terms does,
+    /// whatever the depth (inside a character too), across blocks and past
+    /// the last key; and `shared` is the length of the prefix a key shares
+    /// with the key before it, 0 after a seek, at a block's first key and
+    /// past the last key.
+    #[test]
+    fn a_cursor_skips_a_prefix_as_a_partition_of_the_sorted_terms() {
+        fn common(a: &str, b: &str) -> usize {
+            a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count()
+        }
+        for (label, terms) in cursor_term_sets() {
+            let shared_of = |i: usize| {
+                if i.is_multiple_of(term_info_block::BLOCK_TERM_COUNT) {
+                    0
+                } else {
+                    common(&terms[i - 1], &terms[i])
+                }
+            };
+            let (built, loaded) = built_and_loaded(&terms);
+            let stride = (terms.len() / 300).max(1);
+            for (side, dict) in [("built", &built), ("loaded", &loaded)] {
+                for start in (0..terms.len()).step_by(stride) {
+                    let mut cursor = dict.seek(&terms[start]).unwrap();
+                    assert_eq!(cursor.shared(), 0, "{side}, {label}: seek {start}");
+                    let mut at = start;
+                    for step in 0..12 {
+                        let context = format!("{side}, {label}: from {start}, step {step}");
+                        let current = terms[at].as_bytes();
+                        if step % 3 == 2 {
+                            cursor.advance().unwrap();
+                            at += 1;
+                        } else {
+                            let depth = (step * 7 + start) % (current.len() + 1);
+                            cursor.skip_prefix(depth).unwrap();
+                            at = terms.partition_point(|term| {
+                                let term = term.as_bytes();
+                                term <= current || term.starts_with(&current[..depth])
+                            });
+                        }
+                        if at == terms.len() {
+                            assert_eq!(cursor.key(), None, "{context}");
+                            assert_eq!(cursor.ordinal(), terms.len() as u64, "{context}");
+                            assert_eq!(cursor.shared(), 0, "{context}");
+                            break;
+                        }
+                        assert_eq!(cursor.key(), Some(terms[at].as_str()), "{context}");
+                        assert_eq!(cursor.ordinal(), at as u64, "{context}");
+                        assert_eq!(cursor.shared(), shared_of(at), "{context}");
+                        assert_eq!(
+                            cursor.term_info().unwrap(),
+                            create_test_term_info(at as u64 * 16),
+                            "{context}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Issue #1946: a skip passes over a key that shares exactly the
+    /// prefix's bytes with the key before it, on the fast path (lengths of
+    /// one byte) and on the slow path (a suffix of 128 bytes or more, whose
+    /// length takes two).
+    #[test]
+    fn a_skip_passes_keys_that_share_exactly_the_prefix() {
+        for suffix in [4, 130] {
+            let mut terms: Vec<String> = ('a'..='e')
+                .map(|c| format!("body:p{c}{}", "x".repeat(suffix)))
+                .collect();
+            terms.push("body:q".to_string());
+            let (built, loaded) = built_and_loaded(&terms);
+            for (label, dict) in [("built", &built), ("loaded", &loaded)] {
+                let mut cursor = dict.seek("body:p").unwrap();
+                // Each key after the first shares "body:p", 6 bytes, with
+                // the one before it.
+                cursor.skip_prefix("body:p".len()).unwrap();
+                assert_eq!(cursor.key(), Some("body:q"), "{label}, suffix {suffix}");
+                assert_eq!(cursor.shared(), "body:".len(), "{label}, suffix {suffix}");
+            }
+        }
+    }
+
+    /// Issue #1946: keys longer than the one a skip starts from, each
+    /// sharing more bytes with the key before it than that key has, are
+    /// passed over on the fast path: the bound on what a key shares is the
+    /// length of the key passed over before it.
+    #[test]
+    fn a_skip_over_longer_keys_stays_on_the_fast_path() {
+        let terms: Vec<String> = (1..=60)
+            .map(|n| format!("body:t{}", "0".repeat(n)))
+            .collect();
+        let (built, loaded) = built_and_loaded(&terms);
+        for (label, dict) in [("built", &built), ("loaded", &loaded)] {
+            let mut cursor = dict.seek("body:t0").unwrap();
+            cursor::test_hooks::take_slow_skips();
+            cursor.skip_prefix("body:t".len()).unwrap();
+            assert_eq!(cursor.key(), None, "{label}");
+            // Only past the block, which ends the dictionary.
+            assert_eq!(
+                cursor::test_hooks::take_slow_skips(),
+                1,
+                "{label}: keys read on the slow path"
+            );
+        }
+    }
+
+    /// Issue #1946: a skip passes over whole blocks on its fast path, and
+    /// reads one key on the slow path per block it enters: the block's first
+    /// key, coded whole.
+    #[test]
+    fn a_skip_takes_the_slow_path_only_into_the_next_block() {
+        let terms: Vec<String> = (0..10_000).map(|i| format!("body:t{:06}", i * 2)).collect();
+        let (built, loaded) = built_and_loaded(&terms);
+        for (label, dict) in [("built", &built), ("loaded", &loaded)] {
+            let mut cursor = dict.seek("body:t000000").unwrap();
+            cursor::test_hooks::take_slow_skips();
+            // The 5,000 terms below "body:t010000" start with "body:t00".
+            cursor.skip_prefix("body:t00".len()).unwrap();
+            assert_eq!(cursor.key(), Some("body:t010000"), "{label}");
+            assert_eq!(
+                cursor::test_hooks::take_slow_skips(),
+                5_000 / term_info_block::BLOCK_TERM_COUNT,
+                "{label}: keys read on the slow path"
             );
         }
     }

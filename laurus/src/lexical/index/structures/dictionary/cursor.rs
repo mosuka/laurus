@@ -57,6 +57,10 @@ pub(crate) struct TermCursor {
     key: Vec<u8>,
     /// The length of the current key.
     key_len: usize,
+    /// How many leading bytes the current key is known to share with the key
+    /// the cursor was at before its last move: 0 after a seek, at a block's
+    /// first key and past the last key (Issue #1946).
+    shared: usize,
 }
 
 /// The bytes [`TermCursor::advance`] copies at once, which covers nearly
@@ -100,6 +104,7 @@ impl TermCursor {
             inner: 0,
             key: Vec::new(),
             key_len: 0,
+            shared: 0,
         };
         match place {
             Place::Before(block) => cursor.enter(block)?,
@@ -112,7 +117,17 @@ impl TermCursor {
                 }
             }
         }
+        cursor.shared = 0;
         Ok(cursor)
+    }
+
+    /// How many leading bytes the current key is known to share with the
+    /// key the cursor was at before its last move (Issue #1946). It is the
+    /// length the front coding stores, 0 after a seek, at a block's first
+    /// key and past the last key.
+    #[inline]
+    pub(crate) fn shared(&self) -> usize {
+        self.shared
     }
 
     /// The current key, `None` past the last one.
@@ -183,6 +198,7 @@ impl TermCursor {
             {
                 target.copy_from_slice(source);
                 self.key_len = shared + suffix_len;
+                self.shared = shared;
                 self.next = start + suffix_len;
                 return Ok(());
             }
@@ -217,8 +233,171 @@ impl TermCursor {
             return Err(malformed());
         }
         self.set_key(shared, self.next..self.next + suffix_len);
+        self.shared = shared;
         self.next += suffix_len;
         Ok(())
+    }
+
+    /// Move past the keys after the current one that start with its first
+    /// `depth` bytes, rebuilding none of them (Issue #1946). Past the last
+    /// key it stays there.
+    ///
+    /// Within a block, a key that shares at least `depth` bytes with the one
+    /// before it starts with the same `depth` bytes, so only its two lengths
+    /// are read; a block's first key, which is coded whole, is compared with
+    /// them. The builder stores the longest prefix a key shares with the key
+    /// before it, so the cursor stops at the first key without the `depth`
+    /// bytes; with a shorter one stored, it would stop earlier, at a key
+    /// that still has them.
+    ///
+    /// Inlined into the walks that call it: the keys whose two lengths take
+    /// a byte each, and the key it stops at, rebuilt with one copy of
+    /// [`COPY`] bytes, are read in [`Self::skip_within_block`], and
+    /// everything else is left to [`Self::skip_prefix_slow`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::advance`]. The cursor is then past the last key.
+    #[inline]
+    pub(crate) fn skip_prefix(&mut self, depth: usize) -> Result<()> {
+        if self.block == self.block_count {
+            return Ok(());
+        }
+        debug_assert!(depth <= self.key_len, "{depth} > {}", self.key_len);
+        // The length of the key passed over last, which bounds how many
+        // bytes the next one can share with it. Only its first `depth` bytes
+        // are in `key`.
+        let mut previous_len = self.key_len;
+        if self.skip_within_block(depth, &mut previous_len) {
+            return Ok(());
+        }
+        self.skip_prefix_slow(depth, previous_len)
+    }
+
+    /// The keys of the current block whose two lengths take a byte each:
+    /// passes over those that share at least `depth` bytes with the one
+    /// before them, and stops at the first other one if its suffix takes at
+    /// most [`COPY`] bytes. It returns whether it stopped; if not, the cursor
+    /// is at the key passed over last, of length `previous_len`, and the next
+    /// key is left to the slow path.
+    #[inline(always)]
+    fn skip_within_block(&mut self, depth: usize, previous_len: &mut usize) -> bool {
+        let mut inner = self.inner;
+        let mut next = self.next;
+        let mut passed_len = *previous_len;
+        let landed = loop {
+            if inner + 1 >= self.block_term_count {
+                break false;
+            }
+            let Some(&[shared, suffix_len]) = self.blocks.get(next..next + 2) else {
+                break false;
+            };
+            if shared >= 0x80 || suffix_len >= 0x80 {
+                break false;
+            }
+            let (shared, suffix_len) = (usize::from(shared), usize::from(suffix_len));
+            let start = next + 2;
+            // As loading checks; the slow path reports the error.
+            if shared > passed_len || start + suffix_len > self.front_coded_end {
+                break false;
+            }
+            if shared >= depth {
+                inner += 1;
+                next = start + suffix_len;
+                passed_len = shared + suffix_len;
+                continue;
+            }
+            if suffix_len <= COPY
+                && let Some(source) = self.blocks.get(start..start + COPY)
+                && let Some(target) = self.key.get_mut(shared..shared + COPY)
+            {
+                target.copy_from_slice(source);
+                self.key_len = shared + suffix_len;
+                self.shared = shared;
+                inner += 1;
+                next = start + suffix_len;
+                break true;
+            }
+            break false;
+        };
+        self.inner = inner;
+        self.next = next;
+        *previous_len = passed_len;
+        landed
+    }
+
+    /// The rest of [`Self::skip_prefix`], from the key passed over last, of
+    /// length `previous_len`: one key the fast path leaves (the next block's
+    /// first key, a length of two bytes or more, a suffix longer than
+    /// [`COPY`] bytes, or malformed bytes, after which the cursor is past the
+    /// last key) at a time, back to the fast path after each.
+    #[inline(never)]
+    fn skip_prefix_slow(&mut self, depth: usize, mut previous_len: usize) -> Result<()> {
+        loop {
+            match self.skip_one(depth, previous_len) {
+                Ok(Some(passed_len)) => previous_len = passed_len,
+                Ok(None) => return Ok(()),
+                Err(error) => {
+                    self.finish();
+                    return Err(error);
+                }
+            }
+            if self.skip_within_block(depth, &mut previous_len) {
+                return Ok(());
+            }
+        }
+    }
+
+    /// The key after the one passed over last, of length `previous_len`,
+    /// read the slow way: the length of that key if it starts with the
+    /// current key's first `depth` bytes and is passed over too, or `None`
+    /// once the cursor is at a key that does not, or past the last key.
+    fn skip_one(&mut self, depth: usize, previous_len: usize) -> Result<Option<usize>> {
+        #[cfg(test)]
+        test_hooks::record_slow_skip();
+        self.inner += 1;
+        if self.inner == self.block_term_count {
+            let block = self.block + 1;
+            if block == self.block_count {
+                self.finish();
+                return Ok(None);
+            }
+            let start = self.index.start(block);
+            let (block_term_count, front_coded) = block_terms(&self.blocks, start)?;
+            let mut next = front_coded.start;
+            let blocks = &self.blocks[..front_coded.end];
+            let len = read_length(blocks, &mut next)?;
+            if block_term_count == 0 || len > blocks.len().saturating_sub(next) {
+                return Err(malformed());
+            }
+            self.block = block;
+            self.start = start;
+            self.block_term_count = block_term_count;
+            self.front_coded_end = front_coded.end;
+            self.inner = 0;
+            self.next = next + len;
+            let first = &self.blocks[next..next + len];
+            if first.len() >= depth && first[..depth] == self.key[..depth] {
+                return Ok(Some(len));
+            }
+            self.set_key(0, next..next + len);
+            self.shared = 0;
+            return Ok(None);
+        }
+        let blocks = &self.blocks[..self.front_coded_end];
+        let shared = read_length(blocks, &mut self.next)?;
+        let suffix_len = read_length(blocks, &mut self.next)?;
+        if shared > previous_len || suffix_len > blocks.len().saturating_sub(self.next) {
+            return Err(malformed());
+        }
+        if shared >= depth {
+            self.next += suffix_len;
+            return Ok(Some(shared + suffix_len));
+        }
+        self.set_key(shared, self.next..self.next + suffix_len);
+        self.shared = shared;
+        self.next += suffix_len;
+        Ok(None)
     }
 
     /// Make the key its first `shared` bytes followed by the bytes `suffix`
@@ -238,6 +417,7 @@ impl TermCursor {
         self.block = self.block_count;
         self.inner = 0;
         self.key_len = 0;
+        self.shared = 0;
     }
 
     /// The current key's entry.
@@ -312,6 +492,17 @@ pub(super) mod test_hooks {
 
     thread_local! {
         static SLOW_ADVANCES: Cell<usize> = const { Cell::new(0) };
+        static SLOW_SKIPS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn record_slow_skip() {
+        SLOW_SKIPS.with(|skips| skips.set(skips.get() + 1));
+    }
+
+    /// The keys skips read on the slow path on this thread since the last
+    /// call.
+    pub(in super::super) fn take_slow_skips() -> usize {
+        SLOW_SKIPS.with(|skips| skips.replace(0))
     }
 
     pub(super) fn record_slow_advance() {
