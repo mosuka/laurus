@@ -54,12 +54,27 @@ pub struct FieldDocValues {
     pub field_name: String,
     /// Mapping from doc_id to field value
     values: ahash::AHashMap<u64, FieldValue>,
+    /// The 2-D geo points the values hold, deleted documents' included:
+    /// one per `Geo`, each element of a `GeoArray` (Issue #1951).
+    geo_points: u64,
 }
 
 impl FieldDocValues {
     /// Get a value for a document
     pub fn get(&self, doc_id: u64) -> Option<&FieldValue> {
         self.values.get(&doc_id)
+    }
+
+    /// The 2-D geo points the column's values hold, deleted documents'
+    /// included: one per [`FieldValue::Geo`], each element of a
+    /// [`FieldValue::GeoArray`] (Issue #1951). Counted once, as the column
+    /// is read.
+    ///
+    /// A check of a document's points from this column finds what a walk of
+    /// the segment's BKD tree of the field finds only when the two hold the
+    /// same points; this count against the tree's tells.
+    pub(crate) fn geo_points(&self) -> u64 {
+        self.geo_points
     }
 
     /// Get the number of values
@@ -327,10 +342,19 @@ impl DocValuesReader {
             rkyv::from_bytes::<Vec<(u64, FieldValue)>, rkyv::rancor::Error>(&data).map_err(
                 |e| LaurusError::Index(format!("Failed to deserialize DocValues: {}", e)),
             )?;
+        let geo_points = values_vec
+            .iter()
+            .map(|(_, value)| match value {
+                FieldValue::Geo(_) => 1,
+                FieldValue::GeoArray(points) => points.len() as u64,
+                _ => 0,
+            })
+            .sum();
         let values = values_vec.into_iter().collect();
         let fdv = Arc::new(FieldDocValues {
             field_name: field_name.to_string(),
             values,
+            geo_points,
         });
 
         self.cache

@@ -1041,7 +1041,7 @@ impl Scorer for ConstantScorer {
 /// about the documents it scores, by its approximation (Issue #579): the
 /// clause's two-phase matcher, not moved to a match, with its scorer, or
 /// else its matcher and scorer from one pass (#996).
-fn clause_matcher_scorer(
+pub(crate) fn clause_matcher_scorer(
     reader: &dyn crate::lexical::reader::LexicalIndexReader,
     query: &dyn Query,
 ) -> Result<(
@@ -1084,16 +1084,36 @@ impl BooleanScorer {
             // be on a match when made. Otherwise one pass per clause (#996):
             // queries with an expensive shared candidate computation build
             // both from a single run.
-            let (matcher, scorer) = clause_matcher_scorer(reader, query.as_ref())?;
-            clauses.push((
-                LeafScorer::from_box(scorer),
-                crate::lexical::query::matcher::LeafMatcher::from_box(matcher),
-            ));
+            clauses.push(clause_matcher_scorer(reader, query.as_ref())?);
         }
-        Ok(BooleanScorer {
+        Ok(Self::from_clauses(clauses))
+    }
+
+    /// A boolean scorer of clauses already made, each a matcher and its
+    /// scorer, in the order their scores are summed (Issue #1951): a
+    /// conjunction gives a geo clause a matcher that checks the documents
+    /// it is asked about from DocValues, which only the conjunction can
+    /// choose. Each matcher is asked only about the documents scored, by
+    /// its approximation, so a two-phase one need not be on a match.
+    pub(crate) fn from_clauses(
+        clauses: Vec<(
+            Box<dyn crate::lexical::query::matcher::Matcher>,
+            Box<dyn Scorer>,
+        )>,
+    ) -> Self {
+        let clauses = clauses
+            .into_iter()
+            .map(|(matcher, scorer)| {
+                (
+                    LeafScorer::from_box(scorer),
+                    crate::lexical::query::matcher::LeafMatcher::from_box(matcher),
+                )
+            })
+            .collect();
+        BooleanScorer {
             clauses: std::cell::RefCell::new(clauses),
             boost: 1.0,
-        })
+        }
     }
 }
 
