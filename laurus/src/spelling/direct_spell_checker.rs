@@ -20,6 +20,11 @@
 //! - Lucene's `FuzzyTermsEnum` lowers the edit distance it enumerates once
 //!   the candidates kept all score higher than a term at that distance could;
 //!   see [`DirectSpellChecker::suggest_similar`].
+//! - Lucene enumerates the terms within 1 edit first. For a word no document
+//!   holds, the checker enumerates the terms once, within
+//!   [`DirectSpellChecker::max_edits`] edits, when both enumerations fix the
+//!   same prefix; the candidates are the same (see
+//!   [`DirectSpellChecker::suggest_similar`]).
 //!
 //! Elasticsearch's term suggester and Solr's `DirectSolrSpellChecker` are
 //! built on Lucene's, with the same defaults for the settings they expose.
@@ -36,6 +41,12 @@ use crate::lexical::reader::LexicalIndexReader;
 /// The most edits a suggestion can be from the word it corrects, as in
 /// Lucene (`LevenshteinAutomata.MAXIMUM_SUPPORTED_DISTANCE`).
 pub const MAXIMUM_SUPPORTED_DISTANCE: u32 = 2;
+
+/// A word of this many bytes or more keeps the two passes, even if the index
+/// lacks it (Issue #1943). A shorter word has fewer than 2^24 code points,
+/// below which a term within 1 edit scores higher in `f32` than any term
+/// further away.
+const ONE_WALK_MAX_BYTES: usize = 1 << 24;
 
 /// When [`DirectSpellChecker::suggest_similar`] suggests anything, as
 /// Lucene's `SuggestMode`.
@@ -357,6 +368,17 @@ impl DirectSpellChecker {
     /// Lucene enumerating only the empty term, so an empty word gets no
     /// suggestions here either.
     ///
+    /// For a word no document holds, the second pass of step 2 usually runs,
+    /// so the terms are enumerated once, within [`Self::max_edits`] edits,
+    /// when both passes fix the same prefix (`min_prefix ≥ max_edits − 1`,
+    /// as by default) and the word is shorter than 2^24 bytes. The
+    /// candidates are those of the two passes: a term within 1 edit scores
+    /// higher than any term further away, or, for a word of 2 code points,
+    /// as high and first in term order (it is then the word's first code
+    /// point alone), so the candidates kept within 1 edit are always the
+    /// first of those kept within [`Self::max_edits`]. (For a word of 2^24
+    /// code points or more, the `f32` scores can tie.)
+    ///
     /// # Arguments
     ///
     /// * `reader` - The index to draw the suggestions from.
@@ -437,18 +459,8 @@ impl DirectSpellChecker {
         }
 
         let inspections = num_sug.saturating_mul(self.max_inspections);
-        // Try 1 edit first, "in case we get lucky", as Lucene puts it.
-        let mut candidates = self.inspect(reader, field, text, inspections, floor, 1)?;
-        if self.max_edits > 1 && candidates.len() < inspections {
-            let mut seen: HashSet<String> = candidates.iter().map(|c| c.term.clone()).collect();
-            for candidate in
-                self.inspect(reader, field, text, inspections, floor, self.max_edits)?
-            {
-                if seen.insert(candidate.term.clone()) {
-                    candidates.push(candidate);
-                }
-            }
-        }
+        let walk_once = self.walks_once(doc_freq, text);
+        let candidates = self.candidates(reader, field, text, inspections, floor, walk_once)?;
 
         let mut suggestions: Vec<SuggestWord> = candidates
             .into_iter()
@@ -467,6 +479,68 @@ impl DirectSpellChecker {
         Ok(suggestions)
     }
 
+    /// Whether the terms for `text`, which `doc_freq` documents hold, are
+    /// walked once, at [`Self::max_edits`], rather than first at 1 edit
+    /// (Issue #1943): for a word the index lacks, whose first pass seldom
+    /// keeps enough, when that gives the two passes' candidates (see
+    /// `candidates`).
+    fn walks_once(&self, doc_freq: i64, text: &str) -> bool {
+        doc_freq == 0 && self.passes_fix_the_same_prefix() && text.len() < ONE_WALK_MAX_BYTES
+    }
+
+    /// Whether the pass at 1 edit and the pass at [`Self::max_edits`] fix
+    /// the same prefix, `max(min_prefix, edits − 1)` code points.
+    fn passes_fix_the_same_prefix(&self) -> bool {
+        self.min_prefix >= (self.max_edits as usize).saturating_sub(1)
+    }
+
+    /// The candidates of Lucene's two passes: those within 1 edit, then, if
+    /// fewer than `inspections` of them are kept, those within
+    /// [`Self::max_edits`] that the first pass did not keep.
+    ///
+    /// With `walk_once`, only the pass at [`Self::max_edits`] runs. That
+    /// gives the same candidates, with the same scores and frequencies, when
+    /// both passes fix the same prefix (`passes_fix_the_same_prefix`) and the
+    /// word has fewer than 2^24 code points (`walks_once` checks both). A
+    /// term within 1 edit of a word of `L` code points scores at least
+    /// `1 − 1 ÷ (L − 1)`, and a term 2 edits away at most `1 − 2 ÷ L`, which
+    /// is lower for `2 < L < 2^24` in `f32` (checked for every such `L`; the
+    /// two first meet at 22,369,623). For `L = 1` the first scores 0 and the
+    /// second −1. For `L = 2` both can score 0, but a term within 1 edit
+    /// scores 0 only if it is the word's first code point alone; it shares
+    /// the fixed prefix, so it is the first term walked and the queue keeps
+    /// it over later terms of equal score. So every candidate within 1 edit
+    /// ranks above every other one, and the first pass's kept candidates are
+    /// the first of the second pass's: if the first pass keeps
+    /// `inspections`, the second keeps the same ones, and if it keeps fewer,
+    /// the second keeps them all.
+    fn candidates(
+        &self,
+        reader: &dyn LexicalIndexReader,
+        field: &str,
+        text: &str,
+        inspections: usize,
+        floor: i64,
+        walk_once: bool,
+    ) -> Result<Vec<Candidate>> {
+        if walk_once {
+            return self.inspect(reader, field, text, inspections, floor, self.max_edits);
+        }
+        // Try 1 edit first, "in case we get lucky", as Lucene puts it.
+        let mut candidates = self.inspect(reader, field, text, inspections, floor, 1)?;
+        if self.max_edits > 1 && candidates.len() < inspections {
+            let mut seen: HashSet<String> = candidates.iter().map(|c| c.term.clone()).collect();
+            for candidate in
+                self.inspect(reader, field, text, inspections, floor, self.max_edits)?
+            {
+                if seen.insert(candidate.term.clone()) {
+                    candidates.push(candidate);
+                }
+            }
+        }
+        Ok(candidates)
+    }
+
     /// The candidates within `edits` edits of `text` that pass the checks,
     /// the `inspections` closest of them (the private `suggestSimilar` of
     /// Lucene, which `FuzzyTermsEnum` feeds).
@@ -481,6 +555,8 @@ impl DirectSpellChecker {
     ) -> Result<Vec<Candidate>> {
         let prefix = self.min_prefix.max(edits as usize - 1);
         let automaton = LevenshteinAutomaton::new(text, edits, prefix, true);
+        #[cfg(test)]
+        test_hooks::record_walk();
         let Some(terms) = reader.matching_terms(field, &automaton)? else {
             return Ok(Vec::new());
         };
@@ -621,6 +697,27 @@ fn check_absolute(name: &str, value: f32) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// A count of the checker's enumerations, for tests (Issue #1943).
+#[cfg(test)]
+mod test_hooks {
+    use std::cell::Cell;
+
+    thread_local! {
+        static WALKS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// One enumeration of a field's terms by a pass.
+    pub(super) fn record_walk() {
+        WALKS.with(|count| count.set(count.get() + 1));
+    }
+
+    /// The enumerations on this thread since the last call, which resets
+    /// the count.
+    pub(super) fn take_walks() -> usize {
+        WALKS.with(|count| count.replace(0))
+    }
 }
 
 #[cfg(test)]
@@ -1403,5 +1500,245 @@ mod tests {
             SuggestMode::WhenNotInIndex,
         );
         assert_eq!(words(&similar), ["hundred"]);
+    }
+
+    /// The enumerations of the field's terms `suggest` makes, and its
+    /// suggestions.
+    fn walks(
+        store: &LexicalStore,
+        checker: &DirectSpellChecker,
+        field: &str,
+        text: &str,
+        num_sug: usize,
+        mode: SuggestMode,
+    ) -> (usize, Vec<SuggestWord>) {
+        test_hooks::take_walks();
+        let similar = suggest(store, checker, field, text, num_sug, mode);
+        (test_hooks::take_walks(), similar)
+    }
+
+    /// Issue #1943: a word the index lacks is enumerated once, within
+    /// `max_edits`, when both passes fix the same prefix. A word it holds
+    /// keeps Lucene's two passes, the second only when the first keeps too
+    /// few, and so does any word under `min_prefix` 0 with `max_edits` 2.
+    #[test]
+    fn a_word_the_index_lacks_is_enumerated_once() {
+        // Absent, and the first pass keeps 1 of 5: one walk, not two.
+        let numbers = numbers_store();
+        let (walked, similar) = walks(
+            &numbers,
+            &DirectSpellChecker::default(),
+            "numbers",
+            "fvie",
+            1,
+            SuggestMode::WhenNotInIndex,
+        );
+        assert_eq!(words(&similar), ["five"]);
+        assert_eq!(walked, 1);
+
+        // Absent, and the frequent term 2 edits away wins: the one walk is
+        // within `max_edits`.
+        let near = ["abce", "abcf", "abcg", "abch"];
+        let far = "abxy abxy abxy";
+        let four = store("body", &[&near[..], &[far, far, far]], None);
+        let checker =
+            DirectSpellChecker::default().with_comparator(SuggestWordComparator::Frequency);
+        let (walked, similar) = walks(
+            &four,
+            &checker,
+            "body",
+            "abcd",
+            1,
+            SuggestMode::WhenNotInIndex,
+        );
+        assert_eq!(words(&similar), ["abxy"]);
+        assert_eq!(walked, 1);
+
+        // Held, and the first pass keeps 2 of 25: both passes.
+        let modes = store("body", &[&["fobar", "foobar", "foobar", "fubar"]], None);
+        let checker = DirectSpellChecker::default()
+            .with_max_query_frequency(1.0)
+            .unwrap();
+        let (walked, similar) = walks(&modes, &checker, "body", "fobar", 5, SuggestMode::Always);
+        assert_eq!(words(&similar), ["foobar", "fubar"]);
+        assert_eq!(walked, 2);
+
+        // Held, and the first pass keeps 1 of 1: the first pass alone.
+        let held = store("body", &[&["abcd", "abce"]], None);
+        let checker = DirectSpellChecker::default().with_max_inspections(1);
+        let (walked, similar) = walks(&held, &checker, "body", "abcd", 1, SuggestMode::Always);
+        assert_eq!(words(&similar), ["abce"]);
+        assert_eq!(walked, 1);
+
+        // Absent, but the first pass fixes no prefix and the second fixes
+        // 1 code point: both passes.
+        let options = options_store();
+        let checker = DirectSpellChecker::default().with_min_prefix(0);
+        let (walked, similar) = walks(&options, &checker, "text", "roobaz", 2, SuggestMode::Always);
+        assert_eq!(words(&similar), ["foobaz"]);
+        assert_eq!(walked, 2);
+    }
+
+    /// Issue #1943: a word of 2^24 bytes or more keeps the two passes even
+    /// if the index lacks it, since for a word of 2^24 code points or more
+    /// the `f32` scores of terms 1 and 2 edits away can tie. A word the
+    /// index holds, and passes that fix different prefixes, keep them too;
+    /// with 1 edit at most, there is one pass either way.
+    #[test]
+    fn only_a_short_word_the_index_lacks_is_walked_once() {
+        let checker = DirectSpellChecker::default();
+        assert!(checker.walks_once(0, &"a".repeat(ONE_WALK_MAX_BYTES - 1)));
+        assert!(!checker.walks_once(0, &"a".repeat(ONE_WALK_MAX_BYTES)));
+        assert!(!checker.walks_once(1, "abcd"));
+        assert!(!checker.clone().with_min_prefix(0).walks_once(0, "abcd"));
+        let one_edit = checker.with_max_edits(1).unwrap().with_min_prefix(0);
+        assert!(one_edit.walks_once(0, "abcd"));
+    }
+
+    /// Issue #1943: for a word of 2 code points, its first code point alone,
+    /// 1 edit away, ties at score 0 with a term 2 edits away. The queue
+    /// keeps the first in term order, so the one walk keeps what the first
+    /// pass keeps.
+    #[test]
+    fn the_first_code_point_alone_wins_the_tie_at_score_zero() {
+        let keyword: Option<Arc<dyn Analyzer>> = Some(Arc::new(KeywordAnalyzer::new()));
+        let store = store("body", &[&["a", "abxy", "ac"]], keyword);
+        let checker = DirectSpellChecker::default().with_accuracy(0.0);
+        let terms = |candidates: &[Candidate]| -> Vec<String> {
+            triples(candidates).into_iter().map(|t| t.0).collect()
+        };
+        let ran = store
+            .with_index_reader(|reader| {
+                test_hooks::take_walks();
+                let two = checker.candidates(reader, "body", "ab", 2, 0, false)?;
+                // The first pass kept 2 of 2: it ran alone.
+                assert_eq!(test_hooks::take_walks(), 1);
+                let one = checker.candidates(reader, "body", "ab", 2, 0, true)?;
+                assert_eq!(terms(&two), ["a", "ac"]);
+                assert_eq!(triples(&one), triples(&two));
+                Ok(())
+            })
+            .unwrap();
+        assert!(ran.is_some());
+    }
+
+    /// A candidate as a comparable tuple: `Candidate`'s equality compares
+    /// the term alone.
+    fn triples(candidates: &[Candidate]) -> Vec<(String, u32, u64)> {
+        let mut triples: Vec<_> = candidates
+            .iter()
+            .map(|c| (c.term.clone(), c.boost.to_bits(), c.doc_freq))
+            .collect();
+        triples.sort();
+        triples
+    }
+
+    /// Issue #1943: when both passes fix the same prefix, the pass at
+    /// `max_edits` alone keeps the candidates of the two passes, with the
+    /// same scores and frequencies, for words the index holds and lacks, on
+    /// random indexes of 1 to 4 segments and random settings. The cases
+    /// counted are those where the one walk must decide as the two passes
+    /// do: it drops the candidates 2 edits away when the first pass alone
+    /// ran, it keeps one when the second pass added it, and, for a word of 2
+    /// code points with an accuracy of 0 or less, it keeps the word's first
+    /// code point alone over a term of equal score 2 edits away.
+    #[test]
+    fn the_pass_at_max_edits_alone_keeps_the_candidates_of_both_passes() {
+        use rand::rngs::StdRng;
+        use rand::{RngExt, SeedableRng};
+
+        const LETTERS: [char; 5] = ['a', 'b', 'c', 'é', '𐑍'];
+        const ACCURACIES: [f32; 4] = [f32::NEG_INFINITY, 0.0, 0.3, 0.5];
+        let mut rng = StdRng::seed_from_u64(1943);
+        let word = |rng: &mut StdRng| -> String {
+            (0..rng.random_range(1..=5))
+                .map(|_| LETTERS[rng.random_range(0..LETTERS.len())])
+                .collect()
+        };
+        let keyword: Option<Arc<dyn Analyzer>> = Some(Arc::new(KeywordAnalyzer::new()));
+        let (mut cases, mut first_cut, mut second_added, mut ties) = (0, 0, 0, 0);
+        for index in 0..40 {
+            // Each document holds one term; a term repeated across documents
+            // gets a higher frequency.
+            let segments: Vec<Vec<String>> = (0..rng.random_range(1..=4))
+                .map(|_| {
+                    (0..rng.random_range(1..=30))
+                        .map(|_| word(&mut rng))
+                        .collect()
+                })
+                .collect();
+            let slices: Vec<Vec<&str>> = segments
+                .iter()
+                .map(|segment| segment.iter().map(String::as_str).collect())
+                .collect();
+            let refs: Vec<&[&str]> = slices.iter().map(Vec::as_slice).collect();
+            let store = store("body", &refs, keyword.clone());
+            let held: Vec<&String> = segments.iter().flatten().collect();
+            for _ in 0..40 {
+                let text = match rng.random_range(0..3) {
+                    0 => held[rng.random_range(0..held.len())].clone(),
+                    1 => word(&mut rng),
+                    _ => {
+                        // A held word with one code point replaced.
+                        let mut chars: Vec<char> =
+                            held[rng.random_range(0..held.len())].chars().collect();
+                        let at = rng.random_range(0..chars.len());
+                        chars[at] = LETTERS[rng.random_range(0..LETTERS.len())];
+                        chars.into_iter().collect()
+                    }
+                };
+                let checker = DirectSpellChecker::default()
+                    .with_min_prefix(rng.random_range(1..=3))
+                    .with_accuracy(ACCURACIES[rng.random_range(0..ACCURACIES.len())]);
+                assert!(checker.passes_fix_the_same_prefix());
+                let inspections = rng.random_range(0..=6);
+                let floor = rng.random_range(-1..=3);
+                store
+                    .with_index_reader(|reader| {
+                        // Every candidate within 1 edit, and within 2.
+                        let near = checker.inspect(reader, "body", &text, usize::MAX, floor, 1)?;
+                        let all = checker.inspect(reader, "body", &text, usize::MAX, floor, 2)?;
+                        test_hooks::take_walks();
+                        let two =
+                            checker.candidates(reader, "body", &text, inspections, floor, false)?;
+                        let walked = test_hooks::take_walks();
+                        let one =
+                            checker.candidates(reader, "body", &text, inspections, floor, true)?;
+                        assert_eq!(test_hooks::take_walks(), 1);
+                        assert_eq!(
+                            triples(&one),
+                            triples(&two),
+                            "index {index}, {text:?}, min_prefix {}, accuracy {}, \
+                             inspections {inspections}, floor {floor}",
+                            checker.min_prefix(),
+                            checker.accuracy()
+                        );
+                        cases += 1;
+                        let is_near = |term: &str| near.iter().any(|c| c.term == term);
+                        let is_kept = |term: &str| two.iter().any(|c| c.term == term);
+                        match walked {
+                            1 if inspections > 0 && all.len() > near.len() => first_cut += 1,
+                            1 => {}
+                            2 if two.iter().any(|c| !is_near(&c.term)) => second_added += 1,
+                            2 => {}
+                            n => panic!("{n} walks"),
+                        }
+                        let first_alone: String = text.chars().take(1).collect();
+                        if text.chars().count() == 2
+                            && is_kept(&first_alone)
+                            && all.iter().any(|c| c.boost == 0.0 && !is_kept(&c.term))
+                        {
+                            ties += 1;
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+        }
+        assert_eq!(cases, 40 * 40);
+        // About half of what the seed gives (31, 153 and 4).
+        assert!(first_cut >= 15, "{first_cut}");
+        assert!(second_added >= 75, "{second_added}");
+        assert!(ties >= 2, "{ties}");
     }
 }
