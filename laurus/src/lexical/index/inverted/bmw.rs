@@ -21,6 +21,7 @@ use crate::lexical::index::inverted::searcher::Deadline;
 use crate::lexical::query::Query;
 use crate::lexical::query::boolean::{BooleanQuery, Occur};
 use crate::lexical::query::collector::Collector;
+use crate::lexical::query::graph_phrase::GraphPhraseQuery;
 use crate::lexical::query::phrase::PhraseQuery;
 use crate::lexical::query::synonym::SynonymQuery;
 use crate::lexical::query::term::TermQuery;
@@ -69,11 +70,12 @@ impl BlockMaxOrExecutor {
     /// `max_score()`, and its `next_block_boundary` returns `None`, which
     /// `run` treats as a block without end. That covers a `SynonymQuery`
     /// (whose combined term frequency no single alternative's table
-    /// bounds), a `PhraseQuery` (whose phrase frequency no term's table
-    /// bounds; Issue #1936), and a `TermQuery` whose table is absent: a term missing
-    /// from the index (`max_score()` 0, and its clause starts exhausted),
-    /// a legacy v1/v2 dictionary, or an aggregated reader whose table the
-    /// #1120 guard dropped. Each such `max_score()` is a sound bound
+    /// bounds), a `PhraseQuery` or a `GraphPhraseQuery` (whose phrase
+    /// frequency no term's table bounds; Issue #1936), and a `TermQuery`
+    /// whose table is absent: a term missing from the index (`max_score()`
+    /// 0, and its clause starts exhausted), a legacy v1/v2 dictionary, or
+    /// an aggregated reader whose table the #1120 guard dropped. Each such
+    /// `max_score()` is a sound bound
     /// (`k1 + 1` for BM25's TF component when no tighter factor applies).
     /// Such a query used to leave BMW for the regular path entirely.
     pub fn new(boolean_query: &BooleanQuery, reader: &dyn LexicalIndexReader) -> Result<Self> {
@@ -276,14 +278,21 @@ impl BlockMaxOrExecutor {
 }
 
 /// Whether `query` is a leaf the executor supports: a [`TermQuery`], a
-/// [`SynonymQuery`] or a [`PhraseQuery`] (Issue #1936). Each one's BM25
-/// scorer bounds its own scores, and on a confirmed match its matcher
-/// reports the frequency the scorer scores (a phrase's frequency, weighted
-/// by its slack when sloppy). Any other clause type is not yet wired in (a
+/// [`SynonymQuery`], a [`PhraseQuery`] or a [`GraphPhraseQuery`] (Issue
+/// #1936). Each one's BM25 scorer bounds its own scores, and on a confirmed
+/// match its matcher reports the frequency the scorer scores: a phrase's
+/// frequency, weighted by its slack when sloppy, or a graph phrase's, each
+/// match weighing at most 1 by its arc boosts. A graph phrase scores as a
+/// phrase does, with the largest sum of IDFs along a path and its boost
+/// times the largest product of a path's arc boosts, and BM25's bound
+/// holds for any frequency. Any other clause type is not yet wired in (a
 /// `BlockMaxConjunction` follow-up could extend this).
 fn is_bmw_leaf(query: &dyn Query) -> bool {
     let any = query.as_any();
-    any.is::<TermQuery>() || any.is::<SynonymQuery>() || any.is::<PhraseQuery>()
+    any.is::<TermQuery>()
+        || any.is::<SynonymQuery>()
+        || any.is::<PhraseQuery>()
+        || any.is::<GraphPhraseQuery>()
 }
 
 /// Cheap eligibility check at the searcher entrypoint: BMW fast
@@ -306,9 +315,9 @@ pub(crate) fn is_bmw_eligible(query: &dyn Query) -> Option<&BooleanQuery> {
         return None;
     }
     // Future work (NumericRange) extends `is_bmw_leaf`. A leaf without a
-    // block-max table, such as a `SynonymQuery` (#1257) or a `PhraseQuery`
-    // (#1936), still qualifies: it runs with a constant bound (see
-    // `BlockMaxOrExecutor::new`).
+    // block-max table, such as a `SynonymQuery` (#1257), a `PhraseQuery` or
+    // a `GraphPhraseQuery` (#1936), still qualifies: it runs with a constant
+    // bound (see `BlockMaxOrExecutor::new`).
     if !bq.clauses().iter().all(|c| is_bmw_leaf(c.query.as_ref())) {
         return None;
     }

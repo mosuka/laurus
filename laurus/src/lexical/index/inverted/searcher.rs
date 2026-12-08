@@ -3525,11 +3525,39 @@ mod tests {
         Phrase(&'static [&'static str], u32),
         /// A `PhraseQuery` whose positions each hold alternative terms.
         Alternatives(&'static [&'static [&'static str]]),
+        /// A `GraphPhraseQuery` of these arcs (from, to, terms), with a slop
+        /// and, when given, one boost per arc.
+        Graph(GraphArcs, u32, Option<&'static [f32]>),
     }
+
+    /// The arcs of a [`PhraseOrClause::Graph`]: from, to and terms.
+    type GraphArcs = &'static [(u32, u32, &'static [&'static str])];
+
+    /// Issue #1936: the graph of the paths "red green" (arcs 0-1 and 1-3) and
+    /// "blue green" (arcs 0-2 and 2-3).
+    const RED_BLUE_GREEN: GraphArcs = &[
+        (0, 1, &["red"]),
+        (0, 2, &["blue"]),
+        (1, 3, &["green"]),
+        (2, 3, &["green"]),
+    ];
+
+    /// Issue #1936: arc boosts for [`RED_BLUE_GREEN`] that weigh "blue
+    /// green" half as much as "red green".
+    const RED_OVER_BLUE: &[f32] = &[1.0, 0.5, 1.0, 1.0];
+
+    /// Issue #1936: arc boosts for [`RED_BLUE_GREEN`] whose heaviest path
+    /// product, "red green"'s, is 2, a factor the graph phrase's scorer
+    /// multiplies its boost by, so that a factor lost on the way to a score
+    /// or a bound shows.
+    const RED_DOUBLED: &[f32] = &[2.0, 0.5, 1.0, 1.0];
 
     /// Issue #1936: Should-only disjunctions with phrase clauses: exact and
     /// sloppy phrases, alternatives at a position, a phrase of one term and
-    /// one whose term the index lacks, beside terms and synonyms.
+    /// one whose term the index lacks, beside terms and synonyms; and graph
+    /// phrases of two paths, without arc boosts and with boosts whose
+    /// heaviest path product is 1 and 2, with an arc of a term the index
+    /// lacks, and sloppy.
     fn phrase_ors() -> Vec<Vec<PhraseOrClause>> {
         use PhraseOrClause::*;
         vec![
@@ -3547,6 +3575,29 @@ mod tests {
             vec![
                 Phrase(&["green", "red", "blue"], 1),
                 Phrase(&["blue", "blue"], 0),
+            ],
+            vec![Graph(RED_BLUE_GREEN, 0, None), Term("blue")],
+            vec![
+                Graph(RED_BLUE_GREEN, 0, Some(RED_OVER_BLUE)),
+                Synonym(&["blue", "green"]),
+            ],
+            vec![Graph(RED_BLUE_GREEN, 0, Some(RED_DOUBLED)), Term("red")],
+            vec![
+                Graph(
+                    &[
+                        (0, 1, &["red"]),
+                        (0, 2, &["absent"]),
+                        (1, 3, &["green"]),
+                        (2, 3, &["green"]),
+                    ],
+                    0,
+                    None,
+                ),
+                Term("blue"),
+            ],
+            vec![
+                Graph(&[(0, 1, &["green"]), (1, 2, &["red", "blue"])], 1, None),
+                Phrase(&["red", "green"], 0),
             ],
         ]
     }
@@ -3572,6 +3623,9 @@ mod tests {
                     "body",
                     positions.iter().map(|terms| words(terms)).collect(),
                 )),
+                PhraseOrClause::Graph(arcs, slop, boosts) => {
+                    Box::new(graph_phrase(arcs, slop, boosts))
+                }
             };
             builder = builder.should(query);
         }
@@ -3645,8 +3699,9 @@ mod tests {
 
     /// Issue #1936: a Should-only `BooleanQuery` with `PhraseQuery` clauses --
     /// exact and sloppy phrases, alternatives at a position, a phrase of one
-    /// term -- runs on Block-Max WAND: a phrase's scorer bounds its scores,
-    /// as a `SynonymQuery`'s does, and its matcher reports the frequency the
+    /// term -- or `GraphPhraseQuery` clauses runs on Block-Max WAND: a
+    /// phrase's or a graph phrase's scorer bounds its scores, as a
+    /// `SynonymQuery`'s does, and its matcher reports the frequency the
     /// scorer scores.
     #[test]
     fn bmw_takes_phrase_clauses() {
@@ -3665,8 +3720,9 @@ mod tests {
         }
     }
 
-    /// Issue #1936: with phrase clauses, Block-Max WAND returns the top k
-    /// exhaustive scoring does, across corpora, boosts and k.
+    /// Issue #1936: with phrase and graph phrase clauses, Block-Max WAND
+    /// returns the top k exhaustive scoring does, across corpora, boosts
+    /// and k.
     #[test]
     fn bmw_top_k_is_exact_with_phrase_clauses() {
         for seed in [0u64, 1, 2, 3] {
@@ -3699,16 +3755,16 @@ mod tests {
         }
     }
 
-    /// Issue #1936: once the top k holds documents that score above a
-    /// phrase clause's bound, Block-Max WAND skips, unchecked, the phrase's
-    /// candidates that no other clause holds. "red green" is in most
-    /// documents, so its IDFs and its bound are low; "gold", many times, is
-    /// in every 50th document only. A search for the top 3 checks fewer
+    /// Issue #1936: once the top k holds documents that score above the
+    /// bound of `first`, a phrase or a graph phrase clause, Block-Max WAND
+    /// skips, unchecked, its candidates that no other clause holds. `first`
+    /// matches "red green", which is in most of 1,000 documents, so its IDFs
+    /// and its bound are low; "gold", the other clause, many times, is in
+    /// every 50th document only. A search for the top 3 checks fewer
     /// candidates than one whose k no heap fills, and that one fewer than
-    /// the matcher-driven path, which checks a matching phrase twice (its
-    /// matcher's and its scorer's own).
-    #[test]
-    fn bmw_skips_phrase_candidates_that_cannot_reach_the_top_k() {
+    /// the matcher-driven path, which checks a match twice (its matcher's
+    /// and its scorer's own).
+    fn assert_bmw_skips_candidates_beside_gold(first: PhraseOrClause) {
         use crate::Document;
         use crate::lexical::query::phrase::test_hooks::candidates_checked;
         use crate::lexical::store::LexicalStore;
@@ -3727,15 +3783,7 @@ mod tests {
         }
         store.commit().unwrap();
         let searcher = InvertedIndexSearcher::from_arc(store.reader_for_tests().unwrap());
-        let query = || {
-            should_phrase_clauses(
-                &[
-                    PhraseOrClause::Phrase(&["red", "green"], 0),
-                    PhraseOrClause::Term("gold"),
-                ],
-                1.0,
-            )
-        };
+        let query = || should_phrase_clauses(&[first, PhraseOrClause::Term("gold")], 1.0);
         let checked = |k: usize, bmw: bool| {
             let before = candidates_checked();
             if bmw {
@@ -3754,22 +3802,35 @@ mod tests {
         let regular = checked(3, false);
         assert!(
             pruned < unpruned,
-            "BMW checked {pruned} candidates for the top 3, {unpruned} unpruned"
+            "{first:?}: BMW checked {pruned} candidates for the top 3, {unpruned} unpruned"
         );
         assert!(
             unpruned < regular,
-            "BMW checked {unpruned} candidates unpruned, the matcher-driven path {regular}"
+            "{first:?}: BMW checked {unpruned} candidates unpruned, the matcher-driven path \
+             {regular}"
         );
     }
 
-    /// Issue #1936: a phrase's BM25 bound, which Block-Max WAND prunes with,
-    /// holds and is nearly reached: a short document repeating the phrase,
-    /// among long ones, scores at most the phrase scorer's `max_score()`,
-    /// and above 95% of it, so that a bound even 5% too low fails here.
+    /// Issue #1936: Block-Max WAND skips a phrase's candidates that cannot
+    /// reach the top k (see `assert_bmw_skips_candidates_beside_gold`).
     #[test]
-    fn a_phrase_scores_up_to_its_bmw_bound() {
+    fn bmw_skips_phrase_candidates_that_cannot_reach_the_top_k() {
+        assert_bmw_skips_candidates_beside_gold(PhraseOrClause::Phrase(&["red", "green"], 0));
+    }
+
+    /// Issue #1936: as a phrase's, Block-Max WAND skips a graph phrase's
+    /// candidates that cannot reach the top k (see
+    /// `assert_bmw_skips_candidates_beside_gold`): the graph of "red green"
+    /// and "blue green".
+    #[test]
+    fn bmw_skips_graph_phrase_candidates_that_cannot_reach_the_top_k() {
+        assert_bmw_skips_candidates_beside_gold(PhraseOrClause::Graph(RED_BLUE_GREEN, 0, None));
+    }
+
+    /// Issue #1936: a store of 200 long documents of "filler" and a short
+    /// one repeating "red green" 30 times.
+    fn red_green_repeated_store() -> crate::lexical::store::LexicalStore {
         use crate::Document;
-        use crate::lexical::query::phrase::PhraseQuery;
         use crate::lexical::store::LexicalStore;
         use crate::lexical::store::config::LexicalIndexConfig;
 
@@ -3786,28 +3847,80 @@ mod tests {
             .build();
         store.upsert_document(200, doc).unwrap();
         store.commit().unwrap();
+        store
+    }
+
+    /// Issue #1936: `query`, rewritten as a search rewrites it, scores the
+    /// best document of `red_green_repeated_store` at most its scorer's
+    /// `max_score()`, the bound Block-Max WAND prunes with, and above 95% of
+    /// it, so that a bound even 5% too low fails.
+    fn assert_scores_up_to_its_bmw_bound(query: Box<dyn Query>, label: &str) {
+        let store = red_green_repeated_store();
         let reader = store.reader_for_tests().unwrap();
-        let phrase: Box<dyn Query> = Box::new(PhraseQuery::new(
-            "body",
-            vec!["red".to_string(), "green".to_string()],
-        ));
-        let phrase = phrase.rewrite(reader.as_ref()).unwrap().unwrap_or(phrase);
-        let bound = phrase.scorer(reader.as_ref()).unwrap().max_score();
-        let searcher = InvertedIndexSearcher::from_arc(reader);
-        let hits = searcher
-            .search_with_collector(phrase.clone_box(), TopDocsCollector::new(1))
+        let query = query.rewrite(reader.as_ref()).unwrap().unwrap_or(query);
+        let bound = query.scorer(reader.as_ref()).unwrap().max_score();
+        let hits = InvertedIndexSearcher::from_arc(reader)
+            .search_with_collector(query.clone_box(), TopDocsCollector::new(1))
             .unwrap()
             .results();
-        assert_eq!(hits.len(), 1);
+        assert_eq!(hits.len(), 1, "{label}");
         let score = hits[0].score;
         assert!(
             score <= bound,
-            "the phrase scored {score}, above its bound {bound}"
+            "{label}: scored {score}, above its bound {bound}"
         );
         assert!(
             score > 0.95 * bound,
-            "the phrase scored {score}, not within 5% of its bound {bound}"
+            "{label}: scored {score}, not within 5% of its bound {bound}"
         );
+    }
+
+    /// Issue #1936: a phrase's BM25 bound, which Block-Max WAND prunes with,
+    /// holds and is nearly reached by a short document repeating the phrase
+    /// (see `assert_scores_up_to_its_bmw_bound`).
+    #[test]
+    fn a_phrase_scores_up_to_its_bmw_bound() {
+        use crate::lexical::query::phrase::PhraseQuery;
+
+        let phrase = PhraseQuery::new("body", vec!["red".to_string(), "green".to_string()]);
+        assert_scores_up_to_its_bmw_bound(Box::new(phrase), "the phrase");
+    }
+
+    /// Issue #1936: a graph phrase on `body` of `arcs` (from, to, terms),
+    /// with `slop` and, when given, one boost per arc.
+    fn graph_phrase(
+        arcs: GraphArcs,
+        slop: u32,
+        boosts: Option<&'static [f32]>,
+    ) -> crate::lexical::query::graph_phrase::GraphPhraseQuery {
+        use crate::lexical::query::graph_phrase::GraphPhraseQuery;
+        use crate::lexical::query::graph_phrase::test_support::arc;
+
+        let arcs = arcs
+            .iter()
+            .map(|&(from, to, terms)| arc(from, to, terms))
+            .collect();
+        let graph = GraphPhraseQuery::from_arcs("body", arcs).with_slop(slop);
+        match boosts {
+            Some(boosts) => graph.with_arc_boosts(boosts.to_vec()),
+            None => graph,
+        }
+    }
+
+    /// Issue #1936: a graph phrase's BM25 bound, which Block-Max WAND prunes
+    /// with, holds and is nearly reached by a short document repeating its
+    /// heaviest path (see `assert_scores_up_to_its_bmw_bound`): without arc
+    /// boosts, with boosts whose heaviest path product is 1, and with
+    /// boosts whose heaviest path product, 2, multiplies the boost.
+    #[test]
+    fn a_graph_phrase_scores_up_to_its_bmw_bound() {
+        for boosts in [None, Some(RED_OVER_BLUE), Some(RED_DOUBLED)] {
+            let graph = graph_phrase(RED_BLUE_GREEN, 0, boosts);
+            assert_scores_up_to_its_bmw_bound(
+                Box::new(graph),
+                &format!("the graph phrase with boosts {boosts:?}"),
+            );
+        }
     }
 
     /// #1283: the same inside the per-segment fanout.
