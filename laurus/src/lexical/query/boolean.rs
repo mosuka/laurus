@@ -251,25 +251,28 @@ fn cached_filter_matcher(
 /// when one of them can match nothing.
 ///
 /// A clause with an [`index_cost_estimate`](Query::index_cost_estimate),
-/// such as a geo query, is made last (Issue #1951): the conjunction's lead
-/// is its cheapest clause, the smallest of the others' costs and of the
-/// estimates, and such a clause checks the lead's documents from DocValues
+/// such as a geo query, is made last (Issue #1951), in the order of the
+/// estimates. Its lead is the cheapest of the clauses that give their
+/// documents: those without an estimate, and those before it that walk
+/// their index; a clause that checks from DocValues gives none, as its
+/// approximation is every id. It checks the lead's documents from DocValues
 /// when that costs less than its index, as
-/// [`doc_values_matcher_scorer`](Query::doc_values_matcher_scorer) decides.
-/// A clause that is itself the lead keeps its index.
+/// [`doc_values_matcher_scorer`](Query::doc_values_matcher_scorer) decides,
+/// so that the first, without a lead, walks its index, and of two geo
+/// clauses at least one walks.
 fn conjunction_matchers(
     required: &[&BooleanClause],
     reader: &dyn LexicalIndexReader,
 ) -> Result<Option<Vec<Box<dyn Matcher>>>> {
     let mut matchers: Vec<Option<Box<dyn Matcher>>> = Vec::with_capacity(required.len());
     let mut deferred = Vec::new();
+    // The cost of the cheapest clause that gives its documents.
     let mut lead_cost = u64::MAX;
     for &clause in required {
         let matcher = match cached_filter_matcher(clause, reader)? {
             Some(matcher) => matcher,
             None => {
                 if let Some(estimate) = clause.query.index_cost_estimate(reader)? {
-                    lead_cost = lead_cost.min(estimate);
                     deferred.push((matchers.len(), clause, estimate));
                     matchers.push(None);
                     continue;
@@ -283,13 +286,19 @@ fn conjunction_matchers(
         lead_cost = lead_cost.min(matcher.cost());
         matchers.push(Some(matcher));
     }
+    deferred.sort_by_key(|&(_, _, estimate)| estimate);
     for (slot, clause, estimate) in deferred {
         let matcher = match clause
             .query
             .doc_values_matcher_scorer(reader, lead_cost, estimate)?
         {
             Some((matcher, _)) => matcher,
-            None => two_phase_or_matcher(clause.query.as_ref(), reader)?,
+            None => {
+                // It walks its index and gives its documents.
+                let matcher = two_phase_or_matcher(clause.query.as_ref(), reader)?;
+                lead_cost = lead_cost.min(matcher.cost());
+                matcher
+            }
         };
         if matcher.is_exhausted() {
             return Ok(None);
@@ -297,6 +306,15 @@ fn conjunction_matchers(
         matchers[slot] = Some(matcher);
     }
     Ok(Some(matchers.into_iter().flatten().collect()))
+}
+
+/// The smallest of `costs`, by slot, but the one at `slot`, and of `floor`:
+/// the lead of the documents a scorer's clause at `slot` is asked about,
+/// `floor` when no other clause leads (Issue #1951).
+fn cheapest_but(costs: impl Iterator<Item = (usize, u64)>, slot: usize, floor: u64) -> u64 {
+    costs
+        .filter(|&(other, _)| other != slot)
+        .fold(floor, |cheapest, (_, cost)| cheapest.min(cost))
 }
 
 /// The conjunction of `matchers`: with `two_phase`, not moved to a match
@@ -522,7 +540,7 @@ impl Query for BooleanQuery {
     ///
     /// With a `Must` or `Filter` clause, every document scored matches all
     /// of them, so a clause asked about it is asked about at most the
-    /// documents of the cheapest. A clause with an
+    /// documents of the cheapest of the others. A clause with an
     /// [`index_cost_estimate`](Query::index_cost_estimate), such as a geo
     /// query, then checks them from DocValues when that costs less than its
     /// index (Issue #1951), as in the matcher. When a `Must` clause matches
@@ -536,7 +554,9 @@ impl Query for BooleanQuery {
             .any(|clause| matches!(clause.occur, Occur::Must | Occur::Filter));
         let mut clauses: Vec<Option<crate::lexical::query::MatcherScorer>> = Vec::new();
         let mut deferred = Vec::new();
-        let mut lead_cost = u64::MAX;
+        // The cost of each Must clause as a lead, by slot: its estimate or
+        // its matcher's.
+        let mut must_costs = Vec::new();
         // Whether a Must clause matches nothing, so that no document is
         // scored.
         let mut nothing_scored = false;
@@ -547,7 +567,7 @@ impl Query for BooleanQuery {
             }
             if required && let Some(estimate) = clause.query.index_cost_estimate(reader)? {
                 if clause.occur == Occur::Must {
-                    lead_cost = lead_cost.min(estimate);
+                    must_costs.push((clauses.len(), estimate));
                 }
                 deferred.push((clauses.len(), clause, estimate));
                 clauses.push(None);
@@ -555,7 +575,7 @@ impl Query for BooleanQuery {
             }
             let (matcher, scorer) = clause_matcher_scorer(reader, clause.query.as_ref())?;
             if clause.occur == Occur::Must {
-                lead_cost = lead_cost.min(matcher.cost());
+                must_costs.push((clauses.len(), matcher.cost()));
                 nothing_scored |= matcher.is_exhausted();
             }
             clauses.push(Some((matcher, scorer)));
@@ -567,13 +587,14 @@ impl Query for BooleanQuery {
 
         if !deferred.is_empty() {
             // A Filter clause is not made here: its estimate, or its cost.
+            let mut filter_cost = u64::MAX;
             for clause in &self.clauses {
                 if clause.occur == Occur::Filter {
                     let cost = match clause.query.index_cost_estimate(reader)? {
                         Some(estimate) => estimate,
                         None => clause.query.cost(reader)?,
                     };
-                    lead_cost = lead_cost.min(cost);
+                    filter_cost = filter_cost.min(cost);
                 }
             }
             for (slot, clause, estimate) in deferred {
@@ -586,6 +607,8 @@ impl Query for BooleanQuery {
                     ));
                     continue;
                 }
+                // The cheapest of the other required clauses leads.
+                let lead_cost = cheapest_but(must_costs.iter().copied(), slot, filter_cost);
                 clauses[slot] = Some(
                     match clause
                         .query
@@ -1379,7 +1402,7 @@ mod tests {
     }
 
     /// Issue #1951: a query of fixed documents and score, which may say
-    /// its index would visit `estimate` points, and records each lead cost
+    /// its index would match `estimate` points, and records each lead cost
     /// and estimate a conjunction passes it. With `check`, its check from
     /// DocValues matches its documents with its score.
     #[derive(Debug, Clone)]
@@ -1455,13 +1478,19 @@ mod tests {
         }
     }
 
-    /// Issue #1951: a conjunction's lead is its cheapest required clause,
-    /// the smallest of the costs of the others and of the estimates: a
-    /// clause with an estimate learns it, in the matcher and in the
-    /// scorer, where a `Filter` clause counts its cost and a `Should`
-    /// clause, which only the scorer asks about the required clauses'
-    /// documents, does not lead. Without a required clause, no clause
-    /// learns a lead.
+    /// Issue #1951: a clause with an estimate learns the lead of the
+    /// documents it is asked about. In the matcher, the clauses with an
+    /// estimate learn it in the order of their estimates: the cheapest of
+    /// the clauses without one and of those before that walk, by the cost
+    /// of the walk's matcher (here, all walk, as none checks). In the
+    /// scorer, which asks its clauses about the
+    /// documents the matcher gives, it is the cheapest of the other
+    /// required clauses, their costs and estimates. A `Filter` clause
+    /// counts its cost, a `Should` clause, which only the scorer asks about
+    /// the required clauses' documents, does not lead, and the only
+    /// required clause learns none (`u64::MAX`) in the scorer and is made
+    /// alone in the matcher. Without a required clause, no clause learns a
+    /// lead.
     #[test]
     fn the_lead_cost_is_the_cheapest_required_clause() {
         let reader = SparseIdReader {
@@ -1507,8 +1536,26 @@ mod tests {
         query.add_must(fixed(0..5, None));
         query.add_must(fixed(0..9, Some(4)));
         query.add_must(fixed(0..9, Some(1)));
-        assert_eq!(learned(&query, false), vec![(1, 4), (1, 1)], "matcher");
-        assert_eq!(learned(&query, true), vec![(1, 4), (1, 1)], "scorer");
+        assert_eq!(
+            learned(&query, false),
+            vec![(5, 1), (5, 4)],
+            "matcher: the smaller estimate first; its walk gives 9 documents"
+        );
+        assert_eq!(learned(&query, true), vec![(1, 4), (4, 1)], "scorer");
+
+        let mut query = BooleanQuery::new();
+        query.add_must(fixed(0..9, Some(4)));
+        query.add_should(fixed(0..5, None));
+        assert_eq!(
+            learned(&query, false),
+            vec![],
+            "matcher: the only required clause, made alone"
+        );
+        assert_eq!(
+            learned(&query, true),
+            vec![(u64::MAX, 4)],
+            "scorer: the only required clause"
+        );
 
         let mut query = BooleanQuery::new();
         query.add_must(fixed(0..5, None));

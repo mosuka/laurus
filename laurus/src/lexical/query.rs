@@ -208,18 +208,18 @@ pub trait Query: Send + Sync + Debug {
         Ok((self.matcher(reader)?, self.scorer(reader)?))
     }
 
-    /// About how many points this query's index would visit on `reader`,
+    /// About how many points this query's index would match on `reader`,
     /// for a query that can instead check the documents a conjunction's
     /// lead gives it one at a time, from DocValues (Issue #1951), as
     /// Lucene's `IndexOrDocValuesQuery` does.
     ///
-    /// A conjunction that finds one compares it with the cost of its
-    /// cheapest clause, its lead, and passes both to
+    /// A conjunction that finds one passes it, with the cost of the
+    /// cheapest of its other required clauses, the lead, to
     /// [`doc_values_matcher_scorer`](Query::doc_values_matcher_scorer).
     ///
     /// The default is `None`: the query has one way to match. A geo query
     /// answers `None` too when its field has no DocValues or no BKD tree on
-    /// `reader`.
+    /// `reader`, or the tree has other than two dimensions.
     ///
     /// # Errors
     ///
@@ -231,8 +231,9 @@ pub trait Query: Send + Sync + Debug {
 
     /// A matcher and a scorer that check, from DocValues, only the
     /// documents they are asked about (Issue #1951), for a conjunction whose
-    /// lead gives about `lead_cost` documents, where this query's index
-    /// would visit about `index_estimate` points (its
+    /// lead, the cheapest of its other required clauses, gives about
+    /// `lead_cost` documents (`u64::MAX` for none), where this query's index
+    /// would match about `index_estimate` points (its
     /// [`index_cost_estimate`](Query::index_cost_estimate)).
     ///
     /// The matcher is two-phase and not moved to a match (see

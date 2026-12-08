@@ -18,20 +18,6 @@ use crate::lexical::query::matcher::Matcher;
 use crate::lexical::query::scorer::Scorer;
 use crate::lexical::reader::PointDocValues;
 
-/// How many of a lead's documents a check from DocValues takes in the time
-/// the index takes per point of its estimate (Issue #1951).
-///
-/// Counting a term AND a `GeoDistanceQuery` on 1,000,000 documents in one
-/// segment, the walk took about 115 to 140 ns per estimated point (7.5 ms
-/// for an estimate of 65,435 points, 52.7 ms for 381,605) and the check 35
-/// to 130 ns per document of the term (34 µs for about 1,000 documents,
-/// 1.05 ms for 20,000, 43 ms for 333,000): about one for one. A search for
-/// the top hits walks the tree twice, for its matcher and its scorer, so
-/// the check pays there a little sooner. Lucene's `IndexOrDocValuesQuery`
-/// takes doc values only when the lead is under an eighth of the index's
-/// cost, from its own relative costs: 1/8 in these units.
-pub(crate) const DOC_VALUES_CANDIDATES_PER_INDEX_POINT: u64 = 1;
-
 /// The [`Matcher::match_cost`] of a check from DocValues: a hash lookup per
 /// segment and the geometry of the document's points. Below a phrase's,
 /// which reads positions, so a conjunction checks the geo clause first.
@@ -39,16 +25,41 @@ const DOC_VALUES_MATCH_COST: f32 = 64.0;
 
 /// Whether checking the documents of a lead of `lead_cost` from DocValues
 /// costs less than the index's walk of about `index_estimate` points: the
-/// lead is cheaper than [`DOC_VALUES_CANDIDATES_PER_INDEX_POINT`] documents
-/// per point. A clause that is itself the lead keeps the index.
-pub(crate) fn doc_values_pay(lead_cost: u64, index_estimate: u64) -> bool {
-    lead_cost < index_estimate.saturating_mul(DOC_VALUES_CANDIDATES_PER_INDEX_POINT)
+/// lead has fewer than `candidates_per_point` (a numerator and a
+/// denominator, [`PointCheck::CANDIDATES_PER_INDEX_POINT`]) documents per
+/// point. A clause that no other leads, of a lead of `u64::MAX`, keeps the
+/// index.
+pub(crate) fn doc_values_pay(
+    lead_cost: u64,
+    index_estimate: u64,
+    candidates_per_point: (u64, u64),
+) -> bool {
+    let (numerator, denominator) = candidates_per_point;
+    lead_cost.saturating_mul(denominator) < index_estimate.saturating_mul(numerator)
 }
 
 /// A geo query's test of a document's points, with the arithmetic of its
 /// walk of the tree, so that both find the same matches with the same
 /// scores.
 pub(crate) trait PointCheck: Send + Sync + Debug + 'static {
+    /// How many of a lead's documents this check takes in the time its
+    /// query's walk of the tree takes per point of its estimate, as a
+    /// numerator and a denominator (Issue #1951): the check pays when the
+    /// lead has fewer documents than this many per point.
+    ///
+    /// The check costs about the same per document whatever the shape, a
+    /// lookup in the column that misses the cache once the lead's documents
+    /// outgrow it (150 to 280 ns for a lead of 333,000 documents of
+    /// 1,000,000), while the walk's cost per estimated point is the
+    /// shape's own. Each check's value comes from counting a term AND its
+    /// query on 1,000,000 documents in one and in ten segments, growing the
+    /// shape until the check stopped paying, and from the lead of the
+    /// larger term, whose lookups miss the cache as a search's do. Lucene's
+    /// `IndexOrDocValuesQuery` takes doc values only when the lead is under
+    /// an eighth of the index's cost, from its own relative costs: 1/8 in
+    /// these units.
+    const CANDIDATES_PER_INDEX_POINT: (u64, u64);
+
     /// The rank of the best of `value`'s points that match, its distance
     /// for a query that scores by distance, or `None` when none matches.
     /// The best is the smallest by `total_cmp`, as the walk keeps the
@@ -306,23 +317,30 @@ mod tests {
     use super::*;
 
     /// Issue #1951: the check pays when the lead has fewer documents than
-    /// the index's points; a lead as large, such as the clause itself when
-    /// it is the cheapest, keeps the index.
+    /// the index's points times the documents per point; a lead as large
+    /// keeps the index, and a product past `u64::MAX` saturates.
     #[test]
     fn doc_values_pay_compares_the_lead_with_the_estimate() {
-        for (lead, estimate, pay) in [
-            (0, 1, true),
-            (9, 10, true),
-            (10, 10, false),
-            (11, 10, false),
-            (0, 0, false),
-            (u64::MAX - 1, u64::MAX, true),
-            (u64::MAX, u64::MAX, false),
+        for (lead, estimate, per_point, pay) in [
+            (0, 1, (1, 1), true),
+            (9, 10, (1, 1), true),
+            (10, 10, (1, 1), false),
+            (11, 10, (1, 1), false),
+            (0, 0, (1, 1), false),
+            (u64::MAX - 1, u64::MAX, (1, 1), true),
+            (u64::MAX, u64::MAX, (1, 1), false),
+            (24, 100, (1, 4), true),
+            (25, 100, (1, 4), false),
+            (199, 100, (2, 1), true),
+            (200, 100, (2, 1), false),
+            (u64::MAX / 2, u64::MAX / 2 + 1, (1, 4), false),
+            (u64::MAX - 2, u64::MAX / 2, (2, 1), true),
+            (u64::MAX - 1, u64::MAX / 2, (2, 1), false),
         ] {
             assert_eq!(
-                doc_values_pay(lead, estimate),
+                doc_values_pay(lead, estimate, per_point),
                 pay,
-                "lead {lead}, estimate {estimate}"
+                "lead {lead}, estimate {estimate}, {per_point:?} per point"
             );
         }
     }
