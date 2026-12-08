@@ -2,6 +2,8 @@
 
 // use std::collections::HashMap;
 
+use std::sync::OnceLock;
+
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
@@ -42,6 +44,13 @@ pub struct FuzzyQuery {
     boost: f32,
     /// Rewrite method for multi-term expansion, with the limit on the terms
     rewrite_method: RewriteMethod,
+    /// The edit-distance automaton, built once and cloned for the
+    /// enumeration and the highlighter (Issue #1946). Its clones and the
+    /// term boosts share its deterministic automaton, which costs a
+    /// construction that a new automaton per enumerated term or highlighted
+    /// value would repeat. The settings it depends on reset it.
+    #[serde(skip)]
+    automaton: OnceLock<LevenshteinAutomaton>,
 }
 
 impl FuzzyQuery {
@@ -60,24 +69,28 @@ impl FuzzyQuery {
             rewrite_method: RewriteMethod::TopTermsBlended {
                 max_expansions: Self::DEFAULT_MAX_EXPANSIONS,
             },
+            automaton: OnceLock::new(),
         }
     }
 
     /// Set the maximum edit distance.
     pub fn max_edits(mut self, max_edits: u32) -> Self {
         self.max_edits = max_edits;
+        self.automaton = OnceLock::new();
         self
     }
 
     /// Set the minimum prefix length that must match exactly.
     pub fn prefix_length(mut self, prefix_length: u32) -> Self {
         self.prefix_length = prefix_length;
+        self.automaton = OnceLock::new();
         self
     }
 
     /// Set whether transpositions should be considered single edits.
     pub fn transpositions(mut self, transpositions: bool) -> Self {
         self.transpositions = transpositions;
+        self.automaton = OnceLock::new();
         self
     }
 
@@ -151,14 +164,17 @@ impl FuzzyQuery {
     }
 
     /// The edit-distance automaton this query enumerates terms with — and
-    /// what the highlighter tests tokens against (#594).
-    fn levenshtein(&self) -> LevenshteinAutomaton {
-        LevenshteinAutomaton::new(
-            &self.term,
-            self.max_edits,
-            self.prefix_length as usize,
-            self.transpositions,
-        )
+    /// what the highlighter tests tokens against (#594) — built on first use
+    /// and kept (Issue #1946).
+    fn levenshtein(&self) -> &LevenshteinAutomaton {
+        self.automaton.get_or_init(|| {
+            LevenshteinAutomaton::new(
+                &self.term,
+                self.max_edits,
+                self.prefix_length as usize,
+                self.transpositions,
+            )
+        })
     }
 }
 
@@ -172,7 +188,7 @@ impl MultiTermQuery for FuzzyQuery {
     }
 
     fn automaton(&self) -> Result<Box<dyn Automaton>> {
-        Ok(Box::new(self.levenshtein()))
+        Ok(Box::new(self.levenshtein().clone()))
     }
 
     /// `1 - distance / length of the shorter term`, in characters, and at
@@ -244,7 +260,7 @@ impl Query for FuzzyQuery {
 
     fn collect_highlight_terms(&self, field: Option<&str>, out: &mut Vec<HighlightTerm>) {
         if !self.term.is_empty() && field.is_none_or(|f| f == self.field) {
-            out.push(HighlightTerm::Fuzzy(self.levenshtein()));
+            out.push(HighlightTerm::Fuzzy(self.levenshtein().clone()));
         }
     }
 
@@ -361,6 +377,62 @@ mod tests {
         assert!((query.term_boost("ehllo") - 0.8).abs() < 1e-6);
         let query = query.transpositions(false);
         assert!((query.term_boost("ehllo") - 0.6).abs() < 1e-6);
+    }
+
+    /// The automaton is built once and kept (Issue #1946); the settings it
+    /// depends on build it again, so a query changed after use matches as a
+    /// query built with the new settings.
+    #[test]
+    fn a_changed_setting_rebuilds_the_automaton() {
+        let query = FuzzyQuery::new("title", "hello");
+        assert!((query.term_boost("halli") - 0.6).abs() < 1e-6);
+        // Out of reach at one edit.
+        let query = query.max_edits(1);
+        assert_eq!(query.term_boost("halli"), 0.0);
+        assert!((query.term_boost("hallo") - 0.8).abs() < 1e-6);
+        // "jello" changes the first character.
+        let query = query.prefix_length(1);
+        assert_eq!(query.term_boost("jello"), 0.0);
+        assert!(query.automaton().unwrap().matches("hallo"));
+        assert!(!query.automaton().unwrap().matches("jello"));
+    }
+
+    /// The highlighter asks for the query's terms once per highlighted
+    /// value; each time it gets a clone of the same automaton, so the
+    /// deterministic automaton is built once (Issue #1946).
+    #[test]
+    fn the_highlighter_shares_the_querys_automaton() {
+        let query = FuzzyQuery::new("title", "hello");
+        let collect = || {
+            let mut out = Vec::new();
+            query.collect_highlight_terms(None, &mut out);
+            match out.pop() {
+                Some(HighlightTerm::Fuzzy(automaton)) => automaton,
+                _ => panic!("not a fuzzy term"),
+            }
+        };
+        let first = collect();
+        assert!(first.matches("hallo"));
+        let second = collect();
+        assert!(second.has_built_dfa());
+        assert!(second.shares_dfa_with(&first));
+        assert!((query.term_boost("hallo") - 0.8).abs() < 1e-6);
+        assert!(query.levenshtein().shares_dfa_with(&first));
+    }
+
+    /// The kept automaton is not serialized: a query read back builds its
+    /// own, from its settings.
+    #[test]
+    fn a_query_read_back_matches_as_before() {
+        let query = FuzzyQuery::new("title", "hello")
+            .max_edits(1)
+            .transpositions(false);
+        assert_eq!(query.term_boost("ehllo"), 0.0);
+        let json = serde_json::to_string(&query).unwrap();
+        assert!(!json.contains("automaton"), "{json}");
+        let read: FuzzyQuery = serde_json::from_str(&json).unwrap();
+        assert_eq!(read.term_boost("ehllo"), 0.0);
+        assert!((read.term_boost("hallo") - 0.8).abs() < 1e-6);
     }
 
     /// The cache of filters is keyed by the matches, which the limit, the
