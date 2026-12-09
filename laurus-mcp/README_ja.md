@@ -66,6 +66,7 @@ Claude Desktop の設定ファイル（`claude_desktop_config.json`）に以下�
 | `delete_documents` | ID で全ドキュメントを削除 |
 | `commit` | 保留中の変更をディスクにコミット |
 | `search` | Laurus 統一クエリ DSL でドキュメントを検索（Lexical / Vector / ハイブリッド） |
+| `suggest` | 文字列の各語のスペル修正の候補を、フィールドのタームから提案 |
 
 ## ドキュメント
 

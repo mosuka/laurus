@@ -5025,6 +5025,9 @@ mod tests {
             ("POST", ["v1", "search", "batch"]) => {
                 Some(|b| json_to_proto_search_batch_request(b).map(drop))
             }
+            ("POST", ["v1", "suggest"]) => {
+                Some(|b| crate::convert::suggest::request_from_json(b).map(drop))
+            }
             _ => None,
         }
     }

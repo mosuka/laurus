@@ -292,6 +292,15 @@ async fn searches_with_an_unknown_key_are_rejected() {
         &["queries[0]: unknown key \"limt\" in the search request"],
     )
     .await;
+    // Issue #1945.
+    rejected(
+        &router,
+        "POST",
+        "/v1/suggest",
+        json!({"field": "body", "text": "helo", "numsug": 1}),
+        &["unknown key \"numsug\" in the suggest request"],
+    )
+    .await;
 }
 
 /// `null` is the same as omitting a key, so an unknown key set to `null`

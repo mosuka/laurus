@@ -66,6 +66,7 @@ Add the following to your Claude Desktop configuration file (`claude_desktop_con
 | `delete_documents` | Delete all documents by ID |
 | `commit` | Commit pending changes to disk |
 | `search` | Search documents using the Laurus unified query DSL (lexical, vector, hybrid) |
+| `suggest` | Suggest spelling corrections for each word of a text from a field's terms |
 
 ## Documentation
 

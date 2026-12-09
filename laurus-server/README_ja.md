@@ -34,7 +34,7 @@ laurus serve --config config.toml
 | `HealthService` | `Check` |
 | `IndexService` | `CreateIndex`, `GetIndex`, `GetSchema`, `AddField`, `DeleteField` |
 | `DocumentService` | `PutDocument`, `AddDocument`, `GetDocuments`, `DeleteDocuments`, `Commit` |
-| `SearchService` | `Search`, `SearchStream` |
+| `SearchService` | `Search`, `SearchStream`, `SearchBatch`, `Suggest` |
 
 ## HTTP ゲートウェイエンドポイント
 
@@ -53,6 +53,8 @@ laurus serve --config config.toml
 | `POST` | `/v1/commit` | 変更をコミット |
 | `POST` | `/v1/search` | 検索 |
 | `POST` | `/v1/search/stream` | ストリーミング検索（SSE） |
+| `POST` | `/v1/search/batch` | バッチ検索 |
+| `POST` | `/v1/suggest` | 文字列の各語のスペル修正の候補 |
 
 ## ドキュメント
 

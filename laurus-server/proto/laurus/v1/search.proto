@@ -23,6 +23,15 @@ service SearchService {
   //
   // Issue #714 Phase 3a of #648.
   rpc SearchBatch(SearchBatchRequest) returns (SearchBatchResponse);
+
+  // Suggest spelling corrections for each word of a text from the terms of
+  // an indexed Text field, as Elasticsearch's term suggester does (Issue
+  // #1945). The text is analyzed with the field's analyzer, and every token
+  // is checked on one snapshot of the committed index. A field that is not
+  // an indexed Text field, and an invalid setting, are rejected with
+  // INVALID_ARGUMENT. The work grows with the number of tokens, since each
+  // token walks the field's terms.
+  rpc Suggest(SuggestRequest) returns (SuggestResponse);
 }
 
 message SearchBatchRequest {
@@ -373,4 +382,130 @@ message SearchResult {
   // order, at most `group_size - 1`. Each carries the same `group_key` and
   // has no inner hits of its own. Empty for an ungrouped search.
   repeated SearchResult inner_hits = 6;
+}
+
+// A request for spelling suggestions (Issue #1945). The settings have the
+// names of the `laurus` crate's `DirectSpellChecker`, and an unset one keeps
+// the `laurus` default. Values are validated by the engine: an invalid one
+// is INVALID_ARGUMENT.
+message SuggestRequest {
+  // The indexed Text field whose analyzer analyzes `text` and whose terms
+  // are suggested. Not `_id`, whose terms are the document ids.
+  string field = 1;
+
+  // The text to correct. An empty text, or one the analyzer gives no token
+  // for, gets no tokens.
+  string text = 2;
+
+  // The most suggestions per token, 1 or more. Unset means 5, as
+  // Elasticsearch's `size`.
+  optional uint32 num_sug = 3;
+
+  // When a token gets suggestions. Unspecified means
+  // SUGGEST_MODE_WHEN_NOT_IN_INDEX.
+  SuggestMode suggest_mode = 4;
+
+  // The most edits between a suggestion and the token, 1 or 2. Unset means
+  // 2.
+  optional uint32 max_edits = 5;
+
+  // How many leading code points a suggestion shares with the token. Unset
+  // means 1.
+  optional uint32 min_prefix = 6;
+
+  // How many candidates are kept for each suggestion asked for, 1 or more.
+  // Unset means 5.
+  optional uint32 max_inspections = 7;
+
+  // The least score of a suggestion; must be finite. Unset means 0.5.
+  optional float accuracy = 8;
+
+  // How many documents a suggestion must be in: from 1 up, a whole number
+  // of documents it must be in more than; below 1, a fraction of the
+  // documents, rounded down, that it must be in at least. Must be finite.
+  // Unset means 0.
+  optional float threshold_frequency = 9;
+
+  // The shortest token, in code points, that gets suggestions. Unset means
+  // 4.
+  optional uint32 min_query_length = 10;
+
+  // The longest token, in code points, that gets suggestions, at least
+  // `min_query_length`. Unset sets no limit.
+  optional uint32 max_query_length = 11;
+
+  // The most documents that can hold a token that gets suggestions: from 1
+  // up, a whole number of documents; below 1, a fraction of them, rounded
+  // up. Must be finite. Unset means 0.01.
+  optional float max_query_frequency = 12;
+
+  // The order of the suggestions. Unspecified means
+  // SUGGEST_WORD_COMPARATOR_SCORE.
+  SuggestWordComparator comparator = 13;
+}
+
+// When a token gets suggestions (Issue #1945).
+enum SuggestMode {
+  // SUGGEST_MODE_WHEN_NOT_IN_INDEX.
+  SUGGEST_MODE_UNSPECIFIED = 0;
+
+  // Only a token that no document of the field holds (Elasticsearch's
+  // `missing`).
+  SUGGEST_MODE_WHEN_NOT_IN_INDEX = 1;
+
+  // Only words that more documents hold than hold the token
+  // (Elasticsearch's `popular`).
+  SUGGEST_MODE_MORE_POPULAR = 2;
+
+  // Whether or not documents hold the token (Elasticsearch's `always`).
+  SUGGEST_MODE_ALWAYS = 3;
+}
+
+// The order of a token's suggestions (Issue #1945).
+enum SuggestWordComparator {
+  // SUGGEST_WORD_COMPARATOR_SCORE.
+  SUGGEST_WORD_COMPARATOR_UNSPECIFIED = 0;
+
+  // By score, then document frequency, both highest first.
+  SUGGEST_WORD_COMPARATOR_SCORE = 1;
+
+  // By document frequency, then score, both highest first.
+  SUGGEST_WORD_COMPARATOR_FREQUENCY = 2;
+}
+
+message SuggestResponse {
+  // One entry per token, in the order the analyzer gives them: a token
+  // with no suggestions too, tokens the analyzer stacks at one position,
+  // and tokens a stop filter marks stopped but keeps.
+  repeated TokenSuggestions tokens = 1;
+}
+
+// A token of the text and its suggestions (Issue #1945).
+message TokenSuggestions {
+  // The token, as analyzed.
+  string token = 1;
+
+  // The token's byte offsets in the text, in UTF-8, as the analyzer gives
+  // them. Past a char filter that changes the text's length, they need not
+  // fall on a character boundary.
+  uint64 start_offset = 2;
+  uint64 end_offset = 3;
+
+  // The suggestions, best first; empty if the token has none. A token is
+  // never its own suggestion.
+  repeated Suggestion suggestions = 4;
+}
+
+// A suggested correction (Issue #1945).
+message Suggestion {
+  // The suggested word, a term of the field.
+  string word = 1;
+
+  // 1 - edits / length, the length being the shorter of the token and the
+  // word in code points.
+  float score = 2;
+
+  // How many documents hold the word, deleted ones included until a merge
+  // removes them.
+  uint64 freq = 3;
 }

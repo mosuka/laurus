@@ -71,6 +71,7 @@ pub fn create_router(state: GatewayState) -> Router {
         .route("/v1/search", post(search::search))
         .route("/v1/search/stream", post(search::search_stream))
         .route("/v1/search/batch", post(search::search_batch))
+        .route("/v1/suggest", post(search::suggest))
         .with_state(state)
 }
 

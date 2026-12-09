@@ -12,7 +12,7 @@ use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::*;
 use rmcp::schemars;
 use rmcp::{ErrorData as McpError, ServerHandler, ServiceExt, tool, tool_handler, tool_router};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::RwLock;
 use tonic::transport::Channel;
@@ -22,9 +22,9 @@ use laurus_server::proto::laurus::v1::{
     AddDocumentRequest, AddDocumentsRequest, AddFieldRequest, CommitRequest, CreateIndexRequest,
     DeleteDocumentsRequest, DeleteFieldRequest, DocumentEntry, FieldChangeKind,
     GetDocumentsRequest, GetIndexRequest, GetSchemaRequest, PutDocumentRequest,
-    PutDocumentsRequest, SearchBatchRequest, SearchRequest, TrackTotalHits, UpdateFieldRequest,
-    document_service_client::DocumentServiceClient, index_service_client::IndexServiceClient,
-    search_service_client::SearchServiceClient,
+    PutDocumentsRequest, SearchBatchRequest, SearchRequest, SuggestRequest, TrackTotalHits,
+    UpdateFieldRequest, document_service_client::DocumentServiceClient,
+    index_service_client::IndexServiceClient, search_service_client::SearchServiceClient,
 };
 
 use crate::convert;
@@ -283,6 +283,92 @@ struct SearchBatchParams {
     /// has its own `total_hits`.
     #[schemars(schema_with = "track_total_hits_schema")]
     track_total_hits: Option<Value>,
+}
+
+/// Parameters for the `suggest` tool (Issue #1945): the keys of the HTTP
+/// gateway's `POST /v1/suggest` body. [`suggest_request`] writes them back
+/// as that JSON and reads it with the gateway's parser, so the two take the
+/// same values and refuse the same ones.
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SuggestParams {
+    /// The indexed Text field whose analyzer analyzes `text` and whose
+    /// terms are suggested. Not `_id`.
+    field: String,
+
+    /// The text to correct. Each token the field's analyzer gives gets its
+    /// suggestions.
+    text: String,
+
+    /// The most suggestions per token, 1 or more. Defaults to `5`.
+    num_sug: Option<u32>,
+
+    /// When a token gets suggestions: `when_not_in_index` (the default;
+    /// only a token no document holds), `more_popular` (only words more
+    /// documents hold than hold the token) or `always`.
+    #[serde(default)]
+    #[schemars(schema_with = "suggest_mode_schema")]
+    suggest_mode: Option<String>,
+
+    /// The most edits between a suggestion and the token, 1 or 2. Defaults
+    /// to `2`.
+    max_edits: Option<u32>,
+
+    /// How many leading code points a suggestion shares with the token.
+    /// Defaults to `1`.
+    min_prefix: Option<u32>,
+
+    /// How many candidates are kept for each suggestion asked for, 1 or
+    /// more. Defaults to `5`.
+    max_inspections: Option<u32>,
+
+    /// The least score of a suggestion, `1 - edits / length`. Defaults to
+    /// `0.5`.
+    accuracy: Option<f64>,
+
+    /// How many documents a suggestion must be in: from 1 up, a whole
+    /// number it must be in more than; below 1, a fraction of the
+    /// documents. Defaults to `0`.
+    threshold_frequency: Option<f64>,
+
+    /// The shortest token, in code points, that gets suggestions. Defaults
+    /// to `4`.
+    min_query_length: Option<u32>,
+
+    /// The longest token, in code points, that gets suggestions, at least
+    /// `min_query_length`. No limit by default.
+    max_query_length: Option<u32>,
+
+    /// The most documents that can hold a token that gets suggestions: from
+    /// 1 up, a whole number; below 1, a fraction of the documents. Defaults
+    /// to `0.01`.
+    max_query_frequency: Option<f64>,
+
+    /// The order of the suggestions: `score` (the default; by score, then
+    /// document frequency) or `frequency` (by document frequency, then
+    /// score).
+    #[serde(default)]
+    #[schemars(schema_with = "comparator_schema")]
+    comparator: Option<String>,
+}
+
+/// The input schema of the `suggest` tool's `suggest_mode`: one of the
+/// names [`laurus::SuggestMode::as_str`] gives, or `null`.
+fn suggest_mode_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    names_schema(laurus::SuggestMode::ALL.map(laurus::SuggestMode::as_str))
+}
+
+/// The input schema of the `suggest` tool's `comparator`: one of the names
+/// [`laurus::SuggestWordComparator::as_str`] gives, or `null`.
+fn comparator_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    names_schema(laurus::SuggestWordComparator::ALL.map(laurus::SuggestWordComparator::as_str))
+}
+
+/// A schema that takes one of `names`, or `null` for the default.
+fn names_schema<const N: usize>(names: [&str; N]) -> schemars::Schema {
+    let mut values: Vec<Value> = names.iter().map(|name| json!(name)).collect();
+    values.push(Value::Null);
+    schemars::json_schema!({ "type": ["string", "null"], "enum": values })
 }
 
 /// Parameters for the `add_field` tool.
@@ -1066,6 +1152,55 @@ impl LaurusMcpServer {
             Err(e) => Ok(Self::tool_error(format!("Batch search failed: {e}"))),
         }
     }
+
+    /// Suggest spelling corrections for each word of a text (Issue #1945).
+    #[tool(
+        description = "Suggest spelling corrections for each word of a text from the terms of an indexed Text field, as Elasticsearch's term suggester does. The text is analyzed with the field's analyzer, and each token gets up to num_sug suggestions (default 5) from the committed index, best first. By default only a token no document holds gets suggestions (suggest_mode: when_not_in_index, more_popular or always), and a token is never its own suggestion. The other parameters are the spell checker's settings: max_edits, min_prefix, max_inspections, accuracy, threshold_frequency, min_query_length, max_query_length, max_query_frequency and comparator (score or frequency). Returns JSON {tokens: [{token, start_offset, end_offset, suggestions: [{word, score, freq}]}]}, with the token's byte offsets in the text, one entry per token, a token without suggestions too. Useful to correct a query's words before searching it, or to offer \"did you mean\" when a search finds little."
+    )]
+    async fn suggest(
+        &self,
+        Parameters(params): Parameters<SuggestParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let channel = match self.channel.read().await.clone() {
+            Some(ch) => ch,
+            None => {
+                return Ok(Self::tool_error(
+                    "Not connected. Call the connect tool first.",
+                ));
+            }
+        };
+
+        let request = match suggest_request(&params) {
+            Ok(request) => request,
+            Err(e) => return Ok(Self::tool_error(e)),
+        };
+
+        match SearchServiceClient::new(channel).suggest(request).await {
+            Ok(resp) => {
+                let output = laurus_server::convert::suggest::response_to_json(&resp.into_inner());
+                Ok(CallToolResult::success(vec![ContentBlock::text(
+                    output.to_string(),
+                )]))
+            }
+            Err(e) => Ok(Self::tool_error(format!("Suggest failed: {e}"))),
+        }
+    }
+}
+
+// ── Suggest requests ──────────────────────────────────────────────────────────
+
+/// Build the `suggest` tool's gRPC request from its parameters (Issue
+/// #1945): write them back as the JSON body of the HTTP gateway's
+/// `POST /v1/suggest`, an unset parameter as `null`, and read it with the
+/// gateway's parser.
+///
+/// # Errors
+///
+/// Returns the tool error message: a mode or comparator name the parser
+/// does not know, naming the parameter.
+fn suggest_request(params: &SuggestParams) -> Result<SuggestRequest, String> {
+    let json = serde_json::to_value(params).map_err(|e| format!("Invalid parameters: {e}"))?;
+    laurus_server::convert::suggest::request_from_json(&json)
 }
 
 // ── Search requests ───────────────────────────────────────────────────────────
@@ -1189,7 +1324,7 @@ impl ServerHandler for LaurusMcpServer {
                 "Laurus search engine MCP server (gRPC client). \
              Tools: connect, create_index, get_stats, get_schema, add_field, delete_field, \
              update_field, put_document, add_document, put_documents, add_documents, \
-             get_documents, delete_documents, commit, search. \
+             get_documents, delete_documents, commit, search, search_batch, suggest. \
              Start by calling connect(endpoint) to connect to a running laurus-server, \
              then use the other tools to manage and search the index."
                     .to_string(),
@@ -1347,6 +1482,10 @@ mod tests {
             (
                 "SearchBatchParams",
                 unknown_key_problem::<SearchBatchParams>(json!({"queries": ["body:x"]})),
+            ),
+            (
+                "SuggestParams",
+                unknown_key_problem::<SuggestParams>(json!({"field": "body", "text": "x"})),
             ),
             (
                 "AddFieldParams",
@@ -1726,6 +1865,129 @@ mod tests {
         let text = result["content"][0]["text"].as_str().unwrap_or_default();
         assert!(
             text.starts_with("track_total_hits must be true, false or an integer"),
+            "{result}"
+        );
+
+        client.cancel().await.expect("the client cancels");
+        server_task
+            .await
+            .expect("the server task")
+            .expect("the server");
+    }
+
+    /// The `suggest` tool's input schema.
+    fn suggest_input_schema() -> Value {
+        let tool = LaurusMcpServer::tool_router()
+            .list_all()
+            .into_iter()
+            .find(|tool| tool.name == "suggest")
+            .expect("the suggest tool is listed");
+        Value::Object((*tool.input_schema).clone())
+    }
+
+    /// Issue #1945: the `suggest` tool takes the keys of the HTTP gateway's
+    /// `POST /v1/suggest` body, no more and no fewer, and requires `field`
+    /// and `text`, as the gateway does.
+    #[test]
+    fn the_suggest_tool_takes_the_gateways_keys() {
+        let schema = suggest_input_schema();
+        let mut properties: Vec<&str> = schema["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        properties.sort_unstable();
+        let mut keys = laurus_server::convert::suggest::SUGGEST_REQUEST_KEYS.to_vec();
+        keys.sort_unstable();
+        assert_eq!(properties, keys);
+
+        let mut required: Vec<&str> = schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|key| key.as_str().unwrap())
+            .collect();
+        required.sort_unstable();
+        assert_eq!(required, ["field", "text"]);
+    }
+
+    /// Issue #1945: `suggest_mode` and `comparator` declare the names
+    /// laurus reads, and `null`.
+    #[test]
+    fn the_suggest_tool_declares_the_mode_and_comparator_names() {
+        let schema = suggest_input_schema();
+        assert_eq!(
+            schema["properties"]["suggest_mode"]["enum"],
+            json!(["when_not_in_index", "more_popular", "always", null])
+        );
+        assert_eq!(
+            schema["properties"]["comparator"]["enum"],
+            json!(["score", "frequency", null])
+        );
+    }
+
+    /// Issue #1945: the `suggest` tool's request is the one the gateway
+    /// reads from the same JSON, with every parameter set or none.
+    #[test]
+    fn suggest_request_is_the_gateways() {
+        let every = json!({
+            "field": "body",
+            "text": "serch engne",
+            "num_sug": 3,
+            "suggest_mode": "Always",
+            "max_edits": 1,
+            "min_prefix": 0,
+            "max_inspections": 2,
+            "accuracy": 0.25,
+            "threshold_frequency": 0.5,
+            "min_query_length": 2,
+            "max_query_length": 20,
+            "max_query_frequency": 3.0,
+            "comparator": "frequency",
+        });
+        let only_required = json!({"field": "body", "text": "serch"});
+        for json in [every, only_required] {
+            let params: SuggestParams = serde_json::from_value(json.clone()).unwrap();
+            assert_eq!(
+                suggest_request(&params).unwrap(),
+                laurus_server::convert::suggest::request_from_json(&json).unwrap(),
+                "{json}"
+            );
+        }
+    }
+
+    /// Issue #1945: a mode name laurus does not read is a tool error
+    /// naming the parameter, through rmcp as a client sends it, before the
+    /// server is asked. The laurus server's endpoint here accepts no
+    /// connection, so a call that got through to it would fail with a
+    /// connection error instead.
+    #[tokio::test]
+    async fn suggest_with_an_unknown_mode_is_a_tool_error_through_rmcp() {
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let channel = Channel::from_static("http://127.0.0.1:1").connect_lazy();
+        let server = LaurusMcpServer::new(Some(channel));
+        let server_task = tokio::spawn(async move {
+            let running = server.serve(server_io).await?;
+            running.waiting().await?;
+            anyhow::Ok(())
+        });
+        let client = ().serve(client_io).await.expect("the client connects");
+
+        let arguments = json!({"field": "body", "text": "serch", "suggest_mode": "missing"});
+        let result = client
+            .call_tool(
+                CallToolRequestParams::new("suggest")
+                    .with_arguments(arguments.as_object().unwrap().clone()),
+            )
+            .await
+            .expect("the call returns a result");
+
+        let result = serde_json::to_value(result).unwrap();
+        assert_eq!(result["isError"], json!(true), "{result}");
+        let text = result["content"][0]["text"].as_str().unwrap_or_default();
+        assert!(
+            text.starts_with("suggest_mode: unknown suggest mode \"missing\""),
             "{result}"
         );
 

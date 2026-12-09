@@ -9,7 +9,8 @@ use std::collections::HashMap;
 use base64::Engine as _;
 use clap::ValueEnum;
 use laurus::{
-    DataValue, Document, EngineStats, SearchResponse, SearchResult, TotalHits, TotalHitsRelation,
+    DataValue, Document, EngineStats, SearchResponse, SearchResult, SuggestResponse, TotalHits,
+    TotalHitsRelation,
 };
 use serde_json::json;
 use tabled::settings::location::ByColumnName;
@@ -181,6 +182,76 @@ fn search_results_to_json(results: &[SearchResult]) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// Print spelling suggestions to stdout (Issue #1945).
+///
+/// JSON is the body the HTTP gateway's `POST /v1/suggest` returns, built by
+/// the same conversion, and a table the text [`suggest_response_table`]
+/// builds.
+///
+/// # Arguments
+///
+/// * `response` - The [`SuggestResponse`] returned by the engine.
+/// * `format` - The desired output format (table or JSON).
+pub fn print_suggest_response(response: &SuggestResponse, format: OutputFormat) {
+    match format {
+        OutputFormat::Json => {
+            let json = suggest_response_to_json(response);
+            println!("{}", serde_json::to_string_pretty(&json).unwrap());
+        }
+        OutputFormat::Table => println!("{}", suggest_response_table(response)),
+    }
+}
+
+/// The JSON [`print_suggest_response`] prints: `{"tokens": [{"token",
+/// "start_offset", "end_offset", "suggestions": [{"word", "score",
+/// "freq"}]}]}`, through the conversion the HTTP gateway and laurus-mcp
+/// use.
+fn suggest_response_to_json(response: &SuggestResponse) -> serde_json::Value {
+    use laurus_server::convert::suggest;
+
+    suggest::response_to_json(&suggest::response_to_proto(response))
+}
+
+/// The table [`print_suggest_response`] prints: one row per suggestion,
+/// with the token and its byte offsets on its first, and a token without
+/// suggestions on a row of its own; "No tokens." when the text has none.
+fn suggest_response_table(response: &SuggestResponse) -> String {
+    if response.tokens.is_empty() {
+        return "No tokens.".to_string();
+    }
+    let mut rows = Vec::new();
+    for token in &response.tokens {
+        let first = SuggestionRow {
+            token: token.token.clone(),
+            start: token.start_offset.to_string(),
+            end: token.end_offset.to_string(),
+            word: "-".to_string(),
+            score: String::new(),
+            freq: String::new(),
+        };
+        if token.words.is_empty() {
+            rows.push(first);
+            continue;
+        }
+        for (i, word) in token.words.iter().enumerate() {
+            let row = SuggestionRow {
+                word: word.string.clone(),
+                score: format!("{:.4}", word.score),
+                freq: word.freq.to_string(),
+                ..if i == 0 {
+                    first.clone()
+                } else {
+                    SuggestionRow::default()
+                }
+            };
+            rows.push(row);
+        }
+    }
+    let mut table = Table::new(&rows);
+    table.with(Style::rounded());
+    table.to_string()
+}
+
 /// Print documents to stdout.
 ///
 /// # Arguments
@@ -279,6 +350,24 @@ pub fn print_stats(stats: &EngineStats, format: OutputFormat) {
 }
 
 // --- Helper types and functions ---
+
+/// One table row of [`suggest_response_table`]: a suggestion, with its
+/// token's cells set on the token's first row only.
+#[derive(Tabled, Clone, Default)]
+struct SuggestionRow {
+    #[tabled(rename = "Token")]
+    token: String,
+    #[tabled(rename = "Start")]
+    start: String,
+    #[tabled(rename = "End")]
+    end: String,
+    #[tabled(rename = "Word")]
+    word: String,
+    #[tabled(rename = "Score")]
+    score: String,
+    #[tabled(rename = "Freq")]
+    freq: String,
+}
 
 #[derive(Tabled)]
 struct SearchResultRow {
@@ -747,5 +836,96 @@ mod tests {
         let uncounted = table(vec![grouped_result()], None);
         assert!(uncounted.ends_with('╯'), "{uncounted}");
         assert!(!uncounted.contains("Total hits"), "{uncounted}");
+    }
+
+    /// Suggestions for "serch engne search": two for "engne" and none for
+    /// "search".
+    fn suggestions() -> SuggestResponse {
+        let word = |string: &str, score: f32, freq: u64| laurus::SuggestWord {
+            string: string.to_string(),
+            score,
+            freq,
+        };
+        let token = |token: &str, start: usize, words| laurus::TermSuggestions {
+            field: "body".to_string(),
+            token: token.to_string(),
+            start_offset: start,
+            end_offset: start + token.len(),
+            words,
+        };
+        SuggestResponse {
+            tokens: vec![
+                token("serch", 0, vec![word("search", 0.8, 2)]),
+                token(
+                    "engne",
+                    6,
+                    vec![word("engine", 0.8, 2), word("engin", 0.6, 1)],
+                ),
+                token("search", 12, Vec::new()),
+            ],
+        }
+    }
+
+    /// Issue #1945: the table has a row per suggestion, the token and its
+    /// offsets on the token's first, and a row with `-` for a token without
+    /// suggestions.
+    #[test]
+    fn suggest_response_table_lists_each_suggestion() {
+        let expected = "\
+╭────────┬───────┬─────┬────────┬────────┬──────╮
+│ Token  │ Start │ End │ Word   │ Score  │ Freq │
+├────────┼───────┼─────┼────────┼────────┼──────┤
+│ serch  │ 0     │ 5   │ search │ 0.8000 │ 2    │
+│ engne  │ 6     │ 11  │ engine │ 0.8000 │ 2    │
+│        │       │     │ engin  │ 0.6000 │ 1    │
+│ search │ 12    │ 18  │ -      │        │      │
+╰────────┴───────┴─────┴────────┴────────┴──────╯";
+        assert_eq!(suggest_response_table(&suggestions()), expected);
+        assert_eq!(
+            suggest_response_table(&SuggestResponse::default()),
+            "No tokens."
+        );
+    }
+
+    /// Issue #1945: the JSON is the HTTP gateway's, with an empty list for a
+    /// token without suggestions.
+    #[test]
+    fn suggest_response_json_is_the_gateways() {
+        let json = suggest_response_to_json(&suggestions());
+        let tokens = json["tokens"].as_array().unwrap();
+        let shape: Vec<(String, u64, u64, Vec<String>)> = tokens
+            .iter()
+            .map(|token| {
+                (
+                    token["token"].as_str().unwrap().to_string(),
+                    token["start_offset"].as_u64().unwrap(),
+                    token["end_offset"].as_u64().unwrap(),
+                    token["suggestions"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|s| s["word"].as_str().unwrap().to_string())
+                        .collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                ("serch".to_string(), 0, 5, vec!["search".to_string()]),
+                (
+                    "engne".to_string(),
+                    6,
+                    11,
+                    vec!["engine".to_string(), "engin".to_string()]
+                ),
+                ("search".to_string(), 12, 18, Vec::new()),
+            ]
+        );
+        assert_eq!(tokens[1]["suggestions"][1]["freq"], json!(1));
+        assert_eq!(
+            suggest_response_to_json(&SuggestResponse::default()),
+            json!({"tokens": []})
+        );
     }
 }

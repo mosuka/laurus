@@ -75,7 +75,7 @@ assert_eq!(suggestions[0].freq, 2);
 
 ## 文字列の修正候補
 
-`Engine::suggest` は、Elasticsearch の term suggester と同じく、文字列の単語ごとに、Text フィールドのタームから修正候補を提案します。文字列はフィールドのアナライザー（analyzer）で解析し、トークンごとに `DirectSpellChecker` の修正候補を出します。すべてのトークンを、検索が見るのと同じ、インデックスの 1 つのスナップショット（snapshot）で調べます。
+`Engine::suggest` は、Elasticsearch の term suggester と同じく、文字列の単語ごとに、Text フィールドのタームから修正候補を提案します。文字列はフィールドのアナライザー（analyzer）で解析し、トークンごとに `DirectSpellChecker` の修正候補を出します。すべてのトークンを、検索が見るのと同じ、インデックスの 1 つのスナップショット（snapshot）で調べます。サーバーは gRPC の [`Suggest`](../laurus-server/grpc_api.md#suggest) と HTTP ゲートウェイの [`POST /v1/suggest`](../laurus-server/http_gateway.md#スペル修正の候補) で、CLI は [`laurus suggest`](../laurus-cli/commands.md#suggest) で、MCP は [`suggest`](../laurus-mcp/tools.md#suggest) ツールで、それぞれ下の設定とともに提供します。
 
 ```rust
 use laurus::storage::memory::MemoryStorageConfig;

@@ -9,7 +9,7 @@ All services are defined under the `laurus.v1` protobuf package.
 | `HealthService` | `Check` | Health checking |
 | `IndexService` | `CreateIndex`, `GetIndex`, `GetSchema`, `AddField`, `DeleteField`, `UpdateField` | Index lifecycle and schema |
 | `DocumentService` | `PutDocument`, `AddDocument`, `PutDocuments`, `AddDocuments`, `GetDocuments`, `DeleteDocuments`, `Commit`, `FlushWal` | Document CRUD, bulk ingestion, commit, and WAL flush |
-| `SearchService` | `Search`, `SearchStream`, `SearchBatch` | Unary, streaming and batch search |
+| `SearchService` | `Search`, `SearchStream`, `SearchBatch`, `Suggest` | Unary, streaming and batch search, and spelling suggestions |
 
 ---
 
@@ -591,6 +591,77 @@ ERROR:
   Code: InvalidArgument
   Message: queries[1]: offset + limit (10001) exceeds the max result window (10000); page with a smaller offset, or raise server.max_result_window (--max-result-window)
 ```
+
+### `Suggest`
+
+Suggest spelling corrections for each word of a text from the terms of an
+indexed Text field, as Elasticsearch's term suggester does (Issue #1945).
+The text is analyzed with the field's analyzer, and every token is checked
+on one snapshot of the committed index; see
+[Suggestions for a Text](../laurus/spelling_correction.md#suggestions-for-a-text).
+
+```protobuf
+rpc Suggest(SuggestRequest) returns (SuggestResponse);
+```
+
+**Request fields:**
+
+The settings have the names of `SuggestRequest` in the `laurus` crate, and
+an unset one keeps its default; see
+[The Request](../laurus/spelling_correction.md#the-request).
+
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `field` | `string` | The indexed Text field whose analyzer analyzes `text` and whose terms are suggested. Not `_id` |
+| `text` | `string` | The text to correct. An empty text gets no tokens |
+| `num_sug` | `optional uint32` | The most suggestions per token, 1 or more. Unset means 5 |
+| `suggest_mode` | `SuggestMode` | When a token gets suggestions: `SUGGEST_MODE_WHEN_NOT_IN_INDEX` (only a token no document holds), `SUGGEST_MODE_MORE_POPULAR` (only words more documents hold than hold the token) or `SUGGEST_MODE_ALWAYS`. `SUGGEST_MODE_UNSPECIFIED` means `SUGGEST_MODE_WHEN_NOT_IN_INDEX` |
+| `max_edits` | `optional uint32` | The most edits between a suggestion and the token, 1 or 2. Unset means 2 |
+| `min_prefix` | `optional uint32` | How many leading code points a suggestion shares with the token. Unset means 1 |
+| `max_inspections` | `optional uint32` | How many candidates are kept for each suggestion asked for, 1 or more. Unset means 5 |
+| `accuracy` | `optional float` | The least score of a suggestion; must be finite. Unset means 0.5 |
+| `threshold_frequency` | `optional float` | How many documents a suggestion must be in: from 1 up, a whole number it must be in more than; below 1, a fraction of the documents. Must be finite. Unset means 0 |
+| `min_query_length` | `optional uint32` | The shortest token, in code points, that gets suggestions. Unset means 4 |
+| `max_query_length` | `optional uint32` | The longest token, in code points, that gets suggestions, at least `min_query_length`. Unset sets no limit |
+| `max_query_frequency` | `optional float` | The most documents that can hold a token that gets suggestions: from 1 up, a whole number; below 1, a fraction of the documents. Must be finite. Unset means 0.01 |
+| `comparator` | `SuggestWordComparator` | The order of the suggestions: `SUGGEST_WORD_COMPARATOR_SCORE` (by score, then document frequency) or `SUGGEST_WORD_COMPARATOR_FREQUENCY` (by document frequency, then score). `SUGGEST_WORD_COMPARATOR_UNSPECIFIED` means `SUGGEST_WORD_COMPARATOR_SCORE` |
+
+**Response fields:**
+
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `tokens` | `repeated TokenSuggestions` | One per token, in the order the analyzer gives them: a token without suggestions too, tokens the analyzer stacks at one position, and tokens a stop filter marks stopped but keeps |
+
+`TokenSuggestions`:
+
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `token` | `string` | The token, as analyzed |
+| `start_offset`, `end_offset` | `uint64` | The token's byte offsets in the text, in UTF-8, as the analyzer gives them. Past a char filter that changes the text's length, they need not fall on a character boundary |
+| `suggestions` | `repeated Suggestion` | The suggestions, best first; empty if the token has none. A token is never its own suggestion |
+
+`Suggestion`:
+
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `word` | `string` | The suggested word, a term of the field |
+| `score` | `float` | `1 - edits / length`, the length being the shorter of the token and the word in code points |
+| `freq` | `uint64` | How many documents hold the word, deleted ones included until a merge removes them |
+
+A field the schema does not have, `_id`, a field that is not an indexed
+Text field, a setting the engine rejects, and a `suggest_mode` or
+`comparator` number the server does not know are rejected with
+`INVALID_ARGUMENT`. Without an index, the call fails with
+`FAILED_PRECONDITION`, as a search does. The work grows with the number of
+tokens, since each token walks the field's terms. The call runs on a
+blocking thread, so that a long text does not occupy one of the server's
+async workers. Like a search, it holds the server's read lock on the
+engine until it ends, so a `CreateIndex` waits for it, and so do the
+calls that come after that `CreateIndex`. The server sets no limit on the
+text beyond the size of the message. The HTTP gateway's
+[`POST /v1/suggest`](http_gateway.md#spelling-suggestions) takes the same
+fields as JSON, with the mode and comparator by name, and shows a
+response.
 
 ### SearchRequest Fields
 

@@ -9,6 +9,8 @@
 //!   component (crate-private).
 //! * [`schema`]   – [`laurus::Schema`] <-> `proto::Schema`.
 //! * [`search`]   – [`laurus::SearchRequest`] / [`laurus::SearchResult`] <-> proto types.
+//! * [`suggest`]  – [`laurus::SuggestRequest`] / [`laurus::SuggestResponse`] <-> proto
+//!   types, and their JSON form.
 
 pub mod document;
 pub mod error;
@@ -16,3 +18,4 @@ pub(crate) mod json;
 pub(crate) mod proto_struct;
 pub mod schema;
 pub mod search;
+pub mod suggest;

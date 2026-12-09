@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
-use laurus::TrackTotalHits;
+use laurus::{LaurusError, SuggestMode, SuggestWordComparator, TrackTotalHits};
 
 use crate::output::OutputFormat;
 
@@ -48,6 +48,8 @@ pub enum Command {
     Train(TrainCommand),
     /// Execute a search query.
     Search(SearchCommand),
+    /// Suggest spelling corrections for each word of a text.
+    Suggest(SuggestCommand),
     /// Start an interactive REPL session.
     Repl,
     /// Start the gRPC server.
@@ -487,12 +489,120 @@ fn parse_track_total_hits(value: &str) -> Result<TrackTotalHits, String> {
     }
 }
 
+// --- Suggest ---
+
+/// CLI arguments for the `suggest` subcommand (Issue #1945).
+///
+/// Suggests spelling corrections for each word of a text from the terms of
+/// an indexed Text field, as `laurus::Engine::suggest` does. Each setting
+/// has the name of a `laurus::SuggestRequest` field, and one left out keeps
+/// that field's default.
+#[derive(Parser)]
+pub struct SuggestCommand {
+    /// The text to correct. Each token the field's analyzer gives gets its
+    /// suggestions.
+    pub text: String,
+
+    /// The indexed Text field whose analyzer analyzes the text and whose
+    /// terms are suggested.
+    #[arg(long, value_name = "FIELD")]
+    pub field: String,
+
+    /// The most suggestions per token, 1 or more (default 5).
+    #[arg(long, value_name = "N")]
+    pub num_sug: Option<u32>,
+
+    /// When a token gets suggestions: `when_not_in_index` (the default;
+    /// only a token no document holds), `more_popular` (only words more
+    /// documents hold than hold the token) or `always`.
+    #[arg(long, value_name = "MODE", value_parser = parse_suggest_mode)]
+    pub suggest_mode: Option<SuggestMode>,
+
+    /// The most edits between a suggestion and the token, 1 or 2 (default
+    /// 2).
+    #[arg(long, value_name = "N")]
+    pub max_edits: Option<u32>,
+
+    /// How many leading code points a suggestion shares with the token
+    /// (default 1).
+    #[arg(long, value_name = "N")]
+    pub min_prefix: Option<u32>,
+
+    /// How many candidates are kept for each suggestion asked for, 1 or
+    /// more (default 5).
+    #[arg(long, value_name = "N")]
+    pub max_inspections: Option<u32>,
+
+    /// The least score of a suggestion, `1 - edits / length` (default
+    /// 0.5).
+    #[arg(long, value_name = "SCORE")]
+    pub accuracy: Option<f32>,
+
+    /// How many documents a suggestion must be in: from 1 up, a whole
+    /// number it must be in more than; below 1, a fraction of the
+    /// documents (default 0).
+    #[arg(long, value_name = "N")]
+    pub threshold_frequency: Option<f32>,
+
+    /// The shortest token, in code points, that gets suggestions (default
+    /// 4).
+    #[arg(long, value_name = "N")]
+    pub min_query_length: Option<u32>,
+
+    /// The longest token, in code points, that gets suggestions, at least
+    /// `--min-query-length` (no limit by default).
+    #[arg(long, value_name = "N")]
+    pub max_query_length: Option<u32>,
+
+    /// The most documents that can hold a token that gets suggestions: from
+    /// 1 up, a whole number; below 1, a fraction of the documents (default
+    /// 0.01).
+    #[arg(long, value_name = "N")]
+    pub max_query_frequency: Option<f32>,
+
+    /// The order of the suggestions: `score` (the default; by score, then
+    /// document frequency) or `frequency` (by document frequency, then
+    /// score).
+    #[arg(long, value_name = "ORDER", value_parser = parse_comparator)]
+    pub comparator: Option<SuggestWordComparator>,
+}
+
+/// Parse `--suggest-mode` with [`SuggestMode`]'s `FromStr`, as the HTTP
+/// gateway reads `suggest_mode`: its snake-case name, in any ASCII case.
+///
+/// # Errors
+///
+/// Returns a message for clap, listing the names, for any other value.
+fn parse_suggest_mode(value: &str) -> Result<SuggestMode, String> {
+    value.parse().map_err(reason)
+}
+
+/// Parse `--comparator` with [`SuggestWordComparator`]'s `FromStr`, as the
+/// HTTP gateway reads `comparator`.
+///
+/// # Errors
+///
+/// Returns a message for clap, listing the names, for any other value.
+fn parse_comparator(value: &str) -> Result<SuggestWordComparator, String> {
+    value.parse().map_err(reason)
+}
+
+/// The reason an invalid-argument error gives, without its prefix.
+fn reason(error: LaurusError) -> String {
+    match error {
+        LaurusError::InvalidArgument(reason) => reason,
+        other => other.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use clap::Parser;
     use laurus::TrackTotalHits;
 
-    use super::{Cli, Command};
+    use laurus::{SuggestMode, SuggestWordComparator};
+
+    use super::{Cli, Command, SuggestCommand};
 
     fn serve_max_result_window(args: &[&str]) -> Result<Option<usize>, clap::Error> {
         let cli = Cli::try_parse_from(["laurus", "serve"].iter().chain(args))?;
@@ -565,5 +675,125 @@ mod tests {
                 "{wrong}: {error}"
             );
         }
+    }
+
+    fn suggest(args: &[&str]) -> Result<SuggestCommand, clap::Error> {
+        let cli = Cli::try_parse_from(["laurus", "suggest"].iter().chain(args))?;
+        match cli.command {
+            Command::Suggest(suggest) => Ok(suggest),
+            _ => unreachable!("parsed a suggest command"),
+        }
+    }
+
+    /// Issue #1945: `suggest` takes the text and `--field`, and leaves every
+    /// setting unset unless its flag is given.
+    #[test]
+    fn suggest_needs_a_text_and_a_field() {
+        let cmd = suggest(&["serch engne", "--field", "title"]).unwrap();
+        assert_eq!(
+            (cmd.text.as_str(), cmd.field.as_str()),
+            ("serch engne", "title")
+        );
+        assert_eq!(cmd.num_sug, None);
+        assert_eq!(cmd.suggest_mode, None);
+        assert_eq!(cmd.max_edits, None);
+        assert_eq!(cmd.min_prefix, None);
+        assert_eq!(cmd.max_inspections, None);
+        assert_eq!(cmd.accuracy, None);
+        assert_eq!(cmd.threshold_frequency, None);
+        assert_eq!(cmd.min_query_length, None);
+        assert_eq!(cmd.max_query_length, None);
+        assert_eq!(cmd.max_query_frequency, None);
+        assert_eq!(cmd.comparator, None);
+
+        assert!(suggest(&["serch"]).is_err());
+        assert!(suggest(&["--field", "title"]).is_err());
+        // The counts fit `u32`, as over the server.
+        let error = suggest(&["t", "--field", "f", "--num-sug", "4294967296"])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("--num-sug"), "{error}");
+    }
+
+    /// Issue #1945: each flag is read into its setting.
+    #[test]
+    fn suggest_reads_each_flag() {
+        let cmd = suggest(&[
+            "serch",
+            "--field",
+            "title",
+            "--num-sug",
+            "3",
+            "--suggest-mode",
+            "more_popular",
+            "--max-edits",
+            "1",
+            "--min-prefix",
+            "2",
+            "--max-inspections",
+            "7",
+            "--accuracy",
+            "0.25",
+            "--threshold-frequency",
+            "2",
+            "--min-query-length",
+            "3",
+            "--max-query-length",
+            "9",
+            "--max-query-frequency",
+            "0.5",
+            "--comparator",
+            "frequency",
+        ])
+        .unwrap();
+        assert_eq!(cmd.num_sug, Some(3));
+        assert_eq!(cmd.suggest_mode, Some(SuggestMode::MorePopular));
+        assert_eq!(cmd.max_edits, Some(1));
+        assert_eq!(cmd.min_prefix, Some(2));
+        assert_eq!(cmd.max_inspections, Some(7));
+        assert_eq!(cmd.accuracy, Some(0.25));
+        assert_eq!(cmd.threshold_frequency, Some(2.0));
+        assert_eq!(cmd.min_query_length, Some(3));
+        assert_eq!(cmd.max_query_length, Some(9));
+        assert_eq!(cmd.max_query_frequency, Some(0.5));
+        assert_eq!(cmd.comparator, Some(SuggestWordComparator::Frequency));
+    }
+
+    /// Issue #1945: the mode and comparator are read by the names the HTTP
+    /// gateway reads, in any ASCII case; another name is refused, listing
+    /// the names.
+    #[test]
+    fn suggest_reads_the_mode_and_comparator_names() {
+        for mode in SuggestMode::ALL {
+            for name in [mode.as_str().to_string(), mode.as_str().to_uppercase()] {
+                let cmd = suggest(&["t", "--field", "f", "--suggest-mode", &name]).unwrap();
+                assert_eq!(cmd.suggest_mode, Some(mode), "{name}");
+            }
+        }
+        for comparator in SuggestWordComparator::ALL {
+            let cmd = suggest(&["t", "--field", "f", "--comparator", comparator.as_str()]).unwrap();
+            assert_eq!(cmd.comparator, Some(comparator));
+        }
+
+        let error = suggest(&["t", "--field", "f", "--suggest-mode", "missing"])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains(
+                "unknown suggest mode \"missing\", expected one of: when_not_in_index, \
+                 more_popular, always"
+            ),
+            "{error}"
+        );
+        let error = suggest(&["t", "--field", "f", "--comparator", "sort"])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("unknown comparator \"sort\", expected one of: score, frequency"),
+            "{error}"
+        );
     }
 }

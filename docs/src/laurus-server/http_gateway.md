@@ -45,6 +45,7 @@ If `http_port` is not set, only the gRPC server starts.
 | POST | `/v1/search` | `SearchService/Search` | Search (unary) |
 | POST | `/v1/search/stream` | `SearchService/SearchStream` | Search (Server-Sent Events) |
 | POST | `/v1/search/batch` | `SearchService/SearchBatch` | Run several searches in one request |
+| POST | `/v1/suggest` | `SearchService/Suggest` | Suggest spelling corrections for each word of a text |
 
 ## API Examples
 
@@ -815,6 +816,88 @@ first to fail, which is not necessarily the lowest position:
 ```json
 {"error":{"code":400,"message":"queries[1]: Invalid argument: group_by: group_size must be between 1 and 100, got 1000"}}
 ```
+
+### Spelling Suggestions
+
+`POST /v1/suggest` suggests spelling corrections for each word of a text
+from the terms of an indexed Text field, as Elasticsearch's term suggester
+does (Issue #1945). The text is analyzed with the field's analyzer, and
+every token is checked on one snapshot of the committed index; see
+[Suggestions for a Text](../laurus/spelling_correction.md#suggestions-for-a-text).
+Unlike Elasticsearch, where `suggest` is part of a `_search` request, it is
+a request of its own, since the suggestions do not depend on a query.
+
+```bash
+curl -X POST http://localhost:8080/v1/suggest \
+  -H 'Content-Type: application/json' \
+  -d '{"field": "body", "text": "Rust ownrship ruls"}'
+```
+
+With the four chunks of the [grouping example](#search-with-grouping), the
+response is:
+
+```json
+{"tokens":[{"end_offset":4,"start_offset":0,"suggestions":[],"token":"rust"},{"end_offset":13,"start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"end_offset":18,"start_offset":14,"suggestions":[{"freq":1,"score":0.75,"word":"rules"},{"freq":3,"score":0.5,"word":"rust"}],"token":"ruls"}]}
+```
+
+`tokens` has one entry per token, in the order the analyzer gives them:
+`token` as analyzed, its byte offsets in the text (`start_offset`,
+`end_offset`, in UTF-8), and its `suggestions`, best first, each with its
+`word`, `score` and document frequency (`freq`). A token without
+suggestions has an empty list: "rust" is in the index, so in the default
+mode it gets none. A token is never its own suggestion.
+
+The body takes these keys; `field` and `text` are required, and a key left
+out or `null` keeps its default:
+
+| Key | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `field` | string | — | The indexed Text field whose analyzer analyzes `text` and whose terms are suggested. Not `_id` |
+| `text` | string | — | The text to correct. An empty text gets no tokens |
+| `num_sug` | integer | `5` | The most suggestions per token, 1 or more (Elasticsearch's `size`) |
+| `suggest_mode` | string | `"when_not_in_index"` | When a token gets suggestions: `"when_not_in_index"` (only a token no document holds; Elasticsearch's `missing`), `"more_popular"` (`popular`) or `"always"`, in any ASCII case |
+| `max_edits` | integer | `2` | The most edits between a suggestion and the token, 1 or 2 |
+| `min_prefix` | integer | `1` | How many leading code points a suggestion shares with the token (Elasticsearch's `prefix_length`) |
+| `max_inspections` | integer | `5` | How many candidates are kept for each suggestion asked for, 1 or more |
+| `accuracy` | number | `0.5` | The least score of a suggestion, `1 - edits / length` |
+| `threshold_frequency` | number | `0` | How many documents a suggestion must be in: from 1 up, a whole number it must be in more than; below 1, a fraction of the documents (Elasticsearch's `min_doc_freq`) |
+| `min_query_length` | integer | `4` | The shortest token, in code points, that gets suggestions (Elasticsearch's `min_word_length`) |
+| `max_query_length` | integer | no limit | The longest token, in code points, that gets suggestions, at least `min_query_length` |
+| `max_query_frequency` | number | `0.01` | The most documents that can hold a token that gets suggestions: from 1 up, a whole number; below 1, a fraction of the documents (Elasticsearch's `max_term_freq`) |
+| `comparator` | string | `"score"` | The order of the suggestions: `"score"` (by score, then document frequency) or `"frequency"` (by document frequency, then score; Elasticsearch's `sort`) |
+
+The settings are those of `SuggestRequest`, described under
+[The Request](../laurus/spelling_correction.md#the-request). With
+`"num_sug": 1`, "ruls" keeps only "rules":
+
+```json
+{"tokens":[{"end_offset":4,"start_offset":0,"suggestions":[],"token":"rust"},{"end_offset":13,"start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"end_offset":18,"start_offset":14,"suggestions":[{"freq":1,"score":0.75,"word":"rules"}],"token":"ruls"}]}
+```
+
+A malformed body is rejected with `400 Bad Request` naming the key, as for
+the search endpoints: a key the request does not take, a value of the wrong
+type, a missing `field` or `text`, or a mode or comparator name it does not
+know:
+
+```json
+{"error":{"code":400,"message":"suggest_mode: unknown suggest mode \"missing\", expected one of: when_not_in_index, more_popular, always"}}
+```
+
+So is a field that is not an indexed Text field, such as `_id`:
+
+```json
+{"error":{"code":400,"message":"Invalid argument: suggest: field '_id' holds the document ids; suggestions come from the words of a Text field"}}
+```
+
+and a value the engine rejects, such as a `num_sug` of 0:
+
+```json
+{"error":{"code":400,"message":"Invalid argument: suggest: num_sug must be 1 or more, got 0"}}
+```
+
+The work grows with the number of tokens, since each token walks the
+field's terms; the server sets no limit on the text beyond the size of the
+request body.
 
 ## JSON Field Value Inference
 

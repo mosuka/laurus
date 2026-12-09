@@ -71,6 +71,7 @@ laurus --index-dir ./my_index repl
 | `delete field --name <NAME>` | Remove a field from the schema |
 | `commit` | Commit pending changes to disk |
 | `search <QUERY> [--limit N] [--offset N]` | Execute a search query |
+| `suggest <TEXT> --field <FIELD>` | Suggest spelling corrections for each word of a text |
 | `repl` | Start an interactive REPL session |
 | `serve [OPTIONS]` | Start the gRPC server |
 | `mcp [--endpoint <URL>]` | Start the MCP server on stdio |

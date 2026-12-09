@@ -9,7 +9,7 @@
 | `HealthService` | `Check` | ヘルスチェック |
 | `IndexService` | `CreateIndex`, `GetIndex`, `GetSchema`, `AddField`, `DeleteField`, `UpdateField` | インデックスのライフサイクルとスキーマ |
 | `DocumentService` | `PutDocument`, `AddDocument`, `PutDocuments`, `AddDocuments`, `GetDocuments`, `DeleteDocuments`, `Commit`, `FlushWal` | ドキュメント CRUD・バルクインジェスト・コミット・WAL flush |
-| `SearchService` | `Search`, `SearchStream`, `SearchBatch` | 単発検索、ストリーミング検索、バッチ検索 |
+| `SearchService` | `Search`, `SearchStream`, `SearchBatch`, `Suggest` | 単発検索、ストリーミング検索、バッチ検索、スペル修正の候補 |
 
 ---
 
@@ -566,6 +566,58 @@ ERROR:
   Code: InvalidArgument
   Message: queries[1]: offset + limit (10001) exceeds the max result window (10000); page with a smaller offset, or raise server.max_result_window (--max-result-window)
 ```
+
+### `Suggest`
+
+文字列の各語のスペル修正の候補を、索引済みの Text フィールドのタームから提案します。Elasticsearch の term suggester と同じ働きです（Issue #1945）。文字列をフィールドのアナライザーで解析し、すべてのトークンを commit 済みの索引の 1 つのスナップショットで確かめます。[文字列の修正候補](../laurus/spelling_correction.md#文字列の修正候補)を参照してください。
+
+```protobuf
+rpc Suggest(SuggestRequest) returns (SuggestResponse);
+```
+
+**リクエストフィールド:**
+
+設定は `laurus` クレートの `SuggestRequest` と同じ名前で、設定しないものは既定値になります。[要求](../laurus/spelling_correction.md#要求)を参照してください。
+
+| フィールド | 型 | 説明 |
+| :--- | :--- | :--- |
+| `field` | `string` | `text` を解析するアナライザーを持ち、そのタームを候補にする、索引済みの Text フィールド。`_id` は不可 |
+| `text` | `string` | 修正する文字列。空の文字列にはトークンが無い |
+| `num_sug` | `optional uint32` | 1 トークンあたりの候補の最大数。1 以上。未設定なら 5 |
+| `suggest_mode` | `SuggestMode` | どのトークンに候補を出すか。`SUGGEST_MODE_WHEN_NOT_IN_INDEX`（どの文書にも無いトークンだけ）、`SUGGEST_MODE_MORE_POPULAR`（トークンより多くの文書にある語だけ）、`SUGGEST_MODE_ALWAYS` のいずれか。`SUGGEST_MODE_UNSPECIFIED` は `SUGGEST_MODE_WHEN_NOT_IN_INDEX` |
+| `max_edits` | `optional uint32` | 候補とトークンの編集距離の上限。1 か 2。未設定なら 2 |
+| `min_prefix` | `optional uint32` | 候補がトークンと共有する先頭のコードポイントの数。未設定なら 1 |
+| `max_inspections` | `optional uint32` | 求める候補 1 つあたりに残す候補の数。1 以上。未設定なら 5 |
+| `accuracy` | `optional float` | 候補のスコアの下限。有限であること。未設定なら 0.5 |
+| `threshold_frequency` | `optional float` | 候補が含まれていなければならない文書の数。1 以上なら、その数を超える文書の数（整数）。1 未満なら、文書の数に対する割合。有限であること。未設定なら 0 |
+| `min_query_length` | `optional uint32` | 候補を出すトークンの最短の長さ（コードポイント）。未設定なら 4 |
+| `max_query_length` | `optional uint32` | 候補を出すトークンの最長の長さ（コードポイント）。`min_query_length` 以上。未設定なら上限なし |
+| `max_query_frequency` | `optional float` | 候補を出すトークンを含んでよい文書の数の上限。1 以上なら文書の数（整数）、1 未満なら文書の数に対する割合。有限であること。未設定なら 0.01 |
+| `comparator` | `SuggestWordComparator` | 候補の順序。`SUGGEST_WORD_COMPARATOR_SCORE`（スコア、次に文書頻度の順）か `SUGGEST_WORD_COMPARATOR_FREQUENCY`（文書頻度、次にスコアの順）。`SUGGEST_WORD_COMPARATOR_UNSPECIFIED` は `SUGGEST_WORD_COMPARATOR_SCORE` |
+
+**レスポンスフィールド:**
+
+| フィールド | 型 | 説明 |
+| :--- | :--- | :--- |
+| `tokens` | `repeated TokenSuggestions` | アナライザーが返す順に、トークンごとに 1 つ。候補の無いトークン、アナライザーが同じ位置に重ねたトークン、ストップフィルターが stopped の印を付けて残したトークンも含む |
+
+`TokenSuggestions`:
+
+| フィールド | 型 | 説明 |
+| :--- | :--- | :--- |
+| `token` | `string` | 解析後のトークン |
+| `start_offset`, `end_offset` | `uint64` | 文字列の中のトークンのバイトの位置（UTF-8）。アナライザーが返すまま。文字列の長さを変える char filter の後では、文字の境目に来るとは限らない |
+| `suggestions` | `repeated Suggestion` | 良い順の候補。候補が無ければ空。トークンそのものが候補になることはない |
+
+`Suggestion`:
+
+| フィールド | 型 | 説明 |
+| :--- | :--- | :--- |
+| `word` | `string` | 候補の語。フィールドのターム |
+| `score` | `float` | `1 - 編集距離 / 長さ`。長さはトークンと語の短いほうのコードポイントの数 |
+| `freq` | `uint64` | その語を含む文書の数。削除した文書も、マージで消えるまでは数える |
+
+スキーマに無いフィールド、`_id`、索引済みの Text フィールドでないフィールド、エンジンが拒否する設定、サーバーが知らない `suggest_mode` や `comparator` の番号は、`INVALID_ARGUMENT` で拒否されます。索引が無いときは、検索と同じく `FAILED_PRECONDITION` で失敗します。処理の量はトークンの数とともに増えます。トークンごとにフィールドのタームをたどるためです。長い文字列がサーバーの非同期の worker を占有しないよう、この呼び出しはブロッキング用のスレッドで動きます。検索と同じく、終わるまでサーバーの engine の読み取りのロックを持つので、`CreateIndex` はその終わりを待ち、その `CreateIndex` の後に来る呼び出しも待ちます。サーバーは、メッセージの大きさのほかに、文字列の長さの上限を設けていません。HTTP ゲートウェイの [`POST /v1/suggest`](http_gateway.md#スペル修正の候補) は、同じフィールドを JSON で受け（モードと順序は名前で受けます）、応答の例を示しています。
 
 ### SearchRequest フィールド
 

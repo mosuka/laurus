@@ -72,6 +72,7 @@ laurus --index-dir ./my_index repl
 | `delete field --name <NAME>` | スキーマからフィールドを削除 |
 | `commit` | 保留中の変更をディスクにコミット |
 | `search <QUERY> [--limit N] [--offset N]` | 検索クエリを実行 |
+| `suggest <TEXT> --field <FIELD>` | 文字列の各語のスペル修正の候補を提案 |
 | `repl` | 対話型 REPL セッションを開始 |
 | `serve [OPTIONS]` | gRPC サーバーを起動 |
 | `mcp [--endpoint <URL>]` | MCP サーバーを stdio で起動 |

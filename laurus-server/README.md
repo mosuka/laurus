@@ -34,7 +34,7 @@ laurus serve --config config.toml
 | `HealthService` | `Check` |
 | `IndexService` | `CreateIndex`, `GetIndex`, `GetSchema`, `AddField`, `DeleteField` |
 | `DocumentService` | `PutDocument`, `AddDocument`, `GetDocuments`, `DeleteDocuments`, `Commit` |
-| `SearchService` | `Search`, `SearchStream` |
+| `SearchService` | `Search`, `SearchStream`, `SearchBatch`, `Suggest` |
 
 ## HTTP Gateway Endpoints
 
@@ -53,6 +53,8 @@ laurus serve --config config.toml
 | `POST` | `/v1/commit` | Commit changes |
 | `POST` | `/v1/search` | Search |
 | `POST` | `/v1/search/stream` | Streaming search (SSE) |
+| `POST` | `/v1/search/batch` | Batch search |
+| `POST` | `/v1/suggest` | Spelling suggestions for each word of a text |
 
 ## Documentation
 
