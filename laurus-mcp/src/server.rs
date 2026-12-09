@@ -238,6 +238,9 @@ struct SearchParams {
     /// on), `true` counts every match, and `false`, the default, counts
     /// nothing. A vector or hybrid search's total is a lower bound, and a
     /// grouped search counts documents, not groups.
+    // Without `default`, schemars lists a `schema_with` field as required
+    // (Issue #1966).
+    #[serde(default)]
     #[schemars(schema_with = "track_total_hits_schema")]
     track_total_hits: Option<Value>,
 }
@@ -281,6 +284,8 @@ struct SearchBatchParams {
     /// `search` tool's `track_total_hits` parameter (Issue #1472). Applied
     /// identically to every query in the batch; each entry of `batch` then
     /// has its own `total_hits`.
+    // See `SearchParams::track_total_hits` (Issue #1966).
+    #[serde(default)]
     #[schemars(schema_with = "track_total_hits_schema")]
     track_total_hits: Option<Value>,
 }
@@ -1416,6 +1421,65 @@ mod tests {
             .map(|tool| tool.name.to_string())
             .collect();
         assert!(open.is_empty(), "tools with an open input schema: {open:?}");
+    }
+
+    /// Issue #1966: each tool's input schema lists as required exactly the
+    /// arguments the tool requires, those its arguments type reads without
+    /// a default. schemars lists a field whose schema comes from
+    /// `schema_with` as required even when it is an `Option`, unless it
+    /// also has `#[serde(default)]`, which is how `track_total_hits` came to
+    /// be required. A tool added later has to be added here too.
+    #[test]
+    fn each_tool_requires_only_the_arguments_it_requires() {
+        let expected: Vec<(&str, Vec<&str>)> = vec![
+            ("add_document", vec!["fields", "id"]),
+            ("add_documents", vec!["documents"]),
+            ("add_field", vec!["field_option_json", "name"]),
+            ("commit", vec![]),
+            ("connect", vec!["endpoint"]),
+            ("create_index", vec!["schema_json"]),
+            ("delete_documents", vec!["id"]),
+            ("delete_field", vec!["name"]),
+            ("get_documents", vec!["id"]),
+            ("get_schema", vec![]),
+            ("get_stats", vec![]),
+            ("put_document", vec!["fields", "id"]),
+            ("put_documents", vec!["documents"]),
+            ("search", vec!["query"]),
+            ("search_batch", vec!["queries"]),
+            ("suggest", vec!["field", "text"]),
+            ("update_field", vec!["field_option_json", "name"]),
+        ];
+        let mut actual: Vec<(String, Vec<String>)> = LaurusMcpServer::tool_router()
+            .list_all()
+            .iter()
+            .map(|tool| {
+                let mut required: Vec<String> = tool
+                    .input_schema
+                    .get("required")
+                    .and_then(Value::as_array)
+                    .map(|required| {
+                        required
+                            .iter()
+                            .map(|name| name.as_str().unwrap_or_default().to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                required.sort_unstable();
+                (tool.name.to_string(), required)
+            })
+            .collect();
+        actual.sort_unstable();
+        let expected: Vec<(String, Vec<String>)> = expected
+            .into_iter()
+            .map(|(name, required)| {
+                (
+                    name.to_string(),
+                    required.into_iter().map(str::to_string).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(actual, expected);
     }
 
     /// Why `valid`, read as `T` the way rmcp reads a tool's arguments
