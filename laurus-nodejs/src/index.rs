@@ -6,6 +6,7 @@ use std::sync::Arc;
 use crate::commit::JsCommitPolicy;
 use crate::convert::{data_value_to_json, json_to_document, track_total_hits_param};
 use crate::errors::{closed_err, index_dir_err, laurus_err};
+use crate::option_keys::Checked;
 use crate::query::{JsQuery, JsTermQuery, JsVectorQuery, JsVectorQueryInner, JsVectorTextQuery};
 use crate::schema::JsSchema;
 use crate::search::{
@@ -383,11 +384,12 @@ impl JsIndex {
     ///
     /// # Errors
     ///
-    /// Rejects with an `InvalidArg` error if `limit`, `offset` or an
-    /// integer of `highlight`, `rescore` or `groupBy` is not an integer
-    /// from 0 to 4294967295 (Issue #1612), if `trackTotalHits` is not
-    /// `true`, `false`, `null` or such an integer, or, from the engine, if
-    /// it is 0 (Issue #1472).
+    /// Rejects with an `InvalidArg` error if `highlight`, `rescore` or
+    /// `groupBy` has a key it does not take (Issue #1969), if `limit`,
+    /// `offset` or an integer of those options is not an integer from 0 to
+    /// 4294967295 (Issue #1612), if `trackTotalHits` is not `true`,
+    /// `false`, `null` or such an integer, or, from the engine, if it is 0
+    /// (Issue #1472).
     #[napi]
     #[allow(clippy::too_many_arguments)]
     pub async fn search(
@@ -395,9 +397,15 @@ impl JsIndex {
         query: String,
         limit: Option<f64>,
         offset: Option<f64>,
-        highlight: Option<JsHighlightOptions>,
-        rescore: Option<JsRescoreOptions>,
-        group_by: Option<JsGroupByOptions>,
+        #[napi(ts_arg_type = "JsHighlightOptions | undefined | null")] highlight: Option<
+            Checked<JsHighlightOptions>,
+        >,
+        #[napi(ts_arg_type = "JsRescoreOptions | undefined | null")] rescore: Option<
+            Checked<JsRescoreOptions>,
+        >,
+        #[napi(ts_arg_type = "JsGroupByOptions | undefined | null")] group_by: Option<
+            Checked<JsGroupByOptions>,
+        >,
         #[napi(ts_arg_type = "number | boolean | null")] track_total_hits: Option<Value>,
     ) -> Result<JsSearchResponse> {
         const CONTEXT: &str = "Index.search";
@@ -407,15 +415,15 @@ impl JsIndex {
         request.track_total_hits = track_total_hits;
         request.lexical_options.highlight = highlight
             .as_ref()
-            .map(|h| js_highlight_options_to_core(h, CONTEXT))
+            .map(|h| js_highlight_options_to_core(h.get(CONTEXT)?, CONTEXT))
             .transpose()?;
         request.rescore = rescore
             .as_ref()
-            .map(|r| js_rescore_options_to_core(r, CONTEXT))
+            .map(|r| js_rescore_options_to_core(r.get(CONTEXT)?, CONTEXT))
             .transpose()?;
         request.group_by = group_by
             .as_ref()
-            .map(|g| js_group_by_options_to_core(g, CONTEXT))
+            .map(|g| js_group_by_options_to_core(g.get(CONTEXT)?, CONTEXT))
             .transpose()?;
         let response = self.engine()?.search(request).await.map_err(laurus_err)?;
         Ok(to_js_search_response(response))
@@ -439,9 +447,9 @@ impl JsIndex {
     ///
     /// # Errors
     ///
-    /// Rejects with an `InvalidArg` error if `limit`, `offset` or an
-    /// integer of `highlight` is not an integer from 0 to 4294967295
-    /// (Issue #1612).
+    /// Rejects with an `InvalidArg` error if `highlight` has a key it does
+    /// not take (Issue #1969), or if `limit`, `offset` or an integer of
+    /// `highlight` is not an integer from 0 to 4294967295 (Issue #1612).
     #[napi]
     pub async fn search_term(
         &self,
@@ -449,13 +457,15 @@ impl JsIndex {
         term: String,
         limit: Option<f64>,
         offset: Option<f64>,
-        highlight: Option<JsHighlightOptions>,
+        #[napi(ts_arg_type = "JsHighlightOptions | undefined | null")] highlight: Option<
+            Checked<JsHighlightOptions>,
+        >,
     ) -> Result<JsSearchResponse> {
         const CONTEXT: &str = "Index.searchTerm";
         let (limit, offset) = limit_and_offset(CONTEXT, limit, offset)?;
         let highlight = highlight
             .as_ref()
-            .map(|h| js_highlight_options_to_core(h, CONTEXT))
+            .map(|h| js_highlight_options_to_core(h.get(CONTEXT)?, CONTEXT))
             .transpose()?;
         let query = JsQuery::TermQuery(JsTermQuery { field, term });
         let mut request = build_lexical_request(&query, limit, offset)?;
@@ -583,10 +593,11 @@ impl JsIndex {
     ///
     /// # Errors
     ///
-    /// Rejects with an `InvalidArg` error if `limit`, `offset` or an
-    /// integer of `highlight` or `groupBy` is not an integer from 0 to
-    /// 4294967295 (Issue #1612), or if `trackTotalHits` is not one of the
-    /// values `search` takes (Issue #1472), even for an empty `queries`.
+    /// Rejects with an `InvalidArg` error if `highlight` or `groupBy` has a
+    /// key it does not take (Issue #1969), if `limit`, `offset` or an
+    /// integer of those options is not an integer from 0 to 4294967295
+    /// (Issue #1612), or if `trackTotalHits` is not one of the values
+    /// `search` takes (Issue #1472), even for an empty `queries`.
     ///
     /// Rejects with a `StringExpected` error whose message starts with
     /// `queries[i]:` if an element is not a string, and with the error
@@ -600,8 +611,12 @@ impl JsIndex {
         #[napi(ts_arg_type = "Array<string>")] queries: Vec<Value>,
         limit: Option<f64>,
         offset: Option<f64>,
-        highlight: Option<JsHighlightOptions>,
-        group_by: Option<JsGroupByOptions>,
+        #[napi(ts_arg_type = "JsHighlightOptions | undefined | null")] highlight: Option<
+            Checked<JsHighlightOptions>,
+        >,
+        #[napi(ts_arg_type = "JsGroupByOptions | undefined | null")] group_by: Option<
+            Checked<JsGroupByOptions>,
+        >,
         #[napi(ts_arg_type = "number | boolean | null")] track_total_hits: Option<Value>,
     ) -> Result<Vec<JsSearchResponse>> {
         const CONTEXT: &str = "Index.searchBatch";
@@ -609,11 +624,11 @@ impl JsIndex {
         let track_total_hits = track_total_hits_param(CONTEXT, track_total_hits.as_ref())?;
         let highlight = highlight
             .as_ref()
-            .map(|h| js_highlight_options_to_core(h, CONTEXT))
+            .map(|h| js_highlight_options_to_core(h.get(CONTEXT)?, CONTEXT))
             .transpose()?;
         let group_by = group_by
             .as_ref()
-            .map(|g| js_group_by_options_to_core(g, CONTEXT))
+            .map(|g| js_group_by_options_to_core(g.get(CONTEXT)?, CONTEXT))
             .transpose()?;
         let queries = dsl_queries(queries)?;
         if queries.is_empty() {

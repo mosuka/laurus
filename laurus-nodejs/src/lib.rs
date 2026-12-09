@@ -18,6 +18,7 @@ mod commit;
 mod convert;
 mod errors;
 mod index;
+mod option_keys;
 mod query;
 mod schema;
 mod search;

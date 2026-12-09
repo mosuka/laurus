@@ -67,6 +67,74 @@ pub fn optional_unsigned_param(
     value.map(|v| unsigned_param(context, name, v)).transpose()
 }
 
+/// Refuse a key of the options object `object` that is not one of `keys`
+/// (Issues #1945, #1969), naming it in the words serde's
+/// `deny_unknown_fields` uses. serde-wasm-bindgen reads a struct by asking
+/// for its declared keys only, so it would drop any other key; the options
+/// are still read with it afterwards, so that `NaN` and the infinities
+/// reach their checks, which they would not through JSON. A key set to
+/// `undefined` or `null` is the same as one left out, as for the HTTP
+/// gateway (Issue #1706). Only the object's own keys are checked, as JSON
+/// has them. A value that is not an object is left to serde-wasm-bindgen,
+/// which refuses it with its type.
+///
+/// # Arguments
+///
+/// * `object` - The options object. wasm-bindgen does not check the type
+///   of a `js_sys::Object` argument, so it may be any JS value.
+/// * `keys` - The keys it takes, in camelCase.
+/// * `context` - The method the object was passed to, such as
+///   `Index.search`, which starts the error.
+/// * `what` - The object's name in the error (`highlight`), or `None` for
+///   the method's own options.
+///
+/// # Errors
+///
+/// Returns ``Index.search: unknown field `tagg` in highlight, expected one
+/// of `fields`, ...`` for the first unknown key, with ``expected `k` `` for
+/// one key and ``expected `a` or `b` `` for two, as serde words them.
+pub fn reject_unknown_keys(
+    object: &js_sys::Object,
+    keys: &[&str],
+    context: &str,
+    what: Option<&str>,
+) -> Result<(), JsValue> {
+    if !object.is_object() {
+        return Ok(());
+    }
+    for entry in js_sys::Object::entries(object).iter() {
+        let entry = js_sys::Array::from(&entry);
+        let value = entry.get(1);
+        if value.is_undefined() || value.is_null() {
+            continue;
+        }
+        let key = entry.get(0).as_string().unwrap_or_default();
+        if !keys.contains(&key.as_str()) {
+            let place = what.map(|what| format!(" in {what}")).unwrap_or_default();
+            return Err(JsValue::from_str(&format!(
+                "{context}: unknown field `{key}`{place}, {}",
+                expected_keys(keys)
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The keys an object takes, as serde's `deny_unknown_fields` words them
+/// after an unknown key: ``expected `a` ``, ``expected `a` or `b` `` or
+/// ``expected one of `a`, `b`, ...``.
+fn expected_keys(keys: &[&str]) -> String {
+    match keys {
+        [] => "there are no fields".to_string(),
+        [one] => format!("expected `{one}`"),
+        [first, second] => format!("expected `{first}` or `{second}`"),
+        keys => {
+            let keys: Vec<String> = keys.iter().map(|k| format!("`{k}`")).collect();
+            format!("expected one of {}", keys.join(", "))
+        }
+    }
+}
+
 /// Read `search`'s `trackTotalHits` as the HTTP gateway reads
 /// `"track_total_hits"` (Issue #1472): an integer from 0 to 4294967295
 /// counts exactly up to it, `true` counts every match, and `false`, `null`
@@ -366,6 +434,69 @@ pub(crate) mod unsigned_param_testing {
                     mismatches.push(format!("{context} {name} {written}: {got}"));
                 }
             }
+        }
+    }
+}
+
+/// The keys a serde struct reads, for the tests that keep each list of
+/// keys passed to [`reject_unknown_keys`] equal to its struct's fields
+/// (Issue #1969).
+#[cfg(test)]
+pub(crate) mod serde_keys_testing {
+    use serde::de::{self, Deserialize, Deserializer, Visitor};
+
+    /// The error [`Keys`] gives: the keys `deserialize_struct` was given,
+    /// or none if the type is not a struct.
+    #[derive(Debug)]
+    pub(crate) struct Found(Vec<&'static str>);
+
+    impl std::fmt::Display for Found {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{:?}", self.0)
+        }
+    }
+
+    impl std::error::Error for Found {}
+
+    impl de::Error for Found {
+        fn custom<T: std::fmt::Display>(_: T) -> Self {
+            Found(Vec::new())
+        }
+    }
+
+    /// A deserializer that reads nothing and reports the keys a struct
+    /// asks for, as `#[derive(Deserialize)]` names them (after
+    /// `rename_all`).
+    struct Keys;
+
+    impl<'de> Deserializer<'de> for Keys {
+        type Error = Found;
+
+        fn deserialize_any<V: Visitor<'de>>(self, _: V) -> Result<V::Value, Found> {
+            Err(Found(Vec::new()))
+        }
+
+        fn deserialize_struct<V: Visitor<'de>>(
+            self,
+            _: &'static str,
+            fields: &'static [&'static str],
+            _: V,
+        ) -> Result<V::Value, Found> {
+            Err(Found(fields.to_vec()))
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            bytes byte_buf option unit unit_struct newtype_struct seq tuple
+            tuple_struct map enum identifier ignored_any
+        }
+    }
+
+    /// The keys the struct `T` reads.
+    pub(crate) fn keys_of<'de, T: Deserialize<'de>>() -> Vec<&'static str> {
+        match T::deserialize(Keys) {
+            Ok(_) => Vec::new(),
+            Err(Found(keys)) => keys,
         }
     }
 }

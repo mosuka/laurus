@@ -749,6 +749,12 @@ per-type セッターで設定します。`BooleanQuery` 同様、`napi-derive` 
 ユニオンではない）なので、セッターを介さず `SearchRequestOptions` に直接持たせています。
 コンストラクタは、`limit` と同じく `trackTotalHits` も検査します。
 
+options、`highlight`、`rescore`、`groupBy` が受けないキーを渡すと、コンストラクタは
+そのキーを名指しして code `InvalidArg` の例外を投げます（Issue #1969）。たとえば
+``SearchRequest: unknown field `limt`, expected one of `queryDsl`, `limit`, `offset`, `highlight`, `rescore`, `groupBy`, `trackTotalHits` ``
+です。以前は、このようなキーは誤りにならずに捨てられていました。値が `undefined` か
+`null` の未知のキーは、省いたものとして扱います。
+
 ### DSL とフュージョンセッター
 
 | メソッド | 説明 |
@@ -807,6 +813,8 @@ interface HighlightOptions {
 
 必須なのは `fields` のみです。ハイライトは同じ呼び出しに渡したクエリに従い、`stored: true` のテキストフィールドのみハイライト可能です — 保存されていない、テキスト型でない、またはマッチしなかったフィールドは結果の `highlights` オブジェクトに現れません。
 
+オブジェクトが受けないキーを渡すと、そのキーを名指しするメッセージと code `InvalidArg` で reject されます（Issue #1969）。たとえば ``Index.search: unknown field `tagg` in highlight, expected one of `fields`, `fragmentSize`, `maxFragments`, `tag`, `cssClass`, `requireFieldMatch` `` です。値が `undefined` か `null` の未知のキーは、省いたものとして扱います。`rescore` と `groupBy` も、同じように未知のキーを断ります。
+
 ```javascript
 const { results } = await index.search("body:rust", 10, 0, { fields: ["body"], tag: "em" });
 // results[0].highlights => { body: ["<em>Rust</em> is a systems programming language."] }
@@ -845,7 +853,10 @@ code `InvalidArg`、メッセージ `rescore needs exactly one of vectors or tex
 MultiVector フィールドでない、`text` が空白のみまたはフィールドにトークン単位の
 Embedder が無い、クエリのベクトル数が範囲外または次元が異なる、`windowSize` が
 範囲外、のいずれかの場合に code `InvalidArg`、`rescore: ...` を含むメッセージで
-reject されます。
+reject されます。オブジェクトが受けないキーは、検索の前に code `InvalidArg` で
+reject されます（Issue #1969）。たとえば
+``Index.search: unknown field `windowsize` in rescore, expected one of `field`, `vectors`, `text`, `windowSize` ``
+です。
 
 並び順とスコア:
 
@@ -911,7 +922,10 @@ interface GroupByOptions {
 検証し、`field` が未知のフィールド、対象外の型、複数値、stored でない、または
 `docValues` がない場合、`groupSize` が範囲外の場合、`offset + limit` が 10,000 を
 超える場合に、code `InvalidArg`、`group_by: ...` を含むメッセージで reject
-されます。
+されます。オブジェクトが受けないキーは、検索の前に code `InvalidArg` で reject
+されます（Issue #1969）。たとえば
+``Index.search: unknown field `groupsize` in groupBy, expected `field` or `groupSize` ``
+です。
 
 `searchTerm`、`searchVector`、`searchVectorText` は `groupBy` 引数を取りません。
 代わりに `SearchRequest` を組み立ててください。

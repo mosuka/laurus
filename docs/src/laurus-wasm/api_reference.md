@@ -186,6 +186,8 @@ interface HighlightOptions {
 
 Only `fields` is required; everything else falls back to the engine's default `HighlightConfig` (tag `"mark"`, up to 5 fragments of ~150 characters, `requireFieldMatch: true`). Highlighting follows the query passed to `search`/`searchTerm`, and only `stored: true` text fields can be highlighted — a field that isn't stored, isn't a text field, or had no match is simply absent from the result's `highlights` object. Omitting `highlight` (or passing `undefined`) leaves every result's `highlights` empty.
 
+A key the object does not take throws an error naming it (Issue #1969), for example ``Index.search: unknown field `tagg` in highlight, expected one of `fields`, `fragmentSize`, `maxFragments`, `tag`, `cssClass`, `requireFieldMatch` ``. Before, such a key was ignored. An unknown key set to `null` or `undefined` is left out. `rescore`, `groupBy` and `fusion` refuse an unknown key the same way.
+
 ```js
 const { results } = await index.search("body:rust", 10, 0, {
   fields: ["body"],
@@ -238,7 +240,7 @@ interface RescoreOptions {
 | `text` | string | -- | The query text, embedded with role `"query"` by the field's `"token_callback"` embedder. |
 | `windowSize` | number | `100` | How many top first-stage results to rescore, `1`–`10,000`. |
 
-Set exactly one of `vectors` and `text`; otherwise the call throws `Invalid rescore options: set exactly one of vectors or text`. A value of the wrong type (for example a non-numeric element in `vectors`) also throws `Invalid rescore options: ...`, while unknown keys are ignored. The engine checks the other values when the search runs and throws an error containing `rescore: ...` for a bad one — for example `text` on a field without a token-level embedder, a field that is not a multi-vector field, a `windowSize` out of range, or query vectors of the wrong dimension.
+Set exactly one of `vectors` and `text`; otherwise the call throws `Invalid rescore options: set exactly one of vectors or text`. A value of the wrong type (for example a non-numeric element in `vectors`) also throws `Invalid rescore options: ...`, and a key the object does not take throws an error naming it, such as ``Index.search: unknown field `windowsize` in rescore, expected one of `field`, `vectors`, `text`, `windowSize` `` (Issue #1969). The engine checks the other values when the search runs and throws an error containing `rescore: ...` for a bad one — for example `text` on a field without a token-level embedder, a field that is not a multi-vector field, a `windowSize` out of range, or query vectors of the wrong dimension.
 
 The top `windowSize` results are sorted by MaxSim, and a rescored result's `score` is its MaxSim. Results beyond the window (and results in it that have no token vectors in the field) keep their first-stage order and score, after the rescored ones. See [Vector Search → Late-Interaction Rescore](../concepts/search/vector_search.md#late-interaction-rescore) for the scoring, ordering and pagination details.
 
@@ -275,7 +277,7 @@ interface GroupByOptions {
 
 Each returned result is then the best hit of a group: its `groupKey` is the value the group shares and its `innerHits` hold up to `groupSize - 1` further hits of the group, in ranking order (see [SearchResult](#searchresult)). `limit` and `offset` count groups. See [Result Grouping](../concepts/search/result_grouping.md) for the ordering, the candidate pool and why a group can hold fewer than `groupSize` hits.
 
-An object without `field`, or with a value of the wrong type, throws `Invalid groupBy options: ...`, while unknown keys are ignored. The engine checks the values when the search runs and throws an error containing `group_by: ...` when `field` is unknown, of another type, multi-valued, not stored or without `docValues`, when `groupSize` is out of range, or when `offset + limit` exceeds 10,000.
+An object without `field`, or with a value of the wrong type, throws `Invalid groupBy options: ...`, and a key the object does not take throws an error naming it, such as ``Index.search: unknown field `groupsize` in groupBy, expected `field` or `groupSize` `` (Issue #1969). The engine checks the values when the search runs and throws an error containing `group_by: ...` when `field` is unknown, of another type, multi-valued, not stored or without `docValues`, when `groupSize` is out of range, or when `offset + limit` exceeds 10,000.
 
 ```js
 // Chunks added under one id are grouped by that id.
@@ -310,7 +312,7 @@ type FusionOptions =
 
 `null` is the same as an omitted key, so `{ rrf: {} }` is the default fusion. See [Hybrid Search → Fusion Algorithms](../concepts/search/hybrid_search.md#fusion-algorithms) for how each algorithm scores.
 
-Unless exactly one of `rrf` and `weightedSum` is set, the call throws `Invalid fusion options: set exactly one of rrf or weightedSum`. A value of the wrong type (for example a string `k`) also throws `Invalid fusion options: ...`, while unknown keys are ignored. The engine checks the values when the search runs, even for a query that is not hybrid, and throws an error containing `fusion: ...` for a value out of range, for example `fusion: rrf: k must be finite and at least 0, got -1`.
+Unless exactly one of `rrf` and `weightedSum` is set, the call throws `Invalid fusion options: set exactly one of rrf or weightedSum`. A value of the wrong type (for example a string `k`) also throws `Invalid fusion options: ...`, and a key that `fusion`, `rrf` or `weightedSum` does not take throws an error naming it and where it is, such as ``Index.search: unknown field `window` in fusion.rrf, expected `k` `` (Issue #1969). The engine checks the values when the search runs, even for a query that is not hybrid, and throws an error containing `fusion: ...` for a value out of range, for example `fusion: rrf: k must be finite and at least 0, got -1`.
 
 ```js
 // Weigh the vector similarity more than the keyword match.

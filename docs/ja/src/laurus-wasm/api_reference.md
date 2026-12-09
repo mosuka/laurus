@@ -183,6 +183,8 @@ interface HighlightOptions {
 
 必須なのは `fields` のみで、それ以外はエンジンの既定 `HighlightConfig`（タグ `"mark"`、約150文字のフラグメントを最大5件、`requireFieldMatch: true`）にフォールバックします。ハイライトは `search`/`searchTerm` に渡したクエリに従い、`stored: true` のテキストフィールドのみハイライト可能です — 保存されていない、テキスト型でない、またはマッチしなかったフィールドは結果の `highlights` オブジェクトに現れません。`highlight` を省略する（または `undefined` を渡す）と、すべての結果の `highlights` は空のままになります。
 
+オブジェクトが受けないキーを渡すと、そのキーを名指しする例外になります（Issue #1969）。たとえば ``Index.search: unknown field `tagg` in highlight, expected one of `fields`, `fragmentSize`, `maxFragments`, `tag`, `cssClass`, `requireFieldMatch` `` です。以前は、このようなキーは無視されていました。値が `null` か `undefined` の未知のキーは、省いたものとして扱います。`rescore`、`groupBy`、`fusion` も、同じように未知のキーを断ります。
+
 ```js
 const { results } = await index.search("body:rust", 10, 0, {
   fields: ["body"],
@@ -235,7 +237,7 @@ interface RescoreOptions {
 | `text` | string | -- | クエリのテキスト。フィールドの `"token_callback"` Embedder が role `"query"` で埋め込む |
 | `windowSize` | number | `100` | 再採点する 1 段目の上位件数。`1`〜`10,000` |
 
-`vectors` と `text` はどちらか一方だけを指定します。そうでない場合は `Invalid rescore options: set exactly one of vectors or text` で例外になります。型の合わない値（`vectors` の数値でない要素など）も `Invalid rescore options: ...` で例外になり、未知のキーは無視されます。それ以外の値はエンジンが検索の実行時に検査し、不正な値は `rescore: ...` を含むエラーになります。たとえば、トークン単位の Embedder がないフィールドへの `text`、MultiVector ではないフィールド、範囲外の `windowSize`、次元の合わないクエリベクトルです。
+`vectors` と `text` はどちらか一方だけを指定します。そうでない場合は `Invalid rescore options: set exactly one of vectors or text` で例外になります。型の合わない値（`vectors` の数値でない要素など）も `Invalid rescore options: ...` で例外になり、オブジェクトが受けないキーは、``Index.search: unknown field `windowsize` in rescore, expected one of `field`, `vectors`, `text`, `windowSize` `` のようにキーを名指しする例外になります（Issue #1969）。それ以外の値はエンジンが検索の実行時に検査し、不正な値は `rescore: ...` を含むエラーになります。たとえば、トークン単位の Embedder がないフィールドへの `text`、MultiVector ではないフィールド、範囲外の `windowSize`、次元の合わないクエリベクトルです。
 
 上位 `windowSize` 件の結果は MaxSim の降順に並び、再採点した結果の `score` は MaxSim の値になります。window の外の結果（および window 内でフィールドにトークンベクトルを持たない結果）は、1 段目の順序とスコアのまま、再採点した結果の後に続きます。採点・並び順・ページングの詳細は [Vector 検索 → Late Interaction による再採点](../concepts/search/vector_search.md#late-interaction-による再採点rescore) を参照してください。
 
@@ -272,7 +274,7 @@ interface GroupByOptions {
 
 このとき、返る各結果はグループの最上位の hit です。`groupKey` はグループが共有する値で、`innerHits` にはグループの残りの hit が順位順に最大 `groupSize - 1` 件入ります（[SearchResult](#searchresult) を参照）。`limit` と `offset` はグループの数を数えます。並び順、候補の数、グループの hit が `groupSize` 件に満たないことがある理由は、[検索結果のグループ化](../concepts/search/result_grouping.md) を参照してください。
 
-`field` のないオブジェクトや、型の合わない値は `Invalid groupBy options: ...` で例外になり、未知のキーは無視されます。それ以外の値はエンジンが検索の実行時に検査し、`field` が未知のフィールド、対象外の型、複数値、stored でない、または `docValues` がない場合、`groupSize` が範囲外の場合、`offset + limit` が 10,000 を超える場合に、`group_by: ...` を含むエラーになります。
+`field` のないオブジェクトや、型の合わない値は `Invalid groupBy options: ...` で例外になり、オブジェクトが受けないキーは、``Index.search: unknown field `groupsize` in groupBy, expected `field` or `groupSize` `` のようにキーを名指しする例外になります（Issue #1969）。それ以外の値はエンジンが検索の実行時に検査し、`field` が未知のフィールド、対象外の型、複数値、stored でない、または `docValues` がない場合、`groupSize` が範囲外の場合、`offset + limit` が 10,000 を超える場合に、`group_by: ...` を含むエラーになります。
 
 ```js
 // 同じ id で登録した chunk は、その id でまとまる。
@@ -307,7 +309,7 @@ type FusionOptions =
 
 `null` はキーを省略したのと同じなので、`{ rrf: {} }` は既定の融合と同じです。各アルゴリズムのスコアの計算は、[ハイブリッド検索 → フュージョンアルゴリズム](../concepts/search/hybrid_search.md#フュージョンアルゴリズムfusion-algorithms) を参照してください。
 
-`rrf` と `weightedSum` のちょうど 1 つを指定しない場合は、`Invalid fusion options: set exactly one of rrf or weightedSum` で例外になります。型の合わない値（文字列の `k` など）も `Invalid fusion options: ...` で例外になり、未知のキーは無視されます。値はエンジンが検索の実行時に検査し、ハイブリッドでないクエリでも、範囲外の値は `fusion: ...` を含むエラーになります。たとえば `fusion: rrf: k must be finite and at least 0, got -1` です。
+`rrf` と `weightedSum` のちょうど 1 つを指定しない場合は、`Invalid fusion options: set exactly one of rrf or weightedSum` で例外になります。型の合わない値（文字列の `k` など）も `Invalid fusion options: ...` で例外になり、`fusion`、`rrf`、`weightedSum` が受けないキーは、``Index.search: unknown field `window` in fusion.rrf, expected `k` `` のように、キーとその場所を名指しする例外になります（Issue #1969）。値はエンジンが検索の実行時に検査し、ハイブリッドでないクエリでも、範囲外の値は `fusion: ...` を含むエラーになります。たとえば `fusion: rrf: k must be finite and at least 0, got -1` です。
 
 ```js
 // キーワードの一致よりもベクトルの類似度を重くする。

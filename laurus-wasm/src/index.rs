@@ -587,9 +587,11 @@ impl WasmIndex {
     ///
     /// # Errors
     ///
-    /// Rejects if `limit`, `offset` or an integer of `highlight`, `rescore`
-    /// or `groupBy` is not an integer from 0 to 4294967295 (Issue #1612),
-    /// if `fusion` does not set exactly one of `rrf` and `weightedSum`, or
+    /// Rejects if `highlight`, `rescore`, `groupBy`, `fusion` or the `rrf`
+    /// or `weightedSum` of `fusion` has a key it does not take (Issue
+    /// #1969), if `limit`, `offset` or an integer of those options is not
+    /// an integer from 0 to 4294967295 (Issue #1612), if `fusion` does not
+    /// set exactly one of `rrf` and `weightedSum`, or
     /// if its values are out of range, whether or not the query is hybrid
     /// (Issue #1540), and if `trackTotalHits` is not `true`, `false`, `null`
     /// or an integer from 0 to 4294967295, or, from the engine, is 0 (Issue
@@ -616,7 +618,7 @@ impl WasmIndex {
         request.lexical_options.highlight = parse_highlight_options(highlight, CONTEXT)?;
         request.rescore = parse_rescore_options(rescore, CONTEXT)?;
         request.group_by = parse_group_by_options(group_by, CONTEXT)?;
-        request.fusion_algorithm = parse_fusion_options(fusion)?;
+        request.fusion_algorithm = parse_fusion_options(fusion, CONTEXT)?;
         let response = self.engine.search(request).await.map_err(laurus_err)?;
         search_response_to_js(response)
     }
@@ -639,8 +641,9 @@ impl WasmIndex {
     ///
     /// # Errors
     ///
-    /// Rejects if `limit`, `offset` or an integer of `highlight` is not an
-    /// integer from 0 to 4294967295 (Issue #1612).
+    /// Rejects if `highlight` has a key it does not take (Issue #1969), or
+    /// if `limit`, `offset` or an integer of `highlight` is not an integer
+    /// from 0 to 4294967295 (Issue #1612).
     #[wasm_bindgen(js_name = "searchTerm")]
     pub async fn search_term(
         &self,
@@ -677,9 +680,10 @@ impl WasmIndex {
     /// * `highlight` - Optional highlight request; same shape as `search`'s
     ///   `highlight` argument.
     ///
-    /// Rejects with an error when a bound is not a recognized literal, or
-    /// when `limit`, `offset` or an integer of `highlight` is not an
-    /// integer from 0 to 4294967295 (Issue #1612).
+    /// Rejects with an error when a bound is not a recognized literal, when
+    /// `highlight` has a key it does not take (Issue #1969), or when
+    /// `limit`, `offset` or an integer of `highlight` is not an integer
+    /// from 0 to 4294967295 (Issue #1612).
     ///
     /// # Returns
     ///
@@ -1051,8 +1055,9 @@ impl WasmIndex {
     ///
     /// # Errors
     ///
-    /// Rejects if `limit`, `offset` or an integer of `rescore` or `groupBy`
-    /// is not an integer from 0 to 4294967295 (Issue #1612).
+    /// Rejects if `rescore` or `groupBy` has a key it does not take (Issue
+    /// #1969), or if `limit`, `offset` or an integer of those options is
+    /// not an integer from 0 to 4294967295 (Issue #1612).
     #[wasm_bindgen(js_name = "searchVector")]
     pub async fn search_vector(
         &self,
@@ -1098,8 +1103,9 @@ impl WasmIndex {
     ///
     /// # Errors
     ///
-    /// Rejects if `limit`, `offset` or an integer of `rescore` or `groupBy`
-    /// is not an integer from 0 to 4294967295 (Issue #1612).
+    /// Rejects if `rescore` or `groupBy` has a key it does not take (Issue
+    /// #1969), or if `limit`, `offset` or an integer of those options is
+    /// not an integer from 0 to 4294967295 (Issue #1612).
     #[wasm_bindgen(js_name = "searchVectorText")]
     pub async fn search_vector_text(
         &self,
@@ -4154,6 +4160,262 @@ mod tests {
                 suggested_words(&response),
                 [vec!["engin", "engine"]],
                 "{key}"
+            );
+        }
+    }
+
+    // ── Unknown keys of the search options (Issue #1969) ───────────────────
+    //
+    // serde-wasm-bindgen reads a struct by asking for its declared keys, so
+    // a misspelled key such as `tagg` for `tag` was dropped without an
+    // error. That each list of keys is its struct's keys is tested in
+    // `search.rs`.
+
+    /// The error for the key `key` of the options object `what` passed to
+    /// `context`, which takes the keys `expected` lists, in serde's words.
+    fn unknown_key(context: &str, key: &str, what: &str, expected: &str) -> String {
+        format!("{context}: unknown field `{key}` in {what}, {expected}")
+    }
+
+    /// `Index.search` with only `fusion`.
+    async fn search_with_fusion(index: &WasmIndex, fusion: JsValue) -> Result<JsValue, JsValue> {
+        index
+            .search(
+                "body:rust".to_string(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(fusion.unchecked_into()),
+                None,
+            )
+            .await
+    }
+
+    #[wasm_bindgen_test]
+    async fn search_options_refuse_an_unknown_key() {
+        const HIGHLIGHT: &str = "expected one of `fields`, `fragmentSize`, `maxFragments`, \
+                                 `tag`, `cssClass`, `requireFieldMatch`";
+        const RESCORE: &str = "expected one of `field`, `vectors`, `text`, `windowSize`";
+        const GROUP_BY: &str = "expected `field` or `groupSize`";
+        let index = text_index().await;
+        let object = |value: serde_json::Value| Some(highlight_object(value));
+        let highlight = || object(json!({ "fields": ["body"], "tagg": "b" }));
+        let rescore = || object(json!({ "field": "x", "text": "t", "windowsize": 3 }));
+        let group_by = || object(json!({ "field": "_id", "groupsize": 2 }));
+        let search =
+            |fusion: serde_json::Value| search_with_fusion(&index, highlight_object(fusion).into());
+        // An `rrf` without a prototype, which `instanceof Object` misses.
+        let bare_rrf: js_sys::Object = js_sys::Object::create(&JsValue::NULL.unchecked_into());
+        for (key, value) in [("k", 60.0), ("window", 10.0)] {
+            js_sys::Reflect::set(
+                &bare_rrf,
+                &JsValue::from_str(key),
+                &JsValue::from_f64(value),
+            )
+            .unwrap();
+        }
+        let bare_fusion = highlight_object(json!({}));
+        js_sys::Reflect::set(&bare_fusion, &JsValue::from_str("rrf"), &bare_rrf).unwrap();
+        let cases = [
+            (
+                "search highlight",
+                index
+                    .search(
+                        "body:rust".into(),
+                        None,
+                        None,
+                        highlight(),
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await,
+                unknown_key("Index.search", "tagg", "highlight", HIGHLIGHT),
+            ),
+            (
+                "search rescore",
+                index
+                    .search(
+                        "body:rust".into(),
+                        None,
+                        None,
+                        None,
+                        rescore(),
+                        None,
+                        None,
+                        None,
+                    )
+                    .await,
+                unknown_key("Index.search", "windowsize", "rescore", RESCORE),
+            ),
+            (
+                "search groupBy",
+                index
+                    .search(
+                        "body:rust".into(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        group_by(),
+                        None,
+                        None,
+                    )
+                    .await,
+                unknown_key("Index.search", "groupsize", "groupBy", GROUP_BY),
+            ),
+            (
+                "search fusion",
+                search(json!({ "rrf": { "k": 60 }, "linear": {} })).await,
+                unknown_key(
+                    "Index.search",
+                    "linear",
+                    "fusion",
+                    "expected `rrf` or `weightedSum`",
+                ),
+            ),
+            (
+                "search fusion.rrf",
+                search(json!({ "rrf": { "k": 60, "window": 10 } })).await,
+                unknown_key("Index.search", "window", "fusion.rrf", "expected `k`"),
+            ),
+            (
+                "search fusion.rrf without a prototype",
+                search_with_fusion(&index, bare_fusion.into()).await,
+                unknown_key("Index.search", "window", "fusion.rrf", "expected `k`"),
+            ),
+            (
+                "search fusion.weightedSum",
+                search(json!({ "weightedSum": { "lexicalWeight": 0.3, "vectorweight": 0.7 } }))
+                    .await,
+                unknown_key(
+                    "Index.search",
+                    "vectorweight",
+                    "fusion.weightedSum",
+                    "expected `lexicalWeight` or `vectorWeight`",
+                ),
+            ),
+            (
+                "searchTerm highlight",
+                index
+                    .search_term("body".into(), "rust".into(), None, None, highlight())
+                    .await,
+                unknown_key("Index.searchTerm", "tagg", "highlight", HIGHLIGHT),
+            ),
+            (
+                "searchDateTimeRange highlight",
+                index
+                    .search_date_time_range("body".into(), None, None, None, None, highlight())
+                    .await,
+                unknown_key("Index.searchDateTimeRange", "tagg", "highlight", HIGHLIGHT),
+            ),
+            (
+                "searchVector rescore",
+                index
+                    .search_vector("v".into(), vec![1.0], None, None, rescore(), None)
+                    .await,
+                unknown_key("Index.searchVector", "windowsize", "rescore", RESCORE),
+            ),
+            (
+                "searchVector groupBy",
+                index
+                    .search_vector("v".into(), vec![1.0], None, None, None, group_by())
+                    .await,
+                unknown_key("Index.searchVector", "groupsize", "groupBy", GROUP_BY),
+            ),
+            (
+                "searchVectorText rescore",
+                index
+                    .search_vector_text("v".into(), "t".into(), None, None, rescore(), None)
+                    .await,
+                unknown_key("Index.searchVectorText", "windowsize", "rescore", RESCORE),
+            ),
+            (
+                "searchVectorText groupBy",
+                index
+                    .search_vector_text("v".into(), "t".into(), None, None, None, group_by())
+                    .await,
+                unknown_key("Index.searchVectorText", "groupsize", "groupBy", GROUP_BY),
+            ),
+        ];
+        let mut mismatches = Vec::new();
+        for (name, result, expected) in cases {
+            match result {
+                Err(e) if e.as_string().as_deref() == Some(expected.as_str()) => {}
+                Err(e) => mismatches.push(format!("{name}: {e:?}, expected {expected}")),
+                Ok(_) => mismatches.push(format!("{name}: accepted, expected {expected}")),
+            }
+        }
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
+    }
+
+    #[wasm_bindgen_test]
+    async fn search_options_leave_out_a_key_set_to_undefined_or_null() {
+        let index = text_index().await;
+        let highlight = highlight_object(json!({ "fields": ["body"], "tagg": null, "tag": null }));
+        js_sys::Reflect::set(&highlight, &JsValue::from_str("other"), &JsValue::UNDEFINED).unwrap();
+        let fusion =
+            highlight_object(json!({ "rrf": { "k": 60, "window": null }, "linear": null }));
+        let group_by = highlight_object(json!({ "field": "_id", "size": null }));
+        let response = index
+            .search(
+                "body:rust".to_string(),
+                None,
+                None,
+                Some(highlight),
+                None,
+                Some(group_by),
+                Some(fusion),
+                None,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("refused: {e:?}"));
+        let results = results_json(response);
+        let fragment = results[0]["highlights"]["body"][0].as_str().unwrap();
+        assert!(fragment.contains("<mark>Rust</mark>"), "{results:?}");
+    }
+
+    /// wasm-bindgen does not check the type of an options argument, so a
+    /// value that is not an object reaches the checks; its keys are not
+    /// read, and serde-wasm-bindgen refuses it with its type, as before.
+    #[wasm_bindgen_test]
+    async fn search_options_leave_a_value_that_is_not_an_object_to_its_type() {
+        let index = text_index().await;
+        let string = JsValue::from_str("body").unchecked_into::<js_sys::Object>();
+        let highlight = index
+            .search(
+                "body:rust".to_string(),
+                None,
+                None,
+                Some(string),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err()
+            .as_string()
+            .unwrap_or_default();
+        assert!(
+            highlight.starts_with("Invalid highlight options: Error: invalid type: string"),
+            "{highlight}"
+        );
+        for (name, fusion) in [
+            ("a number", JsValue::from_f64(5.0)),
+            ("a string", JsValue::from_str("rrf")),
+        ] {
+            let error = search_with_fusion(&index, fusion)
+                .await
+                .unwrap_err()
+                .as_string()
+                .unwrap_or_default();
+            assert!(
+                error.starts_with("Invalid fusion options: Error: invalid type"),
+                "{name}: {error}"
             );
         }
     }

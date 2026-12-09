@@ -1,7 +1,7 @@
 //! Reading the options of the WASM search methods (highlight, rescore,
 //! grouping and fusion) and building their search requests.
 
-use crate::convert::optional_unsigned_param;
+use crate::convert::{optional_unsigned_param, reject_unknown_keys};
 use crate::query::{JsQuery, JsVectorQuery, extract_lexical_query, vector_query_to_search_query};
 use laurus::vector::Vector;
 use laurus::{
@@ -9,7 +9,7 @@ use laurus::{
     RescoreOptions, SearchRequestBuilder,
 };
 use serde::Deserialize;
-use wasm_bindgen::JsValue;
+use wasm_bindgen::{JsCast, JsValue};
 
 // ---------------------------------------------------------------------------
 // Highlighting (Issue #1134)
@@ -37,6 +37,17 @@ struct WasmHighlightOptions {
     require_field_match: Option<bool>,
 }
 
+/// The keys of [`WasmHighlightOptions`], the only ones a highlight object
+/// takes (Issue #1969).
+const HIGHLIGHT_KEYS: &[&str] = &[
+    "fields",
+    "fragmentSize",
+    "maxFragments",
+    "tag",
+    "cssClass",
+    "requireFieldMatch",
+];
+
 /// Parse an optional highlight-options JS object into [`HighlightOptions`].
 /// `None` (no object passed) means "don't highlight" and returns `Ok(None)`.
 ///
@@ -48,9 +59,9 @@ struct WasmHighlightOptions {
 ///
 /// # Errors
 ///
-/// Returns an error string if the object does not have the shape above, or
-/// if `fragmentSize` or `maxFragments` is not an integer from 0 to
-/// 4294967295.
+/// Returns an error string if the object has a key it does not take (Issue
+/// #1969) or does not have the shape above, or if `fragmentSize` or
+/// `maxFragments` is not an integer from 0 to 4294967295.
 pub fn parse_highlight_options(
     options: Option<js_sys::Object>,
     context: &str,
@@ -58,6 +69,7 @@ pub fn parse_highlight_options(
     let Some(options) = options else {
         return Ok(None);
     };
+    reject_unknown_keys(&options, HIGHLIGHT_KEYS, context, Some("highlight"))?;
     let parsed: WasmHighlightOptions = serde_wasm_bindgen::from_value(options.into())
         .map_err(|e| JsValue::from_str(&format!("Invalid highlight options: {e}")))?;
     let fragment_size =
@@ -104,6 +116,9 @@ struct WasmRescoreOptions {
     window_size: Option<f64>,
 }
 
+/// The keys of [`WasmRescoreOptions`] (Issue #1969).
+const RESCORE_KEYS: &[&str] = &["field", "vectors", "text", "windowSize"];
+
 /// Parse an optional rescore JS object into [`RescoreOptions`]. Only the
 /// shape and the integer are checked here; the engine checks the values
 /// when searching. `None` (no object passed) means "don't rescore" and
@@ -117,9 +132,10 @@ struct WasmRescoreOptions {
 ///
 /// # Errors
 ///
-/// Returns an error string if the object does not have the shape above,
-/// if `windowSize` is not an integer from 0 to 4294967295, or unless
-/// exactly one of `vectors` and `text` is set.
+/// Returns an error string if the object has a key it does not take (Issue
+/// #1969) or does not have the shape above, if `windowSize` is not an
+/// integer from 0 to 4294967295, or unless exactly one of `vectors` and
+/// `text` is set.
 pub fn parse_rescore_options(
     options: Option<js_sys::Object>,
     context: &str,
@@ -127,6 +143,7 @@ pub fn parse_rescore_options(
     let Some(options) = options else {
         return Ok(None);
     };
+    reject_unknown_keys(&options, RESCORE_KEYS, context, Some("rescore"))?;
     let parsed: WasmRescoreOptions = serde_wasm_bindgen::from_value(options.into())
         .map_err(|e| JsValue::from_str(&format!("Invalid rescore options: {e}")))?;
     let window_size = optional_unsigned_param(context, "rescore.windowSize", parsed.window_size)?;
@@ -166,6 +183,9 @@ struct WasmGroupByOptions {
     group_size: Option<f64>,
 }
 
+/// The keys of [`WasmGroupByOptions`] (Issue #1969).
+const GROUP_BY_KEYS: &[&str] = &["field", "groupSize"];
+
 /// Parse an optional grouping JS object into [`GroupBy`]. Only the shape and
 /// the integer are checked here; the engine checks the values when
 /// searching. `None` (no object passed) means "don't group" and returns
@@ -179,8 +199,9 @@ struct WasmGroupByOptions {
 ///
 /// # Errors
 ///
-/// Returns an error string if the object does not have the shape above, or
-/// if `groupSize` is not an integer from 0 to 4294967295.
+/// Returns an error string if the object has a key it does not take (Issue
+/// #1969) or does not have the shape above, or if `groupSize` is not an
+/// integer from 0 to 4294967295.
 pub fn parse_group_by_options(
     options: Option<js_sys::Object>,
     context: &str,
@@ -188,6 +209,7 @@ pub fn parse_group_by_options(
     let Some(options) = options else {
         return Ok(None);
     };
+    reject_unknown_keys(&options, GROUP_BY_KEYS, context, Some("groupBy"))?;
     let parsed: WasmGroupByOptions = serde_wasm_bindgen::from_value(options.into())
         .map_err(|e| JsValue::from_str(&format!("Invalid groupBy options: {e}")))?;
     let group_size = optional_unsigned_param(context, "groupBy.groupSize", parsed.group_size)?;
@@ -216,12 +238,18 @@ struct WasmFusionOptions {
     weighted_sum: Option<WasmWeightedSumOptions>,
 }
 
+/// The keys of [`WasmFusionOptions`] (Issue #1969).
+const FUSION_KEYS: &[&str] = &["rrf", "weightedSum"];
+
 /// The `rrf` of [`WasmFusionOptions`]. An omitted `k` is
 /// [`FusionAlgorithm::DEFAULT_RRF_K`].
 #[derive(Deserialize)]
 struct WasmRrfOptions {
     k: Option<f64>,
 }
+
+/// The keys of [`WasmRrfOptions`] (Issue #1969).
+const RRF_KEYS: &[&str] = &["k"];
 
 /// The `weightedSum` of [`WasmFusionOptions`]. An omitted weight is
 /// [`DEFAULT_WEIGHTED_SUM_WEIGHT`].
@@ -231,6 +259,9 @@ struct WasmWeightedSumOptions {
     lexical_weight: Option<f64>,
     vector_weight: Option<f64>,
 }
+
+/// The keys of [`WasmWeightedSumOptions`] (Issue #1969).
+const WEIGHTED_SUM_KEYS: &[&str] = &["lexicalWeight", "vectorWeight"];
 
 /// The weight of a `weightedSum` that leaves it out, as in Node.js and the
 /// server.
@@ -245,17 +276,37 @@ const DEFAULT_WEIGHTED_SUM_WEIGHT: f64 = 0.5;
 /// # Arguments
 ///
 /// * `options` - The fusion options object.
+/// * `context` - The method the options were passed to, such as
+///   `Index.search`, which starts an error message.
 ///
 /// # Errors
 ///
-/// Returns an error string if the object does not have the shape above, or
-/// unless exactly one of `rrf` and `weightedSum` is set.
+/// Returns an error string if the object, its `rrf` or its `weightedSum`
+/// has a key it does not take (Issue #1969), if the object does not have
+/// the shape above, or unless exactly one of `rrf` and `weightedSum` is
+/// set.
 pub fn parse_fusion_options(
     options: Option<js_sys::Object>,
+    context: &str,
 ) -> Result<Option<FusionAlgorithm>, JsValue> {
     let Some(options) = options else {
         return Ok(None);
     };
+    reject_unknown_keys(&options, FUSION_KEYS, context, Some("fusion"))?;
+    // `Reflect.get` throws on a value that is not an object, which is left
+    // to the struct below, as `reject_unknown_keys` leaves it, so that the
+    // error names its type.
+    if options.is_object() {
+        for (key, keys, what) in [
+            ("rrf", RRF_KEYS, "fusion.rrf"),
+            ("weightedSum", WEIGHTED_SUM_KEYS, "fusion.weightedSum"),
+        ] {
+            let inner = js_sys::Reflect::get(&options, &JsValue::from_str(key))?;
+            // Not `dyn_ref`, which tests `instanceof Object` and so would
+            // skip an object without a prototype or from another realm.
+            reject_unknown_keys(inner.unchecked_ref(), keys, context, Some(what))?;
+        }
+    }
     let parsed: WasmFusionOptions = serde_wasm_bindgen::from_value(options.into())
         .map_err(|e| JsValue::from_str(&format!("Invalid fusion options: {e}")))?;
 
@@ -331,4 +382,25 @@ pub fn build_vector_request(
         .offset(offset)
         .vector_query(vector_query_to_search_query(query))
         .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    use super::*;
+    use crate::convert::serde_keys_testing::keys_of;
+
+    /// Each list of keys an options object takes is its struct's keys, so
+    /// that a field added to a struct is not refused as unknown (Issue
+    /// #1969).
+    #[wasm_bindgen_test]
+    fn each_list_of_keys_is_its_struct_keys() {
+        assert_eq!(keys_of::<WasmHighlightOptions>(), HIGHLIGHT_KEYS);
+        assert_eq!(keys_of::<WasmRescoreOptions>(), RESCORE_KEYS);
+        assert_eq!(keys_of::<WasmGroupByOptions>(), GROUP_BY_KEYS);
+        assert_eq!(keys_of::<WasmFusionOptions>(), FUSION_KEYS);
+        assert_eq!(keys_of::<WasmRrfOptions>(), RRF_KEYS);
+        assert_eq!(keys_of::<WasmWeightedSumOptions>(), WEIGHTED_SUM_KEYS);
+    }
 }
