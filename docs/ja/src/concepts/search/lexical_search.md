@@ -94,7 +94,7 @@ AND（`Must` 句と `Filter` 句、および `minimum_should_match` の下の `S
 - Boolean クエリの中に入れ子にした OR・AND・除外は、句のどれかが二相なら、それ自身も二相です。
 - グラフのフレーズ（複数語の同義語を通る引用符の値）も二相です（Issue #1936）。近似は、グラフの隣り合う節の間の区切りごとに、その区切りをまたぐ辺（どのタームもインデックスにある道の上の辺）のタームのどれかを含むドキュメントです。そうしたドキュメントでは、どのタームを含むかだけを見て辺をたどり、どの道もタームがそろわないドキュメントを除きます。位置を読むのはその後で、タームごとに 1 回です。
 - span クエリも二相です（Issue #1936）。span は、near クエリでは句ごとに、containing・within クエリでは両側に span が要ります。そのため近似は、span クエリのタームを全部含むドキュメントです。位置を読むのはそうしたドキュメントでだけで、タームごとに 1 回読んで span を作ります。laurus の外で実装した span クエリ（`span_plan` を返さない `SpanQuery`）と、それを含む span クエリは、今までどおり matcher を作るときに一致を全部求めます。
-- geo クエリは、matcher を作るときに一致を全部求めるので、二相ではありません。ただし、`Must` 句か `Filter` 句のある Boolean クエリの、`Must` 句・`Should` 句・キャッシュから読まない `Filter` 句の `GeoDistanceQuery`・`GeoBoundingBoxQuery`・`GeoPolygonQuery`・`GeoPolylineQuery` と、その `Geo3d` 版（`Geo3dDistanceQuery`・`Geo3dBoundingBoxQuery`・`Geo3dPolygonQuery`・`Geo3dPolylineQuery`）は別です（Issue #1951）。BKD tree をたどってマッチする点の数に比べて十分に少ないドキュメントのほかの句が先頭に立つと、その句のドキュメントを 1 件ずつ DocValues で確かめ、そのときは二相です。[GeoDistanceQuery / GeoBoundingBoxQuery](#geodistancequery--geoboundingboxquery) を参照してください。
+- geo クエリは、matcher を作るときに一致を全部求めるので、二相ではありません。ただし、`Must` 句か `Filter` 句のある Boolean クエリの、`Must` 句・`Should` 句・キャッシュから読まない `Filter` 句と、`MustNot` 句の `GeoDistanceQuery`・`GeoBoundingBoxQuery`・`GeoPolygonQuery`・`GeoPolylineQuery` と、その `Geo3d` 版（`Geo3dDistanceQuery`・`Geo3dBoundingBoxQuery`・`Geo3dPolygonQuery`・`Geo3dPolylineQuery`）と、それを `ConstantScoreQuery` で包んだものは別です（Issue #1951）。BKD tree をたどってマッチする点の数に比べて十分に少ないドキュメントのほかの句（`MustNot` 句では、除外される側の句）が先頭に立つと、その句のドキュメントを 1 件ずつ DocValues で確かめ、そのときは二相です。[GeoDistanceQuery / GeoBoundingBoxQuery](#geodistancequery--geoboundingboxquery) を参照してください。
 
 `Should` 句だけを 2 つ以上持ち、`minimum_should_match` の無い Boolean クエリで、句がどれもターム・同義語・フレーズ・グラフのフレーズなら、`parallel` でない上位 k 件の検索は Boolean の scorer の代わりに Block-Max WAND で走ります（Issue #1936）。フレーズの句は、Lucene の WAND と同じく、位置を確かめながら一致から一致へ動かします。そして、句の点数の上限を足しても上位 k に届かないドキュメントを飛ばします。フレーズの上限は BM25 の上限 `boost × (位置ごとの IDF の和) × (k1 + 1)` で、どの block でも同じです。グラフのフレーズの上限も同じ式で、IDF は道に沿った和の最大です。boost には、道に沿ったブーストの積の最大が掛かります。
 
@@ -349,9 +349,15 @@ tree をたどるときにまとめて取るセルの点をすべてと、通る
 たどります。確かめを使う最初のクエリは、matcher を作るときに、そのフィールドの
 tree を持つすべてのセグメントの列を丸ごと読み、セグメントはそれを持ち続けます
 （1 点あたり 65〜130 バイトの hash 表で、100 万点の 1 セグメントでは
-114 MiB）。`MustNot` 句、キャッシュできる `Filter` 句
+114 MiB）。`MustNot` の geo の句は、除外される側のドキュメントについてだけ
+問われるので、その側が先頭になります。必須の句があれば、そのうち最も
+ドキュメントの少ない句（`minimum_should_match` の下の `Should` 句の OR の方が
+少なければ、その OR）、必須の句が無ければ `Should` 句の OR、どちらも無ければ
+生きているすべてのドキュメントです。`ConstantScoreQuery` で
+包んだ geo のクエリは、包まれたクエリと同じく確かめ、どちらの道でもマッチは
+`ConstantScoreQuery` の boost で採点されます。キャッシュできる `Filter` 句
 （[フィルタ結果キャッシュ](#フィルタ結果キャッシュfilter-result-cache)から読み、
-初めて使うときは tree をたどって埋めます）、`parallel` の検索の句は、tree を
+初めて使うときは tree をたどって埋めます）と、`parallel` の検索の句は、tree を
 たどります。
 
 `GeoDistanceQuery` は球面上で正確に動作します。haversine による判定の前に、

@@ -353,6 +353,27 @@ fn two_phase_or_matcher(
     }
 }
 
+/// The matcher of a `MustNot` clause excluded from the documents of a
+/// positive matcher of `lead_cost`: the exclusion asks it only about those
+/// documents, so a clause with an
+/// [`index_cost_estimate`](Query::index_cost_estimate), such as a geo query,
+/// checks them from DocValues when that costs less than its index, as
+/// [`doc_values_matcher_scorer`](Query::doc_values_matcher_scorer) decides
+/// (Issue #1951); otherwise its two-phase matcher. An excluded clause leads
+/// no other, so the excluded clauses do not decide in any order.
+fn excluded_matcher(
+    query: &dyn Query,
+    reader: &dyn LexicalIndexReader,
+    lead_cost: u64,
+) -> Result<Box<dyn Matcher>> {
+    if let Some(estimate) = query.index_cost_estimate(reader)?
+        && let Some((matcher, _)) = query.doc_values_matcher_scorer(reader, lead_cost, estimate)?
+    {
+        return Ok(matcher);
+    }
+    two_phase_or_matcher(query, reader)
+}
+
 impl BooleanQuery {
     /// The query's matcher: with `two_phase`, for a consumer that moves it
     /// in two phases (Issue #579), not moved to a match (see
@@ -385,17 +406,27 @@ impl BooleanQuery {
         if !required_clauses.is_empty()
             || (!must_not_clauses.is_empty() && should_clauses.is_empty())
         {
-            // Create positive matcher from MUST and FILTER clauses
-            let mut positive_matcher = if !required_clauses.is_empty() {
+            // Create positive matcher from MUST and FILTER clauses, with the
+            // documents its lead gives at most, the lead of an excluded
+            // clause (Issue #1951): a conjunction's cost is its clauses' sum,
+            // but it gives no more than its cheapest clause does.
+            let (mut positive_matcher, mut positive_lead) = if !required_clauses.is_empty() {
                 if required_clauses.len() == 1 {
                     // Single required clause
-                    clause_matcher(required_clauses[0], reader, two_phase)?
+                    let matcher = clause_matcher(required_clauses[0], reader, two_phase)?;
+                    let lead = matcher.cost();
+                    (matcher, lead)
                 } else {
                     // Multiple required clauses - use ConjunctionMatcher
                     let Some(matchers) = conjunction_matchers(&required_clauses, reader)? else {
                         return Ok(Box::new(EmptyMatcher::new()));
                     };
-                    conjunction(matchers, two_phase)?
+                    let lead = matchers
+                        .iter()
+                        .map(|matcher| matcher.cost())
+                        .min()
+                        .unwrap_or(0);
+                    (conjunction(matchers, two_phase)?, lead)
                 }
             } else {
                 // No required clauses, but we have MUST_NOT clauses and no
@@ -408,7 +439,10 @@ impl BooleanQuery {
                 // checked against the deletions of the segment that holds
                 // it, so another segment's bit for the same id cannot hide it
                 // (Issue #1211).
-                Box::new(PreComputedMatcher::new(reader.live_doc_ids()?))
+                let matcher: Box<dyn Matcher> =
+                    Box::new(PreComputedMatcher::new(reader.live_doc_ids()?));
+                let lead = matcher.cost();
+                (matcher, lead)
             };
 
             // If minimum_should_match is set and we have SHOULD clauses, combine them with MUST
@@ -429,6 +463,7 @@ impl BooleanQuery {
                     };
 
                     // Combine MUST and SHOULD with ConjunctionMatcher
+                    positive_lead = positive_lead.min(should_matcher.cost());
                     positive_matcher =
                         conjunction(vec![positive_matcher, should_matcher], two_phase)?;
                 } else if !required_clauses.is_empty() {
@@ -438,11 +473,13 @@ impl BooleanQuery {
                 }
             }
 
-            // Handle MUST_NOT clauses
-            if !must_not_clauses.is_empty() {
+            // Handle MUST_NOT clauses, but for a positive matcher that
+            // matches nothing: an excluded geo clause would read its column
+            // or walk its tree for nothing (Issue #1951).
+            if !must_not_clauses.is_empty() && !positive_matcher.is_exhausted() {
                 let mut negative_matchers = Vec::new();
                 for clause in &must_not_clauses {
-                    let matcher = two_phase_or_matcher(clause.query.as_ref(), reader)?;
+                    let matcher = excluded_matcher(clause.query.as_ref(), reader, positive_lead)?;
                     if !matcher.is_exhausted() {
                         negative_matchers.push(matcher);
                     }
@@ -490,11 +527,15 @@ impl BooleanQuery {
                 Box::new(DisjunctionMatcher::new(should_matchers))
             };
 
-            // Handle MUST_NOT clauses with SHOULD
+            // Handle MUST_NOT clauses with SHOULD. The positive matcher
+            // holds a clause that is not exhausted (none returned an empty
+            // matcher above), so it is never exhausted itself; its cost, the
+            // clauses' sum, bounds the documents of their disjunction.
             if !must_not_clauses.is_empty() {
+                let lead_cost = positive_matcher.cost();
                 let mut negative_matchers = Vec::new();
                 for clause in &must_not_clauses {
-                    let matcher = two_phase_or_matcher(clause.query.as_ref(), reader)?;
+                    let matcher = excluded_matcher(clause.query.as_ref(), reader, lead_cost)?;
                     if !matcher.is_exhausted() {
                         negative_matchers.push(matcher);
                     }
