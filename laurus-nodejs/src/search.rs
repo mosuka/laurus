@@ -38,15 +38,20 @@ pub struct JsHighlightOptions {
     pub fields: Vec<String>,
     /// Target fragment length in characters (default 150), an integer
     /// from 0 to 4294967295.
+    #[napi(ts_type = "number | null")]
     pub fragment_size: Option<f64>,
     /// Maximum number of fragments per field (default 5), an integer from
     /// 0 to 4294967295.
+    #[napi(ts_type = "number | null")]
     pub max_fragments: Option<f64>,
     /// HTML tag to wrap matches (default `"mark"`).
+    #[napi(ts_type = "string | null")]
     pub tag: Option<String>,
     /// CSS class added to the tag.
+    #[napi(ts_type = "string | null")]
     pub css_class: Option<String>,
     /// Only use query terms that target the highlighted field (default `true`).
+    #[napi(ts_type = "boolean | null")]
     pub require_field_match: Option<bool>,
 }
 
@@ -119,11 +124,14 @@ pub struct JsRescoreOptions {
     /// A multi-vector field.
     pub field: String,
     /// The query's token vectors.
+    #[napi(ts_type = "Array<Array<number>> | null")]
     pub vectors: Option<Vec<Vec<f64>>>,
     /// Query text, embedded by the field's token-level embedder (a
     /// "candle_colbert" one).
+    #[napi(ts_type = "string | null")]
     pub text: Option<String>,
     /// How many top results to rescore (default 100, at most 10,000).
+    #[napi(ts_type = "number | null")]
     pub window_size: Option<f64>,
 }
 
@@ -189,6 +197,7 @@ pub struct JsGroupByOptions {
     pub field: String,
     /// How many hits each group keeps, the returned result included
     /// (default 1, at most 100).
+    #[napi(ts_type = "number | null")]
     pub group_size: Option<f64>,
 }
 
@@ -482,29 +491,35 @@ pub enum FusionChoice {
 /// up the JS class constructor by the *Rust* struct name instead of the
 /// JS name set via `js_name = "..."`, so any polymorphic field on a
 /// napi options struct rejects every instance at runtime.
-#[napi(object)]
+///
+/// It is only read from JS (`object_to_js = false`), so that its fields
+/// need no conversion back to JS.
+#[napi(object, object_to_js = false)]
 pub struct JsSearchRequestOptions {
     /// Optional query DSL string (e.g. `"title:hello"`). See
     /// [`JsSearchRequest::set_query_dsl`] for combining it with other queries.
+    #[napi(ts_type = "string | null")]
     pub query_dsl: Option<String>,
     /// Maximum number of results (default 10), an integer from 0 to
     /// 4294967295.
+    #[napi(ts_type = "number | null")]
     pub limit: Option<f64>,
     /// Pagination offset (default 0), an integer from 0 to 4294967295.
+    #[napi(ts_type = "number | null")]
     pub offset: Option<f64>,
     /// Request highlighted fragments per field (Issue #1134). Plain data,
     /// so — unlike the polymorphic fields below — it lives here directly
     /// rather than behind a setter. A key it does not take is refused
     /// (Issue #1969).
-    #[napi(ts_type = "JsHighlightOptions")]
+    #[napi(ts_type = "JsHighlightOptions | null")]
     pub highlight: Option<Checked<JsHighlightOptions>>,
     /// Late-interaction rescore of the top results (Issue #1351). Plain
     /// data, like `highlight`.
-    #[napi(ts_type = "JsRescoreOptions")]
+    #[napi(ts_type = "JsRescoreOptions | null")]
     pub rescore: Option<Checked<JsRescoreOptions>>,
     /// Grouping of the results by a field's value (Issue #1297). Plain
     /// data, like `highlight`.
-    #[napi(ts_type = "JsGroupByOptions")]
+    #[napi(ts_type = "JsGroupByOptions | null")]
     pub group_by: Option<Checked<JsGroupByOptions>>,
     /// How many matches to count for the response's `totalHits` (Issue
     /// #1472): an integer from 0 to 4294967295 counts exactly up to it,
@@ -550,12 +565,14 @@ impl JsSearchRequest {
     ///
     /// # Errors
     ///
-    /// Throws an `InvalidArg` error if the options, `highlight`, `rescore`
-    /// or `groupBy` has a key it does not take (Issue #1969), if `limit` or
-    /// `offset` is not an integer from 0 to 4294967295 (Issue #1612), or if
-    /// `trackTotalHits` is not `true`, `false`, `null` or such an integer
-    /// (Issue #1472). The values of `highlight`, `rescore` and `groupBy` are
-    /// checked when the request is searched.
+    /// Throws an `ObjectExpected` error if the options, `highlight`,
+    /// `rescore` or `groupBy` is not an object (Issue #1971). Throws an
+    /// `InvalidArg` error if one of them has a key it does not take (Issue
+    /// #1969), if `limit` or `offset` is not an integer from 0 to 4294967295
+    /// (Issue #1612), or if `trackTotalHits` is not `true`, `false`, `null`
+    /// or such an integer (Issue #1472). The values of `highlight`,
+    /// `rescore` and `groupBy` are checked when the request is searched. A
+    /// key set to `null` is the same as one left out.
     #[napi(constructor)]
     pub fn new(
         #[napi(ts_arg_type = "JsSearchRequestOptions | undefined | null")] options: Option<

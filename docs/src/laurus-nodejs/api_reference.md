@@ -742,12 +742,12 @@ Full-featured search request for advanced control.
 
 ```typescript
 interface SearchRequestOptions {
-  queryDsl?: string;
-  limit?: number;   // default 10
-  offset?: number;  // default 0
-  highlight?: HighlightOptions;
-  rescore?: RescoreOptions;
-  groupBy?: GroupByOptions;
+  queryDsl?: string | null;
+  limit?: number | null;   // default 10
+  offset?: number | null;  // default 0
+  highlight?: HighlightOptions | null;
+  rescore?: RescoreOptions | null;
+  groupBy?: GroupByOptions | null;
   trackTotalHits?: number | boolean | null; // see Total hits
 }
 
@@ -768,8 +768,17 @@ The constructor throws with code `InvalidArg` for a key that the options,
 `highlight`, `rescore` or `groupBy` does not take, naming the key
 (Issue #1969), for example
 ``SearchRequest: unknown field `limt`, expected one of `queryDsl`, `limit`, `offset`, `highlight`, `rescore`, `groupBy`, `trackTotalHits` ``.
-Before, such a key was dropped without an error. An unknown key set to
-`undefined` or `null` is left out.
+Before, such a key was dropped without an error.
+
+A key set to `undefined` or `null`, taken or not, is the same as one left
+out, as for the HTTP gateway (Issue #1971): `new SearchRequest({ limit: null,
+highlight: null })` is `new SearchRequest({})`. Options, a `highlight`, a
+`rescore` or a `groupBy` that is not an object, such as a number or an array,
+throws with code `ObjectExpected`, for example
+`SearchRequest: options must be an object, got a number`. Before, a declared
+key set to `null` was refused as a value of the wrong type (all but
+`trackTotalHits`), and a number, a boolean or a function passed as the
+options was taken as empty options.
 
 ### DSL and fusion setters
 
@@ -819,17 +828,17 @@ const { results } = await index.searchWithRequest(req);
 ```typescript
 interface HighlightOptions {
   fields: string[];
-  fragmentSize?: number;    // default 150
-  maxFragments?: number;    // default 5
-  tag?: string;             // default "mark"
-  cssClass?: string;
-  requireFieldMatch?: boolean; // default true
+  fragmentSize?: number | null;    // default 150
+  maxFragments?: number | null;    // default 5
+  tag?: string | null;             // default "mark"
+  cssClass?: string | null;
+  requireFieldMatch?: boolean | null; // default true
 }
 ```
 
 Only `fields` is required. Highlighting follows the query passed to the same call, and only `stored: true` text fields can be highlighted — a field that isn't stored, isn't a text field, or had no match is simply absent from the result's `highlights` object.
 
-A key the object does not take rejects with code `InvalidArg` and a message naming it (Issue #1969), for example ``Index.search: unknown field `tagg` in highlight, expected one of `fields`, `fragmentSize`, `maxFragments`, `tag`, `cssClass`, `requireFieldMatch` ``. An unknown key set to `undefined` or `null` is left out. `rescore` and `groupBy` refuse an unknown key the same way.
+A key the object does not take rejects with code `InvalidArg` and a message naming it (Issue #1969), for example ``Index.search: unknown field `tagg` in highlight, expected one of `fields`, `fragmentSize`, `maxFragments`, `tag`, `cssClass`, `requireFieldMatch` ``. A key set to `undefined` or `null`, taken or not, is the same as one left out (Issue #1971), and a value that is not an object rejects with code `ObjectExpected`, for example `Index.search: highlight must be an object, got a string`. `rescore` and `groupBy` read their keys the same way.
 
 ```javascript
 const { results } = await index.search("body:rust", 10, 0, { fields: ["body"], tag: "em" });
@@ -850,9 +859,9 @@ for how it works.
 // Exported from index.d.ts as JsRescoreOptions.
 interface RescoreOptions {
   field: string;          // a multi-vector field
-  vectors?: number[][];   // the query's token vectors
-  text?: string;          // query text, embedded by the field's embedder
-  windowSize?: number;    // default 100, at most 10,000
+  vectors?: number[][] | null;   // the query's token vectors
+  text?: string | null;          // query text, embedded by the field's embedder
+  windowSize?: number | null;    // default 100, at most 10,000
 }
 ```
 
@@ -919,7 +928,7 @@ candidate pool and why a group can hold fewer than `groupSize` hits.
 // Exported from index.d.ts as JsGroupByOptions.
 interface GroupByOptions {
   field: string;       // "_id", or a single-valued stored field
-  groupSize?: number;  // default 1, at most 100
+  groupSize?: number | null;  // default 1, at most 100
 }
 ```
 

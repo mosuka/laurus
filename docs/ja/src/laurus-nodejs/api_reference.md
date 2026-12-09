@@ -728,12 +728,12 @@ new VectorTextQuery(field: string, text: string)
 
 ```typescript
 interface SearchRequestOptions {
-  queryDsl?: string;
-  limit?: number;   // デフォルト 10
-  offset?: number;  // デフォルト 0
-  highlight?: HighlightOptions;
-  rescore?: RescoreOptions;
-  groupBy?: GroupByOptions;
+  queryDsl?: string | null;
+  limit?: number | null;   // デフォルト 10
+  offset?: number | null;  // デフォルト 0
+  highlight?: HighlightOptions | null;
+  rescore?: RescoreOptions | null;
+  groupBy?: GroupByOptions | null;
   trackTotalHits?: number | boolean | null; // 総ヒット数を参照
 }
 
@@ -752,8 +752,16 @@ per-type セッターで設定します。`BooleanQuery` 同様、`napi-derive` 
 options、`highlight`、`rescore`、`groupBy` が受けないキーを渡すと、コンストラクタは
 そのキーを名指しして code `InvalidArg` の例外を投げます（Issue #1969）。たとえば
 ``SearchRequest: unknown field `limt`, expected one of `queryDsl`, `limit`, `offset`, `highlight`, `rescore`, `groupBy`, `trackTotalHits` ``
-です。以前は、このようなキーは誤りにならずに捨てられていました。値が `undefined` か
-`null` の未知のキーは、省いたものとして扱います。
+です。以前は、このようなキーは誤りにならずに捨てられていました。
+
+値が `undefined` か `null` のキーは、受けるキーでも受けないキーでも、HTTP ゲートウェイと
+同じく省いたものとして扱います（Issue #1971）。`new SearchRequest({ limit: null,
+highlight: null })` は `new SearchRequest({})` と同じです。options、`highlight`、
+`rescore`、`groupBy` に数や配列のようなオブジェクトでない値を渡すと、code
+`ObjectExpected` の例外になります。たとえば
+`SearchRequest: options must be an object, got a number` です。以前は、受けるキーの
+`null` は（`trackTotalHits` を除いて）型の合わない値として断られ、options に渡した数、
+真偽値、関数は、空の options として受け付けられていました。
 
 ### DSL とフュージョンセッター
 
@@ -803,17 +811,17 @@ const { results } = await index.searchWithRequest(req);
 ```typescript
 interface HighlightOptions {
   fields: string[];
-  fragmentSize?: number;    // デフォルト 150
-  maxFragments?: number;    // デフォルト 5
-  tag?: string;             // デフォルト "mark"
-  cssClass?: string;
-  requireFieldMatch?: boolean; // デフォルト true
+  fragmentSize?: number | null;    // デフォルト 150
+  maxFragments?: number | null;    // デフォルト 5
+  tag?: string | null;             // デフォルト "mark"
+  cssClass?: string | null;
+  requireFieldMatch?: boolean | null; // デフォルト true
 }
 ```
 
 必須なのは `fields` のみです。ハイライトは同じ呼び出しに渡したクエリに従い、`stored: true` のテキストフィールドのみハイライト可能です — 保存されていない、テキスト型でない、またはマッチしなかったフィールドは結果の `highlights` オブジェクトに現れません。
 
-オブジェクトが受けないキーを渡すと、そのキーを名指しするメッセージと code `InvalidArg` で reject されます（Issue #1969）。たとえば ``Index.search: unknown field `tagg` in highlight, expected one of `fields`, `fragmentSize`, `maxFragments`, `tag`, `cssClass`, `requireFieldMatch` `` です。値が `undefined` か `null` の未知のキーは、省いたものとして扱います。`rescore` と `groupBy` も、同じように未知のキーを断ります。
+オブジェクトが受けないキーを渡すと、そのキーを名指しするメッセージと code `InvalidArg` で reject されます（Issue #1969）。たとえば ``Index.search: unknown field `tagg` in highlight, expected one of `fields`, `fragmentSize`, `maxFragments`, `tag`, `cssClass`, `requireFieldMatch` `` です。値が `undefined` か `null` のキーは、受けるキーでも受けないキーでも、省いたものとして扱います（Issue #1971）。オブジェクトでない値は、code `ObjectExpected` で reject されます。たとえば `Index.search: highlight must be an object, got a string` です。`rescore` と `groupBy` も、同じようにキーを読みます。
 
 ```javascript
 const { results } = await index.search("body:rust", 10, 0, { fields: ["body"], tag: "em" });
@@ -834,9 +842,9 @@ const { results } = await index.search("body:rust", 10, 0, { fields: ["body"], t
 // index.d.ts では JsRescoreOptions としてエクスポートされます。
 interface RescoreOptions {
   field: string;          // MultiVector フィールド
-  vectors?: number[][];   // クエリのトークンベクトル
-  text?: string;          // フィールドの Embedder で埋め込むクエリテキスト
-  windowSize?: number;    // デフォルト 100、最大 10,000
+  vectors?: number[][] | null;   // クエリのトークンベクトル
+  text?: string | null;          // フィールドの Embedder で埋め込むクエリテキスト
+  windowSize?: number | null;    // デフォルト 100、最大 10,000
 }
 ```
 
@@ -903,7 +911,7 @@ const reranked = (await index.searchWithRequest(req)).results;
 // index.d.ts では JsGroupByOptions としてエクスポートされます。
 interface GroupByOptions {
   field: string;       // "_id"、または単一値の stored なフィールド
-  groupSize?: number;  // デフォルト 1、最大 100
+  groupSize?: number | null;  // デフォルト 1、最大 100
 }
 ```
 

@@ -1,6 +1,10 @@
 /**
  * The search options refuse a key they do not take (Issue #1969): before,
  * a misspelled key such as `tagg` for `tag` was dropped without an error.
+ * They take a declared key set to `null` as omitted, and refuse a value
+ * that is not an object (Issue #1971): before, `tag: null` was refused as
+ * a value of the wrong type, and a number passed as `SearchRequest`'s
+ * options was taken as empty options.
  */
 
 import { describe, it, expect, beforeAll } from "vitest";
@@ -32,10 +36,30 @@ const OPTIONS = {
 
 // The fields of the TypeScript interface `name`, which napi-rs writes from
 // the Rust struct, so that the objects above cannot fall behind it.
-function declaredKeys(name) {
+function declaredKeys(name, pattern = /^ {2}(\w+)\??:/gm) {
   const dts = readFileSync(new URL("../index.d.ts", import.meta.url), "utf8");
   const body = dts.match(new RegExp(`export interface ${name} \\{([\\s\\S]*?)\\n\\}`))[1];
-  return [...body.matchAll(/^ {2}(\w+)\??:/gm)].map((m) => m[1]).sort();
+  return [...body.matchAll(pattern)].map((m) => m[1]).sort();
+}
+
+// The fields the interface `name` marks optional (`key?:`).
+function optionalKeys(name) {
+  return declaredKeys(name, /^ {2}(\w+)\?:/gm);
+}
+
+// The TypeScript type of each optional field of the interface `name`.
+function optionalTypes(name) {
+  const dts = readFileSync(new URL("../index.d.ts", import.meta.url), "utf8");
+  const body = dts.match(new RegExp(`export interface ${name} \\{([\\s\\S]*?)\\n\\}`))[1];
+  return Object.fromEntries([...body.matchAll(/^ {2}(\w+)\?: (.+)$/gm)].map((m) => [m[1], m[2]]));
+}
+
+// What a call gave: its value, or the message it was refused with.
+async function outcome(call) {
+  return (async () => call())().then(
+    (value) => ({ value }),
+    (e) => ({ error: e.message }),
+  );
 }
 
 const HIGHLIGHT_KEYS =
@@ -175,5 +199,161 @@ describe("search options", () => {
     await expect(
       index.search("body:hello", 10, 0, { fields: ["body"], maxFragments: NaN }),
     ).rejects.toThrow("Index.search: highlight.maxFragments must be an integer from 0 to 4294967295, got NaN");
+  });
+
+  // ── A declared key set to null, and values that are not objects (#1971) ──
+
+  it("reads the optional keys from the interfaces", () => {
+    expect(optionalKeys("JsHighlightOptions")).toEqual([
+      "cssClass",
+      "fragmentSize",
+      "maxFragments",
+      "requireFieldMatch",
+      "tag",
+    ]);
+    expect(optionalKeys("JsRescoreOptions")).toEqual(["text", "vectors", "windowSize"]);
+    expect(optionalKeys("JsGroupByOptions")).toEqual(["groupSize"]);
+    expect(optionalKeys("JsSearchRequestOptions")).toEqual(declaredKeys("JsSearchRequestOptions"));
+  });
+
+  // So that TypeScript lets a caller pass the `null` the binding takes.
+  it.each(["JsHighlightOptions", "JsRescoreOptions", "JsGroupByOptions", "JsSearchRequestOptions"])(
+    "types each optional key of %s as nullable",
+    (name) => {
+      const types = optionalTypes(name);
+      expect(Object.keys(types).sort()).toEqual(optionalKeys(name));
+      for (const [key, type] of Object.entries(types)) {
+        expect(`${key}: ${type}`).toMatch(/ \| null$/);
+      }
+    },
+  );
+
+  // Each optional key set to `null` gives what leaving it out gives. A
+  // `null` passed on to the field's type would be refused as a value of the
+  // wrong type instead.
+  it.each(optionalKeys("JsHighlightOptions").map((key) => [key]))(
+    "takes highlight.%s set to null as omitted",
+    async (key) => {
+      const search = (highlight) => outcome(() => index.search("body:hello", 10, 0, highlight));
+      const omitted = await search({ fields: ["body"] });
+      expect(omitted.value.results).toHaveLength(1);
+      expect(await search({ fields: ["body"], [key]: null })).toEqual(omitted);
+    },
+  );
+
+  it.each(optionalKeys("JsRescoreOptions").map((key) => [key]))(
+    "takes rescore.%s set to null as omitted",
+    async (key) => {
+      // The field is not a multi-vector field, so the engine refuses both;
+      // without `vectors` or `text`, the binding refuses both first.
+      const search = (rescore) => outcome(() => index.search("body:hello", 10, 0, null, rescore));
+      for (const rescore of [{ field: "x" }, { field: "x", text: "hello" }]) {
+        if (key in rescore) continue;
+        const omitted = await search(rescore);
+        expect(omitted.error).toBeDefined();
+        expect(await search({ ...rescore, [key]: null })).toEqual(omitted);
+      }
+    },
+  );
+
+  it.each(optionalKeys("JsGroupByOptions").map((key) => [key]))(
+    "takes groupBy.%s set to null as omitted",
+    async (key) => {
+      const search = (groupBy) => outcome(() => index.search("body:hello", 10, 0, null, null, groupBy));
+      const omitted = await search({ field: "_id" });
+      expect(omitted.value.results).toHaveLength(1);
+      expect(await search({ field: "_id", [key]: null })).toEqual(omitted);
+    },
+  );
+
+  it.each(optionalKeys("JsSearchRequestOptions").map((key) => [key]))(
+    "takes SearchRequest's %s set to null as omitted",
+    async (key) => {
+      const search = (options) =>
+        outcome(() => {
+          const request = new SearchRequest(options);
+          request.setQueryDsl("body:hello");
+          return index.searchWithRequest(request);
+        });
+      const omitted = await search({});
+      expect(omitted.value.results).toHaveLength(1);
+      expect(await search({ [key]: null })).toEqual(omitted);
+    },
+  );
+
+  const NOT_OBJECTS = [
+    [5, "a number"],
+    [true, "a boolean"],
+    ["body", "a string"],
+    [["body"], "an array"],
+    [() => ({ fields: ["body"] }), "a function"],
+  ];
+  const TAKERS = [
+    ["Index.search: highlight", (v) => index.search("body:hello", 10, 0, v)],
+    ["Index.search: rescore", (v) => index.search("body:hello", 10, 0, null, v)],
+    ["Index.search: groupBy", (v) => index.search("body:hello", 10, 0, null, null, v)],
+    ["Index.searchTerm: highlight", (v) => index.searchTerm("body", "hello", 10, 0, v)],
+    ["Index.searchBatch: highlight", (v) => index.searchBatch(["body:hello"], 10, 0, v)],
+    ["Index.searchBatch: groupBy", (v) => index.searchBatch(["body:hello"], 10, 0, null, v)],
+    ["SearchRequest: options", (v) => new SearchRequest(v)],
+    ["SearchRequest: highlight", (v) => new SearchRequest({ highlight: v })],
+    ["SearchRequest: rescore", (v) => new SearchRequest({ rescore: v })],
+    ["SearchRequest: groupBy", (v) => new SearchRequest({ groupBy: v })],
+  ];
+
+  it.each(
+    TAKERS.flatMap(([taker, call]) =>
+      NOT_OBJECTS.map(([value, kind]) => [`${taker}, ${kind}`, () => call(value), `${taker} must be an object, got ${kind}`]),
+    ),
+  )("refuses a value that is not an object: %s", async (_label, call, message) => {
+    const error = await (async () => call())().then(
+      () => null,
+      (e) => e,
+    );
+    expect(error?.message).toBe(message);
+    expect(error?.code).toBe("ObjectExpected");
+  });
+
+  it("reads a declared key from the prototype, each getter once", async () => {
+    let reads = 0;
+    class Highlight {
+      get fields() {
+        return ["body"];
+      }
+      get tag() {
+        reads += 1;
+        return "em";
+      }
+    }
+    const { results } = await index.search("body:hello", 10, 0, new Highlight());
+    expect(results[0].highlights.body[0]).toContain("<em>hello</em>");
+    expect(reads).toBe(1);
+  });
+
+  it("is not swayed by a key added to Object.prototype", async () => {
+    // The copy the declared keys are read from inherits from
+    // Object.prototype, so its keys are defined on it, not assigned, and
+    // a key the caller leaves out is an own `undefined` on it.
+    const search = (highlight) => index.search("body:hello", 10, 0, highlight);
+    let bare;
+    let shadowed;
+    Object.prototype.tag = "b";
+    try {
+      bare = await search(Object.assign(Object.create(null), { fields: ["body"] }));
+    } finally {
+      delete Object.prototype.tag;
+    }
+    Object.defineProperty(Object.prototype, "tag", {
+      configurable: true,
+      get: () => "b",
+      set: () => {},
+    });
+    try {
+      shadowed = await search({ fields: ["body"], tag: "em" });
+    } finally {
+      delete Object.prototype.tag;
+    }
+    expect(bare.results[0].highlights.body[0]).toContain("<mark>hello</mark>");
+    expect(shadowed.results[0].highlights.body[0]).toContain("<em>hello</em>");
   });
 });
