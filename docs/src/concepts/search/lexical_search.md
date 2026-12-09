@@ -350,8 +350,13 @@ a `Geo` or `Geo3d` field writes when it is stored and has `doc_values`
 whose column lacks some, as after the field's `stored` was changed and
 segments were merged, keeps the walk. The first query that takes the check
 reads, as its matcher is made, the whole column of every segment with a
-tree of the field, which the segment then keeps: a hash map of 65 to 130
-bytes per point (114 MiB for a segment of 1,000,000 points). A `MustNot`
+tree of the field, which the segment then keeps as a compact column of the
+points' coordinates and a doc-id index, without the `doc_id -> value` map
+that sorting reads (Issue #1954): 16 bytes per 2-D point and 24 per 3-D
+point, plus 4 bytes per id from the first to the last document holding the
+field, or a hash index of 20 to 40 bytes per such document when they hold
+fewer than an eighth of those ids (19 MiB for a segment of 1,000,000 2-D
+points with consecutive ids, against 114 MiB for the map). A `MustNot`
 geo clause is led by the clauses it excludes from, as it is asked only about
 their documents: the rarest of the required clauses (or the `Should`
 clauses' disjunction under `minimum_should_match`, if rarer), the `Should`

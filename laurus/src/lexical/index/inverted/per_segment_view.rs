@@ -300,12 +300,13 @@ impl LexicalIndexReader for PerSegmentReaderView {
     fn point_doc_values(
         &self,
         field: &str,
+        dimensions: usize,
     ) -> Result<Option<crate::lexical::reader::PointDocValues>> {
         // This segment's share only (Issue #1951), as `get_bkd_tree` below
         // gives this segment's tree.
         let mut values = crate::lexical::reader::PointDocValues::new();
         let seg = self.segment.read().unwrap();
-        if !seg.add_point_doc_values(field, &mut values)? {
+        if !seg.add_point_doc_values(field, dimensions, &mut values)? {
             return Ok(None);
         }
         Ok(Some(values))

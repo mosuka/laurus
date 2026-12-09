@@ -26,6 +26,12 @@
 //! access, by `DocValuesReader::materialize`. A query that sorts or
 //! facets on one field no longer pays to deserialize every other stored
 //! field's DocValues column.
+//!
+//! A geo query's check of documents from DocValues (Issue #1951) reads only
+//! their points, so the reader builds a compact column of them from the
+//! same payload instead of the `doc_id -> value` map: the points'
+//! coordinates and a doc-id index, without a [`FieldValue`] per document
+//! (Issue #1954).
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -54,38 +60,12 @@ pub struct FieldDocValues {
     pub field_name: String,
     /// Mapping from doc_id to field value
     values: ahash::AHashMap<u64, FieldValue>,
-    /// The 2-D geo points the values hold, deleted documents' included:
-    /// one per `Geo`, each element of a `GeoArray` (Issue #1951).
-    geo_points: u64,
-    /// The 3-D (ECEF) points the values hold, deleted documents' included:
-    /// one per `GeoEcef`, each element of a `GeoEcefArray` (Issue #1951).
-    ecef_points: u64,
 }
 
 impl FieldDocValues {
     /// Get a value for a document
     pub fn get(&self, doc_id: u64) -> Option<&FieldValue> {
         self.values.get(&doc_id)
-    }
-
-    /// The 2-D geo points the column's values hold, deleted documents'
-    /// included: one per [`FieldValue::Geo`], each element of a
-    /// [`FieldValue::GeoArray`] (Issue #1951). Counted once, as the column
-    /// is read.
-    ///
-    /// A check of a document's points from this column finds what a walk of
-    /// the segment's BKD tree of the field finds only when the two hold the
-    /// same points; this count against the tree's tells.
-    pub(crate) fn geo_points(&self) -> u64 {
-        self.geo_points
-    }
-
-    /// The 3-D (ECEF) points the column's values hold, deleted documents'
-    /// included: one per [`FieldValue::GeoEcef`], each element of a
-    /// [`FieldValue::GeoEcefArray`] (Issue #1951), counted as
-    /// [`geo_points`](Self::geo_points) is and for the same check.
-    pub(crate) fn ecef_points(&self) -> u64 {
-        self.ecef_points
     }
 
     /// Get the number of values
@@ -96,6 +76,198 @@ impl FieldDocValues {
     /// Check if empty
     pub fn is_empty(&self) -> bool {
         self.values.is_empty()
+    }
+}
+
+/// A geo field's points as a segment's check of documents from DocValues
+/// reads them (Issues #1951 and #1954): the coordinates of the points of
+/// one dimensionality, `dims` per point in a row-major `Vec<f64>`, and a
+/// doc-id index of each document's run of points.
+///
+/// Built once per segment by [`DocValuesReader::geo_column`] from the
+/// field's payload, without the `doc_id -> value` map: 16 bytes per 2-D
+/// point and 24 per 3-D one, plus the doc-id index. The index takes 4 bytes
+/// per id from the first to the last document with a value of the field,
+/// or, when that range spans more than [`DENSE_IDS_PER_DOCUMENT`] times as
+/// many ids as those documents, a hash index of 20 to 40 bytes per
+/// document with points instead, which looks a document up as fast as the
+/// map. Deleted documents keep their points, as the map keeps their
+/// values; the caller applies the segment's deletions.
+#[derive(Debug)]
+pub(crate) struct GeoColumn {
+    /// Coordinates per point: 2 (latitude, longitude) or 3 (ECEF x, y, z).
+    dims: usize,
+    /// The points' coordinates, `dims` per point, in doc-id order and, for
+    /// a document, in the order of its value.
+    coords: Vec<f64>,
+    /// Where each document's points start and end, in points.
+    index: GeoIndex,
+}
+
+/// The doc-id index of a [`GeoColumn`].
+#[derive(Debug)]
+enum GeoIndex {
+    /// One offset per id from `first`: the points of `first + i` are
+    /// `offsets[i]..offsets[i + 1]`, an empty run for an id without points.
+    Dense { first: u64, offsets: Vec<u32> },
+    /// The documents with points, by id, each with the start and the end of
+    /// its run of points. A hash index, as a search of their sorted ids
+    /// missed the cache at every step when the lead's documents were far
+    /// apart, up to five times as slow per lookup as the `doc_id -> value`
+    /// map; and the run in the slot, so that a lookup misses the cache in
+    /// the index and the coordinates only.
+    Sparse {
+        runs: ahash::AHashMap<u64, (u32, u32)>,
+    },
+}
+
+/// The most ids the dense index spans per document: past it, the sparse
+/// index's 20 to 40 bytes per document (a hash slot of 16 bytes and a
+/// control byte, for a capacity of 8/7 to 16/7 of the documents) beat the
+/// dense index's 4 bytes per id.
+const DENSE_IDS_PER_DOCUMENT: u64 = 8;
+
+impl GeoColumn {
+    /// The column of the points of `dims` coordinates that `values` hold:
+    /// one per `Geo` (2) or `GeoEcef` (3), each element of a `GeoArray` (2)
+    /// or a `GeoEcefArray` (3), and none for any other value. `values` are
+    /// in strictly increasing doc-id order, as `write_columns` writes them.
+    ///
+    /// Returns `None` when the points do not fit the `u32` offsets, when
+    /// `dims` is neither 2 nor 3, or when the ids are not in strictly
+    /// increasing order, which only a corrupt payload that still validates
+    /// gives (`.dv` has no checksum): the query then walks its tree.
+    fn build(values: &rkyv::Archived<Vec<(u64, FieldValue)>>, dims: usize) -> Option<Self> {
+        use crate::data::ArchivedDataValue;
+
+        if dims != 2 && dims != 3 {
+            return None;
+        }
+        let documents = values.len();
+        let (first, last) = match (values.first(), values.last()) {
+            (Some(first), Some(last)) => (first.0.to_native(), last.0.to_native()),
+            _ => (0, 0),
+        };
+        // The ids the range spans, against `DENSE_IDS_PER_DOCUMENT` times the
+        // documents: the dense index's 4 bytes per id against the sparse
+        // one's 20 to 40 per document.
+        let span = last.saturating_sub(first).saturating_add(1);
+        let dense =
+            documents > 0 && span <= DENSE_IDS_PER_DOCUMENT.saturating_mul(documents as u64);
+        let mut coords: Vec<f64> = Vec::with_capacity(documents * dims);
+        let mut offsets: Vec<u32> = if dense {
+            Vec::with_capacity(usize::try_from(span).ok()?.checked_add(1)?)
+        } else {
+            Vec::new()
+        };
+        let mut runs: ahash::AHashMap<u64, (u32, u32)> = ahash::AHashMap::new();
+        let mut previous: Option<u64> = None;
+        for entry in values.iter() {
+            let id = entry.0.to_native();
+            // Increasing ids end at `last`: one past it is out of order too,
+            // and must not size the dense index.
+            if id > last || previous.is_some_and(|previous| previous >= id) {
+                return None;
+            }
+            previous = Some(id);
+            let start = u32::try_from(coords.len() / dims).ok()?;
+            if dense {
+                // Every id from the last one up to this one starts where the
+                // last run ended; `id - first` is within the span, as the ids
+                // increase from `first` to `last`.
+                let at = usize::try_from(id - first).ok()?;
+                offsets.resize(at.checked_add(1)?, start);
+            }
+            match (&entry.1, dims) {
+                (ArchivedDataValue::Geo(point), 2) => {
+                    coords.extend_from_slice(&[point.lat.to_native(), point.lon.to_native()])
+                }
+                (ArchivedDataValue::GeoArray(points), 2) => {
+                    for point in points.iter() {
+                        coords.extend_from_slice(&[point.lat.to_native(), point.lon.to_native()]);
+                    }
+                }
+                (ArchivedDataValue::GeoEcef(point), 3) => coords.extend_from_slice(&[
+                    point.x.to_native(),
+                    point.y.to_native(),
+                    point.z.to_native(),
+                ]),
+                (ArchivedDataValue::GeoEcefArray(points), 3) => {
+                    for point in points.iter() {
+                        coords.extend_from_slice(&[
+                            point.x.to_native(),
+                            point.y.to_native(),
+                            point.z.to_native(),
+                        ]);
+                    }
+                }
+                _ => {}
+            }
+            let end = u32::try_from(coords.len() / dims).ok()?;
+            if !dense && end > start {
+                runs.insert(id, (start, end));
+            }
+        }
+        coords.shrink_to_fit();
+        let index = if dense {
+            offsets.push(u32::try_from(coords.len() / dims).ok()?);
+            GeoIndex::Dense { first, offsets }
+        } else {
+            runs.shrink_to_fit();
+            GeoIndex::Sparse { runs }
+        };
+        Some(GeoColumn {
+            dims,
+            coords,
+            index,
+        })
+    }
+
+    /// The coordinates of `doc_id`'s points, `dims` per point: empty for a
+    /// document without points of this column's dimensionality, or not in
+    /// the column.
+    pub(crate) fn points(&self, doc_id: u64) -> &[f64] {
+        let run = match &self.index {
+            // `offsets` holds one more entry than the ids it covers.
+            GeoIndex::Dense { first, offsets } => doc_id
+                .checked_sub(*first)
+                .and_then(|at| usize::try_from(at).ok())
+                .filter(|&at| at < offsets.len() - 1)
+                .map(|at| (offsets[at], offsets[at + 1])),
+            GeoIndex::Sparse { runs } => runs.get(&doc_id).copied(),
+        };
+        match run {
+            Some((start, end)) => {
+                &self.coords[start as usize * self.dims..end as usize * self.dims]
+            }
+            None => &[],
+        }
+    }
+
+    /// The points the column holds, deleted documents' included.
+    ///
+    /// A check of a document's points from this column finds what a walk of
+    /// the segment's BKD tree of the field finds only when the two hold the
+    /// same points; this count against the tree's tells (Issue #1951).
+    pub(crate) fn point_count(&self) -> u64 {
+        (self.coords.len() / self.dims) as u64
+    }
+
+    /// The bytes the column keeps on the heap.
+    #[cfg(test)]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let index = match &self.index {
+            GeoIndex::Dense { offsets, .. } => offsets.capacity() * 4,
+            // A slot of the id and the run, and its control byte.
+            GeoIndex::Sparse { runs } => runs.capacity() * (16 + 1),
+        };
+        self.coords.capacity() * 8 + index
+    }
+
+    /// Whether the doc-id index is the dense one.
+    #[cfg(test)]
+    pub(crate) fn is_dense(&self) -> bool {
+        matches!(self.index, GeoIndex::Dense { .. })
     }
 }
 
@@ -201,6 +373,9 @@ pub struct DocValuesReader {
     directory: BTreeMap<String, FieldRecord>,
     /// Fields materialized so far.
     cache: RwLock<HashMap<String, Arc<FieldDocValues>>>,
+    /// Geo columns built so far, by field name and dimensionality, apart
+    /// from the maps (Issue #1954).
+    geo_cache: RwLock<HashMap<(String, usize), Arc<GeoColumn>>>,
 }
 
 impl DocValuesReader {
@@ -227,6 +402,7 @@ impl DocValuesReader {
                 file_name,
                 directory: BTreeMap::new(),
                 cache: RwLock::new(HashMap::new()),
+                geo_cache: RwLock::new(HashMap::new()),
             });
         }
         let mut input = storage.open_input(&file_name)?;
@@ -323,6 +499,7 @@ impl DocValuesReader {
             file_name,
             directory,
             cache: RwLock::new(HashMap::new()),
+            geo_cache: RwLock::new(HashMap::new()),
         })
     }
 
@@ -353,22 +530,10 @@ impl DocValuesReader {
             rkyv::from_bytes::<Vec<(u64, FieldValue)>, rkyv::rancor::Error>(&data).map_err(
                 |e| LaurusError::Index(format!("Failed to deserialize DocValues: {}", e)),
             )?;
-        let (mut geo_points, mut ecef_points) = (0_u64, 0_u64);
-        for (_, value) in &values_vec {
-            match value {
-                FieldValue::Geo(_) => geo_points += 1,
-                FieldValue::GeoArray(points) => geo_points += points.len() as u64,
-                FieldValue::GeoEcef(_) => ecef_points += 1,
-                FieldValue::GeoEcefArray(points) => ecef_points += points.len() as u64,
-                _ => {}
-            }
-        }
         let values = values_vec.into_iter().collect();
         let fdv = Arc::new(FieldDocValues {
             field_name: field_name.to_string(),
             values,
-            geo_points,
-            ecef_points,
         });
 
         self.cache
@@ -376,6 +541,72 @@ impl DocValuesReader {
             .unwrap()
             .insert(field_name.to_string(), fdv.clone());
         Ok(Some(fdv))
+    }
+
+    /// The [`GeoColumn`] of `field_name`'s points of `dims` coordinates,
+    /// built on first access from the field's payload and cached apart
+    /// from the `doc_id -> value` map, which it never builds (Issue #1954).
+    ///
+    /// `None` when this segment's `.dv` file has no column for
+    /// `field_name`, when `dims` is neither 2 nor 3 (decided before any
+    /// read), when the points do not fit the column's `u32` offsets, or when
+    /// the payload's ids are not in strictly increasing order: a geo query
+    /// then walks its tree.
+    ///
+    /// The payload is read into a 16-byte-aligned buffer and validated by
+    /// `rkyv::access`, as `.dv` has no checksum of its own.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the column exists but its payload cannot be read
+    /// or does not validate.
+    pub(crate) fn geo_column(
+        &self,
+        field_name: &str,
+        dims: usize,
+    ) -> Result<Option<Arc<GeoColumn>>> {
+        if dims != 2 && dims != 3 {
+            return Ok(None);
+        }
+        let record = match self.directory.get(field_name) {
+            Some(record) => *record,
+            None => return Ok(None),
+        };
+        let key = (field_name.to_string(), dims);
+        if let Some(column) = self.geo_cache.read().unwrap().get(&key) {
+            return Ok(Some(column.clone()));
+        }
+
+        let mut input = self.storage.open_input(&self.file_name)?;
+        input.seek(SeekFrom::Start(record.offset))?;
+        let mut data = rkyv::util::AlignedVec::<16>::with_capacity(record.len as usize);
+        data.resize(record.len as usize, 0);
+        input.read_exact(&mut data)?;
+        let values =
+            rkyv::access::<rkyv::Archived<Vec<(u64, FieldValue)>>, rkyv::rancor::Error>(&data)
+                .map_err(|e| LaurusError::Index(format!("Failed to deserialize DocValues: {e}")))?;
+        let Some(column) = GeoColumn::build(values, dims) else {
+            return Ok(None);
+        };
+        let column = Arc::new(column);
+        self.geo_cache.write().unwrap().insert(key, column.clone());
+        Ok(Some(column))
+    }
+
+    /// Whether `field_name`'s `doc_id -> value` map has been built.
+    #[cfg(test)]
+    pub(crate) fn is_materialized(&self, field_name: &str) -> bool {
+        self.cache.read().unwrap().contains_key(field_name)
+    }
+
+    /// Whether `field_name`'s geo column of `dims` coordinates has been
+    /// built.
+    #[cfg(test)]
+    pub(crate) fn has_geo_column(&self, field_name: &str, dims: usize) -> bool {
+        self.geo_cache
+            .read()
+            .unwrap()
+            .contains_key(&(field_name.to_string(), dims))
     }
 
     /// The `doc_id -> value` column of `field_name`, materialized on first
@@ -656,6 +887,199 @@ mod tests {
             ),
             other => panic!("expected Index error, got {other:?}"),
         }
+    }
+
+    /// Values of every kind a geo column meets, one per id of `ids`: a
+    /// 2-D point, three 2-D points, an empty array, a 3-D point, two 3-D
+    /// points and a text, in turn.
+    fn geo_values(ids: &[u64]) -> Vec<(u64, FieldValue)> {
+        use crate::data::{GeoEcefPoint, GeoPoint};
+
+        let geo = |lat, lon| GeoPoint { lat, lon };
+        let ecef = |x, y, z| GeoEcefPoint { x, y, z };
+        ids.iter()
+            .enumerate()
+            .map(|(i, &id)| {
+                let f = i as f64;
+                let value = match i % 6 {
+                    0 => FieldValue::Geo(geo(10.0 + f, 20.0 - f / 3.0)),
+                    1 => FieldValue::GeoArray(vec![
+                        geo(1.5 + f, -2.5),
+                        geo(-0.1, 0.3 + f),
+                        geo(f / 7.0, f),
+                    ]),
+                    2 => FieldValue::GeoArray(vec![]),
+                    3 => FieldValue::GeoEcef(ecef(f, -f / 3.0, 1e6 + f)),
+                    4 => FieldValue::GeoEcefArray(vec![
+                        ecef(1.0, 2.0, 3.0 + f),
+                        ecef(-4.0, f / 9.0, 6.0),
+                    ]),
+                    _ => FieldValue::Text(format!("text {i}")),
+                };
+                (id, value)
+            })
+            .collect()
+    }
+
+    /// The coordinates of `value`'s points of `dims` coordinates, as a geo
+    /// column should hold them.
+    fn points_of(value: Option<FieldValue>, dims: usize) -> Vec<f64> {
+        match (value, dims) {
+            (Some(FieldValue::Geo(p)), 2) => vec![p.lat, p.lon],
+            (Some(FieldValue::GeoArray(points)), 2) => {
+                points.iter().flat_map(|p| [p.lat, p.lon]).collect()
+            }
+            (Some(FieldValue::GeoEcef(p)), 3) => vec![p.x, p.y, p.z],
+            (Some(FieldValue::GeoEcefArray(points)), 3) => {
+                points.iter().flat_map(|p| [p.x, p.y, p.z]).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Issue #1954: a geo column holds, for every id, the coordinates of
+    /// the points of its dimensionality that the map's value holds, bit for
+    /// bit and in order, and counts them: one per `Geo`/`GeoEcef`, each
+    /// element of a `GeoArray`/`GeoEcefArray`, none for an empty array, a
+    /// value of the other dimensionality or another kind, an id without a
+    /// value, or one out of the column's range. Its doc-id index is the
+    /// dense one when the ids span at most [`DENSE_IDS_PER_DOCUMENT`] times
+    /// the documents, and the sparse one otherwise; any other
+    /// dimensionality, or a missing field, gives no column.
+    #[test]
+    fn geo_columns_hold_the_maps_points_bit_for_bit() {
+        // 10 documents over the 80 ids 0..=79, the most the dense index
+        // takes, and over the 81 ids 0..=80.
+        let at_most: Vec<u64> = (0..9).map(|i| i * 8).chain([79]).collect();
+        let past: Vec<u64> = (0..9).map(|i| i * 8).chain([80]).collect();
+        let cases = [
+            // 11 documents over the 12 ids 3..=14.
+            ("dense", (3..=14).filter(|&id| id != 7).collect(), true),
+            ("dense, at the most ids a document", at_most, true),
+            ("sparse, past the most ids a document", past, false),
+            // 12 documents a thousand apart.
+            ("sparse", (0..12).map(|i| 5 + i * 1_000).collect(), false),
+            // 300 documents nine apart.
+            (
+                "sparse, more documents",
+                (0..300).map(|i| 5 + i * 9).collect::<Vec<u64>>(),
+                false,
+            ),
+        ];
+        for (layout, ids, want_dense) in cases {
+            let storage = memory_storage();
+            write_fixture(&storage, "seg", vec![("location", geo_values(&ids))]);
+            let reader = DocValuesReader::load(storage, "seg").unwrap();
+            for dims in [2, 3] {
+                let column = reader.geo_column("location", dims).unwrap().unwrap();
+                assert_eq!(
+                    column.is_dense(),
+                    want_dense,
+                    "{layout}, {dims}: the layout"
+                );
+                let mut counted = 0_u64;
+                let mut with_points = 0;
+                for id in 0..=ids[ids.len() - 1] + 2 {
+                    let want = points_of(reader.get_value("location", id).unwrap(), dims);
+                    let got = column.points(id);
+                    assert_eq!(
+                        got.iter().map(|c| c.to_bits()).collect::<Vec<_>>(),
+                        want.iter().map(|c| c.to_bits()).collect::<Vec<_>>(),
+                        "{layout}, {dims}: id {id}"
+                    );
+                    counted += (want.len() / dims) as u64;
+                    with_points += usize::from(!want.is_empty());
+                }
+                assert_eq!(column.point_count(), counted, "{layout}, {dims}: the count");
+                assert!(with_points >= 2, "{layout}, {dims}: the premise");
+            }
+            for dims in [0, 1, 4] {
+                assert!(reader.geo_column("location", dims).unwrap().is_none());
+            }
+            assert!(reader.geo_column("missing", 2).unwrap().is_none());
+        }
+    }
+
+    /// The geo column of `values`, archived as `write_columns` archives a
+    /// column, but without its check of the ids' order, as a corrupt
+    /// payload that still validates would hold them.
+    fn build_from(values: &[(u64, FieldValue)], dims: usize) -> Option<GeoColumn> {
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&values.to_vec()).unwrap();
+        let archived =
+            rkyv::access::<rkyv::Archived<Vec<(u64, FieldValue)>>, rkyv::rancor::Error>(&bytes)
+                .unwrap();
+        GeoColumn::build(archived, dims)
+    }
+
+    /// Issue #1954: ids that do not strictly increase, which only a corrupt
+    /// payload holds, give no column, and the query walks its tree; ids at
+    /// the end of the `u64` range give one, dense, whose lookups do not
+    /// overflow.
+    #[test]
+    fn a_geo_column_takes_only_increasing_ids() {
+        use crate::data::GeoPoint;
+
+        let at = |id: u64, lat: f64| (id, FieldValue::Geo(GeoPoint { lat, lon: 1.0 }));
+        assert!(build_from(&[at(3, 1.0), at(1_000_000_000_000, 2.0), at(4, 3.0)], 2).is_none());
+        assert!(build_from(&[at(3, 1.0), at(3, 2.0)], 2).is_none());
+        let column = build_from(&[at(u64::MAX - 1, 1.0), at(u64::MAX, 2.0)], 2).unwrap();
+        assert!(column.is_dense());
+        assert_eq!(column.points(u64::MAX - 1), &[1.0, 1.0]);
+        assert_eq!(column.points(u64::MAX), &[2.0, 1.0]);
+        assert!(column.points(0).is_empty());
+        assert!(column.points(u64::MAX - 2).is_empty());
+    }
+
+    /// Issue #1954: a geo column is built from the payload without the
+    /// `doc_id -> value` map, cached by field and dimensionality, and
+    /// apart from the map, which a later `column` still builds.
+    #[test]
+    fn a_geo_column_is_built_without_the_map() {
+        let storage = memory_storage();
+        write_fixture(
+            &storage,
+            "seg",
+            vec![("location", geo_values(&[1, 2, 3, 4, 5]))],
+        );
+        let reader = DocValuesReader::load(storage, "seg").unwrap();
+        let first = reader.geo_column("location", 2).unwrap().unwrap();
+        assert!(!reader.is_materialized("location"));
+        assert!(reader.has_geo_column("location", 2));
+        assert!(!reader.has_geo_column("location", 3));
+        let again = reader.geo_column("location", 2).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&first, &again), "the column is cached");
+        reader.geo_column("location", 3).unwrap().unwrap();
+        assert!(reader.has_geo_column("location", 3));
+        assert!(!reader.is_materialized("location"));
+        assert_eq!(reader.column("location").unwrap().unwrap().len(), 5);
+        assert!(reader.is_materialized("location"));
+    }
+
+    /// Issue #1954: a geo column keeps its points' coordinates and its
+    /// doc-id index, and nothing per document beside them: 16 bytes per
+    /// 2-D point and 4 per id for dense ids.
+    #[test]
+    fn a_geo_column_keeps_only_its_coordinates_and_index() {
+        use crate::data::GeoPoint;
+
+        let values: Vec<(u64, FieldValue)> = (0..1_000)
+            .map(|id| {
+                let f = id as f64;
+                (
+                    id,
+                    FieldValue::Geo(GeoPoint {
+                        lat: f / 100.0,
+                        lon: -f / 50.0,
+                    }),
+                )
+            })
+            .collect();
+        let storage = memory_storage();
+        write_fixture(&storage, "seg", vec![("location", values)]);
+        let reader = DocValuesReader::load(storage, "seg").unwrap();
+        let column = reader.geo_column("location", 2).unwrap().unwrap();
+        assert_eq!(column.point_count(), 1_000);
+        assert_eq!(column.heap_bytes(), 1_000 * 16 + 1_001 * 4);
     }
 
     /// Issue #1047 Phase 2: querying one field must not read another

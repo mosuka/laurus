@@ -14,7 +14,6 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 use crate::error::Result;
-use crate::lexical::core::field::FieldValue;
 use crate::lexical::index::structures::bkd_tree::BKDTree;
 use crate::lexical::index::structures::visitor::CellRelation;
 use crate::lexical::query::MatcherScorer;
@@ -22,8 +21,9 @@ use crate::lexical::query::matcher::Matcher;
 use crate::lexical::query::scorer::Scorer;
 use crate::lexical::reader::{LexicalIndexReader, PointDocValues};
 
-/// The [`Matcher::match_cost`] of a check from DocValues: a hash lookup per
-/// segment and the geometry of the document's points. Below a phrase's,
+/// The [`Matcher::match_cost`] of a check from DocValues: a lookup per
+/// segment in its column of points (Issue #1954) and the geometry of the
+/// document's points. Below a phrase's,
 /// which reads positions, so a conjunction checks the geo clause first.
 const DOC_VALUES_MATCH_COST: f32 = 64.0;
 
@@ -58,23 +58,29 @@ pub(crate) trait PointCheck: Send + Sync + Debug + 'static {
     /// shape's own. Each check's value comes from counting a term AND its
     /// query on 1,000,000 documents in one and in ten segments, growing the
     /// shape until the check stopped paying, and from the lead of the
-    /// larger term, whose lookups miss the cache as a search's do. Lucene's
+    /// larger term, whose lookups miss the cache as a search's do. They
+    /// were measured with the `doc_id -> value` map; the compact column of
+    /// Issue #1954 looks a document up at least as fast, so they stay on
+    /// the walk's side. Lucene's
     /// `IndexOrDocValuesQuery` takes doc values only when the lead is under
     /// an eighth of the index's cost, from its own relative costs: 1/8 in
     /// these units.
     const CANDIDATES_PER_INDEX_POINT: (u64, u64);
 
     /// The dimensions of the points it tests, and of its query's tree: 2,
-    /// latitude and longitude, or 3, ECEF coordinates. The check is taken
-    /// only where every segment's column holds as many points of these
-    /// dimensions as its tree ([`PointDocValues::hold_the_trees_points`]).
+    /// latitude and longitude, or 3, ECEF coordinates. The columns are made
+    /// for these dimensions, and the check is taken only where every
+    /// segment's column holds as many points as its tree
+    /// ([`PointDocValues::hold_the_trees_points`]).
     const DIMENSIONS: usize;
 
-    /// The rank of the best of `value`'s points that match, its distance
+    /// The rank of the best of a document's points that match, its distance
     /// for a query that scores by distance, or `None` when none matches.
+    /// `points` holds their coordinates, [`DIMENSIONS`](Self::DIMENSIONS)
+    /// per point, from the column of the document's segment (Issue #1954).
     /// The best is the smallest by `total_cmp`, as the walk keeps the
     /// closest match of a document.
-    fn best_rank(&self, value: &FieldValue) -> Option<f64>;
+    fn best_rank(&self, points: &[f64]) -> Option<f64>;
 
     /// The score of a document whose best matching point ranks `rank`.
     fn score(&self, rank: f64) -> f32;
@@ -152,10 +158,10 @@ pub(crate) fn checked_from_doc_values<C: PointCheck>(
     if !doc_values_pay(lead_cost, index_estimate, C::CANDIDATES_PER_INDEX_POINT) {
         return Ok(None);
     }
-    let Some(values) = reader.point_doc_values(field)? else {
+    let Some(values) = reader.point_doc_values(field, C::DIMENSIONS)? else {
         return Ok(None);
     };
-    if !values.hold_the_trees_points(C::DIMENSIONS) {
+    if !values.hold_the_trees_points() {
         return Ok(None);
     }
     Ok(Some(doc_values_matcher_scorer(
@@ -328,8 +334,8 @@ impl<C: PointCheck> Matcher for DocValuesPointMatcher<C> {
             test_hooks::record_document_checked();
             let check = &self.check;
             let mut best: Option<f64> = None;
-            self.values.for_each_live_value(self.doc, |value| {
-                if let Some(rank) = check.best_rank(value) {
+            self.values.for_each_live_points(self.doc, |points| {
+                if let Some(rank) = check.best_rank(points) {
                     best = Some(match best {
                         Some(best) if best.total_cmp(&rank).is_le() => best,
                         _ => rank,
