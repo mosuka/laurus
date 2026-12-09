@@ -32,6 +32,7 @@ pub mod index;
 pub mod query;
 pub mod schema;
 pub mod search;
+pub mod suggest;
 
 use ext_php_rs::prelude::*;
 

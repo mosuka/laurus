@@ -25,6 +25,7 @@ use crate::search::{
     PhpSearchResponse, build_request_from_php, parse_group_by_option, parse_highlight_option,
     parse_rescore_option, parse_track_total_hits_option, to_php_search_response,
 };
+use crate::suggest::{SuggestOptions, suggest_request, suggest_response_to_zval};
 
 // ---------------------------------------------------------------------------
 // WalSyncPolicy
@@ -788,6 +789,76 @@ impl PhpIndex {
         let mut result = Zval::new();
         result.set_hashtable(ht);
         Ok(result)
+    }
+
+    /// Suggest spelling corrections for each word of a text from the terms
+    /// of an indexed Text field, as Elasticsearch's term suggester does
+    /// (Issue #1945).
+    ///
+    /// ```php
+    /// $index->suggest('body', 'serch engne', numSug: 3, suggestMode: 'more_popular');
+    /// ```
+    ///
+    /// The text is analyzed with the field's analyzer, and each token is
+    /// checked against the field's committed terms, all on one snapshot of
+    /// the index. The other arguments are the settings of laurus's
+    /// `SuggestRequest`, in camelCase; one left out, or `null`, keeps its
+    /// default. `$suggestMode` is `'when_not_in_index'` (the default; only
+    /// a token no document holds), `'more_popular'` (only words more
+    /// documents hold than hold the token) or `'always'`, and
+    /// `$comparator` is `'score'` (the default) or `'frequency'`, in any
+    /// ASCII case.
+    ///
+    /// # Returns
+    ///
+    /// An associative array `['tokens' => [...]]` with one entry per token,
+    /// in the order the analyzer gives them: `'token'`, its byte offsets in
+    /// the text (`'startOffset'`, `'endOffset'`, in UTF-8) and its
+    /// `'suggestions'`, best first, each with `'word'`, `'score'` and
+    /// `'freq'`. A token without suggestions has an empty array.
+    ///
+    /// # Errors
+    ///
+    /// Throws `\ValueError` for a field that is not an indexed Text field,
+    /// a setting out of range (a negative count included), or a mode or
+    /// comparator name laurus does not read.
+    #[allow(clippy::too_many_arguments)]
+    pub fn suggest(
+        &self,
+        field: String,
+        text: String,
+        numSug: Option<i64>,
+        suggestMode: Option<String>,
+        maxEdits: Option<i64>,
+        minPrefix: Option<i64>,
+        maxInspections: Option<i64>,
+        accuracy: Option<f64>,
+        thresholdFrequency: Option<f64>,
+        minQueryLength: Option<i64>,
+        maxQueryLength: Option<i64>,
+        maxQueryFrequency: Option<f64>,
+        comparator: Option<String>,
+    ) -> PhpResult<Zval> {
+        let request = suggest_request(
+            field,
+            text,
+            SuggestOptions {
+                numSug,
+                suggestMode,
+                maxEdits,
+                minPrefix,
+                maxInspections,
+                accuracy,
+                thresholdFrequency,
+                minQueryLength,
+                maxQueryLength,
+                maxQueryFrequency,
+                comparator,
+            },
+        )?;
+        let engine = self.engine()?;
+        let response = engine.suggest(request).map_err(laurus_err)?;
+        suggest_response_to_zval(&response)
     }
 
     /// Return a string representation.

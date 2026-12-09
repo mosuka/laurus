@@ -480,6 +480,33 @@ reject します。
 
 - **戻り値:** `{ documentCount: number, vectorFields: { [name]: { count, dimension } } }`
 
+#### `suggest(field, text, options?)`
+
+文字列の各語のスペル修正の候補を、索引済みの Text フィールドのタームから提案します。Elasticsearch の term suggester と同じ働きです（Issue #1945）。文字列をフィールドのアナライザーで解析し、すべてのトークンを commit 済みの索引の 1 つのスナップショットで確かめます。[文字列の修正候補](../laurus/spelling_correction.md#文字列の修正候補)を参照してください。[HTTP ゲートウェイのグループ化の例](../laurus-server/http_gateway.md#グループ化付き検索)の 4 つの chunk に対しては、次のようになります。
+
+```javascript
+console.log(JSON.stringify(await index.suggest("body", "Rust ownrship ruls")));
+// {"tokens":[{"endOffset":4,"startOffset":0,"suggestions":[],"token":"rust"},{"endOffset":13,"startOffset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"endOffset":18,"startOffset":14,"suggestions":[{"freq":1,"score":0.75,"word":"rules"},{"freq":3,"score":0.5,"word":"rust"}],"token":"ruls"}]}
+```
+
+- **引数:**
+  - `field`（string）-- `text` を解析するアナライザーを持ち、そのタームを候補にする、索引済みの Text フィールド。`_id` は不可。
+  - `text`（string）-- 修正する文字列。
+  - `options`（object、省略可）-- `SuggestRequest` の設定を camelCase にしたもので、[要求](../laurus/spelling_correction.md#要求)で説明しています。省いたもの、`undefined` や `null` にしたものは既定値になります。
+    - `numSug`（既定 5）-- 1 トークンあたりの候補の最大数。1 以上。
+    - `suggestMode`（既定 `"when_not_in_index"`）-- どのトークンに候補を出すか。`"when_not_in_index"`（どの文書にも無いトークンだけ）、`"more_popular"`（トークンより多くの文書にある語だけ）、`"always"` のいずれか。ASCII の大文字・小文字は区別しない。
+    - `maxEdits`（既定 2）-- 候補とトークンの編集距離の上限。1 か 2。
+    - `minPrefix`（既定 1）-- 候補がトークンと共有する先頭のコードポイントの数。
+    - `maxInspections`（既定 5）-- 求める候補 1 つあたりに残す候補の数。1 以上。
+    - `accuracy`（既定 0.5）-- 候補のスコアの下限。スコアは `1 - 編集距離 / 長さ`。
+    - `thresholdFrequency`（既定 0）-- 候補が含まれていなければならない文書の数。1 以上なら、その数を超える文書の数（整数）。1 未満なら、文書の数に対する割合。
+    - `minQueryLength`（既定 4）-- 候補を出すトークンの最短の長さ（コードポイント）。
+    - `maxQueryLength`（既定は上限なし）-- 候補を出すトークンの最長の長さ（コードポイント）。`minQueryLength` 以上。
+    - `maxQueryFrequency`（既定 0.01）-- 候補を出すトークンを含んでよい文書の数の上限。1 以上なら文書の数（整数）、1 未満なら文書の数に対する割合。
+    - `comparator`（既定 `"score"`）-- 候補の順序。`"score"`（スコア、次に文書頻度の順）か `"frequency"`（文書頻度、次にスコアの順）。
+- **戻り値:** `Promise<{ tokens }>`。アナライザーが返す順に、トークンごとに 1 つの要素を持ち、各要素は `token`、文字列の中のバイトの位置（`startOffset`、`endOffset`。UTF-8）、良い順の `suggestions` を持ちます。候補はそれぞれ `word`、`score`、`freq` を持ちます。候補の無いトークンは空の配列を持ちます。"rust" は索引にあるので、既定のモードでは候補が出ません。トークンそのものが候補になることはありません。
+- **reject:** メソッドが受けないオプション、型の違う値、0 から 4294967295 までの整数でない数、laurus が読まないモードや順序の名前、索引済みの Text フィールドでないフィールド、範囲外の設定（`NaN` と無限大を含む）。例: ``Index.suggest: unknown field `size`, expected one of `numSug`, ...``。`undefined` や `null` にしたオプションは、受けるものも受けないものも、省いたものとして扱います。
+
 ## WAL 同期ポリシー / 永続性
 
 各書き込みは、エンジンのインメモリ先行書き込みログ（WAL）に追記されます。

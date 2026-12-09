@@ -56,8 +56,9 @@ class Index {
 | `searchWithRequest(request)` | Search with a `SearchRequest`, whose `trackTotalHits` asks for the total hit count. |
 | `searchBatch(queries, limit?, offset?, highlight?, groupBy?, trackTotalHits?)` | Execute multiple DSL string queries in parallel. Returns `Promise<SearchResponse[]>`: `responses[i]` is the response of `queries[i]`, with its own `totalHits`. Empty input returns `[]`. `highlight`, `groupBy` and `trackTotalHits` apply identically to every query. For an element that is not a string, the promise rejects with code `StringExpected` and a message naming its position (`queries[1]: expected a DSL string, got a number`); for a query the engine rejects, with the error `search` gives that query, its message starting with the query's position (`queries[1]: ...`) (Issue #1627). |
 | `stats()` | Return index statistics (`documentCount`, `vectorFields`). |
+| `suggest(field, text, options?)` | Suggest spelling corrections for each word of a text from the terms of an indexed Text field (Issue #1945). See [Spelling suggestions](#spelling-suggestions). |
 
-All document methods and search methods are async
+All document methods, search methods and `suggest` are async
 and return Promises. `stats()` is synchronous. Every search method resolves
 to a [`SearchResponse`](#searchresponse), whose `results` holds the page of
 results (Issue #1472); only `search`, `searchWithRequest` and `searchBatch`
@@ -71,6 +72,42 @@ interface IndexStats {
   vectorFields: Record<string, { count: number; dimension: number }>;
 }
 ```
+
+### Spelling suggestions
+
+`suggest(field, text, options?)` suggests spelling corrections for each word of a text from the terms of an indexed Text field, as Elasticsearch's term suggester does (Issue #1945). The text is analyzed with the field's analyzer, and every token is checked on one snapshot of the committed index; see [Suggestions for a Text](../laurus/spelling_correction.md#suggestions-for-a-text). Over the four chunks of the [HTTP gateway's grouping example](../laurus-server/http_gateway.md#search-with-grouping):
+
+```javascript
+console.log(JSON.stringify(await index.suggest("body", "Rust ownrship ruls")));
+// {"tokens":[{"token":"rust","startOffset":0,"endOffset":4,"suggestions":[]},{"token":"ownrship","startOffset":5,"endOffset":13,"suggestions":[{"word":"ownership","score":0.875,"freq":1}]},{"token":"ruls","startOffset":14,"endOffset":18,"suggestions":[{"word":"rules","score":0.75,"freq":1},{"word":"rust","score":0.5,"freq":3}]}]}
+```
+
+The promise resolves to `{ tokens }`, with one entry per token, in the order the analyzer gives them: the token as analyzed, its byte offsets in the text (in UTF-8) and its suggestions, best first, each with its word, score and document frequency. A token without suggestions has an empty list: "rust" is in the index, so in the default mode it gets none. A token is never its own suggestion.
+
+`options` (`SuggestOptions`) holds the settings of `SuggestRequest` in camelCase, described under [The Request](../laurus/spelling_correction.md#the-request). An option left out, `undefined` or `null` keeps its default, and an option the method does not take is not reported when it is `undefined` or `null`, as for the HTTP gateway:
+
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `numSug` | `5` | The most suggestions per token, 1 or more |
+| `suggestMode` | `"when_not_in_index"` | When a token gets suggestions: `"when_not_in_index"` (only a token no document holds), `"more_popular"` (only words more documents hold than hold the token) or `"always"`, in any ASCII case |
+| `maxEdits` | `2` | The most edits between a suggestion and the token, 1 or 2 |
+| `minPrefix` | `1` | How many leading code points a suggestion shares with the token |
+| `maxInspections` | `5` | How many candidates are kept for each suggestion asked for, 1 or more |
+| `accuracy` | `0.5` | The least score of a suggestion, `1 - edits / length` |
+| `thresholdFrequency` | `0` | How many documents a suggestion must be in: from 1 up, a whole number it must be in more than; below 1, a fraction of the documents |
+| `minQueryLength` | `4` | The shortest token, in code points, that gets suggestions |
+| `maxQueryLength` | no limit | The longest token, in code points, that gets suggestions, at least `minQueryLength` |
+| `maxQueryFrequency` | `0.01` | The most documents that can hold a token that gets suggestions: from 1 up, a whole number; below 1, a fraction of the documents |
+| `comparator` | `"score"` | The order of the suggestions: `"score"` (by score, then document frequency) or `"frequency"` (by document frequency, then score) |
+
+The promise rejects for an option the method does not take, a value of the wrong type, a count that is not an integer from 0 to 4294967295, a mode or comparator name laurus does not read, a field that is not an indexed Text field, and a setting out of range:
+
+```text
+Error: Invalid argument: unknown suggest mode "missing", expected one of: when_not_in_index, more_popular, always
+Error: Index.suggest: unknown field `size`, expected one of `numSug`, `suggestMode`, `maxEdits`, `minPrefix`, `maxInspections`, `accuracy`, `thresholdFrequency`, `minQueryLength`, `maxQueryLength`, `maxQueryFrequency`, `comparator`
+```
+
+A `NaN` or infinite number in `options` is refused by napi-rs itself, with `Failed to convert js number to serde_json::Number`, thrown when the method is called rather than through the promise, as for `search`'s `trackTotalHits`.
 
 ### WAL sync policy / durability
 

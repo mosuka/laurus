@@ -20,6 +20,7 @@ mod index;
 mod query;
 mod schema;
 mod search;
+mod suggest;
 mod wal;
 
 use magnus::{Error, Ruby};

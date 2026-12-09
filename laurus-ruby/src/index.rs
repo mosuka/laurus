@@ -12,6 +12,7 @@ use crate::search::{
     RbSearchResponse, build_request_from_rb, rb_to_group_by, rb_to_highlight_options,
     rb_to_rescore_options, rb_to_track_total_hits, to_rb_search_response,
 };
+use crate::suggest::{suggest_request, suggest_response_to_hash};
 use crate::wal::RbWalSyncPolicy;
 use laurus::index_dir::IndexDirClaim;
 use laurus::{Engine, EngineStats, Schema, Storage, StorageConfig, StorageFactory};
@@ -610,6 +611,47 @@ impl RbIndex {
         Ok(dict)
     }
 
+    /// Suggest spelling corrections for each word of a text from the terms
+    /// of an indexed Text field, as Elasticsearch's term suggester does
+    /// (Issue #1945).
+    ///
+    /// ```ruby
+    /// index.suggest("body", "serch engne", num_sug: 3, suggest_mode: "more_popular")
+    /// ```
+    ///
+    /// The text is analyzed with the field's analyzer, and each token is
+    /// checked against the field's committed terms, all on one snapshot of
+    /// the index. The keywords are the settings of laurus's
+    /// `SuggestRequest`: `num_sug:`, `suggest_mode:`, `max_edits:`,
+    /// `min_prefix:`, `max_inspections:`, `accuracy:`,
+    /// `threshold_frequency:`, `min_query_length:`, `max_query_length:`,
+    /// `max_query_frequency:` and `comparator:`; one left out, or `nil`,
+    /// keeps its default.
+    ///
+    /// # Returns
+    ///
+    /// A Hash `{"tokens" => [...]}` with one entry per token, in the order
+    /// the analyzer gives them: `"token"`, its byte offsets in the text
+    /// (`"start_offset"`, `"end_offset"`, in UTF-8) and its
+    /// `"suggestions"`, best first, each a Hash with `"word"`, `"score"`
+    /// and `"freq"`. A token without suggestions has an empty Array.
+    ///
+    /// # Errors
+    ///
+    /// Raises `ArgumentError` for a field that is not an indexed Text
+    /// field, a setting out of range (a count that is negative or past
+    /// 4294967295 included), a mode or comparator name laurus does not
+    /// read, or a keyword the method does not take; `TypeError` for a value
+    /// of the wrong type (a count that is not an Integer included).
+    fn suggest(&self, args: &[Value]) -> Result<RHash, Error> {
+        let args = scan_args::<(String, String), (), (), (), RHash, ()>(args)?;
+        let (field, text) = args.required;
+        let request = suggest_request(field, text, args.keywords)?;
+        let engine = self.engine()?;
+        let response = without_gvl(|| engine.suggest(request)).map_err(laurus_err)?;
+        suggest_response_to_hash(&response)
+    }
+
     fn inspect(&self) -> String {
         "Index()".to_string()
     }
@@ -779,6 +821,7 @@ pub fn define(ruby: &Ruby, module: &RModule) -> Result<(), Error> {
     class.define_method("search", magnus::method!(RbIndex::search, -1))?;
     class.define_method("search_batch", magnus::method!(RbIndex::search_batch, -1))?;
     class.define_method("stats", magnus::method!(RbIndex::stats, 0))?;
+    class.define_method("suggest", magnus::method!(RbIndex::suggest, -1))?;
     class.define_method("close", magnus::method!(RbIndex::close, 0))?;
     class.define_method("inspect", magnus::method!(RbIndex::inspect, 0))?;
     class.define_method("to_s", magnus::method!(RbIndex::inspect, 0))?;

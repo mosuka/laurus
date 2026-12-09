@@ -17,6 +17,7 @@ use crate::search::{
     parse_fusion_options, parse_group_by_options, parse_highlight_options, parse_rescore_options,
 };
 use crate::storage::OpfsPersistence;
+use crate::suggest::{suggest_request, suggest_response_to_js};
 use crate::wal::WasmWalSyncPolicy;
 use laurus::embedding::embedder::Embedder;
 use laurus::embedding::per_field::PerFieldEmbedder;
@@ -1148,6 +1149,57 @@ impl WasmIndex {
         let json_str = serde_json::to_string(&json)
             .map_err(|e| JsValue::from_str(&format!("Serialization error: {e}")))?;
         js_sys::JSON::parse(&json_str)
+    }
+
+    /// Suggest spelling corrections for each word of a text from the terms
+    /// of an indexed Text field, as Elasticsearch's term suggester does
+    /// (Issue #1945).
+    ///
+    /// ```javascript
+    /// await index.suggest("body", "serch engne", { numSug: 3, suggestMode: "more_popular" });
+    /// ```
+    ///
+    /// The text is analyzed with the field's analyzer, and each token is
+    /// checked against the field's committed terms, all on one snapshot of
+    /// the index.
+    ///
+    /// # Arguments
+    ///
+    /// * `field` - The indexed Text field whose analyzer analyzes `text`
+    ///   and whose terms are suggested. Not `_id`.
+    /// * `text` - The text to correct.
+    /// * `options` - The settings of laurus's `SuggestRequest` in
+    ///   camelCase: `numSug`, `suggestMode` (`when_not_in_index`,
+    ///   `more_popular` or `always`), `maxEdits`, `minPrefix`,
+    ///   `maxInspections`, `accuracy`, `thresholdFrequency`,
+    ///   `minQueryLength`, `maxQueryLength`, `maxQueryFrequency` and
+    ///   `comparator` (`score` or `frequency`). One left out, `undefined`
+    ///   or `null` keeps its default.
+    ///
+    /// # Returns
+    ///
+    /// `{tokens}`: one entry per token, in the order the analyzer gives
+    /// them, with `token`, its byte offsets in the text (`startOffset`,
+    /// `endOffset`, in UTF-8) and its `suggestions`, best first, each with
+    /// `word`, `score` and `freq`. A token without suggestions has an
+    /// empty list.
+    ///
+    /// # Errors
+    ///
+    /// Rejects for an option the method does not take, a value of the
+    /// wrong type, a count that is not an integer from 0 to 4294967295, a
+    /// mode or comparator name laurus does not read, a field that is not
+    /// an indexed Text field, or a setting out of range.
+    #[wasm_bindgen]
+    pub async fn suggest(
+        &self,
+        field: String,
+        text: String,
+        options: Option<js_sys::Object>,
+    ) -> Result<JsValue, JsValue> {
+        let request = suggest_request(field, text, options)?;
+        let response = self.engine.suggest(request).map_err(laurus_err)?;
+        suggest_response_to_js(response)
     }
 }
 
@@ -3827,5 +3879,282 @@ mod tests {
             .map(|(label, _)| *label)
             .collect();
         assert!(accepted.is_empty(), "accepted: {accepted:?}");
+    }
+
+    // ── Spelling suggestions (Issue #1945) ─────────────────────────────────
+
+    use serde_json::json;
+
+    /// An in-memory index whose `body` is, per document, "search engine",
+    /// "search index", "engine room" and "engin": "search" is in 2 of them,
+    /// "engine" in 2 and the misspelling "engin" in 1. It has an Integer
+    /// field `count` too.
+    async fn suggest_index() -> WasmIndex {
+        let mut schema = WasmSchema::new();
+        schema
+            .add_text_field(
+                "body".to_string(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("addTextField must succeed");
+        schema
+            .add_integer_field("count".to_string(), None, None, None, None)
+            .expect("addIntegerField must succeed");
+        let index = WasmIndex::create(Some(schema), None, None)
+            .await
+            .expect("index creation must succeed");
+        for (i, body) in ["search engine", "search index", "engine room", "engin"]
+            .iter()
+            .enumerate()
+        {
+            let doc = js_object(json!({ "body": body }));
+            index
+                .put_document(format!("doc{i}"), doc.into())
+                .await
+                .expect("put_document must succeed");
+        }
+        index.commit().await.expect("commit must succeed");
+        index
+    }
+
+    /// A plain JS object of `value`, as a caller passes one.
+    fn js_object(value: serde_json::Value) -> js_sys::Object {
+        js_sys::JSON::parse(&value.to_string())
+            .unwrap()
+            .dyn_into::<js_sys::Object>()
+            .expect("a JSON object parses to a JS object")
+    }
+
+    /// `index.suggest(field, text, options)` as JSON, or its error.
+    async fn suggest_json(
+        index: &WasmIndex,
+        field: &str,
+        text: &str,
+        options: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value, String> {
+        index
+            .suggest(field.to_string(), text.to_string(), options.map(js_object))
+            .await
+            .map(|response| serde_wasm_bindgen::from_value(response).unwrap())
+            .map_err(|error| error.as_string().unwrap_or_default())
+    }
+
+    /// The suggested words of each token, in order.
+    fn suggested_words(response: &serde_json::Value) -> Vec<Vec<String>> {
+        response["tokens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|token| {
+                token["suggestions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|s| s["word"].as_str().unwrap().to_string())
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Each token gets its offsets and its suggestions; a token without
+    /// suggestions is listed with an empty list.
+    #[wasm_bindgen_test]
+    async fn suggest_gives_each_token_its_suggestions() {
+        let index = suggest_index().await;
+        let response = suggest_json(&index, "body", "serch engne", None)
+            .await
+            .unwrap();
+        let tokens = response["tokens"].as_array().unwrap();
+        assert_eq!(
+            (
+                &tokens[0]["token"],
+                &tokens[0]["startOffset"],
+                &tokens[0]["endOffset"]
+            ),
+            (&json!("serch"), &json!(0), &json!(5))
+        );
+        assert_eq!(tokens[1]["startOffset"], json!(6));
+        assert_eq!(
+            suggested_words(&response),
+            [vec!["search"], vec!["engine", "engin"]]
+        );
+        assert_eq!(tokens[0]["suggestions"][0]["freq"], json!(2));
+
+        let held = suggest_json(&index, "body", "search", None).await.unwrap();
+        assert_eq!(
+            held,
+            json!({"tokens": [
+                {"token": "search", "startOffset": 0, "endOffset": 6, "suggestions": []},
+            ]})
+        );
+    }
+
+    /// The options reach the engine, by their camelCase names.
+    #[wasm_bindgen_test]
+    async fn suggest_passes_each_option_to_the_engine() {
+        let index = suggest_index().await;
+        let words = |options: serde_json::Value, text: &'static str| {
+            let index = &index;
+            async move {
+                suggested_words(
+                    &suggest_json(index, "body", text, Some(options))
+                        .await
+                        .unwrap(),
+                )
+            }
+        };
+        let none: Vec<Vec<String>> = vec![vec![]];
+        assert_eq!(words(json!({}), "engin").await, none);
+        assert_eq!(
+            words(json!({"suggestMode": "ALWAYS"}), "engin").await,
+            [vec!["engine"]]
+        );
+        assert_eq!(
+            words(
+                json!({"suggestMode": "more_popular", "maxQueryFrequency": 3}),
+                "engine"
+            )
+            .await,
+            none
+        );
+        assert_eq!(words(json!({"maxEdits": 1}), "serh").await, none);
+        // No term starts as "angine" does; with no shared prefix, "engine"
+        // is 1 edit away ("engin", 2 edits away, still has to share the
+        // first code point).
+        assert_eq!(words(json!({}), "angine").await, none);
+        assert_eq!(
+            words(json!({"minPrefix": 0}), "angine").await,
+            [vec!["engine"]]
+        );
+        assert_eq!(words(json!({"numSug": 1}), "engim").await, [vec!["engin"]]);
+        assert_eq!(
+            words(json!({"comparator": "frequency"}), "engim").await,
+            [vec!["engine", "engin"]]
+        );
+        assert_eq!(words(json!({"minQueryLength": 6}), "engim").await, none);
+        assert_eq!(
+            words(json!({"minQueryLength": 2, "maxQueryLength": 4}), "engim").await,
+            none
+        );
+        assert_eq!(
+            words(json!({"accuracy": 0.7}), "engim").await,
+            [vec!["engin"]]
+        );
+        assert_eq!(
+            words(json!({"thresholdFrequency": 1}), "engim").await,
+            [vec!["engine"]]
+        );
+        assert_eq!(
+            words(
+                json!({"minPrefix": 1, "maxInspections": 5, "numSug": null}),
+                "engim"
+            )
+            .await,
+            [vec!["engin", "engine"]]
+        );
+    }
+
+    /// An option the method does not take, a value of the wrong type, a
+    /// count out of range, an unknown name and a value the engine refuses
+    /// are errors naming the problem.
+    #[wasm_bindgen_test]
+    async fn suggest_refuses_invalid_options() {
+        let index = suggest_index().await;
+        let cases = [
+            (json!({"size": 3}), "Index.suggest: unknown field `size`"),
+            (
+                json!({"numSug": "3"}),
+                "Index.suggest: invalid type: string \"3\"",
+            ),
+            (
+                json!({"numSug": -1}),
+                "Index.suggest: numSug must be an integer from 0 to 4294967295, got -1",
+            ),
+            (json!({"numSug": 0}), "num_sug must be 1 or more"),
+            (
+                json!({"suggestMode": "missing"}),
+                "unknown suggest mode \"missing\"",
+            ),
+            (json!({"comparator": "sort"}), "unknown comparator \"sort\""),
+        ];
+        for (options, message) in cases {
+            let error = suggest_json(&index, "body", "serch", Some(options.clone()))
+                .await
+                .unwrap_err();
+            assert!(error.contains(message), "{options}: {error}");
+        }
+        for (field, message) in [
+            ("nope", "unknown field 'nope'"),
+            ("_id", "holds the document ids"),
+            ("count", "is not a Text field"),
+        ] {
+            let error = suggest_json(&index, field, "serch", None)
+                .await
+                .unwrap_err();
+            assert!(error.contains(message), "{field}: {error}");
+        }
+    }
+
+    /// An options object with `key` set to `value`, which JSON cannot
+    /// always hold (`NaN`, the infinities, `undefined`).
+    fn options_with(key: &str, value: JsValue) -> js_sys::Object {
+        let object = js_sys::Object::new();
+        js_sys::Reflect::set(&object, &JsValue::from_str(key), &value).unwrap();
+        object
+    }
+
+    /// `NaN` and the infinities reach the checks, instead of being read as
+    /// left out; `undefined` is left out, for a key the method takes or
+    /// not.
+    #[wasm_bindgen_test]
+    async fn suggest_checks_numbers_json_cannot_hold() {
+        let index = suggest_index().await;
+        let suggest = |options: js_sys::Object| {
+            index.suggest("body".to_string(), "engim".to_string(), Some(options))
+        };
+        let refused = [
+            ("accuracy", f64::NAN, "accuracy must be finite"),
+            (
+                "maxQueryFrequency",
+                f64::INFINITY,
+                "max_query_frequency must be finite",
+            ),
+            (
+                "numSug",
+                f64::INFINITY,
+                "Index.suggest: numSug must be an integer from 0 to 4294967295, got Infinity",
+            ),
+            (
+                "minPrefix",
+                f64::NAN,
+                "Index.suggest: minPrefix must be an integer from 0 to 4294967295, got NaN",
+            ),
+        ];
+        for (key, value, message) in refused {
+            let error = suggest(options_with(key, JsValue::from_f64(value)))
+                .await
+                .unwrap_err()
+                .as_string()
+                .unwrap_or_default();
+            assert!(error.contains(message), "{key} {value}: {error}");
+        }
+        for key in ["accuracy", "size"] {
+            let response = suggest(options_with(key, JsValue::UNDEFINED))
+                .await
+                .unwrap_or_else(|e| panic!("{key}: undefined was refused: {e:?}"));
+            let response: serde_json::Value = serde_wasm_bindgen::from_value(response).unwrap();
+            assert_eq!(
+                suggested_words(&response),
+                [vec!["engin", "engine"]],
+                "{key}"
+            );
+        }
     }
 }

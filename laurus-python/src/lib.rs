@@ -15,6 +15,7 @@ mod index;
 mod query;
 mod schema;
 mod search;
+mod suggest;
 
 use analysis::{PySynonymDictionary, PySynonymGraphFilter, PyToken, PyWhitespaceTokenizer};
 use index::{PyCommitPolicy, PyIndex, PyWalSyncPolicy, peek_commit_generation};

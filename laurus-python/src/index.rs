@@ -12,6 +12,7 @@ use crate::search::{
     PyGroupBy, PyLateInteractionRescore, PySearchResponse, build_request_from_py,
     to_py_search_response, track_total_hits_from_py,
 };
+use crate::suggest::{SuggestOptions, suggest_request, suggest_response_to_dict};
 use laurus::index_dir::IndexDirClaim;
 use laurus::{
     CommitPolicy, DEFAULT_GROUP_MAX_BYTES, DEFAULT_GROUP_MAX_RECORDS, Embedder, Engine,
@@ -938,6 +939,102 @@ impl PyIndex {
         dict.set_item("vector_fields", vf)?;
         dict.set_item("commit_generation", stats.commit_generation)?;
         Ok(dict.into_any().unbind())
+    }
+
+    /// Suggest spelling corrections for each word of a text from the terms
+    /// of an indexed Text field, as Elasticsearch's term suggester does
+    /// (Issue #1945).
+    ///
+    /// The text is analyzed with the field's analyzer, and each token is
+    /// checked against the field's committed terms, all on one snapshot of
+    /// the index. The settings have the names of laurus's `SuggestRequest`,
+    /// and one left out (or `None`) keeps its default.
+    ///
+    /// Args:
+    ///     field: The indexed Text field whose analyzer analyzes `text`
+    ///         and whose terms are suggested. Not `_id`.
+    ///     text: The text to correct.
+    ///     num_sug: The most suggestions per token, 1 or more (default 5).
+    ///     suggest_mode: When a token gets suggestions:
+    ///         `"when_not_in_index"` (the default; only a token no
+    ///         document holds), `"more_popular"` (only words more
+    ///         documents hold than hold the token) or `"always"`, in any
+    ///         ASCII case.
+    ///     max_edits: The most edits between a suggestion and the token,
+    ///         1 or 2 (default 2).
+    ///     min_prefix: How many leading code points a suggestion shares
+    ///         with the token (default 1).
+    ///     max_inspections: How many candidates are kept for each
+    ///         suggestion asked for, 1 or more (default 5).
+    ///     accuracy: The least score of a suggestion, `1 - edits / length`
+    ///         (default 0.5).
+    ///     threshold_frequency: How many documents a suggestion must be
+    ///         in: from 1 up, a whole number it must be in more than; below
+    ///         1, a fraction of the documents (default 0).
+    ///     min_query_length: The shortest token, in code points, that gets
+    ///         suggestions (default 4).
+    ///     max_query_length: The longest token, in code points, that gets
+    ///         suggestions, at least `min_query_length` (no limit by
+    ///         default).
+    ///     max_query_frequency: The most documents that can hold a token
+    ///         that gets suggestions: from 1 up, a whole number; below 1, a
+    ///         fraction of the documents (default 0.01).
+    ///     comparator: The order of the suggestions: `"score"` (the
+    ///         default; by score, then document frequency) or
+    ///         `"frequency"` (by document frequency, then score).
+    ///
+    /// Returns:
+    ///     A dict `{"tokens": [...]}` with one entry per token, in the
+    ///     order the analyzer gives them: `"token"`, its byte offsets in
+    ///     the text (`"start_offset"`, `"end_offset"`, in UTF-8) and its
+    ///     `"suggestions"`, best first, each a dict with `"word"`,
+    ///     `"score"` and `"freq"`. A token without suggestions has an
+    ///     empty list; a token is never its own suggestion.
+    ///
+    /// Raises:
+    ///     `ValueError` for a field that is not an indexed Text field, a
+    ///     setting out of range, or a mode or comparator name laurus does
+    ///     not read; `OverflowError` for a negative count; `TypeError` for
+    ///     a keyword the method does not take.
+    #[pyo3(signature = (field, text, *, num_sug=None, suggest_mode=None, max_edits=None, min_prefix=None, max_inspections=None, accuracy=None, threshold_frequency=None, min_query_length=None, max_query_length=None, max_query_frequency=None, comparator=None))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn suggest(
+        &self,
+        py: Python,
+        field: String,
+        text: String,
+        num_sug: Option<u32>,
+        suggest_mode: Option<String>,
+        max_edits: Option<u32>,
+        min_prefix: Option<u32>,
+        max_inspections: Option<u32>,
+        accuracy: Option<f32>,
+        threshold_frequency: Option<f32>,
+        min_query_length: Option<u32>,
+        max_query_length: Option<u32>,
+        max_query_frequency: Option<f32>,
+        comparator: Option<String>,
+    ) -> PyResult<Py<PyAny>> {
+        let request = suggest_request(
+            field,
+            text,
+            SuggestOptions {
+                num_sug,
+                suggest_mode,
+                max_edits,
+                min_prefix,
+                max_inspections,
+                accuracy,
+                threshold_frequency,
+                min_query_length,
+                max_query_length,
+                max_query_frequency,
+                comparator,
+            },
+        )?;
+        let engine = self.engine()?;
+        let response = py.detach(|| engine.suggest(request)).map_err(laurus_err)?;
+        suggest_response_to_dict(py, &response)
     }
 
     fn __repr__(&self) -> String {

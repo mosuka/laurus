@@ -91,6 +91,11 @@ const stats = index.stats();
 // { documentCount: 42, vectorFields: {
 //     embedding: { count: 42, dimension: 384 }
 // } }
+
+// Spelling suggestions for each word of a text, from a Text field's terms
+const suggestions = await index.suggest("title", "serch engne", { numSug: 3 });
+// { tokens: [{ token, startOffset, endOffset,
+//              suggestions: [{ word, score, freq }, ...] }, ...] }
 ```
 
 ### Durability / WAL

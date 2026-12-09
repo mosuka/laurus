@@ -22,6 +22,7 @@ mod query;
 mod schema;
 mod search;
 mod storage;
+mod suggest;
 mod wal;
 
 use wasm_bindgen::prelude::wasm_bindgen;

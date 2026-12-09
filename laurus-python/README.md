@@ -212,6 +212,18 @@ results = index.search("title:rust", rescore=rescore).results
 
 With a `"candle_colbert"` embedder on the field, documents and the rescore query can be text instead.
 
+## Spelling Suggestions
+
+`suggest` suggests corrections for each word of a text from the terms of an indexed Text field, as Elasticsearch's term suggester does:
+
+```python
+response = index.suggest("title", "serch engne", num_sug=3)
+for token in response["tokens"]:
+    print(token["token"], [s["word"] for s in token["suggestions"]])
+```
+
+See the API reference for its settings.
+
 ## Text Analysis
 
 ```python

@@ -56,8 +56,9 @@ class Index {
 | `searchWithRequest(request)` | `SearchRequest` で検索。総ヒット数は、その `trackTotalHits` で求めます。 |
 | `searchBatch(queries, limit?, offset?, highlight?, groupBy?, trackTotalHits?)` | 複数の DSL 文字列クエリを並列実行します。戻り値は `Promise<SearchResponse[]>` で、`responses[i]` は `queries[i]` のレスポンスです。各レスポンスは自分の `totalHits` を持ちます。空入力の場合は `[]` を返します。`highlight`・`groupBy`・`trackTotalHits` はすべてのクエリに同一に適用されます。文字列でない要素は、code `StringExpected` と位置を示すメッセージ（`queries[1]: expected a DSL string, got a number`）の例外を投げます。エンジンが断ったクエリは、`search` がそのクエリに投げるのと同じ例外を投げ、メッセージの先頭にクエリの位置が付きます: `queries[1]: ...`（Issue #1627）。 |
 | `stats()` | インデックス統計（`documentCount`、`vectorFields`）を返す。 |
+| `suggest(field, text, options?)` | 文字列の各語のスペル修正の候補を、索引済みの Text フィールドのタームから提案する（Issue #1945）。[スペル修正の候補](#スペル修正の候補)を参照。 |
 
-ドキュメント操作と検索メソッドはすべて非同期で Promise を返します。
+ドキュメント操作、検索メソッド、`suggest` はすべて非同期で Promise を返します。
 `stats()` は同期メソッドです。検索メソッドはどれも
 [`SearchResponse`](#searchresponse) を返し、その `results` が結果のページです
 （Issue #1472）。`totalHits` を求められるのは `search`・`searchWithRequest`・
@@ -71,6 +72,42 @@ interface IndexStats {
   vectorFields: Record<string, { count: number; dimension: number }>;
 }
 ```
+
+### スペル修正の候補
+
+`suggest(field, text, options?)` は、文字列の各語のスペル修正の候補を、索引済みの Text フィールドのタームから提案します。Elasticsearch の term suggester と同じ働きです（Issue #1945）。文字列をフィールドのアナライザーで解析し、すべてのトークンを commit 済みの索引の 1 つのスナップショットで確かめます。[文字列の修正候補](../laurus/spelling_correction.md#文字列の修正候補)を参照してください。[HTTP ゲートウェイのグループ化の例](../laurus-server/http_gateway.md#グループ化付き検索)の 4 つの chunk に対しては、次のようになります。
+
+```javascript
+console.log(JSON.stringify(await index.suggest("body", "Rust ownrship ruls")));
+// {"tokens":[{"token":"rust","startOffset":0,"endOffset":4,"suggestions":[]},{"token":"ownrship","startOffset":5,"endOffset":13,"suggestions":[{"word":"ownership","score":0.875,"freq":1}]},{"token":"ruls","startOffset":14,"endOffset":18,"suggestions":[{"word":"rules","score":0.75,"freq":1},{"word":"rust","score":0.5,"freq":3}]}]}
+```
+
+Promise は `{ tokens }` で解決し、アナライザーが返す順に、トークンごとに 1 つの要素を持ちます。各要素は、解析後のトークン、文字列の中のバイトの位置（UTF-8）、良い順の候補を持ち、候補はそれぞれ語、スコア、文書頻度を持ちます。候補の無いトークンは空の配列を持ちます。"rust" は索引にあるので、既定のモードでは候補が出ません。トークンそのものが候補になることはありません。
+
+`options`（`SuggestOptions`）は `SuggestRequest` の設定を camelCase にしたもので、[要求](../laurus/spelling_correction.md#要求)で説明しています。省いたもの、`undefined` や `null` にしたものは既定値になります。メソッドが受けないオプションも、`undefined` や `null` なら、HTTP ゲートウェイと同じく誤りにしません。
+
+| オプション | 既定値 | 説明 |
+| :--- | :--- | :--- |
+| `numSug` | `5` | 1 トークンあたりの候補の最大数。1 以上 |
+| `suggestMode` | `"when_not_in_index"` | どのトークンに候補を出すか。`"when_not_in_index"`（どの文書にも無いトークンだけ）、`"more_popular"`（トークンより多くの文書にある語だけ）、`"always"` のいずれか。ASCII の大文字・小文字は区別しない |
+| `maxEdits` | `2` | 候補とトークンの編集距離の上限。1 か 2 |
+| `minPrefix` | `1` | 候補がトークンと共有する先頭のコードポイントの数 |
+| `maxInspections` | `5` | 求める候補 1 つあたりに残す候補の数。1 以上 |
+| `accuracy` | `0.5` | 候補のスコアの下限。スコアは `1 - 編集距離 / 長さ` |
+| `thresholdFrequency` | `0` | 候補が含まれていなければならない文書の数。1 以上なら、その数を超える文書の数（整数）。1 未満なら、文書の数に対する割合 |
+| `minQueryLength` | `4` | 候補を出すトークンの最短の長さ（コードポイント） |
+| `maxQueryLength` | 上限なし | 候補を出すトークンの最長の長さ（コードポイント）。`minQueryLength` 以上 |
+| `maxQueryFrequency` | `0.01` | 候補を出すトークンを含んでよい文書の数の上限。1 以上なら文書の数（整数）、1 未満なら文書の数に対する割合 |
+| `comparator` | `"score"` | 候補の順序。`"score"`（スコア、次に文書頻度の順）か `"frequency"`（文書頻度、次にスコアの順） |
+
+メソッドが受けないオプション、型の違う値、0 から 4294967295 までの整数でない数、laurus が読まないモードや順序の名前、索引済みの Text フィールドでないフィールド、範囲外の設定では、Promise は reject します。
+
+```text
+Error: Invalid argument: unknown suggest mode "missing", expected one of: when_not_in_index, more_popular, always
+Error: Index.suggest: unknown field `size`, expected one of `numSug`, `suggestMode`, `maxEdits`, `minPrefix`, `maxInspections`, `accuracy`, `thresholdFrequency`, `minQueryLength`, `maxQueryLength`, `maxQueryFrequency`, `comparator`
+```
+
+`options` の中の `NaN` と無限大は、napi-rs 自身が `Failed to convert js number to serde_json::Number` で断ります。`search` の `trackTotalHits` と同じく、Promise を通さず、メソッドを呼んだときに throw します。
 
 ### WAL 同期ポリシー / 永続性
 
