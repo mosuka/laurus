@@ -46,7 +46,20 @@ runs:
         # --retry alone retries only curl's transient errors; a download
         # that failed with HTTP 618 failed jobs (Issue #1829).
         curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors "${url}" -o "${install_dir}/protoc.zip"
-        unzip -q "${install_dir}/protoc.zip" -d "${install_dir}"
+        case "${RUNNER_OS}" in
+          Windows)
+            # Git Bash on the Windows image 20261207.335.1 has no unzip
+            # (Issue #1975), so a Windows runner always extracts with
+            # PowerShell's Expand-Archive: both that image and the one
+            # before list PowerShell, and Expand-Archive is built into it.
+            echo "Extracting ${install_dir}/protoc.zip with PowerShell's Expand-Archive"
+            pwsh -NoProfile -NonInteractive -Command "\$ErrorActionPreference = 'Stop'; Expand-Archive -LiteralPath '${install_dir}/protoc.zip' -DestinationPath '${install_dir}' -Force"
+            ;;
+          *)
+            echo "Extracting ${install_dir}/protoc.zip with unzip"
+            unzip -q "${install_dir}/protoc.zip" -d "${install_dir}"
+            ;;
+        esac
 
         echo "${install_dir}/bin" >> "${GITHUB_PATH}"
         "${install_dir}/bin/protoc" --version
