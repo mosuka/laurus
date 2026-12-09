@@ -167,6 +167,13 @@ pub struct EngineStats {
     /// advances by 1 on every [`Engine::commit`] that actually applied a
     /// document (put/add/delete) since the previous one (Issue #1088).
     ///
+    /// It never runs ahead of what `commit_generation.json` publishes (Issue
+    /// #1963). A commit whose save of the generation published nothing
+    /// leaves it unchanged. When the file was published and only the sync
+    /// after its rename failed, it is the published value; a crash before a
+    /// later sync may then bring back the previous file, and with it the
+    /// previous value.
+    ///
     /// Lets a separate process/instance reopening this same storage detect
     /// "something changed since I last checked" in O(1), instead of
     /// hashing the whole store directory on a timer. Does **not** reflect
@@ -464,10 +471,10 @@ pub(crate) mod test_hooks {
 /// #1101) can read it directly without building an `Engine`.
 pub(crate) const COMMIT_GENERATION_FILE: &str = "commit_generation.json";
 
-/// On-disk payload for [`COMMIT_GENERATION_FILE`], written/read via
-/// [`crate::storage::manifest::save_checksummed_json`]/`load_checksummed_json`
-/// -- the same crash-atomic, checksummed framing every other small control
-/// file in laurus uses (Issue #1022).
+/// On-disk payload for [`COMMIT_GENERATION_FILE`], written via
+/// [`crate::storage::manifest::save_checksummed_json_until_published`] and
+/// read via `load_checksummed_json` -- the same crash-atomic, checksummed
+/// framing every other small control file in laurus uses (Issue #1022).
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CommitGenerationFile {
     pub(crate) generation: u64,
@@ -495,8 +502,9 @@ struct CommitGenerationTracker {
     /// [`AppliedSeqs::watermark`] as of the last commit, purely in-memory.
     /// See [`Self::has_nothing_to_commit`].
     last_watermark: Arc<AtomicU64>,
-    /// Held by [`Self::advance_if_changed`] across its check, its increment
-    /// and its save of `commit_generation.json` (Issue #1961). The file's
+    /// Held by [`Self::advance_if_changed`] across its check, its save of
+    /// `commit_generation.json` and its update of the in-memory generation
+    /// (Issues #1961 and #1963). The file's
     /// staging name is fixed, so two saves at once made the second rename
     /// fail, and a generation taken before one save could reach the file
     /// after a later one.
@@ -566,11 +574,21 @@ impl CommitGenerationTracker {
     /// sees the progress it recorded, and does not advance the generation
     /// again for the same progress. After a failed save it does, as any
     /// commit after a failed one does.
+    ///
+    /// The in-memory generation follows what the file publishes, which is
+    /// what the next open reads unless a crash undoes a publication whose
+    /// sync failed (Issue #1963). A save that published nothing
+    /// leaves it where it was. A save that published the file but failed
+    /// the sync after its rename moves it to the published value, as the
+    /// lexical manifest does (Issue #1542), and returns the sync error; the
+    /// failed commit records no progress, so the next one runs even with no
+    /// write in between, and saves the next generation with a sync.
     fn advance_if_changed(&self, progress_before: u64) -> Result<()> {
         let _save = self.save_lock.lock();
         if progress_before > self.last_progress.load(Ordering::Acquire) {
-            let new_generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
-            crate::storage::manifest::save_checksummed_json(
+            // Under the lock, nothing else writes the generation.
+            let new_generation = self.generation.load(Ordering::Acquire) + 1;
+            let sync_error = crate::storage::manifest::save_checksummed_json_until_published(
                 self.root_storage.as_ref(),
                 COMMIT_GENERATION_FILE,
                 None,
@@ -578,6 +596,10 @@ impl CommitGenerationTracker {
                     generation: new_generation,
                 },
             )?;
+            self.generation.store(new_generation, Ordering::Release);
+            if let Some(error) = sync_error {
+                return Err(error);
+            }
             // `fetch_max`: a concurrent ladder with an older snapshot must
             // not lower it, or the next commit would advance it again.
             self.last_progress
@@ -1017,9 +1039,10 @@ pub struct Engine {
     /// types release themselves in their own `Drop` impl).
     _storage_lock: Option<Box<dyn crate::storage::StorageLock>>,
     /// Persisted, cross-process commit generation counter (Issue #1088),
-    /// seeded from `commit_generation.json` at build time. Bumped and
-    /// re-persisted by [`run_commit_ladder`] whenever a commit actually
-    /// applied something new; read back by [`Self::stats`].
+    /// seeded from `commit_generation.json` at build time. Saved by
+    /// [`run_commit_ladder`] whenever a commit actually applied something
+    /// new, and advanced in memory once the save published it (Issue
+    /// #1963); read back by [`Self::stats`].
     commit_generation: CommitGenerationTracker,
     /// How many warnings [`Self::warn_missing_documents`] logged, so that a
     /// test can count its own engine's (Issue #1821).
@@ -2536,7 +2559,9 @@ impl Engine {
     /// # Errors
     ///
     /// Returns an error if flushing the WAL, committing the lexical store,
-    /// vector store, document store, or truncating the WAL fails, or
+    /// vector store, document store, truncating the WAL, or saving
+    /// `commit_generation.json` fails (see
+    /// [`EngineStats::commit_generation`] for what a failed save leaves), or
     /// [`LaurusError::WritesStopped`], committing nothing, once writes
     /// stopped (Issue #1492): the commit would persist in-memory state that
     /// may disagree with the WAL, and truncate the record the replay needs.
@@ -2639,6 +2664,10 @@ impl Engine {
     /// does not touch the lexical/vector stores at all -- it is a single
     /// atomic load, safe to call as often as needed (e.g. to cheaply decide
     /// whether a reload is worth doing).
+    ///
+    /// It never runs ahead of `commit_generation.json`: a commit whose save
+    /// of the generation published nothing leaves it unchanged (Issue
+    /// #1963). See [`EngineStats::commit_generation`].
     pub fn commit_generation(&self) -> u64 {
         self.commit_generation.current()
     }
@@ -7591,10 +7620,13 @@ mod tests {
 
     /// A storage that runs a closure at the first rename of the staging file
     /// of [`COMMIT_GENERATION_FILE`], between the write of that file and its
-    /// rename, and passes every call through (Issue #1961).
+    /// rename, and passes every call through (Issue #1961). While
+    /// `fail_next_sync` is set, the next `sync` fails and clears it, which
+    /// a closure arms to fail the sync after the rename (Issue #1963).
     struct GenerationRenameHook {
         inner: Arc<dyn Storage>,
         hook: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        fail_next_sync: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl std::fmt::Debug for GenerationRenameHook {
@@ -7658,6 +7690,9 @@ mod tests {
             self.inner.create_temp_output(prefix)
         }
         fn sync(&self) -> Result<()> {
+            if self.fail_next_sync.swap(false, Ordering::SeqCst) {
+                return Err(LaurusError::storage("injected sync failure"));
+            }
             self.inner.sync()
         }
         fn close(&mut self) -> Result<()> {
@@ -7676,6 +7711,7 @@ mod tests {
         let hooked = Arc::new(GenerationRenameHook {
             inner: Arc::clone(&inner),
             hook: parking_lot::Mutex::new(None),
+            fail_next_sync: Arc::default(),
         });
         let schema = Schema::builder()
             .add_field(
@@ -7782,6 +7818,179 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// A schema of one text field, `title`, for the generation's tests.
+    fn generation_schema() -> Schema {
+        Schema::builder()
+            .add_field(
+                "title",
+                schema::FieldOption::Text(crate::lexical::core::field::TextOption::default()),
+            )
+            .build()
+    }
+
+    /// The generation `engine` reports, and the one `storage`'s
+    /// [`COMMIT_GENERATION_FILE`] holds (`None` when it is absent).
+    fn generations(engine: &Engine, storage: &dyn Storage) -> (u64, Option<u64>) {
+        let saved = crate::storage::manifest::load_checksummed_json::<CommitGenerationFile>(
+            storage,
+            COMMIT_GENERATION_FILE,
+            None,
+        )
+        .unwrap()
+        .map(|(file, _)| file.generation);
+        (engine.commit_generation(), saved)
+    }
+
+    /// A commit whose save of the generation fails before its rename, as
+    /// the staging file cannot be created: nothing is published, so the
+    /// generation stays at 1 in memory and in the file, and the next commit
+    /// takes it to 2. The mismatches it finds.
+    async fn a_save_that_fails_before_its_rename() -> Vec<String> {
+        let storage = FaultStorage::new();
+        let engine = Engine::builder(storage.clone(), generation_schema())
+            .build()
+            .await
+            .unwrap();
+        engine
+            .add_document("doc1", Document::builder().add_text("title", "one").build())
+            .await
+            .unwrap();
+        engine.commit().await.unwrap();
+        engine
+            .add_document("doc2", Document::builder().add_text("title", "two").build())
+            .await
+            .unwrap();
+
+        let mut problems = Vec::new();
+        storage.fail_create(|name| {
+            name == crate::storage::manifest::staging_file_name(COMMIT_GENERATION_FILE)
+        });
+        let failed = engine.commit().await;
+        let fired = storage.fired();
+        storage.disarm();
+        if failed.is_ok() {
+            problems.push("before the rename: the commit succeeded".to_string());
+        }
+        // The premise: the failure hit the generation's staging file.
+        if fired == 0 {
+            problems
+                .push("before the rename: the staging file's creation never failed".to_string());
+        }
+        let after_failure = generations(&engine, storage.as_ref());
+        if after_failure != (1, Some(1)) {
+            problems.push(format!(
+                "before the rename: (memory, file) {after_failure:?} after the failure, not (1, 1)"
+            ));
+        }
+        if let Err(e) = engine.commit().await {
+            problems.push(format!("before the rename: the next commit failed: {e}"));
+        }
+        let after_retry = generations(&engine, storage.as_ref());
+        if after_retry != (2, Some(2)) {
+            problems.push(format!(
+                "before the rename: (memory, file) {after_retry:?} after the next commit, not (2, 2)"
+            ));
+        }
+        drop(engine);
+        let reopened = Engine::builder(storage.clone(), generation_schema())
+            .build()
+            .await
+            .unwrap();
+        if reopened.commit_generation() != 2 {
+            problems.push(format!(
+                "before the rename: {} after reopening, not 2",
+                reopened.commit_generation()
+            ));
+        }
+        problems
+    }
+
+    /// A commit whose save of the generation publishes the file but fails
+    /// the sync after its rename: memory follows the published 2, the
+    /// commit fails and does not count, so the next commit runs with no
+    /// write in between and takes the generation to 3. The mismatches it
+    /// finds.
+    async fn a_save_whose_sync_fails_after_its_rename() -> Vec<String> {
+        let inner = unlocked_memory_storage();
+        let hooked = Arc::new(GenerationRenameHook {
+            inner: Arc::clone(&inner),
+            hook: parking_lot::Mutex::new(None),
+            fail_next_sync: Arc::default(),
+        });
+        let storage: Arc<dyn Storage> = hooked.clone();
+        let engine = Engine::builder(storage.clone(), generation_schema())
+            .build()
+            .await
+            .unwrap();
+        engine
+            .add_document("doc1", Document::builder().add_text("title", "one").build())
+            .await
+            .unwrap();
+        engine.commit().await.unwrap();
+        engine
+            .add_document("doc2", Document::builder().add_text("title", "two").build())
+            .await
+            .unwrap();
+
+        let mut problems = Vec::new();
+        *hooked.hook.lock() = Some(Box::new({
+            let fail_next_sync = Arc::clone(&hooked.fail_next_sync);
+            move || fail_next_sync.store(true, Ordering::SeqCst)
+        }));
+        let failed = engine.commit().await;
+        // The premise: the commit failed at the sync after the generation's
+        // rename, which `save_checksummed_until_published` reports this way.
+        match &failed {
+            Ok(()) => problems.push("after the rename: the commit succeeded".to_string()),
+            Err(e) if !e.to_string().contains("is published, but syncing") => problems.push(
+                format!("after the rename: the commit failed elsewhere: {e}"),
+            ),
+            Err(_) => {}
+        }
+        let after_failure = generations(&engine, inner.as_ref());
+        if after_failure != (2, Some(2)) {
+            problems.push(format!(
+                "after the rename: (memory, file) {after_failure:?} after the failure, not (2, 2)"
+            ));
+        }
+        if let Err(e) = engine.commit().await {
+            problems.push(format!("after the rename: the next commit failed: {e}"));
+        }
+        let after_retry = generations(&engine, inner.as_ref());
+        if after_retry != (3, Some(3)) {
+            problems.push(format!(
+                "after the rename: (memory, file) {after_retry:?} after the next commit, not (3, 3)"
+            ));
+        }
+        drop(engine);
+        let reopened = Engine::builder(storage, generation_schema())
+            .build()
+            .await
+            .unwrap();
+        if reopened.commit_generation() != 3 {
+            problems.push(format!(
+                "after the rename: {} after reopening, not 3",
+                reopened.commit_generation()
+            ));
+        }
+        problems
+    }
+
+    /// Issue #1963: a commit whose save of `commit_generation.json` fails
+    /// leaves the in-memory generation where the file is. When the save
+    /// fails before its rename, both stay where they were; when it published
+    /// the file and only the sync after the rename failed, memory follows
+    /// the published value, and the next commit, which runs with no write
+    /// in between, advances both. The generation used to advance in memory
+    /// before the save, so a save that failed before its rename left it one
+    /// ahead of the file.
+    #[tokio::test]
+    async fn a_failed_generation_save_leaves_the_generation_where_the_file_is() {
+        let mut problems = a_save_that_fails_before_its_rename().await;
+        problems.extend(a_save_whose_sync_fails_after_its_rename().await);
+        assert!(problems.is_empty(), "{problems:#?}");
     }
 
     #[tokio::test]
