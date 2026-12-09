@@ -54,6 +54,8 @@
 //!   `DirectSpellChecker`: no separate dictionary to build or keep in sync
 //! - Spell-corrected search that corrects a query's words and searches the
 //!   corrected query, in the shape of Solr's collation
+//! - Per-token suggestions for a text through [`Engine::suggest`], in the
+//!   shape of Elasticsearch's term suggester
 
 // Core modules
 pub mod analysis;
@@ -106,6 +108,7 @@ pub use engine::search::{
     LexicalSearchOptions, RescoreOptions, Rescorer, SearchQuery, SearchRequest,
     SearchRequestBuilder, SearchResponse, SearchResult, VectorSearchOptions, VectorSearchQuery,
 };
+pub use engine::suggest::{SuggestRequest, SuggestResponse};
 pub use engine::type_inference::{InferredValue, infer_from_json, infer_option_from_data_value};
 pub use engine::{UpdateFieldOptions, UpdateFieldOutcome};
 pub use error::{LaurusError, Result};
@@ -114,11 +117,13 @@ pub use lexical::core::field::{
     TextOption,
 };
 pub use lexical::search::features::highlight::HighlightConfig;
+pub use lexical::search::features::spell_correct::TermSuggestions;
 pub use lexical::search::searcher::{
     LexicalSearchParams, LexicalSearchQuery, LexicalSearchRequest, SortField, SortOrder, TotalHits,
     TotalHitsRelation, TrackTotalHits,
 };
 pub use maintenance::deletion::DeletionConfig;
+pub use spelling::{SuggestMode, SuggestWord, SuggestWordComparator};
 pub use storage::{Storage, StorageConfig, StorageFactory};
 pub use store::log::{DEFAULT_GROUP_MAX_BYTES, DEFAULT_GROUP_MAX_RECORDS, WalSyncPolicy};
 pub use vector::core::distance::DistanceMetric;

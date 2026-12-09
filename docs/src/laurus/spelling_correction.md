@@ -1,6 +1,6 @@
 # Spelling Correction
 
-Laurus suggests spelling corrections from the terms the index holds. `DirectSpellChecker` suggests corrections for one word; `SpellCorrectedSearchEngine` corrects the words of a query and searches the correction.
+Laurus suggests spelling corrections from the terms the index holds. `DirectSpellChecker` suggests corrections for one word; `Engine::suggest` suggests corrections for each word of a text, as Elasticsearch's term suggester does; `SpellCorrectedSearchEngine` corrects the words of a query and searches the correction.
 
 ## Suggestions from the Index
 
@@ -72,6 +72,75 @@ A document frequency is summed across segments and counts deleted documents unti
 - Lucene enumerates the terms within 1 edit first, and those within `max_edits` only if that keeps too few. For a word no document holds, the second enumeration usually runs, so Laurus enumerates once, within `max_edits`, when both enumerations fix the same prefix (when `min_prefix` is at least `max_edits − 1`, as by default) and the word is shorter than 2^24 bytes. A term within 1 edit scores higher than any term further away, or, for a word of 2 code points, as high and first in term order, so the candidates are the same.
 - Only Lucene's internal edit distance is ported. Lucene's other `StringDistance` measures, which Elasticsearch's `string_distance` selects, are not. Of the comparators, Lucene takes any; Laurus offers its two built-in ones.
 - A `num_sug` or `max_inspections` of 0 gives no suggestions, where Lucene fails with an exception.
+
+## Suggestions for a Text
+
+`Engine::suggest` suggests corrections for each word of a text from the terms of a Text field, as Elasticsearch's term suggester does. The text is analyzed with the field's analyzer, and each token gets the suggestions `DirectSpellChecker` gives for it. All tokens are checked on one snapshot of the index, the one searches see.
+
+```rust
+use laurus::storage::memory::MemoryStorageConfig;
+use laurus::{
+    Document, Engine, FieldOption, Schema, StorageConfig, StorageFactory, SuggestRequest,
+    TextOption,
+};
+
+let storage = StorageFactory::create(StorageConfig::Memory(MemoryStorageConfig::default()))?;
+let schema = Schema::builder()
+    .add_field("title", FieldOption::Text(TextOption::default()))
+    .build();
+let engine = Engine::new(storage, schema).await?;
+for (id, title) in [("1", "search engine"), ("2", "search index")] {
+    let doc = Document::builder().add_text("title", title).build();
+    engine.put_document(id, doc).await?;
+}
+engine.commit().await?;
+
+let response = engine.suggest(SuggestRequest::new("title", "serch engne"))?;
+let serch = &response.tokens[0];
+assert_eq!(
+    (serch.token.as_str(), serch.start_offset, serch.end_offset),
+    ("serch", 0, 5)
+);
+assert_eq!(serch.words[0].string, "search");
+assert_eq!(response.tokens[1].words[0].string, "engine");
+```
+
+### The Request
+
+`SuggestRequest::new(field, text)` takes the field and the text; the other settings have setters of the same names.
+
+| `SuggestRequest` field | Default | Elasticsearch | Description |
+| :--- | :--- | :--- | :--- |
+| `field` | — | `field` | The Text field whose terms are suggested, and whose analyzer analyzes the text |
+| `text` | — | `text` | The text to correct |
+| `num_sug` | `5` | `size` | The most suggestions per token, 1 or more |
+| `suggest_mode` | `WhenNotInIndex` | `suggest_mode` | When a token gets suggestions (see [Suggest Modes](#suggest-modes)) |
+| `max_edits`, `min_prefix`, `max_inspections`, `accuracy`, `threshold_frequency`, `min_query_length`, `max_query_length`, `max_query_frequency`, `comparator` | as `DirectSpellChecker` | see [Settings](#settings) | The checker's settings, with its names and defaults |
+
+`max_query_length` is an `Option`: `None`, the default, sets no limit, and `.max_query_length(n)` sets one. The checker's setters check the settings; besides, `num_sug` and `max_inspections` must be 1 or more, and `accuracy`, `threshold_frequency` and `max_query_frequency` must be finite. The tokens are not lowercased again, since the field's analyzer has analyzed them, as in Elasticsearch.
+
+### The Response
+
+`SuggestResponse::tokens` holds one `TermSuggestions` per token, in the order the analyzer gives them:
+
+| `TermSuggestions` field | Description |
+| :--- | :--- |
+| `field` | The field |
+| `token` | The token, as analyzed |
+| `start_offset`, `end_offset` | The token's byte offsets in the text, in UTF-8, as the analyzer gives them. Past a char filter that changes the text's length, they need not fall on a character boundary |
+| `words` | The suggestions, best first: each its word (`string`), score and document frequency (`freq`); none if the token has none |
+
+Every token the analyzer gives is listed, one with no suggestions too, as in Elasticsearch. So are tokens the analyzer stacks at one position, and tokens a stop filter marks stopped but keeps (`StopFilter::remove_stopped(false)`), since the index keeps them as terms. A token is never its own suggestion. An empty text, or one the analyzer gives no tokens for, gives none.
+
+### Errors
+
+`Engine::suggest` returns `InvalidArgument` for:
+
+- a field the schema does not have;
+- `_id`, whose terms are the document ids;
+- a field that is not a Text field, whose terms are not analyzed words (numbers, dates, points, bytes), or which has none (a vector field);
+- a Text field with `indexed: false`, which has no terms;
+- a `num_sug` or `max_inspections` of 0, or a setting the checker refuses or that is not finite.
 
 ## Spell-Corrected Search
 

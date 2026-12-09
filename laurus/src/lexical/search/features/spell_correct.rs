@@ -33,20 +33,30 @@ fn total_value(results: &LexicalSearchResults) -> u64 {
     results.total_hits.map_or(0, |total| total.value)
 }
 
-/// The suggestions for one token of a query, as Solr reports them per
-/// token.
+/// The suggestions for one token of a text: a query, as Solr reports them
+/// per token, or the text of an [`Engine::suggest`] request, as
+/// Elasticsearch's term suggester reports them.
+///
+/// [`Engine::suggest`]: crate::Engine::suggest
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TermSuggestions {
     /// The field whose terms the token was checked against.
     pub field: String,
     /// The token, as analyzed.
     pub token: String,
-    /// The byte offset in the query string where the token starts.
-    pub start: usize,
-    /// The byte offset in the query string where the token ends.
-    pub end: usize,
+    /// The byte offset in the text where the token starts, in UTF-8, as
+    /// the analyzer gives it
+    /// ([`Token::start_offset`](crate::analysis::token::Token::start_offset)).
+    /// Past a char filter that changes the text's length, it need not fall
+    /// on a character boundary.
+    pub start_offset: usize,
+    /// The byte offset in the text where the token ends, likewise.
+    pub end_offset: usize,
     /// The suggested words, best first; none if the token needs no
-    /// correction or has none.
+    /// correction or has none. In a spell-corrected search in
+    /// [`SuggestMode::Always`], a token the index holds is its own first
+    /// word, as in Solr; [`Engine::suggest`](crate::Engine::suggest) never
+    /// suggests the token itself.
     pub words: Vec<SuggestWord>,
 }
 
@@ -375,8 +385,8 @@ impl SpellCorrectedSearchEngine {
             .map(|token| TermSuggestions {
                 field: token.field.clone(),
                 token: token.text.clone(),
-                start: token.start,
-                end: token.end,
+                start_offset: token.start,
+                end_offset: token.end,
                 words: words.next().unwrap_or_default(),
             })
             .collect())
@@ -602,11 +612,17 @@ mod tests {
             ]
         );
         assert_eq!(
-            (results.suggestions[0].start, results.suggestions[0].end),
+            (
+                results.suggestions[0].start_offset,
+                results.suggestions[0].end_offset
+            ),
             (0, 4)
         );
         assert_eq!(
-            (results.suggestions[1].start, results.suggestions[1].end),
+            (
+                results.suggestions[1].start_offset,
+                results.suggestions[1].end_offset
+            ),
             (5, 9)
         );
         assert_eq!(results.collation.as_deref(), Some("hello world"));
@@ -754,8 +770,8 @@ mod tests {
         TermSuggestions {
             field: "body".to_string(),
             token: String::new(),
-            start: 0,
-            end: 0,
+            start_offset: 0,
+            end_offset: 0,
             words: word
                 .map(|w| SuggestWord {
                     string: w.to_string(),

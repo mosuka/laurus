@@ -20,6 +20,7 @@ cargo doc --open
 | `engine.delete_documents(id).await?` | 外部IDによるすべてのドキュメント/チャンクの削除 |
 | `engine.get_documents(id).await?` | 外部IDによるすべてのドキュメント/チャンクの取得 |
 | `engine.search(request).await?` | 検索リクエストの実行 |
+| `engine.suggest(request)?` | 文字列の単語ごとに、Text フィールドのタームからスペルの修正候補を提案（[スペル修正](spelling_correction.md#文字列の修正候補)参照） |
 | `engine.commit().await?` | 保留中のすべての変更をストレージにフラッシュ |
 | `engine.flush_wal()?` | full commit なしで WAL を durable 化（[WAL 耐久性ポリシー](persistence.md#wal-耐久性ポリシー)参照） |
 | `engine.add_field(name, field_option).await?` | 稼働中のエンジンにフィールドを動的に追加 |
@@ -193,6 +194,18 @@ cargo doc --open
 | `GroupBy::new(field)` | `field` でグループ化する。`_id` か、単一値で保存され `doc_values` が有効な `Text`・`Integer`・`Float`・`Boolean`・`DateTime` のフィールド（[グループ化に使えるフィールド](../concepts/search/result_grouping.md#グループ化に使えるフィールド)） |
 | `.group_size(n)` | 1 グループに残す hit の数。返る結果を含む（デフォルト `1`、上限は `GroupBy::MAX_GROUP_SIZE` = `100`） |
 | `GroupBy::MAX_CANDIDATES` | `10,000`。グループ化した検索が順位付けする候補の最大数で、受け付ける `offset + limit` の上限 |
+
+### SuggestRequest
+
+`engine.suggest` の要求（[文字列の修正候補](spelling_correction.md#文字列の修正候補)）。
+
+| 項目 | 説明 |
+| :--- | :--- |
+| `SuggestRequest::new(field, text)` | `text` を `field` のアナライザーで解析し、トークンごとに `field` のタームから修正候補を提案 |
+| `.num_sug(n)` | トークンごとの修正候補の最大数（既定 `5`、1 以上） |
+| `.suggest_mode(mode)` | トークンが修正候補を受けるとき。`SuggestMode::WhenNotInIndex`（既定）、`MorePopular`、`Always` |
+| `.max_edits(n)`、`.min_prefix(n)`、`.max_inspections(n)`、`.accuracy(f)`、`.threshold_frequency(f)`、`.min_query_length(n)`、`.max_query_length(n)`、`.max_query_frequency(f)`、`.comparator(c)` | 同じ既定値の、`DirectSpellChecker` の設定（[設定](spelling_correction.md#設定)） |
+| `SuggestResponse::tokens` | トークンごとに 1 つの `TermSuggestions`。`token`、`start_offset` と `end_offset`（文字列の中の UTF-8 のバイトの位置）、`words`（良い順の `SuggestWord`）を持つ |
 
 ## クエリタイプ（Lexical）
 

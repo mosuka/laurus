@@ -76,6 +76,97 @@ pub enum SuggestWordComparator {
     Frequency,
 }
 
+impl SuggestMode {
+    /// Every mode, in the order of the variants.
+    pub const ALL: [SuggestMode; 3] = [
+        SuggestMode::WhenNotInIndex,
+        SuggestMode::MorePopular,
+        SuggestMode::Always,
+    ];
+
+    /// The mode's name in a request of a front end (Issue #1945): the
+    /// variant's name in snake case.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SuggestMode::WhenNotInIndex => "when_not_in_index",
+            SuggestMode::MorePopular => "more_popular",
+            SuggestMode::Always => "always",
+        }
+    }
+}
+
+impl std::str::FromStr for SuggestMode {
+    type Err = LaurusError;
+
+    /// Reads a mode's name ([`SuggestMode::as_str`]), ignoring ASCII case
+    /// and surrounding whitespace.
+    ///
+    /// # Errors
+    ///
+    /// Returns an invalid-argument error naming the accepted names for any
+    /// other text.
+    fn from_str(name: &str) -> Result<Self> {
+        parse_name("suggest mode", name, &Self::ALL, |mode| mode.as_str())
+    }
+}
+
+impl SuggestWordComparator {
+    /// Every comparator, in the order of the variants.
+    pub const ALL: [SuggestWordComparator; 2] = [
+        SuggestWordComparator::Score,
+        SuggestWordComparator::Frequency,
+    ];
+
+    /// The comparator's name in a request of a front end (Issue #1945): the
+    /// variant's name in snake case.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SuggestWordComparator::Score => "score",
+            SuggestWordComparator::Frequency => "frequency",
+        }
+    }
+}
+
+impl std::str::FromStr for SuggestWordComparator {
+    type Err = LaurusError;
+
+    /// Reads a comparator's name ([`SuggestWordComparator::as_str`]),
+    /// ignoring ASCII case and surrounding whitespace.
+    ///
+    /// # Errors
+    ///
+    /// Returns an invalid-argument error naming the accepted names for any
+    /// other text.
+    fn from_str(name: &str) -> Result<Self> {
+        parse_name("comparator", name, &Self::ALL, |comparator| {
+            comparator.as_str()
+        })
+    }
+}
+
+/// The value of `values` whose name is `name`, ignoring ASCII case and
+/// surrounding whitespace (as `DynamicFieldPolicy` reads its names), or an
+/// invalid-argument error that names `kind` and lists the names.
+fn parse_name<T: Copy>(
+    kind: &str,
+    name: &str,
+    values: &[T],
+    as_str: impl Fn(T) -> &'static str,
+) -> Result<T> {
+    let trimmed = name.trim();
+    values
+        .iter()
+        .copied()
+        .find(|value| as_str(*value).eq_ignore_ascii_case(trimmed))
+        .ok_or_else(|| {
+            let names: Vec<&str> = values.iter().map(|value| as_str(*value)).collect();
+            LaurusError::invalid_argument(format!(
+                "unknown {kind} {name:?}, expected one of: {}",
+                names.join(", ")
+            ))
+        })
+}
+
 /// A suggested correction, as Lucene's `SuggestWord`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SuggestWord {
@@ -1740,5 +1831,44 @@ mod tests {
         assert!(first_cut >= 15, "{first_cut}");
         assert!(second_added >= 75, "{second_added}");
         assert!(ties >= 2, "{ties}");
+    }
+
+    /// Issue #1945: each mode and comparator is read back from its name, in
+    /// any ASCII case and with surrounding whitespace, and an unknown name is
+    /// refused with the names listed.
+    #[test]
+    fn modes_and_comparators_are_read_from_their_names() {
+        use std::str::FromStr;
+
+        for mode in SuggestMode::ALL {
+            assert_eq!(SuggestMode::from_str(mode.as_str()).unwrap(), mode);
+            let upper = mode.as_str().to_ascii_uppercase();
+            assert_eq!(SuggestMode::from_str(&upper).unwrap(), mode);
+            let padded = format!(" {} ", mode.as_str());
+            assert_eq!(SuggestMode::from_str(&padded).unwrap(), mode);
+        }
+        assert_eq!(
+            ["when_not_in_index", "more_popular", "always"],
+            SuggestMode::ALL.map(SuggestMode::as_str)
+        );
+        for comparator in SuggestWordComparator::ALL {
+            let parsed = SuggestWordComparator::from_str(comparator.as_str()).unwrap();
+            assert_eq!(parsed, comparator);
+        }
+        assert_eq!(
+            ["score", "frequency"],
+            SuggestWordComparator::ALL.map(SuggestWordComparator::as_str)
+        );
+
+        let error = SuggestMode::from_str("missing").unwrap_err();
+        assert!(matches!(error, LaurusError::InvalidArgument(_)), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("when_not_in_index, more_popular, always"),
+            "{error}"
+        );
+        let error = SuggestWordComparator::from_str("sort").unwrap_err();
+        assert!(error.to_string().contains("score, frequency"), "{error}");
     }
 }
