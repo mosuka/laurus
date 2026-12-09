@@ -763,6 +763,109 @@ error: invalid value 'yes' for '--track-total-hits <N|true|false>': expected an 
 
 ---
 
+## `suggest`
+
+文字列の各語のスペル修正の候補を、索引済みの Text フィールドのタームから提案します。Elasticsearch の term suggester と同じ働きです（Issue #1945）。文字列をフィールドのアナライザーで解析し、各トークンに commit 済みの索引から候補を出します。[文字列の修正候補](../laurus/spelling_correction.md#文字列の修正候補)を参照してください。
+
+```bash
+laurus suggest <TEXT> --field <FIELD> [--num-sug <N>] [--suggest-mode <MODE>]
+               [--max-edits <N>] [--min-prefix <N>] [--max-inspections <N>]
+               [--accuracy <SCORE>] [--threshold-frequency <N>]
+               [--min-query-length <N>] [--max-query-length <N>]
+               [--max-query-frequency <N>] [--comparator <ORDER>]
+```
+
+**引数:**
+
+| 引数 / フラグ | 必須 | デフォルト | 説明 |
+| :--- | :--- | :--- | :--- |
+| `<TEXT>` | はい | — | 修正する文字列 |
+| `--field <FIELD>` | はい | — | 文字列を解析するアナライザーを持ち、そのタームを候補にする、索引済みの Text フィールド。`_id` は不可 |
+| `--num-sug <N>` | いいえ | `5` | 1 トークンあたりの候補の最大数。1 以上 |
+| `--suggest-mode <MODE>` | いいえ | `when_not_in_index` | どのトークンに候補を出すか。`when_not_in_index`（どの文書にも無いトークンだけ）、`more_popular`（トークンより多くの文書にある語だけ）、`always` のいずれか。ASCII の大文字・小文字は区別しない |
+| `--max-edits <N>` | いいえ | `2` | 候補とトークンの編集距離の上限。1 か 2 |
+| `--min-prefix <N>` | いいえ | `1` | 候補がトークンと共有する先頭のコードポイントの数 |
+| `--max-inspections <N>` | いいえ | `5` | 求める候補 1 つあたりに残す候補の数。1 以上 |
+| `--accuracy <SCORE>` | いいえ | `0.5` | 候補のスコアの下限。スコアは `1 - 編集距離 / 長さ` |
+| `--threshold-frequency <N>` | いいえ | `0` | 候補が含まれていなければならない文書の数。1 以上なら、その数を超える文書の数（整数）。1 未満なら、文書の数に対する割合 |
+| `--min-query-length <N>` | いいえ | `4` | 候補を出すトークンの最短の長さ（コードポイント） |
+| `--max-query-length <N>` | いいえ | （上限なし） | 候補を出すトークンの最長の長さ（コードポイント）。`--min-query-length` 以上 |
+| `--max-query-frequency <N>` | いいえ | `0.01` | 候補を出すトークンを含んでよい文書の数の上限。1 以上なら文書の数（整数）、1 未満なら文書の数に対する割合 |
+| `--comparator <ORDER>` | いいえ | `score` | 候補の順序。`score`（スコア、次に文書頻度の順）か `frequency`（文書頻度、次にスコアの順） |
+
+設定は `SuggestRequest` のもので、[要求](../laurus/spelling_correction.md#要求)で説明しています。上のグループ化の例の 4 つの chunk に対して実行すると、次のようになります。
+
+```bash
+laurus suggest "Rust ownrship ruls" --field body
+```
+
+```text
+╭──────────┬───────┬─────┬───────────┬────────┬──────╮
+│ Token    │ Start │ End │ Word      │ Score  │ Freq │
+├──────────┼───────┼─────┼───────────┼────────┼──────┤
+│ rust     │ 0     │ 4   │ -         │        │      │
+│ ownrship │ 5     │ 13  │ ownership │ 0.8750 │ 1    │
+│ ruls     │ 14    │ 18  │ rules     │ 0.7500 │ 1    │
+│          │       │     │ rust      │ 0.5000 │ 3    │
+╰──────────┴───────┴─────┴───────────┴────────┴──────╯
+```
+
+各トークンを、文字列の中のバイトの位置とともに並べ、その候補を良い順に 1 行ずつ並べます。"rust" は索引にあるので、既定のモードでは候補が出ません（`-`）。JSON では、HTTP ゲートウェイの [`POST /v1/suggest`](../laurus-server/http_gateway.md#スペル修正の候補) が返すオブジェクトと同じになり、候補の無いトークンは空の配列を持ちます。
+
+```bash
+laurus --format json suggest "Rust ownrship ruls" --field body
+```
+
+```json
+{
+  "tokens": [
+    {
+      "end_offset": 4,
+      "start_offset": 0,
+      "suggestions": [],
+      "token": "rust"
+    },
+    {
+      "end_offset": 13,
+      "start_offset": 5,
+      "suggestions": [
+        {
+          "freq": 1,
+          "score": 0.875,
+          "word": "ownership"
+        }
+      ],
+      "token": "ownrship"
+    },
+    {
+      "end_offset": 18,
+      "start_offset": 14,
+      "suggestions": [
+        {
+          "freq": 1,
+          "score": 0.75,
+          "word": "rules"
+        },
+        {
+          "freq": 3,
+          "score": 0.5,
+          "word": "rust"
+        }
+      ],
+      "token": "ruls"
+    }
+  ]
+}
+```
+
+索引済みの Text フィールドでないフィールドと、範囲外の設定は、エンジンのエラーで拒否されます。上に挙げた以外のモードや順序の名前は、索引を開く前に拒否されます。
+
+```text
+error: invalid value 'missing' for '--suggest-mode <MODE>': unknown suggest mode "missing", expected one of: when_not_in_index, more_popular, always
+```
+
+---
+
 ## `repl`
 
 対話型 REPL セッションを開始します。詳細は [REPL](repl.md) を参照してください。

@@ -12,6 +12,7 @@
 //! - [`repl`] - Interactive Read-Eval-Print Loop session.
 //! - [`search`] - One-shot search query execution.
 //! - [`serve`] - gRPC (and optional HTTP gateway) server.
+//! - [`suggest`] - Spelling suggestions for each word of a text.
 //! - [`train`] - Train auxiliary index structures (shared PQ codebook).
 //! - [`update`] - Change a resource (an existing field's type/options).
 
@@ -26,5 +27,6 @@ pub mod put;
 pub mod repl;
 pub mod search;
 pub mod serve;
+pub mod suggest;
 pub mod train;
 pub mod update;

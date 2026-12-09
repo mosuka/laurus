@@ -1,4 +1,5 @@
-//! Search endpoints (unary + SSE streaming + batch).
+//! Search endpoints (unary + SSE streaming + batch), and spelling
+//! suggestions (Issue #1945).
 
 use std::convert::Infallible;
 
@@ -12,6 +13,7 @@ use tokio_stream::StreamExt;
 use super::GatewayState;
 use super::convert;
 use super::error::{BadRequest, GatewayError};
+use crate::convert::suggest;
 
 /// `POST /v1/search` — Executes a search and returns all results at once.
 pub async fn search(
@@ -105,4 +107,26 @@ pub async fn search_batch(
         .collect();
 
     Ok(Json(json!({ "results": results })))
+}
+
+/// `POST /v1/suggest` — Suggests spelling corrections for each word of a
+/// text from the terms of an indexed Text field (Issue #1945).
+///
+/// The body is the JSON form [`suggest::request_from_json`] reads, which
+/// the MCP `suggest` tool shares; a malformed body is a 400 naming the key.
+/// The response is the one [`suggest::response_to_json`] builds:
+/// `{"tokens": [...]}`.
+pub async fn suggest(
+    State(mut state): State<GatewayState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, Response> {
+    let request = suggest::request_from_json(&body).map_err(|e| BadRequest(e).into_response())?;
+
+    let response = state
+        .search_client
+        .suggest(request)
+        .await
+        .map_err(|s| GatewayError(s).into_response())?;
+
+    Ok(Json(suggest::response_to_json(&response.into_inner())))
 }

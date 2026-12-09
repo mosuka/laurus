@@ -613,6 +613,52 @@ Batch search failed: code: 'Client specified an invalid argument', message: "que
 
 ---
 
+## suggest
+
+文字列の各語のスペル修正の候補を、索引済みの Text フィールドのタームから提案します。Elasticsearch の term suggester と同じ働きです（Issue #1945）。文字列をフィールドのアナライザーで解析し、各トークンに commit 済みの索引から候補を出します。[文字列の修正候補](../laurus/spelling_correction.md#文字列の修正候補)を参照してください。検索する前にクエリの語を直すときや、検索で見つかる文書が少ないときに「もしかして」を示すときに使えます。
+
+### パラメータ
+
+パラメータは HTTP ゲートウェイの [`POST /v1/suggest`](../laurus-server/http_gateway.md#スペル修正の候補) の本文のキーと同じで、同じパーサーで読みます。値は JSON の文字列ではなく、そのままの値です。省いたものは既定値になります。[要求](../laurus/spelling_correction.md#要求)を参照してください。ほかのツールと同じく、引数はまずツールのパラメータとして読むので、ツールが受けない引数は、`null` でも（ゲートウェイは無視します）ツールエラーになり、型の違う値も同じです。
+
+| 名前 | 型 | 必須 | 説明 |
+| :--- | :--- | :--- | :--- |
+| `field` | 文字列 | はい | `text` を解析するアナライザーを持ち、そのタームを候補にする、索引済みの Text フィールド。`_id` は不可 |
+| `text` | 文字列 | はい | 修正する文字列 |
+| `num_sug` | 整数 | いいえ | 1 トークンあたりの候補の最大数。1 以上（デフォルト: 5） |
+| `suggest_mode` | 文字列 | いいえ | どのトークンに候補を出すか。`when_not_in_index`（デフォルト。どの文書にも無いトークンだけ）、`more_popular`（トークンより多くの文書にある語だけ）、`always` のいずれか |
+| `max_edits` | 整数 | いいえ | 候補とトークンの編集距離の上限。1 か 2（デフォルト: 2） |
+| `min_prefix` | 整数 | いいえ | 候補がトークンと共有する先頭のコードポイントの数（デフォルト: 1） |
+| `max_inspections` | 整数 | いいえ | 求める候補 1 つあたりに残す候補の数。1 以上（デフォルト: 5） |
+| `accuracy` | 数値 | いいえ | 候補のスコアの下限。スコアは `1 - 編集距離 / 長さ`（デフォルト: 0.5） |
+| `threshold_frequency` | 数値 | いいえ | 候補が含まれていなければならない文書の数。1 以上なら、その数を超える文書の数（整数）。1 未満なら、文書の数に対する割合（デフォルト: 0） |
+| `min_query_length` | 整数 | いいえ | 候補を出すトークンの最短の長さ（コードポイント。デフォルト: 4） |
+| `max_query_length` | 整数 | いいえ | 候補を出すトークンの最長の長さ（コードポイント。デフォルトは上限なし）。`min_query_length` 以上 |
+| `max_query_frequency` | 数値 | いいえ | 候補を出すトークンを含んでよい文書の数の上限。1 以上なら文書の数（整数）、1 未満なら文書の数に対する割合（デフォルト: 0.01） |
+| `comparator` | 文字列 | いいえ | 候補の順序。`score`（デフォルト。スコア、次に文書頻度の順）か `frequency`（文書頻度、次にスコアの順） |
+
+### 結果
+
+HTTP ゲートウェイが返すのと同じ JSON です。トークンごとに 1 つの要素があり、文字列の中のバイトの位置と、良い順の候補を持ちます。[グループ化の例](#グループ化の例)の chunk に対して `{"field": "body", "text": "Rust ownrship ruls"}` を渡すと、次のようになります。
+
+```json
+{"tokens":[{"end_offset":4,"start_offset":0,"suggestions":[],"token":"rust"},{"end_offset":13,"start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"end_offset":18,"start_offset":14,"suggestions":[{"freq":1,"score":0.75,"word":"rules"},{"freq":3,"score":0.5,"word":"rust"}],"token":"ruls"}]}
+```
+
+"rust" は索引にあるので、既定のモードでは候補が出ません。パーサーが知らないモードや順序の名前は、サーバーに問い合わせる前に、パラメータの名前を示したツールエラーになります。
+
+```text
+suggest_mode: unknown suggest mode "missing", expected one of: when_not_in_index, more_popular, always
+```
+
+索引済みの Text フィールドでないフィールドと、エンジンが拒否する値は、サーバーのエラーになります。
+
+```text
+Suggest failed: code: 'Client specified an invalid argument', message: "Invalid argument: suggest: field '_id' holds the document ids; suggestions come from the words of a Text field"
+```
+
+---
+
 ## 典型的なワークフロー
 
 ```text

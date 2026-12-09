@@ -815,6 +815,121 @@ error: invalid value 'yes' for '--track-total-hits <N|true|false>': expected an 
 
 ---
 
+## `suggest`
+
+Suggest spelling corrections for each word of a text from the terms of an
+indexed Text field, as Elasticsearch's term suggester does (Issue #1945).
+The text is analyzed with the field's analyzer, and each token gets its
+suggestions from the committed index; see
+[Suggestions for a Text](../laurus/spelling_correction.md#suggestions-for-a-text).
+
+```bash
+laurus suggest <TEXT> --field <FIELD> [--num-sug <N>] [--suggest-mode <MODE>]
+               [--max-edits <N>] [--min-prefix <N>] [--max-inspections <N>]
+               [--accuracy <SCORE>] [--threshold-frequency <N>]
+               [--min-query-length <N>] [--max-query-length <N>]
+               [--max-query-frequency <N>] [--comparator <ORDER>]
+```
+
+**Arguments:**
+
+| Argument / Flag | Required | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `<TEXT>` | Yes | — | The text to correct |
+| `--field <FIELD>` | Yes | — | The indexed Text field whose analyzer analyzes the text and whose terms are suggested. Not `_id` |
+| `--num-sug <N>` | No | `5` | The most suggestions per token, 1 or more |
+| `--suggest-mode <MODE>` | No | `when_not_in_index` | When a token gets suggestions: `when_not_in_index` (only a token no document holds), `more_popular` (only words more documents hold than hold the token) or `always`, in any ASCII case |
+| `--max-edits <N>` | No | `2` | The most edits between a suggestion and the token, 1 or 2 |
+| `--min-prefix <N>` | No | `1` | How many leading code points a suggestion shares with the token |
+| `--max-inspections <N>` | No | `5` | How many candidates are kept for each suggestion asked for, 1 or more |
+| `--accuracy <SCORE>` | No | `0.5` | The least score of a suggestion, `1 - edits / length` |
+| `--threshold-frequency <N>` | No | `0` | How many documents a suggestion must be in: from 1 up, a whole number it must be in more than; below 1, a fraction of the documents |
+| `--min-query-length <N>` | No | `4` | The shortest token, in code points, that gets suggestions |
+| `--max-query-length <N>` | No | (no limit) | The longest token, in code points, that gets suggestions, at least `--min-query-length` |
+| `--max-query-frequency <N>` | No | `0.01` | The most documents that can hold a token that gets suggestions: from 1 up, a whole number; below 1, a fraction of the documents |
+| `--comparator <ORDER>` | No | `score` | The order of the suggestions: `score` (by score, then document frequency) or `frequency` (by document frequency, then score) |
+
+The settings are those of `SuggestRequest`, described under
+[The Request](../laurus/spelling_correction.md#the-request). Over the four chunks
+of the grouping example above:
+
+```bash
+laurus suggest "Rust ownrship ruls" --field body
+```
+
+```text
+╭──────────┬───────┬─────┬───────────┬────────┬──────╮
+│ Token    │ Start │ End │ Word      │ Score  │ Freq │
+├──────────┼───────┼─────┼───────────┼────────┼──────┤
+│ rust     │ 0     │ 4   │ -         │        │      │
+│ ownrship │ 5     │ 13  │ ownership │ 0.8750 │ 1    │
+│ ruls     │ 14    │ 18  │ rules     │ 0.7500 │ 1    │
+│          │       │     │ rust      │ 0.5000 │ 3    │
+╰──────────┴───────┴─────┴───────────┴────────┴──────╯
+```
+
+Each token is listed with its byte offsets in the text, and each of its
+suggestions on a row of its own, best first. "rust" is in the index, so in
+the default mode it gets none (`-`). In JSON, the object is the one the HTTP
+gateway's [`POST /v1/suggest`](../laurus-server/http_gateway.md#spelling-suggestions)
+returns, and a token without suggestions has an empty list:
+
+```bash
+laurus --format json suggest "Rust ownrship ruls" --field body
+```
+
+```json
+{
+  "tokens": [
+    {
+      "end_offset": 4,
+      "start_offset": 0,
+      "suggestions": [],
+      "token": "rust"
+    },
+    {
+      "end_offset": 13,
+      "start_offset": 5,
+      "suggestions": [
+        {
+          "freq": 1,
+          "score": 0.875,
+          "word": "ownership"
+        }
+      ],
+      "token": "ownrship"
+    },
+    {
+      "end_offset": 18,
+      "start_offset": 14,
+      "suggestions": [
+        {
+          "freq": 1,
+          "score": 0.75,
+          "word": "rules"
+        },
+        {
+          "freq": 3,
+          "score": 0.5,
+          "word": "rust"
+        }
+      ],
+      "token": "ruls"
+    }
+  ]
+}
+```
+
+A field that is not an indexed Text field, and a setting out of range, are
+rejected with the engine's error. A mode or comparator name that is not one
+of those above is rejected before the index is opened:
+
+```text
+error: invalid value 'missing' for '--suggest-mode <MODE>': unknown suggest mode "missing", expected one of: when_not_in_index, more_popular, always
+```
+
+---
+
 ## `repl`
 
 Start an interactive REPL session. See [REPL](repl.md) for details.

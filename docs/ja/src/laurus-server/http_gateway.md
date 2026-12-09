@@ -45,6 +45,7 @@ laurus serve --config config.toml
 | POST | `/v1/search` | `SearchService/Search` | 検索（単発） |
 | POST | `/v1/search/stream` | `SearchService/SearchStream` | 検索（Server-Sent Events） |
 | POST | `/v1/search/batch` | `SearchService/SearchBatch` | 複数の検索を 1 回のリクエストで実行 |
+| POST | `/v1/suggest` | `SearchService/Suggest` | 文字列の各語のスペル修正の候補を提案 |
 
 ## API の使用例
 
@@ -587,6 +588,68 @@ curl -X POST http://localhost:8080/v1/search/batch \
 ```json
 {"error":{"code":400,"message":"queries[1]: Invalid argument: group_by: group_size must be between 1 and 100, got 1000"}}
 ```
+
+### スペル修正の候補
+
+`POST /v1/suggest` は、文字列の各語のスペル修正の候補を、索引済みの Text フィールドのタームから提案します。Elasticsearch の term suggester と同じ働きです（Issue #1945）。文字列をフィールドのアナライザーで解析し、すべてのトークンを commit 済みの索引の 1 つのスナップショットで確かめます。[文字列の修正候補](../laurus/spelling_correction.md#文字列の修正候補)を参照してください。Elasticsearch では `suggest` は `_search` の要求の一部ですが、候補はクエリによらないので、Laurus では独立した要求にしています。
+
+```bash
+curl -X POST http://localhost:8080/v1/suggest \
+  -H 'Content-Type: application/json' \
+  -d '{"field": "body", "text": "Rust ownrship ruls"}'
+```
+
+[グループ化の例](#グループ化付き検索)の 4 つの chunk に対する応答は、次のとおりです。
+
+```json
+{"tokens":[{"end_offset":4,"start_offset":0,"suggestions":[],"token":"rust"},{"end_offset":13,"start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"end_offset":18,"start_offset":14,"suggestions":[{"freq":1,"score":0.75,"word":"rules"},{"freq":3,"score":0.5,"word":"rust"}],"token":"ruls"}]}
+```
+
+`tokens` は、アナライザーが返す順に、トークンごとに 1 つの要素を持ちます。各要素は、解析後のトークン（`token`）、文字列の中のバイトの位置（`start_offset`・`end_offset`。UTF-8）、良い順の候補（`suggestions`）を持ち、候補はそれぞれ語（`word`）、スコア（`score`）、文書頻度（`freq`）を持ちます。候補の無いトークンは空の配列を持ちます。"rust" は索引にあるので、既定のモードでは候補が出ません。トークンそのものが候補になることはありません。
+
+本文は次のキーを受けます。`field` と `text` は必須で、省いたキーと `null` は既定値になります。
+
+| キー | 型 | 既定値 | 説明 |
+| :--- | :--- | :--- | :--- |
+| `field` | string | — | `text` を解析するアナライザーを持ち、そのタームを候補にする、索引済みの Text フィールド。`_id` は不可 |
+| `text` | string | — | 修正する文字列。空の文字列にはトークンが無い |
+| `num_sug` | integer | `5` | 1 トークンあたりの候補の最大数。1 以上（Elasticsearch の `size`） |
+| `suggest_mode` | string | `"when_not_in_index"` | どのトークンに候補を出すか。`"when_not_in_index"`（どの文書にも無いトークンだけ。Elasticsearch の `missing`）、`"more_popular"`（`popular`）、`"always"` のいずれか。ASCII の大文字・小文字は区別しない |
+| `max_edits` | integer | `2` | 候補とトークンの編集距離の上限。1 か 2 |
+| `min_prefix` | integer | `1` | 候補がトークンと共有する先頭のコードポイントの数（Elasticsearch の `prefix_length`） |
+| `max_inspections` | integer | `5` | 求める候補 1 つあたりに残す候補の数。1 以上 |
+| `accuracy` | number | `0.5` | 候補のスコアの下限。スコアは `1 - 編集距離 / 長さ` |
+| `threshold_frequency` | number | `0` | 候補が含まれていなければならない文書の数。1 以上なら、その数を超える文書の数（整数）。1 未満なら、文書の数に対する割合（Elasticsearch の `min_doc_freq`） |
+| `min_query_length` | integer | `4` | 候補を出すトークンの最短の長さ（コードポイント。Elasticsearch の `min_word_length`） |
+| `max_query_length` | integer | 上限なし | 候補を出すトークンの最長の長さ（コードポイント）。`min_query_length` 以上 |
+| `max_query_frequency` | number | `0.01` | 候補を出すトークンを含んでよい文書の数の上限。1 以上なら文書の数（整数）、1 未満なら文書の数に対する割合（Elasticsearch の `max_term_freq`） |
+| `comparator` | string | `"score"` | 候補の順序。`"score"`（スコア、次に文書頻度の順）か `"frequency"`（文書頻度、次にスコアの順。Elasticsearch の `sort`） |
+
+設定は `SuggestRequest` のもので、[要求](../laurus/spelling_correction.md#要求)で説明しています。`"num_sug": 1` では、"ruls" の候補は "rules" だけになります。
+
+```json
+{"tokens":[{"end_offset":4,"start_offset":0,"suggestions":[],"token":"rust"},{"end_offset":13,"start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"end_offset":18,"start_offset":14,"suggestions":[{"freq":1,"score":0.75,"word":"rules"}],"token":"ruls"}]}
+```
+
+不正な本文は、検索のエンドポイントと同じく、キーを示した `400 Bad Request` で拒否されます。受けないキー、型の違う値、`field` か `text` が無いこと、知らないモードや順序の名前が対象です。
+
+```json
+{"error":{"code":400,"message":"suggest_mode: unknown suggest mode \"missing\", expected one of: when_not_in_index, more_popular, always"}}
+```
+
+`_id` のように、索引済みの Text フィールドでないフィールドも拒否されます。
+
+```json
+{"error":{"code":400,"message":"Invalid argument: suggest: field '_id' holds the document ids; suggestions come from the words of a Text field"}}
+```
+
+`num_sug` の 0 のように、エンジンが拒否する値も同じです。
+
+```json
+{"error":{"code":400,"message":"Invalid argument: suggest: num_sug must be 1 or more, got 0"}}
+```
+
+処理の量はトークンの数とともに増えます。トークンごとにフィールドのタームをたどるためです。サーバーは、要求の本文の大きさのほかに、文字列の長さの上限を設けていません。
 
 ## JSON フィールド値の型推論
 

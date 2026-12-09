@@ -75,7 +75,7 @@ A document frequency is summed across segments and counts deleted documents unti
 
 ## Suggestions for a Text
 
-`Engine::suggest` suggests corrections for each word of a text from the terms of a Text field, as Elasticsearch's term suggester does. The text is analyzed with the field's analyzer, and each token gets the suggestions `DirectSpellChecker` gives for it. All tokens are checked on one snapshot of the index, the one searches see.
+`Engine::suggest` suggests corrections for each word of a text from the terms of a Text field, as Elasticsearch's term suggester does. The text is analyzed with the field's analyzer, and each token gets the suggestions `DirectSpellChecker` gives for it. All tokens are checked on one snapshot of the index, the one searches see. The server offers it as the gRPC [`Suggest`](../laurus-server/grpc_api.md#suggest) call and the HTTP gateway's [`POST /v1/suggest`](../laurus-server/http_gateway.md#spelling-suggestions), the CLI as [`laurus suggest`](../laurus-cli/commands.md#suggest), and MCP as the [`suggest`](../laurus-mcp/tools.md#suggest) tool, each with the settings below.
 
 ```rust
 use laurus::storage::memory::MemoryStorageConfig;

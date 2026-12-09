@@ -702,6 +702,71 @@ Batch search failed: code: 'Client specified an invalid argument', message: "que
 
 ---
 
+## suggest
+
+Suggest spelling corrections for each word of a text from the terms of an
+indexed Text field, as Elasticsearch's term suggester does (Issue #1945).
+The text is analyzed with the field's analyzer, and each token gets its
+suggestions from the committed index; see
+[Suggestions for a Text](../laurus/spelling_correction.md#suggestions-for-a-text).
+Useful to correct a query's words before searching it, or to offer "did you
+mean" when a search finds little.
+
+### Parameters
+
+The parameters are the keys of the HTTP gateway's
+[`POST /v1/suggest`](../laurus-server/http_gateway.md#spelling-suggestions)
+body, read by the same parser, and plain values rather than JSON strings.
+One left out keeps its default; see
+[The Request](../laurus/spelling_correction.md#the-request). As for every
+tool, the arguments are first read into the tool's parameters, so an
+argument the tool does not take is a tool error even when it is `null`,
+where the gateway ignores it, and so is a value of the wrong type.
+
+| Name | Type | Required | Description |
+| :--- | :--- | :--- | :--- |
+| `field` | string | Yes | The indexed Text field whose analyzer analyzes `text` and whose terms are suggested. Not `_id` |
+| `text` | string | Yes | The text to correct |
+| `num_sug` | integer | No | The most suggestions per token, 1 or more (default: 5) |
+| `suggest_mode` | string | No | When a token gets suggestions: `when_not_in_index` (the default; only a token no document holds), `more_popular` (only words more documents hold than hold the token) or `always` |
+| `max_edits` | integer | No | The most edits between a suggestion and the token, 1 or 2 (default: 2) |
+| `min_prefix` | integer | No | How many leading code points a suggestion shares with the token (default: 1) |
+| `max_inspections` | integer | No | How many candidates are kept for each suggestion asked for, 1 or more (default: 5) |
+| `accuracy` | number | No | The least score of a suggestion, `1 - edits / length` (default: 0.5) |
+| `threshold_frequency` | number | No | How many documents a suggestion must be in: from 1 up, a whole number it must be in more than; below 1, a fraction of the documents (default: 0) |
+| `min_query_length` | integer | No | The shortest token, in code points, that gets suggestions (default: 4) |
+| `max_query_length` | integer | No | The longest token, in code points, that gets suggestions, at least `min_query_length` (no limit by default) |
+| `max_query_frequency` | number | No | The most documents that can hold a token that gets suggestions: from 1 up, a whole number; below 1, a fraction of the documents (default: 0.01) |
+| `comparator` | string | No | The order of the suggestions: `score` (the default; by score, then document frequency) or `frequency` (by document frequency, then score) |
+
+### Result
+
+The JSON the HTTP gateway returns: one entry per token, with its byte
+offsets in the text and its suggestions, best first. For
+`{"field": "body", "text": "Rust ownrship ruls"}` over the chunks of the
+[group by example](#group-by-example):
+
+```json
+{"tokens":[{"end_offset":4,"start_offset":0,"suggestions":[],"token":"rust"},{"end_offset":13,"start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"end_offset":18,"start_offset":14,"suggestions":[{"freq":1,"score":0.75,"word":"rules"},{"freq":3,"score":0.5,"word":"rust"}],"token":"ruls"}]}
+```
+
+"rust" is in the index, so in the default mode it gets none. A mode or
+comparator name the parser does not know is a tool error naming the
+parameter, before the server is asked:
+
+```text
+suggest_mode: unknown suggest mode "missing", expected one of: when_not_in_index, more_popular, always
+```
+
+A field that is not an indexed Text field, and a value the engine rejects,
+are the server's error:
+
+```text
+Suggest failed: code: 'Client specified an invalid argument', message: "Invalid argument: suggest: field '_id' holds the document ids; suggestions come from the words of a Text field"
+```
+
+---
+
 ## Typical Workflow
 
 ```text

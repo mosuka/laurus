@@ -4,6 +4,8 @@
 //! and hybrid search queries against the index. The unified query DSL
 //! (including vector clauses like `field:"text"`) is handled by the engine
 //! internally — no query-syntax branching is needed in the service layer.
+//! `Suggest` suggests spelling corrections for a text from a field's terms
+//! (Issue #1945).
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -14,10 +16,10 @@ use tonic::{Request, Response, Status};
 
 use laurus::{Engine, TrackTotalHits};
 
-use crate::convert::{error, search as search_convert};
+use crate::convert::{error, search as search_convert, suggest as suggest_convert};
 use crate::proto::laurus::v1::{
     SearchBatchRequest, SearchBatchResponse, SearchRequest, SearchResponse, SearchResult,
-    search_service_server::SearchService as SearchServiceTrait,
+    SuggestRequest, SuggestResponse, search_service_server::SearchService as SearchServiceTrait,
 };
 
 /// gRPC SearchService implementation.
@@ -169,6 +171,33 @@ impl SearchServiceTrait for SearchService {
             .collect();
 
         Ok(Response::new(SearchBatchResponse { results }))
+    }
+
+    /// Suggests spelling corrections for each word of a text from the
+    /// terms of an indexed Text field (Issue #1945).
+    ///
+    /// [`laurus::Engine::suggest`] is synchronous, and its work grows with
+    /// the number of tokens, since each token walks the field's terms. It
+    /// runs on a blocking thread, holding the read lock on the engine as a
+    /// search does, so that a long text does not hold up an async worker
+    /// and the requests queued on it.
+    async fn suggest(
+        &self,
+        request: Request<SuggestRequest>,
+    ) -> Result<Response<SuggestResponse>, Status> {
+        let suggest_request = suggest_convert::from_proto(&request.into_inner())?;
+
+        let guard = self.engine.clone().read_owned().await;
+        let response = tokio::task::spawn_blocking(move || {
+            let engine = guard
+                .as_ref()
+                .ok_or_else(|| Status::failed_precondition("No index is open"))?;
+            engine.suggest(suggest_request).map_err(error::to_status)
+        })
+        .await
+        .map_err(|e| Status::internal(format!("the suggest task failed: {e}")))??;
+
+        Ok(Response::new(suggest_convert::response_to_proto(&response)))
     }
 }
 
