@@ -447,6 +447,11 @@ covers it. A write that never finishes (it failed or panicked, which also
 stops writes) holds the watermark below its record until the index
 is reopened (Issue #1499). When nothing races the commit (the common case), the
 snapshot covers the whole WAL and step 5 empties the file exactly as before.
+Two commits at once (an explicit one and the timer's, or two that concurrent
+writers start under `CommitPolicy::EveryDocs`) both run this ladder, side by
+side. Each store's commit, and the save of `commit_generation.json`, holds a
+lock of its own, so the two never save the same file at the same time
+(Issue #1961).
 
 ### A commit with nothing to commit
 
