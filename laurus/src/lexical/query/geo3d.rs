@@ -5366,6 +5366,16 @@ mod doc_values_tests {
         }
     }
 
+    /// Issue #1951: a geo3d clause of each shape excluded by `MustNot` after
+    /// a rare term, or wrapped in a `ConstantScoreQuery` beside one, checks
+    /// the term's documents from DocValues and walks no tree; see
+    /// [`support::check_excluded_and_wrapped_clauses`].
+    #[test]
+    fn excluded_and_wrapped_geo3d_clauses_check_the_lead_s_documents() {
+        let store = lead_store(Geo3dOption::default());
+        support::check_excluded_and_wrapped_clauses(&store, large_shapes(), small_shapes());
+    }
+
     /// Issue #1951: a geo3d clause of each shape that holds a few points,
     /// which leads a common term (1,500 documents), keeps its walk of the
     /// tree; so does one alone, or a `Should` clause with no clause that
@@ -5504,6 +5514,7 @@ mod doc_values_tests {
         let (reader, views) = readers(&store);
         assert_eq!(views.len(), 5, "the premise: a segment per batch");
         let mut wrong = Vec::new();
+        let (mut excluded_checked, mut wrapped_checked) = (0, 0);
         for (name, shape) in area_shapes() {
             let (mut checked, mut walked, mut checked_on_views) = (0, 0, 0);
             for case in 0..80 {
@@ -5513,7 +5524,9 @@ mod doc_values_tests {
                 query.scorer(reader.as_ref()).unwrap();
                 if matchers_made() > made {
                     checked += 1;
-                } else if geo {
+                    excluded_checked += usize::from(geo.only_excluded);
+                    wrapped_checked += usize::from(geo.only_wrapped);
+                } else if geo.any {
                     walked += 1;
                 }
                 let made = matchers_made();
@@ -5541,6 +5554,12 @@ mod doc_values_tests {
                      walked, {checked_on_views} checked on the views"
                 ));
             }
+        }
+        if excluded_checked < 5 || wrapped_checked < 5 {
+            wrong.push(format!(
+                "the premise: {excluded_checked} queries checked from DocValues with excluded \
+                 geo clauses only, {wrapped_checked} with wrapped ones only"
+            ));
         }
         assert!(
             wrong.is_empty(),

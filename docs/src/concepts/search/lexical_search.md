@@ -94,7 +94,7 @@ A conjunction (the `Must` and `Filter` clauses, and the `Should` clauses under `
 - A disjunction, a conjunction or an exclusion nested in a Boolean query is two-phase when one of its clauses is.
 - A graph phrase (a quoted value through a multi-word synonym) is two-phase too (Issue #1936). Its approximation is the documents that hold, for every boundary between two neighboring nodes of its graph, a term of an arc spanning it, among the arcs on a path whose terms are all in the index; on such a document, a walk over the arcs that looks only at which terms it holds keeps out a document where no path has all its terms, and only then are positions read, each term's once.
 - A span query is two-phase too (Issue #1936). A span needs a span of every clause of a near query and of both sides of a containing or a within query, so its approximation is the documents that hold every term of the span query; only on such a document are positions read, each term's once, to make the spans. A span query implemented outside laurus (a `SpanQuery` that gives no `span_plan`), or one holding such a query, still finds all its matches when its matcher is made.
-- Geo queries find all their matches when their matcher is made, so they are not two-phase, but for a `GeoDistanceQuery`, `GeoBoundingBoxQuery`, `GeoPolygonQuery`, `GeoPolylineQuery` or one of their `Geo3d` counterparts (`Geo3dDistanceQuery`, `Geo3dBoundingBoxQuery`, `Geo3dPolygonQuery`, `Geo3dPolylineQuery`) that is a `Must`, `Should` or uncached `Filter` clause of a Boolean query with a `Must` or `Filter` clause (Issue #1951). When another clause leads with few enough documents against the points its walk of the BKD tree would match, it checks that clause's documents one at a time from DocValues instead, and is two-phase then; see [GeoDistanceQuery / GeoBoundingBoxQuery](#geodistancequery--geoboundingboxquery).
+- Geo queries find all their matches when their matcher is made, so they are not two-phase, but for a `GeoDistanceQuery`, `GeoBoundingBoxQuery`, `GeoPolygonQuery`, `GeoPolylineQuery` or one of their `Geo3d` counterparts (`Geo3dDistanceQuery`, `Geo3dBoundingBoxQuery`, `Geo3dPolygonQuery`, `Geo3dPolylineQuery`) that is a `Must`, `Should` or uncached `Filter` clause of a Boolean query with a `Must` or `Filter` clause, or a `MustNot` clause, or such a query in a `ConstantScoreQuery` (Issue #1951). When another clause leads with few enough documents against the points its walk of the BKD tree would match (for a `MustNot` clause, the clauses it excludes from), it checks that clause's documents one at a time from DocValues instead, and is two-phase then; see [GeoDistanceQuery / GeoBoundingBoxQuery](#geodistancequery--geoboundingboxquery).
 
 A top-k search, not `parallel`, of a Boolean query of two or more `Should` clauses alone, with no `minimum_should_match`, each a term, a synonym, a phrase or a graph phrase, runs on Block-Max WAND instead of the Boolean's scorer (Issue #1936). It moves a phrase clause from match to match, checking positions as it goes, as Lucene's WAND does, and skips the documents whose clauses' score bounds cannot reach the top k. A phrase's bound is BM25's, `boost × (the sum of its positions' IDFs) × (k1 + 1)`, the same in every block. A graph phrase's is the same, with the largest sum of IDFs along a path, and its boost times the largest product of the boosts along a path.
 
@@ -352,9 +352,15 @@ segments were merged, keeps the walk. The first query that takes the check
 reads, as its matcher is made, the whole column of every segment with a
 tree of the field, which the segment then keeps: a hash map of 65 to 130
 bytes per point (114 MiB for a segment of 1,000,000 points). A `MustNot`
-clause, a cacheable `Filter` clause, which the
-[filter result cache](#filter-result-cache) serves (a walk fills it on first
-use), and the clauses of a `parallel` search keep the walk.
+geo clause is led by the clauses it excludes from, as it is asked only about
+their documents: the rarest of the required clauses (or the `Should`
+clauses' disjunction under `minimum_should_match`, if rarer), the `Should`
+clauses' disjunction when there is no required clause, or every live
+document when there is no clause either. A geo query in a
+`ConstantScoreQuery` checks as the query it wraps, and its matches score the
+`ConstantScoreQuery`'s boost either way. A cacheable `Filter` clause, which
+the [filter result cache](#filter-result-cache) serves (a walk fills it on
+first use), and the clauses of a `parallel` search keep the walk.
 
 `GeoDistanceQuery` is exact on the sphere: the circle is bounded by the
 lat/lon extent of its spherical cap before the haversine test, so a circle

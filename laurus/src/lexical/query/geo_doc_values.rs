@@ -438,6 +438,7 @@ pub(crate) mod test_support {
     use crate::lexical::query::BooleanQuery;
     use crate::lexical::query::Query;
     use crate::lexical::query::boolean::{BooleanClause, Occur};
+    use crate::lexical::query::constant_score::ConstantScoreQuery;
     use crate::lexical::query::graph_phrase::test_support::Lcg;
     use crate::lexical::query::graph_phrase::tests::two_phase_moves_disagree;
     use crate::lexical::query::matcher::Matcher;
@@ -713,19 +714,34 @@ pub(crate) mod test_support {
     /// A maker of random geo queries.
     pub(crate) type MakeShape = fn(&mut Lcg) -> Box<dyn Query>;
 
+    /// Which geo clauses a query of [`random_boolean`] holds.
+    #[derive(Debug, Default, Clone, Copy)]
+    pub(crate) struct GeoClauses {
+        /// Any geo clause.
+        pub(crate) any: bool,
+        /// Geo clauses, all of them `MustNot` clauses: a check from
+        /// DocValues is an excluded clause's.
+        pub(crate) only_excluded: bool,
+        /// Geo clauses, all of them in a `ConstantScoreQuery` and none a
+        /// `MustNot` clause: a check from DocValues is a wrapped clause's.
+        pub(crate) only_wrapped: bool,
+    }
+
     /// A random boolean query of one to four clauses, each a term of `body`
-    /// or a geo query `shape` makes, and each `Must`, `Should`, `Filter` or
-    /// `MustNot`, a quarter of them with a `minimum_should_match` of 1; and
-    /// the same with each geo query in [`IndexOnly`]. Whether a geo clause
-    /// is in it is the third.
+    /// or a geo query `shape` makes, a third of these in a
+    /// `ConstantScoreQuery` of a boost of 0, 1 or 2.5, and each `Must`,
+    /// `Should`, `Filter` or `MustNot`, a quarter of them with a
+    /// `minimum_should_match` of 1; and the same with each geo query in
+    /// [`IndexOnly`], inside the `ConstantScoreQuery` if any. Which geo
+    /// clauses it holds is the third.
     pub(crate) fn random_boolean(
         rng: &mut Lcg,
         shape: MakeShape,
-    ) -> (BooleanQuery, BooleanQuery, bool) {
+    ) -> (BooleanQuery, BooleanQuery, GeoClauses) {
         let msm = if rng.below(4) == 0 { 1 } else { 0 };
         let mut query = BooleanQuery::new().with_minimum_should_match(msm);
         let mut oracle = BooleanQuery::new().with_minimum_should_match(msm);
-        let mut geo = false;
+        let (mut geo_clauses, mut excluded, mut wrapped) = (0, 0, 0);
         for _ in 0..1 + rng.below(4) {
             let occur = [
                 Occur::Must,
@@ -740,16 +756,212 @@ pub(crate) mod test_support {
                 let term = TermQuery::new("body", word).with_boost(boost);
                 (Box::new(term.clone()), Box::new(term))
             } else {
-                geo = true;
+                geo_clauses += 1;
+                excluded += usize::from(occur == Occur::MustNot);
                 let mut clause = shape(rng);
                 clause.set_boost(boost);
                 let same = Box::new(IndexOnly(clause.clone_box()));
-                (clause, same)
+                if rng.below(3) == 0 {
+                    wrapped += usize::from(occur != Occur::MustNot);
+                    let score = [0.0, 1.0, 2.5][rng.below(3) as usize];
+                    (
+                        Box::new(ConstantScoreQuery::new(clause).with_boost(score)),
+                        Box::new(ConstantScoreQuery::new(same).with_boost(score)),
+                    )
+                } else {
+                    (clause, same)
+                }
             };
             query.add_clause(BooleanClause::new(clause, occur));
             oracle.add_clause(BooleanClause::new(same, occur));
         }
+        let geo = GeoClauses {
+            any: geo_clauses > 0,
+            only_excluded: geo_clauses > 0 && excluded == geo_clauses,
+            only_wrapped: geo_clauses > 0 && wrapped == geo_clauses,
+        };
         (query, oracle, geo)
+    }
+
+    /// `word` of `body` as a `Must` clause and `shape` as a `MustNot` one,
+    /// `shape` in [`IndexOnly`] for `index_only`.
+    pub(crate) fn term_and_not(word: &str, shape: &dyn Query, index_only: bool) -> BooleanQuery {
+        let mut query = BooleanQuery::new();
+        query.add_must(Box::new(TermQuery::new("body", word)));
+        query.add_must_not(maybe_index_only(shape, index_only));
+        query
+    }
+
+    /// `shape`, in [`IndexOnly`] for `index_only`.
+    fn maybe_index_only(shape: &dyn Query, index_only: bool) -> Box<dyn Query> {
+        if index_only {
+            Box::new(IndexOnly(shape.clone_box()))
+        } else {
+            shape.clone_box()
+        }
+    }
+
+    /// Issue #1951: on `store`, a store of a few rare documents (10, with
+    /// "rare") and many common ones (1,500, with "common"), a geo clause of
+    /// each of `large` shapes, which hold most of the points (and some of
+    /// the rare documents, which it excludes), checks the
+    /// documents of its lead from DocValues where a `MustNot` clause
+    /// excludes it after a rare term, and where a `ConstantScoreQuery`
+    /// wraps it beside one, walking no tree, counted or searched, with the
+    /// results and score bits of its walk, and so it does excluded from a
+    /// rare `Should` term, after a rare and a common term (led by the
+    /// rarer), after a common term and a rare `Should` term under a
+    /// `minimum_should_match` of 1 (led by the `Should` term), and within a
+    /// nested conjunction or exclusion; excluded after
+    /// a term no
+    /// document holds, it neither walks nor estimates nor checks; excluded
+    /// alone, with every live document as its lead, it finds what its walk
+    /// finds; and a geo clause
+    /// of each of `small` shapes, which hold a few points, excluded after a
+    /// common term, keeps its walk.
+    pub(crate) fn check_excluded_and_wrapped_clauses(
+        store: &LexicalStore,
+        large: Vec<(&'static str, Box<dyn Query>)>,
+        small: Vec<(&'static str, Box<dyn Query>)>,
+    ) {
+        let rare = count(store, &TermQuery::new("body", "rare"));
+        for (name, shape) in &large {
+            let query = term_and_not("rare", shape.as_ref(), false);
+            let oracle = term_and_not("rare", shape.as_ref(), true);
+            let (got, [walked, estimated, made, checked]) = counted(|| count(store, &query));
+            assert_eq!(walked, 0, "{name} excluded: walks of a count");
+            assert!(
+                estimated >= 1 && made >= 1 && (1..=10).contains(&checked),
+                "{name} excluded: {estimated} estimates, {made} made, {checked} checked"
+            );
+            let want = count(store, &oracle);
+            assert!(
+                got == want && want < rare,
+                "{name} excluded: counts {got}, want {want} of {rare}"
+            );
+            let (got, [walked, ..]) = counted(|| top_hits(store, &query, 10));
+            assert_eq!(walked, 0, "{name} excluded: walks of a search");
+            assert_eq!(got, top_hits(store, &oracle, 10), "{name} excluded");
+
+            let should = |index_only: bool| {
+                let mut query = BooleanQuery::new();
+                query.add_should(Box::new(TermQuery::new("body", "rare")));
+                query.add_must_not(maybe_index_only(shape.as_ref(), index_only));
+                query
+            };
+            let (got, [walked, _, made, _]) = counted(|| count(store, &should(false)));
+            assert_eq!(
+                (walked, made >= 1),
+                (0, true),
+                "{name} excluded from a Should term: walks, and whether a check was made"
+            );
+            assert_eq!(
+                got,
+                count(store, &should(true)),
+                "{name} excluded from a Should term"
+            );
+
+            // Led by the rarest required clause, not by the sum of their
+            // costs, and nested: within a conjunction, and as the clause a
+            // conjunction excludes.
+            let rare_and_every = |index_only: bool| {
+                let mut query = term_and_not("rare", shape.as_ref(), index_only);
+                query.add_must(Box::new(TermQuery::new("body", "every")));
+                query
+            };
+            let nested = |index_only: bool| {
+                let mut query = BooleanQuery::new();
+                query.add_must(Box::new(term_and_not("rare", shape.as_ref(), index_only)));
+                query.add_must(Box::new(TermQuery::new("body", "every")));
+                query
+            };
+            let excluding_nested = |index_only: bool| {
+                let mut query = BooleanQuery::new();
+                query.add_must(Box::new(TermQuery::new("body", "every")));
+                query.add_must_not(Box::new(term_and_not("rare", shape.as_ref(), index_only)));
+                query
+            };
+            let should_match = |index_only: bool| {
+                let mut query = BooleanQuery::new().with_minimum_should_match(1);
+                query.add_must(Box::new(TermQuery::new("body", "every")));
+                query.add_should(Box::new(TermQuery::new("body", "rare")));
+                query.add_must_not(maybe_index_only(shape.as_ref(), index_only));
+                query
+            };
+            let cases: [(&str, &dyn Fn(bool) -> BooleanQuery); 4] = [
+                ("after rare AND every", &rare_and_every),
+                (
+                    "after every AND a rare Should term it must match",
+                    &should_match,
+                ),
+                ("in a nested conjunction", &nested),
+                ("in a nested exclusion", &excluding_nested),
+            ];
+            for (what, make) in cases {
+                let query = make(false);
+                let (got, [walked, _, made, _]) = counted(|| count(store, &query));
+                assert_eq!(
+                    (walked, made >= 1),
+                    (0, true),
+                    "{name} excluded {what}: walks, and whether a check was made"
+                );
+                let oracle = make(true);
+                assert_eq!(got, count(store, &oracle), "{name} excluded {what}: counts");
+                assert_eq!(
+                    top_hits(store, &query, 10),
+                    top_hits(store, &oracle, 10),
+                    "{name} excluded {what}: top hits"
+                );
+            }
+
+            let reader = store.reader_for_tests().unwrap();
+            let absent = term_and_not("absent", shape.as_ref(), false);
+            let (_, done) = counted(|| absent.matcher(reader.as_ref()).unwrap());
+            assert_eq!(
+                done, [0; 4],
+                "{name} excluded after an absent term: walks, estimates, made, checked"
+            );
+
+            let alone = |index_only: bool| {
+                let mut query = BooleanQuery::new();
+                query.add_must_not(maybe_index_only(shape.as_ref(), index_only));
+                query
+            };
+            assert_eq!(
+                count(store, &alone(false)),
+                count(store, &alone(true)),
+                "{name} excluded alone"
+            );
+
+            let wrapped: Box<dyn Query> =
+                Box::new(ConstantScoreQuery::new(shape.clone_box()).with_boost(2.5));
+            let wrapped_oracle: Box<dyn Query> = Box::new(
+                ConstantScoreQuery::new(Box::new(IndexOnly(shape.clone_box()))).with_boost(2.5),
+            );
+            let query = term_and("rare", wrapped.as_ref(), false);
+            let oracle = term_and("rare", wrapped_oracle.as_ref(), false);
+            let (got, [walked, _, made, _]) = counted(|| top_hits(store, &query, 10));
+            assert_eq!(
+                (walked, made >= 1),
+                (0, true),
+                "{name} wrapped: walks, and whether a check was made"
+            );
+            let want = top_hits(store, &oracle, 10);
+            assert!(!want.is_empty() && got == want, "{name} wrapped");
+        }
+
+        for (name, shape) in &small {
+            let query = term_and_not("common", shape.as_ref(), false);
+            let (got, [walked, estimated, made, _]) = counted(|| count(store, &query));
+            assert_eq!(
+                (walked, made),
+                (1, 0),
+                "{name} excluded after a common term: walks and DocValues matchers made"
+            );
+            assert!(estimated >= 1, "{name}: {estimated} estimates");
+            let want = count(store, &term_and_not("common", shape.as_ref(), true));
+            assert_eq!(got, want, "{name} excluded after a common term");
+        }
     }
 
     /// The documents and the bits of the scores of the top `limit` of `query`.

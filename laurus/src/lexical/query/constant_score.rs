@@ -27,7 +27,7 @@ use std::sync::Arc;
 use crate::error::Result;
 use crate::lexical::query::matcher::Matcher;
 use crate::lexical::query::scorer::{ConstantScorer, Scorer};
-use crate::lexical::query::{HighlightTerm, Query, check_query_boost};
+use crate::lexical::query::{HighlightTerm, MatcherScorer, Query, check_query_boost};
 use crate::lexical::reader::LexicalIndexReader;
 
 /// A query that matches what the query it wraps matches, and scores each
@@ -108,6 +108,31 @@ impl Query for ConstantScoreQuery {
 
     fn scorer(&self, _reader: &dyn LexicalIndexReader) -> Result<Box<dyn Scorer>> {
         Ok(Box::new(ConstantScorer::with_boost(1.0, self.boost)))
+    }
+
+    /// The wrapped query's estimate (Issue #1951), so that a wrapped geo
+    /// query checks the documents of a conjunction's lead as it would
+    /// unwrapped.
+    fn index_cost_estimate(&self, reader: &dyn LexicalIndexReader) -> Result<Option<u64>> {
+        self.query.index_cost_estimate(reader)
+    }
+
+    /// The wrapped query's check from DocValues (Issue #1951), with this
+    /// query's [`scorer`](Query::scorer): every match scores the boost, as
+    /// on the wrapped query's own matcher.
+    fn doc_values_matcher_scorer(
+        &self,
+        reader: &dyn LexicalIndexReader,
+        lead_cost: u64,
+        index_estimate: u64,
+    ) -> Result<Option<MatcherScorer>> {
+        Ok(self
+            .query
+            .doc_values_matcher_scorer(reader, lead_cost, index_estimate)?
+            .map(|(matcher, _)| {
+                let scorer: Box<dyn Scorer> = Box::new(ConstantScorer::with_boost(1.0, self.boost));
+                (matcher, scorer)
+            }))
     }
 
     fn boost(&self) -> f32 {
