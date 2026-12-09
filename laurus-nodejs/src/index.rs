@@ -384,12 +384,14 @@ impl JsIndex {
     ///
     /// # Errors
     ///
-    /// Rejects with an `InvalidArg` error if `highlight`, `rescore` or
-    /// `groupBy` has a key it does not take (Issue #1969), if `limit`,
-    /// `offset` or an integer of those options is not an integer from 0 to
-    /// 4294967295 (Issue #1612), if `trackTotalHits` is not `true`,
-    /// `false`, `null` or such an integer, or, from the engine, if it is 0
-    /// (Issue #1472).
+    /// Rejects with an `ObjectExpected` error if `highlight`, `rescore` or
+    /// `groupBy` is not an object (Issue #1971). Rejects with an
+    /// `InvalidArg` error if one of them has a key it does not take (Issue
+    /// #1969), if `limit`, `offset` or an integer of those options is not
+    /// an integer from 0 to 4294967295 (Issue #1612), if `trackTotalHits`
+    /// is not `true`, `false`, `null` or such an integer, or, from the
+    /// engine, if it is 0 (Issue #1472). A key of those options set to
+    /// `null` is the same as one left out.
     #[napi]
     #[allow(clippy::too_many_arguments)]
     pub async fn search(
@@ -447,9 +449,10 @@ impl JsIndex {
     ///
     /// # Errors
     ///
-    /// Rejects with an `InvalidArg` error if `highlight` has a key it does
-    /// not take (Issue #1969), or if `limit`, `offset` or an integer of
-    /// `highlight` is not an integer from 0 to 4294967295 (Issue #1612).
+    /// Rejects with an `ObjectExpected` error if `highlight` is not an
+    /// object (Issue #1971), and with an `InvalidArg` error if it has a key
+    /// it does not take (Issue #1969), or if `limit`, `offset` or an integer
+    /// of `highlight` is not an integer from 0 to 4294967295 (Issue #1612).
     #[napi]
     pub async fn search_term(
         &self,
@@ -593,11 +596,12 @@ impl JsIndex {
     ///
     /// # Errors
     ///
-    /// Rejects with an `InvalidArg` error if `highlight` or `groupBy` has a
-    /// key it does not take (Issue #1969), if `limit`, `offset` or an
-    /// integer of those options is not an integer from 0 to 4294967295
-    /// (Issue #1612), or if `trackTotalHits` is not one of the values
-    /// `search` takes (Issue #1472), even for an empty `queries`.
+    /// Rejects with an `ObjectExpected` error if `highlight` or `groupBy` is
+    /// not an object (Issue #1971), and with an `InvalidArg` error if one of
+    /// them has a key it does not take (Issue #1969), if `limit`, `offset`
+    /// or an integer of those options is not an integer from 0 to
+    /// 4294967295 (Issue #1612), or if `trackTotalHits` is not one of the
+    /// values `search` takes (Issue #1472), even for an empty `queries`.
     ///
     /// Rejects with a `StringExpected` error whose message starts with
     /// `queries[i]:` if an element is not a string, and with the error
