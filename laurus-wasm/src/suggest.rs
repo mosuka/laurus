@@ -6,7 +6,7 @@
 use laurus::{SuggestMode, SuggestRequest, SuggestResponse, SuggestWordComparator};
 use wasm_bindgen::{JsCast, JsValue};
 
-use crate::convert::optional_unsigned_param;
+use crate::convert::{optional_unsigned_param, reject_unknown_keys};
 use crate::errors::laurus_err;
 
 /// The context that starts each error of `Index.suggest`.
@@ -59,33 +59,6 @@ fn invalid(reason: impl std::fmt::Display) -> JsValue {
     JsValue::from_str(&format!("{CONTEXT}: {reason}"))
 }
 
-/// Refuse a key of `object` that is not one of [`KEYS`], naming it as
-/// serde's `deny_unknown_fields` does, as the Node.js binding refuses it. A
-/// key set to `undefined` or `null` is the same as one left out.
-///
-/// # Errors
-///
-/// Returns ``Index.suggest: unknown field `size`, expected one of
-/// `numSug`, ...`` for the first unknown key.
-fn reject_unknown_keys(object: &js_sys::Object) -> Result<(), JsValue> {
-    for entry in js_sys::Object::entries(object).iter() {
-        let entry = js_sys::Array::from(&entry);
-        let value = entry.get(1);
-        if value.is_undefined() || value.is_null() {
-            continue;
-        }
-        let key = entry.get(0).as_string().unwrap_or_default();
-        if !KEYS.contains(&key.as_str()) {
-            let expected: Vec<String> = KEYS.iter().map(|k| format!("`{k}`")).collect();
-            return Err(invalid(format!(
-                "unknown field `{key}`, expected one of {}",
-                expected.join(", ")
-            )));
-        }
-    }
-    Ok(())
-}
-
 /// Read a count, which must be an integer from 0 to 4294967295, as every
 /// integer parameter of this binding (Issue #1612).
 fn count(name: &str, value: Option<f64>) -> Result<Option<usize>, JsValue> {
@@ -110,7 +83,7 @@ pub fn suggest_request(
     let options: SuggestOptions = match options {
         None => SuggestOptions::default(),
         Some(object) => {
-            reject_unknown_keys(&object)?;
+            reject_unknown_keys(&object, &KEYS, CONTEXT, None)?;
             // serde-wasm-bindgen's error is a JS `Error`, whose `message` is
             // serde's (`invalid type: string "3", expected f64`).
             serde_wasm_bindgen::from_value(object.into()).map_err(|error| {
@@ -191,4 +164,19 @@ pub fn suggest_response_to_js(response: SuggestResponse) -> Result<JsValue, JsVa
     let json = serde_json::to_string(&serde_json::json!({ "tokens": tokens }))
         .map_err(|e| JsValue::from_str(&format!("Serialization error: {e}")))?;
     js_sys::JSON::parse(&json)
+}
+
+#[cfg(test)]
+mod tests {
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    use super::*;
+    use crate::convert::serde_keys_testing::keys_of;
+
+    /// The keys `Index.suggest` takes are [`SuggestOptions`]' keys (Issue
+    /// #1969).
+    #[wasm_bindgen_test]
+    fn keys_are_the_struct_keys() {
+        assert_eq!(keys_of::<SuggestOptions>(), KEYS);
+    }
 }

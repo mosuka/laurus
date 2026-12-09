@@ -764,6 +764,13 @@ data (not class-instance unions), so they live directly on
 `SearchRequestOptions` rather than behind a setter. The constructor checks
 `trackTotalHits` as it checks `limit`.
 
+The constructor throws with code `InvalidArg` for a key that the options,
+`highlight`, `rescore` or `groupBy` does not take, naming the key
+(Issue #1969), for example
+``SearchRequest: unknown field `limt`, expected one of `queryDsl`, `limit`, `offset`, `highlight`, `rescore`, `groupBy`, `trackTotalHits` ``.
+Before, such a key was dropped without an error. An unknown key set to
+`undefined` or `null` is left out.
+
 ### DSL and fusion setters
 
 | Method | Description |
@@ -822,6 +829,8 @@ interface HighlightOptions {
 
 Only `fields` is required. Highlighting follows the query passed to the same call, and only `stored: true` text fields can be highlighted — a field that isn't stored, isn't a text field, or had no match is simply absent from the result's `highlights` object.
 
+A key the object does not take rejects with code `InvalidArg` and a message naming it (Issue #1969), for example ``Index.search: unknown field `tagg` in highlight, expected one of `fields`, `fragmentSize`, `maxFragments`, `tag`, `cssClass`, `requireFieldMatch` ``. An unknown key set to `undefined` or `null` is left out. `rescore` and `groupBy` refuse an unknown key the same way.
+
 ```javascript
 const { results } = await index.search("body:rust", 10, 0, { fields: ["body"], tag: "em" });
 // results[0].highlights => { body: ["<em>Rust</em> is a systems programming language."] }
@@ -861,7 +870,9 @@ values when the search runs, and rejects with code `InvalidArg` and a message
 containing `rescore: ...` when `field` is unknown or not a multi-vector field,
 a `text` query is blank or the field has no token-level embedder, the query
 holds too few or too many vectors or one of the wrong dimension, or
-`windowSize` is out of range.
+`windowSize` is out of range. A key the object does not take rejects with code
+`InvalidArg` before the search runs (Issue #1969), for example
+``Index.search: unknown field `windowsize` in rescore, expected one of `field`, `vectors`, `text`, `windowSize` ``.
 
 Ordering and scores:
 
@@ -927,7 +938,9 @@ An object without `field` rejects with code `InvalidArg` and the message
 and rejects with code `InvalidArg` and a message containing `group_by: ...`
 when `field` is unknown, of another type, multi-valued, not stored or without
 `docValues`, when `groupSize` is out of range, or when `offset + limit`
-exceeds 10,000.
+exceeds 10,000. A key the object does not take rejects with code `InvalidArg`
+before the search runs (Issue #1969), for example
+``Index.search: unknown field `groupsize` in groupBy, expected `field` or `groupSize` ``.
 
 `searchTerm`, `searchVector` and `searchVectorText` take no `groupBy`
 argument; build a `SearchRequest` instead.

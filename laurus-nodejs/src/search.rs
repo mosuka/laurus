@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use crate::convert::{data_value_to_json, optional_unsigned_param, track_total_hits_param};
+use crate::option_keys::{Checked, OptionKeys};
 use crate::query::{
     JsBooleanQuery, JsDateTimeRangeQuery, JsFuzzyQuery, JsGeo3dBoundingBoxQuery,
     JsGeo3dDistanceQuery, JsGeo3dNearestQuery, JsGeo3dPolygonQuery, JsGeo3dPolylineQuery,
@@ -47,6 +48,18 @@ pub struct JsHighlightOptions {
     pub css_class: Option<String>,
     /// Only use query terms that target the highlighted field (default `true`).
     pub require_field_match: Option<bool>,
+}
+
+impl OptionKeys for JsHighlightOptions {
+    const NAME: Option<&'static str> = Some("highlight");
+    const KEYS: &'static [&'static str] = &[
+        "fields",
+        "fragmentSize",
+        "maxFragments",
+        "tag",
+        "cssClass",
+        "requireFieldMatch",
+    ];
 }
 
 /// Convert [`JsHighlightOptions`] into the core [`HighlightOptions`]. Takes
@@ -114,6 +127,11 @@ pub struct JsRescoreOptions {
     pub window_size: Option<f64>,
 }
 
+impl OptionKeys for JsRescoreOptions {
+    const NAME: Option<&'static str> = Some("rescore");
+    const KEYS: &'static [&'static str] = &["field", "vectors", "text", "windowSize"];
+}
+
 /// Convert [`JsRescoreOptions`] into the core [`RescoreOptions`]. Only the
 /// shape and the integer are checked here; the engine checks the values
 /// when searching.
@@ -172,6 +190,11 @@ pub struct JsGroupByOptions {
     /// How many hits each group keeps, the returned result included
     /// (default 1, at most 100).
     pub group_size: Option<f64>,
+}
+
+impl OptionKeys for JsGroupByOptions {
+    const NAME: Option<&'static str> = Some("groupBy");
+    const KEYS: &'static [&'static str] = &["field", "groupSize"];
 }
 
 /// Convert [`JsGroupByOptions`] into the core [`GroupBy`]. Only the
@@ -471,20 +494,37 @@ pub struct JsSearchRequestOptions {
     pub offset: Option<f64>,
     /// Request highlighted fragments per field (Issue #1134). Plain data,
     /// so — unlike the polymorphic fields below — it lives here directly
-    /// rather than behind a setter.
-    pub highlight: Option<JsHighlightOptions>,
+    /// rather than behind a setter. A key it does not take is refused
+    /// (Issue #1969).
+    #[napi(ts_type = "JsHighlightOptions")]
+    pub highlight: Option<Checked<JsHighlightOptions>>,
     /// Late-interaction rescore of the top results (Issue #1351). Plain
     /// data, like `highlight`.
-    pub rescore: Option<JsRescoreOptions>,
+    #[napi(ts_type = "JsRescoreOptions")]
+    pub rescore: Option<Checked<JsRescoreOptions>>,
     /// Grouping of the results by a field's value (Issue #1297). Plain
     /// data, like `highlight`.
-    pub group_by: Option<JsGroupByOptions>,
+    #[napi(ts_type = "JsGroupByOptions")]
+    pub group_by: Option<Checked<JsGroupByOptions>>,
     /// How many matches to count for the response's `totalHits` (Issue
     /// #1472): an integer from 0 to 4294967295 counts exactly up to it,
     /// `true` counts every match, and `false` or `null` (the default)
     /// counts nothing.
     #[napi(ts_type = "number | boolean | null")]
     pub track_total_hits: Option<serde_json::Value>,
+}
+
+impl OptionKeys for JsSearchRequestOptions {
+    const NAME: Option<&'static str> = None;
+    const KEYS: &'static [&'static str] = &[
+        "queryDsl",
+        "limit",
+        "offset",
+        "highlight",
+        "rescore",
+        "groupBy",
+        "trackTotalHits",
+    ];
 }
 
 #[napi]
@@ -510,25 +550,45 @@ impl JsSearchRequest {
     ///
     /// # Errors
     ///
-    /// Throws an `InvalidArg` error if `limit` or `offset` is not an
-    /// integer from 0 to 4294967295 (Issue #1612), or if `trackTotalHits`
-    /// is not `true`, `false`, `null` or such an integer (Issue #1472). The
-    /// integers of `highlight`, `rescore` and `groupBy` are checked when the
-    /// request is searched, like the rest of those options.
+    /// Throws an `InvalidArg` error if the options, `highlight`, `rescore`
+    /// or `groupBy` has a key it does not take (Issue #1969), if `limit` or
+    /// `offset` is not an integer from 0 to 4294967295 (Issue #1612), or if
+    /// `trackTotalHits` is not `true`, `false`, `null` or such an integer
+    /// (Issue #1472). The values of `highlight`, `rescore` and `groupBy` are
+    /// checked when the request is searched.
     #[napi(constructor)]
-    pub fn new(options: Option<JsSearchRequestOptions>) -> Result<Self> {
-        let options = options.unwrap_or(JsSearchRequestOptions {
-            query_dsl: None,
-            limit: None,
-            offset: None,
-            highlight: None,
-            rescore: None,
-            group_by: None,
-            track_total_hits: None,
-        });
-        let (limit, offset) = limit_and_offset("SearchRequest", options.limit, options.offset)?;
-        let track_total_hits =
-            track_total_hits_param("SearchRequest", options.track_total_hits.as_ref())?;
+    pub fn new(
+        #[napi(ts_arg_type = "JsSearchRequestOptions | undefined | null")] options: Option<
+            Checked<JsSearchRequestOptions>,
+        >,
+    ) -> Result<Self> {
+        const CONTEXT: &str = "SearchRequest";
+        let options = match options {
+            Some(options) => options.into_checked(CONTEXT)?,
+            None => JsSearchRequestOptions {
+                query_dsl: None,
+                limit: None,
+                offset: None,
+                highlight: None,
+                rescore: None,
+                group_by: None,
+                track_total_hits: None,
+            },
+        };
+        let highlight = options
+            .highlight
+            .map(|h| h.into_checked(CONTEXT))
+            .transpose()?;
+        let rescore = options
+            .rescore
+            .map(|r| r.into_checked(CONTEXT))
+            .transpose()?;
+        let group_by = options
+            .group_by
+            .map(|g| g.into_checked(CONTEXT))
+            .transpose()?;
+        let (limit, offset) = limit_and_offset(CONTEXT, options.limit, options.offset)?;
+        let track_total_hits = track_total_hits_param(CONTEXT, options.track_total_hits.as_ref())?;
         Ok(Self {
             query_dsl: options.query_dsl,
             lexical_query: None,
@@ -537,9 +597,9 @@ impl JsSearchRequest {
             fusion: None,
             limit,
             offset,
-            highlight: options.highlight,
-            rescore: options.rescore,
-            group_by: options.group_by,
+            highlight,
+            rescore,
+            group_by,
             track_total_hits,
         })
     }
