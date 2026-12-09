@@ -11,6 +11,7 @@ pub mod query;
 mod rescore;
 pub mod schema;
 pub mod search;
+pub mod suggest;
 pub mod type_coercion;
 pub mod type_inference;
 
@@ -6212,6 +6213,115 @@ impl Engine {
             },
         ))
         .await
+    }
+
+    /// Suggest spelling corrections for a text from the terms of a field
+    /// (Issue #1945), as Elasticsearch's term suggester does.
+    ///
+    /// The text is analyzed with the field's analyzer, and each token gets
+    /// the suggestions [`DirectSpellChecker::suggest_similar`] gives for it
+    /// from the field's terms, with the request's settings. Every token the
+    /// analyzer gives is checked, and a token without suggestions is listed
+    /// with none, as in Elasticsearch; so are tokens the analyzer stacks at
+    /// one position, and tokens a stop filter marks stopped but keeps
+    /// (`StopFilter::remove_stopped(false)`), since the index keeps them as
+    /// terms. A token is never its own suggestion. All tokens are checked on
+    /// one snapshot of the index, the one searches see: committed documents
+    /// only, and, as in [`DirectSpellChecker`], a deleted document's terms
+    /// and frequencies count until a merge removes them.
+    ///
+    /// # Arguments
+    ///
+    /// * `request` - The text, the field and the checker's settings.
+    ///
+    /// # Returns
+    ///
+    /// One entry per token, in the analyzer's order, with the byte offsets
+    /// the analyzer gives it in the text. Past a char filter that changes
+    /// the text's length, those need not fall on a character boundary. An
+    /// empty text, or one the analyzer gives no tokens for, gives none.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LaurusError::InvalidArgument`] if the field is not an
+    /// indexed Text field of the schema, or if a setting is invalid (see
+    /// [`SuggestRequest`](self::suggest::SuggestRequest)), and an error if
+    /// the index cannot be read (after the engine is closed, for example),
+    /// the text cannot be analyzed, or a terms dictionary cannot be read.
+    ///
+    /// [`DirectSpellChecker`]: crate::spelling::DirectSpellChecker
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # tokio_test::block_on(async {
+    /// use laurus::storage::memory::MemoryStorageConfig;
+    /// use laurus::{
+    ///     Document, Engine, FieldOption, Schema, StorageConfig, StorageFactory, SuggestRequest,
+    ///     TextOption,
+    /// };
+    ///
+    /// let storage = StorageFactory::create(StorageConfig::Memory(MemoryStorageConfig::default()))?;
+    /// let schema = Schema::builder()
+    ///     .add_field("title", FieldOption::Text(TextOption::default()))
+    ///     .build();
+    /// let engine = Engine::new(storage, schema).await?;
+    /// for (id, title) in [("1", "search engine"), ("2", "search index")] {
+    ///     let doc = Document::builder().add_text("title", title).build();
+    ///     engine.put_document(id, doc).await?;
+    /// }
+    /// engine.commit().await?;
+    ///
+    /// let response = engine.suggest(SuggestRequest::new("title", "serch engne"))?;
+    /// let serch = &response.tokens[0];
+    /// assert_eq!(
+    ///     (serch.token.as_str(), serch.start_offset, serch.end_offset),
+    ///     ("serch", 0, 5)
+    /// );
+    /// assert_eq!(serch.words[0].string, "search");
+    /// assert_eq!(response.tokens[1].words[0].string, "engine");
+    /// # Ok::<(), laurus::LaurusError>(())
+    /// # }).unwrap();
+    /// ```
+    ///
+    /// [`DirectSpellChecker::suggest_similar`]: crate::spelling::DirectSpellChecker::suggest_similar
+    pub fn suggest(
+        &self,
+        request: self::suggest::SuggestRequest,
+    ) -> Result<self::suggest::SuggestResponse> {
+        self::suggest::validate_field(&self.schema.read(), &request.field)?;
+        let checker = request.checker()?;
+
+        // The field's index-time analyzer, as highlighting takes it.
+        let index_analyzer = self.lexical.analyzer()?;
+        let analyzer = match index_analyzer.as_any().downcast_ref::<PerFieldAnalyzer>() {
+            Some(per_field) => per_field.get_analyzer(&request.field),
+            None => Arc::clone(&index_analyzer),
+        };
+        let tokens: Vec<_> = analyzer.analyze(&request.text)?.collect();
+        if tokens.is_empty() {
+            return Ok(self::suggest::SuggestResponse::default());
+        }
+
+        let words = self.lexical.with_index_reader(|reader| {
+            tokens
+                .iter()
+                .map(|token| {
+                    checker.suggest_similar(
+                        reader,
+                        &request.field,
+                        &token.text,
+                        request.num_sug,
+                        request.suggest_mode,
+                    )
+                })
+                .collect::<Result<Vec<_>>>()
+        })?;
+        Ok(self::suggest::SuggestResponse::new(
+            &request.field,
+            tokens,
+            words.unwrap_or_default(),
+        ))
     }
 }
 

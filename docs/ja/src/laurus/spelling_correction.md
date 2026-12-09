@@ -1,6 +1,6 @@
 # スペル修正
 
-Laurus は、インデックスが持つタームから、スペルの修正候補を提案します。`DirectSpellChecker` は 1 つの単語の修正候補を提案し、`SpellCorrectedSearchEngine` はクエリの単語を修正して、修正したクエリで検索します。
+Laurus は、インデックスが持つタームから、スペルの修正候補を提案します。`DirectSpellChecker` は 1 つの単語の修正候補を提案します。`Engine::suggest` は、Elasticsearch の term suggester と同じく、文字列の単語ごとに修正候補を提案します。`SpellCorrectedSearchEngine` はクエリの単語を修正して、修正したクエリで検索します。
 
 ## インデックスのタームからの修正候補
 
@@ -72,6 +72,75 @@ assert_eq!(suggestions[0].freq, 2);
 - Lucene は、まず編集距離 1 以内のタームを列挙し、残る候補が足りないときだけ `max_edits` 以内を列挙します。どのドキュメントも持たない単語では、たいてい 2 回目の列挙も走ります。そこで Laurus は、そうした単語について、2 つの列挙が同じ先頭を固定し（`min_prefix` が `max_edits − 1` 以上のときで、既定の設定もこれに当たります）、単語が 2^24 バイトより短いとき、`max_edits` 以内で 1 回だけ列挙します。編集距離 1 以内のタームは、それより遠いタームよりスコアが高いか、2 コードポイントの単語では同じスコアでタームの順が先になります。そのため、得られる候補は同じです。
 - 移植したのは、Lucene の内部の編集距離だけです。Elasticsearch の `string_distance` が選ぶ、Lucene のほかの `StringDistance` は移植していません。修正候補の順の比較は、Lucene は任意のものを受け取りますが、Laurus には組み込みの 2 つしかありません。
 - `num_sug` か `max_inspections` が 0 のときは、修正候補を返しません。Lucene はこのとき例外で止まります。
+
+## 文字列の修正候補
+
+`Engine::suggest` は、Elasticsearch の term suggester と同じく、文字列の単語ごとに、Text フィールドのタームから修正候補を提案します。文字列はフィールドのアナライザー（analyzer）で解析し、トークンごとに `DirectSpellChecker` の修正候補を出します。すべてのトークンを、検索が見るのと同じ、インデックスの 1 つのスナップショット（snapshot）で調べます。
+
+```rust
+use laurus::storage::memory::MemoryStorageConfig;
+use laurus::{
+    Document, Engine, FieldOption, Schema, StorageConfig, StorageFactory, SuggestRequest,
+    TextOption,
+};
+
+let storage = StorageFactory::create(StorageConfig::Memory(MemoryStorageConfig::default()))?;
+let schema = Schema::builder()
+    .add_field("title", FieldOption::Text(TextOption::default()))
+    .build();
+let engine = Engine::new(storage, schema).await?;
+for (id, title) in [("1", "search engine"), ("2", "search index")] {
+    let doc = Document::builder().add_text("title", title).build();
+    engine.put_document(id, doc).await?;
+}
+engine.commit().await?;
+
+let response = engine.suggest(SuggestRequest::new("title", "serch engne"))?;
+let serch = &response.tokens[0];
+assert_eq!(
+    (serch.token.as_str(), serch.start_offset, serch.end_offset),
+    ("serch", 0, 5)
+);
+assert_eq!(serch.words[0].string, "search");
+assert_eq!(response.tokens[1].words[0].string, "engine");
+```
+
+### 要求
+
+`SuggestRequest::new(field, text)` にフィールドと文字列を渡します。ほかの設定には、同じ名前の setter があります。
+
+| `SuggestRequest` のフィールド | 既定値 | Elasticsearch | 説明 |
+| :--- | :--- | :--- | :--- |
+| `field` | — | `field` | タームを修正候補にし、文字列の解析にアナライザーを使う Text フィールド |
+| `text` | — | `text` | 修正する文字列 |
+| `num_sug` | `5` | `size` | トークンごとの修正候補の最大数。1 以上 |
+| `suggest_mode` | `WhenNotInIndex` | `suggest_mode` | トークンが修正候補を受けるとき（[提案のモード](#提案のモード)） |
+| `max_edits`、`min_prefix`、`max_inspections`、`accuracy`、`threshold_frequency`、`min_query_length`、`max_query_length`、`max_query_frequency`、`comparator` | `DirectSpellChecker` と同じ | [設定](#設定)を参照 | 同じ名前と既定値の、`DirectSpellChecker` の設定 |
+
+`max_query_length` は `Option` です。既定の `None` は上限を設けず、`.max_query_length(n)` で上限を設けます。設定は `DirectSpellChecker` の setter が確かめます。そのほか、`num_sug` と `max_inspections` は 1 以上、`accuracy`、`threshold_frequency`、`max_query_frequency` は有限でなければなりません。トークンはフィールドのアナライザーで解析済みなので、Elasticsearch と同じく、改めて小文字にはしません。
+
+### 応答
+
+`SuggestResponse::tokens` は、トークンごとに 1 つの `TermSuggestions` を、アナライザーが出した順に持ちます。
+
+| `TermSuggestions` のフィールド | 説明 |
+| :--- | :--- |
+| `field` | フィールド |
+| `token` | 解析後のトークン |
+| `start_offset`、`end_offset` | 文字列の中のトークンの位置。UTF-8 のバイトで数え、アナライザーが出した値をそのまま返す。文字列の長さを変える char filter を通ると、文字の境目に落ちるとは限らない |
+| `words` | 修正候補。良いものから順に、単語（`string`）、スコア、文書頻度（`freq`）を持つ。修正候補が無いトークンでは空 |
+
+Elasticsearch と同じく、アナライザーが出したトークンは、修正候補が無いものも含めてすべて並べます。同じ位置に積まれたトークンと、ストップワード（stop word）のフィルターが印を付けて残したトークン（`StopFilter::remove_stopped(false)`）も並べます。インデックスがこれらをタームとして持つためです。トークンそのものが修正候補になることはありません。空の文字列や、アナライザーがトークンを出さない文字列では、何も並びません。
+
+### エラー
+
+`Engine::suggest` は、次の場合に `InvalidArgument` を返します。
+
+- スキーマに無いフィールド
+- `_id`。タームは文書の ID です
+- Text ではないフィールド。タームが解析した単語ではない（数値、日時、点、バイト列）か、タームを持ちません（ベクトルのフィールド）
+- `indexed: false` の Text フィールド。タームを持ちません
+- `num_sug` か `max_inspections` が 0 の要求、`DirectSpellChecker` が断る設定、有限でない設定
 
 ## スペル修正つきの検索
 

@@ -20,6 +20,7 @@ The central coordinator for all indexing and search operations.
 | `engine.delete_documents(id).await?` | Delete all documents/chunks by external ID |
 | `engine.get_documents(id).await?` | Get all documents/chunks by external ID |
 | `engine.search(request).await?` | Execute a search request |
+| `engine.suggest(request)?` | Suggest spelling corrections for each word of a text from a Text field's terms (see [Spelling Correction](spelling_correction.md#suggestions-for-a-text)) |
 | `engine.commit().await?` | Flush all pending changes to storage |
 | `engine.flush_wal()?` | Force the WAL durable without a full commit (see [WAL Durability Policy](persistence.md#wal-durability-policy)) |
 | `engine.add_field(name, field_option).await?` | Dynamically add a new field to the schema at runtime |
@@ -195,6 +196,18 @@ The `weight` of each `QueryPayload` and `QueryVector` must be finite and at leas
 | `GroupBy::new(field)` | Group by `field`: `_id`, or a single-valued, stored `Text`, `Integer`, `Float`, `Boolean` or `DateTime` field with `doc_values` ([Result Grouping](../concepts/search/result_grouping.md#grouping-fields)) |
 | `.group_size(n)` | Hits kept per group, the returned result included (default `1`, at most `GroupBy::MAX_GROUP_SIZE` = `100`) |
 | `GroupBy::MAX_CANDIDATES` | `10,000`: the largest candidate pool a grouped search ranks, and the largest `offset + limit` it accepts |
+
+### SuggestRequest
+
+The request of `engine.suggest` ([Suggestions for a Text](spelling_correction.md#suggestions-for-a-text)).
+
+| Item | Description |
+| :--- | :--- |
+| `SuggestRequest::new(field, text)` | Suggest corrections for each token of `text`, analyzed with `field`'s analyzer, from `field`'s terms |
+| `.num_sug(n)` | The most suggestions per token (default `5`, at least `1`) |
+| `.suggest_mode(mode)` | When a token gets suggestions: `SuggestMode::WhenNotInIndex` (default), `MorePopular` or `Always` |
+| `.max_edits(n)`, `.min_prefix(n)`, `.max_inspections(n)`, `.accuracy(f)`, `.threshold_frequency(f)`, `.min_query_length(n)`, `.max_query_length(n)`, `.max_query_frequency(f)`, `.comparator(c)` | `DirectSpellChecker`'s settings, with its defaults ([Settings](spelling_correction.md#settings)) |
+| `SuggestResponse::tokens` | One `TermSuggestions` per token: `token`, `start_offset` and `end_offset` (UTF-8 bytes in the text) and `words` (`SuggestWord`s, best first) |
 
 ## Query Types (Lexical)
 
