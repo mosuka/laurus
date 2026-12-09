@@ -471,6 +471,12 @@ truncate it.
   commit does.
 - A failed commit does not count as the last one, so the next commit runs even
   with no write in between.
+- When a commit's save of `commit_generation.json` fails, the commit fails, and
+  `Engine::commit_generation` never runs ahead of what the file publishes. It
+  is unchanged when nothing was published, and becomes the published value
+  when only the sync after the file's rename failed (a crash before a later
+  sync may then bring back the previous file). The next commit saves the next
+  generation (Issue #1963).
 
 Recovery replays the WAL on the next `build()`, skipping records at or below each
 store's `last_wal_seq`. Replay is **idempotent** — it re-applies each record
