@@ -41,6 +41,7 @@ class Index:
 | `search(query, *, limit=10, offset=0, highlight=None, rescore=None, group_by=None, track_total_hits=None) -> SearchResponse` | Execute a search query and return a [`SearchResponse`](#searchresponse) with the page of results in `results`. `track_total_hits` asks for the total hit count (Issue #1472); see [Total hits](#total-hits). `rescore` takes a [`LateInteractionRescore`](#lateinteractionrescore) that reorders the top results by late interaction over a multi-vector field (Issue #1351). `group_by` takes a [`GroupBy`](#groupby) that groups the results by a field's value (Issue #1297); `limit` and `offset` then count groups. When `query` is a `SearchRequest`, the request's own `rescore`, `group_by` and `track_total_hits` are used and these keywords are ignored. |
 | `search_batch(queries, *, limit=10, offset=0, highlight=None, group_by=None, track_total_hits=None) -> list[SearchResponse]` | Execute multiple independent searches in one call. Each query is dispatched in parallel on the underlying tokio runtime. `responses[i]` is the [`SearchResponse`](#searchresponse) of `queries[i]`, with its own `total_hits`. Empty input returns `[]`. `highlight`, `group_by` and `track_total_hits` apply identically to every query in the batch, except that a `SearchRequest` element uses its own. There is no `rescore` keyword; pass a `SearchRequest` with `rescore=` for each query that needs one. A query that cannot be converted or that the engine rejects raises the exception `search` raises for it, with the query's position in front of the message: `queries[1]: ...` (Issue #1627). |
 | `stats() -> dict` | Return index statistics (`document_count`, `vector_fields`). |
+| `suggest(field, text, *, num_sug=None, suggest_mode=None, ...) -> dict` | Suggest spelling corrections for each word of a text from the terms of an indexed Text field (Issue #1945). See [Spelling suggestions](#spelling-suggestions). |
 
 ### `search` query argument
 
@@ -91,6 +92,42 @@ print(results[0].highlights)  # {"body": ["<mark>Rust</mark> is a systems progra
 ```
 
 Highlighting follows the query passed to `search`/`search_batch` (or `SearchRequest.query`/`lexical_query` — see below), and only `stored: true` text fields can be highlighted; a field that is absent, not stored, or not text is silently skipped. Omitting `highlight` leaves every result's `highlights` empty. The same `highlight=` keyword is also accepted by `SearchRequest`.
+
+### Spelling suggestions
+
+`suggest(field, text, ...)` suggests spelling corrections for each word of a text from the terms of an indexed Text field, as Elasticsearch's term suggester does (Issue #1945). The text is analyzed with the field's analyzer, and every token is checked on one snapshot of the committed index; see [Suggestions for a Text](../laurus/spelling_correction.md#suggestions-for-a-text). Over the four chunks of the [HTTP gateway's grouping example](../laurus-server/http_gateway.md#search-with-grouping):
+
+```python
+index.suggest("body", "Rust ownrship ruls")
+# {'tokens': [{'token': 'rust', 'start_offset': 0, 'end_offset': 4, 'suggestions': []}, {'token': 'ownrship', 'start_offset': 5, 'end_offset': 13, 'suggestions': [{'word': 'ownership', 'score': 0.875, 'freq': 1}]}, {'token': 'ruls', 'start_offset': 14, 'end_offset': 18, 'suggestions': [{'word': 'rules', 'score': 0.75, 'freq': 1}, {'word': 'rust', 'score': 0.5, 'freq': 3}]}]}
+```
+
+The result has one entry per token, in the order the analyzer gives them: the token as analyzed, its byte offsets in the text (in UTF-8) and its suggestions, best first, each with its word, score and document frequency. A token without suggestions has an empty list: "rust" is in the index, so in the default mode it gets none. A token is never its own suggestion.
+
+The keyword arguments are the settings of `SuggestRequest`, described under [The Request](../laurus/spelling_correction.md#the-request); one left out, or `None`, keeps its default:
+
+| Keyword | Default | Description |
+| :--- | :--- | :--- |
+| `num_sug` | `5` | The most suggestions per token, 1 or more |
+| `suggest_mode` | `"when_not_in_index"` | When a token gets suggestions: `"when_not_in_index"` (only a token no document holds), `"more_popular"` (only words more documents hold than hold the token) or `"always"`, in any ASCII case |
+| `max_edits` | `2` | The most edits between a suggestion and the token, 1 or 2 |
+| `min_prefix` | `1` | How many leading code points a suggestion shares with the token |
+| `max_inspections` | `5` | How many candidates are kept for each suggestion asked for, 1 or more |
+| `accuracy` | `0.5` | The least score of a suggestion, `1 - edits / length` |
+| `threshold_frequency` | `0` | How many documents a suggestion must be in: from 1 up, a whole number it must be in more than; below 1, a fraction of the documents |
+| `min_query_length` | `4` | The shortest token, in code points, that gets suggestions |
+| `max_query_length` | no limit | The longest token, in code points, that gets suggestions, at least `min_query_length` |
+| `max_query_frequency` | `0.01` | The most documents that can hold a token that gets suggestions: from 1 up, a whole number; below 1, a fraction of the documents |
+| `comparator` | `"score"` | The order of the suggestions: `"score"` (by score, then document frequency) or `"frequency"` (by document frequency, then score) |
+
+A field that is not an indexed Text field, a setting out of range, and a mode or comparator name laurus does not read raise `ValueError`:
+
+```python
+index.suggest("body", "ruls", suggest_mode="missing")
+# ValueError: Invalid argument: unknown suggest mode "missing", expected one of: when_not_in_index, more_popular, always
+```
+
+A count that is negative or past 4294967295 raises `OverflowError`, as the server reads the counts as 32-bit; a count that is not an `int`, and a keyword the method does not take, raise `TypeError`.
 
 ### WAL sync policy / durability
 

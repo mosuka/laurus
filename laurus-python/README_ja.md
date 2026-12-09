@@ -212,6 +212,18 @@ results = index.search("title:rust", rescore=rescore).results
 
 フィールドに `"candle_colbert"` のエンベダーがあれば、文書と再採点のクエリをテキストで渡せます。
 
+## スペル修正の候補
+
+`suggest` は、Elasticsearch の term suggester と同じく、文字列の各語の修正の候補を、索引済みの Text フィールドのタームから提案します。
+
+```python
+response = index.suggest("title", "serch engne", num_sug=3)
+for token in response["tokens"]:
+    print(token["token"], [s["word"] for s in token["suggestions"]])
+```
+
+設定は API リファレンスを参照してください。
+
 ## テキスト解析
 
 ```python

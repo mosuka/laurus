@@ -210,6 +210,19 @@ const results2 = (await index.searchWithRequest(new SearchRequest({ queryDsl: "t
 `candle_colbert` の Embedder が必要です（`addEmbedder` で登録し、
 `addMultiVectorField` の第 4 引数に指定）。
 
+### スペル修正の候補
+
+`suggest` は、Elasticsearch の term suggester と同じく、文字列の各語の修正の候補を、索引済みの Text フィールドのタームから提案します。
+
+```javascript
+const response = await index.suggest("title", "serch engne", { numSug: 3 });
+for (const token of response.tokens) {
+  console.log(token.token, token.suggestions.map((s) => s.word));
+}
+```
+
+オプションは API リファレンスを参照してください。
+
 ### テキスト解析
 
 ```javascript

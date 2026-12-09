@@ -41,6 +41,7 @@ class Index:
 | `search(query, *, limit=10, offset=0, highlight=None, rescore=None, group_by=None, track_total_hits=None) -> SearchResponse` | 検索クエリを実行し、結果のページを `results` に持つ [`SearchResponse`](#searchresponse) を返します。`track_total_hits` で総ヒット数を求められます（Issue #1472、[総ヒット数](#総ヒット数)を参照）。`rescore` には、MultiVector フィールドに対する late interaction で上位の結果を並べ替える [`LateInteractionRescore`](#lateinteractionrescore) を渡します（Issue #1351）。`group_by` には、結果をフィールドの値でグループ化する [`GroupBy`](#groupby) を渡します（Issue #1297）。このとき `limit` と `offset` はグループの数を数えます。`query` が `SearchRequest` の場合はリクエスト自身の `rescore`・`group_by`・`track_total_hits` を使い、これらのキーワードは無視されます。 |
 | `search_batch(queries, *, limit=10, offset=0, highlight=None, group_by=None, track_total_hits=None) -> list[SearchResponse]` | 独立した複数の検索を 1 回の呼び出しで実行します。各クエリは内部の tokio ランタイム上で並列に dispatch されます。`responses[i]` は `queries[i]` の [`SearchResponse`](#searchresponse) で、自分の `total_hits` を持ちます。入力が空のリストの場合は `[]` を返します。`highlight`・`group_by`・`track_total_hits` はバッチ内のすべてのクエリに同一に適用されます。ただし `SearchRequest` の要素には、その要素自身の値を使います。`rescore` キーワードはありません。再採点が必要なクエリには、`rescore=` を指定した `SearchRequest` を渡してください。変換できないクエリやエンジンが断ったクエリは、`search` がそのクエリに送出するのと同じ例外を送出し、メッセージの先頭にクエリの位置が付きます: `queries[1]: ...`（Issue #1627）。 |
 | `stats() -> dict` | インデックス統計（`document_count`、`vector_fields`）を返します。 |
+| `suggest(field, text, *, num_sug=None, suggest_mode=None, ...) -> dict` | 文字列の各語のスペル修正の候補を、索引済みの Text フィールドのタームから提案します（Issue #1945）。[スペル修正の候補](#スペル修正の候補)を参照してください。 |
 
 ### `search` の query 引数
 
@@ -91,6 +92,42 @@ print(results[0].highlights)  # {"body": ["<mark>Rust</mark> is a systems progra
 ```
 
 ハイライトは `search`/`search_batch` に渡したクエリ（または `SearchRequest.query`/`lexical_query`、下記参照）に従い、`stored: true` のテキストフィールドのみハイライト可能です。存在しない、保存されていない、テキスト型でないフィールドは黙ってスキップされます。`highlight` を省略すると、すべての結果の `highlights` は空のままになります。同じ `highlight=` キーワードは `SearchRequest` でも使用できます。
+
+### スペル修正の候補
+
+`suggest(field, text, ...)` は、文字列の各語のスペル修正の候補を、索引済みの Text フィールドのタームから提案します。Elasticsearch の term suggester と同じ働きです（Issue #1945）。文字列をフィールドのアナライザーで解析し、すべてのトークンを commit 済みの索引の 1 つのスナップショットで確かめます。[文字列の修正候補](../laurus/spelling_correction.md#文字列の修正候補)を参照してください。[HTTP ゲートウェイのグループ化の例](../laurus-server/http_gateway.md#グループ化付き検索)の 4 つの chunk に対しては、次のようになります。
+
+```python
+index.suggest("body", "Rust ownrship ruls")
+# {'tokens': [{'token': 'rust', 'start_offset': 0, 'end_offset': 4, 'suggestions': []}, {'token': 'ownrship', 'start_offset': 5, 'end_offset': 13, 'suggestions': [{'word': 'ownership', 'score': 0.875, 'freq': 1}]}, {'token': 'ruls', 'start_offset': 14, 'end_offset': 18, 'suggestions': [{'word': 'rules', 'score': 0.75, 'freq': 1}, {'word': 'rust', 'score': 0.5, 'freq': 3}]}]}
+```
+
+結果は、アナライザーが返す順に、トークンごとに 1 つの要素を持ちます。各要素は、解析後のトークン、文字列の中のバイトの位置（UTF-8）、良い順の候補を持ち、候補はそれぞれ語、スコア、文書頻度を持ちます。候補の無いトークンは空のリストを持ちます。"rust" は索引にあるので、既定のモードでは候補が出ません。トークンそのものが候補になることはありません。
+
+キーワード引数は `SuggestRequest` の設定で、[要求](../laurus/spelling_correction.md#要求)で説明しています。省いたもの、`None` にしたものは既定値になります。
+
+| キーワード | 既定値 | 説明 |
+| :--- | :--- | :--- |
+| `num_sug` | `5` | 1 トークンあたりの候補の最大数。1 以上 |
+| `suggest_mode` | `"when_not_in_index"` | どのトークンに候補を出すか。`"when_not_in_index"`（どの文書にも無いトークンだけ）、`"more_popular"`（トークンより多くの文書にある語だけ）、`"always"` のいずれか。ASCII の大文字・小文字は区別しない |
+| `max_edits` | `2` | 候補とトークンの編集距離の上限。1 か 2 |
+| `min_prefix` | `1` | 候補がトークンと共有する先頭のコードポイントの数 |
+| `max_inspections` | `5` | 求める候補 1 つあたりに残す候補の数。1 以上 |
+| `accuracy` | `0.5` | 候補のスコアの下限。スコアは `1 - 編集距離 / 長さ` |
+| `threshold_frequency` | `0` | 候補が含まれていなければならない文書の数。1 以上なら、その数を超える文書の数（整数）。1 未満なら、文書の数に対する割合 |
+| `min_query_length` | `4` | 候補を出すトークンの最短の長さ（コードポイント） |
+| `max_query_length` | 上限なし | 候補を出すトークンの最長の長さ（コードポイント）。`min_query_length` 以上 |
+| `max_query_frequency` | `0.01` | 候補を出すトークンを含んでよい文書の数の上限。1 以上なら文書の数（整数）、1 未満なら文書の数に対する割合 |
+| `comparator` | `"score"` | 候補の順序。`"score"`（スコア、次に文書頻度の順）か `"frequency"`（文書頻度、次にスコアの順） |
+
+索引済みの Text フィールドでないフィールド、範囲外の設定、laurus が読まないモードや順序の名前は、`ValueError` になります。
+
+```python
+index.suggest("body", "ruls", suggest_mode="missing")
+# ValueError: Invalid argument: unknown suggest mode "missing", expected one of: when_not_in_index, more_popular, always
+```
+
+サーバーが件数を 32 ビットで読むのと同じく、負の数と 4294967295 を超える数は `OverflowError` になります。`int` でない件数と、メソッドが受けないキーワードは `TypeError` になります。
 
 ### WAL 同期ポリシー / 永続性
 

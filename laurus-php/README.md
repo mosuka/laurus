@@ -251,6 +251,19 @@ use Laurus\LateInteractionRescore;
 $results = $index->search("title:rust", 10, 0, null, new LateInteractionRescore("tokens", [[1.0, 0.0], [0.0, 1.0]]))->getResults();
 ```
 
+## Spelling Suggestions
+
+`suggest` suggests corrections for each word of a text from the terms of an indexed Text field, as Elasticsearch's term suggester does:
+
+```php
+$response = $index->suggest("title", "serch engne", numSug: 3);
+foreach ($response["tokens"] as $token) {
+    echo $token["token"], ": ", implode(", ", array_column($token["suggestions"], "word")), "\n";
+}
+```
+
+See the API reference for its settings.
+
 ## Text Analysis
 
 ```php

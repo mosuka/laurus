@@ -21,4 +21,5 @@ mod index;
 mod query;
 mod schema;
 mod search;
+mod suggest;
 mod wal;

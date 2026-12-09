@@ -91,6 +91,11 @@ const stats = index.stats();
 // { documentCount: 42, vectorFields: {
 //     embedding: { count: 42, dimension: 384 }
 // } }
+
+// 文字列の各語のスペル修正の候補（Text フィールドのタームから）
+const suggestions = await index.suggest("title", "serch engne", { numSug: 3 });
+// { tokens: [{ token, startOffset, endOffset,
+//              suggestions: [{ word, score, freq }, ...] }, ...] }
 ```
 
 ### 永続性 / WAL

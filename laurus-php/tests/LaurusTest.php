@@ -4353,4 +4353,147 @@ class LaurusTest extends TestCase
         $this->assertStringContainsString("highlight_offsets = false", $toml);
         $this->assertStringNotContainsString("highlight_offsets = true", $toml);
     }
+
+    // ── Spelling suggestions (Issue #1945) ───────────────────────────────
+
+    /**
+     * An in-memory index whose `body` is, per document, "search engine",
+     * "search index", "engine room" and "engin": "search" is in 2 of them,
+     * "engine" in 2 and the misspelling "engin" in 1. It has an Integer
+     * field `count` too.
+     */
+    private function createSuggestIndex(): Laurus\Index
+    {
+        $schema = new Laurus\Schema();
+        $schema->addTextField("body");
+        $schema->addIntegerField("count");
+        $idx = new Laurus\Index(null, $schema);
+        foreach (["search engine", "search index", "engine room", "engin"] as $i => $body) {
+            $idx->putDocument("doc{$i}", ["body" => $body]);
+        }
+        $idx->commit();
+        return $idx;
+    }
+
+    /** The suggested words of each token, in order. */
+    private function suggestedWords(array $response): array
+    {
+        return array_map(
+            fn ($token) => array_map(fn ($s) => $s["word"], $token["suggestions"]),
+            $response["tokens"],
+        );
+    }
+
+    /** What `$call` throws, or null. */
+    private function thrown(callable $call): ?\Throwable
+    {
+        try {
+            $call();
+        } catch (\Throwable $e) {
+            return $e;
+        }
+        return null;
+    }
+
+    public function testSuggestGivesEachTokenItsSuggestions(): void
+    {
+        $idx = $this->createSuggestIndex();
+        $response = $idx->suggest("body", "serch engne");
+        $located = array_map(
+            fn ($t) => [$t["token"], $t["startOffset"], $t["endOffset"]],
+            $response["tokens"],
+        );
+        $this->assertSame([["serch", 0, 5], ["engne", 6, 11]], $located);
+        $this->assertSame([["search"], ["engine", "engin"]], $this->suggestedWords($response));
+        // "search" is 1 edit from "serch", whose length is 5, and is in 2
+        // documents.
+        $search = $response["tokens"][0]["suggestions"][0];
+        $this->assertEqualsWithDelta(0.8, $search["score"], 1e-6);
+        $this->assertSame(2, $search["freq"]);
+    }
+
+    public function testSuggestListsATokenWithoutSuggestions(): void
+    {
+        $idx = $this->createSuggestIndex();
+        $this->assertSame(
+            ["tokens" => [["token" => "search", "startOffset" => 0, "endOffset" => 6, "suggestions" => []]]],
+            $idx->suggest("body", "search"),
+        );
+        $this->assertSame(["tokens" => []], $idx->suggest("body", ""));
+    }
+
+    public function testSuggestPassesEachSettingToTheEngine(): void
+    {
+        $idx = $this->createSuggestIndex();
+        $words = fn (...$args) => $this->suggestedWords($idx->suggest(...$args));
+        // "engin" is in the index, so by default it gets no suggestions.
+        $this->assertSame([[]], $words("body", "engin"));
+        foreach (["always", "MORE_POPULAR"] as $mode) {
+            $this->assertSame([["engine"]], $words("body", "engin", suggestMode: $mode), $mode);
+        }
+        // "engine", in 2 documents, gets "engin", in 1, only in the mode
+        // that suggests words fewer documents hold.
+        $this->assertSame([["engin"]], $words("body", "engine", suggestMode: "always", maxQueryFrequency: 3.0));
+        $this->assertSame([[]], $words("body", "engine", suggestMode: "more_popular", maxQueryFrequency: 3.0));
+        // "search" is 2 edits from "serh".
+        $this->assertSame([["search"]], $words("body", "serh"));
+        $this->assertSame([[]], $words("body", "serh", maxEdits: 1));
+        // No term starts as "angine" does; with no shared prefix, "engine"
+        // is 1 edit away ("engin", 2 edits away, still has to share the
+        // first code point).
+        $this->assertSame([[]], $words("body", "angine"));
+        $this->assertSame([["engine"]], $words("body", "angine", minPrefix: 0));
+        // "engin" is 1 edit from "engim" and in 1 document; "engine" is 2
+        // edits away and in 2 documents.
+        $this->assertSame([["engin", "engine"]], $words("body", "engim"));
+        $this->assertSame([["engin"]], $words("body", "engim", numSug: 1));
+        $this->assertSame([["engine", "engin"]], $words("body", "engim", comparator: "frequency"));
+        $this->assertSame([[]], $words("body", "engim", minQueryLength: 6));
+        $this->assertSame([[]], $words("body", "engim", minQueryLength: 2, maxQueryLength: 4));
+        $this->assertSame([["engin"]], $words("body", "engim", accuracy: 0.7));
+        $this->assertSame([["engine"]], $words("body", "engim", thresholdFrequency: 1.0));
+        // The other settings at their defaults change nothing, and null is
+        // the same as leaving an argument out.
+        $this->assertSame(
+            [["engin", "engine"]],
+            $words("body", "engim", minPrefix: 1, maxInspections: 5, numSug: null),
+        );
+    }
+
+    public function testSuggestRefusesAnInvalidSetting(): void
+    {
+        $idx = $this->createSuggestIndex();
+        $cases = [
+            [["numSug" => 0], \ValueError::class, "num_sug must be 1 or more"],
+            [["maxInspections" => 0], \ValueError::class, "max_inspections must be 1 or more"],
+            [["maxEdits" => 3], \ValueError::class, "max_edits"],
+            [["accuracy" => NAN], \ValueError::class, "accuracy must be finite"],
+            [["suggestMode" => "missing"], \ValueError::class, 'unknown suggest mode "missing"'],
+            [["comparator" => "sort"], \ValueError::class, 'unknown comparator "sort"'],
+            [["numSug" => -1], \ValueError::class, "Index::suggest: numSug must be at least 0, got -1"],
+            [["numSug" => 4294967296], \ValueError::class, "Index::suggest: numSug is too large, got 4294967296"],
+            [["size" => 3], \Error::class, "Unknown named parameter \$size"],
+        ];
+        foreach ($cases as [$arguments, $class, $message]) {
+            $e = $this->thrown(fn () => $idx->suggest("body", "serch", ...$arguments));
+            // var_export, since json_encode gives false for NAN.
+            $label = var_export($arguments, true);
+            $this->assertInstanceOf($class, $e, $label);
+            $this->assertStringContainsString($message, $e->getMessage(), $label);
+        }
+    }
+
+    public function testSuggestRefusesAFieldThatIsNotAnIndexedTextField(): void
+    {
+        $idx = $this->createSuggestIndex();
+        foreach ([
+            "nope" => "unknown field 'nope'",
+            "_id" => "holds the document ids",
+            "count" => "is not a Text field",
+        ] as $field => $message) {
+            $e = $this->thrown(fn () => $idx->suggest($field, "serch"));
+            $this->assertInstanceOf(\ValueError::class, $e, $field);
+            $this->assertStringContainsString($message, $e->getMessage(), $field);
+        }
+    }
 }

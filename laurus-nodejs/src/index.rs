@@ -14,6 +14,7 @@ use crate::search::{
     js_highlight_options_to_core, js_rescore_options_to_core, limit_and_offset,
     to_js_search_response,
 };
+use crate::suggest::{JsSuggestResponse, suggest_request, to_js_suggest_response};
 use crate::wal::JsWalSyncPolicy;
 use laurus::index_dir::IndexDirClaim;
 use laurus::{Engine, Schema, Storage, StorageConfig, StorageFactory};
@@ -668,6 +669,52 @@ impl JsIndex {
             "documentCount": stats.document_count,
             "vectorFields": vector_fields,
         }))
+    }
+
+    /// Suggest spelling corrections for each word of a text from the terms
+    /// of an indexed Text field, as Elasticsearch's term suggester does
+    /// (Issue #1945).
+    ///
+    /// ```javascript
+    /// await index.suggest("body", "serch engne", { numSug: 3, suggestMode: "more_popular" });
+    /// ```
+    ///
+    /// The text is analyzed with the field's analyzer, and each token is
+    /// checked against the field's committed terms, all on one snapshot of
+    /// the index.
+    ///
+    /// # Parameters
+    ///
+    /// - `field` - The indexed Text field whose analyzer analyzes `text`
+    ///   and whose terms are suggested. Not `_id`.
+    /// - `text` - The text to correct.
+    /// - `options` - The settings (`SuggestOptions`); one left out keeps
+    ///   its default.
+    ///
+    /// # Returns
+    ///
+    /// `{tokens}`: one entry per token, in the order the analyzer gives
+    /// them, with `token`, its byte offsets in the text (`startOffset`,
+    /// `endOffset`, in UTF-8) and its `suggestions`, best first, each with
+    /// `word`, `score` and `freq`. A token without suggestions has an
+    /// empty list.
+    ///
+    /// # Errors
+    ///
+    /// Rejects with an `InvalidArg` error for an option the method does not
+    /// take, a value of the wrong type, a count that is not an integer from
+    /// 0 to 4294967295, a mode or comparator name laurus does not read, a
+    /// field that is not an indexed Text field, or a setting out of range.
+    #[napi]
+    pub async fn suggest(
+        &self,
+        field: String,
+        text: String,
+        #[napi(ts_arg_type = "SuggestOptions | null")] options: Option<Value>,
+    ) -> Result<JsSuggestResponse> {
+        let request = suggest_request(field, text, options)?;
+        let response = self.engine()?.suggest(request).map_err(laurus_err)?;
+        Ok(to_js_suggest_response(response))
     }
 }
 

@@ -250,6 +250,19 @@ use Laurus\LateInteractionRescore;
 $results = $index->search("title:rust", 10, 0, null, new LateInteractionRescore("tokens", [[1.0, 0.0], [0.0, 1.0]]))->getResults();
 ```
 
+## スペル修正の候補
+
+`suggest` は、Elasticsearch の term suggester と同じく、文字列の各語の修正の候補を、索引済みの Text フィールドのタームから提案します。
+
+```php
+$response = $index->suggest("title", "serch engne", numSug: 3);
+foreach ($response["tokens"] as $token) {
+    echo $token["token"], ": ", implode(", ", array_column($token["suggestions"], "word")), "\n";
+}
+```
+
+設定は API リファレンスを参照してください。
+
 ## テキスト解析
 
 ```php

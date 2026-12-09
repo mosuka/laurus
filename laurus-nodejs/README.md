@@ -212,6 +212,20 @@ Set exactly one of `vectors` and `text`; a `text` query needs a
 `candle_colbert` embedder on the field (`addEmbedder`, then the 4th argument
 of `addMultiVectorField`).
 
+### Spelling Suggestions
+
+`suggest` suggests corrections for each word of a text from the terms of an
+indexed Text field, as Elasticsearch's term suggester does:
+
+```javascript
+const response = await index.suggest("title", "serch engne", { numSug: 3 });
+for (const token of response.tokens) {
+  console.log(token.token, token.suggestions.map((s) => s.word));
+}
+```
+
+See the API reference for its options.
+
 ### Text Analysis
 
 ```javascript

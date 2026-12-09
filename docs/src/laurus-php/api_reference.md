@@ -36,6 +36,7 @@ new \Laurus\Index(?string $path = null, ?Schema $schema = null, ?WalSyncPolicy $
 | `search(mixed $query, int $limit = 10, int $offset = 0, ?array $highlight = null, ?LateInteractionRescore $rescore = null, ?GroupBy $groupBy = null, int\|bool\|null $trackTotalHits = null): SearchResponse` | Execute a search query. Returns a [`SearchResponse`](#searchresponse) whose `getResults()` is the page of `SearchResult`. `$trackTotalHits` asks for the total hit count (Issue #1472); see [Total hits](#total-hits). `$rescore` reorders the top results by late-interaction MaxSim against a multi-vector field (Issue #1351); see [LateInteractionRescore](#lateinteractionrescore). Any other object as `$rescore` throws `\TypeError`. `$groupBy` groups the results by a field's value (Issue #1297), and `$limit`/`$offset` then count groups; see [GroupBy](#groupby). When `$query` is a `SearchRequest`, the request's own `$limit`/`$offset`/`$highlight`/`$rescore`/`$groupBy`/`$trackTotalHits` are used and the other arguments are ignored, though they are still checked. A negative `$limit` or `$offset` throws `\ValueError` (Issue #1609). |
 | `searchBatch(array $queries, int $limit = 10, int $offset = 0, ?array $highlight = null, ?GroupBy $groupBy = null, int\|bool\|null $trackTotalHits = null): array` | Execute multiple independent searches in one call. Each query is dispatched in parallel on the underlying tokio runtime. Returns an array of [`SearchResponse`](#searchresponse): `responses[i]` is the response of `queries[i]`, with its own `getTotalHits()`. Empty input returns `[]`. `$highlight`, `$groupBy` and `$trackTotalHits` apply identically to every query in the batch, except that a `SearchRequest` element uses its own. There is no `$rescore` parameter; a `SearchRequest` element is rescored by its own `$rescore`. A negative `$limit` or `$offset` throws `\ValueError`, even when `$queries` is empty (Issue #1609). A query that cannot be converted or that the engine rejects throws the exception `search` throws for it, of the same class and code, with the query's position among the elements (whatever the array's keys) in front of the message: `queries[1]: ...` (Issue #1627). |
 | `stats(): array` | Return index statistics (`"documentCount"`, `"vectorFields"`). |
+| `suggest(string $field, string $text, ?int $numSug = null, ?string $suggestMode = null, ...): array` | Suggest spelling corrections for each word of a text from the terms of an indexed Text field (Issue #1945). See [Spelling suggestions](#spelling-suggestions). |
 
 ### `search` query argument
 
@@ -88,6 +89,42 @@ $results[0]->getHighlights(); // ["body" => ["<mark>Rust</mark> is a systems pro
 ```
 
 Highlighting follows the query passed to `search`/`searchBatch` (or `SearchRequest`'s `$query`/`$lexicalQuery` — see below), and only `stored: true` text fields can be highlighted; a field that is absent, not stored, or not text is silently skipped. Omitting `$highlight` leaves every result's highlights empty. The same `highlight` argument is also accepted by `SearchRequest`'s constructor.
+
+### Spelling suggestions
+
+`suggest($field, $text, ...)` suggests spelling corrections for each word of a text from the terms of an indexed Text field, as Elasticsearch's term suggester does (Issue #1945). The text is analyzed with the field's analyzer, and every token is checked on one snapshot of the committed index; see [Suggestions for a Text](../laurus/spelling_correction.md#suggestions-for-a-text). Over the four chunks of the [HTTP gateway's grouping example](../laurus-server/http_gateway.md#search-with-grouping):
+
+```php
+echo json_encode($index->suggest("body", "Rust ownrship ruls"));
+// {"tokens":[{"token":"rust","startOffset":0,"endOffset":4,"suggestions":[]},{"token":"ownrship","startOffset":5,"endOffset":13,"suggestions":[{"word":"ownership","score":0.875,"freq":1}]},{"token":"ruls","startOffset":14,"endOffset":18,"suggestions":[{"word":"rules","score":0.75,"freq":1},{"word":"rust","score":0.5,"freq":3}]}]}
+```
+
+The result is an associative array with one entry per token, in the order the analyzer gives them: the token as analyzed, its byte offsets in the text (in UTF-8) and its suggestions, best first, each with its word, score and document frequency. The keys are camelCase, as `stats()`' are. A token without suggestions has an empty array: "rust" is in the index, so in the default mode it gets none. A token is never its own suggestion.
+
+The other arguments are the settings of `SuggestRequest` in camelCase, described under [The Request](../laurus/spelling_correction.md#the-request); pass them by name. One left out, or `null`, keeps its default:
+
+| Argument | Default | Description |
+| :--- | :--- | :--- |
+| `$numSug` | `5` | The most suggestions per token, 1 or more |
+| `$suggestMode` | `'when_not_in_index'` | When a token gets suggestions: `'when_not_in_index'` (only a token no document holds), `'more_popular'` (only words more documents hold than hold the token) or `'always'`, in any ASCII case |
+| `$maxEdits` | `2` | The most edits between a suggestion and the token, 1 or 2 |
+| `$minPrefix` | `1` | How many leading code points a suggestion shares with the token |
+| `$maxInspections` | `5` | How many candidates are kept for each suggestion asked for, 1 or more |
+| `$accuracy` | `0.5` | The least score of a suggestion, `1 - edits / length` |
+| `$thresholdFrequency` | `0` | How many documents a suggestion must be in: from 1 up, a whole number it must be in more than; below 1, a fraction of the documents |
+| `$minQueryLength` | `4` | The shortest token, in code points, that gets suggestions |
+| `$maxQueryLength` | no limit | The longest token, in code points, that gets suggestions, at least `$minQueryLength` |
+| `$maxQueryFrequency` | `0.01` | The most documents that can hold a token that gets suggestions: from 1 up, a whole number; below 1, a fraction of the documents |
+| `$comparator` | `'score'` | The order of the suggestions: `'score'` (by score, then document frequency) or `'frequency'` (by document frequency, then score) |
+
+A field that is not an indexed Text field, a setting out of range (a negative count included), and a mode or comparator name laurus does not read throw `\ValueError`:
+
+```php
+$index->suggest("body", "ruls", suggestMode: "missing");
+// ValueError: Invalid argument: unknown suggest mode "missing", expected one of: when_not_in_index, more_popular, always
+```
+
+A name the method does not take is PHP's own `\Error` (`Unknown named parameter $size`).
 
 ### WAL sync policy & durability
 

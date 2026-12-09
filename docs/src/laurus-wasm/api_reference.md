@@ -486,6 +486,68 @@ Return index statistics.
 
 - **Returns:** `{ documentCount: number, vectorFields: { [name]: { count, dimension } } }`
 
+#### `suggest(field, text, options?)`
+
+Suggest spelling corrections for each word of a text from the terms of an
+indexed Text field, as Elasticsearch's term suggester does (Issue #1945). The
+text is analyzed with the field's analyzer, and every token is checked on one
+snapshot of the committed index; see
+[Suggestions for a Text](../laurus/spelling_correction.md#suggestions-for-a-text).
+Over the four chunks of the
+[HTTP gateway's grouping example](../laurus-server/http_gateway.md#search-with-grouping):
+
+```javascript
+console.log(JSON.stringify(await index.suggest("body", "Rust ownrship ruls")));
+// {"tokens":[{"endOffset":4,"startOffset":0,"suggestions":[],"token":"rust"},{"endOffset":13,"startOffset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"endOffset":18,"startOffset":14,"suggestions":[{"freq":1,"score":0.75,"word":"rules"},{"freq":3,"score":0.5,"word":"rust"}],"token":"ruls"}]}
+```
+
+- **Parameters:**
+  - `field` (string) -- The indexed Text field whose analyzer analyzes `text`
+    and whose terms are suggested. Not `_id`.
+  - `text` (string) -- The text to correct.
+  - `options` (object, optional) -- The settings of `SuggestRequest` in
+    camelCase, described under
+    [The Request](../laurus/spelling_correction.md#the-request); one left
+    out, `undefined` or `null` keeps its default:
+    - `numSug` (default 5) -- The most suggestions per token, 1 or more.
+    - `suggestMode` (default `"when_not_in_index"`) -- When a token gets
+      suggestions: `"when_not_in_index"` (only a token no document holds),
+      `"more_popular"` (only words more documents hold than hold the token)
+      or `"always"`, in any ASCII case.
+    - `maxEdits` (default 2) -- The most edits between a suggestion and the
+      token, 1 or 2.
+    - `minPrefix` (default 1) -- How many leading code points a suggestion
+      shares with the token.
+    - `maxInspections` (default 5) -- How many candidates are kept for each
+      suggestion asked for, 1 or more.
+    - `accuracy` (default 0.5) -- The least score of a suggestion,
+      `1 - edits / length`.
+    - `thresholdFrequency` (default 0) -- How many documents a suggestion
+      must be in: from 1 up, a whole number it must be in more than; below
+      1, a fraction of the documents.
+    - `minQueryLength` (default 4) -- The shortest token, in code points,
+      that gets suggestions.
+    - `maxQueryLength` (no limit by default) -- The longest token, in code
+      points, that gets suggestions, at least `minQueryLength`.
+    - `maxQueryFrequency` (default 0.01) -- The most documents that can hold
+      a token that gets suggestions: from 1 up, a whole number; below 1, a
+      fraction of the documents.
+    - `comparator` (default `"score"`) -- The order of the suggestions:
+      `"score"` (by score, then document frequency) or `"frequency"` (by
+      document frequency, then score).
+- **Returns:** `Promise<{ tokens }>`: one entry per token, in the order the
+  analyzer gives them, with `token`, its byte offsets in the text
+  (`startOffset`, `endOffset`, in UTF-8) and its `suggestions`, best first,
+  each with `word`, `score` and `freq`. A token without suggestions has an
+  empty list: "rust" is in the index, so in the default mode it gets none.
+  A token is never its own suggestion.
+- **Rejects** for an option the method does not take, a value of the wrong
+  type, a count that is not an integer from 0 to 4294967295, a mode or
+  comparator name laurus does not read, a field that is not an indexed Text
+  field, and a setting out of range (`NaN` and the infinities included),
+  e.g. ``Index.suggest: unknown field `size`, expected one of `numSug`, ...``.
+  An option set to `undefined` or `null`, known or not, is left out.
+
 ## WAL sync policy / durability
 
 Each write is appended to the engine's in-memory write-ahead log (WAL).
