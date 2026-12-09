@@ -478,7 +478,8 @@ pub(crate) struct CommitGenerationFile {
 /// watermark it took as its snapshot, which tell whether a later commit has
 /// anything to do (Issue #1509). Grouped into one struct so it can be
 /// threaded through [`run_commit_ladder`]/[`CommitTimer::spawn`] as a
-/// single parameter.
+/// single parameter. Two ladders at once save the generation one after
+/// another (Issue #1961).
 #[derive(Clone)]
 struct CommitGenerationTracker {
     /// Bare root storage (outside any `PrefixedStorage` namespace) that
@@ -494,6 +495,12 @@ struct CommitGenerationTracker {
     /// [`AppliedSeqs::watermark`] as of the last commit, purely in-memory.
     /// See [`Self::has_nothing_to_commit`].
     last_watermark: Arc<AtomicU64>,
+    /// Held by [`Self::advance_if_changed`] across its check, its increment
+    /// and its save of `commit_generation.json` (Issue #1961). The file's
+    /// staging name is fixed, so two saves at once made the second rename
+    /// fail, and a generation taken before one save could reach the file
+    /// after a later one.
+    save_lock: Arc<parking_lot::Mutex<()>>,
 }
 
 impl CommitGenerationTracker {
@@ -512,6 +519,7 @@ impl CommitGenerationTracker {
             generation: Arc::new(AtomicU64::new(generation)),
             last_progress: Arc::new(AtomicU64::new(0)),
             last_watermark: Arc::new(AtomicU64::new(0)),
+            save_lock: Arc::new(parking_lot::Mutex::new(())),
         })
     }
 
@@ -549,7 +557,17 @@ impl CommitGenerationTracker {
     /// the gate that keeps a commit that only truncates a record the last
     /// commit already counted from advancing it for no reason. (A commit
     /// with nothing to commit at all never gets here, Issue #1509.)
+    ///
+    /// Two ladders at once run this one after another, under
+    /// [`Self::save_lock`] (Issue #1961). Each store's commit already holds
+    /// a lock of its own, and `commit_generation.json` was the one file two
+    /// ladders could save at the same time. The check is under the lock
+    /// too: once the other ladder's save succeeded, a ladder that waited
+    /// sees the progress it recorded, and does not advance the generation
+    /// again for the same progress. After a failed save it does, as any
+    /// commit after a failed one does.
     fn advance_if_changed(&self, progress_before: u64) -> Result<()> {
+        let _save = self.save_lock.lock();
         if progress_before > self.last_progress.load(Ordering::Acquire) {
             let new_generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
             crate::storage::manifest::save_checksummed_json(
@@ -7565,6 +7583,205 @@ mod tests {
             1,
             "a fresh Engine over the same storage must see the persisted generation"
         );
+    }
+
+    /// The commit a [`GenerationRenameHook`] starts, and its outcome once it
+    /// ends.
+    type SecondCommit = Arc<parking_lot::Mutex<Option<std::thread::JoinHandle<Result<()>>>>>;
+
+    /// A storage that runs a closure at the first rename of the staging file
+    /// of [`COMMIT_GENERATION_FILE`], between the write of that file and its
+    /// rename, and passes every call through (Issue #1961).
+    struct GenerationRenameHook {
+        inner: Arc<dyn Storage>,
+        hook: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl std::fmt::Debug for GenerationRenameHook {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("GenerationRenameHook")
+                .field("inner", &self.inner)
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl Storage for GenerationRenameHook {
+        fn loading_mode(&self) -> crate::storage::LoadingMode {
+            self.inner.loading_mode()
+        }
+        fn open_input(&self, name: &str) -> Result<Box<dyn crate::storage::StorageInput>> {
+            self.inner.open_input(name)
+        }
+        fn create_output(&self, name: &str) -> Result<Box<dyn crate::storage::StorageOutput>> {
+            self.inner.create_output(name)
+        }
+        fn create_output_append(
+            &self,
+            name: &str,
+        ) -> Result<Box<dyn crate::storage::StorageOutput>> {
+            self.inner.create_output_append(name)
+        }
+        fn file_exists(&self, name: &str) -> bool {
+            self.inner.file_exists(name)
+        }
+        fn try_file_exists(&self, name: &str) -> Result<bool> {
+            self.inner.try_file_exists(name)
+        }
+        fn delete_file(&self, name: &str) -> Result<()> {
+            self.inner.delete_file(name)
+        }
+        fn list_files(&self) -> Result<Vec<String>> {
+            self.inner.list_files()
+        }
+        fn list_files_with_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+            self.inner.list_files_with_prefix(prefix)
+        }
+        fn file_size(&self, name: &str) -> Result<u64> {
+            self.inner.file_size(name)
+        }
+        fn metadata(&self, name: &str) -> Result<crate::storage::FileMetadata> {
+            self.inner.metadata(name)
+        }
+        fn rename_file(&self, old_name: &str, new_name: &str) -> Result<()> {
+            if old_name == crate::storage::manifest::staging_file_name(COMMIT_GENERATION_FILE) {
+                let hook = self.hook.lock().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+            self.inner.rename_file(old_name, new_name)
+        }
+        fn create_temp_output(
+            &self,
+            prefix: &str,
+        ) -> Result<(String, Box<dyn crate::storage::StorageOutput>)> {
+            self.inner.create_temp_output(prefix)
+        }
+        fn sync(&self) -> Result<()> {
+            self.inner.sync()
+        }
+        fn close(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn lock_manager(&self) -> Option<Arc<dyn crate::storage::LockManager>> {
+            self.inner.lock_manager()
+        }
+    }
+
+    /// Two commits at once over `inner`: the second starts on a thread of
+    /// its own while the first saves `commit_generation.json`, between its
+    /// write of the staging file and its rename, and the first waits up to a
+    /// second for the second to end. `Err` lists what went wrong.
+    async fn two_commits_at_once(inner: Arc<dyn Storage>) -> std::result::Result<(), String> {
+        let hooked = Arc::new(GenerationRenameHook {
+            inner: Arc::clone(&inner),
+            hook: parking_lot::Mutex::new(None),
+        });
+        let schema = Schema::builder()
+            .add_field(
+                "title",
+                schema::FieldOption::Text(crate::lexical::core::field::TextOption::default()),
+            )
+            .build();
+        let storage: Arc<dyn Storage> = hooked.clone();
+        let engine = Arc::new(Engine::builder(storage, schema).build().await.unwrap());
+        engine
+            .add_document(
+                "doc1",
+                Document::builder().add_text("title", "hello").build(),
+            )
+            .await
+            .unwrap();
+        let before = engine.stats().unwrap().commit_generation;
+
+        let second: SecondCommit = Arc::default();
+        *hooked.hook.lock() = Some(Box::new({
+            let engine = Arc::clone(&engine);
+            let second = Arc::clone(&second);
+            move || {
+                let handle = std::thread::spawn(move || {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap()
+                        .block_on(engine.commit())
+                });
+                // Without the fix the second commit saves the generation and
+                // ends at once; with it, the second waits for this one.
+                let deadline = std::time::Instant::now() + Duration::from_secs(1);
+                while !handle.is_finished() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                *second.lock() = Some(handle);
+            }
+        }));
+
+        let first = engine.commit().await;
+        let second = second
+            .lock()
+            .take()
+            .expect("the first commit's rename started the second")
+            .join()
+            .expect("the second commit did not panic");
+
+        let mut problems = Vec::new();
+        if let Err(e) = &first {
+            problems.push(format!("the first commit failed: {e}"));
+        }
+        if let Err(e) = &second {
+            problems.push(format!("the second commit failed: {e}"));
+        }
+        match crate::storage::manifest::load_checksummed_json::<CommitGenerationFile>(
+            inner.as_ref(),
+            COMMIT_GENERATION_FILE,
+            None,
+        ) {
+            Ok(Some((saved, _))) => {
+                let current = engine.stats().unwrap().commit_generation;
+                if saved.generation != current || current != before + 1 {
+                    problems.push(format!(
+                        "generation {} saved and {current} in memory, after {before}",
+                        saved.generation
+                    ));
+                }
+            }
+            Ok(None) => problems.push(format!("no {COMMIT_GENERATION_FILE}")),
+            Err(e) => problems.push(format!("{COMMIT_GENERATION_FILE} did not load: {e}")),
+        }
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(problems.join("; "))
+        }
+    }
+
+    /// Issue #1961: two commits at once both succeed, and leave a
+    /// `commit_generation.json` that loads and that grew by one, on a
+    /// `MemoryStorage` and on a `FileStorage`. Each commit saved the file
+    /// through the same staging name, so the one that renamed second found
+    /// no file; now they save it one after another, and the one that waited
+    /// finds nothing new to count.
+    #[tokio::test]
+    async fn two_commits_at_once_both_succeed() {
+        use crate::storage::file::FileStorageConfig;
+        use crate::storage::{StorageConfig, StorageFactory};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let storages: [(&str, Arc<dyn Storage>); 2] = [
+            ("memory", unlocked_memory_storage()),
+            (
+                "file",
+                StorageFactory::create(StorageConfig::File(FileStorageConfig::new(dir.path())))
+                    .unwrap(),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, storage) in storages {
+            if let Err(problems) = two_commits_at_once(storage).await {
+                failures.push(format!("{label}: {problems}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[tokio::test]
