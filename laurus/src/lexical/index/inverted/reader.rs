@@ -1483,11 +1483,43 @@ impl SegmentReader {
         }
     }
 
-    /// Add this segment's share of `field`'s point DocValues to `values`
-    /// (Issue #1951): its column of `field`, its range of ids and its
-    /// deletions, when its BKD tree indexes `field`. A segment without a
-    /// tree for `field` adds nothing, as a walk of the trees finds none of
-    /// its documents.
+    /// This segment's compact column of `field`'s points of `dims`
+    /// coordinates (Issue #1954), loading the segment's DocValues on first
+    /// use; `None` when the segment has no column for `field`, or the
+    /// column cannot be made for `dims`. Deletions are not applied.
+    fn doc_values_geo_column(
+        &self,
+        field: &str,
+        dims: usize,
+    ) -> Result<Option<Arc<crate::lexical::index::structures::doc_values::GeoColumn>>> {
+        if self.core.doc_values.read().unwrap().is_none() {
+            self.core.load_doc_values()?;
+        }
+        match self.core.doc_values.read().unwrap().as_ref() {
+            Some(reader) => reader.geo_column(field, dims),
+            None => Ok(None),
+        }
+    }
+
+    /// Whether this segment has built `field`'s `doc_id -> value` map, and
+    /// its geo column of `dims` coordinates (Issue #1954).
+    #[cfg(test)]
+    pub(crate) fn doc_values_built(&self, field: &str, dims: usize) -> (bool, bool) {
+        match self.core.doc_values.read().unwrap().as_ref() {
+            Some(reader) => (
+                reader.is_materialized(field),
+                reader.has_geo_column(field, dims),
+            ),
+            None => (false, false),
+        }
+    }
+
+    /// Add this segment's share of `field`'s point DocValues of `dims`
+    /// coordinates to `values` (Issue #1951): its compact column of the
+    /// field's points (Issue #1954), its range of ids and its deletions,
+    /// when its BKD tree indexes `field`. A segment without a tree for
+    /// `field` adds nothing, as a walk of the trees finds none of its
+    /// documents.
     ///
     /// Returns `false` when the segment has a tree for `field` but no
     /// column of it: its points can then be found only by the walk.
@@ -1498,12 +1530,13 @@ impl SegmentReader {
     pub(crate) fn add_point_doc_values(
         &self,
         field: &str,
+        dims: usize,
         values: &mut crate::lexical::reader::PointDocValues,
     ) -> Result<bool> {
         let Some(tree) = self.get_bkd_tree(field)? else {
             return Ok(true);
         };
-        let Some(column) = self.doc_values_column(field)? else {
+        let Some(column) = self.doc_values_geo_column(field, dims)? else {
             return Ok(false);
         };
         // The raw tree's count, deleted documents' points included, as the
@@ -3986,11 +4019,13 @@ impl crate::lexical::reader::LexicalIndexReader for InvertedIndexReader {
         unread.map_or(Ok(false), Err)
     }
 
-    /// Each segment's share of `field`'s point DocValues (Issue #1951), or
-    /// `None` when a segment whose tree indexes `field` has no column of it.
+    /// Each segment's share of `field`'s point DocValues of `dimensions`
+    /// coordinates (Issue #1951), or `None` when a segment whose tree
+    /// indexes `field` has no column of it.
     fn point_doc_values(
         &self,
         field: &str,
+        dimensions: usize,
     ) -> Result<Option<crate::lexical::reader::PointDocValues>> {
         self.check_closed()?;
         let mut values = crate::lexical::reader::PointDocValues::new();
@@ -3998,7 +4033,7 @@ impl crate::lexical::reader::LexicalIndexReader for InvertedIndexReader {
             if !segment_lock
                 .read()
                 .unwrap()
-                .add_point_doc_values(field, &mut values)?
+                .add_point_doc_values(field, dimensions, &mut values)?
             {
                 return Ok(None);
             }

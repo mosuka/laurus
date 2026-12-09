@@ -40,7 +40,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::data::{DataValue, GeoEcefPoint};
+use crate::data::GeoEcefPoint;
 use crate::error::Result;
 use crate::lexical::index::structures::aabb::AABB;
 use crate::lexical::index::structures::visitor::{CellRelation, IntersectVisitor, value_in_range};
@@ -2258,15 +2258,11 @@ impl Query for Geo3dNearestQuery {
 /// tree's cells have and its queries' checks test (Issue #1951).
 const ECEF_DIMENSIONS: usize = 3;
 
-/// The 3D points of a `Geo3d` field's value, as its tree holds them: one
-/// for a `GeoEcef`, each element of a `GeoEcefArray`, none for any other.
-fn ecef_points(value: &DataValue) -> impl Iterator<Item = [f64; 3]> + '_ {
-    let points: &[GeoEcefPoint] = match value {
-        DataValue::GeoEcef(point) => std::slice::from_ref(point),
-        DataValue::GeoEcefArray(points) => points,
-        _ => &[],
-    };
-    points.iter().map(|point| [point.x, point.y, point.z])
+/// The 3D points of a document in a segment's geo column (Issue #1954),
+/// as its tree holds them: x, y and z, in this order, per point, as the
+/// column holds the `GeoEcefPoint`s of the document's value.
+fn ecef_points(points: &[f64]) -> impl Iterator<Item = [f64; 3]> + '_ {
+    points.as_chunks::<ECEF_DIMENSIONS>().0.iter().copied()
 }
 
 /// How the cell from `min` to `max` relates to the sphere of `radius_sq`
@@ -2336,9 +2332,9 @@ impl PointCheck for SphereCheck {
 
     const DIMENSIONS: usize = ECEF_DIMENSIONS;
 
-    fn best_rank(&self, value: &DataValue) -> Option<f64> {
+    fn best_rank(&self, points: &[f64]) -> Option<f64> {
         let mut best: Option<f64> = None;
-        for point in ecef_points(value) {
+        for point in ecef_points(points) {
             let distance_sq = point_distance_sq(&point, &self.center);
             if distance_sq <= self.radius_sq {
                 best = closer(best, distance_sq.sqrt());
@@ -2373,8 +2369,8 @@ impl PointCheck for Box3dCheck {
 
     const DIMENSIONS: usize = ECEF_DIMENSIONS;
 
-    fn best_rank(&self, value: &DataValue) -> Option<f64> {
-        ecef_points(value)
+    fn best_rank(&self, points: &[f64]) -> Option<f64> {
+        ecef_points(points)
             .any(|point| {
                 (0..3).all(|dim| {
                     value_in_range(point[dim], self.low[dim], self.high[dim], true, true)
@@ -2408,8 +2404,8 @@ impl PointCheck for Polygon3dCheck {
 
     const DIMENSIONS: usize = ECEF_DIMENSIONS;
 
-    fn best_rank(&self, value: &DataValue) -> Option<f64> {
-        ecef_points(value)
+    fn best_rank(&self, points: &[f64]) -> Option<f64> {
+        ecef_points(points)
             .any(|point| self.polygon.contains_xyz(point))
             .then_some(0.0)
     }
@@ -2443,9 +2439,9 @@ impl PointCheck for Polyline3dCheck {
 
     const DIMENSIONS: usize = ECEF_DIMENSIONS;
 
-    fn best_rank(&self, value: &DataValue) -> Option<f64> {
+    fn best_rank(&self, points: &[f64]) -> Option<f64> {
         let mut best: Option<f64> = None;
-        for point in ecef_points(value) {
+        for point in ecef_points(points) {
             if let Some(distance_sq) = self.polyline.distance_sq_within(&point, self.radius_sq) {
                 best = closer(best, distance_sq.sqrt());
             }
@@ -4358,7 +4354,7 @@ mod tests {
 #[cfg(test)]
 mod doc_values_tests {
     use super::*;
-    use crate::data::GeoPoint;
+    use crate::data::{DataValue, GeoPoint};
     use crate::lexical::LexicalStore;
     use crate::lexical::core::field::{FieldOption, FloatOption, Geo3dOption, GeoOption};
     use crate::lexical::query::BooleanQuery;
@@ -5110,9 +5106,13 @@ mod doc_values_tests {
         ] {
             let (reader, views) = readers(store);
             for (name, target) in targets(reader.as_ref(), &views) {
-                let values = target.point_doc_values("location").unwrap().unwrap();
                 let holds: Vec<bool> = (1..=4)
-                    .map(|dimensions| values.hold_the_trees_points(dimensions))
+                    .map(|dimensions| {
+                        target
+                            .point_doc_values("location", dimensions)
+                            .unwrap()
+                            .is_some_and(|values| values.hold_the_trees_points())
+                    })
                     .collect();
                 assert_eq!(holds, want, "{field}, {name}");
                 checked += 1;
@@ -5158,9 +5158,9 @@ mod doc_values_tests {
         store.optimize().unwrap();
         let (reader, views) = readers(&store);
         assert_eq!(views.len(), 1, "the premise: one merged segment");
-        let values = reader.point_doc_values("location").unwrap().unwrap();
+        let values = reader.point_doc_values("location", 3).unwrap().unwrap();
         assert!(
-            !values.hold_the_trees_points(3),
+            !values.hold_the_trees_points(),
             "the premise: the column lacks the first documents' points"
         );
 

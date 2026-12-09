@@ -7,12 +7,14 @@ use crate::lexical::index::inverted::core::automaton::Automaton;
 use crate::lexical::index::inverted::deleted_docs::DeletedDocs;
 use crate::lexical::index::structures::bkd_tree::BKDTree;
 use crate::lexical::index::structures::dictionary::BlockMax;
-use crate::lexical::index::structures::doc_values::FieldDocValues;
+use crate::lexical::index::structures::doc_values::GeoColumn;
 use roaring::RoaringTreemap;
 use std::sync::Arc;
 
 /// A point field's DocValues over the segments whose BKD tree indexes the
-/// field (Issue #1951), from [`LexicalIndexReader::point_doc_values`].
+/// field (Issue #1951), from [`LexicalIndexReader::point_doc_values`]: the
+/// points of one dimensionality, as each segment's compact column of them
+/// (Issue #1954).
 ///
 /// A geo query in a conjunction led by a more selective clause checks the
 /// documents that clause gives it from these, one at a time, instead of
@@ -30,9 +32,9 @@ struct SegmentPointValues {
     /// The segment's range of ids, the only ids it can hold.
     min_doc_id: u64,
     max_doc_id: u64,
-    /// The segment's column of the field, which holds its deleted
-    /// documents too.
-    column: Arc<FieldDocValues>,
+    /// The segment's column of the field's points, which holds its deleted
+    /// documents' too.
+    column: Arc<GeoColumn>,
     /// The segment's deleted documents, if it has any.
     deleted: Option<Arc<DeletedDocs>>,
     /// The points the segment's tree of the field holds, deleted
@@ -55,7 +57,7 @@ impl PointDocValues {
         &mut self,
         min_doc_id: u64,
         max_doc_id: u64,
-        column: Arc<FieldDocValues>,
+        column: Arc<GeoColumn>,
         deleted: Option<Arc<DeletedDocs>>,
         tree_points: u64,
     ) {
@@ -68,11 +70,11 @@ impl PointDocValues {
         });
     }
 
-    /// Whether each segment's column holds as many geo points of
-    /// `dimensions` dimensions as its tree does, so that a check of a
-    /// document's points from the columns finds what a walk of the trees
-    /// finds: 2-D points for 2 (`Geo`), 3-D (ECEF) points for 3 (`Geo3d`),
-    /// and never for any other number, of no geo query.
+    /// Whether each segment's column holds as many points as its tree does,
+    /// so that a check of a document's points from the columns finds what a
+    /// walk of the trees finds. The columns hold the points of the
+    /// dimensionality they were made for: 2-D points (`Geo`) for 2, 3-D
+    /// (ECEF) points (`Geo3d`) for 3.
     ///
     /// They can differ: a merge copies the points from the trees and
     /// writes the column from the stored values, so a document stored
@@ -80,22 +82,18 @@ impl PointDocValues {
     /// once its segment is merged; a writer given the same id twice before
     /// a flush keeps both versions' points but the last value; and the
     /// column of a field of the other kind of points holds none of them.
-    pub(crate) fn hold_the_trees_points(&self, dimensions: usize) -> bool {
-        let points = match dimensions {
-            2 => FieldDocValues::geo_points,
-            3 => FieldDocValues::ecef_points,
-            _ => return false,
-        };
+    pub(crate) fn hold_the_trees_points(&self) -> bool {
         self.segments
             .iter()
-            .all(|segment| points(&segment.column) == segment.tree_points)
+            .all(|segment| segment.column.point_count() == segment.tree_points)
     }
 
-    /// Call `f` with `doc_id`'s value in each segment that holds the
-    /// document live: the values a walk of the segments' trees, each
-    /// filtered by its own segment's deletions, would give the document's
-    /// points from.
-    pub(crate) fn for_each_live_value(&self, doc_id: u64, mut f: impl FnMut(&FieldValue)) {
+    /// Call `f` with the coordinates of `doc_id`'s points, the
+    /// dimensionality's count per point, in each segment that holds the
+    /// document live and has points of it: the points a walk of the
+    /// segments' trees, each filtered by its own segment's deletions, would
+    /// find of the document.
+    pub(crate) fn for_each_live_points(&self, doc_id: u64, mut f: impl FnMut(&[f64])) {
         for segment in &self.segments {
             if doc_id < segment.min_doc_id || doc_id > segment.max_doc_id {
                 continue;
@@ -107,8 +105,9 @@ impl PointDocValues {
             {
                 continue;
             }
-            if let Some(value) = segment.column.get(doc_id) {
-                f(value);
+            let points = segment.column.points(doc_id);
+            if !points.is_empty() {
+                f(points);
             }
         }
     }
@@ -496,19 +495,22 @@ pub trait LexicalIndexReader: Send + Sync + std::fmt::Debug {
         Ok(false)
     }
 
-    /// `field`'s DocValues over the segments whose BKD tree indexes it
-    /// (Issue #1951), for a geo query that checks the documents a more
-    /// selective clause gives it instead of walking the tree.
+    /// `field`'s points of `dimensions` coordinates (2 for `Geo`, 3 for
+    /// `Geo3d`) from its DocValues, over the segments whose BKD tree indexes
+    /// it (Issue #1951), for a geo query that checks the documents a more
+    /// selective clause gives it instead of walking the tree. Each segment
+    /// builds a compact column of them once, without the `doc_id -> value`
+    /// map that sorting reads (Issue #1954).
     ///
     /// The default is `None`, as is a reader with a segment whose tree
-    /// indexes `field` but which has no DocValues column of it: the query
-    /// then walks the tree.
+    /// indexes `field` but which has no DocValues column of it, and any
+    /// `dimensions` other than 2 and 3: the query then walks the tree.
     ///
     /// # Errors
     ///
     /// Returns an error if a segment's tree or DocValues cannot be read.
-    fn point_doc_values(&self, field: &str) -> Result<Option<PointDocValues>> {
-        let _ = field;
+    fn point_doc_values(&self, field: &str, dimensions: usize) -> Result<Option<PointDocValues>> {
+        let _ = (field, dimensions);
         Ok(None)
     }
 

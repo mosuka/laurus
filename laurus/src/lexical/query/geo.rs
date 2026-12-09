@@ -532,9 +532,9 @@ impl PointCheck for DistanceCheck {
 
     const DIMENSIONS: usize = LAT_LON_DIMENSIONS;
 
-    fn best_rank(&self, value: &crate::data::DataValue) -> Option<f64> {
+    fn best_rank(&self, points: &[f64]) -> Option<f64> {
         let mut best: Option<f64> = None;
-        for point in stored_geo_points(value) {
+        for point in column_points(points) {
             if !self.bounds.contains(&point) {
                 continue;
             }
@@ -582,9 +582,9 @@ impl PointCheck for BoxCheck {
 
     const DIMENSIONS: usize = LAT_LON_DIMENSIONS;
 
-    fn best_rank(&self, value: &crate::data::DataValue) -> Option<f64> {
+    fn best_rank(&self, points: &[f64]) -> Option<f64> {
         let mut best: Option<f64> = None;
-        for point in stored_geo_points(value) {
+        for point in column_points(points) {
             if self.bounding_box.contains(&point) {
                 best = closer(best, self.center.distance_to(&point));
             }
@@ -629,8 +629,8 @@ impl PointCheck for PolygonCheck {
 
     const DIMENSIONS: usize = LAT_LON_DIMENSIONS;
 
-    fn best_rank(&self, value: &crate::data::DataValue) -> Option<f64> {
-        stored_geo_points(value)
+    fn best_rank(&self, points: &[f64]) -> Option<f64> {
+        column_points(points)
             .any(|point| self.polygon.contains_lat_lon(point.lat, point.lon))
             .then_some(0.0)
     }
@@ -665,9 +665,9 @@ impl PointCheck for PolylineCheck {
 
     /// A negative or NaN distance holds nothing, as the walk, which it
     /// skips: `nearest_within` finds no point within it.
-    fn best_rank(&self, value: &crate::data::DataValue) -> Option<f64> {
+    fn best_rank(&self, points: &[f64]) -> Option<f64> {
         let mut best: Option<f64> = None;
-        for point in stored_geo_points(value) {
+        for point in column_points(points) {
             if let Some(distance) =
                 self.polyline
                     .nearest_within(&point, &self.bounds, self.distance_m)
@@ -792,6 +792,17 @@ fn stored_geo_points(value: &crate::data::DataValue) -> impl Iterator<Item = Geo
         _ => &[],
     };
     points.iter().copied()
+}
+
+/// The 2-D points of a document in a segment's geo column (Issue #1954):
+/// latitude and longitude, in this order, per point, as the column holds
+/// the `GeoPoint`s of the document's value.
+fn column_points(points: &[f64]) -> impl Iterator<Item = GeoPoint> + '_ {
+    points
+        .as_chunks::<LAT_LON_DIMENSIONS>()
+        .0
+        .iter()
+        .map(|&[lat, lon]| GeoPoint { lat, lon })
 }
 
 #[cfg(test)]
@@ -7684,6 +7695,34 @@ mod doc_values_tests {
         );
     }
 
+    /// Issue #1954: a check from DocValues builds each segment's compact
+    /// geo column of the field, and not the `doc_id -> value` map that
+    /// sorting reads, whose 65 to 130 bytes per point it no longer keeps.
+    #[test]
+    fn a_check_builds_the_geo_column_and_not_the_map() {
+        let store = lead_store(GeoOption::default());
+        let query = term_and_distance("rare", 50_000.0, false);
+        let (got, [walked, _, made, checked]) = counted(|| count(&store, &query));
+        assert!(
+            walked == 0 && made >= 1 && checked >= 1 && got > 0,
+            "the premise: {walked} walks, {made} made, {checked} checked, {got} found"
+        );
+        let (reader, _) = readers(&store);
+        let built: Vec<(bool, bool)> = reader
+            .as_any()
+            .downcast_ref::<crate::lexical::index::inverted::reader::InvertedIndexReader>()
+            .unwrap()
+            .segment_readers()
+            .iter()
+            .map(|segment| segment.read().unwrap().doc_values_built("location", 2))
+            .collect();
+        assert!(!built.is_empty(), "the premise: a segment");
+        assert!(
+            built.iter().all(|&built| built == (false, true)),
+            "(map, geo column) per segment: {built:?}"
+        );
+    }
+
     /// Issue #1951: a rare term (10 documents) leading a geo clause of each
     /// shape that holds about 2,400 points walks no tree, counted or
     /// searched for its top 10: the geo clause checks the term's documents
@@ -7847,12 +7886,11 @@ mod doc_values_tests {
         let store = new_store(GeoOption::default(), batches());
         let (reader, views) = readers(&store);
         assert_eq!(views.len(), 4, "the premise: a segment per batch");
-        let values = reader.point_doc_values("location").unwrap().unwrap();
+        let values = reader.point_doc_values("location", 2).unwrap().unwrap();
         let lats = |values: &PointDocValues, id: u64| {
             let mut lats = Vec::new();
-            values.for_each_live_value(id, |value| match value {
-                DataValue::Geo(point) => lats.push(point.lat),
-                other => panic!("{other:?}"),
+            values.for_each_live_points(id, |points| {
+                lats.extend(points.as_chunks::<2>().0.iter().map(|&[lat, _]| lat));
             });
             lats
         };
@@ -7871,7 +7909,7 @@ mod doc_values_tests {
         let spans: Vec<Option<(u64, u64)>> = views
             .iter()
             .map(|view| {
-                view.point_doc_values("location")
+                view.point_doc_values("location", 2)
                     .unwrap()
                     .unwrap()
                     .id_span()
@@ -7882,12 +7920,15 @@ mod doc_values_tests {
             vec![Some((0, 4)), None, Some((10, 14)), Some((12, 12))]
         );
         assert_eq!(
-            lats(&views[2].point_doc_values("location").unwrap().unwrap(), 12),
+            lats(
+                &views[2].point_doc_values("location", 2).unwrap().unwrap(),
+                12
+            ),
             vec![] as Vec<f64>
         );
         assert!(
             reader
-                .point_doc_values("body")
+                .point_doc_values("body", 2)
                 .unwrap()
                 .unwrap()
                 .id_span()
@@ -7900,8 +7941,8 @@ mod doc_values_tests {
         ] {
             let store = new_store(option, batches());
             let (reader, views) = readers(&store);
-            assert!(reader.point_doc_values("location").unwrap().is_none());
-            assert!(views[0].point_doc_values("location").unwrap().is_none());
+            assert!(reader.point_doc_values("location", 2).unwrap().is_none());
+            assert!(views[0].point_doc_values("location", 2).unwrap().is_none());
         }
     }
 
@@ -8012,9 +8053,9 @@ mod doc_values_tests {
         store.optimize().unwrap();
         let (reader, views) = readers(&store);
         assert_eq!(views.len(), 1, "the premise: one merged segment");
-        let values = reader.point_doc_values("location").unwrap().unwrap();
+        let values = reader.point_doc_values("location", 2).unwrap().unwrap();
         assert!(
-            !values.hold_the_trees_points(2),
+            !values.hold_the_trees_points(),
             "the premise: the column lacks the first documents' points"
         );
 
