@@ -75,6 +75,7 @@ use crate::data::Document;
 use crate::error::Result;
 use crate::storage::Storage;
 use crate::store::document::{DocLiveness, DocumentPin, DropRule, UnifiedDocumentStore};
+use crate::util::rkyv_buffer::read_aligned;
 
 /// Sequence number for log entries.
 pub type SeqNumber = u64;
@@ -857,7 +858,9 @@ impl DocumentLog {
     ///
     /// # Arguments
     ///
-    /// * `buffer` - The payload bytes (length prefix and CRC already stripped).
+    /// * `buffer` - The payload bytes (length prefix and CRC already stripped),
+    ///   in a buffer aligned as rkyv requires, which a `Vec<u8>` is not
+    ///   guaranteed to be (Issue #1977).
     /// * `format` - The framing of the file being read.
     ///
     /// # Errors
@@ -865,7 +868,7 @@ impl DocumentLog {
     /// Returns an error if the bytes do not decode under `format`; the caller
     /// ([`Self::read_all`]) treats this as a torn trailing record and stops at
     /// the last valid record. [`WalFormat::Unknown`] decodes nothing.
-    fn decode_payload(buffer: &[u8], format: WalFormat) -> Result<LogRecord> {
+    fn decode_payload(buffer: &AlignedVec, format: WalFormat) -> Result<LogRecord> {
         let rkyv_error = |e: rkyv::rancor::Error| {
             crate::error::LaurusError::SerializationError(format!("WAL rkyv decode failed: {e}"))
         };
@@ -1269,8 +1272,8 @@ impl DocumentLog {
                 break;
             }
 
-            let mut buffer = vec![0u8; len as usize];
-            reader.read_exact(&mut buffer)?;
+            // Aligned for rkyv, whatever the allocator aligns (Issue #1977).
+            let buffer = read_aligned(&mut reader, len as usize)?;
             position += len;
 
             // Verify the CRC before trusting the body: a mismatch means a torn
@@ -2064,7 +2067,13 @@ mod tests {
             );
         }
 
-        let bytes = DocumentLog::encode_payload(&upsert.1).unwrap();
+        // `decode_payload` takes a buffer aligned as rkyv requires (Issue #1977).
+        let aligned = |bytes: Vec<u8>| {
+            let mut buffer = AlignedVec::new();
+            buffer.extend_from_slice(&bytes);
+            buffer
+        };
+        let bytes = aligned(DocumentLog::encode_payload(&upsert.1).unwrap());
         let decoded = DocumentLog::decode_payload(&bytes, WalFormat::V4).unwrap();
         assert_eq!(decoded.seq, 7);
         match decoded.entry {
@@ -2081,7 +2090,7 @@ mod tests {
             }
             _ => panic!("wrong variant"),
         }
-        let bytes = DocumentLog::encode_payload(&delete.1).unwrap();
+        let bytes = aligned(DocumentLog::encode_payload(&delete.1).unwrap());
         match DocumentLog::decode_payload(&bytes, WalFormat::V4)
             .unwrap()
             .entry

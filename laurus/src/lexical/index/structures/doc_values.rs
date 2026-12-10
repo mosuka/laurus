@@ -41,6 +41,7 @@ use crate::error::{LaurusError, Result};
 use crate::lexical::core::field::FieldValue;
 use crate::storage::Storage;
 use crate::util::alloc_bounds::{checked_capacity, checked_len, checked_len_u64};
+use crate::util::rkyv_buffer::read_aligned;
 
 /// DocValues file extension
 const DOC_VALUES_EXTENSION: &str = ".dv";
@@ -523,8 +524,8 @@ impl DocValuesReader {
         // comment above).
         let mut input = self.storage.open_input(&self.file_name)?;
         input.seek(SeekFrom::Start(record.offset))?;
-        let mut data = vec![0u8; record.len as usize];
-        input.read_exact(&mut data)?;
+        // Aligned for rkyv, whatever the allocator aligns (Issue #1977).
+        let data = read_aligned(&mut input, record.len as usize)?;
 
         let values_vec: Vec<(u64, FieldValue)> =
             rkyv::from_bytes::<Vec<(u64, FieldValue)>, rkyv::rancor::Error>(&data).map_err(
@@ -579,9 +580,7 @@ impl DocValuesReader {
 
         let mut input = self.storage.open_input(&self.file_name)?;
         input.seek(SeekFrom::Start(record.offset))?;
-        let mut data = rkyv::util::AlignedVec::<16>::with_capacity(record.len as usize);
-        data.resize(record.len as usize, 0);
-        input.read_exact(&mut data)?;
+        let data = read_aligned(&mut input, record.len as usize)?;
         let values =
             rkyv::access::<rkyv::Archived<Vec<(u64, FieldValue)>>, rkyv::rancor::Error>(&data)
                 .map_err(|e| LaurusError::Index(format!("Failed to deserialize DocValues: {e}")))?;
