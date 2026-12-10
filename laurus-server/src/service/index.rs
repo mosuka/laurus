@@ -9,7 +9,7 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 use tonic::{Request, Response, Status};
 
-use laurus::{CommitPolicy, Engine, UpdateFieldOptions, WalSyncPolicy};
+use laurus::{CommitPolicy, Engine, QueryLimits, UpdateFieldOptions, WalSyncPolicy};
 
 use crate::context;
 use crate::convert::{error, schema as schema_convert};
@@ -32,6 +32,9 @@ pub struct IndexService {
     pub wal_policy: WalSyncPolicy,
     /// Auto-commit policy applied to indices created via this service.
     pub commit_policy: CommitPolicy,
+    /// Limits on one search or suggest request (Issue #1965), applied to
+    /// indices created via this service.
+    pub query_limits: QueryLimits,
 }
 
 #[tonic::async_trait]
@@ -65,10 +68,15 @@ impl IndexServiceTrait for IndexService {
         // ALREADY_EXISTS, as one this server loaded is above. A schema the
         // engine cannot be built from is classified by its error, as
         // AddField does (Issue #1730).
-        let engine =
-            context::create_index(&self.data_dir, &schema, self.wal_policy, self.commit_policy)
-                .await
-                .map_err(error::index_dir_to_status)?;
+        let engine = context::create_index(
+            &self.data_dir,
+            &schema,
+            self.wal_policy,
+            self.commit_policy,
+            self.query_limits,
+        )
+        .await
+        .map_err(error::index_dir_to_status)?;
         *guard = Some(engine);
 
         tracing::info!("Index created at {}", self.data_dir.display());
@@ -268,6 +276,7 @@ mod tests {
             data_dir: dir.path().join("data"),
             wal_policy: WalSyncPolicy::PerRecord,
             commit_policy: CommitPolicy::Manual,
+            query_limits: laurus::QueryLimits::default(),
         };
         let schema = Schema::from_toml(schema_toml).unwrap();
         service
@@ -286,6 +295,7 @@ mod tests {
             data_dir: data_dir.to_path_buf(),
             wal_policy: WalSyncPolicy::PerRecord,
             commit_policy: CommitPolicy::Manual,
+            query_limits: laurus::QueryLimits::default(),
         }
     }
 
@@ -324,6 +334,7 @@ mod tests {
             &Schema::new(),
             WalSyncPolicy::PerRecord,
             CommitPolicy::Manual,
+            laurus::QueryLimits::default(),
         )
         .await
         .unwrap();
@@ -356,6 +367,7 @@ mod tests {
             &Schema::new(),
             WalSyncPolicy::PerRecord,
             CommitPolicy::Manual,
+            laurus::QueryLimits::default(),
         )
         .await
         .unwrap();
@@ -612,6 +624,7 @@ mod tests {
             data_dir: data_dir.clone(),
             wal_policy: WalSyncPolicy::PerRecord,
             commit_policy: CommitPolicy::Manual,
+            query_limits: laurus::QueryLimits::default(),
         };
         let schema = Schema::from_toml(
             r#"
@@ -694,9 +707,14 @@ mod tests {
         );
 
         std::fs::write(data_dir.join("schema.toml"), schema_toml).unwrap();
-        let engine = context::open_index(&data_dir, WalSyncPolicy::PerRecord, CommitPolicy::Manual)
-            .await
-            .unwrap();
+        let engine = context::open_index(
+            &data_dir,
+            WalSyncPolicy::PerRecord,
+            CommitPolicy::Manual,
+            laurus::QueryLimits::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             engine.get_documents("old").await.unwrap().len(),
             1,
@@ -715,6 +733,7 @@ mod tests {
             data_dir: data_dir.clone(),
             wal_policy: WalSyncPolicy::PerRecord,
             commit_policy: CommitPolicy::Manual,
+            query_limits: laurus::QueryLimits::default(),
         };
         let schema = Schema::from_toml(
             r#"
@@ -753,6 +772,7 @@ mod tests {
             data_dir: data_dir.clone(),
             wal_policy: WalSyncPolicy::PerRecord,
             commit_policy: CommitPolicy::Manual,
+            query_limits: laurus::QueryLimits::default(),
         };
         let schema = Schema::from_toml(
             r#"
@@ -796,6 +816,7 @@ mod tests {
             data_dir: data_dir.clone(),
             wal_policy: WalSyncPolicy::PerRecord,
             commit_policy: CommitPolicy::Manual,
+            query_limits: laurus::QueryLimits::default(),
         };
 
         let status = service
@@ -976,6 +997,7 @@ mod tests {
                 data_dir: data_dir.clone(),
                 wal_policy: WalSyncPolicy::PerRecord,
                 commit_policy: CommitPolicy::Manual,
+                query_limits: laurus::QueryLimits::default(),
             };
 
             let status = service
@@ -1150,6 +1172,7 @@ mod tests {
                 data_dir: data_dir.clone(),
                 wal_policy: WalSyncPolicy::PerRecord,
                 commit_policy: CommitPolicy::Manual,
+                query_limits: laurus::QueryLimits::default(),
             };
 
             let status = service
@@ -1252,6 +1275,7 @@ mod tests {
             data_dir: dir.path().join("data"),
             wal_policy: WalSyncPolicy::PerRecord,
             commit_policy: CommitPolicy::Manual,
+            query_limits: laurus::QueryLimits::default(),
         };
         let field = |option| v1::FieldOption {
             option: Some(option),

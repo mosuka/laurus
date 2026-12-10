@@ -1,7 +1,8 @@
 //! Server configuration types deserialized from a TOML file.
 //!
 //! The top-level [`Config`] struct contains sections for the gRPC/HTTP server
-//! and for index storage, with its WAL and auto-commit settings. All sections
+//! and for index storage, with its WAL and auto-commit settings and the
+//! limits on one search or suggest request. All sections
 //! have sensible defaults so that a minimal (or even empty) TOML file produces
 //! a working configuration. Every section accepts only the keys its type
 //! declares: an unknown key is an error, not dropped (Issue #1708). The file
@@ -10,7 +11,9 @@
 //! key in the file is an error (Issue #1718).
 
 use anyhow::Context;
-use laurus::{CommitPolicy, DEFAULT_GROUP_MAX_BYTES, DEFAULT_GROUP_MAX_RECORDS, WalSyncPolicy};
+use laurus::{
+    CommitPolicy, DEFAULT_GROUP_MAX_BYTES, DEFAULT_GROUP_MAX_RECORDS, QueryLimits, WalSyncPolicy,
+};
 use serde::Deserialize;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -85,6 +88,10 @@ pub struct IndexConfig {
     /// Auto-commit settings. Defaults to manual (caller/server-driven commits).
     #[serde(default)]
     pub commit: CommitConfig,
+    /// Limits on the shape of one search or suggest request (Issue #1965).
+    /// Defaults to the engine's, [`laurus::QueryLimits::default`].
+    #[serde(default)]
+    pub query_limits: QueryLimitsConfig,
 }
 
 impl Default for IndexConfig {
@@ -93,6 +100,70 @@ impl Default for IndexConfig {
             data_dir: default_data_dir(),
             wal: WalConfig::default(),
             commit: CommitConfig::default(),
+            query_limits: QueryLimitsConfig::default(),
+        }
+    }
+}
+
+/// Limits on the shape of one search or suggest request (Issue #1965),
+/// which the engine checks before any work starts: a request past one gets
+/// `INVALID_ARGUMENT` (HTTP 400) naming it. An unset key keeps the
+/// engine's default; every key must be at least 1.
+#[derive(Debug, Clone, Copy, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct QueryLimitsConfig {
+    /// The leaf clauses a query and its filter may have together. Defaults
+    /// to [`laurus::QueryLimits::DEFAULT_MAX_CLAUSE_COUNT`] (1024).
+    #[serde(default)]
+    pub max_clause_count: Option<NonZeroUsize>,
+    /// How deep a query's compound queries, and a query string's groups,
+    /// may nest. Defaults to
+    /// [`laurus::QueryLimits::DEFAULT_MAX_NESTED_DEPTH`] (30). A value above
+    /// [`laurus::QueryLimits::MAX_NESTED_DEPTH_CEILING`] (256) is an error:
+    /// the engine would not honor it for a query string, whose groups the
+    /// parser recurses into.
+    #[serde(default, deserialize_with = "nested_depth_within_the_ceiling")]
+    pub max_nested_depth: Option<NonZeroUsize>,
+    /// The tokens a suggest request's text may analyze to. Defaults to
+    /// [`laurus::QueryLimits::DEFAULT_MAX_SUGGEST_TOKENS`] (1000).
+    #[serde(default)]
+    pub max_suggest_tokens: Option<NonZeroUsize>,
+}
+
+/// Reads [`QueryLimitsConfig::max_nested_depth`], which must not be above
+/// [`QueryLimits::MAX_NESTED_DEPTH_CEILING`] (Issue #1965).
+fn nested_depth_within_the_ceiling<'de, D>(
+    deserializer: D,
+) -> Result<Option<NonZeroUsize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let depth = NonZeroUsize::deserialize(deserializer)?;
+    if depth > QueryLimits::MAX_NESTED_DEPTH_CEILING {
+        return Err(serde::de::Error::custom(format!(
+            "max_nested_depth is {depth}, more than {}, the deepest a query string's groups \
+             may nest",
+            QueryLimits::MAX_NESTED_DEPTH_CEILING
+        )));
+    }
+    Ok(Some(depth))
+}
+
+impl QueryLimitsConfig {
+    /// Convert this configuration into a [`laurus::QueryLimits`].
+    ///
+    /// # Returns
+    ///
+    /// The engine's default limits, with each key that is set in place of
+    /// its default.
+    pub fn to_limits(&self) -> QueryLimits {
+        let defaults = QueryLimits::default();
+        QueryLimits {
+            max_clause_count: self.max_clause_count.unwrap_or(defaults.max_clause_count),
+            max_nested_depth: self.max_nested_depth.unwrap_or(defaults.max_nested_depth),
+            max_suggest_tokens: self
+                .max_suggest_tokens
+                .unwrap_or(defaults.max_suggest_tokens),
         }
     }
 }
@@ -439,6 +510,64 @@ mod tests {
         assert!(err.to_string().contains("max_result_window"), "{err}");
     }
 
+    /// Issue #1965: unset keys keep the engine's defaults, and set ones
+    /// replace them one by one.
+    #[test]
+    fn query_limits_default_to_the_engines_and_take_each_key() {
+        let empty: Config = toml::from_str("").unwrap();
+        assert_eq!(empty.index.query_limits.to_limits(), QueryLimits::default());
+
+        let one: Config = toml::from_str("[index.query_limits]\nmax_clause_count = 4096").unwrap();
+        assert_eq!(
+            one.index.query_limits.to_limits(),
+            QueryLimits {
+                max_clause_count: NonZeroUsize::new(4096).unwrap(),
+                ..QueryLimits::default()
+            }
+        );
+
+        let all: Config = toml::from_str(
+            "[index.query_limits]\nmax_clause_count = 10\nmax_nested_depth = 5\n\
+             max_suggest_tokens = 20",
+        )
+        .unwrap();
+        assert_eq!(
+            all.index.query_limits.to_limits(),
+            QueryLimits {
+                max_clause_count: NonZeroUsize::new(10).unwrap(),
+                max_nested_depth: NonZeroUsize::new(5).unwrap(),
+                max_suggest_tokens: NonZeroUsize::new(20).unwrap(),
+            }
+        );
+    }
+
+    /// Issue #1965: `max_nested_depth` takes values up to the ceiling only.
+    #[test]
+    fn max_nested_depth_rejects_a_value_above_the_ceiling() {
+        let ceiling = QueryLimits::MAX_NESTED_DEPTH_CEILING.get();
+        let at: Config = toml::from_str(&format!(
+            "[index.query_limits]\nmax_nested_depth = {ceiling}"
+        ))
+        .unwrap();
+        assert_eq!(
+            at.index.query_limits.to_limits().max_nested_depth.get(),
+            ceiling
+        );
+        let toml = format!("[index.query_limits]\nmax_nested_depth = {}", ceiling + 1);
+        let err = toml::from_str::<Config>(&toml).unwrap_err().to_string();
+        assert!(err.contains("max_nested_depth is 257"), "{err}");
+    }
+
+    /// Issue #1965: a limit of 0 would refuse every request.
+    #[test]
+    fn query_limits_reject_zero() {
+        for key in ["max_clause_count", "max_nested_depth", "max_suggest_tokens"] {
+            let toml = format!("[index.query_limits]\n{key} = 0");
+            let err = toml::from_str::<Config>(&toml).unwrap_err();
+            assert!(err.to_string().contains(key), "{key}: {err}");
+        }
+    }
+
     /// Issue #1708: every table rejects a key its type does not declare, and
     /// the error names the key. Every case is checked before the assert, so
     /// a failure lists each table that accepted its key.
@@ -460,6 +589,11 @@ mod tests {
                 "[index.commit]",
                 "[index.commit]\npolicy = \"every_docs\"\nevery_doc = 1000",
                 "every_doc",
+            ),
+            (
+                "[index.query_limits]",
+                "[index.query_limits]\nmax_clauses = 10",
+                "max_clauses",
             ),
         ];
         let mut wrong = Vec::new();

@@ -54,6 +54,7 @@ let engine = Engine::builder(storage, schema)
 | `embedding_cache_capacity()` | `usize` | None (disabled) | Enable an LRU cache of up to N query embeddings |
 | `wal_sync_policy()` | `WalSyncPolicy` | `PerRecord` | WAL fsync durability (per-record vs group commit) |
 | `commit_policy()` | `CommitPolicy` | `Manual` | Auto-commit cadence — e.g. `EveryDocs(n)` commits every `n` documents |
+| `query_limits()` | `QueryLimits` | 1024 clauses, 30 levels, 1000 tokens | Limits on the shape of one search or suggest request (see [Query limits](#query-limits)) |
 | `build()` | -- | -- | Create the Engine (async) |
 
 ### Query embedding cache
@@ -81,6 +82,41 @@ own embedder, role and query text, so their larger entries never evict
 single-vector ones (Issue #1349). Adding, deleting or rebuilding a vector
 field empties both, since the embedder behind a field name may have
 changed.
+
+### Query limits
+
+`query_limits(limits)` sets `QueryLimits`, the limits on the shape of one
+search or suggest request (Issue #1965). `Engine::search` and
+`Engine::suggest` check them before any work starts, and refuse a request past
+one with `LaurusError::InvalidArgument` naming it, such as
+`the query has 1500 clauses, more than max_clause_count (1024)`. The defaults
+follow Lucene and Elasticsearch, so the server, the CLI and the bindings are
+bounded without being configured; the server sets them from
+[`[index.query_limits]`](../laurus-server/configuration.md#indexquery_limits-section).
+
+| Field | Default | Bounds |
+| :--- | :--- | :--- |
+| `max_clause_count` | 1024 | The clauses of a search together: the leaf clauses of its lexical query and its filter, counted as built (a word expanded over two default fields counts twice, a fuzzy, wildcard or prefix term once, and a span query each of its terms), and each vector clause or query vector. A DSL's vector clauses are counted before they are embedded |
+| `max_nested_depth` | 30 | How deep the compound queries of the query, or of the filter, nest, as built: a Boolean query, a `ConstantScoreQuery` (`^=`), an `AdvancedQuery` with filters, and a span query over others are each a level. A query string's groups are counted before it is parsed, a `(` in a phrase or a range bound aside, with 2 more for a geo shape's own parentheses, and never more than `QueryLimits::MAX_NESTED_DEPTH_CEILING` (256), how deep the parser can safely recurse |
+| `max_suggest_tokens` | 1000 | The tokens a suggest request's text analyzes to; the analysis stops one token past the limit |
+
+Every field is a `NonZeroUsize`:
+
+```rust
+use std::num::NonZeroUsize;
+use laurus::{Engine, QueryLimits};
+
+let engine = Engine::builder(storage, schema)
+    .query_limits(QueryLimits {
+        max_clause_count: NonZeroUsize::new(4096).unwrap(),
+        ..QueryLimits::default()
+    })
+    .build()
+    .await?;
+```
+
+A fuzzy term also takes at most 2 edits: `term~3`, or `FuzzyQuery::max_edits(3)`,
+is refused, as in Lucene, Elasticsearch and Solr.
 
 ### Build Lifecycle
 

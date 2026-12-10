@@ -38,6 +38,7 @@ use std::sync::{Arc, LazyLock, OnceLock};
 
 use regex::Regex;
 
+use crate::engine::limits::QueryLimits;
 use crate::engine::search::{FusionAlgorithm, HybridMode, SearchQuery, SearchRequest};
 use crate::error::{LaurusError, Result};
 use crate::lexical::query::parser::{LexicalQueryParser, bare_terms};
@@ -223,6 +224,10 @@ pub struct UnifiedQueryParser {
     /// clause naming one is rejected instead of silently matching nothing.
     multi_vector_fields: HashSet<String>,
     default_fusion: FusionAlgorithm,
+    /// The limits a query string is checked against before it is parsed and
+    /// before its vector clauses are embedded (Issue #1965); `None` checks
+    /// nothing. Set with [`Self::with_query_limits`].
+    query_limits: Option<QueryLimits>,
 }
 
 impl UnifiedQueryParser {
@@ -278,7 +283,22 @@ impl UnifiedQueryParser {
             default_fusion: FusionAlgorithm::RRF {
                 k: FusionAlgorithm::DEFAULT_RRF_K,
             },
+            query_limits: None,
         }
+    }
+
+    /// Check each query string against `limits` (Issue #1965): how deep its
+    /// groups nest, before it is parsed, and its lexical and vector clauses
+    /// together, before any vector clause is embedded.
+    /// [`Engine::search`](crate::engine::Engine::search) checks the query it
+    /// builds again, with the request's filter and vectors.
+    ///
+    /// # Arguments
+    ///
+    /// * `limits` - The limits, usually the engine's.
+    pub fn with_query_limits(mut self, limits: QueryLimits) -> Self {
+        self.query_limits = Some(limits);
+        self
     }
 
     /// Provide the multi-vector fields of the schema (Issue #1177).
@@ -366,12 +386,23 @@ impl UnifiedQueryParser {
     /// Returns [`LaurusError::InvalidArgument`] if the embedder returns a
     /// vector with a `NaN` or infinite component for a vector field clause
     /// (Issue #1573).
+    ///
+    /// With [`Self::with_query_limits`], returns
+    /// [`LaurusError::InvalidArgument`] naming the limit if the string's
+    /// groups nest deeper than `max_nested_depth` allows, before it is
+    /// parsed, or if its lexical and vector clauses together are more than
+    /// `max_clause_count`, before any vector clause is embedded (Issue
+    /// #1965).
     pub async fn parse(&self, query_str: &str) -> Result<SearchRequest> {
         let query_str = query_str.trim();
         if query_str.is_empty() {
             return Err(LaurusError::invalid_argument(
                 "Query string must not be empty",
             ));
+        }
+        // Issue #1965: before the parsers recurse into the string's groups.
+        if let Some(limits) = &self.query_limits {
+            limits.check_query_string(query_str)?;
         }
 
         let (lexical_str, vector_str, hybrid_mode) = self.split_query(query_str)?;
@@ -396,7 +427,14 @@ impl UnifiedQueryParser {
         }
 
         let vector = if let Some(ref s) = vector_str {
-            Some(self.vector_parser.parse(s).await?)
+            let payloads = self.vector_parser.parse_payloads(s)?;
+            // Issue #1965: each vector clause is a clause, and is counted
+            // before it is embedded.
+            if let Some(limits) = &self.query_limits {
+                let lexical_clauses = lexical.as_ref().map_or(0, |query| query.shape().clauses);
+                limits.check_clause_count(lexical_clauses.saturating_add(payloads.len()))?;
+            }
+            Some(self.vector_parser.embed_payloads(&payloads).await?)
         } else {
             None
         };

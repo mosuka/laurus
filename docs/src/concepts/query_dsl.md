@@ -31,6 +31,22 @@ not have, or a vector field, which a lexical query can never match, is
 rejected with `InvalidArgument`. A bare term expands to the schema's
 `default_fields`, so it no longer reaches a default field that was deleted.
 
+### Limits
+
+A query is refused with `InvalidArgument` (HTTP 400), before anything is
+searched or embedded, past the engine's limits on one request (Issue #1965):
+
+- more than 1024 clauses: the lexical clauses as built (a word over two
+  default fields is two) and the vector clauses together;
+- groups nested more than 30 levels deep (a geo shape's own parentheses may
+  add 2);
+- a fuzzy term of more than 2 edits (`roam~3`).
+
+The first two are the defaults of the engine's `QueryLimits`
+([Engine → Query limits](../laurus/engine.md#query-limits)), which the
+server sets from
+[`[index.query_limits]`](../laurus-server/configuration.md#indexquery_limits-section).
+
 ## Lexical Query Syntax
 
 Lexical queries search the inverted index using exact or approximate keyword matching.
@@ -125,7 +141,7 @@ roam~
 roam~2
 ```
 
-Without a number, the maximum edit distance is 2. The number can be anything from 0 to 4294967295; a larger one is rejected with `InvalidArgument` (HTTP 400). One of 256 or more used to become 2 without an error (Issue #1570). There is no smaller limit: a distance at least as long as the term matches every term of the field.
+Without a number, the maximum edit distance is 2. The number can be 0, 1 or 2, as in Lucene, Elasticsearch and Solr; a larger one is rejected with `InvalidArgument` (HTTP 400). Until Issue #1965 any number up to 4294967295 was taken, and above 2 every term of the field was checked with a dynamic program; before Issue #1570, one of 256 or more became 2 without an error.
 
 The query finds the documents of the 50 closest matching terms, the exact term first, and among equally close ones of the most frequent. A closer term weighs more, and how rare a term is plays no part (see [FuzzyQuery](search/lexical_search.md#fuzzyquery)). An exclusion, `-roam~`, covers every matching term. Until Issue #1740 the query found the documents of every matching term and ranked a rare misspelling above a common word.
 

@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 
-use laurus::{CommitPolicy, WalSyncPolicy};
+use laurus::{CommitPolicy, QueryLimits, WalSyncPolicy};
 use tokio::net::TcpListener;
 use tokio::sync::RwLock;
 use tonic::transport::{Endpoint, Server};
@@ -66,16 +66,24 @@ pub async fn run(config: &Config) -> anyhow::Result<()> {
     // the engine lock (Issue #1480).
     let signals = ShutdownSignals::install()?;
 
-    // Resolve the WAL durability and auto-commit policies once; they apply to
-    // both the boot-time open below and any index created later via the
+    // Resolve the WAL durability and auto-commit policies, and the limits on
+    // one search or suggest request (Issue #1965), once; they apply to both
+    // the boot-time open below and any index created later via the
     // CreateIndex RPC.
     let wal_policy = config.index.wal.to_policy();
     let commit_policy = config.index.commit.to_policy();
+    let query_limits = config.index.query_limits.to_limits();
 
     // Open an existing index. If none exists, start without an index. If
     // one exists but fails to open, abort startup rather than silently
     // running as if the directory were empty (Issue #1480).
-    let engine = open_index_at_startup(&config.index.data_dir, wal_policy, commit_policy).await?;
+    let engine = open_index_at_startup(
+        &config.index.data_dir,
+        wal_policy,
+        commit_policy,
+        query_limits,
+    )
+    .await?;
 
     let engine = Arc::new(RwLock::new(engine));
     let data_dir = config.index.data_dir.clone();
@@ -89,6 +97,7 @@ pub async fn run(config: &Config) -> anyhow::Result<()> {
         data_dir,
         wal_policy,
         commit_policy,
+        query_limits,
     };
     let search_service = SearchService {
         engine: engine.clone(),
@@ -153,6 +162,7 @@ async fn open_index_at_startup(
     data_dir: &Path,
     wal_policy: WalSyncPolicy,
     commit_policy: CommitPolicy,
+    query_limits: QueryLimits,
 ) -> anyhow::Result<Option<laurus::Engine>> {
     // An index directory whose schema.toml cannot be checked fails the
     // startup, as an index that fails to open does (Issue #1913).
@@ -171,7 +181,7 @@ async fn open_index_at_startup(
         return Ok(None);
     }
 
-    match context::open_index(data_dir, wal_policy, commit_policy).await {
+    match context::open_index(data_dir, wal_policy, commit_policy, query_limits).await {
         Ok(engine) => {
             tracing::info!("Opened existing index");
             Ok(Some(engine))
@@ -283,10 +293,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let data_dir = dir.path().join("idx");
 
-        let engine =
-            open_index_at_startup(&data_dir, WalSyncPolicy::default(), CommitPolicy::Manual)
-                .await
-                .unwrap();
+        let engine = open_index_at_startup(
+            &data_dir,
+            WalSyncPolicy::default(),
+            CommitPolicy::Manual,
+            laurus::QueryLimits::default(),
+        )
+        .await
+        .unwrap();
 
         assert!(engine.is_none());
     }
@@ -302,16 +316,75 @@ mod tests {
             &Schema::new(),
             WalSyncPolicy::default(),
             CommitPolicy::Manual,
+            laurus::QueryLimits::default(),
         )
         .await
         .unwrap();
 
-        let engine =
-            open_index_at_startup(&data_dir, WalSyncPolicy::default(), CommitPolicy::Manual)
-                .await
-                .unwrap();
+        let engine = open_index_at_startup(
+            &data_dir,
+            WalSyncPolicy::default(),
+            CommitPolicy::Manual,
+            laurus::QueryLimits::default(),
+        )
+        .await
+        .unwrap();
 
         assert!(engine.is_some());
+    }
+
+    /// Issue #1965: the index opened at start-up takes the configured limits
+    /// on one request, not the engine's defaults.
+    #[tokio::test]
+    async fn open_index_at_startup_takes_the_query_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("idx");
+        let schema = Schema::builder()
+            .add_field(
+                "body",
+                laurus::FieldOption::Text(laurus::TextOption::default()),
+            )
+            .build();
+        context::create_index(
+            &data_dir,
+            &schema,
+            WalSyncPolicy::default(),
+            CommitPolicy::Manual,
+            laurus::QueryLimits::default(),
+        )
+        .await
+        .unwrap();
+
+        let limits = laurus::QueryLimits {
+            max_clause_count: std::num::NonZeroUsize::new(2).unwrap(),
+            ..laurus::QueryLimits::default()
+        };
+        let engine = open_index_at_startup(
+            &data_dir,
+            WalSyncPolicy::default(),
+            CommitPolicy::Manual,
+            limits,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let search = |query: &str| {
+            laurus::SearchRequestBuilder::new()
+                .lexical_query(laurus::LexicalSearchQuery::from(query))
+                .limit(10)
+                .build()
+        };
+        engine.search(search("body:a body:b")).await.unwrap();
+        let err = engine
+            .search(search("body:a body:b body:c"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, laurus::LaurusError::InvalidArgument(_)),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("max_clause_count (2)"), "{err}");
     }
 
     /// Issue #1665: a start while another process is creating the index
@@ -325,8 +398,13 @@ mod tests {
         let other = laurus::index_dir::IndexDirClaim::acquire_for_create(&data_dir).unwrap();
         drop(other.create_schema_and_store(&Schema::new()).unwrap());
 
-        let result =
-            open_index_at_startup(&data_dir, WalSyncPolicy::default(), CommitPolicy::Manual).await;
+        let result = open_index_at_startup(
+            &data_dir,
+            WalSyncPolicy::default(),
+            CommitPolicy::Manual,
+            laurus::QueryLimits::default(),
+        )
+        .await;
         drop(other);
 
         let Err(err) = result else {
@@ -352,6 +430,7 @@ mod tests {
             &Schema::new(),
             WalSyncPolicy::default(),
             CommitPolicy::Manual,
+            laurus::QueryLimits::default(),
         )
         .await
         .unwrap();
@@ -361,10 +440,15 @@ mod tests {
         // `store/engine.lock` behind.
         std::fs::write(data_dir.join("store").join("engine.lock"), b"").unwrap();
 
-        let err = open_index_at_startup(&data_dir, WalSyncPolicy::default(), CommitPolicy::Manual)
-            .await
-            .map(|_engine| ())
-            .unwrap_err();
+        let err = open_index_at_startup(
+            &data_dir,
+            WalSyncPolicy::default(),
+            CommitPolicy::Manual,
+            laurus::QueryLimits::default(),
+        )
+        .await
+        .map(|_engine| ())
+        .unwrap_err();
 
         let message = format!("{err:#}");
         assert!(message.contains("already locked"), "got: {message}");
@@ -388,6 +472,7 @@ mod tests {
             &Schema::new(),
             WalSyncPolicy::default(),
             CommitPolicy::Manual,
+            laurus::QueryLimits::default(),
         )
         .await
         .unwrap();
@@ -395,8 +480,13 @@ mod tests {
         let schema_path = data_dir.join(laurus::index_dir::SCHEMA_FILE);
         std::fs::write(&schema_path, "[fields.body.Text]\nindexd = false\n").unwrap();
 
-        let Err(err) =
-            open_index_at_startup(&data_dir, WalSyncPolicy::default(), CommitPolicy::Manual).await
+        let Err(err) = open_index_at_startup(
+            &data_dir,
+            WalSyncPolicy::default(),
+            CommitPolicy::Manual,
+            laurus::QueryLimits::default(),
+        )
+        .await
         else {
             panic!("the start must not open an index whose schema.toml has an unknown key");
         };
@@ -435,6 +525,7 @@ mod tests {
             &schema,
             WalSyncPolicy::default(),
             CommitPolicy::Manual,
+            laurus::QueryLimits::default(),
         )
         .await
         .unwrap();
@@ -474,10 +565,14 @@ mod tests {
             "engine.lock must be gone once the engine holding it is dropped"
         );
 
-        let reopened =
-            context::open_index(&data_dir, WalSyncPolicy::default(), CommitPolicy::Manual)
-                .await
-                .unwrap();
+        let reopened = context::open_index(
+            &data_dir,
+            WalSyncPolicy::default(),
+            CommitPolicy::Manual,
+            laurus::QueryLimits::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             reopened.stats().unwrap().document_count,
             1,
@@ -498,6 +593,7 @@ mod tests {
             &Schema::new(),
             WalSyncPolicy::default(),
             CommitPolicy::Manual,
+            laurus::QueryLimits::default(),
         )
         .await
         .unwrap();
@@ -506,7 +602,13 @@ mod tests {
         std::os::unix::fs::symlink(&schema, &schema).unwrap();
 
         assert!(context::index_exists(&data_dir).is_err());
-        match open_index_at_startup(&data_dir, WalSyncPolicy::default(), CommitPolicy::Manual).await
+        match open_index_at_startup(
+            &data_dir,
+            WalSyncPolicy::default(),
+            CommitPolicy::Manual,
+            laurus::QueryLimits::default(),
+        )
+        .await
         {
             Ok(engine) => panic!("started with an index: {}", engine.is_some()),
             Err(err) => assert!(format!("{err:#}").contains("schema.toml"), "{err:#}"),

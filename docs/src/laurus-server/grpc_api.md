@@ -960,7 +960,7 @@ gRPC errors are returned as standard `Status` codes:
 
 | Laurus Error | gRPC Status | When |
 | :--- | :--- | :--- |
-| Schema / Query / Field / Invalid argument / JSON | `INVALID_ARGUMENT` | Malformed request or schema, a schema the engine cannot use (such as an analyzer that is not defined), unknown field in a query, a search whose `offset + limit` exceeds `max_result_window` |
+| Schema / Query / Field / Invalid argument / JSON | `INVALID_ARGUMENT` | Malformed request or schema, a schema the engine cannot use (such as an analyzer that is not defined), unknown field in a query, a search whose `offset + limit` exceeds `max_result_window`, a search or suggest past a limit of [`[index.query_limits]`](configuration.md#indexquery_limits-section) or a fuzzy term of more than 2 edits |
 | No index open | `FAILED_PRECONDITION` | RPC called before `CreateIndex` |
 | Writes stopped | `FAILED_PRECONDITION` | A write, commit or field change after an earlier write failed at or after its write-ahead-log append; restart the server to replay the log, which applies that write whole if its record reached the log in full, and otherwise not at all (see [Failed Writes](../laurus/persistence.md#failed-writes)). A write whose call is cancelled, whose deadline expires or whose client disconnects does not stop writes: each of its documents is either applied in full or not written at all |
 | Leftover store | `FAILED_PRECONDITION` | `CreateIndex` over a data directory that has a `store/` but no `schema.toml` |

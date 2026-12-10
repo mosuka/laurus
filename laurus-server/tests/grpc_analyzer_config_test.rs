@@ -62,6 +62,7 @@ fn index_service(data_dir: &Path) -> IndexService {
         data_dir: data_dir.to_path_buf(),
         wal_policy: WalSyncPolicy::PerRecord,
         commit_policy: CommitPolicy::Manual,
+        query_limits: laurus::QueryLimits::default(),
     }
 }
 

@@ -416,7 +416,10 @@ Issue #1367 a value that is not a non-negative integer, or that does not fit a
 32-bit unsigned integer, is rejected with `400 Bad Request`; it used to fall
 back to the default or wrap around. A search whose `offset + limit` exceeds
 the server's [`max_result_window`](configuration.md) (default 10,000) is
-rejected with `400 Bad Request` as well.
+rejected with `400 Bad Request` as well, as is a query past a limit of
+[`[index.query_limits]`](configuration.md#indexquery_limits-section) (1024
+clauses and 30 levels of nesting by default) or with a fuzzy term of more than
+2 edits, before anything is searched (Issue #1965).
 
 `lexical_params` takes the keys of the gRPC
 [`LexicalParams`](grpc_api.md#lexicalparams) message in snake_case. Its
@@ -853,7 +856,7 @@ out or `null` keeps its default:
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `field` | string | — | The indexed Text field whose analyzer analyzes `text` and whose terms are suggested. Not `_id` |
-| `text` | string | — | The text to correct. An empty text gets no tokens |
+| `text` | string | — | The text to correct. An empty text gets no tokens; one of more tokens than [`max_suggest_tokens`](configuration.md#indexquery_limits-section) (1000 by default) is rejected with `400 Bad Request` (Issue #1965) |
 | `num_sug` | integer | `5` | The most suggestions per token, 1 or more (Elasticsearch's `size`) |
 | `suggest_mode` | string | `"when_not_in_index"` | When a token gets suggestions: `"when_not_in_index"` (only a token no document holds; Elasticsearch's `missing`), `"more_popular"` (`popular`) or `"always"`, in any ASCII case |
 | `max_edits` | integer | `2` | The most edits between a suggestion and the token, 1 or 2 |

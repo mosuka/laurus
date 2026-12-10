@@ -51,6 +51,11 @@ group_max_interval_ms = 1000   # optional; no timer when unset, 0 syncs every ap
 policy = "every_docs"          # "manual" (default) | "every_docs" | "interval"
 every_docs = 1000              # optional; commit every N docs (0/unset disables)
 interval_ms = 1000             # "interval" only; commit at least every N ms (0/unset disables, native only)
+
+[index.query_limits]
+max_clause_count = 1024        # optional; default 1024
+max_nested_depth = 30          # optional; default 30
+max_suggest_tokens = 1000      # optional; default 1000
 ```
 
 Log verbosity is controlled by the `RUST_LOG` environment variable (default: `info`), not through the config file.
@@ -84,7 +89,7 @@ Caused by:
 
 #### `[index]` Section
 
-The `[index]` table only holds the `[index.wal]` and `[index.commit]` tables below. It does not set the index directory, which comes from `--index-dir` or `LAURUS_INDEX_DIR` (see [CLI Arguments](#cli-arguments)): a `data_dir` key is an error, and the server does not start (Issue #1718). Before, the key was accepted and ignored, and the server used `./laurus_index`, the default of `--index-dir`. For example, with `data_dir = "/var/lib/laurus/data"` under `[index]`:
+The `[index]` table only holds the `[index.wal]`, `[index.commit]` and `[index.query_limits]` tables below. It does not set the index directory, which comes from `--index-dir` or `LAURUS_INDEX_DIR` (see [CLI Arguments](#cli-arguments)): a `data_dir` key is an error, and the server does not start (Issue #1718). Before, the key was accepted and ignored, and the server used `./laurus_index`, the default of `--index-dir`. For example, with `data_dir = "/var/lib/laurus/data"` under `[index]`:
 
 ```text
 $ laurus serve --config config.toml
@@ -141,6 +146,26 @@ background threads.
 appends are fsync'd*, while this section governs *when the stores materialize*.
 An auto-commit works under any WAL policy because a commit always begins with a
 WAL flush.
+
+#### `[index.query_limits]` Section
+
+Limits on the shape of one search or suggest request (Issue #1965). The engine
+checks them before any work starts, and a request past one gets
+`INVALID_ARGUMENT` over gRPC and MCP and HTTP 400, with a message that names the
+limit, such as `the query has 1500 clauses, more than max_clause_count (1024)`.
+A key left unset keeps its default, the same as the engine's
+[`QueryLimits`](../laurus/engine.md#query-limits) for the CLI and the
+bindings. Every key must be at least 1. The limits apply to both an index
+opened at boot and any index created later through `CreateIndex`.
+
+| Field | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `max_clause_count` | Integer | `1024` | The clauses a search may have: those of its lexical query, as built (a word expanded over two default fields counts twice, and a fuzzy, wildcard or prefix term once), and each vector clause or query vector, counted before anything is embedded. Like Lucene's `IndexSearcher.maxClauseCount` and Solr's `maxBooleanClauses` |
+| `max_nested_depth` | Integer | `30` | How deep a query's compound queries may nest, as built: a group is a level, and so is a word expanded over several default fields or a `^=` clause. The groups of the query string are also counted before it is parsed, a `(` in a phrase or a range bound aside (a geo shape's own parentheses may add 2 more). At most `256`, how deep the parser can safely recurse; a larger value is an error. Like Elasticsearch's `indices.query.bool.max_nested_depth` |
+| `max_suggest_tokens` | Integer | `1000` | The tokens a suggest request's text may analyze to. The ceiling of Elasticsearch's phrase suggester `token_limit` |
+
+A fuzzy term also takes at most 2 edits (`term~3` is refused), as in Lucene,
+Elasticsearch and Solr; this is not a setting.
 
 ## Environment Variables
 

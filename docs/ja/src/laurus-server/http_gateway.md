@@ -335,7 +335,7 @@ curl -X POST http://localhost:8080/v1/search \
   -d '{"query": "body:test", "limit": 10}'
 ```
 
-`limit` と `offset` は、省略または `null` のとき既定値（10 と 0）になります。Issue #1367 以降、0 以上の整数でない値や、32 ビット符号なし整数に収まらない値は `400 Bad Request` で拒否されます（以前は既定値に置き換わるか、折り返していました）。`offset + limit` がサーバの [`max_result_window`](configuration.md)（既定 10,000）を超える検索も `400 Bad Request` で拒否されます。
+`limit` と `offset` は、省略または `null` のとき既定値（10 と 0）になります。Issue #1367 以降、0 以上の整数でない値や、32 ビット符号なし整数に収まらない値は `400 Bad Request` で拒否されます（以前は既定値に置き換わるか、折り返していました）。`offset + limit` がサーバの [`max_result_window`](configuration.md)（既定 10,000）を超える検索も `400 Bad Request` で拒否されます。[`[index.query_limits]`](configuration.md#indexquery_limits-セクション) の上限（既定で節 1024 個、入れ子 30 段）を超えるクエリや、2 編集を超える fuzzy の語を含むクエリも、検索の前に `400 Bad Request` で拒否されます（Issue #1965）。
 
 `lexical_params` には、gRPC の [`LexicalParams`](grpc_api.md#lexicalparams) メッセージのキーを snake_case で指定します。`timeout_ms` は `0` から `18446744073709551615` までの整数で、省略・`null`・`0` はタイムアウトなしを意味します。`"500"`・`500.0`・`-1` などそれ以外の値は、タイムアウトなしで検索するのではなく `400 Bad Request` で拒否されます（Issue #1490）。`parallel` は `true` か `false` で、省略と `null` は `false` を意味します。`"true"`・`1` などそれ以外の値は、`false` として読まれるのではなく `400 Bad Request` で拒否されます（Issue #1511）。`min_score` は数値で、省略と `null` は `0.0`（しきい値なし）を意味します。lexical スコアは負にならないので、負の `min_score` は `0.0` と同じです。gateway はこの値を 32 ビットの浮動小数点数に変換するため、`1e39` など約 `3.4e38` を超える数は無限大になり、`query` のない要求でも `400 Bad Request` で拒否されます（Issue #1540）。この修正より古いサーバーは、ヒットを 1 件も返しませんでした。
 
@@ -612,7 +612,7 @@ curl -X POST http://localhost:8080/v1/suggest \
 | キー | 型 | 既定値 | 説明 |
 | :--- | :--- | :--- | :--- |
 | `field` | string | — | `text` を解析するアナライザーを持ち、そのタームを候補にする、索引済みの Text フィールド。`_id` は不可 |
-| `text` | string | — | 修正する文字列。空の文字列にはトークンが無い |
+| `text` | string | — | 修正する文字列。空の文字列にはトークンが無い。トークンが [`max_suggest_tokens`](configuration.md#indexquery_limits-セクション)（既定 1000）を超える文字列は `400 Bad Request` で拒否される（Issue #1965） |
 | `num_sug` | integer | `5` | 1 トークンあたりの候補の最大数。1 以上（Elasticsearch の `size`） |
 | `suggest_mode` | string | `"when_not_in_index"` | どのトークンに候補を出すか。`"when_not_in_index"`（どの文書にも無いトークンだけ。Elasticsearch の `missing`）、`"more_popular"`（`popular`）、`"always"` のいずれか。ASCII の大文字・小文字は区別しない |
 | `max_edits` | integer | `2` | 候補とトークンの編集距離の上限。1 か 2 |

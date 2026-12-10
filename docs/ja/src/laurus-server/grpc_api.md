@@ -895,7 +895,7 @@ gRPC エラーは標準の `Status` コードとして返されます。
 
 | Laurus エラー | gRPC ステータス | 発生条件 |
 | :--- | :--- | :--- |
-| Schema / Query / Field / Invalid argument / JSON | `INVALID_ARGUMENT` | 不正なリクエストまたはスキーマ、エンジンが使えないスキーマ（定義のないアナライザーなど）、クエリ内の不明なフィールド、`offset + limit` が `max_result_window` を超える検索 |
+| Schema / Query / Field / Invalid argument / JSON | `INVALID_ARGUMENT` | 不正なリクエストまたはスキーマ、エンジンが使えないスキーマ（定義のないアナライザーなど）、クエリ内の不明なフィールド、`offset + limit` が `max_result_window` を超える検索、[`[index.query_limits]`](configuration.md#indexquery_limits-セクション) の上限を超える検索・suggest、2 編集を超える fuzzy の語 |
 | インデックス未オープン | `FAILED_PRECONDITION` | `CreateIndex` の前に RPC が呼び出された場合 |
 | 書き込みの停止 | `FAILED_PRECONDITION` | それ以前の書き込みが write-ahead log への追記以降に失敗した後の、書き込み・コミット・フィールド変更。サーバーを再起動するとログが再生され、レコードがログに完全に届いていればその書き込みが丸ごと適用され、届いていなければ適用されません（[失敗した書き込み](../laurus/persistence.md#失敗した書き込み)を参照）。呼び出しがキャンセルされても、期限が切れても、クライアントが切断しても、書き込みは止まりません。その呼び出しの各ドキュメントは、すべて適用されているか、まったく書かれていないかのどちらかです |
 | 残った store | `FAILED_PRECONDITION` | `store/` があり `schema.toml` がないデータディレクトリで `CreateIndex` が呼び出された場合 |

@@ -355,8 +355,11 @@ async fn each_match_scores_the_boost() {
             .into_iter()
             .collect();
         for boost in [1.0, 2.0, 0.0] {
+            // 2 edits, the most a fuzzy query takes (Issue #1965), reach
+            // every `zq` word of four letters past the 2-letter prefix, and
+            // no `zqzcommon`, 5 letters longer.
             let fuzzy = FuzzyQuery::new("title", "zqaa")
-                .max_edits(5)
+                .max_edits(2)
                 .prefix_length(2)
                 .with_rewrite_method(RewriteMethod::ConstantScore);
             let mut all = queries();

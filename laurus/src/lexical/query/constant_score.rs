@@ -27,7 +27,7 @@ use std::sync::Arc;
 use crate::error::Result;
 use crate::lexical::query::matcher::Matcher;
 use crate::lexical::query::scorer::{ConstantScorer, Scorer};
-use crate::lexical::query::{HighlightTerm, MatcherScorer, Query, check_query_boost};
+use crate::lexical::query::{HighlightTerm, MatcherScorer, Query, QueryShape, check_query_boost};
 use crate::lexical::reader::LexicalIndexReader;
 
 /// A query that matches what the query it wraps matches, and scores each
@@ -192,6 +192,11 @@ impl Query for ConstantScoreQuery {
     fn validate_boosts(&self) -> Result<()> {
         check_query_boost(self.boost, || self.description())?;
         self.query.validate_boosts()
+    }
+
+    /// The wrapped query's, one level down (Issue #1965).
+    fn shape(&self) -> QueryShape {
+        QueryShape::compound([self.query.shape()])
     }
 
     /// The wrapped query's: the two match the same documents (Issue #1856).

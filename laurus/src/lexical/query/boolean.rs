@@ -13,7 +13,7 @@ use crate::lexical::query::matcher::{
     PreComputedMatcher,
 };
 use crate::lexical::query::scorer::Scorer;
-use crate::lexical::query::{HighlightTerm, Query, check_query_boost};
+use crate::lexical::query::{HighlightTerm, Query, QueryShape, check_query_boost};
 use crate::lexical::reader::LexicalIndexReader;
 
 /// Occurrence requirements for boolean clauses.
@@ -827,6 +827,11 @@ impl Query for BooleanQuery {
             .try_for_each(|clause| clause.query.validate_boosts())
     }
 
+    /// Every clause's, whatever its occur, one level down (Issue #1965).
+    fn shape(&self) -> QueryShape {
+        QueryShape::compound(self.clauses.iter().map(|clause| clause.query.shape()))
+    }
+
     /// Every clause's, whatever its occur: a `MustNot` or `Filter` clause
     /// decides which documents match as much as a scoring one (Issue
     /// #1856).
@@ -892,7 +897,11 @@ impl Query for BooleanQuery {
         // set is order-independent, so order only affects cache fragmentation,
         // never correctness. `minimum_should_match` affects membership and is
         // included; boost is score-only and excluded. Each child key is
-        // `{:?}`-escaped so the concatenation is unambiguous.
+        // prefixed with its length in bytes, so the concatenation is
+        // unambiguous. It is not escaped: escaping a child key that holds
+        // escaped keys of its own doubled the key's length at each level, so
+        // that a filter 30 levels deep built a key of about 6 GB (Issue
+        // #1965).
         let mut key = format!("bool|msm={}|", self.minimum_should_match);
         for clause in &self.clauses {
             let tag = match clause.occur {
@@ -902,7 +911,7 @@ impl Query for BooleanQuery {
                 Occur::Filter => 'F',
             };
             let child = clause.query.cache_key()?;
-            key.push_str(&format!("{tag}{child:?};"));
+            key.push_str(&format!("{tag}{}:{child};", child.len()));
         }
         Some(key)
     }
@@ -1650,5 +1659,103 @@ mod tests {
         let moved_last = (4e-8_f32 + 1.0_f32) + 4e-8_f32;
         assert_ne!(in_order.to_bits(), moved_last.to_bits(), "the premise");
         assert_eq!(score.to_bits(), in_order.to_bits(), "score {score}");
+    }
+
+    /// `levels` Boolean queries, each the only clause of the one around it,
+    /// over one term.
+    fn nested_must(levels: usize) -> BooleanQuery {
+        let mut query = BooleanQuery::new();
+        query.add_must(Box::new(TermQuery::new("title", "a")));
+        for _ in 1..levels {
+            let mut outer = BooleanQuery::new();
+            outer.add_must(Box::new(query));
+            query = outer;
+        }
+        query
+    }
+
+    /// Issue #1965: a nested query's cache key grows by a few bytes at each
+    /// level, one more when a child's length gains a digit. Escaping each
+    /// child key doubled it at each level instead, so that
+    /// a filter 30 levels deep, the most a search takes, built a key of
+    /// about 6 GB. 20 levels keep that key at about 6 MB, should it come
+    /// back.
+    #[test]
+    fn a_nested_cache_key_grows_linearly_with_its_depth() {
+        let lengths: Vec<usize> = (1..=20)
+            .map(|levels| nested_must(levels).cache_key().unwrap().len())
+            .collect();
+        let steps: Vec<usize> = lengths.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        assert!(
+            steps.iter().all(|&step| step <= 32),
+            "steps {steps:?} of lengths {lengths:?}"
+        );
+        assert!(lengths[19] < 1024, "20 levels: {} bytes", lengths[19]);
+    }
+
+    /// A leaf whose cache key is given, which matches nothing.
+    #[derive(Debug, Clone)]
+    struct Keyed(String);
+
+    impl Query for Keyed {
+        fn matcher(
+            &self,
+            _reader: &dyn LexicalIndexReader,
+        ) -> crate::error::Result<Box<dyn Matcher>> {
+            Ok(Box::new(PreComputedMatcher::new(Vec::new())))
+        }
+
+        fn scorer(
+            &self,
+            _reader: &dyn LexicalIndexReader,
+        ) -> crate::error::Result<Box<dyn Scorer>> {
+            Ok(Box::new(
+                crate::lexical::query::scorer::ConstantScorer::new(1.0),
+            ))
+        }
+
+        fn boost(&self) -> f32 {
+            1.0
+        }
+
+        fn set_boost(&mut self, _boost: f32) {}
+
+        fn description(&self) -> String {
+            format!("Keyed({})", self.0)
+        }
+
+        fn clone_box(&self) -> Box<dyn Query> {
+            Box::new(self.clone())
+        }
+
+        fn is_empty(&self, _reader: &dyn LexicalIndexReader) -> crate::error::Result<bool> {
+            Ok(true)
+        }
+
+        fn cost(&self, _reader: &dyn LexicalIndexReader) -> crate::error::Result<u64> {
+            Ok(0)
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn cache_key(&self) -> Option<String> {
+            Some(self.0.clone())
+        }
+    }
+
+    /// Issue #1965: child keys are delimited by their lengths, so that two
+    /// Boolean queries over different children never share a key, whatever
+    /// the children's keys hold: here, one child whose key reads as two
+    /// clauses if child keys were only joined.
+    #[test]
+    fn cache_keys_of_different_children_differ() {
+        let mut two = BooleanQuery::new();
+        two.add_must(Box::new(Keyed("a".to_string())));
+        two.add_must(Box::new(Keyed("b".to_string())));
+        let mut one = BooleanQuery::new();
+        one.add_must(Box::new(Keyed("a;Mb".to_string())));
+        assert_ne!(two.cache_key(), one.cache_key());
     }
 }

@@ -92,30 +92,38 @@ async fn a_slop_or_fuzziness_too_large_for_a_u32_is_rejected() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// Issue #1570: the largest slop and fuzziness search. A fuzziness of 300 is
-/// 300 edits, so `rusk` matches every term of the field, `hello`, `big` and
-/// `world` included, where it used to become `2` and match `rust` alone.
+/// Issue #1570: the largest slop searches. A fuzziness that fits a `u32`
+/// parses, and searches up to 2 edits; Issue #1965 refuses more than 2,
+/// as Lucene does, where a fuzziness of 300 used to match every term of the
+/// field (and before Issue #1570, to become `2`).
 #[tokio::test(flavor = "multi_thread")]
-async fn the_largest_slop_and_a_large_fuzziness_search() {
+async fn the_largest_slop_searches_and_a_fuzziness_above_two_is_refused() {
     let engine = engine().await;
     let mut wrong = Vec::new();
     for (dsl, hits) in [
-        ("title:\"hello world\"~4294967295", 1),
-        ("title:rusk~2", 1),
-        ("title:rusk~300", 2),
-        ("title:rusk~4294967295", 2),
+        ("title:\"hello world\"~4294967295", Some(1)),
+        ("title:rusk~2", Some(1)),
+        ("title:rusk~3", None),
+        ("title:rusk~300", None),
+        ("title:rusk~4294967295", None),
     ] {
         for (route, builder) in requests(dsl) {
-            if route.ends_with("matches nothing") {
+            if hits.is_some() && route.ends_with("matches nothing") {
                 continue;
             }
             let found = engine
                 .search(builder.build())
                 .await
-                .map(|response| response.results)
-                .map(|results| results.len());
-            if !matches!(found, Ok(n) if n == hits) {
-                wrong.push(format!("{route} {dsl}: {found:?}, expected {hits}"));
+                .map(|response| response.results.len());
+            let right = match hits {
+                Some(hits) => matches!(found, Ok(n) if n == hits),
+                None => matches!(
+                    &found,
+                    Err(LaurusError::InvalidArgument(m)) if m.contains("max_edits must be at most 2")
+                ),
+            };
+            if !right {
+                wrong.push(format!("{route} {dsl}: {found:?}, expected {hits:?}"));
             }
         }
     }
