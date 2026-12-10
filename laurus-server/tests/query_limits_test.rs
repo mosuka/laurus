@@ -61,6 +61,7 @@ async fn serve(data_dir: PathBuf) -> (Router, Channel) {
     let search = SearchService {
         engine,
         max_result_window: DEFAULT_MAX_RESULT_WINDOW,
+        search_timeout: None,
     };
     tokio::spawn(
         Server::builder()

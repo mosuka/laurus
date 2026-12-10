@@ -46,6 +46,7 @@ fn laurus(dir: &Path) -> Command {
         "LAURUS_PORT",
         "LAURUS_HTTP_PORT",
         "LAURUS_MAX_RESULT_WINDOW",
+        "LAURUS_SEARCH_TIMEOUT_MS",
     ] {
         cmd.env_remove(var);
     }

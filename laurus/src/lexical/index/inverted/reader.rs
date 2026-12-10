@@ -2021,6 +2021,13 @@ impl SegmentReader {
     /// the term checked before it (Issue #1946). A key is compared with the
     /// start of the range only where the front coding does not tell that it
     /// is in range.
+    ///
+    /// The walk checks the thread's current interrupt at its start, and has
+    /// the cursor check it every
+    /// [`CHECK_INTERVAL`](crate::engine::interrupt::CHECK_INTERVAL) keys,
+    /// visited or passed over, as it moves into the dictionary's blocks
+    /// (Issue #1965), so that a search or a suggest stops in a field with
+    /// many terms at no cost to the work of a key.
     fn for_each_matching_term(
         &self,
         field: &str,
@@ -2036,6 +2043,7 @@ impl SegmentReader {
             start.push_str(&prefix);
         }
         let mut cursor = dictionary.seek(&start)?;
+        Self::interrupt_walk(&mut cursor)?;
         let mut walker = automaton.walker();
         let start_len = start.len();
         while let Some(key) = cursor.key() {
@@ -2074,6 +2082,20 @@ impl SegmentReader {
         Ok(())
     }
 
+    /// The start of a walk over a field's terms: check the thread's current
+    /// interrupt, and hand it to `cursor` to check as it moves into the
+    /// dictionary's blocks (Issue #1965). Out of line, so that it leaves the
+    /// walk's loop as it was compiled without it.
+    #[inline(never)]
+    fn interrupt_walk(cursor: &mut TermCursor) -> Result<()> {
+        let interrupt = crate::engine::interrupt::Interrupt::current();
+        interrupt.check_at(crate::engine::interrupt::Site::Terms)?;
+        if !interrupt.is_never() {
+            cursor.interrupt_by(interrupt);
+        }
+        Ok(())
+    }
+
     /// The terms of `field` that `automaton` matches, in ascending order, each
     /// with the number of documents of this segment that hold it, deleted ones
     /// included (Issue #1740).
@@ -2100,6 +2122,13 @@ impl SegmentReader {
     /// out of it. The deletions taken off are this segment's own, since another
     /// segment may hold a live version of a document that is deleted here
     /// (Issue #1211).
+    ///
+    /// Each term's list is read whole, so the thread's current interrupt is
+    /// checked also before a term's list once the lists read since the last
+    /// check hold [`CHECK_INTERVAL`](crate::engine::interrupt::CHECK_INTERVAL)
+    /// documents or more, besides the walk's own checks. A segment without a
+    /// postings part builds each term's list from all its stored documents, so
+    /// there the check comes before every term (Issue #1965).
     pub(crate) fn docs_of_matching_terms(
         &self,
         field: &str,
@@ -2116,6 +2145,11 @@ impl SegmentReader {
             // (Issue #1196).
             let mut docs = RoaringTreemap::new();
             self.for_each_matching_term(field, automaton, |term, _, _| {
+                // Each term's list is built by analyzing every stored document,
+                // so a check before each costs nothing next to it.
+                crate::engine::interrupt::Interrupt::check_current(
+                    crate::engine::interrupt::Site::Postings,
+                )?;
                 if let Some(mut postings) = self.postings(field, term)? {
                     while postings.next()? {
                         docs.insert(postings.doc_id());
@@ -2135,7 +2169,12 @@ impl SegmentReader {
             batch.clear();
         };
         let mut reader = None;
+        let mut unchecked: u64 = 0;
         self.for_each_matching_term(field, automaton, |term, cursor, dictionary| {
+            crate::engine::interrupt::Interrupt::check_current_after(
+                crate::engine::interrupt::Site::Postings,
+                &mut unchecked,
+            )?;
             // The whole entry: the list is checked against its block-max
             // entries too.
             let info = &cursor.term_info()?;
@@ -2164,6 +2203,7 @@ impl SegmentReader {
                 Ok(list)
             })
             .map_err(|e| self.name_corruption(field, term, e))?;
+            unchecked += list.doc_ids.len() as u64;
             if list.doc_ids.len() >= LONG {
                 docs |= ascending_bitmap(&list.doc_ids);
             } else {
@@ -5028,6 +5068,46 @@ mod tests {
                 .has_term_dictionary()
         );
         assert!(inverted.term_info_is_authoritative());
+    }
+
+    /// Issue #1965: a segment without a postings part builds each term's list
+    /// from all its stored documents, so `docs_of_matching_terms` checks the
+    /// thread's current interrupt before every matching term there, not only
+    /// once the lists read hold `CHECK_INTERVAL` documents: an expansion over
+    /// two terms stops at the first.
+    #[test]
+    fn docs_of_matching_terms_without_postings_checks_before_every_term() {
+        use crate::engine::interrupt::{CancelFlag, Interrupt, Site, test_hooks};
+        use crate::lexical::index::structures::dictionary::TermDictionaryBuilder;
+
+        let (storage, info) = docs_only_segment(
+            "scan_interrupt",
+            &[
+                (0, vec![("body", text("alpha"))]),
+                (1, vec![("body", text("alps"))]),
+                (2, vec![("body", text("beta"))]),
+            ],
+            false,
+        );
+        let mut builder = TermDictionaryBuilder::new();
+        for key in ["body:alpha", "body:alps", "body:beta"] {
+            builder.add_term(key.to_string(), TermInfo::new(0, 0, 1, 1));
+        }
+        let segment = open_with_dictionary(&storage, info, Arc::new(builder.build().unwrap()));
+
+        let flag = CancelFlag::new();
+        let interrupt = Interrupt::never().cancelled_by(&flag);
+        let _entered = interrupt.enter();
+        assert_eq!(
+            docs_with_prefix(&segment, "al").unwrap(),
+            vec![0, 1],
+            "flag down"
+        );
+
+        let armed = test_hooks::arm(&flag, Some(Site::Postings));
+        let err = docs_with_prefix(&segment, "al").unwrap_err();
+        assert!(matches!(err, LaurusError::OperationCancelled(_)), "{err:?}");
+        assert_eq!(armed.stops(), [Site::Postings]);
     }
 
     /// Fetching a segment's dictionary, asking whether it has one, settling

@@ -16,6 +16,7 @@ use std::sync::Arc;
 use crate::embedding::cache::{EmbeddingCache, embed_tokens_with_cache};
 use crate::embedding::embedder::{EmbedInput, EmbedRole, Embedder};
 use crate::embedding::per_field::resolve_field_embedder;
+use crate::engine::interrupt::{Interrupt, Site};
 use crate::engine::schema::{FieldOption, Schema};
 use crate::engine::search::{LateInteractionQuery, RescoreOptions, Rescorer};
 use crate::error::{LaurusError, Result};
@@ -268,12 +269,14 @@ impl PreparedRescore {
     /// # Errors
     ///
     /// Returns an error when the field's segments fail to load or no longer
-    /// match the dimension the query was validated against.
+    /// match the dimension the query was validated against, or the
+    /// interrupt's, checked at each candidate scored (Issue #1965).
     pub(super) fn apply(
         &self,
         store: &VectorStore,
         mut ranked: Vec<(u64, f32)>,
         scores: &mut RescoreScores,
+        interrupt: &Interrupt,
     ) -> Result<Vec<(u64, f32)>> {
         let tail = ranked.split_off(self.window_size.min(ranked.len()));
         if ranked.is_empty() {
@@ -300,7 +303,8 @@ impl PreparedRescore {
             .copied()
             .collect();
         if !unseen.is_empty() {
-            for ((doc_id, _), score) in unseen.iter().zip(self.score(snapshot, &unseen)?) {
+            for ((doc_id, _), score) in unseen.iter().zip(self.score(snapshot, &unseen, interrupt)?)
+            {
                 scores.scores.insert(*doc_id, score);
             }
         }
@@ -331,9 +335,11 @@ impl PreparedRescore {
         &self,
         snapshot: &MultiVectorSnapshot,
         candidates: &[(u64, f32)],
+        interrupt: &Interrupt,
     ) -> Result<Vec<Option<f32>>> {
         let query = snapshot.max_sim_query(&self.query);
         let score_one = |&(doc_id, _): &(u64, f32)| -> Result<Option<f32>> {
+            interrupt.check_at(Site::Rescore)?;
             let Some(document) = snapshot.rows(doc_id)? else {
                 return Ok(None);
             };

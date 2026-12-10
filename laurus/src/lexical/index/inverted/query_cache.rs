@@ -50,6 +50,7 @@ use lru::LruCache;
 use parking_lot::Mutex;
 use roaring::RoaringTreemap;
 
+use crate::engine::interrupt::{Interrupt, Site};
 use crate::error::Result;
 use crate::lexical::query::matcher::Matcher;
 
@@ -71,9 +72,19 @@ use crate::lexical::query::matcher::Matcher;
 /// # Returns
 ///
 /// The set of document ids the matcher yields.
+///
+/// # Errors
+///
+/// Returns the matcher's error, or the thread's current interrupt's, which
+/// is checked at the first document and every
+/// [`CHECK_INTERVAL`](crate::engine::interrupt::CHECK_INTERVAL) after it
+/// (Issue #1965). A set that stops early is not cached.
 pub(crate) fn drain_matcher(mut matcher: Box<dyn Matcher>) -> Result<RoaringTreemap> {
     let mut bitmap = RoaringTreemap::new();
+    let mut read: u64 = 0;
     while !matcher.is_exhausted() {
+        Interrupt::check_current_every(Site::Filter, read)?;
+        read = read.wrapping_add(1);
         let doc_id = matcher.doc_id();
         if doc_id == u64::MAX {
             break;

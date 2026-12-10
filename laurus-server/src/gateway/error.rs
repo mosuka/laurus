@@ -38,6 +38,10 @@ impl IntoResponse for BadRequest {
     }
 }
 
+/// HTTP 499, which nginx answers for a request its client closed before the
+/// answer; `CANCELLED` maps to it (Issue #1965).
+const CLIENT_CLOSED_REQUEST: u16 = 499;
+
 /// Converts a gRPC status code to an HTTP status code.
 fn grpc_code_to_http(code: Code) -> StatusCode {
     match code {
@@ -50,6 +54,28 @@ fn grpc_code_to_http(code: Code) -> StatusCode {
         Code::Unimplemented => StatusCode::NOT_IMPLEMENTED,
         Code::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
         Code::Unauthenticated => StatusCode::UNAUTHORIZED,
+        // A search or a suggest past its time limit, or cancelled (Issue
+        // #1965).
+        Code::DeadlineExceeded => StatusCode::GATEWAY_TIMEOUT,
+        Code::Cancelled => {
+            StatusCode::from_u16(CLIENT_CLOSED_REQUEST).expect("499 is a valid status code")
+        }
         _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Issue #1965: a call past its time limit is a 504, a cancelled one a
+    /// 499.
+    #[test]
+    fn a_time_limit_is_a_504_and_a_cancellation_a_499() {
+        assert_eq!(
+            grpc_code_to_http(Code::DeadlineExceeded),
+            StatusCode::GATEWAY_TIMEOUT
+        );
+        assert_eq!(grpc_code_to_http(Code::Cancelled).as_u16(), 499);
     }
 }

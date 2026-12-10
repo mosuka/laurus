@@ -53,6 +53,9 @@ pub async fn run(cmd: ServeCommand, index_dir: &Path) -> Result<()> {
     if let Some(max_result_window) = cmd.max_result_window {
         config.server.max_result_window = max_result_window;
     }
+    if let Some(search_timeout_ms) = cmd.search_timeout_ms {
+        config.server.search_timeout_ms = search_timeout_ms;
+    }
     config.index.data_dir = index_dir.to_path_buf();
 
     laurus_server::server::run(&config).await

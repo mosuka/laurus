@@ -2205,6 +2205,75 @@ mod tests {
         }
     }
 
+    /// Issue #1965: a cursor given an interrupt checks it at every
+    /// `BLOCKS_PER_CHECK`th block it moves into, by `advance` and by
+    /// `skip_prefix`, so that a walk stops once it has visited or passed
+    /// over `CHECK_INTERVAL` keys, and is then past the last key. With the
+    /// flag down, the checks let it walk to the end.
+    #[test]
+    fn a_cursor_checks_its_interrupt_as_it_moves_into_blocks() {
+        use crate::engine::interrupt::{CHECK_INTERVAL, CancelFlag, Interrupt, Site, test_hooks};
+        use crate::error::LaurusError;
+
+        assert_eq!(
+            cursor::BLOCKS_PER_CHECK * term_info_block::BLOCK_TERM_COUNT as u64,
+            CHECK_INTERVAL
+        );
+        let terms: Vec<String> = (0..10_000).map(|i| format!("body:t{:06}", i * 2)).collect();
+        let (built, loaded) = built_and_loaded(&terms);
+        for (label, dict) in [("built", &built), ("loaded", &loaded)] {
+            let mut cursor = dict.seek("").unwrap();
+            cursor.interrupt_by(Interrupt::never().cancelled_by(&CancelFlag::new()));
+            let mut walked = 0;
+            while cursor.key().is_some() {
+                walked += 1;
+                cursor.advance().unwrap();
+            }
+            assert_eq!(walked, terms.len(), "{label}: flag down");
+            let mut cursor = dict.seek("body:t000000").unwrap();
+            cursor.interrupt_by(Interrupt::never().cancelled_by(&CancelFlag::new()));
+            cursor.skip_prefix("body:t00".len()).unwrap();
+            assert_eq!(cursor.key(), Some("body:t010000"), "{label}: flag down");
+
+            // Advancing, the cursor stops as it moves into block 16, past
+            // the keys of blocks 0 to 15.
+            let flag = CancelFlag::new();
+            let armed = test_hooks::arm(&flag, Some(Site::TermBlocks));
+            let mut cursor = dict.seek("").unwrap();
+            cursor.interrupt_by(Interrupt::never().cancelled_by(&flag));
+            let mut walked: u64 = 0;
+            let err = loop {
+                assert!(cursor.key().is_some(), "{label}: walked to the end");
+                walked += 1;
+                if let Err(err) = cursor.advance() {
+                    break err;
+                }
+            };
+            assert!(
+                matches!(err, LaurusError::OperationCancelled(_)),
+                "{label}: {err:?}"
+            );
+            assert_eq!(walked, CHECK_INTERVAL, "{label}: keys visited");
+            assert_eq!(cursor.key(), None, "{label}: stopped advancing");
+            assert_eq!(armed.stops(), [Site::TermBlocks], "{label}");
+            drop(armed);
+
+            // Skipping the 5,000 terms that start with "body:t00", over 39
+            // blocks, the cursor stops as it moves into the 16th.
+            let flag = CancelFlag::new();
+            let armed = test_hooks::arm(&flag, Some(Site::TermBlocks));
+            let mut cursor = dict.seek("body:t000000").unwrap();
+            cursor.interrupt_by(Interrupt::never().cancelled_by(&flag));
+            let err = cursor.skip_prefix("body:t00".len()).unwrap_err();
+            assert!(
+                matches!(err, LaurusError::OperationCancelled(_)),
+                "{label}: {err:?}"
+            );
+            assert_eq!(cursor.key(), None, "{label}: stopped skipping");
+            assert_eq!(armed.stops(), [Site::TermBlocks], "{label}");
+        }
+    }
+
     /// Issue #550: a cursor sought to any key is at the first term at or
     /// above it, with that term's ordinal and entry, and walks on in order
     /// across blocks, as a `BTreeMap` range over the builder's input does,

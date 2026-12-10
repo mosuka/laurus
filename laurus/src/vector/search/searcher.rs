@@ -5,6 +5,7 @@ use std::sync::Arc;
 use roaring::RoaringTreemap;
 use serde::{Deserialize, Serialize};
 
+use crate::engine::interrupt::{Interrupt, Site};
 use crate::error::Result;
 use crate::vector::core::vector::Vector;
 use crate::vector::search::filter_set::FilterSet;
@@ -28,6 +29,11 @@ use crate::vector::search::filter_set::FilterSet;
 #[cfg_attr(not(feature = "native"), allow(dead_code))]
 pub(crate) const PARALLEL_SCAN_THRESHOLD: usize = 2048;
 
+/// The most candidates [`parallel_scan`] computes between two checks of the
+/// thread's current interrupt (Issue #1965): the scan goes in runs of at
+/// most this many, each checked before its first candidate.
+const SCAN_CHECK_INTERVAL: usize = 256;
+
 /// Map `compute` over every brute-force candidate, in parallel when the
 /// candidate count reaches [`PARALLEL_SCAN_THRESHOLD`] and the `native`
 /// feature (rayon) is enabled, serially otherwise.
@@ -44,36 +50,64 @@ pub(crate) const PARALLEL_SCAN_THRESHOLD: usize = 2048;
 /// * `compute` - Maps one candidate to `Ok(Some(result))`, `Ok(None)` to
 ///   skip it (e.g. its vector is missing), or `Err` to abort the scan.
 ///
+/// The scan goes in runs of at most [`SCAN_CHECK_INTERVAL`] candidates, and
+/// the thread's current interrupt is checked before each run, so that the
+/// checks add nothing to the work of a candidate (Issue #1965).
+///
 /// # Returns
 ///
 /// The collected non-skipped results in unspecified order, or the first
-/// error `compute` produced.
+/// error `compute` produced, or the interrupt's.
 pub(crate) fn parallel_scan<I, T, F>(items: &[I], compute: F) -> Result<Vec<T>>
 where
     I: Sync,
     T: Send,
     F: Fn(&I) -> Result<Option<T>> + Sync + Send,
 {
+    let interrupt = Interrupt::current();
     #[cfg(feature = "native")]
     {
         if items.len() >= PARALLEL_SCAN_THRESHOLD {
             use rayon::prelude::*;
-            return Ok(items
-                .par_iter()
-                .map(&compute)
-                .collect::<Result<Vec<_>>>()?
-                .into_iter()
-                .flatten()
-                .collect());
+            // No longer than an even share of the scan per thread of the
+            // pool, so that a scan just past the threshold still spreads
+            // over all of it.
+            let run = SCAN_CHECK_INTERVAL.min(items.len().div_ceil(rayon::current_num_threads()));
+            let runs = items
+                .par_chunks(run)
+                .map(|run| {
+                    let mut out = Vec::with_capacity(run.len());
+                    scan_run(run, &compute, &interrupt, &mut out)?;
+                    Ok(out)
+                })
+                .collect::<Result<Vec<Vec<T>>>>()?;
+            let mut out = Vec::with_capacity(runs.iter().map(Vec::len).sum());
+            for run in runs {
+                out.extend(run);
+            }
+            return Ok(out);
         }
     }
     let mut out = Vec::with_capacity(items.len());
-    for item in items {
+    for run in items.chunks(SCAN_CHECK_INTERVAL) {
+        scan_run(run, &compute, &interrupt, &mut out)?;
+    }
+    Ok(out)
+}
+
+/// One run of [`parallel_scan`]: check `interrupt`, then push what
+/// `compute` keeps of each candidate of `run` onto `out`.
+fn scan_run<I, T, F>(run: &[I], compute: &F, interrupt: &Interrupt, out: &mut Vec<T>) -> Result<()>
+where
+    F: Fn(&I) -> Result<Option<T>>,
+{
+    interrupt.check_at(Site::VectorScan)?;
+    for item in run {
         if let Some(t) = compute(item)? {
             out.push(t);
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Low-level query for a single-vector search against a vector index.
@@ -428,9 +462,14 @@ pub trait VectorIndexSearcher: Send + Sync + std::fmt::Debug {
         {
             use rayon::prelude::*;
             if queries.len() >= parallel_threshold {
+                // Issue #1965: each job reads its own search's interrupt.
+                let interrupt = Interrupt::current();
                 return queries
                     .par_iter()
-                    .map(|q| self.search(q))
+                    .map(|q| {
+                        let _entered = interrupt.enter();
+                        self.search(q)
+                    })
                     .collect::<Result<Vec<_>>>();
             }
         }
@@ -733,6 +772,51 @@ mod tests {
             });
             assert!(result.is_err(), "n = {n}");
         }
+    }
+
+    /// Issue #1965: a scan checks the thread's current interrupt before each
+    /// run of candidates, on both paths. The first candidate raises the
+    /// flag; on a pool of one thread, where the runs go one after another,
+    /// the scan stops at the check before the second run.
+    #[cfg(feature = "native")]
+    #[test]
+    fn parallel_scan_stops_at_the_run_after_the_flag_is_raised() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::engine::interrupt::{CancelFlag, Interrupt};
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            for n in [1_000usize, PARALLEL_SCAN_THRESHOLD * 2] {
+                let items: Vec<u64> = (0..n as u64).collect();
+                let flag = CancelFlag::new();
+                let _entered = Interrupt::never().cancelled_by(&flag).enter();
+                let all = parallel_scan(&items[..], |&x| Ok(Some(x))).unwrap();
+                assert_eq!(all.len(), n, "n = {n}: flag down");
+
+                let computed = AtomicUsize::new(0);
+                let err = parallel_scan(&items[..], |&x| {
+                    computed.fetch_add(1, Ordering::SeqCst);
+                    if x == 0 {
+                        flag.raise();
+                    }
+                    Ok(Some(x))
+                })
+                .unwrap_err();
+                assert!(
+                    matches!(err, crate::error::LaurusError::OperationCancelled(_)),
+                    "n = {n}: {err:?}"
+                );
+                assert_eq!(
+                    computed.load(Ordering::SeqCst),
+                    SCAN_CHECK_INTERVAL,
+                    "n = {n}: the first run alone"
+                );
+            }
+        });
     }
 
     fn params_with_overfetch(limit: usize, overfetch: f32) -> VectorSearchParams {

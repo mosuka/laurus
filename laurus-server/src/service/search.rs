@@ -6,9 +6,14 @@
 //! internally — no query-syntax branching is needed in the service layer.
 //! `Suggest` suggests spelling corrections for a text from a field's terms
 //! (Issue #1945).
+//!
+//! Each call runs under a time limit and stops when its client goes away
+//! (Issue #1965; see
+//! [`ServerConfig::search_timeout_ms`](crate::config::ServerConfig::search_timeout_ms)).
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::sync::RwLock;
 use tokio_stream::wrappers::ReceiverStream;
@@ -21,6 +26,7 @@ use crate::proto::laurus::v1::{
     SearchBatchRequest, SearchBatchResponse, SearchRequest, SearchResponse, SearchResult,
     SuggestRequest, SuggestResponse, search_service_server::SearchService as SearchServiceTrait,
 };
+use crate::service::call_limit::{self, CallLimit, opened};
 
 /// gRPC SearchService implementation.
 #[derive(Clone)]
@@ -31,6 +37,10 @@ pub struct SearchService {
     /// Largest `offset + limit` a search may request (Issue #1367; see
     /// [`ServerConfig::max_result_window`](crate::config::ServerConfig::max_result_window)).
     pub max_result_window: NonZeroUsize,
+    /// The time limit of one call (Issue #1965; see
+    /// [`ServerConfig::search_timeout_ms`](crate::config::ServerConfig::search_timeout_ms)),
+    /// `None` for none.
+    pub search_timeout: Option<Duration>,
 }
 
 impl SearchService {
@@ -59,18 +69,17 @@ impl SearchServiceTrait for SearchService {
         &self,
         request: Request<SearchRequest>,
     ) -> Result<Response<SearchResponse>, Status> {
+        let limit = CallLimit::from_now(self.search_timeout);
         let req = request.into_inner();
         let search_request = self.convert(&req)?;
 
-        let guard = self.engine.read().await;
-        let engine = guard
-            .as_ref()
-            .ok_or_else(|| Status::failed_precondition("No index is open"))?;
-
-        let response = engine
-            .search(search_request)
-            .await
-            .map_err(error::to_status)?;
+        let response = call_limit::run(&self.engine, limit, |guard, interrupt| async move {
+            opened(&guard)?
+                .search_with(search_request, &interrupt)
+                .await
+                .map_err(error::to_status)
+        })
+        .await?;
 
         Ok(Response::new(search_convert::response_to_proto(&response)))
     }
@@ -86,6 +95,7 @@ impl SearchServiceTrait for SearchService {
         &self,
         request: Request<SearchRequest>,
     ) -> Result<Response<Self::SearchStreamStream>, Status> {
+        let limit = CallLimit::from_now(self.search_timeout);
         let req = request.into_inner();
         let search_request = self.convert(&req)?;
         if !matches!(search_request.track_total_hits, TrackTotalHits::Disabled) {
@@ -95,16 +105,14 @@ impl SearchServiceTrait for SearchService {
             ));
         }
 
-        let guard = self.engine.read().await;
-        let engine = guard
-            .as_ref()
-            .ok_or_else(|| Status::failed_precondition("No index is open"))?;
-
-        let results = engine
-            .search(search_request)
-            .await
-            .map_err(error::to_status)?
-            .results;
+        let results = call_limit::run(&self.engine, limit, |guard, interrupt| async move {
+            opened(&guard)?
+                .search_with(search_request, &interrupt)
+                .await
+                .map_err(error::to_status)
+        })
+        .await?
+        .results;
 
         let (tx, rx) = tokio::sync::mpsc::channel(64);
         tokio::spawn(async move {
@@ -121,8 +129,9 @@ impl SearchServiceTrait for SearchService {
 
     /// Executes multiple independent search queries in a single round trip.
     ///
-    /// Each `SearchRequest` in `queries` is dispatched in parallel on the
-    /// server via [`laurus::Engine::search_batch`]. Returns one
+    /// The `SearchRequest`s in `queries` run through
+    /// [`laurus::Engine::search_batch_with`], under one time limit for the
+    /// whole batch (Issue #1965). Returns one
     /// `SearchResponse` per input query, in the same order. Empty input
     /// short-circuits to an empty `results` list without invoking the
     /// engine.
@@ -133,6 +142,7 @@ impl SearchServiceTrait for SearchService {
         &self,
         request: Request<SearchBatchRequest>,
     ) -> Result<Response<SearchBatchResponse>, Status> {
+        let limit = CallLimit::from_now(self.search_timeout);
         let req = request.into_inner();
 
         if req.queries.is_empty() {
@@ -152,17 +162,16 @@ impl SearchServiceTrait for SearchService {
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        let guard = self.engine.read().await;
-        let engine = guard
-            .as_ref()
-            .ok_or_else(|| Status::failed_precondition("No index is open"))?;
-
         // Issue #1553: an engine error names its query as `queries[i]`, as a
-        // conversion error above does.
-        let batch_results = engine
-            .search_batch(search_requests)
-            .await
-            .map_err(error::batch_search_to_status)?;
+        // conversion error above does. One time limit for the whole batch
+        // (Issue #1965).
+        let batch_results = call_limit::run(&self.engine, limit, |guard, interrupt| async move {
+            opened(&guard)?
+                .search_batch_with(search_requests, &interrupt)
+                .await
+                .map_err(error::batch_search_to_status)
+        })
+        .await?;
 
         // Each response carries its own request's total (Issue #1472).
         let results: Vec<SearchResponse> = batch_results
@@ -176,26 +185,25 @@ impl SearchServiceTrait for SearchService {
     /// Suggests spelling corrections for each word of a text from the
     /// terms of an indexed Text field (Issue #1945).
     ///
-    /// [`laurus::Engine::suggest`] is synchronous, and its work grows with
-    /// the number of tokens, since each token walks the field's terms. It
-    /// runs on a blocking thread, holding the read lock on the engine as a
-    /// search does, so that a long text does not hold up an async worker
-    /// and the requests queued on it.
+    /// [`laurus::Engine::suggest_with`] is synchronous, and its work grows
+    /// with the number of tokens, since each token walks the field's terms.
+    /// It runs on a blocking thread, holding the read lock on the engine as
+    /// a search does, so that a long text does not hold up an async worker
+    /// and the requests queued on it, and under the call's time limit
+    /// (Issue #1965).
     async fn suggest(
         &self,
         request: Request<SuggestRequest>,
     ) -> Result<Response<SuggestResponse>, Status> {
+        let limit = CallLimit::from_now(self.search_timeout);
         let suggest_request = suggest_convert::from_proto(&request.into_inner())?;
 
-        let guard = self.engine.clone().read_owned().await;
-        let response = tokio::task::spawn_blocking(move || {
-            let engine = guard
-                .as_ref()
-                .ok_or_else(|| Status::failed_precondition("No index is open"))?;
-            engine.suggest(suggest_request).map_err(error::to_status)
+        let response = call_limit::run_blocking(&self.engine, limit, |guard, interrupt| {
+            opened(&guard)?
+                .suggest_with(suggest_request, &interrupt)
+                .map_err(error::to_status)
         })
-        .await
-        .map_err(|e| Status::internal(format!("the suggest task failed: {e}")))??;
+        .await?;
 
         Ok(Response::new(suggest_convert::response_to_proto(&response)))
     }
@@ -221,6 +229,7 @@ mod tests {
         SearchService {
             engine: Arc::new(RwLock::new(Some(engine))),
             max_result_window: NonZeroUsize::new(max_result_window).unwrap(),
+            search_timeout: None,
         }
     }
 

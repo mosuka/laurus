@@ -4,6 +4,9 @@ mod dsl_vector_patterns_tests;
 mod grouping;
 #[cfg(test)]
 mod highlight_offsets_tests;
+pub mod interrupt;
+#[cfg(test)]
+mod interrupt_tests;
 pub mod json_document;
 pub mod limits;
 #[cfg(test)]
@@ -46,6 +49,7 @@ use crate::vector::store::config::VectorIndexConfig;
 use crate::vector::store::{FieldEmbedderChange, VectorStore, VectorWriteLock};
 
 use self::applied_seqs::AppliedSeqs;
+use self::interrupt::{Interrupt, Site};
 use self::schema::Schema;
 
 /// Callback invoked to persist a [`Schema`] snapshot outside the engine's own
@@ -5406,6 +5410,74 @@ impl Engine {
         &self,
         request: self::search::SearchRequest,
     ) -> Result<self::search::SearchResponse> {
+        self.search_with(request, &Interrupt::never()).await
+    }
+
+    /// [`Self::search`], stopping at `interrupt` (Issue #1965): once its
+    /// time limit is reached or its flag raised, the search stops at its
+    /// next check instead of running to its end.
+    ///
+    /// The search checks it at its start, after each embedding it awaits,
+    /// while it reads a filter's documents, walks a field's terms or scans
+    /// a field's postings or vectors (every few thousand documents, terms
+    /// or vectors), at each round of a grouped search, at each candidate a
+    /// rescore scores, before it reads the page's documents and at each hit
+    /// it highlights. A lexical
+    /// [`timeout_ms`](self::search::LexicalSearchOptions::timeout_ms) still
+    /// bounds the lexical search alone, when it comes before the
+    /// interrupt's limit. An embedding is not stopped while it is awaited:
+    /// to stop it, drop the future, as a server does when its client goes
+    /// away.
+    ///
+    /// # Arguments
+    ///
+    /// * `request` - The search, as for [`Self::search`].
+    /// * `interrupt` - When to stop.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::search`], and [`LaurusError::OperationCancelled`] once the
+    /// interrupt's [`CancelFlag`](self::interrupt::CancelFlag) is raised, or
+    /// [`LaurusError::DeadlineExceeded`] naming its time limit once that is
+    /// reached, at the work's next check.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # tokio_test::block_on(async {
+    /// use std::time::Duration;
+    ///
+    /// use laurus::storage::memory::MemoryStorageConfig;
+    /// use laurus::{
+    ///     CancelFlag, Engine, FieldOption, Interrupt, LaurusError, Schema, SearchRequestBuilder,
+    ///     StorageConfig, StorageFactory, TextOption,
+    /// };
+    ///
+    /// let storage = StorageFactory::create(StorageConfig::Memory(MemoryStorageConfig::default()))?;
+    /// let schema = Schema::builder()
+    ///     .add_field("title", FieldOption::Text(TextOption::default()))
+    ///     .build();
+    /// let engine = Engine::new(storage, schema).await?;
+    ///
+    /// let flag = CancelFlag::new();
+    /// let interrupt = Interrupt::after(Duration::from_secs(5), "the caller's limit of 5 s")
+    ///     .cancelled_by(&flag);
+    /// let request = || SearchRequestBuilder::new().query_dsl("title:search").build();
+    /// engine.search_with(request(), &interrupt).await?;
+    ///
+    /// flag.raise();
+    /// let err = engine.search_with(request(), &interrupt).await.unwrap_err();
+    /// assert!(matches!(err, LaurusError::OperationCancelled(_)));
+    /// # Ok::<(), laurus::LaurusError>(())
+    /// # }).unwrap();
+    /// ```
+    pub async fn search_with(
+        &self,
+        request: self::search::SearchRequest,
+        interrupt: &Interrupt,
+    ) -> Result<self::search::SearchResponse> {
+        interrupt.check_at(Site::Start)?;
+
         // 0a. Resolve query to internal search components
         //
         // When the query is a DSL string, parse it with UnifiedQueryParser to
@@ -5495,7 +5567,11 @@ impl Engine {
             None => None,
         };
         let rescore = match plan {
-            Some(plan) => Some(plan.prepare(self.embedding_cache.as_ref()).await?),
+            Some(plan) => {
+                let prepared = plan.prepare(self.embedding_cache.as_ref()).await?;
+                interrupt.check_at(Site::Embedded)?;
+                Some(prepared)
+            }
             None => None,
         };
 
@@ -5522,11 +5598,16 @@ impl Engine {
         );
         let resolved = match request_query {
             self::search::SearchQuery::Dsl(dsl) => {
-                self.parse_unified_dsl(&dsl, request_fusion).await?
+                let parsed = self.parse_unified_dsl(&dsl, request_fusion).await?;
+                interrupt.check_at(Site::Embedded)?;
+                parsed
             }
             self::search::SearchQuery::DslWithVectors { dsl, vectors } => {
                 let parsed = self.parse_unified_dsl(&dsl, request_fusion).await?;
-                self.add_vectors_to_parsed_dsl(parsed, vectors).await?
+                interrupt.check_at(Site::Embedded)?;
+                let parsed = self.add_vectors_to_parsed_dsl(parsed, vectors).await?;
+                interrupt.check_at(Site::Embedded)?;
+                parsed
             }
             query @ (self::search::SearchQuery::Lexical(_)
             | self::search::SearchQuery::Vector(_)
@@ -5633,7 +5714,13 @@ impl Engine {
             // this is not capped at 1M matches. The resulting `Arc<RoaringTreemap>`
             // is handed to the vector side as-is (Issue #739) — no `Vec<u64>` /
             // `AHashSet` round trip.
-            let allowed = self.lexical.matching_doc_ids(filter_query.clone_box())?;
+            // Issue #1965: the filter's documents are read under the
+            // interrupt, which is this thread's current one meanwhile (no
+            // await in between).
+            let allowed = {
+                let _entered = interrupt.enter();
+                self.lexical.matching_doc_ids(filter_query.clone_box())
+            }?;
 
             if allowed.is_empty() {
                 return Ok(no_matches());
@@ -5671,7 +5758,7 @@ impl Engine {
             // neither survive fusion nor be a relevance top-K.
             if let Some(src) = &lexical_search_request {
                 req.params.min_score = src.params.min_score;
-                req.params.timeout_ms = src.params.timeout_ms;
+                // Its `timeout_ms` becomes `lexical_interrupt` below.
                 req.params.parallel = src.params.parallel;
                 if vector_search_request.is_none() {
                     req.params.sort_by = src.params.sort_by.clone();
@@ -5698,6 +5785,7 @@ impl Engine {
                 vreq.query
             {
                 let vectors = self.embed_query_payloads(payloads).await?;
+                interrupt.check_at(Site::Embedded)?;
                 // Issue #1575: named as an embedding, as after the DSL is
                 // parsed (the store would name its position among the
                 // embedded payloads only).
@@ -5724,13 +5812,29 @@ impl Engine {
             track_total_hits: request_track_total_hits,
         };
 
+        // Issue #1965: the lexical `timeout_ms` bounds the lexical search,
+        // every round of a grouped search together, as this search's
+        // interrupt brought forward to it, from here. It is named as the
+        // caller set it.
+        let lexical_interrupt = match lexical_search_request
+            .as_ref()
+            .and_then(|request| request.params.timeout_ms)
+        {
+            Some(timeout_ms) => interrupt
+                .tightened(std::time::Duration::from_millis(timeout_ms), || {
+                    format!("the lexical timeout_ms of {timeout_ms} ms")
+                }),
+            None => interrupt.clone(),
+        };
+
         let Some(group_by) = request_group_by else {
             // 3–4. Rank and rescore once.
             let mut scores = self::rescore::RescoreScores::default();
             let round = self.rank_round(
                 &stage,
+                interrupt,
+                &lexical_interrupt,
                 fetch_count,
-                None,
                 rescore.as_ref().map(|rescore| (rescore, &mut scores)),
             )?;
 
@@ -5744,13 +5848,19 @@ impl Engine {
                 .collect();
             #[cfg(test)]
             test_hooks::run_after_ids();
-            let (mut results, result_ids) = self.resolve_hits(&pin, page)?;
+            let (mut results, result_ids) = self.resolve_hits(&pin, page, interrupt)?;
 
             // 6. Highlighting: after pagination, so the cost is bounded by
             // `limit × fields` analyzer passes, fewer where the fields store
             // their tokens (Issue #596).
             if let (Some(options), Some(query)) = (&lexical_options.highlight, &highlight_query) {
-                self.apply_highlights(&mut results, &result_ids, query.as_ref(), options)?;
+                self.apply_highlights(
+                    &mut results,
+                    &result_ids,
+                    query.as_ref(),
+                    options,
+                    interrupt,
+                )?;
             }
 
             return Ok(self::search::SearchResponse {
@@ -5762,12 +5872,7 @@ impl Engine {
         // 3–4 for a grouped search (Issue #1297): rank, rescore and group
         // a pool, widening it until it holds `offset + limit` groups or the
         // first stage runs out. The lexical timeout bounds every round
-        // together.
-        let timer = crate::util::time::Timer::now();
-        let lexical_timeout_ms = stage
-            .lexical
-            .as_ref()
-            .and_then(|request| request.params.timeout_ms);
+        // together (`lexical_interrupt`).
         let mut scores = self::rescore::RescoreScores::default();
         let mut keys: ahash::AHashMap<u64, Option<crate::data::DataValue>> = ahash::AHashMap::new();
         let mut fetch_count = fetch_count;
@@ -5776,12 +5881,12 @@ impl Engine {
         // round counted it (Issue #1472).
         let mut total_hits;
         let groups = loop {
-            let remaining_ms =
-                lexical_timeout_ms.map(|timeout| timeout.saturating_sub(timer.elapsed_ms()));
+            interrupt.check_at(Site::GroupRound)?;
             let round = self.rank_round(
                 &stage,
+                interrupt,
+                &lexical_interrupt,
                 fetch_count,
-                remaining_ms,
                 rescore.as_ref().map(|rescore| (rescore, &mut scores)),
             )?;
             total_hits = round.total_hits;
@@ -5817,9 +5922,15 @@ impl Engine {
             .iter()
             .flat_map(|group| group.hits.iter().copied())
             .collect();
-        let (mut results, result_ids) = self.resolve_hits(&pin, hits)?;
+        let (mut results, result_ids) = self.resolve_hits(&pin, hits, interrupt)?;
         if let (Some(options), Some(query)) = (&lexical_options.highlight, &highlight_query) {
-            self.apply_highlights(&mut results, &result_ids, query.as_ref(), options)?;
+            self.apply_highlights(
+                &mut results,
+                &result_ids,
+                query.as_ref(),
+                options,
+                interrupt,
+            )?;
         }
 
         // 6. Nest each group's hits under its best one.
@@ -5851,10 +5962,11 @@ impl Engine {
     /// # Arguments
     ///
     /// * `stage` - The prepared first stage.
+    /// * `interrupt` - When to stop (Issue #1965).
+    /// * `lexical_interrupt` - When the lexical search stops: `interrupt`,
+    ///   brought forward to the request's lexical `timeout_ms`.
     /// * `fetch_count` - How many candidates to rank. A hybrid search asks
     ///   each list for twice as many before fusing.
-    /// * `lexical_timeout_ms` - Replaces the lexical request's timeout when
-    ///   `Some`.
     /// * `rescore` - The rescore stage and the scores it keeps across
     ///   rounds, if the request rescores.
     ///
@@ -5865,8 +5977,9 @@ impl Engine {
     fn rank_round(
         &self,
         stage: &FirstStage,
+        interrupt: &Interrupt,
+        lexical_interrupt: &Interrupt,
         fetch_count: usize,
-        lexical_timeout_ms: Option<u64>,
         rescore: Option<(
             &self::rescore::PreparedRescore,
             &mut self::rescore::RescoreScores,
@@ -5881,9 +5994,6 @@ impl Engine {
         };
         let lex_req = stage.lexical.as_ref().map(|template| {
             let mut request = template.clone().limit(list_limit);
-            if lexical_timeout_ms.is_some() {
-                request.params.timeout_ms = lexical_timeout_ms;
-            }
             request.params.track_total_hits = stage.track_total_hits;
             request
         });
@@ -5900,8 +6010,16 @@ impl Engine {
         // `self.vector` plus the moved requests, so they are `Send`. On wasm32
         // (no rayon) they run sequentially. Fusion below is order-independent,
         // so the result set is identical either way.
-        let run_lexical = || lex_req.map(|r| self.lexical.search(r)).transpose();
-        let run_vector = || vec_req.map(|r| self.vector.search(r)).transpose();
+        // Issue #1965: each side reads the search's interrupt, on whichever
+        // thread rayon runs it.
+        let run_lexical = || {
+            let _entered = lexical_interrupt.enter();
+            lex_req.map(|r| self.lexical.search(r)).transpose()
+        };
+        let run_vector = || {
+            let _entered = interrupt.enter();
+            vec_req.map(|r| self.vector.search(r)).transpose()
+        };
         #[cfg(feature = "native")]
         let (lex_res, vec_res) = rayon::join(run_lexical, run_vector);
         #[cfg(not(feature = "native"))]
@@ -5969,7 +6087,7 @@ impl Engine {
 
         // 4. Rescore the top of the ranking.
         let ranked = match rescore {
-            Some((rescore, scores)) => rescore.apply(&self.vector, ranked, scores)?,
+            Some((rescore, scores)) => rescore.apply(&self.vector, ranked, scores, interrupt)?,
             None => ranked,
         };
 
@@ -6072,6 +6190,7 @@ impl Engine {
         doc_ids: &[u64],
         query: &dyn crate::lexical::query::Query,
         options: &self::search::HighlightOptions,
+        interrupt: &Interrupt,
     ) -> Result<()> {
         use crate::lexical::search::features::highlight::Highlighter;
         use crate::lexical::search::searcher::{HighlightTokensLookup, StoredTokens};
@@ -6118,6 +6237,8 @@ impl Engine {
         }
 
         for (i, result) in results.iter_mut().enumerate() {
+            // Issue #1965: each hit's fields are analyzed.
+            interrupt.check_at(Site::Highlight)?;
             let Some(document) = result.document.as_ref() else {
                 continue;
             };
@@ -6206,7 +6327,10 @@ impl Engine {
         &self,
         pin: &DocumentPin,
         hits: Vec<(u64, f32)>,
+        interrupt: &Interrupt,
     ) -> Result<(Vec<SearchResult>, Vec<u64>)> {
+        // Issue #1965: before the page's documents are read.
+        interrupt.check_at(Site::Resolve)?;
         let ids: Vec<u64> = hits.iter().map(|(doc_id, _)| *doc_id).collect();
         let mut resolved = self.resolve_ids_and_documents_batch(pin, &ids)?;
         let mut results = Vec::with_capacity(hits.len());
@@ -6229,11 +6353,13 @@ impl Engine {
         Ok((results, result_ids))
     }
 
-    /// Execute multiple independent search requests in parallel.
+    /// Execute multiple independent search requests.
     ///
-    /// Batched form of [`Self::search`] that runs each request
-    /// concurrently on the tokio runtime via
-    /// [`futures::future::try_join_all`]. Internal vector-search work
+    /// Batched form of [`Self::search`]. The requests are polled together
+    /// through [`futures::future::try_join_all`], so their embeddings
+    /// overlap, but a search runs on the thread that polls it once its
+    /// embeddings are done, so the searches run one after another on the
+    /// caller's task. Internal vector-search work
     /// additionally parallelises per-request via rayon (Phase 1 of
     /// issue [#648](https://github.com/mosuka/laurus/issues/648), PR
     /// [#711](https://github.com/mosuka/laurus/pull/711)), so a batch
@@ -6274,12 +6400,37 @@ impl Engine {
         &self,
         requests: Vec<self::search::SearchRequest>,
     ) -> Result<Vec<self::search::SearchResponse>> {
+        self.search_batch_with(requests, &Interrupt::never()).await
+    }
+
+    /// [`Self::search_batch`], every request stopping at `interrupt`
+    /// (Issue #1965): one time limit and one flag for the whole batch, as
+    /// [`Self::search_with`] takes them.
+    ///
+    /// # Arguments
+    ///
+    /// * `requests` - The searches, as for [`Self::search_batch`].
+    /// * `interrupt` - When to stop.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::search_batch`], and [`LaurusError::OperationCancelled`] once the
+    /// interrupt's [`CancelFlag`](self::interrupt::CancelFlag) is raised, or
+    /// [`LaurusError::DeadlineExceeded`] naming its time limit once that is
+    /// reached, at the work's next check.
+    /// The error is a [`LaurusError::BatchSearch`] naming the request that
+    /// stopped.
+    pub async fn search_batch_with(
+        &self,
+        requests: Vec<self::search::SearchRequest>,
+        interrupt: &Interrupt,
+    ) -> Result<Vec<self::search::SearchResponse>> {
         if requests.is_empty() {
             return Ok(Vec::new());
         }
         futures::future::try_join_all(requests.into_iter().enumerate().map(
             |(failed_index, request)| async move {
-                self.search(request)
+                self.search_with(request, interrupt)
                     .await
                     .map_err(|source| LaurusError::BatchSearch {
                         failed_index,
@@ -6364,6 +6515,34 @@ impl Engine {
         &self,
         request: self::suggest::SuggestRequest,
     ) -> Result<self::suggest::SuggestResponse> {
+        self.suggest_with(request, &Interrupt::never())
+    }
+
+    /// [`Self::suggest`], stopping at `interrupt` (Issue #1965): it is
+    /// checked at the start, at each token, and as each token walks the
+    /// field's terms (every few thousand terms).
+    ///
+    /// # Arguments
+    ///
+    /// * `request` - The text, the field and the checker's settings, as for
+    ///   [`Self::suggest`].
+    /// * `interrupt` - When to stop.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::suggest`], and [`LaurusError::OperationCancelled`] once the
+    /// interrupt's [`CancelFlag`](self::interrupt::CancelFlag) is raised, or
+    /// [`LaurusError::DeadlineExceeded`] naming its time limit once that is
+    /// reached, at the work's next check.
+    pub fn suggest_with(
+        &self,
+        request: self::suggest::SuggestRequest,
+        interrupt: &Interrupt,
+    ) -> Result<self::suggest::SuggestResponse> {
+        interrupt.check_at(Site::Start)?;
+        // The walks over the field's terms read it as this thread's
+        // current one.
+        let _entered = interrupt.enter();
         self::suggest::validate_field(&self.schema.read(), &request.field)?;
         let checker = request.checker()?;
 
@@ -6389,6 +6568,7 @@ impl Engine {
             tokens
                 .iter()
                 .map(|token| {
+                    interrupt.check_at(Site::SuggestToken)?;
                     checker.suggest_similar(
                         reader,
                         &request.field,
@@ -13884,6 +14064,7 @@ mod tests {
             .resolve_hits(
                 &engine.log.pin(),
                 vec![(a, 2.0), (a, 1.0), (b, 0.5), (a, 0.1)],
+                &Interrupt::never(),
             )
             .unwrap();
         let resolved: Vec<(&str, f32, bool)> = results
@@ -14054,12 +14235,22 @@ mod tests {
 
         let mut scores = self::rescore::RescoreScores::default();
         rescore
-            .apply(&engine.vector, ranked[..3].to_vec(), &mut scores)
+            .apply(
+                &engine.vector,
+                ranked[..3].to_vec(),
+                &mut scores,
+                &Interrupt::never(),
+            )
             .unwrap();
         assert_eq!(scores.scored, 3);
         // The next round's window holds b, c and d: only d is new.
         rescore
-            .apply(&engine.vector, ranked[1..].to_vec(), &mut scores)
+            .apply(
+                &engine.vector,
+                ranked[1..].to_vec(),
+                &mut scores,
+                &Interrupt::never(),
+            )
             .unwrap();
         assert_eq!(scores.scored, 4);
     }

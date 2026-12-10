@@ -106,6 +106,7 @@ async fn search_service(dir: &tempfile::TempDir, vector_field: Opt) -> SearchSer
     SearchService {
         engine,
         max_result_window: DEFAULT_MAX_RESULT_WINDOW,
+        search_timeout: None,
     }
 }
 

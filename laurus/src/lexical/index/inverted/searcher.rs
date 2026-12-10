@@ -7,7 +7,7 @@ use std::time::Duration;
 use ahash::AHashMap;
 use roaring::RoaringTreemap;
 
-use crate::util::time::Timer;
+use crate::engine::interrupt::{Interrupt, Site};
 
 #[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
@@ -35,13 +35,6 @@ use crate::lexical::search::searcher::{
 /// Default capacity (entries) of the per-searcher parsed-DSL query cache
 /// (Issue #590) when none is configured.
 const DEFAULT_PARSED_QUERY_CACHE_CAPACITY: usize = 1024;
-
-/// How often the scan loops consult the wall clock for a search deadline,
-/// measured in scanned documents (Issue #600). Checking every document would
-/// make `Timer::elapsed` a per-doc cost; checking once per this many keeps the
-/// overhead negligible while still bounding worst-case latency (the same
-/// batched approach as Lucene's `TimeLimitingCollector`).
-const DEADLINE_CHECK_INTERVAL: u64 = 2048;
 
 /// A segment's sort-field value range, read from its BKD header (#944).
 ///
@@ -272,10 +265,17 @@ fn segment_sort_range(
 /// # Returns
 ///
 /// The number of matching documents.
-fn count_matches_only(query: &dyn Query, reader: &dyn LexicalIndexReader) -> Result<u64> {
+fn count_matches_only(
+    query: &dyn Query,
+    reader: &dyn LexicalIndexReader,
+    interrupt: Option<&Interrupt>,
+) -> Result<u64> {
     let mut matcher = query.matcher(reader)?;
     let mut count = 0u64;
     while !matcher.is_exhausted() {
+        if let Some(interrupt) = interrupt {
+            interrupt.check_every(Site::Count, count)?;
+        }
         if matcher.doc_id() == u64::MAX {
             break;
         }
@@ -309,14 +309,14 @@ enum ClauseDocs {
 fn matched_docs(
     query: &dyn Query,
     reader: &dyn LexicalIndexReader,
-    deadline: Option<Deadline>,
+    deadline: Option<&Interrupt>,
 ) -> Result<RoaringTreemap> {
     let mut matcher = query.matcher(reader)?;
     let mut docs = RoaringTreemap::new();
     let mut scanned: u64 = 0;
     while !matcher.is_exhausted() {
         if let Some(deadline) = deadline {
-            deadline.check(scanned)?;
+            deadline.check_every(Site::Scan, scanned)?;
         }
         scanned = scanned.wrapping_add(1);
         let doc_id = matcher.doc_id();
@@ -329,55 +329,6 @@ fn matched_docs(
         }
     }
     Ok(docs)
-}
-
-/// A wall-clock deadline for cooperative search interruption (Issue #600).
-///
-/// Threaded through every scan loop (the default matcher loop, the Block-Max
-/// WAND executor, and the per-segment fanout) so a timed search aborts
-/// mid-flight instead of only being detected after it has already run to
-/// completion. On `wasm32` `Timer` reports zero elapsed, so only a zero budget
-/// fires there.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Deadline {
-    start: Timer,
-    timeout: Duration,
-}
-
-impl Deadline {
-    /// Create a deadline of `timeout` measured from `start`.
-    pub(crate) fn new(start: Timer, timeout: Duration) -> Self {
-        Self { start, timeout }
-    }
-
-    /// Return `Err` if the time budget is exhausted. Safe to call on every
-    /// loop iteration: the clock is only read every [`DEADLINE_CHECK_INTERVAL`]
-    /// scanned documents, so `scanned` is the caller's running document count.
-    pub(crate) fn check(&self, scanned: u64) -> Result<()> {
-        if scanned.is_multiple_of(DEADLINE_CHECK_INTERVAL) {
-            self.check_now()?;
-        }
-        Ok(())
-    }
-
-    /// Return `Err` if the time budget is exhausted, reading the clock
-    /// unconditionally. For checks outside a scan loop, where there is no
-    /// per-document cost to throttle.
-    pub(crate) fn check_now(&self) -> Result<()> {
-        if budget_spent(self.start.elapsed(), self.timeout) {
-            return Err(LaurusError::index("Search timeout exceeded"));
-        }
-        Ok(())
-    }
-}
-
-/// Whether `elapsed` has used up a `timeout` budget.
-///
-/// Inclusive (#1227): with a strict `>`, a zero budget would fire only if the
-/// clock had advanced since the deadline started, which Windows' coarse clock
-/// and wasm32's frozen `Timer` do not guarantee.
-fn budget_spent(elapsed: Duration, timeout: Duration) -> bool {
-    elapsed >= timeout
 }
 
 /// How many documents the default loop scores together, in
@@ -427,7 +378,7 @@ fn read_blocks_until_floor<C: Collector>(
     matcher: &mut dyn crate::lexical::query::matcher::Matcher,
     scorer: &dyn crate::lexical::query::scorer::Scorer,
     collector: &mut C,
-    deadline: Option<Deadline>,
+    deadline: Option<&Interrupt>,
     field_lengths: Option<&dyn crate::lexical::reader::FieldLengths>,
     avg_fl: f32,
     scanned: &mut u64,
@@ -448,7 +399,7 @@ fn read_blocks_until_floor<C: Collector>(
         BLOCK_BATCHES.with(|batches| batches.set(batches.get() + 1));
         for _ in 0..got {
             if let Some(d) = deadline {
-                d.check(*scanned)?;
+                d.check_every(Site::Scan, *scanned)?;
             }
             *scanned = scanned.wrapping_add(1);
         }
@@ -561,17 +512,18 @@ impl InvertedIndexSearcher {
     }
 
     /// Internal search entry point that additionally honours an optional
-    /// wall-clock [`Deadline`] (Issue #600). The public
+    /// [`Interrupt`] (Issues #600 and #1965). The public
     /// [`Self::search_with_collector_parallel`] delegates here with
-    /// `deadline = None`, so non-timed searches pay nothing; the timeout path
-    /// passes `Some(..)` and every scan loop below (plus the per-segment
-    /// fanout it recurses into) aborts mid-flight once the budget is spent.
+    /// `deadline = None`, so a search without a time limit or a flag pays
+    /// nothing; a search with one passes `Some(..)` and every scan loop below
+    /// (plus the per-segment fanout it recurses into) stops mid-flight at its
+    /// next check once the limit is reached or the flag raised.
     fn search_with_collector_deadline<C: Collector>(
         &self,
         query: Box<dyn Query>,
         mut collector: C,
         parallel: bool,
-        deadline: Option<Deadline>,
+        deadline: Option<&Interrupt>,
     ) -> Result<C> {
         // Query rewrite (Issue #613): lower multi-term queries whose terms
         // are scored (a fuzzy one, by default) into Boolean-of-TermQuery
@@ -694,7 +646,7 @@ impl InvertedIndexSearcher {
         // Iterate through matching documents
         while !matcher.is_exhausted() {
             if let Some(d) = deadline {
-                d.check(scanned)?;
+                d.check_every(Site::Scan, scanned)?;
             }
             scanned = scanned.wrapping_add(1);
 
@@ -849,7 +801,7 @@ impl InvertedIndexSearcher {
         &self,
         query: Box<dyn Query>,
         mut collector: C,
-        deadline: Option<Deadline>,
+        deadline: Option<&Interrupt>,
     ) -> Result<C> {
         // Downcast ensured by the caller, but re-resolve here to
         // borrow the segment list.
@@ -929,6 +881,9 @@ impl InvertedIndexSearcher {
 
         let per_segment_results: Vec<Result<(Vec<SearchHit>, u64)>> = segment_iter
             .map(|seg_arc| -> Result<(Vec<SearchHit>, u64)> {
+                // Issue #1965: the job reads its own search's interrupt
+                // where it walks terms or a filter's documents.
+                let _entered = Interrupt::enter_or_never(deadline);
                 let view = PerSegmentReaderView::new(
                     seg_arc.clone(),
                     global_doc_count,
@@ -1020,7 +975,7 @@ impl InvertedIndexSearcher {
         field_name: &str,
         ascending: bool,
         params: &LexicalSearchParams,
-        deadline: Option<Deadline>,
+        deadline: Option<&Interrupt>,
     ) -> Result<(Vec<SearchHit>, u64)> {
         let query = match query.rewrite(self.reader.as_ref())? {
             Some(rewritten) => rewritten,
@@ -1094,7 +1049,7 @@ impl InvertedIndexSearcher {
         ascending: bool,
         limit: usize,
         min_score: f32,
-        deadline: Option<Deadline>,
+        deadline: Option<&Interrupt>,
     ) -> Result<(Vec<SearchHit>, u64)> {
         let inverted_reader = self
             .reader
@@ -1156,6 +1111,8 @@ impl InvertedIndexSearcher {
             std::sync::RwLock<crate::lexical::index::inverted::reader::SegmentReader>,
         >|
          -> Result<(Vec<FieldHit>, u64)> {
+            // Issue #1965: as in the per-segment fanout.
+            let _entered = Interrupt::enter_or_never(deadline);
             let view_reader: Arc<dyn LexicalIndexReader> = Arc::new(views.view(seg_arc));
             let temp_searcher = InvertedIndexSearcher::from_arc(view_reader);
             let temp_collector = TopFieldCollector::with_min_score(
@@ -1207,7 +1164,8 @@ impl InvertedIndexSearcher {
                 {
                     // Cannot reach the top-K: count the matches so
                     // `total_hits` stays exact, and skip the rest.
-                    let count = count_matches_only(query.as_ref(), &views.view(seg_arc))?;
+                    let _entered = Interrupt::enter_or_never(deadline);
+                    let count = count_matches_only(query.as_ref(), &views.view(seg_arc), deadline)?;
                     return Ok((Vec::new(), count));
                 }
                 collect_segment(seg_arc)
@@ -1245,7 +1203,7 @@ impl InvertedIndexSearcher {
         &self,
         boolean_query: &BooleanQuery,
         mut collector: C,
-        deadline: Option<Deadline>,
+        deadline: Option<&Interrupt>,
     ) -> Result<C> {
         let clauses = boolean_query.clauses();
 
@@ -1290,6 +1248,8 @@ impl InvertedIndexSearcher {
 
         let clause_results: Vec<(Occur, Result<ClauseDocs>)> = iter
             .map(|clause| {
+                // Issue #1965: as in the per-segment fanout.
+                let _entered = Interrupt::enter_or_never(deadline);
                 let result = match clause.occur {
                     // Boolean operations (intersection/union/exclusion) require the
                     // full result set from each clause, so we use an unbounded collector.
@@ -1449,18 +1409,21 @@ impl InvertedIndexSearcher {
         Ok(())
     }
 
-    /// Execute a search with timeout (internal implementation).
+    /// Execute a search under an interrupt: a time limit, a cancellation
+    /// flag or both (internal implementation).
+    ///
+    /// The interrupt is threaded through the scan loops (Issue #600), so
+    /// that the search stops mid-flight at the next check once its limit
+    /// is reached or its flag raised (Issue #1965), instead of only being
+    /// detected after the query has already run to completion as the old
+    /// post-hoc `elapsed()` check did.
     fn search_with_timeout_internal(
         &self,
         query: Box<dyn Query>,
         params: &LexicalSearchParams,
-        timeout: Duration,
+        interrupt: &Interrupt,
     ) -> Result<LexicalSearchResults> {
-        // Cooperative deadline (Issue #600). Threading it through the scan
-        // loops lets the search abort mid-flight once the budget is spent,
-        // instead of only being detected after the query has already run to
-        // completion as the old post-hoc `elapsed()` check did.
-        let deadline = Deadline::new(Timer::now(), timeout);
+        let deadline = interrupt;
         let threshold = params.track_total_hits.threshold();
 
         // Create collector based on sort type
@@ -1491,7 +1454,7 @@ impl InvertedIndexSearcher {
         // Final safety net: the scan loops abort mid-flight on the deadline,
         // but a search that finished just over budget (or spent the time
         // outside a scan loop) is still reported as timed out.
-        deadline.check_now()?;
+        deadline.check_at(Site::Scan)?;
 
         // Load documents if requested
         if params.load_documents {
@@ -1566,10 +1529,21 @@ impl InvertedIndexSearcher {
             });
         }
 
-        // Execute search with timeout if specified
-        if let Some(timeout_ms) = request.params.timeout_ms {
-            let timeout = Duration::from_millis(timeout_ms);
-            self.search_with_timeout_internal(query, &request.params, timeout)
+        // Issue #1965: the caller's interrupt, with its time limit brought
+        // forward to the request's `timeout_ms` when that is sooner. It is
+        // this thread's current one while the search runs, so that the
+        // loops behind the query traits (a multi-term query's walk over the
+        // terms) read it, and it is threaded through the scan loops.
+        let interrupt = match request.params.timeout_ms {
+            Some(timeout_ms) => Interrupt::current()
+                .tightened(Duration::from_millis(timeout_ms), || {
+                    format!("the lexical timeout_ms of {timeout_ms} ms")
+                }),
+            None => Interrupt::current(),
+        };
+        let _entered = interrupt.enter();
+        if !interrupt.is_never() {
+            self.search_with_timeout_internal(query, &request.params, &interrupt)
         } else {
             // Check if we should use field-based sorting during collection
             match &request.params.sort_by {
@@ -1748,6 +1722,10 @@ impl InvertedIndexSearcher {
     /// The number of matching documents, or the first error of a segment,
     /// in segment order.
     fn count_unscored(&self, query: Box<dyn Query>) -> Result<u64> {
+        // Issue #1965: the caller's interrupt, which the rewrite below and
+        // the count of each segment check.
+        let interrupt = Interrupt::current();
+        let interrupt = (!interrupt.is_never()).then_some(&interrupt);
         let query = match query.rewrite(self.reader.as_ref())? {
             Some(rewritten) => rewritten,
             None => query,
@@ -1764,11 +1742,14 @@ impl InvertedIndexSearcher {
             #[cfg(target_arch = "wasm32")]
             let segment_iter = segments.iter();
             let counts: Vec<Result<u64>> = segment_iter
-                .map(|segment| count_matches_only(query.as_ref(), &views.view(segment)))
+                .map(|segment| {
+                    let _entered = Interrupt::enter_or_never(interrupt);
+                    count_matches_only(query.as_ref(), &views.view(segment), interrupt)
+                })
                 .collect();
             return counts.into_iter().sum();
         }
-        count_matches_only(query.as_ref(), self.reader.as_ref())
+        count_matches_only(query.as_ref(), self.reader.as_ref(), interrupt)
     }
 }
 
@@ -1957,49 +1938,6 @@ mod tests {
         assert_eq!(results.total_hits.unwrap().value, 0);
     }
 
-    #[test]
-    fn deadline_check_semantics() {
-        // The deadline primitive (Issue #600): it fires only at check-interval
-        // indices, and only when the budget is actually exhausted.
-        let now = Timer::now();
-        // Index 0 is a multiple of the interval, so an exhausted (zero) budget
-        // is detected immediately — a search fails fast. A zero budget is
-        // spent even if the clock has not advanced since `now` (#1227).
-        assert!(Deadline::new(now, Duration::ZERO).check(0).is_err());
-        // Between check intervals the clock is never read, so even a zero
-        // budget does not fire — this is what keeps the per-document cost out.
-        assert!(Deadline::new(now, Duration::ZERO).check(1).is_ok());
-        assert!(
-            Deadline::new(now, Duration::ZERO)
-                .check(DEADLINE_CHECK_INTERVAL - 1)
-                .is_ok()
-        );
-        // A check-interval index with the budget spent fires.
-        assert!(
-            Deadline::new(now, Duration::ZERO)
-                .check(DEADLINE_CHECK_INTERVAL)
-                .is_err()
-        );
-        // An ample budget never fires, even at a check-interval index.
-        assert!(
-            Deadline::new(now, Duration::from_secs(3600))
-                .check(0)
-                .is_ok()
-        );
-    }
-
-    #[test]
-    fn budget_is_spent_once_elapsed_reaches_it() {
-        // #1227: the boundary is inclusive. `(ZERO, ZERO)` is the case that
-        // made a zero budget fail to fire when the clock had not advanced
-        // (a coarse Windows clock tick, or `Timer` on wasm32).
-        assert!(budget_spent(Duration::ZERO, Duration::ZERO));
-        let budget = Duration::from_millis(10);
-        assert!(budget_spent(budget, budget));
-        assert!(budget_spent(budget + Duration::from_nanos(1), budget));
-        assert!(!budget_spent(budget - Duration::from_nanos(1), budget));
-    }
-
     /// Build a searcher over a populated index. `segments` commits the docs in
     /// that many batches so we can exercise both the single-segment scan loop
     /// and the multi-segment fanout (Issue #600).
@@ -2048,7 +1986,8 @@ mod tests {
 
         let err = searcher.search(request).unwrap_err();
         assert!(
-            err.to_string().contains("timeout"),
+            matches!(&err, LaurusError::DeadlineExceeded(message)
+                if message == "the request ran past the lexical timeout_ms of 0 ms"),
             "expected a timeout error, got: {err}"
         );
     }
@@ -2063,9 +2002,9 @@ mod tests {
         let docs = matched_docs(&query, reader, None).unwrap();
         assert_eq!(docs.len(), 400);
 
-        let spent = Deadline::new(Timer::now(), Duration::ZERO);
-        let err = matched_docs(&query, reader, Some(spent)).unwrap_err();
-        assert!(err.to_string().contains("timeout"), "{err}");
+        let spent = Interrupt::after(Duration::ZERO, "a spent limit");
+        let err = matched_docs(&query, reader, Some(&spent)).unwrap_err();
+        assert!(matches!(err, LaurusError::DeadlineExceeded(_)), "{err}");
     }
 
     /// Over several segments, filter clauses alone select each document once,
@@ -2359,9 +2298,194 @@ mod tests {
 
         let err = searcher.search(request).unwrap_err();
         assert!(
-            err.to_string().contains("timeout"),
+            matches!(&err, LaurusError::DeadlineExceeded(message)
+                if message == "the request ran past the lexical timeout_ms of 0 ms"),
             "expected a timeout error, got: {err}"
         );
+    }
+
+    /// [`populated_searcher`] of three segments whose documents also hold
+    /// their number in `n`, rising from one segment to the next, to sort by.
+    fn sortable_searcher() -> InvertedIndexSearcher {
+        use crate::analysis::analyzer::standard::StandardAnalyzer;
+        use crate::lexical::index::LexicalIndex;
+        use crate::lexical::index::inverted::{InvertedIndex, InvertedIndexConfig};
+
+        let storage: Arc<dyn crate::storage::Storage> =
+            Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let config = InvertedIndexConfig {
+            analyzer: Arc::new(StandardAnalyzer::new().unwrap()),
+            ..Default::default()
+        };
+        let index = InvertedIndex::create(storage, config).unwrap();
+        let mut writer = index.writer().unwrap();
+        for segment in 0..3 {
+            for i in 0..200 {
+                let n = segment * 200 + i;
+                writer
+                    .add_document(
+                        crate::Document::builder()
+                            .add_text("content", format!("hello world doc {n}"))
+                            .add_integer("n", n)
+                            .build(),
+                    )
+                    .unwrap();
+            }
+            writer.commit().unwrap();
+        }
+        InvertedIndexSearcher::from_arc(index.reader().unwrap())
+    }
+
+    /// A constant-scored wildcard over `content` (`doc` in every document).
+    fn wildcard() -> Box<dyn Query> {
+        Box::new(crate::lexical::query::wildcard::WildcardQuery::new("content", "do*").unwrap())
+    }
+
+    /// Issue #1965: the lexical `timeout_ms` bounds the walk over a field's
+    /// terms that a multi-term query takes, not only the scan loops: the
+    /// searcher makes its limit the thread's current interrupt while it
+    /// runs. The caller's interrupt holds a flag that is never raised, to see
+    /// where the search stopped.
+    #[test]
+    fn the_lexical_timeout_bounds_the_walk_over_the_terms() {
+        use crate::engine::interrupt::{CancelFlag, test_hooks};
+
+        let searcher = populated_searcher(1);
+        let flag = CancelFlag::new();
+        let armed = test_hooks::arm(&flag, None);
+        let _caller = Interrupt::never().cancelled_by(&flag).enter();
+        let err = searcher
+            .search(LexicalSearchRequest::new(wildcard()).timeout_ms(0))
+            .unwrap_err();
+        assert!(
+            matches!(&err, LaurusError::DeadlineExceeded(message)
+                if message == "the request ran past the lexical timeout_ms of 0 ms"),
+            "{err:?}"
+        );
+        assert_eq!(
+            armed.stops().first(),
+            Some(&Site::Terms),
+            "stopped at {:?}",
+            armed.stops()
+        );
+    }
+
+    /// Issue #1965: each job of a search reads the search's interrupt, not
+    /// the one current on the thread that runs it. On a pool of one thread,
+    /// where another request's cancelled interrupt is current, the jobs of
+    /// the per-segment fanout and of a Boolean query's parallel clauses walk
+    /// the wildcard's terms under this search's interrupt, which is not
+    /// cancelled.
+    #[test]
+    fn the_jobs_of_a_search_read_its_interrupt() {
+        use crate::engine::interrupt::{CancelFlag, test_hooks};
+
+        let other = CancelFlag::new();
+        other.raise();
+        let other_armed = test_hooks::arm(&other, None);
+        let own = Interrupt::never().cancelled_by(&CancelFlag::new());
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let _other = Interrupt::never().cancelled_by(&other).enter();
+            // Three segments: the per-segment fanout.
+            let fanned = populated_searcher(3);
+            let collected = fanned
+                .search_with_collector_deadline(
+                    wildcard(),
+                    TopDocsCollector::new(10),
+                    false,
+                    Some(&own),
+                )
+                .unwrap();
+            assert_eq!(collected.results().len(), 10);
+            // One segment, so that each clause runs in its job alone.
+            let single = populated_searcher(1);
+            let boolean = Box::new(
+                BooleanQueryBuilder::new()
+                    .should(wildcard())
+                    .filter(wildcard())
+                    .build(),
+            ) as Box<dyn Query>;
+            let collected = single
+                .search_with_collector_deadline(
+                    boolean,
+                    TopDocsCollector::new(10),
+                    true,
+                    Some(&own),
+                )
+                .unwrap();
+            assert_eq!(collected.results().len(), 10);
+            // A field sort over three segments: the first segment's hits on
+            // this thread, and the others, which cannot reach its top 10,
+            // counted in their jobs.
+            let sortable = sortable_searcher();
+            let params = LexicalSearchRequest::new(wildcard()).limit(10).params;
+            let (hits, counted) = sortable
+                .search_field_sorted(wildcard(), "n", true, &params, Some(&own))
+                .unwrap();
+            assert_eq!((hits.len(), counted), (10, 600));
+        });
+        assert_eq!(other_armed.stops(), Vec::<Site>::new());
+    }
+
+    /// Issue #1965: each job of a count over several segments reads the
+    /// caller's interrupt. The count runs from a thread that is not one of
+    /// rayon's, so every job runs on a worker, where no interrupt is set but
+    /// the one the job sets, and each stops in the walk over the terms.
+    #[test]
+    fn the_jobs_of_a_count_read_its_interrupt() {
+        use crate::engine::interrupt::{CancelFlag, test_hooks};
+
+        let searcher = populated_searcher(3);
+        assert_eq!(
+            searcher
+                .count(LexicalSearchRequest::new(wildcard()))
+                .unwrap(),
+            600
+        );
+        let flag = CancelFlag::new();
+        flag.raise();
+        let armed = test_hooks::arm(&flag, None);
+        let err = {
+            let _caller = Interrupt::never().cancelled_by(&flag).enter();
+            searcher
+                .count(LexicalSearchRequest::new(wildcard()))
+                .unwrap_err()
+        };
+        assert!(matches!(err, LaurusError::OperationCancelled(_)), "{err:?}");
+        assert!(
+            armed.stops().contains(&Site::Terms),
+            "stopped at {:?}",
+            armed.stops()
+        );
+
+        // Two terms walk no terms: the count of each segment stops.
+        let both = || {
+            Box::new(
+                BooleanQueryBuilder::new()
+                    .must(Box::new(TermQuery::new("content", "hello")))
+                    .must(Box::new(TermQuery::new("content", "doc")))
+                    .build(),
+            ) as Box<dyn Query>
+        };
+        assert_eq!(
+            searcher.count(LexicalSearchRequest::new(both())).unwrap(),
+            600
+        );
+        let flag = CancelFlag::new();
+        flag.raise();
+        let armed = test_hooks::arm(&flag, None);
+        let err = {
+            let _caller = Interrupt::never().cancelled_by(&flag).enter();
+            searcher
+                .count(LexicalSearchRequest::new(both()))
+                .unwrap_err()
+        };
+        assert!(matches!(err, LaurusError::OperationCancelled(_)), "{err:?}");
+        assert_eq!(armed.stops(), [Site::Count]);
     }
 
     #[test]
@@ -2382,7 +2506,8 @@ mod tests {
 
         let err = searcher.search(request).unwrap_err();
         assert!(
-            err.to_string().contains("timeout"),
+            matches!(&err, LaurusError::DeadlineExceeded(message)
+                if message == "the request ran past the lexical timeout_ms of 0 ms"),
             "expected a timeout error, got: {err}"
         );
     }
@@ -2675,11 +2800,11 @@ mod tests {
                 Box::new(TermQuery::new("content", "hello")),
                 TopDocsCollector::new(10).with_total_hits_threshold(Some(u64::MAX)),
                 false,
-                Some(Deadline::new(Timer::now(), Duration::ZERO)),
+                Some(&Interrupt::after(Duration::ZERO, "a spent limit")),
             )
             .unwrap_err();
         assert!(
-            err.to_string().contains("timeout"),
+            matches!(err, LaurusError::DeadlineExceeded(_)),
             "expected a timeout error, got: {err}"
         );
         assert_eq!(

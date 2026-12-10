@@ -26,7 +26,8 @@ Laurusのすべての操作は `Result<T>` を返します。これは `std::res
 | `ResourceExhausted` | リソース制限超過 | メモリ不足、オープンファイル数超過 |
 | `SerializationError` | バイナリシリアライズエラー | ディスク上のデータ破損 |
 | `IncompatibleFormat` | このビルドが読めないディスク上の形式 | 新しいビルドが書いた、このビルドの知らないバージョンの WAL（open が失敗する。そのビルドで索引を開く）。量子化ヘッダより前のベクトルセグメント |
-| `OperationCancelled` | 操作がキャンセルされた | タイムアウト、ユーザーによるキャンセル |
+| `OperationCancelled` | 操作がキャンセルされた | `CancelFlag` が立った検索・suggest（Issue #1965）、ユーザーによるキャンセル |
+| `DeadlineExceeded` | 検索・suggest が時間の上限を超えた | `Engine::search_with` の `Interrupt` の時間の上限、lexical の `timeout_ms`、server の `search_timeout_ms`。メッセージが上限を名指す（Issue #1965） |
 | `WritesStopped` | エンジンが書き込みの受け付けを止めた | それ以前の書き込みが WAL への追記以降に失敗した（I/O エラー、ディスク容量不足）か、終わる前に panic した。索引を開き直す |
 | `NotImplemented` | 機能が利用不可 | 未実装の操作 |
 | `Other` | 汎用エラー | タイムアウト、無効な設定、見つからない |
@@ -199,6 +200,7 @@ match engine.put_document("doc-1", doc).await {
 | `LaurusError::field(msg)` | `Field` バリアント |
 | `LaurusError::other(msg)` | `Other` バリアント |
 | `LaurusError::cancelled(msg)` | `OperationCancelled` バリアント |
+| `LaurusError::deadline_exceeded(msg)` | `DeadlineExceeded` バリアント |
 | `LaurusError::invalid_argument(msg)` | `InvalidArgument` バリアント |
 | `LaurusError::writes_stopped(msg)` | `WritesStopped` バリアント |
 | `LaurusError::invalid_config(msg)` | "Invalid configuration" プレフィックス付き `Other` |

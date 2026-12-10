@@ -13,6 +13,7 @@
 
 use std::sync::Arc;
 
+use crate::engine::interrupt::{Interrupt, Site};
 use crate::error::Result;
 use crate::maintenance::deletion::DeletionBitmap;
 use crate::vector::core::distance::DistanceMetric;
@@ -377,6 +378,8 @@ impl SegmentFanoutSearcher {
         Vec<crate::vector::search::searcher::VectorIndexQueryResult>,
         usize,
     )> {
+        // Issue #1965: the search stops between segments too.
+        Interrupt::check_current(Site::VectorSegment)?;
         let searcher = (self.make_searcher)(self.readers[idx].clone())?;
 
         let mut probe = request.clone();
@@ -513,9 +516,14 @@ impl VectorIndexSearcher for SegmentFanoutSearcher {
         #[cfg(not(target_arch = "wasm32"))]
         let per_segment = if self.readers.len() > 1 {
             use rayon::prelude::*;
+            // Issue #1965: each job reads its own search's interrupt.
+            let interrupt = Interrupt::current();
             (0..self.readers.len())
                 .into_par_iter()
-                .map(|idx| self.probe_segment(idx, request, limit, metric, &prepared_query))
+                .map(|idx| {
+                    let _entered = interrupt.enter();
+                    self.probe_segment(idx, request, limit, metric, &prepared_query)
+                })
                 .collect::<Result<Vec<_>>>()?
         } else {
             probe_all_serial()?

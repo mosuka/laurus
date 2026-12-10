@@ -212,6 +212,9 @@ graph LR
 | Method | Description |
 | :--- | :--- |
 | `search(request)` | Execute a unified search (lexical, vector, or hybrid) |
+| `search_with(request, &interrupt)` | `search` that stops at a time limit or a cancellation flag (see [Time limit and cancellation](#time-limit-and-cancellation)) |
+| `search_batch(requests)` / `search_batch_with(requests, &interrupt)` | Run several searches, one after another once their embeddings are done; the `_with` form stops them all at one interrupt |
+| `suggest(request)` / `suggest_with(request, &interrupt)` | Spelling suggestions from a field's terms; the `_with` form stops at an interrupt |
 
 The `search()` method accepts a `SearchRequest` which can contain a lexical query, a vector query, or both. When both are present, results are merged using the specified `FusionAlgorithm`.
 
@@ -238,6 +241,40 @@ let request = SearchRequestBuilder::new()
 
 let results = engine.search(request).await?.results;
 ```
+
+### Time limit and cancellation
+
+`search_with`, `search_batch_with` and `suggest_with` take an `Interrupt`
+beside the request (Issue #1965): a time limit, a `CancelFlag`, both, or
+neither (`Interrupt::never()`, which `search`, `search_batch` and `suggest`
+pass). Once the limit is reached or the flag raised, the work stops at its
+next check and fails with `LaurusError::DeadlineExceeded`, naming the limit,
+or `LaurusError::OperationCancelled`. The flag is checked first.
+
+The work checks it at its start, after each embedding it awaits, while it
+reads a filter's documents, walks a field's terms (a wildcard, prefix,
+regexp or fuzzy expansion, or a spelling suggestion) or scans postings or
+vectors (every few thousand documents or terms, every few hundred vectors), at each round of a
+grouped search, at each candidate a rescore scores, before it reads the
+page's documents, at each hit it highlights and at each token of a suggest.
+An embedding is not stopped while it is awaited; to stop it, drop the
+future. On `wasm32`, where no time passes on the clock the engine reads,
+only a zero time limit is ever reached.
+
+```rust
+use std::time::Duration;
+use laurus::{CancelFlag, Interrupt};
+
+let flag = CancelFlag::new();
+let interrupt = Interrupt::after(Duration::from_secs(5), "the caller's limit of 5 s")
+    .cancelled_by(&flag);
+let results = engine.search_with(request, &interrupt).await?.results;
+// From elsewhere, to stop it: flag.raise();
+```
+
+`laurus serve` runs every search and suggest call this way, under
+`server.search_timeout_ms` (see
+[Server Configuration](../laurus-server/configuration.md)).
 
 ### Warmup
 
@@ -329,7 +366,7 @@ if let Some(total) = response.total_hits {
 | :--- | :--- | :--- | :--- |
 | `field_boosts` | `HashMap<String, f32>` | Empty | Per-field score multipliers, each finite and at least `0` (`-0.0` is rejected); `0` keeps a match with a lexical score of `0` (a `CombinedFields` multi-field query still rejects `0`) |
 | `min_score` | `f32` | 0.0 | Minimum score threshold; must be finite. A search rejects a negative boost, so lexical scores are never negative and a negative threshold is the same as `0.0` |
-| `timeout_ms` | `Option<u64>` | None | Search timeout in milliseconds |
+| `timeout_ms` | `Option<u64>` | None | Time limit of the lexical search in milliseconds; past it the search fails with `DeadlineExceeded`. It also bounds the walk over a field's terms that expands a multi-term query |
 | `parallel` | `bool` | false | Run segment search in parallel |
 | `sort_by` | `SortField` | `Score` | Sort order for lexical results |
 | `highlight` | `Option<HighlightOptions>` | None | Fields and configuration for search-result highlighting; `None` leaves every hit's `SearchResult::highlights` empty. Set via `SearchRequestBuilder::highlight` / `.highlight_config`, see [Highlighting](./highlighting.md). Ignored by vector-only requests. |

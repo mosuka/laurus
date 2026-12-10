@@ -15,11 +15,22 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
+use crate::engine::interrupt::{CHECK_INTERVAL, Interrupt, Site};
 use crate::error::Result;
 use crate::lexical::index::structures::dictionary::TermInfo;
 
 use super::block_index::{BlockIndex, Place, block_terms, malformed, read_length};
 use super::block_reader::BlockReader;
+use super::term_info_block::BLOCK_TERM_COUNT;
+
+/// How many blocks a cursor moves into between two checks of the interrupt
+/// set by [`TermCursor::interrupt_by`] (Issue #1965): as many as hold
+/// [`CHECK_INTERVAL`] keys.
+pub(super) const BLOCKS_PER_CHECK: u64 = CHECK_INTERVAL / BLOCK_TERM_COUNT as u64;
+
+// A block larger than the interval would make the count above zero, and
+// `is_multiple_of(0)` true only at zero: the walk would never be checked.
+const _: () = assert!(BLOCKS_PER_CHECK > 0);
 
 /// A position among the keys of a dictionary, in ascending order, made by
 /// [`BlockTermDictionary::seek`](super::BlockTermDictionary::seek) (Issue
@@ -61,6 +72,11 @@ pub(crate) struct TermCursor {
     /// the cursor was at before its last move: 0 after a seek, at a block's
     /// first key and past the last key (Issue #1946).
     shared: usize,
+    /// The interrupt checked as the cursor moves into blocks, if any (see
+    /// [`Self::interrupt_by`]).
+    interrupt: Option<Interrupt>,
+    /// How many blocks the cursor has moved into since `interrupt` was set.
+    blocks_entered: u64,
 }
 
 /// The bytes [`TermCursor::advance`] copies at once, which covers nearly
@@ -105,6 +121,8 @@ impl TermCursor {
             key: Vec::new(),
             key_len: 0,
             shared: 0,
+            interrupt: None,
+            blocks_entered: 0,
         };
         match place {
             Place::Before(block) => cursor.enter(block)?,
@@ -119,6 +137,30 @@ impl TermCursor {
         }
         cursor.shared = 0;
         Ok(cursor)
+    }
+
+    /// Check `interrupt` from now on at every [`BLOCKS_PER_CHECK`]th block
+    /// the cursor moves into, by [`Self::advance`] or [`Self::skip_prefix`]
+    /// (Issue #1965): every [`CHECK_INTERVAL`] keys, whether a walk visits
+    /// them or passes over them. The walks over a field's terms set it, so
+    /// that a walk over a large dictionary stops. The check is made where
+    /// the cursor moves into a block, off the path a key within a block
+    /// takes, so that it adds nothing to the work of a key.
+    pub(crate) fn interrupt_by(&mut self, interrupt: Interrupt) {
+        self.interrupt = Some(interrupt);
+        self.blocks_entered = 0;
+    }
+
+    /// Count a move into the next block, checking the interrupt set by
+    /// [`Self::interrupt_by`] at every [`BLOCKS_PER_CHECK`]th.
+    fn count_block(&mut self) -> Result<()> {
+        if let Some(interrupt) = &self.interrupt {
+            self.blocks_entered += 1;
+            if self.blocks_entered.is_multiple_of(BLOCKS_PER_CHECK) {
+                interrupt.check_at(Site::TermBlocks)?;
+            }
+        }
+        Ok(())
     }
 
     /// How many leading bytes the current key is known to share with the
@@ -172,7 +214,9 @@ impl TermCursor {
     ///
     /// [`crate::error::LaurusError::Index`] when the next key's front coding
     /// is malformed, which a dictionary's cursor never meets (see
-    /// [`Self::seek`]). The cursor is then past the last key.
+    /// [`Self::seek`]), or the error of the interrupt set by
+    /// [`Self::interrupt_by`] when it stops the cursor at a block it moves
+    /// into. The cursor is then past the last key.
     #[inline]
     pub(crate) fn advance(&mut self) -> Result<()> {
         if self.block == self.block_count {
@@ -224,7 +268,11 @@ impl TermCursor {
     /// The body of [`Self::advance_slow`].
     fn step(&mut self) -> Result<()> {
         if self.inner == self.block_term_count {
-            return self.enter(self.block + 1);
+            let block = self.block + 1;
+            if block < self.block_count {
+                self.count_block()?;
+            }
+            return self.enter(block);
         }
         let blocks = &self.blocks[..self.front_coded_end];
         let shared = read_length(blocks, &mut self.next)?;
@@ -362,6 +410,7 @@ impl TermCursor {
                 self.finish();
                 return Ok(None);
             }
+            self.count_block()?;
             let start = self.index.start(block);
             let (block_term_count, front_coded) = block_terms(&self.blocks, start)?;
             let mut next = front_coded.start;

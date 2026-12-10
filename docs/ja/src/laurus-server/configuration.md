@@ -40,6 +40,7 @@ host = "0.0.0.0"
 port = 50051
 http_port = 8080  # オプション: HTTP ゲートウェイを有効化
 max_result_window = 10000  # オプション: 1 回の検索の offset + limit の上限
+search_timeout_ms = 30000  # オプション: 検索・suggest の 1 回の呼び出しの時間の上限。0 で無し
 
 [index.wal]
 sync_policy = "group"          # "per_record"（デフォルト） | "group"
@@ -73,7 +74,7 @@ Caused by:
       |
     3 | prot = 50051
       | ^^^^
-    unknown field `prot`, expected one of `host`, `port`, `http_port`, `max_result_window`
+    unknown field `prot`, expected one of `host`, `port`, `http_port`, `max_result_window`, `search_timeout_ms`
 ```
 
 ### フィールドリファレンス
@@ -86,6 +87,7 @@ Caused by:
 | `port` | Integer | `50051` | gRPC サーバーのリッスンポート |
 | `http_port` | Integer | -- | HTTP ゲートウェイポート。設定すると gRPC と並行して HTTP/JSON ゲートウェイが起動 |
 | `max_result_window` | Integer | `10000` | 1 回の検索で要求できる `offset + limit` の上限（`limit` 未指定時は既定の 10 を数える）。超える検索（gRPC・HTTP・MCP）は `INVALID_ARGUMENT` / HTTP 400 で拒否される。1 以上。Elasticsearch の `index.max_result_window` に相当（Issue #1367） |
+| `search_timeout_ms` | Integer | `30000` | `Search`・`SearchStream`・`SearchBatch`・`Suggest` の 1 回の呼び出し（その上の HTTP・MCP の呼び出しも含む）の時間の上限。ミリ秒で、server が呼び出しを始めた時点から数える。超えた呼び出しは仕事を止め、index を放し、この設定を名指して `DEADLINE_EXCEEDED` / HTTP 504 で失敗する。client のより短い期限（gRPC の `grpc-timeout`）でも止まる。`0` で上限無し（Issue #1965）。 |
 
 #### `[index]` セクション
 
@@ -173,6 +175,7 @@ Solr と同じで、設定にはしていません。
 | `LAURUS_PORT` | `server.port` | gRPC リッスンポート |
 | `LAURUS_HTTP_PORT` | `server.http_port` | HTTP ゲートウェイポート |
 | `LAURUS_MAX_RESULT_WINDOW` | `server.max_result_window` | 1 回の検索の `offset + limit` の上限 |
+| `LAURUS_SEARCH_TIMEOUT_MS` | `server.search_timeout_ms` | 検索・suggest の 1 回の呼び出しの時間の上限（ミリ秒、`0` で無し） |
 | `LAURUS_INDEX_DIR` | `--index-dir`（グローバルオプション） | インデックスデータディレクトリ |
 | `RUST_LOG` | -- | ログフィルタディレクティブ（例: `info`, `debug`, `laurus=debug,tonic=warn`） |
 | `LAURUS_CONFIG` | -- | TOML 設定ファイルのパス |
@@ -186,6 +189,7 @@ Solr と同じで、設定にはしていません。
 | `--port <PORT>` | `-p` | `50051` | gRPC リッスンポート |
 | `--http-port <PORT>` | -- | -- | HTTP ゲートウェイポート |
 | `--max-result-window <N>` | -- | `10000` | 1 回の検索の `offset + limit` の上限 |
+| `--search-timeout-ms <MS>` | -- | `30000` | 検索・suggest の 1 回の呼び出しの時間の上限（ミリ秒、`0` で無し） |
 | `--index-dir <PATH>` | -- | `./laurus_index` | インデックスデータディレクトリ（グローバルオプション） |
 
 ## よくある設定例
