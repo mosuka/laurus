@@ -12,7 +12,8 @@ use anyhow::Context;
 use laurus::index_dir::{IndexDirClaim, IndexDirError, STORE_DIR, schema_exists};
 use laurus::storage::file::FileStorageConfig;
 use laurus::{
-    CommitPolicy, Engine, LaurusError, Schema, StorageConfig, StorageFactory, WalSyncPolicy,
+    CommitPolicy, Engine, LaurusError, QueryLimits, Schema, StorageConfig, StorageFactory,
+    WalSyncPolicy,
 };
 
 /// Build a [`laurus::SchemaPersistHook`] that writes `schema.toml` inside
@@ -48,6 +49,8 @@ fn schema_persist_hook(data_dir: &Path) -> laurus::SchemaPersistHook {
 /// * `schema`    - The schema definition describing the index fields.
 /// * `wal_policy` - WAL durability policy threaded into the engine builder.
 /// * `commit_policy` - Auto-commit policy threaded into the engine builder.
+/// * `query_limits` - Limits on one search or suggest request (Issue #1965),
+///   threaded into the engine builder.
 ///
 /// # Returns
 ///
@@ -75,6 +78,7 @@ pub async fn create_index(
     schema: &Schema,
     wal_policy: WalSyncPolicy,
     commit_policy: CommitPolicy,
+    query_limits: QueryLimits,
 ) -> Result<Engine, IndexDirError> {
     let already_exists = || IndexDirError::AlreadyExists {
         path: data_dir.to_path_buf(),
@@ -98,6 +102,7 @@ pub async fn create_index(
         let engine = Engine::builder(storage, schema.clone())
             .wal_sync_policy(wal_policy)
             .commit_policy(commit_policy)
+            .query_limits(query_limits)
             .persist_schema_with(schema_persist_hook(data_dir))
             .build()
             .await?;
@@ -138,6 +143,8 @@ pub fn index_exists(data_dir: &Path) -> Result<bool, IndexDirError> {
 /// * `data_dir`  - Root directory of an existing index.
 /// * `wal_policy` - WAL durability policy threaded into the engine builder.
 /// * `commit_policy` - Auto-commit policy threaded into the engine builder.
+/// * `query_limits` - Limits on one search or suggest request (Issue #1965),
+///   threaded into the engine builder.
 ///
 /// # Returns
 ///
@@ -158,6 +165,7 @@ pub async fn open_index(
     data_dir: &Path,
     wal_policy: WalSyncPolicy,
     commit_policy: CommitPolicy,
+    query_limits: QueryLimits,
 ) -> anyhow::Result<Engine> {
     let no_index = || {
         anyhow::anyhow!(
@@ -184,6 +192,7 @@ pub async fn open_index(
     let engine = Engine::builder(storage, schema)
         .wal_sync_policy(wal_policy)
         .commit_policy(commit_policy)
+        .query_limits(query_limits)
         .persist_schema_with(schema_persist_hook(data_dir))
         .build()
         .await?;
@@ -268,6 +277,7 @@ mod tests {
             &bad_schema,
             WalSyncPolicy::default(),
             CommitPolicy::default(),
+            laurus::QueryLimits::default(),
         )
         .await
         .map(|_engine| ())
@@ -286,6 +296,7 @@ mod tests {
             &Schema::new(),
             WalSyncPolicy::default(),
             CommitPolicy::default(),
+            laurus::QueryLimits::default(),
         )
         .await
         .expect("retry with a fixed schema must succeed without deleting anything by hand");
@@ -305,6 +316,7 @@ mod tests {
             &bad_schema,
             WalSyncPolicy::default(),
             CommitPolicy::default(),
+            laurus::QueryLimits::default(),
         )
         .await
         .map(|_engine| ())
@@ -345,6 +357,7 @@ mod tests {
             &schema,
             config.index.wal.to_policy(),
             config.index.commit.to_policy(),
+            laurus::QueryLimits::default(),
         )
         .await
         .unwrap();
@@ -397,15 +410,21 @@ mod tests {
             &Schema::new(),
             WalSyncPolicy::default(),
             CommitPolicy::default(),
+            laurus::QueryLimits::default(),
         )
         .await
         .unwrap();
         drop(engine);
 
         let trace = SyncTrace::start();
-        let engine = open_index(&data_dir, WalSyncPolicy::default(), CommitPolicy::default())
-            .await
-            .unwrap();
+        let engine = open_index(
+            &data_dir,
+            WalSyncPolicy::default(),
+            CommitPolicy::default(),
+            laurus::QueryLimits::default(),
+        )
+        .await
+        .unwrap();
         drop(engine);
 
         assert_eq!(
@@ -433,6 +452,7 @@ mod tests {
             &Schema::new(),
             WalSyncPolicy::default(),
             CommitPolicy::default(),
+            laurus::QueryLimits::default(),
         )
         .await
         .unwrap();
@@ -469,6 +489,7 @@ mod tests {
             &bad_schema,
             WalSyncPolicy::default(),
             CommitPolicy::default(),
+            laurus::QueryLimits::default(),
         )
         .await
         .map(|_engine| ())
@@ -509,6 +530,7 @@ mod tests {
             &Schema::new(),
             WalSyncPolicy::default(),
             CommitPolicy::default(),
+            laurus::QueryLimits::default(),
         )
         .await
         .unwrap();

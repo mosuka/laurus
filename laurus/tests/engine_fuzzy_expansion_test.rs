@@ -856,7 +856,9 @@ async fn a_short_term_gives_no_negative_score() {
             ("x", 1, vec!["x", "xy", "ü", "üx"]),
             ("xy", 2, vec!["xy", "xyz", "x", "yz", "wxyz", "ü", "üx"]),
             ("ü", 1, vec!["ü", "x", "üx"]),
-            ("xyz", 100, vec!["xyz", "wxyz", "xy", "yz", "x", "ü", "üx"]),
+            // 2 edits, the most a fuzzy query takes (Issue #1965), reach
+            // `x`, shorter than the distance, but not `ü` or `üx`, 3 away.
+            ("xyz", 2, vec!["xyz", "wxyz", "xy", "yz", "x"]),
         ] {
             let fuzzy = FuzzyQuery::new("title", query).max_edits(edits);
             let got = hits(&engine, request(Box::new(fuzzy)).limit(100)).await;

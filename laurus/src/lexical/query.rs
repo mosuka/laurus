@@ -161,6 +161,47 @@ pub enum HighlightTerm {
 /// [`Query::doc_values_matcher_scorer`] gives them (Issue #1951).
 pub(crate) type MatcherScorer = (Box<dyn Matcher>, Box<dyn Scorer>);
 
+/// The size of a query that [`QueryLimits`](crate::engine::limits::QueryLimits)
+/// bounds (Issue #1965): its leaf clauses and how deep its compound queries
+/// nest, as [`Query::shape`] reports them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueryShape {
+    /// The leaf queries: every query that is not a compound of others. A
+    /// fuzzy, wildcard or prefix query counts once, before it expands to
+    /// the terms of the index.
+    pub clauses: usize,
+    /// How deep compound queries nest: 0 for a leaf, 1 for a compound of
+    /// leaves, and one more for each compound around it.
+    pub depth: usize,
+}
+
+impl QueryShape {
+    /// The shape of a leaf query: one clause, no nesting.
+    pub const LEAF: Self = Self {
+        clauses: 1,
+        depth: 0,
+    };
+
+    /// The shape of a compound query over `children`: their clauses added
+    /// up, and one level deeper than the deepest of them.
+    ///
+    /// # Arguments
+    ///
+    /// * `children` - The shapes of the compound's sub-queries.
+    pub fn compound(children: impl IntoIterator<Item = QueryShape>) -> Self {
+        children.into_iter().fold(
+            Self {
+                clauses: 0,
+                depth: 1,
+            },
+            |shape, child| Self {
+                clauses: shape.clauses.saturating_add(child.clauses),
+                depth: shape.depth.max(child.depth.saturating_add(1)),
+            },
+        )
+    }
+}
+
 /// Trait for search queries.
 pub trait Query: Send + Sync + Debug {
     /// Create a matcher for this query.
@@ -458,7 +499,8 @@ pub trait Query: Send + Sync + Debug {
     /// parameter that would otherwise match nothing without an error:
     /// [`NumericRangeQuery`]
     /// rejects a `NaN` bound (Issue #1601), and a multi-term query a limit of
-    /// no terms (Issue #1740).
+    /// no terms (Issue #1740). A [`FuzzyQuery`] rejects more than 2 edits
+    /// (Issue #1965), where its automaton has no DFA.
     ///
     /// # Errors
     ///
@@ -467,6 +509,19 @@ pub trait Query: Send + Sync + Debug {
     /// range.
     fn validate_boosts(&self) -> Result<()> {
         check_query_boost(self.boost(), || self.description())
+    }
+
+    /// This query's leaf clauses and the nesting of its compound queries
+    /// (Issue #1965), which [`Engine::search`](crate::engine::Engine::search)
+    /// checks against its [`QueryLimits`](crate::engine::limits::QueryLimits)
+    /// before anything is searched.
+    ///
+    /// The default is a leaf: [`QueryShape::LEAF`]. A query that holds other
+    /// queries overrides this with [`QueryShape::compound`] over every one
+    /// of them, filters and `MustNot` clauses included, as Lucene counts the
+    /// leaf queries of a query as a whole.
+    fn shape(&self) -> QueryShape {
+        QueryShape::LEAF
     }
 
     /// Return a stable, canonical cache key identifying the **set of documents**

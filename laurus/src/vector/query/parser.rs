@@ -122,6 +122,19 @@ impl VectorQueryParser {
     /// vector with a `NaN` or infinite component for a clause (Issue #1573;
     /// see [`QueryVector::vector`](crate::vector::store::request::QueryVector::vector)).
     pub async fn parse(&self, query_str: &str) -> Result<VectorSearchRequest> {
+        let payloads = self.parse_payloads(query_str)?;
+        self.embed_payloads(&payloads).await
+    }
+
+    /// Parse a vector query string into its clauses' payloads, without
+    /// embedding them, so that a caller can check them first: the unified
+    /// DSL counts them against its clause limit (Issue #1965).
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::parse`] that come before any clause is
+    /// embedded.
+    pub(crate) fn parse_payloads(&self, query_str: &str) -> Result<Vec<QueryPayload>> {
         let pairs = VectorQueryStringParser::parse(Rule::query, query_str).map_err(|e| {
             LaurusError::invalid_argument(format!("Failed to parse vector query: {}", e))
         })?;
@@ -144,14 +157,26 @@ impl VectorQueryParser {
                 "Vector query must contain at least one clause",
             ));
         }
+        Ok(payloads)
+    }
 
+    /// Embed the payloads [`Self::parse_payloads`] gave into the query
+    /// vectors of a request.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::parse`] that come from embedding.
+    pub(crate) async fn embed_payloads(
+        &self,
+        payloads: &[QueryPayload],
+    ) -> Result<VectorSearchRequest> {
         // Embed every clause's payload in one batch (Issue #671) so a
         // batch-capable embedder pays one round trip instead of one per clause,
         // while preserving the shared embedding cache (#678) and per-field
         // routing. Non-text / non-bytes payloads are skipped, as before.
         let mut kept: Vec<&QueryPayload> = Vec::new();
         let mut items: Vec<(String, EmbedInput<'_>)> = Vec::new();
-        for payload in &payloads {
+        for payload in payloads {
             let input = match &payload.payload {
                 DataValue::Text(t) => EmbedInput::Text(t),
                 DataValue::Bytes(b, m) => EmbedInput::Bytes(b, m.as_deref()),

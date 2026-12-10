@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::Result;
+use crate::error::{LaurusError, Result};
 use crate::lexical::index::inverted::core::automaton::{Automaton, LevenshteinAutomaton};
 use crate::lexical::query::matcher::Matcher;
 use crate::lexical::query::multi_term::{
@@ -16,6 +16,7 @@ use crate::lexical::query::multi_term::{
 use crate::lexical::query::scorer::Scorer;
 use crate::lexical::query::{HighlightTerm, Query};
 use crate::lexical::reader::LexicalIndexReader;
+use crate::spelling::direct_spell_checker::MAXIMUM_SUPPORTED_DISTANCE;
 
 /// A fuzzy query for approximate string matching.
 ///
@@ -246,8 +247,21 @@ impl Query for FuzzyQuery {
         rewrite_multi_term(self, reader)
     }
 
+    /// Also reject more than [`MAXIMUM_SUPPORTED_DISTANCE`] edits (Issue
+    /// #1965), as Lucene, Elasticsearch, Solr and Tantivy do: past it the
+    /// automaton has no DFA, and every term of the field runs a dynamic
+    /// program, so that one term of a query could scan the whole term
+    /// dictionary of every segment.
     fn validate_boosts(&self) -> Result<()> {
-        validate_multi_term(self)
+        validate_multi_term(self)?;
+        if self.max_edits > MAXIMUM_SUPPORTED_DISTANCE {
+            return Err(LaurusError::invalid_argument(format!(
+                "max_edits must be at most {MAXIMUM_SUPPORTED_DISTANCE}, got {}: {}",
+                self.max_edits,
+                self.description()
+            )));
+        }
+        Ok(())
     }
 
     fn as_any(&self) -> &dyn std::any::Any {

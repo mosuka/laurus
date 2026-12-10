@@ -52,6 +52,7 @@ async fn gateway(data_dir: PathBuf) -> Router {
         data_dir,
         wal_policy: WalSyncPolicy::PerRecord,
         commit_policy: CommitPolicy::Manual,
+        query_limits: laurus::QueryLimits::default(),
     };
     let document = DocumentService {
         engine: engine.clone(),
@@ -523,17 +524,27 @@ async fn search_answers_400_for_a_number_out_of_range() {
     let search = json!({"query_vectors": [{"vector": [3.4e38, 0.0]}]});
     let (status, body) = send(&router, "POST", "/v1/search", search).await;
     assert_eq!(status, StatusCode::OK, "component 3.4e38: {body}");
-    // Issue #1570: the largest slop and fuzziness search. Issue #1591: a
-    // range bound written with a sign, a leading `.` or an exponent is still
-    // a number and searches.
+    // Issue #1570: the largest slop searches, and so does the largest
+    // fuzziness Issue #1965 takes, 2 edits. Issue #1591: a range bound
+    // written with a sign, a leading `.` or an exponent is still a number
+    // and searches.
     for query in [
         "title:\"rust java\"~4294967295",
-        "title:rust~4294967295",
+        "title:rust~2",
         "year:[-1.5 TO .5e4]",
     ] {
         let (status, body) = send(&router, "POST", "/v1/search", json!({"query": query})).await;
         assert_eq!(status, StatusCode::OK, "{query}: {body}");
     }
+    // Issue #1965: a fuzziness that fits a `u32` but is more than 2 edits
+    // is a 400 naming the limit.
+    let query = "title:rust~4294967295";
+    let (status, body) = send(&router, "POST", "/v1/search", json!({"query": query})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+    assert!(
+        body.to_string().contains("max_edits must be at most 2"),
+        "{query}: {body}"
+    );
 }
 
 /// Issue #1575: a query vector of another dimension than a field it names,

@@ -54,6 +54,7 @@ let engine = Engine::builder(storage, schema)
 | `embedding_cache_capacity()` | `usize` | None（無効） | 最大 N 件のクエリEmbeddingをLRUキャッシュする |
 | `wal_sync_policy()` | `WalSyncPolicy` | `PerRecord` | WAL fsync の耐久性（per-record か group commit か） |
 | `commit_policy()` | `CommitPolicy` | `Manual` | 自動コミットのタイミング — 例: `EveryDocs(n)` は `n` 件ごとにコミット |
+| `query_limits()` | `QueryLimits` | 節 1024、入れ子 30、token 1000 | 1 つの検索・suggest の要求の形の上限（[クエリの上限](#クエリの上限) を参照） |
 | `build()` | -- | -- | Engineを構築（非同期） |
 
 ### クエリEmbeddingキャッシュ
@@ -82,6 +83,41 @@ Embedder、役割（クエリか文書か）、クエリのテキストです。
 大きなトークンのエントリが 1 本のベクトルのエントリを追い出さないためです
 （Issue #1349）。ベクトルフィールドを追加・削除・作り直すと、フィールド名の
 裏の Embedder が変わりうるため、両方のキャッシュを空にします。
+
+### クエリの上限
+
+`query_limits(limits)` は、1 つの検索・suggest の要求の形の上限 `QueryLimits` を
+設定します（Issue #1965）。`Engine::search` と `Engine::suggest` は仕事を始める前に
+これを確かめ、上限を超えた要求を、`the query has 1500 clauses, more than
+max_clause_count (1024)` のように上限を名指す `LaurusError::InvalidArgument` で
+断ります。デフォルトは Lucene と Elasticsearch に合わせてあるので、server・CLI・
+バインディングは設定しなくても縛られます。server は
+[`[index.query_limits]`](../laurus-server/configuration.md#indexquery_limits-セクション)
+から設定します。
+
+| フィールド | デフォルト | 縛るもの |
+| :--- | :--- | :--- |
+| `max_clause_count` | 1024 | 検索の節を合わせた数。語のクエリと filter の葉の節（組み立てた後の数で、2 つのデフォルトフィールドに展開された語は 2、fuzzy・wildcard・prefix の語は 1、span のクエリはその語ごとに 1）と、vector の節・クエリのベクトル 1 つずつ。DSL の vector の節は、埋め込みの前に数えます |
+| `max_nested_depth` | 30 | 組み立てた後の、クエリ・filter の合成のクエリの入れ子の深さ。Boolean・`ConstantScoreQuery`（`^=`）・filter を持つ `AdvancedQuery`・ほかの span を持つ span のクエリが、それぞれ 1 段です。クエリ文字列のグループも解析の前に数えます。phrase と range の値の中の `(` は数えず、geo の形の括弧はさらに 2 段まで、`QueryLimits::MAX_NESTED_DEPTH_CEILING`（256、パーサーが安全に再帰できる深さ）を超えることはありません |
+| `max_suggest_tokens` | 1000 | suggest の要求のテキストを解析した token の数。解析は上限の 1 つ先で止めます |
+
+どのフィールドも `NonZeroUsize` です。
+
+```rust
+use std::num::NonZeroUsize;
+use laurus::{Engine, QueryLimits};
+
+let engine = Engine::builder(storage, schema)
+    .query_limits(QueryLimits {
+        max_clause_count: NonZeroUsize::new(4096).unwrap(),
+        ..QueryLimits::default()
+    })
+    .build()
+    .await?;
+```
+
+fuzzy の語の編集距離も 2 までです。`term~3` や `FuzzyQuery::max_edits(3)` は、
+Lucene・Elasticsearch・Solr と同じく断られます。
 
 ### Buildライフサイクル
 

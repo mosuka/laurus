@@ -9,7 +9,7 @@ use crate::error::{LaurusError, Result};
 use crate::lexical::query::matcher::Matcher;
 use crate::lexical::query::phrase::{DEFAULT_TERM_POSITIONS_COST, term_positions_cost};
 use crate::lexical::query::scorer::Scorer;
-use crate::lexical::query::{HighlightTerm, Query};
+use crate::lexical::query::{HighlightTerm, Query, QueryShape};
 use crate::lexical::reader::{LexicalIndexReader, PostingIterator};
 
 /// A span represents a term occurrence with position information.
@@ -91,6 +91,13 @@ pub trait SpanQuery: Send + Sync + std::fmt::Debug {
     /// every child, as [`Self::collect_highlight_terms`] does.
     fn collect_field_names(&self, out: &mut std::collections::HashSet<String>) {
         out.insert(self.field_name().to_string());
+    }
+
+    /// This span query's leaf clauses and nesting (Issue #1965), as
+    /// [`Query::shape`] reports a query's: a term is a leaf, and a span query
+    /// over others is one level above them.
+    fn shape(&self) -> QueryShape {
+        QueryShape::LEAF
     }
 
     /// How this query's spans are made from its terms' positions (Issue
@@ -479,6 +486,11 @@ impl SpanQuery for SpanNearQuery {
         }
     }
 
+    /// Every clause's, one level down (Issue #1965).
+    fn shape(&self) -> QueryShape {
+        QueryShape::compound(self.clauses.iter().map(|clause| clause.shape()))
+    }
+
     fn get_spans(&self, doc_id: u64, reader: &dyn LexicalIndexReader) -> Result<Vec<Span>> {
         let all_clause_spans = self
             .clauses
@@ -717,6 +729,11 @@ impl SpanQuery for SpanContainingQuery {
         self.little.collect_field_names(out);
     }
 
+    /// The big and the little query's, one level down (Issue #1965).
+    fn shape(&self) -> QueryShape {
+        QueryShape::compound([self.big.shape(), self.little.shape()])
+    }
+
     fn get_spans(&self, doc_id: u64, reader: &dyn LexicalIndexReader) -> Result<Vec<Span>> {
         let big_spans = self.big.get_spans(doc_id, reader)?;
         let little_spans = self.little.get_spans(doc_id, reader)?;
@@ -821,6 +838,11 @@ impl SpanQuery for SpanWithinQuery {
         out.insert(self.field.clone());
         self.include.collect_field_names(out);
         self.exclude.collect_field_names(out);
+    }
+
+    /// The include and the exclude query's, one level down (Issue #1965).
+    fn shape(&self) -> QueryShape {
+        QueryShape::compound([self.include.shape(), self.exclude.shape()])
     }
 
     fn get_spans(&self, doc_id: u64, reader: &dyn LexicalIndexReader) -> Result<Vec<Span>> {
@@ -1658,6 +1680,11 @@ impl Query for SpanQueryWrapper {
 
     fn set_boost(&mut self, boost: f32) {
         self.boost = boost;
+    }
+
+    /// The span query's leaf clauses and nesting (Issue #1965).
+    fn shape(&self) -> QueryShape {
+        self.span_query.shape()
     }
 
     fn clone_box(&self) -> Box<dyn Query> {

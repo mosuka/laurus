@@ -51,6 +51,11 @@ group_max_interval_ms = 1000   # オプション; 未設定時は timer なし�
 policy = "every_docs"          # "manual"（デフォルト） | "every_docs" | "interval"
 every_docs = 1000              # オプション; N 件ごとに commit（0/未設定で無効）
 interval_ms = 1000             # "interval" のみ; 最低 N ミリ秒ごとに commit（0/未設定で無効、native のみ）
+
+[index.query_limits]
+max_clause_count = 1024        # オプション; デフォルト 1024
+max_nested_depth = 30          # オプション; デフォルト 30
+max_suggest_tokens = 1000      # オプション; デフォルト 1000
 ```
 
 ログの詳細度は設定ファイルではなく、`RUST_LOG` 環境変数で制御します（デフォルト: `info`）。
@@ -84,7 +89,7 @@ Caused by:
 
 #### `[index]` セクション
 
-`[index]` テーブルは、下の `[index.wal]` と `[index.commit]` のテーブルをまとめるだけです。インデックスのディレクトリはここでは指定せず、`--index-dir` か `LAURUS_INDEX_DIR` で決まります（[CLI 引数](#cli-引数) を参照）。`data_dir` キーはエラーになり、サーバーは起動しません（Issue #1718）。以前はこのキーを受け付けたうえで無視し、`--index-dir` のデフォルトの `./laurus_index` を使っていました。たとえば `[index]` の下に `data_dir = "/var/lib/laurus/data"` と書くと、次のようになります。
+`[index]` テーブルは、下の `[index.wal]`・`[index.commit]`・`[index.query_limits]` のテーブルをまとめるだけです。インデックスのディレクトリはここでは指定せず、`--index-dir` か `LAURUS_INDEX_DIR` で決まります（[CLI 引数](#cli-引数) を参照）。`data_dir` キーはエラーになり、サーバーは起動しません（Issue #1718）。以前はこのキーを受け付けたうえで無視し、`--index-dir` のデフォルトの `./laurus_index` を使っていました。たとえば `[index]` の下に `data_dir = "/var/lib/laurus/data"` と書くと、次のようになります。
 
 ```text
 $ laurus serve --config config.toml
@@ -140,6 +145,25 @@ WebAssembly では background thread がないため no-op になります。
 `CommitPolicy` は `[index.wal]` と直交します。WAL セクションは *append がいつ fsync
 されるか* を、このセクションは *ストアがいつ materialize するか* を制御します。commit は
 必ず WAL flush から始まるため、自動コミットは任意の WAL ポリシー下で機能します。
+
+#### `[index.query_limits]` セクション
+
+1 つの検索・suggest の要求の形の上限です（Issue #1965）。engine は仕事を始める前に
+これを確かめ、上限を超えた要求は、gRPC と MCP では `INVALID_ARGUMENT`、HTTP では 400
+になり、`the query has 1500 clauses, more than max_clause_count (1024)` のように
+上限を名指すメッセージが付きます。設定しないキーはデフォルトのままで、CLI と
+バインディングに効く engine の [`QueryLimits`](../laurus/engine.md#クエリの上限) と
+同じです。どのキーも 1 以上です。起動時に開いたインデックスにも、後から `CreateIndex`
+で作ったインデックスにも効きます。
+
+| フィールド | 型 | デフォルト | 説明 |
+| :--- | :--- | :--- | :--- |
+| `max_clause_count` | Integer | `1024` | 検索の節の数。語のクエリ（組み立てた後の数で、2 つのデフォルトフィールドに展開された語は 2、fuzzy・wildcard・prefix の語は 1 と数えます）・filter の節と、vector の節・クエリのベクトル 1 つずつを合わせて、埋め込みの前に数えます。Lucene の `IndexSearcher.maxClauseCount`、Solr の `maxBooleanClauses` と同じ |
+| `max_nested_depth` | Integer | `30` | 組み立てた後の合成のクエリの入れ子の深さ。グループが 1 段で、複数のデフォルトフィールドに展開された語や `^=` の句も 1 段です。クエリ文字列のグループも、解析の前に数えます（phrase と range の値の中の `(` は数えず、geo の形の括弧はさらに 2 段まで）。最大 `256`（パーサーが安全に再帰できる深さ）で、それより大きい値はエラーです。Elasticsearch の `indices.query.bool.max_nested_depth` と同じ |
+| `max_suggest_tokens` | Integer | `1000` | suggest の要求のテキストを解析した token の数。Elasticsearch の phrase suggester の `token_limit` の上限と同じ |
+
+fuzzy の語の編集距離も 2 までです（`term~3` は断られます）。Lucene・Elasticsearch・
+Solr と同じで、設定にはしていません。
 
 ## 環境変数
 

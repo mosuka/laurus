@@ -39,6 +39,7 @@ async fn gateway(data_dir: PathBuf) -> Router {
         data_dir,
         wal_policy: WalSyncPolicy::PerRecord,
         commit_policy: CommitPolicy::Manual,
+        query_limits: laurus::QueryLimits::default(),
     };
     let search = SearchService {
         engine,

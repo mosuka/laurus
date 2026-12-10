@@ -46,6 +46,7 @@ async fn create_index(dir: &tempfile::TempDir, fields: HashMap<String, Opt>) -> 
         data_dir: dir.path().join("data"),
         wal_policy: WalSyncPolicy::PerRecord,
         commit_policy: CommitPolicy::Manual,
+        query_limits: laurus::QueryLimits::default(),
     };
     let fields = fields
         .into_iter()

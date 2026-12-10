@@ -5,9 +5,12 @@ mod grouping;
 #[cfg(test)]
 mod highlight_offsets_tests;
 pub mod json_document;
+pub mod limits;
 #[cfg(test)]
 mod multi_vector_tests;
 pub mod query;
+#[cfg(test)]
+mod query_limits_tests;
 mod rescore;
 pub mod schema;
 pub mod search;
@@ -942,6 +945,10 @@ pub struct Engine {
     /// policy runs the commit ladder automatically during ingestion, except
     /// `EveryDocs(0)` and `Interval(Duration::ZERO)`, which disable it.
     commit_policy: CommitPolicy,
+    /// Limits on the shape of one search or suggest request (Issue #1965),
+    /// checked before any work starts. Set with
+    /// [`EngineBuilder::query_limits`].
+    query_limits: self::limits::QueryLimits,
     /// Documents applied since the last commit, tracking progress toward the
     /// [`CommitPolicy::EveryDocs`] threshold. Incremented once per applied
     /// document in [`Self::index_internal`] and reset to `0` by
@@ -2688,7 +2695,9 @@ impl Engine {
     /// The returned parser uses the engine's analyzer for lexical queries
     /// and the engine's embedder for vector queries. Default fields are
     /// derived from the schema: `default_fields` for lexical queries, and
-    /// all vector fields for vector queries.
+    /// all vector fields for vector queries. It checks each query string
+    /// against the engine's limits on one request (Issue #1965; see
+    /// [`EngineBuilder::query_limits`]).
     ///
     /// The patterns that find the clauses on the vector fields are compiled
     /// once for the schema's vector fields and shared by the parsers this
@@ -2758,7 +2767,8 @@ impl Engine {
             vector_patterns,
         )
         .with_known_fields(known_fields)
-        .with_multi_vector_fields(multi_vector_fields))
+        .with_multi_vector_fields(multi_vector_fields)
+        .with_query_limits(self.query_limits))
     }
 
     /// The DSL's patterns for the vector fields named `fields`, in name
@@ -4138,6 +4148,8 @@ impl Engine {
         match query {
             crate::lexical::search::searcher::LexicalSearchQuery::Obj(q) => Ok(q),
             crate::lexical::search::searcher::LexicalSearchQuery::Dsl(dsl) => {
+                // Issue #1965: before the parser recurses into its groups.
+                self.query_limits.check_query_string(&dsl)?;
                 let parser = self.lexical_query_parser()?;
                 parser.parse(&dsl)
             }
@@ -4483,6 +4495,8 @@ impl Engine {
         dsl: &str,
         fusion: Option<FusionAlgorithm>,
     ) -> Result<self::search::SearchQuery> {
+        // The parser checks the string against the engine's limits before
+        // it parses it, and its clauses before it embeds any (Issue #1965).
         let parser = self.unified_query_parser()?;
         let parser = match fusion {
             Some(fusion) => parser.with_fusion(fusion),
@@ -5574,6 +5588,20 @@ impl Engine {
             self.validate_positional_field_refs(filter_query.as_ref())?;
             filter_query.validate_boosts()?;
         }
+        // Issue #1965: the query's, the filter's and the vector clauses
+        // together, and how deep the query and the filter nest, before
+        // anything is searched. A DSL's vector clauses were also counted
+        // before they were embedded (`UnifiedQueryParser::parse`).
+        let vector_clauses = match vector_search_request.as_ref().map(|request| &request.query) {
+            Some(self::search::VectorSearchQuery::Payloads(payloads)) => payloads.len(),
+            Some(self::search::VectorSearchQuery::Vectors(vectors)) => vectors.len(),
+            None => 0,
+        };
+        self.query_limits.check_queries(
+            user_lexical_query.as_deref(),
+            request_filter.as_deref(),
+            vector_clauses,
+        )?;
 
         // A grouped search counts its page in groups, so with `limit` 0 it
         // has nothing to return. It returns here, after every check of the
@@ -6345,7 +6373,14 @@ impl Engine {
             Some(per_field) => per_field.get_analyzer(&request.field),
             None => Arc::clone(&index_analyzer),
         };
-        let tokens: Vec<_> = analyzer.analyze(&request.text)?.collect();
+        // Issue #1965: each token walks the field's terms below. One token
+        // past the limit is enough to refuse the text, so the analysis
+        // stops there.
+        let tokens: Vec<_> = analyzer
+            .analyze(&request.text)?
+            .take(self.query_limits.max_suggest_tokens.get().saturating_add(1))
+            .collect();
+        self.query_limits.check_suggest_tokens(tokens.len())?;
         if tokens.is_empty() {
             return Ok(self::suggest::SuggestResponse::default());
         }
@@ -6403,6 +6438,7 @@ pub struct EngineBuilder {
     embedding_cache_capacity: Option<usize>,
     wal_sync_policy: WalSyncPolicy,
     commit_policy: CommitPolicy,
+    query_limits: self::limits::QueryLimits,
     schema_persist_hook: Option<SchemaPersistHook>,
 }
 
@@ -6418,6 +6454,7 @@ impl EngineBuilder {
             embedding_cache_capacity: None,
             wal_sync_policy: WalSyncPolicy::default(),
             commit_policy: CommitPolicy::default(),
+            query_limits: self::limits::QueryLimits::default(),
             schema_persist_hook: None,
         }
     }
@@ -6551,6 +6588,24 @@ impl EngineBuilder {
     ///   `Manual`).
     pub fn commit_policy(mut self, policy: CommitPolicy) -> Self {
         self.commit_policy = policy;
+        self
+    }
+
+    /// Set the limits on the shape of one search or suggest request (Issue
+    /// #1965): the clauses of a query, how deep it nests, and the tokens of
+    /// a suggest request's text. [`Engine::search`] and [`Engine::suggest`]
+    /// refuse a request past them with [`LaurusError::InvalidArgument`]
+    /// before any work starts. Defaults to [`QueryLimits::default`]:
+    /// 1024 clauses, 30 levels and 1000 tokens, as in Lucene and
+    /// Elasticsearch.
+    ///
+    /// [`QueryLimits::default`]: self::limits::QueryLimits::default
+    ///
+    /// # Arguments
+    ///
+    /// * `limits` - The limits.
+    pub fn query_limits(mut self, limits: self::limits::QueryLimits) -> Self {
+        self.query_limits = limits;
         self
     }
 
@@ -6728,6 +6783,7 @@ impl EngineBuilder {
             embedding_cache,
             dsl_vector_patterns: parking_lot::Mutex::new(None),
             commit_policy: self.commit_policy,
+            query_limits: self.query_limits,
             docs_since_commit,
             applied,
             id_locks: Arc::new(

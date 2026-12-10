@@ -10,7 +10,7 @@ use crate::lexical::query::boolean::{BooleanClause, BooleanQuery, Occur};
 use crate::lexical::query::matcher::Matcher;
 use crate::lexical::query::scorer::Scorer;
 use crate::lexical::query::{
-    HighlightTerm, Query, QueryResult, check_field_boosts, check_query_boost,
+    HighlightTerm, Query, QueryResult, QueryShape, check_field_boosts, check_query_boost,
 };
 use crate::lexical::reader::LexicalIndexReader;
 
@@ -396,6 +396,13 @@ impl Query for AdvancedQuery {
     fn validate_boosts(&self) -> Result<()> {
         check_field_boosts("AdvancedQuery field boost", &self.field_boosts)?;
         self.lowered().validate_boosts()
+    }
+
+    /// The shape of the query a search runs (`lowered`): the core query
+    /// and every filter, the negative and post filters included (Issue
+    /// #1965).
+    fn shape(&self) -> QueryShape {
+        self.lowered().shape()
     }
 
     /// The core query's and every filter's, the negative and post filters
@@ -834,6 +841,13 @@ impl Query for MultiFieldQuery {
             MultiFieldQueryType::CombinedFields => self.check_weights(),
             _ => check_field_boosts("MultiFieldQuery boost", &self.fields),
         }
+    }
+
+    /// A clause per field, one level down (Issue #1965): the query runs
+    /// over each field, the terms of its text counted as one clause, as the
+    /// query does not analyze its text before it searches.
+    fn shape(&self) -> QueryShape {
+        QueryShape::compound(self.fields.keys().map(|_| QueryShape::LEAF))
     }
 
     fn description(&self) -> String {

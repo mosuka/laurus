@@ -40,6 +40,7 @@ async fn search_service(dir: &tempfile::TempDir) -> SearchService {
         data_dir: dir.path().join("data"),
         wal_policy: WalSyncPolicy::PerRecord,
         commit_policy: CommitPolicy::Manual,
+        query_limits: laurus::QueryLimits::default(),
     }
     .create_index(Request::new(CreateIndexRequest {
         schema: Some(schema_convert::to_proto(&schema)),
