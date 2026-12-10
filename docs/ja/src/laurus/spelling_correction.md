@@ -73,6 +73,21 @@ assert_eq!(suggestions[0].freq, 2);
 - 移植したのは、Lucene の内部の編集距離だけです。Elasticsearch の `string_distance` が選ぶ、Lucene のほかの `StringDistance` は移植していません。修正候補の順の比較は、Lucene は任意のものを受け取りますが、Laurus には組み込みの 2 つしかありません。
 - `num_sug` か `max_inspections` が 0 のときは、修正候補を返しません。Lucene はこのとき例外で止まります。
 
+### 並べ方の比較
+
+`laurus/examples/spelling_ranking_eval.rs`（Issue #1944）は、並べ方が正しい綴りを先頭に置く割合を、2 つの誤りの集まりで測ります。Wikipedia の綴りの誤りの一覧と、Webis Query Spelling Corpus 2017（`./scripts/fetch-spelling-eval.sh`）です。索引は MS MARCO の passage の先頭 100 万件です（`./scripts/fetch-msmarco.sh`）。どの並べ方も、既定の設定の修正候補 25 個までという同じ候補を並べます。`Score` と `Frequency` のほかに、Elasticsearch の phrase suggester の 1 語のときのスコア（スコア × `(頻度 + 1) / (文書の数 + 1)`）と、noisy channel のスコア（`ln((頻度 + 1) / (文書の数 + 1)) + 編集距離 × ln p`）も測ります。
+
+正しい綴りを先頭に置いた割合です。評価用の半分（Wikipedia 2,081 組、Webis 1,802 組）のうち、正しい綴りを索引が持つ組について数え、`p` は 0.003 です。
+
+| 集まり | モード | `Score` | `Frequency` | Elasticsearch のスコア | noisy channel |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| Wikipedia | `WhenNotInIndex` | 56.6% | 40.4% | 41.9% | 59.1% |
+| Wikipedia | `MorePopular` | 82.6% | 60.5% | 62.6% | 85.6% |
+| Webis | `WhenNotInIndex` | 22.8% | 14.7% | 15.4% | 24.0% |
+| Webis | `MorePopular` | 45.8% | 29.4% | 31.2% | 48.0% |
+
+noisy channel のスコアは、4 つのどれでも `Score` より 1.2〜3.1 ポイント多く、正しい綴りを先頭に置きました。差の 95% の bootstrap の区間は、どれも 0 より上です。`Frequency` や Elasticsearch の 1 語のときのスコアのように頻度で重み付けすると、先頭に置く割合は下がりました。`WhenNotInIndex` では、Webis の組のうち正しい綴りが候補に入るのは 32% だけです。MS MARCO がその誤りの 64% を持ち、このモードは索引にある単語には修正候補を出さないためです。
+
 ## 文字列の修正候補
 
 `Engine::suggest` は、Elasticsearch の term suggester と同じく、文字列の単語ごとに、Text フィールドのタームから修正候補を提案します。文字列はフィールドのアナライザー（analyzer）で解析し、トークンごとに `DirectSpellChecker` の修正候補を出します。すべてのトークンを、検索が見るのと同じ、インデックスの 1 つのスナップショット（snapshot）で調べます。サーバーは gRPC の [`Suggest`](../laurus-server/grpc_api.md#suggest) と HTTP ゲートウェイの [`POST /v1/suggest`](../laurus-server/http_gateway.md#スペル修正の候補) で、CLI は [`laurus suggest`](../laurus-cli/commands.md#suggest) で、MCP は [`suggest`](../laurus-mcp/tools.md#suggest) ツールで、[Python](../laurus-python/api_reference.md#スペル修正の候補)・[Node.js](../laurus-nodejs/api_reference.md#スペル修正の候補)・[Ruby](../laurus-ruby/api_reference.md#スペル修正の候補)・[PHP](../laurus-php/api_reference.md#スペル修正の候補)・[WASM](../laurus-wasm/api_reference.md#suggestfield-text-options) のバインディングは索引の `suggest` で、それぞれ下の設定とともに提供します。

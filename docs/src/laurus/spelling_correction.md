@@ -73,6 +73,21 @@ A document frequency is summed across segments and counts deleted documents unti
 - Only Lucene's internal edit distance is ported. Lucene's other `StringDistance` measures, which Elasticsearch's `string_distance` selects, are not. Of the comparators, Lucene takes any; Laurus offers its two built-in ones.
 - A `num_sug` or `max_inspections` of 0 gives no suggestions, where Lucene fails with an exception.
 
+### How the Orderings Compare
+
+`laurus/examples/spelling_ranking_eval.rs` (Issue #1944) measures how often an ordering puts a correction first, on two sets of misspellings, Wikipedia's list of common misspellings and the Webis Query Spelling Corpus 2017 (`./scripts/fetch-spelling-eval.sh`), against an index of the first million MS MARCO passages (`./scripts/fetch-msmarco.sh`). Every ordering orders the same candidates, up to 25 from the checker with the default settings. Besides `Score` and `Frequency`, it measures the single-word score of Elasticsearch's phrase suggester, the score times `(freq + 1) / (docs + 1)`, and a noisy-channel score, `ln((freq + 1) / (docs + 1)) + edits × ln p`.
+
+The share of pairs whose correction is ranked first, on the evaluation half (2,081 Wikipedia and 1,802 Webis pairs), over the pairs whose correction the index holds, with `p` 0.003:
+
+| Set | Mode | `Score` | `Frequency` | Elasticsearch's score | Noisy channel |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| Wikipedia | `WhenNotInIndex` | 56.6% | 40.4% | 41.9% | 59.1% |
+| Wikipedia | `MorePopular` | 82.6% | 60.5% | 62.6% | 85.6% |
+| Webis | `WhenNotInIndex` | 22.8% | 14.7% | 15.4% | 24.0% |
+| Webis | `MorePopular` | 45.8% | 29.4% | 31.2% | 48.0% |
+
+The noisy-channel score ranks a correction first more often than `Score` in all four, by 1.2 to 3.1 points, with 95% bootstrap intervals above zero. Weighting by frequency, as `Frequency` and Elasticsearch's single-word score do, ranks it first less often. In `WhenNotInIndex`, a correction is among the candidates for only 32% of the Webis pairs: MS MARCO holds 64% of their misspellings, and that mode suggests nothing for a word the index holds.
+
 ## Suggestions for a Text
 
 `Engine::suggest` suggests corrections for each word of a text from the terms of a Text field, as Elasticsearch's term suggester does. The text is analyzed with the field's analyzer, and each token gets the suggestions `DirectSpellChecker` gives for it. All tokens are checked on one snapshot of the index, the one searches see. The server offers it as the gRPC [`Suggest`](../laurus-server/grpc_api.md#suggest) call and the HTTP gateway's [`POST /v1/suggest`](../laurus-server/http_gateway.md#spelling-suggestions), the CLI as [`laurus suggest`](../laurus-cli/commands.md#suggest), MCP as the [`suggest`](../laurus-mcp/tools.md#suggest) tool, and the [Python](../laurus-python/api_reference.md#spelling-suggestions), [Node.js](../laurus-nodejs/api_reference.md#spelling-suggestions), [Ruby](../laurus-ruby/api_reference.md#spelling-suggestions), [PHP](../laurus-php/api_reference.md#spelling-suggestions) and [WASM](../laurus-wasm/api_reference.md#suggestfield-text-options) bindings as their index's `suggest`, each with the settings below.

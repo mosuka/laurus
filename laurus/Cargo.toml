@@ -230,6 +230,14 @@ required-features = ["embeddings-candle"]
 [[example]]
 name = "total_hits_probe"
 
+# The accuracy of the spell checker's ranking against two noisy-channel
+# rankings, on two sets of misspellings over MS MARCO (Issue #1944).
+# `test = true` runs its unit tests under `cargo test`; they need no
+# download.
+[[example]]
+name = "spelling_ranking_eval"
+test = true
+
 # Instruction counts of the scoring hot paths: term, Boolean, synonym and
 # phrase searches, with and without weighted synonyms (Issue #1704).
 [[example]]
