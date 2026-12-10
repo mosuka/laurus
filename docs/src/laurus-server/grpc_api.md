@@ -624,7 +624,7 @@ an unset one keeps its default; see
 | `min_query_length` | `optional uint32` | The shortest token, in code points, that gets suggestions. Unset means 4 |
 | `max_query_length` | `optional uint32` | The longest token, in code points, that gets suggestions, at least `min_query_length`. Unset sets no limit |
 | `max_query_frequency` | `optional float` | The most documents that can hold a token that gets suggestions: from 1 up, a whole number; below 1, a fraction of the documents. Must be finite. Unset means 0.01 |
-| `comparator` | `SuggestWordComparator` | The order of the suggestions: `SUGGEST_WORD_COMPARATOR_SCORE` (by score, then document frequency) or `SUGGEST_WORD_COMPARATOR_FREQUENCY` (by document frequency, then score). `SUGGEST_WORD_COMPARATOR_UNSPECIFIED` means `SUGGEST_WORD_COMPARATOR_SCORE` |
+| `comparator` | `SuggestWordComparator` | The order of the suggestions: `SUGGEST_WORD_COMPARATOR_NOISY_CHANNEL` (by a noisy-channel score of the document frequency and the edits), `SUGGEST_WORD_COMPARATOR_SCORE` (by score, then document frequency; Lucene's default) or `SUGGEST_WORD_COMPARATOR_FREQUENCY` (by document frequency, then score). `SUGGEST_WORD_COMPARATOR_UNSPECIFIED` means `SUGGEST_WORD_COMPARATOR_NOISY_CHANNEL` |
 
 **Response fields:**
 

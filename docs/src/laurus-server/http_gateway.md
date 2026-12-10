@@ -867,7 +867,7 @@ out or `null` keeps its default:
 | `min_query_length` | integer | `4` | The shortest token, in code points, that gets suggestions (Elasticsearch's `min_word_length`) |
 | `max_query_length` | integer | no limit | The longest token, in code points, that gets suggestions, at least `min_query_length` |
 | `max_query_frequency` | number | `0.01` | The most documents that can hold a token that gets suggestions: from 1 up, a whole number; below 1, a fraction of the documents (Elasticsearch's `max_term_freq`) |
-| `comparator` | string | `"score"` | The order of the suggestions: `"score"` (by score, then document frequency) or `"frequency"` (by document frequency, then score; Elasticsearch's `sort`) |
+| `comparator` | string | `"noisy_channel"` | The order of the suggestions: `"noisy_channel"` (by a noisy-channel score of the document frequency and the edits), `"score"` (by score, then document frequency; Lucene's and Elasticsearch's default) or `"frequency"` (by document frequency, then score; Elasticsearch's `sort`) |
 
 The settings are those of `SuggestRequest`, described under
 [The Request](../laurus/spelling_correction.md#the-request). With

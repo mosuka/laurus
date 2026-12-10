@@ -1179,7 +1179,8 @@ impl WasmIndex {
     ///   `more_popular` or `always`), `maxEdits`, `minPrefix`,
     ///   `maxInspections`, `accuracy`, `thresholdFrequency`,
     ///   `minQueryLength`, `maxQueryLength`, `maxQueryFrequency` and
-    ///   `comparator` (`score` or `frequency`). One left out, `undefined`
+    ///   `comparator` (`noisy_channel`, the default, `score` or
+    ///   `frequency`). One left out, `undefined`
     ///   or `null` keeps its default.
     ///
     /// # Returns

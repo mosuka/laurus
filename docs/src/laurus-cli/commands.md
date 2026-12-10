@@ -847,7 +847,7 @@ laurus suggest <TEXT> --field <FIELD> [--num-sug <N>] [--suggest-mode <MODE>]
 | `--min-query-length <N>` | No | `4` | The shortest token, in code points, that gets suggestions |
 | `--max-query-length <N>` | No | (no limit) | The longest token, in code points, that gets suggestions, at least `--min-query-length` |
 | `--max-query-frequency <N>` | No | `0.01` | The most documents that can hold a token that gets suggestions: from 1 up, a whole number; below 1, a fraction of the documents |
-| `--comparator <ORDER>` | No | `score` | The order of the suggestions: `score` (by score, then document frequency) or `frequency` (by document frequency, then score) |
+| `--comparator <ORDER>` | No | `noisy_channel` | The order of the suggestions: `noisy_channel` (by a noisy-channel score of the document frequency and the edits), `score` (by score, then document frequency; Lucene's default) or `frequency` (by document frequency, then score) |
 
 The settings are those of `SuggestRequest`, described under
 [The Request](../laurus/spelling_correction.md#the-request). Over the four chunks

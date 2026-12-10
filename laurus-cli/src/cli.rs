@@ -567,9 +567,10 @@ pub struct SuggestCommand {
     #[arg(long, value_name = "N")]
     pub max_query_frequency: Option<f32>,
 
-    /// The order of the suggestions: `score` (the default; by score, then
-    /// document frequency) or `frequency` (by document frequency, then
-    /// score).
+    /// The order of the suggestions: `noisy_channel` (the default; by
+    /// `ln(freq + 1) + edits × ln 0.003`, Issue #1944), `score` (by score,
+    /// then document frequency, Lucene's default) or `frequency` (by
+    /// document frequency, then score).
     #[arg(long, value_name = "ORDER", value_parser = parse_comparator)]
     pub comparator: Option<SuggestWordComparator>,
 }
@@ -826,7 +827,9 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(
-            error.contains("unknown comparator \"sort\", expected one of: score, frequency"),
+            error.contains(
+                "unknown comparator \"sort\", expected one of: noisy_channel, score, frequency"
+            ),
             "{error}"
         );
     }

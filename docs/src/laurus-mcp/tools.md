@@ -737,7 +737,7 @@ where the gateway ignores it, and so is a value of the wrong type.
 | `min_query_length` | integer | No | The shortest token, in code points, that gets suggestions (default: 4) |
 | `max_query_length` | integer | No | The longest token, in code points, that gets suggestions, at least `min_query_length` (no limit by default) |
 | `max_query_frequency` | number | No | The most documents that can hold a token that gets suggestions: from 1 up, a whole number; below 1, a fraction of the documents (default: 0.01) |
-| `comparator` | string | No | The order of the suggestions: `score` (the default; by score, then document frequency) or `frequency` (by document frequency, then score) |
+| `comparator` | string | No | The order of the suggestions: `noisy_channel` (the default; by a noisy-channel score of the document frequency and the edits), `score` (by score, then document frequency; Lucene's default) or `frequency` (by document frequency, then score) |
 
 ### Result
 

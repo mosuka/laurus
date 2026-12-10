@@ -806,8 +806,8 @@ impl PhpIndex {
     /// default. `$suggestMode` is `'when_not_in_index'` (the default; only
     /// a token no document holds), `'more_popular'` (only words more
     /// documents hold than hold the token) or `'always'`, and
-    /// `$comparator` is `'score'` (the default) or `'frequency'`, in any
-    /// ASCII case.
+    /// `$comparator` is `'noisy_channel'` (the default), `'score'` or
+    /// `'frequency'`, in any ASCII case.
     ///
     /// # Returns
     ///

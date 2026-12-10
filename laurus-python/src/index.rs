@@ -979,9 +979,11 @@ impl PyIndex {
     ///     max_query_frequency: The most documents that can hold a token
     ///         that gets suggestions: from 1 up, a whole number; below 1, a
     ///         fraction of the documents (default 0.01).
-    ///     comparator: The order of the suggestions: `"score"` (the
-    ///         default; by score, then document frequency) or
-    ///         `"frequency"` (by document frequency, then score).
+    ///     comparator: The order of the suggestions: `"noisy_channel"`
+    ///         (the default; by a noisy-channel score of the document
+    ///         frequency and the edits), `"score"` (by score, then document
+    ///         frequency; Lucene's default) or `"frequency"` (by document
+    ///         frequency, then score).
     ///
     /// Returns:
     ///     A dict `{"tokens": [...]}` with one entry per token, in the

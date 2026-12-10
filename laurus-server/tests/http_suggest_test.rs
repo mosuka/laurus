@@ -263,11 +263,20 @@ async fn the_settings_reach_the_engine() {
     );
 
     // "engin" is 1 edit from "engim" and in 1 document; "engine" is 2
-    // edits away and in 2 documents.
+    // edits away and in 2 documents. The default noisy channel (Issue
+    // #1944) puts the closer word first, as `score` does, unless the other
+    // is held by over 333 times as many documents.
     assert_eq!(
         suggest(json!({"text": "engim"})).await,
         [vec!["engin", "engine"]]
     );
+    for comparator in ["noisy_channel", "score"] {
+        assert_eq!(
+            suggest(json!({"text": "engim", "comparator": comparator})).await,
+            [vec!["engin", "engine"]],
+            "{comparator}"
+        );
+    }
     assert_eq!(
         suggest(json!({"text": "engim", "num_sug": 1})).await,
         [vec!["engin"]]

@@ -9,12 +9,18 @@
 //! still count until a merge removes them, as in Lucene.
 //!
 //! Its settings, their defaults and checks, the score of a candidate and the
-//! order of the suggestions are those of Lucene 10.6.0's
-//! `org.apache.lucene.search.spell.DirectSpellChecker`, and the three
-//! [`SuggestMode`]s are those of `SuggestMode`, with these differences:
+//! orders of the suggestions it shares with Lucene are those of Lucene
+//! 10.6.0's `org.apache.lucene.search.spell.DirectSpellChecker`, and the
+//! three [`SuggestMode`]s are those of `SuggestMode`, with these
+//! differences:
 //!
+//! - The default order is a noisy-channel score,
+//!   [`SuggestWordComparator::NoisyChannel`], measured to rank corrections
+//!   better than Lucene's default, [`SuggestWordComparator::Score`], which
+//!   is an option (Issue #1944).
 //! - Only Lucene's internal edit distance is ported, not its other
-//!   `StringDistance` measures, and only its two built-in comparators.
+//!   `StringDistance` measures, and of its comparators only its two built-in
+//!   ones.
 //! - A `num_sug` or `max_inspections` of 0 gives no suggestions, where Lucene
 //!   fails with an exception.
 //! - Lucene's `FuzzyTermsEnum` lowers the edit distance it enumerates once
@@ -67,9 +73,24 @@ pub enum SuggestMode {
 /// The order of [`DirectSpellChecker::suggest_similar`]'s suggestions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SuggestWordComparator {
-    /// By score, then document frequency, both highest first, then the
-    /// word (Lucene's `SuggestWordScoreComparator`). The default.
+    /// By a noisy-channel score, highest first: `ln(freq + 1) + edits ×
+    /// ln 0.003`, the document frequency as how likely the word is, and a
+    /// probability of 0.003 per edit as how likely its misspelling is. Ties
+    /// are ordered as [`Self::Score`] orders them. The default (Issue
+    /// #1944).
+    ///
+    /// A word one edit closer comes first unless the other's document
+    /// frequency plus one is more than 1 ÷ 0.003 (about 333) times its own:
+    /// against a closer word one document holds, the other needs 666. On two
+    /// sets of
+    /// misspellings against a million MS MARCO passages, it put a correction
+    /// first 1.2 to 3.1 points more often than `Score`
+    /// (`laurus/examples/spelling_ranking_eval.rs`); 0.003 is the
+    /// probability that measurement chose.
     #[default]
+    NoisyChannel,
+    /// By score, then document frequency, both highest first, then the
+    /// word (Lucene's `SuggestWordScoreComparator`, Lucene's default).
     Score,
     /// By document frequency, then score, both highest first, then the
     /// word (`SuggestWordFrequencyComparator`).
@@ -112,7 +133,8 @@ impl std::str::FromStr for SuggestMode {
 
 impl SuggestWordComparator {
     /// Every comparator, in the order of the variants.
-    pub const ALL: [SuggestWordComparator; 2] = [
+    pub const ALL: [SuggestWordComparator; 3] = [
+        SuggestWordComparator::NoisyChannel,
         SuggestWordComparator::Score,
         SuggestWordComparator::Frequency,
     ];
@@ -121,6 +143,7 @@ impl SuggestWordComparator {
     /// variant's name in snake case.
     pub fn as_str(self) -> &'static str {
         match self {
+            SuggestWordComparator::NoisyChannel => "noisy_channel",
             SuggestWordComparator::Score => "score",
             SuggestWordComparator::Frequency => "frequency",
         }
@@ -183,8 +206,9 @@ pub struct SuggestWord {
 /// Suggests corrections for a word from the terms of a field of the index
 /// (Lucene's `DirectSpellChecker`).
 ///
-/// The defaults are Lucene's; build another configuration with the `with_*`
-/// methods.
+/// The defaults are Lucene's, but for the order, which is the noisy channel
+/// of Issue #1944 ([`SuggestWordComparator::NoisyChannel`]); build another
+/// configuration with the `with_*` methods.
 ///
 /// # Example
 ///
@@ -210,10 +234,11 @@ pub struct DirectSpellChecker {
 }
 
 impl Default for DirectSpellChecker {
-    /// Lucene's defaults: at most 2 edits, the first code point fixed, 5
-    /// candidates inspected per suggestion, accuracy 0.5, no frequency
-    /// threshold, words of 4 code points or more, words held by at most 1%
-    /// of the documents, lowercased, ordered by score.
+    /// Lucene's defaults, but for the order: at most 2 edits, the first code
+    /// point fixed, 5 candidates inspected per suggestion, accuracy 0.5, no
+    /// frequency threshold, words of 4 code points or more, words held by at
+    /// most 1% of the documents, lowercased, ordered by the noisy-channel
+    /// score (Lucene orders by score).
     fn default() -> Self {
         DirectSpellChecker {
             max_edits: MAXIMUM_SUPPORTED_DISTANCE,
@@ -225,7 +250,7 @@ impl Default for DirectSpellChecker {
             max_query_length: usize::MAX,
             max_query_frequency: 0.01,
             lower_case_terms: true,
-            comparator: SuggestWordComparator::Score,
+            comparator: SuggestWordComparator::NoisyChannel,
         }
     }
 }
@@ -408,7 +433,7 @@ impl DirectSpellChecker {
     }
 
     /// The order of the suggestions. The default is
-    /// [`SuggestWordComparator::Score`].
+    /// [`SuggestWordComparator::NoisyChannel`].
     pub fn comparator(&self) -> SuggestWordComparator {
         self.comparator
     }
@@ -553,21 +578,30 @@ impl DirectSpellChecker {
         let walk_once = self.walks_once(doc_freq, text);
         let candidates = self.candidates(reader, field, text, inspections, floor, walk_once)?;
 
-        let mut suggestions: Vec<SuggestWord> = candidates
+        // Each suggestion with its edits, which the noisy-channel order reads
+        // and `SuggestWord` does not carry.
+        let mut ranked: Vec<(SuggestWord, usize)> = candidates
             .into_iter()
-            .map(|candidate| SuggestWord {
-                string: candidate.term,
-                score: candidate.boost,
-                freq: candidate.doc_freq,
+            .map(|candidate| {
+                let word = SuggestWord {
+                    string: candidate.term,
+                    score: candidate.boost,
+                    freq: candidate.doc_freq,
+                };
+                (word, candidate.edits)
             })
             .collect();
-        let order = match self.comparator {
-            SuggestWordComparator::Score => compare_by_score,
-            SuggestWordComparator::Frequency => compare_by_frequency,
-        };
-        suggestions.sort_by(|a, b| order(b, a));
-        suggestions.truncate(num_sug);
-        Ok(suggestions)
+        match self.comparator {
+            SuggestWordComparator::NoisyChannel => {
+                ranked.sort_by(|a, b| compare_by_noisy_channel((&b.0, b.1), (&a.0, a.1)))
+            }
+            SuggestWordComparator::Score => ranked.sort_by(|a, b| compare_by_score(&b.0, &a.0)),
+            SuggestWordComparator::Frequency => {
+                ranked.sort_by(|a, b| compare_by_frequency(&b.0, &a.0))
+            }
+        }
+        ranked.truncate(num_sug);
+        Ok(ranked.into_iter().map(|(word, _)| word).collect())
     }
 
     /// Whether the terms for `text`, which `doc_freq` documents hold, are
@@ -682,6 +716,7 @@ impl DirectSpellChecker {
                 term,
                 boost,
                 doc_freq,
+                edits: distance,
             }));
             if queue.len() > inspections {
                 queue.pop();
@@ -700,6 +735,8 @@ struct Candidate {
     term: String,
     boost: f32,
     doc_freq: u64,
+    /// The edits from the word, for the noisy-channel order (Issue #1944).
+    edits: usize,
 }
 
 impl PartialEq for Candidate {
@@ -740,6 +777,31 @@ fn boost(edits: usize, candidate_length: usize, text_length: usize) -> f32 {
     } else {
         1.0 - edits as f32 / candidate_length.min(text_length) as f32
     }
+}
+
+/// The probability of one edit in [`SuggestWordComparator::NoisyChannel`]'s
+/// score, chosen by the evaluation of Issue #1944: of the values tried, the
+/// one whose gain over `Score` stayed above its interval's zero on both sets
+/// of misspellings and in both modes.
+const NOISY_CHANNEL_EDIT_PROBABILITY: f64 = 0.003;
+
+/// [`SuggestWordComparator::NoisyChannel`]'s score of a suggestion `edits`
+/// edits from the word: `ln(freq + 1) + edits × ln p`. Of the evaluation's
+/// `ln((freq + 1) / (docs + 1))`, the `docs` is the same for every candidate,
+/// so it is left out.
+fn noisy_channel_score(word: &SuggestWord, edits: usize) -> f64 {
+    (word.freq as f64 + 1.0).ln() + edits as f64 * NOISY_CHANNEL_EDIT_PROBABILITY.ln()
+}
+
+/// [`SuggestWordComparator::NoisyChannel`], ascending: the noisy-channel
+/// score, then as [`compare_by_score`].
+fn compare_by_noisy_channel(
+    first: (&SuggestWord, usize),
+    second: (&SuggestWord, usize),
+) -> Ordering {
+    noisy_channel_score(first.0, first.1)
+        .total_cmp(&noisy_channel_score(second.0, second.1))
+        .then_with(|| compare_by_score(first.0, second.0))
 }
 
 /// Lucene's `SuggestWordScoreComparator`, ascending: score, then frequency,
@@ -874,6 +936,13 @@ mod tests {
         suggestions.iter().map(|s| s.string.as_str()).collect()
     }
 
+    /// The checker with Lucene's defaults, its order included: the tests
+    /// ported from Lucene check Lucene's behavior, whose default order is
+    /// `Score`, not the noisy-channel default of Issue #1944.
+    fn lucene() -> DirectSpellChecker {
+        DirectSpellChecker::default().with_comparator(SuggestWordComparator::Score)
+    }
+
     /// The English words for 0 to 99, as Lucene's `English.intToEnglish`
     /// spells them, a space between the words.
     fn english(n: u64) -> String {
@@ -940,7 +1009,7 @@ mod tests {
         let misspelled = "metanoix";
         let similar = suggest(
             &store,
-            &DirectSpellChecker::default(),
+            &lucene(),
             "repentance",
             misspelled,
             4,
@@ -969,9 +1038,7 @@ mod tests {
     #[test]
     fn simple_examples() {
         let store = numbers_store();
-        let checker = DirectSpellChecker::default()
-            .with_min_query_length(0)
-            .unwrap();
+        let checker = lucene().with_min_query_length(0).unwrap();
         let first = |text: &str, num_sug: usize| {
             suggest(
                 &store,
@@ -1070,7 +1137,7 @@ mod tests {
         let store = options_store();
         let similar = suggest(
             &store,
-            &DirectSpellChecker::default().with_min_prefix(0),
+            &lucene().with_min_prefix(0),
             "text",
             "roobaz",
             2,
@@ -1085,7 +1152,7 @@ mod tests {
         let store = numbers_store();
         let similar = suggest(
             &store,
-            &DirectSpellChecker::default(),
+            &lucene(),
             "bogusFieldBogusField",
             "fvie",
             2,
@@ -1102,7 +1169,7 @@ mod tests {
         let store = numbers_store();
         let similar = suggest(
             &store,
-            &DirectSpellChecker::default(),
+            &lucene(),
             "numbers",
             "fvie",
             1,
@@ -1118,7 +1185,7 @@ mod tests {
         let store = numbers_store();
         let similar = suggest(
             &store,
-            &DirectSpellChecker::default(),
+            &lucene(),
             "numbers",
             "seevntene",
             2,
@@ -1133,7 +1200,7 @@ mod tests {
     #[test]
     fn frequencies_are_summed_across_segments_and_count_deleted_documents() {
         let store = store("body", &[&["apple"], &["apple pie"], &["apple tart"]], None);
-        let checker = DirectSpellChecker::default();
+        let checker = lucene();
         let similar = suggest(
             &store,
             &checker,
@@ -1166,8 +1233,7 @@ mod tests {
     fn the_second_pass_runs_only_when_the_first_keeps_too_few() {
         let near = ["abce", "abcf", "abcg", "abch", "abci"];
         let far = "abxy abxy abxy";
-        let checker =
-            DirectSpellChecker::default().with_comparator(SuggestWordComparator::Frequency);
+        let checker = lucene().with_comparator(SuggestWordComparator::Frequency);
 
         let four = store("body", &[&near[..4], &[far, far, far]], None);
         let similar = suggest(
@@ -1198,9 +1264,7 @@ mod tests {
     #[test]
     fn suggest_modes() {
         let store = store("body", &[&["fobar", "foobar", "foobar", "fubar"]], None);
-        let checker = DirectSpellChecker::default()
-            .with_max_query_frequency(1.0)
-            .unwrap();
+        let checker = lucene().with_max_query_frequency(1.0).unwrap();
         let modes = |mode| words(&suggest(&store, &checker, "body", "fobar", 5, mode)).join(" ");
         assert_eq!(modes(SuggestMode::WhenNotInIndex), "");
         assert_eq!(modes(SuggestMode::MorePopular), "foobar");
@@ -1218,9 +1282,7 @@ mod tests {
             &[&["abc\u{E000}", "abc\u{10000}", "abce", "abce"]],
             keyword,
         );
-        let checker = DirectSpellChecker::default()
-            .with_max_query_frequency(1.0)
-            .unwrap();
+        let checker = lucene().with_max_query_frequency(1.0).unwrap();
         let similar = suggest(
             &store,
             &checker,
@@ -1241,7 +1303,7 @@ mod tests {
     #[test]
     fn a_full_queue_keeps_the_first_of_equal_terms() {
         let store = store("body", &[&["abce", "abcf", "abcf"]], None);
-        let checker = DirectSpellChecker::default()
+        let checker = lucene()
             .with_max_inspections(1)
             .with_max_query_frequency(1.0)
             .unwrap();
@@ -1261,7 +1323,7 @@ mod tests {
     #[test]
     fn a_full_queue_drops_the_later_of_equal_terms() {
         let store = store("body", &[&["abcaafgh", "abcbbfgh", "abcdefgz"]], None);
-        let checker = DirectSpellChecker::default()
+        let checker = lucene()
             .with_max_inspections(1)
             .with_max_query_frequency(1.0)
             .unwrap();
@@ -1288,7 +1350,7 @@ mod tests {
             None,
         );
         let suggest_with = |threshold: f32| {
-            let checker = DirectSpellChecker::default()
+            let checker = lucene()
                 .with_threshold_frequency(threshold)
                 .unwrap()
                 .with_max_query_frequency(1.0)
@@ -1322,9 +1384,7 @@ mod tests {
         // 4 documents; "abcd" is in 2 of them.
         let store = store("body", &[&["abcd abce", "abcd", "zzzz", "yyyy"]], None);
         let suggest_with = |max: f32| {
-            let checker = DirectSpellChecker::default()
-                .with_max_query_frequency(max)
-                .unwrap();
+            let checker = lucene().with_max_query_frequency(max).unwrap();
             words(&suggest(
                 &store,
                 &checker,
@@ -1355,9 +1415,7 @@ mod tests {
         texts.extend(std::iter::repeat_n("zzzz", 91));
         let store = store("body", &[&texts], None);
         let suggest_with = |max: f32| {
-            let checker = DirectSpellChecker::default()
-                .with_max_query_frequency(max)
-                .unwrap();
+            let checker = lucene().with_max_query_frequency(max).unwrap();
             words(&suggest(
                 &store,
                 &checker,
@@ -1378,9 +1436,7 @@ mod tests {
     fn the_length_limits_apply_before_lowercasing() {
         let keyword: Option<Arc<dyn Analyzer>> = Some(Arc::new(KeywordAnalyzer::new()));
         let store = store("body", &[&["i\u{307}xya"]], keyword);
-        let checker = DirectSpellChecker::default()
-            .with_max_query_length(4)
-            .unwrap();
+        let checker = lucene().with_max_query_length(4).unwrap();
         let similar = suggest(
             &store,
             &checker,
@@ -1397,7 +1453,7 @@ mod tests {
     #[test]
     fn the_word_is_lowercased_unless_asked_not_to_be() {
         let store = numbers_store();
-        let checker = DirectSpellChecker::default();
+        let checker = lucene();
         let similar = suggest(
             &store,
             &checker,
@@ -1421,18 +1477,10 @@ mod tests {
     #[test]
     fn max_edits_must_be_one_or_two() {
         for max_edits in [0, 3] {
-            let error = DirectSpellChecker::default()
-                .with_max_edits(max_edits)
-                .unwrap_err();
+            let error = lucene().with_max_edits(max_edits).unwrap_err();
             assert!(error.to_string().contains("max_edits"), "{error}");
         }
-        assert_eq!(
-            DirectSpellChecker::default()
-                .with_max_edits(1)
-                .unwrap()
-                .max_edits(),
-            1
-        );
+        assert_eq!(lucene().with_max_edits(1).unwrap().max_edits(), 1);
     }
 
     /// Lucene's setters refuse a fractional number of documents and a
@@ -1488,7 +1536,7 @@ mod tests {
         let store = numbers_store();
         let similar = suggest(
             &store,
-            &DirectSpellChecker::default(),
+            &lucene(),
             "numbers",
             "fvie",
             0,
@@ -1497,7 +1545,7 @@ mod tests {
         assert!(similar.is_empty());
         let similar = suggest(
             &store,
-            &DirectSpellChecker::default().with_max_inspections(0),
+            &lucene().with_max_inspections(0),
             "numbers",
             "fvie",
             1,
@@ -1511,7 +1559,7 @@ mod tests {
     #[test]
     fn an_empty_word_gets_nothing() {
         let store = store("body", &[&["x", "xy"]], None);
-        let checker = DirectSpellChecker::default()
+        let checker = lucene()
             .with_min_query_length(0)
             .unwrap()
             .with_min_prefix(0)
@@ -1525,7 +1573,7 @@ mod tests {
     #[test]
     fn a_prefix_longer_than_the_word_fixes_the_whole_word() {
         let store = numbers_store();
-        let checker = DirectSpellChecker::default()
+        let checker = lucene()
             .with_min_query_length(0)
             .unwrap()
             .with_min_prefix(10);
@@ -1551,7 +1599,7 @@ mod tests {
         let empty = store_with_no_documents();
         let similar = suggest(
             &empty,
-            &DirectSpellChecker::default(),
+            &lucene(),
             "numbers",
             "fvie",
             2,
@@ -1569,7 +1617,7 @@ mod tests {
     #[test]
     fn the_store_suggests_from_the_snapshot_searches_see() {
         let store = numbers_store();
-        let checker = DirectSpellChecker::default();
+        let checker = lucene();
         let pending = Document::builder().add_text("numbers", "hundred").build();
         store.upsert_document(100, pending).unwrap();
         let similar = suggest(
@@ -1618,7 +1666,7 @@ mod tests {
         let numbers = numbers_store();
         let (walked, similar) = walks(
             &numbers,
-            &DirectSpellChecker::default(),
+            &lucene(),
             "numbers",
             "fvie",
             1,
@@ -1632,8 +1680,7 @@ mod tests {
         let near = ["abce", "abcf", "abcg", "abch"];
         let far = "abxy abxy abxy";
         let four = store("body", &[&near[..], &[far, far, far]], None);
-        let checker =
-            DirectSpellChecker::default().with_comparator(SuggestWordComparator::Frequency);
+        let checker = lucene().with_comparator(SuggestWordComparator::Frequency);
         let (walked, similar) = walks(
             &four,
             &checker,
@@ -1647,16 +1694,14 @@ mod tests {
 
         // Held, and the first pass keeps 2 of 25: both passes.
         let modes = store("body", &[&["fobar", "foobar", "foobar", "fubar"]], None);
-        let checker = DirectSpellChecker::default()
-            .with_max_query_frequency(1.0)
-            .unwrap();
+        let checker = lucene().with_max_query_frequency(1.0).unwrap();
         let (walked, similar) = walks(&modes, &checker, "body", "fobar", 5, SuggestMode::Always);
         assert_eq!(words(&similar), ["foobar", "fubar"]);
         assert_eq!(walked, 2);
 
         // Held, and the first pass keeps 1 of 1: the first pass alone.
         let held = store("body", &[&["abcd", "abce"]], None);
-        let checker = DirectSpellChecker::default().with_max_inspections(1);
+        let checker = lucene().with_max_inspections(1);
         let (walked, similar) = walks(&held, &checker, "body", "abcd", 1, SuggestMode::Always);
         assert_eq!(words(&similar), ["abce"]);
         assert_eq!(walked, 1);
@@ -1664,7 +1709,7 @@ mod tests {
         // Absent, but the first pass fixes no prefix and the second fixes
         // 1 code point: both passes.
         let options = options_store();
-        let checker = DirectSpellChecker::default().with_min_prefix(0);
+        let checker = lucene().with_min_prefix(0);
         let (walked, similar) = walks(&options, &checker, "text", "roobaz", 2, SuggestMode::Always);
         assert_eq!(words(&similar), ["foobaz"]);
         assert_eq!(walked, 2);
@@ -1677,7 +1722,7 @@ mod tests {
     /// with 1 edit at most, there is one pass either way.
     #[test]
     fn only_a_short_word_the_index_lacks_is_walked_once() {
-        let checker = DirectSpellChecker::default();
+        let checker = lucene();
         assert!(checker.walks_once(0, &"a".repeat(ONE_WALK_MAX_BYTES - 1)));
         assert!(!checker.walks_once(0, &"a".repeat(ONE_WALK_MAX_BYTES)));
         assert!(!checker.walks_once(1, "abcd"));
@@ -1694,7 +1739,7 @@ mod tests {
     fn the_first_code_point_alone_wins_the_tie_at_score_zero() {
         let keyword: Option<Arc<dyn Analyzer>> = Some(Arc::new(KeywordAnalyzer::new()));
         let store = store("body", &[&["a", "abxy", "ac"]], keyword);
-        let checker = DirectSpellChecker::default().with_accuracy(0.0);
+        let checker = lucene().with_accuracy(0.0);
         let terms = |candidates: &[Candidate]| -> Vec<String> {
             triples(candidates).into_iter().map(|t| t.0).collect()
         };
@@ -1778,7 +1823,7 @@ mod tests {
                         chars.into_iter().collect()
                     }
                 };
-                let checker = DirectSpellChecker::default()
+                let checker = lucene()
                     .with_min_prefix(rng.random_range(1..=3))
                     .with_accuracy(ACCURACIES[rng.random_range(0..ACCURACIES.len())]);
                 assert!(checker.passes_fix_the_same_prefix());
@@ -1856,7 +1901,7 @@ mod tests {
             assert_eq!(parsed, comparator);
         }
         assert_eq!(
-            ["score", "frequency"],
+            ["noisy_channel", "score", "frequency"],
             SuggestWordComparator::ALL.map(SuggestWordComparator::as_str)
         );
 
@@ -1869,6 +1914,116 @@ mod tests {
             "{error}"
         );
         let error = SuggestWordComparator::from_str("sort").unwrap_err();
-        assert!(error.to_string().contains("score, frequency"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("noisy_channel, score, frequency"),
+            "{error}"
+        );
+    }
+
+    // ---- The noisy-channel order (Issue #1944) ----
+
+    /// The default order is the noisy channel, where Lucene's is `Score`.
+    #[test]
+    fn the_default_order_is_the_noisy_channel() {
+        assert_eq!(
+            DirectSpellChecker::default().comparator(),
+            SuggestWordComparator::NoisyChannel
+        );
+        assert_eq!(
+            SuggestWordComparator::default(),
+            SuggestWordComparator::NoisyChannel
+        );
+    }
+
+    /// A store whose `body` holds `abcd` once and `abyz` `frequent` times.
+    /// For `abcx`, `abcd` is 1 edit away (score 0.75) and `abyz` 2 (0.5).
+    fn one_or_two_edits(frequent: usize) -> LexicalStore {
+        let mut texts = vec!["abcd"];
+        texts.extend(std::iter::repeat_n("abyz", frequent));
+        store("body", &[&texts], None)
+    }
+
+    /// The word 2 edits away comes first only when it is held by more than
+    /// 1 ÷ 0.003 times as many documents, plus one each, as the word 1 edit
+    /// away: `ln(666 + 1) + 2 ln 0.003 > ln(1 + 1) + ln 0.003`, and not at
+    /// 665. `Score` puts the closer word first either way.
+    #[test]
+    fn the_noisy_channel_weighs_an_edit_against_frequency() {
+        let noisy = DirectSpellChecker::default();
+        let mut misordered = Vec::new();
+        for (frequent, expected) in [(665, ["abcd", "abyz"]), (666, ["abyz", "abcd"])] {
+            let store = one_or_two_edits(frequent);
+            let got = suggest(
+                &store,
+                &noisy,
+                "body",
+                "abcx",
+                5,
+                SuggestMode::WhenNotInIndex,
+            );
+            if words(&got) != expected {
+                misordered.push(format!("{frequent}: {:?}", words(&got)));
+            }
+            let lucene_order = suggest(
+                &store,
+                &lucene(),
+                "body",
+                "abcx",
+                5,
+                SuggestMode::WhenNotInIndex,
+            );
+            if words(&lucene_order) != ["abcd", "abyz"] {
+                misordered.push(format!("{frequent} by Score: {:?}", words(&lucene_order)));
+            }
+        }
+        assert!(misordered.is_empty(), "{misordered:?}");
+    }
+
+    /// The candidates are ordered before they are cut to `num_sug`. For
+    /// "abcde", "abcd" (1 deletion, score 0.75) is held by 10 documents,
+    /// "abcdf" (1 substitution, 0.8) and "abcxy" (2 substitutions, 0.6) by
+    /// one each. The noisy channel puts "abcd" first (ln 11 + ln 0.003 against
+    /// ln 2 + ln 0.003 and ln 2 + 2 ln 0.003). Cut first, the one suggestion
+    /// would be another: "abcdf", first by `Score`, or the lowest-scored
+    /// candidate, "abcxy", which the queue holds at its top.
+    #[test]
+    fn the_noisy_channel_orders_before_the_cut() {
+        let mut texts = vec!["abcdf", "abcxy"];
+        texts.extend(std::iter::repeat_n("abcd", 10));
+        let store = store("body", &[&texts], None);
+        let mut got = Vec::new();
+        for num_sug in [1, 5] {
+            let suggestions = suggest(
+                &store,
+                &DirectSpellChecker::default(),
+                "body",
+                "abcde",
+                num_sug,
+                SuggestMode::WhenNotInIndex,
+            );
+            got.push(words(&suggestions).join(" "));
+        }
+        assert_eq!(got, ["abcd", "abcd abcdf abcxy"]);
+    }
+
+    /// Words with the same frequency and edits are ordered as `Score` orders
+    /// them: by score, which a shorter word lowers for the same edits, then
+    /// in UTF-16 order.
+    #[test]
+    fn noisy_channel_ties_are_ordered_as_score_orders_them() {
+        // For "abcde": "abcdf" substitutes one code point (score 1 - 1/5),
+        // "abcd" deletes one (1 - 1/4), "abcdg" substitutes one (1 - 1/5).
+        let store = store("body", &[&["abcd", "abcdf", "abcdg"]], None);
+        let got = suggest(
+            &store,
+            &DirectSpellChecker::default(),
+            "body",
+            "abcde",
+            5,
+            SuggestMode::WhenNotInIndex,
+        );
+        assert_eq!(words(&got), ["abcdf", "abcdg", "abcd"]);
     }
 }

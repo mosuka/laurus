@@ -623,7 +623,7 @@ curl -X POST http://localhost:8080/v1/suggest \
 | `min_query_length` | integer | `4` | 候補を出すトークンの最短の長さ（コードポイント。Elasticsearch の `min_word_length`） |
 | `max_query_length` | integer | 上限なし | 候補を出すトークンの最長の長さ（コードポイント）。`min_query_length` 以上 |
 | `max_query_frequency` | number | `0.01` | 候補を出すトークンを含んでよい文書の数の上限。1 以上なら文書の数（整数）、1 未満なら文書の数に対する割合（Elasticsearch の `max_term_freq`） |
-| `comparator` | string | `"score"` | 候補の順序。`"score"`（スコア、次に文書頻度の順）か `"frequency"`（文書頻度、次にスコアの順。Elasticsearch の `sort`） |
+| `comparator` | string | `"noisy_channel"` | 候補の順序。`"noisy_channel"`（文書頻度と編集距離による noisy channel のスコアの順）、`"score"`（スコア、次に文書頻度の順。Lucene と Elasticsearch の既定）か `"frequency"`（文書頻度、次にスコアの順。Elasticsearch の `sort`） |
 
 設定は `SuggestRequest` のもので、[要求](../laurus/spelling_correction.md#要求)で説明しています。`"num_sug": 1` では、"ruls" の候補は "rules" だけになります。
 

@@ -534,9 +534,11 @@ console.log(JSON.stringify(await index.suggest("body", "Rust ownrship ruls")));
     - `maxQueryFrequency` (default 0.01) -- The most documents that can hold
       a token that gets suggestions: from 1 up, a whole number; below 1, a
       fraction of the documents.
-    - `comparator` (default `"score"`) -- The order of the suggestions:
-      `"score"` (by score, then document frequency) or `"frequency"` (by
-      document frequency, then score).
+    - `comparator` (default `"noisy_channel"`) -- The order of the
+      suggestions: `"noisy_channel"` (by a noisy-channel score of the
+      document frequency and the edits), `"score"` (by score, then document
+      frequency; Lucene's default) or `"frequency"` (by document frequency,
+      then score).
 - **Returns:** `Promise<{ tokens }>`: one entry per token, in the order the
   analyzer gives them, with `token`, its byte offsets in the text
   (`startOffset`, `endOffset`, in UTF-8) and its `suggestions`, best first,
