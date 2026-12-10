@@ -7,8 +7,10 @@
 //! `.hnsw` CRC footer (Issue #786) is verified before the reader's
 //! structural parse, but *legacy footer-less segments* — and every writer
 //! load path, which does not run the footer verification at all — reach
-//! these counts unverified. Lexical `.dv` (DocValues) segments have no
-//! footer verification at all. A single flipped byte can turn a small
+//! these counts unverified. Lexical `.dv` (DocValues) files end in a CRC
+//! footer too (Issue #1978), but only a merge's or a field rebuild's
+//! integrity check reads it, so a search loads them unverified. A single
+//! flipped byte can turn a small
 //! `num_vectors` / `node_count` / `field_name_len` / `num_fields` into a
 //! multi-GiB allocation request that aborts the process through
 //! `handle_alloc_error` (OOM) instead of surfacing a clean "corrupted
