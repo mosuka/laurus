@@ -38,7 +38,7 @@ use crate::lexical::index::structures::dictionary::BlockTermDictionary;
 use crate::lexical::index::structures::dictionary::POSTING_FORMAT_VERSION;
 use crate::lexical::index::structures::dictionary::TermCursor;
 use crate::lexical::index::structures::dictionary::TermInfo;
-use crate::lexical::index::structures::doc_values::DocValuesReader;
+use crate::lexical::index::structures::doc_values::{DocValuesReader, verify_doc_values};
 use crate::lexical::index::structures::highlight_offsets::{
     HIGHLIGHT_OFFSETS_SUFFIX, HighlightOffsetsReader, decode_record,
 };
@@ -644,6 +644,10 @@ impl SegmentCore {
                 }
             }
         }
+        // `.dv` is read by random access too, and nothing else in a merge
+        // reads its values. Its footer is part of its format, so it is
+        // checked apart from the trailers above (Issue #1978).
+        verify_doc_values(self.storage.as_ref(), segment_id)?;
         match legacy_part {
             Some(part) if footed => Err(LaurusError::index(format!(
                 "{part}: has no checksum footer, though its segment was written with them — the \
@@ -1113,14 +1117,22 @@ impl SegmentReader {
     /// `.post` and every `.bkd` are read by random access, so the checks
     /// made while loading the other parts never reach them. A merge calls
     /// this on each source before copying it, so that corruption is not
-    /// carried into the merged segment under a fresh, valid checksum.
+    /// carried into the merged segment under a fresh, valid checksum; a
+    /// field rebuild calls it too.
+    ///
+    /// `.dv` (DocValues) is read by random access as well. A merge and a
+    /// field rebuild build DocValues again from the stored fields instead of
+    /// copying them, so this check is what reports a corrupted `.dv` there
+    /// (Issue #1978).
     ///
     /// `strict` is for a segment this binary just wrote: it also covers
     /// `.dict`, `.docs`, `.norms` and `.ids`, and refuses any part without a
     /// footer. Otherwise a part with a legacy trailer passes only while the
     /// rest of its segment has legacy trailers too — one binary writes all of
     /// a segment's parts, so a footed part beside an unfooted one means that
-    /// part's footer was damaged.
+    /// part's footer was damaged. `.dv` must end in a footer either way: a
+    /// `.dv` written before its footer is refused with an error that asks
+    /// for the index to be rebuilt.
     ///
     /// # Arguments
     ///

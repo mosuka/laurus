@@ -4,7 +4,8 @@
 //!
 //! End to end through `LexicalStore`: an index written with legacy trailers
 //! still opens, searches and merges; a merge refuses a source whose
-//! random-access parts (`.post`, `.bkd`) fail their footer; and a corrupted
+//! random-access parts (`.post`, `.bkd`, and `.dv` since Issue #1978) fail
+//! their footer, and a `.dv` written before its footer; and a corrupted
 //! `.delmap` is an error, never "no deletions" (which resurrected deleted
 //! documents) nor a file the writer silently replaces.
 
@@ -122,11 +123,14 @@ fn checked_last_write<'a>(name: &str, bytes: &'a [u8]) -> Option<&'a [u8]> {
 
 /// Rewrite every file ending in the footer magic into its pre-#1214 form:
 /// footer dropped, 4-byte trailer appended. Returns the files converted.
+///
+/// `.dv` keeps its footer: it is part of its format since Issue #1978, and
+/// a `.dv` without one is refused.
 fn rewrite_as_legacy(storage: &Arc<dyn Storage>) -> Vec<String> {
     let mut converted = Vec::new();
     for name in storage.list_files().unwrap() {
         let bytes = read_file(storage, &name);
-        if !bytes.ends_with(&MAGIC) {
+        if !bytes.ends_with(&MAGIC) || name.ends_with(".dv") {
             continue;
         }
         let payload = &bytes[..bytes.len() - FOOTER_LEN];
@@ -314,6 +318,7 @@ fn assert_corruption_message(msg: &str) {
 
 /// An index whose every part and manifest carries a pre-#1214 trailer
 /// opens, answers term and range queries, and merges into footed parts.
+/// Its `.dv` keeps the footer of Issue #1978 (see `rewrite_as_legacy`).
 #[test]
 fn an_index_written_before_the_footer_still_opens_searches_and_merges() {
     let storage = build_index(false, true);
@@ -337,10 +342,12 @@ fn an_index_written_before_the_footer_still_opens_searches_and_merges() {
         );
     }
     for name in storage.list_files().unwrap() {
-        assert!(
-            !read_file(&storage, &name).ends_with(&MAGIC),
-            "{name} still ends in the magic"
-        );
+        let footed = read_file(&storage, &name).ends_with(&MAGIC);
+        if name.ends_with(".dv") {
+            assert!(footed, "{name} must keep its footer");
+        } else {
+            assert!(!footed, "{name} still ends in the magic");
+        }
     }
 
     let live = [1, 3, 4, 5, 6];
@@ -364,7 +371,7 @@ fn an_index_written_before_the_footer_still_opens_searches_and_merges() {
     assert_eq!(term_hits(&store, "word2").unwrap(), [] as [u64; 0]);
     assert_eq!(range_hits(&store).unwrap(), live);
 
-    for suffix in STRUCT_PARTS {
+    for suffix in STRUCT_PARTS.iter().chain(&["dv"]) {
         let name = format!("{merged}.{suffix}");
         assert!(read_file(&storage, &name).ends_with(&MAGIC), "{name}");
     }
@@ -407,6 +414,67 @@ fn a_corrupted_source_bkd_part_aborts_the_merge() {
             "compound={use_compound}: {refusal}"
         );
     }
+}
+
+/// A flipped `.dv` byte in a merge source aborts the merge, in both
+/// layouts (Issue #1978). The merge builds DocValues again from the stored
+/// fields, so the footer check is the only part of it that sees the damage.
+#[test]
+fn a_corrupted_source_doc_values_part_aborts_the_merge() {
+    for use_compound in [false, true] {
+        let storage = build_index(use_compound, false);
+        let first = list_manifest_ids(&storage)[0].clone();
+        corrupt_part(&storage, &first, "dv");
+        let refusal = assert_merge_is_refused(&storage, use_compound);
+        assert_corruption_message(&refusal);
+        assert!(
+            refusal.contains(".dv"),
+            "compound={use_compound}: {refusal}"
+        );
+    }
+}
+
+/// A `.dv` as written before Issue #1978 (version 1.0, no footer) is
+/// refused with an error that asks for a rebuild, by a search that reads
+/// DocValues (a sort by a field) and by a merge, which reads no DocValues
+/// value and refuses it in the footer check.
+#[test]
+fn a_doc_values_part_written_before_its_footer_asks_for_a_rebuild() {
+    let storage = build_index(false, false);
+    let first = list_manifest_ids(&storage)[0].clone();
+    let name = format!("{first}.dv");
+    let mut bytes = read_file(&storage, &name);
+    assert_eq!(&bytes[..6], b"DVFF\x02\x00", "precondition: version 2.0");
+    assert!(bytes.ends_with(&MAGIC), "precondition: a footer");
+    bytes.truncate(bytes.len() - FOOTER_LEN);
+    bytes[4] = 1;
+    write_file(&storage, &name, &bytes);
+
+    let assert_asks_for_rebuild = |msg: &str| {
+        assert!(
+            msg.contains(&name)
+                && msg.contains("Unsupported DocValues version: 1.0")
+                && msg.contains("rebuild the index"),
+            "{msg}"
+        );
+    };
+    let store = LexicalStore::new(storage.clone(), config(false, false)).unwrap();
+    let query: Box<dyn Query> = Box::new(TermQuery::new("body", "common"));
+    let sorted = store.search(
+        LexicalSearchRequest::new(query)
+            .limit(100)
+            .sort_by_field_asc("rank"),
+    );
+    match sorted {
+        Ok(results) => {
+            let ids: Vec<u64> = results.hits.iter().map(|hit| hit.doc_id).collect();
+            panic!("a sort read the old .dv and found {ids:?}")
+        }
+        Err(err) => assert_asks_for_rebuild(&err.to_string()),
+    }
+    drop(store);
+
+    assert_asks_for_rebuild(&assert_merge_is_refused(&storage, false));
 }
 
 /// A corrupted `.delmap` never serves or publishes its deleted document as

@@ -11,14 +11,24 @@
 //! ## On-disk layout
 //!
 //! ```text
-//! "DVFF"(4B) | version(2B) | num_fields(u32 LE) | {
+//! "DVFF"(4B) | version(2B: 2, 0) | num_fields(u32 LE) | {
 //!     name_len(u32 LE) | name | num_values(u64 LE) | data_len(u64 LE) | rkyv payload
-//! } x num_fields
+//! } x num_fields | crc32(u32 LE) | "LCRC"(4B)
 //! ```
 //!
 //! `write_columns` writes the layout one column at a time, so a writer
 //! that builds each column on demand holds only one in memory (Issue
 //! #1168).
+//!
+//! The file ends in the checksum footer the other segment parts end in:
+//! the CRC-32 of every byte before it, then the footer magic (Issue
+//! #1978). The reader below reads a column by seeking to it, so no read
+//! checks the footer. `SegmentReader::check_integrity` verifies it when
+//! a merge or a field rebuild opens the segment, which reports a
+//! corrupted `.dv` there: those rebuild DocValues from the stored fields,
+//! so they would not carry the damage, but would not notice it either. A
+//! version 1.x file, written before the footer, is refused with an error
+//! that asks for the index to be rebuilt.
 //!
 //! [`DocValuesReader::load`] (Issue #1047 Phase 2) reads only the header and
 //! each field's directory entry (name, offset, length); the rkyv payload
@@ -40,11 +50,20 @@ use std::sync::{Arc, RwLock};
 use crate::error::{LaurusError, Result};
 use crate::lexical::core::field::FieldValue;
 use crate::storage::Storage;
+use crate::storage::checksum::CrcWriter;
+use crate::storage::structured::{ChecksumStatus, FOOTER_MAGIC, verify_file_checksum};
 use crate::util::alloc_bounds::{checked_capacity, checked_len, checked_len_u64};
 use crate::util::rkyv_buffer::read_aligned;
 
 /// DocValues file extension
 const DOC_VALUES_EXTENSION: &str = ".dv";
+
+/// The major version of the layout this build writes and reads: 2 since
+/// the file ends in a checksum footer (Issue #1978).
+const VERSION_MAJOR: u8 = 2;
+
+/// The minor version of the layout this build writes.
+const VERSION_MINOR: u8 = 0;
 
 /// Minimum bytes one field's directory record can occupy on disk: a 4-byte
 /// name length + a (possibly empty) name + an 8-byte value count + an
@@ -285,6 +304,9 @@ impl GeoColumn {
 /// loose `.dv` file or a compound-container part (#554); `output` is
 /// neither flushed nor closed here.
 ///
+/// The payload ends in the checksum footer over every byte written before
+/// it (Issue #1978), so `output` must start empty.
+///
 /// # Errors
 ///
 /// Returns an error, possibly after part of the payload was written, if
@@ -299,8 +321,9 @@ where
     let num_fields = u32::try_from(declared).map_err(|_| {
         LaurusError::Index(format!("Too many DocValues columns to write: {declared}"))
     })?;
+    let mut output = CrcWriter::new(output);
     output.write_all(b"DVFF")?;
-    output.write_all(&[1u8, 0u8])?; // version 1.0
+    output.write_all(&[VERSION_MAJOR, VERSION_MINOR])?;
     output.write_all(&num_fields.to_le_bytes())?;
 
     let mut written = 0usize;
@@ -337,7 +360,86 @@ where
             "DocValues header declared {declared} columns but {written} were written"
         )));
     }
+
+    let checksum = output.checksum();
+    let output = output.into_inner();
+    output.write_all(&checksum.to_le_bytes())?;
+    output.write_all(&FOOTER_MAGIC.to_le_bytes())?;
     Ok(())
+}
+
+/// Read a `.dv` file's magic and version, leaving `input` after them.
+///
+/// # Arguments
+///
+/// * `input` - The file, at its start.
+/// * `file_name` - The file's name, for the errors.
+///
+/// # Errors
+///
+/// Returns [`LaurusError::Index`] if the file does not start with the
+/// DocValues magic, or if its major version is not the one this build
+/// writes: a 1.x file has no checksum footer, and the error asks for the
+/// index to be rebuilt (Issue #1978). Returns an error, too, if reading
+/// fails.
+fn read_header(input: &mut dyn Read, file_name: &str) -> Result<()> {
+    let mut magic = [0u8; 4];
+    input.read_exact(&mut magic)?;
+    if &magic != b"DVFF" {
+        return Err(LaurusError::Index(format!(
+            "{file_name}: Invalid DocValues file format"
+        )));
+    }
+
+    let mut version = [0u8; 2];
+    input.read_exact(&mut version)?;
+    if version[0] != VERSION_MAJOR {
+        return Err(LaurusError::Index(format!(
+            "{file_name}: Unsupported DocValues version: {}.{} (expected \
+             {VERSION_MAJOR}.{VERSION_MINOR}). Pre-release format changes do not support older \
+             revisions; rebuild the index.",
+            version[0], version[1]
+        )));
+    }
+    Ok(())
+}
+
+/// Verify `segment_name`'s `.dv` file against its checksum footer, in one
+/// sequential pass (Issue #1978).
+///
+/// [`DocValuesReader::load`] reads only the header and the directory, and
+/// a column is read later by seeking to it, so no read checks the footer.
+/// `SegmentReader::check_integrity` calls this, so that a merge or a field
+/// rebuild reports a corrupted `.dv`: they build DocValues again from the
+/// stored fields, and would not notice it otherwise.
+///
+/// # Arguments
+///
+/// * `storage` - The storage the segment's parts are in.
+/// * `segment_name` - The segment's id, which names its `.dv` file.
+///
+/// # Errors
+///
+/// Returns [`LaurusError::Index`] naming the file if its header is refused
+/// as [`DocValuesReader::load`] refuses it, if it has no footer, or if the
+/// footer does not match its bytes. A segment without a `.dv` file passes.
+/// Returns an error, too, if reading the file fails.
+pub(crate) fn verify_doc_values(storage: &dyn Storage, segment_name: &str) -> Result<()> {
+    let file_name = format!("{segment_name}{DOC_VALUES_EXTENSION}");
+    if !storage.try_file_exists(&file_name)? {
+        return Ok(());
+    }
+    let mut input = storage.open_input(&file_name)?;
+    read_header(&mut input, &file_name)?;
+    match verify_file_checksum(input)? {
+        ChecksumStatus::Verified => Ok(()),
+        ChecksumStatus::Legacy(_) => Err(LaurusError::index(format!(
+            "{file_name}: has no checksum footer — the file is corrupted"
+        ))),
+        ChecksumStatus::Mismatch => Err(LaurusError::index(format!(
+            "{file_name}: checksum mismatch — the file is corrupted"
+        ))),
+    }
 }
 
 /// One field's on-disk location within a `.dv` file's directory, resolved
@@ -414,24 +516,9 @@ impl DocValuesReader {
         // technique as Issue #806's vector-segment bounds checks).
         let file_size = input.size()?;
 
-        // Read and verify magic number
-        let mut magic = [0u8; 4];
-        input.read_exact(&mut magic)?;
-        if &magic != b"DVFF" {
-            return Err(LaurusError::Index(
-                "Invalid DocValues file format".to_string(),
-            ));
-        }
-
-        // Read version
-        let mut version = [0u8; 2];
-        input.read_exact(&mut version)?;
-        if version[0] != 1 {
-            return Err(LaurusError::Index(format!(
-                "Unsupported DocValues version: {}.{}",
-                version[0], version[1]
-            )));
-        }
+        // The footer is left to `verify_doc_values`, which reads the whole
+        // file (Issue #1978).
+        read_header(&mut input, &file_name)?;
 
         // Read number of fields
         let mut num_fields_bytes = [0u8; 4];
@@ -555,7 +642,8 @@ impl DocValuesReader {
     /// then walks its tree.
     ///
     /// The payload is read into a 16-byte-aligned buffer and validated by
-    /// `rkyv::access`, as `.dv` has no checksum of its own.
+    /// `rkyv::access`, as no read of a column checks the `.dv` checksum
+    /// footer (Issue #1978).
     ///
     /// # Errors
     ///
@@ -659,6 +747,7 @@ mod tests {
     use crate::data::DataValue;
     use crate::storage::memory::MemoryStorage;
     use crate::storage::memory::MemoryStorageConfig;
+    use crate::storage::structured::FOOTER_LEN;
 
     fn memory_storage() -> Arc<dyn Storage> {
         Arc::new(MemoryStorage::new(MemoryStorageConfig::default()))
@@ -838,7 +927,7 @@ mod tests {
         {
             let mut output = storage.create_output(file_name).unwrap();
             output.write_all(b"DVFF").unwrap();
-            output.write_all(&[1u8, 0u8]).unwrap();
+            output.write_all(&[VERSION_MAJOR, VERSION_MINOR]).unwrap();
             // Declare an impossible number of fields for a file this
             // short.
             output.write_all(&u32::MAX.to_le_bytes()).unwrap();
@@ -865,7 +954,7 @@ mod tests {
         {
             let mut output = storage.create_output(file_name).unwrap();
             output.write_all(b"DVFF").unwrap();
-            output.write_all(&[1u8, 0u8]).unwrap();
+            output.write_all(&[VERSION_MAJOR, VERSION_MINOR]).unwrap();
             output.write_all(&1u32.to_le_bytes()).unwrap(); // num_fields = 1
             let name = b"f";
             output
@@ -886,6 +975,164 @@ mod tests {
             ),
             other => panic!("expected Index error, got {other:?}"),
         }
+    }
+
+    fn read_dv(storage: &Arc<dyn Storage>, segment_name: &str) -> Vec<u8> {
+        let mut input = storage
+            .open_input(&format!("{segment_name}{DOC_VALUES_EXTENSION}"))
+            .unwrap();
+        let mut bytes = Vec::new();
+        input.read_to_end(&mut bytes).unwrap();
+        bytes
+    }
+
+    fn write_dv(storage: &Arc<dyn Storage>, segment_name: &str, bytes: &[u8]) {
+        let mut output = storage
+            .create_output(&format!("{segment_name}{DOC_VALUES_EXTENSION}"))
+            .unwrap();
+        output.write_all(bytes).unwrap();
+        output.flush().unwrap();
+    }
+
+    fn year_column() -> Vec<(&'static str, Vec<(u64, FieldValue)>)> {
+        vec![("year", vec![(0, DataValue::Int64(2023))])]
+    }
+
+    /// A written `.dv` is version 2.0 and ends in the footer the other
+    /// parts end in (Issue #1978), which verifies.
+    #[test]
+    fn a_written_file_ends_in_a_checksum_footer_that_verifies() {
+        for columns in [year_column(), Vec::new()] {
+            let bytes = write_to_vec(columns).unwrap();
+            assert_eq!(bytes[4..6], [2, 0], "version 2.0");
+            let (payload, footer) = bytes.split_at(bytes.len() - FOOTER_LEN as usize);
+            assert_eq!(footer[..4], crc32fast::hash(payload).to_le_bytes());
+            assert_eq!(footer[4..], FOOTER_MAGIC.to_le_bytes());
+        }
+
+        let storage = memory_storage();
+        write_fixture(&storage, "segment_footed", year_column());
+        verify_doc_values(storage.as_ref(), "segment_footed").unwrap();
+        // A segment without DocValues has nothing to verify.
+        verify_doc_values(storage.as_ref(), "segment_without").unwrap();
+    }
+
+    /// The case the footer is for: a changed value still parses, and the
+    /// reader serves it; only the footer tells.
+    #[test]
+    fn a_changed_value_fails_the_check_though_the_reader_serves_it() {
+        const VALUE: i64 = 0x1122_3344_5566_7788;
+        let storage = memory_storage();
+        write_fixture(
+            &storage,
+            "segment_changed",
+            vec![(
+                "price",
+                vec![(0, DataValue::Int64(VALUE)), (1, DataValue::Int64(7))],
+            )],
+        );
+        let mut bytes = read_dv(&storage, "segment_changed");
+        let at: Vec<usize> = bytes
+            .windows(8)
+            .enumerate()
+            .filter(|(_, window)| *window == VALUE.to_le_bytes())
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(at.len(), 1, "precondition: the value's bytes: {at:?}");
+        bytes[at[0]] ^= 0x01;
+        write_dv(&storage, "segment_changed", &bytes);
+
+        let reader = DocValuesReader::load(storage.clone(), "segment_changed").unwrap();
+        assert_eq!(
+            reader.get_value("price", 0).unwrap(),
+            Some(DataValue::Int64(VALUE ^ 0x01)),
+            "precondition: the reader serves the changed value"
+        );
+
+        let err = verify_doc_values(storage.as_ref(), "segment_changed").unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("segment_changed.dv: checksum mismatch"),
+            "{msg}"
+        );
+    }
+
+    /// A footer that was changed or cut off fails the check.
+    #[test]
+    fn a_damaged_or_missing_footer_fails_the_check() {
+        /// A label, how the file is damaged, and what the error says.
+        type Case = (&'static str, fn(&mut Vec<u8>), &'static str);
+        let cases: [Case; 3] = [
+            (
+                "crc changed",
+                |bytes| {
+                    let at = bytes.len() - FOOTER_LEN as usize;
+                    bytes[at] ^= 0x01;
+                },
+                "checksum mismatch",
+            ),
+            (
+                "magic changed",
+                |bytes| {
+                    let at = bytes.len() - 1;
+                    bytes[at] ^= 0x01;
+                },
+                "has no checksum footer",
+            ),
+            (
+                "footer cut off",
+                |bytes| bytes.truncate(bytes.len() - FOOTER_LEN as usize),
+                "has no checksum footer",
+            ),
+        ];
+        let mut passed = Vec::new();
+        for (label, damage, expected) in cases {
+            let storage = memory_storage();
+            write_fixture(&storage, "segment_footer", year_column());
+            let mut bytes = read_dv(&storage, "segment_footer");
+            damage(&mut bytes);
+            write_dv(&storage, "segment_footer", &bytes);
+            match verify_doc_values(storage.as_ref(), "segment_footer") {
+                Err(err) if err.to_string().contains(expected) => {}
+                other => passed.push(format!("{label}: {other:?}")),
+            }
+        }
+        assert!(passed.is_empty(), "{passed:?}");
+    }
+
+    /// A `.dv` as written before Issue #1978, version 1.0 without a footer,
+    /// is refused with an error that asks for a rebuild: by the reader, and
+    /// by the check, which would otherwise take it for a footer-less file.
+    /// With a footer that matches, the version alone refuses it.
+    #[test]
+    fn a_version_1_file_is_refused_with_an_error_that_asks_for_a_rebuild() {
+        let storage = memory_storage();
+        let mut unfooted = write_to_vec(year_column()).unwrap();
+        unfooted.truncate(unfooted.len() - FOOTER_LEN as usize);
+        unfooted[4] = 1;
+        write_dv(&storage, "segment_v1", &unfooted);
+
+        let mut footed = write_to_vec(year_column()).unwrap();
+        footed[4] = 1;
+        crate::storage::structured::restamp_footer(&mut footed);
+        write_dv(&storage, "segment_v1_footed", &footed);
+
+        let mut accepted = Vec::new();
+        for segment in ["segment_v1", "segment_v1_footed"] {
+            let load = DocValuesReader::load(storage.clone(), segment).map(|_| ());
+            let check = verify_doc_values(storage.as_ref(), segment);
+            for (by, result) in [("load", load), ("check", check)] {
+                let refused = result.as_ref().is_err_and(|err| {
+                    let msg = err.to_string();
+                    msg.contains(&format!("{segment}.dv: Unsupported DocValues version: 1.0"))
+                        && msg.contains("rebuild the index")
+                });
+                if !refused {
+                    accepted.push(format!("{segment} by {by}: {result:?}"));
+                }
+            }
+        }
+        assert!(accepted.is_empty(), "{accepted:?}");
     }
 
     /// Values of every kind a geo column meets, one per id of `ids`: a
