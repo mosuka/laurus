@@ -702,6 +702,13 @@ check the deadline periodically and abort as soon as the budget is used up,
 returning a timeout error rather than running the query to completion first. The
 check is batched (every few thousand scanned documents), so an unset
 `timeout_ms` and the common in-budget case pay no measurable overhead.
+The walk over a field's terms that expands a wildcard, prefix, regexp or fuzzy
+term checks it too, every few thousand terms. The error is
+`LaurusError::DeadlineExceeded` (`DEADLINE_EXCEEDED` over gRPC, 504 over HTTP),
+naming `timeout_ms`; it was an `Index` error before
+([#1965](https://github.com/mosuka/laurus/issues/1965)). The engine's
+`search_with` stops the whole search, not only its lexical part, at a time
+limit or a cancellation flag (see [Engine](../../laurus/engine.md)).
 
 ### Builder Methods
 

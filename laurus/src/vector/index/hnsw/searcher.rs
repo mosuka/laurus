@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use crate::engine::interrupt::{Interrupt, Site};
 use crate::error::Result;
 use crate::vector::core::distance::{DistanceMetric, PreparedQuery};
 use crate::vector::core::distance_f16::distance_f16_unchecked;
@@ -31,6 +32,10 @@ use crate::vector::search::searcher::{
 use bit_vec::BitVec;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
+
+/// How many nodes an HNSW walk takes from its frontier between two checks
+/// of the thread's current interrupt (Issue #1965).
+const HNSW_CHECK_INTERVAL: u64 = 256;
 
 /// Upper bound on visited nodes for a filter-aware traversal, expressed as
 /// a multiple of `max(ef_search, top_k)` (Issue #645).
@@ -526,7 +531,11 @@ impl VectorIndexSearcher for HnswSearcher {
             results.candidates_examined = ids.len();
 
             let mut candidates: Vec<(u64, f32, f32, Vector)> = Vec::with_capacity(ids.len());
-            for &doc_id in ids.iter() {
+            for (position, &doc_id) in ids.iter().enumerate() {
+                // Issue #1965: as in the graph walk.
+                if (position as u64).is_multiple_of(HNSW_CHECK_INTERVAL) {
+                    Interrupt::check_current(Site::VectorScan)?;
+                }
                 if let Ok(Some(vector)) = self.index_reader.get_vector(doc_id, field_name) {
                     // Compute distance once and derive similarity from it.
                     // `similarity()` would otherwise re-run the SIMD distance
@@ -573,7 +582,11 @@ impl VectorIndexSearcher for HnswSearcher {
 
             let mut candidates: Vec<(u64, String, f32, f32, Vector)> =
                 Vec::with_capacity(candidates_list.len());
-            for (doc_id, field_name) in candidates_list.iter() {
+            for (position, (doc_id, field_name)) in candidates_list.iter().enumerate() {
+                // Issue #1965: as in the graph walk.
+                if (position as u64).is_multiple_of(HNSW_CHECK_INTERVAL) {
+                    Interrupt::check_current(Site::VectorScan)?;
+                }
                 if let Ok(Some(vector)) = self.index_reader.get_vector(*doc_id, field_name) {
                     let distance = metric.distance_with_prepared(&prepared_query, &vector.data)?;
                     let similarity = metric.distance_to_similarity(distance);
@@ -1051,9 +1064,10 @@ impl HnswSearcher {
         // worst case where admissible nodes are rare.
         //
         // The two paths are split deliberately: the pristine `else` branch is
-        // byte-for-byte the pre-#645 loop, so this bookkeeping cannot change
-        // the codegen (and thus the latency) of the common search that has
-        // neither a filter nor deletions — the dominant production case. The
+        // the pre-#645 loop, with only the interrupt check of Issue #1965
+        // added, so this bookkeeping cannot change the codegen (and thus the
+        // latency) of the common search that has neither a filter nor
+        // deletions — the dominant production case. The
         // bookkeeping branch carries the extra per-neighbour work (`n_visited`,
         // the allow-set probe, the deletion check) that the pristine path must
         // not pay for.
@@ -1071,7 +1085,15 @@ impl HnswSearcher {
                 .saturating_mul(MAX_VISIT_FACTOR);
             let mut n_visited = 1usize; // entry point already marked visited
 
+            // Issue #1965: the walk stops at the thread's current interrupt,
+            // checked at the first node and every `HNSW_CHECK_INTERVAL`
+            // after it.
+            let mut taken: u64 = 0;
             while let Some(curr) = candidates.pop() {
+                if taken.is_multiple_of(HNSW_CHECK_INTERVAL) {
+                    Interrupt::check_current(Site::Hnsw)?;
+                }
+                taken = taken.wrapping_add(1);
                 if let Some(furthest) = found.peek()
                     && curr.distance > furthest.distance
                     && found.len() >= ef_search
@@ -1146,10 +1168,17 @@ impl HnswSearcher {
                 }
             }
         } else {
-            // Pristine path (no filter, no deletions) — byte-for-byte the
-            // pre-#645 loop, so neither filtering (#645) nor deletion-awareness
-            // (#665) can perturb its codegen or latency.
+            // Pristine path (no filter, no deletions) — the pre-#645 loop,
+            // so neither filtering (#645) nor deletion-awareness (#665) can
+            // perturb its codegen or latency. Its one addition is the check
+            // of the thread's current interrupt at the first node and every
+            // `HNSW_CHECK_INTERVAL` after it (Issue #1965).
+            let mut taken: u64 = 0;
             while let Some(curr) = candidates.pop() {
+                if taken.is_multiple_of(HNSW_CHECK_INTERVAL) {
+                    Interrupt::check_current(Site::Hnsw)?;
+                }
+                taken = taken.wrapping_add(1);
                 if let Some(furthest) = found.peek()
                     && curr.distance > furthest.distance
                     && found.len() >= ef_search

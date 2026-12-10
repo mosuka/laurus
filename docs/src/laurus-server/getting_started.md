@@ -17,6 +17,7 @@ laurus serve [OPTIONS]
 | `--port <PORT>` | `-p` | `LAURUS_PORT` | `50051` | Listen port |
 | `--http-port <PORT>` | -- | `LAURUS_HTTP_PORT` | -- | HTTP Gateway port (enables HTTP gateway when set) |
 | `--max-result-window <N>` | -- | `LAURUS_MAX_RESULT_WINDOW` | `10000` | Largest `offset + limit` per search; larger searches are rejected |
+| `--search-timeout-ms <MS>` | -- | `LAURUS_SEARCH_TIMEOUT_MS` | `30000` | Time limit of a search or suggest call, in milliseconds; a call past it fails with `DEADLINE_EXCEEDED` (HTTP 504). `0` for none |
 
 Log verbosity is controlled by the standard `RUST_LOG` environment variable (default: `info`).
 See [env_logger syntax](https://docs.rs/env_logger/latest/env_logger/#enabling-logging) for filter directives such as `RUST_LOG=laurus=debug,tonic=warn`.

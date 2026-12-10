@@ -213,6 +213,9 @@ graph LR
 | メソッド | 説明 |
 | :--- | :--- |
 | `search(request)` | 統一検索の実行（Lexical、Vector、またはハイブリッド） |
+| `search_with(request, &interrupt)` | 時間の上限か取り消しの旗で止まる `search`（[時間の上限と取り消し](#時間の上限と取り消し) を参照） |
+| `search_batch(requests)` / `search_batch_with(requests, &interrupt)` | 複数の検索を、埋め込みが済んだ順に 1 つずつ走らせる。`_with` の形は 1 つの interrupt で全部を止める |
+| `suggest(request)` / `suggest_with(request, &interrupt)` | field の語からの綴りの候補。`_with` の形は interrupt で止まる |
 
 `search()` メソッドは `SearchRequest` を受け取ります。SearchRequestにはLexicalクエリ、Vectorクエリ、またはその両方を含めることができます。両方が指定された場合、結果は指定された `FusionAlgorithm` で統合されます。
 
@@ -237,6 +240,35 @@ let request = SearchRequestBuilder::new()
 
 let results = engine.search(request).await?.results;
 ```
+
+### 時間の上限と取り消し
+
+`search_with`・`search_batch_with`・`suggest_with` は、要求とは別に `Interrupt`
+を受け取ります（Issue #1965）。時間の上限、`CancelFlag`、その両方、またはどちらも無し
+（`Interrupt::never()`。`search`・`search_batch`・`suggest` はこれを渡す）です。上限に
+達するか旗が立つと、仕事は次の確かめで止まり、上限を名指す `LaurusError::DeadlineExceeded`
+か、`LaurusError::OperationCancelled` で失敗します。旗を先に見ます。
+
+確かめる場所は、始め、await する埋め込みの後ごと、filter の文書を読む間、field の語を
+たどる間（wildcard・prefix・regexp・fuzzy の展開と、綴りの候補）、postings やベクトルを
+走査する間（数千の文書・語ごと、数百のベクトルごと）、group の検索の round ごと、再採点する候補ごと、
+ページの文書を読む前、highlight する hit ごと、suggest の token ごとです。await している
+間の埋め込みは止まりません。止めるには future を drop します。engine が読む時計が進まない
+`wasm32` では、時間の上限は 0 のときにだけ届きます。
+
+```rust
+use std::time::Duration;
+use laurus::{CancelFlag, Interrupt};
+
+let flag = CancelFlag::new();
+let interrupt = Interrupt::after(Duration::from_secs(5), "the caller's limit of 5 s")
+    .cancelled_by(&flag);
+let results = engine.search_with(request, &interrupt).await?.results;
+// ほかの場所から止めるには: flag.raise();
+```
+
+`laurus serve` は、検索と suggest の呼び出しをすべてこの形で、`server.search_timeout_ms`
+の下で走らせます（[サーバー設定](../laurus-server/configuration.md) を参照）。
 
 ### ウォームアップ
 
@@ -326,7 +358,7 @@ if let Some(total) = response.total_hits {
 | :--- | :--- | :--- | :--- |
 | `field_boosts` | `HashMap<String, f32>` | 空 | フィールドごとのスコア倍率。各倍率は有限で `0` 以上（`-0.0` は拒否）。`0` では一致した文書が lexical スコア `0` で残る（`CombinedFields` のマルチフィールドクエリは今どおり `0` を拒否する） |
 | `min_score` | `f32` | 0.0 | 最小スコアしきい値。有限でなければならない。検索は負のブーストを拒否するので、lexical スコアは負にならず、負のしきい値は `0.0` と同じ |
-| `timeout_ms` | `Option<u64>` | None | 検索タイムアウト（ミリ秒） |
+| `timeout_ms` | `Option<u64>` | None | lexical の検索の時間の上限（ミリ秒）。超えると `DeadlineExceeded` で失敗する。multi-term のクエリを展開する、field の語をたどる繰り返しにも効く |
 | `parallel` | `bool` | false | セグメント検索を並列実行するか |
 | `sort_by` | `SortField` | `Score` | Lexical結果のソート順 |
 | `highlight` | `Option<HighlightOptions>` | None | 検索結果ハイライトの対象フィールドと設定。`None` の場合、各ヒットの `SearchResult::highlights` は空のまま。`SearchRequestBuilder::highlight` / `.highlight_config` で設定する（[ハイライト](./highlighting.md)参照）。Vector-onlyのリクエストでは無視される |

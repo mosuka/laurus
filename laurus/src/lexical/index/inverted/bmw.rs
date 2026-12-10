@@ -16,8 +16,8 @@
 //! Should-only Boolean queries against a [`TopDocsCollector`]; every
 //! other query / collector keeps the existing matcher-driven path.
 
+use crate::engine::interrupt::{Interrupt, Site};
 use crate::error::Result;
-use crate::lexical::index::inverted::searcher::Deadline;
 use crate::lexical::query::Query;
 use crate::lexical::query::boolean::{BooleanQuery, Occur};
 use crate::lexical::query::collector::Collector;
@@ -136,7 +136,11 @@ impl BlockMaxOrExecutor {
     /// [`crate::lexical::index::inverted::searcher::DEADLINE_CHECK_INTERVAL`]
     /// pivot iterations so a timed search aborts this loop mid-flight rather
     /// than running it to completion.
-    pub fn run<C: Collector>(mut self, mut collector: C, deadline: Option<Deadline>) -> Result<C> {
+    pub fn run<C: Collector>(
+        mut self,
+        mut collector: C,
+        deadline: Option<&Interrupt>,
+    ) -> Result<C> {
         // The clauses still iterating, with their documents, ascending by
         // document. The pivot prefix-sum scan below depends on this order.
         // The sort is stable, so the clauses on one document start in the
@@ -155,7 +159,7 @@ impl BlockMaxOrExecutor {
         let mut scanned: u64 = 0;
         loop {
             if let Some(d) = deadline {
-                d.check(scanned)?;
+                d.check_every(Site::Scan, scanned)?;
             }
             scanned = scanned.wrapping_add(1);
 

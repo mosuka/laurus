@@ -26,7 +26,8 @@ All Laurus operations return `Result<T>`, which is an alias for `std::result::Re
 | `ResourceExhausted` | Resource limits exceeded | Out of memory, too many open files |
 | `SerializationError` | Binary serialization errors | Corrupt data on disk |
 | `IncompatibleFormat` | An on-disk format this build cannot read | A WAL whose version this build does not know, which a newer build wrote (the open fails; open the index with that build); a vector segment from before quantization headers |
-| `OperationCancelled` | Operation was cancelled | Timeout, user cancellation |
+| `OperationCancelled` | Operation was cancelled | A search or suggest whose `CancelFlag` was raised (Issue #1965), user cancellation |
+| `DeadlineExceeded` | A search or suggest ran past its time limit | The time limit of `Engine::search_with`'s `Interrupt`, a lexical `timeout_ms`, or a server's `search_timeout_ms`; the message names the limit (Issue #1965) |
 | `WritesStopped` | The engine stopped accepting writes | An earlier write failed at or after its WAL append (an I/O error, disk full), or panicked before it finished; reopen the index |
 | `NotImplemented` | Feature not available | Unimplemented operation |
 | `Other` | Generic errors | Timeout, invalid config, not found |
@@ -199,6 +200,7 @@ match engine.put_document("doc-1", doc).await {
 | `LaurusError::field(msg)` | `Field` variant |
 | `LaurusError::other(msg)` | `Other` variant |
 | `LaurusError::cancelled(msg)` | `OperationCancelled` variant |
+| `LaurusError::deadline_exceeded(msg)` | `DeadlineExceeded` variant |
 | `LaurusError::invalid_argument(msg)` | `InvalidArgument` variant |
 | `LaurusError::writes_stopped(msg)` | `WritesStopped` variant |
 | `LaurusError::invalid_config(msg)` | `Other` with "Invalid configuration" prefix |

@@ -674,6 +674,12 @@ Lexical 検索の動作パラメータは `SearchRequestBuilder` のメソッド
 即座に中断してタイムアウトエラーを返します（従来のようにクエリを完走してから判定するのではありません）。
 チェックはバッチ化されている（数千ドキュメント走査ごと）ため、`timeout_ms` 未設定時や予算内に収まる
 通常ケースでは計測可能なオーバーヘッドはありません。
+wildcard・prefix・regexp・fuzzy の語を展開する、field の語をたどる繰り返しも、数千の語ごとに
+チェックします。エラーは `timeout_ms` を名指す `LaurusError::DeadlineExceeded`（gRPC では
+`DEADLINE_EXCEEDED`、HTTP では 504）で、以前は `Index` のエラーでした
+（[#1965](https://github.com/mosuka/laurus/issues/1965)）。engine の `search_with` は、時間の
+上限か取り消しの旗で、lexical の部分だけでなく検索の全体を止めます
+（[Engine](../../laurus/engine.md) を参照）。
 
 ### ビルダーメソッド
 

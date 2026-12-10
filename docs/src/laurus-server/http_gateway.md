@@ -969,6 +969,13 @@ See [Query DSL → 3D Geographic Queries](../concepts/query_dsl.md#3d-geographic
 
 ## Request/Response Format
 
+A search, batch search or suggestion past the server's time limit,
+`server.search_timeout_ms` (30 seconds by default), or past a lexical
+`timeout_ms`, fails with `504 Gateway Timeout` whose message names the limit
+(Issue #1965). Closing the connection stops the call's work on the server;
+a call the gRPC service reports cancelled maps to `499` (Client Closed
+Request). See [gRPC API → Time Limit and Cancellation](grpc_api.md#time-limit-and-cancellation).
+
 All request and response bodies use JSON. The JSON structure mirrors the gRPC protobuf messages. See [gRPC API Reference](grpc_api.md) for the full message definitions.
 
 Each key takes the JSON types the sections above describe (most take one; `highlight`, for example, takes an array or an object), and for a key that may be omitted, `null` is the same as omitting it. A value of another type is rejected with `400 Bad Request` whose message names the key, and nothing is written or searched: the string `"true"` or the number `1` for a boolean (Issue #1511), and the string `"2"` for a number, the number `1` for a string, or a string or an array for an object (Issue #1524). A server older than these fixes read such a value as omitted, or dropped it. The server checks the parameters of an analyzer's char filters, tokenizer and token filters (Issue #1478) and of an embedder (Issue #1702) instead: its message names the analyzer and the component, or the embedder, and then gives serde's description of the problem, which names a missing key but, for a value of the wrong type, only the type expected (see [Create an Index](#create-an-index)). In `POST /v1/search/batch`, the message starts with the position of the query that failed, such as `queries[1]: query must be a string`, and none of the queries is run.

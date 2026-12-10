@@ -40,6 +40,7 @@ host = "0.0.0.0"
 port = 50051
 http_port = 8080  # Optional: enables HTTP Gateway
 max_result_window = 10000  # Optional; largest offset + limit per search
+search_timeout_ms = 30000  # Optional; time limit of a search or suggest call, 0 for none
 
 [index.wal]
 sync_policy = "group"          # "per_record" (default) | "group"
@@ -73,7 +74,7 @@ Caused by:
       |
     3 | prot = 50051
       | ^^^^
-    unknown field `prot`, expected one of `host`, `port`, `http_port`, `max_result_window`
+    unknown field `prot`, expected one of `host`, `port`, `http_port`, `max_result_window`, `search_timeout_ms`
 ```
 
 ### Field Reference
@@ -86,6 +87,7 @@ Caused by:
 | `port` | Integer | `50051` | Listen port for the gRPC server |
 | `http_port` | Integer | -- | HTTP Gateway port. When set, the HTTP/JSON gateway starts alongside gRPC. |
 | `max_result_window` | Integer | `10000` | Largest `offset + limit` a search may request (the default `limit` of 10 counts when `limit` is unset). Larger searches (gRPC, HTTP and MCP) are rejected with `INVALID_ARGUMENT` / HTTP 400. Must be at least 1. Like Elasticsearch's `index.max_result_window` (Issue #1367). |
+| `search_timeout_ms` | Integer | `30000` | Time limit, in milliseconds, of one `Search`, `SearchStream`, `SearchBatch` or `Suggest` call (and of the HTTP and MCP calls over them), from when the server starts it. A call past it stops its work, frees the index and fails with `DEADLINE_EXCEEDED` / HTTP 504, naming this setting. A client's shorter deadline (gRPC `grpc-timeout`) also stops it. `0` sets no limit (Issue #1965). |
 
 #### `[index]` Section
 
@@ -175,6 +177,7 @@ Elasticsearch and Solr; this is not a setting.
 | `LAURUS_PORT` | `server.port` | gRPC listen port |
 | `LAURUS_HTTP_PORT` | `server.http_port` | HTTP Gateway port |
 | `LAURUS_MAX_RESULT_WINDOW` | `server.max_result_window` | Largest `offset + limit` per search |
+| `LAURUS_SEARCH_TIMEOUT_MS` | `server.search_timeout_ms` | Time limit of a search or suggest call, in milliseconds (`0` for none) |
 | `LAURUS_INDEX_DIR` | `--index-dir` (global option) | Index data directory |
 | `RUST_LOG` | -- | Log filter directive (e.g. `info`, `debug`, `laurus=debug,tonic=warn`) |
 | `LAURUS_CONFIG` | -- | Path to TOML config file |
@@ -188,6 +191,7 @@ Elasticsearch and Solr; this is not a setting.
 | `--port <PORT>` | `-p` | `50051` | gRPC listen port |
 | `--http-port <PORT>` | -- | -- | HTTP Gateway port |
 | `--max-result-window <N>` | -- | `10000` | Largest `offset + limit` per search |
+| `--search-timeout-ms <MS>` | -- | `30000` | Time limit of a search or suggest call, in milliseconds (`0` for none) |
 | `--index-dir <PATH>` | -- | `./laurus_index` | Index data directory (global option) |
 
 ## Common Configurations

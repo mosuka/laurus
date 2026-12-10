@@ -674,7 +674,7 @@ Issue #1551 より前は、この 3 つのフィールドが proto3 の素のス
 | フィールド | 型 | 説明 |
 | :--- | :--- | :--- |
 | `min_score` | `float` | lexical スコアの下限。`0`（未設定）は閾値なし。lexical スコアは負にならないので、負の値も同じ。非有限値は、`query` のない要求でも `INVALID_ARGUMENT` で拒否される（Issue #1540） |
-| `timeout_ms` | `optional uint64` | 検索タイムアウト（ミリ秒）。未設定または `0` はタイムアウトなし |
+| `timeout_ms` | `optional uint64` | lexical の検索の時間の上限（ミリ秒）。超えると `DEADLINE_EXCEEDED` で失敗する。multi-term のクエリを展開する、field の語をたどる繰り返しにも効く。未設定または `0` は上限無し |
 | `parallel` | `bool` | 並列検索を有効化 |
 | `sort_by` | `SortSpec` | スコアの代わりにフィールドでソート |
 
@@ -889,6 +889,25 @@ Issue #1551 より前は、この 3 つのフィールドが proto3 の素のス
 
 ---
 
+## 時間の上限と取り消し
+
+`Search`・`SearchStream`・`SearchBatch`・`Suggest` は、どれも server の時間の上限
+`server.search_timeout_ms`（既定 30 秒、`0` で無し。[設定](configuration.md) を参照）の下で
+走ります。上限は server が呼び出しを始めた時点から数え、インデックスを待つ時間も含みます
+（Issue #1965）。上限を超えた呼び出しは仕事を止め、インデックスを放し、`DEADLINE_EXCEEDED`
+で失敗します:
+
+```text
+Deadline exceeded: the request ran past the server's time limit of 30000 ms; raise server.search_timeout_ms (--search-timeout-ms, LAURUS_SEARCH_TIMEOUT_MS), or set it to 0 for none
+```
+
+`SearchBatch` は、全部の問いを 1 つの上限の下で走らせます。呼び出しは、client が取り消した
+とき、接続が切れたとき、client 自身の期限（`grpc-timeout`）が先に来たときにも止まります。
+最後の場合は tonic が `CANCELLED`（`Timeout expired`）で呼び出しを終えますが、期限を自分で
+数える gRPC の client は、その前に自分の誤りで呼び出しを終えているので、これを見ません。
+lexical の `timeout_ms` を超えた検索も、`timeout_ms` を名指して `DEADLINE_EXCEEDED` で
+失敗します。
+
 ## エラーハンドリング
 
 gRPC エラーは標準の `Status` コードとして返されます。
@@ -900,5 +919,7 @@ gRPC エラーは標準の `Status` コードとして返されます。
 | 書き込みの停止 | `FAILED_PRECONDITION` | それ以前の書き込みが write-ahead log への追記以降に失敗した後の、書き込み・コミット・フィールド変更。サーバーを再起動するとログが再生され、レコードがログに完全に届いていればその書き込みが丸ごと適用され、届いていなければ適用されません（[失敗した書き込み](../laurus/persistence.md#失敗した書き込み)を参照）。呼び出しがキャンセルされても、期限が切れても、クライアントが切断しても、書き込みは止まりません。その呼び出しの各ドキュメントは、すべて適用されているか、まったく書かれていないかのどちらかです |
 | 残った store | `FAILED_PRECONDITION` | `store/` があり `schema.toml` がないデータディレクトリで `CreateIndex` が呼び出された場合 |
 | インデックスが既に存在 | `ALREADY_EXISTS` | `CreateIndex` が 2 回呼び出された場合、ほかのプロセスが作成したインデックスに対して呼び出された場合、ほかのプロセスがデータディレクトリでインデックスを作成または open している間に呼び出された場合 |
+| 時間の上限の超過 | `DEADLINE_EXCEEDED` | `server.search_timeout_ms` か lexical の `timeout_ms` を超えた検索・suggest（[時間の上限と取り消し](#時間の上限と取り消し) を参照） |
+| 取り消し | `CANCELLED` | client が取り消したか、接続が切れた検索・suggest |
 | 未実装 | `UNIMPLEMENTED` | まだサポートされていない機能 |
 | 内部エラー | `INTERNAL` | I/O、ストレージ、または予期しないエラー、読み込めない Lindera 辞書 |

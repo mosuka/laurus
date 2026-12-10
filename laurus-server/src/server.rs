@@ -25,6 +25,17 @@ use crate::service::{
     document::DocumentService, health::HealthService, index::IndexService, search::SearchService,
 };
 
+/// The search service over `engine`, with the limits of `config`'s
+/// `[server]` table: the result window (Issue #1367) and the time limit of
+/// a call (Issue #1965).
+fn search_service(config: &Config, engine: Arc<RwLock<Option<laurus::Engine>>>) -> SearchService {
+    SearchService {
+        engine,
+        max_result_window: config.server.max_result_window,
+        search_timeout: config.server.search_timeout(),
+    }
+}
+
 /// Starts the server based on the given configuration.
 ///
 /// If `http_port` is configured, both the gRPC server and HTTP Gateway are
@@ -99,10 +110,7 @@ pub async fn run(config: &Config) -> anyhow::Result<()> {
         commit_policy,
         query_limits,
     };
-    let search_service = SearchService {
-        engine: engine.clone(),
-        max_result_window: config.server.max_result_window,
-    };
+    let search_service = search_service(config, engine.clone());
 
     let grpc_addr: SocketAddr = format!("{}:{}", config.server.host, config.server.port).parse()?;
     tracing::info!("gRPC server listening on {grpc_addr}");
@@ -331,6 +339,25 @@ mod tests {
         .unwrap();
 
         assert!(engine.is_some());
+    }
+
+    /// Issue #1965: the search service takes the configured time limit of a
+    /// call, none for `0`.
+    #[test]
+    fn the_search_service_takes_the_time_limit() {
+        let engine = Arc::new(RwLock::new(None));
+        let mut config = Config::default();
+        assert_eq!(
+            search_service(&config, engine.clone()).search_timeout,
+            Some(std::time::Duration::from_secs(30))
+        );
+        config.server.search_timeout_ms = 250;
+        assert_eq!(
+            search_service(&config, engine.clone()).search_timeout,
+            Some(std::time::Duration::from_millis(250))
+        );
+        config.server.search_timeout_ms = 0;
+        assert_eq!(search_service(&config, engine).search_timeout, None);
     }
 
     /// Issue #1965: the index opened at start-up takes the configured limits

@@ -394,6 +394,13 @@ pub struct ServeCommand {
     /// searches are rejected with INVALID_ARGUMENT (HTTP 400).
     #[arg(long = "max-result-window", env = "LAURUS_MAX_RESULT_WINDOW")]
     pub max_result_window: Option<std::num::NonZeroUsize>,
+
+    /// The time limit of one search or suggest call, in milliseconds
+    /// (default 30000; 0 for none). A call past it stops and fails with
+    /// DEADLINE_EXCEEDED (HTTP 504); a client's shorter grpc-timeout also
+    /// stops it.
+    #[arg(long = "search-timeout-ms", env = "LAURUS_SEARCH_TIMEOUT_MS")]
+    pub search_timeout_ms: Option<u64>,
 }
 
 // --- Search ---
@@ -622,6 +629,33 @@ mod tests {
             Some(50_000)
         );
         assert!(serve_max_result_window(&["--max-result-window", "0"]).is_err());
+    }
+
+    /// Issue #1965: `serve --search-timeout-ms` overrides the config value;
+    /// `0` is accepted (no limit).
+    #[test]
+    fn serve_parses_search_timeout_ms() {
+        let parse = |args: &[&str]| -> Option<u64> {
+            let cli = Cli::try_parse_from(["laurus", "serve"].iter().chain(args)).unwrap();
+            match cli.command {
+                Command::Serve(serve) => serve.search_timeout_ms,
+                _ => unreachable!("parsed a serve command"),
+            }
+        };
+        assert_eq!(parse(&[]), None);
+        assert_eq!(parse(&["--search-timeout-ms", "250"]), Some(250));
+        assert_eq!(parse(&["--search-timeout-ms", "0"]), Some(0));
+        // Read from the environment too.
+        let command = <Cli as clap::CommandFactory>::command();
+        let serve = command.find_subcommand("serve").unwrap();
+        let arg = serve
+            .get_arguments()
+            .find(|arg| arg.get_long() == Some("search-timeout-ms"))
+            .unwrap();
+        assert_eq!(
+            arg.get_env().and_then(|name| name.to_str()),
+            Some("LAURUS_SEARCH_TIMEOUT_MS")
+        );
     }
 
     fn search_group_by(args: &[&str]) -> Result<(Option<String>, Option<usize>), clap::Error> {

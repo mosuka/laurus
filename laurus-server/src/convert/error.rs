@@ -18,9 +18,19 @@ pub fn to_status(err: LaurusError) -> Status {
 /// Status that names the failing query as `queries[i]`, the name
 /// `SearchBatch` gives a malformed query too (Issue #1553). The code is
 /// that of the query's own error. Any other error converts as in
-/// [`to_status`].
+/// [`to_status`], and so does a batch past its time limit or cancelled
+/// (Issue #1965): the limit is the whole batch's, and the query that
+/// happened to see it first is not named.
 pub fn batch_search_to_status(err: LaurusError) -> Status {
     match err {
+        LaurusError::BatchSearch { source, .. }
+            if matches!(
+                *source,
+                LaurusError::DeadlineExceeded(_) | LaurusError::OperationCancelled(_)
+            ) =>
+        {
+            to_status(*source)
+        }
         LaurusError::BatchSearch {
             failed_index,
             source,
@@ -51,6 +61,10 @@ fn code_for(err: &LaurusError) -> tonic::Code {
         LaurusError::NotImplemented(_) => tonic::Code::Unimplemented,
         // Retrying cannot succeed until the index is reopened (Issue #1492).
         LaurusError::WritesStopped(_) => tonic::Code::FailedPrecondition,
+        // A search or a suggest past its time limit, or cancelled (Issue
+        // #1965).
+        LaurusError::DeadlineExceeded(_) => tonic::Code::DeadlineExceeded,
+        LaurusError::OperationCancelled(_) => tonic::Code::Cancelled,
         LaurusError::BatchIngest { source, .. } | LaurusError::BatchSearch { source, .. } => {
             code_for(source)
         }
@@ -188,6 +202,29 @@ mod tests {
         let status = batch_search_to_status(LaurusError::invalid_argument("bad value"));
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
         assert_eq!(status.message(), "Invalid argument: bad value");
+    }
+
+    /// Issue #1965: a search or a suggest past its time limit, or
+    /// cancelled, alone or in a batch.
+    #[test]
+    fn a_time_limit_and_a_cancellation_have_their_codes() {
+        let deadline = || LaurusError::deadline_exceeded("the request ran past a limit");
+        assert_eq!(to_status(deadline()).code(), tonic::Code::DeadlineExceeded);
+        assert_eq!(
+            to_status(LaurusError::cancelled("the request was cancelled")).code(),
+            tonic::Code::Cancelled
+        );
+        let batch = LaurusError::BatchSearch {
+            failed_index: 0,
+            source: Box::new(deadline()),
+        };
+        let status = batch_search_to_status(batch);
+        assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
+        // The whole batch's limit: no query is named.
+        assert_eq!(
+            status.message(),
+            "Deadline exceeded: the request ran past a limit"
+        );
     }
 
     /// Issue #1730: an error of the core keeps the code `to_status` gives

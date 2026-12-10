@@ -718,7 +718,7 @@ Any other value is rejected with `INVALID_ARGUMENT` (Issue #1540); weights used 
 | Field | Type | Description |
 | :--- | :--- | :--- |
 | `min_score` | `float` | Minimum lexical score. `0` (unset) means no threshold; lexical scores are never negative, so a negative value is the same. A non-finite value is rejected with `INVALID_ARGUMENT`, also on a request without a `query` (Issue #1540) |
-| `timeout_ms` | `optional uint64` | Search timeout in milliseconds. Unset or `0` means no timeout |
+| `timeout_ms` | `optional uint64` | Time limit of the lexical search in milliseconds; past it the search fails with `DEADLINE_EXCEEDED`. It also bounds the walk over a field's terms that expands a multi-term query. Unset or `0` means none |
 | `parallel` | `bool` | Enable parallel search |
 | `sort_by` | `SortSpec` | Sort by a field instead of score |
 
@@ -954,6 +954,27 @@ Each `SearchResult` is then a group's best chunk:
 
 ---
 
+## Time Limit and Cancellation
+
+`Search`, `SearchStream`, `SearchBatch` and `Suggest` each run under the
+server's time limit, `server.search_timeout_ms` (30 seconds by default; `0`
+for none; see [Configuration](configuration.md)), counted from when the
+server starts the call, waiting for the index included (Issue #1965). A
+call past it stops its work, frees the index, and fails with
+`DEADLINE_EXCEEDED`:
+
+```text
+Deadline exceeded: the request ran past the server's time limit of 30000 ms; raise server.search_timeout_ms (--search-timeout-ms, LAURUS_SEARCH_TIMEOUT_MS), or set it to 0 for none
+```
+
+A `SearchBatch` runs all its queries under one limit. A call also stops
+when its client cancels it or goes away, and when the client's own deadline
+(`grpc-timeout`) passes first: tonic then ends the call with `CANCELLED`
+(`Timeout expired`), which a gRPC client that counts its deadline itself
+does not see, as it has already ended the call with its own error. A
+lexical `timeout_ms` past its limit fails the search with
+`DEADLINE_EXCEEDED` too, naming `timeout_ms`.
+
 ## Error Handling
 
 gRPC errors are returned as standard `Status` codes:
@@ -965,5 +986,7 @@ gRPC errors are returned as standard `Status` codes:
 | Writes stopped | `FAILED_PRECONDITION` | A write, commit or field change after an earlier write failed at or after its write-ahead-log append; restart the server to replay the log, which applies that write whole if its record reached the log in full, and otherwise not at all (see [Failed Writes](../laurus/persistence.md#failed-writes)). A write whose call is cancelled, whose deadline expires or whose client disconnects does not stop writes: each of its documents is either applied in full or not written at all |
 | Leftover store | `FAILED_PRECONDITION` | `CreateIndex` over a data directory that has a `store/` but no `schema.toml` |
 | Index already exists | `ALREADY_EXISTS` | `CreateIndex` called twice, over an index another process created, or while another process creates or opens an index in the data directory |
+| Deadline exceeded | `DEADLINE_EXCEEDED` | A search or suggest past `server.search_timeout_ms` or a lexical `timeout_ms` (see [Time Limit and Cancellation](#time-limit-and-cancellation)) |
+| Operation cancelled | `CANCELLED` | A search or suggest whose client cancelled it or went away |
 | Not implemented | `UNIMPLEMENTED` | Feature not yet supported |
 | Internal errors | `INTERNAL` | I/O, storage, or unexpected errors, a Lindera dictionary that cannot be loaded |

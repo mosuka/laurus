@@ -91,6 +91,7 @@ async fn start_server(engine: Arc<RwLock<Option<Engine>>>) -> SocketAddr {
     let svc = SearchService {
         engine,
         max_result_window: laurus_server::config::DEFAULT_MAX_RESULT_WINDOW,
+        search_timeout: None,
     };
     let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener).map(|conn| {
         if let Ok(ref stream) = conn {

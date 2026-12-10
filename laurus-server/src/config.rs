@@ -23,6 +23,10 @@ use std::time::Duration;
 /// `index.max_result_window`.
 pub const DEFAULT_MAX_RESULT_WINDOW: NonZeroUsize = NonZeroUsize::new(10_000).unwrap();
 
+/// Default for [`ServerConfig::search_timeout_ms`]: 30 seconds (Issue
+/// #1965).
+pub const DEFAULT_SEARCH_TIMEOUT_MS: u64 = 30_000;
+
 /// Top-level configuration loaded from a TOML file.
 #[derive(Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -54,6 +58,20 @@ pub struct ServerConfig {
     /// least 1.
     #[serde(default = "default_max_result_window")]
     pub max_result_window: NonZeroUsize,
+    /// The time limit of one `Search`, `SearchStream`, `SearchBatch` or
+    /// `Suggest` call, in milliseconds, from when the server starts it
+    /// (Issue #1965). A call that runs past it stops, frees the index, and
+    /// fails with `DEADLINE_EXCEEDED` (HTTP 504). A client's shorter
+    /// deadline (`grpc-timeout`) also stops it. `0` sets no limit.
+    #[serde(default = "default_search_timeout_ms")]
+    pub search_timeout_ms: u64,
+}
+
+impl ServerConfig {
+    /// [`Self::search_timeout_ms`] as a [`Duration`], `None` for `0`.
+    pub fn search_timeout(&self) -> Option<Duration> {
+        (self.search_timeout_ms > 0).then(|| Duration::from_millis(self.search_timeout_ms))
+    }
 }
 
 impl Default for ServerConfig {
@@ -63,6 +81,7 @@ impl Default for ServerConfig {
             port: default_port(),
             http_port: None,
             max_result_window: default_max_result_window(),
+            search_timeout_ms: default_search_timeout_ms(),
         }
     }
 }
@@ -314,6 +333,10 @@ fn default_max_result_window() -> NonZeroUsize {
     DEFAULT_MAX_RESULT_WINDOW
 }
 
+fn default_search_timeout_ms() -> u64 {
+    DEFAULT_SEARCH_TIMEOUT_MS
+}
+
 fn default_data_dir() -> PathBuf {
     PathBuf::from("./laurus_data")
 }
@@ -502,6 +525,23 @@ mod tests {
 
         let set: Config = toml::from_str("[server]\nmax_result_window = 50000").unwrap();
         assert_eq!(set.server.max_result_window.get(), 50_000);
+    }
+
+    /// Issue #1965: 30 seconds unless set; `0` sets none.
+    #[test]
+    fn search_timeout_defaults_to_30_seconds_and_0_sets_none() {
+        let empty: Config = toml::from_str("").unwrap();
+        assert_eq!(empty.server.search_timeout_ms, DEFAULT_SEARCH_TIMEOUT_MS);
+        assert_eq!(empty.server.search_timeout(), Some(Duration::from_secs(30)));
+        assert_eq!(ServerConfig::default().search_timeout_ms, 30_000);
+
+        let set: Config = toml::from_str("[server]\nsearch_timeout_ms = 250").unwrap();
+        assert_eq!(
+            set.server.search_timeout(),
+            Some(Duration::from_millis(250))
+        );
+        let none: Config = toml::from_str("[server]\nsearch_timeout_ms = 0").unwrap();
+        assert_eq!(none.server.search_timeout(), None);
     }
 
     #[test]

@@ -81,9 +81,16 @@ pub enum LaurusError {
     #[error("Thread join error: {0}")]
     ThreadJoinError(String),
 
-    /// Operation cancelled
+    /// Operation cancelled, such as a search whose
+    /// [`CancelFlag`](crate::CancelFlag) was raised (Issue #1965).
     #[error("Operation cancelled: {0}")]
     OperationCancelled(String),
+
+    /// A search or a suggest ran past its time limit (Issue #1965): the
+    /// limit of its [`Interrupt`](crate::Interrupt), or the lexical
+    /// `timeout_ms`. The message names the limit.
+    #[error("Deadline exceeded: {0}")]
+    DeadlineExceeded(String),
 
     /// Invalid operation
     #[error("Invalid operation: {0}")]
@@ -346,6 +353,15 @@ impl LaurusError {
     /// - `msg` - A descriptive message about why the operation was cancelled.
     pub fn cancelled<S: Into<String>>(msg: S) -> Self {
         LaurusError::OperationCancelled(msg.into())
+    }
+
+    /// Creates a [`DeadlineExceeded`](Self::DeadlineExceeded) variant with the given message.
+    ///
+    /// # Parameters
+    ///
+    /// - `msg` - A message naming the time limit that was reached.
+    pub fn deadline_exceeded<S: Into<String>>(msg: S) -> Self {
+        LaurusError::DeadlineExceeded(msg.into())
     }
 
     /// Creates a [`NotImplemented`](Self::NotImplemented) variant with the given message.

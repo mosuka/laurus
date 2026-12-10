@@ -2968,6 +2968,7 @@ name = "laurus-server"
 version = "0.13.2"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "chrono",
  "criterion",

@@ -76,6 +76,7 @@ async fn create_index(dir: &tempfile::TempDir, fields: HashMap<String, Opt>) -> 
         search: SearchService {
             engine,
             max_result_window: DEFAULT_MAX_RESULT_WINDOW,
+            search_timeout: None,
         },
     }
 }
