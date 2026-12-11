@@ -533,8 +533,13 @@ impl VectorIndexSearcher for HnswSearcher {
             let mut candidates: Vec<(u64, f32, f32, Vector)> = Vec::with_capacity(ids.len());
             for (position, &doc_id) in ids.iter().enumerate() {
                 // Issue #1965: as in the graph walk.
-                if (position as u64).is_multiple_of(HNSW_CHECK_INTERVAL) {
-                    Interrupt::check_current(Site::VectorScan)?;
+                if (position as u64).is_multiple_of(HNSW_CHECK_INTERVAL)
+                    && let Err(err) = Interrupt::check_current(Site::VectorScan)
+                {
+                    // Issue #1980: a search that allows partial results
+                    // keeps the candidates scanned.
+                    Interrupt::keep_current_at_cut(err)?;
+                    break;
                 }
                 if let Ok(Some(vector)) = self.index_reader.get_vector(doc_id, field_name) {
                     // Compute distance once and derive similarity from it.
@@ -584,8 +589,13 @@ impl VectorIndexSearcher for HnswSearcher {
                 Vec::with_capacity(candidates_list.len());
             for (position, (doc_id, field_name)) in candidates_list.iter().enumerate() {
                 // Issue #1965: as in the graph walk.
-                if (position as u64).is_multiple_of(HNSW_CHECK_INTERVAL) {
-                    Interrupt::check_current(Site::VectorScan)?;
+                if (position as u64).is_multiple_of(HNSW_CHECK_INTERVAL)
+                    && let Err(err) = Interrupt::check_current(Site::VectorScan)
+                {
+                    // Issue #1980: a search that allows partial results
+                    // keeps the candidates scanned.
+                    Interrupt::keep_current_at_cut(err)?;
+                    break;
                 }
                 if let Ok(Some(vector)) = self.index_reader.get_vector(*doc_id, field_name) {
                     let distance = metric.distance_with_prepared(&prepared_query, &vector.data)?;
@@ -1090,8 +1100,13 @@ impl HnswSearcher {
             // after it.
             let mut taken: u64 = 0;
             while let Some(curr) = candidates.pop() {
-                if taken.is_multiple_of(HNSW_CHECK_INTERVAL) {
-                    Interrupt::check_current(Site::Hnsw)?;
+                if taken.is_multiple_of(HNSW_CHECK_INTERVAL)
+                    && let Err(err) = Interrupt::check_current(Site::Hnsw)
+                {
+                    // Issue #1980: a search that allows partial results
+                    // keeps the nodes the walk found.
+                    Interrupt::keep_current_at_cut(err)?;
+                    break;
                 }
                 taken = taken.wrapping_add(1);
                 if let Some(furthest) = found.peek()
@@ -1175,8 +1190,13 @@ impl HnswSearcher {
             // `HNSW_CHECK_INTERVAL` after it (Issue #1965).
             let mut taken: u64 = 0;
             while let Some(curr) = candidates.pop() {
-                if taken.is_multiple_of(HNSW_CHECK_INTERVAL) {
-                    Interrupt::check_current(Site::Hnsw)?;
+                if taken.is_multiple_of(HNSW_CHECK_INTERVAL)
+                    && let Err(err) = Interrupt::check_current(Site::Hnsw)
+                {
+                    // Issue #1980: a search that allows partial results
+                    // keeps the nodes the walk found.
+                    Interrupt::keep_current_at_cut(err)?;
+                    break;
                 }
                 taken = taken.wrapping_add(1);
                 if let Some(furthest) = found.peek()

@@ -806,6 +806,7 @@ mod tests {
             results,
             total_hits: None,
             spell_correction: None,
+            ..Default::default()
         }
     }
 
@@ -863,6 +864,7 @@ mod tests {
                 results: Vec::new(),
                 total_hits: Some(total_hits),
                 spell_correction: None,
+                ..Default::default()
             })
         };
         assert_eq!(
@@ -895,6 +897,7 @@ mod tests {
                 results,
                 total_hits,
                 spell_correction: None,
+                ..Default::default()
             })
         };
         assert_eq!(

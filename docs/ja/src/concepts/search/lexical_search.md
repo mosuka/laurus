@@ -679,7 +679,10 @@ wildcard・prefix・regexp・fuzzy の語を展開する、field の語をたど
 `DEADLINE_EXCEEDED`、HTTP では 504）で、以前は `Index` のエラーでした
 （[#1965](https://github.com/mosuka/laurus/issues/1965)）。engine の `search_with` は、時間の
 上限か取り消しの旗で、lexical の部分だけでなく検索の全体を止めます
-（[Engine](../../laurus/engine.md) を参照）。
+（[Engine](../../laurus/engine.md) を参照）。`allow_partial_results` を設定した要求は、
+`timeout_ms` に達すると、誤りの代わりに走査が集めた hit を `partial` の印付きで受け取ります
+（[#1980](https://github.com/mosuka/laurus/issues/1980)。[部分の結果](../../laurus/engine.md#部分の結果)
+を参照）。
 
 ### ビルダーメソッド
 

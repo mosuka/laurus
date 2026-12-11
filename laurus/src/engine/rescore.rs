@@ -303,8 +303,19 @@ impl PreparedRescore {
             .copied()
             .collect();
         if !unseen.is_empty() {
-            for ((doc_id, _), score) in unseen.iter().zip(self.score(snapshot, &unseen, interrupt)?)
-            {
+            let unseen_scores = match self.score(snapshot, &unseen, interrupt) {
+                Ok(unseen_scores) => unseen_scores,
+                Err(err) => {
+                    // Issue #1980: a search that allows partial results and
+                    // is cut here returns the first stage's order and
+                    // scores, as candidates left unscored would fall below
+                    // every rescored one on another scale.
+                    interrupt.keep_at_cut(err)?;
+                    ranked.extend(tail);
+                    return Ok(ranked);
+                }
+            };
+            for ((doc_id, _), score) in unseen.iter().zip(unseen_scores) {
                 scores.scores.insert(*doc_id, score);
             }
         }

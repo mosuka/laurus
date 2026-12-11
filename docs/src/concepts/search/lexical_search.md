@@ -708,7 +708,11 @@ term checks it too, every few thousand terms. The error is
 naming `timeout_ms`; it was an `Index` error before
 ([#1965](https://github.com/mosuka/laurus/issues/1965)). The engine's
 `search_with` stops the whole search, not only its lexical part, at a time
-limit or a cancellation flag (see [Engine](../../laurus/engine.md)).
+limit or a cancellation flag (see [Engine](../../laurus/engine.md)). A
+request that sets `allow_partial_results` gets, at `timeout_ms`, the hits
+the scan collected, marked `partial`, rather than the error
+([#1980](https://github.com/mosuka/laurus/issues/1980); see
+[Partial results](../../laurus/engine.md#partial-results)).
 
 ### Builder Methods
 

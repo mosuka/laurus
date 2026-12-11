@@ -1639,6 +1639,7 @@ mod tests {
                 results: Vec::new(),
                 total_hits,
                 spell_correction: None,
+                ..Default::default()
             })
             .total_hits
         };

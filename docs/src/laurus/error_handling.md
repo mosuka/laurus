@@ -27,7 +27,7 @@ All Laurus operations return `Result<T>`, which is an alias for `std::result::Re
 | `SerializationError` | Binary serialization errors | Corrupt data on disk |
 | `IncompatibleFormat` | An on-disk format this build cannot read | A WAL whose version this build does not know, which a newer build wrote (the open fails; open the index with that build); a vector segment from before quantization headers |
 | `OperationCancelled` | Operation was cancelled | A search or suggest whose `CancelFlag` was raised (Issue #1965), user cancellation |
-| `DeadlineExceeded` | A search or suggest ran past its time limit | The time limit of `Engine::search_with`'s `Interrupt`, a lexical `timeout_ms`, or a server's `search_timeout_ms`; the message names the limit (Issue #1965) |
+| `DeadlineExceeded` | A search or suggest ran past its time limit | The time limit of `Engine::search_with`'s `Interrupt`, a lexical `timeout_ms`, or a server's `search_timeout_ms`; the message names the limit (Issue #1965). A search that sets `allow_partial_results` returns a response marked `partial` instead (Issue #1980) |
 | `WritesStopped` | The engine stopped accepting writes | An earlier write failed at or after its WAL append (an I/O error, disk full), or panicked before it finished; reopen the index |
 | `NotImplemented` | Feature not available | Unimplemented operation |
 | `Other` | Generic errors | Timeout, invalid config, not found |

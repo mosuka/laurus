@@ -276,6 +276,33 @@ let results = engine.search_with(request, &interrupt).await?.results;
 `server.search_timeout_ms` (see
 [Server Configuration](../laurus-server/configuration.md)).
 
+#### Partial results
+
+A search whose request sets `allow_partial_results` returns, when its time
+limit is reached, the hits it collected instead of failing (Issue #1980).
+The response is marked: `partial` is `true`, and `partial_reason` names the
+limit and the stage that was cut, such as `the request ran past the lexical
+timeout_ms of 50 ms while scanning postings`. Where hits were cut,
+`total_hits` is `AtLeast` what was counted. A raised flag still fails the
+search with `OperationCancelled`.
+
+Each stage returns a correct answer over the part it searched, or nothing:
+
+| Stage cut | What the response holds |
+| :--- | :--- |
+| The start, an embedding, a filter | No hits; `total_hits`, if asked for, is `AtLeast(0)` |
+| A term expansion (wildcard, prefix, regexp, fuzzy), a parallel Boolean query, several query vectors, or one over several fields, whose scores are summed | No hits from that side, as part of its work would give wrong hits or scores; a hybrid search keeps the other side's |
+| The lexical scan, the vector search | The hits collected from what was reached |
+| A grouped search | The groups of the last round that finished, or, when the first round was cut, those of its hits |
+| A rescore | The first stage's order and scores, not rescored |
+| Highlighting | The hits after the cut have no highlights; `total_hits` is unchanged |
+| A spell correction | The search's hits, uncorrected when the suggestions are cut, and without the collation when its search is cut before it finds a document |
+
+The page's documents are read past the limit, as the page is bounded by
+`offset + limit`. In `search_batch_with`, each search reads its own
+`allow_partial_results` and is marked on its own; a search that does not
+allow partial results and is cut still fails the batch.
+
 ### Warmup
 
 `engine.warmup()` (Issue #677) primes the vector searcher so the **first**
@@ -318,6 +345,7 @@ multiple times and is a no-op for lexical-only workloads.
 | `rescore` | `Option<RescoreOptions>` | None | Second stage that reorders the top first-stage candidates ([Late-Interaction Rescore](../concepts/search/vector_search.md#late-interaction-rescore)) |
 | `group_by` | `Option<GroupBy>` | None | Group the ranked hits by a field's value; when set, `limit` and `offset` count groups ([Result Grouping](../concepts/search/result_grouping.md)) |
 | `track_total_hits` | `TrackTotalHits` | `Disabled` | How many matches to count for `SearchResponse::total_hits`: `Disabled` (none), `UpTo(n)` or `Exact` (see [Total hits](#total-hits)) |
+| `allow_partial_results` | `bool` | `false` | Return the hits collected when the time limit is reached, marked `partial`, instead of failing (see [Partial results](#partial-results)) |
 
 ### Total hits
 
@@ -339,6 +367,7 @@ What the total counts depends on the search:
 | Hybrid, `Intersection` | `AtLeast` the number of fused candidates; the lexical count is only an upper bound there |
 | With `group_by` | The documents of the search the groups are formed from, not the groups. A grouped search with `limit` 0 still counts |
 | A filter that matches nothing | `Exact(0)` |
+| A [partial](#partial-results) response whose hits were cut | `AtLeast` what was counted, `AtLeast(0)` when no hit was collected |
 
 ```rust
 use laurus::{SearchRequestBuilder, TotalHitsRelation, TrackTotalHits};

@@ -270,6 +270,31 @@ let results = engine.search_with(request, &interrupt).await?.results;
 `laurus serve` は、検索と suggest の呼び出しをすべてこの形で、`server.search_timeout_ms`
 の下で走らせます（[サーバー設定](../laurus-server/configuration.md) を参照）。
 
+#### 部分の結果
+
+要求が `allow_partial_results` を設定した検索は、時間の上限に達すると、失敗する代わりに
+それまでに集めた hit を返します（Issue #1980）。応答には印が付きます。`partial` が
+`true` になり、`partial_reason` が上限と切れた段を名指します（例:
+`the request ran past the lexical timeout_ms of 50 ms while scanning postings`）。hit が
+切れたときは、`total_hits` は数えた分の `AtLeast` です。旗が立ったときは、これまでどおり
+`OperationCancelled` で失敗します。
+
+各段は、調べた範囲での正しい答えか、何も返さないかのどちらかです。
+
+| 切れた段 | 応答が持つもの |
+| :--- | :--- |
+| 始め、埋め込み、filter | hit なし。`total_hits` は、求めていれば `AtLeast(0)` |
+| 語の展開（wildcard・prefix・regexp・fuzzy）、並列の Boolean の問い、点を足し合わせる複数の query vector（1 つの query vector を複数の field で探す場合を含む） | その側の hit なし（途中までの仕事では hit や点が誤るため）。hybrid の検索は、もう一方の側の hit を残す |
+| lexical の走査、ベクトルの検索 | 届いた範囲から集めた hit |
+| group の検索 | 最後に終えた round の group。最初の round が切れたときは、その round の hit からの group |
+| 再採点 | 再採点しない一段目の並びと点 |
+| highlight | 切れ目より後の hit には highlight が無い。`total_hits` は変わらない |
+| 綴りの訂正 | 検索の hit。候補が切れたときは訂正なし、collation の検索が文書を見つける前に切れたときは collation なし |
+
+ページの文書は、上限を過ぎても読みます（ページは `offset + limit` で限られるため）。
+`search_batch_with` では、各検索が自分の `allow_partial_results` を読み、自分の印を
+持ちます。部分の結果を許さない検索が切れたときは、batch 全体がこれまでどおり失敗します。
+
 ### ウォームアップ
 
 `engine.warmup()`（Issue #677）は Vector searcher を事前に準備し、**初回**の
@@ -310,6 +335,7 @@ no-op です。
 | `rescore` | `Option<RescoreOptions>` | None | 1段目の上位候補を並べ替える再採点（[late interaction による再採点](../concepts/search/vector_search.md#late-interaction-による再採点rescore)） |
 | `group_by` | `Option<GroupBy>` | None | 順位付けした hit のフィールド値によるグループ化。指定すると `limit` と `offset` はグループの数を数える（[検索結果のグループ化](../concepts/search/result_grouping.md)） |
 | `track_total_hits` | `TrackTotalHits` | `Disabled` | `SearchResponse::total_hits` のために一致をいくつまで数えるか。`Disabled`（数えない）、`UpTo(n)`、`Exact`（[総ヒット数](#総ヒット数)参照） |
+| `allow_partial_results` | `bool` | `false` | 時間の上限に達したとき、失敗する代わりに集めた hit を `partial` の印付きで返す（[部分の結果](#部分の結果)参照） |
 
 ### 総ヒット数
 
@@ -331,6 +357,7 @@ no-op です。
 | ハイブリッド、`Intersection` | 合わせた候補の数の `AtLeast`。ここでは lexical の件数は上限にしかならない |
 | `group_by` あり | グループの数ではなく、グループを作る元の検索の文書の数。`limit` が 0 のグループ化でも数える |
 | 何にも一致しない filter | `Exact(0)` |
+| hit が切れた[部分の結果](#部分の結果)の応答 | 数えた分の `AtLeast`。hit を集める前に切れたときは `AtLeast(0)` |
 
 ```rust
 use laurus::{SearchRequestBuilder, TotalHitsRelation, TrackTotalHits};
