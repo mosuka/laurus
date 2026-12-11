@@ -57,6 +57,7 @@ interval_ms = 1000             # "interval" のみ; 最低 N ミリ秒ごとに 
 max_clause_count = 1024        # オプション; デフォルト 1024
 max_nested_depth = 30          # オプション; デフォルト 30
 max_suggest_tokens = 1000      # オプション; デフォルト 1000
+max_collation_tries = 100      # オプション; デフォルト 100
 ```
 
 ログの詳細度は設定ファイルではなく、`RUST_LOG` 環境変数で制御します（デフォルト: `info`）。
@@ -163,6 +164,7 @@ WebAssembly では background thread がないため no-op になります。
 | `max_clause_count` | Integer | `1024` | 検索の節の数。語のクエリ（組み立てた後の数で、2 つのデフォルトフィールドに展開された語は 2、fuzzy・wildcard・prefix の語は 1 と数えます）・filter の節と、vector の節・クエリのベクトル 1 つずつを合わせて、埋め込みの前に数えます。Lucene の `IndexSearcher.maxClauseCount`、Solr の `maxBooleanClauses` と同じ |
 | `max_nested_depth` | Integer | `30` | 組み立てた後の合成のクエリの入れ子の深さ。グループが 1 段で、複数のデフォルトフィールドに展開された語や `^=` の句も 1 段です。クエリ文字列のグループも、解析の前に数えます（phrase と range の値の中の `(` は数えず、geo の形の括弧はさらに 2 段まで）。最大 `256`（パーサーが安全に再帰できる深さ）で、それより大きい値はエラーです。Elasticsearch の `indices.query.bool.max_nested_depth` と同じ |
 | `max_suggest_tokens` | Integer | `1000` | suggest の要求のテキストを解析した token の数。Elasticsearch の phrase suggester の `token_limit` の上限と同じ |
+| `max_collation_tries` | Integer | `100` | 検索のスペル修正が求められる collation の試しの数。試しはそれぞれ 1 回の検索になりうる。Solr と Elasticsearch にこの上限は無い |
 
 fuzzy の語の編集距離も 2 までです（`term~3` は断られます）。Lucene・Elasticsearch・
 Solr と同じで、設定にはしていません。

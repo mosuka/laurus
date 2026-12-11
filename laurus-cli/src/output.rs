@@ -102,12 +102,12 @@ fn search_response_table(response: &SearchResponse) -> String {
     text
 }
 
-/// The line under a table that shows a spell correction's collation (Issue
-/// #1960): `Showing results for: <collation>` when the results are the
-/// collation's, `Did you mean: <collation>` otherwise; none without a
+/// The line under a table that shows a spell correction's best collation
+/// (Issue #1960): `Showing results for: <collation>` when the results are
+/// the collation's, `Did you mean: <collation>` otherwise; none without a
 /// collation.
 fn spell_correction_line(correction: &SpellCorrectionResult) -> Option<String> {
-    let collation = correction.collation.as_ref()?;
+    let collation = &correction.collations.first()?.query;
     Some(if correction.replaced {
         format!("Showing results for: {collation}")
     } else {
@@ -817,8 +817,14 @@ mod tests {
     fn a_spell_correction_is_shown_only_when_asked() {
         let correction = |replaced: bool, collation: Option<&str>| SpellCorrectionResult {
             suggestions: Vec::new(),
-            collation: collation.map(str::to_string),
-            collation_total_hits: None,
+            collations: collation
+                .map(|query| laurus::Collation {
+                    query: query.to_string(),
+                    total_hits: None,
+                    corrections: Vec::new(),
+                })
+                .into_iter()
+                .collect(),
             replaced,
         };
         let with = |result: SpellCorrectionResult| SearchResponse {

@@ -5545,7 +5545,7 @@ impl Engine {
         interrupt.check_at(Site::Start)?;
 
         // Issue #1960: a spell correction searches the query, and its
-        // collation, through this function without the correction.
+        // collations, through this function without the correction.
         if let Some(correction) = request.spell_correction.take() {
             return self.correct_spelling(request, correction, interrupt).await;
         }

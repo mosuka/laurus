@@ -147,6 +147,11 @@ pub struct QueryLimitsConfig {
     /// [`laurus::QueryLimits::DEFAULT_MAX_SUGGEST_TOKENS`] (1000).
     #[serde(default)]
     pub max_suggest_tokens: Option<NonZeroUsize>,
+    /// The most collations a search's spell correction may ask to try
+    /// (Issue #1991), each of which can be a search of its own. Defaults to
+    /// [`laurus::QueryLimits::DEFAULT_MAX_COLLATION_TRIES`] (100).
+    #[serde(default)]
+    pub max_collation_tries: Option<NonZeroUsize>,
 }
 
 /// Reads [`QueryLimitsConfig::max_nested_depth`], which must not be above
@@ -183,6 +188,9 @@ impl QueryLimitsConfig {
             max_suggest_tokens: self
                 .max_suggest_tokens
                 .unwrap_or(defaults.max_suggest_tokens),
+            max_collation_tries: self
+                .max_collation_tries
+                .unwrap_or(defaults.max_collation_tries),
         }
     }
 }
@@ -568,7 +576,7 @@ mod tests {
 
         let all: Config = toml::from_str(
             "[index.query_limits]\nmax_clause_count = 10\nmax_nested_depth = 5\n\
-             max_suggest_tokens = 20",
+             max_suggest_tokens = 20\nmax_collation_tries = 30",
         )
         .unwrap();
         assert_eq!(
@@ -577,6 +585,7 @@ mod tests {
                 max_clause_count: NonZeroUsize::new(10).unwrap(),
                 max_nested_depth: NonZeroUsize::new(5).unwrap(),
                 max_suggest_tokens: NonZeroUsize::new(20).unwrap(),
+                max_collation_tries: NonZeroUsize::new(30).unwrap(),
             }
         );
     }
@@ -601,7 +610,12 @@ mod tests {
     /// Issue #1965: a limit of 0 would refuse every request.
     #[test]
     fn query_limits_reject_zero() {
-        for key in ["max_clause_count", "max_nested_depth", "max_suggest_tokens"] {
+        for key in [
+            "max_clause_count",
+            "max_nested_depth",
+            "max_suggest_tokens",
+            "max_collation_tries",
+        ] {
             let toml = format!("[index.query_limits]\n{key} = 0");
             let err = toml::from_str::<Config>(&toml).unwrap_err();
             assert!(err.to_string().contains(key), "{key}: {err}");

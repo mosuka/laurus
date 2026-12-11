@@ -124,7 +124,7 @@ async fn main() -> Result<()> {
                 .await
             }
         },
-        Command::Search(cmd) => search::run(cmd, &index_dir, format).await,
+        Command::Search(cmd) => search::run(*cmd, &index_dir, format).await,
         Command::Suggest(cmd) => suggest::run(cmd, &index_dir, format).await,
         Command::Repl => repl::run(&index_dir, format).await,
         Command::Serve(cmd) => serve::run(cmd, &index_dir).await,

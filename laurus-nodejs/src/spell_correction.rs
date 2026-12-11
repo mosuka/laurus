@@ -164,8 +164,14 @@ pub fn to_js_spell_correction_result(result: SpellCorrectionResult) -> JsSpellCo
             .into_iter()
             .map(to_js_token_suggestions)
             .collect(),
-        collation: result.collation,
-        collation_total_hits: result.collation_total_hits.map(to_js_total_hits),
+        // Issue #1991: the best collation, the only one a binding asks for
+        // until it takes the settings that ask for more.
+        collation: result.collations.first().map(|best| best.query.clone()),
+        collation_total_hits: result
+            .collations
+            .first()
+            .and_then(|best| best.total_hits)
+            .map(to_js_total_hits),
         replaced: result.replaced,
     }
 }

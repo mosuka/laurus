@@ -469,6 +469,29 @@ impl UnifiedQueryParser {
         })
     }
 
+    /// The lexical part of `query_str`, as [`Self::parse`] splits it off,
+    /// and the mode of the hybrid query it makes when it has a vector part,
+    /// with neither part parsed and nothing embedded: a search's spell
+    /// correction tries a collation of a [`HybridMode::Union`] query string
+    /// on its words alone (Issue #1991).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::parse`] before it parses: a string past the limits set
+    /// with [`Self::with_query_limits`], or one whose vector clauses it
+    /// refuses.
+    pub(crate) fn lexical_part(
+        &self,
+        query_str: &str,
+    ) -> Result<(Option<String>, Option<HybridMode>)> {
+        let query_str = query_str.trim();
+        if let Some(limits) = &self.query_limits {
+            limits.check_query_string(query_str)?;
+        }
+        let (lexical, vector, mode) = self.split_query(query_str)?;
+        Ok((lexical, vector.map(|_| mode)))
+    }
+
     /// Split a query string into lexical and vector portions.
     ///
     /// Uses the set of known vector field names to identify vector clauses.

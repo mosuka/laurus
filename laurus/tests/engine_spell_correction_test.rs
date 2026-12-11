@@ -1,6 +1,7 @@
 //! Issue #1960: a search corrects the spelling of its query string when it
 //! finds few documents, in the shape of Solr's spell-check component with
-//! collation (first a wrapper on `LexicalStore`, Issue #598).
+//! collation (first a wrapper on `LexicalStore`, Issue #598), trying the
+//! combinations of its words' suggestions best first (Issue #1991).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,10 +18,10 @@ use laurus::lexical::TermQuery;
 use laurus::storage::memory::MemoryStorageConfig;
 use laurus::vector::Vector;
 use laurus::{
-    CancelFlag, Document, EmbedInput, EmbedInputType, Embedder, Engine, Interrupt, LaurusError,
-    LexicalSearchQuery, QueryVector, Schema, SearchRequest, SearchRequestBuilder, SearchResponse,
-    SpellCorrection, SpellCorrectionResult, StorageConfig, StorageFactory, SuggestMode, TotalHits,
-    TrackTotalHits, VectorSearchQuery,
+    CancelFlag, Document, EmbedInput, EmbedInputType, Embedder, Engine, HybridMode, Interrupt,
+    LaurusError, LexicalSearchQuery, QueryVector, Schema, SearchQuery, SearchRequest,
+    SearchRequestBuilder, SearchResponse, SpellCorrection, SpellCorrectionResult, StorageConfig,
+    StorageFactory, SuggestMode, TotalHits, TrackTotalHits, VectorSearchQuery,
 };
 
 /// `body` is the default field, `tag` keeps its capitals, `count` is not a
@@ -108,6 +109,24 @@ fn result(response: &SearchResponse) -> &SpellCorrectionResult {
         .expect("a search with a correction reports it")
 }
 
+/// The query strings of the collations, best first.
+fn collations(response: &SearchResponse) -> Vec<String> {
+    result(response)
+        .collations
+        .iter()
+        .map(|collation| collation.query.clone())
+        .collect()
+}
+
+/// The totals of the collations, best first.
+fn totals(response: &SearchResponse) -> Vec<Option<TotalHits>> {
+    result(response)
+        .collations
+        .iter()
+        .map(|collation| collation.total_hits)
+        .collect()
+}
+
 /// Each checked token and its best suggestion.
 fn words(response: &SearchResponse) -> Vec<(String, Option<String>)> {
     result(response)
@@ -185,8 +204,8 @@ async fn a_query_that_finds_too_few_documents_gets_suggestions_and_a_collation()
         .map(|s| (s.field.as_str(), s.start_offset, s.end_offset))
         .collect();
     assert_eq!(places, [("body", 0, 4), ("body", 5, 9)]);
-    assert_eq!(found.collation.as_deref(), Some("hello world"));
-    assert_eq!(found.collation_total_hits, None);
+    assert_eq!(collations(&response), ["hello world"]);
+    assert_eq!(totals(&response), [None]);
     assert!(!found.replaced);
 
     // Suggestions are asked for below `suggest_below`, not at it: "hello"
@@ -202,10 +221,7 @@ async fn a_query_that_finds_too_few_documents_gets_suggestions_and_a_collation()
     request.track_total_hits = TrackTotalHits::Exact;
     let response = engine.search(request).await.unwrap();
     assert_eq!(response.total_hits, Some(TotalHits::exact(0)));
-    assert_eq!(
-        result(&response).collation_total_hits,
-        Some(TotalHits::exact(3))
-    );
+    assert_eq!(totals(&response), [Some(TotalHits::exact(3))]);
 }
 
 /// Below `replace_below`, the results are the collation's, searched with
@@ -228,7 +244,7 @@ async fn below_replace_below_the_results_are_the_collation_s() {
     let response = engine.search(paged).await.unwrap();
     assert_eq!(response.results.len(), 1);
     assert_eq!(response.total_hits, Some(TotalHits::exact(3)));
-    assert_eq!(result(&response).collation_total_hits, response.total_hits);
+    assert_eq!(totals(&response), [response.total_hits]);
 
     // "world" is in d1 and d3; the filter keeps the greetings.
     let filtered = SearchRequestBuilder::new()
@@ -237,7 +253,7 @@ async fn below_replace_below_the_results_are_the_collation_s() {
         .spell_correction(replace())
         .build();
     let response = engine.search(filtered).await.unwrap();
-    assert_eq!(result(&response).collation.as_deref(), Some("world"));
+    assert_eq!(collations(&response), ["world"]);
     assert_eq!(ids(&response), ["d1"]);
 }
 
@@ -262,7 +278,7 @@ async fn results_at_replace_below_are_kept() {
     };
     let response = corrected(&engine, "helo", correction(2)).await;
     assert_eq!(ids(&response), ["d4", "d5"]);
-    assert_eq!(result(&response).collation.as_deref(), Some("hello"));
+    assert_eq!(collations(&response), ["hello"]);
     assert!(!result(&response).replaced);
 
     let response = corrected(&engine, "helo", correction(3)).await;
@@ -351,7 +367,7 @@ async fn a_collation_that_finds_nothing_is_dropped() {
         words(&response),
         pairs(&[("helo", Some("hello")), ("peaec", Some("peace"))])
     );
-    assert_eq!(result(&response).collation, None);
+    assert!(collations(&response).is_empty());
     assert!(!result(&response).replaced);
     assert!(response.results.is_empty());
 }
@@ -364,17 +380,14 @@ async fn only_the_words_a_search_looks_for_are_checked() {
     let engine = engine().await;
     let response = corrected(&engine, "world -helo", SpellCorrection::new()).await;
     assert_eq!(words(&response), pairs(&[("world", None)]));
-    assert_eq!(result(&response).collation, None);
+    assert!(collations(&response).is_empty());
 
     let response = corrected(&engine, "helo~1 wrl*", SpellCorrection::new()).await;
     assert!(result(&response).suggestions.is_empty());
 
     let response = corrected(&engine, "count:5 helo", SpellCorrection::new()).await;
     assert_eq!(words(&response), pairs(&[("helo", Some("hello"))]));
-    assert_eq!(
-        result(&response).collation.as_deref(),
-        Some("count:5 hello")
-    );
+    assert_eq!(collations(&response), ["count:5 hello"]);
 }
 
 /// A field's word is checked in that field, a phrase's words are replaced
@@ -385,10 +398,7 @@ async fn words_are_corrected_in_place_as_their_field_reads_them() {
     let engine = engine().await;
     let response = corrected(&engine, "title:greting", SpellCorrection::new()).await;
     assert_eq!(result(&response).suggestions[0].field, "title");
-    assert_eq!(
-        result(&response).collation.as_deref(),
-        Some("title:greeting")
-    );
+    assert_eq!(collations(&response), ["title:greeting"]);
 
     let response = corrected(
         &engine,
@@ -396,15 +406,12 @@ async fn words_are_corrected_in_place_as_their_field_reads_them() {
         SpellCorrection::new().replace_below(1),
     )
     .await;
-    assert_eq!(
-        result(&response).collation.as_deref(),
-        Some("\"hello world\"^2")
-    );
+    assert_eq!(collations(&response), ["\"hello world\"^2"]);
     assert_eq!(ids(&response), ["d1"]);
 
     let response = corrected(&engine, "tag:Helo", SpellCorrection::new()).await;
     assert_eq!(words(&response), pairs(&[("Helo", Some("Hello"))]));
-    assert_eq!(result(&response).collation.as_deref(), Some("tag:Hello"));
+    assert_eq!(collations(&response), ["tag:Hello"]);
 }
 
 /// `field` is where a word with no field is checked, the default field
@@ -444,7 +451,7 @@ async fn the_suggest_mode_decides_which_words_get_suggestions() {
     assert_eq!(words(&response), pairs(&[("helo", None)]));
     let more_popular = SpellCorrection::new().suggest_mode(SuggestMode::MorePopular);
     let response = corrected(&typo, "helo", more_popular).await;
-    assert_eq!(result(&response).collation.as_deref(), Some("hello"));
+    assert_eq!(collations(&response), ["hello"]);
 
     let fixture = engine().await;
     let always = || {
@@ -459,13 +466,13 @@ async fn the_suggest_mode_decides_which_words_get_suggestions() {
         .map(|w| w.string.as_str())
         .collect();
     assert_eq!(first.first(), Some(&"hello"));
-    assert_eq!(result(&response).collation, None);
+    assert!(collations(&response).is_empty());
     // Written with a capital, the word is still its own suggestion: the
     // query is not rewritten to lower case.
     let response = corrected(&fixture, "Hello", always()).await;
-    assert_eq!(result(&response).collation, None);
+    assert!(collations(&response).is_empty());
     let response = corrected(&fixture, "helo", always()).await;
-    assert_eq!(result(&response).collation.as_deref(), Some("hello"));
+    assert_eq!(collations(&response), ["hello"]);
 }
 
 /// A hybrid query's collation keeps its vectors: d3 holds no "hello" and is
@@ -484,14 +491,23 @@ async fn a_hybrid_collation_keeps_its_vectors() {
         .vector_query(vector([0.0, 1.0]))
         .spell_correction(correction())
         .build();
-    for (request, collation) in [(dsl_with_vectors, "hello"), (hybrid, "body:hello")] {
+    for (mut request, collation) in [(dsl_with_vectors, "hello"), (hybrid, "body:hello")] {
+        request.track_total_hits = TrackTotalHits::Exact;
         let response = engine.search(request).await.unwrap();
-        assert_eq!(result(&response).collation.as_deref(), Some(collation));
+        assert_eq!(collations(&response), [collation]);
         assert!(result(&response).replaced);
         let found = ids(&response);
         for id in ["d1", "d2", "d3"] {
             assert!(found.contains(&id.to_string()), "{collation}: {found:?}");
         }
+        // Issue #1991: the collation was tried on its words, which two
+        // documents hold; the results are the hybrid query's.
+        assert_eq!(totals(&response), [Some(TotalHits::exact(2))]);
+        assert!(
+            response.total_hits.unwrap().value >= 3,
+            "{:?}",
+            response.total_hits
+        );
     }
 
     // A lexical query string is corrected as the unified one is.
@@ -500,7 +516,7 @@ async fn a_hybrid_collation_keeps_its_vectors() {
         .spell_correction(SpellCorrection::new().replace_below(1))
         .build();
     let response = engine.search(lexical).await.unwrap();
-    assert_eq!(result(&response).collation.as_deref(), Some("hello"));
+    assert_eq!(collations(&response), ["hello"]);
     assert_eq!(ids(&response), ["d1", "d2"]);
 }
 
@@ -524,6 +540,11 @@ async fn what_cannot_be_corrected_is_refused() {
         assert!(reason.contains("query string"), "{reason}");
     }
     for (correction, name) in [
+        (SpellCorrection::new().max_collations(0), "max_collations"),
+        (
+            SpellCorrection::new().max_collation_tries(0),
+            "max_collation_tries",
+        ),
         (SpellCorrection::new().num_sug(0), "num_sug"),
         (SpellCorrection::new().max_inspections(0), "max_inspections"),
         (SpellCorrection::new().accuracy(f32::NAN), "accuracy"),
@@ -713,11 +734,9 @@ impl Embedder for RecordingEmbedder {
     }
 }
 
-/// A vector clause of the DSL is not checked, and the collation keeps it
-/// as written: its misspelled text is embedded as it is, also in the
-/// collation's search.
-#[tokio::test]
-async fn a_vector_clause_is_kept_as_written() {
+/// An engine embedding through a [`RecordingEmbedder`], with "hello
+/// world" at `[1, 0]` (d1) and "world peace" at `[0, 1]` (d3).
+async fn recording_engine() -> (Engine, Arc<RecordingEmbedder>) {
     let embedder = Arc::new(RecordingEmbedder::default());
     let storage =
         StorageFactory::create(StorageConfig::Memory(MemoryStorageConfig::default())).unwrap();
@@ -737,18 +756,37 @@ async fn a_vector_clause_is_kept_as_written() {
         engine.put_document(id, doc).await.unwrap();
     }
     engine.commit().await.unwrap();
+    (engine, embedder)
+}
+
+/// A vector clause of the DSL is not checked, and the collation keeps it
+/// as written. Its try searches the collation's words alone, embedding
+/// nothing (Issue #1991); the search that replaces the results with it
+/// embeds the clause's misspelled text as it is.
+#[tokio::test]
+async fn a_vector_clause_is_kept_as_written() {
+    let (engine, embedder) = recording_engine().await;
 
     let response = corrected(&engine, "helo vec:\"pecae\"", SpellCorrection::new()).await;
     assert_eq!(words(&response), pairs(&[("helo", Some("hello"))]));
-    assert_eq!(
-        result(&response).collation.as_deref(),
-        Some("hello vec:\"pecae\"")
-    );
+    assert_eq!(collations(&response), ["hello vec:\"pecae\""]);
+    let texts = std::mem::take(&mut *embedder.texts.lock().unwrap());
+    assert_eq!(texts, ["pecae"], "the query's only");
+
+    // The vector clause finds both documents, so the results are replaced
+    // below more than two.
+    let response = corrected(
+        &engine,
+        "helo vec:\"pecae\"",
+        SpellCorrection::new().replace_below(10),
+    )
+    .await;
+    assert!(result(&response).replaced);
     let texts = embedder.texts.lock().unwrap().clone();
     assert_eq!(
         texts,
         ["pecae", "pecae"],
-        "the query's, then the collation's"
+        "the query's, then the replacing search's"
     );
 }
 
@@ -771,7 +809,7 @@ async fn the_collation_is_searched_for_a_count_unless_it_may_replace_the_results
             .search_with(builder.build(), &interrupt)
             .await
             .unwrap();
-        assert_eq!(result(&response).collation.as_deref(), Some("hello"));
+        assert_eq!(collations(&response), ["hello"]);
         tripwire.calls.load(Ordering::SeqCst)
     };
     // Control: the replacing search highlights its hits.
@@ -782,4 +820,242 @@ async fn the_collation_is_searched_for_a_count_unless_it_may_replace_the_results
         calls_for(SpellCorrection::new(), true).await,
         calls_for(SpellCorrection::new(), false).await
     );
+}
+
+/// Issue #1991: an engine whose words "gren" and "trea" have two
+/// suggestions each, by document frequency: "green" (3) and "grin" (2),
+/// "tree" (3) and "treat" (2). Of their combinations, "green tree" is in no
+/// document, "green treat" in d1, "grin tree" in d4 and "grin treat" in d5.
+async fn two_by_two() -> Engine {
+    engine_of(&[
+        "green treat",
+        "green leaf",
+        "green grass",
+        "grin tree",
+        "grin treat",
+        "tree house",
+        "tree top",
+    ])
+    .await
+}
+
+/// Two suggestions per word, and the tries and collations asked for.
+fn more(tries: usize, collations: usize) -> SpellCorrection {
+    SpellCorrection::new()
+        .num_sug(2)
+        .max_collation_tries(tries)
+        .max_collations(collations)
+}
+
+/// Issue #1991: the collations come best first, by the sum of their
+/// suggestions' places, the earlier word keeping its better suggestion
+/// between two of one rank; one that finds nothing uses up its try, and is
+/// dropped for the next.
+#[tokio::test]
+async fn the_collations_are_tried_best_first() {
+    let engine = two_by_two().await;
+    let exact = |correction: SpellCorrection| {
+        let mut request = request("+gren +trea", correction);
+        request.track_total_hits = TrackTotalHits::Exact;
+        request
+    };
+    let response = engine.search(exact(more(4, 3))).await.unwrap();
+    assert_eq!(
+        words(&response),
+        pairs(&[("gren", Some("green")), ("trea", Some("tree"))])
+    );
+    assert_eq!(
+        collations(&response),
+        ["+green +treat", "+grin +tree", "+grin +treat"]
+    );
+    assert_eq!(totals(&response), [Some(TotalHits::exact(1)); 3]);
+    assert!(!result(&response).replaced);
+    assert!(response.results.is_empty());
+
+    // "+green +tree", which finds nothing, used up one of the two tries.
+    let response = engine.search(exact(more(2, 2))).await.unwrap();
+    assert_eq!(collations(&response), ["+green +treat"]);
+
+    // At `max_collations`, the tries stop.
+    let response = engine.search(exact(more(4, 1))).await.unwrap();
+    assert_eq!(collations(&response), ["+green +treat"]);
+}
+
+/// Issue #1991: the first collation found replaces the results, searched
+/// with the request's settings, and the later ones are only reported.
+#[tokio::test]
+async fn the_first_collation_found_replaces_the_results() {
+    let engine = two_by_two().await;
+    let mut request = request("+gren +trea", more(4, 3).replace_below(1));
+    request.track_total_hits = TrackTotalHits::Exact;
+    let response = engine.search(request).await.unwrap();
+    assert!(result(&response).replaced);
+    assert_eq!(ids(&response), ["d1"]);
+    assert_eq!(response.total_hits, Some(TotalHits::exact(1)));
+    assert_eq!(collations(&response).len(), 3);
+}
+
+/// Issue #1991: by default one combination is taken, as before: a query
+/// whose words are all their own best suggestions (`Always`) gets no
+/// collation, since that combination leaves it as it is and uses up the
+/// try; more tries reach the next ones.
+#[tokio::test]
+async fn by_default_one_combination_is_taken() {
+    let engine = two_by_two().await;
+    // The words are in 3 of the 7 documents, which the default
+    // `max_query_frequency` leaves without suggestions.
+    let always = || {
+        SpellCorrection::new()
+            .suggest_mode(SuggestMode::Always)
+            .max_query_frequency(0.9)
+            .num_sug(2)
+    };
+    let response = corrected(&engine, "green tree", always()).await;
+    assert_eq!(
+        words(&response),
+        pairs(&[("green", Some("green")), ("tree", Some("tree"))])
+    );
+    assert!(collations(&response).is_empty());
+
+    let response = corrected(
+        &engine,
+        "green tree",
+        always().max_collation_tries(3).max_collations(3),
+    )
+    .await;
+    assert_eq!(collations(&response), ["green treat", "grin tree"]);
+}
+
+/// Issue #1991: a collation lists the words it replaced, as analyzed, with
+/// their byte offsets in the query string, and what it put in their place;
+/// not the words it kept.
+#[tokio::test]
+async fn a_collation_lists_its_corrections() {
+    let engine = engine().await;
+    let response = corrected(&engine, "Helo big wrld", SpellCorrection::new()).await;
+    let corrections: Vec<(&str, usize, usize, &str)> = result(&response).collations[0]
+        .corrections
+        .iter()
+        .map(|c| {
+            (
+                c.token.as_str(),
+                c.start_offset,
+                c.end_offset,
+                c.word.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        corrections,
+        [("helo", 0, 4, "hello"), ("wrld", 9, 13, "world")]
+    );
+    assert_eq!(collations(&response), ["hello big world"]);
+}
+
+/// Issue #1991: a collation that finds documents is kept whatever page the
+/// request asks for and however far it counts: its try counts at least one
+/// match. Here it replaces the results with a page past its hits, which
+/// are empty.
+#[tokio::test]
+async fn a_collation_past_the_page_is_kept() {
+    let engine = engine().await;
+    let request = SearchRequestBuilder::new()
+        .query_dsl("helo")
+        .offset(5)
+        .spell_correction(SpellCorrection::new().replace_below(1))
+        .build();
+    let response = engine.search(request).await.unwrap();
+    assert_eq!(collations(&response), ["hello"]);
+    assert_eq!(totals(&response), [None]);
+    assert!(result(&response).replaced);
+    assert!(response.results.is_empty());
+    assert_eq!(response.total_hits, None);
+}
+
+/// Issue #1991: a hybrid query's collation is tried on its words alone,
+/// since its vector part finds documents whatever they are: one whose
+/// words find nothing is dropped, though its vectors find d3.
+#[tokio::test]
+async fn a_hybrid_collation_must_find_documents_by_its_words() {
+    let engine = engine().await;
+    let dsl_with_vectors = SearchRequestBuilder::new()
+        .query_dsl("+helo +peaec")
+        .vector_query(vector([0.0, 1.0]))
+        .spell_correction(SpellCorrection::new())
+        .build();
+    let hybrid = SearchRequestBuilder::new()
+        .lexical_query(LexicalSearchQuery::from("+helo +peaec"))
+        .vector_query(vector([0.0, 1.0]))
+        .spell_correction(SpellCorrection::new())
+        .build();
+    for request in [dsl_with_vectors, hybrid] {
+        let response = engine.search(request).await.unwrap();
+        assert_eq!(
+            words(&response),
+            pairs(&[("helo", Some("hello")), ("peaec", Some("peace"))])
+        );
+        assert!(
+            collations(&response).is_empty(),
+            "{:?}",
+            collations(&response)
+        );
+        assert!(ids(&response).contains(&"d3".to_string()));
+    }
+}
+
+/// Issue #1991: a collation of an intersection, which finds only the
+/// documents its words find too, is tried as the hybrid query, in each of
+/// its forms: "hello" is in d1, but the vector finds only d3 above the
+/// minimum score, so none is kept. The same queries as unions keep their
+/// collation, tried on their words.
+#[tokio::test]
+async fn an_intersection_collation_is_tried_as_the_hybrid_query() {
+    let (engine, _) = recording_engine().await;
+    let peace = || {
+        VectorSearchQuery::Vectors(vec![QueryVector {
+            vector: Vector::new(vec![0.0, 1.0]),
+            weight: 1.0,
+            fields: Some(vec!["vec".to_string()]),
+        }])
+    };
+    let request = |form: &str, intersection: bool| {
+        let plus = if intersection { "+" } else { "" };
+        let builder = match form {
+            "Hybrid" => SearchRequestBuilder::new()
+                .lexical_query(LexicalSearchQuery::from("body:helo"))
+                .vector_query(peace()),
+            "Dsl" => SearchRequestBuilder::new().query_dsl(format!("helo {plus}vec:\"peace\"")),
+            _ => SearchRequestBuilder::new()
+                .query_dsl(format!("helo {plus}vec:\"peace\""))
+                .vector_query(peace()),
+        };
+        let mut request = builder
+            .vector_min_score(0.99)
+            .spell_correction(SpellCorrection::new())
+            .build();
+        if intersection && let SearchQuery::Hybrid { mode, .. } = &mut request.query {
+            *mode = HybridMode::Intersection;
+        }
+        request
+    };
+    let mut wrong = Vec::new();
+    for form in ["Hybrid", "Dsl", "DslWithVectors"] {
+        for intersection in [false, true] {
+            let response = engine.search(request(form, intersection)).await.unwrap();
+            if words(&response) != pairs(&[("helo", Some("hello"))]) {
+                wrong.push(format!(
+                    "{form} {intersection}: words {:?}",
+                    words(&response)
+                ));
+            }
+            let kept = !collations(&response).is_empty();
+            if kept == intersection {
+                wrong.push(format!(
+                    "{form}, intersection {intersection}: {:?}",
+                    collations(&response)
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
 }

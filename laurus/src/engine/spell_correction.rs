@@ -5,19 +5,23 @@
 //!
 //! When the search finds fewer documents than
 //! [`SpellCorrection::suggest_below`], the words of its query string are
-//! checked against the terms of their fields, the best suggestion of each
-//! replaces the word in the query string (the collation), and the collation
-//! is searched once to see whether it finds documents. The search's own
-//! results are kept unless it found fewer than
+//! checked against the terms of their fields, and the query string with its
+//! words replaced by their suggestions (a collation) is searched to see
+//! whether it finds documents: the best combination of the suggestions
+//! first, then the next ones, up to [`SpellCorrection::max_collation_tries`]
+//! tries and [`SpellCorrection::max_collations`] collations found (Issue
+//! #1991). The search's own results are kept unless it found fewer than
 //! [`SpellCorrection::replace_below`], as Solr and Elasticsearch keep them.
 
 use super::Engine;
 use super::interrupt::{Interrupt, Site};
-use super::search::{SearchQuery, SearchRequest, SearchResponse};
+use super::search::{HybridMode, SearchQuery, SearchRequest, SearchResponse};
 use super::suggest::{CheckerSettings, field_problem};
 use crate::error::{LaurusError, Result};
 use crate::lexical::query::parser::SpellingToken;
-use crate::lexical::search::features::spell_correct::{TermSuggestions, collate, suggest_tokens};
+use crate::lexical::search::features::spell_correct::{
+    Correction, TermSuggestions, collations, suggest_tokens,
+};
 use crate::lexical::search::searcher::{LexicalSearchQuery, TotalHits, TrackTotalHits};
 use crate::spelling::{DirectSpellChecker, SuggestMode, SuggestWordComparator};
 
@@ -56,7 +60,7 @@ use crate::spelling::{DirectSpellChecker, SuggestMode, SuggestWordComparator};
 ///     .build();
 /// let response = engine.search(request).await?;
 /// let correction = response.spell_correction.unwrap();
-/// assert_eq!(correction.collation.as_deref(), Some("search engine"));
+/// assert_eq!(correction.collations[0].query, "search engine");
 /// assert!(correction.replaced);
 /// assert_eq!(response.results.len(), 2);
 /// # Ok::<(), laurus::LaurusError>(())
@@ -75,11 +79,25 @@ pub struct SpellCorrection {
     /// part finds enough documents gets none. Defaults to 10; `u64::MAX`
     /// always asks, and 0 never does.
     pub suggest_below: u64,
-    /// When the search's total is below this and the collation finds
-    /// documents, the response's results and total are the collation's.
-    /// Defaults to 0: the results are never replaced, as in Solr and
-    /// Elasticsearch.
+    /// When the search's total is below this and a collation finds
+    /// documents, the response's results and total are the first such
+    /// collation's. Defaults to 0: the results are never replaced, as in
+    /// Solr and Elasticsearch.
     pub replace_below: u64,
+    /// The most collations returned, each one that found documents, 1 or
+    /// more (Solr's `spellcheck.maxCollations`, Issue #1991). Defaults to
+    /// 1. At most [`Self::max_collation_tries`] can be found.
+    pub max_collations: usize,
+    /// How many combinations of the words' suggestions are taken, best
+    /// first, to find the collations, 1 or more (Solr's
+    /// `spellcheck.maxCollationTries`, but never 0: every collation
+    /// returned is searched, Issue #1991). Each combination taken uses up a
+    /// try, and is searched unless it spells the query as it is or a string
+    /// an earlier one spelled. Defaults to 1, at most the engine's
+    /// [`QueryLimits::max_collation_tries`](super::limits::QueryLimits::max_collation_tries).
+    /// With one suggestion per word ([`Self::num_sug`] 1) outside
+    /// [`SuggestMode::Always`] there is only one combination.
+    pub max_collation_tries: usize,
     /// The most suggestions per word, 1 or more. Defaults to 1.
     pub num_sug: usize,
     /// When a word gets suggestions. Defaults to
@@ -114,13 +132,16 @@ impl Default for SpellCorrection {
 
 impl SpellCorrection {
     /// The default correction: suggestions below 10 documents, no results
-    /// replaced, one suggestion per word, the checker's defaults.
+    /// replaced, one collation tried, one suggestion per word, the
+    /// checker's defaults.
     pub fn new() -> Self {
         let defaults = DirectSpellChecker::default();
         Self {
             field: None,
             suggest_below: 10,
             replace_below: 0,
+            max_collations: 1,
+            max_collation_tries: 1,
             num_sug: 1,
             suggest_mode: SuggestMode::WhenNotInIndex,
             max_edits: defaults.max_edits(),
@@ -150,6 +171,18 @@ impl SpellCorrection {
     /// Sets [`Self::replace_below`].
     pub fn replace_below(mut self, replace_below: u64) -> Self {
         self.replace_below = replace_below;
+        self
+    }
+
+    /// Sets [`Self::max_collations`].
+    pub fn max_collations(mut self, max_collations: usize) -> Self {
+        self.max_collations = max_collations;
+        self
+    }
+
+    /// Sets [`Self::max_collation_tries`].
+    pub fn max_collation_tries(mut self, max_collation_tries: usize) -> Self {
+        self.max_collation_tries = max_collation_tries;
         self
     }
 
@@ -224,13 +257,19 @@ impl SpellCorrection {
     ///
     /// # Errors
     ///
-    /// Returns [`LaurusError::InvalidArgument`] if `num_sug` or
-    /// `max_inspections` is 0, if `accuracy`, `threshold_frequency` or
-    /// `max_query_frequency` is not finite, or if a setter of
-    /// [`DirectSpellChecker`] refuses its value.
+    /// Returns [`LaurusError::InvalidArgument`] if `max_collations`,
+    /// `max_collation_tries`, `num_sug` or `max_inspections` is 0, if
+    /// `accuracy`, `threshold_frequency` or `max_query_frequency` is not
+    /// finite, or if a setter of [`DirectSpellChecker`] refuses its value.
     pub(super) fn checker(&self) -> Result<DirectSpellChecker> {
-        if self.num_sug == 0 {
-            return Err(invalid("num_sug must be 1 or more, got 0".to_string()));
+        for (name, value) in [
+            ("max_collations", self.max_collations),
+            ("max_collation_tries", self.max_collation_tries),
+            ("num_sug", self.num_sug),
+        ] {
+            if value == 0 {
+                return Err(invalid(format!("{name} must be 1 or more, got 0")));
+            }
         }
         CheckerSettings {
             max_edits: self.max_edits,
@@ -291,21 +330,32 @@ pub struct SpellCorrectionResult {
     /// in the order of the query, with their byte offsets in it; empty when
     /// the search found enough documents not to ask.
     pub suggestions: Vec<TermSuggestions>,
-    /// The query string with each word replaced by its best suggestion,
-    /// when that changes it and the collation finds documents (Solr's
-    /// `maxCollationTries` 1).
-    pub collation: Option<String>,
-    /// The collation's total, counted as the request's
-    /// [`track_total_hits`](super::search::SearchRequest::track_total_hits)
-    /// asks; `None` when it asks for none or there is no collation. Unless
-    /// the results are replaced, the collation is searched for a page of
-    /// one hit, so the total of a hybrid search, which counts the fused
-    /// candidates of its page, is a lower bound of the one its own search
-    /// would report.
-    pub collation_total_hits: Option<TotalHits>,
-    /// Whether the response's results and total are the collation's
-    /// ([`SpellCorrection::replace_below`]).
+    /// The collations that found documents, best first, at most
+    /// [`SpellCorrection::max_collations`] (Issue #1991); empty when the
+    /// search found enough documents not to ask, or no collation tried
+    /// found any.
+    pub collations: Vec<Collation>,
+    /// Whether the response's results and total are those of the first
+    /// collation ([`SpellCorrection::replace_below`]).
     pub replaced: bool,
+}
+
+/// A collation that found documents (Issue #1991): the query string with
+/// some of its words replaced by their suggestions, as Solr's extended
+/// collation results give it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Collation {
+    /// The query string as corrected.
+    pub query: String,
+    /// Its total, counted as the request's
+    /// [`track_total_hits`](super::search::SearchRequest::track_total_hits)
+    /// asks; `None` when it asks for none. For a
+    /// [`HybridMode::Union`](super::search::HybridMode::Union) query, the
+    /// total of its words alone, the lexical part it was tried with.
+    pub total_hits: Option<TotalHits>,
+    /// The words it replaced, in the order of the query string, and what it
+    /// put in their place.
+    pub corrections: Vec<Correction>,
 }
 
 /// The query string of `query`, which a spell correction checks and
@@ -350,6 +400,22 @@ fn with_query_string(query: SearchQuery, collation: String) -> SearchQuery {
     }
 }
 
+/// `asked`, but counting at least one match, so that a collation's try
+/// sees whether it finds documents however far the request counts, and
+/// whatever page it asks for (Issue #1991).
+fn counting_one(asked: TrackTotalHits) -> TrackTotalHits {
+    match asked {
+        TrackTotalHits::Disabled => TrackTotalHits::UpTo(1),
+        asked => asked,
+    }
+}
+
+/// Whether the search of a collation, counted under [`counting_one`],
+/// found documents: a hit on its page, or a total above 0.
+fn finds(response: &SearchResponse) -> bool {
+    !response.results.is_empty() || response.total_hits.is_some_and(|total| total.value > 0)
+}
+
 /// Whether `error` stops the search: its time limit or its cancellation
 /// (Issue #1965), which a failed collation must not hide.
 fn stops_the_search(error: &LaurusError) -> bool {
@@ -359,6 +425,15 @@ fn stops_the_search(error: &LaurusError) -> bool {
     )
 }
 
+/// What a collation's try found, when it found documents.
+struct Found {
+    /// Its total, counted as the request asks.
+    total_hits: Option<TotalHits>,
+    /// The response that replaces the search's, when the try was asked
+    /// to replace it and that response found documents too.
+    replacement: Option<SearchResponse>,
+}
+
 impl Engine {
     /// [`Engine::search_with`] for a request with a spell correction
     /// (Issue #1960).
@@ -366,24 +441,30 @@ impl Engine {
     /// The search runs as written, counting its matches as far as the
     /// correction's thresholds need. Below [`SpellCorrection::suggest_below`]
     /// matches, the words of its query string get suggestions, all on one
-    /// reader, and the collation, if it changes the query, is searched once:
-    /// with the request's settings when the results may be replaced
-    /// ([`SpellCorrection::replace_below`]), otherwise for a single hit, to
-    /// see that it finds documents. The suggestions and the collation's
-    /// search stop at `interrupt` as the search does. A search that allows
-    /// partial results and reaches its time limit keeps what it found,
-    /// marked partial: uncorrected when the search or the suggestions were
-    /// cut, and without the collation when its search was cut before it
-    /// found a document (Issue #1980).
+    /// reader, and the collations, its words replaced by their
+    /// suggestions, are tried best first (Issue #1991): each up to
+    /// [`SpellCorrection::max_collation_tries`] combinations of the
+    /// suggestions is searched, unless it leaves the query as it is or
+    /// spells a string tried before, until
+    /// [`SpellCorrection::max_collations`] of them find documents. A try
+    /// is searched with the request's settings while the first collation
+    /// found may replace the results ([`SpellCorrection::replace_below`]),
+    /// otherwise for a single hit. The suggestions and the tries stop at
+    /// `interrupt` as the search does. A search that allows partial results
+    /// and reaches its time limit keeps what it found, marked partial:
+    /// uncorrected when the search or the suggestions were cut, and with the
+    /// collations found before the cut, the one whose try was cut among them
+    /// if it found a document (Issue #1980).
     ///
     /// # Errors
     ///
     /// As [`Engine::search_with`], and [`LaurusError::InvalidArgument`] for
     /// a query that is not a query string, a setting the checker refuses,
-    /// a [`SpellCorrection::field`] that is not an indexed lexical Text
+    /// more collation tries than the engine's limit, a
+    /// [`SpellCorrection::field`] that is not an indexed lexical Text
     /// field, or more words than the engine's limit on suggested tokens. A
     /// collation the parser cannot read or whose search fails otherwise is
-    /// dropped and logged.
+    /// dropped and logged, and uses up its try.
     pub(super) async fn correct_spelling(
         &self,
         mut request: SearchRequest,
@@ -392,6 +473,9 @@ impl Engine {
     ) -> Result<SearchResponse> {
         let query = query_string(&request.query)?;
         let checker = correction.checker()?;
+        // Issue #1991: before the search, as the checker's settings.
+        self.query_limits
+            .check_collation_tries(correction.max_collation_tries)?;
         if let Some(reason) = correction
             .field
             .as_deref()
@@ -412,9 +496,9 @@ impl Engine {
         // found, uncorrected, when it was cut, as its count is then only a
         // lower bound, which cannot decide a correction; its lexical
         // `timeout_ms` cuts it without cutting the suggestions. So it does
-        // when its suggestions are cut. A collation whose search was cut
-        // stands if it found documents, and is dropped below if not, as any
-        // collation that finds none.
+        // when its suggestions are cut. A collation whose try was cut stands
+        // if it found documents, and is dropped below if not, as any
+        // collation that finds none; no try starts after a cut.
         if total < correction.suggest_below && interrupt.cut().is_none() {
             let tokens = self.spelling_tokens(&query, correction.field.as_deref())?;
             result.suggestions =
@@ -425,39 +509,50 @@ impl Engine {
                         Vec::new()
                     }
                 };
-            if let Some(collation) = collate(&query, &tokens, &result.suggestions) {
-                let replace = total < correction.replace_below;
-                let mut corrected = template;
-                corrected.query = with_query_string(corrected.query, collation.clone());
-                corrected.track_total_hits = asked;
-                if !replace {
-                    // Only whether it finds documents, and how many.
-                    corrected.limit = 1;
-                    corrected.offset = 0;
-                    corrected.lexical_options.highlight = None;
-                    corrected.rescore = None;
-                    corrected.group_by = None;
+            let replace = total < correction.replace_below;
+            let candidates = collations(
+                &query,
+                &tokens,
+                &result.suggestions,
+                correction.max_collation_tries,
+            );
+            for candidate in candidates {
+                if result.collations.len() >= correction.max_collations || interrupt.cut().is_some()
+                {
+                    break;
                 }
-                match Box::pin(self.search_with(corrected, interrupt)).await {
-                    Ok(found)
-                        if !found.results.is_empty()
-                            || found.total_hits.is_some_and(|total| total.value > 0) =>
-                    {
-                        result.collation = Some(collation);
-                        result.collation_total_hits = found.total_hits;
-                        if replace {
-                            response.results = found.results;
-                            response.total_hits = found.total_hits;
+                let tried = self
+                    .try_collation(
+                        &template,
+                        &candidate.query,
+                        asked,
+                        // Only the first collation found may replace the
+                        // results, the one the front ends report.
+                        replace && result.collations.is_empty(),
+                        interrupt,
+                    )
+                    .await;
+                match tried {
+                    Ok(Some(found)) => {
+                        if let Some(replacement) = found.replacement {
+                            response.results = replacement.results;
+                            response.total_hits = as_asked(replacement.total_hits, asked);
                             result.replaced = true;
                         }
+                        result.collations.push(Collation {
+                            query: candidate.query,
+                            total_hits: found.total_hits,
+                            corrections: candidate.corrections,
+                        });
                     }
-                    // Solr's `maxCollationTries` 1: kept only if it finds
-                    // documents.
-                    Ok(_) => {}
+                    // Solr's tries: one that finds no document is dropped,
+                    // and the next is tried.
+                    Ok(None) => {}
                     Err(error) if stops_the_search(&error) => return Err(error),
                     Err(error) => {
                         log::warn!(
-                            "searching the spelling collation {collation:?} failed: {error}"
+                            "searching the spelling collation {:?} failed: {error}",
+                            candidate.query
                         );
                     }
                 }
@@ -465,6 +560,107 @@ impl Engine {
         }
         response.spell_correction = Some(result);
         Ok(response)
+    }
+
+    /// One try of [`Self::correct_spelling`]: whether `collation`, a
+    /// collation of the query string of `template`, finds documents, and,
+    /// when it does and `replace` asks, the response that replaces the
+    /// search's (Issue #1991).
+    ///
+    /// Each search counts at least one match ([`counting_one`]). The try is
+    /// a search for a single hit, or with the request's settings when it
+    /// may replace the results. A [`HybridMode::Union`] query is tried on
+    /// its words alone, its lexical part ([`Self::words_of`]), since its
+    /// vector part finds documents whatever the words; a collation that may
+    /// replace the results is then searched once more as the hybrid query,
+    /// with the request's settings, and replaces them only if that search
+    /// finds documents too, which it fails to only when it is cut.
+    ///
+    /// # Errors
+    ///
+    /// What the searches return, and an error of the parser that splits a
+    /// hybrid query string.
+    async fn try_collation(
+        &self,
+        template: &SearchRequest,
+        collation: &str,
+        asked: TrackTotalHits,
+        replace: bool,
+        interrupt: &Interrupt,
+    ) -> Result<Option<Found>> {
+        let (query, words_only) = self.words_of(&template.query, collation)?;
+        let mut probe = template.clone();
+        probe.query = query;
+        probe.track_total_hits = counting_one(asked);
+        let replaces_here = replace && !words_only;
+        if !replaces_here {
+            // Only whether it finds documents, and how many.
+            probe.limit = 1;
+            probe.offset = 0;
+            probe.lexical_options.highlight = None;
+            probe.rescore = None;
+            probe.group_by = None;
+        }
+        let found = Box::pin(self.search_with(probe, interrupt)).await?;
+        if !finds(&found) {
+            return Ok(None);
+        }
+        let total_hits = as_asked(found.total_hits, asked);
+        let replacement = if replaces_here {
+            Some(found)
+        } else if replace {
+            let mut hybrid = template.clone();
+            hybrid.query = with_query_string(hybrid.query, collation.to_string());
+            hybrid.track_total_hits = counting_one(asked);
+            Some(Box::pin(self.search_with(hybrid, interrupt)).await?).filter(finds)
+        } else {
+            None
+        };
+        Ok(Some(Found {
+            total_hits,
+            replacement,
+        }))
+    }
+
+    /// What a try of `collation`, a collation of the query string of
+    /// `query`, searches, and whether that is its words alone (Issue
+    /// #1991): for a [`HybridMode::Union`] query, the lexical part of the
+    /// collation, since the vector part finds documents whatever the words;
+    /// otherwise the query with its string replaced. A
+    /// [`HybridMode::Intersection`] query finds only the documents its
+    /// words find too, so it is tried as it is.
+    ///
+    /// # Errors
+    ///
+    /// What [`UnifiedQueryParser::lexical_part`](super::query::UnifiedQueryParser::lexical_part)
+    /// returns for a unified query string.
+    fn words_of(&self, query: &SearchQuery, collation: &str) -> Result<(SearchQuery, bool)> {
+        let words = |words: String| (SearchQuery::Lexical(LexicalSearchQuery::Dsl(words)), true);
+        let whole = || {
+            (
+                with_query_string(query.clone(), collation.to_string()),
+                false,
+            )
+        };
+        Ok(match query {
+            SearchQuery::Hybrid {
+                mode: HybridMode::Union,
+                ..
+            } => words(collation.to_string()),
+            // The extra vectors make a string with no vector clause a union
+            // (`Engine::add_vectors_to_parsed_dsl`).
+            SearchQuery::DslWithVectors { .. } => {
+                match self.unified_query_parser()?.lexical_part(collation)? {
+                    (Some(lexical), None | Some(HybridMode::Union)) => words(lexical),
+                    _ => whole(),
+                }
+            }
+            SearchQuery::Dsl(_) => match self.unified_query_parser()?.lexical_part(collation)? {
+                (Some(lexical), Some(HybridMode::Union)) => words(lexical),
+                _ => whole(),
+            },
+            _ => whole(),
+        })
     }
 
     /// The tokens of `query` a correction checks: those of its terms and
@@ -547,13 +743,16 @@ mod tests {
     use super::*;
 
     /// The defaults: suggestions below 10 documents, nothing replaced, one
-    /// suggestion per word, and the checker's defaults otherwise.
+    /// collation tried and returned, one suggestion per word, and the
+    /// checker's defaults otherwise.
     #[test]
     fn the_defaults_are_solrs_where_the_checker_has_none() {
         let correction = SpellCorrection::new();
         assert_eq!(correction.field, None);
         assert_eq!(correction.suggest_below, 10);
         assert_eq!(correction.replace_below, 0);
+        assert_eq!(correction.max_collations, 1);
+        assert_eq!(correction.max_collation_tries, 1);
         assert_eq!(correction.num_sug, 1);
         assert_eq!(correction.suggest_mode, SuggestMode::WhenNotInIndex);
         assert_eq!(
@@ -567,6 +766,8 @@ mod tests {
     #[test]
     fn a_bad_setting_is_refused() {
         let cases = [
+            SpellCorrection::new().max_collations(0),
+            SpellCorrection::new().max_collation_tries(0),
             SpellCorrection::new().num_sug(0),
             SpellCorrection::new().max_inspections(0),
             SpellCorrection::new().max_edits(3),

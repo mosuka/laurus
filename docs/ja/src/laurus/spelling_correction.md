@@ -164,8 +164,10 @@ Elasticsearch と同じく、アナライザーが出したトークンは、修
 
 1. 書かれたとおりのクエリで検索します。判定のために、`track_total_hits` の指定によらず、修正のしきい値が求めるところまで一致を正確に数えます。応答には、`track_total_hits` が求める件数を返します。
 2. 件数が `suggest_below`（デフォルトでは 10）未満なら、クエリ文字列の各単語をクエリパーサーと同じく解析し、`DirectSpellChecker` が各トークンの修正候補を、そのフィールドのタームから、インデックスの 1 つの snapshot で提案します。
-3. 各トークンを最もよい修正候補で置き換え、クエリ文字列から collation を 1 つ作ります。
-4. collation で 1 回検索し、ドキュメントが見つかったときだけ残します。書かれたとおりのクエリで見つかったドキュメントが `replace_below`（デフォルトは 0 で、置き換えない）未満なら、応答の検索結果と件数を collation のものにします。そうでなければ、Solr や Elasticsearch と同じくクエリ自身の検索結果を返し、collation を「もしかして」の提案にします。
+3. トークンを修正候補で置き換え、クエリ文字列から collation を作ります。まず各トークンの最もよい修正候補で、次に修正候補のほかの組み合わせで、よい順に作ります（[試す collation](#試す-collation) を参照）。
+4. collation をその順に、`max_collation_tries` 個まで検索し、`max_collations` 個がドキュメントを見つけたところで止めます。ドキュメントが見つからない collation は捨てます。書かれたとおりのクエリで見つかったドキュメントが `replace_below`（デフォルトは 0 で、置き換えない）未満なら、応答の検索結果と件数を、最初に見つかった collation のものにします。そうでなければ、Solr や Elasticsearch と同じくクエリ自身の検索結果を返し、collation を「もしかして」の提案にします。
+
+デフォルトの `max_collations` 1 と `max_collation_tries` 1 では、各トークンの最もよい修正候補で作った collation を 1 つだけ、1 回検索します。
 
 ```rust
 use laurus::storage::memory::MemoryStorageConfig;
@@ -192,16 +194,26 @@ let request = SearchRequestBuilder::new()
     .build();
 let response = engine.search(request).await?;
 let correction = response.spell_correction.unwrap();
-assert_eq!(correction.collation.as_deref(), Some("search engine"));
+assert_eq!(correction.collations[0].query, "search engine");
 assert!(correction.replaced);
 assert_eq!(response.results.len(), 2);
 ```
 
-クエリはクエリ文字列でなければなりません。[Query DSL](../concepts/query_dsl.md) の文字列（`SearchQuery::Dsl`、またはベクトルを添えた `DslWithVectors`）か、lexical の `LexicalSearchQuery::Dsl`（単独でも、hybrid のクエリの中でもよい）です。単語はクエリ文字列そのものを lexical の文法で読んで取るので、バイトのオフセットはその文字列のものです。クエリの単純なタームとフレーズを、それぞれのフィールドで調べ、フィールドの無いタームは `field`、それが無ければスキーマの最初のデフォルトのフィールドで調べます。`-` や `NOT` の下のターム、ファジー、ワイルドカード、範囲、地理の値、エスケープを含むタームとフレーズ、索引つきの Text でないフィールドの単語（ベクトルの句など）は調べません。単語の代わりに置くと文法が別の意味に読む修正候補（単純なタームの中の `:` を含むものなど）は、collation に入れません。hybrid のクエリの collation は、ベクトルをそのまま残します。
+クエリはクエリ文字列でなければなりません。[Query DSL](../concepts/query_dsl.md) の文字列（`SearchQuery::Dsl`、またはベクトルを添えた `DslWithVectors`）か、lexical の `LexicalSearchQuery::Dsl`（単独でも、hybrid のクエリの中でもよい）です。単語はクエリ文字列そのものを lexical の文法で読んで取るので、バイトのオフセットはその文字列のものです。クエリの単純なタームとフレーズを、それぞれのフィールドで調べ、フィールドの無いタームは `field`、それが無ければスキーマの最初のデフォルトのフィールドで調べます。`-` や `NOT` の下のターム、ファジー、ワイルドカード、範囲、地理の値、エスケープを含むタームとフレーズ、索引つきの Text でないフィールドの単語（ベクトルの句など）は調べません。単語の代わりに置くと文法が別の意味に読む修正候補（単純なタームの中の `:` を含むものなど）は、単語の代わりに置かず、その単語の次の修正候補を置きます。hybrid のクエリの collation は、ベクトルをそのまま残します。
 
-修正候補の提案と collation の検索は、検索の時間の上限と取り消し（`Engine::search_with` を参照）で止まり、検索は `DeadlineExceeded` か `OperationCancelled` で失敗します。パーサーが読めない collation と、ほかの理由で検索に失敗した collation は、捨ててログに残します。
+修正候補の提案と collation の試しは、検索の時間の上限と取り消し（`Engine::search_with` を参照）で止まり、検索は `DeadlineExceeded` か `OperationCancelled` で失敗します。部分の結果を許す検索は、代わりに見つけたものを残し、切れた後は次の collation を試しません（[部分の結果](engine.md#部分の結果) を参照）。パーサーが読めない collation と、ほかの理由で検索に失敗した collation は、捨ててログに残し、試しを 1 回使います。
 
-サーバーは、gRPC の [`Search`](../laurus-server/grpc_api.md#spellcorrectionparams) と `SearchBatch`、HTTP ゲートウェイの [`POST /v1/search`](../laurus-server/http_gateway.md#スペル修正付き検索) と `/v1/search/batch` の `spell_correction` でこの option を受けます。ストリーミングの検索は、修正で見つかったものを返す場所が無いので受けません。MCP は [`search`](../laurus-mcp/tools.md#スペル修正の例) と `search_batch` ツールの `spell_correction` で、CLI は [`laurus search --spell-correction`](../laurus-cli/commands.md#スペル修正) で、[Python](../laurus-python/api_reference.md#スペル修正)、[Node.js](../laurus-nodejs/api_reference.md#スペル修正)、[Ruby](../laurus-ruby/api_reference.md#スペル修正)、[PHP](../laurus-php/api_reference.md#スペル修正)、[WASM](../laurus-wasm/api_reference.md#スペル修正) のバインディングは検索の option で受けます。Node.js と WASM では、キーは camelCase です。どれも下の設定を、同じ名前と既定値で受けます。
+### 試す collation
+
+collation は、各トークンについて、その場所に置ける修正候補のうち、`comparator` の順に並んだものから 1 つを選びます。`Always` では、インデックスにある単語はそれ自身を最初の修正候補にするので、それを選ぶとその単語が残ります。組み合わせの順位は、Solr と同じく、選んだ修正候補のその並びの中の位置（最もよいものを 0 とする）の和です。各トークンの最もよい修正候補の組み合わせが 0、1 つのトークンだけを 2 番目の修正候補にした組み合わせが 1 です。順位が同じ 2 つの組み合わせでは、前のトークンがよりよい修正候補を保つほうが先です。組み合わせはよい順に取り出し、残りを数え上げないので、考える組み合わせの数に上限は要りません。
+
+取り出した組み合わせは、どれも `max_collation_tries` の試しを 1 回使います。クエリ文字列を変えない組み合わせ（`Always` では、各トークンがそれ自身を選んだもの）と、前に取り出したものと同じ文字列になる組み合わせ（間に空白の無い隣り合うトークンは、1 つの文字列を 2 通りに綴りうる）は、検索しません。ほかの組み合わせは 1 件だけを求めて検索し、一致を `track_total_hits` の求めるとおりに、ただし少なくとも 1 件まで数えます。要求がどのページを求めても、ドキュメントを見つけた collation を残すためです。検索結果をまだ置き換えうる間は、代わりに要求の設定で検索し、最初に見つかった collation の検索がそのまま検索結果になるようにします。`max_collations` 個の collation がドキュメントを見つけたところで、試しを止めます。
+
+2 つの部分の結果を合わせる hybrid のクエリ（`HybridMode::Union`、デフォルト）の collation は、単語の部分（lexical の部分）だけで試します。ベクトルの部分は、単語によらずドキュメントを見つけるためです。単語でドキュメントが見つからない collation は捨て、collation の件数は単語の部分の件数です。試しでは何も埋め込みません。最初に見つかった collation は、検索結果を置き換えうるとき、hybrid のクエリとしてもう 1 回検索し、ベクトルの句をもう一度埋め込みます。その検索でもドキュメントが見つかったときだけ検索結果を置き換えます。見つからないのは、その検索が切れたときだけです。2 つの部分の両方が見つけたものだけを返す hybrid のクエリ（`HybridMode::Intersection`。クエリ文字列のベクトルの句の前の `+` でこうなる）は、単語が見つけるドキュメントしか見つけないので、その collation は hybrid のクエリとして試し、試しごとにベクトルの句を埋め込みます。
+
+組み合わせを増やすには、トークンに 2 つ以上の修正候補が要ります。`Always` でなく `num_sug` が 1 なら、組み合わせは 1 つです。試しはそれぞれ 1 回の検索なので、エンジンは要求が求められる試しの数を `QueryLimits::max_collation_tries`（デフォルトは 100。[クエリの上限](engine.md#クエリの上限) を参照）で抑えます。
+
+サーバーは、gRPC の [`Search`](../laurus-server/grpc_api.md#spellcorrectionparams) と `SearchBatch`、HTTP ゲートウェイの [`POST /v1/search`](../laurus-server/http_gateway.md#スペル修正付き検索) と `/v1/search/batch` の `spell_correction` でこの option を受けます。ストリーミングの検索は、修正で見つかったものを返す場所が無いので受けません。MCP は [`search`](../laurus-mcp/tools.md#スペル修正の例) と `search_batch` ツールの `spell_correction` で、CLI は [`laurus search --spell-correction`](../laurus-cli/commands.md#スペル修正) で、[Python](../laurus-python/api_reference.md#スペル修正)、[Node.js](../laurus-nodejs/api_reference.md#スペル修正)、[Ruby](../laurus-ruby/api_reference.md#スペル修正)、[PHP](../laurus-php/api_reference.md#スペル修正)、[WASM](../laurus-wasm/api_reference.md#スペル修正) のバインディングは検索の option で受けます。Node.js と WASM では、キーは camelCase です。どれも下の設定を、同じ名前と既定値で受けます。ただし `max_collations` と `max_collation_tries` は、今は `laurus` クレートだけが受け、ほかはデフォルトの 1 つの collation を返します（Issue #1991）。
 
 ### 検索の設定
 
@@ -209,8 +221,10 @@ assert_eq!(response.results.len(), 2);
 | :--- | :--- | :--- | :--- |
 | `field` | `None` | スペルチェッカーの `field` | フィールドの無い単語を調べるフィールド。索引つきの Text フィールドでなければならない。`None` ではスキーマの最初のデフォルトのフィールドを使う |
 | `suggest_below` | `10` | `spellcheck.maxResultsForSuggest` | 検索の件数がこれ未満のとき、単語が修正候補を得る。hybrid の検索の件数はベクトルの一致も数えるので、ベクトルの部分で十分なドキュメントが見つかった hybrid の検索は修正候補を得ない。Solr は、見つかったドキュメントが `maxResultsForSuggest` 以下のときに求め、設定が無ければ常に求める |
-| `replace_below` | `0` | — | 検索の件数がこれ未満で、collation でドキュメントが見つかったとき、応答の検索結果と件数を collation のものにする |
-| `num_sug` | `1` | `spellcheck.count` | 単語ごとに返す修正候補の数の上限（1 以上）。collation には最もよいものを使う。`Always` では、インデックスにある単語が、これらの修正候補の前に最初に来る |
+| `replace_below` | `0` | — | 検索の件数がこれ未満で、collation でドキュメントが見つかったとき、応答の検索結果と件数を、最初に見つかった collation のものにする |
+| `max_collations` | `1` | `spellcheck.maxCollations` | 返す collation の数の上限（1 以上）。どれもドキュメントを見つけたもの |
+| `max_collation_tries` | `1` | `spellcheck.maxCollationTries` | 修正候補の組み合わせを、よい順にいくつ取り出すか。1 以上で、エンジンの `QueryLimits::max_collation_tries` 以下。クエリ文字列を変える組み合わせはそれぞれ検索する（[試す collation](#試す-collation) を参照） |
+| `num_sug` | `1` | `spellcheck.count` | 単語ごとに返す修正候補の数の上限（1 以上）。collation は修正候補を順に使う。`Always` では、インデックスにある単語が、これらの修正候補の前に最初に来る |
 | `suggest_mode` | `WhenNotInIndex` | `spellcheck.onlyMorePopular`、`spellcheck.alternativeTermCount` | 単語が修正候補を得る場合。`Always` では、Solr と同じく、インデックスにある単語はそれ自身を最初の修正候補にするので、正しい綴りの単語はそのまま残る |
 | `max_edits`、`min_prefix`、`max_inspections`、`accuracy`、`threshold_frequency`、`min_query_length`、`max_query_length`、`max_query_frequency`、`comparator` | `DirectSpellChecker` のもの | スペルチェッカーの設定 | スペルチェッカーの[設定](#設定)。`Engine::suggest` の[要求](#要求)と同じく確かめる。トークンは解析済みなので、小文字への変換は切る |
 
@@ -218,7 +232,8 @@ assert_eq!(response.results.len(), 2);
 
 - クエリがクエリ文字列でない（クエリのオブジェクト `LexicalSearchQuery::Obj` か、ベクトルのクエリ）。
 - `field` が索引つきの Text フィールドでない（[エラー](#エラー)と同じ）。
-- `num_sug` か `max_inspections` が 0、またはスペルチェッカーが拒む設定か、有限でない設定。
+- `max_collations`、`max_collation_tries`、`num_sug`、`max_inspections` のどれかが 0、またはスペルチェッカーが拒む設定か、有限でない設定。
+- `max_collation_tries` がエンジンの `QueryLimits::max_collation_tries`（デフォルトは 100）より大きい。
 
 調べる単語が `QueryLimits::max_suggest_tokens`（デフォルトは 1,000）より多いときも、`InvalidArgument` で失敗します。
 
@@ -229,14 +244,21 @@ assert_eq!(response.results.len(), 2);
 | `SpellCorrectionResult` のフィールド | 説明 |
 | :--- | :--- |
 | `suggestions` | 調べた各単語について、クエリの中の順に、フィールド、解析した形のトークン、クエリ文字列の中のバイトのオフセット、修正候補。検索で十分なドキュメントが見つかり、修正候補を求めなかったときは空 |
-| `collation` | 各単語を最もよい修正候補で置き換えたクエリ文字列。文字列が変わり、collation でドキュメントが見つかったときだけ |
-| `collation_total_hits` | collation の件数。`track_total_hits` の求めるとおりに数える。求めないときと、collation が無いときは `None`。検索結果を置き換えないときは、collation を 1 件の頁で検索するので、頁の合わせた候補を数える hybrid の検索では、collation そのものの検索が返す件数の下限になる |
-| `replaced` | 応答の検索結果と件数が collation のものか |
+| `collations` | ドキュメントを見つけた collation。よい順に、`max_collations` 個まで。検索で十分なドキュメントが見つかり修正候補を求めなかったときと、試したどの collation もドキュメントを見つけなかったときは空 |
+| `replaced` | 応答の検索結果と件数が、最初の collation のものか |
+
+| `Collation` のフィールド | 説明 |
+| :--- | :--- |
+| `query` | 単語のいくつかを修正候補で置き換えたクエリ文字列 |
+| `total_hits` | collation の件数。`track_total_hits` の求めるとおりに数える。求めないときは `None`。結果を合わせる（Union の）hybrid のクエリでは、試した単語の部分だけの件数 |
+| `corrections` | 置き換えた単語。クエリ文字列の中の順に並ぶ `Correction` で、それぞれ解析した形のトークン（`token`）、クエリ文字列の中のバイトのオフセット（`start_offset`、`end_offset`）、その場所に置いた修正候補（`word`）を持つ。残した単語は含まない |
 
 ### Solr との違い
 
 - Laurus は、クエリパーサーの文法そのものでクエリの単語を見つけます。Solr の `SpellingQueryConverter` は正規表現を使います。`-` や `NOT` の下のタームは調べません。クエリが除く単語を修正しても、見つかるドキュメントは増えないためです。
-- collation は 1 つだけで、1 回だけ検索して確かめます（Solr の `spellcheck.maxCollations` 1 と `spellcheck.maxCollationTries` 1）。Solr のデフォルトの `spellcheck.maxCollationTries` 0 では、collation を検索せずに返します。
+- 返す collation は、どれも検索してドキュメントを見つけたものです。`max_collation_tries` は 1 以上で、Solr のデフォルトの `spellcheck.maxCollationTries` 0 では、collation を検索せずに返します。デフォルトの 1 では、修正のための検索は 1 回です。Union の hybrid の collation が検索結果を置き換えるときだけ 2 回になります。
+- Solr も組み合わせを同じ和（ただし、トークンのすべての修正候補の中の位置の和）で並べますが、別の順で `spellcheck.maxCollationEvaluations`（10,000）個まで数え上げ、届いたものからよいものを選びます。その上限を超えると、順位によらず、前の単語を変える組み合わせには届きません。Laurus はよい順に取り出すので、その上限は要らず、代わりに試しの数を `QueryLimits::max_collation_tries` で抑えます。
+- collation は、置き換えた単語と件数を常に返します。Solr は `spellcheck.collateExtendedResults` のときに返します。
 - `replace_below` を設定すると、Laurus は collation の検索結果を返します。Solr は collation を返すだけです。
 
 ## 次のステップ

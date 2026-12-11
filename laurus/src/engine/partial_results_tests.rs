@@ -808,12 +808,20 @@ fn a_cut_refill_round_keeps_the_round_before() {
     );
 }
 
+/// The query strings of a spell correction's collations, best first.
+fn collations(result: &super::spell_correction::SpellCorrectionResult) -> Vec<&str> {
+    result
+        .collations
+        .iter()
+        .map(|collation| collation.query.as_str())
+        .collect()
+}
+
 /// A search with a spell correction that allows partial results keeps
 /// what it found, marked partial: uncorrected when the search or its
-/// suggestions are cut,
-/// and without the collation when the collation's search is cut before it
-/// finds a document, as any collation that finds none; a collation whose
-/// cut search found documents stands.
+/// suggestions are cut, and without the collation when the collation's
+/// search is cut before it finds a document, as any collation that finds
+/// none; a collation whose cut search found documents stands.
 #[tokio::test]
 async fn a_spell_correction_cut_keeps_the_search_uncorrected() {
     use super::spell_correction::SpellCorrection;
@@ -834,13 +842,13 @@ async fn a_spell_correction_cut_keeps_the_search_uncorrected() {
         .unwrap();
     let corrected = complete.spell_correction.unwrap();
     assert!(!corrected.suggestions.is_empty());
-    assert_eq!(corrected.collation.as_deref(), Some("title:hello"));
+    assert_eq!(collations(&corrected), ["title:hello"]);
     assert!(!complete.partial);
 
     let (response, _) = cut(&engine, request(), Site::SuggestToken, 1, true).await;
     let uncorrected = response.spell_correction.unwrap();
     assert!(uncorrected.suggestions.is_empty());
-    assert_eq!(uncorrected.collation, None);
+    assert!(uncorrected.collations.is_empty());
     assert_eq!(response.partial_reason, reason("while suggesting"));
 
     // The lexical `timeout_ms` cuts the search but not the suggestions: the
@@ -860,7 +868,7 @@ async fn a_spell_correction_cut_keeps_the_search_uncorrected() {
         .unwrap();
     let uncorrected = response.spell_correction.unwrap();
     assert!(uncorrected.suggestions.is_empty(), "{uncorrected:?}");
-    assert_eq!(uncorrected.collation, None);
+    assert!(uncorrected.collations.is_empty());
     assert_eq!(
         response.partial_reason.as_deref(),
         Some("the request ran past the lexical timeout_ms of 0 ms while scanning postings")
@@ -870,7 +878,7 @@ async fn a_spell_correction_cut_keeps_the_search_uncorrected() {
     let (response, _) = cut(&engine, request(), Site::Scan, 1, false).await;
     let without_collation = response.spell_correction.unwrap();
     assert!(!without_collation.suggestions.is_empty());
-    assert_eq!(without_collation.collation, None);
+    assert!(without_collation.collations.is_empty());
     assert_eq!(response.partial_reason, reason("while scanning postings"));
 
     // Cut at its second scan, the collation's search has searched one of
@@ -880,8 +888,8 @@ async fn a_spell_correction_cut_keeps_the_search_uncorrected() {
     let tracked = || request().track_total_hits(TrackTotalHits::UpTo(100));
     let (response, _) = cut(&engine, tracked(), Site::Scan, 2, false).await;
     let found = response.spell_correction.unwrap();
-    assert_eq!(found.collation.as_deref(), Some("title:hello"));
-    let total = found.collation_total_hits.unwrap();
+    assert_eq!(collations(&found), ["title:hello"]);
+    let total = found.collations[0].total_hits.unwrap();
     assert_eq!(total, TotalHits::at_least(total.value));
     assert!(response.partial);
 
@@ -898,4 +906,87 @@ async fn a_spell_correction_cut_keeps_the_search_uncorrected() {
     let total = response.total_hits.unwrap();
     assert_eq!(total, TotalHits::at_least(total.value));
     assert!(response.partial);
+}
+
+/// Issue #1991: a union hybrid collation found by its words replaces the
+/// results with its hybrid query's only if that search finds documents,
+/// which it does not when it is cut: then the results stay the search's
+/// own, the collation is reported, and the response is partial.
+#[tokio::test]
+async fn a_cut_hybrid_replacement_keeps_the_results() {
+    use super::spell_correction::SpellCorrection;
+
+    let engine = engine().await;
+    // The vector finds documents whatever the words, so the thresholds are
+    // above what it finds.
+    let request = || {
+        vectors("flat").query_dsl("title:helo").spell_correction(
+            SpellCorrection::new()
+                .suggest_below(1000)
+                .replace_below(1000),
+        )
+    };
+    let complete = engine
+        .search_with(
+            request().allow_partial_results(true).build(),
+            &Interrupt::never(),
+        )
+        .await
+        .unwrap();
+    let corrected = complete.spell_correction.unwrap();
+    assert_eq!(collations(&corrected), ["title:hello"]);
+    assert!(corrected.replaced, "the control replaces the results");
+
+    // The checks at the start of a search: the request's, the search as
+    // written, the collation's words, and its hybrid query, which is cut.
+    let (response, stops) = cut(&engine, request(), Site::Start, 4, false).await;
+    let found = response.spell_correction.unwrap();
+    assert_eq!(collations(&found), ["title:hello"]);
+    assert!(!found.replaced);
+    assert!(!response.results.is_empty(), "the search's own results");
+    assert!(response.partial);
+    assert_eq!(stops, [Site::Start]);
+}
+
+/// Issue #1991: once a collation's try is cut, no further try starts, even
+/// one that the collations to try still hold; the collations found before
+/// the cut stand.
+#[tokio::test]
+async fn a_cut_try_ends_the_tries() {
+    use super::spell_correction::SpellCorrection;
+
+    let engine = engine().await;
+    // `wurd5` has no postings, so the scans checked are the tries'. Its two
+    // suggestions make two collations to try.
+    let request = || {
+        SearchRequestBuilder::new()
+            .query_dsl("title:wurd5")
+            .spell_correction(
+                SpellCorrection::new()
+                    .num_sug(2)
+                    .max_collation_tries(2)
+                    .max_collations(2),
+            )
+            .limit(5)
+    };
+    let complete = engine
+        .search_with(
+            request().allow_partial_results(true).build(),
+            &Interrupt::never(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        complete.spell_correction.unwrap().collations.len(),
+        2,
+        "the request must have two collations to try"
+    );
+
+    // The limit is reached at the first try's first scan, and stays so: a
+    // second try would be stopped at its start.
+    let (response, stops) = cut(&engine, request(), Site::Scan, 1, true).await;
+    assert!(response.spell_correction.unwrap().collations.is_empty());
+    assert!(response.partial);
+    assert!(stops.contains(&Site::Scan), "{stops:?}");
+    assert!(!stops.contains(&Site::Start), "a try started: {stops:?}");
 }

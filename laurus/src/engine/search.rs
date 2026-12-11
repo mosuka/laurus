@@ -690,7 +690,7 @@ impl FusionAlgorithm {
 impl Clone for SearchRequest {
     /// A copy, its filter query copied with
     /// [`clone_box`](crate::lexical::query::Query::clone_box), as a spell
-    /// correction searches its collation with the request's other settings
+    /// correction searches its collations with the request's other settings
     /// (Issue #1960).
     fn clone(&self) -> Self {
         Self {
@@ -1102,8 +1102,8 @@ pub struct SearchResponse {
     ///   at the limit, the hits after it having none.
     /// - A [spell correction](SearchRequest::spell_correction): the search's
     ///   hits, uncorrected when the search or its suggestions were cut,
-    ///   and without the collation when its search was cut before it found
-    ///   a document.
+    ///   with the collations found before the cut: the one whose try was
+    ///   cut among them only if it found a document (Issue #1991).
     pub partial: bool,
     /// Why the response is [`partial`](Self::partial): the limit reached and
     /// the stage cut, such as `"the request ran past the lexical timeout_ms

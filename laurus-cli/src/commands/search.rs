@@ -231,7 +231,7 @@ tokenizer = { type = "ngram", min_gram = 2, max_gram = 2 }
             .await
             .unwrap();
         let correction = response.spell_correction.unwrap();
-        assert_eq!(correction.collation.as_deref(), Some("search"));
+        assert_eq!(correction.collations[0].query, "search");
         assert!(response.results.is_empty());
 
         let replace = laurus::SpellCorrection::new().replace_below(1);
