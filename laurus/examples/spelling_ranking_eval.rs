@@ -40,6 +40,15 @@
 //! `noisy_5`, those in the checker's default order, the noisy channel with
 //! `p` 0.003. The pool of 25 is asked for in Lucene's order.
 //!
+//! `--distance <name>` (Issue #1994) scores the candidates by another
+//! string distance than the internal edit distance, by Elasticsearch's
+//! `string_distance` names: `damerau_levenshtein`, `levenshtein`,
+//! `jaro_winkler` or `ngram`. The pool, the rankings that read the score
+//! (`lucene` and `es`), `lucene_5` and `noisy_5` then use its scores, and
+//! `lucene_5` and `noisy_5` are also compared with the internal
+//! distance's, taken in the same run: the difference of their top-1 and
+//! top-5 accuracy and its 95% interval over the same bootstrap.
+//!
 //! The pairs are split into a development and an evaluation half by the
 //! parity of the FNV-1a hash of the misspelling. It prints, per set and
 //! mode, the share of pairs whose correction is in the index and among the
@@ -57,7 +66,8 @@
 //! ./scripts/fetch-msmarco.sh
 //! ./scripts/fetch-spelling-eval.sh
 //! cargo run --release -p laurus --example spelling_ranking_eval -- \
-//!     [--docs 1000000] [--rebuild] [--json results.json] [--p 0.003]
+//!     [--docs 1000000] [--rebuild] [--json results.json] [--p 0.003] \
+//!     [--distance internal]
 //! ```
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -72,7 +82,9 @@ use laurus::analysis::analyzer::standard::StandardAnalyzer;
 use laurus::lexical::InvertedIndexConfig;
 use laurus::lexical::index::LexicalIndex;
 use laurus::lexical::index::inverted::InvertedIndex;
-use laurus::spelling::{DirectSpellChecker, SuggestMode, SuggestWord, SuggestWordComparator};
+use laurus::spelling::{
+    DirectSpellChecker, StringDistance, SuggestMode, SuggestWord, SuggestWordComparator,
+};
 use laurus::storage::Storage;
 use laurus::storage::file::{FileStorage, FileStorageConfig};
 
@@ -296,6 +308,9 @@ struct Outcome {
     candidates: Vec<SuggestWord>,
     lucene_5: Option<usize>,
     noisy_5: Option<usize>,
+    /// `lucene_5` and `noisy_5` by the internal distance, when
+    /// `--distance` names another (Issue #1994).
+    internal_5: Option<(Option<usize>, Option<usize>)>,
 }
 
 /// A deterministic generator for the bootstrap (SplitMix64).
@@ -360,6 +375,7 @@ struct Args {
     rebuild: bool,
     json: Option<PathBuf>,
     p: Option<f64>,
+    distance: StringDistance,
 }
 
 fn parse_args() -> Args {
@@ -368,6 +384,7 @@ fn parse_args() -> Args {
         rebuild: false,
         json: None,
         p: None,
+        distance: StringDistance::Internal,
     };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -376,6 +393,13 @@ fn parse_args() -> Args {
             "--rebuild" => args.rebuild = true,
             "--json" => args.json = Some(PathBuf::from(it.next().expect("--json needs a value"))),
             "--p" => args.p = Some(it.next().expect("--p needs a value").parse().unwrap()),
+            "--distance" => {
+                args.distance = it
+                    .next()
+                    .expect("--distance needs a value")
+                    .parse()
+                    .unwrap_or_else(|err| panic!("{err}"))
+            }
             other => panic!("unknown argument {other}"),
         }
     }
@@ -468,10 +492,16 @@ fn evaluate(
     pairs: &[Pair],
     reader: &dyn laurus::lexical::LexicalIndexReader,
     fixed_p: Option<f64>,
+    distance: StringDistance,
 ) -> serde_json::Value {
-    // The pool and `lucene_5` in Lucene's order; `noisy_5` in the default.
-    let checker = DirectSpellChecker::default().with_comparator(SuggestWordComparator::Score);
-    let noisy = DirectSpellChecker::default();
+    // The pool and `lucene_5` in Lucene's order; `noisy_5` in the default;
+    // each scored by `distance`, and, for the comparison, by the internal
+    // distance.
+    let internal = DirectSpellChecker::default().with_comparator(SuggestWordComparator::Score);
+    let internal_noisy = DirectSpellChecker::default();
+    let checker = internal.clone().with_string_distance(distance);
+    let noisy = internal_noisy.clone().with_string_distance(distance);
+    let compared = distance != StringDistance::Internal;
     let docs = reader.doc_count();
     let outcomes: Vec<Outcome> = pairs
         .iter()
@@ -496,6 +526,12 @@ fn evaluate(
                     .any(|w| pair.corrections.contains(&w.string)),
                 lucene_5: rank_of(&shown(&checker), &pair.corrections),
                 noisy_5: rank_of(&shown(&noisy), &pair.corrections),
+                internal_5: compared.then(|| {
+                    (
+                        rank_of(&shown(&internal), &pair.corrections),
+                        rank_of(&shown(&internal_noisy), &pair.corrections),
+                    )
+                }),
                 candidates,
             }
         })
@@ -562,7 +598,7 @@ fn evaluate(
 
     println!(
         "\n== {set} / {} : {} pairs ({} evaluation), correction in index {:.1}%, among the \
-         candidates {:.1}% of those, misspelling in index {:.1}%, p = {p}",
+         candidates {:.1}% of those, misspelling in index {:.1}%, p = {p}, distance {distance}",
         mode_name(mode),
         pairs.len(),
         eval_pairs.len(),
@@ -658,6 +694,58 @@ fn evaluate(
         100.0 * noisy_lo,
         100.0 * noisy_hi,
     );
+    // Issue #1994: each of a caller's top fives against the internal
+    // distance's, on the same pairs.
+    let mut internal_json = serde_json::Map::new();
+    if compared {
+        let (internal_lucene_5, internal_lucene_5_top5) =
+            shown(|o| o.internal_5.and_then(|(lucene, _)| lucene));
+        let (internal_noisy_5, internal_noisy_5_top5) =
+            shown(|o| o.internal_5.and_then(|(_, noisy)| noisy));
+        for (name, top1, top5, base1, base5) in [
+            (
+                "lucene_5",
+                &lucene_5,
+                &lucene_5_top5,
+                &internal_lucene_5,
+                &internal_lucene_5_top5,
+            ),
+            (
+                "noisy_5",
+                &noisy_5,
+                &noisy_5_top5,
+                &internal_noisy_5,
+                &internal_noisy_5_top5,
+            ),
+        ] {
+            let diff = |a: &[f64], b: &[f64]| -> Vec<f64> {
+                a.iter().zip(b).map(|(x, y)| x - y).collect()
+            };
+            let (d1, lo1, hi1) = bootstrap(&diff(top1, base1), SEED);
+            let (d5, lo5, hi5) = bootstrap(&diff(top5, base5), SEED);
+            println!(
+                "{name:<10} internal {:>5.1}% {:>5.1}%, {distance} - internal: top1 {:>+5.1} \
+                 [{:>+5.1}, {:>+5.1}], top5 {:>+5.1} [{:>+5.1}, {:>+5.1}]",
+                100.0 * mean(base1),
+                100.0 * mean(base5),
+                100.0 * d1,
+                100.0 * lo1,
+                100.0 * hi1,
+                100.0 * d5,
+                100.0 * lo5,
+                100.0 * hi5,
+            );
+            internal_json.insert(
+                name.to_string(),
+                serde_json::json!({
+                    "internal_top1": mean(base1),
+                    "internal_top5": mean(base5),
+                    "top1_diff_from_internal": [d1, lo1, hi1],
+                    "top5_diff_from_internal": [d5, lo5, hi5],
+                }),
+            );
+        }
+    }
     let curve_line: Vec<String> = curve
         .iter()
         .map(|(p, dev, eval)| format!("{p}: {:.1}/{:.1}", 100.0 * dev, 100.0 * eval))
@@ -674,6 +762,8 @@ fn evaluate(
         "p_curve": curve_json,
         "set": set,
         "mode": mode_name(mode),
+        "distance": distance.as_str(),
+        "against_internal": internal_json,
         "pairs": pairs.len(),
         "evaluation_pairs": eval_pairs.len(),
         "correction_in_index": in_index_share,
@@ -716,7 +806,14 @@ fn main() {
     let mut results = Vec::new();
     for (set, pairs) in &sets {
         for mode in [SuggestMode::WhenNotInIndex, SuggestMode::MorePopular] {
-            results.push(evaluate(set, mode, pairs, reader.as_ref(), args.p));
+            results.push(evaluate(
+                set,
+                mode,
+                pairs,
+                reader.as_ref(),
+                args.p,
+                args.distance,
+            ));
         }
     }
     if let Some(path) = args.json {
@@ -895,7 +992,14 @@ mod tests {
         let index = InvertedIndex::create(storage, config(10)).unwrap();
         {
             let mut writer = index.writer().unwrap();
-            for text in ["hello world", "hello there", "world peace", "help me"] {
+            for text in [
+                "hello world",
+                "hello there",
+                "world peace",
+                "help me",
+                "abcdefgg",
+                "abcdefhg",
+            ] {
                 writer
                     .add_document(Document::builder().add_text(FIELD, text).build())
                     .unwrap();
@@ -913,14 +1017,40 @@ mod tests {
                 corrections: set(&["world"]),
             },
         ];
-        let result = evaluate(
-            "synthetic",
-            SuggestMode::WhenNotInIndex,
-            &pairs,
-            reader.as_ref(),
-            None,
-        );
+        let evaluated = |pairs: &[Pair], distance: StringDistance| {
+            evaluate(
+                "synthetic",
+                SuggestMode::WhenNotInIndex,
+                pairs,
+                reader.as_ref(),
+                None,
+                distance,
+            )
+        };
+        let result = evaluated(&pairs, StringDistance::Internal);
         assert_eq!(result["pairs"], 2);
         assert_eq!(result["rankings"]["lucene"]["top1_all_pairs"], 1.0);
+        assert_eq!(result["distance"], "internal");
+        assert_eq!(result["against_internal"], serde_json::json!({}));
+
+        // Issue #1994: another distance is compared with the internal one.
+        // For "abcdefgh", both terms are one edit away with one document
+        // each, so the internal distance puts "abcdefgg" first in term order
+        // and Jaro-Winkler "abcdefhg" (0.983 against 0.975), the correction.
+        let swapped = Pair {
+            misspelling: "abcdefgh".to_string(),
+            corrections: set(&["abcdefhg"]),
+        };
+        assert!(
+            is_evaluation(&swapped),
+            "the pair must be in the evaluation half"
+        );
+        let with_swap = [pairs.clone(), vec![swapped]].concat();
+        let result = evaluated(&with_swap, StringDistance::JaroWinkler);
+        assert_eq!(result["distance"], "jaro_winkler");
+        for top5 in ["lucene_5", "noisy_5"] {
+            let gain = &result["against_internal"][top5]["top1_diff_from_internal"][0];
+            assert!(gain.as_f64().unwrap() > 0.0, "{top5}: {result}");
+        }
     }
 }

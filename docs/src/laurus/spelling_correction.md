@@ -55,15 +55,30 @@ A misspelling can itself be a term of the index, when a document holds the same 
 | `with_max_query_frequency` | `0.01` | `maxQueryFrequency` | `max_term_freq` | The most documents that can hold a word that gets suggestions: from 1 up, a whole number of documents; below 1, a fraction of them, rounded up |
 | `with_lower_case_terms` | `true` | `lowerCaseTerms` | always `false` | Whether the word is lowercased first |
 | `with_comparator` | `NoisyChannel` | `comparator` | `sort` | The order of the suggestions. Lucene's default, and Elasticsearch's, is `Score` |
+| `with_string_distance` | `Internal` | `distance` (`setDistance`) | `string_distance` | The distance that scores the candidates: `Internal`, `DamerauLevenshtein`, `Levenshtein`, `JaroWinkler` or `NGram` (see [String Distances](#string-distances)) |
 
 ### How Suggestions Are Chosen
 
 1. A word outside the length limits gets no suggestions, nor does a word that more documents hold than `max_query_frequency` allows, nor, in `WhenNotInIndex`, a word that any document holds.
 2. The candidates are the field's terms within 1 edit of the word that share its first `min_prefix` code points. If fewer than `num_sug × max_inspections` of them are kept, the terms within `max_edits` edits that share its first `max(min_prefix, max_edits − 1)` code points are added. An edit inserts, deletes or substitutes one code point, or swaps two adjacent ones.
-3. A candidate's score is `1 − edits ÷ length`, where the length is the shorter of the two words in code points. A candidate is dropped if it is the word itself, if its score is below `accuracy`, if its document frequency falls short of `threshold_frequency`, or, in `MorePopular`, if it is not above the word's own. Of the rest, the `num_sug × max_inspections` closest are kept.
+3. A candidate's score is `string_distance`'s: by default, `1 − edits ÷ length`, where the length is the shorter of the two words in code points. A candidate is dropped if it is the word itself, if its score is below `accuracy`, if its document frequency falls short of `threshold_frequency`, or, in `MorePopular`, if it is not above the word's own. Of the rest, the `num_sug × max_inspections` with the highest scores are kept.
 4. The kept candidates are ordered and cut to `num_sug`. `NoisyChannel`, the default, orders by `ln(freq + 1) + edits × ln 0.003`, highest first: the document frequency as how likely the word is, and a probability of 0.003 per edit as how likely its misspelling is (see [How the Orderings Compare](#how-the-orderings-compare)). A word one edit closer comes first unless the other's document frequency plus one is more than 1 ÷ 0.003 (about 333) times its own: against a closer word one document holds, the other needs 666. `Score` orders by score, then document frequency, both highest first; `Frequency` orders by document frequency, then score. `NoisyChannel` orders the words it ties on as `Score` does. Words that tie on score and frequency are in the order of their UTF-16 code units, as Java compares strings.
 
 A document frequency is summed across segments and counts deleted documents until a merge removes them, as Lucene's `docFreq` does.
+
+### String Distances
+
+`with_string_distance` chooses the distance that scores the candidates (Issue #1994), among those of Lucene's `StringDistance` that Elasticsearch's `string_distance` selects, by the same names. The candidates are the same, the terms within `max_edits`; the distance gives each its score, which `accuracy` is compared with, the kept candidates are chosen by, and `Score` orders by. `NoisyChannel` still orders by the edits, so with it a distance changes which candidates are kept and the order of the words it ties on.
+
+| Distance | Elasticsearch | Lucene | Score |
+| :--- | :--- | :--- | :--- |
+| `Internal` (default) | `internal` | `DirectSpellChecker.INTERNAL_LEVENSHTEIN` | `1 − edits ÷ min(length)`, in code points, a swap of two adjacent ones one edit |
+| `DamerauLevenshtein` | `damerau_levenshtein` | `LuceneLevenshteinDistance` | The same values as `Internal`, which the checker scores it by; Lucene's differs only against an empty term |
+| `Levenshtein` | `levenshtein` | `LevenshteinDistance` | `1 − edits ÷ max(length)`, in UTF-16 code units, a swap two edits |
+| `JaroWinkler` | `jaro_winkler` | `JaroWinklerDistance` | Jaro-Winkler, in UTF-16 code units: the matching units and their order, raised by the common prefix from a similarity of 0.7 |
+| `NGram` | `ngram` | `NGramDistance` | Kondrak's positional bigram distance, in UTF-16 code units |
+
+Each is computed as Lucene computes it, in `f32`, so the scores are Elasticsearch's. `Levenshtein`, `JaroWinkler` and `NGram` count UTF-16 code units, as Java strings do: a character outside the Basic Multilingual Plane, such as an emoji, counts as two, and two such characters that share their first unit differ in one unit of two. Jaro-Winkler's threshold of 0.7 and the n-gram's n of 2 are fixed, as in Elasticsearch. The `StringDistance` docs give each definition in full.
 
 ### Differences from Lucene
 
@@ -71,7 +86,8 @@ A document frequency is summed across segments and counts deleted documents unti
 - Lucene's `FuzzyTermsEnum` stops enumerating terms at an edit distance once the kept candidates all score higher than such a term could. That only saves work, since the check on the lowest kept score drops such a term anyway, and Laurus leaves it out. That the suggestions are the same is reasoned from Lucene's source, not checked by running Lucene.
 - Lucene enumerates the terms within 1 edit first, and those within `max_edits` only if that keeps too few. For a word no document holds, the second enumeration usually runs, so Laurus enumerates once, within `max_edits`, when both enumerations fix the same prefix (when `min_prefix` is at least `max_edits − 1`, as by default) and the word is shorter than 2^24 bytes. A term within 1 edit scores higher than any term further away, or, for a word of 2 code points, as high and first in term order, so the candidates are the same.
 - The default order is `NoisyChannel`, which Lucene does not have; Lucene's default is `Score`. It was chosen by the comparison below (Issue #1944).
-- Only Lucene's internal edit distance is ported. Lucene's other `StringDistance` measures, which Elasticsearch's `string_distance` selects, are not. Of the comparators, Lucene takes any; Laurus offers its two built-in ones and `NoisyChannel`.
+- Of Lucene's `StringDistance` measures, Laurus has those that Elasticsearch's `string_distance` selects (see [String Distances](#string-distances)). With one other than the internal one, Lucene skips a candidate whose internal score is at most the lowest score of that distance among those it keeps. Every distance but `DamerauLevenshtein` can score a candidate higher than the internal score does (`Levenshtein` an insertion or a deletion, as it divides by the longer length), so Lucene can then lose a candidate that scores higher than one it keeps, depending on the order of the terms and on `max_inspections`: for "abcdefgh" over "abcdefgg" and "abcdefhg", with one candidate kept, Jaro-Winkler, and "abcdefgg" first, Lucene keeps "abcdefgg" (0.975) over "abcdefhg" (0.983), as reasoned from Lucene's source, not checked by running Lucene. Laurus compares the distance's scores, so it keeps the candidates that score highest whatever the order. It also enumerates the terms twice, as Lucene does, for a distance other than `Internal` and `DamerauLevenshtein`, as the single enumeration above relies on the internal scores (Issue #1994).
+- Of the comparators, Lucene takes any; Laurus offers its two built-in ones and `NoisyChannel`.
 - A `num_sug` or `max_inspections` of 0 gives no suggestions, where Lucene fails with an exception.
 
 ### How the Orderings Compare
@@ -88,6 +104,23 @@ The share of pairs whose correction is ranked first, on the evaluation half (2,0
 | Webis | `MorePopular` | 45.8% | 29.4% | 31.2% | 48.0% |
 
 The noisy-channel score ranks a correction first more often than `Score` in all four, by 1.2 to 3.1 points, with 95% bootstrap intervals above zero, and is the default order, `NoisyChannel`. As a caller gets five suggestions in that order, from a queue of 25 candidates, where the comparison reordered the best 25 of a queue of 125, it ranks the correction first for 59.2%, 85.7%, 24.0% and 48.1% of the pairs, within 0.1 point of the table. Weighting by frequency, as `Frequency` and Elasticsearch's single-word score do, ranks it first less often. In `WhenNotInIndex`, a correction is among the candidates for only 32% of the Webis pairs: MS MARCO holds 64% of their misspellings, and that mode suggests nothing for a word the index holds.
+
+### How the Distances Compare
+
+With `--distance`, the same tool scores the candidates by another [string distance](#string-distances) and compares a caller's five suggestions with those of the internal distance on the same pairs (Issue #1994). The share of pairs whose correction comes first, on the evaluation half, over the pairs whose correction the index holds, and the difference from `Internal` in points with its 95% bootstrap interval:
+
+| Set | Mode | Order | `Internal` | `Levenshtein` | `JaroWinkler` | `NGram` |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: |
+| Wikipedia | `WhenNotInIndex` | `Score` | 56.6% | −3.1 [−4.4, −1.8] | −15.1 [−17.0, −13.2] | −11.6 [−13.0, −9.9] |
+| Wikipedia | `MorePopular` | `Score` | 82.6% | −4.4 [−6.0, −2.8] | −21.3 [−23.5, −19.1] | −17.0 [−18.9, −15.3] |
+| Webis | `WhenNotInIndex` | `Score` | 22.9% | −1.0 [−2.4, +0.3] | −6.7 [−8.3, −5.2] | −8.5 [−9.8, −7.1] |
+| Webis | `MorePopular` | `Score` | 45.9% | +0.0 [−1.9, +1.7] | −7.9 [−10.3, −5.9] | −14.0 [−16.0, −12.1] |
+| Wikipedia | `WhenNotInIndex` | `NoisyChannel` | 59.2% | −0.2 [−0.4, −0.0] | +0.0 [−0.1, +0.1] | −0.2 [−0.5, −0.0] |
+| Wikipedia | `MorePopular` | `NoisyChannel` | 85.7% | −0.2 [−0.4, −0.0] | +0.0 [−0.1, +0.1] | −0.2 [−0.5, −0.0] |
+| Webis | `WhenNotInIndex` | `NoisyChannel` | 24.0% | −0.1 [−0.3, +0.2] | −0.2 [−0.5, +0.1] | −0.1 [−0.3, +0.1] |
+| Webis | `MorePopular` | `NoisyChannel` | 48.1% | +0.0 [−0.2, +0.3] | −0.1 [−0.4, +0.2] | −0.2 [−0.5, +0.1] |
+
+`DamerauLevenshtein` gives the same suggestions as `Internal` in every row. Ordered by `Score`, Jaro-Winkler and the n-gram, which score the characters two words share (and Jaro-Winkler their common prefix) rather than the edits between them, put the correction first less often than the internal distance, by 7 to 21 points; `Levenshtein` does by 3 to 4 points on Wikipedia, and on Webis by no difference its intervals can tell from zero. Ordered by `NoisyChannel`, which orders by the edits and the document frequency, a distance only changes which candidates are kept and the order of the ties, and none moves by more than 0.2 points. The default stays `Internal`.
 
 ## Suggestions for a Text
 

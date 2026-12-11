@@ -7,7 +7,9 @@
 //! [`SearchRequest::spell_correction`](crate::SearchRequest::spell_correction).
 
 pub mod direct_spell_checker;
+pub mod string_distance;
 
 pub use direct_spell_checker::{
     DirectSpellChecker, SuggestMode, SuggestWord, SuggestWordComparator,
 };
+pub use string_distance::StringDistance;
