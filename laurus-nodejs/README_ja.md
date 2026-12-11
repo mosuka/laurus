@@ -223,6 +223,14 @@ for (const token of response.tokens) {
 
 オプションは API リファレンスを参照してください。
 
+`spellCorrection` を指定した検索は、見つかるドキュメントが少ないとき、Solr の spell-check の collation と同じく、クエリのスペルを修正します。
+
+```javascript
+const request = new SearchRequest({ queryDsl: "title:serch", spellCorrection: { replaceBelow: 1 } });
+const { spellCorrection } = await index.searchWithRequest(request);
+console.log(spellCorrection.collation, spellCorrection.replaced);
+```
+
 ### テキスト解析
 
 ```javascript

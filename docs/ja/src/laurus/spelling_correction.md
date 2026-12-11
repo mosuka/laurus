@@ -201,7 +201,7 @@ assert_eq!(response.results.len(), 2);
 
 修正候補の提案と collation の検索は、検索の時間の上限と取り消し（`Engine::search_with` を参照）で止まり、検索は `DeadlineExceeded` か `OperationCancelled` で失敗します。パーサーが読めない collation と、ほかの理由で検索に失敗した collation は、捨ててログに残します。
 
-サーバーは、gRPC の [`Search`](../laurus-server/grpc_api.md#spellcorrectionparams) と `SearchBatch`、HTTP ゲートウェイの [`POST /v1/search`](../laurus-server/http_gateway.md#スペル修正付き検索) と `/v1/search/batch` の `spell_correction` でこの option を受けます。ストリーミングの検索は、修正で見つかったものを返す場所が無いので受けません。MCP は [`search`](../laurus-mcp/tools.md#スペル修正の例) と `search_batch` ツールの `spell_correction` で、CLI は [`laurus search --spell-correction`](../laurus-cli/commands.md#スペル修正) で受けます。どれも下の設定を、同じ名前と既定値で受けます。
+サーバーは、gRPC の [`Search`](../laurus-server/grpc_api.md#spellcorrectionparams) と `SearchBatch`、HTTP ゲートウェイの [`POST /v1/search`](../laurus-server/http_gateway.md#スペル修正付き検索) と `/v1/search/batch` の `spell_correction` でこの option を受けます。ストリーミングの検索は、修正で見つかったものを返す場所が無いので受けません。MCP は [`search`](../laurus-mcp/tools.md#スペル修正の例) と `search_batch` ツールの `spell_correction` で、CLI は [`laurus search --spell-correction`](../laurus-cli/commands.md#スペル修正) で、[Python](../laurus-python/api_reference.md#スペル修正)、[Node.js](../laurus-nodejs/api_reference.md#スペル修正)、[Ruby](../laurus-ruby/api_reference.md#スペル修正)、[PHP](../laurus-php/api_reference.md#スペル修正)、[WASM](../laurus-wasm/api_reference.md#スペル修正) のバインディングは検索の option で受けます。Node.js と WASM では、キーは camelCase です。どれも下の設定を、同じ名前と既定値で受けます。
 
 ### 検索の設定
 
@@ -210,7 +210,7 @@ assert_eq!(response.results.len(), 2);
 | `field` | `None` | スペルチェッカーの `field` | フィールドの無い単語を調べるフィールド。索引つきの Text フィールドでなければならない。`None` ではスキーマの最初のデフォルトのフィールドを使う |
 | `suggest_below` | `10` | `spellcheck.maxResultsForSuggest` | 検索の件数がこれ未満のとき、単語が修正候補を得る。hybrid の検索の件数はベクトルの一致も数えるので、ベクトルの部分で十分なドキュメントが見つかった hybrid の検索は修正候補を得ない。Solr は、見つかったドキュメントが `maxResultsForSuggest` 以下のときに求め、設定が無ければ常に求める |
 | `replace_below` | `0` | — | 検索の件数がこれ未満で、collation でドキュメントが見つかったとき、応答の検索結果と件数を collation のものにする |
-| `num_sug` | `1` | `spellcheck.count` | 単語ごとに返す修正候補の数の上限（1 以上）。collation には最もよいものを使う |
+| `num_sug` | `1` | `spellcheck.count` | 単語ごとに返す修正候補の数の上限（1 以上）。collation には最もよいものを使う。`Always` では、インデックスにある単語が、これらの修正候補の前に最初に来る |
 | `suggest_mode` | `WhenNotInIndex` | `spellcheck.onlyMorePopular`、`spellcheck.alternativeTermCount` | 単語が修正候補を得る場合。`Always` では、Solr と同じく、インデックスにある単語はそれ自身を最初の修正候補にするので、正しい綴りの単語はそのまま残る |
 | `max_edits`、`min_prefix`、`max_inspections`、`accuracy`、`threshold_frequency`、`min_query_length`、`max_query_length`、`max_query_frequency`、`comparator` | `DirectSpellChecker` のもの | スペルチェッカーの設定 | スペルチェッカーの[設定](#設定)。`Engine::suggest` の[要求](#要求)と同じく確かめる。トークンは解析済みなので、小文字への変換は切る |
 

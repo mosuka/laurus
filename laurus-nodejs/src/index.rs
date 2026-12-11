@@ -15,6 +15,7 @@ use crate::search::{
     js_highlight_options_to_core, js_rescore_options_to_core, limit_and_offset,
     to_js_search_response,
 };
+use crate::spell_correction::spell_correction_from_js;
 use crate::suggest::{JsSuggestResponse, suggest_request, to_js_suggest_response};
 use crate::wal::JsWalSyncPolicy;
 use laurus::index_dir::IndexDirClaim;
@@ -375,23 +376,31 @@ impl JsIndex {
     ///   `undefined` (the default) counts nothing. Counting has a cost, and
     ///   what a total means for vector, hybrid and grouped searches is the
     ///   engine's (`laurus/engine.md`, "Total hits").
+    /// * `spell_correction` - Correct the spelling of the query when the
+    ///   search finds few documents (Issue #1960): `SpellCorrectionOptions`,
+    ///   such as `{ replaceBelow: 1 }`; `{}` corrects with the defaults
+    ///   (`laurus/spelling_correction.md`).
     ///
     /// # Returns
     ///
-    /// A `SearchResponse`: `results`, an array of SearchResult objects, and
+    /// A `SearchResponse`: `results`, an array of SearchResult objects;
     /// `totalHits`, `{ value, relation }` with `relation` `"eq"` or `"gte"`,
-    /// when `trackTotalHits` asked for one.
+    /// when `trackTotalHits` asked for one; and `spellCorrection`,
+    /// `{ suggestions, collation, collationTotalHits, replaced }`, when
+    /// `spellCorrection` asked for one.
     ///
     /// # Errors
     ///
-    /// Rejects with an `ObjectExpected` error if `highlight`, `rescore` or
-    /// `groupBy` is not an object (Issue #1971). Rejects with an
-    /// `InvalidArg` error if one of them has a key it does not take (Issue
-    /// #1969), if `limit`, `offset` or an integer of those options is not
-    /// an integer from 0 to 4294967295 (Issue #1612), if `trackTotalHits`
-    /// is not `true`, `false`, `null` or such an integer, or, from the
-    /// engine, if it is 0 (Issue #1472). A key of those options set to
-    /// `null` is the same as one left out.
+    /// Rejects with an `ObjectExpected` error if `highlight`, `rescore`,
+    /// `groupBy` or `spellCorrection` is not an object (Issue #1971).
+    /// Rejects with an `InvalidArg` error if one of them has a key it does
+    /// not take (Issue #1969), if `limit`, `offset` or an integer of those
+    /// options is not an integer from 0 to 4294967295 (Issue #1612), if
+    /// `trackTotalHits` is not `true`, `false`, `null` or such an integer,
+    /// or, from the engine, if it is 0 (Issue #1472), and for a value of
+    /// `spellCorrection` it cannot read or the engine refuses (Issue
+    /// #1960). A key of those options set to `null` is the same as one left
+    /// out.
     #[napi]
     #[allow(clippy::too_many_arguments)]
     pub async fn search(
@@ -409,12 +418,17 @@ impl JsIndex {
             Checked<JsGroupByOptions>,
         >,
         #[napi(ts_arg_type = "number | boolean | null")] track_total_hits: Option<Value>,
+        #[napi(ts_arg_type = "SpellCorrectionOptions | undefined | null")] spell_correction: Option<
+            Value,
+        >,
     ) -> Result<JsSearchResponse> {
         const CONTEXT: &str = "Index.search";
         let (limit, offset) = limit_and_offset(CONTEXT, limit, offset)?;
         let track_total_hits = track_total_hits_param(CONTEXT, track_total_hits.as_ref())?;
+        let spell_correction = spell_correction_from_js(CONTEXT, spell_correction)?;
         let mut request = build_dsl_request(query, limit, offset);
         request.track_total_hits = track_total_hits;
+        request.spell_correction = spell_correction;
         request.lexical_options.highlight = highlight
             .as_ref()
             .map(|h| js_highlight_options_to_core(h.get(CONTEXT)?, CONTEXT))
@@ -584,12 +598,14 @@ impl JsIndex {
     /// * `track_total_hits` - How many matches to count for each query's
     ///   `totalHits`, applied identically to every query in the batch and
     ///   read as `search`'s (Issue #1472).
+    /// * `spell_correction` - Correct the spelling of each query, read as
+    ///   `search`'s (Issue #1960).
     ///
     /// # Returns
     ///
     /// An array of `SearchResponse` objects: `responses[i]` is the response
-    /// for `queries[i]`, with its own `totalHits`. Empty input returns `[]`
-    /// without invoking the engine.
+    /// for `queries[i]`, with its own `totalHits` and `spellCorrection`.
+    /// Empty input returns `[]` without invoking the engine.
     ///
     /// Issue [#718](https://github.com/mosuka/laurus/issues/718)
     /// Phase 3c of [#648](https://github.com/mosuka/laurus/issues/648).
@@ -600,14 +616,16 @@ impl JsIndex {
     /// not an object (Issue #1971), and with an `InvalidArg` error if one of
     /// them has a key it does not take (Issue #1969), if `limit`, `offset`
     /// or an integer of those options is not an integer from 0 to
-    /// 4294967295 (Issue #1612), or if `trackTotalHits` is not one of the
-    /// values `search` takes (Issue #1472), even for an empty `queries`.
+    /// 4294967295 (Issue #1612), or if `trackTotalHits` or
+    /// `spellCorrection` is not one of the values `search` takes (Issues
+    /// #1472, #1960), even for an empty `queries`.
     ///
     /// Rejects with a `StringExpected` error whose message starts with
     /// `queries[i]:` if an element is not a string, and with the error
     /// `search` gives for a query, its message starting with `queries[i]:`,
     /// if the engine rejects one (Issue #1627).
     #[napi]
+    #[allow(clippy::too_many_arguments)]
     pub async fn search_batch(
         &self,
         // Each element is checked in `dsl_queries`, which names the one
@@ -622,10 +640,14 @@ impl JsIndex {
             Checked<JsGroupByOptions>,
         >,
         #[napi(ts_arg_type = "number | boolean | null")] track_total_hits: Option<Value>,
+        #[napi(ts_arg_type = "SpellCorrectionOptions | undefined | null")] spell_correction: Option<
+            Value,
+        >,
     ) -> Result<Vec<JsSearchResponse>> {
         const CONTEXT: &str = "Index.searchBatch";
         let (limit, offset) = limit_and_offset(CONTEXT, limit, offset)?;
         let track_total_hits = track_total_hits_param(CONTEXT, track_total_hits.as_ref())?;
+        let spell_correction = spell_correction_from_js(CONTEXT, spell_correction)?;
         let highlight = highlight
             .as_ref()
             .map(|h| js_highlight_options_to_core(h.get(CONTEXT)?, CONTEXT))
@@ -646,6 +668,7 @@ impl JsIndex {
                 request.lexical_options.highlight = highlight.clone();
                 request.group_by = group_by.clone();
                 request.track_total_hits = track_total_hits;
+                request.spell_correction = spell_correction.clone();
                 request
             })
             .collect();
@@ -713,7 +736,8 @@ impl JsIndex {
     /// # Returns
     ///
     /// `{tokens}`: one entry per token, in the order the analyzer gives
-    /// them, with `token`, its byte offsets in the text (`startOffset`,
+    /// them, with `field` (Issue #1960), `token`, its byte offsets in the
+    /// text (`startOffset`,
     /// `endOffset`, in UTF-8) and its `suggestions`, best first, each with
     /// `word`, `score` and `freq`. A token without suggestions has an
     /// empty list.

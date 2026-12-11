@@ -1,0 +1,194 @@
+/**
+ * The spell correction of a search's query string (Issue #1960).
+ *
+ * `Index.search` takes it as its 8th argument, after `trackTotalHits`,
+ * `Index.searchBatch` as its 7th, and `SearchRequest` as its
+ * `spellCorrection` option.
+ */
+
+import { describe, it, expect, beforeEach } from "vitest";
+import { Index, Schema, SearchRequest } from "../index.js";
+
+// The body of each document, as in suggest.spec.mjs: "search" is in 2 of
+// them, "engine" in 2 and the misspelling "engin" in 1.
+const BODIES = ["search engine", "search index", "engine room", "engin"];
+
+async function createIndex() {
+  const schema = new Schema();
+  schema.addTextField("body");
+  schema.addIntegerField("count");
+  schema.setDefaultFields(["body"]);
+  const index = await Index.create(null, schema);
+  for (const [i, body] of BODIES.entries()) {
+    await index.putDocument(`doc${i}`, { body });
+  }
+  await index.commit();
+  return index;
+}
+
+// `index.search` with a spell correction and, optionally, a total.
+function search(index, query, spellCorrection, trackTotalHits) {
+  return index.search(query, undefined, undefined, undefined, undefined, undefined, trackTotalHits, spellCorrection);
+}
+
+// The suggested words of each word of the query, in order.
+function words(response) {
+  return response.spellCorrection.suggestions.map((token) => token.suggestions.map((s) => s.word));
+}
+
+function ids(response) {
+  return response.results.map((r) => r.id).sort();
+}
+
+describe("a search's spell correction", () => {
+  let index;
+  beforeEach(async () => {
+    index = await createIndex();
+  });
+
+  const corrected = async (query, settings = {}) => words(await search(index, query, settings));
+
+  it("reports what it found", async () => {
+    const response = await search(index, "serch engne", {}, true);
+    const correction = response.spellCorrection;
+    // Each word as a token of `suggest`, with its field and its byte
+    // offsets in the query string; one suggestion each by default.
+    expect(correction.suggestions.map((t) => [t.field, t.token, t.startOffset, t.endOffset])).toEqual([
+      ["body", "serch", 0, 5],
+      ["body", "engne", 6, 11],
+    ]);
+    expect(words(response)).toEqual([["search"], ["engine"]]);
+    const searchWord = correction.suggestions[0].suggestions[0];
+    expect(searchWord.score).toBeCloseTo(0.8, 6);
+    expect(searchWord.freq).toBe(2);
+    expect(correction.collation).toBe("search engine");
+    // The collation is counted as `trackTotalHits` asks, and the results
+    // stay the query's: it found none.
+    expect(correction.collationTotalHits).toEqual({ value: 3, relation: "eq" });
+    expect(correction.replaced).toBe(false);
+    expect(response.results).toEqual([]);
+    expect(response.totalHits.value).toBe(0);
+  });
+
+  it("is absent unless asked for", async () => {
+    expect((await index.search("serch engne")).spellCorrection).toBeUndefined();
+    expect((await search(index, "serch engne", null)).spellCorrection).toBeUndefined();
+    // Without a total asked for, the collation has none either.
+    const correction = (await search(index, "serch engne", {})).spellCorrection;
+    expect(correction.collation).toBe("search engine");
+    expect(correction.collationTotalHits).toBeUndefined();
+  });
+
+  it("replaces the results below replaceBelow", async () => {
+    const response = await search(index, "serch", { replaceBelow: 1 });
+    expect(response.spellCorrection.replaced).toBe(true);
+    expect(response.spellCorrection.collation).toBe("search");
+    expect(ids(response)).toEqual(["doc0", "doc1"]);
+  });
+
+  it("passes each setting to the engine", async () => {
+    // `suggestBelow` 0 never asks; the default, 10, asks below 10
+    // documents.
+    expect(await corrected("serch", { suggestBelow: 0 })).toEqual([]);
+    expect(await corrected("serch", { suggestBelow: 10 })).toEqual([["search"]]);
+    // "engin" is in the index, so by default it gets no suggestions. In
+    // "always", a word the index holds is its own first suggestion, before
+    // the `numSug` the checker gives, as in Solr.
+    expect(await corrected("engin")).toEqual([[]]);
+    expect(await corrected("engin", { suggestMode: "ALWAYS" })).toEqual([["engin", "engine"]]);
+    expect(await corrected("engin", { suggestMode: "more_popular" })).toEqual([["engine"]]);
+    // "engine", in 2 documents, is checked only below `maxQueryFrequency`
+    // documents (by default 1 of these 4).
+    const held = { suggestMode: "always", numSug: 2 };
+    expect(await corrected("engine", held)).toEqual([["engine"]]);
+    expect(await corrected("engine", { ...held, maxQueryFrequency: 3 })).toEqual([["engine", "engin"]]);
+    // "search" is 2 edits from "serh".
+    expect(await corrected("serh")).toEqual([["search"]]);
+    expect(await corrected("serh", { maxEdits: 1 })).toEqual([[]]);
+    // No term starts as "angine" does.
+    expect(await corrected("angine")).toEqual([[]]);
+    expect(await corrected("angine", { minPrefix: 0 })).toEqual([["engine"]]);
+    // "engin" is 1 edit from "engim" and in 1 document; "engine" is 2
+    // edits away and in 2 documents. A correction gets 1 suggestion per
+    // word by default, not `suggest`'s 5.
+    expect(await corrected("engim")).toEqual([["engin"]]);
+    expect(await corrected("engim", { numSug: 2 })).toEqual([["engin", "engine"]]);
+    expect(await corrected("engim", { numSug: 2, comparator: "frequency" })).toEqual([["engine", "engin"]]);
+    expect(await corrected("engim", { numSug: 2, accuracy: 0.7 })).toEqual([["engin"]]);
+    expect(await corrected("engim", { numSug: 2, thresholdFrequency: 1 })).toEqual([["engine"]]);
+    expect(await corrected("engim", { minQueryLength: 6 })).toEqual([[]]);
+    expect(await corrected("engim", { maxQueryLength: 4, minQueryLength: 2 })).toEqual([[]]);
+    expect(await corrected("engim", { maxInspections: 5 })).toEqual([["engin"]]);
+    // A word with no field is checked in `field`, which must be an indexed
+    // Text field.
+    await expect(search(index, "serch", { field: "nope" })).rejects.toThrow(/unknown field 'nope'/);
+    await expect(search(index, "serch", { field: "count" })).rejects.toThrow(/is not a Text field/);
+  });
+
+  it("keeps a setting's default for null and undefined", async () => {
+    const settings = { numSug: null, field: undefined, comparator: null, replaceBelow: null, size: null };
+    const response = await search(index, "engim", settings);
+    expect(words(response)).toEqual([["engin"]]);
+    expect(response.spellCorrection.replaced).toBe(false);
+  });
+
+  it.each([
+    ["numSug 0", { numSug: 0 }, /num_sug must be 1 or more/],
+    ["maxInspections 0", { maxInspections: 0 }, /max_inspections must be 1 or more/],
+    ["maxEdits 3", { maxEdits: 3 }, /max_edits/],
+    ["an unknown mode", { suggestMode: "missing" }, /unknown suggest mode "missing"/],
+    ["an unknown comparator", { comparator: "sort" }, /unknown comparator "sort"/],
+    [
+      "a negative count",
+      { numSug: -1 },
+      /Index\.search: spellCorrection\.numSug must be an integer from 0 to 4294967295, got -1/,
+    ],
+    ["a fractional count", { minPrefix: 1.5 }, /Index\.search: spellCorrection\.minPrefix must be an integer/],
+    [
+      "a threshold past 4294967295",
+      { replaceBelow: 2 ** 32 },
+      /Index\.search: spellCorrection\.replaceBelow must be an integer from 0 to 4294967295/,
+    ],
+    ["an unknown key", { size: 3 }, /Index\.search: spellCorrection: unknown field `size`/],
+    ["a value of the wrong type", { numSug: "3" }, /Index\.search: spellCorrection: invalid type: string "3"/],
+  ])("refuses %s", async (_label, settings, message) => {
+    await expect(search(index, "serch", settings)).rejects.toThrow(message);
+  });
+
+  it.each([
+    ["a string", "replaceBelow", /Index\.search: spellCorrection must be an object, got a string/],
+    ["an array", [1], /Index\.search: spellCorrection must be an object, got an array/],
+  ])("refuses %s for the options", async (_label, value, message) => {
+    await expect(search(index, "serch", value)).rejects.toThrow(message);
+  });
+
+  it("corrects each query of a batch", async () => {
+    const responses = await index.searchBatch(
+      ["serch", "engne"],
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { replaceBelow: 1 },
+    );
+    expect(responses.map((r) => r.spellCorrection.collation)).toEqual(["search", "engine"]);
+    expect(responses.map(ids)).toEqual([
+      ["doc0", "doc1"],
+      ["doc0", "doc2"],
+    ]);
+    await expect(
+      index.searchBatch(["serch"], undefined, undefined, undefined, undefined, undefined, { size: 1 }),
+    ).rejects.toThrow(/Index\.searchBatch: spellCorrection: unknown field `size`/);
+  });
+
+  it("is carried by a SearchRequest", async () => {
+    const request = new SearchRequest({ queryDsl: "serch", spellCorrection: { replaceBelow: 1 } });
+    const response = await index.searchWithRequest(request);
+    expect(response.spellCorrection.replaced).toBe(true);
+    expect(ids(response)).toEqual(["doc0", "doc1"]);
+    expect(() => new SearchRequest({ queryDsl: "serch", spellCorrection: { size: 1 } })).toThrow(
+      /SearchRequest: spellCorrection: unknown field `size`/,
+    );
+  });
+});

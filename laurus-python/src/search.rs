@@ -6,10 +6,14 @@ use crate::convert::{data_value_to_py, document_to_dict, py_token_vectors};
 use crate::query::{
     extract_lexical_query, is_vector_query, py_to_lexical_search_query, py_to_vector_search_query,
 };
+use crate::spell_correction::{
+    PySpellCorrectionResult, spell_correction_from_py, to_py_spell_correction_result,
+};
 use laurus::vector::Vector;
 use laurus::{
     FusionAlgorithm, GroupBy, HighlightConfig, HighlightOptions, LexicalSearchQuery,
-    RescoreOptions, SearchRequestBuilder, SearchResult, TotalHitsRelation, TrackTotalHits,
+    RescoreOptions, SearchRequestBuilder, SearchResult, SpellCorrection, TotalHits,
+    TotalHitsRelation, TrackTotalHits,
 };
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -410,6 +414,18 @@ fn relation_name(relation: TotalHitsRelation) -> &'static str {
     }
 }
 
+/// Convert the engine's [`TotalHits`] into a [`PyTotalHits`]: a response's
+/// total, or the total of its spell correction's collation (Issue #1960).
+pub fn to_py_total_hits(py: Python, total: TotalHits) -> PyResult<Py<PyTotalHits>> {
+    Py::new(
+        py,
+        PyTotalHits {
+            value: total.value,
+            relation: relation_name(total.relation).to_string(),
+        },
+    )
+}
+
 /// The response of `Index.search`, and of each query of
 /// `Index.search_batch` (Issue #1472).
 ///
@@ -417,10 +433,14 @@ fn relation_name(relation: TotalHitsRelation) -> &'static str {
 ///     results (list[SearchResult]): The page of results.
 ///     total_hits (TotalHits | None): The total hit count, when
 ///         `track_total_hits=` asked for one; `None` otherwise.
+///     spell_correction (SpellCorrectionResult | None): What the spell
+///         correction found, when `spell_correction=` asked for one (Issue
+///         #1960); `None` otherwise.
 #[pyclass(name = "SearchResponse", frozen)]
 pub struct PySearchResponse {
     results: Vec<Py<PySearchResult>>,
     total_hits: Option<Py<PyTotalHits>>,
+    spell_correction: Option<Py<PySpellCorrectionResult>>,
 }
 
 #[pymethods]
@@ -433,6 +453,11 @@ impl PySearchResponse {
     #[getter]
     pub fn total_hits(&self, py: Python) -> Option<Py<PyTotalHits>> {
         self.total_hits.as_ref().map(|t| t.clone_ref(py))
+    }
+
+    #[getter]
+    pub fn spell_correction(&self, py: Python) -> Option<Py<PySpellCorrectionResult>> {
+        self.spell_correction.as_ref().map(|c| c.clone_ref(py))
     }
 
     fn __repr__(&self) -> String {
@@ -463,19 +488,16 @@ pub fn to_py_search_response(
         .collect::<PyResult<_>>()?;
     let total_hits = response
         .total_hits
-        .map(|t| {
-            Py::new(
-                py,
-                PyTotalHits {
-                    value: t.value,
-                    relation: relation_name(t.relation).to_string(),
-                },
-            )
-        })
+        .map(|t| to_py_total_hits(py, t))
+        .transpose()?;
+    let spell_correction = response
+        .spell_correction
+        .map(|c| to_py_spell_correction_result(py, c))
         .transpose()?;
     Ok(PySearchResponse {
         results,
         total_hits,
+        spell_correction,
     })
 }
 
@@ -571,6 +593,9 @@ pub struct PySearchRequest {
     /// from the `track_total_hits=` passed to the constructor (Issue
     /// #1472).
     pub track_total_hits: TrackTotalHits,
+    /// The spell correction of the query string, read from the
+    /// `spell_correction=` dict passed to the constructor (Issue #1960).
+    pub spell_correction: Option<SpellCorrection>,
 }
 
 #[pymethods]
@@ -588,7 +613,8 @@ impl PySearchRequest {
         highlight=None,
         rescore=None,
         group_by=None,
-        track_total_hits=None
+        track_total_hits=None,
+        spell_correction=None
     ))]
     ///
     /// # Errors
@@ -599,6 +625,9 @@ impl PySearchRequest {
     /// Raises `TypeError` or `ValueError` if `track_total_hits` is not
     /// `True`, `False`, `None` or an integer from 0 to `u64::MAX` (Issue
     /// #1472).
+    ///
+    /// Raises the exception `Index.search` raises for a `spell_correction`
+    /// it cannot read (Issue #1960).
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         query: Option<Py<PyAny>>,
@@ -612,6 +641,7 @@ impl PySearchRequest {
         rescore: Option<PyLateInteractionRescore>,
         group_by: Option<PyGroupBy>,
         track_total_hits: Option<&Bound<'_, PyAny>>,
+        spell_correction: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         Ok(Self {
             query,
@@ -625,6 +655,7 @@ impl PySearchRequest {
             rescore,
             group_by,
             track_total_hits: track_total_hits_from_py(track_total_hits)?,
+            spell_correction: spell_correction.map(spell_correction_from_py).transpose()?,
         })
     }
 
@@ -705,6 +736,12 @@ impl PySearchRequest {
         // ── Total hit count (Issue #1472) ───────────────────────────────────
         // Likewise.
         builder = builder.track_total_hits(self.track_total_hits);
+
+        // ── Spell correction (Issue #1960) ──────────────────────────────────
+        // Likewise; the engine refuses it for a query that is not a string.
+        if let Some(spell_correction) = &self.spell_correction {
+            builder = builder.spell_correction(spell_correction.clone());
+        }
 
         // ── `query` with `lexical_query` / `vector_query` (Issue #1372) ───
         // A DSL string is searched together with `vector_query` (the
@@ -800,9 +837,9 @@ impl PySearchRequest {
 /// - A `PyRRF` / `PyWeightedSum` are not valid here
 ///
 /// When `query` is a `PySearchRequest`, `limit`/`offset`/`highlight`/
-/// `rescore`/`group_by`/`track_total_hits` are used as-is from the request
-/// without overriding — same precedent as `limit`/`offset` already had here
-/// before highlighting existed.
+/// `rescore`/`group_by`/`track_total_hits`/`spell_correction` are used
+/// as-is from the request without overriding — same precedent as
+/// `limit`/`offset` already had here before highlighting existed.
 #[allow(clippy::too_many_arguments)]
 pub fn build_request_from_py(
     py: Python,
@@ -813,6 +850,7 @@ pub fn build_request_from_py(
     rescore: Option<&PyLateInteractionRescore>,
     group_by: Option<&PyGroupBy>,
     track_total_hits: TrackTotalHits,
+    spell_correction: Option<&SpellCorrection>,
 ) -> PyResult<laurus::SearchRequest> {
     // Full SearchRequest object — use limit/offset as-is without overriding.
     if let Ok(req) = query.extract::<PyRef<PySearchRequest>>() {
@@ -835,6 +873,9 @@ pub fn build_request_from_py(
     }
     if let Some(group_by) = group_by {
         builder = builder.group_by(group_by.group_by.clone());
+    }
+    if let Some(spell_correction) = spell_correction {
+        builder = builder.spell_correction(spell_correction.clone());
     }
 
     // DSL string

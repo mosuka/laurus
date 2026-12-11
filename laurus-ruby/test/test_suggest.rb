@@ -38,9 +38,11 @@ class TestSuggest < Minitest::Test
   end
 
   def test_a_token_without_suggestions_is_listed
+    # Each token names its field, as a search's spell correction does
+    # (Issue #1960).
     expected = {
       "tokens" => [
-        { "token" => "search", "start_offset" => 0, "end_offset" => 6, "suggestions" => [] }
+        { "field" => "body", "token" => "search", "start_offset" => 0, "end_offset" => 6, "suggestions" => [] }
       ]
     }
     assert_equal expected, @index.suggest("body", "search")

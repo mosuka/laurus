@@ -35,8 +35,8 @@ Laurus::Index.new(path: nil, schema: nil, wal_sync_policy: nil, commit_policy: n
 | `delete_documents(id)` | 指定 ID の全バージョンを削除します。 |
 | `commit` | バッファリングされた書き込みをフラッシュし、すべての保留中の変更を検索可能にします。 |
 | `flush_wal` | WAL の耐久バリアをオンデマンドで強制します。未同期の WAL レコードを同期的に fsync し、`nil` を返します。group-commit ポリシー下で実行する場合に有用です（下記参照）。 |
-| `search(query, limit: 10, offset: 0, highlight: nil, rescore: nil, group_by: nil, track_total_hits: nil) -> SearchResponse` | 検索クエリを実行し、結果のページを `results` に持つ [`SearchResponse`](#searchresponse) を返します。`track_total_hits:` で総ヒット数を求められます（Issue #1472、[総ヒット数](#総ヒット数)を参照）。`rescore:` には上位の結果を並べ替える `LateInteractionRescore` を渡します（Issue #1351）。それ以外の値は `TypeError` になります。[LateInteractionRescore](#lateinteractionrescore) を参照。`group_by:` には結果をフィールドの値でグループ化する `GroupBy` を渡します（Issue #1297）。このとき `limit:` と `offset:` はグループの数を数えます。それ以外の値は `TypeError` になります。[GroupBy](#groupby) を参照。 |
-| `search_batch(queries, limit: 10, offset: 0, highlight: nil, group_by: nil, track_total_hits: nil) -> Array<SearchResponse>` | 独立した複数の検索を 1 回の呼び出しで実行します。各クエリは内部の tokio ランタイム上で並列に dispatch されます。`responses[i]` は `queries[i]` の [`SearchResponse`](#searchresponse) で、自分の `total_hits` を持ちます。入力が空の配列の場合は `[]` を返します。`highlight:`・`group_by:`・`track_total_hits:` はバッチ内のすべてのクエリに同一に適用されます。ただし要素の `SearchRequest` には、その要素自身の値を使います。`rescore:` キーワードはありません。要素の `SearchRequest` は、その `rescore:` で再採点されます。変換できないクエリやエンジンが断ったクエリは、`search` がそのクエリで発生させるのと同じ例外が発生し、メッセージの先頭にクエリの位置が付きます: `queries[1]: ...`（Issue #1627）。 |
+| `search(query, limit: 10, offset: 0, highlight: nil, rescore: nil, group_by: nil, track_total_hits: nil, spell_correction: nil) -> SearchResponse` | 検索クエリを実行し、結果のページを `results` に持つ [`SearchResponse`](#searchresponse) を返します。`track_total_hits:` で総ヒット数を求められます（Issue #1472、[総ヒット数](#総ヒット数)を参照）。`spell_correction:` は、検索で見つかる文書が少ないときに、クエリ文字列のスペルを修正します（Issue #1960、[スペル修正](#スペル修正)を参照）。`rescore:` には上位の結果を並べ替える `LateInteractionRescore` を渡します（Issue #1351）。それ以外の値は `TypeError` になります。[LateInteractionRescore](#lateinteractionrescore) を参照。`group_by:` には結果をフィールドの値でグループ化する `GroupBy` を渡します（Issue #1297）。このとき `limit:` と `offset:` はグループの数を数えます。それ以外の値は `TypeError` になります。[GroupBy](#groupby) を参照。 |
+| `search_batch(queries, limit: 10, offset: 0, highlight: nil, group_by: nil, track_total_hits: nil, spell_correction: nil) -> Array<SearchResponse>` | 独立した複数の検索を 1 回の呼び出しで実行します。各クエリは内部の tokio ランタイム上で並列に dispatch されます。`responses[i]` は `queries[i]` の [`SearchResponse`](#searchresponse) で、自分の `total_hits` と `spell_correction` を持ちます。入力が空の配列の場合は `[]` を返します。`highlight:`、`group_by:`、`track_total_hits:`、`spell_correction:` はバッチ内のすべてのクエリに同一に適用されます。ただし要素の `SearchRequest` には、その要素自身の値を使います。`rescore:` キーワードはありません。要素の `SearchRequest` は、その `rescore:` で再採点されます。変換できないクエリやエンジンが断ったクエリは、`search` がそのクエリで発生させるのと同じ例外が発生し、メッセージの先頭にクエリの位置が付きます: `queries[1]: ...`（Issue #1627）。 |
 | `stats -> Hash` | インデックス統計（`"document_count"`、`"vector_fields"`）を返します。 |
 | `suggest(field, text, num_sug: nil, suggest_mode: nil, ...) -> Hash` | 文字列の各語のスペル修正の候補を、索引済みの Text フィールドのタームから提案します（Issue #1945）。[スペル修正の候補](#スペル修正の候補)を参照してください。 |
 
@@ -49,7 +49,7 @@ Laurus::Index.new(path: nil, schema: nil, wal_sync_policy: nil, commit_policy: n
 - **Vector クエリオブジェクト**（`VectorQuery`、`VectorTextQuery`）
 - **`SearchRequest`**（完全な制御が必要な場合）
 
-`query` が `SearchRequest` の場合は、その `limit:`・`offset:`・`highlight:`・`rescore:`・`group_by:`・`track_total_hits:` が使われ、`search` のキーワード引数は無視されます。
+`query` が `SearchRequest` の場合は、その `limit:`、`offset:`、`highlight:`、`rescore:`、`group_by:`、`track_total_hits:`、`spell_correction:` が使われ、`search` のキーワード引数は無視されます。
 
 `search_batch` の `queries` 配列の各要素も同じ種類の値を受け付けます。DSL 文字列・クエリオブジェクト・`SearchRequest` を 1 つのバッチ内で混在させることもできます。
 
@@ -98,10 +98,10 @@ results[0].highlights # => {"body" => ["<mark>Rust</mark> is a systems programmi
 
 ```ruby
 index.suggest("body", "Rust ownrship ruls")
-# => {"tokens" => [{"token" => "rust", "start_offset" => 0, "end_offset" => 4, "suggestions" => []}, {"token" => "ownrship", "start_offset" => 5, "end_offset" => 13, "suggestions" => [{"word" => "ownership", "score" => 0.875, "freq" => 1}]}, {"token" => "ruls", "start_offset" => 14, "end_offset" => 18, "suggestions" => [{"word" => "rules", "score" => 0.75, "freq" => 1}, {"word" => "rust", "score" => 0.5, "freq" => 3}]}]}
+# => {"tokens" => [{"field" => "body", "token" => "rust", "start_offset" => 0, "end_offset" => 4, "suggestions" => []}, {"field" => "body", "token" => "ownrship", "start_offset" => 5, "end_offset" => 13, "suggestions" => [{"word" => "ownership", "score" => 0.875, "freq" => 1}]}, {"field" => "body", "token" => "ruls", "start_offset" => 14, "end_offset" => 18, "suggestions" => [{"word" => "rules", "score" => 0.75, "freq" => 1}, {"word" => "rust", "score" => 0.5, "freq" => 3}]}]}
 ```
 
-結果は、アナライザーが返す順に、トークンごとに 1 つの要素を持ちます。各要素は、解析後のトークン、文字列の中のバイトの位置（UTF-8）、良い順の候補を持ち、候補はそれぞれ語、スコア、文書頻度を持ちます。キーは `stats` と同じく String です。候補の無いトークンは空の Array を持ちます。"rust" は索引にあるので、既定のモードでは候補が出ません。トークンそのものが候補になることはありません。
+結果は、アナライザーが返す順に、トークンごとに 1 つの要素を持ちます。各要素は、フィールド（Issue #1960）、解析後のトークン、文字列の中のバイトの位置（UTF-8）、良い順の候補を持ち、候補はそれぞれ語、スコア、文書頻度を持ちます。キーは `stats` と同じく String です。候補の無いトークンは空の Array を持ちます。"rust" は索引にあるので、既定のモードでは候補が出ません。トークンそのものが候補になることはありません。
 
 キーワードは `SuggestRequest` の設定で、[要求](../laurus/spelling_correction.md#要求)で説明しています。省いたもの、`nil` にしたものは既定値になります。
 
@@ -129,6 +129,46 @@ index.suggest("body", "ruls", size: 3)
 ```
 
 サーバーが件数を 32 ビットで読むのと同じく、負の数と 4294967295 を超える数は `ArgumentError` になります。型の違う値は、Integer でない件数（`num_sug: 2.9`）を含めて `TypeError` になります。
+
+### スペル修正
+
+`search`、`search_batch`、`SearchRequest.new` は `spell_correction:` を受けます（Issue #1960）。検索で見つかる文書が少ないときに、Solr の spell-check コンポーネントの collation と同じく、クエリ文字列のスペルを修正する引数です。各語が候補を得て、各語の最もよい候補で collation を作り、その collation で検索します。[検索の中のスペル修正](../laurus/spelling_correction.md#検索の中のスペル修正)を参照してください。値は、HTTP ゲートウェイの `"spell_correction"` のキーを Symbol か String で任意に持つ Hash です。省いたキー、`nil` にしたキーは既定値になり、`{}` は既定値で修正します。
+
+| キー | 既定値 | 説明 |
+| :--- | :--- | :--- |
+| `field` | スキーマの最初のデフォルトのフィールド | クエリの中のフィールドの無い語を調べるフィールド。索引済みの Text フィールドでなければならない |
+| `suggest_below` | `10` | 検索の件数がこれ未満のとき、各語が候補を得る。`0` では候補を求めない |
+| `replace_below` | `0` | 検索の件数がこれ未満で、collation で文書が見つかったとき、レスポンスの結果と件数を collation のものにする |
+| `num_sug` | `1` | 1 語あたりの候補の最大数。1 以上。`"always"` モードでは、索引にある語は、これらの候補の前に、それ自身を最初の候補にする |
+| `suggest_mode`、`max_edits`、`min_prefix`、`max_inspections`、`accuracy`、`threshold_frequency`、`min_query_length`、`max_query_length`、`max_query_frequency`、`comparator` | `suggest` と同じ | [`suggest`](#スペル修正の候補) の設定。型も同じ |
+
+クエリは DSL 文字列でなければなりません。クエリオブジェクトを渡すと、エンジンが `ArgumentError` を発生させます。候補の例と同じ 4 つの chunk に対しては、次のようになります。
+
+```ruby
+response = index.search(
+  "body:ownrship body:ruls",
+  spell_correction: { replace_below: 1 },
+  track_total_hits: true
+)
+correction = response.spell_correction
+correction.collation            # => "body:ownership body:rules"
+correction.replaced             # => true
+correction.collation_total_hits # => TotalHits(value=1, relation='eq')
+response.results.map(&:id)      # => ["manual"]
+correction.suggestions[1]
+# => {"field" => "body", "token" => "ruls", "start_offset" => 19, "end_offset" => 23, "suggestions" => [{"word" => "rules", "score" => 0.75, "freq" => 1}]}
+```
+
+クエリに一致する文書は無いので、各語が、クエリ文字列の中のバイトの位置とともに候補を得ます。collation は 1 件の文書を見つけ、`replace_below` が 1 なので、その結果がレスポンスの結果になります。`response.spell_correction` は [`SpellCorrectionResult`](#spellcorrectionresult) で、検索が修正を求めなかったときは `nil` です。`search_batch` は各クエリ文字列を修正します。ただし要素の `SearchRequest` には、その要素自身の値を使います。
+
+Hash でない値は `TypeError`、受けないキーは `ArgumentError` になります。型の違う値は `TypeError`、範囲外の Integer は `ArgumentError` になり、メッセージはキーを `spell_correction[:num_sug]` の形で示します。数の設定（`num_sug` など）は `suggest` と同じように読み、`suggest_below` と `replace_below` は 0 から `u64::MAX` までの Integer を受けます。エンジンの検査に通らない値は `ArgumentError` になります。
+
+```ruby
+index.search("body:ownrship", spell_correction: { size: 3 })
+# ArgumentError: spell_correction: unknown key: :size
+index.search("body:ownrship", spell_correction: { num_sug: 0 })
+# ArgumentError: Invalid argument: spell_correction: num_sug must be 1 or more, got 0
+```
 
 ### WAL 同期ポリシーと耐久性
 
@@ -646,6 +686,7 @@ Laurus::SearchRequest.new(
   rescore: nil,
   group_by: nil,
   track_total_hits: nil,
+  spell_correction: nil,
 )
 ```
 
@@ -662,6 +703,7 @@ Laurus::SearchRequest.new(
 | `rescore:` | リクエスト（lexical・vector・ハイブリッドのいずれも可）の上位の結果を並べ替える `LateInteractionRescore`（Issue #1351）。それ以外の値は `TypeError` になります。[LateInteractionRescore](#lateinteractionrescore) を参照。 |
 | `group_by:` | リクエストの結果をグループ化する `GroupBy`（Issue #1297）。それ以外の値は `TypeError` になります。[GroupBy](#groupby) を参照。 |
 | `track_total_hits:` | レスポンスの `total_hits` のために数える一致の数（Issue #1472）。`Index#search` と同じように読みます（[総ヒット数](#総ヒット数)を参照）。ほかの値は、リクエストを作るときに `TypeError` か `ArgumentError` になります。 |
+| `spell_correction:` | DSL 文字列の `query:` のスペルを修正します（Issue #1960）。`Index#search` と同じように読みます（[スペル修正](#スペル修正)を参照）。読めない Hash は、リクエストを作るときに例外を発生させます。 |
 
 ---
 
@@ -753,11 +795,25 @@ results.map { |r| [r.group_key, r.inner_hits.map { |hit| hit.document["body"] }]
 `Index#search` が返すクラスです。`Index#search_batch` は、クエリごとにこれを返します（Issue #1472）。
 
 ```ruby
-response.results    # => Array          -- 結果のページ（SearchResult）
-response.total_hits # => TotalHits|nil  -- track_total_hits: を指定したときの総ヒット数
+response.results          # => Array          -- 結果のページ（SearchResult）
+response.total_hits       # => TotalHits|nil  -- track_total_hits: を指定したときの総ヒット数
+response.spell_correction # => SpellCorrectionResult|nil -- spell_correction: を指定したときの修正の結果
 ```
 
 `inspect` は `SearchResponse(results=2, total_hits=TotalHits(value=3, relation='gte'))` です。
+
+### SpellCorrectionResult
+
+検索のスペル修正の結果です（Issue #1960）。検索が修正を求めたとき、`SearchResponse#spell_correction` に入ります。
+
+```ruby
+correction.suggestions          # => Array          -- 調べた各語。suggest のトークンの形で、クエリの中の順
+correction.collation            # => String|nil     -- 各語を最もよい候補で置き換えたクエリ文字列
+correction.collation_total_hits # => TotalHits|nil  -- track_total_hits: を指定したときの collation の総ヒット数
+correction.replaced             # => true|false     -- レスポンスの結果と件数が collation のものか
+```
+
+検索で十分な文書が見つかり、候補を求めなかったときは、`suggestions` は空です。`collation` は、クエリ文字列を変えないとき、または文書が見つからないときに `nil` です。`collation_total_hits` は、collation が無いとき、または総数を求めなかったときに `nil` です。`inspect` は `SpellCorrectionResult(suggestions=2, collation="body:ownership body:rules", replaced=true)` です。[スペル修正](#スペル修正)と[結果](../laurus/spelling_correction.md#結果)を参照してください。
 
 ### TotalHits
 

@@ -94,8 +94,15 @@ const stats = index.stats();
 
 // Spelling suggestions for each word of a text, from a Text field's terms
 const suggestions = await index.suggest("title", "serch engne", { numSug: 3 });
-// { tokens: [{ token, startOffset, endOffset,
+// { tokens: [{ field, token, startOffset, endOffset,
 //              suggestions: [{ word, score, freq }, ...] }, ...] }
+
+// Correct the spelling of a query that finds few documents (the 9th
+// argument of search)
+const corrected = await index.search("title:serch", undefined, undefined,
+  undefined, undefined, undefined, undefined, undefined, { replaceBelow: 1 });
+// corrected.spellCorrection:
+//   { suggestions, collation, collationTotalHits, replaced }
 ```
 
 ### Durability / WAL

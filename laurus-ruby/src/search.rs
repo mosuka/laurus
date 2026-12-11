@@ -6,11 +6,12 @@ use crate::convert::{data_value_to_rb, document_to_hash, rb_token_vectors};
 use crate::query::{
     extract_lexical_query, is_vector_query, rb_to_lexical_search_query, rb_to_vector_search_query,
 };
+use crate::spell_correction::{RbSpellCorrectionResult, rb_to_spell_correction};
 use laurus::vector::Vector;
 use laurus::{
     DataValue, Document, FusionAlgorithm, GroupBy, HighlightConfig, HighlightOptions,
-    LexicalSearchQuery, RescoreOptions, SearchRequestBuilder, SearchResult, TotalHits,
-    TotalHitsRelation, TrackTotalHits, VectorSearchQuery,
+    LexicalSearchQuery, RescoreOptions, SearchRequestBuilder, SearchResult, SpellCorrection,
+    SpellCorrectionResult, TotalHits, TotalHitsRelation, TrackTotalHits, VectorSearchQuery,
 };
 use magnus::prelude::*;
 use magnus::scan_args::{get_kwargs, scan_args};
@@ -554,12 +555,18 @@ impl From<TotalHits> for RbTotalHits {
 ///   - `results` (Array of SearchResult): The page of results.
 ///   - `total_hits` (TotalHits | nil): The total hit count, when
 ///     `track_total_hits:` asked for one; `nil` otherwise.
+///   - `spell_correction` (SpellCorrectionResult | nil): What the spell
+///     correction found, when `spell_correction:` asked for one (Issue
+///     #1960); `nil` otherwise.
 #[magnus::wrap(class = "Laurus::SearchResponse")]
 pub struct RbSearchResponse {
     /// The engine's results, converted when `results` is called, as
     /// `SearchResult#inner_hits` converts its hits.
     results: Vec<SearchResult>,
     total_hits: Option<TotalHits>,
+    /// The spell correction's result, converted when `spell_correction` is
+    /// called.
+    spell_correction: Option<SpellCorrectionResult>,
 }
 
 impl RbSearchResponse {
@@ -582,6 +589,16 @@ impl RbSearchResponse {
         }
     }
 
+    /// Return what the spell correction found as a
+    /// `SpellCorrectionResult`, or nil.
+    fn spell_correction(&self) -> Value {
+        let ruby = Ruby::get().expect("called from Ruby thread");
+        match &self.spell_correction {
+            Some(result) => ruby.into_value(RbSpellCorrectionResult::from(result.clone())),
+            None => ruby.qnil().as_value(),
+        }
+    }
+
     fn inspect(&self) -> String {
         let total_hits = self.total_hits.map_or_else(
             || "nil".to_string(),
@@ -600,6 +617,7 @@ pub fn to_rb_search_response(response: laurus::SearchResponse) -> RbSearchRespon
     RbSearchResponse {
         results: response.results,
         total_hits: response.total_hits,
+        spell_correction: response.spell_correction,
     }
 }
 
@@ -684,6 +702,8 @@ pub struct RbSearchRequest {
     /// How many matches to count for the response's `total_hits` (Issue
     /// #1472).
     track_total_hits: TrackTotalHits,
+    /// The spell correction of the query string (Issue #1960).
+    spell_correction: Option<SpellCorrection>,
 }
 
 impl RbSearchRequest {
@@ -714,12 +734,15 @@ impl RbSearchRequest {
     ///   - `track_total_hits:` - How many matches to count for the
     ///     response's `total_hits` (Issue #1472): an Integer from 0 up, `true`
     ///     or `false`/`nil`, read as `Index#search`'s.
+    ///   - `spell_correction:` - A Hash correcting the spelling of the query
+    ///     string (Issue #1960), read as `Index#search`'s.
     fn new(args: &[Value]) -> Result<Self, Error> {
         let ruby = Ruby::get().expect("called from Ruby thread");
         let args = scan_args::<(), (), (), (), RHash, ()>(args)?;
         // `ScanArgsOpt` stops at 9 elements, which the list below fills, so
-        // `group_by:` (Issue #1297) and `track_total_hits:` (Issue #1472)
-        // are taken out of the keyword hash first.
+        // `group_by:` (Issue #1297), `track_total_hits:` (Issue #1472) and
+        // `spell_correction:` (Issue #1960) are taken out of the keyword
+        // hash first.
         let group_by = args
             .keywords
             .delete::<_, Option<Value>>(ruby.to_symbol("group_by"))?
@@ -730,6 +753,12 @@ impl RbSearchRequest {
             args.keywords
                 .delete::<_, Option<Value>>(ruby.to_symbol("track_total_hits"))?,
         )?;
+        let spell_correction = args
+            .keywords
+            .delete::<_, Option<Value>>(ruby.to_symbol("spell_correction"))?
+            .filter(|value| !value.is_nil())
+            .map(rb_to_spell_correction)
+            .transpose()?;
         // `Option<Option<Value>>` for the keywords whose default is `nil`:
         // an explicit `nil` is the same as leaving them out (Issue #1616).
         let kwargs = get_kwargs::<
@@ -831,6 +860,7 @@ impl RbSearchRequest {
             rescore,
             group_by,
             track_total_hits,
+            spell_correction,
         })
     }
 
@@ -872,6 +902,11 @@ impl RbSearchRequest {
         }
         if let Some(group_by) = &self.group_by {
             builder = builder.group_by(group_by.clone());
+        }
+        // Likewise; the engine refuses it for a query that is not a string
+        // (Issue #1960).
+        if let Some(spell_correction) = &self.spell_correction {
+            builder = builder.spell_correction(spell_correction.clone());
         }
 
         // `query` with `lexical_query` / `vector_query` (Issue #1372). A DSL
@@ -961,9 +996,9 @@ impl RbSearchRequest {
 /// - `VectorQuery` or `VectorTextQuery`
 ///
 /// When `query` is a `SearchRequest`, `limit`/`offset`/`highlight`/`rescore`/
-/// `group_by`/`track_total_hits` are used as-is from the request without
-/// overriding — same precedent as `limit`/`offset` already had here before
-/// highlighting existed.
+/// `group_by`/`track_total_hits`/`spell_correction` are used as-is from the
+/// request without overriding — same precedent as `limit`/`offset` already
+/// had here before highlighting existed.
 ///
 /// # Arguments
 ///
@@ -974,10 +1009,13 @@ impl RbSearchRequest {
 /// * `rescore` - Already-parsed rescore, if `rescore:` was given.
 /// * `group_by` - Already-parsed grouping, if `group_by:` was given.
 /// * `track_total_hits` - Already-parsed `track_total_hits:` (Issue #1472).
+/// * `spell_correction` - Already-parsed `spell_correction:`, if it was
+///   given (Issue #1960).
 ///
 /// # Returns
 ///
 /// A `laurus::SearchRequest`.
+#[allow(clippy::too_many_arguments)]
 pub fn build_request_from_rb(
     query: Value,
     limit: usize,
@@ -986,6 +1024,7 @@ pub fn build_request_from_rb(
     rescore: Option<&RescoreOptions>,
     group_by: Option<&GroupBy>,
     track_total_hits: TrackTotalHits,
+    spell_correction: Option<&SpellCorrection>,
 ) -> Result<laurus::SearchRequest, Error> {
     // Full SearchRequest object
     if let Ok(req) = <&RbSearchRequest>::try_convert(query) {
@@ -1007,6 +1046,9 @@ pub fn build_request_from_rb(
     }
     if let Some(group_by) = group_by {
         builder = builder.group_by(group_by.clone());
+    }
+    if let Some(spell_correction) = spell_correction {
+        builder = builder.spell_correction(spell_correction.clone());
     }
 
     // DSL string
@@ -1090,6 +1132,10 @@ pub fn define(ruby: &Ruby, module: &RModule) -> Result<(), Error> {
     resp.define_method(
         "total_hits",
         magnus::method!(RbSearchResponse::total_hits, 0),
+    )?;
+    resp.define_method(
+        "spell_correction",
+        magnus::method!(RbSearchResponse::spell_correction, 0),
     )?;
     resp.define_method("inspect", magnus::method!(RbSearchResponse::inspect, 0))?;
     resp.define_method("to_s", magnus::method!(RbSearchResponse::inspect, 0))?;

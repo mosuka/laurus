@@ -16,6 +16,9 @@ use crate::search::{
     build_dsl_request, build_lexical_request, build_vector_request, limit_and_offset,
     parse_fusion_options, parse_group_by_options, parse_highlight_options, parse_rescore_options,
 };
+use crate::spell_correction::{
+    parse_spell_correction, spell_correction_result_to_json, total_hits_to_json,
+};
 use crate::storage::OpfsPersistence;
 use crate::suggest::{suggest_request, suggest_response_to_js};
 use crate::wal::WasmWalSyncPolicy;
@@ -57,11 +60,12 @@ fn search_result_to_json(r: laurus::SearchResult) -> serde_json::Value {
 }
 
 /// Serialize a search response to JS via JSON.parse(JSON string): an
-/// object `{ results, totalHits }` (Issue #1472), where `totalHits` is
-/// `{ value, relation }` and is left out unless the request asked for a
-/// total, as the HTTP gateway leaves out `"total_hits"`. The relation is
-/// written as the HTTP gateway, MCP and the CLI write it: `"eq"` for an
-/// exact total, `"gte"` for a lower bound.
+/// object `{ results, totalHits, spellCorrection }` (Issues #1472, #1960),
+/// where `totalHits` is `{ value, relation }` and is left out unless the
+/// request asked for a total, as the HTTP gateway leaves out
+/// `"total_hits"`, and `spellCorrection` likewise unless it asked for a
+/// correction. The relation is written as the HTTP gateway, MCP and the
+/// CLI write it: `"eq"` for an exact total, `"gte"` for a lower bound.
 ///
 /// This avoids issues with `serde_wasm_bindgen` not correctly handling
 /// nested `serde_json::Value` types. Instead, we serialize the entire
@@ -74,11 +78,10 @@ fn search_response_to_js(response: laurus::SearchResponse) -> Result<JsValue, Js
         .collect();
     let mut json = serde_json::json!({ "results": results });
     if let Some(total) = response.total_hits {
-        let relation = match total.relation {
-            laurus::TotalHitsRelation::Exact => "eq",
-            laurus::TotalHitsRelation::AtLeast => "gte",
-        };
-        json["totalHits"] = serde_json::json!({ "value": total.value, "relation": relation });
+        json["totalHits"] = total_hits_to_json(total);
+    }
+    if let Some(correction) = response.spell_correction {
+        json["spellCorrection"] = spell_correction_result_to_json(correction);
     }
 
     let json_str = serde_json::to_string(&json)
@@ -572,30 +575,40 @@ impl WasmIndex {
     ///   `undefined` (the default) counts nothing. Counting has a cost, and
     ///   what a total means for vector, hybrid and grouped searches is the
     ///   engine's (`laurus/engine.md`, "Total hits").
+    /// * `spell_correction` - Correct the spelling of the query when the
+    ///   search finds few documents (Issue #1960): `{ field?, suggestBelow?,
+    ///   replaceBelow? }` and the options of `suggest` (`numSug`,
+    ///   `suggestMode`, ...), each left out, `undefined` or `null` keeping
+    ///   its default; `{}` corrects with the defaults
+    ///   (`laurus/spelling_correction.md`).
     ///
     /// # Returns
     ///
-    /// A response `{ results, totalHits }`. `results` is an array of
-    /// SearchResult objects
+    /// A response `{ results, totalHits, spellCorrection }`. `results` is an
+    /// array of SearchResult objects
     /// `{ id, score, document, highlights, groupKey, innerHits }`. With
     /// `group_by`, `groupKey` is the value the result's group shares (`null`
     /// for a hit without a value) and `innerHits` holds the group's next
     /// best hits in ranking order; otherwise `groupKey` is `null` and
     /// `innerHits` is empty. `totalHits` is `{ value, relation }`, with
     /// `relation` `"eq"` or `"gte"`, when `trackTotalHits` asked for a
-    /// total, and absent otherwise.
+    /// total, and absent otherwise. `spellCorrection` is
+    /// `{ suggestions, collation, collationTotalHits, replaced }` when
+    /// `spellCorrection` asked for one, and absent otherwise; `collation`
+    /// and `collationTotalHits` are absent when there are none.
     ///
     /// # Errors
     ///
-    /// Rejects if `highlight`, `rescore`, `groupBy`, `fusion` or the `rrf`
-    /// or `weightedSum` of `fusion` has a key it does not take (Issue
-    /// #1969), if `limit`, `offset` or an integer of those options is not
-    /// an integer from 0 to 4294967295 (Issue #1612), if `fusion` does not
-    /// set exactly one of `rrf` and `weightedSum`, or
+    /// Rejects if `highlight`, `rescore`, `groupBy`, `fusion`, the `rrf`
+    /// or `weightedSum` of `fusion`, or `spellCorrection` has a key it does
+    /// not take (Issues #1969, #1960), if `limit`, `offset` or an integer of
+    /// those options is not an integer from 0 to 4294967295 (Issue #1612),
+    /// if `fusion` does not set exactly one of `rrf` and `weightedSum`, or
     /// if its values are out of range, whether or not the query is hybrid
-    /// (Issue #1540), and if `trackTotalHits` is not `true`, `false`, `null`
+    /// (Issue #1540), if `trackTotalHits` is not `true`, `false`, `null`
     /// or an integer from 0 to 4294967295, or, from the engine, is 0 (Issue
-    /// #1472).
+    /// #1472), and for a `spellCorrection` that is not an object or has a
+    /// value it cannot read or the engine refuses.
     #[wasm_bindgen]
     #[allow(clippy::too_many_arguments)]
     pub async fn search(
@@ -609,12 +622,16 @@ impl WasmIndex {
         fusion: Option<js_sys::Object>,
         #[wasm_bindgen(unchecked_optional_param_type = "number | boolean | null")]
         track_total_hits: Option<JsValue>,
+        #[wasm_bindgen(unchecked_optional_param_type = "object | null")] spell_correction: Option<
+            js_sys::Object,
+        >,
     ) -> Result<JsValue, JsValue> {
         const CONTEXT: &str = "Index.search";
         let (limit, offset) = limit_and_offset(CONTEXT, limit, offset)?;
         let track_total_hits = track_total_hits_param(CONTEXT, track_total_hits.as_ref())?;
         let mut request = build_dsl_request(query, limit, offset);
         request.track_total_hits = track_total_hits;
+        request.spell_correction = parse_spell_correction(spell_correction, CONTEXT)?;
         request.lexical_options.highlight = parse_highlight_options(highlight, CONTEXT)?;
         request.rescore = parse_rescore_options(rescore, CONTEXT)?;
         request.group_by = parse_group_by_options(group_by, CONTEXT)?;
@@ -1346,6 +1363,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .await
             .expect("search must succeed");
@@ -1367,6 +1385,7 @@ mod tests {
         let js_results = index
             .search(
                 "body:rust".to_string(),
+                None,
                 None,
                 None,
                 None,
@@ -1470,6 +1489,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .await
             .expect("search must succeed");
@@ -1479,6 +1499,7 @@ mod tests {
         let plain_hits = index
             .search(
                 "plain:ell".to_string(),
+                None,
                 None,
                 None,
                 None,
@@ -1539,6 +1560,7 @@ mod tests {
         let hits = index
             .search(
                 "title:ell".to_string(),
+                None,
                 None,
                 None,
                 None,
@@ -1866,6 +1888,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -1878,6 +1901,7 @@ mod tests {
                 None,
                 None,
                 Some(vectors_rescore()),
+                None,
                 None,
                 None,
                 None,
@@ -1936,6 +1960,7 @@ mod tests {
                     None,
                     None,
                     Some(rescore),
+                    None,
                     None,
                     None,
                     None,
@@ -2043,6 +2068,7 @@ mod tests {
                     None,
                     None,
                     Some(highlight_object(rescore)),
+                    None,
                     None,
                     None,
                     None,
@@ -2263,6 +2289,7 @@ mod tests {
                 )),
                 None,
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -2419,6 +2446,7 @@ mod tests {
                 None,
                 fusion.map(highlight_object),
                 None,
+                None,
             )
             .await
             .map(id_scores)
@@ -2462,6 +2490,7 @@ mod tests {
             index
                 .search(
                     "title:rust".to_string(),
+                    None,
                     None,
                     None,
                     None,
@@ -2631,6 +2660,7 @@ mod tests {
                     None,
                     Some(fusion),
                     None,
+                    None,
                 )
                 .await
             {
@@ -2798,7 +2828,17 @@ mod tests {
         for case in BAD {
             let v = case.0;
             let result = index
-                .search(n("title:rust"), Some(v), None, None, None, None, None, None)
+                .search(
+                    n("title:rust"),
+                    Some(v),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
                 .await;
             check(&mut m, "Index.search", "limit", case, result);
             let result = index
@@ -2806,6 +2846,7 @@ mod tests {
                     n("title:rust"),
                     Some(10.0),
                     Some(v),
+                    None,
                     None,
                     None,
                     None,
@@ -2973,6 +3014,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                 )
                 .await;
             check(
@@ -2989,6 +3031,7 @@ mod tests {
                     None,
                     None,
                     Some(options),
+                    None,
                     None,
                     None,
                     None,
@@ -3013,6 +3056,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                 )
                 .await;
             check(&mut m, "Index.search", "rescore.windowSize", case, result);
@@ -3025,6 +3069,7 @@ mod tests {
                     None,
                     None,
                     Some(options),
+                    None,
                     None,
                     None,
                 )
@@ -3123,6 +3168,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
         };
         let default = ids(search(None).await.unwrap());
@@ -3189,6 +3235,7 @@ mod tests {
                 None,
                 None,
                 track,
+                None,
             )
             .await
     }
@@ -3629,6 +3676,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
         };
         let polygon = index
@@ -3895,7 +3943,8 @@ mod tests {
     /// An in-memory index whose `body` is, per document, "search engine",
     /// "search index", "engine room" and "engin": "search" is in 2 of them,
     /// "engine" in 2 and the misspelling "engin" in 1. It has an Integer
-    /// field `count` too.
+    /// field `count` too. `body` is its default field, where a search's
+    /// spell correction checks a word with no field (Issue #1960).
     async fn suggest_index() -> WasmIndex {
         let mut schema = WasmSchema::new();
         schema
@@ -3914,6 +3963,7 @@ mod tests {
         schema
             .add_integer_field("count".to_string(), None, None, None, None)
             .expect("addIntegerField must succeed");
+        schema.set_default_fields(vec!["body".to_string()]);
         let index = WasmIndex::create(Some(schema), None, None)
             .await
             .expect("index creation must succeed");
@@ -3994,11 +4044,19 @@ mod tests {
         );
         assert_eq!(tokens[0]["suggestions"][0]["freq"], json!(2));
 
+        // Each token names its field, as a search's spell correction does
+        // (Issue #1960).
         let held = suggest_json(&index, "body", "search", None).await.unwrap();
         assert_eq!(
             held,
             json!({"tokens": [
-                {"token": "search", "startOffset": 0, "endOffset": 6, "suggestions": []},
+                {
+                    "field": "body",
+                    "token": "search",
+                    "startOffset": 0,
+                    "endOffset": 6,
+                    "suggestions": [],
+                },
             ]})
         );
     }
@@ -4165,6 +4223,314 @@ mod tests {
         }
     }
 
+    // ── A search's spell correction (Issue #1960) ──────────────────────────
+
+    /// `index.search(query)` with `spellCorrection` and, when `total`, a
+    /// total, as JSON, or its error.
+    async fn corrected_search(
+        index: &WasmIndex,
+        query: &str,
+        spell_correction: Option<js_sys::Object>,
+        total: bool,
+    ) -> Result<serde_json::Value, String> {
+        index
+            .search(
+                query.to_string(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                total.then_some(JsValue::TRUE),
+                spell_correction,
+            )
+            .await
+            .map(|response| serde_wasm_bindgen::from_value(response).unwrap())
+            .map_err(|error| error.as_string().unwrap_or_default())
+    }
+
+    /// The suggested words of each word of the query, in order.
+    fn corrected_words(response: &serde_json::Value) -> Vec<Vec<String>> {
+        response["spellCorrection"]["suggestions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|token| {
+                token["suggestions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|s| s["word"].as_str().unwrap().to_string())
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// The sorted ids of the response's results.
+    fn result_ids(response: &serde_json::Value) -> Vec<String> {
+        let mut ids: Vec<String> = response["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_str().unwrap().to_string())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// The response reports each word's suggestions, with its field and
+    /// offsets, the collation and its total, and whether the results were
+    /// replaced.
+    #[wasm_bindgen_test]
+    async fn spell_correction_reports_what_it_found() {
+        let index = suggest_index().await;
+        let response = corrected_search(&index, "serch engne", Some(js_object(json!({}))), true)
+            .await
+            .unwrap();
+        let correction = &response["spellCorrection"];
+        let tokens = correction["suggestions"].as_array().unwrap();
+        let located: Vec<_> = tokens
+            .iter()
+            .map(|t| {
+                (
+                    t["field"].clone(),
+                    t["token"].clone(),
+                    t["startOffset"].clone(),
+                    t["endOffset"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            located,
+            [
+                (json!("body"), json!("serch"), json!(0), json!(5)),
+                (json!("body"), json!("engne"), json!(6), json!(11)),
+            ]
+        );
+        // One suggestion per word by default, not `suggest`'s 5.
+        assert_eq!(corrected_words(&response), [vec!["search"], vec!["engine"]]);
+        assert_eq!(tokens[0]["suggestions"][0]["freq"], json!(2));
+        assert_eq!(correction["collation"], json!("search engine"));
+        // The collation is counted as `trackTotalHits` asks, and the
+        // results stay the query's: it found none.
+        assert_eq!(
+            correction["collationTotalHits"],
+            json!({"value": 3, "relation": "eq"})
+        );
+        assert_eq!(correction["replaced"], json!(false));
+        assert_eq!(response["results"], json!([]));
+        assert_eq!(response["totalHits"]["value"], json!(0));
+    }
+
+    /// Without `spellCorrection` the response has none, and without a
+    /// total asked for the collation has none either.
+    #[wasm_bindgen_test]
+    async fn spell_correction_is_absent_unless_asked_for() {
+        let index = suggest_index().await;
+        let response = corrected_search(&index, "serch engne", None, false)
+            .await
+            .unwrap();
+        assert!(response.get("spellCorrection").is_none(), "{response}");
+        let response = corrected_search(&index, "serch engne", Some(js_object(json!({}))), false)
+            .await
+            .unwrap();
+        assert_eq!(
+            response["spellCorrection"]["collation"],
+            json!("search engine")
+        );
+        assert!(
+            response["spellCorrection"]
+                .get("collationTotalHits")
+                .is_none(),
+            "{response}"
+        );
+    }
+
+    /// `replaceBelow` replaces the results with the collation's.
+    #[wasm_bindgen_test]
+    async fn spell_correction_replaces_the_results_below_replace_below() {
+        let index = suggest_index().await;
+        let response = corrected_search(
+            &index,
+            "serch",
+            Some(js_object(json!({"replaceBelow": 1}))),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response["spellCorrection"]["replaced"], json!(true));
+        assert_eq!(response["spellCorrection"]["collation"], json!("search"));
+        assert_eq!(result_ids(&response), ["doc0", "doc1"]);
+    }
+
+    /// The options reach the engine, by their camelCase names.
+    #[wasm_bindgen_test]
+    async fn spell_correction_passes_each_option_to_the_engine() {
+        let index = suggest_index().await;
+        let words = |options: serde_json::Value, query: &'static str| {
+            let index = &index;
+            async move {
+                corrected_words(
+                    &corrected_search(index, query, Some(js_object(options)), false)
+                        .await
+                        .unwrap(),
+                )
+            }
+        };
+        let none: Vec<Vec<String>> = vec![vec![]];
+        // `suggestBelow` 0 never asks; the default, 10, asks below 10
+        // documents.
+        assert!(words(json!({"suggestBelow": 0}), "serch").await.is_empty());
+        assert_eq!(
+            words(json!({"suggestBelow": 10}), "serch").await,
+            [vec!["search"]]
+        );
+        // "engin" is in the index, so by default it gets no suggestions. In
+        // "always", a word the index holds is its own first suggestion,
+        // before the `numSug` the checker gives, as in Solr.
+        assert_eq!(words(json!({}), "engin").await, none);
+        assert_eq!(
+            words(json!({"suggestMode": "ALWAYS"}), "engin").await,
+            [vec!["engin", "engine"]]
+        );
+        assert_eq!(
+            words(json!({"suggestMode": "more_popular"}), "engin").await,
+            [vec!["engine"]]
+        );
+        // "engine", in 2 documents, is checked only below
+        // `maxQueryFrequency` documents (by default 1 of these 4).
+        assert_eq!(
+            words(json!({"suggestMode": "always", "numSug": 2}), "engine").await,
+            [vec!["engine"]]
+        );
+        assert_eq!(
+            words(
+                json!({"suggestMode": "always", "numSug": 2, "maxQueryFrequency": 3}),
+                "engine"
+            )
+            .await,
+            [vec!["engine", "engin"]]
+        );
+        // "search" is 2 edits from "serh".
+        assert_eq!(words(json!({}), "serh").await, [vec!["search"]]);
+        assert_eq!(words(json!({"maxEdits": 1}), "serh").await, none);
+        // No term starts as "angine" does.
+        assert_eq!(words(json!({}), "angine").await, none);
+        assert_eq!(
+            words(json!({"minPrefix": 0}), "angine").await,
+            [vec!["engine"]]
+        );
+        // "engin" is 1 edit from "engim" and in 1 document; "engine" is 2
+        // edits away and in 2 documents.
+        assert_eq!(words(json!({}), "engim").await, [vec!["engin"]]);
+        assert_eq!(
+            words(json!({"numSug": 2}), "engim").await,
+            [vec!["engin", "engine"]]
+        );
+        assert_eq!(
+            words(json!({"numSug": 2, "comparator": "frequency"}), "engim").await,
+            [vec!["engine", "engin"]]
+        );
+        assert_eq!(
+            words(json!({"numSug": 2, "accuracy": 0.7}), "engim").await,
+            [vec!["engin"]]
+        );
+        assert_eq!(
+            words(json!({"numSug": 2, "thresholdFrequency": 1}), "engim").await,
+            [vec!["engine"]]
+        );
+        assert_eq!(words(json!({"minQueryLength": 6}), "engim").await, none);
+        assert_eq!(
+            words(json!({"maxQueryLength": 4, "minQueryLength": 2}), "engim").await,
+            none
+        );
+        assert_eq!(
+            words(json!({"maxInspections": 5}), "engim").await,
+            [vec!["engin"]]
+        );
+        // `null` is the same as leaving a key out.
+        assert_eq!(
+            words(
+                json!({"numSug": null, "field": null, "replaceBelow": null, "size": null}),
+                "engim"
+            )
+            .await,
+            [vec!["engin"]]
+        );
+    }
+
+    /// A key the object does not take, a value of the wrong type, a count
+    /// out of range, an unknown name and a value the engine refuses are
+    /// errors naming the problem.
+    #[wasm_bindgen_test]
+    async fn spell_correction_refuses_invalid_options() {
+        let index = suggest_index().await;
+        let cases = [
+            (
+                json!({"size": 3}),
+                "Index.search: unknown field `size` in spellCorrection, expected one of `field`, \
+                 `suggestBelow`, `replaceBelow`, `numSug`",
+            ),
+            (
+                json!({"numSug": "3"}),
+                "Index.search: spellCorrection: invalid type: string \"3\"",
+            ),
+            (
+                json!({"numSug": -1}),
+                "Index.search: spellCorrection.numSug must be an integer from 0 to 4294967295, \
+                 got -1",
+            ),
+            (
+                json!({"replaceBelow": 4294967296_u64}),
+                "Index.search: spellCorrection.replaceBelow must be an integer from 0 to \
+                 4294967295",
+            ),
+            (json!({"numSug": 0}), "num_sug must be 1 or more"),
+            (
+                json!({"maxInspections": 0}),
+                "max_inspections must be 1 or more",
+            ),
+            (json!({"maxEdits": 3}), "max_edits"),
+            (
+                json!({"suggestMode": "missing"}),
+                "unknown suggest mode \"missing\"",
+            ),
+            (json!({"comparator": "sort"}), "unknown comparator \"sort\""),
+            (json!({"field": "nope"}), "unknown field 'nope'"),
+            (json!({"field": "count"}), "is not a Text field"),
+        ];
+        for (options, message) in cases {
+            let error = corrected_search(&index, "serch", Some(js_object(options.clone())), false)
+                .await
+                .unwrap_err();
+            assert!(error.contains(message), "{options}: {error}");
+        }
+        // NaN, which JSON cannot hold, reaches the engine's check.
+        let error = corrected_search(
+            &index,
+            "serch",
+            Some(options_with("accuracy", JsValue::from_f64(f64::NAN))),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("accuracy must be finite"), "{error}");
+        // wasm-bindgen passes any value as a `js_sys::Object`.
+        let error = corrected_search(
+            &index,
+            "serch",
+            Some(JsValue::from_str("replaceBelow").unchecked_into()),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "Index.search: spellCorrection must be an object, got string"
+        );
+    }
+
     // ── Unknown keys of the search options (Issue #1969) ───────────────────
     //
     // serde-wasm-bindgen reads a struct by asking for its declared keys, so
@@ -4189,6 +4555,7 @@ mod tests {
                 None,
                 None,
                 Some(fusion.unchecked_into()),
+                None,
                 None,
             )
             .await
@@ -4232,6 +4599,7 @@ mod tests {
                         None,
                         None,
                         None,
+                        None,
                     )
                     .await,
                 unknown_key("Index.search", "tagg", "highlight", HIGHLIGHT),
@@ -4245,6 +4613,7 @@ mod tests {
                         None,
                         None,
                         rescore(),
+                        None,
                         None,
                         None,
                         None,
@@ -4262,6 +4631,7 @@ mod tests {
                         None,
                         None,
                         group_by(),
+                        None,
                         None,
                         None,
                     )
@@ -4371,6 +4741,7 @@ mod tests {
                 Some(group_by),
                 Some(fusion),
                 None,
+                None,
             )
             .await
             .unwrap_or_else(|e| panic!("refused: {e:?}"));
@@ -4392,6 +4763,7 @@ mod tests {
                 None,
                 None,
                 Some(string),
+                None,
                 None,
                 None,
                 None,

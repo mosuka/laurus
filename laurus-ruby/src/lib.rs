@@ -20,6 +20,7 @@ mod index;
 mod query;
 mod schema;
 mod search;
+mod spell_correction;
 mod suggest;
 mod wal;
 
@@ -38,6 +39,9 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
 
     // Search result & request, fusion algorithms
     search::define(ruby, &module)?;
+
+    // A search's spell correction (Issue #1960)
+    spell_correction::define(ruby, &module)?;
 
     // Query types
     query::define(ruby, &module)?;

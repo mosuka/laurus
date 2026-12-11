@@ -24,6 +24,23 @@ const HIGHLIGHT = {
 };
 const RESCORE = { field: "tokens", vectors: [[1, 0]], text: "hello", windowSize: 10 };
 const GROUP_BY = { field: "_id", groupSize: 2 };
+// Issue #1960.
+const SPELL_CORRECTION = {
+  field: "body",
+  suggestBelow: 10,
+  replaceBelow: 0,
+  numSug: 1,
+  suggestMode: "always",
+  maxEdits: 2,
+  minPrefix: 1,
+  maxInspections: 5,
+  accuracy: 0.5,
+  thresholdFrequency: 0,
+  minQueryLength: 4,
+  maxQueryLength: 10,
+  maxQueryFrequency: 0.01,
+  comparator: "score",
+};
 const OPTIONS = {
   queryDsl: "body:hello",
   limit: 5,
@@ -32,6 +49,7 @@ const OPTIONS = {
   rescore: RESCORE,
   groupBy: GROUP_BY,
   trackTotalHits: true,
+  spellCorrection: SPELL_CORRECTION,
 };
 
 // The fields of the TypeScript interface `name`, which napi-rs writes from
@@ -79,6 +97,7 @@ describe("search options", () => {
     ["JsHighlightOptions", HIGHLIGHT],
     ["JsRescoreOptions", RESCORE],
     ["JsGroupByOptions", GROUP_BY],
+    ["SpellCorrectionOptions", SPELL_CORRECTION],
     ["JsSearchRequestOptions", OPTIONS],
   ])("covers every field of %s", (name, object) => {
     expect(Object.keys(object).sort()).toEqual(declaredKeys(name));
@@ -124,7 +143,7 @@ describe("search options", () => {
     [
       "SearchRequest's options",
       () => new SearchRequest({ limt: 3 }),
-      "SearchRequest: unknown field `limt`, expected one of `queryDsl`, `limit`, `offset`, `highlight`, `rescore`, `groupBy`, `trackTotalHits`",
+      "SearchRequest: unknown field `limt`, expected one of `queryDsl`, `limit`, `offset`, `highlight`, `rescore`, `groupBy`, `trackTotalHits`, `spellCorrection`",
     ],
     [
       "SearchRequest's highlight",

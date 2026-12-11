@@ -224,6 +224,14 @@ for token in response["tokens"]:
 
 See the API reference for its settings.
 
+A search corrects the spelling of its query when it finds few documents, as Solr's spell-check collation does, when it asks with `spell_correction`:
+
+```python
+response = index.search("title:serch", spell_correction={"replace_below": 1})
+correction = response.spell_correction
+print(correction.collation, correction.replaced)  # the corrected query, and whether the results are its
+```
+
 ## Text Analysis
 
 ```python

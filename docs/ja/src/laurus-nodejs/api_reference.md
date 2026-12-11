@@ -49,12 +49,12 @@ class Index {
 | `deleteDocuments(id)` | 指定 ID の全バージョンを削除。 |
 | `commit()` | 書き込みをフラッシュし変更を検索可能にする。 |
 | `flushWal()` | WAL の永続性バリアを強制する。[WAL 同期ポリシー / 永続性](#wal-同期ポリシー--永続性)を参照。 |
-| `search(query, limit?, offset?, highlight?, rescore?, groupBy?, trackTotalHits?)` | DSL 文字列で検索。`trackTotalHits` で総ヒット数を求められます。[総ヒット数](#総ヒット数)を参照。`rescore` は上位の結果を late interaction で並べ替えます。[Late interaction による再採点（Rescore）](#late-interaction-による再採点rescore)を参照。`groupBy` は結果をフィールドの値でグループ化します。[検索結果のグループ化](#検索結果のグループ化)を参照。 |
+| `search(query, limit?, offset?, highlight?, rescore?, groupBy?, trackTotalHits?, spellCorrection?)` | DSL 文字列で検索。`trackTotalHits` で総ヒット数を求められます。[総ヒット数](#総ヒット数)を参照。`spellCorrection` は、検索で見つかる文書が少ないときに、クエリのスペルを修正します。[スペル修正](#スペル修正)を参照。`rescore` は上位の結果を late interaction で並べ替えます。[Late interaction による再採点（Rescore）](#late-interaction-による再採点rescore)を参照。`groupBy` は結果をフィールドの値でグループ化します。[検索結果のグループ化](#検索結果のグループ化)を参照。 |
 | `searchTerm(field, term, limit?, offset?, highlight?)` | 完全一致 Term 検索。 |
 | `searchVector(field, vector, limit?, offset?)` | 事前計算ベクトルで検索。成分はすべて有限でなければならない（[VectorQuery](#vectorquery)を参照）。 |
 | `searchVectorText(field, text, limit?, offset?)` | テキストを自動埋め込みして検索。 |
 | `searchWithRequest(request)` | `SearchRequest` で検索。総ヒット数は、その `trackTotalHits` で求めます。 |
-| `searchBatch(queries, limit?, offset?, highlight?, groupBy?, trackTotalHits?)` | 複数の DSL 文字列クエリを並列実行します。戻り値は `Promise<SearchResponse[]>` で、`responses[i]` は `queries[i]` のレスポンスです。各レスポンスは自分の `totalHits` を持ちます。空入力の場合は `[]` を返します。`highlight`・`groupBy`・`trackTotalHits` はすべてのクエリに同一に適用されます。文字列でない要素は、code `StringExpected` と位置を示すメッセージ（`queries[1]: expected a DSL string, got a number`）の例外を投げます。エンジンが断ったクエリは、`search` がそのクエリに投げるのと同じ例外を投げ、メッセージの先頭にクエリの位置が付きます: `queries[1]: ...`（Issue #1627）。 |
+| `searchBatch(queries, limit?, offset?, highlight?, groupBy?, trackTotalHits?, spellCorrection?)` | 複数の DSL 文字列クエリを並列実行します。戻り値は `Promise<SearchResponse[]>` で、`responses[i]` は `queries[i]` のレスポンスです。各レスポンスは自分の `totalHits` と `spellCorrection` を持ちます。空入力の場合は `[]` を返します。`highlight`、`groupBy`、`trackTotalHits`、`spellCorrection` はすべてのクエリに同一に適用されます。文字列でない要素は、code `StringExpected` と位置を示すメッセージ（`queries[1]: expected a DSL string, got a number`）の例外を投げます。エンジンが断ったクエリは、`search` がそのクエリに投げるのと同じ例外を投げ、メッセージの先頭にクエリの位置が付きます: `queries[1]: ...`（Issue #1627）。 |
 | `stats()` | インデックス統計（`documentCount`、`vectorFields`）を返す。 |
 | `suggest(field, text, options?)` | 文字列の各語のスペル修正の候補を、索引済みの Text フィールドのタームから提案する（Issue #1945）。[スペル修正の候補](#スペル修正の候補)を参照。 |
 
@@ -79,10 +79,10 @@ interface IndexStats {
 
 ```javascript
 console.log(JSON.stringify(await index.suggest("body", "Rust ownrship ruls")));
-// {"tokens":[{"token":"rust","startOffset":0,"endOffset":4,"suggestions":[]},{"token":"ownrship","startOffset":5,"endOffset":13,"suggestions":[{"word":"ownership","score":0.875,"freq":1}]},{"token":"ruls","startOffset":14,"endOffset":18,"suggestions":[{"word":"rules","score":0.75,"freq":1},{"word":"rust","score":0.5,"freq":3}]}]}
+// {"tokens":[{"field":"body","token":"rust","startOffset":0,"endOffset":4,"suggestions":[]},{"field":"body","token":"ownrship","startOffset":5,"endOffset":13,"suggestions":[{"word":"ownership","score":0.875,"freq":1}]},{"field":"body","token":"ruls","startOffset":14,"endOffset":18,"suggestions":[{"word":"rules","score":0.75,"freq":1},{"word":"rust","score":0.5,"freq":3}]}]}
 ```
 
-Promise は `{ tokens }` で解決し、アナライザーが返す順に、トークンごとに 1 つの要素を持ちます。各要素は、解析後のトークン、文字列の中のバイトの位置（UTF-8）、良い順の候補を持ち、候補はそれぞれ語、スコア、文書頻度を持ちます。候補の無いトークンは空の配列を持ちます。"rust" は索引にあるので、既定のモードでは候補が出ません。トークンそのものが候補になることはありません。
+Promise は `{ tokens }` で解決し、アナライザーが返す順に、トークンごとに 1 つの要素を持ちます。各要素は、フィールド（Issue #1960）、解析後のトークン、文字列の中のバイトの位置（UTF-8）、良い順の候補を持ち、候補はそれぞれ語、スコア、文書頻度を持ちます。候補の無いトークンは空の配列を持ちます。"rust" は索引にあるので、既定のモードでは候補が出ません。トークンそのものが候補になることはありません。
 
 `options`（`SuggestOptions`）は `SuggestRequest` の設定を camelCase にしたもので、[要求](../laurus/spelling_correction.md#要求)で説明しています。省いたもの、`undefined` や `null` にしたものは既定値になります。メソッドが受けないオプションも、`undefined` や `null` なら、HTTP ゲートウェイと同じく誤りにしません。
 
@@ -108,6 +108,43 @@ Error: Index.suggest: unknown field `size`, expected one of `numSug`, `suggestMo
 ```
 
 `options` の中の `NaN` と無限大は、napi-rs 自身が `Failed to convert js number to serde_json::Number` で断ります。`search` の `trackTotalHits` と同じく、Promise を通さず、メソッドを呼んだときに throw します。
+
+### スペル修正
+
+`search`、`searchBatch`、`SearchRequest` は `spellCorrection` を受けます（Issue #1960）。検索で見つかる文書が少ないときに、Solr の spell-check コンポーネントの collation と同じく、クエリのスペルを修正するオプションです。各語が候補を得て、各語の最もよい候補で collation を作り、その collation で検索します。[検索の中のスペル修正](../laurus/spelling_correction.md#検索の中のスペル修正)を参照してください。値は、HTTP ゲートウェイの `"spell_correction"` のキーを camelCase にして任意に持つオブジェクト（`SpellCorrectionOptions`）です。省いたキー、`undefined` や `null` にしたキーは既定値になり、`{}` は既定値で修正します。
+
+| オプション | 既定値 | 説明 |
+| :--- | :--- | :--- |
+| `field` | スキーマの最初のデフォルトのフィールド | クエリの中のフィールドの無い語を調べるフィールド。索引済みの Text フィールドでなければならない |
+| `suggestBelow` | `10` | 検索の件数がこれ未満のとき、各語が候補を得る。`0` では候補を求めない |
+| `replaceBelow` | `0` | 検索の件数がこれ未満で、collation で文書が見つかったとき、レスポンスの結果と件数を collation のものにする |
+| `numSug` | `1` | 1 語あたりの候補の最大数。1 以上。`"always"` モードでは、索引にある語は、これらの候補の前に、それ自身を最初の候補にする |
+| `suggestMode`、`maxEdits`、`minPrefix`、`maxInspections`、`accuracy`、`thresholdFrequency`、`minQueryLength`、`maxQueryLength`、`maxQueryFrequency`、`comparator` | `suggest` と同じ | [`suggest`](#スペル修正の候補) のオプション。型も同じ |
+
+`search` では `trackTotalHits` の次の 8 番目の引数、`searchBatch` では 7 番目の引数、`SearchRequest` では `spellCorrection` オプションです。候補の例と同じ 4 つの chunk に対しては、次のようになります。
+
+```javascript
+const request = new SearchRequest({
+  queryDsl: "body:ownrship body:ruls",
+  trackTotalHits: true,
+  spellCorrection: { replaceBelow: 1 },
+});
+const response = await index.searchWithRequest(request);
+console.log(JSON.stringify(response.spellCorrection));
+// {"suggestions":[{"field":"body","token":"ownrship","startOffset":5,"endOffset":13,"suggestions":[{"word":"ownership","score":0.875,"freq":1}]},{"field":"body","token":"ruls","startOffset":19,"endOffset":23,"suggestions":[{"word":"rules","score":0.75,"freq":1}]}],"replaced":true,"collation":"body:ownership body:rules","collationTotalHits":{"value":1,"relation":"eq"}}
+console.log(JSON.stringify(response.results.map((r) => r.id))); // ["manual"]
+```
+
+クエリに一致する文書は無いので、各語が、クエリ文字列の中のバイトの位置とともに候補を得ます。collation は 1 件の文書を見つけ、`replaceBelow` が 1 なので、その結果がレスポンスの結果になります。レスポンスの `spellCorrection` は [SearchResponse](#searchresponse) で説明しています。検索が修正を求めなかったときはありません。`searchBatch` は各クエリを修正します。
+
+数の設定（`numSug` など）と `suggestBelow`、`replaceBelow` は、ほかの整数の引数と同じく、0 から 4294967295 までの整数です。オブジェクトは `suggest` のオプションと同じように読みます。オブジェクトでない値は code `ObjectExpected` で reject します。受けないキー、型の違う値、範囲外の数は code `InvalidArg` で reject し、エラーは `spellCorrection` を示します（数なら `spellCorrection.numSug`）。受けないキーでも、`undefined` か `null` なら、HTTP ゲートウェイと同じく報告しません。laurus が読まないモードや並べ方の名前と、エンジンが断る値は、`suggest` と同じくエンジンのエラーで reject します。
+
+```text
+Error: Index.search: spellCorrection: unknown field `size`, expected one of `field`, `suggestBelow`, `replaceBelow`, `numSug`, `suggestMode`, `maxEdits`, `minPrefix`, `maxInspections`, `accuracy`, `thresholdFrequency`, `minQueryLength`, `maxQueryLength`, `maxQueryFrequency`, `comparator`
+Error: Invalid argument: spell_correction: num_sug must be 1 or more, got 0
+```
+
+`search` のクエリは DSL 文字列で、修正はそれを読みます。`SearchRequest` には `queryDsl` が必要です（エンジンは、クエリオブジェクトの修正を断ります）。
 
 ### WAL 同期ポリシー / 永続性
 
@@ -735,6 +772,7 @@ interface SearchRequestOptions {
   rescore?: RescoreOptions | null;
   groupBy?: GroupByOptions | null;
   trackTotalHits?: number | boolean | null; // 総ヒット数を参照
+  spellCorrection?: SpellCorrectionOptions | null; // スペル修正を参照
 }
 
 class SearchRequest {
@@ -745,13 +783,14 @@ class SearchRequest {
 コンストラクタにはプリミティブな options を渡し、多態クエリ句は下記の
 per-type セッターで設定します。`BooleanQuery` 同様、`napi-derive` の
 `Either<&T, ...>` バリデーション制限を回避するため per-type 化されています。
-`highlight`、`rescore`、`groupBy`、`trackTotalHits` はプレーンなデータ（クラスインスタンスの
+`highlight`、`rescore`、`groupBy`、`trackTotalHits`、`spellCorrection` はプレーンなデータ（クラスインスタンスの
 ユニオンではない）なので、セッターを介さず `SearchRequestOptions` に直接持たせています。
-コンストラクタは、`limit` と同じく `trackTotalHits` も検査します。
+コンストラクタは、`limit` と同じく `trackTotalHits` を、`search` と同じく
+`spellCorrection` を検査します（Issue #1960）。
 
 options、`highlight`、`rescore`、`groupBy` が受けないキーを渡すと、コンストラクタは
 そのキーを名指しして code `InvalidArg` の例外を投げます（Issue #1969）。たとえば
-``SearchRequest: unknown field `limt`, expected one of `queryDsl`, `limit`, `offset`, `highlight`, `rescore`, `groupBy`, `trackTotalHits` ``
+``SearchRequest: unknown field `limt`, expected one of `queryDsl`, `limit`, `offset`, `highlight`, `rescore`, `groupBy`, `trackTotalHits`, `spellCorrection` ``
 です。以前は、このようなキーは誤りにならずに捨てられていました。
 
 値が `undefined` か `null` のキーは、受けるキーでも受けないキーでも、HTTP ゲートウェイと
@@ -998,15 +1037,25 @@ console.log((await index.search("body:rust", 2)).totalHits); // undefined
 interface SearchResponse {
   results: SearchResult[]; // 結果のページ
   totalHits?: TotalHits;   // trackTotalHits を指定したときの総ヒット数
+  spellCorrection?: SpellCorrectionResult; // spellCorrection を指定したときの修正の結果
 }
 
 interface TotalHits {
   value: number;              // 数えた一致する文書の数
   relation: "eq" | "gte";     // value が正確な数なら "eq"、下限なら "gte"
 }
+
+interface SpellCorrectionResult {
+  suggestions: TokenSuggestions[]; // 調べた各語。suggest のトークンの形で、クエリの中の順
+  collation?: string;              // 各語を最もよい候補で置き換えたクエリ
+  collationTotalHits?: TotalHits;  // trackTotalHits を指定したときの collation の総ヒット数
+  replaced: boolean;               // 結果と件数が collation のものか
+}
 ```
 
 `totalHits` は、求めなければありません。グループ化しない検索の `groupKey` と同じ扱いです。relation は、HTTP gateway・MCP・CLI と同じ値です。[総ヒット数](#総ヒット数)を参照してください。
+
+`spellCorrection` は、求めなければありません（Issue #1960）。TypeScript の宣言では、その型は `JsSpellCorrectionResult`、トークンは `JsTokenSuggestions` という名前です。検索で十分な文書が見つかり、候補を求めなかったときは、`suggestions` は空です。`collation` は、クエリを変えないとき、または文書が見つからないときにありません。`collationTotalHits` は、collation が無いとき、または総数を求めなかったときにありません。[スペル修正](#スペル修正)と[結果](../laurus/spelling_correction.md#結果)を参照してください。
 
 ---
 

@@ -263,6 +263,14 @@ foreach ($response["tokens"] as $token) {
 
 設定は API リファレンスを参照してください。
 
+`$spellCorrection` を指定した検索は、見つかるドキュメントが少ないとき、Solr の spell-check の collation と同じく、クエリのスペルを修正します。
+
+```php
+$response = $index->search("title:serch", spellCorrection: ["replace_below" => 1]);
+$correction = $response->getSpellCorrection();
+echo $correction->getCollation(), "\n"; // 修正したクエリ（ドキュメントが見つかったとき）
+```
+
 ## テキスト解析
 
 ```php

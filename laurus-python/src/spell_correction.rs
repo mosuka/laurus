@@ -1,0 +1,223 @@
+//! The spell correction of a search (Issue #1960): the engine's
+//! [`SpellCorrection`] from a search's `spell_correction` dict, and what it
+//! found as a `SpellCorrectionResult`.
+
+use laurus::{SpellCorrection, SpellCorrectionResult, TermSuggestions};
+use pyo3::conversion::FromPyObjectOwned;
+use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyList};
+
+use crate::errors::with_context;
+use crate::search::{PyTotalHits, to_py_total_hits};
+use crate::suggest::{
+    CheckerOptions, comparator, set_checker_settings, suggest_mode, token_to_dict,
+};
+
+/// The keys of a `spell_correction` dict: the HTTP gateway's, the names of
+/// laurus's `SpellCorrection` fields.
+const KEYS: [&str; 14] = [
+    "field",
+    "suggest_below",
+    "replace_below",
+    "num_sug",
+    "suggest_mode",
+    "max_edits",
+    "min_prefix",
+    "max_inspections",
+    "accuracy",
+    "threshold_frequency",
+    "min_query_length",
+    "max_query_length",
+    "max_query_frequency",
+    "comparator",
+];
+
+/// The value of `key` in `dict`, `None` when the key is left out or set to
+/// `None`.
+///
+/// # Errors
+///
+/// Raises the exception extracting the value raises, `TypeError` for a
+/// value of another type or `OverflowError` for an int out of range, its
+/// message starting with `spell_correction['<key>']`.
+fn get<'py, T: FromPyObjectOwned<'py>>(
+    dict: &Bound<'py, PyDict>,
+    key: &str,
+) -> PyResult<Option<T>> {
+    match dict.get_item(key)? {
+        Some(value) if !value.is_none() => value
+            .extract::<T>()
+            .map(Some)
+            .map_err(|e| with_context(dict.py(), e.into(), &format!("spell_correction['{key}']"))),
+        _ => Ok(None),
+    }
+}
+
+/// The name at `key` in `dict`, read by `parse`, `None` when the key is
+/// left out or set to `None`.
+///
+/// # Errors
+///
+/// Raises what [`get`] raises, and the `ValueError` of `parse` for a name
+/// laurus does not read, its message starting with
+/// `spell_correction['<key>']`.
+fn get_named<T>(
+    dict: &Bound<'_, PyDict>,
+    key: &str,
+    parse: fn(&str) -> PyResult<T>,
+) -> PyResult<Option<T>> {
+    get::<String>(dict, key)?
+        .as_deref()
+        .map(parse)
+        .transpose()
+        .map_err(|e| with_context(dict.py(), e, &format!("spell_correction['{key}']")))
+}
+
+/// Read a search's `spell_correction` as the HTTP gateway reads its
+/// `"spell_correction"`: a dict with any of [`KEYS`], each left out or set
+/// to `None` keeping the [`SpellCorrection`] default. An empty dict
+/// corrects with the defaults. The values are checked by the engine.
+///
+/// The counts are ints from 0 to 4294967295, as `Index.suggest` reads
+/// them, and `suggest_below` and `replace_below` ints from 0 to
+/// `u64::MAX`.
+///
+/// # Errors
+///
+/// Raises `TypeError` if `value` is not a dict or has a key that is not a
+/// `str`, `ValueError` for a key it does not take, and, with the key named,
+/// `TypeError` for a value of the wrong type, `OverflowError` for an int
+/// out of range and `ValueError` for a `suggest_mode` or `comparator` that
+/// is not one of the names laurus reads.
+pub fn spell_correction_from_py(value: &Bound<'_, PyAny>) -> PyResult<SpellCorrection> {
+    let dict = value.cast::<PyDict>().map_err(|_| {
+        PyTypeError::new_err(format!(
+            "spell_correction must be a dict, got {}",
+            type_name(value)
+        ))
+    })?;
+    for key in dict.keys() {
+        let Ok(name) = key.extract::<String>() else {
+            return Err(PyTypeError::new_err(format!(
+                "spell_correction: a key must be a str, got {}",
+                type_name(&key)
+            )));
+        };
+        if !KEYS.contains(&name.as_str()) {
+            return Err(PyValueError::new_err(format!(
+                "spell_correction: unknown key '{name}', expected one of {}",
+                KEYS.join(", ")
+            )));
+        }
+    }
+    let settings = CheckerOptions {
+        num_sug: get::<u32>(dict, "num_sug")?.map(|n| n as usize),
+        suggest_mode: get_named(dict, "suggest_mode", suggest_mode)?,
+        max_edits: get::<u32>(dict, "max_edits")?,
+        min_prefix: get::<u32>(dict, "min_prefix")?.map(|n| n as usize),
+        max_inspections: get::<u32>(dict, "max_inspections")?.map(|n| n as usize),
+        accuracy: get(dict, "accuracy")?,
+        threshold_frequency: get(dict, "threshold_frequency")?,
+        min_query_length: get::<u32>(dict, "min_query_length")?.map(|n| n as usize),
+        max_query_length: get::<u32>(dict, "max_query_length")?.map(|n| n as usize),
+        max_query_frequency: get(dict, "max_query_frequency")?,
+        comparator: get_named(dict, "comparator", comparator)?,
+    };
+    let mut correction = SpellCorrection::new();
+    correction.field = get(dict, "field")?;
+    if let Some(suggest_below) = get(dict, "suggest_below")? {
+        correction.suggest_below = suggest_below;
+    }
+    if let Some(replace_below) = get(dict, "replace_below")? {
+        correction.replace_below = replace_below;
+    }
+    set_checker_settings!(settings, &mut correction);
+    Ok(correction)
+}
+
+/// The name of `value`'s type, for an error.
+fn type_name(value: &Bound<'_, PyAny>) -> String {
+    value.get_type().name().map_or_else(
+        |_| "an unprintable type".to_string(),
+        |name| name.to_string(),
+    )
+}
+
+/// What a search's spell correction found (Issue #1960), in the response's
+/// `spell_correction` when the search asked for a correction.
+///
+/// Attributes:
+///     suggestions (list[dict]): For each word of the query string that
+///         was checked, in the order of the query, a dict of the shape of
+///         a token of `Index.suggest`: `"field"`, `"token"`, its byte
+///         offsets in the query string (`"start_offset"`, `"end_offset"`,
+///         in UTF-8) and its `"suggestions"`, best first, each with
+///         `"word"`, `"score"` and `"freq"`. Empty when the search found
+///         enough documents not to ask.
+///     collation (str | None): The query string with each word replaced by
+///         its best suggestion, when that changes it and the collation
+///         finds documents.
+///     collation_total_hits (TotalHits | None): The collation's total,
+///         counted as `track_total_hits` asks; `None` when it asks for none
+///         or there is no collation.
+///     replaced (bool): Whether the response's results and total are the
+///         collation's (`replace_below`).
+#[pyclass(name = "SpellCorrectionResult", frozen)]
+pub struct PySpellCorrectionResult {
+    suggestions: Vec<TermSuggestions>,
+    #[pyo3(get)]
+    collation: Option<String>,
+    collation_total_hits: Option<Py<PyTotalHits>>,
+    #[pyo3(get)]
+    replaced: bool,
+}
+
+#[pymethods]
+impl PySpellCorrectionResult {
+    #[getter]
+    pub fn suggestions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let list = PyList::empty(py);
+        for token in &self.suggestions {
+            list.append(token_to_dict(py, token)?)?;
+        }
+        Ok(list)
+    }
+
+    #[getter]
+    pub fn collation_total_hits(&self, py: Python) -> Option<Py<PyTotalHits>> {
+        self.collation_total_hits.as_ref().map(|t| t.clone_ref(py))
+    }
+
+    fn __repr__(&self) -> String {
+        let collation = self
+            .collation
+            .as_ref()
+            .map_or_else(|| "None".to_string(), |c| format!("{c:?}"));
+        format!(
+            "SpellCorrectionResult(suggestions={}, collation={collation}, replaced={})",
+            self.suggestions.len(),
+            if self.replaced { "True" } else { "False" }
+        )
+    }
+}
+
+/// Convert the engine's [`SpellCorrectionResult`] into a
+/// [`PySpellCorrectionResult`].
+pub fn to_py_spell_correction_result(
+    py: Python,
+    result: SpellCorrectionResult,
+) -> PyResult<Py<PySpellCorrectionResult>> {
+    Py::new(
+        py,
+        PySpellCorrectionResult {
+            suggestions: result.suggestions,
+            collation: result.collation,
+            collation_total_hits: result
+                .collation_total_hits
+                .map(|t| to_py_total_hits(py, t))
+                .transpose()?,
+            replaced: result.replaced,
+        },
+    )
+}

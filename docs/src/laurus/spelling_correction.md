@@ -208,8 +208,14 @@ The server takes the option as `spell_correction` of the gRPC
 and `/v1/search/batch`, but not of a streamed search, which has no place
 for what the correction found; MCP as the `spell_correction` of the
 [`search`](../laurus-mcp/tools.md#spell-correction-example) and
-`search_batch` tools; and the CLI as
-[`laurus search --spell-correction`](../laurus-cli/commands.md#spell-correction).
+`search_batch` tools; the CLI as
+[`laurus search --spell-correction`](../laurus-cli/commands.md#spell-correction);
+and the [Python](../laurus-python/api_reference.md#spell-correction),
+[Node.js](../laurus-nodejs/api_reference.md#spell-correction),
+[Ruby](../laurus-ruby/api_reference.md#spell-correction),
+[PHP](../laurus-php/api_reference.md#spell-correction) and
+[WASM](../laurus-wasm/api_reference.md#spell-correction) bindings as an
+option of their search, with the keys in camelCase in Node.js and WASM.
 Each takes the settings below, with their names and defaults.
 
 ### Configuration
@@ -219,7 +225,7 @@ Each takes the settings below, with their names and defaults.
 | `field` | `None` | the spell checker's `field` | Where a word with no field is checked: an indexed Text field. `None` takes the schema's first default field |
 | `suggest_below` | `10` | `spellcheck.maxResultsForSuggest` | The words get suggestions when the search's total is below this. The total of a hybrid search counts its vector hits too, so a hybrid search whose vector part finds enough documents gets none. Solr asks when the query finds at most `maxResultsForSuggest` documents, and always when it is unset |
 | `replace_below` | `0` | — | When the search's total is below this and the collation finds documents, the response's results and total are the collation's |
-| `num_sug` | `1` | `spellcheck.count` | The most suggestions reported per word, at least 1; the collation uses the best |
+| `num_sug` | `1` | `spellcheck.count` | The most suggestions reported per word, at least 1; the collation uses the best. In `Always`, a word the index holds comes first, before these |
 | `suggest_mode` | `WhenNotInIndex` | `spellcheck.onlyMorePopular`, `spellcheck.alternativeTermCount` | When a word gets suggestions. In `Always`, a word that the index holds is its own first suggestion, as in Solr, so that a correctly spelled word is kept |
 | `max_edits`, `min_prefix`, `max_inspections`, `accuracy`, `threshold_frequency`, `min_query_length`, `max_query_length`, `max_query_frequency`, `comparator` | `DirectSpellChecker`'s | the spell checker's settings | The checker's [settings](#settings), checked as those of [the request](#the-request) of `Engine::suggest`; lowercasing is turned off, since the tokens are already analyzed |
 

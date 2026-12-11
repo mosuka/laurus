@@ -131,7 +131,7 @@ durable persistence.
 
 - **Returns:** `Promise<void>`
 
-#### `search(query, limit?, offset?, highlight?, rescore?, groupBy?, fusion?, trackTotalHits?)`
+#### `search(query, limit?, offset?, highlight?, rescore?, groupBy?, fusion?, trackTotalHits?, spellCorrection?)`
 
 Search using a DSL string query.
 
@@ -144,6 +144,7 @@ Search using a DSL string query.
   - `groupBy` (`GroupByOptions`, optional) -- Group the results by a field's value (Issue #1297). See [Result grouping](#result-grouping) below.
   - `fusion` (`FusionOptions`, optional) -- Choose how a hybrid query merges its lexical and vector results: RRF or WeightedSum (Issue #1554). See [Hybrid fusion](#hybrid-fusion) below.
   - `trackTotalHits` (number or boolean, optional) -- Ask for the total hit count in the response's `totalHits` (Issue #1472). See [Total hits](#total-hits) below.
+  - `spellCorrection` (object, optional) -- Correct the spelling of the query when the search finds few documents, in the response's `spellCorrection` (Issue #1960). See [Spell correction](#spell-correction) below.
 - **Returns:** `Promise<SearchResponse>`
 
 #### `searchTerm(field, term, limit?, offset?, highlight?)`
@@ -352,6 +353,41 @@ console.log(response.totalHits);      // { relation: 'eq', value: 5 }
 console.log((await index.search("body:rust", 2)).totalHits); // undefined
 ```
 
+#### Spell correction
+
+`search`'s `spellCorrection` (Issue #1960) corrects the spelling of the query when the search finds few documents, as Solr's spell-check component with collation does: each word gets suggestions, the best of each make up a collation, and the collation is searched. See [Spell Correction in a Search](../laurus/spelling_correction.md#spell-correction-in-a-search). Only `search` takes it. It is an object with any of the keys of the HTTP gateway's `"spell_correction"` in camelCase; one left out, `undefined` or `null` keeps its default, and `{}` corrects with the defaults:
+
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `field` | the schema's first default field | Where a word of the query with no field is checked: an indexed Text field |
+| `suggestBelow` | `10` | The words get suggestions when the search's total is below this; `0` never asks |
+| `replaceBelow` | `0` | When the search's total is below this and the collation finds documents, the response's results and total are the collation's |
+| `numSug` | `1` | The most suggestions per word, 1 or more. In `"always"` mode a word the index holds is its own first suggestion, before these |
+| `suggestMode`, `maxEdits`, `minPrefix`, `maxInspections`, `accuracy`, `thresholdFrequency`, `minQueryLength`, `maxQueryLength`, `maxQueryFrequency`, `comparator` | as for `suggest` | The options of [`suggest`](#suggestfield-text-options), with the same types |
+
+Over the four chunks of the suggestions' example:
+
+```javascript
+const response = await index.search(
+  "body:ownrship body:ruls",
+  undefined, undefined, undefined, undefined, undefined, undefined,
+  true,
+  { replaceBelow: 1 },
+);
+console.log(JSON.stringify(response.spellCorrection));
+// {"collation":"body:ownership body:rules","collationTotalHits":{"relation":"eq","value":1},"replaced":true,"suggestions":[{"endOffset":13,"field":"body","startOffset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"endOffset":23,"field":"body","startOffset":19,"suggestions":[{"freq":1,"score":0.75,"word":"rules"}],"token":"ruls"}]}
+console.log(JSON.stringify(response.results.map((r) => r.id))); // ["manual"]
+```
+
+The query finds no document, so each word gets suggestions, as tokens of `suggest` with their byte offsets in the query string. The collation finds one, and `replaceBelow` 1 makes its results the response's. The response's `spellCorrection` is `{ suggestions, collation, collationTotalHits, replaced }`, and absent when the search did not ask; `collation` is absent when it would not change the query or finds no document, and `collationTotalHits` when there is no collation or no total was asked for. See [Results](../laurus/spelling_correction.md#results).
+
+The counts and `suggestBelow` and `replaceBelow` are integers from 0 to 4294967295, as for the [integer arguments](#integer-arguments). The object is read as `suggest`'s options are: `search` rejects a value that is not an object, a key it does not take, a value of the wrong type and a count out of range with an error naming `spellCorrection` (`spellCorrection.numSug` for a count), and a key it does not take is not reported when it is `undefined` or `null`. A mode or comparator name laurus does not read, and a value the engine refuses (`NaN` and the infinities included), reject with the engine's error, as for `suggest`:
+
+```text
+Error: Index.search: unknown field `size` in spellCorrection, expected one of `field`, `suggestBelow`, `replaceBelow`, `numSug`, `suggestMode`, `maxEdits`, `minPrefix`, `maxInspections`, `accuracy`, `thresholdFrequency`, `minQueryLength`, `maxQueryLength`, `maxQueryFrequency`, `comparator`
+Error: Invalid argument: spell_correction: num_sug must be 1 or more, got 0
+```
+
 #### `searchGeoPolygon(field, exterior, holes?, limit?, offset?)`
 
 Polygon search over a `Geo` field, as `geo_polygon` in the
@@ -500,7 +536,7 @@ Over the four chunks of the
 
 ```javascript
 console.log(JSON.stringify(await index.suggest("body", "Rust ownrship ruls")));
-// {"tokens":[{"endOffset":4,"startOffset":0,"suggestions":[],"token":"rust"},{"endOffset":13,"startOffset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"endOffset":18,"startOffset":14,"suggestions":[{"freq":1,"score":0.75,"word":"rules"},{"freq":3,"score":0.5,"word":"rust"}],"token":"ruls"}]}
+// {"tokens":[{"endOffset":4,"field":"body","startOffset":0,"suggestions":[],"token":"rust"},{"endOffset":13,"field":"body","startOffset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"endOffset":18,"field":"body","startOffset":14,"suggestions":[{"freq":1,"score":0.75,"word":"rules"},{"freq":3,"score":0.5,"word":"rust"}],"token":"ruls"}]}
 ```
 
 - **Parameters:**
@@ -540,7 +576,8 @@ console.log(JSON.stringify(await index.suggest("body", "Rust ownrship ruls")));
       frequency; Lucene's default) or `"frequency"` (by document frequency,
       then score).
 - **Returns:** `Promise<{ tokens }>`: one entry per token, in the order the
-  analyzer gives them, with `token`, its byte offsets in the text
+  analyzer gives them, with `field` (Issue #1960), `token`, its byte offsets
+  in the text
   (`startOffset`, `endOffset`, in UTF-8) and its `suggestions`, best first,
   each with `word`, `score` and `freq`. A token without suggestions has an
   empty list: "rust" is in the index, so in the default mode it gets none.

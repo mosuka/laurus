@@ -1,0 +1,203 @@
+"""The spell correction of a search's query string (Issue #1960)."""
+
+import math
+
+import pytest
+import laurus
+
+# The `body` of each document, as in test_suggest.py: "search" is in 2 of
+# them, "engine" in 2 and the misspelling "engin" in 1.
+BODIES = ["search engine", "search index", "engine room", "engin"]
+
+
+@pytest.fixture
+def index():
+    """An in-memory index of BODIES, `body` its default field, with an
+    Integer field `count`."""
+    schema = laurus.Schema()
+    schema.add_text_field("body")
+    schema.add_integer_field("count")
+    schema.set_default_fields(["body"])
+    idx = laurus.Index(schema=schema)
+    for i, body in enumerate(BODIES):
+        idx.put_document(f"doc{i}", {"body": body})
+    idx.commit()
+    return idx
+
+
+def words(response):
+    """The suggested words of each word of the query, in order."""
+    return [
+        [s["word"] for s in token["suggestions"]]
+        for token in response.spell_correction.suggestions
+    ]
+
+
+def corrected(index, query, **settings):
+    """The words `query` gets with the correction's `settings`."""
+    return words(index.search(query, spell_correction=settings))
+
+
+def test_a_search_reports_its_correction(index):
+    response = index.search("serch engne", spell_correction={}, track_total_hits=True)
+    correction = response.spell_correction
+    assert isinstance(correction, laurus.SpellCorrectionResult)
+    # Each word as a token of `suggest`, with its field and its byte
+    # offsets in the query string; one suggestion each by default.
+    assert correction.suggestions == [
+        {
+            "field": "body",
+            "token": "serch",
+            "start_offset": 0,
+            "end_offset": 5,
+            "suggestions": [{"word": "search", "score": pytest.approx(0.8), "freq": 2}],
+        },
+        {
+            "field": "body",
+            "token": "engne",
+            "start_offset": 6,
+            "end_offset": 11,
+            "suggestions": [{"word": "engine", "score": pytest.approx(0.8), "freq": 2}],
+        },
+    ]
+    assert correction.collation == "search engine"
+    # The collation is counted as `track_total_hits` asks, and the results
+    # stay the query's: it found none.
+    assert correction.collation_total_hits.value == 3
+    assert correction.collation_total_hits.relation == "eq"
+    assert correction.replaced is False
+    assert response.results == []
+    assert response.total_hits.value == 0
+
+
+def test_the_result_is_none_unless_asked_for(index):
+    response = index.search("serch engne")
+    assert response.spell_correction is None
+    # Without a total asked for, the collation has none either.
+    correction = index.search("serch engne", spell_correction={}).spell_correction
+    assert correction.collation == "search engine"
+    assert correction.collation_total_hits is None
+
+
+def test_replace_below_replaces_the_results(index):
+    response = index.search("serch", spell_correction={"replace_below": 1})
+    assert response.spell_correction.replaced is True
+    assert response.spell_correction.collation == "search"
+    assert sorted(r.id for r in response.results) == ["doc0", "doc1"]
+
+
+def test_the_settings_reach_the_engine(index):
+    # `suggest_below` 0 never asks; the default, 10, asks below 10
+    # documents.
+    assert corrected(index, "serch", suggest_below=0) == []
+    assert corrected(index, "serch", suggest_below=10) == [["search"]]
+    # "engin" is in the index, so by default it gets no suggestions. In
+    # "always", a word the index holds is its own first suggestion, before
+    # the `num_sug` the checker gives, as in Solr.
+    assert corrected(index, "engin") == [[]]
+    assert corrected(index, "engin", suggest_mode="ALWAYS") == [["engin", "engine"]]
+    assert corrected(index, "engin", suggest_mode="more_popular") == [["engine"]]
+    # "engine", in 2 documents, is checked only below `max_query_frequency`
+    # documents (by default 1 of these 4).
+    held = {"suggest_mode": "always", "num_sug": 2}
+    assert corrected(index, "engine", **held) == [["engine"]]
+    assert corrected(index, "engine", max_query_frequency=3, **held) == [["engine", "engin"]]
+    # "search" is 2 edits from "serh".
+    assert corrected(index, "serh") == [["search"]]
+    assert corrected(index, "serh", max_edits=1) == [[]]
+    # No term starts as "angine" does.
+    assert corrected(index, "angine") == [[]]
+    assert corrected(index, "angine", min_prefix=0) == [["engine"]]
+    # "engin" is 1 edit from "engim" and in 1 document; "engine" is 2 edits
+    # away and in 2 documents. A correction gets 1 suggestion per word by
+    # default, not `suggest`'s 5.
+    assert corrected(index, "engim") == [["engin"]]
+    assert corrected(index, "engim", num_sug=2) == [["engin", "engine"]]
+    assert corrected(index, "engim", num_sug=2, comparator="frequency") == [["engine", "engin"]]
+    assert corrected(index, "engim", num_sug=2, accuracy=0.7) == [["engin"]]
+    assert corrected(index, "engim", num_sug=2, threshold_frequency=1) == [["engine"]]
+    assert corrected(index, "engim", min_query_length=6) == [[]]
+    assert corrected(index, "engim", max_query_length=4, min_query_length=2) == [[]]
+    assert corrected(index, "engim", max_inspections=5) == [["engin"]]
+    # A word with no field is checked in `field`, which must be an indexed
+    # Text field.
+    with pytest.raises(ValueError, match="unknown field 'nope'"):
+        index.search("serch", spell_correction={"field": "nope"})
+    with pytest.raises(ValueError, match="is not a Text field"):
+        index.search("serch", spell_correction={"field": "count"})
+
+
+def test_a_key_set_to_none_keeps_its_default(index):
+    settings = {"num_sug": None, "field": None, "comparator": None, "replace_below": None}
+    response = index.search("engim", spell_correction=settings)
+    assert words(response) == [["engin"]]
+    assert response.spell_correction.replaced is False
+
+
+@pytest.mark.parametrize(
+    "settings, message",
+    [
+        ({"num_sug": 0}, "num_sug must be 1 or more"),
+        ({"max_inspections": 0}, "max_inspections must be 1 or more"),
+        ({"max_edits": 3}, "max_edits"),
+        ({"accuracy": math.nan}, "accuracy must be finite"),
+        ({"suggest_mode": "missing"}, r"spell_correction\['suggest_mode'\].*unknown suggest mode"),
+        ({"comparator": "sort"}, r"spell_correction\['comparator'\].*unknown comparator"),
+        ({"size": 3}, "spell_correction: unknown key 'size'"),
+    ],
+)
+def test_an_invalid_setting_is_a_value_error(index, settings, message):
+    with pytest.raises(ValueError, match=message):
+        index.search("serch", spell_correction=settings)
+
+
+def test_a_value_of_the_wrong_type_is_refused(index):
+    with pytest.raises(TypeError, match="spell_correction must be a dict, got str"):
+        index.search("serch", spell_correction="replace_below")
+    with pytest.raises(TypeError, match="a key must be a str, got int"):
+        index.search("serch", spell_correction={1: 2})
+    with pytest.raises(TypeError, match=r"spell_correction\['num_sug'\]"):
+        index.search("serch", spell_correction={"num_sug": 2.9})
+    with pytest.raises(TypeError, match=r"spell_correction\['field'\]"):
+        index.search("serch", spell_correction={"field": 3})
+    # A count is an int from 0 to 4294967295, as for `suggest`; the
+    # thresholds go up to u64::MAX.
+    for key, value in [("num_sug", -1), ("max_edits", 2**32), ("replace_below", -1)]:
+        with pytest.raises(OverflowError, match=rf"spell_correction\['{key}'\]"):
+            index.search("serch", spell_correction={key: value})
+    response = index.search("serch", spell_correction={"suggest_below": 2**64 - 1})
+    assert words(response) == [["search"]]
+
+
+def test_a_query_object_cannot_be_corrected(index):
+    with pytest.raises(ValueError, match="must be a query string"):
+        index.search(laurus.TermQuery("body", "serch"), spell_correction={})
+
+
+def test_search_batch_corrects_each_query(index):
+    plain = laurus.SearchRequest(query="engne")
+    responses = index.search_batch(
+        ["serch", "engne", plain], spell_correction={"replace_below": 1}
+    )
+    assert [r.spell_correction.collation for r in responses[:2]] == ["search", "engine"]
+    assert [sorted(h.id for h in r.results) for r in responses[:2]] == [
+        ["doc0", "doc1"],
+        ["doc0", "doc2"],
+    ]
+    # A SearchRequest uses its own.
+    assert responses[2].spell_correction is None
+    assert responses[2].results == []
+    with pytest.raises(ValueError, match="unknown key 'size'"):
+        index.search_batch(["serch"], spell_correction={"size": 1})
+
+
+def test_a_search_request_carries_the_correction(index):
+    request = laurus.SearchRequest(query="serch", spell_correction={"replace_below": 1})
+    response = index.search(request)
+    assert response.spell_correction.replaced is True
+    assert sorted(r.id for r in response.results) == ["doc0", "doc1"]
+    # `search`'s own argument does not override the request's.
+    response = index.search(request, spell_correction={"suggest_below": 0})
+    assert response.spell_correction.replaced is True
+    with pytest.raises(ValueError, match="unknown key 'size'"):
+        laurus.SearchRequest(query="serch", spell_correction={"size": 1})

@@ -226,6 +226,15 @@ for (const token of response.tokens) {
 
 See the API reference for its options.
 
+A search corrects the spelling of its query when it finds few documents, as
+Solr's spell-check collation does, when it asks with `spellCorrection`:
+
+```javascript
+const request = new SearchRequest({ queryDsl: "title:serch", spellCorrection: { replaceBelow: 1 } });
+const { spellCorrection } = await index.searchWithRequest(request);
+console.log(spellCorrection.collation, spellCorrection.replaced);
+```
+
 ### Text Analysis
 
 ```javascript

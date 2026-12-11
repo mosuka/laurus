@@ -47,8 +47,10 @@ describe("Index.suggest", () => {
   });
 
   it("lists a token without suggestions", async () => {
+    // Each token names its field, as a search's spell correction does
+    // (Issue #1960).
     expect(await index.suggest("body", "search")).toEqual({
-      tokens: [{ token: "search", startOffset: 0, endOffset: 6, suggestions: [] }],
+      tokens: [{ field: "body", token: "search", startOffset: 0, endOffset: 6, suggestions: [] }],
     });
     expect(await index.suggest("body", "")).toEqual({ tokens: [] });
   });

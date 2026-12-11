@@ -264,6 +264,14 @@ foreach ($response["tokens"] as $token) {
 
 See the API reference for its settings.
 
+A search corrects the spelling of its query when it finds few documents, as Solr's spell-check collation does, when it asks with `$spellCorrection`:
+
+```php
+$response = $index->search("title:serch", spellCorrection: ["replace_below" => 1]);
+$correction = $response->getSpellCorrection();
+echo $correction->getCollation(), "\n"; // the corrected query, when it finds documents
+```
+
 ## Text Analysis
 
 ```php

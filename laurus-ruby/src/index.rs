@@ -12,6 +12,7 @@ use crate::search::{
     RbSearchResponse, build_request_from_rb, rb_to_group_by, rb_to_highlight_options,
     rb_to_rescore_options, rb_to_track_total_hits, to_rb_search_response,
 };
+use crate::spell_correction::rb_to_spell_correction;
 use crate::suggest::{suggest_request, suggest_response_to_hash};
 use crate::wal::RbWalSyncPolicy;
 use laurus::index_dir::IndexDirClaim;
@@ -393,34 +394,48 @@ impl RbIndex {
     ///     (the default) counts nothing. Counting has a cost, and what a
     ///     total means for vector, hybrid and grouped searches is the
     ///     engine's (`laurus/engine.md`, "Total hits").
+    ///   - `spell_correction:` - Correct the spelling of the query string
+    ///     when the search finds few documents (Issue #1960): a Hash with any
+    ///     of the keys `field`, `suggest_below`, `replace_below` and the
+    ///     settings of `suggest` (`num_sug`, `suggest_mode`, ...), as Symbols
+    ///     or Strings, each left out or `nil` keeping its default; `{}`
+    ///     corrects with the defaults (`laurus/spelling_correction.md`). The
+    ///     query must be a DSL string.
     ///
     /// When `query` is a `SearchRequest`, the keyword arguments are ignored
     /// in favor of the request's own values.
     ///
     /// # Returns
     ///
-    /// A `SearchResponse`: `results` is an Array of `SearchResult` objects,
-    /// and `total_hits` is a `TotalHits` when `track_total_hits:` asked for
-    /// one, `nil` otherwise.
+    /// A `SearchResponse`: `results` is an Array of `SearchResult` objects;
+    /// `total_hits` is a `TotalHits` when `track_total_hits:` asked for
+    /// one, `nil` otherwise; and `spell_correction` is a
+    /// `SpellCorrectionResult` when `spell_correction:` asked for one, `nil`
+    /// otherwise.
     ///
     /// # Errors
     ///
     /// Raises `TypeError` or `ArgumentError` if `track_total_hits:` is not
     /// `true`, `false`, `nil` or an Integer from 0 to `u64::MAX`, and
-    /// `ArgumentError` from the engine for `track_total_hits: 0`.
+    /// `ArgumentError` from the engine for `track_total_hits: 0`. Raises
+    /// `TypeError` if `spell_correction:` is not a Hash, `ArgumentError` for
+    /// a key it does not take, and, naming the key, `TypeError` or
+    /// `ArgumentError` for a value it cannot read or the engine refuses;
+    /// `ArgumentError` from the engine for a query that is not a DSL string.
     fn search(&self, args: &[Value]) -> Result<RbSearchResponse, Error> {
         let ruby = Ruby::get().expect("called from Ruby thread");
         let args = scan_args::<(Value,), (), (), (), RHash, ()>(args)?;
         let (query,) = args.required;
         // `Option<Option<Value>>`: an explicit `nil` for `highlight:`,
-        // `rescore:`, `group_by:` or `track_total_hits:` is the same as
-        // leaving it out (Issue #1616).
+        // `rescore:`, `group_by:`, `track_total_hits:` or
+        // `spell_correction:` is the same as leaving it out (Issue #1616).
         let kwargs = get_kwargs::<
             _,
             (),
             (
                 Option<usize>,
                 Option<usize>,
+                Option<Option<Value>>,
                 Option<Option<Value>>,
                 Option<Option<Value>>,
                 Option<Option<Value>>,
@@ -437,9 +452,11 @@ impl RbIndex {
                 "rescore",
                 "group_by",
                 "track_total_hits",
+                "spell_correction",
             ],
         )?;
-        let (limit, offset, highlight, rescore, group_by, track_total_hits) = kwargs.optional;
+        let (limit, offset, highlight, rescore, group_by, track_total_hits, spell_correction) =
+            kwargs.optional;
         let limit = limit.unwrap_or(10);
         let offset = offset.unwrap_or(0);
         let highlight = highlight
@@ -449,6 +466,10 @@ impl RbIndex {
         let rescore = rescore.flatten().map(rb_to_rescore_options).transpose()?;
         let group_by = group_by.flatten().map(rb_to_group_by).transpose()?;
         let track_total_hits = rb_to_track_total_hits(track_total_hits.flatten())?;
+        let spell_correction = spell_correction
+            .flatten()
+            .map(rb_to_spell_correction)
+            .transpose()?;
 
         let request = build_request_from_rb(
             query,
@@ -458,6 +479,7 @@ impl RbIndex {
             rescore.as_ref(),
             group_by.as_ref(),
             track_total_hits,
+            spell_correction.as_ref(),
         )?;
 
         let engine = self.engine()?;
@@ -491,19 +513,23 @@ impl RbIndex {
     ///     `total_hits`, applied identically to every query in the batch and
     ///     read as `search`'s (Issue #1472). A `SearchRequest` entry uses its
     ///     own.
+    ///   - `spell_correction:` - Correct the spelling of each query string,
+    ///     read as `search`'s (Issue #1960). A `SearchRequest` entry uses its
+    ///     own.
     ///
     /// # Returns
     ///
     /// An Array of `SearchResponse` objects: `responses[i]` is the response
-    /// for `queries[i]`, with its own `total_hits`. Empty input returns an
-    /// empty Array without invoking the engine.
+    /// for `queries[i]`, with its own `total_hits` and `spell_correction`.
+    /// Empty input returns an empty Array without invoking the engine.
     ///
     /// # Errors
     ///
     /// Raises the exception `search` raises for a query that cannot be
     /// converted or that the engine rejects, its message starting with
     /// `queries[i]: ` for the query's position `i` (Issue #1627), and the
-    /// exception `search` raises for `track_total_hits:`.
+    /// exception `search` raises for `track_total_hits:` or
+    /// `spell_correction:`.
     ///
     /// Issue [#719](https://github.com/mosuka/laurus/issues/719)
     /// Phase 3d of [#648](https://github.com/mosuka/laurus/issues/648).
@@ -512,14 +538,15 @@ impl RbIndex {
         let args = scan_args::<(Value,), (), (), (), RHash, ()>(args)?;
         let (queries,) = args.required;
         // `Option<Option<Value>>`: an explicit `nil` for `highlight:`,
-        // `group_by:` or `track_total_hits:` is the same as leaving it out
-        // (Issue #1616).
+        // `group_by:`, `track_total_hits:` or `spell_correction:` is the
+        // same as leaving it out (Issue #1616).
         let kwargs = get_kwargs::<
             _,
             (),
             (
                 Option<usize>,
                 Option<usize>,
+                Option<Option<Value>>,
                 Option<Option<Value>>,
                 Option<Option<Value>>,
                 Option<Option<Value>>,
@@ -534,9 +561,11 @@ impl RbIndex {
                 "highlight",
                 "group_by",
                 "track_total_hits",
+                "spell_correction",
             ],
         )?;
-        let (limit, offset, highlight, group_by, track_total_hits) = kwargs.optional;
+        let (limit, offset, highlight, group_by, track_total_hits, spell_correction) =
+            kwargs.optional;
         let limit = limit.unwrap_or(10);
         let offset = offset.unwrap_or(0);
         let highlight = highlight
@@ -545,6 +574,10 @@ impl RbIndex {
             .transpose()?;
         let group_by = group_by.flatten().map(rb_to_group_by).transpose()?;
         let track_total_hits = rb_to_track_total_hits(track_total_hits.flatten())?;
+        let spell_correction = spell_correction
+            .flatten()
+            .map(rb_to_spell_correction)
+            .transpose()?;
 
         let queries_array: RArray = TryConvert::try_convert(queries).map_err(|_| {
             Error::new(
@@ -569,6 +602,7 @@ impl RbIndex {
                 None,
                 group_by.as_ref(),
                 track_total_hits,
+                spell_correction.as_ref(),
             )
             .map_err(|e| with_context(e, &format!("queries[{index}]")))?;
             requests.push(request);
@@ -631,7 +665,8 @@ impl RbIndex {
     /// # Returns
     ///
     /// A Hash `{"tokens" => [...]}` with one entry per token, in the order
-    /// the analyzer gives them: `"token"`, its byte offsets in the text
+    /// the analyzer gives them: `"field"` (Issue #1960), `"token"`, its byte
+    /// offsets in the text
     /// (`"start_offset"`, `"end_offset"`, in UTF-8) and its
     /// `"suggestions"`, best first, each a Hash with `"word"`, `"score"`
     /// and `"freq"`. A token without suggestions has an empty Array.

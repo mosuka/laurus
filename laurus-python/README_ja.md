@@ -224,6 +224,14 @@ for token in response["tokens"]:
 
 設定は API リファレンスを参照してください。
 
+`spell_correction` を指定した検索は、見つかるドキュメントが少ないとき、Solr の spell-check の collation と同じく、クエリのスペルを修正します。
+
+```python
+response = index.search("title:serch", spell_correction={"replace_below": 1})
+correction = response.spell_correction
+print(correction.collation, correction.replaced)  # 修正したクエリと、結果がそのクエリのものか
+```
+
 ## テキスト解析
 
 ```python
