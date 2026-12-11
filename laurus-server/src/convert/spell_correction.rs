@@ -1,0 +1,377 @@
+//! Conversion of a search's spell correction (Issue #1960) between the
+//! `laurus` crate's [`SpellCorrection`] and [`SpellCorrectionResult`] and
+//! protobuf, and their JSON form.
+//!
+//! [`from_proto`] and [`result_to_proto`] serve the gRPC search calls.
+//! [`params_from_json`] and [`result_to_json`] are the one JSON form that
+//! the HTTP gateway's search bodies, the MCP search tools and the CLI share,
+//! so that their keys and checks cannot drift apart. The checker's settings
+//! are read as a suggest request's are ([`super::suggest`]).
+
+use laurus::{SpellCorrection, SpellCorrectionResult, SuggestMode, SuggestWordComparator};
+use serde_json::{Value, json};
+
+use crate::convert::json::{
+    json_optional_str, json_optional_u32, json_optional_u64, reject_unknown_keys,
+};
+use crate::convert::search::{total_hits_to_json, total_hits_to_proto};
+use crate::convert::suggest::{
+    comparator_from_proto, comparator_to_proto, json_optional_f32, parse_name,
+    suggest_mode_from_proto, suggest_mode_to_proto, token_to_json, token_to_proto,
+};
+use crate::proto::laurus::v1;
+
+/// The keys of the JSON form of a spell correction, which
+/// [`params_from_json`] takes: the fields of [`v1::SpellCorrectionParams`],
+/// with `suggest_mode` and `comparator` as the names
+/// [`SuggestMode::as_str`] and [`SuggestWordComparator::as_str`] give.
+pub const SPELL_CORRECTION_KEYS: &[&str] = &[
+    "field",
+    "suggest_below",
+    "replace_below",
+    "num_sug",
+    "suggest_mode",
+    "max_edits",
+    "min_prefix",
+    "max_inspections",
+    "accuracy",
+    "threshold_frequency",
+    "min_query_length",
+    "max_query_length",
+    "max_query_frequency",
+    "comparator",
+];
+
+/// Build a [`SpellCorrection`] from the proto params. An unset setting, and
+/// an unspecified mode or comparator, keep the `laurus` default; the engine
+/// checks the values.
+///
+/// # Errors
+///
+/// Returns `INVALID_ARGUMENT` for a `suggest_mode` or `comparator` number
+/// this server does not know, instead of reading it as the default.
+#[allow(clippy::result_large_err)]
+pub fn from_proto(proto: &v1::SpellCorrectionParams) -> Result<SpellCorrection, tonic::Status> {
+    let mut correction = SpellCorrection::new();
+    if let Some(field) = &proto.field {
+        correction.field = Some(field.clone());
+    }
+    if let Some(suggest_below) = proto.suggest_below {
+        correction.suggest_below = suggest_below;
+    }
+    if let Some(replace_below) = proto.replace_below {
+        correction.replace_below = replace_below;
+    }
+    if let Some(num_sug) = proto.num_sug {
+        correction.num_sug = num_sug as usize;
+    }
+    if let Some(suggest_mode) = suggest_mode_from_proto(proto.suggest_mode)? {
+        correction.suggest_mode = suggest_mode;
+    }
+    if let Some(max_edits) = proto.max_edits {
+        correction.max_edits = max_edits;
+    }
+    if let Some(min_prefix) = proto.min_prefix {
+        correction.min_prefix = min_prefix as usize;
+    }
+    if let Some(max_inspections) = proto.max_inspections {
+        correction.max_inspections = max_inspections as usize;
+    }
+    if let Some(accuracy) = proto.accuracy {
+        correction.accuracy = accuracy;
+    }
+    if let Some(threshold_frequency) = proto.threshold_frequency {
+        correction.threshold_frequency = threshold_frequency;
+    }
+    if let Some(min_query_length) = proto.min_query_length {
+        correction.min_query_length = min_query_length as usize;
+    }
+    if let Some(max_query_length) = proto.max_query_length {
+        correction.max_query_length = Some(max_query_length as usize);
+    }
+    if let Some(max_query_frequency) = proto.max_query_frequency {
+        correction.max_query_frequency = max_query_frequency;
+    }
+    if let Some(comparator) = comparator_from_proto(proto.comparator)? {
+        correction.comparator = comparator;
+    }
+    Ok(correction)
+}
+
+/// Convert what the engine's spell correction found to proto.
+pub fn result_to_proto(result: &SpellCorrectionResult) -> v1::SpellCorrectionResult {
+    v1::SpellCorrectionResult {
+        suggestions: result.suggestions.iter().map(token_to_proto).collect(),
+        collation: result.collation.clone(),
+        collation_total_hits: result
+            .collation_total_hits
+            .as_ref()
+            .map(total_hits_to_proto),
+        replaced: result.replaced,
+    }
+}
+
+/// Parse the JSON form of a spell correction, the `spell_correction` of the
+/// HTTP gateway's search bodies, of the MCP search tools and of the CLI's
+/// `--spell-correction`:
+///
+/// ```json
+/// {"suggest_below": 5, "replace_below": 1, "suggest_mode": "more_popular"}
+/// ```
+///
+/// Every key of [`SPELL_CORRECTION_KEYS`] is optional, and a missing key
+/// or `null` keeps the default: `{}` corrects with the defaults.
+/// `suggest_mode` and `comparator` take the names
+/// [`SuggestMode::as_str`] and [`SuggestWordComparator::as_str`] give, in
+/// any ASCII case. The values themselves are checked by the engine.
+///
+/// # Errors
+///
+/// Returns a message naming the offending key when `json` is not an
+/// object, has a key it does not take, or has a value of the wrong type, an
+/// integer that does not fit its type, or a mode or comparator name it does
+/// not know.
+pub fn params_from_json(json: &Value) -> Result<v1::SpellCorrectionParams, String> {
+    let obj = json
+        .as_object()
+        .ok_or_else(|| "spell_correction must be an object".to_string())?;
+    reject_unknown_keys(obj, "spell_correction", SPELL_CORRECTION_KEYS)?;
+    let suggest_mode = named(json_optional_str(obj, "suggest_mode"))?
+        .map(|name| named(parse_name::<SuggestMode>("suggest_mode", name)))
+        .transpose()?
+        .map_or(v1::SuggestMode::Unspecified, suggest_mode_to_proto);
+    let comparator = named(json_optional_str(obj, "comparator"))?
+        .map(|name| named(parse_name::<SuggestWordComparator>("comparator", name)))
+        .transpose()?
+        .map_or(v1::SuggestWordComparator::Unspecified, comparator_to_proto);
+    let u32_key = |key: &str| named(json_optional_u32(obj, key));
+    let f32_key = |key: &str| named(json_optional_f32(obj, key));
+    Ok(v1::SpellCorrectionParams {
+        field: named(json_optional_str(obj, "field"))?.map(str::to_string),
+        suggest_below: named(json_optional_u64(obj, "suggest_below"))?,
+        replace_below: named(json_optional_u64(obj, "replace_below"))?,
+        num_sug: u32_key("num_sug")?,
+        suggest_mode: suggest_mode.into(),
+        max_edits: u32_key("max_edits")?,
+        min_prefix: u32_key("min_prefix")?,
+        max_inspections: u32_key("max_inspections")?,
+        accuracy: f32_key("accuracy")?,
+        threshold_frequency: f32_key("threshold_frequency")?,
+        min_query_length: u32_key("min_query_length")?,
+        max_query_length: u32_key("max_query_length")?,
+        max_query_frequency: f32_key("max_query_frequency")?,
+        comparator: comparator.into(),
+    })
+}
+
+/// `result`, its error naming the object it was read in: the readers'
+/// messages start with the key (`num_sug must be ...`).
+fn named<T>(result: Result<T, String>) -> Result<T, String> {
+    result.map_err(|error| format!("spell_correction.{error}"))
+}
+
+/// Convert a proto result to its JSON form, the `spell_correction` of the
+/// HTTP gateway's search bodies, of the MCP search tools' results and of
+/// the CLI's JSON output:
+///
+/// ```json
+/// {"suggestions": [{"field": "title", "token": "serch", "start_offset": 0, "end_offset": 5,
+///                   "suggestions": [{"word": "search", "score": 0.8, "freq": 2}]}],
+///  "collation": "search", "replaced": false}
+/// ```
+///
+/// `"collation"` and `"collation_total_hits"` are present only when set.
+pub fn result_to_json(result: &v1::SpellCorrectionResult) -> Value {
+    let mut body = json!({
+        "suggestions": result.suggestions.iter().map(token_to_json).collect::<Vec<_>>(),
+        "replaced": result.replaced,
+    });
+    if let Some(collation) = &result.collation {
+        body["collation"] = json!(collation);
+    }
+    if let Some(total) = &result.collation_total_hits {
+        body["collation_total_hits"] = total_hits_to_json(total);
+    }
+    body
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use laurus::{SuggestWord, TermSuggestions, TotalHits};
+
+    fn proto(json: Value) -> v1::SpellCorrectionParams {
+        params_from_json(&json).unwrap()
+    }
+
+    /// `{}` and the empty proto keep every default of `SpellCorrection`,
+    /// one suggestion per word among them, not suggest's five.
+    #[test]
+    fn an_unset_setting_keeps_the_default() {
+        assert_eq!(
+            from_proto(&proto(json!({}))).unwrap(),
+            SpellCorrection::new()
+        );
+        assert_eq!(
+            from_proto(&v1::SpellCorrectionParams::default()).unwrap(),
+            SpellCorrection::new()
+        );
+    }
+
+    /// Each key of the JSON form reaches its own setting of the correction.
+    #[test]
+    fn each_key_reaches_the_correction() {
+        let correction = from_proto(&proto(json!({
+            "field": "title",
+            "suggest_below": 5,
+            "replace_below": 2,
+            "num_sug": 3,
+            "suggest_mode": "more_popular",
+            "max_edits": 1,
+            "min_prefix": 2,
+            "max_inspections": 7,
+            "accuracy": 0.25,
+            "threshold_frequency": 2.0,
+            "min_query_length": 3,
+            "max_query_length": 9,
+            "max_query_frequency": 0.5,
+            "comparator": "frequency",
+        })))
+        .unwrap();
+        let expected = SpellCorrection::new()
+            .field("title")
+            .suggest_below(5)
+            .replace_below(2)
+            .num_sug(3)
+            .suggest_mode(SuggestMode::MorePopular)
+            .max_edits(1)
+            .min_prefix(2)
+            .max_inspections(7)
+            .accuracy(0.25)
+            .threshold_frequency(2.0)
+            .min_query_length(3)
+            .max_query_length(9)
+            .max_query_frequency(0.5)
+            .comparator(SuggestWordComparator::Frequency);
+        assert_eq!(correction, expected);
+        assert_eq!(SPELL_CORRECTION_KEYS.len(), 14);
+    }
+
+    /// A key the form does not take is refused, naming it; `null` keeps
+    /// the default, as a missing key does.
+    #[test]
+    fn an_unknown_key_is_refused_and_null_is_omitted() {
+        let error = params_from_json(&json!({"text": "serch"})).unwrap_err();
+        assert!(error.contains("unknown key \"text\""), "{error}");
+        assert!(error.contains("spell_correction"), "{error}");
+        assert_eq!(
+            proto(json!({"num_sug": null, "field": null})),
+            v1::SpellCorrectionParams::default()
+        );
+    }
+
+    /// A value of the wrong type or out of range is refused, naming its key
+    /// in the object.
+    #[test]
+    fn a_malformed_value_is_refused_naming_its_key() {
+        let cases = [
+            (json!("{}"), "spell_correction must be an object"),
+            (json!({"field": 1}), "spell_correction.field"),
+            (
+                json!({"suggest_below": -1}),
+                "spell_correction.suggest_below",
+            ),
+            (
+                json!({"replace_below": 1.5}),
+                "spell_correction.replace_below",
+            ),
+            (json!({"num_sug": "3"}), "spell_correction.num_sug"),
+            (
+                json!({"max_edits": 4_294_967_296_u64}),
+                "spell_correction.max_edits",
+            ),
+            (json!({"accuracy": "high"}), "spell_correction.accuracy"),
+            (
+                json!({"suggest_mode": "sometimes"}),
+                "spell_correction.suggest_mode",
+            ),
+            (json!({"suggest_mode": 2}), "spell_correction.suggest_mode"),
+            (
+                json!({"comparator": "length"}),
+                "spell_correction.comparator",
+            ),
+        ];
+        let mut accepted = Vec::new();
+        for (json, key) in cases {
+            match params_from_json(&json) {
+                Err(error) if error.contains(key) => {}
+                other => accepted.push(format!("{json}: {other:?}")),
+            }
+        }
+        assert!(accepted.is_empty(), "{accepted:?}");
+    }
+
+    /// A mode or comparator number this server does not know is refused,
+    /// not read as the default.
+    #[test]
+    fn an_unknown_enum_number_is_refused() {
+        for (params, message) in [
+            (
+                v1::SpellCorrectionParams {
+                    suggest_mode: 4,
+                    ..Default::default()
+                },
+                "unknown suggest_mode 4",
+            ),
+            (
+                v1::SpellCorrectionParams {
+                    comparator: 4,
+                    ..Default::default()
+                },
+                "unknown comparator 4",
+            ),
+        ] {
+            let status = from_proto(&params).unwrap_err();
+            assert_eq!(status.code(), tonic::Code::InvalidArgument);
+            assert_eq!(status.message(), message);
+        }
+    }
+
+    /// The result keeps each word with its field, offsets and suggestions,
+    /// and writes the collation and its total only when set.
+    #[test]
+    fn the_result_keeps_each_word_and_writes_what_is_set() {
+        let result = SpellCorrectionResult {
+            suggestions: vec![TermSuggestions {
+                field: "title".to_string(),
+                token: "greting".to_string(),
+                start_offset: 6,
+                end_offset: 13,
+                words: vec![SuggestWord {
+                    string: "greeting".to_string(),
+                    score: 0.875,
+                    freq: 2,
+                }],
+            }],
+            collation: Some("title:greeting".to_string()),
+            collation_total_hits: Some(TotalHits::exact(2)),
+            replaced: true,
+        };
+        assert_eq!(
+            result_to_json(&result_to_proto(&result)),
+            json!({
+                "suggestions": [{
+                    "field": "title", "token": "greting", "start_offset": 6, "end_offset": 13,
+                    "suggestions": [{"word": "greeting", "score": 0.875, "freq": 2}],
+                }],
+                "collation": "title:greeting",
+                "collation_total_hits": {"value": 2, "relation": "eq"},
+                "replaced": true,
+            })
+        );
+        assert_eq!(
+            result_to_json(&result_to_proto(&SpellCorrectionResult::default())),
+            json!({"suggestions": [], "replaced": false})
+        );
+    }
+}

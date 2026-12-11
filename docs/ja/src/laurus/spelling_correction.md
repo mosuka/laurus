@@ -201,6 +201,8 @@ assert_eq!(response.results.len(), 2);
 
 修正候補の提案と collation の検索は、検索の時間の上限と取り消し（`Engine::search_with` を参照）で止まり、検索は `DeadlineExceeded` か `OperationCancelled` で失敗します。パーサーが読めない collation と、ほかの理由で検索に失敗した collation は、捨ててログに残します。
 
+サーバーは、gRPC の [`Search`](../laurus-server/grpc_api.md#spellcorrectionparams) と `SearchBatch`、HTTP ゲートウェイの [`POST /v1/search`](../laurus-server/http_gateway.md#スペル修正付き検索) と `/v1/search/batch` の `spell_correction` でこの option を受けます。ストリーミングの検索は、修正で見つかったものを返す場所が無いので受けません。MCP は [`search`](../laurus-mcp/tools.md#スペル修正の例) と `search_batch` ツールの `spell_correction` で、CLI は [`laurus search --spell-correction`](../laurus-cli/commands.md#スペル修正) で受けます。どれも下の設定を、同じ名前と既定値で受けます。
+
 ### 検索の設定
 
 | `SpellCorrection` のフィールド | デフォルト | Solr | 説明 |

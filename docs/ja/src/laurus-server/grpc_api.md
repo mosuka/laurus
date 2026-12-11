@@ -466,6 +466,7 @@ rpc Search(SearchRequest) returns (SearchResponse);
 | :--- | :--- | :--- |
 | `results` | `repeated SearchResult` | 関連度順の検索結果 |
 | `total_hits` | `TotalHits` | 一致する文書の数。リクエストの `track_total_hits` が求めたときだけ入る（Issue #1472） |
+| `spell_correction` | `SpellCorrectionResult` | スペル修正で見つかったもの。リクエストの `spell_correction` が求めたときだけ入る（Issue #1960。[SpellCorrectionResult](#spellcorrectionresult) を参照） |
 
 フィールド番号 `2` は `uint64 total_hits` で、説明にあった一致件数ではなく返した結果の件数を入れていたため、削除しました（Issue #1455）。番号は予約したままで、件数はフィールド番号 `3` が持ちます。
 
@@ -480,7 +481,7 @@ rpc SearchStream(SearchRequest) returns (stream SearchResult);
 `group_by` を指定すると、各メッセージは 1 つのグループになります。グループの
 最上位の結果で、グループの 2 番目以降の結果は `inner_hits` に入ります。
 
-ストリームには総数を入れるメッセージがないため、`track_total_hits` で総数を求めるリクエスト（`up_to`、または `exact: true`）は、検索を実行する前に `INVALID_ARGUMENT` で断ります（Issue #1472）。総数は `Search` で求めてください。
+ストリームには総数を入れるメッセージがないため、`track_total_hits` で総数を求めるリクエスト（`up_to`、または `exact: true`）は、検索を実行する前に `INVALID_ARGUMENT` で断ります（Issue #1472）。総数は `Search` で求めてください。スペル修正を入れるメッセージもないので、`spell_correction` を指定したリクエストも同じく断ります（Issue #1960）。
 
 ### `SearchBatch`
 
@@ -607,7 +608,8 @@ rpc Suggest(SuggestRequest) returns (SuggestResponse);
 | :--- | :--- | :--- |
 | `token` | `string` | 解析後のトークン |
 | `start_offset`, `end_offset` | `uint64` | 文字列の中のトークンのバイトの位置（UTF-8）。アナライザーが返すまま。文字列の長さを変える char filter の後では、文字の境目に来るとは限らない |
-| `suggestions` | `repeated Suggestion` | 良い順の候補。候補が無ければ空。トークンそのものが候補になることはない |
+| `suggestions` | `repeated Suggestion` | 良い順の候補。候補が無ければ空。`SuggestResponse` では、トークンそのものが候補になることはない |
+| `field` | `string` | トークンを調べたフィールド。ここでは要求の `field`、[`SpellCorrectionResult`](#spellcorrectionresult) では語ごとのフィールド（Issue #1960） |
 
 `Suggestion`:
 
@@ -635,6 +637,7 @@ rpc Suggest(SuggestRequest) returns (SuggestResponse);
 | `rescore` | `RescoreParams` | いいえ | 1 段目の上位の結果を late interaction で再採点する（Issue #1351） |
 | `group_by` | `GroupByParams` | いいえ | 結果をフィールド値でグループ化する。指定すると `limit` と `offset` はグループの数を数える（Issue #1297） |
 | `track_total_hits` | `TrackTotalHits` | いいえ | 一致する文書を数え、その数を `SearchResponse.total_hits` で返す（Issue #1472）。未指定なら数えない（[TrackTotalHits](#tracktotalhits) を参照） |
+| `spell_correction` | `SpellCorrectionParams` | いいえ | 検索で見つかった文書が少ないとき `query` のスペルを修正し、見つかったものを `SearchResponse.spell_correction` で返す（Issue #1960）。未指定なら修正しない（[SpellCorrectionParams](#spellcorrectionparams) を参照） |
 
 `query` または `query_vectors` のいずれか 1 つ以上を指定する必要があります。
 
@@ -770,6 +773,31 @@ Issue #1551 より前は、この 3 つのフィールドが proto3 の素のス
 | `exact` | `bool` | `true` はすべての一致を正確に数える。`false` は数えない |
 
 数えることにはコストがあります。数えた件数が上限に届くまで、検索は block-max の打ち切りが読み飛ばす文書を読み飛ばせません。そのため、一致の多いクエリでは、上限が大きいほど、また `exact` では遅くなります。検索の種類ごとに何を数えるか（lexical 検索は正確に、または下限として、ベクトル検索とハイブリッド検索は下限として、`group_by` ではグループではなく文書を数える）は、[総ヒット数](../laurus/engine.md#総ヒット数)を参照してください。
+
+### SpellCorrectionParams
+
+検索がクエリのスペルをどう修正するかを決めます（Issue #1960）。`laurus` クレートの `SpellCorrection` にあたります。[検索の中のスペル修正](../laurus/spelling_correction.md#検索の中のスペル修正)を参照してください。検索は、`track_total_hits` の指定によらず、しきい値が求めるところまで一致を数えます。件数が `suggest_below` 未満なら、`query` の各語がそのフィールドのタームから候補を受け、各語を最もよい候補で置き換えたクエリ（collation）で 1 回検索して、文書が見つかるかを確かめます。未指定のフィールドは `laurus` の既定値になります。
+
+| フィールド | 型 | 説明 |
+| :--- | :--- | :--- |
+| `field` | `optional string` | フィールドの無い語を調べる、索引つきの Text フィールド。未指定ならスキーマの最初のデフォルトのフィールド |
+| `suggest_below` | `optional uint64` | 検索の件数がこれ未満のとき、語が候補を受ける。ハイブリッド検索の件数はベクトルの一致も数える。未指定なら 10 |
+| `replace_below` | `optional uint64` | 検索の件数がこれ未満で、collation で文書が見つかったとき、応答の `results` と `total_hits` を collation のものにする。未指定なら 0 で、置き換えない |
+| `num_sug` | `optional uint32` | 語ごとの候補の最大数（1 以上）。未指定なら 1 |
+| `suggest_mode` … `comparator` | | スペルチェッカーの設定。型・番号・既定値は [`Suggest`](#suggest) の要求と同じ（フィールド 5〜14） |
+
+値はエンジンが確かめます。索引つきの Text フィールドでない `field`、エンジンが拒否する設定、サーバーが知らない `suggest_mode`・`comparator` の番号は、何も検索する前に `INVALID_ARGUMENT` で拒否されます。調べる語が [`max_suggest_tokens`](configuration.md#indexquery_limits-セクション) より多い `query` も同じです。
+
+### SpellCorrectionResult
+
+検索のスペル修正で見つかったもの（Issue #1960）。`SearchResponse.spell_correction` に入ります。
+
+| フィールド | 型 | 説明 |
+| :--- | :--- | :--- |
+| `suggestions` | `repeated TokenSuggestions` | 調べたクエリの語ごとの候補。クエリの中の順で、それぞれ `field` と `query` の中のバイトの位置を持つ。検索で十分な文書が見つかり、候補を求めなかったときは空。`SUGGEST_MODE_ALWAYS` では、Solr と同じく、索引にある語はそれ自身を最初の候補にする |
+| `collation` | `optional string` | 各語を最もよい候補で置き換えたクエリ。クエリが変わり、collation で文書が見つかったときだけ入る |
+| `collation_total_hits` | `optional TotalHits` | `track_total_hits` のとおりに数えた collation の件数。求めないときと、collation が無いときは入らない |
+| `replaced` | `bool` | 応答の `results` と `total_hits` が collation のものか |
 
 ### TotalHits
 

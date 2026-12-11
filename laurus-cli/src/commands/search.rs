@@ -60,6 +60,9 @@ pub(crate) async fn execute(cmd: &SearchCommand, index_dir: &Path) -> Result<Sea
     if let Some(track_total_hits) = cmd.track_total_hits {
         builder = builder.track_total_hits(track_total_hits);
     }
+    if let Some(spell_correction) = &cmd.spell_correction {
+        builder = builder.spell_correction(spell_correction.clone());
+    }
 
     engine
         .search(builder.build())
@@ -158,6 +161,7 @@ tokenizer = { type = "ngram", min_gram = 2, max_gram = 2 }
             group_by: None,
             group_size: None,
             track_total_hits: None,
+            spell_correction: None,
         }
     }
 
@@ -196,6 +200,44 @@ tokenizer = { type = "ngram", min_gram = 2, max_gram = 2 }
             !results.is_empty(),
             "query must match via the field's own analyzer"
         );
+    }
+
+    /// Issue #1960: `--spell-correction` reaches the engine: a misspelled
+    /// query gets its collation, and below `replace_below` its results.
+    #[tokio::test]
+    async fn search_corrects_the_spelling_when_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("schema.toml"),
+            "default_fields = [\"body\"]\n\n[fields.body.Text]\n",
+        )
+        .unwrap();
+        let engine = context::open_index(dir.path()).await.unwrap();
+        for (id, body) in [("doc1", "search engine"), ("doc2", "search index")] {
+            let doc = laurus::Document::builder().add_field("body", body).build();
+            engine.put_document(id, doc).await.unwrap();
+        }
+        engine.commit().await.unwrap();
+        drop(engine);
+
+        let command = |correction: Option<laurus::SpellCorrection>| SearchCommand {
+            spell_correction: correction,
+            ..search_command("serch")
+        };
+        let response = execute(&command(None), dir.path()).await.unwrap();
+        assert!(response.spell_correction.is_none());
+
+        let response = execute(&command(Some(laurus::SpellCorrection::new())), dir.path())
+            .await
+            .unwrap();
+        let correction = response.spell_correction.unwrap();
+        assert_eq!(correction.collation.as_deref(), Some("search"));
+        assert!(response.results.is_empty());
+
+        let replace = laurus::SpellCorrection::new().replace_below(1);
+        let response = execute(&command(Some(replace)), dir.path()).await.unwrap();
+        assert!(response.spell_correction.unwrap().replaced);
+        assert_eq!(response.results.len(), 2);
     }
 
     /// A bare (unquoted) multi-token query ORs its analyzed tokens, so a

@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
-use laurus::{LaurusError, SuggestMode, SuggestWordComparator, TrackTotalHits};
+use laurus::{LaurusError, SpellCorrection, SuggestMode, SuggestWordComparator, TrackTotalHits};
 
 use crate::output::OutputFormat;
 
@@ -475,6 +475,41 @@ pub struct SearchCommand {
     /// grouped search counts documents, not groups.
     #[arg(long, value_name = "N|true|false", value_parser = parse_track_total_hits)]
     pub track_total_hits: Option<TrackTotalHits>,
+
+    /// Correct the spelling of the query when the search finds few
+    /// documents (Issue #1960). Alone, with the defaults; with
+    /// `=JSON`, the HTTP gateway's `spell_correction` object, e.g.
+    /// `--spell-correction='{"replace_below": 1}'`. When the total is
+    /// below `suggest_below` (default 10), each word of the query gets
+    /// suggestions, and a corrected query that finds documents is shown as
+    /// "Did you mean"; below `replace_below` (default 0, never), its
+    /// results are shown instead.
+    #[arg(
+        long,
+        value_name = "JSON",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "{}",
+        value_parser = parse_spell_correction
+    )]
+    pub spell_correction: Option<SpellCorrection>,
+}
+
+/// Parse `--spell-correction` (Issue #1960) as the HTTP gateway reads
+/// `spell_correction`: a JSON object with its keys, `{}` for the defaults.
+///
+/// # Errors
+///
+/// Returns a message for clap when `value` is not JSON, or the gateway's
+/// message for an object it refuses: one that is not an object, or has a
+/// key or value it does not take. The engine checks the settings.
+fn parse_spell_correction(value: &str) -> Result<SpellCorrection, String> {
+    use laurus_server::convert::spell_correction;
+
+    let json: serde_json::Value =
+        serde_json::from_str(value).map_err(|error| format!("not JSON: {error}"))?;
+    let params = spell_correction::params_from_json(&json)?;
+    spell_correction::from_proto(&params).map_err(|status| status.message().to_string())
 }
 
 /// Parse `--track-total-hits` (Issue #1472) as the HTTP gateway reads
@@ -610,7 +645,8 @@ mod tests {
 
     use laurus::{SuggestMode, SuggestWordComparator};
 
-    use super::{Cli, Command, SuggestCommand};
+    use super::{Cli, Command, SearchCommand, SuggestCommand};
+    use laurus::SpellCorrection;
 
     fn serve_max_result_window(args: &[&str]) -> Result<Option<usize>, clap::Error> {
         let cli = Cli::try_parse_from(["laurus", "serve"].iter().chain(args))?;
@@ -709,6 +745,59 @@ mod tests {
                 error.contains("expected an integer from 0 to"),
                 "{wrong}: {error}"
             );
+        }
+    }
+
+    fn search_args(args: &[&str]) -> Result<SearchCommand, clap::Error> {
+        let cli = Cli::try_parse_from(["laurus", "search"].iter().chain(args))?;
+        match cli.command {
+            Command::Search(search) => Ok(search),
+            _ => unreachable!("parsed a search command"),
+        }
+    }
+
+    /// Issue #1960: `search --spell-correction` alone asks for the
+    /// defaults, and `=JSON` takes the HTTP gateway's object. Without `=`,
+    /// the next argument is not its value, so a query after it stays the
+    /// query.
+    #[test]
+    fn search_parses_spell_correction() {
+        let correction = |args: &[&str]| search_args(args).map(|search| search.spell_correction);
+        assert_eq!(correction(&["title:rust"]).unwrap(), None);
+        assert_eq!(
+            correction(&["title:rust", "--spell-correction"]).unwrap(),
+            Some(SpellCorrection::new())
+        );
+        assert_eq!(
+            correction(&[
+                "title:rust",
+                r#"--spell-correction={"replace_below": 1, "suggest_mode": "always"}"#
+            ])
+            .unwrap(),
+            Some(
+                SpellCorrection::new()
+                    .replace_below(1)
+                    .suggest_mode(SuggestMode::Always)
+            )
+        );
+        let search = search_args(&["--spell-correction", "title:rsut"]).unwrap();
+        assert_eq!(search.query, "title:rsut");
+        assert_eq!(search.spell_correction, Some(SpellCorrection::new()));
+
+        for (value, part) in [
+            ("{", "not JSON"),
+            ("[]", "spell_correction must be an object"),
+            (
+                r#"{"text": "x"}"#,
+                "unknown key \"text\" in spell_correction",
+            ),
+            (r#"{"num_sug": "1"}"#, "spell_correction.num_sug"),
+        ] {
+            let flag = format!("--spell-correction={value}");
+            let error = correction(&["title:rust", flag.as_str()])
+                .expect_err(value)
+                .to_string();
+            assert!(error.contains(part), "{value}: {error}");
         }
     }
 

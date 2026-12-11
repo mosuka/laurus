@@ -173,6 +173,11 @@ pub fn from_proto(proto: &v1::SearchRequest) -> Result<laurus::SearchRequest, to
         builder = builder.track_total_hits(track_total_hits_from_proto(track_total_hits));
     }
 
+    // The spell correction (Issue #1960). The engine validates the values.
+    if let Some(spell_correction) = &proto.spell_correction {
+        builder = builder.spell_correction(super::spell_correction::from_proto(spell_correction)?);
+    }
+
     Ok(builder.build())
 }
 
@@ -769,11 +774,17 @@ fn highlight_config_from_proto(
 }
 
 /// Convert the engine's response into a proto `SearchResponse`: its results,
-/// and its total hit count when the request asked for one (Issue #1472).
+/// its total hit count when the request asked for one (Issue #1472), and
+/// what its spell correction found when the request asked for one (Issue
+/// #1960).
 pub fn response_to_proto(response: &laurus::SearchResponse) -> v1::SearchResponse {
     v1::SearchResponse {
         results: response.results.iter().map(result_to_proto).collect(),
         total_hits: response.total_hits.as_ref().map(total_hits_to_proto),
+        spell_correction: response
+            .spell_correction
+            .as_ref()
+            .map(super::spell_correction::result_to_proto),
     }
 }
 

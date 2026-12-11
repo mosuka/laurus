@@ -22,8 +22,8 @@ use laurus_server::proto::laurus::v1::{
     AddDocumentRequest, AddDocumentsRequest, AddFieldRequest, CommitRequest, CreateIndexRequest,
     DeleteDocumentsRequest, DeleteFieldRequest, DocumentEntry, FieldChangeKind,
     GetDocumentsRequest, GetIndexRequest, GetSchemaRequest, PutDocumentRequest,
-    PutDocumentsRequest, SearchBatchRequest, SearchRequest, SuggestRequest, TrackTotalHits,
-    UpdateFieldRequest, document_service_client::DocumentServiceClient,
+    PutDocumentsRequest, SearchBatchRequest, SearchRequest, SpellCorrectionParams, SuggestRequest,
+    TrackTotalHits, UpdateFieldRequest, document_service_client::DocumentServiceClient,
     index_service_client::IndexServiceClient, search_service_client::SearchServiceClient,
 };
 
@@ -243,6 +243,25 @@ struct SearchParams {
     #[serde(default)]
     #[schemars(schema_with = "track_total_hits_schema")]
     track_total_hits: Option<Value>,
+
+    /// Correct the spelling of the query when the search finds few
+    /// documents, as an object (Issue #1960): the HTTP gateway's
+    /// `spell_correction`, not a JSON string. `{}` corrects with the
+    /// defaults. When the search's total is below `suggest_below` (default
+    /// 10), each word of the query gets suggestions from the terms of its
+    /// field, and the best of each replaces the word in the query (the
+    /// collation), which is searched once to see that it finds documents.
+    /// Below `replace_below` (default 0, never), the results are the
+    /// collation's. The other keys are the `suggest` tool's settings
+    /// (`num_sug` defaults to 1 here). The result then has a
+    /// `spell_correction` object: `suggestions` (each word with its field,
+    /// offsets and suggestions), `collation` when one finds documents,
+    /// `collation_total_hits` when `track_total_hits` asked, and `replaced`.
+    ///
+    /// Example: `{"replace_below": 1, "suggest_mode": "more_popular"}`
+    #[serde(default)]
+    #[schemars(schema_with = "spell_correction_schema")]
+    spell_correction: Option<Value>,
 }
 
 /// The input schema of the search tools' `track_total_hits` (Issue #1472):
@@ -252,6 +271,42 @@ fn track_total_hits_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schem
     schemars::json_schema!({
         "type": ["integer", "boolean", "null"],
         "minimum": 0,
+    })
+}
+
+/// The input schema of the search tools' `spell_correction` (Issue #1960):
+/// an object with the keys
+/// [`SPELL_CORRECTION_KEYS`](laurus_server::convert::spell_correction::SPELL_CORRECTION_KEYS)
+/// that [`convert::json_to_spell_correction`] reads, or `null`.
+fn spell_correction_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    let count = json!({"type": ["integer", "null"], "minimum": 0});
+    let number = json!({"type": ["number", "null"]});
+    let names = |names: &[&str]| {
+        let mut values: Vec<Value> = names.iter().map(|name| json!(name)).collect();
+        values.push(Value::Null);
+        json!({"type": ["string", "null"], "enum": values})
+    };
+    let modes = laurus::SuggestMode::ALL.map(laurus::SuggestMode::as_str);
+    let comparators = laurus::SuggestWordComparator::ALL.map(laurus::SuggestWordComparator::as_str);
+    schemars::json_schema!({
+        "type": ["object", "null"],
+        "properties": {
+            "field": {"type": ["string", "null"]},
+            "suggest_below": count,
+            "replace_below": count,
+            "num_sug": count,
+            "suggest_mode": names(&modes),
+            "max_edits": count,
+            "min_prefix": count,
+            "max_inspections": count,
+            "accuracy": number,
+            "threshold_frequency": number,
+            "min_query_length": count,
+            "max_query_length": count,
+            "max_query_frequency": number,
+            "comparator": names(&comparators),
+        },
+        "additionalProperties": false,
     })
 }
 
@@ -288,6 +343,14 @@ struct SearchBatchParams {
     #[serde(default)]
     #[schemars(schema_with = "track_total_hits_schema")]
     track_total_hits: Option<Value>,
+
+    /// Correct the spelling of each query — the same object as the
+    /// `search` tool's `spell_correction` parameter (Issue #1960). Applied
+    /// identically to every query in the batch; each entry of `batch` then
+    /// has its own `spell_correction`.
+    #[serde(default)]
+    #[schemars(schema_with = "spell_correction_schema")]
+    spell_correction: Option<Value>,
 }
 
 /// Parameters for the `suggest` tool (Issue #1945): the keys of the HTTP
@@ -1077,7 +1140,7 @@ impl LaurusMcpServer {
 
     /// Search documents using the laurus unified query DSL.
     #[tool(
-        description = "Search documents using the laurus unified query DSL. Supports three modes: (1) Lexical search: term queries (title:hello), boolean operators in capitals (AND, OR, NOT; lowercase and/or/not are terms), phrase queries (\"exact phrase\"), fuzzy queries (roam~2), range queries (field:[from TO to]). (2) Vector search: field:\"text\" on a vector field of the schema for semantic similarity (content:\"cute kitten\", content:\"cute kitten\"^0.8). (3) Hybrid search: mix both in one query (title:hello content:\"cute kitten\"). Optionally rescores the top results with late interaction over a MultiVector field (rescore parameter; query text needs a candle_colbert embedder on the field), and groups the results by a field's value (group_by parameter, e.g. _id to return each chunked document once). Counts the matching documents when asked (track_total_hits parameter: an integer threshold, true for an exact count; none by default). Returns JSON with the array of results (id, score, fields, highlights when requested via the highlight parameter, group_key and inner_hits when grouped), and total_hits ({value, relation: eq or gte}) when track_total_hits asked for it."
+        description = "Search documents using the laurus unified query DSL. Supports three modes: (1) Lexical search: term queries (title:hello), boolean operators in capitals (AND, OR, NOT; lowercase and/or/not are terms), phrase queries (\"exact phrase\"), fuzzy queries (roam~2), range queries (field:[from TO to]). (2) Vector search: field:\"text\" on a vector field of the schema for semantic similarity (content:\"cute kitten\", content:\"cute kitten\"^0.8). (3) Hybrid search: mix both in one query (title:hello content:\"cute kitten\"). Optionally rescores the top results with late interaction over a MultiVector field (rescore parameter; query text needs a candle_colbert embedder on the field), and groups the results by a field's value (group_by parameter, e.g. _id to return each chunked document once). Counts the matching documents when asked (track_total_hits parameter: an integer threshold, true for an exact count; none by default). Corrects the spelling of the query when it finds few documents (spell_correction parameter, an object; {} for the defaults): suggests a correction for each word from the index's terms and reports the corrected query (collation) when it finds documents, searching it in place of the query only below replace_below. Returns JSON with the array of results (id, score, fields, highlights when requested via the highlight parameter, group_key and inner_hits when grouped), total_hits ({value, relation: eq or gte}) when track_total_hits asked for it, and spell_correction ({suggestions, collation, collation_total_hits, replaced}) when asked for."
     )]
     async fn search(
         &self,
@@ -1109,7 +1172,7 @@ impl LaurusMcpServer {
     }
 
     #[tool(
-        description = "Execute multiple independent searches in a single round trip. Takes an array of query strings (each in the laurus unified query DSL, same syntax as the search tool) and runs them in parallel on the server. The same limit, offset, highlight, group_by and track_total_hits and group_by settings apply to every query. Returns JSON with a `batch` array; batch[i] holds the results (id, score, fields, highlights when requested, group_key and inner_hits when grouped) for queries[i], with its total_hits when asked for, in input order. Useful for agents issuing several sub-queries per turn."
+        description = "Execute multiple independent searches in a single round trip. Takes an array of query strings (each in the laurus unified query DSL, same syntax as the search tool) and runs them in parallel on the server. The same limit, offset, highlight, group_by, track_total_hits and spell_correction settings apply to every query. Returns JSON with a `batch` array; batch[i] holds the results (id, score, fields, highlights when requested, group_key and inner_hits when grouped) for queries[i], with its total_hits and spell_correction when asked for, in input order. Useful for agents issuing several sub-queries per turn."
     )]
     async fn search_batch(
         &self,
@@ -1259,6 +1322,8 @@ fn search_request(params: SearchParams) -> Result<SearchRequest, String> {
     )?;
     // Issue #1472.
     let track_total_hits = track_total_hits_param(params.track_total_hits.as_ref())?;
+    // Issue #1960.
+    let spell_correction = spell_correction_param(params.spell_correction.as_ref())?;
     Ok(SearchRequest {
         query: params.query,
         limit: params.limit.unwrap_or(10),
@@ -1269,6 +1334,7 @@ fn search_request(params: SearchParams) -> Result<SearchRequest, String> {
         rescore,
         group_by,
         track_total_hits,
+        spell_correction,
         ..Default::default()
     })
 }
@@ -1282,9 +1348,20 @@ fn track_total_hits_param(value: Option<&Value>) -> Result<Option<TrackTotalHits
         .flatten())
 }
 
+/// Read the search tools' optional `spell_correction` parameter (Issue
+/// #1960): `null` and an absent parameter ask for none. The error is the
+/// tool error message, which names the parameter.
+fn spell_correction_param(value: Option<&Value>) -> Result<Option<SpellCorrectionParams>, String> {
+    value
+        .filter(|value| !value.is_null())
+        .map(convert::json_to_spell_correction)
+        .transpose()
+}
+
 /// Build the `search_batch` tool's gRPC request from its parameters: one
 /// request per query, sharing the limit, offset, highlight (Issue #1134),
-/// grouping (Issue #1297) and total hit count (Issue #1472).
+/// grouping (Issue #1297), total hit count (Issue #1472) and spell
+/// correction (Issue #1960).
 ///
 /// # Errors
 ///
@@ -1301,6 +1378,7 @@ fn search_batch_request(params: SearchBatchParams) -> Result<SearchBatchRequest,
         convert::json_to_group_by_params,
     )?;
     let track_total_hits = track_total_hits_param(params.track_total_hits.as_ref())?;
+    let spell_correction = spell_correction_param(params.spell_correction.as_ref())?;
     let limit = params.limit.unwrap_or(10);
     let offset = params.offset.unwrap_or(0);
     let queries = params
@@ -1313,6 +1391,7 @@ fn search_batch_request(params: SearchBatchParams) -> Result<SearchBatchRequest,
             highlight: highlight.clone(),
             group_by: group_by.clone(),
             track_total_hits,
+            spell_correction: spell_correction.clone(),
             ..Default::default()
         })
         .collect();
@@ -1626,6 +1705,7 @@ mod tests {
             rescore: None,
             group_by: group_by.map(str::to_string),
             track_total_hits: None,
+            spell_correction: None,
         }
     }
 
@@ -1697,6 +1777,7 @@ mod tests {
             highlight: Some(r#"{"fields": ["body"], "max_fragments": 4294967297}"#.to_string()),
             group_by: None,
             track_total_hits: None,
+            spell_correction: None,
         })
         .map(|_| ())
         .unwrap_err();
@@ -1781,6 +1862,7 @@ mod tests {
                 highlight: highlight.map(str::to_string),
                 group_by: None,
                 track_total_hits: None,
+                spell_correction: None,
             }))
         };
 
@@ -1813,6 +1895,7 @@ mod tests {
             highlight: None,
             group_by: Some(r#"{"field": "_id"}"#.to_string()),
             track_total_hits: None,
+            spell_correction: None,
         })
         .unwrap();
         assert_eq!(request.queries.len(), 2);
@@ -1863,6 +1946,7 @@ mod tests {
             highlight: None,
             group_by: None,
             track_total_hits: Some(json!(50)),
+            spell_correction: None,
         })
         .unwrap();
         assert_eq!(request.queries.len(), 2);
@@ -1930,6 +2014,144 @@ mod tests {
         let text = result["content"][0]["text"].as_str().unwrap_or_default();
         assert!(
             text.starts_with("track_total_hits must be true, false or an integer"),
+            "{result}"
+        );
+
+        client.cancel().await.expect("the client cancels");
+        server_task
+            .await
+            .expect("the server task")
+            .expect("the server");
+    }
+
+    /// Issue #1960: the `search` tool's `spell_correction` reaches the gRPC
+    /// request as the HTTP gateway reads it; `null` and an absent parameter
+    /// ask for none, and a malformed one is a tool error naming it.
+    #[test]
+    fn search_request_carries_spell_correction() {
+        let request = |value: Option<Value>| {
+            search_request(SearchParams {
+                spell_correction: value,
+                ..search_params(None)
+            })
+            .map(|request| request.spell_correction)
+        };
+        assert_eq!(
+            request(Some(json!({"replace_below": 1, "suggest_mode": "always"}))),
+            Ok(Some(SpellCorrectionParams {
+                replace_below: Some(1),
+                suggest_mode: laurus_server::proto::laurus::v1::SuggestMode::Always.into(),
+                ..Default::default()
+            }))
+        );
+        assert_eq!(
+            request(Some(json!({}))),
+            Ok(Some(SpellCorrectionParams::default()))
+        );
+        assert_eq!(request(Some(Value::Null)), Ok(None));
+        assert_eq!(request(None), Ok(None));
+
+        let err = request(Some(json!("{}"))).unwrap_err();
+        assert_eq!(err, "spell_correction must be an object");
+        let err = request(Some(json!({"text": "serch"}))).unwrap_err();
+        assert!(
+            err.starts_with("unknown key \"text\" in spell_correction"),
+            "{err}"
+        );
+    }
+
+    /// Issue #1960: `search_batch` asks every query for the correction.
+    #[test]
+    fn search_batch_request_corrects_every_query() {
+        let request = search_batch_request(SearchBatchParams {
+            queries: vec!["title:rust".to_string(), "title:go".to_string()],
+            limit: None,
+            offset: None,
+            highlight: None,
+            group_by: None,
+            track_total_hits: None,
+            spell_correction: Some(json!({"num_sug": 2})),
+        })
+        .unwrap();
+        assert_eq!(request.queries.len(), 2);
+        for query in &request.queries {
+            assert_eq!(
+                query.spell_correction,
+                Some(SpellCorrectionParams {
+                    num_sug: Some(2),
+                    ..Default::default()
+                })
+            );
+        }
+    }
+
+    /// Issue #1960: both search tools declare `spell_correction` as an
+    /// object with the gateway's keys, closed, so a client does not send it
+    /// as a JSON string.
+    #[test]
+    fn the_search_tools_declare_spell_correction_as_an_object() {
+        let tools = LaurusMcpServer::tool_router().list_all();
+        for name in ["search", "search_batch"] {
+            let tool = tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .unwrap_or_else(|| panic!("no {name} tool"));
+            let schema = &tool.input_schema["properties"]["spell_correction"];
+            assert_eq!(
+                schema["type"],
+                json!(["object", "null"]),
+                "{name}: {schema}"
+            );
+            assert_eq!(schema["additionalProperties"], json!(false), "{name}");
+            let mut keys: Vec<&str> = schema["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            keys.sort_unstable();
+            let mut expected =
+                laurus_server::convert::spell_correction::SPELL_CORRECTION_KEYS.to_vec();
+            expected.sort_unstable();
+            assert_eq!(keys, expected, "{name}");
+            assert!(
+                schema["description"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("Issue #1960")),
+                "{name}: {schema}"
+            );
+        }
+    }
+
+    /// Issue #1960: a `spell_correction` sent as a JSON string is a tool
+    /// error naming it, read through rmcp as a client sends it, before the
+    /// server is asked.
+    #[tokio::test]
+    async fn search_with_a_string_spell_correction_is_a_tool_error_through_rmcp() {
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let channel = Channel::from_static("http://127.0.0.1:1").connect_lazy();
+        let server = LaurusMcpServer::new(Some(channel));
+        let server_task = tokio::spawn(async move {
+            let running = server.serve(server_io).await?;
+            running.waiting().await?;
+            anyhow::Ok(())
+        });
+        let client = ().serve(client_io).await.expect("the client connects");
+
+        let arguments = json!({"query": "title:rust", "spell_correction": "{}"});
+        let result = client
+            .call_tool(
+                CallToolRequestParams::new("search")
+                    .with_arguments(arguments.as_object().unwrap().clone()),
+            )
+            .await
+            .expect("the call returns a result");
+
+        let result = serde_json::to_value(result).unwrap();
+        assert_eq!(result["isError"], json!(true), "{result}");
+        let text = result["content"][0]["text"].as_str().unwrap_or_default();
+        assert!(
+            text.starts_with("spell_correction must be an object"),
             "{result}"
         );
 

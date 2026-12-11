@@ -3,6 +3,9 @@
 //! their JSON form.
 //!
 //! [`from_proto`] and [`response_to_proto`] serve the gRPC `Suggest` call.
+//! The enum readers and the token's proto and JSON are shared with the
+//! search's spell correction (Issue #1960,
+//! [`spell_correction`](super::spell_correction)).
 //! [`request_from_json`] and [`response_to_json`] are the one JSON form
 //! that the HTTP gateway's `POST /v1/suggest`, the MCP `suggest` tool and
 //! the CLI's JSON output share, so that their keys and checks cannot drift
@@ -10,7 +13,10 @@
 
 use std::str::FromStr;
 
-use laurus::{LaurusError, SuggestMode, SuggestRequest, SuggestResponse, SuggestWordComparator};
+use laurus::{
+    LaurusError, SuggestMode, SuggestRequest, SuggestResponse, SuggestWordComparator,
+    TermSuggestions,
+};
 use serde_json::{Value, json};
 
 use crate::convert::json::{
@@ -89,7 +95,7 @@ pub fn from_proto(proto: &v1::SuggestRequest) -> Result<SuggestRequest, tonic::S
 
 /// The mode a proto `suggest_mode` names; `None` for unspecified.
 #[allow(clippy::result_large_err)]
-fn suggest_mode_from_proto(value: i32) -> Result<Option<SuggestMode>, tonic::Status> {
+pub(crate) fn suggest_mode_from_proto(value: i32) -> Result<Option<SuggestMode>, tonic::Status> {
     match v1::SuggestMode::try_from(value) {
         Ok(v1::SuggestMode::Unspecified) => Ok(None),
         Ok(v1::SuggestMode::WhenNotInIndex) => Ok(Some(SuggestMode::WhenNotInIndex)),
@@ -103,7 +109,9 @@ fn suggest_mode_from_proto(value: i32) -> Result<Option<SuggestMode>, tonic::Sta
 
 /// The comparator a proto `comparator` names; `None` for unspecified.
 #[allow(clippy::result_large_err)]
-fn comparator_from_proto(value: i32) -> Result<Option<SuggestWordComparator>, tonic::Status> {
+pub(crate) fn comparator_from_proto(
+    value: i32,
+) -> Result<Option<SuggestWordComparator>, tonic::Status> {
     match v1::SuggestWordComparator::try_from(value) {
         Ok(v1::SuggestWordComparator::Unspecified) => Ok(None),
         Ok(v1::SuggestWordComparator::NoisyChannel) => {
@@ -118,7 +126,7 @@ fn comparator_from_proto(value: i32) -> Result<Option<SuggestWordComparator>, to
 }
 
 /// The proto number of a mode.
-fn suggest_mode_to_proto(mode: SuggestMode) -> v1::SuggestMode {
+pub(crate) fn suggest_mode_to_proto(mode: SuggestMode) -> v1::SuggestMode {
     match mode {
         SuggestMode::WhenNotInIndex => v1::SuggestMode::WhenNotInIndex,
         SuggestMode::MorePopular => v1::SuggestMode::MorePopular,
@@ -127,7 +135,7 @@ fn suggest_mode_to_proto(mode: SuggestMode) -> v1::SuggestMode {
 }
 
 /// The proto number of a comparator.
-fn comparator_to_proto(comparator: SuggestWordComparator) -> v1::SuggestWordComparator {
+pub(crate) fn comparator_to_proto(comparator: SuggestWordComparator) -> v1::SuggestWordComparator {
     match comparator {
         SuggestWordComparator::NoisyChannel => v1::SuggestWordComparator::NoisyChannel,
         SuggestWordComparator::Score => v1::SuggestWordComparator::Score,
@@ -139,24 +147,28 @@ fn comparator_to_proto(comparator: SuggestWordComparator) -> v1::SuggestWordComp
 /// its suggestions, empty if it has none.
 pub fn response_to_proto(response: &SuggestResponse) -> v1::SuggestResponse {
     v1::SuggestResponse {
-        tokens: response
-            .tokens
+        tokens: response.tokens.iter().map(token_to_proto).collect(),
+    }
+}
+
+/// Convert one token and its suggestions to proto, with the field it was
+/// checked in: a suggest response's token, or a word of a search's spell
+/// correction (Issue #1960).
+pub(crate) fn token_to_proto(token: &TermSuggestions) -> v1::TokenSuggestions {
+    v1::TokenSuggestions {
+        token: token.token.clone(),
+        start_offset: token.start_offset as u64,
+        end_offset: token.end_offset as u64,
+        suggestions: token
+            .words
             .iter()
-            .map(|token| v1::TokenSuggestions {
-                token: token.token.clone(),
-                start_offset: token.start_offset as u64,
-                end_offset: token.end_offset as u64,
-                suggestions: token
-                    .words
-                    .iter()
-                    .map(|word| v1::Suggestion {
-                        word: word.string.clone(),
-                        score: word.score,
-                        freq: word.freq,
-                    })
-                    .collect(),
+            .map(|word| v1::Suggestion {
+                word: word.string.clone(),
+                score: word.score,
+                freq: word.freq,
             })
             .collect(),
+        field: token.field.clone(),
     }
 }
 
@@ -216,7 +228,7 @@ pub fn request_from_json(json: &Value) -> Result<v1::SuggestRequest, String> {
 
 /// Read a mode or comparator name with its `FromStr`, naming `key` in the
 /// error.
-fn parse_name<T>(key: &str, name: &str) -> Result<T, String>
+pub(crate) fn parse_name<T>(key: &str, name: &str) -> Result<T, String>
 where
     T: FromStr<Err = LaurusError>,
 {
@@ -228,7 +240,7 @@ where
 
 /// Read the optional number `key` of `obj` as an `f32`. A number too large
 /// for `f32` becomes infinite, which the engine refuses as not finite.
-fn json_optional_f32(
+pub(crate) fn json_optional_f32(
     obj: &serde_json::Map<String, Value>,
     key: &str,
 ) -> Result<Option<f32>, String> {
@@ -240,29 +252,32 @@ fn json_optional_f32(
 /// output:
 ///
 /// ```json
-/// {"tokens": [{"token": "serch", "start_offset": 0, "end_offset": 5,
+/// {"tokens": [{"field": "title", "token": "serch", "start_offset": 0, "end_offset": 5,
 ///              "suggestions": [{"word": "search", "score": 0.8, "freq": 2}]}]}
 /// ```
 ///
 /// A token without suggestions has `"suggestions": []`.
 pub fn response_to_json(response: &v1::SuggestResponse) -> Value {
     json!({
-        "tokens": response
-            .tokens
+        "tokens": response.tokens.iter().map(token_to_json).collect::<Vec<_>>(),
+    })
+}
+
+/// The JSON form of one token and its suggestions, in a suggest response
+/// and in a search's spell correction (Issue #1960).
+pub(crate) fn token_to_json(token: &v1::TokenSuggestions) -> Value {
+    json!({
+        "field": token.field,
+        "token": token.token,
+        "start_offset": token.start_offset,
+        "end_offset": token.end_offset,
+        "suggestions": token
+            .suggestions
             .iter()
-            .map(|token| json!({
-                "token": token.token,
-                "start_offset": token.start_offset,
-                "end_offset": token.end_offset,
-                "suggestions": token
-                    .suggestions
-                    .iter()
-                    .map(|suggestion| json!({
-                        "word": suggestion.word,
-                        "score": suggestion.score,
-                        "freq": suggestion.freq,
-                    }))
-                    .collect::<Vec<_>>(),
+            .map(|suggestion| json!({
+                "word": suggestion.word,
+                "score": suggestion.score,
+                "freq": suggestion.freq,
             }))
             .collect::<Vec<_>>(),
     })
@@ -506,11 +521,11 @@ mod tests {
         assert_eq!(
             response_to_json(&response_to_proto(&response)),
             json!({"tokens": [
-                {"token": "serch", "start_offset": 0, "end_offset": 5, "suggestions": [
+                {"field": "title", "token": "serch", "start_offset": 0, "end_offset": 5, "suggestions": [
                     {"word": "search", "score": 0.75, "freq": 2},
                     {"word": "perch", "score": 0.5, "freq": 1},
                 ]},
-                {"token": "engine", "start_offset": 6, "end_offset": 12, "suggestions": []},
+                {"field": "title", "token": "engine", "start_offset": 6, "end_offset": 12, "suggestions": []},
             ]})
         );
         assert_eq!(

@@ -391,6 +391,7 @@ laurus 統一クエリ DSL を使用してドキュメントを検索します�
 | `rescore` | string | いいえ | 上位の結果の late interaction による再採点（JSON、[再採点の例](#再採点の例)を参照） |
 | `group_by` | string | いいえ | 結果のフィールド値によるグループ化（JSON）。指定すると `limit` と `offset` はグループの数を数える（[グループ化の例](#グループ化の例)を参照） |
 | `track_total_hits` | integer または boolean | いいえ | 一致する文書を数え、その数を `total_hits` で返す。整数 `n` は `n` 件まで正確に数え、`true` はすべての一致を数え、`false`（既定）は数えない。JSON の文字列ではなく値で渡す（[総ヒット数の例](#総ヒット数の例)を参照） |
+| `spell_correction` | object | いいえ | 検索で見つかった文書が少ないときクエリのスペルを修正し、見つかったものを `spell_correction` で返す。JSON の文字列ではなくオブジェクトで渡し、`{}` は既定の設定（[スペル修正の例](#スペル修正の例)を参照） |
 
 ### クエリ DSL の例
 
@@ -536,9 +537,23 @@ HTTP ゲートウェイと違い、`highlight` はフィールドを 1 つ以上
 track_total_hits must be true, false or an integer between 0 and 18446744073709551615
 ```
 
+### スペル修正の例
+
+`spell_correction` を指定すると、検索で見つかった文書が少ないとき、クエリのスペルを修正します（Issue #1960）。キーと既定値は HTTP ゲートウェイの [`spell_correction`](../laurus-server/http_gateway.md#スペル修正付き検索) と同じです。検索の件数が `suggest_below`（既定は 10）未満なら、クエリの各語がそのフィールドのタームから候補を受け、各語を最もよい候補で置き換えたクエリ（collation）で 1 回検索して、文書が見つかるかを確かめます。件数が `replace_below`（既定は 0 で、置き換えない）未満なら、検索結果は collation のものになります。ほかのキーは [`suggest`](#suggest) ツールの設定と同じですが、`num_sug` の既定は 1 です。`track_total_hits` と同じく、文字列ではなく JSON の値（オブジェクト）で渡し、`{}` は既定の設定で修正します。[グループ化の例](#グループ化の例)の chunk に対して `{"query": "body:ownrship body:ruls", "spell_correction": {}}` を実行すると、次のようになります。
+
+```json
+{"results":[],"spell_correction":{"collation":"body:ownership body:rules","replaced":false,"suggestions":[{"end_offset":13,"field":"body","start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"end_offset":23,"field":"body","start_offset":19,"suggestions":[{"freq":1,"score":0.75,"word":"rules"}],"token":"ruls"}]}}
+```
+
+`suggestions` は、調べた語ごとに、クエリの中の順に 1 つの要素を持ちます。要素は `field` とクエリの中のバイトの位置を持ち、形は `suggest` ツールのトークンと同じです。`collation` は、クエリが変わり、文書が見つかったときだけ付きます。`replaced` は、検索結果が collation のものかを表します。`{"replace_below": 1}` では collation のものになり、`track_total_hits` で総数を求めた場合は `collation_total_hits` も付きます。オブジェクトでない値（文字列の `"{}"` など）はツールのエラーになります。
+
+```text
+spell_correction must be an object
+```
+
 ### 結果
 
-`highlight` を要求し、少なくとも1つのフィールドが実際にハイライトされた場合、各結果に `"highlights"` オブジェクトが追加されます。`track_total_hits` で総数を求めた場合は、オブジェクトに `"total_hits"` が追加されます。
+`highlight` を要求し、少なくとも1つのフィールドが実際にハイライトされた場合、各結果に `"highlights"` オブジェクトが追加されます。`track_total_hits` で総数を求めた場合は、オブジェクトに `"total_hits"` が追加され、`spell_correction` でスペル修正を求めた場合は `"spell_correction"` が追加されます。
 
 ```json
 {
@@ -564,7 +579,7 @@ track_total_hits must be true, false or an integer between 0 and 184467440737095
 
 独立した複数の検索を 1 回のラウンドトリップで実行します。すべてのクエリは
 サーバー上で並列に実行され、`limit`・`offset`・`highlight`・`group_by`・
-`track_total_hits` はすべてのクエリに共通で適用されます。エージェントが 1 ターンで複数の
+`track_total_hits`・`spell_correction` はすべてのクエリに共通で適用されます。エージェントが 1 ターンで複数の
 サブクエリを発行する場合に有用です。
 
 ### パラメータ
@@ -577,6 +592,7 @@ track_total_hits must be true, false or an integer between 0 and 184467440737095
 | `highlight` | 文字列 | いいえ | フィールドごとのハイライト済みフラグメント（JSON）。`search` の `highlight` と同じ形式と[値の型](#値の型)で、バッチ内のすべてのクエリに同一に適用される |
 | `group_by` | 文字列 | いいえ | 各クエリの結果のフィールド値によるグループ化（JSON）。`search` の `group_by` と同じ形式で、バッチ内のすべてのクエリに同一に適用される |
 | `track_total_hits` | 整数または真偽値 | いいえ | 各クエリの一致する文書を数える。`search` の `track_total_hits` と同じ値で、バッチ内のすべてのクエリに同一に適用される |
+| `spell_correction` | オブジェクト | いいえ | 各クエリのスペルを修正する。`search` の `spell_correction` と同じオブジェクトで、バッチ内のすべてのクエリに同一に適用され、`batch` の各要素がそれぞれの `"spell_correction"` を持つ |
 
 ### 結果
 
@@ -639,10 +655,10 @@ Batch search failed: code: 'Client specified an invalid argument', message: "que
 
 ### 結果
 
-HTTP ゲートウェイが返すのと同じ JSON です。トークンごとに 1 つの要素があり、文字列の中のバイトの位置と、良い順の候補を持ちます。[グループ化の例](#グループ化の例)の chunk に対して `{"field": "body", "text": "Rust ownrship ruls"}` を渡すと、次のようになります。
+HTTP ゲートウェイが返すのと同じ JSON です。トークンごとに 1 つの要素があり、フィールド、文字列の中のバイトの位置、良い順の候補を持ちます。[グループ化の例](#グループ化の例)の chunk に対して `{"field": "body", "text": "Rust ownrship ruls"}` を渡すと、次のようになります。
 
 ```json
-{"tokens":[{"end_offset":4,"start_offset":0,"suggestions":[],"token":"rust"},{"end_offset":13,"start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"end_offset":18,"start_offset":14,"suggestions":[{"freq":1,"score":0.75,"word":"rules"},{"freq":3,"score":0.5,"word":"rust"}],"token":"ruls"}]}
+{"tokens":[{"end_offset":4,"field":"body","start_offset":0,"suggestions":[],"token":"rust"},{"end_offset":13,"field":"body","start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"end_offset":18,"field":"body","start_offset":14,"suggestions":[{"freq":1,"score":0.75,"word":"rules"},{"freq":3,"score":0.5,"word":"rust"}],"token":"ruls"}]}
 ```
 
 "rust" は索引にあるので、既定のモードでは候補が出ません。パーサーが知らないモードや順序の名前は、サーバーに問い合わせる前に、パラメータの名前を示したツールエラーになります。

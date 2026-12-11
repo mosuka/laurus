@@ -534,6 +534,7 @@ laurus search <QUERY> [--limit <N>] [--offset <N>] [--highlight <FIELD>]...
               [--rescore-field <FIELD> (--rescore-text <TEXT> | --rescore-vectors <JSON>) [--rescore-window <N>]]
               [--group-by <FIELD> [--group-size <N>]]
               [--track-total-hits <N|true|false>]
+              [--spell-correction[=<JSON>]]
 ```
 
 クエリ文字列は、各フィールドに設定されたアナライザー自身で解析されます。例えば `schema.toml` で日本語（Lindera）アナライザーを設定したフィールドは、インデックス時と同じ方法でクエリ時にも解析されます。スキーマに宣言されていないフィールドを参照すると、そのフィールド名を含むエラーで拒否されます（typo の検出に役立ちます）。予約済みの `_id` フィールドはスキーマに現れませんが、常に検索可能です。
@@ -553,6 +554,7 @@ laurus search <QUERY> [--limit <N>] [--offset <N>] [--highlight <FIELD>]...
 | `--group-by <FIELD>` | いいえ | （なし） | 結果をこのフィールドの値でグループ化する（Issue #1297）。`_id`、または単一値で保存された `Text`・`Integer`・`Float`・`Boolean`・`DateTime` のフィールド。指定すると `--limit` と `--offset` はグループの数を数える |
 | `--group-size <N>` | いいえ | `1` | 1 グループに残す結果の数。表示される結果を含む（最大 100）。`--group-by` が必要 |
 | `--track-total-hits <N\|true\|false>` | いいえ | `false` | 一致する文書を数え、その数を表示する（Issue #1472）。整数 `N` は `N` 件まで正確に数え、`true` はすべての一致を数え、`false` は数えない。[REPL](repl.md) では使用不可。[総ヒット数](#総ヒット数)を参照 |
+| `--spell-correction[=<JSON>]` | いいえ | （なし） | 検索で見つかった文書が少ないとき、クエリのスペルを修正する（Issue #1960）。値なしなら既定の設定、`=` に続けて HTTP ゲートウェイの `spell_correction` のオブジェクトを渡せる。[REPL](repl.md) では使用不可。[スペル修正](#スペル修正)を参照 |
 
 再採点した結果のスコアは late interaction（MaxSim）のスコアです。[late interaction による再採点](../concepts/search/vector_search.md#late-interaction-による再採点rescore)を参照してください。例えば `body_colbert` に `candle_colbert` のエンベッダーがある場合:
 
@@ -761,6 +763,84 @@ laurus --format json search "body:rust" --limit 1 --track-total-hits 2
 error: invalid value 'yes' for '--track-total-hits <N|true|false>': expected an integer from 0 to 18446744073709551615, true or false
 ```
 
+### スペル修正
+
+`--spell-correction` を指定すると、検索で見つかった文書が少ないとき、クエリのスペルを修正します（Issue #1960）。HTTP ゲートウェイの [`spell_correction`](../laurus-server/http_gateway.md#スペル修正付き検索) と同じく、検索の件数が `suggest_below`（既定は 10）未満なら、クエリの各語がそのフィールドのタームから候補を受け、各語を最もよい候補で置き換えたクエリ（collation）で 1 回検索して、文書が見つかるかを確かめます。文書が見つかった collation は、検索結果の下に表示されます。上のグループ化の例の 4 つの chunk に対して実行すると、次のようになります。
+
+```bash
+laurus search "body:ownrship body:ruls" --spell-correction
+```
+
+```text
+No results found.
+Did you mean: body:ownership body:rules
+```
+
+`=` に続けて JSON のオブジェクトを渡すと、ゲートウェイと同じキーを受け、同じように確かめます。件数が `replace_below` 未満なら、検索結果は collation のものになります。
+
+```bash
+laurus search "body:ownrship body:ruls" --spell-correction='{"replace_below": 1}'
+```
+
+```text
+╭────────┬────────┬──────────────────────────────────────────────╮
+│ ID     │ Score  │ Fields                                       │
+├────────┼────────┼──────────────────────────────────────────────┤
+│ manual │ 1.4912 │ body: Rust ownership rules for Rust programs │
+╰────────┴────────┴──────────────────────────────────────────────╯
+Showing results for: body:ownership body:rules
+```
+
+値を渡すには `=` が要ります。`=` がなければ次の引数は値として読まれないので、`laurus search --spell-correction "body:ownrship"` は `body:ownrship` をクエリとして受けます。JSON では、オブジェクトにゲートウェイと同じ `"spell_correction"` が付きます。
+
+```bash
+laurus --format json search "body:ownrship body:ruls" --spell-correction
+```
+
+```json
+{
+  "results": [],
+  "spell_correction": {
+    "collation": "body:ownership body:rules",
+    "replaced": false,
+    "suggestions": [
+      {
+        "end_offset": 13,
+        "field": "body",
+        "start_offset": 5,
+        "suggestions": [
+          {
+            "freq": 1,
+            "score": 0.875,
+            "word": "ownership"
+          }
+        ],
+        "token": "ownrship"
+      },
+      {
+        "end_offset": 23,
+        "field": "body",
+        "start_offset": 19,
+        "suggestions": [
+          {
+            "freq": 1,
+            "score": 0.75,
+            "word": "rules"
+          }
+        ],
+        "token": "ruls"
+      }
+    ]
+  }
+}
+```
+
+オブジェクトが受けないキーや、型の違う値は、索引を開く前に拒否されます。
+
+```text
+error: invalid value '{"size": 3}' for '--spell-correction[=<JSON>]': unknown key "size" in spell_correction (expected "field", "suggest_below", "replace_below", "num_sug", "suggest_mode", "max_edits", "min_prefix", "max_inspections", "accuracy", "threshold_frequency", "min_query_length", "max_query_length", "max_query_frequency", or "comparator")
+```
+
 ---
 
 ## `suggest`
@@ -821,12 +901,14 @@ laurus --format json suggest "Rust ownrship ruls" --field body
   "tokens": [
     {
       "end_offset": 4,
+      "field": "body",
       "start_offset": 0,
       "suggestions": [],
       "token": "rust"
     },
     {
       "end_offset": 13,
+      "field": "body",
       "start_offset": 5,
       "suggestions": [
         {
@@ -839,6 +921,7 @@ laurus --format json suggest "Rust ownrship ruls" --field body
     },
     {
       "end_offset": 18,
+      "field": "body",
       "start_offset": 14,
       "suggestions": [
         {
