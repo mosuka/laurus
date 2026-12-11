@@ -822,9 +822,11 @@ finds few documents (Issue #1960), as the HTTP gateway's
 [`spell_correction`](../laurus-server/http_gateway.md#search-with-spell-correction)
 does: when the search's total is below `suggest_below` (10 by default),
 each word of the query gets suggestions from the terms of its field, and the
-best of each replaces the word in the query (the collation), which is
-searched once to see that it finds documents. A collation that does is
-shown under the results. Over the four chunks of the grouping example
+query with its words replaced by them (a collation) is searched to see that
+it finds documents: by default once, with the best suggestion of each word,
+and with `max_collation_tries` and `max_collations`, the next combinations,
+best first (Issue #1991). The collations that do are shown under the
+results, one per line. Over the four chunks of the grouping example
 above:
 
 ```bash
@@ -852,6 +854,19 @@ laurus search "body:ownrship body:ruls" --spell-correction='{"replace_below": 1}
 Showing results for: body:ownership body:rules
 ```
 
+With `num_sug` 2, "ruls" gets "rules" and "rust", and both combinations find
+documents; the further ones are shown with `Or:`:
+
+```bash
+laurus search "body:ownrship body:ruls" --spell-correction='{"num_sug": 2, "max_collation_tries": 4, "max_collations": 3}'
+```
+
+```text
+No results found.
+Did you mean: body:ownership body:rules
+Or: body:ownership body:rust
+```
+
 The value needs the `=`: without it, the next argument is not read as the
 value, so `laurus search --spell-correction "body:ownrship"` takes
 `body:ownrship` as the query. In JSON, the object gains the gateway's
@@ -865,7 +880,25 @@ laurus --format json search "body:ownrship body:ruls" --spell-correction
 {
   "results": [],
   "spell_correction": {
-    "collation": "body:ownership body:rules",
+    "collations": [
+      {
+        "corrections": [
+          {
+            "end_offset": 13,
+            "start_offset": 5,
+            "token": "ownrship",
+            "word": "ownership"
+          },
+          {
+            "end_offset": 23,
+            "start_offset": 19,
+            "token": "ruls",
+            "word": "rules"
+          }
+        ],
+        "query": "body:ownership body:rules"
+      }
+    ],
     "replaced": false,
     "suggestions": [
       {
@@ -903,7 +936,7 @@ A key the object does not take, or a value of the wrong type, is rejected
 before the index is opened:
 
 ```text
-error: invalid value '{"size": 3}' for '--spell-correction[=<JSON>]': unknown key "size" in spell_correction (expected "field", "suggest_below", "replace_below", "num_sug", "suggest_mode", "max_edits", "min_prefix", "max_inspections", "accuracy", "threshold_frequency", "min_query_length", "max_query_length", "max_query_frequency", or "comparator")
+error: invalid value '{"size": 3}' for '--spell-correction[=<JSON>]': unknown key "size" in spell_correction (expected "field", "suggest_below", "replace_below", "num_sug", "suggest_mode", "max_edits", "min_prefix", "max_inspections", "accuracy", "threshold_frequency", "min_query_length", "max_query_length", "max_query_frequency", "comparator", "max_collations", or "max_collation_tries")
 ```
 
 ---

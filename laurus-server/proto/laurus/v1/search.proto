@@ -143,9 +143,9 @@ message SpellCorrectionParams {
   // hybrid search's total counts its vector hits too. Unset means 10.
   optional uint64 suggest_below = 2;
 
-  // When the search's total is below this and the collation finds
-  // documents, the response's results and total are the collation's. Unset
-  // means 0: they are never replaced.
+  // When the search's total is below this and a collation finds documents,
+  // the response's results and total are those of the first collation
+  // found. Unset means 0: they are never replaced.
   optional uint64 replace_below = 3;
 
   // The most suggestions per word, 1 or more. Unset means 1.
@@ -162,6 +162,16 @@ message SpellCorrectionParams {
   optional uint32 max_query_length = 12;
   optional float max_query_frequency = 13;
   SuggestWordComparator comparator = 14;
+
+  // The most collations returned, each one that found documents, 1 or more
+  // (Issue #1991). Unset means 1.
+  optional uint32 max_collations = 15;
+
+  // How many combinations of the words' suggestions are taken, best first,
+  // to find the collations, 1 or more; each that changes the query is
+  // searched. At most the server's `[index.query_limits]
+  // max_collation_tries` (100 by default). Unset means 1.
+  optional uint32 max_collation_tries = 16;
 }
 
 // What a search's spell correction found (Issue #1960).
@@ -171,16 +181,47 @@ message SpellCorrectionResult {
   // search found enough documents not to ask.
   repeated TokenSuggestions suggestions = 1;
 
-  // The query with each word replaced by its best suggestion, when that
-  // changes it and the collation finds documents.
-  optional string collation = 2;
+  // Fields 2 and 3 were the one collation and its total, which
+  // `collations` holds since Issue #1991.
+  reserved 2, 3;
+  reserved "collation", "collation_total_hits";
 
-  // The collation's total, counted as `track_total_hits` asked; unset when
-  // it asked for none or there is no collation.
-  optional TotalHits collation_total_hits = 3;
-
-  // Whether the response's `results` and `total_hits` are the collation's.
+  // Whether the response's `results` and `total_hits` are those of the
+  // first collation.
   bool replaced = 4;
+
+  // The collations that found documents, best first, at most
+  // `max_collations`. Empty when the search found enough documents not to
+  // ask, or no collation tried found any (Issue #1991).
+  repeated Collation collations = 5;
+}
+
+// A collation that found documents (Issue #1991): the query with some of
+// its words replaced by their suggestions.
+message Collation {
+  // The query as corrected.
+  string query = 1;
+
+  // Its total, counted as `track_total_hits` asked; unset when it asked for
+  // none. For a hybrid query that unites its parts, the total of its words
+  // alone, which it was tried with.
+  optional TotalHits total_hits = 2;
+
+  // The words it replaced, in the order of the query.
+  repeated Correction corrections = 3;
+}
+
+// A word a collation replaced (Issue #1991).
+message Correction {
+  // The word, as analyzed.
+  string token = 1;
+
+  // Its byte offsets in the query, in UTF-8.
+  uint64 start_offset = 2;
+  uint64 end_offset = 3;
+
+  // The suggestion put in its place.
+  string word = 4;
 }
 
 // How far a search counts its matches (Issue #1472). A message without

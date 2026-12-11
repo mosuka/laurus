@@ -625,10 +625,12 @@ few documents (Issue #1960), with the keys and defaults of the HTTP
 gateway's
 [`spell_correction`](../laurus-server/http_gateway.md#search-with-spell-correction):
 when the search's total is below `suggest_below` (10 by default), each word
-of the query gets suggestions from the terms of its field, and the best of
-each replaces the word in the query (the collation), which is searched once
-to see that it finds documents. Below `replace_below` (0 by default, never),
-the results are the collation's. The other keys are the
+of the query gets suggestions from the terms of its field, and the query
+with its words replaced by them (a collation) is searched to see that it
+finds documents: by default once, with the best suggestion of each word, and
+with `max_collation_tries` and `max_collations`, the next combinations, best
+first (Issue #1991). Below `replace_below` (0 by default, never), the results
+are the first collation's. The other keys are the
 [`suggest`](#suggest) tool's settings, but for `num_sug`, whose default
 is 1. Like `track_total_hits`, it is a JSON value, an object, not a string; `{}`
 corrects with the defaults. Over the chunks of the
@@ -636,16 +638,26 @@ corrects with the defaults. Over the chunks of the
 `{"query": "body:ownrship body:ruls", "spell_correction": {}}` returns:
 
 ```json
-{"results":[],"spell_correction":{"collation":"body:ownership body:rules","replaced":false,"suggestions":[{"end_offset":13,"field":"body","start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"end_offset":23,"field":"body","start_offset":19,"suggestions":[{"freq":1,"score":0.75,"word":"rules"}],"token":"ruls"}]}}
+{"results":[],"spell_correction":{"collations":[{"corrections":[{"end_offset":13,"start_offset":5,"token":"ownrship","word":"ownership"},{"end_offset":23,"start_offset":19,"token":"ruls","word":"rules"}],"query":"body:ownership body:rules"}],"replaced":false,"suggestions":[{"end_offset":13,"field":"body","start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"end_offset":23,"field":"body","start_offset":19,"suggestions":[{"freq":1,"score":0.75,"word":"rules"}],"token":"ruls"}]}}
 ```
 
 `suggestions` has one entry per word checked, in the order of the query,
 with its `field` and its byte offsets in the query, in the shape of the
-`suggest` tool's tokens. `collation` is present when it changes the query
-and finds documents, and `replaced` tells whether the results are the
-collation's; with `{"replace_below": 1}`, they are, and the object gains
-`collation_total_hits` when `track_total_hits` asked for a total. A value
-that is not an object, such as the string `"{}"`, is a tool error:
+`suggest` tool's tokens. `collations` holds the collations that found
+documents, best first, `[]` when none did, each with its `query`, its
+`total_hits` when `track_total_hits` asked for a total, and the
+`corrections` of its words. `replaced` tells whether the results are the
+first collation's; with `{"replace_below": 1}`, they are.
+
+With `{"num_sug": 2, "max_collation_tries": 4, "max_collations": 3}`, the
+combinations of the words' suggestions are tried best first, and each that
+finds documents is returned (Issue #1991):
+
+```json
+{"results":[],"spell_correction":{"collations":[{"corrections":[{"end_offset":13,"start_offset":5,"token":"ownrship","word":"ownership"},{"end_offset":23,"start_offset":19,"token":"ruls","word":"rules"}],"query":"body:ownership body:rules"},{"corrections":[{"end_offset":13,"start_offset":5,"token":"ownrship","word":"ownership"},{"end_offset":23,"start_offset":19,"token":"ruls","word":"rust"}],"query":"body:ownership body:rust"}],"replaced":false,"suggestions":[{"end_offset":13,"field":"body","start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"end_offset":23,"field":"body","start_offset":19,"suggestions":[{"freq":1,"score":0.75,"word":"rules"},{"freq":3,"score":0.5,"word":"rust"}],"token":"ruls"}]}}
+```
+
+A value that is not an object, such as the string `"{}"`, is a tool error:
 
 ```text
 spell_correction must be an object

@@ -261,10 +261,9 @@ and the [Python](../laurus-python/api_reference.md#spell-correction),
 [PHP](../laurus-php/api_reference.md#spell-correction) and
 [WASM](../laurus-wasm/api_reference.md#spell-correction) bindings as an
 option of their search, with the keys in camelCase in Node.js and WASM.
-Each takes the settings below, with their names and defaults, but for
-`max_collations` and `max_collation_tries`, which only the `laurus` crate
-takes so far: the others report the one collation of the defaults
-(Issue #1991).
+Each takes the settings below, with their names and defaults, but the
+bindings, which do not take `max_collations` and `max_collation_tries` yet
+and report the one collation of the defaults (Issue #1991).
 
 ### Configuration
 

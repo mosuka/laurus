@@ -1,4 +1,5 @@
-//! A search's spell correction over the HTTP gateway (Issue #1960).
+//! A search's spell correction over the HTTP gateway (Issue #1960), with
+//! several collations (Issue #1991).
 //!
 //! `POST /v1/search` and `/v1/search/batch` take a `spell_correction` and
 //! return what it found. The gateway forwards them to the gRPC search
@@ -105,6 +106,11 @@ async fn refused(router: &Router, uri: &str, body: Value, part: &str) {
 
 /// A gateway over an index of [`BODIES`] in `body`, committed.
 async fn gateway_with_bodies(dir: &tempfile::TempDir) -> Router {
+    gateway_over(dir, &BODIES).await
+}
+
+/// A gateway over an index of `bodies` in `body`, committed.
+async fn gateway_over(dir: &tempfile::TempDir, bodies: &[&str]) -> Router {
     let router = gateway(dir.path().join("idx")).await;
     ok(
         &router,
@@ -113,7 +119,7 @@ async fn gateway_with_bodies(dir: &tempfile::TempDir) -> Router {
         json!({"schema": {"fields": {"body": {"text": {"stored": true}}}}}),
     )
     .await;
-    for (i, body) in BODIES.iter().enumerate() {
+    for (i, body) in bodies.iter().enumerate() {
         ok(
             &router,
             "PUT",
@@ -156,8 +162,10 @@ fn ids(response: &Value) -> Vec<String> {
 }
 
 /// A search that asks for a correction gets its words' suggestions, with
-/// their fields, and the collation; below `replace_below`, the collation's
-/// results. A search that does not ask gets no `"spell_correction"` key.
+/// their fields, and the collation, with its total and the words it
+/// replaced; below `replace_below`, the collation's results. A search that
+/// does not ask gets no `"spell_correction"` key, and one that finds no
+/// collation an empty `"collations"`.
 #[tokio::test]
 async fn a_search_gets_its_spell_correction() {
     let dir = tempfile::tempdir().unwrap();
@@ -182,10 +190,16 @@ async fn a_search_gets_its_spell_correction() {
             expected("body", "engne", "engine"),
         ]
     );
-    assert_eq!(correction["collation"], json!("body:search body:engine"));
     assert_eq!(
-        correction["collation_total_hits"],
-        json!({"value": 3, "relation": "eq"})
+        correction["collations"],
+        json!([{
+            "query": "body:search body:engine",
+            "total_hits": {"value": 3, "relation": "eq"},
+            "corrections": [
+                {"token": "serch", "start_offset": 5, "end_offset": 10, "word": "search"},
+                {"token": "engne", "start_offset": 16, "end_offset": 21, "word": "engine"},
+            ],
+        }])
     );
     assert_eq!(correction["replaced"], json!(false));
     assert!(ids(&body).is_empty(), "{body}");
@@ -206,6 +220,65 @@ async fn a_search_gets_its_spell_correction() {
         let body = ok(&router, "POST", "/v1/search", search(correction)).await;
         assert!(body.get("spell_correction").is_none(), "{body}");
     }
+
+    // Issue #1991: "search" is in the index, so it gets no suggestion and
+    // there is no collation.
+    let body = ok(
+        &router,
+        "POST",
+        "/v1/search",
+        json!({"query": "body:search", "spell_correction": {}}),
+    )
+    .await;
+    assert_eq!(body["spell_correction"]["collations"], json!([]), "{body}");
+}
+
+/// Issue #1991: `max_collation_tries` and `max_collations` reach the
+/// engine, which returns the collations that find documents, best first.
+/// "gren" suggests "green" (3 documents) and "grin" (2), "trea" "tree" (3)
+/// and "treat" (2); "green tree" is in no document, so it uses up one of
+/// the four tries.
+#[tokio::test]
+async fn a_search_gets_several_collations_best_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = gateway_over(
+        &dir,
+        &[
+            "green treat",
+            "green leaf",
+            "green grass",
+            "grin tree",
+            "grin treat",
+            "tree house",
+            "tree top",
+        ],
+    )
+    .await;
+    let body = ok(
+        &router,
+        "POST",
+        "/v1/search",
+        json!({
+            "query": "+body:gren +body:trea",
+            "spell_correction": {"num_sug": 2, "max_collation_tries": 4, "max_collations": 3},
+        }),
+    )
+    .await;
+    let queries: Vec<&str> = body["spell_correction"]["collations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|collation| collation["query"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        queries,
+        [
+            "+body:green +body:treat",
+            "+body:grin +body:tree",
+            "+body:grin +body:treat"
+        ],
+        "{body}"
+    );
 }
 
 /// Each query of a batch takes its own `"spell_correction"`, and only the
@@ -226,7 +299,7 @@ async fn each_query_of_a_batch_takes_its_own_correction() {
     .await;
     let entries = body["results"].as_array().unwrap();
     assert_eq!(
-        entries[0]["spell_correction"]["collation"],
+        entries[0]["spell_correction"]["collations"][0]["query"],
         json!("body:search")
     );
     assert!(entries[1].get("spell_correction").is_none(), "{body}");
@@ -258,6 +331,23 @@ async fn an_invalid_correction_is_refused() {
         (
             json!({"field": "nope"}),
             "spell_correction: unknown field 'nope'",
+        ),
+        // Issue #1991.
+        (
+            json!({"max_collations": 0}),
+            "spell_correction: max_collations must be 1 or more",
+        ),
+        (
+            json!({"max_collation_tries": 0}),
+            "spell_correction: max_collation_tries must be 1 or more",
+        ),
+        (
+            json!({"max_collation_tries": 101}),
+            "more than the engine's max_collation_tries (100)",
+        ),
+        (
+            json!({"max_collations": "2"}),
+            "spell_correction.max_collations",
         ),
     ] {
         refused(&router, "/v1/search", search(correction), part).await;

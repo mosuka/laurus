@@ -249,16 +249,22 @@ struct SearchParams {
     /// `spell_correction`, not a JSON string. `{}` corrects with the
     /// defaults. When the search's total is below `suggest_below` (default
     /// 10), each word of the query gets suggestions from the terms of its
-    /// field, and the best of each replaces the word in the query (the
-    /// collation), which is searched once to see that it finds documents.
-    /// Below `replace_below` (default 0, never), the results are the
-    /// collation's. The other keys are the `suggest` tool's settings
-    /// (`num_sug` defaults to 1 here). The result then has a
-    /// `spell_correction` object: `suggestions` (each word with its field,
-    /// offsets and suggestions), `collation` when one finds documents,
-    /// `collation_total_hits` when `track_total_hits` asked, and `replaced`.
+    /// field, and the query with its words replaced by them (a collation)
+    /// is searched to see that it finds documents: the best suggestion of
+    /// each word first, then the next combinations, best first, up to
+    /// `max_collation_tries` (default 1) tries and `max_collations`
+    /// (default 1) collations found (Issue #1991). Below `replace_below`
+    /// (default 0, never), the results are the first collation's. The
+    /// other keys are the `suggest` tool's settings (`num_sug` defaults to
+    /// 1 here; more collations need more suggestions per word). The result
+    /// then has a `spell_correction` object: `suggestions` (each word with
+    /// its field, offsets and suggestions), `collations` (best first, each
+    /// with its `query`, its `total_hits` when `track_total_hits` asked,
+    /// and the `corrections` of its words; `[]` when none found
+    /// documents), and `replaced`.
     ///
-    /// Example: `{"replace_below": 1, "suggest_mode": "more_popular"}`
+    /// Example: `{"replace_below": 1, "num_sug": 2, "max_collation_tries": 4,
+    /// "max_collations": 2}`
     #[serde(default)]
     #[schemars(schema_with = "spell_correction_schema")]
     spell_correction: Option<Value>,
@@ -316,6 +322,8 @@ fn spell_correction_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schem
             "max_query_length": count,
             "max_query_frequency": number,
             "comparator": names(&comparators),
+            "max_collations": count,
+            "max_collation_tries": count,
         },
         "additionalProperties": false,
     })
@@ -1157,7 +1165,7 @@ impl LaurusMcpServer {
 
     /// Search documents using the laurus unified query DSL.
     #[tool(
-        description = "Search documents using the laurus unified query DSL. Supports three modes: (1) Lexical search: term queries (title:hello), boolean operators in capitals (AND, OR, NOT; lowercase and/or/not are terms), phrase queries (\"exact phrase\"), fuzzy queries (roam~2), range queries (field:[from TO to]). (2) Vector search: field:\"text\" on a vector field of the schema for semantic similarity (content:\"cute kitten\", content:\"cute kitten\"^0.8). (3) Hybrid search: mix both in one query (title:hello content:\"cute kitten\"). Optionally rescores the top results with late interaction over a MultiVector field (rescore parameter; query text needs a candle_colbert embedder on the field), and groups the results by a field's value (group_by parameter, e.g. _id to return each chunked document once). Counts the matching documents when asked (track_total_hits parameter: an integer threshold, true for an exact count; none by default). Corrects the spelling of the query when it finds few documents (spell_correction parameter, an object; {} for the defaults): suggests a correction for each word from the index's terms and reports the corrected query (collation) when it finds documents, searching it in place of the query only below replace_below. Returns what the search collected instead of an error when the server's time limit cuts it, if asked (allow_partial_results parameter; the search then stops at 90% of the limit, and a stage whose partial work would give wrong hits gives none; the call still fails at the full limit when its work is not done by then). Returns JSON with the array of results (id, score, fields, highlights when requested via the highlight parameter, group_key and inner_hits when grouped), total_hits ({value, relation: eq or gte}) when track_total_hits asked for it, spell_correction ({suggestions, collation, collation_total_hits, replaced}) when asked for, and partial (true) with partial_reason when the time limit cut a search that allowed partial results."
+        description = "Search documents using the laurus unified query DSL. Supports three modes: (1) Lexical search: term queries (title:hello), boolean operators in capitals (AND, OR, NOT; lowercase and/or/not are terms), phrase queries (\"exact phrase\"), fuzzy queries (roam~2), range queries (field:[from TO to]). (2) Vector search: field:\"text\" on a vector field of the schema for semantic similarity (content:\"cute kitten\", content:\"cute kitten\"^0.8). (3) Hybrid search: mix both in one query (title:hello content:\"cute kitten\"). Optionally rescores the top results with late interaction over a MultiVector field (rescore parameter; query text needs a candle_colbert embedder on the field), and groups the results by a field's value (group_by parameter, e.g. _id to return each chunked document once). Counts the matching documents when asked (track_total_hits parameter: an integer threshold, true for an exact count; none by default). Corrects the spelling of the query when it finds few documents (spell_correction parameter, an object; {} for the defaults): suggests a correction for each word from the index's terms and reports the corrected queries (collations) that find documents, best first (max_collation_tries and max_collations try and return more than one), searching the first in place of the query only below replace_below. Returns what the search collected instead of an error when the server's time limit cuts it, if asked (allow_partial_results parameter; the search then stops at 90% of the limit, and a stage whose partial work would give wrong hits gives none; the call still fails at the full limit when its work is not done by then). Returns JSON with the array of results (id, score, fields, highlights when requested via the highlight parameter, group_key and inner_hits when grouped), total_hits ({value, relation: eq or gte}) when track_total_hits asked for it, spell_correction ({suggestions, collations: [{query, total_hits, corrections}], replaced}) when asked for, and partial (true) with partial_reason when the time limit cut a search that allowed partial results."
     )]
     async fn search(
         &self,
@@ -2119,6 +2127,15 @@ mod tests {
         assert_eq!(
             request(Some(json!({}))),
             Ok(Some(SpellCorrectionParams::default()))
+        );
+        // Issue #1991: the settings of several collations.
+        assert_eq!(
+            request(Some(json!({"max_collations": 2, "max_collation_tries": 4}))),
+            Ok(Some(SpellCorrectionParams {
+                max_collations: Some(2),
+                max_collation_tries: Some(4),
+                ..Default::default()
+            }))
         );
         assert_eq!(request(Some(Value::Null)), Ok(None));
         assert_eq!(request(None), Ok(None));

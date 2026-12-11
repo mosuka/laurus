@@ -852,23 +852,33 @@ crate's `SpellCorrection`; see
 [Spell Correction in a Search](../laurus/spelling_correction.md#spell-correction-in-a-search).
 The search counts its matches as far as the thresholds need, whatever
 `track_total_hits` asks. When its total is below `suggest_below`, each word
-of `query` gets suggestions from the terms of its field, the best of each
-replaces the word (the collation), and the collation is searched once to see
-that it finds documents. An unset field keeps the `laurus` default.
+of `query` gets suggestions from the terms of its field, and `query` with its
+words replaced by them (a collation) is searched to see that it finds
+documents: the best suggestion of each word first, then the next
+combinations, best first, up to `max_collation_tries` tries and
+`max_collations` collations found (Issue #1991; see
+[Which Collations Are Tried](../laurus/spelling_correction.md#which-collations-are-tried)).
+An unset field keeps the `laurus` default.
 
 | Field | Type | Description |
 | :--- | :--- | :--- |
 | `field` | `optional string` | The indexed Text field a word with no field is checked in. Unset means the schema's first default field |
 | `suggest_below` | `optional uint64` | The words get suggestions when the search's total is below this. A hybrid search's total counts its vector hits too. Unset means 10 |
-| `replace_below` | `optional uint64` | When the search's total is below this and the collation finds documents, the response's `results` and `total_hits` are the collation's. Unset means 0: they are never replaced |
+| `replace_below` | `optional uint64` | When the search's total is below this and a collation finds documents, the response's `results` and `total_hits` are those of the first collation found. Unset means 0: they are never replaced |
 | `num_sug` | `optional uint32` | The most suggestions per word, 1 or more. Unset means 1 |
 | `suggest_mode` … `comparator` | | The spell checker's settings, with the types, numbers and defaults of the [`Suggest`](#suggest) request (fields 5 to 14) |
+| `max_collations` | `optional uint32` | The most collations returned, each one that found documents, 1 or more. Unset means 1 |
+| `max_collation_tries` | `optional uint32` | How many combinations of the suggestions are taken, best first, to find the collations, 1 or more; each that changes `query` is searched. More combinations need more than one suggestion for a word (`num_sug`). Unset means 1 |
 
 The engine validates the values: a `field` that is not an indexed Text
 field, a setting it rejects, and a `suggest_mode` or `comparator` number the
 server does not know are rejected with `INVALID_ARGUMENT`, before anything is
-searched. So is a `query` with more words to check than
-[`max_suggest_tokens`](configuration.md#indexquery_limits-section).
+searched, among them a `max_collations` or `max_collation_tries` of 0. So are
+a `query` with more words to check than
+[`max_suggest_tokens`](configuration.md#indexquery_limits-section), and a
+`max_collation_tries` above
+[`max_collation_tries`](configuration.md#indexquery_limits-section) of the
+server (100 by default).
 
 ### SpellCorrectionResult
 
@@ -878,9 +888,21 @@ What a search's spell correction found (Issue #1960), in
 | Field | Type | Description |
 | :--- | :--- | :--- |
 | `suggestions` | `repeated TokenSuggestions` | The suggestions for each word of the query that was checked, in the order of the query, each with its `field` and its byte offsets in `query`. Empty when the search found enough documents not to ask. In `SUGGEST_MODE_ALWAYS`, a word the index holds is its own first suggestion, as in Solr |
-| `collation` | `optional string` | The query with each word replaced by its best suggestion, when that changes it and the collation finds documents |
-| `collation_total_hits` | `optional TotalHits` | The collation's total, counted as `track_total_hits` asked; unset when it asked for none or there is no collation |
-| `replaced` | `bool` | Whether the response's `results` and `total_hits` are the collation's |
+| `replaced` | `bool` | Whether the response's `results` and `total_hits` are those of the first collation |
+| `collations` | `repeated Collation` | The collations that found documents, best first, at most `max_collations` (Issue #1991). Empty when the search found enough documents not to ask, or no collation tried found any |
+
+Fields 2 and 3, the one collation and its total before Issue #1991, are
+reserved.
+
+### Collation
+
+A collation that found documents (Issue #1991).
+
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `query` | `string` | The query with some of its words replaced by their suggestions |
+| `total_hits` | `optional TotalHits` | Its total, counted as `track_total_hits` asked; unset when it asked for none. For a hybrid query that unites its parts, the total of its words alone, which it was tried with |
+| `corrections` | `repeated Correction` | The words it replaced, in the order of the query: each its `token` as analyzed, its byte offsets in the query (`start_offset`, `end_offset`, `uint64`) and the `word` put in its place |
 
 ### TotalHits
 
