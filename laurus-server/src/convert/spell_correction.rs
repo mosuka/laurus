@@ -98,14 +98,16 @@ pub fn from_proto(proto: &v1::SpellCorrectionParams) -> Result<SpellCorrection, 
     Ok(correction)
 }
 
-/// Convert what the engine's spell correction found to proto.
+/// Convert what the engine's spell correction found to proto: its best
+/// collation, the only one a request that cannot ask for more tries finds
+/// (Issue #1991).
 pub fn result_to_proto(result: &SpellCorrectionResult) -> v1::SpellCorrectionResult {
+    let best = result.collations.first();
     v1::SpellCorrectionResult {
         suggestions: result.suggestions.iter().map(token_to_proto).collect(),
-        collation: result.collation.clone(),
-        collation_total_hits: result
-            .collation_total_hits
-            .as_ref()
+        collation: best.map(|collation| collation.query.clone()),
+        collation_total_hits: best
+            .and_then(|collation| collation.total_hits.as_ref())
             .map(total_hits_to_proto),
         replaced: result.replaced,
     }
@@ -198,7 +200,7 @@ pub fn result_to_json(result: &v1::SpellCorrectionResult) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use laurus::{SuggestWord, TermSuggestions, TotalHits};
+    use laurus::{Collation, SuggestWord, TermSuggestions, TotalHits};
 
     fn proto(json: Value) -> v1::SpellCorrectionParams {
         params_from_json(&json).unwrap()
@@ -353,8 +355,11 @@ mod tests {
                     freq: 2,
                 }],
             }],
-            collation: Some("title:greeting".to_string()),
-            collation_total_hits: Some(TotalHits::exact(2)),
+            collations: vec![Collation {
+                query: "title:greeting".to_string(),
+                total_hits: Some(TotalHits::exact(2)),
+                corrections: Vec::new(),
+            }],
             replaced: true,
         };
         assert_eq!(

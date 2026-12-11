@@ -54,7 +54,7 @@ let engine = Engine::builder(storage, schema)
 | `embedding_cache_capacity()` | `usize` | None（無効） | 最大 N 件のクエリEmbeddingをLRUキャッシュする |
 | `wal_sync_policy()` | `WalSyncPolicy` | `PerRecord` | WAL fsync の耐久性（per-record か group commit か） |
 | `commit_policy()` | `CommitPolicy` | `Manual` | 自動コミットのタイミング — 例: `EveryDocs(n)` は `n` 件ごとにコミット |
-| `query_limits()` | `QueryLimits` | 節 1024、入れ子 30、token 1000 | 1 つの検索・suggest の要求の形の上限（[クエリの上限](#クエリの上限) を参照） |
+| `query_limits()` | `QueryLimits` | 節 1024、入れ子 30、token 1000、collation の試し 100 | 1 つの検索・suggest の要求の形の上限（[クエリの上限](#クエリの上限) を参照） |
 | `build()` | -- | -- | Engineを構築（非同期） |
 
 ### クエリEmbeddingキャッシュ
@@ -100,6 +100,7 @@ max_clause_count (1024)` のように上限を名指す `LaurusError::InvalidArg
 | `max_clause_count` | 1024 | 検索の節を合わせた数。語のクエリと filter の葉の節（組み立てた後の数で、2 つのデフォルトフィールドに展開された語は 2、fuzzy・wildcard・prefix の語は 1、span のクエリはその語ごとに 1）と、vector の節・クエリのベクトル 1 つずつ。DSL の vector の節は、埋め込みの前に数えます |
 | `max_nested_depth` | 30 | 組み立てた後の、クエリ・filter の合成のクエリの入れ子の深さ。Boolean・`ConstantScoreQuery`（`^=`）・filter を持つ `AdvancedQuery`・ほかの span を持つ span のクエリが、それぞれ 1 段です。クエリ文字列のグループも解析の前に数えます。phrase と range の値の中の `(` は数えず、geo の形の括弧はさらに 2 段まで、`QueryLimits::MAX_NESTED_DEPTH_CEILING`（256、パーサーが安全に再帰できる深さ）を超えることはありません |
 | `max_suggest_tokens` | 1000 | suggest の要求のテキストを解析した token の数と、検索のスペル修正が調べる単語の数。suggest の解析は上限の 1 つ先で止めます |
+| `max_collation_tries` | 100 | 検索のスペル修正が求められる collation の試しの数（`SpellCorrection::max_collation_tries`）。試しはそれぞれ 1 回の検索になりえます。Solr と Elasticsearch にこの上限はありません |
 
 どのフィールドも `NonZeroUsize` です。
 
@@ -289,7 +290,7 @@ let results = engine.search_with(request, &interrupt).await?.results;
 | group の検索 | 最後に終えた round の group。最初の round が切れたときは、その round の hit からの group |
 | 再採点 | 再採点しない一段目の並びと点 |
 | highlight | 切れ目より後の hit には highlight が無い。`total_hits` は変わらない |
-| 綴りの訂正 | 検索の hit。検索か候補が切れたときは訂正なし、collation の検索が文書を見つける前に切れたときは collation なし |
+| 綴りの訂正 | 検索の hit。検索か候補が切れたときは訂正なし。切れる前に見つかった collation を残し、試しが切れた collation は文書を見つけていたときだけ残す。切れた後は次の試しを始めない |
 
 ページの文書は、上限を過ぎても読みます（ページは `offset + limit` で限られるため）。
 `search_batch_with` では、各検索が自分の `allow_partial_results` を読み、自分の印を

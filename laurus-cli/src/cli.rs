@@ -46,8 +46,9 @@ pub enum Command {
     Commit,
     /// Train an auxiliary index structure (e.g. a shared PQ codebook).
     Train(TrainCommand),
-    /// Execute a search query.
-    Search(SearchCommand),
+    /// Execute a search query. Boxed: its options (a spell correction's
+    /// among them) make it far larger than the other commands.
+    Search(Box<SearchCommand>),
     /// Suggest spelling corrections for each word of a text.
     Suggest(SuggestCommand),
     /// Start an interactive REPL session.
@@ -751,7 +752,7 @@ mod tests {
     fn search_args(args: &[&str]) -> Result<SearchCommand, clap::Error> {
         let cli = Cli::try_parse_from(["laurus", "search"].iter().chain(args))?;
         match cli.command {
-            Command::Search(search) => Ok(search),
+            Command::Search(search) => Ok(*search),
             _ => unreachable!("parsed a search command"),
         }
     }

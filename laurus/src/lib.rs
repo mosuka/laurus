@@ -110,7 +110,7 @@ pub use engine::search::{
     LexicalSearchOptions, RescoreOptions, Rescorer, SearchQuery, SearchRequest,
     SearchRequestBuilder, SearchResponse, SearchResult, VectorSearchOptions, VectorSearchQuery,
 };
-pub use engine::spell_correction::{SpellCorrection, SpellCorrectionResult};
+pub use engine::spell_correction::{Collation, SpellCorrection, SpellCorrectionResult};
 pub use engine::suggest::{SuggestRequest, SuggestResponse};
 pub use engine::type_inference::{InferredValue, infer_from_json, infer_option_from_data_value};
 pub use engine::{UpdateFieldOptions, UpdateFieldOutcome};
@@ -120,7 +120,7 @@ pub use lexical::core::field::{
     TextOption,
 };
 pub use lexical::search::features::highlight::HighlightConfig;
-pub use lexical::search::features::spell_correct::TermSuggestions;
+pub use lexical::search::features::spell_correct::{Correction, TermSuggestions};
 pub use lexical::search::searcher::{
     LexicalSearchParams, LexicalSearchQuery, LexicalSearchRequest, SortField, SortOrder, TotalHits,
     TotalHitsRelation, TrackTotalHits,

@@ -1,7 +1,8 @@
 //! The limits on one search or suggest request (Issue #1965), through
 //! [`Engine::search`] and [`Engine::suggest`]: the clauses of a query, its
 //! filter and its vector clauses, how deep they nest, a query string's
-//! groups, a fuzzy term's edits, and the tokens of a suggest text. Each is
+//! groups, a fuzzy term's edits, the tokens of a suggest text, and the
+//! collations a spell correction tries. Each is
 //! refused at the limit's next step with an error naming it, and passes at
 //! the limit, by default and with limits raised through
 //! [`EngineBuilder::query_limits`].
@@ -246,6 +247,29 @@ async fn a_corrected_query_of_more_than_max_suggest_tokens_words_is_refused() {
     assert!(message.contains("1001 tokens"), "{message}");
 }
 
+/// A search whose spell correction asks for `tries` collation tries.
+fn with_tries(query: &str, tries: usize) -> SearchRequest {
+    let mut request = dsl(query);
+    request.spell_correction = Some(SpellCorrection::new().max_collation_tries(tries));
+    request
+}
+
+/// Issue #1991: a spell correction may ask for as many collation tries as
+/// the engine allows, and is refused past it before the search runs, even
+/// one that finds enough documents not to be corrected.
+#[tokio::test]
+async fn a_spell_correction_of_more_than_max_collation_tries_tries_is_refused() {
+    let engine = engine().await;
+    engine.search(with_tries("w0", 100)).await.unwrap();
+    for query in ["w0", "zzz"] {
+        let message = refused(
+            engine.search(with_tries(query, 101)).await,
+            "the engine's max_collation_tries (100)",
+        );
+        assert!(message.contains("max_collation_tries is 101"), "{message}");
+    }
+}
+
 /// Raised limits let through what the defaults refuse.
 #[tokio::test]
 async fn raised_limits_let_through_what_the_defaults_refuse() {
@@ -253,6 +277,7 @@ async fn raised_limits_let_through_what_the_defaults_refuse() {
         max_clause_count: NonZeroUsize::new(2000).unwrap(),
         max_nested_depth: NonZeroUsize::new(40).unwrap(),
         max_suggest_tokens: NonZeroUsize::new(2000).unwrap(),
+        max_collation_tries: NonZeroUsize::new(200).unwrap(),
     };
     let engine = engine_with(&["title"], Some(limits)).await;
     engine.search(dsl(&words(1025))).await.unwrap();
@@ -262,6 +287,7 @@ async fn raised_limits_let_through_what_the_defaults_refuse() {
     engine
         .suggest(SuggestRequest::new("title", words(1001)))
         .unwrap();
+    engine.search(with_tries("w0", 200)).await.unwrap();
 }
 
 /// An embedder that maps every text to the same 4-dimension unit vector,

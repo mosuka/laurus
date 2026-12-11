@@ -54,7 +54,7 @@ let engine = Engine::builder(storage, schema)
 | `embedding_cache_capacity()` | `usize` | None (disabled) | Enable an LRU cache of up to N query embeddings |
 | `wal_sync_policy()` | `WalSyncPolicy` | `PerRecord` | WAL fsync durability (per-record vs group commit) |
 | `commit_policy()` | `CommitPolicy` | `Manual` | Auto-commit cadence — e.g. `EveryDocs(n)` commits every `n` documents |
-| `query_limits()` | `QueryLimits` | 1024 clauses, 30 levels, 1000 tokens | Limits on the shape of one search or suggest request (see [Query limits](#query-limits)) |
+| `query_limits()` | `QueryLimits` | 1024 clauses, 30 levels, 1000 tokens, 100 collation tries | Limits on the shape of one search or suggest request (see [Query limits](#query-limits)) |
 | `build()` | -- | -- | Create the Engine (async) |
 
 ### Query embedding cache
@@ -99,6 +99,7 @@ bounded without being configured; the server sets them from
 | `max_clause_count` | 1024 | The clauses of a search together: the leaf clauses of its lexical query and its filter, counted as built (a word expanded over two default fields counts twice, a fuzzy, wildcard or prefix term once, and a span query each of its terms), and each vector clause or query vector. A DSL's vector clauses are counted before they are embedded |
 | `max_nested_depth` | 30 | How deep the compound queries of the query, or of the filter, nest, as built: a Boolean query, a `ConstantScoreQuery` (`^=`), an `AdvancedQuery` with filters, and a span query over others are each a level. A query string's groups are counted before it is parsed, a `(` in a phrase or a range bound aside, with 2 more for a geo shape's own parentheses, and never more than `QueryLimits::MAX_NESTED_DEPTH_CEILING` (256), how deep the parser can safely recurse |
 | `max_suggest_tokens` | 1000 | The tokens a suggest request's text analyzes to, and the words a search's spell correction checks; a suggest's analysis stops one token past the limit |
+| `max_collation_tries` | 100 | The collations a search's spell correction may ask to try (`SpellCorrection::max_collation_tries`), each of which can be a search of its own. Solr and Elasticsearch set no such limit |
 
 Every field is a `NonZeroUsize`:
 
@@ -296,7 +297,7 @@ Each stage returns a correct answer over the part it searched, or nothing:
 | A grouped search | The groups of the last round that finished, or, when the first round was cut, those of its hits |
 | A rescore | The first stage's order and scores, not rescored |
 | Highlighting | The hits after the cut have no highlights; `total_hits` is unchanged |
-| A spell correction | The search's hits, uncorrected when the search or its suggestions are cut, and without the collation when its search is cut before it finds a document |
+| A spell correction | The search's hits, uncorrected when the search or its suggestions are cut, with the collations found before the cut: the one whose try was cut among them only if it found a document. No try starts after the cut |
 
 The page's documents are read past the limit, as the page is bounded by
 `offset + limit`. In `search_batch_with`, each search reads its own

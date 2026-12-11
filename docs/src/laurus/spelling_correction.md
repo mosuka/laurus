@@ -164,8 +164,10 @@ A search corrects the spelling of its query when its request asks for it with `S
 
 1. The query is searched as written. To decide, it counts its matches exactly as far as the correction's thresholds need, whatever `track_total_hits` asks; the response still reports the total that `track_total_hits` asks for.
 2. If its total is below `suggest_below` (by default, 10), each word of the query string is analyzed as the query parser analyzes it, and `DirectSpellChecker` suggests corrections for each token from the terms of its field, all from one snapshot of the index.
-3. The best suggestion of each token replaces the token in the query string, giving one collation.
-4. The collation is searched once and kept only if it finds documents. If the query as written found fewer than `replace_below` documents (by default 0, so never), the response's results and total are the collation's. Otherwise they are the query's own, as in Solr and Elasticsearch, and the collation is a "did you mean" suggestion.
+3. The tokens' suggestions replace the tokens in the query string, giving collations: first the best suggestion of each token, then the other combinations of the suggestions, best first (see [Which Collations Are Tried](#which-collations-are-tried)).
+4. The collations are searched in that order, up to `max_collation_tries` of them, until `max_collations` of them find documents. One that finds none is dropped. If the query as written found fewer than `replace_below` documents (by default 0, so never), the response's results and total are those of the first collation found. Otherwise they are the query's own, as in Solr and Elasticsearch, and the collations are "did you mean" suggestions.
+
+With the defaults, `max_collations` 1 and `max_collation_tries` 1, the best suggestion of each token gives the one collation, which is searched once.
 
 ```rust
 use laurus::storage::memory::MemoryStorageConfig;
@@ -192,14 +194,24 @@ let request = SearchRequestBuilder::new()
     .build();
 let response = engine.search(request).await?;
 let correction = response.spell_correction.unwrap();
-assert_eq!(correction.collation.as_deref(), Some("search engine"));
+assert_eq!(correction.collations[0].query, "search engine");
 assert!(correction.replaced);
 assert_eq!(response.results.len(), 2);
 ```
 
-The query must be a query string: a [Query DSL](../concepts/query_dsl.md) string (`SearchQuery::Dsl`, or `DslWithVectors` with its vectors), or a lexical `LexicalSearchQuery::Dsl`, alone or in a hybrid query. Its words are read with the lexical grammar from the query string itself, so that their byte offsets are the string's. The correction checks the plain terms and phrases of the query, each in its field, and a term with no field in `field`, or else the schema's first default field. It does not check a term under `-` or `NOT`, a fuzzy, wildcard, range or geo value, a term or phrase with an escape, or a word on a field that is not an indexed Text field, such as a vector clause. A suggestion that the grammar would read differently in place of the word, such as one with a `:` in a plain term, is left out of the collation. The collation of a hybrid query keeps its vectors.
+The query must be a query string: a [Query DSL](../concepts/query_dsl.md) string (`SearchQuery::Dsl`, or `DslWithVectors` with its vectors), or a lexical `LexicalSearchQuery::Dsl`, alone or in a hybrid query. Its words are read with the lexical grammar from the query string itself, so that their byte offsets are the string's. The correction checks the plain terms and phrases of the query, each in its field, and a term with no field in `field`, or else the schema's first default field. It does not check a term under `-` or `NOT`, a fuzzy, wildcard, range or geo value, a term or phrase with an escape, or a word on a field that is not an indexed Text field, such as a vector clause. A suggestion that the grammar would read differently in place of the word, such as one with a `:` in a plain term, is never put in its place; the word's next suggestion is. The collation of a hybrid query keeps its vectors.
 
-The suggestions and the collation's search stop at the search's time limit or cancellation (see `Engine::search_with`), and the search then fails with `DeadlineExceeded` or `OperationCancelled`. A collation that the parser cannot read, or whose search fails otherwise, is dropped and logged.
+The suggestions and the tries stop at the search's time limit or cancellation (see `Engine::search_with`), and the search then fails with `DeadlineExceeded` or `OperationCancelled`. A search that allows partial results keeps what it found instead, and starts no try after the cut (see [Partial results](engine.md#partial-results)). A collation that the parser cannot read, or whose search fails otherwise, is dropped and logged, and uses up its try.
+
+### Which Collations Are Tried
+
+A collation takes one suggestion for each token, from those that can be put in its place, in the order of `comparator`. In `Always`, a word the index holds is its own first suggestion, which keeps it. A combination's rank is the sum of the places of its suggestions among those, 0 for the best, as in Solr: the best suggestion of each token ranks 0, and one token's second suggestion with the others' best ranks 1. Of two combinations of one rank, the one whose earlier tokens keep their better suggestions comes first. The combinations are taken best first, without enumerating the others, so no limit on how many are considered is needed.
+
+Every combination taken uses up one of the `max_collation_tries` tries. One that leaves the query string as it is (in `Always`, the one of the tokens' own words) or spells a string taken before (two adjacent tokens with no space between them can spell one string two ways) is not searched. Each other is searched for a single hit, counting its matches as `track_total_hits` asks but at least one, so that a collation that finds documents is kept whatever page the request asks for. While the results may still be replaced, a collation is searched with the request's settings instead, so that the first one found gives the results. The tries stop once `max_collations` collations have found documents.
+
+The collation of a hybrid query that unites its two parts (`HybridMode::Union`, the default) is tried on its words alone, its lexical part, since its vector part finds documents whatever the words: a collation whose words find no document is dropped, and its total is that of its words. Its try embeds nothing. The first collation found is searched once more as the hybrid query when it may replace the results, embedding its vector clauses again, and replaces them only if that search finds documents too, which it does unless it is cut. A hybrid query that intersects its parts (`HybridMode::Intersection`, as a `+` before a vector clause of the query string makes it) finds only documents that its words find too, so its collations are tried as the hybrid query, each embedding its vector clauses.
+
+More combinations need more than one suggestion for a token: with `num_sug` 1 outside `Always`, there is only one. Each try is a search, so the engine bounds the tries a request may ask for with `QueryLimits::max_collation_tries` (100 by default; see [Query limits](engine.md#query-limits)).
 
 The server takes the option as `spell_correction` of the gRPC
 [`Search`](../laurus-server/grpc_api.md#spellcorrectionparams) and
@@ -216,7 +228,10 @@ and the [Python](../laurus-python/api_reference.md#spell-correction),
 [PHP](../laurus-php/api_reference.md#spell-correction) and
 [WASM](../laurus-wasm/api_reference.md#spell-correction) bindings as an
 option of their search, with the keys in camelCase in Node.js and WASM.
-Each takes the settings below, with their names and defaults.
+Each takes the settings below, with their names and defaults, but for
+`max_collations` and `max_collation_tries`, which only the `laurus` crate
+takes so far: the others report the one collation of the defaults
+(Issue #1991).
 
 ### Configuration
 
@@ -224,8 +239,10 @@ Each takes the settings below, with their names and defaults.
 | :--- | :--- | :--- | :--- |
 | `field` | `None` | the spell checker's `field` | Where a word with no field is checked: an indexed Text field. `None` takes the schema's first default field |
 | `suggest_below` | `10` | `spellcheck.maxResultsForSuggest` | The words get suggestions when the search's total is below this. The total of a hybrid search counts its vector hits too, so a hybrid search whose vector part finds enough documents gets none. Solr asks when the query finds at most `maxResultsForSuggest` documents, and always when it is unset |
-| `replace_below` | `0` | — | When the search's total is below this and the collation finds documents, the response's results and total are the collation's |
-| `num_sug` | `1` | `spellcheck.count` | The most suggestions reported per word, at least 1; the collation uses the best. In `Always`, a word the index holds comes first, before these |
+| `replace_below` | `0` | — | When the search's total is below this and a collation finds documents, the response's results and total are those of the first collation found |
+| `max_collations` | `1` | `spellcheck.maxCollations` | The most collations returned, each one that found documents, at least 1 |
+| `max_collation_tries` | `1` | `spellcheck.maxCollationTries` | How many combinations of the suggestions are taken, best first, at least 1 and at most the engine's `QueryLimits::max_collation_tries`; each that changes the query string is searched (see [Which Collations Are Tried](#which-collations-are-tried)) |
+| `num_sug` | `1` | `spellcheck.count` | The most suggestions reported per word, at least 1; the collations take them in order. In `Always`, a word the index holds comes first, before these |
 | `suggest_mode` | `WhenNotInIndex` | `spellcheck.onlyMorePopular`, `spellcheck.alternativeTermCount` | When a word gets suggestions. In `Always`, a word that the index holds is its own first suggestion, as in Solr, so that a correctly spelled word is kept |
 | `max_edits`, `min_prefix`, `max_inspections`, `accuracy`, `threshold_frequency`, `min_query_length`, `max_query_length`, `max_query_frequency`, `comparator` | `DirectSpellChecker`'s | the spell checker's settings | The checker's [settings](#settings), checked as those of [the request](#the-request) of `Engine::suggest`; lowercasing is turned off, since the tokens are already analyzed |
 
@@ -233,7 +250,8 @@ The search fails with `InvalidArgument`, before anything is searched, for:
 
 - a query that is not a query string: a query object (`LexicalSearchQuery::Obj`) or a vector query;
 - a `field` that is not an indexed Text field, as under [Errors](#errors);
-- a `num_sug` or `max_inspections` of 0, or a setting the checker refuses or that is not finite.
+- a `max_collations`, `max_collation_tries`, `num_sug` or `max_inspections` of 0, or a setting the checker refuses or that is not finite;
+- a `max_collation_tries` above the engine's `QueryLimits::max_collation_tries` (100 by default).
 
 It also fails with `InvalidArgument` if the query has more words to check than `QueryLimits::max_suggest_tokens` (1,000 by default).
 
@@ -244,14 +262,21 @@ It also fails with `InvalidArgument` if the query has more words to check than `
 | `SpellCorrectionResult` field | Description |
 | :--- | :--- |
 | `suggestions` | For each word checked, in the order of the query: its field, the token as analyzed, its byte offsets in the query string, and its suggestions. Empty when the search found enough documents not to ask |
-| `collation` | The query string with each word replaced by its best suggestion, if that changed it and the collation finds documents |
-| `collation_total_hits` | The collation's total, counted as `track_total_hits` asks; `None` when it asks for none or there is no collation. Unless the results are replaced, the collation is searched for a page of one hit, so the total of a hybrid search, which counts the fused candidates of its page, is a lower bound of the one its own search would report |
-| `replaced` | Whether the response's results and total are the collation's |
+| `collations` | The collations that found documents, best first, at most `max_collations`. Empty when the search found enough documents not to ask, or no collation tried found any |
+| `replaced` | Whether the response's results and total are those of the first collation |
+
+| `Collation` field | Description |
+| :--- | :--- |
+| `query` | The query string with some of its words replaced by their suggestions |
+| `total_hits` | Its total, counted as `track_total_hits` asks; `None` when it asks for none. For a union hybrid query, the total of its words alone, which it was tried with |
+| `corrections` | The words it replaced, in the order of the query string: each a `Correction` with the token as analyzed (`token`), its byte offsets in the query string (`start_offset`, `end_offset`) and the suggestion put in its place (`word`). The words it kept are not listed |
 
 ### Differences from Solr
 
 - Laurus finds the words of a query with the query parser's own grammar, where Solr's `SpellingQueryConverter` uses a regular expression. A term under `-` or `NOT` is not checked, since correcting a word the query excludes cannot find more documents.
-- There is one collation, tried once (Solr's `spellcheck.maxCollations` 1 and `spellcheck.maxCollationTries` 1). Solr's default, `spellcheck.maxCollationTries` 0, reports collations without searching them.
+- Every collation reported was searched and found documents: `max_collation_tries` is at least 1, where Solr's default, `spellcheck.maxCollationTries` 0, reports collations without searching them. Its default, 1, keeps a correction to one search, or two when a union hybrid collation replaces the results.
+- Solr ranks the combinations by the same sum, over all of a token's suggestions, but enumerates them in another order, up to `spellcheck.maxCollationEvaluations` (10,000), and keeps the best it reached; past that limit it never reaches a combination that changes an earlier word, whatever its rank. Laurus takes them best first, with no such limit, and bounds the tries instead (`QueryLimits::max_collation_tries`).
+- A collation reports its corrections and its total always, as Solr does with `spellcheck.collateExtendedResults`.
 - With `replace_below`, Laurus returns the collation's results. Solr only reports collations.
 
 ## Next Steps

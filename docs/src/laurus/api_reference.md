@@ -217,12 +217,14 @@ The option of a search that corrects the spelling of its query when it finds few
 
 | Item | Description |
 | :--- | :--- |
-| `SpellCorrection::new()` | Suggestions below 10 documents, no results replaced, one suggestion per word, the checker's defaults |
+| `SpellCorrection::new()` | Suggestions below 10 documents, no results replaced, one collation tried, one suggestion per word, the checker's defaults |
 | `.field(name)` | Where a word with no field is checked (default: the schema's first default field) |
 | `.suggest_below(n)` | Ask for suggestions when the search's total is below `n` (default `10`) |
-| `.replace_below(n)` | Return the collation's results when the search's total is below `n` and the collation finds documents (default `0`, never) |
+| `.replace_below(n)` | Return the first collation's results when the search's total is below `n` and a collation finds documents (default `0`, never) |
+| `.max_collations(n)` | The most collations returned, each one that found documents (default `1`) |
+| `.max_collation_tries(n)` | How many combinations of the suggestions are taken, best first, to find them (default `1`, at most the engine's `QueryLimits::max_collation_tries`) |
 | `.num_sug(n)`, `.suggest_mode(mode)`, `.max_edits(n)`, `.min_prefix(n)`, `.max_inspections(n)`, `.accuracy(f)`, `.threshold_frequency(f)`, `.min_query_length(n)`, `.max_query_length(n)`, `.max_query_frequency(f)`, `.comparator(c)` | As in `SuggestRequest`, but for `num_sug`, whose default is `1` |
-| `SearchResponse::spell_correction` | A `SpellCorrectionResult` when the request asked for a correction: `suggestions` (`TermSuggestions` per word, with byte offsets in the query string), `collation`, `collation_total_hits` and `replaced` |
+| `SearchResponse::spell_correction` | A `SpellCorrectionResult` when the request asked for a correction: `suggestions` (`TermSuggestions` per word, with byte offsets in the query string), `collations` (a `Collation` for each collation found, best first: its `query`, `total_hits` and `corrections`, each a `Correction` of a word) and `replaced` |
 
 ## Query Types (Lexical)
 

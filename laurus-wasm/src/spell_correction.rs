@@ -126,11 +126,13 @@ pub fn spell_correction_result_to_json(result: SpellCorrectionResult) -> serde_j
     let suggestions: Vec<serde_json::Value> =
         result.suggestions.into_iter().map(token_to_json).collect();
     let mut json = serde_json::json!({ "suggestions": suggestions, "replaced": result.replaced });
-    if let Some(collation) = result.collation {
-        json["collation"] = serde_json::json!(collation);
-    }
-    if let Some(total) = result.collation_total_hits {
-        json["collationTotalHits"] = total_hits_to_json(total);
+    // Issue #1991: the best collation, the only one a binding asks for
+    // until it takes the settings that ask for more.
+    if let Some(best) = result.collations.into_iter().next() {
+        json["collation"] = serde_json::json!(best.query);
+        if let Some(total) = best.total_hits {
+            json["collationTotalHits"] = total_hits_to_json(total);
+        }
     }
     json
 }

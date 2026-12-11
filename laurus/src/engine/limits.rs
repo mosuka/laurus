@@ -2,8 +2,9 @@
 //!
 //! [`QueryLimits`] bounds what a single request can make the engine do
 //! before any work starts: how many leaf clauses a query has, how deep its
-//! compound queries nest, and how many tokens a suggest request's text
-//! analyzes to. [`Engine::search`](crate::engine::Engine::search) and
+//! compound queries nest, how many tokens a suggest request's text
+//! analyzes to, and how many collations a search's spell correction may
+//! search (Issue #1991). [`Engine::search`](crate::engine::Engine::search) and
 //! [`Engine::suggest`](crate::engine::Engine::suggest) refuse a request past
 //! a limit with [`LaurusError::InvalidArgument`] naming it. The defaults
 //! follow Lucene and Elasticsearch, so every front end (the server, the CLI
@@ -27,6 +28,7 @@ const GEO_SHAPE_PARENTHESES: usize = 2;
 /// | [`max_clause_count`](Self::max_clause_count) | 1024 | Lucene's `IndexSearcher.maxClauseCount`, Solr's `maxBooleanClauses` |
 /// | [`max_nested_depth`](Self::max_nested_depth) | 30 | Elasticsearch's `indices.query.bool.max_nested_depth` |
 /// | [`max_suggest_tokens`](Self::max_suggest_tokens) | 1000 | The ceiling of Elasticsearch's phrase suggester `token_limit` |
+/// | [`max_collation_tries`](Self::max_collation_tries) | 100 | None: Solr and Elasticsearch set no limit on the collations a spell check searches |
 ///
 /// Every limit is at least 1.
 ///
@@ -58,6 +60,10 @@ pub struct QueryLimits {
     /// The tokens a suggest request's text may analyze to, and the words
     /// of a query a search's spell correction may check (Issue #1960).
     pub max_suggest_tokens: NonZeroUsize,
+    /// The most collations a search's spell correction may take
+    /// ([`SpellCorrection::max_collation_tries`](crate::SpellCorrection::max_collation_tries),
+    /// Issue #1991), each of which can be a search of its own.
+    pub max_collation_tries: NonZeroUsize,
 }
 
 impl QueryLimits {
@@ -68,6 +74,9 @@ impl QueryLimits {
     /// Default for [`Self::max_suggest_tokens`], the most tokens
     /// Elasticsearch's phrase suggester takes.
     pub const DEFAULT_MAX_SUGGEST_TOKENS: NonZeroUsize = NonZeroUsize::new(1000).unwrap();
+    /// Default for [`Self::max_collation_tries`]: at most a hundred
+    /// searches for a request that asks for them all.
+    pub const DEFAULT_MAX_COLLATION_TRIES: NonZeroUsize = NonZeroUsize::new(100).unwrap();
     /// The deepest a query string's groups may nest, whatever
     /// [`Self::max_nested_depth`] says: the parser recurses once per group,
     /// and a debug build overflowed a 2 MiB thread stack (a tokio worker's
@@ -230,6 +239,29 @@ impl QueryLimits {
         }
         Ok(())
     }
+
+    /// Check the collations a search's spell correction asks to take
+    /// against [`Self::max_collation_tries`].
+    ///
+    /// # Arguments
+    ///
+    /// * `tries` - The request's
+    ///   [`SpellCorrection::max_collation_tries`](crate::SpellCorrection::max_collation_tries).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LaurusError::InvalidArgument`] naming the limit if the
+    /// request asks for more tries than it allows.
+    pub(crate) fn check_collation_tries(&self, tries: usize) -> Result<()> {
+        if tries > self.max_collation_tries.get() {
+            return Err(LaurusError::invalid_argument(format!(
+                "spell_correction: max_collation_tries is {tries}, more than the engine's \
+                 max_collation_tries ({})",
+                self.max_collation_tries
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// The grammar's `WHITESPACE`.
@@ -302,6 +334,7 @@ impl Default for QueryLimits {
             max_clause_count: Self::DEFAULT_MAX_CLAUSE_COUNT,
             max_nested_depth: Self::DEFAULT_MAX_NESTED_DEPTH,
             max_suggest_tokens: Self::DEFAULT_MAX_SUGGEST_TOKENS,
+            max_collation_tries: Self::DEFAULT_MAX_COLLATION_TRIES,
         }
     }
 }
@@ -319,6 +352,7 @@ mod tests {
             max_clause_count: NonZeroUsize::new(clauses).unwrap(),
             max_nested_depth: NonZeroUsize::new(depth).unwrap(),
             max_suggest_tokens: NonZeroUsize::new(tokens).unwrap(),
+            ..QueryLimits::default()
         }
     }
 
@@ -353,6 +387,7 @@ mod tests {
         assert_eq!(limits.max_clause_count.get(), 1024);
         assert_eq!(limits.max_nested_depth.get(), 30);
         assert_eq!(limits.max_suggest_tokens.get(), 1000);
+        assert_eq!(limits.max_collation_tries.get(), 100);
     }
 
     /// A query's clauses, its filter's and its vector clauses count
@@ -590,6 +625,23 @@ mod tests {
         let error = limits.check_suggest_tokens(6).unwrap_err().to_string();
         assert!(
             error.contains("6 tokens") && error.contains("max_suggest_tokens (5)"),
+            "{error}"
+        );
+    }
+
+    /// Issue #1991: a spell correction may ask for as many collation tries
+    /// as the limit, and no more.
+    #[test]
+    fn collation_tries_count_up_to_the_limit() {
+        let limits = QueryLimits {
+            max_collation_tries: NonZeroUsize::new(5).unwrap(),
+            ..QueryLimits::default()
+        };
+        limits.check_collation_tries(5).unwrap();
+        let error = limits.check_collation_tries(6).unwrap_err().to_string();
+        assert!(
+            error.contains("max_collation_tries is 6")
+                && error.contains("the engine's max_collation_tries (5)"),
             "{error}"
         );
     }
