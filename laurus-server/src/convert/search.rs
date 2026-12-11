@@ -178,6 +178,9 @@ pub fn from_proto(proto: &v1::SearchRequest) -> Result<laurus::SearchRequest, to
         builder = builder.spell_correction(super::spell_correction::from_proto(spell_correction)?);
     }
 
+    // Partial results at the time limit (Issue #1980).
+    builder = builder.allow_partial_results(proto.allow_partial_results);
+
     Ok(builder.build())
 }
 
@@ -774,9 +777,10 @@ fn highlight_config_from_proto(
 }
 
 /// Convert the engine's response into a proto `SearchResponse`: its results,
-/// its total hit count when the request asked for one (Issue #1472), and
-/// what its spell correction found when the request asked for one (Issue
-/// #1960).
+/// its total hit count when the request asked for one (Issue #1472), what
+/// its spell correction found when the request asked for one (Issue
+/// #1960), and whether its time limit cut it, with the reason (Issue
+/// #1980).
 pub fn response_to_proto(response: &laurus::SearchResponse) -> v1::SearchResponse {
     v1::SearchResponse {
         results: response.results.iter().map(result_to_proto).collect(),
@@ -785,6 +789,20 @@ pub fn response_to_proto(response: &laurus::SearchResponse) -> v1::SearchRespons
             .spell_correction
             .as_ref()
             .map(super::spell_correction::result_to_proto),
+        partial: response.partial,
+        partial_reason: response.partial_reason.clone(),
+    }
+}
+
+/// Add a partial response's mark to `body`, the JSON of a search response
+/// over the HTTP gateway or MCP (Issue #1980): `"partial": true` and
+/// `"partial_reason"`. A complete response gets the body it got before.
+pub fn add_partial_mark_to_json(response: &v1::SearchResponse, body: &mut serde_json::Value) {
+    if response.partial {
+        body["partial"] = serde_json::Value::Bool(true);
+        if let Some(reason) = &response.partial_reason {
+            body["partial_reason"] = serde_json::Value::String(reason.clone());
+        }
     }
 }
 
@@ -1658,6 +1676,40 @@ mod tests {
                 relation: v1::TotalHitsRelation::AtLeast as i32,
             })
         );
+    }
+
+    /// Issue #1980: `allow_partial_results` reaches the engine's request,
+    /// false when unset.
+    #[test]
+    fn from_proto_sets_allow_partial_results() {
+        let converted = |allow_partial_results: bool| {
+            from_proto(&v1::SearchRequest {
+                allow_partial_results,
+                ..base_request(None)
+            })
+            .unwrap()
+            .allow_partial_results
+        };
+        assert!(converted(true));
+        assert!(!converted(false));
+    }
+
+    /// Issue #1980: the response's `partial` and `partial_reason` reach the
+    /// proto response.
+    #[test]
+    fn response_to_proto_carries_the_partial_mark() {
+        let reason = "the request ran past the lexical timeout_ms of 0 ms while scanning postings";
+        let proto = response_to_proto(&laurus::SearchResponse {
+            partial: true,
+            partial_reason: Some(reason.to_string()),
+            ..Default::default()
+        });
+        assert!(proto.partial);
+        assert_eq!(proto.partial_reason.as_deref(), Some(reason));
+
+        let proto = response_to_proto(&laurus::SearchResponse::default());
+        assert!(!proto.partial);
+        assert_eq!(proto.partial_reason, None);
     }
 
     /// Issue #1472: a total's JSON names its relation as Elasticsearch

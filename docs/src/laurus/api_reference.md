@@ -141,6 +141,7 @@ A collection of named field values.
 | `.rescore(RescoreOptions)` | Reorder the top first-stage candidates with late interaction ([Late-Interaction Rescore](../concepts/search/vector_search.md#late-interaction-rescore)) |
 | `.group_by(GroupBy)` | Group the ranked hits by a field's value; `limit` and `offset` then count groups ([Result Grouping](../concepts/search/result_grouping.md)) |
 | `.spell_correction(SpellCorrection)` | Correct the spelling of the query string when the search finds few documents ([SpellCorrection](#spellcorrection)) |
+| `.allow_partial_results(bool)` | Return the hits collected when the search's time limit cuts it, marked by `SearchResponse::partial` and `partial_reason`, instead of failing with `DeadlineExceeded` (default `false`; see [Partial results](engine.md#partial-results)) |
 | `.build()` | Build the `SearchRequest` |
 
 ### LexicalSearchQuery

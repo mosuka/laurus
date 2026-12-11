@@ -309,6 +309,44 @@ async fn search_answers_400_for_a_non_boolean_key() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// A search with a non-boolean `allow_partial_results` (Issue #1980) is a
+/// 400 naming the key on `POST /v1/search`, `/v1/search/stream` and
+/// `/v1/search/batch`, instead of a search that reads the value as omitted
+/// and fails at its time limit.
+#[tokio::test]
+async fn search_answers_400_for_a_non_boolean_allow_partial_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = gateway(dir.path().join("data")).await;
+    create_index(
+        &router,
+        json!({"body": {"text": {"indexed": true, "stored": true}}}),
+    )
+    .await;
+
+    let mut wrong = Vec::new();
+    for bad in non_booleans() {
+        let search = json!({"query": "body:rust", "allow_partial_results": bad});
+        let expected = "allow_partial_results must be true or false".to_string();
+        for (uri, request, expected) in [
+            ("/v1/search", search.clone(), expected.clone()),
+            ("/v1/search/stream", search.clone(), expected.clone()),
+            (
+                "/v1/search/batch",
+                json!({"queries": [search.clone()]}),
+                format!("queries[0]: {expected}"),
+            ),
+        ] {
+            let (status, body) = send(&router, "POST", uri, request).await;
+            if status != StatusCode::BAD_REQUEST || body["error"]["message"] != json!(expected) {
+                wrong.push(format!(
+                    "{uri} allow_partial_results = {bad}: {status} {body}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// `true`, `false` and `null` are still accepted: `null` is the same as
 /// omitting `dry_run`, and an explicit `true` classifies the change without
 /// applying it.

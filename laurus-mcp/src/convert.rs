@@ -285,7 +285,8 @@ pub fn json_to_track_total_hits(value: &Value) -> Result<Option<v1::TrackTotalHi
 /// request asked for a total (Issue #1472), as the HTTP gateway adds it. The
 /// `"total"` #1455 removed held only the number of returned results.
 /// `"spell_correction"` is added only when the request asked for one (Issue
-/// #1960), in the gateway's form.
+/// #1960), in the gateway's form. `"partial": true` and `"partial_reason"`
+/// are added only when the search's time limit cut it (Issue #1980).
 pub fn search_response_to_json(response: &v1::SearchResponse) -> Value {
     let mut output = json!({
         "results": response
@@ -301,6 +302,7 @@ pub fn search_response_to_json(response: &v1::SearchResponse) -> Value {
         output["spell_correction"] =
             laurus_server::convert::spell_correction::result_to_json(spell_correction);
     }
+    laurus_server::convert::search::add_partial_mark_to_json(response, &mut output);
     output
 }
 
@@ -799,6 +801,7 @@ mod tests {
             results: vec![hit("a"), hit("b")],
             total_hits: None,
             spell_correction: None,
+            ..Default::default()
         };
 
         assert_eq!(
@@ -823,10 +826,32 @@ mod tests {
                 relation: v1::TotalHitsRelation::AtLeast as i32,
             }),
             spell_correction: None,
+            ..Default::default()
         });
         assert_eq!(
             output,
             json!({"results": [], "total_hits": {"value": 1000, "relation": "gte"}})
+        );
+    }
+
+    /// Issue #1980: a partial response's mark is added as `"partial"` and
+    /// `"partial_reason"`, in the HTTP gateway's shape; a complete one gets
+    /// the output it got before.
+    #[test]
+    fn test_search_response_to_json_adds_the_partial_mark() {
+        let reason = "the request ran past the lexical timeout_ms of 0 ms while scanning postings";
+        let output = search_response_to_json(&v1::SearchResponse {
+            partial: true,
+            partial_reason: Some(reason.to_string()),
+            ..Default::default()
+        });
+        assert_eq!(
+            output,
+            json!({"results": [], "partial": true, "partial_reason": reason})
+        );
+        assert_eq!(
+            search_response_to_json(&v1::SearchResponse::default()),
+            json!({"results": []})
         );
     }
 

@@ -87,7 +87,7 @@ Caused by:
 | `port` | Integer | `50051` | gRPC サーバーのリッスンポート |
 | `http_port` | Integer | -- | HTTP ゲートウェイポート。設定すると gRPC と並行して HTTP/JSON ゲートウェイが起動 |
 | `max_result_window` | Integer | `10000` | 1 回の検索で要求できる `offset + limit` の上限（`limit` 未指定時は既定の 10 を数える）。超える検索（gRPC・HTTP・MCP）は `INVALID_ARGUMENT` / HTTP 400 で拒否される。1 以上。Elasticsearch の `index.max_result_window` に相当（Issue #1367） |
-| `search_timeout_ms` | Integer | `30000` | `Search`・`SearchStream`・`SearchBatch`・`Suggest` の 1 回の呼び出し（その上の HTTP・MCP の呼び出しも含む）の時間の上限。ミリ秒で、server が呼び出しを始めた時点から数える。超えた呼び出しは仕事を止め、index を放し、この設定を名指して `DEADLINE_EXCEEDED` / HTTP 504 で失敗する。client のより短い期限（gRPC の `grpc-timeout`）でも止まる。`0` で上限無し（Issue #1965）。 |
+| `search_timeout_ms` | Integer | `30000` | `Search`・`SearchStream`・`SearchBatch`・`Suggest` の 1 回の呼び出し（その上の HTTP・MCP の呼び出しも含む）の時間の上限。ミリ秒で、server が呼び出しを始めた時点から数える。超えた呼び出しは仕事を止め、index を放し、この設定を名指して `DEADLINE_EXCEEDED` / HTTP 504 で失敗する。client のより短い期限（gRPC の `grpc-timeout`）でも止まる。部分の結果を求めた検索（`allow_partial_results`）は、この 90% で止まり、集めたものを返す（Issue #1980）。`0` で上限無し（Issue #1965）。 |
 
 #### `[index]` セクション
 

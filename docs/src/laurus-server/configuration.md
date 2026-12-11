@@ -87,7 +87,7 @@ Caused by:
 | `port` | Integer | `50051` | Listen port for the gRPC server |
 | `http_port` | Integer | -- | HTTP Gateway port. When set, the HTTP/JSON gateway starts alongside gRPC. |
 | `max_result_window` | Integer | `10000` | Largest `offset + limit` a search may request (the default `limit` of 10 counts when `limit` is unset). Larger searches (gRPC, HTTP and MCP) are rejected with `INVALID_ARGUMENT` / HTTP 400. Must be at least 1. Like Elasticsearch's `index.max_result_window` (Issue #1367). |
-| `search_timeout_ms` | Integer | `30000` | Time limit, in milliseconds, of one `Search`, `SearchStream`, `SearchBatch` or `Suggest` call (and of the HTTP and MCP calls over them), from when the server starts it. A call past it stops its work, frees the index and fails with `DEADLINE_EXCEEDED` / HTTP 504, naming this setting. A client's shorter deadline (gRPC `grpc-timeout`) also stops it. `0` sets no limit (Issue #1965). |
+| `search_timeout_ms` | Integer | `30000` | Time limit, in milliseconds, of one `Search`, `SearchStream`, `SearchBatch` or `Suggest` call (and of the HTTP and MCP calls over them), from when the server starts it. A call past it stops its work, frees the index and fails with `DEADLINE_EXCEEDED` / HTTP 504, naming this setting. A client's shorter deadline (gRPC `grpc-timeout`) also stops it. A search that allows partial results (`allow_partial_results`) stops at 90% of it and returns what it collected (Issue #1980). `0` sets no limit (Issue #1965). |
 
 #### `[index]` Section
 

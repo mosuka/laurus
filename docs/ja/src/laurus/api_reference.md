@@ -141,6 +141,7 @@ cargo doc --open
 | `.rescore(RescoreOptions)` | 1段目の上位候補を late interaction で並べ替える（[late interaction による再採点](../concepts/search/vector_search.md#late-interaction-による再採点rescore)） |
 | `.group_by(GroupBy)` | 順位付けした hit をフィールド値でグループ化する。`limit` と `offset` はグループの数を数える（[検索結果のグループ化](../concepts/search/result_grouping.md)） |
 | `.spell_correction(SpellCorrection)` | 見つかったドキュメントが少ないとき、クエリ文字列のスペルを修正する（[SpellCorrection](#spellcorrection)） |
+| `.allow_partial_results(bool)` | 検索が時間の上限で切れたとき、`DeadlineExceeded` で失敗せずに、集めた hit を `SearchResponse::partial` と `partial_reason` の印付きで返す（既定 `false`。[部分の結果](engine.md#部分の結果) を参照） |
 | `.build()` | `SearchRequest` を構築 |
 
 ### VectorSearchRequestBuilder

@@ -799,6 +799,32 @@ and so is a value the engine rejects, such as a `num_sug` of 0, or a
 {"error":{"code":400,"message":"Invalid argument: spell_correction: num_sug must be 1 or more, got 0"}}
 ```
 
+#### Search with Partial Results
+
+`"allow_partial_results": true` returns the results a search collected
+when its time limit cuts it, instead of `504 Gateway Timeout`
+(Issue #1980). Such a search stops at 90% of `server.search_timeout_ms`,
+which leaves the call time to answer, or at its lexical `timeout_ms`. The
+call still ends with `504 Gateway Timeout` at the full limit when its work
+is not done by then, such as when it waits for an embedding past it:
+
+```bash
+curl -X POST http://localhost:8080/v1/search \
+  -H 'Content-Type: application/json' \
+  -d '{"query": "body:rust", "track_total_hits": true, "allow_partial_results": true}'
+```
+
+When the limit cut it, the body gains `"partial": true` and
+`"partial_reason"`, which names the limit and the stage, such as
+`"the request ran past 90% of the server's time limit of 30000 ms while scanning postings"`,
+and `"total_hits"`, when asked for, has `"relation": "gte"` when the cut
+stopped the count. The results
+are correct over the part searched; a stage whose partial work would give
+wrong results, such as a filter or a term expansion, gives none (see
+[gRPC API → Partial Results](grpc_api.md#partial-results)). A search that
+finished gets the body without these keys. A value other than `true`,
+`false` or `null` is rejected with `400 Bad Request`.
+
 ### Streaming Search (SSE)
 
 The `/v1/search/stream` endpoint returns results as Server-Sent Events (SSE). Each result is sent as a separate event:
@@ -843,6 +869,13 @@ Nor has it an event for a spell correction, so a request with
 {"error":{"code":400,"message":"a streamed search returns no spell correction; send spell_correction to a search that is not streamed"}}
 ```
 
+Nor can it mark a partial result, so a request with
+`"allow_partial_results": true` is rejected the same way (Issue #1980):
+
+```json
+{"error":{"code":400,"message":"a streamed search cannot mark a partial result; send allow_partial_results to a search that is not streamed"}}
+```
+
 ### Batch Search
 
 `POST /v1/search/batch` runs several independent searches in one request
@@ -880,6 +913,12 @@ Likewise, each query takes its own
 ```json
 {"results":[{"results":[],"spell_correction":{"collation":"body:ownership","replaced":false,"suggestions":[{"end_offset":13,"field":"body","start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"}]}},{"results":[{"fields":{"body":"Why Rust has no garbage collector"},"id":"faq","score":0.9227996468544006}]}]}
 ```
+
+Each query also takes its own
+[`allow_partial_results`](#search-with-partial-results), and its entry gains
+`"partial"` and `"partial_reason"` only when the time limit cut it
+(Issue #1980). A query that does not allow partial results and is cut fails
+the whole batch with `504 Gateway Timeout`, as before.
 
 An empty `queries` returns `{"results":[]}`. A body without `queries` is
 rejected with `400 Bad Request` (``missing `queries` field``), and so is a
@@ -1054,7 +1093,9 @@ See [Query DSL → 3D Geographic Queries](../concepts/query_dsl.md#3d-geographic
 A search, batch search or suggestion past the server's time limit,
 `server.search_timeout_ms` (30 seconds by default), or past a lexical
 `timeout_ms`, fails with `504 Gateway Timeout` whose message names the limit
-(Issue #1965). Closing the connection stops the call's work on the server;
+(Issue #1965), unless a search that allows
+[partial results](#search-with-partial-results) is cut before the call's
+limit. Closing the connection stops the call's work on the server;
 a call the gRPC service reports cancelled maps to `499` (Client Closed
 Request). See [gRPC API → Time Limit and Cancellation](grpc_api.md#time-limit-and-cancellation).
 

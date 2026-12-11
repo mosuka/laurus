@@ -1455,6 +1455,7 @@ pub fn json_to_proto_search_request(json: &Value) -> Result<v1::SearchRequest, S
             "group_by",
             "track_total_hits",
             "spell_correction",
+            "allow_partial_results",
         ],
     )?;
     let query = json_optional_str(json, "query")?.unwrap_or("").to_string();
@@ -1548,6 +1549,10 @@ pub fn json_to_proto_search_request(json: &Value) -> Result<v1::SearchRequest, S
         .map(crate::convert::spell_correction::params_from_json)
         .transpose()?;
 
+    // `true`, `false` or `null`; another value is rejected (400) rather than
+    // read as absent (Issues #1511, #1980).
+    let allow_partial_results = json_optional_bool(json, "allow_partial_results")?.unwrap_or(false);
+
     Ok(v1::SearchRequest {
         query,
         query_vectors,
@@ -1562,6 +1567,7 @@ pub fn json_to_proto_search_request(json: &Value) -> Result<v1::SearchRequest, S
         group_by,
         track_total_hits,
         spell_correction,
+        allow_partial_results,
     })
 }
 
@@ -1826,6 +1832,8 @@ pub fn proto_search_result_to_json(result: &v1::SearchResult) -> Value {
 /// #1455 removed held only the number of returned results.
 /// `"spell_correction"` is added only when the request asked for one
 /// (Issue #1960), in the form of `spell_correction::result_to_json`.
+/// `"partial": true` and `"partial_reason"` are added only when the
+/// search's time limit cut it (Issue #1980).
 pub fn proto_search_response_to_json(response: &v1::SearchResponse) -> Value {
     let mut body = json!({
         "results": response
@@ -1841,6 +1849,7 @@ pub fn proto_search_response_to_json(response: &v1::SearchResponse) -> Value {
         body["spell_correction"] =
             crate::convert::spell_correction::result_to_json(spell_correction);
     }
+    crate::convert::search::add_partial_mark_to_json(response, &mut body);
     body
 }
 
@@ -2962,6 +2971,7 @@ mod tests {
             results: vec![hit("a"), hit("b")],
             total_hits: None,
             spell_correction: None,
+            ..Default::default()
         };
 
         assert_eq!(
@@ -2987,6 +2997,7 @@ mod tests {
                     relation: relation as i32,
                 }),
                 spell_correction: None,
+                ..Default::default()
             })
         };
 
@@ -2998,6 +3009,43 @@ mod tests {
             body(v1::TotalHitsRelation::AtLeast),
             json!({"results": [], "total_hits": {"value": 1000, "relation": "gte"}})
         );
+    }
+
+    /// Issue #1980: a partial response's mark is added as `"partial"` and
+    /// `"partial_reason"`; a complete one gets the body it got before.
+    #[test]
+    fn test_proto_search_response_to_json_adds_the_partial_mark() {
+        let reason = "the request ran past the lexical timeout_ms of 0 ms while scanning postings";
+        let body = proto_search_response_to_json(&v1::SearchResponse {
+            partial: true,
+            partial_reason: Some(reason.to_string()),
+            ..Default::default()
+        });
+        assert_eq!(
+            body,
+            json!({"results": [], "partial": true, "partial_reason": reason})
+        );
+        assert_eq!(
+            proto_search_response_to_json(&v1::SearchResponse::default()),
+            json!({"results": []})
+        );
+    }
+
+    /// Issue #1980: `allow_partial_results` reaches the proto request;
+    /// `false`, `null` and an absent key leave it false.
+    #[test]
+    fn test_json_to_proto_search_request_allow_partial_results() {
+        let allowed = |value: Option<Value>| {
+            let mut body = json!({"query": "body:rust"});
+            if let Some(value) = value {
+                body["allow_partial_results"] = value;
+            }
+            json_to_proto_search_request(&body).map(|request| request.allow_partial_results)
+        };
+        assert_eq!(allowed(Some(json!(true))), Ok(true));
+        assert_eq!(allowed(Some(json!(false))), Ok(false));
+        assert_eq!(allowed(Some(Value::Null)), Ok(false));
+        assert_eq!(allowed(None), Ok(false));
     }
 
     /// Issue #1297: `group_by` reaches the proto request, `null` leaves it
