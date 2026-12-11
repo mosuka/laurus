@@ -420,6 +420,7 @@ Search documents using the laurus unified query DSL. Supports lexical search, ve
 | `group_by` | string | No | Group the results by a field's value, as JSON; `limit` and `offset` then count groups (see [Group by example](#group-by-example)) |
 | `track_total_hits` | integer or boolean | No | Count the matching documents and return the count as `total_hits`: an integer `n` counts exactly up to `n` matches, `true` every match, and `false` (the default) none. A value, not a JSON string (see [Total hits example](#total-hits-example)) |
 | `spell_correction` | object | No | Correct the spelling of the query when the search finds few documents, and return what was found as `spell_correction`. An object, not a JSON string; `{}` for the defaults (see [Spell correction example](#spell-correction-example)) |
+| `allow_partial_results` | boolean | No | Return what the search collected when the server's time limit cuts it, instead of an error (Issue #1980): the result then has `"partial": true` and a `partial_reason` naming the limit and the stage, and its `total_hits`, if asked, is a lower bound when the cut stopped the count. Such a search stops at 90% of the server's `search_timeout_ms`; the call still fails at the full limit when its work is not done by then, such as while an embedding is awaited. A stage whose partial work would give wrong hits, such as a filter or a term expansion, gives none. Defaults to `false` |
 
 ### Query DSL examples
 
@@ -654,8 +655,10 @@ spell_correction must be an object
 
 Each result gains a `"highlights"` object when `highlight` was requested
 and at least one field actually highlighted, and the object gains
-`"total_hits"` when `track_total_hits` asked for it, and
-`"spell_correction"` when `spell_correction` asked for one:
+`"total_hits"` when `track_total_hits` asked for it,
+`"spell_correction"` when `spell_correction` asked for one, and
+`"partial": true` with `"partial_reason"` when the server's time limit cut
+a search that allowed partial results:
 
 ```json
 {
@@ -681,7 +684,8 @@ and at least one field actually highlighted, and the object gains
 
 Execute multiple independent searches in a single round trip. All queries
 run in parallel on the server; the same `limit`, `offset`, `highlight`,
-`group_by`, `track_total_hits` and `spell_correction` apply to every query.
+`group_by`, `track_total_hits`, `spell_correction` and
+`allow_partial_results` apply to every query.
 Useful for agents
 issuing several sub-queries per turn.
 
@@ -696,6 +700,7 @@ issuing several sub-queries per turn.
 | `group_by` | string | No | Group each query's results by a field's value, as JSON — same format as `search`'s `group_by`, applied identically to every query |
 | `track_total_hits` | integer or boolean | No | Count each query's matching documents — same values as `search`'s `track_total_hits`, applied identically to every query |
 | `spell_correction` | object | No | Correct the spelling of each query — same object as `search`'s `spell_correction`, applied identically to every query; each entry of `batch` then has its own `"spell_correction"` |
+| `allow_partial_results` | boolean | No | Let each query return partial results — same value as `search`'s `allow_partial_results`, applied identically to every query; each entry of `batch` then has its own `"partial"` mark |
 
 ### Result
 

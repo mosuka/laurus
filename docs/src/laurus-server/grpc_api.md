@@ -471,6 +471,8 @@ rpc Search(SearchRequest) returns (SearchResponse);
 | `results` | `repeated SearchResult` | Search results ordered by relevance |
 | `total_hits` | `TotalHits` | The number of matching documents, set only when the request's `track_total_hits` asked for it (Issue #1472) |
 | `spell_correction` | `SpellCorrectionResult` | What the spell correction found, set only when the request's `spell_correction` asked for one (Issue #1960; see [SpellCorrectionResult](#spellcorrectionresult)) |
+| `partial` | `bool` | Whether the search's time limit cut it, when the request set `allow_partial_results`: the results are then what it collected (Issue #1980; see [Partial Results](#partial-results)) |
+| `partial_reason` | `optional string` | When `partial`, the limit and the stage it cut |
 
 Field `2` was a `uint64 total_hits` that held the number of returned results
 rather than the number of matches its description promised; it was removed
@@ -491,7 +493,8 @@ The stream has no message for a total, so a request whose `track_total_hits`
 asks for one (`up_to`, or `exact: true`) is rejected with `INVALID_ARGUMENT`
 before the search runs (Issue #1472). Use `Search` for a total. Nor has it
 a message for a spell correction, so a request with `spell_correction` is
-rejected the same way (Issue #1960).
+rejected the same way (Issue #1960). Nor can it mark a partial result, so a
+request with `allow_partial_results` is rejected the same way (Issue #1980).
 
 ### `SearchBatch`
 
@@ -684,6 +687,7 @@ response.
 | `group_by` | `GroupByParams` | No | Group the results by a field's value; `limit` and `offset` then count groups (Issue #1297) |
 | `track_total_hits` | `TrackTotalHits` | No | Count the matching documents and return the count in `SearchResponse.total_hits` (Issue #1472). Unset counts nothing (see [TrackTotalHits](#tracktotalhits)) |
 | `spell_correction` | `SpellCorrectionParams` | No | Correct the spelling of `query` when the search finds few documents, and return what was found in `SearchResponse.spell_correction` (Issue #1960). Unset corrects nothing (see [SpellCorrectionParams](#spellcorrectionparams)) |
+| `allow_partial_results` | `bool` | No | Return what the search collected, marked `partial` in `SearchResponse`, when its time limit cuts it, instead of failing with `DEADLINE_EXCEEDED` (Issue #1980). `false` by default. Rejected by `SearchStream` (see [Partial Results](#partial-results)) |
 
 At least one of `query` or `query_vectors` must be provided.
 
@@ -723,7 +727,7 @@ Any other value is rejected with `INVALID_ARGUMENT` (Issue #1540); weights used 
 | Field | Type | Description |
 | :--- | :--- | :--- |
 | `min_score` | `float` | Minimum lexical score. `0` (unset) means no threshold; lexical scores are never negative, so a negative value is the same. A non-finite value is rejected with `INVALID_ARGUMENT`, also on a request without a `query` (Issue #1540) |
-| `timeout_ms` | `optional uint64` | Time limit of the lexical search in milliseconds; past it the search fails with `DEADLINE_EXCEEDED`. It also bounds the walk over a field's terms that expands a multi-term query. Unset or `0` means none |
+| `timeout_ms` | `optional uint64` | Time limit of the lexical search in milliseconds; past it the search fails with `DEADLINE_EXCEEDED`, or, with `allow_partial_results`, returns what it collected (see [Partial Results](#partial-results)). It also bounds the walk over a field's terms that expands a multi-term query. Unset or `0` means none |
 | `parallel` | `bool` | Enable parallel search |
 | `sort_by` | `SortSpec` | Sort by a field instead of score |
 
@@ -1017,6 +1021,42 @@ does not see, as it has already ended the call with its own error. A
 lexical `timeout_ms` past its limit fails the search with
 `DEADLINE_EXCEEDED` too, naming `timeout_ms`.
 
+### Partial Results
+
+A search whose request sets `allow_partial_results` returns the hits it
+collected when its time limit cuts it, instead of failing (Issue #1980).
+`SearchResponse.partial` is then `true`, `partial_reason` names the limit
+and the stage it cut, such as
+`the request ran past 90% of the server's time limit of 30000 ms while scanning postings`,
+and `total_hits`, if the request asked for it, is a lower bound
+(`TOTAL_HITS_RELATION_AT_LEAST`) when the cut stopped the count; a cut
+while highlighting leaves it exact.
+
+- **The limit.** Such a search stops at 90% of
+  `server.search_timeout_ms`, which leaves the call the rest to read the
+  page's documents and answer. The call itself still ends with
+  `DEADLINE_EXCEEDED` at the full limit when its work is not done by then:
+  when it waits for the index, or for an embedding, which is not stopped
+  while it is awaited, past the full limit, or when reading the page
+  takes the rest of the time. A lexical `timeout_ms` cuts it
+  too. A search that does not allow partial results runs to the full
+  limit, as before.
+- **What it returns.** The results are correct over the part searched:
+  each one matches, in the order of what was searched. A stage whose
+  partial work would give wrong results gives none instead, such as a
+  filter, a term expansion (wildcard, prefix, regexp, fuzzy), a parallel
+  Boolean query, or vector scores summed over several query vectors or
+  fields; the engine's
+  [Partial results](../laurus/engine.md#partial-results) lists each
+  stage.
+- **What it does not do.** A call that is cancelled, or whose client goes
+  away, is never partial. A `Suggest` call fails at its limit.
+- **Each query of a `SearchBatch`** reads its own `allow_partial_results`
+  and has its own mark. A query that does not allow partial results and
+  is cut fails the whole batch, as before.
+- **`SearchStream`** rejects `allow_partial_results` with
+  `INVALID_ARGUMENT`, as its messages have no place for the mark.
+
 ## Error Handling
 
 gRPC errors are returned as standard `Status` codes:
@@ -1028,7 +1068,7 @@ gRPC errors are returned as standard `Status` codes:
 | Writes stopped | `FAILED_PRECONDITION` | A write, commit or field change after an earlier write failed at or after its write-ahead-log append; restart the server to replay the log, which applies that write whole if its record reached the log in full, and otherwise not at all (see [Failed Writes](../laurus/persistence.md#failed-writes)). A write whose call is cancelled, whose deadline expires or whose client disconnects does not stop writes: each of its documents is either applied in full or not written at all |
 | Leftover store | `FAILED_PRECONDITION` | `CreateIndex` over a data directory that has a `store/` but no `schema.toml` |
 | Index already exists | `ALREADY_EXISTS` | `CreateIndex` called twice, over an index another process created, or while another process creates or opens an index in the data directory |
-| Deadline exceeded | `DEADLINE_EXCEEDED` | A search or suggest past `server.search_timeout_ms` or a lexical `timeout_ms` (see [Time Limit and Cancellation](#time-limit-and-cancellation)) |
+| Deadline exceeded | `DEADLINE_EXCEEDED` | A search or suggest past `server.search_timeout_ms` or a lexical `timeout_ms` (see [Time Limit and Cancellation](#time-limit-and-cancellation)), unless a search that allows [partial results](#partial-results) is cut before the call's limit |
 | Operation cancelled | `CANCELLED` | A search or suggest whose client cancelled it or went away |
 | Not implemented | `UNIMPLEMENTED` | Feature not yet supported |
 | Internal errors | `INTERNAL` | I/O, storage, or unexpected errors, a Lindera dictionary that cannot be loaded |

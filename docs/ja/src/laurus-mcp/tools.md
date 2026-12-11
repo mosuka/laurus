@@ -392,6 +392,7 @@ laurus 統一クエリ DSL を使用してドキュメントを検索します�
 | `group_by` | string | いいえ | 結果のフィールド値によるグループ化（JSON）。指定すると `limit` と `offset` はグループの数を数える（[グループ化の例](#グループ化の例)を参照） |
 | `track_total_hits` | integer または boolean | いいえ | 一致する文書を数え、その数を `total_hits` で返す。整数 `n` は `n` 件まで正確に数え、`true` はすべての一致を数え、`false`（既定）は数えない。JSON の文字列ではなく値で渡す（[総ヒット数の例](#総ヒット数の例)を参照） |
 | `spell_correction` | object | いいえ | 検索で見つかった文書が少ないときクエリのスペルを修正し、見つかったものを `spell_correction` で返す。JSON の文字列ではなくオブジェクトで渡し、`{}` は既定の設定（[スペル修正の例](#スペル修正の例)を参照） |
+| `allow_partial_results` | boolean | いいえ | server の時間の上限で切れた検索が、誤りの代わりに集めたものを返す（Issue #1980）。結果には `"partial": true` と、上限と段を名指す `partial_reason` が付き、求めた `total_hits` は、数えるのが止まったとき下限になる。こうした検索は server の `search_timeout_ms` の 90% で止まる。そのときまでに仕事が終わっていなければ（埋め込みを待つ間など）、呼び出しは 100% の上限で失敗する。途中までの仕事では誤った hit になる段（filter や語の展開など）は何も返さない。既定は `false` |
 
 ### クエリ DSL の例
 
@@ -553,7 +554,7 @@ spell_correction must be an object
 
 ### 結果
 
-`highlight` を要求し、少なくとも1つのフィールドが実際にハイライトされた場合、各結果に `"highlights"` オブジェクトが追加されます。`track_total_hits` で総数を求めた場合は、オブジェクトに `"total_hits"` が追加され、`spell_correction` でスペル修正を求めた場合は `"spell_correction"` が追加されます。
+`highlight` を要求し、少なくとも1つのフィールドが実際にハイライトされた場合、各結果に `"highlights"` オブジェクトが追加されます。`track_total_hits` で総数を求めた場合は、オブジェクトに `"total_hits"` が追加され、`spell_correction` でスペル修正を求めた場合は `"spell_correction"` が追加されます。部分の結果を求めた検索が server の時間の上限で切れた場合は、`"partial": true` と `"partial_reason"` が追加されます。
 
 ```json
 {
@@ -579,7 +580,7 @@ spell_correction must be an object
 
 独立した複数の検索を 1 回のラウンドトリップで実行します。すべてのクエリは
 サーバー上で並列に実行され、`limit`・`offset`・`highlight`・`group_by`・
-`track_total_hits`・`spell_correction` はすべてのクエリに共通で適用されます。エージェントが 1 ターンで複数の
+`track_total_hits`・`spell_correction`・`allow_partial_results` はすべてのクエリに共通で適用されます。エージェントが 1 ターンで複数の
 サブクエリを発行する場合に有用です。
 
 ### パラメータ
@@ -593,6 +594,7 @@ spell_correction must be an object
 | `group_by` | 文字列 | いいえ | 各クエリの結果のフィールド値によるグループ化（JSON）。`search` の `group_by` と同じ形式で、バッチ内のすべてのクエリに同一に適用される |
 | `track_total_hits` | 整数または真偽値 | いいえ | 各クエリの一致する文書を数える。`search` の `track_total_hits` と同じ値で、バッチ内のすべてのクエリに同一に適用される |
 | `spell_correction` | オブジェクト | いいえ | 各クエリのスペルを修正する。`search` の `spell_correction` と同じオブジェクトで、バッチ内のすべてのクエリに同一に適用され、`batch` の各要素がそれぞれの `"spell_correction"` を持つ |
+| `allow_partial_results` | 真偽値 | いいえ | 各クエリが部分の結果を返す。`search` の `allow_partial_results` と同じ値で、バッチ内のすべてのクエリに同一に適用され、`batch` の各要素がそれぞれの `"partial"` の印を持つ |
 
 ### 結果
 

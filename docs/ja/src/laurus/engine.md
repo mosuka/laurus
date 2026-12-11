@@ -289,7 +289,7 @@ let results = engine.search_with(request, &interrupt).await?.results;
 | group の検索 | 最後に終えた round の group。最初の round が切れたときは、その round の hit からの group |
 | 再採点 | 再採点しない一段目の並びと点 |
 | highlight | 切れ目より後の hit には highlight が無い。`total_hits` は変わらない |
-| 綴りの訂正 | 検索の hit。候補が切れたときは訂正なし、collation の検索が文書を見つける前に切れたときは collation なし |
+| 綴りの訂正 | 検索の hit。検索か候補が切れたときは訂正なし、collation の検索が文書を見つける前に切れたときは collation なし |
 
 ページの文書は、上限を過ぎても読みます（ページは `offset + limit` で限られるため）。
 `search_batch_with` では、各検索が自分の `allow_partial_results` を読み、自分の印を
@@ -385,7 +385,7 @@ if let Some(total) = response.total_hits {
 | :--- | :--- | :--- | :--- |
 | `field_boosts` | `HashMap<String, f32>` | 空 | フィールドごとのスコア倍率。各倍率は有限で `0` 以上（`-0.0` は拒否）。`0` では一致した文書が lexical スコア `0` で残る（`CombinedFields` のマルチフィールドクエリは今どおり `0` を拒否する） |
 | `min_score` | `f32` | 0.0 | 最小スコアしきい値。有限でなければならない。検索は負のブーストを拒否するので、lexical スコアは負にならず、負のしきい値は `0.0` と同じ |
-| `timeout_ms` | `Option<u64>` | None | lexical の検索の時間の上限（ミリ秒）。超えると `DeadlineExceeded` で失敗する。multi-term のクエリを展開する、field の語をたどる繰り返しにも効く |
+| `timeout_ms` | `Option<u64>` | None | lexical の検索の時間の上限（ミリ秒）。超えると `DeadlineExceeded` で失敗する。部分の結果を求めた検索は、集めたものを返す（[部分の結果](#部分の結果) を参照）。multi-term のクエリを展開する、field の語をたどる繰り返しにも効く |
 | `parallel` | `bool` | false | セグメント検索を並列実行するか |
 | `sort_by` | `SortField` | `Score` | Lexical結果のソート順 |
 | `highlight` | `Option<HighlightOptions>` | None | 検索結果ハイライトの対象フィールドと設定。`None` の場合、各ヒットの `SearchResult::highlights` は空のまま。`SearchRequestBuilder::highlight` / `.highlight_config` で設定する（[ハイライト](./highlighting.md)参照）。Vector-onlyのリクエストでは無視される |

@@ -262,6 +262,17 @@ struct SearchParams {
     #[serde(default)]
     #[schemars(schema_with = "spell_correction_schema")]
     spell_correction: Option<Value>,
+
+    /// Return the hits the search collected when the server's time limit
+    /// cuts it, instead of an error (Issue #1980). The result then has
+    /// `"partial": true` and a `partial_reason` naming the limit and the
+    /// stage cut, and its `total_hits`, if asked, is a lower bound when the
+    /// cut stopped the count. Such a
+    /// search stops at 90% of the server's `search_timeout_ms`, to leave the
+    /// call time to answer. A partial result is correct over the part
+    /// searched: a stage whose partial work would give wrong hits, such as
+    /// a filter or a term expansion, gives none. Defaults to `false`.
+    allow_partial_results: Option<bool>,
 }
 
 /// The input schema of the search tools' `track_total_hits` (Issue #1472):
@@ -351,6 +362,12 @@ struct SearchBatchParams {
     #[serde(default)]
     #[schemars(schema_with = "spell_correction_schema")]
     spell_correction: Option<Value>,
+
+    /// Let each query return partial results — the same value as the
+    /// `search` tool's `allow_partial_results` parameter (Issue #1980).
+    /// Applied identically to every query in the batch; each entry of
+    /// `batch` then carries its own `partial` mark.
+    allow_partial_results: Option<bool>,
 }
 
 /// Parameters for the `suggest` tool (Issue #1945): the keys of the HTTP
@@ -1140,7 +1157,7 @@ impl LaurusMcpServer {
 
     /// Search documents using the laurus unified query DSL.
     #[tool(
-        description = "Search documents using the laurus unified query DSL. Supports three modes: (1) Lexical search: term queries (title:hello), boolean operators in capitals (AND, OR, NOT; lowercase and/or/not are terms), phrase queries (\"exact phrase\"), fuzzy queries (roam~2), range queries (field:[from TO to]). (2) Vector search: field:\"text\" on a vector field of the schema for semantic similarity (content:\"cute kitten\", content:\"cute kitten\"^0.8). (3) Hybrid search: mix both in one query (title:hello content:\"cute kitten\"). Optionally rescores the top results with late interaction over a MultiVector field (rescore parameter; query text needs a candle_colbert embedder on the field), and groups the results by a field's value (group_by parameter, e.g. _id to return each chunked document once). Counts the matching documents when asked (track_total_hits parameter: an integer threshold, true for an exact count; none by default). Corrects the spelling of the query when it finds few documents (spell_correction parameter, an object; {} for the defaults): suggests a correction for each word from the index's terms and reports the corrected query (collation) when it finds documents, searching it in place of the query only below replace_below. Returns JSON with the array of results (id, score, fields, highlights when requested via the highlight parameter, group_key and inner_hits when grouped), total_hits ({value, relation: eq or gte}) when track_total_hits asked for it, and spell_correction ({suggestions, collation, collation_total_hits, replaced}) when asked for."
+        description = "Search documents using the laurus unified query DSL. Supports three modes: (1) Lexical search: term queries (title:hello), boolean operators in capitals (AND, OR, NOT; lowercase and/or/not are terms), phrase queries (\"exact phrase\"), fuzzy queries (roam~2), range queries (field:[from TO to]). (2) Vector search: field:\"text\" on a vector field of the schema for semantic similarity (content:\"cute kitten\", content:\"cute kitten\"^0.8). (3) Hybrid search: mix both in one query (title:hello content:\"cute kitten\"). Optionally rescores the top results with late interaction over a MultiVector field (rescore parameter; query text needs a candle_colbert embedder on the field), and groups the results by a field's value (group_by parameter, e.g. _id to return each chunked document once). Counts the matching documents when asked (track_total_hits parameter: an integer threshold, true for an exact count; none by default). Corrects the spelling of the query when it finds few documents (spell_correction parameter, an object; {} for the defaults): suggests a correction for each word from the index's terms and reports the corrected query (collation) when it finds documents, searching it in place of the query only below replace_below. Returns what the search collected instead of an error when the server's time limit cuts it, if asked (allow_partial_results parameter; the search then stops at 90% of the limit, and a stage whose partial work would give wrong hits gives none; the call still fails at the full limit when its work is not done by then). Returns JSON with the array of results (id, score, fields, highlights when requested via the highlight parameter, group_key and inner_hits when grouped), total_hits ({value, relation: eq or gte}) when track_total_hits asked for it, spell_correction ({suggestions, collation, collation_total_hits, replaced}) when asked for, and partial (true) with partial_reason when the time limit cut a search that allowed partial results."
     )]
     async fn search(
         &self,
@@ -1172,7 +1189,7 @@ impl LaurusMcpServer {
     }
 
     #[tool(
-        description = "Execute multiple independent searches in a single round trip. Takes an array of query strings (each in the laurus unified query DSL, same syntax as the search tool) and runs them in parallel on the server. The same limit, offset, highlight, group_by, track_total_hits and spell_correction settings apply to every query. Returns JSON with a `batch` array; batch[i] holds the results (id, score, fields, highlights when requested, group_key and inner_hits when grouped) for queries[i], with its total_hits and spell_correction when asked for, in input order. Useful for agents issuing several sub-queries per turn."
+        description = "Execute multiple independent searches in a single round trip. Takes an array of query strings (each in the laurus unified query DSL, same syntax as the search tool) and runs them in parallel on the server. The same limit, offset, highlight, group_by, track_total_hits, spell_correction and allow_partial_results settings apply to every query. Returns JSON with a `batch` array; batch[i] holds the results (id, score, fields, highlights when requested, group_key and inner_hits when grouped) for queries[i], with its total_hits and spell_correction when asked for, and its partial mark when cut, in input order. Useful for agents issuing several sub-queries per turn."
     )]
     async fn search_batch(
         &self,
@@ -1335,6 +1352,7 @@ fn search_request(params: SearchParams) -> Result<SearchRequest, String> {
         group_by,
         track_total_hits,
         spell_correction,
+        allow_partial_results: params.allow_partial_results.unwrap_or(false),
         ..Default::default()
     })
 }
@@ -1360,8 +1378,8 @@ fn spell_correction_param(value: Option<&Value>) -> Result<Option<SpellCorrectio
 
 /// Build the `search_batch` tool's gRPC request from its parameters: one
 /// request per query, sharing the limit, offset, highlight (Issue #1134),
-/// grouping (Issue #1297), total hit count (Issue #1472) and spell
-/// correction (Issue #1960).
+/// grouping (Issue #1297), total hit count (Issue #1472), spell correction
+/// (Issue #1960) and partial results (Issue #1980).
 ///
 /// # Errors
 ///
@@ -1381,6 +1399,7 @@ fn search_batch_request(params: SearchBatchParams) -> Result<SearchBatchRequest,
     let spell_correction = spell_correction_param(params.spell_correction.as_ref())?;
     let limit = params.limit.unwrap_or(10);
     let offset = params.offset.unwrap_or(0);
+    let allow_partial_results = params.allow_partial_results.unwrap_or(false);
     let queries = params
         .queries
         .into_iter()
@@ -1392,6 +1411,7 @@ fn search_batch_request(params: SearchBatchParams) -> Result<SearchBatchRequest,
             group_by: group_by.clone(),
             track_total_hits,
             spell_correction: spell_correction.clone(),
+            allow_partial_results,
             ..Default::default()
         })
         .collect();
@@ -1706,6 +1726,7 @@ mod tests {
             group_by: group_by.map(str::to_string),
             track_total_hits: None,
             spell_correction: None,
+            allow_partial_results: None,
         }
     }
 
@@ -1778,6 +1799,7 @@ mod tests {
             group_by: None,
             track_total_hits: None,
             spell_correction: None,
+            allow_partial_results: None,
         })
         .map(|_| ())
         .unwrap_err();
@@ -1863,6 +1885,7 @@ mod tests {
                 group_by: None,
                 track_total_hits: None,
                 spell_correction: None,
+                allow_partial_results: None,
             }))
         };
 
@@ -1896,6 +1919,7 @@ mod tests {
             group_by: Some(r#"{"field": "_id"}"#.to_string()),
             track_total_hits: None,
             spell_correction: None,
+            allow_partial_results: None,
         })
         .unwrap();
         assert_eq!(request.queries.len(), 2);
@@ -1947,6 +1971,7 @@ mod tests {
             group_by: None,
             track_total_hits: Some(json!(50)),
             spell_correction: None,
+            allow_partial_results: None,
         })
         .unwrap();
         assert_eq!(request.queries.len(), 2);
@@ -1956,6 +1981,53 @@ mod tests {
                 track(track_total_hits::Mode::UpTo(50))
             );
         }
+    }
+
+    /// Issue #1980: the `search` tool's `allow_partial_results` reaches the
+    /// gRPC request, false when absent, and the tool takes a boolean only.
+    #[test]
+    fn search_request_carries_allow_partial_results() {
+        let request = |allow_partial_results: Option<bool>| {
+            search_request(SearchParams {
+                allow_partial_results,
+                ..search_params(None)
+            })
+            .map(|request| request.allow_partial_results)
+        };
+        assert_eq!(request(Some(true)), Ok(true));
+        assert_eq!(request(Some(false)), Ok(false));
+        assert_eq!(request(None), Ok(false));
+
+        let params = |value: Value| {
+            serde_json::from_value::<SearchParams>(
+                json!({"query": "title:rust", "allow_partial_results": value}),
+            )
+        };
+        assert!(params(json!(true)).is_ok());
+        assert!(params(json!("true")).is_err());
+    }
+
+    /// Issue #1980: `search_batch` lets every query return partial results.
+    #[test]
+    fn search_batch_request_allows_partial_results_for_every_query() {
+        let request = search_batch_request(SearchBatchParams {
+            queries: vec!["title:rust".to_string(), "title:go".to_string()],
+            limit: None,
+            offset: None,
+            highlight: None,
+            group_by: None,
+            track_total_hits: None,
+            spell_correction: None,
+            allow_partial_results: Some(true),
+        })
+        .unwrap();
+        assert_eq!(request.queries.len(), 2);
+        assert!(
+            request
+                .queries
+                .iter()
+                .all(|query| query.allow_partial_results)
+        );
     }
 
     /// Issue #1472: both search tools declare `track_total_hits` as an
@@ -2071,6 +2143,7 @@ mod tests {
             group_by: None,
             track_total_hits: None,
             spell_correction: Some(json!({"num_sug": 2})),
+            allow_partial_results: None,
         })
         .unwrap();
         assert_eq!(request.queries.len(), 2);

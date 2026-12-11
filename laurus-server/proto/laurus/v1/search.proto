@@ -106,7 +106,19 @@ message SearchRequest {
   // bound, and a grouped search counts documents, not groups.
   optional TrackTotalHits track_total_hits = 12;
 
-  // Field 13 is #1980's `allow_partial_results`.
+  // Return the hits the search collected when its time limit cuts it,
+  // marked `partial` in the response, instead of failing with
+  // DEADLINE_EXCEEDED (Issue #1980). The limit is the lexical `timeout_ms`,
+  // or 90% of the server's `search_timeout_ms`, which leaves the call time
+  // to answer. A partial result is correct over the part searched: a stage
+  // whose partial work would give wrong hits, such as a filter or a term
+  // expansion, gives none, and a total the cut stopped is a lower bound.
+  // The call still ends with DEADLINE_EXCEEDED at the full limit when its
+  // work is not done by then, such as while it awaits an embedding. A
+  // cancelled call is never partial. SearchStream rejects it with
+  // INVALID_ARGUMENT, as its stream has no place for the mark. False by
+  // default.
+  bool allow_partial_results = 13;
 
   // Correct the spelling of `query` when the search finds few documents
   // (Issue #1960): see SpellCorrectionParams. Unset corrects nothing, and
@@ -428,7 +440,13 @@ message SearchResponse {
   // (Issue #1472). Unset when the request asked for no total.
   optional TotalHits total_hits = 3;
 
-  // Fields 4 and 5 are #1980's `partial` and `partial_reason`.
+  // Whether the search's time limit cut it, when the request allowed
+  // partial results (Issue #1980): the results are then what it collected.
+  bool partial = 4;
+
+  // When `partial`, the limit and the stage it cut, such as "the request
+  // ran past the lexical timeout_ms of 50 ms while scanning postings".
+  optional string partial_reason = 5;
 
   // What the spell correction found, when the request asked for one
   // (Issue #1960). Unset otherwise.

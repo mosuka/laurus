@@ -467,6 +467,8 @@ rpc Search(SearchRequest) returns (SearchResponse);
 | `results` | `repeated SearchResult` | 関連度順の検索結果 |
 | `total_hits` | `TotalHits` | 一致する文書の数。リクエストの `track_total_hits` が求めたときだけ入る（Issue #1472） |
 | `spell_correction` | `SpellCorrectionResult` | スペル修正で見つかったもの。リクエストの `spell_correction` が求めたときだけ入る（Issue #1960。[SpellCorrectionResult](#spellcorrectionresult) を参照） |
+| `partial` | `bool` | 要求が `allow_partial_results` を指定し、検索が時間の上限で切れたかどうか。切れたとき、結果はそれまでに集めたもの（Issue #1980。[部分の結果](#部分の結果) を参照） |
+| `partial_reason` | `optional string` | `partial` のとき、上限と切れた段 |
 
 フィールド番号 `2` は `uint64 total_hits` で、説明にあった一致件数ではなく返した結果の件数を入れていたため、削除しました（Issue #1455）。番号は予約したままで、件数はフィールド番号 `3` が持ちます。
 
@@ -481,7 +483,7 @@ rpc SearchStream(SearchRequest) returns (stream SearchResult);
 `group_by` を指定すると、各メッセージは 1 つのグループになります。グループの
 最上位の結果で、グループの 2 番目以降の結果は `inner_hits` に入ります。
 
-ストリームには総数を入れるメッセージがないため、`track_total_hits` で総数を求めるリクエスト（`up_to`、または `exact: true`）は、検索を実行する前に `INVALID_ARGUMENT` で断ります（Issue #1472）。総数は `Search` で求めてください。スペル修正を入れるメッセージもないので、`spell_correction` を指定したリクエストも同じく断ります（Issue #1960）。
+ストリームには総数を入れるメッセージがないため、`track_total_hits` で総数を求めるリクエスト（`up_to`、または `exact: true`）は、検索を実行する前に `INVALID_ARGUMENT` で断ります（Issue #1472）。総数は `Search` で求めてください。スペル修正を入れるメッセージもないので、`spell_correction` を指定したリクエストも同じく断ります（Issue #1960）。部分の結果の印を付ける場所もないので、`allow_partial_results` を指定したリクエストも同じく断ります（Issue #1980）。
 
 ### `SearchBatch`
 
@@ -638,6 +640,7 @@ rpc Suggest(SuggestRequest) returns (SuggestResponse);
 | `group_by` | `GroupByParams` | いいえ | 結果をフィールド値でグループ化する。指定すると `limit` と `offset` はグループの数を数える（Issue #1297） |
 | `track_total_hits` | `TrackTotalHits` | いいえ | 一致する文書を数え、その数を `SearchResponse.total_hits` で返す（Issue #1472）。未指定なら数えない（[TrackTotalHits](#tracktotalhits) を参照） |
 | `spell_correction` | `SpellCorrectionParams` | いいえ | 検索で見つかった文書が少ないとき `query` のスペルを修正し、見つかったものを `SearchResponse.spell_correction` で返す（Issue #1960）。未指定なら修正しない（[SpellCorrectionParams](#spellcorrectionparams) を参照） |
+| `allow_partial_results` | `bool` | いいえ | 時間の上限で切れた検索が、`DEADLINE_EXCEEDED` で失敗せずに、集めたものを `SearchResponse` の `partial` の印付きで返す（Issue #1980）。既定は `false`。`SearchStream` は断る（[部分の結果](#部分の結果) を参照） |
 
 `query` または `query_vectors` のいずれか 1 つ以上を指定する必要があります。
 
@@ -677,7 +680,7 @@ Issue #1551 より前は、この 3 つのフィールドが proto3 の素のス
 | フィールド | 型 | 説明 |
 | :--- | :--- | :--- |
 | `min_score` | `float` | lexical スコアの下限。`0`（未設定）は閾値なし。lexical スコアは負にならないので、負の値も同じ。非有限値は、`query` のない要求でも `INVALID_ARGUMENT` で拒否される（Issue #1540） |
-| `timeout_ms` | `optional uint64` | lexical の検索の時間の上限（ミリ秒）。超えると `DEADLINE_EXCEEDED` で失敗する。multi-term のクエリを展開する、field の語をたどる繰り返しにも効く。未設定または `0` は上限無し |
+| `timeout_ms` | `optional uint64` | lexical の検索の時間の上限（ミリ秒）。超えると `DEADLINE_EXCEEDED` で失敗する。`allow_partial_results` を指定した検索は、集めたものを返す（[部分の結果](#部分の結果) を参照）。multi-term のクエリを展開する、field の語をたどる繰り返しにも効く。未設定または `0` は上限無し |
 | `parallel` | `bool` | 並列検索を有効化 |
 | `sort_by` | `SortSpec` | スコアの代わりにフィールドでソート |
 
@@ -936,6 +939,34 @@ Deadline exceeded: the request ran past the server's time limit of 30000 ms; rai
 lexical の `timeout_ms` を超えた検索も、`timeout_ms` を名指して `DEADLINE_EXCEEDED` で
 失敗します。
 
+### 部分の結果
+
+要求で `allow_partial_results` を指定した検索は、時間の上限で切れたとき、失敗せずに
+それまでに集めた hit を返します（Issue #1980）。そのとき `SearchResponse.partial` は
+`true` になり、`partial_reason` は上限と切れた段を名指します（例:
+`the request ran past 90% of the server's time limit of 30000 ms while scanning postings`）。
+要求が `total_hits` を求めていれば、切れ目で数えるのが止まったとき、件数は下限
+（`TOTAL_HITS_RELATION_AT_LEAST`）になります。highlight の途中で切れたときは、
+exact のままです。
+
+- **上限:** こうした検索は `server.search_timeout_ms` の 90% で止まり、残りの時間で
+  頁の文書を読んで応答します。呼び出しそのものは、そのときまでに仕事が終わって
+  いなければ、これまでどおり 100% の上限で `DEADLINE_EXCEEDED` になります。
+  インデックスを待つ間や、待っている間は止まらない埋め込みの間に 100% を超えた
+  とき、頁の読み込みが残りの時間を超えたときです。lexical の `timeout_ms` でも切れます。部分の結果を
+  求めない検索は、これまでどおり 100% の上限まで走ります。
+- **返すもの:** 結果は、調べた範囲で正しいものです。どの結果も一致し、調べた範囲の中で
+  正しい順に並びます。途中までの仕事では誤った結果になる段（filter、語の展開
+  （wildcard・prefix・regexp・fuzzy）、並列の Boolean の問い、複数の query vector や
+  複数の field で点を足し合わせる vector の検索）は、代わりに何も返しません。段ごとの
+  扱いは engine の [部分の結果](../laurus/engine.md#部分の結果) を参照してください。
+- **しないこと:** 取り消された呼び出しや、client が去った呼び出しは、部分の結果に
+  なりません。`Suggest` は上限で失敗します。
+- **`SearchBatch` の各問い**は、それぞれの `allow_partial_results` を読み、それぞれの
+  印を持ちます。部分の結果を求めずに切れた問いは、これまでどおり batch 全体を失敗させます。
+- **`SearchStream`** は、メッセージに印を付ける場所がないので、`allow_partial_results`
+  を `INVALID_ARGUMENT` で断ります。
+
 ## エラーハンドリング
 
 gRPC エラーは標準の `Status` コードとして返されます。
@@ -947,7 +978,7 @@ gRPC エラーは標準の `Status` コードとして返されます。
 | 書き込みの停止 | `FAILED_PRECONDITION` | それ以前の書き込みが write-ahead log への追記以降に失敗した後の、書き込み・コミット・フィールド変更。サーバーを再起動するとログが再生され、レコードがログに完全に届いていればその書き込みが丸ごと適用され、届いていなければ適用されません（[失敗した書き込み](../laurus/persistence.md#失敗した書き込み)を参照）。呼び出しがキャンセルされても、期限が切れても、クライアントが切断しても、書き込みは止まりません。その呼び出しの各ドキュメントは、すべて適用されているか、まったく書かれていないかのどちらかです |
 | 残った store | `FAILED_PRECONDITION` | `store/` があり `schema.toml` がないデータディレクトリで `CreateIndex` が呼び出された場合 |
 | インデックスが既に存在 | `ALREADY_EXISTS` | `CreateIndex` が 2 回呼び出された場合、ほかのプロセスが作成したインデックスに対して呼び出された場合、ほかのプロセスがデータディレクトリでインデックスを作成または open している間に呼び出された場合 |
-| 時間の上限の超過 | `DEADLINE_EXCEEDED` | `server.search_timeout_ms` か lexical の `timeout_ms` を超えた検索・suggest（[時間の上限と取り消し](#時間の上限と取り消し) を参照） |
+| 時間の上限の超過 | `DEADLINE_EXCEEDED` | `server.search_timeout_ms` か lexical の `timeout_ms` を超えた検索・suggest（[時間の上限と取り消し](#時間の上限と取り消し) を参照）。[部分の結果](#部分の結果)を求めた検索が、呼び出しの上限の前に切れたときを除く |
 | 取り消し | `CANCELLED` | client が取り消したか、接続が切れた検索・suggest |
 | 未実装 | `UNIMPLEMENTED` | まだサポートされていない機能 |
 | 内部エラー | `INTERNAL` | I/O、ストレージ、または予期しないエラー、読み込めない Lindera 辞書 |

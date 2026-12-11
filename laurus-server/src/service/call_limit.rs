@@ -16,6 +16,13 @@
 //! limit, until it ends or stops at the interrupt; the handler, on another
 //! task, answers meanwhile.
 //!
+//! A search that allows partial results (Issue #1980) stops at 90% of the
+//! server's limit instead, a limit its interrupt holds beside the call's,
+//! so that it returns what it collected while the call has time to answer.
+//! The call's deadline stays at the full limit, as the last resort; the
+//! sooner limit does not raise the flag, so the search still reads the
+//! page's documents. Any other work ignores it.
+//!
 //! A client's deadline (`grpc-timeout`) is left to tonic, whose timeout
 //! layer drops the call when it passes: the work stops the same way. tonic
 //! answers it `CANCELLED` ("Timeout expired"), which a client seldom sees,
@@ -41,6 +48,10 @@ pub(crate) struct CallLimit {
     deadline: Instant,
     /// What set the limit, as the error names it.
     name: String,
+    /// When a search that allows partial results stops (Issue #1980).
+    partial_deadline: Instant,
+    /// What set that limit, as the response's reason names it.
+    partial_name: String,
 }
 
 impl CallLimit {
@@ -48,13 +59,17 @@ impl CallLimit {
     /// without one, or with one too far off to keep.
     pub(crate) fn from_now(limit: Option<Duration>) -> Option<Self> {
         let limit = limit?;
+        let now = Instant::now();
         Some(Self {
-            deadline: Instant::now().checked_add(limit)?,
+            deadline: now.checked_add(limit)?,
             name: format!(
                 "the server's time limit of {} ms; raise server.search_timeout_ms \
                  (--search-timeout-ms, LAURUS_SEARCH_TIMEOUT_MS), or set it to 0 for none",
                 limit.as_millis()
             ),
+            // 90%, as `limit - limit / 10`, which cannot overflow.
+            partial_deadline: now.checked_add(limit - limit / 10)?,
+            partial_name: format!("90% of the server's time limit of {} ms", limit.as_millis()),
         })
     }
 
@@ -81,13 +96,21 @@ pub(crate) fn opened(guard: &Option<Engine>) -> Result<&Engine, Status> {
 }
 
 /// The interrupt of a call's work: the time left to `limit`'s deadline, if
-/// any, and `flag`.
+/// any, the sooner one of a search that allows partial results (Issue
+/// #1980), and `flag`.
 fn interrupt_for(limit: &Option<CallLimit>, flag: &CancelFlag) -> Interrupt {
     match limit {
-        Some(limit) => Interrupt::after(
-            limit.deadline.saturating_duration_since(Instant::now()),
-            limit.name.clone(),
-        ),
+        Some(limit) => {
+            let now = Instant::now();
+            Interrupt::after(
+                limit.deadline.saturating_duration_since(now),
+                limit.name.clone(),
+            )
+            .partial_results_after(
+                limit.partial_deadline.saturating_duration_since(now),
+                limit.partial_name.clone(),
+            )
+        }
         None => Interrupt::never(),
     }
     .cancelled_by(flag)
@@ -217,11 +240,78 @@ mod tests {
         );
     }
 
-    /// No engine, and a limit of `limit` from now.
+    /// Issue #1980: a search that allows partial results stops at 90% of the
+    /// server's limit, which the reason names.
+    #[test]
+    fn the_partial_limit_is_90_percent_of_the_server_limit() {
+        let limit = CallLimit::from_now(Some(Duration::from_millis(1_000))).unwrap();
+        assert_eq!(
+            limit.deadline - limit.partial_deadline,
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            limit.partial_name,
+            "90% of the server's time limit of 1000 ms"
+        );
+    }
+
+    /// Issue #1980: the work's interrupt holds the partial limit, which
+    /// stops only a search that allows partial results. With the partial
+    /// deadline past and the call's an hour off, that search is cut at its
+    /// start, naming the partial limit, and the other one runs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_work_stops_a_partial_search_at_the_partial_limit() {
+        use laurus::storage::memory::MemoryStorage;
+        use laurus::{Document, Schema, SearchRequestBuilder, Storage, TextOption};
+
+        let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new(Default::default()));
+        let schema = Schema::builder()
+            .add_text_field("title", TextOption::default())
+            .build();
+        let engine = Engine::builder(storage, schema).build().await.unwrap();
+        let document = Document::builder().add_text("title", "hello").build();
+        engine.put_document("1", document).await.unwrap();
+        engine.commit().await.unwrap();
+        let engine = Arc::new(RwLock::new(Some(engine)));
+
+        let search = |allow_partial_results: bool| {
+            let limit = CallLimit {
+                deadline: Instant::now() + Duration::from_secs(3_600),
+                name: "the test's limit".to_string(),
+                partial_deadline: Instant::now(),
+                partial_name: "the test's partial limit".to_string(),
+            };
+            let request = SearchRequestBuilder::new()
+                .query_dsl("title:hello")
+                .allow_partial_results(allow_partial_results)
+                .build();
+            run(&engine, Some(limit), |guard, interrupt| async move {
+                opened(&guard)?
+                    .search_with(request, &interrupt)
+                    .await
+                    .map_err(error::to_status)
+            })
+        };
+
+        let partial = search(true).await.unwrap();
+        assert!(partial.partial);
+        assert!(partial.results.is_empty());
+        assert_eq!(
+            partial.partial_reason.as_deref(),
+            Some("the request ran past the test's partial limit before the search started")
+        );
+        let complete = search(false).await.unwrap();
+        assert!(!complete.partial);
+        assert_eq!(complete.results.len(), 1);
+    }
+
+    /// No engine, and a limit of `limit` from now, partial results included.
     fn setup(limit: Option<Duration>) -> (Arc<RwLock<Option<Engine>>>, Option<CallLimit>) {
         let limit = limit.map(|limit| CallLimit {
             deadline: Instant::now() + limit,
             name: "the test's limit".to_string(),
+            partial_deadline: Instant::now() + limit,
+            partial_name: "the test's limit".to_string(),
         });
         (Arc::new(RwLock::new(None)), limit)
     }

@@ -565,6 +565,28 @@ curl -X POST http://localhost:8080/v1/search \
 {"error":{"code":400,"message":"Invalid argument: spell_correction: num_sug must be 1 or more, got 0"}}
 ```
 
+#### 部分の結果を返す検索
+
+`"allow_partial_results": true` を指定すると、時間の上限で切れた検索は、
+`504 Gateway Timeout` の代わりに、それまでに集めた結果を返します（Issue #1980）。
+こうした検索は、`server.search_timeout_ms` の 90% か lexical の `timeout_ms` で止まり、
+残りの時間で応答します。そのときまでに仕事が終わっていなければ（埋め込みを待つ間に
+上限を超えたときなど）、呼び出しは 100% の上限で `504 Gateway Timeout` になります。
+
+```bash
+curl -X POST http://localhost:8080/v1/search \
+  -H 'Content-Type: application/json' \
+  -d '{"query": "body:rust", "track_total_hits": true, "allow_partial_results": true}'
+```
+
+上限で切れたとき、本文には `"partial": true` と、上限と段を名指す `"partial_reason"`
+（例: `"the request ran past 90% of the server's time limit of 30000 ms while scanning postings"`）
+が付き、求めた `"total_hits"` は、数えるのが止まったとき `"relation": "gte"` になります。結果は調べた範囲で
+正しいもので、途中までの仕事では誤った結果になる段（filter や語の展開など）は何も
+返しません（[gRPC API → 部分の結果](grpc_api.md#部分の結果) を参照）。最後まで終えた
+検索の本文には、これらのキーは付きません。`true`・`false`・`null` 以外の値は
+`400 Bad Request` で拒否されます。
+
 ### ストリーミング検索（SSE）
 
 `/v1/search/stream` エンドポイントは Server-Sent Events（SSE）として結果を返します。各結果は個別のイベントとして送信されます。
@@ -603,6 +625,13 @@ data: {"fields":{"body":"Why Rust has no garbage collector"},"group_key":"faq","
 {"error":{"code":400,"message":"a streamed search returns no spell correction; send spell_correction to a search that is not streamed"}}
 ```
 
+部分の結果の印を付ける場所もないので、`"allow_partial_results": true` を指定した要求も
+同じく拒否されます（Issue #1980）。
+
+```json
+{"error":{"code":400,"message":"a streamed search cannot mark a partial result; send allow_partial_results to a search that is not streamed"}}
+```
+
 ### バッチ検索
 
 `POST /v1/search/batch` は、独立した複数の検索を 1 回のリクエストで実行します（Issue #714）。`queries` は配列で、各要素は [`POST /v1/search`](#検索) の本文と同じものを受け付けます。サーバーはそれらを並列に実行し、レスポンスはクエリごとの `{"results": [...]}` を `queries` の順に持ちます。
@@ -630,6 +659,11 @@ curl -X POST http://localhost:8080/v1/search/batch \
 ```json
 {"results":[{"results":[],"spell_correction":{"collation":"body:ownership","replaced":false,"suggestions":[{"end_offset":13,"field":"body","start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"}]}},{"results":[{"fields":{"body":"Why Rust has no garbage collector"},"id":"faq","score":0.9227996468544006}]}]}
 ```
+
+各クエリは、それぞれの [`allow_partial_results`](#部分の結果を返す検索) も持ち、
+時間の上限で切れたクエリの要素にだけ `"partial"` と `"partial_reason"` が付きます
+（Issue #1980）。部分の結果を求めずに切れたクエリは、これまでどおり batch 全体を
+`504 Gateway Timeout` で失敗させます。
 
 `queries` が空なら `{"results":[]}` を返します。`queries` のない本文は `400 Bad Request`（``missing `queries` field``）で拒否され、配列でない `queries` も同じく拒否されます（`` `queries` must be an array``）。サーバーはどのクエリを実行するよりも先に全クエリを読み、不正なクエリや、`offset + limit` が `max_result_window` を超えるクエリがあれば、その位置で始まるメッセージの `400 Bad Request` で拒否します。
 
@@ -772,7 +806,8 @@ curl -X POST http://localhost:8080/v1/search \
 
 server の時間の上限 `server.search_timeout_ms`（既定 30 秒）か lexical の `timeout_ms` を
 超えた検索・batch の検索・綴りの候補は、上限を名指すメッセージとともに
-`504 Gateway Timeout` で失敗します（Issue #1965）。接続を閉じると、server の側でその呼び出しの
+`504 Gateway Timeout` で失敗します（Issue #1965）。
+[部分の結果](#部分の結果を返す検索)を求めた検索が、呼び出しの上限の前に切れたときを除きます。接続を閉じると、server の側でその呼び出しの
 仕事が止まります。gRPC のサービスが取り消しと報告した呼び出しは `499`（Client Closed Request）
 になります。[gRPC API → 時間の上限と取り消し](grpc_api.md#時間の上限と取り消し) を参照してください。
 

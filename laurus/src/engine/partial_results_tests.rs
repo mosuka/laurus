@@ -809,7 +809,8 @@ fn a_cut_refill_round_keeps_the_round_before() {
 }
 
 /// A search with a spell correction that allows partial results keeps
-/// what it found, marked partial: uncorrected when its suggestions are cut,
+/// what it found, marked partial: uncorrected when the search or its
+/// suggestions are cut,
 /// and without the collation when the collation's search is cut before it
 /// finds a document, as any collation that finds none; a collation whose
 /// cut search found documents stands.

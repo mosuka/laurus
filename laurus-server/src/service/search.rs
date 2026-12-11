@@ -89,9 +89,10 @@ impl SearchServiceTrait for SearchService {
     /// Executes a search query and streams results back one at a time.
     ///
     /// The stream carries only results, so a request that asks for a total
-    /// hit count (Issue #1472) or a spell correction (Issue #1960) is
-    /// rejected with `INVALID_ARGUMENT` before the search runs, instead of
-    /// computing and dropping them.
+    /// hit count (Issue #1472), a spell correction (Issue #1960) or partial
+    /// results (Issue #1980) is rejected with `INVALID_ARGUMENT` before the
+    /// search runs, instead of computing and dropping them, or of streaming
+    /// a partial result without its mark.
     async fn search_stream(
         &self,
         request: Request<SearchRequest>,
@@ -110,6 +111,13 @@ impl SearchServiceTrait for SearchService {
             return Err(Status::invalid_argument(
                 "a streamed search returns no spell correction; send spell_correction to a \
                  search that is not streamed",
+            ));
+        }
+        // Nor the mark of a partial result (Issue #1980).
+        if search_request.allow_partial_results {
+            return Err(Status::invalid_argument(
+                "a streamed search cannot mark a partial result; send allow_partial_results \
+                 to a search that is not streamed",
             ));
         }
 

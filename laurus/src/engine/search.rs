@@ -1101,8 +1101,9 @@ pub struct SearchResponse {
     /// - The page's documents are read past the limit; highlighting stops
     ///   at the limit, the hits after it having none.
     /// - A [spell correction](SearchRequest::spell_correction): the search's
-    ///   hits, uncorrected when the suggestions were cut, and without the
-    ///   collation when its search was cut before it found a document.
+    ///   hits, uncorrected when the search or its suggestions were cut,
+    ///   and without the collation when its search was cut before it found
+    ///   a document.
     pub partial: bool,
     /// Why the response is [`partial`](Self::partial): the limit reached and
     /// the stage cut, such as `"the request ran past the lexical timeout_ms

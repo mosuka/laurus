@@ -296,7 +296,7 @@ Each stage returns a correct answer over the part it searched, or nothing:
 | A grouped search | The groups of the last round that finished, or, when the first round was cut, those of its hits |
 | A rescore | The first stage's order and scores, not rescored |
 | Highlighting | The hits after the cut have no highlights; `total_hits` is unchanged |
-| A spell correction | The search's hits, uncorrected when the suggestions are cut, and without the collation when its search is cut before it finds a document |
+| A spell correction | The search's hits, uncorrected when the search or its suggestions are cut, and without the collation when its search is cut before it finds a document |
 
 The page's documents are read past the limit, as the page is bounded by
 `offset + limit`. In `search_batch_with`, each search reads its own
@@ -395,7 +395,7 @@ if let Some(total) = response.total_hits {
 | :--- | :--- | :--- | :--- |
 | `field_boosts` | `HashMap<String, f32>` | Empty | Per-field score multipliers, each finite and at least `0` (`-0.0` is rejected); `0` keeps a match with a lexical score of `0` (a `CombinedFields` multi-field query still rejects `0`) |
 | `min_score` | `f32` | 0.0 | Minimum score threshold; must be finite. A search rejects a negative boost, so lexical scores are never negative and a negative threshold is the same as `0.0` |
-| `timeout_ms` | `Option<u64>` | None | Time limit of the lexical search in milliseconds; past it the search fails with `DeadlineExceeded`. It also bounds the walk over a field's terms that expands a multi-term query |
+| `timeout_ms` | `Option<u64>` | None | Time limit of the lexical search in milliseconds; past it the search fails with `DeadlineExceeded`, or, when it allows partial results, returns what it collected (see [Partial results](#partial-results)). It also bounds the walk over a field's terms that expands a multi-term query |
 | `parallel` | `bool` | false | Run segment search in parallel |
 | `sort_by` | `SortField` | `Score` | Sort order for lexical results |
 | `highlight` | `Option<HighlightOptions>` | None | Fields and configuration for search-result highlighting; `None` leaves every hit's `SearchResult::highlights` empty. Set via `SearchRequestBuilder::highlight` / `.highlight_config`, see [Highlighting](./highlighting.md). Ignored by vector-only requests. |
