@@ -128,13 +128,15 @@ A name the method does not take is PHP's own `\Error` (`Unknown named parameter 
 
 ### Spell correction
 
-`search`, `searchBatch` and `SearchRequest` take `$spellCorrection` (Issue #1960), which corrects the spelling of the query string when the search finds few documents, as Solr's spell-check component with collation does: each word gets suggestions, the best of each make up a collation, and the collation is searched. See [Spell Correction in a Search](../laurus/spelling_correction.md#spell-correction-in-a-search). It is an associative array with any of the keys of the HTTP gateway's `"spell_correction"`, in snake_case as `$highlight`'s keys are; one left out, or `null`, keeps its default, and `[]` corrects with the defaults:
+`search`, `searchBatch` and `SearchRequest` take `$spellCorrection` (Issue #1960), which corrects the spelling of the query string when the search finds few documents, as Solr's spell-check component with collation does: each word gets suggestions, their combinations make up collations, best first, and the collations are searched. See [Spell Correction in a Search](../laurus/spelling_correction.md#spell-correction-in-a-search). It is an associative array with any of the keys of the HTTP gateway's `"spell_correction"`, in snake_case as `$highlight`'s keys are; one left out, or `null`, keeps its default, and `[]` corrects with the defaults:
 
 | Key | Default | Description |
 | :--- | :--- | :--- |
 | `field` | the schema's first default field | Where a word of the query with no field is checked: an indexed Text field |
 | `suggest_below` | `10` | The words get suggestions when the search's total is below this; `0` never asks |
-| `replace_below` | `0` | When the search's total is below this and the collation finds documents, the response's results and total are the collation's |
+| `replace_below` | `0` | When the search's total is below this and a collation finds documents, the response's results and total are those of the first collation found |
+| `max_collations` | `1` | The most collations returned, each one that found documents, 1 or more |
+| `max_collation_tries` | `1` | How many combinations of the suggestions are taken, best first, to find the collations, 1 or more and at most the engine's limit (100 by default); each that changes the query string is searched. More combinations need `num_sug` above 1 |
 | `num_sug` | `1` | The most suggestions per word, 1 or more. In `'always'` mode a word the index holds is its own first suggestion, before these |
 | `suggest_mode`, `max_edits`, `min_prefix`, `max_inspections`, `accuracy`, `threshold_frequency`, `min_query_length`, `max_query_length`, `max_query_frequency`, `comparator` | as for `suggest` | The settings of [`suggest`](#spelling-suggestions) (`$suggestMode`, `$maxEdits`, ...), with the same types |
 
@@ -147,21 +149,36 @@ $response = $index->search(
     spellCorrection: ["replace_below" => 1],
 );
 $correction = $response->getSpellCorrection();
-echo $correction->getCollation();          // body:ownership body:rules
-var_export($correction->isReplaced());     // true
-echo $correction->getCollationTotalHits(); // TotalHits(value=1, relation='eq')
+$collation = $correction->getCollations()[0];
+echo $collation["query"];                   // body:ownership body:rules
+echo $collation["totalHits"];               // TotalHits(value=1, relation='eq')
+echo json_encode($collation["corrections"]);
+// [{"token":"ownrship","startOffset":5,"endOffset":13,"word":"ownership"},{"token":"ruls","startOffset":19,"endOffset":23,"word":"rules"}]
+var_export($correction->isReplaced());      // true
 echo json_encode(array_map(fn ($r) => $r->getId(), $response->getResults())); // ["manual"]
 echo json_encode($correction->getSuggestions()[1]);
 // {"field":"body","token":"ruls","startOffset":19,"endOffset":23,"suggestions":[{"word":"rules","score":0.75,"freq":1}]}
+echo $correction;                           // SpellCorrectionResult(suggestions=2, collations=1, replaced=true)
 ```
 
-The query finds no document, so each word gets suggestions, with its byte offsets in the query string. The collation finds one, and `replace_below` 1 makes its results the response's. `getSpellCorrection()` returns a [`SpellCorrectionResult`](#spellcorrectionresult), and `null` when the search did not ask. `searchBatch` corrects each query string; a `SearchRequest` element uses its own.
+The query finds no document, so each word gets suggestions, with its byte offsets in the query string. The collation finds one, and `replace_below` 1 makes its results the response's. Each collation is an associative array with the corrected `'query'`, its `'totalHits'`, counted as `$trackTotalHits` asks (`null` when it asks for none), and the `'corrections'` that make it up. `getSpellCorrection()` returns a [`SpellCorrectionResult`](#spellcorrectionresult), and `null` when the search did not ask. `searchBatch` corrects each query string; a `SearchRequest` element uses its own.
+
+With `num_sug` 2, "ruls" gets "rules" and "rust", and both combinations find documents (Issue #1991):
+
+```php
+$several = $index->search(
+    "body:ownrship body:ruls",
+    spellCorrection: ["num_sug" => 2, "max_collation_tries" => 4, "max_collations" => 3],
+);
+echo json_encode(array_column($several->getSpellCorrection()->getCollations(), "query"));
+// ["body:ownership body:rules","body:ownership body:rust"]
+```
 
 The values are read as they are, without PHP's type juggling, as `$trackTotalHits` is. A value that is not an array throws `\TypeError` and a key it does not take `\ValueError`. A value of the wrong type throws `\TypeError` and an int out of range `\ValueError`, its message naming the key as `spellCorrection['num_sug']`. The counts are read as `suggest` reads them, and `suggest_below` and `replace_below` take an int from 0 up. The engine's checks throw `\ValueError`:
 
 ```php
 $index->search("body:ownrship", spellCorrection: ["size" => 3]);
-// ValueError: Index::search: unknown key 'size' in spellCorrection, expected one of field, suggest_below, replace_below, num_sug, suggest_mode, max_edits, min_prefix, max_inspections, accuracy, threshold_frequency, min_query_length, max_query_length, max_query_frequency, comparator
+// ValueError: Index::search: unknown key 'size' in spellCorrection, expected one of field, suggest_below, replace_below, num_sug, suggest_mode, max_edits, min_prefix, max_inspections, accuracy, threshold_frequency, min_query_length, max_query_length, max_query_frequency, comparator, max_collations, max_collation_tries
 $index->search("body:ownrship", spellCorrection: ["num_sug" => 0]);
 // ValueError: Invalid argument: spell_correction: num_sug must be 1 or more, got 0
 ```
@@ -882,11 +899,10 @@ What a search's spell correction found (Issue #1960), from `SearchResponse::getS
 | Method | Description |
 | :--- | :--- |
 | `getSuggestions(): array` | Each word checked, in the order of the query, as a token of `suggest()`. Empty when the search found enough documents not to ask. |
-| `getCollation(): ?string` | The query string with each word replaced by its best suggestion; `null` when that would not change it or finds no document. |
-| `getCollationTotalHits(): ?TotalHits` | With `$trackTotalHits`, the collation's total; `null` when there is no collation or no total was asked for. |
-| `isReplaced(): bool` | Whether the response's results and total are the collation's. |
+| `getCollations(): array` | The collations that found documents, best first, at most `max_collations` (Issue #1991). Each is an associative array `['query' => string, 'totalHits' => ?TotalHits, 'corrections' => array]`: the query string with the corrections made, its total, counted as `$trackTotalHits` asks and `null` when it asks for none, and each word replaced, as `['token', 'startOffset', 'endOffset', 'word']`, with its byte offsets in the query string and the suggestion that replaced it. Empty when the search did not ask, or no collation tried found any. |
+| `isReplaced(): bool` | Whether the response's results and total are those of the first collation. |
 
-Cast to a string, it gives `SpellCorrectionResult(suggestions=2, collation="body:ownership body:rules", replaced=true)`. See [Spell correction](#spell-correction) and [Results](../laurus/spelling_correction.md#results).
+Cast to a string, it gives `SpellCorrectionResult(suggestions=2, collations=1, replaced=true)`. See [Spell correction](#spell-correction) and [Results](../laurus/spelling_correction.md#results).
 
 ### TotalHits
 

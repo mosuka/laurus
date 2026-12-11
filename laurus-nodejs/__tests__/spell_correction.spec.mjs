@@ -1,5 +1,6 @@
 /**
- * The spell correction of a search's query string (Issue #1960).
+ * The spell correction of a search's query string (Issue #1960), with
+ * several collations (Issue #1991).
  *
  * `Index.search` takes it as its 8th argument, after `trackTotalHits`,
  * `Index.searchBatch` as its 7th, and `SearchRequest` as its
@@ -61,10 +62,19 @@ describe("a search's spell correction", () => {
     const searchWord = correction.suggestions[0].suggestions[0];
     expect(searchWord.score).toBeCloseTo(0.8, 6);
     expect(searchWord.freq).toBe(2);
-    expect(correction.collation).toBe("search engine");
-    // The collation is counted as `trackTotalHits` asks, and the results
-    // stay the query's: it found none.
-    expect(correction.collationTotalHits).toEqual({ value: 3, relation: "eq" });
+    // The collation, with the words it replaced and their byte offsets in
+    // the query string. It is counted as `trackTotalHits` asks, and the
+    // results stay the query's: it found none.
+    expect(correction.collations).toEqual([
+      {
+        query: "search engine",
+        totalHits: { value: 3, relation: "eq" },
+        corrections: [
+          { token: "serch", startOffset: 0, endOffset: 5, word: "search" },
+          { token: "engne", startOffset: 6, endOffset: 11, word: "engine" },
+        ],
+      },
+    ]);
     expect(correction.replaced).toBe(false);
     expect(response.results).toEqual([]);
     expect(response.totalHits.value).toBe(0);
@@ -75,14 +85,27 @@ describe("a search's spell correction", () => {
     expect((await search(index, "serch engne", null)).spellCorrection).toBeUndefined();
     // Without a total asked for, the collation has none either.
     const correction = (await search(index, "serch engne", {})).spellCorrection;
-    expect(correction.collation).toBe("search engine");
-    expect(correction.collationTotalHits).toBeUndefined();
+    expect(correction.collations.map((c) => c.query)).toEqual(["search engine"]);
+    expect(correction.collations[0].totalHits).toBeUndefined();
+    // "search" is in the index, so there is no collation.
+    expect((await search(index, "search", {})).spellCorrection.collations).toEqual([]);
+  });
+
+  it("returns several collations best first", async () => {
+    // Issue #1991: "engim" suggests "engin" (1 edit) and "engine" (2), and
+    // both find documents.
+    const settings = { numSug: 2, maxCollationTries: 2, maxCollations: 2 };
+    const correction = (await search(index, "engim", settings)).spellCorrection;
+    expect(correction.collations.map((c) => c.query)).toEqual(["engin", "engine"]);
+    // One collation by default.
+    const one = (await search(index, "engim", { numSug: 2 })).spellCorrection;
+    expect(one.collations.map((c) => c.query)).toEqual(["engin"]);
   });
 
   it("replaces the results below replaceBelow", async () => {
     const response = await search(index, "serch", { replaceBelow: 1 });
     expect(response.spellCorrection.replaced).toBe(true);
-    expect(response.spellCorrection.collation).toBe("search");
+    expect(response.spellCorrection.collations[0].query).toBe("search");
     expect(ids(response)).toEqual(["doc0", "doc1"]);
   });
 
@@ -134,6 +157,14 @@ describe("a search's spell correction", () => {
 
   it.each([
     ["numSug 0", { numSug: 0 }, /num_sug must be 1 or more/],
+    ["maxCollations 0", { maxCollations: 0 }, /max_collations must be 1 or more/],
+    ["maxCollationTries 0", { maxCollationTries: 0 }, /max_collation_tries must be 1 or more/],
+    [
+      "maxCollationTries past the limit",
+      { maxCollationTries: 101 },
+      /more than the engine's max_collation_tries \(100\)/,
+    ],
+    ["a fractional maxCollations", { maxCollations: 1.5 }, /spellCorrection\.maxCollations/],
     ["maxInspections 0", { maxInspections: 0 }, /max_inspections must be 1 or more/],
     ["maxEdits 3", { maxEdits: 3 }, /max_edits/],
     ["an unknown mode", { suggestMode: "missing" }, /unknown suggest mode "missing"/],
@@ -172,7 +203,7 @@ describe("a search's spell correction", () => {
       undefined,
       { replaceBelow: 1 },
     );
-    expect(responses.map((r) => r.spellCorrection.collation)).toEqual(["search", "engine"]);
+    expect(responses.map((r) => r.spellCorrection.collations[0].query)).toEqual(["search", "engine"]);
     expect(responses.map(ids)).toEqual([
       ["doc0", "doc1"],
       ["doc0", "doc2"],

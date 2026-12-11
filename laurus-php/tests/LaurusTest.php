@@ -4556,11 +4556,22 @@ class LaurusTest extends TestCase
         $search = $correction->getSuggestions()[0]["suggestions"][0];
         $this->assertEqualsWithDelta(0.8, $search["score"], 1e-6);
         $this->assertSame(2, $search["freq"]);
-        $this->assertSame("search engine", $correction->getCollation());
+        $collations = $correction->getCollations();
+        $this->assertCount(1, $collations);
+        $this->assertSame("search engine", $collations[0]["query"]);
+        // The words it replaced, with their byte offsets in the query
+        // string (Issue #1991).
+        $this->assertSame(
+            [
+                ["token" => "serch", "startOffset" => 0, "endOffset" => 5, "word" => "search"],
+                ["token" => "engne", "startOffset" => 6, "endOffset" => 11, "word" => "engine"],
+            ],
+            $collations[0]["corrections"],
+        );
         // The collation is counted as `$trackTotalHits` asks, and the
         // results stay the query's: it found none.
-        $this->assertSame(3, $correction->getCollationTotalHits()->getValue());
-        $this->assertSame("eq", $correction->getCollationTotalHits()->getRelation());
+        $this->assertSame(3, $collations[0]["totalHits"]->getValue());
+        $this->assertSame("eq", $collations[0]["totalHits"]->getRelation());
         $this->assertFalse($correction->isReplaced());
         $this->assertSame([], $response->getResults());
         $this->assertSame(0, $response->getTotalHits()->getValue());
@@ -4572,8 +4583,27 @@ class LaurusTest extends TestCase
         $this->assertNull($idx->search("serch engne")->getSpellCorrection());
         // Without a total asked for, the collation has none either.
         $correction = $idx->search("serch engne", spellCorrection: [])->getSpellCorrection();
-        $this->assertSame("search engine", $correction->getCollation());
-        $this->assertNull($correction->getCollationTotalHits());
+        $this->assertSame(["search engine"], array_column($correction->getCollations(), "query"));
+        $this->assertNull($correction->getCollations()[0]["totalHits"]);
+        // "search" is in the index, so there is no collation.
+        $this->assertSame(
+            [],
+            $idx->search("search", spellCorrection: [])->getSpellCorrection()->getCollations(),
+        );
+    }
+
+    public function testSpellCorrectionReturnsSeveralCollationsBestFirst(): void
+    {
+        // Issue #1991: "engim" suggests "engin" (1 edit) and "engine" (2),
+        // and both find documents.
+        $idx = $this->createSpellCorrectionIndex();
+        $settings = ["num_sug" => 2, "max_collation_tries" => 2, "max_collations" => 2];
+        $correction = $idx->search("engim", spellCorrection: $settings)->getSpellCorrection();
+        $this->assertSame(["engin", "engine"], array_column($correction->getCollations(), "query"));
+        // One collation by default.
+        $correction = $idx->search("engim", spellCorrection: ["num_sug" => 2])->getSpellCorrection();
+        $this->assertSame(["engin"], array_column($correction->getCollations(), "query"));
+        $this->assertStringContainsString("collations=1", (string) $correction);
     }
 
     public function testSpellCorrectionReplaceBelowReplacesTheResults(): void
@@ -4581,7 +4611,7 @@ class LaurusTest extends TestCase
         $idx = $this->createSpellCorrectionIndex();
         $response = $idx->search("serch", spellCorrection: ["replace_below" => 1]);
         $this->assertTrue($response->getSpellCorrection()->isReplaced());
-        $this->assertSame("search", $response->getSpellCorrection()->getCollation());
+        $this->assertSame("search", $response->getSpellCorrection()->getCollations()[0]["query"]);
         $this->assertSame(["doc0", "doc1"], $this->resultIds($response));
     }
 
@@ -4656,6 +4686,18 @@ class LaurusTest extends TestCase
         $idx = $this->createSpellCorrectionIndex();
         $cases = [
             [["num_sug" => 0], \ValueError::class, "num_sug must be 1 or more"],
+            [["max_collations" => 0], \ValueError::class, "max_collations must be 1 or more"],
+            [["max_collation_tries" => 0], \ValueError::class, "max_collation_tries must be 1 or more"],
+            [
+                ["max_collation_tries" => 101],
+                \ValueError::class,
+                "more than the engine's max_collation_tries (100)",
+            ],
+            [
+                ["max_collations" => "2"],
+                \TypeError::class,
+                "Index::search: spellCorrection['max_collations'] must be an int, got a value of type String",
+            ],
             [["max_inspections" => 0], \ValueError::class, "max_inspections must be 1 or more"],
             [["max_edits" => 3], \ValueError::class, "max_edits"],
             [["accuracy" => NAN], \ValueError::class, "accuracy must be finite"],
@@ -4735,8 +4777,8 @@ class LaurusTest extends TestCase
             ["serch", "engne", $plain],
             spellCorrection: ["replace_below" => 1],
         );
-        $this->assertSame("search", $responses[0]->getSpellCorrection()->getCollation());
-        $this->assertSame("engine", $responses[1]->getSpellCorrection()->getCollation());
+        $this->assertSame("search", $responses[0]->getSpellCorrection()->getCollations()[0]["query"]);
+        $this->assertSame("engine", $responses[1]->getSpellCorrection()->getCollations()[0]["query"]);
         $this->assertSame(["doc0", "doc1"], $this->resultIds($responses[0]));
         $this->assertSame(["doc0", "doc2"], $this->resultIds($responses[1]));
         // A SearchRequest uses its own.

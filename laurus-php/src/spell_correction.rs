@@ -2,22 +2,23 @@
 //! [`SpellCorrection`] from a search's `$spellCorrection` array, and what it
 //! found as a `Laurus\SpellCorrectionResult`.
 
+use ext_php_rs::convert::IntoZval;
 use ext_php_rs::prelude::*;
-use ext_php_rs::types::Zval;
 use ext_php_rs::types::array::ArrayKey;
+use ext_php_rs::types::{ZendHashTable, Zval};
 use ext_php_rs::zend::ce;
 use laurus::{
-    SpellCorrection, SpellCorrectionResult, SuggestMode, SuggestWordComparator, TermSuggestions,
-    TotalHits,
+    Collation, SpellCorrection, SpellCorrectionResult, SuggestMode, SuggestWordComparator,
+    TermSuggestions,
 };
 
 use crate::convert::unsigned_param;
 use crate::search::PhpTotalHits;
-use crate::suggest::{CheckerOptions, set_checker_settings, tokens_to_zval};
+use crate::suggest::{CheckerOptions, insert, long, set_checker_settings, tokens_to_zval};
 
 /// The keys of a `$spellCorrection` array: the HTTP gateway's, the names of
 /// laurus's `SpellCorrection` fields.
-const KEYS: [&str; 14] = [
+const KEYS: [&str; 16] = [
     "field",
     "suggest_below",
     "replace_below",
@@ -32,6 +33,8 @@ const KEYS: [&str; 14] = [
     "max_query_length",
     "max_query_frequency",
     "comparator",
+    "max_collations",
+    "max_collation_tries",
 ];
 
 /// An exception of `class`, its message starting with `context`.
@@ -130,7 +133,8 @@ impl Values<'_> {
 
 /// Read a search's `$spellCorrection` as the HTTP gateway reads its
 /// `"spell_correction"`: an associative array with any of the keys
-/// `field`, `suggest_below`, `replace_below` and the settings of
+/// `field`, `suggest_below`, `replace_below`, `max_collations`,
+/// `max_collation_tries` and the settings of
 /// `Index::suggest` in snake_case (`num_sug`, `suggest_mode`, ...), each
 /// left out or `null` keeping the [`SpellCorrection`] default; `null` for
 /// the whole is no correction. An empty array corrects with the defaults.
@@ -209,6 +213,13 @@ pub fn parse_spell_correction(
     if let Some(replace_below) = values.int::<u64>("replace_below")? {
         correction.replace_below = replace_below;
     }
+    // Issue #1991.
+    if let Some(max_collations) = values.count("max_collations")? {
+        correction.max_collations = max_collations;
+    }
+    if let Some(max_collation_tries) = values.count("max_collation_tries")? {
+        correction.max_collation_tries = max_collation_tries;
+    }
     set_checker_settings!(settings, &mut correction);
     Ok(Some(correction))
 }
@@ -224,21 +235,69 @@ pub fn parse_spell_correction(
 ///     the query string (`'startOffset'`, `'endOffset'`, in UTF-8) and its
 ///     `'suggestions'`, best first, each with `'word'`, `'score'` and
 ///     `'freq'`. Empty when the search found enough documents not to ask.
-///   - `getCollation()` (string | null): The query string with each word
-///     replaced by its best suggestion, when that changes it and the
-///     collation finds documents.
-///   - `getCollationTotalHits()` (TotalHits | null): The collation's total,
-///     counted as `$trackTotalHits` asks; null when it asks for none or
-///     there is no collation.
+///   - `getCollations()` (array): The collations that found documents,
+///     best first, at most `max_collations` (Issue #1991); empty when the
+///     search found enough documents not to ask, or none found any. Each
+///     is an array of `'query'`, the query string with some of its words
+///     replaced; `'totalHits'`, its total as a `TotalHits`, counted as
+///     `$trackTotalHits` asks, null when it asks for none; and
+///     `'corrections'`, the words it replaced, each an array of `'token'`,
+///     its byte offsets in the query string (`'startOffset'`,
+///     `'endOffset'`) and the `'word'` put in its place.
 ///   - `isReplaced()` (bool): Whether the response's results and total are
-///     the collation's (`replace_below`).
+///     those of the first collation (`replace_below`).
 #[php_class]
 #[php(name = "Laurus\\SpellCorrectionResult")]
 pub struct PhpSpellCorrectionResult {
     suggestions: Vec<TermSuggestions>,
-    collation: Option<String>,
-    collation_total_hits: Option<TotalHits>,
+    collations: Vec<Collation>,
     replaced: bool,
+}
+
+/// A collation as `['query', 'totalHits', 'corrections' => [['token',
+/// 'startOffset', 'endOffset', 'word']]]`, with the camelCase keys of
+/// [`tokens_to_zval`] (Issue #1991).
+fn collation_to_zval(collation: &Collation) -> PhpResult<Zval> {
+    let mut corrections = ZendHashTable::new();
+    for correction in &collation.corrections {
+        let mut entry = ZendHashTable::new();
+        let mut token = Zval::new();
+        token.set_string(&correction.token, false)?;
+        insert(&mut entry, "token", token)?;
+        insert(
+            &mut entry,
+            "startOffset",
+            long(correction.start_offset as i64),
+        )?;
+        insert(&mut entry, "endOffset", long(correction.end_offset as i64))?;
+        let mut word = Zval::new();
+        word.set_string(&correction.word, false)?;
+        insert(&mut entry, "word", word)?;
+        let mut entry_zv = Zval::new();
+        entry_zv.set_hashtable(entry);
+        corrections
+            .push(entry_zv)
+            .map_err(|_| PhpException::from("failed to push a correction".to_string()))?;
+    }
+    let mut table = ZendHashTable::new();
+    let mut query = Zval::new();
+    query.set_string(&collation.query, false)?;
+    insert(&mut table, "query", query)?;
+    let total_hits = match collation.total_hits {
+        Some(total) => PhpTotalHits::from(total).into_zval(false)?,
+        None => {
+            let mut null = Zval::new();
+            null.set_null();
+            null
+        }
+    };
+    insert(&mut table, "totalHits", total_hits)?;
+    let mut corrections_zv = Zval::new();
+    corrections_zv.set_hashtable(corrections);
+    insert(&mut table, "corrections", corrections_zv)?;
+    let mut zval = Zval::new();
+    zval.set_hashtable(table);
+    Ok(zval)
 }
 
 #[php_impl]
@@ -248,30 +307,29 @@ impl PhpSpellCorrectionResult {
         tokens_to_zval(&self.suggestions)
     }
 
-    /// Return the collation, or null.
-    pub fn get_collation(&self) -> Option<String> {
-        self.collation.clone()
+    /// Return the collations as an array, best first.
+    pub fn get_collations(&self) -> PhpResult<Zval> {
+        let mut list = ZendHashTable::new();
+        for collation in &self.collations {
+            list.push(collation_to_zval(collation)?)
+                .map_err(|_| PhpException::from("failed to push a collation".to_string()))?;
+        }
+        let mut zval = Zval::new();
+        zval.set_hashtable(list);
+        Ok(zval)
     }
 
-    /// Return the collation's total as a `TotalHits`, or null.
-    pub fn get_collation_total_hits(&self) -> Option<PhpTotalHits> {
-        self.collation_total_hits.map(PhpTotalHits::from)
-    }
-
-    /// Return whether the response's results are the collation's.
+    /// Return whether the response's results are the first collation's.
     pub fn is_replaced(&self) -> bool {
         self.replaced
     }
 
     /// Return a string representation.
     pub fn __to_string(&self) -> String {
-        let collation = self
-            .collation
-            .as_ref()
-            .map_or_else(|| "null".to_string(), |c| format!("{c:?}"));
         format!(
-            "SpellCorrectionResult(suggestions={}, collation={collation}, replaced={})",
+            "SpellCorrectionResult(suggestions={}, collations={}, replaced={})",
             self.suggestions.len(),
+            self.collations.len(),
             self.replaced
         )
     }
@@ -281,10 +339,7 @@ impl From<SpellCorrectionResult> for PhpSpellCorrectionResult {
     fn from(result: SpellCorrectionResult) -> Self {
         Self {
             suggestions: result.suggestions,
-            // Issue #1991: the best collation, the only one a binding asks
-            // for until it takes the settings that ask for more.
-            collation: result.collations.first().map(|best| best.query.clone()),
-            collation_total_hits: result.collations.first().and_then(|best| best.total_hits),
+            collations: result.collations,
             replaced: result.replaced,
         }
     }

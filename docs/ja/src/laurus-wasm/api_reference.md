@@ -352,13 +352,15 @@ console.log((await index.search("body:rust", 2)).totalHits); // undefined
 
 #### スペル修正
 
-`search` の `spellCorrection`（Issue #1960）は、検索で見つかる文書が少ないときに、Solr の spell-check コンポーネントの collation と同じく、クエリのスペルを修正します。各語が候補を得て、各語の最もよい候補で collation を作り、その collation で検索します。[検索の中のスペル修正](../laurus/spelling_correction.md#検索の中のスペル修正)を参照してください。これを受けるのは `search` だけです。値は、HTTP ゲートウェイの `"spell_correction"` のキーを camelCase にして任意に持つオブジェクトです。省いたキー、`undefined` や `null` にしたキーは既定値になり、`{}` は既定値で修正します。
+`search` の `spellCorrection`（Issue #1960）は、検索で見つかる文書が少ないときに、Solr の spell-check コンポーネントの collation と同じく、クエリのスペルを修正します。各語が候補を得て、候補の組み合わせでよい順に collation を作り、その collation で検索します。[検索の中のスペル修正](../laurus/spelling_correction.md#検索の中のスペル修正)を参照してください。これを受けるのは `search` だけです。値は、HTTP ゲートウェイの `"spell_correction"` のキーを camelCase にして任意に持つオブジェクトです。省いたキー、`undefined` や `null` にしたキーは既定値になり、`{}` は既定値で修正します。
 
 | オプション | 既定値 | 説明 |
 | :--- | :--- | :--- |
 | `field` | スキーマの最初のデフォルトのフィールド | クエリの中のフィールドの無い語を調べるフィールド。索引済みの Text フィールドでなければならない |
 | `suggestBelow` | `10` | 検索の件数がこれ未満のとき、各語が候補を得る。`0` では候補を求めない |
-| `replaceBelow` | `0` | 検索の件数がこれ未満で、collation で文書が見つかったとき、レスポンスの結果と件数を collation のものにする |
+| `replaceBelow` | `0` | 検索の件数がこれ未満で、collation で文書が見つかったとき、レスポンスの結果と件数を、最初に見つかった collation のものにする |
+| `maxCollations` | `1` | 返す collation の最大数。1 以上。どれも文書を見つけたもの |
+| `maxCollationTries` | `1` | collation を探すために、候補の組み合わせを、よい順にいくつ取り出すか。1 以上で、エンジンの上限（既定値は 100）以下。クエリ文字列を変える組み合わせは、それぞれ検索する。組み合わせを増やすには、`numSug` を 2 以上にする |
 | `numSug` | `1` | 1 語あたりの候補の最大数。1 以上。`"always"` モードでは、索引にある語は、これらの候補の前に、それ自身を最初の候補にする |
 | `suggestMode`、`maxEdits`、`minPrefix`、`maxInspections`、`accuracy`、`thresholdFrequency`、`minQueryLength`、`maxQueryLength`、`maxQueryFrequency`、`comparator` | `suggest` と同じ | [`suggest`](#suggestfield-text-options) のオプション。型も同じ |
 
@@ -372,16 +374,28 @@ const response = await index.search(
   { replaceBelow: 1 },
 );
 console.log(JSON.stringify(response.spellCorrection));
-// {"collation":"body:ownership body:rules","collationTotalHits":{"relation":"eq","value":1},"replaced":true,"suggestions":[{"endOffset":13,"field":"body","startOffset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"endOffset":23,"field":"body","startOffset":19,"suggestions":[{"freq":1,"score":0.75,"word":"rules"}],"token":"ruls"}]}
+// {"collations":[{"corrections":[{"endOffset":13,"startOffset":5,"token":"ownrship","word":"ownership"},{"endOffset":23,"startOffset":19,"token":"ruls","word":"rules"}],"query":"body:ownership body:rules","totalHits":{"relation":"eq","value":1}}],"replaced":true,"suggestions":[{"endOffset":13,"field":"body","startOffset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"endOffset":23,"field":"body","startOffset":19,"suggestions":[{"freq":1,"score":0.75,"word":"rules"}],"token":"ruls"}]}
 console.log(JSON.stringify(response.results.map((r) => r.id))); // ["manual"]
 ```
 
-クエリに一致する文書は無いので、各語が、`suggest` のトークンの形で、クエリ文字列の中のバイトの位置とともに候補を得ます。collation は 1 件の文書を見つけ、`replaceBelow` が 1 なので、その結果がレスポンスの結果になります。レスポンスの `spellCorrection` は `{ suggestions, collation, collationTotalHits, replaced }` で、検索が修正を求めなかったときはありません。`collation` は、クエリを変えないとき、または文書が見つからないときにありません。`collationTotalHits` は、collation が無いとき、または総数を求めなかったときにありません。[結果](../laurus/spelling_correction.md#結果)を参照してください。
+クエリに一致する文書は無いので、各語が、`suggest` のトークンの形で、クエリ文字列の中のバイトの位置とともに候補を得ます。collation は 1 件の文書を見つけ、`replaceBelow` が 1 なので、その結果がレスポンスの結果になります。レスポンスの `spellCorrection` は `{ suggestions, collations, replaced }` で、検索が修正を求めなかったときはありません。`collations` は、文書を見つけた collation を、よい順に `maxCollations` 個まで持ちます。各 collation は `{ query, totalHits, corrections: [{ token, startOffset, endOffset, word }] }` で、修正したクエリ、`trackTotalHits` の求めに従って数えた総ヒット数（総数を求めないときはありません）、置き換えた各語（クエリ文字列の中のバイトの位置と、置き換えた候補）を持ちます（Issue #1991）。候補を求めなかったとき、または試したどの collation も文書を見つけなかったときは、`collations` は空です。`replaced` は、レスポンスの結果と件数が、最初の collation のものかを示します。[結果](../laurus/spelling_correction.md#結果)を参照してください。
 
-数の設定（`numSug` など）と `suggestBelow`、`replaceBelow` は、[整数の引数](#整数の引数)と同じく、0 から 4294967295 までの整数です。オブジェクトは `suggest` のオプションと同じように読みます。オブジェクトでない値、受けないキー、型の違う値、範囲外の数では、`search` は `spellCorrection` を示すエラー（数なら `spellCorrection.numSug`）で reject します。受けないキーでも、`undefined` か `null` なら報告しません。laurus が読まないモードや並べ方の名前と、エンジンが断る値（`NaN` と無限大を含む）は、`suggest` と同じくエンジンのエラーで reject します。
+`numSug` を 2 にすると、「ruls」は「rules」と「rust」を候補に得て、2 つの組み合わせがどちらも文書を見つけます（Issue #1991）。
+
+```javascript
+const several = await index.search(
+  "body:ownrship body:ruls",
+  undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+  { numSug: 2, maxCollationTries: 4, maxCollations: 3 },
+);
+console.log(JSON.stringify(several.spellCorrection.collations.map((c) => c.query)));
+// ["body:ownership body:rules","body:ownership body:rust"]
+```
+
+数の設定（`numSug` など）と `maxCollations`、`maxCollationTries`、`suggestBelow`、`replaceBelow` は、[整数の引数](#整数の引数)と同じく、0 から 4294967295 までの整数です。オブジェクトは `suggest` のオプションと同じように読みます。オブジェクトでない値、受けないキー、型の違う値、範囲外の数では、`search` は `spellCorrection` を示すエラー（数なら `spellCorrection.numSug`）で reject します。受けないキーでも、`undefined` か `null` なら報告しません。laurus が読まないモードや並べ方の名前と、エンジンが断る値（`NaN` と無限大を含む）は、`suggest` と同じくエンジンのエラーで reject します。
 
 ```text
-Error: Index.search: unknown field `size` in spellCorrection, expected one of `field`, `suggestBelow`, `replaceBelow`, `numSug`, `suggestMode`, `maxEdits`, `minPrefix`, `maxInspections`, `accuracy`, `thresholdFrequency`, `minQueryLength`, `maxQueryLength`, `maxQueryFrequency`, `comparator`
+Error: Index.search: unknown field `size` in spellCorrection, expected one of `field`, `suggestBelow`, `replaceBelow`, `maxCollations`, `maxCollationTries`, `numSug`, `suggestMode`, `maxEdits`, `minPrefix`, `maxInspections`, `accuracy`, `thresholdFrequency`, `minQueryLength`, `maxQueryLength`, `maxQueryFrequency`, `comparator`
 Error: Invalid argument: spell_correction: num_sug must be 1 or more, got 0
 ```
 

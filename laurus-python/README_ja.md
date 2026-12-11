@@ -229,7 +229,7 @@ for token in response["tokens"]:
 ```python
 response = index.search("title:serch", spell_correction={"replace_below": 1})
 correction = response.spell_correction
-print(correction.collation, correction.replaced)  # 修正したクエリと、結果がそのクエリのものか
+print([c["query"] for c in correction.collations], correction.replaced)  # 修正したクエリと、結果が最初のクエリのものか
 ```
 
 ## テキスト解析

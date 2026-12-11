@@ -229,7 +229,7 @@ A search corrects the spelling of its query when it finds few documents, as Solr
 ```python
 response = index.search("title:serch", spell_correction={"replace_below": 1})
 correction = response.spell_correction
-print(correction.collation, correction.replaced)  # the corrected query, and whether the results are its
+print([c["query"] for c in correction.collations], correction.replaced)  # the corrected queries, and whether the results are the first one's
 ```
 
 ## Text Analysis

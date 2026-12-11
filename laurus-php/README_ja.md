@@ -268,7 +268,7 @@ foreach ($response["tokens"] as $token) {
 ```php
 $response = $index->search("title:serch", spellCorrection: ["replace_below" => 1]);
 $correction = $response->getSpellCorrection();
-echo $correction->getCollation(), "\n"; // 修正したクエリ（ドキュメントが見つかったとき）
+echo $correction->getCollations()[0]["query"] ?? "", "\n"; // ドキュメントが見つかった最もよい修正したクエリ
 ```
 
 ## テキスト解析

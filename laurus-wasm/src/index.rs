@@ -593,9 +593,10 @@ impl WasmIndex {
     /// `innerHits` is empty. `totalHits` is `{ value, relation }`, with
     /// `relation` `"eq"` or `"gte"`, when `trackTotalHits` asked for a
     /// total, and absent otherwise. `spellCorrection` is
-    /// `{ suggestions, collation, collationTotalHits, replaced }` when
-    /// `spellCorrection` asked for one, and absent otherwise; `collation`
-    /// and `collationTotalHits` are absent when there are none.
+    /// `{ suggestions, collations, replaced }` when `spellCorrection` asked
+    /// for one, and absent otherwise; each collation is `{ query,
+    /// totalHits, corrections }`, `totalHits` absent when no total was
+    /// asked for (Issue #1991).
     ///
     /// # Errors
     ///
@@ -4311,12 +4312,20 @@ mod tests {
         // One suggestion per word by default, not `suggest`'s 5.
         assert_eq!(corrected_words(&response), [vec!["search"], vec!["engine"]]);
         assert_eq!(tokens[0]["suggestions"][0]["freq"], json!(2));
-        assert_eq!(correction["collation"], json!("search engine"));
-        // The collation is counted as `trackTotalHits` asks, and the
-        // results stay the query's: it found none.
+        // The collation, with the words it replaced and their byte offsets
+        // in the query string (Issue #1991). It is counted as
+        // `trackTotalHits` asks, and the results stay the query's: it found
+        // none.
         assert_eq!(
-            correction["collationTotalHits"],
-            json!({"value": 3, "relation": "eq"})
+            correction["collations"],
+            json!([{
+                "query": "search engine",
+                "totalHits": {"value": 3, "relation": "eq"},
+                "corrections": [
+                    {"token": "serch", "startOffset": 0, "endOffset": 5, "word": "search"},
+                    {"token": "engne", "startOffset": 6, "endOffset": 11, "word": "engine"},
+                ],
+            }])
         );
         assert_eq!(correction["replaced"], json!(false));
         assert_eq!(response["results"], json!([]));
@@ -4335,16 +4344,43 @@ mod tests {
         let response = corrected_search(&index, "serch engne", Some(js_object(json!({}))), false)
             .await
             .unwrap();
-        assert_eq!(
-            response["spellCorrection"]["collation"],
-            json!("search engine")
-        );
-        assert!(
-            response["spellCorrection"]
-                .get("collationTotalHits")
-                .is_none(),
-            "{response}"
-        );
+        let collation = &response["spellCorrection"]["collations"][0];
+        assert_eq!(collation["query"], json!("search engine"));
+        assert!(collation.get("totalHits").is_none(), "{response}");
+        // "search" is in the index, so there is no collation.
+        let response = corrected_search(&index, "search", Some(js_object(json!({}))), false)
+            .await
+            .unwrap();
+        assert_eq!(response["spellCorrection"]["collations"], json!([]));
+    }
+
+    /// Issue #1991: "engim" suggests "engin" (1 edit) and "engine" (2), and
+    /// with two tries both collations are returned, best first.
+    #[wasm_bindgen_test]
+    async fn spell_correction_returns_several_collations_best_first() {
+        let index = suggest_index().await;
+        let queries = |response: serde_json::Value| -> Vec<serde_json::Value> {
+            response["spellCorrection"]["collations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|collation| collation["query"].clone())
+                .collect()
+        };
+        let options = json!({"numSug": 2, "maxCollationTries": 2, "maxCollations": 2});
+        let response = corrected_search(&index, "engim", Some(js_object(options)), false)
+            .await
+            .unwrap();
+        assert_eq!(queries(response), [json!("engin"), json!("engine")]);
+        let response = corrected_search(
+            &index,
+            "engim",
+            Some(js_object(json!({"numSug": 2}))),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(queries(response), [json!("engin")]);
     }
 
     /// `replaceBelow` replaces the results with the collation's.
@@ -4360,7 +4396,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(response["spellCorrection"]["replaced"], json!(true));
-        assert_eq!(response["spellCorrection"]["collation"], json!("search"));
+        assert_eq!(
+            response["spellCorrection"]["collations"][0]["query"],
+            json!("search")
+        );
         assert_eq!(result_ids(&response), ["doc0", "doc1"]);
     }
 
@@ -4470,7 +4509,7 @@ mod tests {
             (
                 json!({"size": 3}),
                 "Index.search: unknown field `size` in spellCorrection, expected one of `field`, \
-                 `suggestBelow`, `replaceBelow`, `numSug`",
+                 `suggestBelow`, `replaceBelow`, `maxCollations`, `maxCollationTries`, `numSug`",
             ),
             (
                 json!({"numSug": "3"}),
@@ -4498,6 +4537,24 @@ mod tests {
             ),
             (json!({"comparator": "sort"}), "unknown comparator \"sort\""),
             (json!({"field": "nope"}), "unknown field 'nope'"),
+            // Issue #1991.
+            (
+                json!({"maxCollations": 0}),
+                "max_collations must be 1 or more",
+            ),
+            (
+                json!({"maxCollationTries": 0}),
+                "max_collation_tries must be 1 or more",
+            ),
+            (
+                json!({"maxCollationTries": 101}),
+                "more than the engine's max_collation_tries (100)",
+            ),
+            (
+                json!({"maxCollations": 1.5}),
+                "Index.search: spellCorrection.maxCollations must be an integer from 0 to \
+                 4294967295",
+            ),
             (json!({"field": "count"}), "is not a Text field"),
         ];
         for (options, message) in cases {

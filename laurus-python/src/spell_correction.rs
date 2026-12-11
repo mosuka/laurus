@@ -2,7 +2,7 @@
 //! [`SpellCorrection`] from a search's `spell_correction` dict, and what it
 //! found as a `SpellCorrectionResult`.
 
-use laurus::{SpellCorrection, SpellCorrectionResult, TermSuggestions};
+use laurus::{Collation, SpellCorrection, SpellCorrectionResult, TermSuggestions};
 use pyo3::conversion::FromPyObjectOwned;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -16,7 +16,7 @@ use crate::suggest::{
 
 /// The keys of a `spell_correction` dict: the HTTP gateway's, the names of
 /// laurus's `SpellCorrection` fields.
-const KEYS: [&str; 14] = [
+const KEYS: [&str; 16] = [
     "field",
     "suggest_below",
     "replace_below",
@@ -31,6 +31,8 @@ const KEYS: [&str; 14] = [
     "max_query_length",
     "max_query_frequency",
     "comparator",
+    "max_collations",
+    "max_collation_tries",
 ];
 
 /// The value of `key` in `dict`, `None` when the key is left out or set to
@@ -133,6 +135,13 @@ pub fn spell_correction_from_py(value: &Bound<'_, PyAny>) -> PyResult<SpellCorre
         correction.replace_below = replace_below;
     }
     set_checker_settings!(settings, &mut correction);
+    // Issue #1991.
+    if let Some(max_collations) = get::<u32>(dict, "max_collations")? {
+        correction.max_collations = max_collations as usize;
+    }
+    if let Some(max_collation_tries) = get::<u32>(dict, "max_collation_tries")? {
+        correction.max_collation_tries = max_collation_tries as usize;
+    }
     Ok(correction)
 }
 
@@ -155,20 +164,22 @@ fn type_name(value: &Bound<'_, PyAny>) -> String {
 ///         in UTF-8) and its `"suggestions"`, best first, each with
 ///         `"word"`, `"score"` and `"freq"`. Empty when the search found
 ///         enough documents not to ask.
-///     collation (str | None): The query string with each word replaced by
-///         its best suggestion, when that changes it and the collation
-///         finds documents.
-///     collation_total_hits (TotalHits | None): The collation's total,
-///         counted as `track_total_hits` asks; `None` when it asks for none
-///         or there is no collation.
-///     replaced (bool): Whether the response's results and total are the
-///         collation's (`replace_below`).
+///     collations (list[dict]): The collations that found documents, best
+///         first, at most `max_collations` (Issue #1991); empty when the
+///         search found enough documents not to ask, or none found any.
+///         Each is a dict of `"query"`, the query string with some of its
+///         words replaced; `"total_hits"`, its total as a `TotalHits`,
+///         counted as `track_total_hits` asks, `None` when it asks for
+///         none; and `"corrections"`, the words it replaced, each a dict of
+///         `"token"`, its byte offsets in the query string
+///         (`"start_offset"`, `"end_offset"`) and the `"word"` put in its
+///         place.
+///     replaced (bool): Whether the response's results and total are those
+///         of the first collation (`replace_below`).
 #[pyclass(name = "SpellCorrectionResult", frozen)]
 pub struct PySpellCorrectionResult {
     suggestions: Vec<TermSuggestions>,
-    #[pyo3(get)]
-    collation: Option<String>,
-    collation_total_hits: Option<Py<PyTotalHits>>,
+    collations: Vec<Collation>,
     #[pyo3(get)]
     replaced: bool,
 }
@@ -185,21 +196,45 @@ impl PySpellCorrectionResult {
     }
 
     #[getter]
-    pub fn collation_total_hits(&self, py: Python) -> Option<Py<PyTotalHits>> {
-        self.collation_total_hits.as_ref().map(|t| t.clone_ref(py))
+    pub fn collations<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let list = PyList::empty(py);
+        for collation in &self.collations {
+            list.append(collation_to_dict(py, collation)?)?;
+        }
+        Ok(list)
     }
 
     fn __repr__(&self) -> String {
-        let collation = self
-            .collation
-            .as_ref()
-            .map_or_else(|| "None".to_string(), |c| format!("{c:?}"));
         format!(
-            "SpellCorrectionResult(suggestions={}, collation={collation}, replaced={})",
+            "SpellCorrectionResult(suggestions={}, collations={}, replaced={})",
             self.suggestions.len(),
+            self.collations.len(),
             if self.replaced { "True" } else { "False" }
         )
     }
+}
+
+/// A collation as a dict: `"query"`, `"total_hits"` (a `TotalHits` or
+/// `None`) and `"corrections"` (Issue #1991).
+fn collation_to_dict<'py>(py: Python<'py>, collation: &Collation) -> PyResult<Bound<'py, PyDict>> {
+    let corrections = PyList::empty(py);
+    for correction in &collation.corrections {
+        let entry = PyDict::new(py);
+        entry.set_item("token", &correction.token)?;
+        entry.set_item("start_offset", correction.start_offset)?;
+        entry.set_item("end_offset", correction.end_offset)?;
+        entry.set_item("word", &correction.word)?;
+        corrections.append(entry)?;
+    }
+    let dict = PyDict::new(py);
+    dict.set_item("query", &collation.query)?;
+    let total_hits: Option<Py<PyTotalHits>> = collation
+        .total_hits
+        .map(|t| to_py_total_hits(py, t))
+        .transpose()?;
+    dict.set_item("total_hits", total_hits)?;
+    dict.set_item("corrections", corrections)?;
+    Ok(dict)
 }
 
 /// Convert the engine's [`SpellCorrectionResult`] into a
@@ -212,15 +247,7 @@ pub fn to_py_spell_correction_result(
         py,
         PySpellCorrectionResult {
             suggestions: result.suggestions,
-            // Issue #1991: the best collation, the only one a binding asks
-            // for until it takes the settings that ask for more.
-            collation: result.collations.first().map(|best| best.query.clone()),
-            collation_total_hits: result
-                .collations
-                .first()
-                .and_then(|best| best.total_hits)
-                .map(|t| to_py_total_hits(py, t))
-                .transpose()?,
+            collations: result.collations,
             replaced: result.replaced,
         },
     )
