@@ -370,7 +370,11 @@ impl Engine {
     /// with the request's settings when the results may be replaced
     /// ([`SpellCorrection::replace_below`]), otherwise for a single hit, to
     /// see that it finds documents. The suggestions and the collation's
-    /// search stop at `interrupt` as the search does.
+    /// search stop at `interrupt` as the search does. A search that allows
+    /// partial results and reaches its time limit keeps what it found,
+    /// marked partial: uncorrected when the search or the suggestions were
+    /// cut, and without the collation when its search was cut before it
+    /// found a document (Issue #1980).
     ///
     /// # Errors
     ///
@@ -404,10 +408,23 @@ impl Engine {
         response.total_hits = as_asked(response.total_hits, asked);
 
         let mut result = SpellCorrectionResult::default();
-        if total < correction.suggest_below {
+        // Issue #1980: a search that allows partial results keeps what it
+        // found, uncorrected, when it was cut, as its count is then only a
+        // lower bound, which cannot decide a correction; its lexical
+        // `timeout_ms` cuts it without cutting the suggestions. So it does
+        // when its suggestions are cut. A collation whose search was cut
+        // stands if it found documents, and is dropped below if not, as any
+        // collation that finds none.
+        if total < correction.suggest_below && interrupt.cut().is_none() {
             let tokens = self.spelling_tokens(&query, correction.field.as_deref())?;
             result.suggestions =
-                self.suggest_spelling(&checker, &correction, &tokens, interrupt)?;
+                match self.suggest_spelling(&checker, &correction, &tokens, interrupt) {
+                    Ok(suggestions) => suggestions,
+                    Err(err) => {
+                        interrupt.keep_at_cut(err)?;
+                        Vec::new()
+                    }
+                };
             if let Some(collation) = collate(&query, &tokens, &result.suggestions) {
                 let replace = total < correction.replace_below;
                 let mut corrected = template;

@@ -90,24 +90,38 @@ where
     }
     let mut out = Vec::with_capacity(items.len());
     for run in items.chunks(SCAN_CHECK_INTERVAL) {
-        scan_run(run, &compute, &interrupt, &mut out)?;
+        if !scan_run(run, &compute, &interrupt, &mut out)? {
+            break;
+        }
     }
     Ok(out)
 }
 
 /// One run of [`parallel_scan`]: check `interrupt`, then push what
 /// `compute` keeps of each candidate of `run` onto `out`.
-fn scan_run<I, T, F>(run: &[I], compute: &F, interrupt: &Interrupt, out: &mut Vec<T>) -> Result<()>
+///
+/// Returns `false`, having scanned nothing, when the interrupt's time limit
+/// was reached and it keeps what was collected: a search that allows
+/// partial results keeps the runs scanned before (Issue #1980).
+fn scan_run<I, T, F>(
+    run: &[I],
+    compute: &F,
+    interrupt: &Interrupt,
+    out: &mut Vec<T>,
+) -> Result<bool>
 where
     F: Fn(&I) -> Result<Option<T>>,
 {
-    interrupt.check_at(Site::VectorScan)?;
+    if let Err(err) = interrupt.check_at(Site::VectorScan) {
+        interrupt.keep_at_cut(err)?;
+        return Ok(false);
+    }
     for item in run {
         if let Some(t) = compute(item)? {
             out.push(t);
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Low-level query for a single-vector search against a vector index.

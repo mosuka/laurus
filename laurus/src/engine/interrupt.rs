@@ -34,8 +34,8 @@
 
 use std::cell::RefCell;
 use std::marker::PhantomData;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use crate::error::{LaurusError, Result};
@@ -132,6 +132,47 @@ pub struct Interrupt {
     limit: Option<TimeLimit>,
     /// The cancellation flag, if any.
     flag: Option<CancelFlag>,
+    /// A sooner time limit for a search that allows partial results, set by
+    /// [`Self::partial_results_after`] (Issue #1980).
+    partial_limit: Option<TimeLimit>,
+    /// The record of where a search that allows partial results was cut
+    /// (Issue #1980); `None` for any other work.
+    cuts: Option<Cuts>,
+}
+
+/// The record a search that allows partial results keeps of its first cut,
+/// shared by every interrupt derived from its own (Issue #1980).
+#[derive(Debug, Clone)]
+struct Cuts {
+    /// The first check that reached the time limit.
+    first: Arc<OnceLock<Cut>>,
+    /// Whether a loop under this interrupt keeps what it collected when the
+    /// time limit is reached, rather than failing: `false` under
+    /// [`Interrupt::strict`].
+    keep: bool,
+}
+
+/// Where a search that allows partial results reached its time limit
+/// (Issue #1980).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Cut {
+    /// The site of the check, if it had one.
+    pub(crate) site: Option<Site>,
+    /// The time limit's message, as [`LaurusError::DeadlineExceeded`]
+    /// carries it.
+    pub(crate) message: String,
+}
+
+impl Cut {
+    /// The reason a partial response gives: the limit and the stage cut,
+    /// such as `"the request ran past the lexical timeout_ms of 50 ms while
+    /// scanning postings"`.
+    pub(crate) fn reason(&self) -> String {
+        match self.site {
+            Some(site) => format!("{} {}", self.message, site.stage()),
+            None => self.message.clone(),
+        }
+    }
 }
 
 /// A time limit: `budget` from `start`.
@@ -164,6 +205,8 @@ impl Interrupt {
         Self {
             limit: None,
             flag: None,
+            partial_limit: None,
+            cuts: None,
         }
     }
 
@@ -182,7 +225,7 @@ impl Interrupt {
                 budget,
                 name: Arc::from(name.into()),
             }),
-            flag: None,
+            ..Self::never()
         }
     }
 
@@ -190,6 +233,141 @@ impl Interrupt {
     pub fn cancelled_by(mut self, flag: &CancelFlag) -> Self {
         self.flag = Some(flag.clone());
         self
+    }
+
+    /// This interrupt, with a sooner time limit of `budget` from now for a
+    /// search that allows partial results
+    /// ([`SearchRequest::allow_partial_results`](crate::SearchRequest::allow_partial_results)),
+    /// so that the search stops in time to return what it collected before
+    /// the caller's own limit (Issue #1980). Any other work ignores it.
+    ///
+    /// # Arguments
+    ///
+    /// * `budget` - How long a search that allows partial results may run.
+    /// * `name` - What set the limit, as the response's reason names it,
+    ///   such as `"90% of the server's time limit of 30000 ms"`.
+    pub fn partial_results_after(mut self, budget: Duration, name: impl Into<String>) -> Self {
+        self.partial_limit = Some(TimeLimit {
+            start: Timer::now(),
+            budget,
+            name: Arc::from(name.into()),
+        });
+        self
+    }
+
+    /// The interrupt of a search that allows partial results (Issue #1980):
+    /// the sooner of this interrupt's limit and its partial limit, the same
+    /// flag, and a record of the first cut, in which loops keep what they
+    /// collected when the limit is reached. The record is this interrupt's
+    /// own when it has one, so that a search run inside another, such as a
+    /// spelling correction's, marks the one it runs in; a fresh one
+    /// otherwise.
+    pub(crate) fn for_partial_results(&self) -> Self {
+        let limit = match (&self.limit, &self.partial_limit) {
+            (Some(limit), Some(partial)) if partial.remaining() < limit.remaining() => {
+                Some(partial.clone())
+            }
+            (Some(limit), _) => Some(limit.clone()),
+            (None, partial) => partial.clone(),
+        };
+        Self {
+            limit,
+            flag: self.flag.clone(),
+            partial_limit: None,
+            cuts: Some(Cuts {
+                first: self
+                    .cuts
+                    .as_ref()
+                    .map_or_else(Arc::default, |cuts| Arc::clone(&cuts.first)),
+                keep: true,
+            }),
+        }
+    }
+
+    /// This interrupt, recording a cut in the same record but failing at
+    /// it rather than keeping: for work whose partial result would be
+    /// wrong, such as a Boolean query's `MUST_NOT` clause, whose caller
+    /// then takes no hits from it (Issue #1980). Any other interrupt is
+    /// returned as it is.
+    pub(crate) fn strict(&self) -> Self {
+        let mut strict = self.clone();
+        if let Some(cuts) = &mut strict.cuts {
+            cuts.keep = false;
+        }
+        strict
+    }
+
+    /// This interrupt without its time limits: the flag, and the record of
+    /// the cut, only. A search that allows partial results reads its page's
+    /// documents under it, as the page is bounded (Issue #1980).
+    pub(crate) fn flag_only(&self) -> Self {
+        Self {
+            limit: None,
+            flag: self.flag.clone(),
+            partial_limit: None,
+            cuts: self.cuts.clone(),
+        }
+    }
+
+    /// Whether a loop under this interrupt keeps what it collected when its
+    /// time limit is reached (Issue #1980).
+    pub(crate) fn accepts_partial_results(&self) -> bool {
+        self.cuts.as_ref().is_some_and(|cuts| cuts.keep)
+    }
+
+    /// Where the search was cut, if it allows partial results and was.
+    pub(crate) fn cut(&self) -> Option<&Cut> {
+        self.cuts.as_ref().and_then(|cuts| cuts.first.get())
+    }
+
+    /// `Ok` when `err` is a reached time limit and this interrupt keeps
+    /// what was collected, so that the loop that met it can stop with its
+    /// hits; `err` otherwise (Issue #1980).
+    ///
+    /// # Errors
+    ///
+    /// `err`, unless it is kept.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn keep_at_cut(&self, err: LaurusError) -> Result<()> {
+        if self.accepts_partial_results() && matches!(err, LaurusError::DeadlineExceeded(_)) {
+            Ok(())
+        } else {
+            Err(err)
+        }
+    }
+
+    /// Whether the thread's current interrupt keeps what was collected at
+    /// its time limit (Issue #1980).
+    pub(crate) fn current_accepts_partial_results() -> bool {
+        CURRENT.with(|current| current.borrow().accepts_partial_results())
+    }
+
+    /// [`Self::keep_at_cut`] with the thread's current interrupt.
+    ///
+    /// # Errors
+    ///
+    /// `err`, unless it is kept.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn keep_current_at_cut(err: LaurusError) -> Result<()> {
+        CURRENT.with(|current| current.borrow().keep_at_cut(err))
+    }
+
+    /// `result`, with a reached time limit taken as no result, when this
+    /// interrupt keeps what was collected: for the boundary above work run
+    /// under [`Self::strict`] (Issue #1980).
+    ///
+    /// # Errors
+    ///
+    /// The error of `result`, unless it is a reached time limit kept.
+    pub(crate) fn absorb_cut<T: Default>(&self, result: Result<T>) -> Result<T> {
+        match result {
+            Err(LaurusError::DeadlineExceeded(_)) if self.accepts_partial_results() => {
+                Ok(T::default())
+            }
+            other => other,
+        }
     }
 
     /// Whether this interrupt has neither a time limit nor a flag.
@@ -207,6 +385,28 @@ impl Interrupt {
     /// [`LaurusError::OperationCancelled`] when the flag is raised, else
     /// [`LaurusError::DeadlineExceeded`] naming the limit when it is reached.
     pub fn check(&self) -> Result<()> {
+        self.check_site(None, false)
+    }
+
+    /// [`Self::check`] at `site`, which tests can trip and observe.
+    #[inline]
+    pub(crate) fn check_at(&self, site: Site) -> Result<()> {
+        #[cfg(test)]
+        let expired = test_hooks::before_check(self, site);
+        #[cfg(not(test))]
+        let expired = false;
+        let result = self.check_site(Some(site), expired);
+        #[cfg(test)]
+        if result.is_err() {
+            test_hooks::stopped(self, site);
+        }
+        result
+    }
+
+    /// The body of [`Self::check`] and [`Self::check_at`]: the flag first,
+    /// then the time limit, reached also when a test made it `expired`.
+    #[inline]
+    fn check_site(&self, site: Option<Site>, expired: bool) -> Result<()> {
         if let Some(flag) = &self.flag
             && flag.is_raised()
         {
@@ -215,29 +415,27 @@ impl Interrupt {
             ));
         }
         if let Some(limit) = &self.limit
-            && limit.reached()
+            && (expired || limit.reached())
         {
-            return Err(LaurusError::DeadlineExceeded(format!(
-                "the request ran past {}",
-                limit.name
-            )));
+            return Err(self.reached(limit, site));
         }
         Ok(())
     }
 
-    /// [`Self::check`] at `site`, which tests can trip and observe.
-    #[inline]
-    pub(crate) fn check_at(&self, site: Site) -> Result<()> {
-        #[cfg(test)]
-        test_hooks::before_check(self, site);
-        let result = self.check();
-        #[cfg(test)]
-        if result.is_err() {
-            test_hooks::stopped(self, site);
+    /// The error of a reached time limit, recorded as the first cut of a
+    /// search that allows partial results (Issue #1980). Out of line, so
+    /// that a check that passes does no more than before.
+    #[cold]
+    #[inline(never)]
+    fn reached(&self, limit: &TimeLimit, site: Option<Site>) -> LaurusError {
+        let message = format!("the request ran past {}", limit.name);
+        if let Some(cuts) = &self.cuts {
+            cuts.first.get_or_init(|| Cut {
+                site,
+                message: message.clone(),
+            });
         }
-        #[cfg(not(test))]
-        let _ = site;
-        result
+        LaurusError::DeadlineExceeded(message)
     }
 
     /// [`Self::check_at`] when `count`, a loop's running count of units of
@@ -264,17 +462,17 @@ impl Interrupt {
             .limit
             .as_ref()
             .is_none_or(|limit| budget < limit.remaining());
-        if !sooner {
-            return self.clone();
-        }
-        Self {
-            limit: Some(TimeLimit {
+        let mut tightened = self.clone();
+        if sooner {
+            // The record of a cut and the partial limit go with it
+            // (Issue #1980).
+            tightened.limit = Some(TimeLimit {
                 start: Timer::now(),
                 budget,
                 name: Arc::from(name()),
-            }),
-            flag: self.flag.clone(),
+            });
         }
+        tightened
     }
 
     /// Make this interrupt the thread's current one until the guard is
@@ -406,6 +604,30 @@ pub(crate) enum Site {
     SuggestToken,
 }
 
+impl Site {
+    /// What the work was doing at this site, as a partial response's reason
+    /// says it (Issue #1980).
+    pub(crate) fn stage(self) -> &'static str {
+        match self {
+            Site::Start => "before the search started",
+            Site::Embedded => "while embedding the query",
+            Site::Filter => "while reading the filter's documents",
+            Site::Terms | Site::TermBlocks => "while expanding the query's terms",
+            Site::Postings => "while reading the postings of the query's terms",
+            Site::Scan => "while scanning postings",
+            Site::Count => "while counting matches",
+            Site::VectorSegment => "while searching vector segments",
+            Site::VectorScan => "while scanning vectors",
+            Site::Hnsw => "while walking the HNSW graph",
+            Site::Rescore => "while rescoring",
+            Site::GroupRound => "before widening the groups",
+            Site::Resolve => "before reading the page's documents",
+            Site::Highlight => "while highlighting",
+            Site::SuggestToken => "while suggesting",
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod test_hooks {
     //! Trip a check at one site, and see the sites whose checks stopped the
@@ -421,6 +643,15 @@ pub(crate) mod test_hooks {
         flag: usize,
         /// The site whose first check raises the flag.
         site: Option<Site>,
+        /// The site and the count of its checks from which the interrupt's
+        /// time limit is reached, and whether it is then reached at every
+        /// site or at that site only (Issue #1980).
+        expire: Option<(Site, usize, bool)>,
+        /// The checks at the `expire` site so far.
+        seen: usize,
+        /// Whether the time limit is reached: from the `expire` check on, at
+        /// every site, as real time would be.
+        expired: bool,
         /// The sites whose checks returned an error, in order, each once.
         stops: Vec<Site>,
     }
@@ -445,6 +676,38 @@ pub(crate) mod test_hooks {
         armed().push(Armed {
             flag: address(flag),
             site,
+            expire: None,
+            seen: 0,
+            expired: false,
+            stops: Vec::new(),
+        });
+        ArmedFlag(address(flag))
+    }
+
+    /// Make the time limit of the interrupts that hold `flag` reached from
+    /// the `nth` check at `site` (1 for the first) on, at that check and at
+    /// every check after it, whatever its site, without raising `flag`; and
+    /// record the sites whose checks stop the work, until the returned
+    /// handle is dropped (Issue #1980). The interrupts need a time limit,
+    /// whose name the error and the cut carry.
+    pub(crate) fn expire(flag: &CancelFlag, site: Site, nth: usize) -> ArmedFlag {
+        expire_where(flag, site, nth, true)
+    }
+
+    /// [`expire`], with the time limit reached at `site`'s checks only, so
+    /// that a test can cut one part of a search while another runs to its
+    /// end, as a part slower than the rest would be.
+    pub(crate) fn expire_only(flag: &CancelFlag, site: Site, nth: usize) -> ArmedFlag {
+        expire_where(flag, site, nth, false)
+    }
+
+    fn expire_where(flag: &CancelFlag, site: Site, nth: usize, everywhere: bool) -> ArmedFlag {
+        armed().push(Armed {
+            flag: address(flag),
+            site: None,
+            expire: Some((site, nth, everywhere)),
+            seen: 0,
+            expired: false,
             stops: Vec::new(),
         });
         ArmedFlag(address(flag))
@@ -471,17 +734,31 @@ pub(crate) mod test_hooks {
         }
     }
 
-    pub(super) fn before_check(interrupt: &Interrupt, site: Site) {
+    /// Raise the flag armed at `site`, and tell whether the time limit
+    /// expired by [`expire`] is reached.
+    pub(super) fn before_check(interrupt: &Interrupt, site: Site) -> bool {
         let Some(flag) = &interrupt.flag else {
-            return;
+            return false;
         };
-        let guard = armed();
+        let mut guard = armed();
         if guard
             .iter()
             .any(|armed| armed.flag == address(flag) && armed.site == Some(site))
         {
             flag.raise();
         }
+        let mut expired = false;
+        for armed in guard.iter_mut().filter(|armed| armed.flag == address(flag)) {
+            let Some((at, nth, everywhere)) = armed.expire else {
+                continue;
+            };
+            if !armed.expired && at == site {
+                armed.seen += 1;
+                armed.expired = armed.seen >= nth;
+            }
+            expired |= armed.expired && (everywhere || at == site);
+        }
+        expired
     }
 
     pub(super) fn stopped(interrupt: &Interrupt, site: Site) {
@@ -672,5 +949,141 @@ mod tests {
         assert!(interrupt.check_at(Site::Scan).is_err());
         assert!(interrupt.check_at(Site::Terms).is_err());
         assert_eq!(armed.stops(), [Site::Terms, Site::Scan]);
+    }
+
+    /// Issue #1980: the expire hook reaches the time limit at the nth check
+    /// at its site and at every check after it, without raising the flag.
+    #[test]
+    fn an_expired_site_reaches_the_limit_from_its_nth_check_on() {
+        let flag = CancelFlag::new();
+        let interrupt =
+            Interrupt::after(Duration::from_secs(3600), "the test's limit").cancelled_by(&flag);
+        let armed = test_hooks::expire(&flag, Site::Scan, 2);
+        interrupt.check_at(Site::Terms).unwrap();
+        interrupt.check_at(Site::Scan).unwrap();
+        let err = interrupt.check_at(Site::Scan).unwrap_err();
+        assert!(
+            matches!(&err, LaurusError::DeadlineExceeded(message)
+                if message == "the request ran past the test's limit"),
+            "{err:?}"
+        );
+        assert!(
+            interrupt.check_at(Site::Terms).is_err(),
+            "every later check"
+        );
+        assert!(!flag.is_raised());
+        assert_eq!(armed.stops(), [Site::Scan, Site::Terms]);
+    }
+
+    /// Issue #1980: a search that allows partial results records its first
+    /// cut once, with its site, in a record its strict and tightened copies
+    /// share; it keeps what it collected at a reached limit, while a strict
+    /// copy fails; a raised flag is never kept nor recorded.
+    #[test]
+    fn a_cut_is_recorded_once_and_kept_only_in_keep_mode() {
+        let flag = CancelFlag::new();
+        let interrupt = Interrupt::after(Duration::ZERO, "a zero limit")
+            .cancelled_by(&flag)
+            .for_partial_results();
+        assert!(interrupt.accepts_partial_results());
+        assert!(interrupt.cut().is_none());
+        let strict = interrupt.strict();
+        assert!(!strict.accepts_partial_results());
+        let tightened = interrupt.tightened(Duration::from_secs(1), || "unused".to_string());
+
+        let err = strict.check_at(Site::Postings).unwrap_err();
+        assert!(matches!(err, LaurusError::DeadlineExceeded(_)));
+        assert!(strict.keep_at_cut(err).is_err(), "strict fails");
+        let err = interrupt.check_at(Site::Scan).unwrap_err();
+        interrupt.keep_at_cut(err).unwrap();
+        let cut = tightened.cut().expect("the record is shared");
+        assert_eq!(cut.site, Some(Site::Postings), "the first cut only");
+        assert_eq!(
+            cut.reason(),
+            "the request ran past a zero limit while reading the postings of the query's terms"
+        );
+
+        // A reached limit from strict work is taken as no result above it.
+        let absorbed: Result<Vec<u64>> =
+            interrupt.absorb_cut(Err(LaurusError::deadline_exceeded("x")));
+        assert_eq!(absorbed.unwrap(), Vec::<u64>::new());
+        let not_absorbed: Result<Vec<u64>> =
+            strict.absorb_cut(Err(LaurusError::deadline_exceeded("x")));
+        assert!(not_absorbed.is_err());
+
+        // The flag is checked first, and is neither kept nor recorded.
+        let fresh = Interrupt::never().cancelled_by(&flag).for_partial_results();
+        flag.raise();
+        let err = fresh.check_at(Site::Scan).unwrap_err();
+        assert!(matches!(err, LaurusError::OperationCancelled(_)));
+        assert!(fresh.keep_at_cut(err).is_err());
+        assert!(fresh.cut().is_none());
+        let absorbed: Result<Vec<u64>> = fresh.absorb_cut(Err(LaurusError::cancelled("gone")));
+        assert!(absorbed.is_err());
+    }
+
+    /// Issue #1980: an interrupt that does not allow partial results keeps
+    /// nothing, records nothing and absorbs nothing.
+    #[test]
+    fn an_interrupt_without_partial_results_keeps_nothing() {
+        let interrupt = Interrupt::after(Duration::ZERO, "a zero limit");
+        assert!(!interrupt.accepts_partial_results());
+        let err = interrupt.check_at(Site::Scan).unwrap_err();
+        assert!(interrupt.keep_at_cut(err).is_err());
+        assert!(interrupt.cut().is_none());
+        let absorbed: Result<Vec<u64>> =
+            interrupt.absorb_cut(Err(LaurusError::deadline_exceeded("x")));
+        assert!(absorbed.is_err());
+    }
+
+    /// Issue #1980: a search that allows partial results stops at the
+    /// sooner of its limit and its partial limit, named by that one; the
+    /// partial limit alone is ignored by any other work; and the page is
+    /// read under the flag only.
+    #[test]
+    fn a_partial_limit_applies_only_to_a_search_that_allows_partial_results() {
+        let interrupt = Interrupt::after(Duration::from_secs(3600), "the server's time limit")
+            .partial_results_after(Duration::ZERO, "90% of the server's time limit");
+        interrupt.check().unwrap();
+        let err = interrupt.for_partial_results().check().unwrap_err();
+        assert!(
+            matches!(&err, LaurusError::DeadlineExceeded(message)
+                if message == "the request ran past 90% of the server's time limit"),
+            "{err:?}"
+        );
+
+        let later = Interrupt::after(Duration::ZERO, "the server's time limit")
+            .partial_results_after(Duration::from_secs(3600), "90%");
+        let err = later.for_partial_results().check().unwrap_err();
+        assert!(
+            matches!(&err, LaurusError::DeadlineExceeded(message)
+                if message == "the request ran past the server's time limit"),
+            "{err:?}"
+        );
+
+        let flag = CancelFlag::new();
+        let partial = Interrupt::after(Duration::ZERO, "a zero limit")
+            .cancelled_by(&flag)
+            .for_partial_results();
+        let page = partial.flag_only();
+        page.check().unwrap();
+        flag.raise();
+        assert!(page.check().is_err(), "the flag still stops it");
+    }
+
+    /// Issue #1980: a search that allows partial results run inside
+    /// another shares its record, so that its cut marks the outer search;
+    /// two searches started from one interrupt each get their own.
+    #[test]
+    fn a_nested_search_shares_the_record_of_the_one_it_runs_in() {
+        let caller = Interrupt::after(Duration::ZERO, "a zero limit");
+        let outer = caller.for_partial_results();
+        let inner = outer.for_partial_results();
+        let err = inner.check_at(Site::Scan).unwrap_err();
+        inner.keep_at_cut(err).unwrap();
+        assert_eq!(outer.cut().and_then(|cut| cut.site), Some(Site::Scan));
+
+        let sibling = caller.for_partial_results();
+        assert!(sibling.cut().is_none(), "a search of its own");
     }
 }

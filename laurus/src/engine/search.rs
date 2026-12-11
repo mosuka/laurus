@@ -585,6 +585,13 @@ pub struct SearchRequest {
     /// [`TotalHits::at_least`]`(k)` from `k` on for
     /// [`TrackTotalHits::UpTo`]`(k)`.
     pub spell_correction: Option<SpellCorrection>,
+
+    /// Whether a search that reaches its time limit returns the hits it
+    /// collected, marked [`partial`](SearchResponse::partial), rather than
+    /// failing with `DeadlineExceeded` (Issue #1980). Defaults to `false`.
+    /// A cancellation fails the search either way. See
+    /// [`SearchResponse::partial`] for what each stage returns.
+    pub allow_partial_results: bool,
 }
 
 /// Algorithm used to combine lexical and vector scores in hybrid search.
@@ -698,6 +705,7 @@ impl Clone for SearchRequest {
             group_by: self.group_by.clone(),
             track_total_hits: self.track_total_hits,
             spell_correction: self.spell_correction.clone(),
+            allow_partial_results: self.allow_partial_results,
         }
     }
 }
@@ -716,6 +724,7 @@ impl Default for SearchRequest {
             group_by: None,
             track_total_hits: TrackTotalHits::Disabled,
             spell_correction: None,
+            allow_partial_results: false,
         }
     }
 }
@@ -751,6 +760,7 @@ pub struct SearchRequestBuilder {
     group_by: Option<GroupBy>,
     track_total_hits: TrackTotalHits,
     spell_correction: Option<SpellCorrection>,
+    allow_partial_results: bool,
 }
 
 impl Default for SearchRequestBuilder {
@@ -776,6 +786,7 @@ impl SearchRequestBuilder {
             group_by: None,
             track_total_hits: TrackTotalHits::Disabled,
             spell_correction: None,
+            allow_partial_results: false,
         }
     }
 
@@ -990,6 +1001,16 @@ impl SearchRequestBuilder {
         self
     }
 
+    // ── Partial results ──────────────────────────────────────────────────
+
+    /// Set whether a search that reaches its time limit returns the hits
+    /// it collected, marked partial (see
+    /// [`SearchRequest::allow_partial_results`], Issue #1980).
+    pub fn allow_partial_results(mut self, allow_partial_results: bool) -> Self {
+        self.allow_partial_results = allow_partial_results;
+        self
+    }
+
     // ── Build ────────────────────────────────────────────────────────────
 
     /// Consume the builder and return the constructed [`SearchRequest`].
@@ -1024,6 +1045,7 @@ impl SearchRequestBuilder {
             group_by: self.group_by,
             track_total_hits: self.track_total_hits,
             spell_correction: self.spell_correction,
+            allow_partial_results: self.allow_partial_results,
         }
     }
 }
@@ -1053,10 +1075,39 @@ pub struct SearchResponse {
     /// - With [`group_by`](SearchRequest::group_by): the documents of the
     ///   search the groups are formed from, not the groups.
     /// - A filter that matches nothing: exactly 0.
+    /// - A [`partial`](Self::partial) response whose hits were cut: at
+    ///   least what was counted, and at least 0 when no hit was
+    ///   collected.
     pub total_hits: Option<TotalHits>,
     /// What the spell correction found, when the request asked for one
     /// ([`SearchRequest::spell_correction`], Issue #1960); `None` otherwise.
     pub spell_correction: Option<SpellCorrectionResult>,
+    /// Whether the search reached its time limit and returned only part of
+    /// its answer, as a request that
+    /// [allows partial results](SearchRequest::allow_partial_results) asks
+    /// (Issue #1980). Each stage returns a correct answer over the
+    /// part it searched, or nothing:
+    ///
+    /// - The lexical scan and the vector search: the hits collected from
+    ///   what they reached.
+    /// - A filter, a term expansion or rewrite, a parallel Boolean query,
+    ///   and several query vectors, or one over several fields, whose
+    ///   scores are summed: no hits from that side, as part of their work
+    ///   would give wrong hits or scores.
+    /// - A hybrid search: what each side returned, fused.
+    /// - A grouped search: the groups of the last round that finished, or
+    ///   those of the first round's hits.
+    /// - A rescore: the first stage's order and scores, not rescored.
+    /// - The page's documents are read past the limit; highlighting stops
+    ///   at the limit, the hits after it having none.
+    /// - A [spell correction](SearchRequest::spell_correction): the search's
+    ///   hits, uncorrected when the suggestions were cut, and without the
+    ///   collation when its search was cut before it found a document.
+    pub partial: bool,
+    /// Why the response is [`partial`](Self::partial): the limit reached and
+    /// the stage cut, such as `"the request ran past the lexical timeout_ms
+    /// of 50 ms while scanning postings"`. `None` for a complete response.
+    pub partial_reason: Option<String>,
 }
 
 // ── SearchResult ─────────────────────────────────────────────────────────────

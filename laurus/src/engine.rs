@@ -11,6 +11,8 @@ pub mod json_document;
 pub mod limits;
 #[cfg(test)]
 mod multi_vector_tests;
+#[cfg(test)]
+mod partial_results_tests;
 pub mod query;
 #[cfg(test)]
 mod query_limits_tests;
@@ -1263,6 +1265,33 @@ struct RankedRound {
     vector: Option<self::grouping::ListCount>,
     /// The search's total, if the request asked for one (Issue #1472).
     total_hits: Option<self::search::TotalHits>,
+}
+
+/// Refuse a `track_total_hits` of `UpTo(0)`, which would count nothing and
+/// still ask every search to count (Issue #1472).
+///
+/// # Errors
+///
+/// [`LaurusError::InvalidArgument`] for `UpTo(0)`.
+fn check_track_total_hits(track: self::search::TrackTotalHits) -> Result<()> {
+    if track == self::search::TrackTotalHits::UpTo(0) {
+        return Err(LaurusError::invalid_argument(
+            "track_total_hits must count at least 1 match, got UpTo(0)",
+        ));
+    }
+    Ok(())
+}
+
+/// The interrupt a search reads its page's documents under: its own, or,
+/// for a search that allows partial results, its flag only, so that the
+/// page is read past the time limit that cut the search (Issue #1980). The
+/// page is bounded by the request's `offset + limit`.
+fn page_interrupt(interrupt: &Interrupt) -> std::borrow::Cow<'_, Interrupt> {
+    if interrupt.accepts_partial_results() {
+        std::borrow::Cow::Owned(interrupt.flag_only())
+    } else {
+        std::borrow::Cow::Borrowed(interrupt)
+    }
 }
 
 /// Combine lexical and vector hits into one ranking, best first.
@@ -5474,6 +5503,42 @@ impl Engine {
     /// ```
     pub async fn search_with(
         &self,
+        request: self::search::SearchRequest,
+        interrupt: &Interrupt,
+    ) -> Result<self::search::SearchResponse> {
+        if !request.allow_partial_results {
+            return self.search_once(request, interrupt).await;
+        }
+        // Issue #1980: the search runs under an interrupt that records where
+        // its time limit cut it, and whose loops keep what they collected.
+        // An invalid total is refused first, as a cut at the search's start
+        // would answer it with an empty partial response.
+        check_track_total_hits(request.track_total_hits)?;
+        let tracking = request.track_total_hits.threshold().is_some();
+        let interrupt = interrupt.for_partial_results();
+        let mut response = match self.search_once(request, &interrupt).await {
+            // Cut before any hit was kept: at its start, while embedding,
+            // while reading the filter, or at the head of the first round.
+            Err(LaurusError::DeadlineExceeded(_)) if interrupt.cut().is_some() => {
+                self::search::SearchResponse {
+                    total_hits: tracking.then(|| self::search::TotalHits::at_least(0)),
+                    ..Default::default()
+                }
+            }
+            other => other?,
+        };
+        if let Some(cut) = interrupt.cut() {
+            response.partial = true;
+            response.partial_reason = Some(cut.reason());
+        }
+        Ok(response)
+    }
+
+    /// The body of [`Self::search_with`]: the search itself, under
+    /// `interrupt`, which records the cut of a search that allows partial
+    /// results.
+    async fn search_once(
+        &self,
         mut request: self::search::SearchRequest,
         interrupt: &Interrupt,
     ) -> Result<self::search::SearchResponse> {
@@ -5506,15 +5571,12 @@ impl Engine {
             track_total_hits: request_track_total_hits,
             // Taken above: a corrected search runs here without it.
             spell_correction: _,
+            // Read by `search_with`, which made `interrupt` keep what the
+            // search collects.
+            allow_partial_results: _,
         } = request;
 
-        // Issue #1472: a threshold of 0 would count nothing and still ask
-        // every search to count.
-        if request_track_total_hits == self::search::TrackTotalHits::UpTo(0) {
-            return Err(LaurusError::invalid_argument(
-                "track_total_hits must count at least 1 match, got UpTo(0)",
-            ));
-        }
+        check_track_total_hits(request_track_total_hits)?;
         // The total of a search that finds nothing before it ranks.
         let no_matches = || self::search::SearchResponse {
             results: Vec::new(),
@@ -5522,6 +5584,7 @@ impl Engine {
                 .threshold()
                 .map(|_| self::search::TotalHits::exact(0)),
             spell_correction: None,
+            ..Default::default()
         };
 
         self.validate_field_boosts(&lexical_options.field_boosts)?;
@@ -5709,6 +5772,7 @@ impl Engine {
                 results: Vec::new(),
                 total_hits: None,
                 spell_correction: None,
+                ..Default::default()
             });
         }
 
@@ -5859,7 +5923,8 @@ impl Engine {
                 .collect();
             #[cfg(test)]
             test_hooks::run_after_ids();
-            let (mut results, result_ids) = self.resolve_hits(&pin, page, interrupt)?;
+            let (mut results, result_ids) =
+                self.resolve_hits(&pin, page, &page_interrupt(interrupt))?;
 
             // 6. Highlighting: after pagination, so the cost is bounded by
             // `limit × fields` analyzer passes, fewer where the fields store
@@ -5878,6 +5943,7 @@ impl Engine {
                 results,
                 total_hits,
                 spell_correction: None,
+                ..Default::default()
             });
         };
 
@@ -5891,9 +5957,22 @@ impl Engine {
         let mut previous_vector = None;
         // The total of the search the groups are formed from, as the last
         // round counted it (Issue #1472).
-        let mut total_hits;
+        let mut total_hits = None;
+        // Issue #1980: the groups of the last round that finished, which a
+        // search that allows partial results returns when the next round is
+        // cut. Each round runs the first stage again with a larger pool, so
+        // a cut round may lack the best hits the round before found.
+        let mut finished_groups: Option<Vec<self::grouping::Group>> = None;
         let groups = loop {
-            interrupt.check_at(Site::GroupRound)?;
+            if let Err(err) = interrupt.check_at(Site::GroupRound) {
+                match finished_groups.take() {
+                    Some(groups) => {
+                        interrupt.keep_at_cut(err)?;
+                        break groups;
+                    }
+                    None => return Err(err),
+                }
+            }
             let round = self.rank_round(
                 &stage,
                 interrupt,
@@ -5901,13 +5980,25 @@ impl Engine {
                 fetch_count,
                 rescore.as_ref().map(|rescore| (rescore, &mut scores)),
             )?;
+            // A round of a search that allows partial results was cut: the
+            // round before it, if any, stands; else this one's hits do.
+            let cut = interrupt.cut().is_some();
+            if cut && let Some(groups) = finished_groups.take() {
+                break groups;
+            }
             total_hits = round.total_hits;
             #[cfg(test)]
             test_hooks::run_after_ids();
             self.resolve_group_keys(&pin, &group_by.field, &round.ranked, &mut keys)?;
             let groups =
                 self::grouping::group_ranked(&round.ranked, &keys, group_by.group_size, page_end);
-            if groups.len() >= page_end
+            // A first round that was cut ends the rounds with its groups,
+            // before a short list reads as exhausted, and before a next round
+            // runs: one cut by the lexical `timeout_ms` would pass the head
+            // check, which reads the search's own limit, and search on to be
+            // dropped (Issue #1980).
+            if cut
+                || groups.len() >= page_end
                 || self::grouping::first_stage_exhausted(
                     round.lexical,
                     round.vector,
@@ -5921,6 +6012,10 @@ impl Engine {
             };
             fetch_count = rescore.as_ref().map_or(next, |rescore| rescore.depth(next));
             previous_vector = round.vector;
+            // Kept only where a later cut may fall back to them.
+            if interrupt.accepts_partial_results() {
+                finished_groups = Some(groups);
+            }
         };
 
         // 5. Paginate over groups, then resolve and highlight the page's
@@ -5934,7 +6029,8 @@ impl Engine {
             .iter()
             .flat_map(|group| group.hits.iter().copied())
             .collect();
-        let (mut results, result_ids) = self.resolve_hits(&pin, hits, interrupt)?;
+        let (mut results, result_ids) =
+            self.resolve_hits(&pin, hits, &page_interrupt(interrupt))?;
         if let (Some(options), Some(query)) = (&lexical_options.highlight, &highlight_query) {
             self.apply_highlights(
                 &mut results,
@@ -5963,6 +6059,7 @@ impl Engine {
             results: grouped,
             total_hits,
             spell_correction: None,
+            ..Default::default()
         })
     }
 
@@ -6037,6 +6134,13 @@ impl Engine {
         let (lex_res, vec_res) = rayon::join(run_lexical, run_vector);
         #[cfg(not(feature = "native"))]
         let (lex_res, vec_res) = (run_lexical(), run_vector());
+        // Issue #1980: a side whose partial result would be wrong (a term
+        // expansion, a filter, a parallel Boolean query, summed query
+        // vectors) fails at its cut; a search that allows partial results
+        // takes no hits from it, and the other side's.
+        let lex_res = interrupt.absorb_cut(lex_res);
+        let vec_res = interrupt.absorb_cut(vec_res);
+        let first_stage_cut = interrupt.cut().is_some();
         let (lexical_hits, lexical_total) =
             lex_res?.map(|r| (r.hits, r.total_hits)).unwrap_or_default();
         let vector_hits = vec_res?.map(|r| r.hits).unwrap_or_default();
@@ -6097,6 +6201,13 @@ impl Engine {
                 .map(|h| (h.doc_id, h.score))
                 .collect()
         };
+        // Issue #1980: a first stage that was cut counted only part of its
+        // matches, never all of them.
+        if first_stage_cut && tracking {
+            total_hits = Some(self::search::TotalHits::at_least(
+                total_hits.map_or(0, |total| total.value),
+            ));
+        }
 
         // 4. Rescore the top of the ranking.
         let ranked = match rescore {
@@ -6250,8 +6361,13 @@ impl Engine {
         }
 
         for (i, result) in results.iter_mut().enumerate() {
-            // Issue #1965: each hit's fields are analyzed.
-            interrupt.check_at(Site::Highlight)?;
+            // Issue #1965: each hit's fields are analyzed. A search that
+            // allows partial results keeps the hits after its cut without
+            // highlights (Issue #1980).
+            if let Err(err) = interrupt.check_at(Site::Highlight) {
+                interrupt.keep_at_cut(err)?;
+                break;
+            }
             let Some(document) = result.document.as_ref() else {
                 continue;
             };

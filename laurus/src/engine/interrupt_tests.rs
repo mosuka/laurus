@@ -37,7 +37,7 @@ use crate::vector::search::searcher::{VectorSearchParams, VectorSearchRequest};
 use crate::vector::store::request::{QueryPayload, QueryVector};
 
 /// The multi-vector field a rescore reads.
-const TOKENS: &str = "tokens";
+pub(super) const TOKENS: &str = "tokens";
 
 /// An embedder that maps every text to the same 4-dimension unit vector,
 /// counts its calls, and raises `flag` at the call numbered `raise_at`.
@@ -114,7 +114,7 @@ async fn engine_with(embedder: RaisingEmbedder) -> Engine {
 /// hold `pa` and a term of their own, `t00000` to `t02499`, and one holds
 /// `pb`. A walk over `title`'s terms moves into more dictionary blocks than
 /// hold 2,048 keys, and `pa`'s list holds more than 2,048 documents.
-async fn engine_with_many_terms() -> Engine {
+pub(super) async fn engine_with_many_terms() -> Engine {
     let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new(Default::default()));
     let schema = Schema::builder()
         .add_text_field("title", TextOption::default())
@@ -136,7 +136,7 @@ async fn engine_with_many_terms() -> Engine {
 }
 
 /// [`engine_with`] with an embedder that never raises a flag.
-async fn engine() -> Engine {
+pub(super) async fn engine() -> Engine {
     engine_with(RaisingEmbedder {
         calls: Arc::new(AtomicUsize::new(0)),
         flag: CancelFlag::new(),
@@ -145,7 +145,7 @@ async fn engine() -> Engine {
     .await
 }
 
-fn lexical(field: &str, term: &str) -> SearchRequestBuilder {
+pub(super) fn lexical(field: &str, term: &str) -> SearchRequestBuilder {
     SearchRequestBuilder::new()
         .lexical_query(LexicalSearchQuery::Obj(Box::new(TermQuery::new(
             field, term,
@@ -153,7 +153,7 @@ fn lexical(field: &str, term: &str) -> SearchRequestBuilder {
         .limit(5)
 }
 
-fn vectors(field: &str) -> SearchRequestBuilder {
+pub(super) fn vectors(field: &str) -> SearchRequestBuilder {
     SearchRequestBuilder::new()
         .vector_query(VectorSearchQuery::Vectors(vec![QueryVector {
             vector: Vector::new(vec![1.0, 0.0, 0.0, 0.0]),
@@ -163,7 +163,7 @@ fn vectors(field: &str) -> SearchRequestBuilder {
         .limit(5)
 }
 
-fn payloads(field: &str) -> VectorSearchQuery {
+pub(super) fn payloads(field: &str) -> VectorSearchQuery {
     VectorSearchQuery::Payloads(vec![QueryPayload::new(
         field,
         DataValue::Text("a text".to_string()),

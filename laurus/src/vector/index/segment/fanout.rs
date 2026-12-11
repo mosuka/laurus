@@ -378,8 +378,13 @@ impl SegmentFanoutSearcher {
         Vec<crate::vector::search::searcher::VectorIndexQueryResult>,
         usize,
     )> {
-        // Issue #1965: the search stops between segments too.
-        Interrupt::check_current(Site::VectorSegment)?;
+        // Issue #1965: the search stops between segments too. A search that
+        // allows partial results takes nothing from a segment it did not
+        // reach (Issue #1980).
+        if let Err(err) = Interrupt::check_current(Site::VectorSegment) {
+            Interrupt::keep_current_at_cut(err)?;
+            return Ok((Vec::new(), 0));
+        }
         let searcher = (self.make_searcher)(self.readers[idx].clone())?;
 
         let mut probe = request.clone();
@@ -392,8 +397,30 @@ impl SegmentFanoutSearcher {
         // the per-segment searcher; constant across refill rounds
         // (same segment, same sidecar).
         let mut exact_basis = false;
+        // The live hits of the round before, if any (Issue #1980).
+        let mut previous = None;
         let mut kept = loop {
-            let results = searcher.search(&probe)?;
+            let results = match previous.take() {
+                // Issue #1980: a deeper round cut short may hold fewer live
+                // hits than the round before, so a search that allows
+                // partial results runs it strict and keeps the round before
+                // at its cut.
+                Some(before) if Interrupt::current_accepts_partial_results() => {
+                    let strict = Interrupt::current().strict();
+                    let outcome = {
+                        let _entered = strict.enter();
+                        searcher.search(&probe)
+                    };
+                    match outcome {
+                        Ok(results) => results,
+                        Err(err) => {
+                            Interrupt::keep_current_at_cut(err)?;
+                            break before;
+                        }
+                    }
+                }
+                _ => searcher.search(&probe)?,
+            };
             candidates_examined += results.candidates_examined;
             exact_basis |= results
                 .query_metadata
@@ -416,6 +443,10 @@ impl SegmentFanoutSearcher {
                 break kept; // budget saturated (overflow guard)
             }
             probe.params.top_k = next;
+            // Kept only where a later cut may fall back to them.
+            if Interrupt::current_accepts_partial_results() {
+                previous = Some(kept);
+            }
         };
 
         // Issue #927: overwrite the segment-local scores with the

@@ -1460,9 +1460,21 @@ impl VectorStore {
         // Multi-query / multi-field path (Phase 2 of #648, issue #712):
         // dispatch the batch via `search_batch_with_threshold` (parallelised
         // inside the trait method) and merge serially.
-        let per_query_results = match threshold_override {
-            Some(t) => searcher.search_batch_with_threshold(&index_queries, t)?,
-            None => searcher.search_batch(&index_queries)?,
+        //
+        // Issue #1980: summed scores over queries cut short would rank a
+        // document by fewer terms, so a search that allows partial results
+        // runs the batch strict when its scores are summed: a cut fails it,
+        // and the engine takes no vector hits. A maximum keeps its meaning
+        // over what was found.
+        let strict = (!matches!(request.params.score_mode, VectorScoreMode::MaxSim)
+            && crate::engine::interrupt::Interrupt::current_accepts_partial_results())
+        .then(|| crate::engine::interrupt::Interrupt::current().strict());
+        let per_query_results = {
+            let _entered = strict.as_ref().map(|strict| strict.enter());
+            match threshold_override {
+                Some(t) => searcher.search_batch_with_threshold(&index_queries, t)?,
+                None => searcher.search_batch(&index_queries)?,
+            }
         };
 
         // Serial merge by score_mode (applies allowed_ids / min_score filter

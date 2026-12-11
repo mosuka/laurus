@@ -273,8 +273,13 @@ fn count_matches_only(
     let mut matcher = query.matcher(reader)?;
     let mut count = 0u64;
     while !matcher.is_exhausted() {
-        if let Some(interrupt) = interrupt {
-            interrupt.check_every(Site::Count, count)?;
+        if let Some(interrupt) = interrupt
+            && let Err(err) = interrupt.check_every(Site::Count, count)
+        {
+            // Issue #1980: a search that allows partial results keeps the
+            // count so far, which the engine reports as a lower bound.
+            interrupt.keep_at_cut(err)?;
+            break;
         }
         if matcher.doc_id() == u64::MAX {
             break;
@@ -398,8 +403,13 @@ fn read_blocks_until_floor<C: Collector>(
         #[cfg(test)]
         BLOCK_BATCHES.with(|batches| batches.set(batches.get() + 1));
         for _ in 0..got {
-            if let Some(d) = deadline {
-                d.check_every(Site::Scan, *scanned)?;
+            if let Some(d) = deadline
+                && let Err(err) = d.check_every(Site::Scan, *scanned)
+            {
+                // Issue #1980: a search that allows partial results keeps
+                // what it collected, without this batch.
+                d.keep_at_cut(err)?;
+                return Ok(true);
             }
             *scanned = scanned.wrapping_add(1);
         }
@@ -645,8 +655,13 @@ impl InvertedIndexSearcher {
 
         // Iterate through matching documents
         while !matcher.is_exhausted() {
-            if let Some(d) = deadline {
-                d.check_every(Site::Scan, scanned)?;
+            if let Some(d) = deadline
+                && let Err(err) = d.check_every(Site::Scan, scanned)
+            {
+                // Issue #1980: a search that allows partial results keeps
+                // what it collected; the buffered batch is flushed below.
+                d.keep_at_cut(err)?;
+                break;
             }
             scanned = scanned.wrapping_add(1);
 
@@ -862,9 +877,11 @@ impl InvertedIndexSearcher {
         let shared_total = total_hits_threshold.map(|_| Arc::new(AtomicU64::new(0)));
         // The segments share their floor (Issue #1866): each skips what
         // cannot reach the largest k-th best score any of them has reached.
-        // It is sound because every segment's hits reach the merge below;
-        // a fanout that left a segment's hits out, such as partial results
-        // at a deadline, could not use it.
+        // It is sound because every segment's hits reach the merge below; a
+        // fanout that left a segment's hits out could not use it. A search
+        // that allows partial results keeps that: a segment cut at its time
+        // limit returns the hits it collected, whose k-th best is the floor
+        // it published (Issue #1980).
         let shared_floor = Arc::new(SharedFloor::default());
         let segment_min_score = if total_hits_threshold.is_some() {
             collector.min_score()
@@ -1240,6 +1257,14 @@ impl InvertedIndexSearcher {
             return self.search_with_collector_deadline(clause_query, collector, false, deadline);
         }
 
+        // Issue #1980: a clause cut short would let documents an incomplete
+        // `MUST_NOT` set excludes through, or score a document without a
+        // stopped clause's part, so the clauses of a search that allows
+        // partial results fail at a cut, and the search takes no hits from
+        // this query.
+        let strict = deadline.map(Interrupt::strict);
+        let deadline = strict.as_ref();
+
         // Execute all clauses in parallel, collecting (doc_id, score) per clause
         #[cfg(not(target_arch = "wasm32"))]
         let iter = clauses.par_iter();
@@ -1453,8 +1478,11 @@ impl InvertedIndexSearcher {
 
         // Final safety net: the scan loops abort mid-flight on the deadline,
         // but a search that finished just over budget (or spent the time
-        // outside a scan loop) is still reported as timed out.
-        deadline.check_at(Site::Scan)?;
+        // outside a scan loop) is still reported as timed out. A search that
+        // allows partial results keeps a finished search whole (Issue #1980).
+        if !deadline.accepts_partial_results() {
+            deadline.check_at(Site::Scan)?;
+        }
 
         // Load documents if requested
         if params.load_documents {
@@ -2429,6 +2457,91 @@ mod tests {
             assert_eq!((hits.len(), counted), (10, 600));
         });
         assert_eq!(other_armed.stops(), Vec::<Site>::new());
+    }
+
+    /// Issue #1980: a count cut at its time limit keeps what it counted
+    /// under the interrupt of a search that allows partial results, which
+    /// the engine reports as a lower bound; any other count fails.
+    #[test]
+    fn a_count_cut_keeps_what_it_counted_only_for_partial_results() {
+        use crate::engine::interrupt::{CancelFlag, test_hooks};
+
+        let searcher = populated_searcher(3);
+        let both = || {
+            Box::new(
+                BooleanQueryBuilder::new()
+                    .must(Box::new(TermQuery::new("content", "hello")))
+                    .must(Box::new(TermQuery::new("content", "doc")))
+                    .build(),
+            ) as Box<dyn Query>
+        };
+        let limited = |flag: &CancelFlag| {
+            Interrupt::after(Duration::from_secs(3600), "the test's limit").cancelled_by(flag)
+        };
+
+        let flag = CancelFlag::new();
+        let _armed = test_hooks::expire(&flag, Site::Count, 1);
+        let err = {
+            let _caller = limited(&flag).enter();
+            searcher
+                .count(LexicalSearchRequest::new(both()))
+                .unwrap_err()
+        };
+        assert!(matches!(err, LaurusError::DeadlineExceeded(_)), "{err:?}");
+
+        let flag = CancelFlag::new();
+        let _armed = test_hooks::expire(&flag, Site::Count, 1);
+        let partial = limited(&flag).for_partial_results();
+        let count = {
+            let _caller = partial.enter();
+            searcher.count(LexicalSearchRequest::new(both())).unwrap()
+        };
+        assert!(count < 600, "{count}");
+        assert_eq!(partial.cut().and_then(|cut| cut.site), Some(Site::Count));
+    }
+
+    /// Issue #1980: the Block-Max-WAND loop keeps what it collected at its
+    /// time limit under the interrupt of a search that allows partial
+    /// results; any other search fails there.
+    #[test]
+    fn a_block_max_wand_cut_keeps_what_it_collected_only_for_partial_results() {
+        use crate::engine::interrupt::{CancelFlag, test_hooks};
+
+        let searcher = populated_searcher(1);
+        let either = || {
+            Box::new(
+                BooleanQueryBuilder::new()
+                    .should(Box::new(TermQuery::new("content", "hello")))
+                    .should(Box::new(TermQuery::new("content", "doc")))
+                    .build(),
+            ) as Box<dyn Query>
+        };
+        assert!(is_bmw_eligible(either().as_ref()).is_some());
+        let limited = |flag: &CancelFlag| {
+            Interrupt::after(Duration::from_secs(3600), "the test's limit").cancelled_by(flag)
+        };
+
+        let flag = CancelFlag::new();
+        let _armed = test_hooks::expire(&flag, Site::Scan, 1);
+        let err = {
+            let _caller = limited(&flag).enter();
+            searcher
+                .search(LexicalSearchRequest::new(either()))
+                .unwrap_err()
+        };
+        assert!(matches!(err, LaurusError::DeadlineExceeded(_)), "{err:?}");
+
+        let flag = CancelFlag::new();
+        let _armed = test_hooks::expire(&flag, Site::Scan, 1);
+        let partial = limited(&flag).for_partial_results();
+        let results = {
+            let _caller = partial.enter();
+            searcher
+                .search(LexicalSearchRequest::new(either()))
+                .unwrap()
+        };
+        assert!(results.hits.is_empty(), "cut at its first document");
+        assert_eq!(partial.cut().and_then(|cut| cut.site), Some(Site::Scan));
     }
 
     /// Issue #1965: each job of a count over several segments reads the

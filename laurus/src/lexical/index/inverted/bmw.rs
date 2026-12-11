@@ -158,8 +158,13 @@ impl BlockMaxOrExecutor {
 
         let mut scanned: u64 = 0;
         loop {
-            if let Some(d) = deadline {
-                d.check_every(Site::Scan, scanned)?;
+            if let Some(d) = deadline
+                && let Err(err) = d.check_every(Site::Scan, scanned)
+            {
+                // Issue #1980: a search that allows partial results keeps
+                // what it collected.
+                d.keep_at_cut(err)?;
+                break;
             }
             scanned = scanned.wrapping_add(1);
 
