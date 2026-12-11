@@ -15,6 +15,7 @@ mod index;
 mod query;
 mod schema;
 mod search;
+mod spell_correction;
 mod suggest;
 
 use analysis::{PySynonymDictionary, PySynonymGraphFilter, PyToken, PyWhitespaceTokenizer};
@@ -33,6 +34,7 @@ use search::{
     PyGroupBy, PyLateInteractionRescore, PyRRF, PySearchRequest, PySearchResponse, PySearchResult,
     PyTotalHits, PyWeightedSum,
 };
+use spell_correction::PySpellCorrectionResult;
 
 /// Laurus — unified lexical, vector, and hybrid search for Python.
 ///
@@ -69,6 +71,9 @@ fn laurus(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySearchResponse>()?;
     m.add_class::<PyTotalHits>()?;
     m.add_class::<PySearchRequest>()?;
+
+    // ── Spell correction (Issue #1960) ────────────────────────────────────
+    m.add_class::<PySpellCorrectionResult>()?;
 
     // ── Fusion algorithms ─────────────────────────────────────────────────
     m.add_class::<PyRRF>()?;

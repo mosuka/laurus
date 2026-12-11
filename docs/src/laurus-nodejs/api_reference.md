@@ -49,12 +49,12 @@ class Index {
 | `deleteDocuments(id)` | Delete all versions for the given ID. |
 | `commit()` | Flush writes and make pending changes searchable. |
 | `flushWal()` | Force a durable WAL barrier. See [WAL sync policy / durability](#wal-sync-policy--durability). |
-| `search(query, limit?, offset?, highlight?, rescore?, groupBy?, trackTotalHits?)` | Search with a DSL string. `trackTotalHits` asks for the total hit count; see [Total hits](#total-hits). `rescore` reorders the top results by late interaction; see [Late-interaction rescore](#late-interaction-rescore). `groupBy` groups the results by a field's value; see [Result grouping](#result-grouping). |
+| `search(query, limit?, offset?, highlight?, rescore?, groupBy?, trackTotalHits?, spellCorrection?)` | Search with a DSL string. `trackTotalHits` asks for the total hit count; see [Total hits](#total-hits). `spellCorrection` corrects the spelling of the query when the search finds few documents; see [Spell correction](#spell-correction). `rescore` reorders the top results by late interaction; see [Late-interaction rescore](#late-interaction-rescore). `groupBy` groups the results by a field's value; see [Result grouping](#result-grouping). |
 | `searchTerm(field, term, limit?, offset?, highlight?)` | Search with an exact term match. |
 | `searchVector(field, vector, limit?, offset?)` | Search with a pre-computed vector, whose components must be finite (see [VectorQuery](#vectorquery)). |
 | `searchVectorText(field, text, limit?, offset?)` | Search with text (auto-embedded). |
 | `searchWithRequest(request)` | Search with a `SearchRequest`, whose `trackTotalHits` asks for the total hit count. |
-| `searchBatch(queries, limit?, offset?, highlight?, groupBy?, trackTotalHits?)` | Execute multiple DSL string queries in parallel. Returns `Promise<SearchResponse[]>`: `responses[i]` is the response of `queries[i]`, with its own `totalHits`. Empty input returns `[]`. `highlight`, `groupBy` and `trackTotalHits` apply identically to every query. For an element that is not a string, the promise rejects with code `StringExpected` and a message naming its position (`queries[1]: expected a DSL string, got a number`); for a query the engine rejects, with the error `search` gives that query, its message starting with the query's position (`queries[1]: ...`) (Issue #1627). |
+| `searchBatch(queries, limit?, offset?, highlight?, groupBy?, trackTotalHits?, spellCorrection?)` | Execute multiple DSL string queries in parallel. Returns `Promise<SearchResponse[]>`: `responses[i]` is the response of `queries[i]`, with its own `totalHits` and `spellCorrection`. Empty input returns `[]`. `highlight`, `groupBy`, `trackTotalHits` and `spellCorrection` apply identically to every query. For an element that is not a string, the promise rejects with code `StringExpected` and a message naming its position (`queries[1]: expected a DSL string, got a number`); for a query the engine rejects, with the error `search` gives that query, its message starting with the query's position (`queries[1]: ...`) (Issue #1627). |
 | `stats()` | Return index statistics (`documentCount`, `vectorFields`). |
 | `suggest(field, text, options?)` | Suggest spelling corrections for each word of a text from the terms of an indexed Text field (Issue #1945). See [Spelling suggestions](#spelling-suggestions). |
 
@@ -79,10 +79,10 @@ interface IndexStats {
 
 ```javascript
 console.log(JSON.stringify(await index.suggest("body", "Rust ownrship ruls")));
-// {"tokens":[{"token":"rust","startOffset":0,"endOffset":4,"suggestions":[]},{"token":"ownrship","startOffset":5,"endOffset":13,"suggestions":[{"word":"ownership","score":0.875,"freq":1}]},{"token":"ruls","startOffset":14,"endOffset":18,"suggestions":[{"word":"rules","score":0.75,"freq":1},{"word":"rust","score":0.5,"freq":3}]}]}
+// {"tokens":[{"field":"body","token":"rust","startOffset":0,"endOffset":4,"suggestions":[]},{"field":"body","token":"ownrship","startOffset":5,"endOffset":13,"suggestions":[{"word":"ownership","score":0.875,"freq":1}]},{"field":"body","token":"ruls","startOffset":14,"endOffset":18,"suggestions":[{"word":"rules","score":0.75,"freq":1},{"word":"rust","score":0.5,"freq":3}]}]}
 ```
 
-The promise resolves to `{ tokens }`, with one entry per token, in the order the analyzer gives them: the token as analyzed, its byte offsets in the text (in UTF-8) and its suggestions, best first, each with its word, score and document frequency. A token without suggestions has an empty list: "rust" is in the index, so in the default mode it gets none. A token is never its own suggestion.
+The promise resolves to `{ tokens }`, with one entry per token, in the order the analyzer gives them: the field (Issue #1960), the token as analyzed, its byte offsets in the text (in UTF-8) and its suggestions, best first, each with its word, score and document frequency. A token without suggestions has an empty list: "rust" is in the index, so in the default mode it gets none. A token is never its own suggestion.
 
 `options` (`SuggestOptions`) holds the settings of `SuggestRequest` in camelCase, described under [The Request](../laurus/spelling_correction.md#the-request). An option left out, `undefined` or `null` keeps its default, and an option the method does not take is not reported when it is `undefined` or `null`, as for the HTTP gateway:
 
@@ -108,6 +108,43 @@ Error: Index.suggest: unknown field `size`, expected one of `numSug`, `suggestMo
 ```
 
 A `NaN` or infinite number in `options` is refused by napi-rs itself, with `Failed to convert js number to serde_json::Number`, thrown when the method is called rather than through the promise, as for `search`'s `trackTotalHits`.
+
+### Spell correction
+
+`search`, `searchBatch` and `SearchRequest` take `spellCorrection` (Issue #1960), which corrects the spelling of the query when the search finds few documents, as Solr's spell-check component with collation does: each word gets suggestions, the best of each make up a collation, and the collation is searched. See [Spell Correction in a Search](../laurus/spelling_correction.md#spell-correction-in-a-search). It is an object (`SpellCorrectionOptions`) with any of the keys of the HTTP gateway's `"spell_correction"` in camelCase; one left out, `undefined` or `null` keeps its default, and `{}` corrects with the defaults:
+
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `field` | the schema's first default field | Where a word of the query with no field is checked: an indexed Text field |
+| `suggestBelow` | `10` | The words get suggestions when the search's total is below this; `0` never asks |
+| `replaceBelow` | `0` | When the search's total is below this and the collation finds documents, the response's results and total are the collation's |
+| `numSug` | `1` | The most suggestions per word, 1 or more. In `"always"` mode a word the index holds is its own first suggestion, before these |
+| `suggestMode`, `maxEdits`, `minPrefix`, `maxInspections`, `accuracy`, `thresholdFrequency`, `minQueryLength`, `maxQueryLength`, `maxQueryFrequency`, `comparator` | as for `suggest` | The options of [`suggest`](#spelling-suggestions), with the same types |
+
+It is the 8th argument of `search`, after `trackTotalHits`, the 7th of `searchBatch`, and the `spellCorrection` option of `SearchRequest`. Over the four chunks of the suggestions' example:
+
+```javascript
+const request = new SearchRequest({
+  queryDsl: "body:ownrship body:ruls",
+  trackTotalHits: true,
+  spellCorrection: { replaceBelow: 1 },
+});
+const response = await index.searchWithRequest(request);
+console.log(JSON.stringify(response.spellCorrection));
+// {"suggestions":[{"field":"body","token":"ownrship","startOffset":5,"endOffset":13,"suggestions":[{"word":"ownership","score":0.875,"freq":1}]},{"field":"body","token":"ruls","startOffset":19,"endOffset":23,"suggestions":[{"word":"rules","score":0.75,"freq":1}]}],"replaced":true,"collation":"body:ownership body:rules","collationTotalHits":{"value":1,"relation":"eq"}}
+console.log(JSON.stringify(response.results.map((r) => r.id))); // ["manual"]
+```
+
+The query finds no document, so each word gets suggestions, with its byte offsets in the query string. The collation finds one, and `replaceBelow` 1 makes its results the response's. The response's `spellCorrection` is described under [SearchResponse](#searchresponse); it is absent when the search did not ask. `searchBatch` corrects each query.
+
+The counts and `suggestBelow` and `replaceBelow` are integers from 0 to 4294967295, as every integer argument is. The object is read as `suggest`'s options are: a value that is not an object rejects with code `ObjectExpected`; a key it does not take, a value of the wrong type and a count out of range reject with code `InvalidArg`, the error naming `spellCorrection` (`spellCorrection.numSug` for a count); and a key it does not take is not reported when it is `undefined` or `null`, as for the HTTP gateway. A mode or comparator name laurus does not read, and a value the engine refuses, reject with the engine's error, as for `suggest`:
+
+```text
+Error: Index.search: spellCorrection: unknown field `size`, expected one of `field`, `suggestBelow`, `replaceBelow`, `numSug`, `suggestMode`, `maxEdits`, `minPrefix`, `maxInspections`, `accuracy`, `thresholdFrequency`, `minQueryLength`, `maxQueryLength`, `maxQueryFrequency`, `comparator`
+Error: Invalid argument: spell_correction: num_sug must be 1 or more, got 0
+```
+
+The query of `search` is a DSL string, which the correction reads; `SearchRequest` must have a `queryDsl` (the engine refuses a correction of a query object).
 
 ### WAL sync policy / durability
 
@@ -749,6 +786,7 @@ interface SearchRequestOptions {
   rescore?: RescoreOptions | null;
   groupBy?: GroupByOptions | null;
   trackTotalHits?: number | boolean | null; // see Total hits
+  spellCorrection?: SpellCorrectionOptions | null; // see Spell correction
 }
 
 class SearchRequest {
@@ -759,15 +797,16 @@ class SearchRequest {
 Construct with primitive options first; attach polymorphic clauses with
 the per-type setters below. As with `BooleanQuery`, the binding exposes
 per-type setters because of `napi-derive`'s limitation on `Either<&T, ...>`
-arguments. `highlight`, `rescore`, `groupBy` and `trackTotalHits` are plain
-data (not class-instance unions), so they live directly on
-`SearchRequestOptions` rather than behind a setter. The constructor checks
-`trackTotalHits` as it checks `limit`.
+arguments. `highlight`, `rescore`, `groupBy`, `trackTotalHits` and
+`spellCorrection` are plain data (not class-instance unions), so they live
+directly on `SearchRequestOptions` rather than behind a setter. The
+constructor checks `trackTotalHits` as it checks `limit`, and
+`spellCorrection` as `search` does (Issue #1960).
 
 The constructor throws with code `InvalidArg` for a key that the options,
 `highlight`, `rescore` or `groupBy` does not take, naming the key
 (Issue #1969), for example
-``SearchRequest: unknown field `limt`, expected one of `queryDsl`, `limit`, `offset`, `highlight`, `rescore`, `groupBy`, `trackTotalHits` ``.
+``SearchRequest: unknown field `limt`, expected one of `queryDsl`, `limit`, `offset`, `highlight`, `rescore`, `groupBy`, `trackTotalHits`, `spellCorrection` ``.
 Before, such a key was dropped without an error.
 
 A key set to `undefined` or `null`, taken or not, is the same as one left
@@ -1014,15 +1053,25 @@ What every search method resolves to, and each element of `searchBatch`'s array 
 interface SearchResponse {
   results: SearchResult[]; // The page of results
   totalHits?: TotalHits;   // With trackTotalHits, the total hit count
+  spellCorrection?: SpellCorrectionResult; // With spellCorrection, what it found
 }
 
 interface TotalHits {
   value: number;              // The number of matching documents counted
   relation: "eq" | "gte";     // "eq" when value is exact, "gte" when it is a lower bound
 }
+
+interface SpellCorrectionResult {
+  suggestions: TokenSuggestions[]; // Each word checked, as a token of suggest, in query order
+  collation?: string;              // The query with each word replaced by its best suggestion
+  collationTotalHits?: TotalHits;  // With trackTotalHits, the collation's total
+  replaced: boolean;               // Whether the results and total are the collation's
+}
 ```
 
 `totalHits` is absent unless asked for, as `groupKey` is for an ungrouped search. The relation is written as the HTTP gateway, MCP and the CLI write it. See [Total hits](#total-hits).
+
+`spellCorrection` is absent unless asked for (Issue #1960); the TypeScript declarations name its type `JsSpellCorrectionResult`, and a token `JsTokenSuggestions`. `suggestions` is empty when the search found enough documents not to ask. `collation` is absent when it would not change the query or finds no document, and `collationTotalHits` when there is no collation or no total was asked for. See [Spell correction](#spell-correction) and [Results](../laurus/spelling_correction.md#results).
 
 ---
 

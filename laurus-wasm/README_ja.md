@@ -94,8 +94,15 @@ const stats = index.stats();
 
 // 文字列の各語のスペル修正の候補（Text フィールドのタームから）
 const suggestions = await index.suggest("title", "serch engne", { numSug: 3 });
-// { tokens: [{ token, startOffset, endOffset,
+// { tokens: [{ field, token, startOffset, endOffset,
 //              suggestions: [{ word, score, freq }, ...] }, ...] }
+
+// 見つかるドキュメントが少ないクエリのスペルを修正（search の 9 番目の
+// 引数）
+const corrected = await index.search("title:serch", undefined, undefined,
+  undefined, undefined, undefined, undefined, undefined, { replaceBelow: 1 });
+// corrected.spellCorrection:
+//   { suggestions, collation, collationTotalHits, replaced }
 ```
 
 ### 永続性 / WAL

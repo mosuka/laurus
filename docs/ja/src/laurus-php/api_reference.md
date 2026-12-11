@@ -33,8 +33,8 @@ new \Laurus\Index(?string $path = null, ?Schema $schema = null, ?WalSyncPolicy $
 | `deleteDocuments(string $id): void` | 指定 ID の全バージョンを削除します。 |
 | `commit(): void` | バッファリングされた書き込みをフラッシュし、すべての保留中の変更を検索可能にします。 |
 | `flushWal(): void` | WAL の耐久バリアをオンデマンドで強制します。未同期の WAL レコードを同期的に fsync します。group-commit ポリシー下で実行する場合に有用です（下記参照）。 |
-| `search(mixed $query, int $limit = 10, int $offset = 0, ?array $highlight = null, ?LateInteractionRescore $rescore = null, ?GroupBy $groupBy = null, int\|bool\|null $trackTotalHits = null): SearchResponse` | 検索クエリを実行します。`getResults()` が `SearchResult` のページの [`SearchResponse`](#searchresponse) を返します。`$trackTotalHits` で総ヒット数を求められます（Issue #1472、[総ヒット数](#総ヒット数)を参照）。`$rescore` は上位の結果を MultiVector フィールドに対する late interaction の MaxSim で並べ替えます（Issue #1351）。[LateInteractionRescore](#lateinteractionrescore) を参照。`$rescore` にそれ以外のオブジェクトを渡すと `\TypeError` になります。`$groupBy` は結果をフィールドの値でグループ化し（Issue #1297）、このとき `$limit`/`$offset` はグループの数を数えます。[GroupBy](#groupby) を参照。`$query` が `SearchRequest` の場合は、リクエスト自身の `$limit`/`$offset`/`$highlight`/`$rescore`/`$groupBy`/`$trackTotalHits` を使い、他の引数は無視されます（ただし検査はされます）。`$limit` か `$offset` が負なら `\ValueError` を投げます（Issue #1609）。 |
-| `searchBatch(array $queries, int $limit = 10, int $offset = 0, ?array $highlight = null, ?GroupBy $groupBy = null, int\|bool\|null $trackTotalHits = null): array` | 独立した複数の検索を 1 回の呼び出しで実行します。各クエリは内部の tokio ランタイム上で並列に dispatch されます。[`SearchResponse`](#searchresponse) の配列を返し、`responses[i]` は `queries[i]` のレスポンスで、自分の `getTotalHits()` を持ちます。入力が空の配列の場合は `[]` を返します。`$highlight`・`$groupBy`・`$trackTotalHits` はバッチ内のすべてのクエリに同一に適用されます。ただし `SearchRequest` の要素には、その要素自身の値を使います。`$rescore` パラメータはありません。`SearchRequest` の要素は、その要素自身の `$rescore` で再採点されます。`$limit` か `$offset` が負なら、`$queries` が空でも `\ValueError` を投げます（Issue #1609）。変換できないクエリやエンジンが断ったクエリは、`search` がそのクエリに投げるのと同じクラスと code の例外を投げ、メッセージの先頭に、要素の並びでのクエリの位置（配列のキーによらない）が付きます: `queries[1]: ...`（Issue #1627）。 |
+| `search(mixed $query, int $limit = 10, int $offset = 0, ?array $highlight = null, ?LateInteractionRescore $rescore = null, ?GroupBy $groupBy = null, int\|bool\|null $trackTotalHits = null, ?array $spellCorrection = null): SearchResponse` | 検索クエリを実行します。`getResults()` が `SearchResult` のページの [`SearchResponse`](#searchresponse) を返します。`$trackTotalHits` で総ヒット数を求められます（Issue #1472、[総ヒット数](#総ヒット数)を参照）。`$spellCorrection` は、検索で見つかる文書が少ないときに、クエリ文字列のスペルを修正します（Issue #1960、[スペル修正](#スペル修正)を参照）。`$rescore` は上位の結果を MultiVector フィールドに対する late interaction の MaxSim で並べ替えます（Issue #1351）。[LateInteractionRescore](#lateinteractionrescore) を参照。`$rescore` にそれ以外のオブジェクトを渡すと `\TypeError` になります。`$groupBy` は結果をフィールドの値でグループ化し（Issue #1297）、このとき `$limit`/`$offset` はグループの数を数えます。[GroupBy](#groupby) を参照。`$query` が `SearchRequest` の場合は、リクエスト自身の `$limit`/`$offset`/`$highlight`/`$rescore`/`$groupBy`/`$trackTotalHits`/`$spellCorrection` を使い、他の引数は無視されます（ただし検査はされます）。`$limit` か `$offset` が負なら `\ValueError` を投げます（Issue #1609）。 |
+| `searchBatch(array $queries, int $limit = 10, int $offset = 0, ?array $highlight = null, ?GroupBy $groupBy = null, int\|bool\|null $trackTotalHits = null, ?array $spellCorrection = null): array` | 独立した複数の検索を 1 回の呼び出しで実行します。各クエリは内部の tokio ランタイム上で並列に dispatch されます。[`SearchResponse`](#searchresponse) の配列を返し、`responses[i]` は `queries[i]` のレスポンスで、自分の `getTotalHits()` と `getSpellCorrection()` を持ちます。入力が空の配列の場合は `[]` を返します。`$highlight`、`$groupBy`、`$trackTotalHits`、`$spellCorrection` はバッチ内のすべてのクエリに同一に適用されます。ただし `SearchRequest` の要素には、その要素自身の値を使います。`$rescore` パラメータはありません。`SearchRequest` の要素は、その要素自身の `$rescore` で再採点されます。`$limit` か `$offset` が負なら、`$queries` が空でも `\ValueError` を投げます（Issue #1609）。変換できないクエリやエンジンが断ったクエリは、`search` がそのクエリに投げるのと同じクラスと code の例外を投げ、メッセージの先頭に、要素の並びでのクエリの位置（配列のキーによらない）が付きます: `queries[1]: ...`（Issue #1627）。 |
 | `stats(): array` | インデックス統計（`"documentCount"`、`"vectorFields"`）を返します。 |
 | `suggest(string $field, string $text, ?int $numSug = null, ?string $suggestMode = null, ...): array` | 文字列の各語のスペル修正の候補を、索引済みの Text フィールドのタームから提案します（Issue #1945）。[スペル修正の候補](#スペル修正の候補)を参照してください。 |
 
@@ -96,10 +96,10 @@ $results[0]->getHighlights(); // ["body" => ["<mark>Rust</mark> is a systems pro
 
 ```php
 echo json_encode($index->suggest("body", "Rust ownrship ruls"));
-// {"tokens":[{"token":"rust","startOffset":0,"endOffset":4,"suggestions":[]},{"token":"ownrship","startOffset":5,"endOffset":13,"suggestions":[{"word":"ownership","score":0.875,"freq":1}]},{"token":"ruls","startOffset":14,"endOffset":18,"suggestions":[{"word":"rules","score":0.75,"freq":1},{"word":"rust","score":0.5,"freq":3}]}]}
+// {"tokens":[{"field":"body","token":"rust","startOffset":0,"endOffset":4,"suggestions":[]},{"field":"body","token":"ownrship","startOffset":5,"endOffset":13,"suggestions":[{"word":"ownership","score":0.875,"freq":1}]},{"field":"body","token":"ruls","startOffset":14,"endOffset":18,"suggestions":[{"word":"rules","score":0.75,"freq":1},{"word":"rust","score":0.5,"freq":3}]}]}
 ```
 
-結果は連想配列で、アナライザーが返す順に、トークンごとに 1 つの要素を持ちます。各要素は、解析後のトークン、文字列の中のバイトの位置（UTF-8）、良い順の候補を持ち、候補はそれぞれ語、スコア、文書頻度を持ちます。キーは `stats()` と同じく camelCase です。候補の無いトークンは空の配列を持ちます。"rust" は索引にあるので、既定のモードでは候補が出ません。トークンそのものが候補になることはありません。
+結果は連想配列で、アナライザーが返す順に、トークンごとに 1 つの要素を持ちます。各要素は、フィールド（Issue #1960）、解析後のトークン、文字列の中のバイトの位置（UTF-8）、良い順の候補を持ち、候補はそれぞれ語、スコア、文書頻度を持ちます。キーは `stats()` と同じく camelCase です。候補の無いトークンは空の配列を持ちます。"rust" は索引にあるので、既定のモードでは候補が出ません。トークンそのものが候補になることはありません。
 
 ほかの引数は `SuggestRequest` の設定を camelCase にしたもので、[要求](../laurus/spelling_correction.md#要求)で説明しています。名前つきで渡してください。省いたもの、`null` にしたものは既定値になります。
 
@@ -125,6 +125,46 @@ $index->suggest("body", "ruls", suggestMode: "missing");
 ```
 
 メソッドが受けない名前は、PHP 自身の `\Error`（`Unknown named parameter $size`）になります。
+
+### スペル修正
+
+`search`、`searchBatch`、`SearchRequest` は `$spellCorrection` を受けます（Issue #1960）。検索で見つかる文書が少ないときに、Solr の spell-check コンポーネントの collation と同じく、クエリ文字列のスペルを修正する引数です。各語が候補を得て、各語の最もよい候補で collation を作り、その collation で検索します。[検索の中のスペル修正](../laurus/spelling_correction.md#検索の中のスペル修正)を参照してください。値は、HTTP ゲートウェイの `"spell_correction"` のキーを、`$highlight` のキーと同じく snake_case で任意に持つ連想配列です。省いたキー、`null` にしたキーは既定値になり、`[]` は既定値で修正します。
+
+| キー | 既定値 | 説明 |
+| :--- | :--- | :--- |
+| `field` | スキーマの最初のデフォルトのフィールド | クエリの中のフィールドの無い語を調べるフィールド。索引済みの Text フィールドでなければならない |
+| `suggest_below` | `10` | 検索の件数がこれ未満のとき、各語が候補を得る。`0` では候補を求めない |
+| `replace_below` | `0` | 検索の件数がこれ未満で、collation で文書が見つかったとき、レスポンスの結果と件数を collation のものにする |
+| `num_sug` | `1` | 1 語あたりの候補の最大数。1 以上。`'always'` モードでは、索引にある語は、これらの候補の前に、それ自身を最初の候補にする |
+| `suggest_mode`、`max_edits`、`min_prefix`、`max_inspections`、`accuracy`、`threshold_frequency`、`min_query_length`、`max_query_length`、`max_query_frequency`、`comparator` | `suggest` と同じ | [`suggest`](#スペル修正の候補) の設定（`$suggestMode`、`$maxEdits`、...）。型も同じ |
+
+クエリは DSL 文字列でなければなりません。クエリオブジェクトを渡すと、エンジンが `\ValueError` を投げます。候補の例と同じ 4 つの chunk に対しては、次のようになります。
+
+```php
+$response = $index->search(
+    "body:ownrship body:ruls",
+    trackTotalHits: true,
+    spellCorrection: ["replace_below" => 1],
+);
+$correction = $response->getSpellCorrection();
+echo $correction->getCollation();          // body:ownership body:rules
+var_export($correction->isReplaced());     // true
+echo $correction->getCollationTotalHits(); // TotalHits(value=1, relation='eq')
+echo json_encode(array_map(fn ($r) => $r->getId(), $response->getResults())); // ["manual"]
+echo json_encode($correction->getSuggestions()[1]);
+// {"field":"body","token":"ruls","startOffset":19,"endOffset":23,"suggestions":[{"word":"rules","score":0.75,"freq":1}]}
+```
+
+クエリに一致する文書は無いので、各語が、クエリ文字列の中のバイトの位置とともに候補を得ます。collation は 1 件の文書を見つけ、`replace_below` が 1 なので、その結果がレスポンスの結果になります。`getSpellCorrection()` は [`SpellCorrectionResult`](#spellcorrectionresult) を返し、検索が修正を求めなかったときは `null` を返します。`searchBatch` は各クエリ文字列を修正します。ただし `SearchRequest` の要素には、その要素自身の値を使います。
+
+値は、`$trackTotalHits` と同じく、PHP の型変換をせずにそのまま読みます。配列でない値は `\TypeError`、受けないキーは `\ValueError` になります。型の違う値は `\TypeError`、範囲外の int は `\ValueError` になり、メッセージはキーを `spellCorrection['num_sug']` の形で示します。数の設定（`num_sug` など）は `suggest` と同じように読み、`suggest_below` と `replace_below` は 0 以上の int を受けます。エンジンの検査に通らない値は `\ValueError` になります。
+
+```php
+$index->search("body:ownrship", spellCorrection: ["size" => 3]);
+// ValueError: Index::search: unknown key 'size' in spellCorrection, expected one of field, suggest_below, replace_below, num_sug, suggest_mode, max_edits, min_prefix, max_inspections, accuracy, threshold_frequency, min_query_length, max_query_length, max_query_frequency, comparator
+$index->search("body:ownrship", spellCorrection: ["num_sug" => 0]);
+// ValueError: Invalid argument: spell_correction: num_sug must be 1 or more, got 0
+```
 
 ### WAL 同期ポリシーと耐久性
 
@@ -680,6 +720,7 @@ new \Laurus\SearchRequest(
     ?LateInteractionRescore $rescore = null,
     ?GroupBy $groupBy = null,
     int|bool|null $trackTotalHits = null,
+    ?array $spellCorrection = null,
 )
 ```
 
@@ -696,8 +737,9 @@ new \Laurus\SearchRequest(
 | `$rescore` | 上位の結果を並べ替える `LateInteractionRescore`（Issue #1351）。それ以外のオブジェクトは `\TypeError` になります。[LateInteractionRescore](#lateinteractionrescore) を参照。`$highlight` と同じく、それ以前の引数もすべて渡す必要があります。 |
 | `$groupBy` | 結果をグループ化する `GroupBy`（Issue #1297）。それ以外の値は `\TypeError` になります。[GroupBy](#groupby) を参照。`$highlight` と同じく、それ以前の引数もすべて渡す必要があります。 |
 | `$trackTotalHits` | レスポンスの `getTotalHits()` のために数える一致の数（Issue #1472）。`Index->search()` と同じように読みます（[総ヒット数](#総ヒット数)を参照）。ほかの値は、リクエストを作るときに `\TypeError` か `\ValueError` になります。 |
+| `$spellCorrection` | DSL 文字列の `$query` のスペルを修正します（Issue #1960）。`Index->search()` と同じように読みます（[スペル修正](#スペル修正)を参照）。読めない配列は、リクエストを作るときに例外を投げます。 |
 
-`SearchRequest` を `Index->search()` に渡すと、リクエスト自身の `$limit`・`$offset`・`$highlight`・`$rescore`・`$groupBy`・`$trackTotalHits` が使われ、`search` の他の引数は無視されます。
+`SearchRequest` を `Index->search()` に渡すと、リクエスト自身の `$limit`、`$offset`、`$highlight`、`$rescore`、`$groupBy`、`$trackTotalHits`、`$spellCorrection` が使われ、`search` の他の引数は無視されます。
 
 ---
 
@@ -818,8 +860,22 @@ $results = $index->search($request)->getResults();
 | :--- | :--- |
 | `getResults(): array` | 結果のページで、`SearchResult` の配列です。 |
 | `getTotalHits(): ?TotalHits` | `$trackTotalHits` を指定したときの総ヒット数。指定しなければ `null` です。 |
+| `getSpellCorrection(): ?SpellCorrectionResult` | `$spellCorrection` を指定したときのスペル修正の結果（Issue #1960）。指定しなければ `null` です。 |
 
 文字列にすると `SearchResponse(results=2, total_hits=TotalHits(value=3, relation='gte'))` になります。
+
+### SpellCorrectionResult
+
+検索のスペル修正の結果です（Issue #1960）。検索が修正を求めたとき、`SearchResponse::getSpellCorrection()` が返します。
+
+| メソッド | 説明 |
+| :--- | :--- |
+| `getSuggestions(): array` | 調べた各語。クエリの中の順で、`suggest()` のトークンの形です。検索で十分な文書が見つかり、候補を求めなかったときは空です。 |
+| `getCollation(): ?string` | 各語を最もよい候補で置き換えたクエリ文字列。クエリ文字列が変わらないとき、または文書が見つからないときは `null` です。 |
+| `getCollationTotalHits(): ?TotalHits` | `$trackTotalHits` を指定したときの collation の総ヒット数。collation が無いとき、または総数を求めなかったときは `null` です。 |
+| `isReplaced(): bool` | レスポンスの結果と件数が collation のものか。 |
+
+文字列にすると `SpellCorrectionResult(suggestions=2, collation="body:ownership body:rules", replaced=true)` になります。[スペル修正](#スペル修正)と[結果](../laurus/spelling_correction.md#結果)を参照してください。
 
 ### TotalHits
 

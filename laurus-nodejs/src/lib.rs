@@ -22,5 +22,6 @@ mod option_keys;
 mod query;
 mod schema;
 mod search;
+mod spell_correction;
 mod suggest;
 mod wal;

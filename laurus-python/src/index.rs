@@ -12,6 +12,7 @@ use crate::search::{
     PyGroupBy, PyLateInteractionRescore, PySearchResponse, build_request_from_py,
     to_py_search_response, track_total_hits_from_py,
 };
+use crate::spell_correction::spell_correction_from_py;
 use crate::suggest::{SuggestOptions, suggest_request, suggest_response_to_dict};
 use laurus::index_dir::IndexDirClaim;
 use laurus::{
@@ -773,19 +774,33 @@ impl PyIndex {
     ///         a total means for vector, hybrid and grouped searches is the
     ///         engine's (`laurus/engine.md`, "Total hits"). Ignored when
     ///         `query` is a `SearchRequest`, which carries its own.
+    ///     spell_correction: Correct the spelling of the query string when
+    ///         the search finds few documents (Issue #1960): a dict with any
+    ///         of the keys `field`, `suggest_below`, `replace_below` and
+    ///         the settings of `suggest()` (`num_sug`, `suggest_mode`, ...),
+    ///         each left out or `None` keeping its default; `{}` corrects
+    ///         with the defaults (`laurus/spelling_correction.md`). The
+    ///         query must be a DSL string. Ignored when `query` is a
+    ///         `SearchRequest`, which carries its own.
     ///
     /// Returns:
     ///     A [`SearchResponse`]: `.results` is a list of [`SearchResult`]
     ///     objects with `.id`, `.score`, `.document`, `.highlights`,
-    ///     `.group_key`, `.inner_hits`, and `.total_hits` is a
-    ///     [`TotalHits`] when `track_total_hits` asked for one, `None`
-    ///     otherwise.
+    ///     `.group_key`, `.inner_hits`; `.total_hits` is a [`TotalHits`]
+    ///     when `track_total_hits` asked for one, `None` otherwise; and
+    ///     `.spell_correction` is a `SpellCorrectionResult` when
+    ///     `spell_correction` asked for one, `None` otherwise.
     ///
     /// Raises:
     ///     `TypeError` or `ValueError` if `track_total_hits` is not `True`,
     ///     `False`, `None` or an integer from 0 to `u64::MAX`, and
     ///     `ValueError` from the engine for `track_total_hits=0`.
-    #[pyo3(signature = (query, *, limit=10, offset=0, highlight=None, rescore=None, group_by=None, track_total_hits=None))]
+    ///     `TypeError` if `spell_correction` is not a dict, `ValueError`
+    ///     for a key it does not take, and, naming the key, `TypeError`,
+    ///     `OverflowError` or `ValueError` for a value it cannot read or
+    ///     the engine refuses; `ValueError` from the engine for a query
+    ///     that is not a DSL string.
+    #[pyo3(signature = (query, *, limit=10, offset=0, highlight=None, rescore=None, group_by=None, track_total_hits=None, spell_correction=None))]
     #[allow(clippy::too_many_arguments)]
     pub fn search(
         &self,
@@ -797,7 +812,9 @@ impl PyIndex {
         rescore: Option<PyLateInteractionRescore>,
         group_by: Option<PyGroupBy>,
         track_total_hits: Option<&Bound<PyAny>>,
+        spell_correction: Option<&Bound<PyAny>>,
     ) -> PyResult<PySearchResponse> {
+        let spell_correction = spell_correction.map(spell_correction_from_py).transpose()?;
         let request = build_request_from_py(
             py,
             query,
@@ -807,6 +824,7 @@ impl PyIndex {
             rescore.as_ref(),
             group_by.as_ref(),
             track_total_hits_from_py(track_total_hits)?,
+            spell_correction.as_ref(),
         )?;
 
         let engine = self.engine()?;
@@ -841,21 +859,26 @@ impl PyIndex {
     ///         `total_hits`, applied identically to every query in the batch
     ///         and read as `search`'s (Issue #1472). A `SearchRequest` entry
     ///         uses its own.
+    ///     spell_correction: Correct the spelling of each query string,
+    ///         read as `search`'s (Issue #1960). A `SearchRequest` entry
+    ///         uses its own.
     ///
     /// Returns:
     ///     A list of [`SearchResponse`] objects: `responses[i]` is the
-    ///     response for `queries[i]`, with its own `total_hits`. Empty input
-    ///     returns an empty list without invoking the engine.
+    ///     response for `queries[i]`, with its own `total_hits` and
+    ///     `spell_correction`. Empty input returns an empty list without
+    ///     invoking the engine.
     ///
     /// Raises:
     ///     The exception `search()` raises for a query that cannot be
     ///     converted or that the engine rejects, its message starting with
     ///     `queries[i]: ` for the query's position `i` (Issue #1627), and
-    ///     the exception `search()` raises for `track_total_hits`.
+    ///     the exception `search()` raises for `track_total_hits` or
+    ///     `spell_correction`.
     ///
     /// Issue [#717](https://github.com/mosuka/laurus/issues/717)
     /// Phase 3b of [#648](https://github.com/mosuka/laurus/issues/648).
-    #[pyo3(signature = (queries, *, limit=10, offset=0, highlight=None, group_by=None, track_total_hits=None))]
+    #[pyo3(signature = (queries, *, limit=10, offset=0, highlight=None, group_by=None, track_total_hits=None, spell_correction=None))]
     #[allow(clippy::too_many_arguments)]
     pub fn search_batch(
         &self,
@@ -866,8 +889,10 @@ impl PyIndex {
         highlight: Option<&Bound<PyAny>>,
         group_by: Option<PyGroupBy>,
         track_total_hits: Option<&Bound<PyAny>>,
+        spell_correction: Option<&Bound<PyAny>>,
     ) -> PyResult<Vec<PySearchResponse>> {
         let track_total_hits = track_total_hits_from_py(track_total_hits)?;
+        let spell_correction = spell_correction.map(spell_correction_from_py).transpose()?;
         let queries_seq = queries.try_iter().map_err(|_| {
             PyRuntimeError::new_err(
                 "search_batch: expected an iterable of queries (DSL string, Query object, or SearchRequest)",
@@ -888,6 +913,7 @@ impl PyIndex {
                 None,
                 group_by.as_ref(),
                 track_total_hits,
+                spell_correction.as_ref(),
             )
             .map_err(|e| with_context(py, e, &format!("queries[{index}]")))?;
             requests.push(request);
@@ -987,7 +1013,8 @@ impl PyIndex {
     ///
     /// Returns:
     ///     A dict `{"tokens": [...]}` with one entry per token, in the
-    ///     order the analyzer gives them: `"token"`, its byte offsets in
+    ///     order the analyzer gives them: `"field"` (Issue #1960),
+    ///     `"token"`, its byte offsets in
     ///     the text (`"start_offset"`, `"end_offset"`, in UTF-8) and its
     ///     `"suggestions"`, best first, each a dict with `"word"`,
     ///     `"score"` and `"freq"`. A token without suggestions has an

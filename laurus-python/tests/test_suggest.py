@@ -42,9 +42,17 @@ def test_each_token_gets_its_suggestions(index):
 
 
 def test_a_token_without_suggestions_is_listed(index):
+    # Each token names its field, as a search's spell correction does
+    # (Issue #1960).
     assert index.suggest("body", "search") == {
         "tokens": [
-            {"token": "search", "start_offset": 0, "end_offset": 6, "suggestions": []}
+            {
+                "field": "body",
+                "token": "search",
+                "start_offset": 0,
+                "end_offset": 6,
+                "suggestions": [],
+            }
         ]
     }
     assert index.suggest("body", "") == {"tokens": []}

@@ -12,10 +12,14 @@ use crate::query::{
     JsVectorQueryInner, JsVectorTextQuery, JsWildcardQuery, extract_lexical_query,
     query_to_lexical_search_query, vector_query_to_search_query,
 };
+use crate::spell_correction::{
+    JsSpellCorrectionResult, spell_correction_from_js, to_js_spell_correction_result,
+};
 use laurus::vector::Vector;
 use laurus::{
     FusionAlgorithm, GroupBy, HighlightConfig, HighlightOptions, LexicalSearchQuery,
-    RescoreOptions, SearchRequestBuilder, SearchResult, TotalHitsRelation, TrackTotalHits,
+    RescoreOptions, SearchRequestBuilder, SearchResult, SpellCorrection, TotalHits,
+    TotalHitsRelation, TrackTotalHits,
 };
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
@@ -403,14 +407,30 @@ pub struct JsSearchResponse {
     /// The total hit count, when `trackTotalHits` asked for one; absent
     /// otherwise.
     pub total_hits: Option<JsTotalHits>,
+    /// What the spell correction found, when `spellCorrection` asked for
+    /// one (Issue #1960); absent otherwise.
+    pub spell_correction: Option<JsSpellCorrectionResult>,
 }
 
-/// Convert the engine's [`laurus::SearchResponse`] into a
-/// [`JsSearchResponse`].
+/// Convert the engine's [`TotalHits`] into a [`JsTotalHits`]: a response's
+/// total, or the total of its spell correction's collation (Issue #1960).
 ///
 /// The relation is written as the HTTP gateway, MCP and the CLI write it:
 /// `"eq"` for an exact total, `"gte"` for a lower bound. The value, a
 /// `u64`, is a JavaScript number, exact up to 2^53.
+pub fn to_js_total_hits(total: TotalHits) -> JsTotalHits {
+    JsTotalHits {
+        value: total.value as f64,
+        relation: match total.relation {
+            TotalHitsRelation::Exact => "eq",
+            TotalHitsRelation::AtLeast => "gte",
+        }
+        .to_string(),
+    }
+}
+
+/// Convert the engine's [`laurus::SearchResponse`] into a
+/// [`JsSearchResponse`].
 pub fn to_js_search_response(response: laurus::SearchResponse) -> JsSearchResponse {
     JsSearchResponse {
         results: response
@@ -418,14 +438,8 @@ pub fn to_js_search_response(response: laurus::SearchResponse) -> JsSearchRespon
             .into_iter()
             .map(to_js_search_result)
             .collect(),
-        total_hits: response.total_hits.map(|t| JsTotalHits {
-            value: t.value as f64,
-            relation: match t.relation {
-                TotalHitsRelation::Exact => "eq",
-                TotalHitsRelation::AtLeast => "gte",
-            }
-            .to_string(),
-        }),
+        total_hits: response.total_hits.map(to_js_total_hits),
+        spell_correction: response.spell_correction.map(to_js_spell_correction_result),
     }
 }
 
@@ -473,6 +487,8 @@ pub struct JsSearchRequest {
     /// How many matches to count for the response's `totalHits` (Issue
     /// #1472).
     pub(crate) track_total_hits: TrackTotalHits,
+    /// The spell correction of the DSL string (Issue #1960).
+    pub(crate) spell_correction: Option<SpellCorrection>,
 }
 
 pub enum FusionChoice {
@@ -527,6 +543,10 @@ pub struct JsSearchRequestOptions {
     /// counts nothing.
     #[napi(ts_type = "number | boolean | null")]
     pub track_total_hits: Option<serde_json::Value>,
+    /// Correct the spelling of the DSL string (Issue #1960), read as
+    /// `Index.search`'s `spellCorrection`.
+    #[napi(ts_type = "SpellCorrectionOptions | null")]
+    pub spell_correction: Option<serde_json::Value>,
 }
 
 impl OptionKeys for JsSearchRequestOptions {
@@ -539,6 +559,7 @@ impl OptionKeys for JsSearchRequestOptions {
         "rescore",
         "groupBy",
         "trackTotalHits",
+        "spellCorrection",
     ];
 }
 
@@ -572,7 +593,9 @@ impl JsSearchRequest {
     /// (Issue #1612), or if `trackTotalHits` is not `true`, `false`, `null`
     /// or such an integer (Issue #1472). The values of `highlight`,
     /// `rescore` and `groupBy` are checked when the request is searched. A
-    /// key set to `null` is the same as one left out.
+    /// key set to `null` is the same as one left out. Throws the error
+    /// `Index.search` gives for a `spellCorrection` it cannot read (Issue
+    /// #1960).
     #[napi(constructor)]
     pub fn new(
         #[napi(ts_arg_type = "JsSearchRequestOptions | undefined | null")] options: Option<
@@ -590,6 +613,7 @@ impl JsSearchRequest {
                 rescore: None,
                 group_by: None,
                 track_total_hits: None,
+                spell_correction: None,
             },
         };
         let highlight = options
@@ -606,6 +630,7 @@ impl JsSearchRequest {
             .transpose()?;
         let (limit, offset) = limit_and_offset(CONTEXT, options.limit, options.offset)?;
         let track_total_hits = track_total_hits_param(CONTEXT, options.track_total_hits.as_ref())?;
+        let spell_correction = spell_correction_from_js(CONTEXT, options.spell_correction)?;
         Ok(Self {
             query_dsl: options.query_dsl,
             lexical_query: None,
@@ -618,6 +643,7 @@ impl JsSearchRequest {
             rescore,
             group_by,
             track_total_hits,
+            spell_correction,
         })
     }
 
@@ -919,6 +945,11 @@ impl JsSearchRequest {
         }
         if let Some(group_by) = &self.group_by {
             builder = builder.group_by(js_group_by_options_to_core(group_by, "SearchRequest")?);
+        }
+        // Likewise; the engine refuses it for a query that is not a string
+        // (Issue #1960).
+        if let Some(spell_correction) = &self.spell_correction {
+            builder = builder.spell_correction(spell_correction.clone());
         }
 
         // DSL with a lexical / vector query (Issue #1372). A DSL is searched

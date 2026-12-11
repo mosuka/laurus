@@ -38,8 +38,8 @@ class Index:
 | `delete_documents(id)` | Delete all versions for the given ID. |
 | `commit()` | Flush buffered writes and make all pending changes searchable. |
 | `flush_wal()` | Force a durable WAL barrier. See [WAL sync policy / durability](#wal-sync-policy--durability). |
-| `search(query, *, limit=10, offset=0, highlight=None, rescore=None, group_by=None, track_total_hits=None) -> SearchResponse` | Execute a search query and return a [`SearchResponse`](#searchresponse) with the page of results in `results`. `track_total_hits` asks for the total hit count (Issue #1472); see [Total hits](#total-hits). `rescore` takes a [`LateInteractionRescore`](#lateinteractionrescore) that reorders the top results by late interaction over a multi-vector field (Issue #1351). `group_by` takes a [`GroupBy`](#groupby) that groups the results by a field's value (Issue #1297); `limit` and `offset` then count groups. When `query` is a `SearchRequest`, the request's own `rescore`, `group_by` and `track_total_hits` are used and these keywords are ignored. |
-| `search_batch(queries, *, limit=10, offset=0, highlight=None, group_by=None, track_total_hits=None) -> list[SearchResponse]` | Execute multiple independent searches in one call. Each query is dispatched in parallel on the underlying tokio runtime. `responses[i]` is the [`SearchResponse`](#searchresponse) of `queries[i]`, with its own `total_hits`. Empty input returns `[]`. `highlight`, `group_by` and `track_total_hits` apply identically to every query in the batch, except that a `SearchRequest` element uses its own. There is no `rescore` keyword; pass a `SearchRequest` with `rescore=` for each query that needs one. A query that cannot be converted or that the engine rejects raises the exception `search` raises for it, with the query's position in front of the message: `queries[1]: ...` (Issue #1627). |
+| `search(query, *, limit=10, offset=0, highlight=None, rescore=None, group_by=None, track_total_hits=None, spell_correction=None) -> SearchResponse` | Execute a search query and return a [`SearchResponse`](#searchresponse) with the page of results in `results`. `track_total_hits` asks for the total hit count (Issue #1472); see [Total hits](#total-hits). `rescore` takes a [`LateInteractionRescore`](#lateinteractionrescore) that reorders the top results by late interaction over a multi-vector field (Issue #1351). `group_by` takes a [`GroupBy`](#groupby) that groups the results by a field's value (Issue #1297); `limit` and `offset` then count groups. `spell_correction` corrects the spelling of the query string when the search finds few documents (Issue #1960); see [Spell correction](#spell-correction). When `query` is a `SearchRequest`, the request's own `rescore`, `group_by`, `track_total_hits` and `spell_correction` are used and these keywords are ignored. |
+| `search_batch(queries, *, limit=10, offset=0, highlight=None, group_by=None, track_total_hits=None, spell_correction=None) -> list[SearchResponse]` | Execute multiple independent searches in one call. Each query is dispatched in parallel on the underlying tokio runtime. `responses[i]` is the [`SearchResponse`](#searchresponse) of `queries[i]`, with its own `total_hits` and `spell_correction`. Empty input returns `[]`. `highlight`, `group_by`, `track_total_hits` and `spell_correction` apply identically to every query in the batch, except that a `SearchRequest` element uses its own. There is no `rescore` keyword; pass a `SearchRequest` with `rescore=` for each query that needs one. A query that cannot be converted or that the engine rejects raises the exception `search` raises for it, with the query's position in front of the message: `queries[1]: ...` (Issue #1627). |
 | `stats() -> dict` | Return index statistics (`document_count`, `vector_fields`). |
 | `suggest(field, text, *, num_sug=None, suggest_mode=None, ...) -> dict` | Suggest spelling corrections for each word of a text from the terms of an indexed Text field (Issue #1945). See [Spelling suggestions](#spelling-suggestions). |
 
@@ -99,10 +99,10 @@ Highlighting follows the query passed to `search`/`search_batch` (or `SearchRequ
 
 ```python
 index.suggest("body", "Rust ownrship ruls")
-# {'tokens': [{'token': 'rust', 'start_offset': 0, 'end_offset': 4, 'suggestions': []}, {'token': 'ownrship', 'start_offset': 5, 'end_offset': 13, 'suggestions': [{'word': 'ownership', 'score': 0.875, 'freq': 1}]}, {'token': 'ruls', 'start_offset': 14, 'end_offset': 18, 'suggestions': [{'word': 'rules', 'score': 0.75, 'freq': 1}, {'word': 'rust', 'score': 0.5, 'freq': 3}]}]}
+# {'tokens': [{'field': 'body', 'token': 'rust', 'start_offset': 0, 'end_offset': 4, 'suggestions': []}, {'field': 'body', 'token': 'ownrship', 'start_offset': 5, 'end_offset': 13, 'suggestions': [{'word': 'ownership', 'score': 0.875, 'freq': 1}]}, {'field': 'body', 'token': 'ruls', 'start_offset': 14, 'end_offset': 18, 'suggestions': [{'word': 'rules', 'score': 0.75, 'freq': 1}, {'word': 'rust', 'score': 0.5, 'freq': 3}]}]}
 ```
 
-The result has one entry per token, in the order the analyzer gives them: the token as analyzed, its byte offsets in the text (in UTF-8) and its suggestions, best first, each with its word, score and document frequency. A token without suggestions has an empty list: "rust" is in the index, so in the default mode it gets none. A token is never its own suggestion.
+The result has one entry per token, in the order the analyzer gives them: the field (Issue #1960), the token as analyzed, its byte offsets in the text (in UTF-8) and its suggestions, best first, each with its word, score and document frequency. A token without suggestions has an empty list: "rust" is in the index, so in the default mode it gets none. A token is never its own suggestion.
 
 The keyword arguments are the settings of `SuggestRequest`, described under [The Request](../laurus/spelling_correction.md#the-request); one left out, or `None`, keeps its default:
 
@@ -128,6 +128,46 @@ index.suggest("body", "ruls", suggest_mode="missing")
 ```
 
 A count that is negative or past 4294967295 raises `OverflowError`, as the server reads the counts as 32-bit; a count that is not an `int`, and a keyword the method does not take, raise `TypeError`.
+
+### Spell correction
+
+`search`, `search_batch` and `SearchRequest` take `spell_correction` (Issue #1960), which corrects the spelling of the query string when the search finds few documents, as Solr's spell-check component with collation does: each word gets suggestions, the best of each make up a collation, and the collation is searched. See [Spell Correction in a Search](../laurus/spelling_correction.md#spell-correction-in-a-search). It is a dict with any of the keys of the HTTP gateway's `"spell_correction"`; one left out, or `None`, keeps its default, and `{}` corrects with the defaults:
+
+| Key | Default | Description |
+| :--- | :--- | :--- |
+| `field` | the schema's first default field | Where a word of the query with no field is checked: an indexed Text field |
+| `suggest_below` | `10` | The words get suggestions when the search's total is below this; `0` never asks |
+| `replace_below` | `0` | When the search's total is below this and the collation finds documents, the response's results and total are the collation's |
+| `num_sug` | `1` | The most suggestions per word, 1 or more. In `"always"` mode a word the index holds is its own first suggestion, before these |
+| `suggest_mode`, `max_edits`, `min_prefix`, `max_inspections`, `accuracy`, `threshold_frequency`, `min_query_length`, `max_query_length`, `max_query_frequency`, `comparator` | as for `suggest` | The settings of [`suggest`](#spelling-suggestions), with the same types |
+
+The query must be a DSL string; a query object raises `ValueError` from the engine. Over the four chunks of the suggestions' example:
+
+```python
+response = index.search(
+    "body:ownrship body:ruls",
+    spell_correction={"replace_below": 1},
+    track_total_hits=True,
+)
+correction = response.spell_correction
+print(correction.collation)             # body:ownership body:rules
+print(correction.replaced)              # True
+print(correction.collation_total_hits)  # TotalHits(value=1, relation='eq')
+print([r.id for r in response.results]) # ['manual']
+print(correction.suggestions[1])
+# {'field': 'body', 'token': 'ruls', 'start_offset': 19, 'end_offset': 23, 'suggestions': [{'word': 'rules', 'score': 0.75, 'freq': 1}]}
+```
+
+The query finds no document, so each word gets suggestions, with its byte offsets in the query string. The collation finds one, and `replace_below` 1 makes its results the response's. `response.spell_correction` is a [`SpellCorrectionResult`](#spellcorrectionresult), and `None` when the search did not ask. `search_batch` corrects each query string; a `SearchRequest` element uses its own.
+
+A value that is not a dict raises `TypeError` and a key it does not take `ValueError`. A value of the wrong type raises `TypeError` (`OverflowError` for an `int` out of range), its message naming the key as `spell_correction['num_sug']`. The counts are read as `suggest` reads them, and `suggest_below` and `replace_below` take an `int` from 0 to `u64::MAX`. The engine's checks raise `ValueError`:
+
+```python
+index.search("body:ownrship", spell_correction={"size": 3})
+# ValueError: spell_correction: unknown key 'size', expected one of field, suggest_below, replace_below, num_sug, suggest_mode, max_edits, min_prefix, max_inspections, accuracy, threshold_frequency, min_query_length, max_query_length, max_query_frequency, comparator
+index.search("body:ownrship", spell_correction={"num_sug": 0})
+# ValueError: Invalid argument: spell_correction: num_sug must be 1 or more, got 0
+```
 
 ### WAL sync policy / durability
 
@@ -755,6 +795,7 @@ class SearchRequest:
         rescore: LateInteractionRescore | None = None,
         group_by: GroupBy | None = None,
         track_total_hits: int | bool | None = None,
+        spell_correction: dict | None = None,
     ) -> None: ...
 ```
 
@@ -771,6 +812,7 @@ class SearchRequest:
 | `rescore` | A [`LateInteractionRescore`](#lateinteractionrescore) applied to the top results of this request, whichever query shape is set (Issue #1351). It takes the place of `Index.search`'s `rescore` keyword, which is ignored when a `SearchRequest` is passed. |
 | `group_by` | A [`GroupBy`](#groupby) grouping the results of this request (Issue #1297). It takes the place of the `group_by` keyword of `Index.search` and `Index.search_batch`, which is ignored when a `SearchRequest` is passed. |
 | `track_total_hits` | How many matches to count for the response's `total_hits` (Issue #1472), read as `Index.search`'s; see [Total hits](#total-hits). It takes the place of the `track_total_hits` keyword of `Index.search` and `Index.search_batch`, which is ignored when a `SearchRequest` is passed. A value of another type raises `TypeError` or `ValueError` when the request is constructed. |
+| `spell_correction` | Corrects the spelling of `query`, a DSL string, read as `Index.search`'s (Issue #1960); see [Spell correction](#spell-correction). It takes the place of the `spell_correction` keyword of `Index.search` and `Index.search_batch`, which is ignored when a `SearchRequest` is passed. A dict it cannot read raises when the request is constructed. |
 
 ---
 
@@ -885,9 +927,24 @@ Returned by `Index.search()`, and for each query by `Index.search_batch()` (Issu
 class SearchResponse:
     results: list[SearchResult]    # The page of results
     total_hits: TotalHits | None   # With track_total_hits, the total hit count
+    spell_correction: SpellCorrectionResult | None  # With spell_correction, what it found
 ```
 
 `repr` gives `SearchResponse(results=2, total_hits=TotalHits(value=3, relation='gte'))`.
+
+### SpellCorrectionResult
+
+What a search's spell correction found (Issue #1960), in `SearchResponse.spell_correction` when the search asked for a correction.
+
+```python
+class SpellCorrectionResult:
+    suggestions: list[dict]  # Each word checked, as a token of suggest(), in query order
+    collation: str | None    # The query string with each word replaced by its best suggestion
+    collation_total_hits: TotalHits | None  # With track_total_hits, the collation's total
+    replaced: bool           # Whether the response's results and total are the collation's
+```
+
+`suggestions` is empty when the search found enough documents not to ask. `collation` is `None` when it would not change the query string or finds no document, and `collation_total_hits` when there is no collation or no total was asked for. `repr` gives `SpellCorrectionResult(suggestions=2, collation="body:ownership body:rules", replaced=True)`. See [Spell correction](#spell-correction) and [Results](../laurus/spelling_correction.md#results).
 
 ### TotalHits
 

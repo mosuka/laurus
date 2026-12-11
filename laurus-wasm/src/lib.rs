@@ -21,6 +21,7 @@ mod index;
 mod query;
 mod schema;
 mod search;
+mod spell_correction;
 mod storage;
 mod suggest;
 mod wal;

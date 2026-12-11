@@ -4415,8 +4415,16 @@ class LaurusTest extends TestCase
     public function testSuggestListsATokenWithoutSuggestions(): void
     {
         $idx = $this->createSuggestIndex();
+        // Each token names its field, as a search's spell correction does
+        // (Issue #1960).
         $this->assertSame(
-            ["tokens" => [["token" => "search", "startOffset" => 0, "endOffset" => 6, "suggestions" => []]]],
+            ["tokens" => [[
+                "field" => "body",
+                "token" => "search",
+                "startOffset" => 0,
+                "endOffset" => 6,
+                "suggestions" => [],
+            ]]],
             $idx->suggest("body", "search"),
         );
         $this->assertSame(["tokens" => []], $idx->suggest("body", ""));
@@ -4495,5 +4503,264 @@ class LaurusTest extends TestCase
             $this->assertInstanceOf(\ValueError::class, $e, $field);
             $this->assertStringContainsString($message, $e->getMessage(), $field);
         }
+    }
+
+    // ── A search's spell correction (Issue #1960) ──────────────────────────
+
+    /** The suggest index, with `body` its default field. */
+    private function createSpellCorrectionIndex(): Laurus\Index
+    {
+        $schema = new Laurus\Schema();
+        $schema->addTextField("body");
+        $schema->addIntegerField("count");
+        $schema->setDefaultFields(["body"]);
+        $idx = new Laurus\Index(null, $schema);
+        foreach (["search engine", "search index", "engine room", "engin"] as $i => $body) {
+            $idx->putDocument("doc{$i}", ["body" => $body]);
+        }
+        $idx->commit();
+        return $idx;
+    }
+
+    /** The suggested words of each word of the query, in order. */
+    private function correctedWords(Laurus\SearchResponse $response): array
+    {
+        return array_map(
+            fn ($token) => array_map(fn ($s) => $s["word"], $token["suggestions"]),
+            $response->getSpellCorrection()->getSuggestions(),
+        );
+    }
+
+    /** The sorted ids of the response's results. */
+    private function resultIds(Laurus\SearchResponse $response): array
+    {
+        $ids = array_map(fn ($r) => $r->getId(), $response->getResults());
+        sort($ids);
+        return $ids;
+    }
+
+    public function testSpellCorrectionReportsWhatItFound(): void
+    {
+        $idx = $this->createSpellCorrectionIndex();
+        $response = $idx->search("serch engne", trackTotalHits: true, spellCorrection: []);
+        $correction = $response->getSpellCorrection();
+        $this->assertInstanceOf(Laurus\SpellCorrectionResult::class, $correction);
+        // Each word as a token of `suggest`, with its field and its byte
+        // offsets in the query string; one suggestion each by default.
+        $located = array_map(
+            fn ($t) => [$t["field"], $t["token"], $t["startOffset"], $t["endOffset"]],
+            $correction->getSuggestions(),
+        );
+        $this->assertSame([["body", "serch", 0, 5], ["body", "engne", 6, 11]], $located);
+        $this->assertSame([["search"], ["engine"]], $this->correctedWords($response));
+        $search = $correction->getSuggestions()[0]["suggestions"][0];
+        $this->assertEqualsWithDelta(0.8, $search["score"], 1e-6);
+        $this->assertSame(2, $search["freq"]);
+        $this->assertSame("search engine", $correction->getCollation());
+        // The collation is counted as `$trackTotalHits` asks, and the
+        // results stay the query's: it found none.
+        $this->assertSame(3, $correction->getCollationTotalHits()->getValue());
+        $this->assertSame("eq", $correction->getCollationTotalHits()->getRelation());
+        $this->assertFalse($correction->isReplaced());
+        $this->assertSame([], $response->getResults());
+        $this->assertSame(0, $response->getTotalHits()->getValue());
+    }
+
+    public function testSpellCorrectionIsNullUnlessAskedFor(): void
+    {
+        $idx = $this->createSpellCorrectionIndex();
+        $this->assertNull($idx->search("serch engne")->getSpellCorrection());
+        // Without a total asked for, the collation has none either.
+        $correction = $idx->search("serch engne", spellCorrection: [])->getSpellCorrection();
+        $this->assertSame("search engine", $correction->getCollation());
+        $this->assertNull($correction->getCollationTotalHits());
+    }
+
+    public function testSpellCorrectionReplaceBelowReplacesTheResults(): void
+    {
+        $idx = $this->createSpellCorrectionIndex();
+        $response = $idx->search("serch", spellCorrection: ["replace_below" => 1]);
+        $this->assertTrue($response->getSpellCorrection()->isReplaced());
+        $this->assertSame("search", $response->getSpellCorrection()->getCollation());
+        $this->assertSame(["doc0", "doc1"], $this->resultIds($response));
+    }
+
+    public function testSpellCorrectionPassesEachSettingToTheEngine(): void
+    {
+        $idx = $this->createSpellCorrectionIndex();
+        $corrected = fn (string $query, array $settings = []) =>
+            $this->correctedWords($idx->search($query, spellCorrection: $settings));
+        // `suggest_below` 0 never asks; the default, 10, asks below 10
+        // documents.
+        $this->assertSame([], $corrected("serch", ["suggest_below" => 0]));
+        $this->assertSame([["search"]], $corrected("serch", ["suggest_below" => 10]));
+        // "engin" is in the index, so by default it gets no suggestions. In
+        // "always", a word the index holds is its own first suggestion,
+        // before the `num_sug` the checker gives, as in Solr.
+        $this->assertSame([[]], $corrected("engin"));
+        $this->assertSame([["engin", "engine"]], $corrected("engin", ["suggest_mode" => "ALWAYS"]));
+        $this->assertSame([["engine"]], $corrected("engin", ["suggest_mode" => "more_popular"]));
+        // "engine", in 2 documents, is checked only below
+        // `max_query_frequency` documents (by default 1 of these 4).
+        $held = ["suggest_mode" => "always", "num_sug" => 2];
+        $this->assertSame([["engine"]], $corrected("engine", $held));
+        $this->assertSame(
+            [["engine", "engin"]],
+            $corrected("engine", $held + ["max_query_frequency" => 3]),
+        );
+        // "search" is 2 edits from "serh".
+        $this->assertSame([["search"]], $corrected("serh"));
+        $this->assertSame([[]], $corrected("serh", ["max_edits" => 1]));
+        // No term starts as "angine" does.
+        $this->assertSame([[]], $corrected("angine"));
+        $this->assertSame([["engine"]], $corrected("angine", ["min_prefix" => 0]));
+        // "engin" is 1 edit from "engim" and in 1 document; "engine" is 2
+        // edits away and in 2 documents. A correction gets 1 suggestion per
+        // word by default, not `suggest`'s 5.
+        $this->assertSame([["engin"]], $corrected("engim"));
+        $this->assertSame([["engin", "engine"]], $corrected("engim", ["num_sug" => 2]));
+        $this->assertSame(
+            [["engine", "engin"]],
+            $corrected("engim", ["num_sug" => 2, "comparator" => "frequency"]),
+        );
+        $this->assertSame([["engin"]], $corrected("engim", ["num_sug" => 2, "accuracy" => 0.7]));
+        $this->assertSame(
+            [["engine"]],
+            $corrected("engim", ["num_sug" => 2, "threshold_frequency" => 1]),
+        );
+        $this->assertSame([[]], $corrected("engim", ["min_query_length" => 6]));
+        $this->assertSame([[]], $corrected("engim", ["max_query_length" => 4, "min_query_length" => 2]));
+        $this->assertSame([["engin"]], $corrected("engim", ["max_inspections" => 5]));
+        // A word with no field is checked in `field`, which must be an
+        // indexed Text field.
+        foreach (["nope" => "unknown field 'nope'", "count" => "is not a Text field"] as $field => $message) {
+            $e = $this->thrown(fn () => $idx->search("serch", spellCorrection: ["field" => $field]));
+            $this->assertInstanceOf(\ValueError::class, $e, $field);
+            $this->assertStringContainsString($message, $e->getMessage(), $field);
+        }
+    }
+
+    public function testSpellCorrectionKeyOfNullKeepsItsDefault(): void
+    {
+        $idx = $this->createSpellCorrectionIndex();
+        $settings = ["num_sug" => null, "field" => null, "comparator" => null, "replace_below" => null];
+        $response = $idx->search("engim", spellCorrection: $settings);
+        $this->assertSame([["engin"]], $this->correctedWords($response));
+        $this->assertFalse($response->getSpellCorrection()->isReplaced());
+        // `null` for the whole asks for no correction.
+        $this->assertNull($idx->search("engim", spellCorrection: null)->getSpellCorrection());
+    }
+
+    public function testSpellCorrectionRefusesAnInvalidSetting(): void
+    {
+        $idx = $this->createSpellCorrectionIndex();
+        $cases = [
+            [["num_sug" => 0], \ValueError::class, "num_sug must be 1 or more"],
+            [["max_inspections" => 0], \ValueError::class, "max_inspections must be 1 or more"],
+            [["max_edits" => 3], \ValueError::class, "max_edits"],
+            [["accuracy" => NAN], \ValueError::class, "accuracy must be finite"],
+            [
+                ["suggest_mode" => "missing"],
+                \ValueError::class,
+                "Index::search: spellCorrection['suggest_mode']: Invalid argument: unknown suggest mode",
+            ],
+            [
+                ["comparator" => "sort"],
+                \ValueError::class,
+                "Index::search: spellCorrection['comparator']: Invalid argument: unknown comparator",
+            ],
+            [["size" => 3], \ValueError::class, "Index::search: unknown key 'size' in spellCorrection"],
+            [[1, 2], \ValueError::class, "Index::search: unknown key '0' in spellCorrection"],
+            [
+                ["num_sug" => -1],
+                \ValueError::class,
+                "Index::search: spellCorrection['num_sug'] must be at least 0, got -1",
+            ],
+            [
+                ["num_sug" => 4294967296],
+                \ValueError::class,
+                "Index::search: spellCorrection['num_sug'] is too large, got 4294967296",
+            ],
+            [
+                ["replace_below" => -1],
+                \ValueError::class,
+                "Index::search: spellCorrection['replace_below'] must be at least 0, got -1",
+            ],
+            [
+                ["num_sug" => "3"],
+                \TypeError::class,
+                "Index::search: spellCorrection['num_sug'] must be an int, got a value of type String",
+            ],
+            [
+                ["num_sug" => 2.5],
+                \TypeError::class,
+                "Index::search: spellCorrection['num_sug'] must be an int, got a value of type Double",
+            ],
+            [
+                ["accuracy" => "high"],
+                \TypeError::class,
+                "Index::search: spellCorrection['accuracy'] must be a float or an int",
+            ],
+            [
+                ["field" => 3],
+                \TypeError::class,
+                "Index::search: spellCorrection['field'] must be a string, got a value of type Long",
+            ],
+            ["replace_below", \TypeError::class, "Index::search: spellCorrection must be an array"],
+        ];
+        foreach ($cases as [$settings, $class, $message]) {
+            $e = $this->thrown(fn () => $idx->search("serch", spellCorrection: $settings));
+            // var_export, since json_encode gives false for NAN.
+            $label = var_export($settings, true);
+            $this->assertInstanceOf($class, $e, $label);
+            $this->assertStringContainsString($message, $e->getMessage(), $label);
+        }
+    }
+
+    public function testSpellCorrectionCannotCorrectAQueryObject(): void
+    {
+        $idx = $this->createSpellCorrectionIndex();
+        $e = $this->thrown(
+            fn () => $idx->search(new Laurus\TermQuery("body", "serch"), spellCorrection: []),
+        );
+        $this->assertInstanceOf(\ValueError::class, $e);
+        $this->assertStringContainsString("must be a query string", $e->getMessage());
+    }
+
+    public function testSpellCorrectionInSearchBatchCorrectsEachQuery(): void
+    {
+        $idx = $this->createSpellCorrectionIndex();
+        $plain = new Laurus\SearchRequest(query: "engne");
+        $responses = $idx->searchBatch(
+            ["serch", "engne", $plain],
+            spellCorrection: ["replace_below" => 1],
+        );
+        $this->assertSame("search", $responses[0]->getSpellCorrection()->getCollation());
+        $this->assertSame("engine", $responses[1]->getSpellCorrection()->getCollation());
+        $this->assertSame(["doc0", "doc1"], $this->resultIds($responses[0]));
+        $this->assertSame(["doc0", "doc2"], $this->resultIds($responses[1]));
+        // A SearchRequest uses its own.
+        $this->assertNull($responses[2]->getSpellCorrection());
+        $this->assertSame([], $responses[2]->getResults());
+        $e = $this->thrown(fn () => $idx->searchBatch(["serch"], spellCorrection: ["size" => 1]));
+        $this->assertInstanceOf(\ValueError::class, $e);
+        $this->assertStringContainsString("Index::searchBatch: unknown key 'size'", $e->getMessage());
+    }
+
+    public function testSpellCorrectionInASearchRequest(): void
+    {
+        $idx = $this->createSpellCorrectionIndex();
+        $request = new Laurus\SearchRequest(query: "serch", spellCorrection: ["replace_below" => 1]);
+        $response = $idx->search($request);
+        $this->assertTrue($response->getSpellCorrection()->isReplaced());
+        $this->assertSame(["doc0", "doc1"], $this->resultIds($response));
+        // `search`'s own argument does not override the request's.
+        $response = $idx->search($request, spellCorrection: ["suggest_below" => 0]);
+        $this->assertTrue($response->getSpellCorrection()->isReplaced());
+        $e = $this->thrown(
+            fn () => new Laurus\SearchRequest(query: "serch", spellCorrection: ["size" => 1]),
+        );
+        $this->assertInstanceOf(\ValueError::class, $e);
+        $this->assertStringContainsString("SearchRequest: unknown key 'size'", $e->getMessage());
     }
 }

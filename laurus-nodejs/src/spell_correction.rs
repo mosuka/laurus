@@ -1,0 +1,171 @@
+//! The spell correction of a search (Issue #1960): the engine's
+//! [`SpellCorrection`] from a search's `spellCorrection` object, and what
+//! it found as a [`JsSpellCorrectionResult`].
+
+use laurus::{SpellCorrection, SpellCorrectionResult};
+use napi::Status;
+use napi_derive::napi;
+use serde_json::Value;
+
+use crate::convert::optional_unsigned_param;
+use crate::search::{JsTotalHits, to_js_total_hits};
+use crate::suggest::{
+    JsTokenSuggestions, invalid, read_checker_options, set_checker_settings,
+    to_js_token_suggestions,
+};
+
+/// The options of a search's spell correction, the fields of laurus's
+/// `SpellCorrection` in camelCase: `field`, `suggestBelow`, `replaceBelow`
+/// and the settings of `Index.suggest` (`SuggestOptions`). One left out,
+/// `undefined` or `null` keeps its default; `{}` corrects with the
+/// defaults.
+///
+/// The object is read as JSON with serde, as `SuggestOptions` is, so that
+/// a key it does not declare is an error.
+#[napi(object)]
+#[derive(Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SpellCorrectionOptions {
+    /// Where a word of the query with no field is checked, an indexed Text
+    /// field (default: the schema's first default field).
+    pub field: Option<String>,
+    /// The words get suggestions when the search's total is below this, an
+    /// integer from 0 to 4294967295 (default 10; 0 never asks).
+    pub suggest_below: Option<f64>,
+    /// When the search's total is below this and the collation finds
+    /// documents, the response's results and total are the collation's
+    /// (default 0: never).
+    pub replace_below: Option<f64>,
+    /// The most suggestions per word, 1 or more (default 1, not
+    /// `suggest`'s 5).
+    pub num_sug: Option<f64>,
+    /// When a word gets suggestions, as for `suggest` (default
+    /// `when_not_in_index`). In `always`, a word the index holds is its own
+    /// first suggestion.
+    #[napi(ts_type = "'when_not_in_index' | 'more_popular' | 'always'")]
+    pub suggest_mode: Option<String>,
+    /// As for `suggest`.
+    pub max_edits: Option<f64>,
+    /// As for `suggest`.
+    pub min_prefix: Option<f64>,
+    /// As for `suggest`.
+    pub max_inspections: Option<f64>,
+    /// As for `suggest`.
+    pub accuracy: Option<f64>,
+    /// As for `suggest`.
+    pub threshold_frequency: Option<f64>,
+    /// As for `suggest`.
+    pub min_query_length: Option<f64>,
+    /// As for `suggest`.
+    pub max_query_length: Option<f64>,
+    /// As for `suggest`.
+    pub max_query_frequency: Option<f64>,
+    /// As for `suggest`.
+    #[napi(ts_type = "'noisy_channel' | 'score' | 'frequency'")]
+    pub comparator: Option<String>,
+}
+
+/// What a JSON value is, as an error names it (`a string`).
+fn kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
+}
+
+/// Read a search's `spellCorrection` as the HTTP gateway reads its
+/// `"spell_correction"`, with the keys in camelCase. `None` (napi-rs passes
+/// `undefined` and `null` so) asks for no correction; a key set to `null`
+/// is the same as one left out, also a key the object does not take, as
+/// for `suggest`. The values are checked by the engine.
+///
+/// # Arguments
+///
+/// * `context` - The method, or `SearchRequest`, which starts each error.
+/// * `value` - The `spellCorrection` passed.
+///
+/// # Errors
+///
+/// Returns an `ObjectExpected` error if `value` is not an object, and an
+/// `InvalidArg` error for a key it does not take, a value of the wrong
+/// type, a count or threshold that is not an integer from 0 to 4294967295
+/// (named as `spellCorrection.numSug`), or a mode or comparator name laurus
+/// does not read.
+pub fn spell_correction_from_js(
+    context: &str,
+    value: Option<Value>,
+) -> napi::Result<Option<SpellCorrection>> {
+    let Some(mut value) = value.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let Value::Object(entries) = &mut value else {
+        return Err(napi::Error::new(
+            Status::ObjectExpected,
+            format!(
+                "{context}: spellCorrection must be an object, got {}",
+                kind(&value)
+            ),
+        ));
+    };
+    entries.retain(|_, entry| !entry.is_null());
+    let options: SpellCorrectionOptions = serde_json::from_value(value)
+        .map_err(|e| invalid(context, format!("spellCorrection: {e}")))?;
+    let settings = read_checker_options!(context, "spellCorrection.", options)?;
+    let mut correction = SpellCorrection::new();
+    correction.field = options.field;
+    if let Some(suggest_below) = optional_unsigned_param(
+        context,
+        "spellCorrection.suggestBelow",
+        options.suggest_below,
+    )? {
+        correction.suggest_below = u64::from(suggest_below);
+    }
+    if let Some(replace_below) = optional_unsigned_param(
+        context,
+        "spellCorrection.replaceBelow",
+        options.replace_below,
+    )? {
+        correction.replace_below = u64::from(replace_below);
+    }
+    set_checker_settings!(settings, &mut correction);
+    Ok(Some(correction))
+}
+
+/// What a search's spell correction found (Issue #1960), in the response's
+/// `spellCorrection` when the search asked for a correction.
+#[napi(object)]
+pub struct JsSpellCorrectionResult {
+    /// For each word of the query string that was checked, in the order of
+    /// the query, the shape of a token of `suggest`: its field, the token,
+    /// its byte offsets in the query string and its suggestions, best
+    /// first. Empty when the search found enough documents not to ask.
+    pub suggestions: Vec<JsTokenSuggestions>,
+    /// The query string with each word replaced by its best suggestion,
+    /// when that changes it and the collation finds documents.
+    pub collation: Option<String>,
+    /// The collation's total, counted as `trackTotalHits` asks; absent when
+    /// it asks for none or there is no collation.
+    pub collation_total_hits: Option<JsTotalHits>,
+    /// Whether the response's results and total are the collation's
+    /// (`replaceBelow`).
+    pub replaced: bool,
+}
+
+/// Convert the engine's [`SpellCorrectionResult`] into a
+/// [`JsSpellCorrectionResult`].
+pub fn to_js_spell_correction_result(result: SpellCorrectionResult) -> JsSpellCorrectionResult {
+    JsSpellCorrectionResult {
+        suggestions: result
+            .suggestions
+            .into_iter()
+            .map(to_js_token_suggestions)
+            .collect(),
+        collation: result.collation,
+        collation_total_hits: result.collation_total_hits.map(to_js_total_hits),
+        replaced: result.replaced,
+    }
+}

@@ -33,8 +33,8 @@ new \Laurus\Index(?string $path = null, ?Schema $schema = null, ?WalSyncPolicy $
 | `deleteDocuments(string $id): void` | Delete all versions for the given ID. |
 | `commit(): void` | Flush buffered writes and make all pending changes searchable. |
 | `flushWal(): void` | Force a durable WAL barrier on demand. Synchronously fsyncs any unsynced WAL records. Useful when running under a group-commit policy (see below). |
-| `search(mixed $query, int $limit = 10, int $offset = 0, ?array $highlight = null, ?LateInteractionRescore $rescore = null, ?GroupBy $groupBy = null, int\|bool\|null $trackTotalHits = null): SearchResponse` | Execute a search query. Returns a [`SearchResponse`](#searchresponse) whose `getResults()` is the page of `SearchResult`. `$trackTotalHits` asks for the total hit count (Issue #1472); see [Total hits](#total-hits). `$rescore` reorders the top results by late-interaction MaxSim against a multi-vector field (Issue #1351); see [LateInteractionRescore](#lateinteractionrescore). Any other object as `$rescore` throws `\TypeError`. `$groupBy` groups the results by a field's value (Issue #1297), and `$limit`/`$offset` then count groups; see [GroupBy](#groupby). When `$query` is a `SearchRequest`, the request's own `$limit`/`$offset`/`$highlight`/`$rescore`/`$groupBy`/`$trackTotalHits` are used and the other arguments are ignored, though they are still checked. A negative `$limit` or `$offset` throws `\ValueError` (Issue #1609). |
-| `searchBatch(array $queries, int $limit = 10, int $offset = 0, ?array $highlight = null, ?GroupBy $groupBy = null, int\|bool\|null $trackTotalHits = null): array` | Execute multiple independent searches in one call. Each query is dispatched in parallel on the underlying tokio runtime. Returns an array of [`SearchResponse`](#searchresponse): `responses[i]` is the response of `queries[i]`, with its own `getTotalHits()`. Empty input returns `[]`. `$highlight`, `$groupBy` and `$trackTotalHits` apply identically to every query in the batch, except that a `SearchRequest` element uses its own. There is no `$rescore` parameter; a `SearchRequest` element is rescored by its own `$rescore`. A negative `$limit` or `$offset` throws `\ValueError`, even when `$queries` is empty (Issue #1609). A query that cannot be converted or that the engine rejects throws the exception `search` throws for it, of the same class and code, with the query's position among the elements (whatever the array's keys) in front of the message: `queries[1]: ...` (Issue #1627). |
+| `search(mixed $query, int $limit = 10, int $offset = 0, ?array $highlight = null, ?LateInteractionRescore $rescore = null, ?GroupBy $groupBy = null, int\|bool\|null $trackTotalHits = null, ?array $spellCorrection = null): SearchResponse` | Execute a search query. Returns a [`SearchResponse`](#searchresponse) whose `getResults()` is the page of `SearchResult`. `$trackTotalHits` asks for the total hit count (Issue #1472); see [Total hits](#total-hits). `$spellCorrection` corrects the spelling of the query string when the search finds few documents (Issue #1960); see [Spell correction](#spell-correction). `$rescore` reorders the top results by late-interaction MaxSim against a multi-vector field (Issue #1351); see [LateInteractionRescore](#lateinteractionrescore). Any other object as `$rescore` throws `\TypeError`. `$groupBy` groups the results by a field's value (Issue #1297), and `$limit`/`$offset` then count groups; see [GroupBy](#groupby). When `$query` is a `SearchRequest`, the request's own `$limit`/`$offset`/`$highlight`/`$rescore`/`$groupBy`/`$trackTotalHits`/`$spellCorrection` are used and the other arguments are ignored, though they are still checked. A negative `$limit` or `$offset` throws `\ValueError` (Issue #1609). |
+| `searchBatch(array $queries, int $limit = 10, int $offset = 0, ?array $highlight = null, ?GroupBy $groupBy = null, int\|bool\|null $trackTotalHits = null, ?array $spellCorrection = null): array` | Execute multiple independent searches in one call. Each query is dispatched in parallel on the underlying tokio runtime. Returns an array of [`SearchResponse`](#searchresponse): `responses[i]` is the response of `queries[i]`, with its own `getTotalHits()` and `getSpellCorrection()`. Empty input returns `[]`. `$highlight`, `$groupBy`, `$trackTotalHits` and `$spellCorrection` apply identically to every query in the batch, except that a `SearchRequest` element uses its own. There is no `$rescore` parameter; a `SearchRequest` element is rescored by its own `$rescore`. A negative `$limit` or `$offset` throws `\ValueError`, even when `$queries` is empty (Issue #1609). A query that cannot be converted or that the engine rejects throws the exception `search` throws for it, of the same class and code, with the query's position among the elements (whatever the array's keys) in front of the message: `queries[1]: ...` (Issue #1627). |
 | `stats(): array` | Return index statistics (`"documentCount"`, `"vectorFields"`). |
 | `suggest(string $field, string $text, ?int $numSug = null, ?string $suggestMode = null, ...): array` | Suggest spelling corrections for each word of a text from the terms of an indexed Text field (Issue #1945). See [Spelling suggestions](#spelling-suggestions). |
 
@@ -96,10 +96,10 @@ Highlighting follows the query passed to `search`/`searchBatch` (or `SearchReque
 
 ```php
 echo json_encode($index->suggest("body", "Rust ownrship ruls"));
-// {"tokens":[{"token":"rust","startOffset":0,"endOffset":4,"suggestions":[]},{"token":"ownrship","startOffset":5,"endOffset":13,"suggestions":[{"word":"ownership","score":0.875,"freq":1}]},{"token":"ruls","startOffset":14,"endOffset":18,"suggestions":[{"word":"rules","score":0.75,"freq":1},{"word":"rust","score":0.5,"freq":3}]}]}
+// {"tokens":[{"field":"body","token":"rust","startOffset":0,"endOffset":4,"suggestions":[]},{"field":"body","token":"ownrship","startOffset":5,"endOffset":13,"suggestions":[{"word":"ownership","score":0.875,"freq":1}]},{"field":"body","token":"ruls","startOffset":14,"endOffset":18,"suggestions":[{"word":"rules","score":0.75,"freq":1},{"word":"rust","score":0.5,"freq":3}]}]}
 ```
 
-The result is an associative array with one entry per token, in the order the analyzer gives them: the token as analyzed, its byte offsets in the text (in UTF-8) and its suggestions, best first, each with its word, score and document frequency. The keys are camelCase, as `stats()`' are. A token without suggestions has an empty array: "rust" is in the index, so in the default mode it gets none. A token is never its own suggestion.
+The result is an associative array with one entry per token, in the order the analyzer gives them: the field (Issue #1960), the token as analyzed, its byte offsets in the text (in UTF-8) and its suggestions, best first, each with its word, score and document frequency. The keys are camelCase, as `stats()`' are. A token without suggestions has an empty array: "rust" is in the index, so in the default mode it gets none. A token is never its own suggestion.
 
 The other arguments are the settings of `SuggestRequest` in camelCase, described under [The Request](../laurus/spelling_correction.md#the-request); pass them by name. One left out, or `null`, keeps its default:
 
@@ -125,6 +125,46 @@ $index->suggest("body", "ruls", suggestMode: "missing");
 ```
 
 A name the method does not take is PHP's own `\Error` (`Unknown named parameter $size`).
+
+### Spell correction
+
+`search`, `searchBatch` and `SearchRequest` take `$spellCorrection` (Issue #1960), which corrects the spelling of the query string when the search finds few documents, as Solr's spell-check component with collation does: each word gets suggestions, the best of each make up a collation, and the collation is searched. See [Spell Correction in a Search](../laurus/spelling_correction.md#spell-correction-in-a-search). It is an associative array with any of the keys of the HTTP gateway's `"spell_correction"`, in snake_case as `$highlight`'s keys are; one left out, or `null`, keeps its default, and `[]` corrects with the defaults:
+
+| Key | Default | Description |
+| :--- | :--- | :--- |
+| `field` | the schema's first default field | Where a word of the query with no field is checked: an indexed Text field |
+| `suggest_below` | `10` | The words get suggestions when the search's total is below this; `0` never asks |
+| `replace_below` | `0` | When the search's total is below this and the collation finds documents, the response's results and total are the collation's |
+| `num_sug` | `1` | The most suggestions per word, 1 or more. In `'always'` mode a word the index holds is its own first suggestion, before these |
+| `suggest_mode`, `max_edits`, `min_prefix`, `max_inspections`, `accuracy`, `threshold_frequency`, `min_query_length`, `max_query_length`, `max_query_frequency`, `comparator` | as for `suggest` | The settings of [`suggest`](#spelling-suggestions) (`$suggestMode`, `$maxEdits`, ...), with the same types |
+
+The query must be a DSL string; a query object throws `\ValueError` from the engine. Over the four chunks of the suggestions' example:
+
+```php
+$response = $index->search(
+    "body:ownrship body:ruls",
+    trackTotalHits: true,
+    spellCorrection: ["replace_below" => 1],
+);
+$correction = $response->getSpellCorrection();
+echo $correction->getCollation();          // body:ownership body:rules
+var_export($correction->isReplaced());     // true
+echo $correction->getCollationTotalHits(); // TotalHits(value=1, relation='eq')
+echo json_encode(array_map(fn ($r) => $r->getId(), $response->getResults())); // ["manual"]
+echo json_encode($correction->getSuggestions()[1]);
+// {"field":"body","token":"ruls","startOffset":19,"endOffset":23,"suggestions":[{"word":"rules","score":0.75,"freq":1}]}
+```
+
+The query finds no document, so each word gets suggestions, with its byte offsets in the query string. The collation finds one, and `replace_below` 1 makes its results the response's. `getSpellCorrection()` returns a [`SpellCorrectionResult`](#spellcorrectionresult), and `null` when the search did not ask. `searchBatch` corrects each query string; a `SearchRequest` element uses its own.
+
+The values are read as they are, without PHP's type juggling, as `$trackTotalHits` is. A value that is not an array throws `\TypeError` and a key it does not take `\ValueError`. A value of the wrong type throws `\TypeError` and an int out of range `\ValueError`, its message naming the key as `spellCorrection['num_sug']`. The counts are read as `suggest` reads them, and `suggest_below` and `replace_below` take an int from 0 up. The engine's checks throw `\ValueError`:
+
+```php
+$index->search("body:ownrship", spellCorrection: ["size" => 3]);
+// ValueError: Index::search: unknown key 'size' in spellCorrection, expected one of field, suggest_below, replace_below, num_sug, suggest_mode, max_edits, min_prefix, max_inspections, accuracy, threshold_frequency, min_query_length, max_query_length, max_query_frequency, comparator
+$index->search("body:ownrship", spellCorrection: ["num_sug" => 0]);
+// ValueError: Invalid argument: spell_correction: num_sug must be 1 or more, got 0
+```
 
 ### WAL sync policy & durability
 
@@ -691,6 +731,7 @@ new \Laurus\SearchRequest(
     ?LateInteractionRescore $rescore = null,
     ?GroupBy $groupBy = null,
     int|bool|null $trackTotalHits = null,
+    ?array $spellCorrection = null,
 )
 ```
 
@@ -707,8 +748,9 @@ new \Laurus\SearchRequest(
 | `$rescore` | A `LateInteractionRescore` that reorders the top results (Issue #1351); any other object throws `\TypeError`. See [LateInteractionRescore](#lateinteractionrescore). As with `$highlight`, pass every earlier parameter too. |
 | `$groupBy` | A `GroupBy` that groups the results (Issue #1297); any other value throws `\TypeError`. See [GroupBy](#groupby). As with `$highlight`, pass every earlier parameter too. |
 | `$trackTotalHits` | How many matches to count for the response's `getTotalHits()` (Issue #1472), read as `Index->search()`'s; see [Total hits](#total-hits). Another value throws `\TypeError` or `\ValueError` when the request is constructed. |
+| `$spellCorrection` | Corrects the spelling of `$query`, a DSL string, read as `Index->search()`'s (Issue #1960); see [Spell correction](#spell-correction). An array it cannot read throws when the request is constructed. |
 
-When a `SearchRequest` is passed to `Index->search()`, its own `$limit`, `$offset`, `$highlight`, `$rescore`, `$groupBy` and `$trackTotalHits` are used; `search`'s other arguments are ignored.
+When a `SearchRequest` is passed to `Index->search()`, its own `$limit`, `$offset`, `$highlight`, `$rescore`, `$groupBy`, `$trackTotalHits` and `$spellCorrection` are used; `search`'s other arguments are ignored.
 
 ---
 
@@ -829,8 +871,22 @@ Returned by `Index->search()`, and for each query by `Index->searchBatch()` (Iss
 | :--- | :--- |
 | `getResults(): array` | The page of results, an array of `SearchResult`. |
 | `getTotalHits(): ?TotalHits` | With `$trackTotalHits`, the total hit count; `null` otherwise. |
+| `getSpellCorrection(): ?SpellCorrectionResult` | With `$spellCorrection`, what the spell correction found (Issue #1960); `null` otherwise. |
 
 Cast to a string, it gives `SearchResponse(results=2, total_hits=TotalHits(value=3, relation='gte'))`.
+
+### SpellCorrectionResult
+
+What a search's spell correction found (Issue #1960), from `SearchResponse::getSpellCorrection()` when the search asked for a correction.
+
+| Method | Description |
+| :--- | :--- |
+| `getSuggestions(): array` | Each word checked, in the order of the query, as a token of `suggest()`. Empty when the search found enough documents not to ask. |
+| `getCollation(): ?string` | The query string with each word replaced by its best suggestion; `null` when that would not change it or finds no document. |
+| `getCollationTotalHits(): ?TotalHits` | With `$trackTotalHits`, the collation's total; `null` when there is no collation or no total was asked for. |
+| `isReplaced(): bool` | Whether the response's results and total are the collation's. |
+
+Cast to a string, it gives `SpellCorrectionResult(suggestions=2, collation="body:ownership body:rules", replaced=true)`. See [Spell correction](#spell-correction) and [Results](../laurus/spelling_correction.md#results).
 
 ### TotalHits
 

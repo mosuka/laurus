@@ -128,7 +128,7 @@ OPFS で永続化されたインデックスを開くか、新規作成します
 
 - **戻り値:** `Promise<void>`
 
-#### `search(query, limit?, offset?, highlight?, rescore?, groupBy?, fusion?, trackTotalHits?)`
+#### `search(query, limit?, offset?, highlight?, rescore?, groupBy?, fusion?, trackTotalHits?, spellCorrection?)`
 
 DSL 文字列クエリで検索します。
 
@@ -141,6 +141,7 @@ DSL 文字列クエリで検索します。
   - `groupBy` (`GroupByOptions`, 省略可) -- 結果をフィールドの値でグループ化する（Issue #1297）。詳細は下記の[検索結果のグループ化](#検索結果のグループ化)を参照
   - `fusion` (`FusionOptions`, 省略可) -- ハイブリッドのクエリが lexical と vector の結果を融合する方法を、RRF と WeightedSum から選ぶ（Issue #1554）。詳細は下記の[ハイブリッド検索の融合](#ハイブリッド検索の融合)を参照
   - `trackTotalHits` (number または boolean, 省略可) -- 総ヒット数をレスポンスの `totalHits` に入れるよう求める（Issue #1472）。詳細は下記の[総ヒット数](#総ヒット数)を参照
+  - `spellCorrection` (object, 省略可) -- 検索で見つかる文書が少ないときにクエリのスペルを修正し、その結果をレスポンスの `spellCorrection` に入れる（Issue #1960）。詳細は下記の[スペル修正](#スペル修正)を参照
 - **戻り値:** `Promise<SearchResponse>`
 
 #### `searchTerm(field, term, limit?, offset?, highlight?)`
@@ -349,6 +350,41 @@ console.log(response.totalHits);      // { relation: 'eq', value: 5 }
 console.log((await index.search("body:rust", 2)).totalHits); // undefined
 ```
 
+#### スペル修正
+
+`search` の `spellCorrection`（Issue #1960）は、検索で見つかる文書が少ないときに、Solr の spell-check コンポーネントの collation と同じく、クエリのスペルを修正します。各語が候補を得て、各語の最もよい候補で collation を作り、その collation で検索します。[検索の中のスペル修正](../laurus/spelling_correction.md#検索の中のスペル修正)を参照してください。これを受けるのは `search` だけです。値は、HTTP ゲートウェイの `"spell_correction"` のキーを camelCase にして任意に持つオブジェクトです。省いたキー、`undefined` や `null` にしたキーは既定値になり、`{}` は既定値で修正します。
+
+| オプション | 既定値 | 説明 |
+| :--- | :--- | :--- |
+| `field` | スキーマの最初のデフォルトのフィールド | クエリの中のフィールドの無い語を調べるフィールド。索引済みの Text フィールドでなければならない |
+| `suggestBelow` | `10` | 検索の件数がこれ未満のとき、各語が候補を得る。`0` では候補を求めない |
+| `replaceBelow` | `0` | 検索の件数がこれ未満で、collation で文書が見つかったとき、レスポンスの結果と件数を collation のものにする |
+| `numSug` | `1` | 1 語あたりの候補の最大数。1 以上。`"always"` モードでは、索引にある語は、これらの候補の前に、それ自身を最初の候補にする |
+| `suggestMode`、`maxEdits`、`minPrefix`、`maxInspections`、`accuracy`、`thresholdFrequency`、`minQueryLength`、`maxQueryLength`、`maxQueryFrequency`、`comparator` | `suggest` と同じ | [`suggest`](#suggestfield-text-options) のオプション。型も同じ |
+
+候補の例と同じ 4 つの chunk に対しては、次のようになります。
+
+```javascript
+const response = await index.search(
+  "body:ownrship body:ruls",
+  undefined, undefined, undefined, undefined, undefined, undefined,
+  true,
+  { replaceBelow: 1 },
+);
+console.log(JSON.stringify(response.spellCorrection));
+// {"collation":"body:ownership body:rules","collationTotalHits":{"relation":"eq","value":1},"replaced":true,"suggestions":[{"endOffset":13,"field":"body","startOffset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"endOffset":23,"field":"body","startOffset":19,"suggestions":[{"freq":1,"score":0.75,"word":"rules"}],"token":"ruls"}]}
+console.log(JSON.stringify(response.results.map((r) => r.id))); // ["manual"]
+```
+
+クエリに一致する文書は無いので、各語が、`suggest` のトークンの形で、クエリ文字列の中のバイトの位置とともに候補を得ます。collation は 1 件の文書を見つけ、`replaceBelow` が 1 なので、その結果がレスポンスの結果になります。レスポンスの `spellCorrection` は `{ suggestions, collation, collationTotalHits, replaced }` で、検索が修正を求めなかったときはありません。`collation` は、クエリを変えないとき、または文書が見つからないときにありません。`collationTotalHits` は、collation が無いとき、または総数を求めなかったときにありません。[結果](../laurus/spelling_correction.md#結果)を参照してください。
+
+数の設定（`numSug` など）と `suggestBelow`、`replaceBelow` は、[整数の引数](#整数の引数)と同じく、0 から 4294967295 までの整数です。オブジェクトは `suggest` のオプションと同じように読みます。オブジェクトでない値、受けないキー、型の違う値、範囲外の数では、`search` は `spellCorrection` を示すエラー（数なら `spellCorrection.numSug`）で reject します。受けないキーでも、`undefined` か `null` なら報告しません。laurus が読まないモードや並べ方の名前と、エンジンが断る値（`NaN` と無限大を含む）は、`suggest` と同じくエンジンのエラーで reject します。
+
+```text
+Error: Index.search: unknown field `size` in spellCorrection, expected one of `field`, `suggestBelow`, `replaceBelow`, `numSug`, `suggestMode`, `maxEdits`, `minPrefix`, `maxInspections`, `accuracy`, `thresholdFrequency`, `minQueryLength`, `maxQueryLength`, `maxQueryFrequency`, `comparator`
+Error: Invalid argument: spell_correction: num_sug must be 1 or more, got 0
+```
+
 #### `searchGeoPolygon(field, exterior, holes?, limit?, offset?)`
 
 `Geo` フィールドへの多角形の検索で、[クエリ DSL](../concepts/query_dsl.md) の
@@ -488,7 +524,7 @@ reject します。
 
 ```javascript
 console.log(JSON.stringify(await index.suggest("body", "Rust ownrship ruls")));
-// {"tokens":[{"endOffset":4,"startOffset":0,"suggestions":[],"token":"rust"},{"endOffset":13,"startOffset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"endOffset":18,"startOffset":14,"suggestions":[{"freq":1,"score":0.75,"word":"rules"},{"freq":3,"score":0.5,"word":"rust"}],"token":"ruls"}]}
+// {"tokens":[{"endOffset":4,"field":"body","startOffset":0,"suggestions":[],"token":"rust"},{"endOffset":13,"field":"body","startOffset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"endOffset":18,"field":"body","startOffset":14,"suggestions":[{"freq":1,"score":0.75,"word":"rules"},{"freq":3,"score":0.5,"word":"rust"}],"token":"ruls"}]}
 ```
 
 - **引数:**
@@ -506,7 +542,7 @@ console.log(JSON.stringify(await index.suggest("body", "Rust ownrship ruls")));
     - `maxQueryLength`（既定は上限なし）-- 候補を出すトークンの最長の長さ（コードポイント）。`minQueryLength` 以上。
     - `maxQueryFrequency`（既定 0.01）-- 候補を出すトークンを含んでよい文書の数の上限。1 以上なら文書の数（整数）、1 未満なら文書の数に対する割合。
     - `comparator`（既定 `"noisy_channel"`）-- 候補の順序。`"noisy_channel"`（文書頻度と編集距離による noisy channel のスコアの順）、`"score"`（スコア、次に文書頻度の順。Lucene の既定）か `"frequency"`（文書頻度、次にスコアの順）。
-- **戻り値:** `Promise<{ tokens }>`。アナライザーが返す順に、トークンごとに 1 つの要素を持ち、各要素は `token`、文字列の中のバイトの位置（`startOffset`、`endOffset`。UTF-8）、良い順の `suggestions` を持ちます。候補はそれぞれ `word`、`score`、`freq` を持ちます。候補の無いトークンは空の配列を持ちます。"rust" は索引にあるので、既定のモードでは候補が出ません。トークンそのものが候補になることはありません。
+- **戻り値:** `Promise<{ tokens }>`。アナライザーが返す順に、トークンごとに 1 つの要素を持ち、各要素は `field`（Issue #1960）、`token`、文字列の中のバイトの位置（`startOffset`、`endOffset`。UTF-8）、良い順の `suggestions` を持ちます。候補はそれぞれ `word`、`score`、`freq` を持ちます。候補の無いトークンは空の配列を持ちます。"rust" は索引にあるので、既定のモードでは候補が出ません。トークンそのものが候補になることはありません。
 - **reject:** メソッドが受けないオプション、型の違う値、0 から 4294967295 までの整数でない数、laurus が読まないモードや順序の名前、索引済みの Text フィールドでないフィールド、範囲外の設定（`NaN` と無限大を含む）。例: ``Index.suggest: unknown field `size`, expected one of `numSug`, ...``。`undefined` や `null` にしたオプションは、受けるものも受けないものも、省いたものとして扱います。
 
 ## WAL 同期ポリシー / 永続性

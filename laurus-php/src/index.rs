@@ -25,6 +25,7 @@ use crate::search::{
     PhpSearchResponse, build_request_from_php, parse_group_by_option, parse_highlight_option,
     parse_rescore_option, parse_track_total_hits_option, to_php_search_response,
 };
+use crate::spell_correction::parse_spell_correction;
 use crate::suggest::{SuggestOptions, suggest_request, suggest_response_to_zval};
 
 // ---------------------------------------------------------------------------
@@ -589,6 +590,13 @@ impl PhpIndex {
     ///   default) counts nothing. Counting has a cost, and what a total
     ///   means for vector, hybrid and grouped searches is the engine's
     ///   (`laurus/engine.md`, "Total hits").
+    /// * `spellCorrection` - Correct the spelling of the query string when
+    ///   the search finds few documents (Issue #1960): an associative array
+    ///   with any of the keys `field`, `suggest_below`, `replace_below` and
+    ///   the settings of `suggest` in snake_case (`num_sug`, `suggest_mode`,
+    ///   ...), each left out or `null` keeping its default; `[]` corrects
+    ///   with the defaults (`laurus/spelling_correction.md`). The query must
+    ///   be a DSL string.
     ///
     /// When `$query` is a `SearchRequest`, the other arguments are ignored
     /// in favor of the request's own values, though they are still checked.
@@ -596,15 +604,21 @@ impl PhpIndex {
     /// # Returns
     ///
     /// A `SearchResponse`: `getResults()` is an array of `SearchResult`
-    /// objects, and `getTotalHits()` is a `TotalHits` when `$trackTotalHits`
-    /// asked for one, null otherwise.
+    /// objects; `getTotalHits()` is a `TotalHits` when `$trackTotalHits`
+    /// asked for one, null otherwise; and `getSpellCorrection()` is a
+    /// `SpellCorrectionResult` when `$spellCorrection` asked for one, null
+    /// otherwise.
     ///
     /// # Errors
     ///
     /// Throws `\ValueError` if `limit`, `offset` or `trackTotalHits` is
     /// negative (Issue #1609), `\TypeError` if `trackTotalHits` is not
     /// `null`, a bool or an int, and `\ValueError` from the engine for a
-    /// `trackTotalHits` of 0 (Issue #1472).
+    /// `trackTotalHits` of 0 (Issue #1472). Throws `\TypeError` if
+    /// `spellCorrection` is not an array, `\ValueError` for a key it does
+    /// not take, and, naming the key, `\TypeError` or `\ValueError` for a
+    /// value it cannot read or the engine refuses; `\ValueError` from the
+    /// engine for a query that is not a DSL string.
     #[php(defaults(limit = 10, offset = 0))]
     #[allow(clippy::too_many_arguments)]
     pub fn search(
@@ -616,6 +630,7 @@ impl PhpIndex {
         rescore: Option<&Zval>,
         groupBy: Option<&Zval>,
         trackTotalHits: Option<&Zval>,
+        spellCorrection: Option<&Zval>,
     ) -> PhpResult<PhpSearchResponse> {
         let limit = unsigned_param("Index::search", "limit", limit)?;
         let offset = unsigned_param("Index::search", "offset", offset)?;
@@ -623,6 +638,7 @@ impl PhpIndex {
         let rescore = parse_rescore_option(rescore)?;
         let group_by = parse_group_by_option(groupBy)?;
         let track_total_hits = parse_track_total_hits_option("Index::search", trackTotalHits)?;
+        let spell_correction = parse_spell_correction("Index::search", spellCorrection)?;
         let request = build_request_from_php(
             query,
             limit,
@@ -631,6 +647,7 @@ impl PhpIndex {
             rescore.as_ref(),
             group_by.as_ref(),
             track_total_hits,
+            spell_correction.as_ref(),
         )?;
 
         let engine = self.engine()?;
@@ -665,18 +682,22 @@ impl PhpIndex {
     ///   `getTotalHits()`, applied identically to every query in the batch
     ///   and read as `search`'s (Issue #1472). A `SearchRequest` element
     ///   uses its own.
+    /// * `spellCorrection` - Correct the spelling of each query string, read
+    ///   as `search`'s (Issue #1960). A `SearchRequest` element uses its own.
     ///
     /// # Returns
     ///
     /// An array of `SearchResponse` objects: `responses[i]` is the response
-    /// for `queries[i]`, with its own `getTotalHits()`. Empty input returns
-    /// an empty array without invoking the engine.
+    /// for `queries[i]`, with its own `getTotalHits()` and
+    /// `getSpellCorrection()`. Empty input returns an empty array without
+    /// invoking the engine.
     ///
     /// # Errors
     ///
     /// Throws `\ValueError` if `limit`, `offset` or `trackTotalHits` is
     /// negative (Issue #1609), and `\TypeError` if `trackTotalHits` is not
-    /// `null`, a bool or an int (Issue #1472), even when `queries` is empty.
+    /// `null`, a bool or an int (Issue #1472), even when `queries` is empty;
+    /// likewise what `search` throws for `spellCorrection`.
     ///
     /// Throws the exception `search` throws for a query that cannot be
     /// converted or that the engine rejects, its message starting with
@@ -686,6 +707,7 @@ impl PhpIndex {
     /// Issue [#720](https://github.com/mosuka/laurus/issues/720)
     /// Phase 3e of [#648](https://github.com/mosuka/laurus/issues/648).
     #[php(defaults(limit = 10, offset = 0))]
+    #[allow(clippy::too_many_arguments)]
     pub fn search_batch(
         &self,
         queries: &Zval,
@@ -694,12 +716,14 @@ impl PhpIndex {
         highlight: Option<&ZendHashTable>,
         groupBy: Option<&Zval>,
         trackTotalHits: Option<&Zval>,
+        spellCorrection: Option<&Zval>,
     ) -> PhpResult<Vec<PhpSearchResponse>> {
         let limit = unsigned_param("Index::searchBatch", "limit", limit)?;
         let offset = unsigned_param("Index::searchBatch", "offset", offset)?;
         let highlight = parse_highlight_option(highlight)?;
         let group_by = parse_group_by_option(groupBy)?;
         let track_total_hits = parse_track_total_hits_option("Index::searchBatch", trackTotalHits)?;
+        let spell_correction = parse_spell_correction("Index::searchBatch", spellCorrection)?;
         let arr = queries.array().ok_or_else(|| {
             PhpException::from(
                 "search_batch: expected an array of queries (DSL string, Query object, or SearchRequest)".to_string(),
@@ -723,6 +747,7 @@ impl PhpIndex {
                 None,
                 group_by.as_ref(),
                 track_total_hits,
+                spell_correction.as_ref(),
             )
             .map_err(|e| with_context(e, &format!("queries[{index}]")))?;
             requests.push(request);

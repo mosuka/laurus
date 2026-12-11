@@ -35,8 +35,8 @@ Laurus::Index.new(path: nil, schema: nil, wal_sync_policy: nil, commit_policy: n
 | `delete_documents(id)` | Delete all versions for the given ID. |
 | `commit` | Flush buffered writes and make all pending changes searchable. |
 | `flush_wal` | Force a durable WAL barrier on demand. Synchronously fsyncs any unsynced WAL records and returns `nil`. Useful when running under a group-commit policy (see below). |
-| `search(query, limit: 10, offset: 0, highlight: nil, rescore: nil, group_by: nil, track_total_hits: nil) -> SearchResponse` | Execute a search query and return a [`SearchResponse`](#searchresponse) with the page of results in `results`. `track_total_hits:` asks for the total hit count (Issue #1472); see [Total hits](#total-hits). `rescore:` takes a `LateInteractionRescore` that reorders the top results (Issue #1351); any other value raises `TypeError`. See [LateInteractionRescore](#lateinteractionrescore). `group_by:` takes a `GroupBy` that groups the results by a field's value (Issue #1297); `limit:` and `offset:` then count groups. Any other value raises `TypeError`. See [GroupBy](#groupby). |
-| `search_batch(queries, limit: 10, offset: 0, highlight: nil, group_by: nil, track_total_hits: nil) -> Array<SearchResponse>` | Execute multiple independent searches in one call. Each query is dispatched in parallel on the underlying tokio runtime. `responses[i]` is the [`SearchResponse`](#searchresponse) of `queries[i]`, with its own `total_hits`. Empty input returns `[]`. `highlight:`, `group_by:` and `track_total_hits:` apply identically to every query in the batch, except that a `SearchRequest` element uses its own. There is no `rescore:` keyword; a `SearchRequest` element is rescored by its own `rescore:`. A query that cannot be converted or that the engine rejects raises the exception `search` raises for it, with the query's position in front of the message: `queries[1]: ...` (Issue #1627). |
+| `search(query, limit: 10, offset: 0, highlight: nil, rescore: nil, group_by: nil, track_total_hits: nil, spell_correction: nil) -> SearchResponse` | Execute a search query and return a [`SearchResponse`](#searchresponse) with the page of results in `results`. `track_total_hits:` asks for the total hit count (Issue #1472); see [Total hits](#total-hits). `spell_correction:` corrects the spelling of the query string when the search finds few documents (Issue #1960); see [Spell correction](#spell-correction). `rescore:` takes a `LateInteractionRescore` that reorders the top results (Issue #1351); any other value raises `TypeError`. See [LateInteractionRescore](#lateinteractionrescore). `group_by:` takes a `GroupBy` that groups the results by a field's value (Issue #1297); `limit:` and `offset:` then count groups. Any other value raises `TypeError`. See [GroupBy](#groupby). |
+| `search_batch(queries, limit: 10, offset: 0, highlight: nil, group_by: nil, track_total_hits: nil, spell_correction: nil) -> Array<SearchResponse>` | Execute multiple independent searches in one call. Each query is dispatched in parallel on the underlying tokio runtime. `responses[i]` is the [`SearchResponse`](#searchresponse) of `queries[i]`, with its own `total_hits` and `spell_correction`. Empty input returns `[]`. `highlight:`, `group_by:`, `track_total_hits:` and `spell_correction:` apply identically to every query in the batch, except that a `SearchRequest` element uses its own. There is no `rescore:` keyword; a `SearchRequest` element is rescored by its own `rescore:`. A query that cannot be converted or that the engine rejects raises the exception `search` raises for it, with the query's position in front of the message: `queries[1]: ...` (Issue #1627). |
 | `stats -> Hash` | Return index statistics (`"document_count"`, `"vector_fields"`). |
 | `suggest(field, text, num_sug: nil, suggest_mode: nil, ...) -> Hash` | Suggest spelling corrections for each word of a text from the terms of an indexed Text field (Issue #1945). See [Spelling suggestions](#spelling-suggestions). |
 
@@ -49,7 +49,7 @@ The `query` parameter accepts any of the following:
 - A **vector query object** (`VectorQuery`, `VectorTextQuery`)
 - A **`SearchRequest`** for full control
 
-When `query` is a `SearchRequest`, its own `limit:`, `offset:`, `highlight:`, `rescore:`, `group_by:` and `track_total_hits:` are used and the keyword arguments of `search` are ignored.
+When `query` is a `SearchRequest`, its own `limit:`, `offset:`, `highlight:`, `rescore:`, `group_by:`, `track_total_hits:` and `spell_correction:` are used and the keyword arguments of `search` are ignored.
 
 The same value kinds are accepted as the elements of `search_batch`'s `queries` Array — DSL strings, query objects, and `SearchRequest` instances may be mixed within a single batch.
 
@@ -98,10 +98,10 @@ Highlighting follows the query passed to `search`/`search_batch` (or `SearchRequ
 
 ```ruby
 index.suggest("body", "Rust ownrship ruls")
-# => {"tokens" => [{"token" => "rust", "start_offset" => 0, "end_offset" => 4, "suggestions" => []}, {"token" => "ownrship", "start_offset" => 5, "end_offset" => 13, "suggestions" => [{"word" => "ownership", "score" => 0.875, "freq" => 1}]}, {"token" => "ruls", "start_offset" => 14, "end_offset" => 18, "suggestions" => [{"word" => "rules", "score" => 0.75, "freq" => 1}, {"word" => "rust", "score" => 0.5, "freq" => 3}]}]}
+# => {"tokens" => [{"field" => "body", "token" => "rust", "start_offset" => 0, "end_offset" => 4, "suggestions" => []}, {"field" => "body", "token" => "ownrship", "start_offset" => 5, "end_offset" => 13, "suggestions" => [{"word" => "ownership", "score" => 0.875, "freq" => 1}]}, {"field" => "body", "token" => "ruls", "start_offset" => 14, "end_offset" => 18, "suggestions" => [{"word" => "rules", "score" => 0.75, "freq" => 1}, {"word" => "rust", "score" => 0.5, "freq" => 3}]}]}
 ```
 
-The result has one entry per token, in the order the analyzer gives them: the token as analyzed, its byte offsets in the text (in UTF-8) and its suggestions, best first, each with its word, score and document frequency. The keys are Strings, as `stats`' are. A token without suggestions has an empty Array: "rust" is in the index, so in the default mode it gets none. A token is never its own suggestion.
+The result has one entry per token, in the order the analyzer gives them: the field (Issue #1960), the token as analyzed, its byte offsets in the text (in UTF-8) and its suggestions, best first, each with its word, score and document frequency. The keys are Strings, as `stats`' are. A token without suggestions has an empty Array: "rust" is in the index, so in the default mode it gets none. A token is never its own suggestion.
 
 The keywords are the settings of `SuggestRequest`, described under [The Request](../laurus/spelling_correction.md#the-request); one left out, or `nil`, keeps its default:
 
@@ -129,6 +129,46 @@ index.suggest("body", "ruls", size: 3)
 ```
 
 A count that is negative or past 4294967295 raises `ArgumentError`, as the server reads the counts as 32-bit, and a value of the wrong type raises `TypeError`, a count that is not an Integer (`num_sug: 2.9`) included.
+
+### Spell correction
+
+`search`, `search_batch` and `SearchRequest.new` take `spell_correction:` (Issue #1960), which corrects the spelling of the query string when the search finds few documents, as Solr's spell-check component with collation does: each word gets suggestions, the best of each make up a collation, and the collation is searched. See [Spell Correction in a Search](../laurus/spelling_correction.md#spell-correction-in-a-search). It is a Hash with any of the keys of the HTTP gateway's `"spell_correction"`, as Symbols or Strings; one left out, or `nil`, keeps its default, and `{}` corrects with the defaults:
+
+| Key | Default | Description |
+| :--- | :--- | :--- |
+| `field` | the schema's first default field | Where a word of the query with no field is checked: an indexed Text field |
+| `suggest_below` | `10` | The words get suggestions when the search's total is below this; `0` never asks |
+| `replace_below` | `0` | When the search's total is below this and the collation finds documents, the response's results and total are the collation's |
+| `num_sug` | `1` | The most suggestions per word, 1 or more. In `"always"` mode a word the index holds is its own first suggestion, before these |
+| `suggest_mode`, `max_edits`, `min_prefix`, `max_inspections`, `accuracy`, `threshold_frequency`, `min_query_length`, `max_query_length`, `max_query_frequency`, `comparator` | as for `suggest` | The settings of [`suggest`](#spelling-suggestions), with the same types |
+
+The query must be a DSL string; a query object raises `ArgumentError` from the engine. Over the four chunks of the suggestions' example:
+
+```ruby
+response = index.search(
+  "body:ownrship body:ruls",
+  spell_correction: { replace_below: 1 },
+  track_total_hits: true
+)
+correction = response.spell_correction
+correction.collation            # => "body:ownership body:rules"
+correction.replaced             # => true
+correction.collation_total_hits # => TotalHits(value=1, relation='eq')
+response.results.map(&:id)      # => ["manual"]
+correction.suggestions[1]
+# => {"field" => "body", "token" => "ruls", "start_offset" => 19, "end_offset" => 23, "suggestions" => [{"word" => "rules", "score" => 0.75, "freq" => 1}]}
+```
+
+The query finds no document, so each word gets suggestions, with its byte offsets in the query string. The collation finds one, and `replace_below` 1 makes its results the response's. `response.spell_correction` is a [`SpellCorrectionResult`](#spellcorrectionresult), and `nil` when the search did not ask. `search_batch` corrects each query string; a `SearchRequest` element uses its own.
+
+A value that is not a Hash raises `TypeError` and a key it does not take `ArgumentError`. A value of the wrong type raises `TypeError` and an Integer out of range `ArgumentError`, its message naming the key as `spell_correction[:num_sug]`. The counts are read as `suggest` reads them, and `suggest_below` and `replace_below` take an Integer from 0 to `u64::MAX`. The engine's checks raise `ArgumentError`:
+
+```ruby
+index.search("body:ownrship", spell_correction: { size: 3 })
+# ArgumentError: spell_correction: unknown key: :size
+index.search("body:ownrship", spell_correction: { num_sug: 0 })
+# ArgumentError: Invalid argument: spell_correction: num_sug must be 1 or more, got 0
+```
 
 ### WAL sync policy & durability
 
@@ -657,6 +697,7 @@ Laurus::SearchRequest.new(
   rescore: nil,
   group_by: nil,
   track_total_hits: nil,
+  spell_correction: nil,
 )
 ```
 
@@ -673,6 +714,7 @@ Laurus::SearchRequest.new(
 | `rescore:` | A `LateInteractionRescore` that reorders the top results of the request — lexical, vector, or hybrid (Issue #1351); any other value raises `TypeError`. See [LateInteractionRescore](#lateinteractionrescore). |
 | `group_by:` | A `GroupBy` that groups the results of the request (Issue #1297); any other value raises `TypeError`. See [GroupBy](#groupby). |
 | `track_total_hits:` | How many matches to count for the response's `total_hits` (Issue #1472), read as `Index#search`'s; see [Total hits](#total-hits). Another value raises `TypeError` or `ArgumentError` when the request is constructed. |
+| `spell_correction:` | Corrects the spelling of `query:`, a DSL string, read as `Index#search`'s (Issue #1960); see [Spell correction](#spell-correction). A Hash it cannot read raises when the request is constructed. |
 
 ---
 
@@ -764,11 +806,25 @@ results.map { |r| [r.group_key, r.inner_hits.map { |hit| hit.document["body"] }]
 Returned by `Index#search`, and for each query by `Index#search_batch` (Issue #1472).
 
 ```ruby
-response.results    # => Array          -- The page of results (SearchResult)
-response.total_hits # => TotalHits|nil  -- With track_total_hits:, the total hit count
+response.results          # => Array          -- The page of results (SearchResult)
+response.total_hits       # => TotalHits|nil  -- With track_total_hits:, the total hit count
+response.spell_correction # => SpellCorrectionResult|nil -- With spell_correction:, what it found
 ```
 
 `inspect` gives `SearchResponse(results=2, total_hits=TotalHits(value=3, relation='gte'))`.
+
+### SpellCorrectionResult
+
+What a search's spell correction found (Issue #1960), in `SearchResponse#spell_correction` when the search asked for a correction.
+
+```ruby
+correction.suggestions          # => Array          -- Each word checked, as a token of suggest, in query order
+correction.collation            # => String|nil     -- The query string with each word replaced by its best suggestion
+correction.collation_total_hits # => TotalHits|nil  -- With track_total_hits:, the collation's total
+correction.replaced             # => true|false     -- Whether the response's results and total are the collation's
+```
+
+`suggestions` is empty when the search found enough documents not to ask. `collation` is `nil` when it would not change the query string or finds no document, and `collation_total_hits` when there is no collation or no total was asked for. `inspect` gives `SpellCorrectionResult(suggestions=2, collation="body:ownership body:rules", replaced=true)`. See [Spell correction](#spell-correction) and [Results](../laurus/spelling_correction.md#results).
 
 ### TotalHits
 

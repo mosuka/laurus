@@ -32,6 +32,7 @@ pub mod index;
 pub mod query;
 pub mod schema;
 pub mod search;
+pub mod spell_correction;
 pub mod suggest;
 
 use ext_php_rs::prelude::*;
@@ -53,6 +54,8 @@ pub fn get_module(module: ModuleBuilder) -> ModuleBuilder {
         .class::<search::PhpSearchResponse>()
         .class::<search::PhpTotalHits>()
         .class::<search::PhpSearchRequest>()
+        // A search's spell correction (Issue #1960)
+        .class::<spell_correction::PhpSpellCorrectionResult>()
         // Rescore (Issue #1351)
         .class::<search::PhpLateInteractionRescore>()
         // Grouping (Issue #1297)

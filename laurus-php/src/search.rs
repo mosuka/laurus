@@ -13,8 +13,8 @@ use ext_php_rs::zend::ce;
 use laurus::vector::Vector;
 use laurus::{
     DataValue, Document, FusionAlgorithm, GroupBy, HighlightConfig, HighlightOptions,
-    LexicalSearchQuery, RescoreOptions, SearchRequestBuilder, SearchResult, TotalHits,
-    TotalHitsRelation, TrackTotalHits, VectorSearchQuery,
+    LexicalSearchQuery, RescoreOptions, SearchRequestBuilder, SearchResult, SpellCorrection,
+    SpellCorrectionResult, TotalHits, TotalHitsRelation, TrackTotalHits, VectorSearchQuery,
 };
 
 use crate::convert::{
@@ -25,6 +25,7 @@ use crate::query::{
     extract_lexical_query, is_vector_query, zval_to_lexical_search_query,
     zval_to_vector_search_query,
 };
+use crate::spell_correction::{PhpSpellCorrectionResult, parse_spell_correction};
 
 // ---------------------------------------------------------------------------
 // Highlighting (Issue #1134)
@@ -605,6 +606,9 @@ impl From<TotalHits> for PhpTotalHits {
 ///   - `getResults()` (array of SearchResult): The page of results.
 ///   - `getTotalHits()` (TotalHits | null): The total hit count, when
 ///     `$trackTotalHits` asked for one; null otherwise.
+///   - `getSpellCorrection()` (SpellCorrectionResult | null): What the
+///     spell correction found, when `$spellCorrection` asked for one (Issue
+///     #1960); null otherwise.
 #[php_class]
 #[php(name = "Laurus\\SearchResponse")]
 pub struct PhpSearchResponse {
@@ -612,6 +616,9 @@ pub struct PhpSearchResponse {
     /// `SearchResult::getInnerHits` converts its hits.
     results: Vec<SearchResult>,
     total_hits: Option<TotalHits>,
+    /// The spell correction's result, converted when `getSpellCorrection`
+    /// is called.
+    spell_correction: Option<SpellCorrectionResult>,
 }
 
 #[php_impl]
@@ -628,6 +635,14 @@ impl PhpSearchResponse {
     /// Return the total hit count as a `TotalHits`, or null.
     pub fn get_total_hits(&self) -> Option<PhpTotalHits> {
         self.total_hits.map(PhpTotalHits::from)
+    }
+
+    /// Return what the spell correction found as a
+    /// `SpellCorrectionResult`, or null.
+    pub fn get_spell_correction(&self) -> Option<PhpSpellCorrectionResult> {
+        self.spell_correction
+            .clone()
+            .map(PhpSpellCorrectionResult::from)
     }
 
     /// Return a string representation.
@@ -649,6 +664,7 @@ pub fn to_php_search_response(response: laurus::SearchResponse) -> PhpSearchResp
     PhpSearchResponse {
         results: response.results,
         total_hits: response.total_hits,
+        spell_correction: response.spell_correction,
     }
 }
 
@@ -741,6 +757,8 @@ pub struct PhpSearchRequest {
     /// How many matches to count for the response's `getTotalHits()`
     /// (Issue #1472).
     track_total_hits: TrackTotalHits,
+    /// The spell correction of the query string (Issue #1960).
+    spell_correction: Option<SpellCorrection>,
 }
 
 #[php_impl]
@@ -774,6 +792,8 @@ impl PhpSearchRequest {
     /// * `trackTotalHits` - How many matches to count for the response's
     ///   `getTotalHits()` (Issue #1472): an int from 0 up, `true`, or
     ///   `false`/`null` (the default), read as `Index::search`'s.
+    /// * `spellCorrection` - An array correcting the spelling of the query
+    ///   string (Issue #1960), read as `Index::search`'s.
     ///
     /// # Errors
     ///
@@ -781,6 +801,8 @@ impl PhpSearchRequest {
     /// negative (Issue #1609), and `\TypeError` if `fusion` is neither
     /// `null`, an `RRF` nor a `WeightedSum` (Issue #1555), or if
     /// `trackTotalHits` is not `null`, a bool or an int (Issue #1472).
+    /// Throws what `Index::search` throws for a `spellCorrection` it cannot
+    /// read.
     #[php(defaults(limit = 10, offset = 0))]
     #[allow(clippy::too_many_arguments)]
     pub fn __construct(
@@ -795,6 +817,7 @@ impl PhpSearchRequest {
         rescore: Option<&Zval>,
         groupBy: Option<&Zval>,
         trackTotalHits: Option<&Zval>,
+        spellCorrection: Option<&Zval>,
     ) -> PhpResult<Self> {
         // A query or fusion left out is the same as `null` (Issue #1613).
         fn present(zv: Option<&Zval>) -> Option<&Zval> {
@@ -842,6 +865,7 @@ impl PhpSearchRequest {
         let rescore = parse_rescore_option(rescore)?;
         let group_by = parse_group_by_option(groupBy)?;
         let track_total_hits = parse_track_total_hits_option("SearchRequest", trackTotalHits)?;
+        let spell_correction = parse_spell_correction("SearchRequest", spellCorrection)?;
 
         Ok(Self {
             query: q,
@@ -855,6 +879,7 @@ impl PhpSearchRequest {
             rescore,
             group_by,
             track_total_hits,
+            spell_correction,
         })
     }
 
@@ -897,6 +922,11 @@ impl PhpSearchRequest {
         }
         if let Some(group_by) = &self.group_by {
             builder = builder.group_by(group_by.clone());
+        }
+        // Likewise; the engine refuses it for a query that is not a string
+        // (Issue #1960).
+        if let Some(spell_correction) = &self.spell_correction {
+            builder = builder.spell_correction(spell_correction.clone());
         }
 
         // `query` with `lexical_query` / `vector_query` (Issue #1372). A DSL
@@ -987,9 +1017,9 @@ impl PhpSearchRequest {
 /// - `VectorQuery` or `VectorTextQuery`
 ///
 /// When `query` is a `SearchRequest`, `limit`/`offset`/`highlight`/`rescore`/
-/// `groupBy`/`trackTotalHits` are used as-is from the request without
-/// overriding — same precedent as `limit`/`offset` already had here before
-/// highlighting existed.
+/// `groupBy`/`trackTotalHits`/`spellCorrection` are used as-is from the
+/// request without overriding — same precedent as `limit`/`offset` already
+/// had here before highlighting existed.
 ///
 /// # Arguments
 ///
@@ -1000,10 +1030,13 @@ impl PhpSearchRequest {
 /// * `rescore` - Already-parsed rescore, if `$rescore` was given.
 /// * `group_by` - Already-parsed grouping, if `$groupBy` was given.
 /// * `track_total_hits` - Already-parsed `$trackTotalHits` (Issue #1472).
+/// * `spell_correction` - Already-parsed `$spellCorrection`, if it was
+///   given (Issue #1960).
 ///
 /// # Returns
 ///
 /// A `laurus::SearchRequest`.
+#[allow(clippy::too_many_arguments)]
 pub fn build_request_from_php(
     query: &Zval,
     limit: usize,
@@ -1012,6 +1045,7 @@ pub fn build_request_from_php(
     rescore: Option<&RescoreOptions>,
     group_by: Option<&GroupBy>,
     track_total_hits: TrackTotalHits,
+    spell_correction: Option<&SpellCorrection>,
 ) -> PhpResult<laurus::SearchRequest> {
     // Full SearchRequest object
     if let Some(req_obj) = <&ZendClassObject<PhpSearchRequest>>::from_zval(query) {
@@ -1034,6 +1068,9 @@ pub fn build_request_from_php(
     }
     if let Some(group_by) = group_by {
         builder = builder.group_by(group_by.clone());
+    }
+    if let Some(spell_correction) = spell_correction {
+        builder = builder.spell_correction(spell_correction.clone());
     }
 
     // DSL string
