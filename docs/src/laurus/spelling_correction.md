@@ -201,6 +201,17 @@ The query must be a query string: a [Query DSL](../concepts/query_dsl.md) string
 
 The suggestions and the collation's search stop at the search's time limit or cancellation (see `Engine::search_with`), and the search then fails with `DeadlineExceeded` or `OperationCancelled`. A collation that the parser cannot read, or whose search fails otherwise, is dropped and logged.
 
+The server takes the option as `spell_correction` of the gRPC
+[`Search`](../laurus-server/grpc_api.md#spellcorrectionparams) and
+`SearchBatch` calls and of the HTTP gateway's
+[`POST /v1/search`](../laurus-server/http_gateway.md#search-with-spell-correction)
+and `/v1/search/batch`, but not of a streamed search, which has no place
+for what the correction found; MCP as the `spell_correction` of the
+[`search`](../laurus-mcp/tools.md#spell-correction-example) and
+`search_batch` tools; and the CLI as
+[`laurus search --spell-correction`](../laurus-cli/commands.md#spell-correction).
+Each takes the settings below, with their names and defaults.
+
 ### Configuration
 
 | `SpellCorrection` field | Default | Solr | Description |

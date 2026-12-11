@@ -556,6 +556,7 @@ laurus search <QUERY> [--limit <N>] [--offset <N>] [--highlight <FIELD>]...
               [--rescore-field <FIELD> (--rescore-text <TEXT> | --rescore-vectors <JSON>) [--rescore-window <N>]]
               [--group-by <FIELD> [--group-size <N>]]
               [--track-total-hits <N|true|false>]
+              [--spell-correction[=<JSON>]]
 ```
 
 The query string is analyzed with each field's own configured analyzer —
@@ -580,6 +581,7 @@ field is always queryable even though it does not appear in the schema.
 | `--group-by <FIELD>` | No | (none) | Group the results by this field's value (Issue #1297): `_id`, or a single-valued, stored `Text`, `Integer`, `Float`, `Boolean` or `DateTime` field. `--limit` and `--offset` then count groups |
 | `--group-size <N>` | No | `1` | How many results each group keeps, the shown one included (at most 100). Needs `--group-by` |
 | `--track-total-hits <N\|true\|false>` | No | `false` | Count the matching documents and show the count (Issue #1472): an integer `N` counts exactly up to `N` matches, `true` every match, `false` none. Not available in the [REPL](repl.md); see [Total hits](#total-hits) |
+| `--spell-correction[=<JSON>]` | No | (none) | Correct the spelling of the query when the search finds few documents (Issue #1960): alone with the defaults, or with `=` and the HTTP gateway's `spell_correction` object. Not available in the [REPL](repl.md); see [Spell correction](#spell-correction) |
 
 A rescored result's score is its late-interaction (MaxSim) score; see
 [Late-Interaction Rescore](../concepts/search/vector_search.md#late-interaction-rescore).
@@ -813,6 +815,97 @@ for a vector, hybrid or grouped search is described in
 error: invalid value 'yes' for '--track-total-hits <N|true|false>': expected an integer from 0 to 18446744073709551615, true or false
 ```
 
+### Spell correction
+
+`--spell-correction` corrects the spelling of the query when the search
+finds few documents (Issue #1960), as the HTTP gateway's
+[`spell_correction`](../laurus-server/http_gateway.md#search-with-spell-correction)
+does: when the search's total is below `suggest_below` (10 by default),
+each word of the query gets suggestions from the terms of its field, and the
+best of each replaces the word in the query (the collation), which is
+searched once to see that it finds documents. A collation that does is
+shown under the results. Over the four chunks of the grouping example
+above:
+
+```bash
+laurus search "body:ownrship body:ruls" --spell-correction
+```
+
+```text
+No results found.
+Did you mean: body:ownership body:rules
+```
+
+With `=` and a JSON object, the flag takes the gateway's keys and checks;
+below `replace_below`, the results are the collation's:
+
+```bash
+laurus search "body:ownrship body:ruls" --spell-correction='{"replace_below": 1}'
+```
+
+```text
+╭────────┬────────┬──────────────────────────────────────────────╮
+│ ID     │ Score  │ Fields                                       │
+├────────┼────────┼──────────────────────────────────────────────┤
+│ manual │ 1.4912 │ body: Rust ownership rules for Rust programs │
+╰────────┴────────┴──────────────────────────────────────────────╯
+Showing results for: body:ownership body:rules
+```
+
+The value needs the `=`: without it, the next argument is not read as the
+value, so `laurus search --spell-correction "body:ownrship"` takes
+`body:ownrship` as the query. In JSON, the object gains the gateway's
+`"spell_correction"`:
+
+```bash
+laurus --format json search "body:ownrship body:ruls" --spell-correction
+```
+
+```json
+{
+  "results": [],
+  "spell_correction": {
+    "collation": "body:ownership body:rules",
+    "replaced": false,
+    "suggestions": [
+      {
+        "end_offset": 13,
+        "field": "body",
+        "start_offset": 5,
+        "suggestions": [
+          {
+            "freq": 1,
+            "score": 0.875,
+            "word": "ownership"
+          }
+        ],
+        "token": "ownrship"
+      },
+      {
+        "end_offset": 23,
+        "field": "body",
+        "start_offset": 19,
+        "suggestions": [
+          {
+            "freq": 1,
+            "score": 0.75,
+            "word": "rules"
+          }
+        ],
+        "token": "ruls"
+      }
+    ]
+  }
+}
+```
+
+A key the object does not take, or a value of the wrong type, is rejected
+before the index is opened:
+
+```text
+error: invalid value '{"size": 3}' for '--spell-correction[=<JSON>]': unknown key "size" in spell_correction (expected "field", "suggest_below", "replace_below", "num_sug", "suggest_mode", "max_edits", "min_prefix", "max_inspections", "accuracy", "threshold_frequency", "min_query_length", "max_query_length", "max_query_frequency", or "comparator")
+```
+
 ---
 
 ## `suggest`
@@ -883,12 +976,14 @@ laurus --format json suggest "Rust ownrship ruls" --field body
   "tokens": [
     {
       "end_offset": 4,
+      "field": "body",
       "start_offset": 0,
       "suggestions": [],
       "token": "rust"
     },
     {
       "end_offset": 13,
+      "field": "body",
       "start_offset": 5,
       "suggestions": [
         {
@@ -901,6 +996,7 @@ laurus --format json suggest "Rust ownrship ruls" --field body
     },
     {
       "end_offset": 18,
+      "field": "body",
       "start_offset": 14,
       "suggestions": [
         {

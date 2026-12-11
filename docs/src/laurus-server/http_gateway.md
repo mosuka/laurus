@@ -734,6 +734,71 @@ searching without a total:
 {"error":{"code":400,"message":"Invalid argument: track_total_hits must count at least 1 match, got UpTo(0)"}}
 ```
 
+#### Search with Spell Correction
+
+`spell_correction` corrects the spelling of the query when the search finds
+few documents (Issue #1960), in the shape of Solr's spell-check component
+with collation; see
+[Spell Correction in a Search](../laurus/spelling_correction.md#spell-correction-in-a-search).
+When the search's total is below `suggest_below` (10 by default), each word
+of `query` gets suggestions from the terms of its field, the best of each
+replaces the word (the collation), and the collation is searched once to see
+that it finds documents. `{}` corrects with the defaults. With the four
+chunks of the [grouping example](#search-with-grouping):
+
+```bash
+curl -X POST http://localhost:8080/v1/search \
+  -H 'Content-Type: application/json' \
+  -d '{"query": "body:ownrship body:ruls", "spell_correction": {}}'
+```
+
+```json
+{"results":[],"spell_correction":{"collation":"body:ownership body:rules","replaced":false,"suggestions":[{"end_offset":13,"field":"body","start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"end_offset":23,"field":"body","start_offset":19,"suggestions":[{"freq":1,"score":0.75,"word":"rules"}],"token":"ruls"}]}}
+```
+
+The response gains `"spell_correction"`. `suggestions` has one entry per
+word checked, in the order of the query, in the shape of a token of
+[`POST /v1/suggest`](#spelling-suggestions), with its byte offsets in
+`query`. `collation` is present when it changes the query and finds
+documents, and `replaced` tells whether the results are the collation's.
+They are the query's own unless `replace_below` asks otherwise: with
+`{"replace_below": 1}` and `"track_total_hits": true`, the query found no
+documents, so the results and `total_hits` are the collation's, and
+`collation_total_hits` is the collation's total, counted as
+`track_total_hits` asks:
+
+```json
+{"results":[{"fields":{"body":"Rust ownership rules for Rust programs"},"id":"manual","score":1.4912441968917847}],"spell_correction":{"collation":"body:ownership body:rules","collation_total_hits":{"relation":"eq","value":1},"replaced":true,"suggestions":[{"end_offset":13,"field":"body","start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"end_offset":23,"field":"body","start_offset":19,"suggestions":[{"freq":1,"score":0.75,"word":"rules"}],"token":"ruls"}]},"total_hits":{"relation":"eq","value":1}}
+```
+
+The object takes these keys; a key left out or `null` keeps its default:
+
+| Key | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `field` | string | the schema's first default field | The indexed Text field a word with no field is checked in |
+| `suggest_below` | integer | `10` | The words get suggestions when the search's total is below this (Solr's `spellcheck.maxResultsForSuggest` plus one). A hybrid search's total counts its vector hits too |
+| `replace_below` | integer | `0` | When the search's total is below this and the collation finds documents, the results and the total are the collation's. `0` never replaces them, as in Solr and Elasticsearch |
+| `num_sug` | integer | `1` | The most suggestions per word, 1 or more; the collation uses the best |
+| `suggest_mode`, `max_edits`, `min_prefix`, `max_inspections`, `accuracy`, `threshold_frequency`, `min_query_length`, `max_query_length`, `max_query_frequency`, `comparator` | | as in [`POST /v1/suggest`](#spelling-suggestions) | The spell checker's settings |
+
+A search without `spell_correction`, or with `null`, corrects nothing and
+returns the body without `"spell_correction"`. Only the plain terms and
+phrases of `query` on indexed Text fields are checked: not a word under `-`
+or `NOT`, a fuzzy, wildcard, range or geo value, or a vector clause, which
+the collation keeps as written. A malformed `spell_correction` is rejected
+with `400 Bad Request` naming the key, as for the other keys of the body:
+
+```json
+{"error":{"code":400,"message":"unknown key \"size\" in spell_correction (expected \"field\", \"suggest_below\", \"replace_below\", \"num_sug\", \"suggest_mode\", \"max_edits\", \"min_prefix\", \"max_inspections\", \"accuracy\", \"threshold_frequency\", \"min_query_length\", \"max_query_length\", \"max_query_frequency\", or \"comparator\")"}}
+```
+
+and so is a value the engine rejects, such as a `num_sug` of 0, or a
+`field` that is not an indexed Text field:
+
+```json
+{"error":{"code":400,"message":"Invalid argument: spell_correction: num_sug must be 1 or more, got 0"}}
+```
+
 ### Streaming Search (SSE)
 
 The `/v1/search/stream` endpoint returns results as Server-Sent Events (SSE). Each result is sent as a separate event:
@@ -771,6 +836,13 @@ total:
 {"error":{"code":400,"message":"a streamed search returns no total hit count; send track_total_hits to a search that is not streamed"}}
 ```
 
+Nor has it an event for a spell correction, so a request with
+`spell_correction` is rejected the same way (Issue #1960):
+
+```json
+{"error":{"code":400,"message":"a streamed search returns no spell correction; send spell_correction to a search that is not streamed"}}
+```
+
 ### Batch Search
 
 `POST /v1/search/batch` runs several independent searches in one request
@@ -798,6 +870,15 @@ For `{"queries": [{"query": "body:rust", "limit": 1, "track_total_hits": true}, 
 
 ```json
 {"results":[{"results":[{"fields":{"body":"Rust ownership rules for Rust programs"},"id":"manual","score":0.012571428902447224}],"total_hits":{"relation":"eq","value":3}},{"results":[{"fields":{"body":"Why Rust has no garbage collector"},"id":"faq","score":0.9227996468544006}]}]}
+```
+
+Likewise, each query takes its own
+[`spell_correction`](#search-with-spell-correction), and its entry gains
+`"spell_correction"` only when it asked for one (Issue #1960). For
+`{"queries": [{"query": "body:ownrship", "spell_correction": {}}, {"query": "body:garbage", "limit": 1}]}`:
+
+```json
+{"results":[{"results":[],"spell_correction":{"collation":"body:ownership","replaced":false,"suggestions":[{"end_offset":13,"field":"body","start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"}]}},{"results":[{"fields":{"body":"Why Rust has no garbage collector"},"id":"faq","score":0.9227996468544006}]}]}
 ```
 
 An empty `queries` returns `{"results":[]}`. A body without `queries` is
@@ -840,12 +921,13 @@ With the four chunks of the [grouping example](#search-with-grouping), the
 response is:
 
 ```json
-{"tokens":[{"end_offset":4,"start_offset":0,"suggestions":[],"token":"rust"},{"end_offset":13,"start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"end_offset":18,"start_offset":14,"suggestions":[{"freq":1,"score":0.75,"word":"rules"},{"freq":3,"score":0.5,"word":"rust"}],"token":"ruls"}]}
+{"tokens":[{"end_offset":4,"field":"body","start_offset":0,"suggestions":[],"token":"rust"},{"end_offset":13,"field":"body","start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"end_offset":18,"field":"body","start_offset":14,"suggestions":[{"freq":1,"score":0.75,"word":"rules"},{"freq":3,"score":0.5,"word":"rust"}],"token":"ruls"}]}
 ```
 
 `tokens` has one entry per token, in the order the analyzer gives them:
-`token` as analyzed, its byte offsets in the text (`start_offset`,
-`end_offset`, in UTF-8), and its `suggestions`, best first, each with its
+its `field`, `token` as analyzed, its byte offsets in the text
+(`start_offset`, `end_offset`, in UTF-8), and its `suggestions`, best
+first, each with its
 `word`, `score` and document frequency (`freq`). A token without
 suggestions has an empty list: "rust" is in the index, so in the default
 mode it gets none. A token is never its own suggestion.
@@ -874,7 +956,7 @@ The settings are those of `SuggestRequest`, described under
 `"num_sug": 1`, "ruls" keeps only "rules":
 
 ```json
-{"tokens":[{"end_offset":4,"start_offset":0,"suggestions":[],"token":"rust"},{"end_offset":13,"start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"end_offset":18,"start_offset":14,"suggestions":[{"freq":1,"score":0.75,"word":"rules"}],"token":"ruls"}]}
+{"tokens":[{"end_offset":4,"field":"body","start_offset":0,"suggestions":[],"token":"rust"},{"end_offset":13,"field":"body","start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"end_offset":18,"field":"body","start_offset":14,"suggestions":[{"freq":1,"score":0.75,"word":"rules"}],"token":"ruls"}]}
 ```
 
 A malformed body is rejected with `400 Bad Request` naming the key, as for

@@ -11,7 +11,9 @@ service SearchService {
   // Execute a search and stream results one by one. The stream has no
   // message for a total, so a request that asks for one (`up_to`, or
   // `exact: true`, in `track_total_hits`) is rejected with INVALID_ARGUMENT
-  // (Issue #1472); use `Search` for a total.
+  // (Issue #1472); use `Search` for a total. Nor has it one for a spell
+  // correction, so a request with `spell_correction` is rejected too (Issue
+  // #1960).
   rpc SearchStream(SearchRequest) returns (stream SearchResult);
 
   // Execute multiple independent searches in a single round trip.
@@ -103,6 +105,70 @@ message SearchRequest {
   // exactly up to the threshold, a vector or hybrid search gives a lower
   // bound, and a grouped search counts documents, not groups.
   optional TrackTotalHits track_total_hits = 12;
+
+  // Field 13 is #1980's `allow_partial_results`.
+
+  // Correct the spelling of `query` when the search finds few documents
+  // (Issue #1960): see SpellCorrectionParams. Unset corrects nothing, and
+  // the response has no `spell_correction`.
+  optional SpellCorrectionParams spell_correction = 14;
+}
+
+// How a search corrects the spelling of its query (Issue #1960), the
+// `laurus` crate's `SpellCorrection`. The search counts its matches as far
+// as the thresholds need; when its total is below `suggest_below`, each
+// word of `query` gets suggestions from the terms of its field, the best of
+// each replaces the word (the collation), and the collation is searched
+// once to see that it finds documents. An unset setting keeps the `laurus`
+// default. Values are validated by the engine: an invalid one is
+// INVALID_ARGUMENT.
+message SpellCorrectionParams {
+  // The indexed Text field a word with no field is checked in. Unset means
+  // the schema's first default field.
+  optional string field = 1;
+
+  // The words get suggestions when the search's total is below this. A
+  // hybrid search's total counts its vector hits too. Unset means 10.
+  optional uint64 suggest_below = 2;
+
+  // When the search's total is below this and the collation finds
+  // documents, the response's results and total are the collation's. Unset
+  // means 0: they are never replaced.
+  optional uint64 replace_below = 3;
+
+  // The most suggestions per word, 1 or more. Unset means 1.
+  optional uint32 num_sug = 4;
+
+  // The checker's settings, as in SuggestRequest, with its defaults.
+  SuggestMode suggest_mode = 5;
+  optional uint32 max_edits = 6;
+  optional uint32 min_prefix = 7;
+  optional uint32 max_inspections = 8;
+  optional float accuracy = 9;
+  optional float threshold_frequency = 10;
+  optional uint32 min_query_length = 11;
+  optional uint32 max_query_length = 12;
+  optional float max_query_frequency = 13;
+  SuggestWordComparator comparator = 14;
+}
+
+// What a search's spell correction found (Issue #1960).
+message SpellCorrectionResult {
+  // The suggestions for each word of the query that was checked, in the
+  // order of the query, with their byte offsets in it. Empty when the
+  // search found enough documents not to ask.
+  repeated TokenSuggestions suggestions = 1;
+
+  // The query with each word replaced by its best suggestion, when that
+  // changes it and the collation finds documents.
+  optional string collation = 2;
+
+  // The collation's total, counted as `track_total_hits` asked; unset when
+  // it asked for none or there is no collation.
+  optional TotalHits collation_total_hits = 3;
+
+  // Whether the response's `results` and `total_hits` are the collation's.
+  bool replaced = 4;
 }
 
 // How far a search counts its matches (Issue #1472). A message without
@@ -361,6 +427,12 @@ message SearchResponse {
   // The number of matching documents, counted as `track_total_hits` asked
   // (Issue #1472). Unset when the request asked for no total.
   optional TotalHits total_hits = 3;
+
+  // Fields 4 and 5 are #1980's `partial` and `partial_reason`.
+
+  // What the spell correction found, when the request asked for one
+  // (Issue #1960). Unset otherwise.
+  optional SpellCorrectionResult spell_correction = 6;
 }
 
 message SearchResult {
@@ -497,8 +569,15 @@ message TokenSuggestions {
   uint64 end_offset = 3;
 
   // The suggestions, best first; empty if the token has none. A token is
-  // never its own suggestion.
+  // never its own suggestion in a SuggestResponse; in a
+  // SpellCorrectionResult in SUGGEST_MODE_ALWAYS, a word the index holds is
+  // its own first suggestion, as in Solr.
   repeated Suggestion suggestions = 4;
+
+  // The field whose terms the token was checked against: the request's
+  // field in a SuggestResponse, the word's in a SpellCorrectionResult
+  // (Issue #1960).
+  string field = 5;
 }
 
 // A suggested correction (Issue #1945).

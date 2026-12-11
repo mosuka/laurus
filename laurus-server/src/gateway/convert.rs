@@ -1454,6 +1454,7 @@ pub fn json_to_proto_search_request(json: &Value) -> Result<v1::SearchRequest, S
             "rescore",
             "group_by",
             "track_total_hits",
+            "spell_correction",
         ],
     )?;
     let query = json_optional_str(json, "query")?.unwrap_or("").to_string();
@@ -1538,6 +1539,15 @@ pub fn json_to_proto_search_request(json: &Value) -> Result<v1::SearchRequest, S
         .transpose()?
         .flatten();
 
+    // A malformed `spell_correction` is rejected (400) rather than dropped:
+    // see `spell_correction::params_from_json` (Issue #1960). `{}` corrects
+    // with the defaults.
+    let spell_correction = json
+        .get("spell_correction")
+        .filter(|v| !v.is_null())
+        .map(crate::convert::spell_correction::params_from_json)
+        .transpose()?;
+
     Ok(v1::SearchRequest {
         query,
         query_vectors,
@@ -1551,6 +1561,7 @@ pub fn json_to_proto_search_request(json: &Value) -> Result<v1::SearchRequest, S
         rescore,
         group_by,
         track_total_hits,
+        spell_correction,
     })
 }
 
@@ -1813,6 +1824,8 @@ pub fn proto_search_result_to_json(result: &v1::SearchResult) -> Value {
 /// request asked for a total with `track_total_hits` (Issue #1472), so a
 /// request without one gets the body it got before. The `total_hits` that
 /// #1455 removed held only the number of returned results.
+/// `"spell_correction"` is added only when the request asked for one
+/// (Issue #1960), in the form of `spell_correction::result_to_json`.
 pub fn proto_search_response_to_json(response: &v1::SearchResponse) -> Value {
     let mut body = json!({
         "results": response
@@ -1823,6 +1836,10 @@ pub fn proto_search_response_to_json(response: &v1::SearchResponse) -> Value {
     });
     if let Some(total_hits) = &response.total_hits {
         body["total_hits"] = crate::convert::search::total_hits_to_json(total_hits);
+    }
+    if let Some(spell_correction) = &response.spell_correction {
+        body["spell_correction"] =
+            crate::convert::spell_correction::result_to_json(spell_correction);
     }
     body
 }
@@ -2944,6 +2961,7 @@ mod tests {
         let response = v1::SearchResponse {
             results: vec![hit("a"), hit("b")],
             total_hits: None,
+            spell_correction: None,
         };
 
         assert_eq!(
@@ -2968,6 +2986,7 @@ mod tests {
                     value: 1000,
                     relation: relation as i32,
                 }),
+                spell_correction: None,
             })
         };
 

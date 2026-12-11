@@ -284,6 +284,8 @@ pub fn json_to_track_total_hits(value: &Value) -> Result<Option<v1::TrackTotalHi
 /// `"total_hits"`, `{"value": 12, "relation": "eq"}`, is added only when the
 /// request asked for a total (Issue #1472), as the HTTP gateway adds it. The
 /// `"total"` #1455 removed held only the number of returned results.
+/// `"spell_correction"` is added only when the request asked for one (Issue
+/// #1960), in the gateway's form.
 pub fn search_response_to_json(response: &v1::SearchResponse) -> Value {
     let mut output = json!({
         "results": response
@@ -295,7 +297,24 @@ pub fn search_response_to_json(response: &v1::SearchResponse) -> Value {
     if let Some(total_hits) = &response.total_hits {
         output["total_hits"] = laurus_server::convert::search::total_hits_to_json(total_hits);
     }
+    if let Some(spell_correction) = &response.spell_correction {
+        output["spell_correction"] =
+            laurus_server::convert::spell_correction::result_to_json(spell_correction);
+    }
     output
+}
+
+/// Read the `spell_correction` parameter of the `search` and
+/// `search_batch` tools (Issue #1960): the same object as the HTTP
+/// gateway's `spell_correction`, read by the same parser.
+///
+/// # Errors
+///
+/// Returns the gateway's message, which names the parameter and the key,
+/// for a value that is not an object or has a key or value it does not
+/// take; the engine checks the settings.
+pub fn json_to_spell_correction(value: &Value) -> Result<v1::SpellCorrectionParams, String> {
+    laurus_server::convert::spell_correction::params_from_json(value)
 }
 
 #[cfg(test)]
@@ -779,6 +798,7 @@ mod tests {
         let response = v1::SearchResponse {
             results: vec![hit("a"), hit("b")],
             total_hits: None,
+            spell_correction: None,
         };
 
         assert_eq!(
@@ -802,6 +822,7 @@ mod tests {
                 value: 1000,
                 relation: v1::TotalHitsRelation::AtLeast as i32,
             }),
+            spell_correction: None,
         });
         assert_eq!(
             output,

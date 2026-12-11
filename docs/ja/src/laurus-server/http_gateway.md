@@ -523,6 +523,48 @@ curl -X POST http://localhost:8080/v1/search \
 {"error":{"code":400,"message":"Invalid argument: track_total_hits must count at least 1 match, got UpTo(0)"}}
 ```
 
+#### スペル修正付き検索
+
+`spell_correction` を指定すると、検索で見つかった文書が少ないとき、クエリのスペルを修正します（Issue #1960）。手順は Solr の spell-check コンポーネントと collation に沿っています。[検索の中のスペル修正](../laurus/spelling_correction.md#検索の中のスペル修正)を参照してください。検索の件数が `suggest_below`（既定は 10）未満なら、`query` の各語がそのフィールドのタームから候補を受け、各語を最もよい候補で置き換えたクエリ（collation）で 1 回検索して、文書が見つかるかを確かめます。`{}` は既定の設定で修正します。[グループ化付き検索](#グループ化付き検索)の 4 つの chunk に対して実行すると、次のようになります。
+
+```bash
+curl -X POST http://localhost:8080/v1/search \
+  -H 'Content-Type: application/json' \
+  -d '{"query": "body:ownrship body:ruls", "spell_correction": {}}'
+```
+
+```json
+{"results":[],"spell_correction":{"collation":"body:ownership body:rules","replaced":false,"suggestions":[{"end_offset":13,"field":"body","start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"end_offset":23,"field":"body","start_offset":19,"suggestions":[{"freq":1,"score":0.75,"word":"rules"}],"token":"ruls"}]}}
+```
+
+レスポンスには `"spell_correction"` が付きます。`suggestions` は、調べた語ごとに、クエリの中の順に 1 つの要素を持ちます。要素の形は [`POST /v1/suggest`](#スペル修正の候補) のトークンと同じで、オフセットは `query` の中のバイトの位置です。`collation` は、クエリが変わり、文書が見つかったときだけ付きます。`replaced` は、検索結果が collation のものかを表します。検索結果は、`replace_below` が求めない限りクエリ自身のものです。`{"replace_below": 1}` と `"track_total_hits": true` では、クエリで文書が見つからなかったので、検索結果と `total_hits` は collation のものになり、`collation_total_hits` は `track_total_hits` のとおりに数えた collation の件数です。
+
+```json
+{"results":[{"fields":{"body":"Rust ownership rules for Rust programs"},"id":"manual","score":1.4912441968917847}],"spell_correction":{"collation":"body:ownership body:rules","collation_total_hits":{"relation":"eq","value":1},"replaced":true,"suggestions":[{"end_offset":13,"field":"body","start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"end_offset":23,"field":"body","start_offset":19,"suggestions":[{"freq":1,"score":0.75,"word":"rules"}],"token":"ruls"}]},"total_hits":{"relation":"eq","value":1}}
+```
+
+オブジェクトは次のキーを受けます。省いたキーと `null` は既定値になります。
+
+| キー | 型 | 既定値 | 説明 |
+| :--- | :--- | :--- | :--- |
+| `field` | string | スキーマの最初のデフォルトのフィールド | フィールドの無い語を調べる、索引つきの Text フィールド |
+| `suggest_below` | integer | `10` | 検索の件数がこれ未満のとき、語が候補を受ける（Solr の `spellcheck.maxResultsForSuggest` に 1 を足した値）。ハイブリッド検索の件数はベクトルの一致も数える |
+| `replace_below` | integer | `0` | 検索の件数がこれ未満で、collation で文書が見つかったとき、検索結果と件数を collation のものにする。`0` では、Solr や Elasticsearch と同じく置き換えない |
+| `num_sug` | integer | `1` | 語ごとの候補の最大数（1 以上）。collation には最もよいものを使う |
+| `suggest_mode`、`max_edits`、`min_prefix`、`max_inspections`、`accuracy`、`threshold_frequency`、`min_query_length`、`max_query_length`、`max_query_frequency`、`comparator` | | [`POST /v1/suggest`](#スペル修正の候補)と同じ | スペルチェッカーの設定 |
+
+`spell_correction` を指定しない検索と `null` の検索は修正せず、`"spell_correction"` のない本文を返します。調べるのは、索引つきの Text フィールドに対する `query` の単純なタームとフレーズだけです。`-` や `NOT` の下の語、ファジー、ワイルドカード、範囲、地理の値、ベクトルの句は調べず、collation でも元のまま残します。不正な `spell_correction` は、本文のほかのキーと同じく、キーを名指しして `400 Bad Request` で拒否されます。
+
+```json
+{"error":{"code":400,"message":"unknown key \"size\" in spell_correction (expected \"field\", \"suggest_below\", \"replace_below\", \"num_sug\", \"suggest_mode\", \"max_edits\", \"min_prefix\", \"max_inspections\", \"accuracy\", \"threshold_frequency\", \"min_query_length\", \"max_query_length\", \"max_query_frequency\", or \"comparator\")"}}
+```
+
+エンジンが拒否する値（`num_sug` が 0、`field` が索引つきの Text フィールドでない、など）も同じく拒否されます。
+
+```json
+{"error":{"code":400,"message":"Invalid argument: spell_correction: num_sug must be 1 or more, got 0"}}
+```
+
 ### ストリーミング検索（SSE）
 
 `/v1/search/stream` エンドポイントは Server-Sent Events（SSE）として結果を返します。各結果は個別のイベントとして送信されます。
@@ -555,6 +597,12 @@ data: {"fields":{"body":"Why Rust has no garbage collector"},"group_key":"faq","
 {"error":{"code":400,"message":"a streamed search returns no total hit count; send track_total_hits to a search that is not streamed"}}
 ```
 
+スペル修正のイベントも無いので、`spell_correction` を指定した要求も同じく拒否されます（Issue #1960）。
+
+```json
+{"error":{"code":400,"message":"a streamed search returns no spell correction; send spell_correction to a search that is not streamed"}}
+```
+
 ### バッチ検索
 
 `POST /v1/search/batch` は、独立した複数の検索を 1 回のリクエストで実行します（Issue #714）。`queries` は配列で、各要素は [`POST /v1/search`](#検索) の本文と同じものを受け付けます。サーバーはそれらを並列に実行し、レスポンスはクエリごとの `{"results": [...]}` を `queries` の順に持ちます。
@@ -575,6 +623,12 @@ curl -X POST http://localhost:8080/v1/search/batch \
 
 ```json
 {"results":[{"results":[{"fields":{"body":"Rust ownership rules for Rust programs"},"id":"manual","score":0.012571428902447224}],"total_hits":{"relation":"eq","value":3}},{"results":[{"fields":{"body":"Why Rust has no garbage collector"},"id":"faq","score":0.9227996468544006}]}]}
+```
+
+同じく、各クエリはそれぞれの [`spell_correction`](#スペル修正付き検索) を持ち、修正を求めたクエリの要素にだけ `"spell_correction"` が付きます（Issue #1960）。`{"queries": [{"query": "body:ownrship", "spell_correction": {}}, {"query": "body:garbage", "limit": 1}]}` では次のようになります。
+
+```json
+{"results":[{"results":[],"spell_correction":{"collation":"body:ownership","replaced":false,"suggestions":[{"end_offset":13,"field":"body","start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"}]}},{"results":[{"fields":{"body":"Why Rust has no garbage collector"},"id":"faq","score":0.9227996468544006}]}]}
 ```
 
 `queries` が空なら `{"results":[]}` を返します。`queries` のない本文は `400 Bad Request`（``missing `queries` field``）で拒否され、配列でない `queries` も同じく拒否されます（`` `queries` must be an array``）。サーバーはどのクエリを実行するよりも先に全クエリを読み、不正なクエリや、`offset + limit` が `max_result_window` を超えるクエリがあれば、その位置で始まるメッセージの `400 Bad Request` で拒否します。
@@ -602,10 +656,10 @@ curl -X POST http://localhost:8080/v1/suggest \
 [グループ化の例](#グループ化付き検索)の 4 つの chunk に対する応答は、次のとおりです。
 
 ```json
-{"tokens":[{"end_offset":4,"start_offset":0,"suggestions":[],"token":"rust"},{"end_offset":13,"start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"end_offset":18,"start_offset":14,"suggestions":[{"freq":1,"score":0.75,"word":"rules"},{"freq":3,"score":0.5,"word":"rust"}],"token":"ruls"}]}
+{"tokens":[{"end_offset":4,"field":"body","start_offset":0,"suggestions":[],"token":"rust"},{"end_offset":13,"field":"body","start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"end_offset":18,"field":"body","start_offset":14,"suggestions":[{"freq":1,"score":0.75,"word":"rules"},{"freq":3,"score":0.5,"word":"rust"}],"token":"ruls"}]}
 ```
 
-`tokens` は、アナライザーが返す順に、トークンごとに 1 つの要素を持ちます。各要素は、解析後のトークン（`token`）、文字列の中のバイトの位置（`start_offset`・`end_offset`。UTF-8）、良い順の候補（`suggestions`）を持ち、候補はそれぞれ語（`word`）、スコア（`score`）、文書頻度（`freq`）を持ちます。候補の無いトークンは空の配列を持ちます。"rust" は索引にあるので、既定のモードでは候補が出ません。トークンそのものが候補になることはありません。
+`tokens` は、アナライザーが返す順に、トークンごとに 1 つの要素を持ちます。各要素は、フィールド（`field`）、解析後のトークン（`token`）、文字列の中のバイトの位置（`start_offset`・`end_offset`。UTF-8）、良い順の候補（`suggestions`）を持ち、候補はそれぞれ語（`word`）、スコア（`score`）、文書頻度（`freq`）を持ちます。候補の無いトークンは空の配列を持ちます。"rust" は索引にあるので、既定のモードでは候補が出ません。トークンそのものが候補になることはありません。
 
 本文は次のキーを受けます。`field` と `text` は必須で、省いたキーと `null` は既定値になります。
 
@@ -628,7 +682,7 @@ curl -X POST http://localhost:8080/v1/suggest \
 設定は `SuggestRequest` のもので、[要求](../laurus/spelling_correction.md#要求)で説明しています。`"num_sug": 1` では、"ruls" の候補は "rules" だけになります。
 
 ```json
-{"tokens":[{"end_offset":4,"start_offset":0,"suggestions":[],"token":"rust"},{"end_offset":13,"start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"end_offset":18,"start_offset":14,"suggestions":[{"freq":1,"score":0.75,"word":"rules"}],"token":"ruls"}]}
+{"tokens":[{"end_offset":4,"field":"body","start_offset":0,"suggestions":[],"token":"rust"},{"end_offset":13,"field":"body","start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"end_offset":18,"field":"body","start_offset":14,"suggestions":[{"freq":1,"score":0.75,"word":"rules"}],"token":"ruls"}]}
 ```
 
 不正な本文は、検索のエンドポイントと同じく、キーを示した `400 Bad Request` で拒否されます。受けないキー、型の違う値、`field` か `text` が無いこと、知らないモードや順序の名前が対象です。

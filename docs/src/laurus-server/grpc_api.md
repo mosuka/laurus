@@ -470,6 +470,7 @@ rpc Search(SearchRequest) returns (SearchResponse);
 | :--- | :--- | :--- |
 | `results` | `repeated SearchResult` | Search results ordered by relevance |
 | `total_hits` | `TotalHits` | The number of matching documents, set only when the request's `track_total_hits` asked for it (Issue #1472) |
+| `spell_correction` | `SpellCorrectionResult` | What the spell correction found, set only when the request's `spell_correction` asked for one (Issue #1960; see [SpellCorrectionResult](#spellcorrectionresult)) |
 
 Field `2` was a `uint64 total_hits` that held the number of returned results
 rather than the number of matches its description promised; it was removed
@@ -488,7 +489,9 @@ next best hits in `inner_hits`.
 
 The stream has no message for a total, so a request whose `track_total_hits`
 asks for one (`up_to`, or `exact: true`) is rejected with `INVALID_ARGUMENT`
-before the search runs (Issue #1472). Use `Search` for a total.
+before the search runs (Issue #1472). Use `Search` for a total. Nor has it
+a message for a spell correction, so a request with `spell_correction` is
+rejected the same way (Issue #1960).
 
 ### `SearchBatch`
 
@@ -638,7 +641,8 @@ an unset one keeps its default; see
 | :--- | :--- | :--- |
 | `token` | `string` | The token, as analyzed |
 | `start_offset`, `end_offset` | `uint64` | The token's byte offsets in the text, in UTF-8, as the analyzer gives them. Past a char filter that changes the text's length, they need not fall on a character boundary |
-| `suggestions` | `repeated Suggestion` | The suggestions, best first; empty if the token has none. A token is never its own suggestion |
+| `suggestions` | `repeated Suggestion` | The suggestions, best first; empty if the token has none. A token is never its own suggestion in a `SuggestResponse` |
+| `field` | `string` | The field whose terms the token was checked against: the request's `field` here, a word's own in a [`SpellCorrectionResult`](#spellcorrectionresult) (Issue #1960) |
 
 `Suggestion`:
 
@@ -679,6 +683,7 @@ response.
 | `rescore` | `RescoreParams` | No | Rescore the top first-stage results with late interaction (Issue #1351) |
 | `group_by` | `GroupByParams` | No | Group the results by a field's value; `limit` and `offset` then count groups (Issue #1297) |
 | `track_total_hits` | `TrackTotalHits` | No | Count the matching documents and return the count in `SearchResponse.total_hits` (Issue #1472). Unset counts nothing (see [TrackTotalHits](#tracktotalhits)) |
+| `spell_correction` | `SpellCorrectionParams` | No | Correct the spelling of `query` when the search finds few documents, and return what was found in `SearchResponse.spell_correction` (Issue #1960). Unset corrects nothing (see [SpellCorrectionParams](#spellcorrectionparams)) |
 
 At least one of `query` or `query_vectors` must be provided.
 
@@ -835,6 +840,43 @@ total counts for each kind of search (exactly or as a lower bound for a
 lexical search, as a lower bound for a vector or hybrid search, documents
 rather than groups with `group_by`) is described in
 [Total hits](../laurus/engine.md#total-hits).
+
+### SpellCorrectionParams
+
+How a search corrects the spelling of its query (Issue #1960), the `laurus`
+crate's `SpellCorrection`; see
+[Spell Correction in a Search](../laurus/spelling_correction.md#spell-correction-in-a-search).
+The search counts its matches as far as the thresholds need, whatever
+`track_total_hits` asks. When its total is below `suggest_below`, each word
+of `query` gets suggestions from the terms of its field, the best of each
+replaces the word (the collation), and the collation is searched once to see
+that it finds documents. An unset field keeps the `laurus` default.
+
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `field` | `optional string` | The indexed Text field a word with no field is checked in. Unset means the schema's first default field |
+| `suggest_below` | `optional uint64` | The words get suggestions when the search's total is below this. A hybrid search's total counts its vector hits too. Unset means 10 |
+| `replace_below` | `optional uint64` | When the search's total is below this and the collation finds documents, the response's `results` and `total_hits` are the collation's. Unset means 0: they are never replaced |
+| `num_sug` | `optional uint32` | The most suggestions per word, 1 or more. Unset means 1 |
+| `suggest_mode` … `comparator` | | The spell checker's settings, with the types, numbers and defaults of the [`Suggest`](#suggest) request (fields 5 to 14) |
+
+The engine validates the values: a `field` that is not an indexed Text
+field, a setting it rejects, and a `suggest_mode` or `comparator` number the
+server does not know are rejected with `INVALID_ARGUMENT`, before anything is
+searched. So is a `query` with more words to check than
+[`max_suggest_tokens`](configuration.md#indexquery_limits-section).
+
+### SpellCorrectionResult
+
+What a search's spell correction found (Issue #1960), in
+`SearchResponse.spell_correction`.
+
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `suggestions` | `repeated TokenSuggestions` | The suggestions for each word of the query that was checked, in the order of the query, each with its `field` and its byte offsets in `query`. Empty when the search found enough documents not to ask. In `SUGGEST_MODE_ALWAYS`, a word the index holds is its own first suggestion, as in Solr |
+| `collation` | `optional string` | The query with each word replaced by its best suggestion, when that changes it and the collation finds documents |
+| `collation_total_hits` | `optional TotalHits` | The collation's total, counted as `track_total_hits` asked; unset when it asked for none or there is no collation |
+| `replaced` | `bool` | Whether the response's `results` and `total_hits` are the collation's |
 
 ### TotalHits
 

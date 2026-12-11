@@ -9,8 +9,8 @@ use std::collections::HashMap;
 use base64::Engine as _;
 use clap::ValueEnum;
 use laurus::{
-    DataValue, Document, EngineStats, SearchResponse, SearchResult, SuggestResponse, TotalHits,
-    TotalHitsRelation,
+    DataValue, Document, EngineStats, SearchResponse, SearchResult, SpellCorrectionResult,
+    SuggestResponse, TotalHits, TotalHitsRelation,
 };
 use serde_json::json;
 use tabled::settings::location::ByColumnName;
@@ -49,7 +49,9 @@ pub fn print_search_response(response: &SearchResponse, format: OutputFormat) {
 /// The JSON [`print_search_response`] prints: `{"results": [...]}`, as the
 /// HTTP gateway and laurus-mcp return a search, with `"total_hits"`,
 /// `{"value": 12, "relation": "eq"}`, only when the search asked for a
-/// total (Issue #1472). The results used to be printed as a bare array.
+/// total (Issue #1472), and `"spell_correction"`, in the gateway's form,
+/// only when it asked for one (Issue #1960). The results used to be
+/// printed as a bare array.
 fn search_response_to_json(response: &SearchResponse) -> serde_json::Value {
     let mut json = json!({ "results": search_results_to_json(&response.results) });
     if let Some(total_hits) = &response.total_hits {
@@ -58,6 +60,12 @@ fn search_response_to_json(response: &SearchResponse) -> serde_json::Value {
             TotalHitsRelation::AtLeast => "gte",
         };
         json["total_hits"] = json!({ "value": total_hits.value, "relation": relation });
+    }
+    if let Some(correction) = &response.spell_correction {
+        use laurus_server::convert::spell_correction;
+
+        json["spell_correction"] =
+            spell_correction::result_to_json(&spell_correction::result_to_proto(correction));
     }
     json
 }
@@ -74,14 +82,37 @@ fn total_hits_line(total_hits: &TotalHits) -> String {
 
 /// The table [`print_search_response`] prints: the results, or "No results
 /// found." when there are none, followed by [`total_hits_line`] when the
-/// search asked for a total (Issue #1472).
+/// search asked for a total (Issue #1472), and by
+/// [`spell_correction_line`] when its spell correction found a collation
+/// (Issue #1960).
 fn search_response_table(response: &SearchResponse) -> String {
     let mut text = search_results_table(&response.results);
     if let Some(total_hits) = &response.total_hits {
         text.push('\n');
         text.push_str(&total_hits_line(total_hits));
     }
+    if let Some(line) = response
+        .spell_correction
+        .as_ref()
+        .and_then(spell_correction_line)
+    {
+        text.push('\n');
+        text.push_str(&line);
+    }
     text
+}
+
+/// The line under a table that shows a spell correction's collation (Issue
+/// #1960): `Showing results for: <collation>` when the results are the
+/// collation's, `Did you mean: <collation>` otherwise; none without a
+/// collation.
+fn spell_correction_line(correction: &SpellCorrectionResult) -> Option<String> {
+    let collation = correction.collation.as_ref()?;
+    Some(if correction.replaced {
+        format!("Showing results for: {collation}")
+    } else {
+        format!("Did you mean: {collation}")
+    })
 }
 
 /// Search results as a table, or "No results found." when there are none.
@@ -202,10 +233,10 @@ pub fn print_suggest_response(response: &SuggestResponse, format: OutputFormat) 
     }
 }
 
-/// The JSON [`print_suggest_response`] prints: `{"tokens": [{"token",
-/// "start_offset", "end_offset", "suggestions": [{"word", "score",
-/// "freq"}]}]}`, through the conversion the HTTP gateway and laurus-mcp
-/// use.
+/// The JSON [`print_suggest_response`] prints: `{"tokens": [{"field",
+/// "token", "start_offset", "end_offset", "suggestions": [{"word",
+/// "score", "freq"}]}]}`, through the conversion the HTTP gateway and
+/// laurus-mcp use.
 fn suggest_response_to_json(response: &SuggestResponse) -> serde_json::Value {
     use laurus_server::convert::suggest;
 
@@ -776,6 +807,44 @@ mod tests {
             total_hits: None,
             spell_correction: None,
         }
+    }
+
+    /// Issue #1960: the JSON has `"spell_correction"`, in the HTTP
+    /// gateway's form, only when the search asked for one, and the table
+    /// shows the collation under the results.
+    #[test]
+    fn a_spell_correction_is_shown_only_when_asked() {
+        let correction = |replaced: bool, collation: Option<&str>| SpellCorrectionResult {
+            suggestions: Vec::new(),
+            collation: collation.map(str::to_string),
+            collation_total_hits: None,
+            replaced,
+        };
+        let with = |result: SpellCorrectionResult| SearchResponse {
+            spell_correction: Some(result),
+            ..response(Vec::new())
+        };
+
+        assert!(
+            search_response_to_json(&response(Vec::new()))
+                .get("spell_correction")
+                .is_none()
+        );
+        assert_eq!(
+            search_response_to_json(&with(correction(false, Some("search"))))["spell_correction"],
+            json!({"suggestions": [], "collation": "search", "replaced": false})
+        );
+
+        let table = |result: SpellCorrectionResult| search_response_table(&with(result));
+        assert_eq!(
+            table(correction(false, Some("search"))),
+            "No results found.\nDid you mean: search"
+        );
+        assert_eq!(
+            table(correction(true, Some("search"))),
+            "No results found.\nShowing results for: search"
+        );
+        assert_eq!(table(correction(false, None)), "No results found.");
     }
 
     /// Issue #1472: the JSON output is an object, as the HTTP gateway's

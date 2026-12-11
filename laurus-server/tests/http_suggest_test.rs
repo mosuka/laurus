@@ -204,7 +204,7 @@ async fn a_token_without_suggestions_is_listed() {
     assert_eq!(
         response,
         json!({"tokens": [
-            {"token": "search", "start_offset": 0, "end_offset": 6, "suggestions": []},
+            {"field": "body", "token": "search", "start_offset": 0, "end_offset": 6, "suggestions": []},
         ]})
     );
 

@@ -89,8 +89,9 @@ impl SearchServiceTrait for SearchService {
     /// Executes a search query and streams results back one at a time.
     ///
     /// The stream carries only results, so a request that asks for a total
-    /// hit count is rejected with `INVALID_ARGUMENT` before the search runs
-    /// (Issue #1472), instead of counting and dropping the total.
+    /// hit count (Issue #1472) or a spell correction (Issue #1960) is
+    /// rejected with `INVALID_ARGUMENT` before the search runs, instead of
+    /// computing and dropping them.
     async fn search_stream(
         &self,
         request: Request<SearchRequest>,
@@ -101,6 +102,13 @@ impl SearchServiceTrait for SearchService {
         if !matches!(search_request.track_total_hits, TrackTotalHits::Disabled) {
             return Err(Status::invalid_argument(
                 "a streamed search returns no total hit count; send track_total_hits to a \
+                 search that is not streamed",
+            ));
+        }
+        // Nor what a spell correction found (Issue #1960).
+        if search_request.spell_correction.is_some() {
+            return Err(Status::invalid_argument(
+                "a streamed search returns no spell correction; send spell_correction to a \
                  search that is not streamed",
             ));
         }
@@ -478,5 +486,59 @@ mod tests {
                 "a request for no total was rejected"
             );
         }
+    }
+
+    /// `query`, asking for a spell correction with the defaults (Issue
+    /// #1960).
+    fn corrected(query: &str) -> SearchRequest {
+        SearchRequest {
+            query: query.to_string(),
+            limit: 10,
+            spell_correction: Some(v1::SpellCorrectionParams::default()),
+            ..Default::default()
+        }
+    }
+
+    /// Issue #1960: the stream has no message for a spell correction
+    /// either, so a request that asks for one is rejected before the search
+    /// runs.
+    #[tokio::test]
+    async fn search_stream_rejects_a_request_for_a_spell_correction() {
+        let service = service_with_five_matches().await;
+        let Err(status) = service
+            .search_stream(Request::new(corrected("title:rsut")))
+            .await
+        else {
+            panic!("a spell correction was streamed");
+        };
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+        assert!(
+            status.message().contains("no spell correction"),
+            "unexpected message: {}",
+            status.message()
+        );
+    }
+
+    /// Issue #1960: each query of a batch is corrected as it asks, and one
+    /// that does not ask gets no correction.
+    #[tokio::test]
+    async fn search_batch_corrects_each_query_that_asks() {
+        let service = service_with_five_matches().await;
+        let responses = service
+            .search_batch(Request::new(SearchBatchRequest {
+                queries: vec![corrected("title:rsut"), page(0, 2), corrected("title:rust")],
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .results;
+        let collations: Vec<_> = responses
+            .iter()
+            .map(|r| r.spell_correction.as_ref().map(|c| c.collation.clone()))
+            .collect();
+        assert_eq!(
+            collations,
+            [Some(Some("title:rust".to_string())), None, Some(None)]
+        );
     }
 }
