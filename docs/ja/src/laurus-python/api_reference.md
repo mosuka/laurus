@@ -118,7 +118,7 @@ index.suggest("body", "Rust ownrship ruls")
 | `min_query_length` | `4` | 候補を出すトークンの最短の長さ（コードポイント） |
 | `max_query_length` | 上限なし | 候補を出すトークンの最長の長さ（コードポイント）。`min_query_length` 以上 |
 | `max_query_frequency` | `0.01` | 候補を出すトークンを含んでよい文書の数の上限。1 以上なら文書の数（整数）、1 未満なら文書の数に対する割合 |
-| `comparator` | `"score"` | 候補の順序。`"score"`（スコア、次に文書頻度の順）か `"frequency"`（文書頻度、次にスコアの順） |
+| `comparator` | `"noisy_channel"` | 候補の順序。`"noisy_channel"`（文書頻度と編集距離による noisy channel のスコアの順）、`"score"`（スコア、次に文書頻度の順。Lucene の既定）か `"frequency"`（文書頻度、次にスコアの順） |
 
 索引済みの Text フィールドでないフィールド、範囲外の設定、laurus が読まないモードや順序の名前は、`ValueError` になります。
 

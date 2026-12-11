@@ -349,9 +349,10 @@ struct SuggestParams {
     /// to `0.01`.
     max_query_frequency: Option<f64>,
 
-    /// The order of the suggestions: `score` (the default; by score, then
-    /// document frequency) or `frequency` (by document frequency, then
-    /// score).
+    /// The order of the suggestions: `noisy_channel` (the default; by
+    /// `ln(freq + 1) + edits × ln 0.003`, Issue #1944), `score` (by score,
+    /// then document frequency, Lucene's default) or `frequency` (by
+    /// document frequency, then score).
     #[serde(default)]
     #[schemars(schema_with = "comparator_schema")]
     comparator: Option<String>,
@@ -1160,7 +1161,7 @@ impl LaurusMcpServer {
 
     /// Suggest spelling corrections for each word of a text (Issue #1945).
     #[tool(
-        description = "Suggest spelling corrections for each word of a text from the terms of an indexed Text field, as Elasticsearch's term suggester does. The text is analyzed with the field's analyzer, and each token gets up to num_sug suggestions (default 5) from the committed index, best first. By default only a token no document holds gets suggestions (suggest_mode: when_not_in_index, more_popular or always), and a token is never its own suggestion. The other parameters are the spell checker's settings: max_edits, min_prefix, max_inspections, accuracy, threshold_frequency, min_query_length, max_query_length, max_query_frequency and comparator (score or frequency). Returns JSON {tokens: [{token, start_offset, end_offset, suggestions: [{word, score, freq}]}]}, with the token's byte offsets in the text, one entry per token, a token without suggestions too. Useful to correct a query's words before searching it, or to offer \"did you mean\" when a search finds little."
+        description = "Suggest spelling corrections for each word of a text from the terms of an indexed Text field, as Elasticsearch's term suggester does. The text is analyzed with the field's analyzer, and each token gets up to num_sug suggestions (default 5) from the committed index, best first. By default only a token no document holds gets suggestions (suggest_mode: when_not_in_index, more_popular or always), and a token is never its own suggestion. The other parameters are the spell checker's settings: max_edits, min_prefix, max_inspections, accuracy, threshold_frequency, min_query_length, max_query_length, max_query_frequency and comparator (noisy_channel, the default, score or frequency). Returns JSON {tokens: [{token, start_offset, end_offset, suggestions: [{word, score, freq}]}]}, with the token's byte offsets in the text, one entry per token, a token without suggestions too. Useful to correct a query's words before searching it, or to offer \"did you mean\" when a search finds little."
     )]
     async fn suggest(
         &self,
@@ -1987,7 +1988,7 @@ mod tests {
         );
         assert_eq!(
             schema["properties"]["comparator"]["enum"],
-            json!(["score", "frequency", null])
+            json!(["noisy_channel", "score", "frequency", null])
         );
     }
 

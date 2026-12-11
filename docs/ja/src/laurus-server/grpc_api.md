@@ -593,7 +593,7 @@ rpc Suggest(SuggestRequest) returns (SuggestResponse);
 | `min_query_length` | `optional uint32` | 候補を出すトークンの最短の長さ（コードポイント）。未設定なら 4 |
 | `max_query_length` | `optional uint32` | 候補を出すトークンの最長の長さ（コードポイント）。`min_query_length` 以上。未設定なら上限なし |
 | `max_query_frequency` | `optional float` | 候補を出すトークンを含んでよい文書の数の上限。1 以上なら文書の数（整数）、1 未満なら文書の数に対する割合。有限であること。未設定なら 0.01 |
-| `comparator` | `SuggestWordComparator` | 候補の順序。`SUGGEST_WORD_COMPARATOR_SCORE`（スコア、次に文書頻度の順）か `SUGGEST_WORD_COMPARATOR_FREQUENCY`（文書頻度、次にスコアの順）。`SUGGEST_WORD_COMPARATOR_UNSPECIFIED` は `SUGGEST_WORD_COMPARATOR_SCORE` |
+| `comparator` | `SuggestWordComparator` | 候補の順序。`SUGGEST_WORD_COMPARATOR_NOISY_CHANNEL`（文書頻度と編集距離による noisy channel のスコアの順）、`SUGGEST_WORD_COMPARATOR_SCORE`（スコア、次に文書頻度の順。Lucene の既定）か `SUGGEST_WORD_COMPARATOR_FREQUENCY`（文書頻度、次にスコアの順）。`SUGGEST_WORD_COMPARATOR_UNSPECIFIED` は `SUGGEST_WORD_COMPARATOR_NOISY_CHANNEL` |
 
 **レスポンスフィールド:**
 

@@ -505,7 +505,7 @@ console.log(JSON.stringify(await index.suggest("body", "Rust ownrship ruls")));
     - `minQueryLength`（既定 4）-- 候補を出すトークンの最短の長さ（コードポイント）。
     - `maxQueryLength`（既定は上限なし）-- 候補を出すトークンの最長の長さ（コードポイント）。`minQueryLength` 以上。
     - `maxQueryFrequency`（既定 0.01）-- 候補を出すトークンを含んでよい文書の数の上限。1 以上なら文書の数（整数）、1 未満なら文書の数に対する割合。
-    - `comparator`（既定 `"score"`）-- 候補の順序。`"score"`（スコア、次に文書頻度の順）か `"frequency"`（文書頻度、次にスコアの順）。
+    - `comparator`（既定 `"noisy_channel"`）-- 候補の順序。`"noisy_channel"`（文書頻度と編集距離による noisy channel のスコアの順）、`"score"`（スコア、次に文書頻度の順。Lucene の既定）か `"frequency"`（文書頻度、次にスコアの順）。
 - **戻り値:** `Promise<{ tokens }>`。アナライザーが返す順に、トークンごとに 1 つの要素を持ち、各要素は `token`、文字列の中のバイトの位置（`startOffset`、`endOffset`。UTF-8）、良い順の `suggestions` を持ちます。候補はそれぞれ `word`、`score`、`freq` を持ちます。候補の無いトークンは空の配列を持ちます。"rust" は索引にあるので、既定のモードでは候補が出ません。トークンそのものが候補になることはありません。
 - **reject:** メソッドが受けないオプション、型の違う値、0 から 4294967295 までの整数でない数、laurus が読まないモードや順序の名前、索引済みの Text フィールドでないフィールド、範囲外の設定（`NaN` と無限大を含む）。例: ``Index.suggest: unknown field `size`, expected one of `numSug`, ...``。`undefined` や `null` にしたオプションは、受けるものも受けないものも、省いたものとして扱います。
 

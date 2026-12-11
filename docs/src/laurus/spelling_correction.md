@@ -54,14 +54,14 @@ A misspelling can itself be a term of the index, when a document holds the same 
 | `with_max_query_length` | unbounded | `maxQueryLength` | — | The longest word, in code points, that gets suggestions |
 | `with_max_query_frequency` | `0.01` | `maxQueryFrequency` | `max_term_freq` | The most documents that can hold a word that gets suggestions: from 1 up, a whole number of documents; below 1, a fraction of them, rounded up |
 | `with_lower_case_terms` | `true` | `lowerCaseTerms` | always `false` | Whether the word is lowercased first |
-| `with_comparator` | `Score` | `comparator` | `sort` | The order of the suggestions |
+| `with_comparator` | `NoisyChannel` | `comparator` | `sort` | The order of the suggestions. Lucene's default, and Elasticsearch's, is `Score` |
 
 ### How Suggestions Are Chosen
 
 1. A word outside the length limits gets no suggestions, nor does a word that more documents hold than `max_query_frequency` allows, nor, in `WhenNotInIndex`, a word that any document holds.
 2. The candidates are the field's terms within 1 edit of the word that share its first `min_prefix` code points. If fewer than `num_sug × max_inspections` of them are kept, the terms within `max_edits` edits that share its first `max(min_prefix, max_edits − 1)` code points are added. An edit inserts, deletes or substitutes one code point, or swaps two adjacent ones.
 3. A candidate's score is `1 − edits ÷ length`, where the length is the shorter of the two words in code points. A candidate is dropped if it is the word itself, if its score is below `accuracy`, if its document frequency falls short of `threshold_frequency`, or, in `MorePopular`, if it is not above the word's own. Of the rest, the `num_sug × max_inspections` closest are kept.
-4. The kept candidates are ordered and cut to `num_sug`. `Score` orders by score, then document frequency, both highest first; `Frequency` orders by document frequency, then score. Words that tie on both are in the order of their UTF-16 code units, as Java compares strings.
+4. The kept candidates are ordered and cut to `num_sug`. `NoisyChannel`, the default, orders by `ln(freq + 1) + edits × ln 0.003`, highest first: the document frequency as how likely the word is, and a probability of 0.003 per edit as how likely its misspelling is (see [How the Orderings Compare](#how-the-orderings-compare)). A word one edit closer comes first unless the other's document frequency plus one is more than 1 ÷ 0.003 (about 333) times its own: against a closer word one document holds, the other needs 666. `Score` orders by score, then document frequency, both highest first; `Frequency` orders by document frequency, then score. `NoisyChannel` orders the words it ties on as `Score` does. Words that tie on score and frequency are in the order of their UTF-16 code units, as Java compares strings.
 
 A document frequency is summed across segments and counts deleted documents until a merge removes them, as Lucene's `docFreq` does.
 
@@ -70,7 +70,8 @@ A document frequency is summed across segments and counts deleted documents unti
 - Lucene intersects a Levenshtein automaton with the terms dictionary, seeking to the next string the automaton can accept. Laurus walks the terms that share the fixed prefix, checks each with a Levenshtein automaton, and passes over the terms under a prefix the automaton rejects by their front-coded lengths, without seeking; a word of more than 128 characters after the fixed prefix is checked with a dynamic program instead. The candidates are the same.
 - Lucene's `FuzzyTermsEnum` stops enumerating terms at an edit distance once the kept candidates all score higher than such a term could. That only saves work, since the check on the lowest kept score drops such a term anyway, and Laurus leaves it out. That the suggestions are the same is reasoned from Lucene's source, not checked by running Lucene.
 - Lucene enumerates the terms within 1 edit first, and those within `max_edits` only if that keeps too few. For a word no document holds, the second enumeration usually runs, so Laurus enumerates once, within `max_edits`, when both enumerations fix the same prefix (when `min_prefix` is at least `max_edits − 1`, as by default) and the word is shorter than 2^24 bytes. A term within 1 edit scores higher than any term further away, or, for a word of 2 code points, as high and first in term order, so the candidates are the same.
-- Only Lucene's internal edit distance is ported. Lucene's other `StringDistance` measures, which Elasticsearch's `string_distance` selects, are not. Of the comparators, Lucene takes any; Laurus offers its two built-in ones.
+- The default order is `NoisyChannel`, which Lucene does not have; Lucene's default is `Score`. It was chosen by the comparison below (Issue #1944).
+- Only Lucene's internal edit distance is ported. Lucene's other `StringDistance` measures, which Elasticsearch's `string_distance` selects, are not. Of the comparators, Lucene takes any; Laurus offers its two built-in ones and `NoisyChannel`.
 - A `num_sug` or `max_inspections` of 0 gives no suggestions, where Lucene fails with an exception.
 
 ### How the Orderings Compare
@@ -86,7 +87,7 @@ The share of pairs whose correction is ranked first, on the evaluation half (2,0
 | Webis | `WhenNotInIndex` | 22.8% | 14.7% | 15.4% | 24.0% |
 | Webis | `MorePopular` | 45.8% | 29.4% | 31.2% | 48.0% |
 
-The noisy-channel score ranks a correction first more often than `Score` in all four, by 1.2 to 3.1 points, with 95% bootstrap intervals above zero. Weighting by frequency, as `Frequency` and Elasticsearch's single-word score do, ranks it first less often. In `WhenNotInIndex`, a correction is among the candidates for only 32% of the Webis pairs: MS MARCO holds 64% of their misspellings, and that mode suggests nothing for a word the index holds.
+The noisy-channel score ranks a correction first more often than `Score` in all four, by 1.2 to 3.1 points, with 95% bootstrap intervals above zero, and is the default order, `NoisyChannel`. As a caller gets five suggestions in that order, from a queue of 25 candidates, where the comparison reordered the best 25 of a queue of 125, it ranks the correction first for 59.2%, 85.7%, 24.0% and 48.1% of the pairs, within 0.1 point of the table. Weighting by frequency, as `Frequency` and Elasticsearch's single-word score do, ranks it first less often. In `WhenNotInIndex`, a correction is among the candidates for only 32% of the Webis pairs: MS MARCO holds 64% of their misspellings, and that mode suggests nothing for a word the index holds.
 
 ## Suggestions for a Text
 

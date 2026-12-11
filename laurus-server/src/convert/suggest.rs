@@ -106,6 +106,9 @@ fn suggest_mode_from_proto(value: i32) -> Result<Option<SuggestMode>, tonic::Sta
 fn comparator_from_proto(value: i32) -> Result<Option<SuggestWordComparator>, tonic::Status> {
     match v1::SuggestWordComparator::try_from(value) {
         Ok(v1::SuggestWordComparator::Unspecified) => Ok(None),
+        Ok(v1::SuggestWordComparator::NoisyChannel) => {
+            Ok(Some(SuggestWordComparator::NoisyChannel))
+        }
         Ok(v1::SuggestWordComparator::Score) => Ok(Some(SuggestWordComparator::Score)),
         Ok(v1::SuggestWordComparator::Frequency) => Ok(Some(SuggestWordComparator::Frequency)),
         Err(_) => Err(tonic::Status::invalid_argument(format!(
@@ -126,6 +129,7 @@ fn suggest_mode_to_proto(mode: SuggestMode) -> v1::SuggestMode {
 /// The proto number of a comparator.
 fn comparator_to_proto(comparator: SuggestWordComparator) -> v1::SuggestWordComparator {
     match comparator {
+        SuggestWordComparator::NoisyChannel => v1::SuggestWordComparator::NoisyChannel,
         SuggestWordComparator::Score => v1::SuggestWordComparator::Score,
         SuggestWordComparator::Frequency => v1::SuggestWordComparator::Frequency,
     }
@@ -393,7 +397,8 @@ mod tests {
             ),
             (
                 json!({"field": "f", "text": "t", "comparator": "sort"}),
-                "comparator: unknown comparator \"sort\", expected one of: score, frequency",
+                "comparator: unknown comparator \"sort\", expected one of: noisy_channel, score, \
+                 frequency",
             ),
         ];
         for (json, expected) in cases {
@@ -422,12 +427,12 @@ mod tests {
         assert_eq!(status.message(), "unknown suggest_mode 4");
 
         let comparator = v1::SuggestRequest {
-            comparator: 3,
+            comparator: 4,
             ..Default::default()
         };
         let status = from_proto(&comparator).unwrap_err();
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
-        assert_eq!(status.message(), "unknown comparator 3");
+        assert_eq!(status.message(), "unknown comparator 4");
     }
 
     /// Each proto mode and comparator number reaches the engine's request
@@ -451,6 +456,7 @@ mod tests {
         let comparators = [
             (1, SuggestWordComparator::Score),
             (2, SuggestWordComparator::Frequency),
+            (3, SuggestWordComparator::NoisyChannel),
         ];
         for (number, comparator) in comparators {
             let request = v1::SuggestRequest {

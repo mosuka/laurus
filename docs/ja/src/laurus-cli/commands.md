@@ -791,7 +791,7 @@ laurus suggest <TEXT> --field <FIELD> [--num-sug <N>] [--suggest-mode <MODE>]
 | `--min-query-length <N>` | いいえ | `4` | 候補を出すトークンの最短の長さ（コードポイント） |
 | `--max-query-length <N>` | いいえ | （上限なし） | 候補を出すトークンの最長の長さ（コードポイント）。`--min-query-length` 以上 |
 | `--max-query-frequency <N>` | いいえ | `0.01` | 候補を出すトークンを含んでよい文書の数の上限。1 以上なら文書の数（整数）、1 未満なら文書の数に対する割合 |
-| `--comparator <ORDER>` | いいえ | `score` | 候補の順序。`score`（スコア、次に文書頻度の順）か `frequency`（文書頻度、次にスコアの順） |
+| `--comparator <ORDER>` | いいえ | `noisy_channel` | 候補の順序。`noisy_channel`（文書頻度と編集距離による noisy channel のスコアの順）、`score`（スコア、次に文書頻度の順。Lucene の既定）か `frequency`（文書頻度、次にスコアの順） |
 
 設定は `SuggestRequest` のもので、[要求](../laurus/spelling_correction.md#要求)で説明しています。上のグループ化の例の 4 つの chunk に対して実行すると、次のようになります。
 

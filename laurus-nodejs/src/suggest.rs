@@ -57,10 +57,11 @@ pub struct SuggestOptions {
     /// from 1 up, a whole number; below 1, a fraction of the documents
     /// (default 0.01).
     pub max_query_frequency: Option<f64>,
-    /// The order of the suggestions: `score` (the default; by score, then
-    /// document frequency) or `frequency` (by document frequency, then
-    /// score), in any ASCII case.
-    #[napi(ts_type = "'score' | 'frequency'")]
+    /// The order of the suggestions: `noisy_channel` (the default; by
+    /// `ln(freq + 1) + edits × ln 0.003`, Issue #1944), `score` (by score,
+    /// then document frequency, Lucene's default) or `frequency` (by
+    /// document frequency, then score), in any ASCII case.
+    #[napi(ts_type = "'noisy_channel' | 'score' | 'frequency'")]
     pub comparator: Option<String>,
 }
 

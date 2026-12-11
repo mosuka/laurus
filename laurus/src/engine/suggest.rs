@@ -300,6 +300,8 @@ mod tests {
         let request = SuggestRequest::new("body", "text");
         assert_eq!(request.num_sug, 5);
         assert_eq!(request.suggest_mode, SuggestMode::WhenNotInIndex);
+        // The checker's default order, not Lucene's (Issue #1944).
+        assert_eq!(request.comparator, SuggestWordComparator::NoisyChannel);
         assert_eq!(
             request.checker().unwrap(),
             DirectSpellChecker::default().with_lower_case_terms(false)

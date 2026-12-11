@@ -115,7 +115,7 @@ The other arguments are the settings of `SuggestRequest` in camelCase, described
 | `$minQueryLength` | `4` | The shortest token, in code points, that gets suggestions |
 | `$maxQueryLength` | no limit | The longest token, in code points, that gets suggestions, at least `$minQueryLength` |
 | `$maxQueryFrequency` | `0.01` | The most documents that can hold a token that gets suggestions: from 1 up, a whole number; below 1, a fraction of the documents |
-| `$comparator` | `'score'` | The order of the suggestions: `'score'` (by score, then document frequency) or `'frequency'` (by document frequency, then score) |
+| `$comparator` | `'noisy_channel'` | The order of the suggestions: `'noisy_channel'` (by a noisy-channel score of the document frequency and the edits), `'score'` (by score, then document frequency; Lucene's default) or `'frequency'` (by document frequency, then score) |
 
 A field that is not an indexed Text field, a setting out of range (a negative count included), and a mode or comparator name laurus does not read throw `\ValueError`:
 

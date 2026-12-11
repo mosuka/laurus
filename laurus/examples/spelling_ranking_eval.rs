@@ -35,8 +35,10 @@
 //!    and `p` the value of [`P_GRID`] with the best top-1 accuracy on the
 //!    development half, or the one `--p` fixes.
 //!
-//! It also measures `lucene_5`: the checker's own top five, as a caller of
-//! `suggest_similar` with `num_sug` 5 gets them.
+//! It also measures, as a caller of `suggest_similar` with `num_sug` 5 gets
+//! them, `lucene_5`, the checker's own top five in Lucene's order, and
+//! `noisy_5`, those in the checker's default order, the noisy channel with
+//! `p` 0.003. The pool of 25 is asked for in Lucene's order.
 //!
 //! The pairs are split into a development and an evaluation half by the
 //! parity of the FNV-1a hash of the misspelling. It prints, per set and
@@ -70,7 +72,7 @@ use laurus::analysis::analyzer::standard::StandardAnalyzer;
 use laurus::lexical::InvertedIndexConfig;
 use laurus::lexical::index::LexicalIndex;
 use laurus::lexical::index::inverted::InvertedIndex;
-use laurus::spelling::{DirectSpellChecker, SuggestMode, SuggestWord};
+use laurus::spelling::{DirectSpellChecker, SuggestMode, SuggestWord, SuggestWordComparator};
 use laurus::storage::Storage;
 use laurus::storage::file::{FileStorage, FileStorageConfig};
 
@@ -293,6 +295,7 @@ struct Outcome {
     in_pool: bool,
     candidates: Vec<SuggestWord>,
     lucene_5: Option<usize>,
+    noisy_5: Option<usize>,
 }
 
 /// A deterministic generator for the bootstrap (SplitMix64).
@@ -466,7 +469,9 @@ fn evaluate(
     reader: &dyn laurus::lexical::LexicalIndexReader,
     fixed_p: Option<f64>,
 ) -> serde_json::Value {
-    let checker = DirectSpellChecker::default();
+    // The pool and `lucene_5` in Lucene's order; `noisy_5` in the default.
+    let checker = DirectSpellChecker::default().with_comparator(SuggestWordComparator::Score);
+    let noisy = DirectSpellChecker::default();
     let docs = reader.doc_count();
     let outcomes: Vec<Outcome> = pairs
         .iter()
@@ -475,19 +480,22 @@ fn evaluate(
             let candidates = checker
                 .suggest_similar(reader, FIELD, &pair.misspelling, POOL, mode)
                 .expect("suggest");
-            let shown: Vec<String> = checker
-                .suggest_similar(reader, FIELD, &pair.misspelling, SHOWN, mode)
-                .expect("suggest")
-                .into_iter()
-                .map(|w| w.string)
-                .collect();
+            let shown = |checker: &DirectSpellChecker| -> Vec<String> {
+                checker
+                    .suggest_similar(reader, FIELD, &pair.misspelling, SHOWN, mode)
+                    .expect("suggest")
+                    .into_iter()
+                    .map(|w| w.string)
+                    .collect()
+            };
             Outcome {
                 in_index: pair.corrections.iter().any(|c| freq(c) > 0),
                 misspelling_in_index: freq(&pair.misspelling) > 0,
                 in_pool: candidates
                     .iter()
                     .any(|w| pair.corrections.contains(&w.string)),
-                lucene_5: rank_of(&shown, &pair.corrections),
+                lucene_5: rank_of(&shown(&checker), &pair.corrections),
+                noisy_5: rank_of(&shown(&noisy), &pair.corrections),
                 candidates,
             }
         })
@@ -611,21 +619,44 @@ fn evaluate(
             }),
         );
     }
-    let lucene_5: Vec<f64> = eval_outcomes
-        .iter()
-        .filter(|o| o.in_index)
-        .map(|o| f64::from(u8::from(o.lucene_5 == Some(0))))
-        .collect();
-    let lucene_5_top5: Vec<f64> = eval_outcomes
-        .iter()
-        .filter(|o| o.in_index)
-        .map(|o| f64::from(u8::from(o.lucene_5.is_some())))
-        .collect();
+    // Top-1 and top-5 of a caller's five suggestions, over the pairs whose
+    // correction is in the index.
+    let shown = |rank: fn(&Outcome) -> Option<usize>| -> (Vec<f64>, Vec<f64>) {
+        let in_index = eval_outcomes.iter().filter(|o| o.in_index);
+        (
+            in_index
+                .clone()
+                .map(|o| f64::from(u8::from(rank(o) == Some(0))))
+                .collect(),
+            in_index
+                .map(|o| f64::from(u8::from(rank(o).is_some())))
+                .collect(),
+        )
+    };
+    let (lucene_5, lucene_5_top5) = shown(|o| o.lucene_5);
+    let (noisy_5, noisy_5_top5) = shown(|o| o.noisy_5);
+    let (noisy_d, noisy_lo, noisy_hi) = bootstrap(
+        &noisy_5
+            .iter()
+            .zip(&lucene_5)
+            .map(|(n, l)| n - l)
+            .collect::<Vec<_>>(),
+        SEED,
+    );
     println!(
         "{:<10} {:>6.1}% {:>6.1}%   (num_sug 5, as a caller gets them)",
         "lucene_5",
         100.0 * mean(&lucene_5),
         100.0 * mean(&lucene_5_top5),
+    );
+    println!(
+        "{:<10} {:>6.1}% {:>6.1}% {:>+8.1} [{:>+5.1}, {:>+5.1}]   (num_sug 5, the default)",
+        "noisy_5",
+        100.0 * mean(&noisy_5),
+        100.0 * mean(&noisy_5_top5),
+        100.0 * noisy_d,
+        100.0 * noisy_lo,
+        100.0 * noisy_hi,
     );
     let curve_line: Vec<String> = curve
         .iter()
@@ -651,6 +682,11 @@ fn evaluate(
         "p": p,
         "rankings": rankings,
         "lucene_5": { "top1": mean(&lucene_5), "top5": mean(&lucene_5_top5) },
+        "noisy_5": {
+            "top1": mean(&noisy_5),
+            "top5": mean(&noisy_5_top5),
+            "top1_diff_from_lucene_5": [noisy_d, noisy_lo, noisy_hi],
+        },
     })
 }
 

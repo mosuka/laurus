@@ -635,7 +635,7 @@ Batch search failed: code: 'Client specified an invalid argument', message: "que
 | `min_query_length` | 整数 | いいえ | 候補を出すトークンの最短の長さ（コードポイント。デフォルト: 4） |
 | `max_query_length` | 整数 | いいえ | 候補を出すトークンの最長の長さ（コードポイント。デフォルトは上限なし）。`min_query_length` 以上 |
 | `max_query_frequency` | 数値 | いいえ | 候補を出すトークンを含んでよい文書の数の上限。1 以上なら文書の数（整数）、1 未満なら文書の数に対する割合（デフォルト: 0.01） |
-| `comparator` | 文字列 | いいえ | 候補の順序。`score`（デフォルト。スコア、次に文書頻度の順）か `frequency`（文書頻度、次にスコアの順） |
+| `comparator` | 文字列 | いいえ | 候補の順序。`noisy_channel`（デフォルト。文書頻度と編集距離による noisy channel のスコアの順）、`score`（スコア、次に文書頻度の順。Lucene の既定）か `frequency`（文書頻度、次にスコアの順） |
 
 ### 結果
 

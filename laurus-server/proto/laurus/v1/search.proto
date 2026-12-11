@@ -440,7 +440,7 @@ message SuggestRequest {
   optional float max_query_frequency = 12;
 
   // The order of the suggestions. Unspecified means
-  // SUGGEST_WORD_COMPARATOR_SCORE.
+  // SUGGEST_WORD_COMPARATOR_NOISY_CHANNEL (Issue #1944).
   SuggestWordComparator comparator = 13;
 }
 
@@ -463,14 +463,19 @@ enum SuggestMode {
 
 // The order of a token's suggestions (Issue #1945).
 enum SuggestWordComparator {
-  // SUGGEST_WORD_COMPARATOR_SCORE.
+  // SUGGEST_WORD_COMPARATOR_NOISY_CHANNEL.
   SUGGEST_WORD_COMPARATOR_UNSPECIFIED = 0;
 
-  // By score, then document frequency, both highest first.
+  // By score, then document frequency, both highest first (Lucene's
+  // default).
   SUGGEST_WORD_COMPARATOR_SCORE = 1;
 
   // By document frequency, then score, both highest first.
   SUGGEST_WORD_COMPARATOR_FREQUENCY = 2;
+
+  // By a noisy-channel score, ln(freq + 1) + edits * ln 0.003, then as
+  // SUGGEST_WORD_COMPARATOR_SCORE (Issue #1944).
+  SUGGEST_WORD_COMPARATOR_NOISY_CHANNEL = 3;
 }
 
 message SuggestResponse {
