@@ -126,7 +126,7 @@ pub use lexical::search::searcher::{
     TotalHitsRelation, TrackTotalHits,
 };
 pub use maintenance::deletion::DeletionConfig;
-pub use spelling::{SuggestMode, SuggestWord, SuggestWordComparator};
+pub use spelling::{StringDistance, SuggestMode, SuggestWord, SuggestWordComparator};
 pub use storage::{Storage, StorageConfig, StorageFactory};
 pub use store::log::{DEFAULT_GROUP_MAX_BYTES, DEFAULT_GROUP_MAX_RECORDS, WalSyncPolicy};
 pub use vector::core::distance::DistanceMetric;

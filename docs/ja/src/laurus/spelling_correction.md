@@ -55,15 +55,30 @@ assert_eq!(suggestions[0].freq, 2);
 | `with_max_query_frequency` | `0.01` | `maxQueryFrequency` | `max_term_freq` | 修正候補を提案する単語を持てるドキュメントの数の上限。1 以上なら整数のドキュメントの数、1 未満ならドキュメントの割合（切り上げ） |
 | `with_lower_case_terms` | `true` | `lowerCaseTerms` | 常に `false` | 単語を先に小文字にするか |
 | `with_comparator` | `NoisyChannel` | `comparator` | `sort` | 修正候補の順。Lucene と Elasticsearch の既定は `Score` |
+| `with_string_distance` | `Internal` | `distance`（`setDistance`） | `string_distance` | 候補にスコアを付ける距離。`Internal`・`DamerauLevenshtein`・`Levenshtein`・`JaroWinkler`・`NGram` のどれか（「文字列の距離」を参照） |
 
 ### 修正候補の選び方
 
 1. 長さの範囲の外の単語には、修正候補を提案しません。`max_query_frequency` が許すより多くのドキュメントが持つ単語と、`WhenNotInIndex` でいずれかのドキュメントが持つ単語にも、提案しません。
 2. 候補は、単語から編集距離 1 以内で、先頭の `min_prefix` 個のコードポイント（code point）が単語と同じ、フィールドのタームです。そのうち残る候補が `num_sug × max_inspections` 個より少なければ、編集距離 `max_edits` 以内で、先頭の `max(min_prefix, max_edits − 1)` 個のコードポイントが同じタームを加えます。1 回の編集は、コードポイント 1 つの挿入、削除、置換か、隣り合う 2 つの入れ替えです。
-3. 候補のスコアは `1 − 編集距離 ÷ 長さ` で、長さは 2 つの単語のうち短い方のコードポイントの数です。単語そのもの、スコアが `accuracy` 未満の候補、文書頻度が `threshold_frequency` に届かない候補は除きます。`MorePopular` では、文書頻度が単語自身のもの以下の候補も除きます。残りのうち、近いものから `num_sug × max_inspections` 個を残します。
+3. 候補のスコアは `string_distance` の距離のものです。既定では `1 − 編集距離 ÷ 長さ` で、長さは 2 つの単語のうち短い方のコードポイントの数です。単語そのもの、スコアが `accuracy` 未満の候補、文書頻度が `threshold_frequency` に届かない候補は除きます。`MorePopular` では、文書頻度が単語自身のもの以下の候補も除きます。残りのうち、スコアの高いものから `num_sug × max_inspections` 個を残します。
 4. 残った候補を並べ、`num_sug` 個に切ります。既定の `NoisyChannel` は、`ln(頻度 + 1) + 編集距離 × ln 0.003` の高いものを先に並べます。文書頻度を単語のありやすさ、編集 1 回ごとの確率 0.003 を誤りのありやすさとみなす並べ方です（「並べ方の比較」を参照）。編集が 1 回少ない単語は、もう一方の文書頻度に 1 を足した値が、自分のものの 1 ÷ 0.003（およそ 333）倍を超えない限り、先に来ます。近い単語を 1 つのドキュメントが持つなら、もう一方には 666 のドキュメントが要ります。`Score` は、スコア、文書頻度の順に、どちらも高いものを先に並べます。`Frequency` は、文書頻度、スコアの順に並べます。`NoisyChannel` で等しい単語は、`Score` と同じ順に並べます。スコアと文書頻度がどちらも等しい単語は、Java が文字列を比べるのと同じく、UTF-16 の符号単位（code unit）の順に並べます。
 
 文書頻度は、セグメントをまたいで合計します。Lucene の `docFreq` と同じく、削除したドキュメントも、マージで消えるまで数えます。
+
+### 文字列の距離
+
+`with_string_distance` は、候補にスコアを付ける距離を選びます（Issue #1994）。選べるのは、Lucene の `StringDistance` のうち Elasticsearch の `string_distance` が選ぶもので、名前も同じです。候補そのものは同じで、`max_edits` 以内のタームです。距離が決めるのは各候補のスコアで、`accuracy` との比較、残す候補の選び、`Score` の順はこのスコアに従います。`NoisyChannel` は編集距離で並べるので、距離が変えるのは、残る候補と、等しい単語の順です。
+
+| 距離 | Elasticsearch | Lucene | スコア |
+| :--- | :--- | :--- | :--- |
+| `Internal`（既定） | `internal` | `DirectSpellChecker.INTERNAL_LEVENSHTEIN` | `1 − 編集距離 ÷ 短い方の長さ`。コードポイントで数え、隣り合う 2 つの入れ替えは 1 回の編集 |
+| `DamerauLevenshtein` | `damerau_levenshtein` | `LuceneLevenshteinDistance` | `Internal` と同じ値で、チェッカーは `Internal` のスコアで採点する。Lucene の値が違うのは空のタームに対してだけ |
+| `Levenshtein` | `levenshtein` | `LevenshteinDistance` | `1 − 編集距離 ÷ 長い方の長さ`。UTF-16 の符号単位で数え、入れ替えは 2 回の編集 |
+| `JaroWinkler` | `jaro_winkler` | `JaroWinklerDistance` | Jaro-Winkler。UTF-16 の符号単位で、一致する単位とその順を見て、類似度 0.7 から共通の接頭辞で上げる |
+| `NGram` | `ngram` | `NGramDistance` | Kondrak の位置つきの bigram の距離。UTF-16 の符号単位 |
+
+どれも Lucene と同じく `f32` で計算するので、スコアは Elasticsearch のものと同じです。`Levenshtein`・`JaroWinkler`・`NGram` は、Java の文字列と同じく UTF-16 の符号単位で数えます。絵文字のような基本多言語面（BMP）の外の文字は 2 つと数え、先頭の単位が同じそうした文字 2 つは、2 つの単位のうち 1 つが違います。Jaro-Winkler の閾値 0.7 と n-gram の n の 2 は、Elasticsearch と同じく固定です。それぞれの定義の全体は `StringDistance` の doc にあります。
 
 ### Lucene との違い
 
@@ -71,7 +86,8 @@ assert_eq!(suggestions[0].freq, 2);
 - Lucene の `FuzzyTermsEnum` は、残した候補のスコアがどれも、ある編集距離のタームのスコアの上限を超えた時点で、その編集距離のタームを列挙しなくなります。そうしたタームは、残した候補の最低のスコアとの比較で、どのみち除かれます。そのため、これは処理を省くだけの最適化であり、Laurus には入れていません。修正候補が変わらないことは、Lucene のソースを読んで推論したもので、Lucene を動かして確かめてはいません。
 - Lucene は、まず編集距離 1 以内のタームを列挙し、残る候補が足りないときだけ `max_edits` 以内を列挙します。どのドキュメントも持たない単語では、たいてい 2 回目の列挙も走ります。そこで Laurus は、そうした単語について、2 つの列挙が同じ先頭を固定し（`min_prefix` が `max_edits − 1` 以上のときで、既定の設定もこれに当たります）、単語が 2^24 バイトより短いとき、`max_edits` 以内で 1 回だけ列挙します。編集距離 1 以内のタームは、それより遠いタームよりスコアが高いか、2 コードポイントの単語では同じスコアでタームの順が先になります。そのため、得られる候補は同じです。
 - 既定の順は、Lucene に無い `NoisyChannel` です。Lucene の既定は `Score` です。下の比較で選びました（Issue #1944）。
-- 移植したのは、Lucene の内部の編集距離だけです。Elasticsearch の `string_distance` が選ぶ、Lucene のほかの `StringDistance` は移植していません。修正候補の順の比較は、Lucene は任意のものを受け取りますが、Laurus にあるのは、Lucene の組み込みの 2 つと `NoisyChannel` だけです。
+- Lucene の `StringDistance` のうち、Laurus にあるのは Elasticsearch の `string_distance` が選ぶものです（「文字列の距離」を参照）。内部のもの以外の距離では、Lucene は、内部のスコアが、残している候補のその距離のスコアの最低以下の候補を読み飛ばします。`DamerauLevenshtein` 以外のどの距離も、候補に内部のスコアより高いスコアを付けうるので（`Levenshtein` は長い方の長さで割るので、挿入や削除の候補で）、Lucene はこのとき、タームの順と `max_inspections` によっては、残した候補よりスコアの高い候補を取りこぼします。たとえば "abcdefgh" に対して "abcdefgg" と "abcdefhg" があり、候補を 1 つ残し、Jaro-Winkler で、"abcdefgg" が先に来るとき、Lucene は "abcdefhg"（0.983）より "abcdefgg"（0.975）を残します。これは Lucene のソースを読んで推論したもので、Lucene を動かして確かめてはいません。Laurus は距離のスコアどうしを比べるので、タームの順によらず、スコアの高い候補を残します。また、上の 1 回の列挙は内部のスコアに頼るので、`Internal` と `DamerauLevenshtein` 以外の距離では、Lucene と同じく 2 回列挙します（Issue #1994）。
+- 修正候補の順の比較は、Lucene は任意のものを受け取りますが、Laurus にあるのは、Lucene の組み込みの 2 つと `NoisyChannel` だけです。
 - `num_sug` か `max_inspections` が 0 のときは、修正候補を返しません。Lucene はこのとき例外で止まります。
 
 ### 並べ方の比較
@@ -88,6 +104,23 @@ assert_eq!(suggestions[0].freq, 2);
 | Webis | `MorePopular` | 45.8% | 29.4% | 31.2% | 48.0% |
 
 noisy channel のスコアは、4 つのどれでも `Score` より 1.2〜3.1 ポイント多く、正しい綴りを先頭に置きました。差の 95% の bootstrap の区間は、どれも 0 より上です。この並べ方が、既定の `NoisyChannel` です。利用者が既定の順で 5 個の修正候補を受け取るときは、候補の待ち行列は 25 個になり（比較では 125 個の待ち行列から残した 25 個を並べ替えました）、正しい綴りを先頭に置く割合は 59.2%、85.7%、24.0%、48.1% で、表との差は 0.1 ポイント以内です。`Frequency` や Elasticsearch の 1 語のときのスコアのように頻度で重み付けすると、先頭に置く割合は下がりました。`WhenNotInIndex` では、Webis の組のうち正しい綴りが候補に入るのは 32% だけです。MS MARCO がその誤りの 64% を持ち、このモードは索引にある単語には修正候補を出さないためです。
+
+### 距離の比較
+
+同じ道具に `--distance` を付けると、ほかの[文字列の距離](#文字列の距離)で候補にスコアを付け、呼び出し側が受け取る 5 つの修正候補を、同じ組について内部の距離のものと比べます（Issue #1994）。評価用の半分で、索引が修正を持つ組のうち、修正が先頭に来た割合と、`Internal` との差（ポイント、95% の bootstrap の区間）は次のとおりです。
+
+| データ | モード | 並べ方 | `Internal` | `Levenshtein` | `JaroWinkler` | `NGram` |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: |
+| Wikipedia | `WhenNotInIndex` | `Score` | 56.6% | −3.1 [−4.4, −1.8] | −15.1 [−17.0, −13.2] | −11.6 [−13.0, −9.9] |
+| Wikipedia | `MorePopular` | `Score` | 82.6% | −4.4 [−6.0, −2.8] | −21.3 [−23.5, −19.1] | −17.0 [−18.9, −15.3] |
+| Webis | `WhenNotInIndex` | `Score` | 22.9% | −1.0 [−2.4, +0.3] | −6.7 [−8.3, −5.2] | −8.5 [−9.8, −7.1] |
+| Webis | `MorePopular` | `Score` | 45.9% | +0.0 [−1.9, +1.7] | −7.9 [−10.3, −5.9] | −14.0 [−16.0, −12.1] |
+| Wikipedia | `WhenNotInIndex` | `NoisyChannel` | 59.2% | −0.2 [−0.4, −0.0] | +0.0 [−0.1, +0.1] | −0.2 [−0.5, −0.0] |
+| Wikipedia | `MorePopular` | `NoisyChannel` | 85.7% | −0.2 [−0.4, −0.0] | +0.0 [−0.1, +0.1] | −0.2 [−0.5, −0.0] |
+| Webis | `WhenNotInIndex` | `NoisyChannel` | 24.0% | −0.1 [−0.3, +0.2] | −0.2 [−0.5, +0.1] | −0.1 [−0.3, +0.1] |
+| Webis | `MorePopular` | `NoisyChannel` | 48.1% | +0.0 [−0.2, +0.3] | −0.1 [−0.4, +0.2] | −0.2 [−0.5, +0.1] |
+
+`DamerauLevenshtein` は、どの行でも `Internal` と同じ修正候補を返しました。`Score` で並べると、Jaro-Winkler と n-gram は内部の距離より修正を先頭に置くことが少なく、7〜21 ポイント下がります。この 2 つは、2 つの単語の間の編集の数ではなく、共有する文字（Jaro-Winkler では共通の接頭辞も）で採点します。`Levenshtein` は Wikipedia で 3〜4 ポイント下がり、Webis では区間が 0 と区別できる差はありません。`NoisyChannel` は編集の数と文書頻度で並べるので、距離が変えるのは残る候補と等しい単語の順だけで、どの距離も 0.2 ポイントを超えては動きません。既定は `Internal` のままです。
 
 ## 文字列の修正候補
 

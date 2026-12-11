@@ -18,9 +18,12 @@
 //!   [`SuggestWordComparator::NoisyChannel`], measured to rank corrections
 //!   better than Lucene's default, [`SuggestWordComparator::Score`], which
 //!   is an option (Issue #1944).
-//! - Only Lucene's internal edit distance is ported, not its other
-//!   `StringDistance` measures, and of its comparators only its two built-in
-//!   ones.
+//! - Lucene's `StringDistance` measures are those that Elasticsearch's
+//!   `string_distance` selects ([`StringDistance`], Issue #1994). With one
+//!   other than the internal one, the kept candidates are compared with a
+//!   new one by that distance's score, where Lucene compares the new one's
+//!   internal score; see [`DirectSpellChecker::suggest_similar`]. Of
+//!   Lucene's comparators, only its two built-in ones are ported.
 //! - A `num_sug` or `max_inspections` of 0 gives no suggestions, where Lucene
 //!   fails with an exception.
 //! - Lucene's `FuzzyTermsEnum` lowers the edit distance it enumerates once
@@ -43,6 +46,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::{LaurusError, Result};
 use crate::lexical::index::inverted::core::automaton::LevenshteinAutomaton;
 use crate::lexical::reader::LexicalIndexReader;
+
+use super::string_distance::StringDistance;
 
 /// The most edits a suggestion can be from the word it corrects, as in
 /// Lucene (`LevenshteinAutomata.MAXIMUM_SUPPORTED_DISTANCE`).
@@ -170,7 +175,7 @@ impl std::str::FromStr for SuggestWordComparator {
 /// The value of `values` whose name is `name`, ignoring ASCII case and
 /// surrounding whitespace (as `DynamicFieldPolicy` reads its names), or an
 /// invalid-argument error that names `kind` and lists the names.
-fn parse_name<T: Copy>(
+pub(super) fn parse_name<T: Copy>(
     kind: &str,
     name: &str,
     values: &[T],
@@ -195,8 +200,10 @@ fn parse_name<T: Copy>(
 pub struct SuggestWord {
     /// The suggested word, a term of the field.
     pub string: String,
-    /// How close the word is to the one it corrects: `1 − edits ÷ length`,
-    /// where the length is the shorter of the two in code points.
+    /// The suggestion's score by the checker's string distance
+    /// ([`DirectSpellChecker::string_distance`]): by default,
+    /// `1 − edits ÷ length`, where the length is the shorter of the two
+    /// words in code points.
     pub score: f32,
     /// The number of documents of the field that hold the word, deleted
     /// documents that a merge has not yet removed included, as in Lucene.
@@ -231,14 +238,16 @@ pub struct DirectSpellChecker {
     max_query_frequency: f32,
     lower_case_terms: bool,
     comparator: SuggestWordComparator,
+    distance: StringDistance,
 }
 
 impl Default for DirectSpellChecker {
     /// Lucene's defaults, but for the order: at most 2 edits, the first code
     /// point fixed, 5 candidates inspected per suggestion, accuracy 0.5, no
     /// frequency threshold, words of 4 code points or more, words held by at
-    /// most 1% of the documents, lowercased, ordered by the noisy-channel
-    /// score (Lucene orders by score).
+    /// most 1% of the documents, lowercased, scored by the internal edit
+    /// distance, ordered by the noisy-channel score (Lucene orders by
+    /// score).
     fn default() -> Self {
         DirectSpellChecker {
             max_edits: MAXIMUM_SUPPORTED_DISTANCE,
@@ -251,6 +260,7 @@ impl Default for DirectSpellChecker {
             max_query_frequency: 0.01,
             lower_case_terms: true,
             comparator: SuggestWordComparator::NoisyChannel,
+            distance: StringDistance::Internal,
         }
     }
 }
@@ -444,6 +454,24 @@ impl DirectSpellChecker {
         self
     }
 
+    /// The distance that scores the candidates (Issue #1994). The default
+    /// is [`StringDistance::Internal`].
+    pub fn string_distance(&self) -> StringDistance {
+        self.distance
+    }
+
+    /// Sets the distance that scores the candidates (Lucene's
+    /// `setDistance`, Elasticsearch's `string_distance`). The candidates are
+    /// the same, the terms within [`Self::max_edits`]; the distance gives
+    /// each its score, which [`Self::accuracy`] is compared with, the queue
+    /// of [`Self::max_inspections`] keeps the best of, and
+    /// [`SuggestWordComparator::Score`] orders by. See
+    /// [`Self::suggest_similar`].
+    pub fn with_string_distance(mut self, distance: StringDistance) -> Self {
+        self.distance = distance;
+        self
+    }
+
     /// Suggests corrections for `text` from the terms of `field` that
     /// `reader` holds (Lucene's `suggestSimilar`).
     ///
@@ -457,13 +485,15 @@ impl DirectSpellChecker {
     ///    those within [`Self::max_edits`] edits that share its first
     ///    `max(min_prefix, max_edits − 1)` code points. An edit inserts,
     ///    deletes or substitutes one code point, or swaps two adjacent ones.
-    /// 3. A candidate's score is `1 − edits ÷ length`, where the length is
-    ///    the shorter of the two in code points. A candidate is dropped if it
-    ///    is the word itself, if its score is below [`Self::accuracy`], if its
-    ///    document frequency falls short of [`Self::threshold_frequency`], or,
-    ///    in [`SuggestMode::MorePopular`], if it is not above the word's own.
-    ///    Of the rest, the `num_sug × max_inspections` closest are kept, the
-    ///    ones first in term order among those with equal scores.
+    /// 3. A candidate's score is [`Self::string_distance`]'s: by default,
+    ///    `1 − edits ÷ length`, where the length is the shorter of the two in
+    ///    code points. A candidate is dropped if it is the word itself, if
+    ///    its score is below [`Self::accuracy`], if its document frequency
+    ///    falls short of [`Self::threshold_frequency`], or, in
+    ///    [`SuggestMode::MorePopular`], if it is not above the word's own. Of
+    ///    the rest, the `num_sug × max_inspections` with the highest scores
+    ///    are kept, the ones first in term order among those with equal
+    ///    scores.
     /// 4. The kept candidates are ordered by [`Self::comparator`] and cut to
     ///    `num_sug`. Words with equal score and frequency are in the order
     ///    of their UTF-16 code units, as Java compares strings.
@@ -484,10 +514,22 @@ impl DirectSpellChecker {
     /// Lucene enumerating only the empty term, so an empty word gets no
     /// suggestions here either.
     ///
+    /// With a distance other than the internal one, Lucene skips a candidate
+    /// whose internal score is at most the lowest kept score of that
+    /// distance, two scales that every distance but Damerau-Levenshtein can
+    /// cross (Levenshtein for an insertion or a deletion, as it divides by
+    /// the longer length), so that a better candidate later in term order
+    /// can be lost.
+    /// This port compares the distance's score with the kept ones, so the
+    /// kept candidates are the best by that distance whatever the order of
+    /// the terms (Issue #1994).
+    ///
     /// For a word no document holds, the second pass of step 2 usually runs,
     /// so the terms are enumerated once, within [`Self::max_edits`] edits,
     /// when both passes fix the same prefix (`min_prefix ≥ max_edits − 1`,
-    /// as by default) and the word is shorter than 2^24 bytes. The
+    /// as by default), the distance is the internal one or
+    /// [`StringDistance::DamerauLevenshtein`], whose scores are the same,
+    /// and the word is shorter than 2^24 bytes. The
     /// candidates are those of the two passes: a term within 1 edit scores
     /// higher than any term further away, or, for a word of 2 code points,
     /// as high and first in term order (it is then the word's first code
@@ -609,8 +651,15 @@ impl DirectSpellChecker {
     /// (Issue #1943): for a word the index lacks, whose first pass seldom
     /// keeps enough, when that gives the two passes' candidates (see
     /// `candidates`).
+    ///
+    /// It relies on the internal edit distance's scores, which put every
+    /// candidate within 1 edit above every one further away, so another
+    /// distance runs the two passes (Issue #1994).
     fn walks_once(&self, doc_freq: i64, text: &str) -> bool {
-        doc_freq == 0 && self.passes_fix_the_same_prefix() && text.len() < ONE_WALK_MAX_BYTES
+        doc_freq == 0
+            && self.distance.is_internal_edit_distance()
+            && self.passes_fix_the_same_prefix()
+            && text.len() < ONE_WALK_MAX_BYTES
     }
 
     /// Whether the pass at 1 edit and the pass at [`Self::max_edits`] fix
@@ -689,6 +738,19 @@ impl DirectSpellChecker {
 
         // A min-heap: its top is the candidate to drop first.
         let mut queue: BinaryHeap<Reverse<Candidate>> = BinaryHeap::new();
+        // Whether a candidate of `score` would not enter the full queue.
+        let outranked = |queue: &BinaryHeap<Reverse<Candidate>>, score: f32| {
+            queue.len() >= inspections
+                && queue
+                    .peek()
+                    .is_some_and(|Reverse(lowest)| score <= lowest.boost)
+        };
+        // Issue #1994: another distance scores a candidate after the checks
+        // below, and the queue compares that score, on its own scale, where
+        // Lucene compares the internal boost with the queue's rescored ones.
+        // Damerau-Levenshtein's values are the internal ones, taken here
+        // from the automaton.
+        let rescored = !self.distance.is_internal_edit_distance();
         for (term, doc_freq) in terms {
             // The terms come in ascending order, as `FuzzyTermsEnum`
             // visits them, and each is within `edits` of `text`.
@@ -696,11 +758,7 @@ impl DirectSpellChecker {
                 continue;
             };
             let boost = boost(distance, term.chars().count(), text_length);
-            if queue.len() >= inspections
-                && queue
-                    .peek()
-                    .is_some_and(|Reverse(lowest)| boost <= lowest.boost)
-            {
+            if !rescored && outranked(&queue, boost) {
                 continue;
             }
             if term == text {
@@ -709,12 +767,21 @@ impl DirectSpellChecker {
             if saturating_i64(doc_freq) <= floor {
                 continue;
             }
-            if boost < self.accuracy {
+            let score = if rescored {
+                let score = self.distance.score(text, &term);
+                if outranked(&queue, score) {
+                    continue;
+                }
+                score
+            } else {
+                boost
+            };
+            if score < self.accuracy {
                 continue;
             }
             queue.push(Reverse(Candidate {
                 term,
-                boost,
+                boost: score,
                 doc_freq,
                 edits: distance,
             }));
@@ -2025,5 +2092,172 @@ mod tests {
             SuggestMode::WhenNotInIndex,
         );
         assert_eq!(words(&got), ["abcdf", "abcdg", "abcd"]);
+    }
+
+    /// Issue #1994: the default distance is the internal one, and
+    /// `DamerauLevenshtein`, whose values are the same, gives the same
+    /// suggestions with the same scores, on random indexes, words and
+    /// settings: the same candidates, kept and ordered alike, whether the
+    /// terms are walked once or twice.
+    #[test]
+    fn damerau_levenshtein_suggests_as_the_internal_distance_does() {
+        use rand::rngs::StdRng;
+        use rand::{RngExt, SeedableRng};
+
+        assert_eq!(
+            DirectSpellChecker::default().string_distance(),
+            StringDistance::Internal
+        );
+        const LETTERS: [char; 5] = ['a', 'b', 'c', 'é', '𐑍'];
+        let mut rng = StdRng::seed_from_u64(1994);
+        let word = |rng: &mut StdRng| -> String {
+            (0..rng.random_range(1..=6))
+                .map(|_| LETTERS[rng.random_range(0..LETTERS.len())])
+                .collect()
+        };
+        let keyword: Option<Arc<dyn Analyzer>> = Some(Arc::new(KeywordAnalyzer::new()));
+        let mut compared = 0;
+        for _ in 0..30 {
+            let texts: Vec<String> = (0..rng.random_range(1..=40))
+                .map(|_| word(&mut rng))
+                .collect();
+            let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+            let store = store("body", &[&refs], keyword.clone());
+            for _ in 0..30 {
+                let text = word(&mut rng);
+                let checker = lucene()
+                    .with_min_query_length(1)
+                    .unwrap()
+                    .with_min_prefix(rng.random_range(0..=2))
+                    .with_max_inspections(rng.random_range(1..=6))
+                    .with_accuracy(0.0);
+                let mode = SuggestMode::ALL[rng.random_range(0..SuggestMode::ALL.len())];
+                let num_sug = rng.random_range(1..=5);
+                let internal = suggest(&store, &checker, "body", &text, num_sug, mode);
+                let damerau = suggest(
+                    &store,
+                    &checker
+                        .clone()
+                        .with_string_distance(StringDistance::DamerauLevenshtein),
+                    "body",
+                    &text,
+                    num_sug,
+                    mode,
+                );
+                assert_eq!(damerau, internal, "{text:?} over {texts:?}");
+                // The distance's own values are the internal scores.
+                for suggestion in &internal {
+                    assert_eq!(
+                        StringDistance::DamerauLevenshtein.score(&text, &suggestion.string),
+                        suggestion.score,
+                        "{text:?} {suggestion:?}"
+                    );
+                }
+                compared += usize::from(!internal.is_empty());
+            }
+        }
+        // Enough of the cases suggested something to compare.
+        assert!(compared > 100, "{compared}");
+    }
+
+    /// Issue #1994: each distance gives the candidates their scores, which
+    /// `Score` orders by and `accuracy` is compared with. For "martha", a
+    /// swap ("marhta") is one edit to the internal distance and two to
+    /// Levenshtein.
+    #[test]
+    fn a_distance_scores_the_candidates() {
+        let store = store("body", &[&["marhta", "marta", "mantha", "martin"]], None);
+        for distance in StringDistance::ALL {
+            let checker = lucene().with_string_distance(distance).with_accuracy(0.0);
+            let got = suggest(&store, &checker, "body", "martha", 5, SuggestMode::Always);
+            assert_eq!(got.len(), 4, "{distance}: {got:?}");
+            for suggestion in &got {
+                assert_eq!(
+                    suggestion.score,
+                    distance.score("martha", &suggestion.string),
+                    "{distance}: {got:?}"
+                );
+            }
+            assert!(
+                got.windows(2).all(|pair| pair[0].score >= pair[1].score),
+                "{distance}: {got:?}"
+            );
+        }
+
+        // 1 − 1/6 internally, 1 − 2/6 by Levenshtein: an accuracy of 0.7
+        // keeps the swap only for the internal distance.
+        let swap = |distance: StringDistance| -> bool {
+            let checker = lucene().with_string_distance(distance).with_accuracy(0.7);
+            suggest(&store, &checker, "body", "martha", 5, SuggestMode::Always)
+                .iter()
+                .any(|suggestion| suggestion.string == "marhta")
+        };
+        assert!(swap(StringDistance::Internal));
+        assert!(!swap(StringDistance::Levenshtein));
+    }
+
+    /// Issue #1994: the kept candidates are compared with a new one by the
+    /// distance's score. For "abcdefgh", "abcdefgg" (one substitution) comes
+    /// first in term order and "abcdefhg" (one swap) second; by Jaro-Winkler
+    /// the swap scores higher (0.983 against 0.975), though its internal
+    /// score, 0.875, is lower than the first's Jaro-Winkler score, by which
+    /// Lucene would skip it with one candidate kept. Levenshtein, which
+    /// divides by the longer length, does the same for "abcd": "abcc"
+    /// first (0.75), then "abcde" (0.8, internally 0.75).
+    #[test]
+    fn the_kept_candidates_are_compared_by_the_distance() {
+        let store = store("body", &[&["abcdefgg", "abcdefhg"]], None);
+        let checker = lucene()
+            .with_string_distance(StringDistance::JaroWinkler)
+            .with_max_inspections(1);
+        let got = suggest(
+            &store,
+            &checker,
+            "body",
+            "abcdefgh",
+            1,
+            SuggestMode::WhenNotInIndex,
+        );
+        assert_eq!(words(&got), ["abcdefhg"]);
+
+        let near = self::store("body", &[&["abcc", "abcde"]], None);
+        let checker = lucene()
+            .with_string_distance(StringDistance::Levenshtein)
+            .with_max_inspections(1);
+        let got = suggest(
+            &near,
+            &checker,
+            "body",
+            "abcd",
+            1,
+            SuggestMode::WhenNotInIndex,
+        );
+        assert_eq!(words(&got), ["abcde"]);
+    }
+
+    /// Issue #1994: a distance whose scores do not follow the edits runs
+    /// Lucene's two passes for a word the index lacks, where the internal
+    /// distance and Damerau-Levenshtein walk the terms once.
+    #[test]
+    fn another_distance_walks_the_terms_twice() {
+        let numbers = numbers_store();
+        for (distance, expected) in [
+            (StringDistance::Internal, 1),
+            (StringDistance::DamerauLevenshtein, 1),
+            (StringDistance::Levenshtein, 2),
+            (StringDistance::JaroWinkler, 2),
+            (StringDistance::NGram, 2),
+        ] {
+            let checker = lucene().with_string_distance(distance);
+            let (walked, similar) = walks(
+                &numbers,
+                &checker,
+                "numbers",
+                "fvie",
+                1,
+                SuggestMode::WhenNotInIndex,
+            );
+            assert_eq!(walked, expected, "{distance}: {similar:?}");
+        }
     }
 }
