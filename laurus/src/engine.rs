@@ -17,6 +17,7 @@ mod query_limits_tests;
 mod rescore;
 pub mod schema;
 pub mod search;
+pub mod spell_correction;
 pub mod suggest;
 pub mod type_coercion;
 pub mod type_inference;
@@ -5473,10 +5474,16 @@ impl Engine {
     /// ```
     pub async fn search_with(
         &self,
-        request: self::search::SearchRequest,
+        mut request: self::search::SearchRequest,
         interrupt: &Interrupt,
     ) -> Result<self::search::SearchResponse> {
         interrupt.check_at(Site::Start)?;
+
+        // Issue #1960: a spell correction searches the query, and its
+        // collation, through this function without the correction.
+        if let Some(correction) = request.spell_correction.take() {
+            return self.correct_spelling(request, correction, interrupt).await;
+        }
 
         // 0a. Resolve query to internal search components
         //
@@ -5497,6 +5504,8 @@ impl Engine {
             rescore: request_rescore,
             group_by: request_group_by,
             track_total_hits: request_track_total_hits,
+            // Taken above: a corrected search runs here without it.
+            spell_correction: _,
         } = request;
 
         // Issue #1472: a threshold of 0 would count nothing and still ask
@@ -5512,6 +5521,7 @@ impl Engine {
             total_hits: request_track_total_hits
                 .threshold()
                 .map(|_| self::search::TotalHits::exact(0)),
+            spell_correction: None,
         };
 
         self.validate_field_boosts(&lexical_options.field_boosts)?;
@@ -5698,6 +5708,7 @@ impl Engine {
             return Ok(self::search::SearchResponse {
                 results: Vec::new(),
                 total_hits: None,
+                spell_correction: None,
             });
         }
 
@@ -5866,6 +5877,7 @@ impl Engine {
             return Ok(self::search::SearchResponse {
                 results,
                 total_hits,
+                spell_correction: None,
             });
         };
 
@@ -5950,6 +5962,7 @@ impl Engine {
         Ok(self::search::SearchResponse {
             results: grouped,
             total_hits,
+            spell_correction: None,
         })
     }
 

@@ -98,7 +98,7 @@ bounded without being configured; the server sets them from
 | :--- | :--- | :--- |
 | `max_clause_count` | 1024 | The clauses of a search together: the leaf clauses of its lexical query and its filter, counted as built (a word expanded over two default fields counts twice, a fuzzy, wildcard or prefix term once, and a span query each of its terms), and each vector clause or query vector. A DSL's vector clauses are counted before they are embedded |
 | `max_nested_depth` | 30 | How deep the compound queries of the query, or of the filter, nest, as built: a Boolean query, a `ConstantScoreQuery` (`^=`), an `AdvancedQuery` with filters, and a span query over others are each a level. A query string's groups are counted before it is parsed, a `(` in a phrase or a range bound aside, with 2 more for a geo shape's own parentheses, and never more than `QueryLimits::MAX_NESTED_DEPTH_CEILING` (256), how deep the parser can safely recurse |
-| `max_suggest_tokens` | 1000 | The tokens a suggest request's text analyzes to; the analysis stops one token past the limit |
+| `max_suggest_tokens` | 1000 | The tokens a suggest request's text analyzes to, and the words a search's spell correction checks; a suggest's analysis stops one token past the limit |
 
 Every field is a `NonZeroUsize`:
 

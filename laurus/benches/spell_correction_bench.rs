@@ -1,20 +1,22 @@
-//! Criterion benchmarks for spelling correction (Issue #598).
+//! Criterion benchmarks for spelling correction (Issue #598, #1960).
 //!
 //! Measures [`DirectSpellChecker::suggest_similar`] through
 //! [`LexicalStore::suggest_similar`], which draws the suggestions from the
-//! index's own terms, and a [`SpellCorrectedSearchEngine`] search that
-//! corrects a misspelled query and searches the correction.
+//! index's own terms, and an [`Engine`] search with a [`SpellCorrection`]
+//! that corrects a misspelled query and searches the correction.
 //!
 //! # Scope
 //!
 //! - One index of 5,000 documents of 12 words each, drawn from a
 //!   deterministic vocabulary of 20,000 made-up words (field `body`, one
-//!   segment), built once before timing.
+//!   segment), built once before timing: a [`LexicalStore`] for the
+//!   suggestions, and an [`Engine`] with the same documents for the search.
 //! - `suggest_missing_words`: suggestions for 5 misspellings that no document
 //!   holds, made by swapping two letters of indexed words
 //!   (`Throughput::Elements`).
 //! - `search_with_correction`: a two-word misspelled query that finds
-//!   nothing, corrected and searched again.
+//!   nothing, corrected and searched again, its results replaced by the
+//!   collation's.
 //!
 //! # Run
 //!
@@ -41,11 +43,14 @@ mod common;
 use std::hint::black_box;
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
-use laurus::Document;
-use laurus::lexical::search::features::spell_correct::SpellCorrectedSearchEngine;
 use laurus::lexical::store::LexicalStore;
 use laurus::lexical::store::config::LexicalIndexConfig;
 use laurus::spelling::{DirectSpellChecker, SuggestMode};
+use laurus::{
+    Document, Engine, FieldOption, Schema, SearchRequest, SearchRequestBuilder, SpellCorrection,
+    TextOption,
+};
+use tokio::runtime::Runtime;
 
 const DOCS: usize = 5_000;
 const WORDS_PER_DOC: usize = 12;
@@ -66,36 +71,56 @@ fn word(state: &mut u64) -> String {
     word
 }
 
-/// The vocabulary, the index over it, and the indexed words the
-/// misspellings are made from.
-fn fixture() -> (LexicalStore, Vec<String>) {
+/// The texts of the documents, drawn from the vocabulary.
+fn texts() -> Vec<String> {
     let mut state = common::DEFAULT_SEED;
     let mut vocabulary: Vec<String> = (0..VOCABULARY).map(|_| word(&mut state)).collect();
     vocabulary.sort();
     vocabulary.dedup();
+    (0..DOCS)
+        .map(|_| {
+            let words: Vec<&str> = (0..WORDS_PER_DOC)
+                .map(|_| {
+                    // `lcg_next` is in [0, 1000): scaled before the cast, so
+                    // that every word of the vocabulary can be drawn.
+                    let at =
+                        (common::lcg_next(&mut state) / 1000.0 * vocabulary.len() as f64) as usize;
+                    vocabulary[at.min(vocabulary.len() - 1)].as_str()
+                })
+                .collect();
+            words.join(" ")
+        })
+        .collect()
+}
 
+/// The store over `texts`.
+fn store(texts: &[String]) -> LexicalStore {
     let store = LexicalStore::new(common::select_storage(), LexicalIndexConfig::default())
         .expect("create the store");
-    let mut used = Vec::new();
-    for id in 0..DOCS as u64 {
-        let words: Vec<&str> = (0..WORDS_PER_DOC)
-            .map(|_| {
-                // `lcg_next` is in [0, 1000): scaled before the cast, so that
-                // every word of the vocabulary can be drawn.
-                let at = (common::lcg_next(&mut state) / 1000.0 * vocabulary.len() as f64) as usize;
-                vocabulary[at.min(vocabulary.len() - 1)].as_str()
-            })
-            .collect();
-        if used.len() < 5 {
-            used.push(words[0].to_string());
-        }
-        let doc = Document::builder()
-            .add_text("body", words.join(" "))
-            .build();
+    for (id, text) in (0..).zip(texts) {
+        let doc = Document::builder().add_text("body", text.as_str()).build();
         store.upsert_document(id, doc).expect("add a document");
     }
     store.commit().expect("commit");
-    (store, used)
+    store
+}
+
+/// An engine over `texts`, `body` its default field.
+fn engine(rt: &Runtime, texts: &[String]) -> Engine {
+    let schema = Schema::builder()
+        .add_field("body", FieldOption::Text(TextOption::default()))
+        .add_default_field("body")
+        .build();
+    rt.block_on(async {
+        let engine = Engine::new(common::select_storage(), schema).await?;
+        for (id, text) in texts.iter().enumerate() {
+            let doc = Document::builder().add_text("body", text.as_str()).build();
+            engine.put_document(&format!("doc{id}"), doc).await?;
+        }
+        engine.commit().await?;
+        Ok::<_, laurus::LaurusError>(engine)
+    })
+    .expect("build the engine")
 }
 
 /// `word` with its third and fourth letters swapped.
@@ -106,7 +131,13 @@ fn misspell(word: &str) -> String {
 }
 
 fn bench_spell_correction(c: &mut Criterion) {
-    let (store, used) = fixture();
+    let texts = texts();
+    let store = store(&texts);
+    let used: Vec<&str> = texts
+        .iter()
+        .take(5)
+        .map(|text| text.split(' ').next().expect("a word"))
+        .collect();
     let checker = DirectSpellChecker::default();
     let misspellings: Vec<String> = used.iter().map(|w| misspell(w)).collect();
 
@@ -143,13 +174,21 @@ fn bench_spell_correction(c: &mut Criterion) {
     });
     group.finish();
 
-    let engine = SpellCorrectedSearchEngine::new(store);
+    let rt = Runtime::new().expect("a runtime");
+    let engine = engine(&rt, &texts);
     let query = format!("{} {}", misspellings[0], misspellings[1]);
-    let results = engine
-        .search_with_correction(&query, "body")
-        .expect("search");
+    let request = |query: &str| -> SearchRequest {
+        SearchRequestBuilder::new()
+            .query_dsl(query)
+            .spell_correction(SpellCorrection::new().replace_below(1))
+            .build()
+    };
+    let response = rt.block_on(engine.search(request(&query))).expect("search");
     assert!(
-        results.used_correction,
+        response
+            .spell_correction
+            .as_ref()
+            .is_some_and(|correction| correction.replaced),
         "the misspelled query {query:?} was not corrected"
     );
 
@@ -157,10 +196,10 @@ fn bench_spell_correction(c: &mut Criterion) {
     group.sample_size(common::SAMPLE_SIZE_FAST);
     group.bench_function("search_with_correction", |b| {
         b.iter(|| {
-            let results = engine
-                .search_with_correction(black_box(&query), "body")
+            let response = rt
+                .block_on(engine.search(request(black_box(&query))))
                 .expect("search");
-            black_box(results);
+            black_box(response);
         });
     });
     group.finish();

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use super::spell_correction::{SpellCorrection, SpellCorrectionResult};
 use crate::error::{LaurusError, Result};
 use crate::lexical::query::Query;
 use crate::lexical::search::features::highlight::HighlightConfig;
@@ -26,7 +27,7 @@ use crate::vector::store::request::FieldSelector;
 /// - [`Lexical`](Self::Lexical) — lexical (BM25) search only.
 /// - [`Vector`](Self::Vector) — vector (nearest-neighbor) search only.
 /// - [`Hybrid`](Self::Hybrid) — both lexical and vector search with fusion.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum SearchQuery {
     /// Unified query DSL string — parsed at search time by
@@ -571,6 +572,19 @@ pub struct SearchRequest {
     /// counts nothing and reports no total. [`TrackTotalHits::UpTo`]`(0)`
     /// fails the search with `InvalidArgument`.
     pub track_total_hits: TrackTotalHits,
+
+    /// Corrects the spelling of the query when the search finds few
+    /// documents (see [`SpellCorrection`], Issue #1960). The query must be a
+    /// query string. `None`, the default, corrects nothing, and the
+    /// response has no [`SearchResponse::spell_correction`].
+    ///
+    /// To decide, the search counts its matches exactly up to the larger of
+    /// the correction's thresholds and [`Self::track_total_hits`]; the
+    /// response's total is then cut back to what `track_total_hits` asks:
+    /// none for [`TrackTotalHits::Disabled`], and
+    /// [`TotalHits::at_least`]`(k)` from `k` on for
+    /// [`TrackTotalHits::UpTo`]`(k)`.
+    pub spell_correction: Option<SpellCorrection>,
 }
 
 /// Algorithm used to combine lexical and vector scores in hybrid search.
@@ -666,6 +680,28 @@ impl FusionAlgorithm {
     }
 }
 
+impl Clone for SearchRequest {
+    /// A copy, its filter query copied with
+    /// [`clone_box`](crate::lexical::query::Query::clone_box), as a spell
+    /// correction searches its collation with the request's other settings
+    /// (Issue #1960).
+    fn clone(&self) -> Self {
+        Self {
+            query: self.query.clone(),
+            limit: self.limit,
+            offset: self.offset,
+            fusion_algorithm: self.fusion_algorithm,
+            filter_query: self.filter_query.as_ref().map(|query| query.clone_box()),
+            lexical_options: self.lexical_options.clone(),
+            vector_options: self.vector_options.clone(),
+            rescore: self.rescore.clone(),
+            group_by: self.group_by.clone(),
+            track_total_hits: self.track_total_hits,
+            spell_correction: self.spell_correction.clone(),
+        }
+    }
+}
+
 impl Default for SearchRequest {
     fn default() -> Self {
         Self {
@@ -679,6 +715,7 @@ impl Default for SearchRequest {
             rescore: None,
             group_by: None,
             track_total_hits: TrackTotalHits::Disabled,
+            spell_correction: None,
         }
     }
 }
@@ -713,6 +750,7 @@ pub struct SearchRequestBuilder {
     rescore: Option<RescoreOptions>,
     group_by: Option<GroupBy>,
     track_total_hits: TrackTotalHits,
+    spell_correction: Option<SpellCorrection>,
 }
 
 impl Default for SearchRequestBuilder {
@@ -737,6 +775,7 @@ impl SearchRequestBuilder {
             rescore: None,
             group_by: None,
             track_total_hits: TrackTotalHits::Disabled,
+            spell_correction: None,
         }
     }
 
@@ -942,6 +981,15 @@ impl SearchRequestBuilder {
         self
     }
 
+    // ── Spell correction ─────────────────────────────────────────────────
+
+    /// Correct the spelling of the query when the search finds few
+    /// documents (see [`SearchRequest::spell_correction`], Issue #1960).
+    pub fn spell_correction(mut self, spell_correction: SpellCorrection) -> Self {
+        self.spell_correction = Some(spell_correction);
+        self
+    }
+
     // ── Build ────────────────────────────────────────────────────────────
 
     /// Consume the builder and return the constructed [`SearchRequest`].
@@ -975,6 +1023,7 @@ impl SearchRequestBuilder {
             rescore: self.rescore,
             group_by: self.group_by,
             track_total_hits: self.track_total_hits,
+            spell_correction: self.spell_correction,
         }
     }
 }
@@ -982,7 +1031,7 @@ impl SearchRequestBuilder {
 // ── SearchResponse ───────────────────────────────────────────────────────────
 
 /// The response of an [`Engine`](super::Engine) search (Issue #1472).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SearchResponse {
     /// The page of results, best first. With
     /// [`group_by`](SearchRequest::group_by), each is the best hit of a
@@ -1005,6 +1054,9 @@ pub struct SearchResponse {
     ///   search the groups are formed from, not the groups.
     /// - A filter that matches nothing: exactly 0.
     pub total_hits: Option<TotalHits>,
+    /// What the spell correction found, when the request asked for one
+    /// ([`SearchRequest::spell_correction`], Issue #1960); `None` otherwise.
+    pub spell_correction: Option<SpellCorrectionResult>,
 }
 
 // ── SearchResult ─────────────────────────────────────────────────────────────

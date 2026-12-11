@@ -179,13 +179,64 @@ impl SuggestRequest {
     /// `max_inspections` is 0, if `accuracy`, `threshold_frequency` or
     /// `max_query_frequency` is not finite, or if a setter refuses its value.
     pub(super) fn checker(&self) -> Result<DirectSpellChecker> {
-        for (name, value) in [
-            ("num_sug", self.num_sug),
-            ("max_inspections", self.max_inspections),
-        ] {
-            if value == 0 {
-                return Err(invalid(format!("{name} must be 1 or more, got 0")));
-            }
+        if self.num_sug == 0 {
+            return Err(invalid("num_sug must be 1 or more, got 0".to_string()));
+        }
+        self.settings().checker(invalid)
+    }
+
+    /// The request's settings of the checker.
+    fn settings(&self) -> CheckerSettings {
+        CheckerSettings {
+            max_edits: self.max_edits,
+            min_prefix: self.min_prefix,
+            max_inspections: self.max_inspections,
+            accuracy: self.accuracy,
+            threshold_frequency: self.threshold_frequency,
+            min_query_length: self.min_query_length,
+            max_query_length: self.max_query_length,
+            max_query_frequency: self.max_query_frequency,
+            comparator: self.comparator,
+        }
+    }
+}
+
+/// The settings of [`DirectSpellChecker`] a request carries, as
+/// [`SuggestRequest`] and a search's
+/// [`SpellCorrection`](super::spell_correction::SpellCorrection) do
+/// (Issue #1960), checked in one place.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CheckerSettings {
+    pub(super) max_edits: u32,
+    pub(super) min_prefix: usize,
+    pub(super) max_inspections: usize,
+    pub(super) accuracy: f32,
+    pub(super) threshold_frequency: f32,
+    pub(super) min_query_length: usize,
+    pub(super) max_query_length: Option<usize>,
+    pub(super) max_query_frequency: f32,
+    pub(super) comparator: SuggestWordComparator,
+}
+
+impl CheckerSettings {
+    /// The checker, with its lowercasing turned off: the tokens it gets are
+    /// analyzed already.
+    ///
+    /// # Arguments
+    ///
+    /// * `invalid` - Makes the error of a refused setting, naming the
+    ///   request it belongs to.
+    ///
+    /// # Errors
+    ///
+    /// Returns what `invalid` makes if `max_inspections` is 0, if
+    /// `accuracy`, `threshold_frequency` or `max_query_frequency` is not
+    /// finite, or if a setter of [`DirectSpellChecker`] refuses its value.
+    pub(super) fn checker(self, invalid: fn(String) -> LaurusError) -> Result<DirectSpellChecker> {
+        if self.max_inspections == 0 {
+            return Err(invalid(
+                "max_inspections must be 1 or more, got 0".to_string(),
+            ));
         }
         for (name, value) in [
             ("accuracy", self.accuracy),
@@ -196,14 +247,14 @@ impl SuggestRequest {
                 return Err(invalid(format!("{name} must be finite, got {value}")));
             }
         }
-        self.build_checker().map_err(|error| match error {
+        self.build().map_err(|error| match error {
             LaurusError::InvalidArgument(reason) => invalid(reason),
             other => other,
         })
     }
 
     /// The checker, through [`DirectSpellChecker`]'s setters.
-    fn build_checker(&self) -> Result<DirectSpellChecker> {
+    fn build(self) -> Result<DirectSpellChecker> {
         let mut checker = DirectSpellChecker::default()
             .with_max_edits(self.max_edits)?
             .with_min_prefix(self.min_prefix)
@@ -260,21 +311,27 @@ impl SuggestResponse {
 /// points, bytes) or which has none (a vector field); and for a Text field
 /// with `indexed: false`, which has no terms.
 pub(super) fn validate_field(schema: &Schema, field: &str) -> Result<()> {
+    field_problem(schema, field).map_or(Ok(()), |reason| Err(invalid(reason)))
+}
+
+/// Why `field` has no words to suggest, as [`validate_field`] refuses it, or
+/// `None` for an indexed Text field.
+pub(super) fn field_problem(schema: &Schema, field: &str) -> Option<String> {
     if field == RESERVED_ID_FIELD {
-        return Err(invalid(format!(
+        return Some(format!(
             "field '{field}' holds the document ids; suggestions come from the words of a Text \
              field"
-        )));
+        ));
     }
     match schema.fields.get(field) {
-        Some(FieldOption::Text(option)) if option.indexed => Ok(()),
-        Some(FieldOption::Text(_)) => Err(invalid(format!(
+        Some(FieldOption::Text(option)) if option.indexed => None,
+        Some(FieldOption::Text(_)) => Some(format!(
             "field '{field}' is not indexed, so it has no terms to suggest"
-        ))),
-        Some(_) => Err(invalid(format!(
+        )),
+        Some(_) => Some(format!(
             "field '{field}' is not a Text field; suggestions come from the words of a Text field"
-        ))),
-        None => Err(invalid(format!("unknown field '{field}'"))),
+        )),
+        None => Some(format!("unknown field '{field}'")),
     }
 }
 

@@ -1,6 +1,6 @@
 # スペル修正
 
-Laurus は、インデックスが持つタームから、スペルの修正候補を提案します。`DirectSpellChecker` は 1 つの単語の修正候補を提案します。`Engine::suggest` は、Elasticsearch の term suggester と同じく、文字列の単語ごとに修正候補を提案します。`SpellCorrectedSearchEngine` はクエリの単語を修正して、修正したクエリで検索します。
+Laurus は、インデックスが持つタームから、スペルの修正候補を提案します。`DirectSpellChecker` は 1 つの単語の修正候補を提案します。`Engine::suggest` は、Elasticsearch の term suggester と同じく、文字列の単語ごとに修正候補を提案します。検索は、要求が求めたとき（`SearchRequest::spell_correction`）、クエリの単語を修正して、修正したクエリで検索します。
 
 ## インデックスのタームからの修正候補
 
@@ -158,68 +158,84 @@ Elasticsearch と同じく、アナライザーが出したトークンは、修
 - `indexed: false` の Text フィールド。タームを持ちません
 - `num_sug` か `max_inspections` が 0 の要求、`DirectSpellChecker` が断る設定、有限でない設定
 
-## スペル修正つきの検索
+## 検索の中のスペル修正
 
-`SpellCorrectedSearchEngine` は、クエリで検索し、見つかったドキュメントが少なすぎるときは、クエリの単語をインデックスのタームで修正して、修正したクエリで検索します。手順は Solr の spell-check コンポーネントと collation に沿っています。
+検索は、要求が `SearchRequest::spell_correction` でスペル修正を求め、見つかったドキュメントが少ないとき、クエリのスペルを修正します。手順は Solr の spell-check コンポーネントと collation に沿っています。
 
-1. 書かれたとおりのクエリで検索します。
-2. 見つかったドキュメントの数が strategy の許す数より少なければ（デフォルトでは 10 未満）、クエリの各単語をクエリパーサーと同じく解析し、`DirectSpellChecker` が各トークンの修正候補を、そのフィールドのタームから提案します。
+1. 書かれたとおりのクエリで検索します。判定のために、`track_total_hits` の指定によらず、修正のしきい値が求めるところまで一致を正確に数えます。応答には、`track_total_hits` が求める件数を返します。
+2. 件数が `suggest_below`（デフォルトでは 10）未満なら、クエリ文字列の各単語をクエリパーサーと同じく解析し、`DirectSpellChecker` が各トークンの修正候補を、そのフィールドのタームから、インデックスの 1 つの snapshot で提案します。
 3. 各トークンを最もよい修正候補で置き換え、クエリ文字列から collation を 1 つ作ります。
-4. collation で 1 回検索し、ドキュメントが見つかったときだけ残します。書かれたとおりのクエリで見つかったドキュメントが `min_results_for_suggestions` 未満で、`retry_with_correction` が有効なら、collation の検索結果を返します。そうでなければ、collation を「もしかして」の提案にします。
+4. collation で 1 回検索し、ドキュメントが見つかったときだけ残します。書かれたとおりのクエリで見つかったドキュメントが `replace_below`（デフォルトは 0 で、置き換えない）未満なら、応答の検索結果と件数を collation のものにします。そうでなければ、Solr や Elasticsearch と同じくクエリ自身の検索結果を返し、collation を「もしかして」の提案にします。
 
 ```rust
-use std::sync::Arc;
+use laurus::storage::memory::MemoryStorageConfig;
+use laurus::{
+    Document, Engine, FieldOption, Schema, SearchRequestBuilder, SpellCorrection,
+    StorageConfig, StorageFactory, TextOption,
+};
 
-use laurus::Document;
-use laurus::lexical::search::features::spell_correct::SpellCorrectedSearchEngine;
-use laurus::lexical::store::LexicalStore;
-use laurus::lexical::store::config::LexicalIndexConfig;
-use laurus::storage::memory::{MemoryStorage, MemoryStorageConfig};
-
-let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
-let store = LexicalStore::new(storage, LexicalIndexConfig::default())?;
-for (id, title) in [(1, "search engine"), (2, "search index")] {
-    store.upsert_document(id, Document::builder().add_text("title", title).build())?;
+let storage = StorageFactory::create(StorageConfig::Memory(MemoryStorageConfig::default()))?;
+let schema = Schema::builder()
+    .add_field("title", FieldOption::Text(TextOption::default()))
+    .add_default_field("title")
+    .build();
+let engine = Engine::new(storage, schema).await?;
+for (id, title) in [("1", "search engine"), ("2", "search index")] {
+    let doc = Document::builder().add_text("title", title).build();
+    engine.put_document(id, doc).await?;
 }
-store.commit()?;
+engine.commit().await?;
 
-let engine = SpellCorrectedSearchEngine::new(store);
-let results = engine.search_with_correction("serch engne", "title")?;
-assert_eq!(results.collation.as_deref(), Some("search engine"));
-assert!(results.used_correction);
-assert_eq!(results.results.hits.len(), 2);
+let request = SearchRequestBuilder::new()
+    .query_dsl("serch engne")
+    .spell_correction(SpellCorrection::new().replace_below(1))
+    .build();
+let response = engine.search(request).await?;
+let correction = response.spell_correction.unwrap();
+assert_eq!(correction.collation.as_deref(), Some("search engine"));
+assert!(correction.replaced);
+assert_eq!(response.results.len(), 2);
 ```
 
-`search_with_correction` は、[Query DSL](../concepts/query_dsl.md) のクエリを受け取ります。クエリの単純なタームとフレーズを、それぞれのフィールドで調べ、フィールドの無いタームはデフォルトのフィールドで調べます。`-` や `NOT` の下のターム、ファジー、ワイルドカード、範囲、地理の値、エスケープを含むタームとフレーズは調べません。`search_field_with_correction` は、1 つのフィールドで検索するテキストを、`LexicalQueryParser::parse_field` と同じ読み方で受け取ります。単語の代わりに置くと文法が別の意味に読む修正候補（単純なタームの中の `:` を含むものなど）は、collation に入れません。
+クエリはクエリ文字列でなければなりません。[Query DSL](../concepts/query_dsl.md) の文字列（`SearchQuery::Dsl`、またはベクトルを添えた `DslWithVectors`）か、lexical の `LexicalSearchQuery::Dsl`（単独でも、hybrid のクエリの中でもよい）です。単語はクエリ文字列そのものを lexical の文法で読んで取るので、バイトのオフセットはその文字列のものです。クエリの単純なタームとフレーズを、それぞれのフィールドで調べ、フィールドの無いタームは `field`、それが無ければスキーマの最初のデフォルトのフィールドで調べます。`-` や `NOT` の下のターム、ファジー、ワイルドカード、範囲、地理の値、エスケープを含むタームとフレーズ、索引つきの Text でないフィールドの単語（ベクトルの句など）は調べません。単語の代わりに置くと文法が別の意味に読む修正候補（単純なタームの中の `:` を含むものなど）は、collation に入れません。hybrid のクエリの collation は、ベクトルをそのまま残します。
+
+修正候補の提案と collation の検索は、検索の時間の上限と取り消し（`Engine::search_with` を参照）で止まり、検索は `DeadlineExceeded` か `OperationCancelled` で失敗します。パーサーが読めない collation と、ほかの理由で検索に失敗した collation は、捨ててログに残します。
 
 ### 検索の設定
 
-| `SpellCorrectedSearchConfig` のフィールド | デフォルト | Solr | 説明 |
+| `SpellCorrection` のフィールド | デフォルト | Solr | 説明 |
 | :--- | :--- | :--- | :--- |
-| `enabled` | `true` | `spellcheck` | スペル修正をするか |
-| `strategy` | `OnLowResults { threshold: 10 }` | `spellcheck.maxResultsForSuggest` | 修正候補を求める場合。`Always`、`Never`、またはクエリで見つかったドキュメントがしきい値より少ないとき。Solr は、見つかったドキュメントが `maxResultsForSuggest` 以下のときに求め、設定が無ければ常に求める |
-| `checker` | `DirectSpellChecker::default()` | スペルチェッカーの設定 | 修正候補の選び方。トークンは解析済みなので、小文字への変換は切る |
-| `suggest_mode` | `WhenNotInIndex` | `spellcheck.onlyMorePopular`、`spellcheck.alternativeTermCount` | トークンが修正候補を得る場合。`Always` では、Solr と同じく、インデックスにあるトークンはそれ自身を最初の修正候補にするので、正しい綴りの単語はそのまま残る |
-| `suggestion_count` | `1` | `spellcheck.count` | トークンごとに返す修正候補の数の上限。collation には最もよいものを使う |
-| `retry_with_correction` | `true` | — | 書かれたとおりのクエリで見つかったドキュメントが `min_results_for_suggestions` 未満のとき、collation の検索結果を返すか |
-| `min_results_for_suggestions` | `2` | — | 書かれたとおりのクエリの検索結果を残すのに必要なドキュメントの数 |
-| `show_did_you_mean` | `true` | — | 検索結果が書かれたとおりのクエリのものであるとき、collation を `did_you_mean` として返すか |
+| `field` | `None` | スペルチェッカーの `field` | フィールドの無い単語を調べるフィールド。索引つきの Text フィールドでなければならない。`None` ではスキーマの最初のデフォルトのフィールドを使う |
+| `suggest_below` | `10` | `spellcheck.maxResultsForSuggest` | 検索の件数がこれ未満のとき、単語が修正候補を得る。hybrid の検索の件数はベクトルの一致も数えるので、ベクトルの部分で十分なドキュメントが見つかった hybrid の検索は修正候補を得ない。Solr は、見つかったドキュメントが `maxResultsForSuggest` 以下のときに求め、設定が無ければ常に求める |
+| `replace_below` | `0` | — | 検索の件数がこれ未満で、collation でドキュメントが見つかったとき、応答の検索結果と件数を collation のものにする |
+| `num_sug` | `1` | `spellcheck.count` | 単語ごとに返す修正候補の数の上限（1 以上）。collation には最もよいものを使う |
+| `suggest_mode` | `WhenNotInIndex` | `spellcheck.onlyMorePopular`、`spellcheck.alternativeTermCount` | 単語が修正候補を得る場合。`Always` では、Solr と同じく、インデックスにある単語はそれ自身を最初の修正候補にするので、正しい綴りの単語はそのまま残る |
+| `max_edits`、`min_prefix`、`max_inspections`、`accuracy`、`threshold_frequency`、`min_query_length`、`max_query_length`、`max_query_frequency`、`comparator` | `DirectSpellChecker` のもの | スペルチェッカーの設定 | スペルチェッカーの[設定](#設定)。`Engine::suggest` の[要求](#要求)と同じく確かめる。トークンは解析済みなので、小文字への変換は切る |
+
+次の場合、検索は何も検索する前に `InvalidArgument` で失敗します。
+
+- クエリがクエリ文字列でない（クエリのオブジェクト `LexicalSearchQuery::Obj` か、ベクトルのクエリ）。
+- `field` が索引つきの Text フィールドでない（[エラー](#エラー)と同じ）。
+- `num_sug` か `max_inspections` が 0、またはスペルチェッカーが拒む設定か、有限でない設定。
+
+調べる単語が `QueryLimits::max_suggest_tokens`（デフォルトは 1,000）より多いときも、`InvalidArgument` で失敗します。
 
 ### 結果
 
-| `SpellCorrectedSearchResults` のフィールド | 説明 |
+`SearchResponse::spell_correction` は、要求がスペル修正を求めたときは `SpellCorrectionResult`、そうでなければ `None` です。
+
+| `SpellCorrectionResult` のフィールド | 説明 |
 | :--- | :--- |
-| `results` | 検索結果。`used_correction` なら collation のもの、そうでなければ書かれたとおりのクエリのもの |
-| `suggestions` | 調べた各トークンについて、クエリの中の順に、フィールド、解析した形のトークン、クエリの中のバイトのオフセット、修正候補 |
-| `collation` | 各トークンを最もよい修正候補で置き換えたクエリ。クエリが変わり、変わったクエリでドキュメントが見つかったときだけ |
-| `used_correction` | `results` が collation のものか |
-| `did_you_mean` | 検索結果が書かれたとおりのクエリのもので、`show_did_you_mean` が有効なときの collation |
+| `suggestions` | 調べた各単語について、クエリの中の順に、フィールド、解析した形のトークン、クエリ文字列の中のバイトのオフセット、修正候補。検索で十分なドキュメントが見つかり、修正候補を求めなかったときは空 |
+| `collation` | 各単語を最もよい修正候補で置き換えたクエリ文字列。文字列が変わり、collation でドキュメントが見つかったときだけ |
+| `collation_total_hits` | collation の件数。`track_total_hits` の求めるとおりに数える。求めないときと、collation が無いときは `None`。検索結果を置き換えないときは、collation を 1 件の頁で検索するので、頁の合わせた候補を数える hybrid の検索では、collation そのものの検索が返す件数の下限になる |
+| `replaced` | 応答の検索結果と件数が collation のものか |
 
 ### Solr との違い
 
 - Laurus は、クエリパーサーの文法そのものでクエリの単語を見つけます。Solr の `SpellingQueryConverter` は正規表現を使います。`-` や `NOT` の下のタームは調べません。クエリが除く単語を修正しても、見つかるドキュメントは増えないためです。
 - collation は 1 つだけで、1 回だけ検索して確かめます（Solr の `spellcheck.maxCollations` 1 と `spellcheck.maxCollationTries` 1）。Solr のデフォルトの `spellcheck.maxCollationTries` 0 では、collation を検索せずに返します。
-- `retry_with_correction` が有効なとき、Laurus は collation の検索結果を返します。Solr は collation を返すだけです。
+- `replace_below` を設定すると、Laurus は collation の検索結果を返します。Solr は collation を返すだけです。
 
 ## 次のステップ
 

@@ -774,6 +774,7 @@ mod tests {
         SearchResponse {
             results,
             total_hits: None,
+            spell_correction: None,
         }
     }
 
@@ -792,6 +793,7 @@ mod tests {
             search_response_to_json(&SearchResponse {
                 results: Vec::new(),
                 total_hits: Some(total_hits),
+                spell_correction: None,
             })
         };
         assert_eq!(
@@ -823,6 +825,7 @@ mod tests {
             search_response_table(&SearchResponse {
                 results,
                 total_hits,
+                spell_correction: None,
             })
         };
         assert_eq!(

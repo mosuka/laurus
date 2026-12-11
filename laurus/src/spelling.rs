@@ -4,7 +4,7 @@
 //! a field, as Apache Lucene's `DirectSpellChecker` does: there is no
 //! dictionary of its own to build or keep in sync. To correct the words of
 //! a query and search the corrected query, see
-//! [`SpellCorrectedSearchEngine`](crate::lexical::search::features::spell_correct::SpellCorrectedSearchEngine).
+//! [`SearchRequest::spell_correction`](crate::SearchRequest::spell_correction).
 
 pub mod direct_spell_checker;
 
