@@ -540,13 +540,21 @@ track_total_hits must be true, false or an integer between 0 and 184467440737095
 
 ### スペル修正の例
 
-`spell_correction` を指定すると、検索で見つかった文書が少ないとき、クエリのスペルを修正します（Issue #1960）。キーと既定値は HTTP ゲートウェイの [`spell_correction`](../laurus-server/http_gateway.md#スペル修正付き検索) と同じです。検索の件数が `suggest_below`（既定は 10）未満なら、クエリの各語がそのフィールドのタームから候補を受け、各語を最もよい候補で置き換えたクエリ（collation）で 1 回検索して、文書が見つかるかを確かめます。件数が `replace_below`（既定は 0 で、置き換えない）未満なら、検索結果は collation のものになります。ほかのキーは [`suggest`](#suggest) ツールの設定と同じですが、`num_sug` の既定は 1 です。`track_total_hits` と同じく、文字列ではなく JSON の値（オブジェクト）で渡し、`{}` は既定の設定で修正します。[グループ化の例](#グループ化の例)の chunk に対して `{"query": "body:ownrship body:ruls", "spell_correction": {}}` を実行すると、次のようになります。
+`spell_correction` を指定すると、検索で見つかった文書が少ないとき、クエリのスペルを修正します（Issue #1960）。キーと既定値は HTTP ゲートウェイの [`spell_correction`](../laurus-server/http_gateway.md#スペル修正付き検索) と同じです。検索の件数が `suggest_below`（既定は 10）未満なら、クエリの各語がそのフィールドのタームから候補を受け、語を候補で置き換えたクエリ（collation）で検索して、文書が見つかるかを確かめます。既定では各語の最もよい候補で 1 回だけ試し、`max_collation_tries` と `max_collations` を指定すると、次の組み合わせもよい順に試します（Issue #1991）。件数が `replace_below`（既定は 0 で、置き換えない）未満なら、検索結果は最初の collation のものになります。ほかのキーは [`suggest`](#suggest) ツールの設定と同じですが、`num_sug` の既定は 1 です。`track_total_hits` と同じく、文字列ではなく JSON の値（オブジェクト）で渡し、`{}` は既定の設定で修正します。[グループ化の例](#グループ化の例)の chunk に対して `{"query": "body:ownrship body:ruls", "spell_correction": {}}` を実行すると、次のようになります。
 
 ```json
-{"results":[],"spell_correction":{"collation":"body:ownership body:rules","replaced":false,"suggestions":[{"end_offset":13,"field":"body","start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"end_offset":23,"field":"body","start_offset":19,"suggestions":[{"freq":1,"score":0.75,"word":"rules"}],"token":"ruls"}]}}
+{"results":[],"spell_correction":{"collations":[{"corrections":[{"end_offset":13,"start_offset":5,"token":"ownrship","word":"ownership"},{"end_offset":23,"start_offset":19,"token":"ruls","word":"rules"}],"query":"body:ownership body:rules"}],"replaced":false,"suggestions":[{"end_offset":13,"field":"body","start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"end_offset":23,"field":"body","start_offset":19,"suggestions":[{"freq":1,"score":0.75,"word":"rules"}],"token":"ruls"}]}}
 ```
 
-`suggestions` は、調べた語ごとに、クエリの中の順に 1 つの要素を持ちます。要素は `field` とクエリの中のバイトの位置を持ち、形は `suggest` ツールのトークンと同じです。`collation` は、クエリが変わり、文書が見つかったときだけ付きます。`replaced` は、検索結果が collation のものかを表します。`{"replace_below": 1}` では collation のものになり、`track_total_hits` で総数を求めた場合は `collation_total_hits` も付きます。オブジェクトでない値（文字列の `"{}"` など）はツールのエラーになります。
+`suggestions` は、調べた語ごとに、クエリの中の順に 1 つの要素を持ちます。要素は `field` とクエリの中のバイトの位置を持ち、形は `suggest` ツールのトークンと同じです。`collations` は、文書を見つけた collation をよい順に持ち、無ければ `[]` です。それぞれ `query`、`track_total_hits` で総数を求めたときの `total_hits`、語ごとの `corrections` を持ちます。`replaced` は、検索結果が最初の collation のものかを表し、`{"replace_below": 1}` では collation のものになります。
+
+`{"num_sug": 2, "max_collation_tries": 4, "max_collations": 3}` では、語の候補の組み合わせをよい順に試し、文書を見つけたものをそれぞれ返します（Issue #1991）。
+
+```json
+{"results":[],"spell_correction":{"collations":[{"corrections":[{"end_offset":13,"start_offset":5,"token":"ownrship","word":"ownership"},{"end_offset":23,"start_offset":19,"token":"ruls","word":"rules"}],"query":"body:ownership body:rules"},{"corrections":[{"end_offset":13,"start_offset":5,"token":"ownrship","word":"ownership"},{"end_offset":23,"start_offset":19,"token":"ruls","word":"rust"}],"query":"body:ownership body:rust"}],"replaced":false,"suggestions":[{"end_offset":13,"field":"body","start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"end_offset":23,"field":"body","start_offset":19,"suggestions":[{"freq":1,"score":0.75,"word":"rules"},{"freq":3,"score":0.5,"word":"rust"}],"token":"ruls"}]}}
+```
+
+オブジェクトでない値（文字列の `"{}"` など）はツールのエラーになります。
 
 ```text
 spell_correction must be an object

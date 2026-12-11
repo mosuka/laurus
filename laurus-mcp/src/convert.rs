@@ -834,6 +834,36 @@ mod tests {
         );
     }
 
+    /// Issue #1991: a spell correction the request asked for is added as
+    /// `"spell_correction"`, in the HTTP gateway's shape, with each of its
+    /// collations, best first.
+    #[test]
+    fn test_search_response_to_json_adds_each_collation() {
+        let collation = |query: &str| v1::Collation {
+            query: query.to_string(),
+            total_hits: None,
+            corrections: Vec::new(),
+        };
+        let output = search_response_to_json(&v1::SearchResponse {
+            spell_correction: Some(v1::SpellCorrectionResult {
+                collations: vec![collation("a b"), collation("a c")],
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert_eq!(
+            output["spell_correction"],
+            json!({
+                "suggestions": [],
+                "collations": [
+                    {"query": "a b", "corrections": []},
+                    {"query": "a c", "corrections": []},
+                ],
+                "replaced": false,
+            })
+        );
+    }
+
     /// Issue #1980: a partial response's mark is added as `"partial"` and
     /// `"partial_reason"`, in the HTTP gateway's shape; a complete one gets
     /// the output it got before.

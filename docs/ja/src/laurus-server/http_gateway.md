@@ -525,7 +525,7 @@ curl -X POST http://localhost:8080/v1/search \
 
 #### スペル修正付き検索
 
-`spell_correction` を指定すると、検索で見つかった文書が少ないとき、クエリのスペルを修正します（Issue #1960）。手順は Solr の spell-check コンポーネントと collation に沿っています。[検索の中のスペル修正](../laurus/spelling_correction.md#検索の中のスペル修正)を参照してください。検索の件数が `suggest_below`（既定は 10）未満なら、`query` の各語がそのフィールドのタームから候補を受け、各語を最もよい候補で置き換えたクエリ（collation）で 1 回検索して、文書が見つかるかを確かめます。`{}` は既定の設定で修正します。[グループ化付き検索](#グループ化付き検索)の 4 つの chunk に対して実行すると、次のようになります。
+`spell_correction` を指定すると、検索で見つかった文書が少ないとき、クエリのスペルを修正します（Issue #1960）。手順は Solr の spell-check コンポーネントと collation に沿っています。[検索の中のスペル修正](../laurus/spelling_correction.md#検索の中のスペル修正)を参照してください。検索の件数が `suggest_below`（既定は 10）未満なら、`query` の各語がそのフィールドのタームから候補を受け、語を候補で置き換えたクエリ（collation）で検索して、文書が見つかるかを確かめます。既定では各語の最もよい候補で 1 回だけ試し、`max_collation_tries` と `max_collations` を指定すると、次の組み合わせもよい順に試します（Issue #1991）。`{}` は既定の設定で修正します。[グループ化付き検索](#グループ化付き検索)の 4 つの chunk に対して実行すると、次のようになります。
 
 ```bash
 curl -X POST http://localhost:8080/v1/search \
@@ -534,13 +534,25 @@ curl -X POST http://localhost:8080/v1/search \
 ```
 
 ```json
-{"results":[],"spell_correction":{"collation":"body:ownership body:rules","replaced":false,"suggestions":[{"end_offset":13,"field":"body","start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"end_offset":23,"field":"body","start_offset":19,"suggestions":[{"freq":1,"score":0.75,"word":"rules"}],"token":"ruls"}]}}
+{"results":[],"spell_correction":{"collations":[{"corrections":[{"end_offset":13,"start_offset":5,"token":"ownrship","word":"ownership"},{"end_offset":23,"start_offset":19,"token":"ruls","word":"rules"}],"query":"body:ownership body:rules"}],"replaced":false,"suggestions":[{"end_offset":13,"field":"body","start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"end_offset":23,"field":"body","start_offset":19,"suggestions":[{"freq":1,"score":0.75,"word":"rules"}],"token":"ruls"}]}}
 ```
 
-レスポンスには `"spell_correction"` が付きます。`suggestions` は、調べた語ごとに、クエリの中の順に 1 つの要素を持ちます。要素の形は [`POST /v1/suggest`](#スペル修正の候補) のトークンと同じで、オフセットは `query` の中のバイトの位置です。`collation` は、クエリが変わり、文書が見つかったときだけ付きます。`replaced` は、検索結果が collation のものかを表します。検索結果は、`replace_below` が求めない限りクエリ自身のものです。`{"replace_below": 1}` と `"track_total_hits": true` では、クエリで文書が見つからなかったので、検索結果と `total_hits` は collation のものになり、`collation_total_hits` は `track_total_hits` のとおりに数えた collation の件数です。
+レスポンスには `"spell_correction"` が付きます。`suggestions` は、調べた語ごとに、クエリの中の順に 1 つの要素を持ちます。要素の形は [`POST /v1/suggest`](#スペル修正の候補) のトークンと同じで、オフセットは `query` の中のバイトの位置です。`collations` は、文書を見つけた collation をよい順に持ち、無ければ `[]` です。それぞれ `query`、`track_total_hits` を求めたときの `total_hits`、語ごとの `corrections`（語、`query` の中のバイトの位置、その場所に置いた候補）を持ちます。`replaced` は、検索結果が最初の collation のものかを表します。検索結果は、`replace_below` が求めない限りクエリ自身のものです。`{"replace_below": 1}` と `"track_total_hits": true` では、クエリで文書が見つからなかったので、検索結果と `total_hits` は collation のものになります。
 
 ```json
-{"results":[{"fields":{"body":"Rust ownership rules for Rust programs"},"id":"manual","score":1.4912441968917847}],"spell_correction":{"collation":"body:ownership body:rules","collation_total_hits":{"relation":"eq","value":1},"replaced":true,"suggestions":[{"end_offset":13,"field":"body","start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"end_offset":23,"field":"body","start_offset":19,"suggestions":[{"freq":1,"score":0.75,"word":"rules"}],"token":"ruls"}]},"total_hits":{"relation":"eq","value":1}}
+{"results":[{"fields":{"body":"Rust ownership rules for Rust programs"},"id":"manual","score":1.4912441968917847}],"spell_correction":{"collations":[{"corrections":[{"end_offset":13,"start_offset":5,"token":"ownrship","word":"ownership"},{"end_offset":23,"start_offset":19,"token":"ruls","word":"rules"}],"query":"body:ownership body:rules","total_hits":{"relation":"eq","value":1}}],"replaced":true,"suggestions":[{"end_offset":13,"field":"body","start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"end_offset":23,"field":"body","start_offset":19,"suggestions":[{"freq":1,"score":0.75,"word":"rules"}],"token":"ruls"}]},"total_hits":{"relation":"eq","value":1}}
+```
+
+`num_sug` を 2 にすると、語「ruls」は「rules」と「rust」を受けます。`"max_collation_tries": 4, "max_collations": 3` は組み合わせをよい順に試します。「ownrship」の候補は 1 つなので組み合わせは 2 つで、どちらも文書を見つけます（Issue #1991）。
+
+```bash
+curl -X POST http://localhost:8080/v1/search \
+  -H 'Content-Type: application/json' \
+  -d '{"query": "body:ownrship body:ruls", "track_total_hits": true, "spell_correction": {"num_sug": 2, "max_collation_tries": 4, "max_collations": 3}}'
+```
+
+```json
+{"results":[],"spell_correction":{"collations":[{"corrections":[{"end_offset":13,"start_offset":5,"token":"ownrship","word":"ownership"},{"end_offset":23,"start_offset":19,"token":"ruls","word":"rules"}],"query":"body:ownership body:rules","total_hits":{"relation":"eq","value":1}},{"corrections":[{"end_offset":13,"start_offset":5,"token":"ownrship","word":"ownership"},{"end_offset":23,"start_offset":19,"token":"ruls","word":"rust"}],"query":"body:ownership body:rust","total_hits":{"relation":"eq","value":3}}],"replaced":false,"suggestions":[{"end_offset":13,"field":"body","start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"end_offset":23,"field":"body","start_offset":19,"suggestions":[{"freq":1,"score":0.75,"word":"rules"},{"freq":3,"score":0.5,"word":"rust"}],"token":"ruls"}]},"total_hits":{"relation":"eq","value":0}}
 ```
 
 オブジェクトは次のキーを受けます。省いたキーと `null` は既定値になります。
@@ -549,20 +561,23 @@ curl -X POST http://localhost:8080/v1/search \
 | :--- | :--- | :--- | :--- |
 | `field` | string | スキーマの最初のデフォルトのフィールド | フィールドの無い語を調べる、索引つきの Text フィールド |
 | `suggest_below` | integer | `10` | 検索の件数がこれ未満のとき、語が候補を受ける（Solr の `spellcheck.maxResultsForSuggest` に 1 を足した値）。ハイブリッド検索の件数はベクトルの一致も数える |
-| `replace_below` | integer | `0` | 検索の件数がこれ未満で、collation で文書が見つかったとき、検索結果と件数を collation のものにする。`0` では、Solr や Elasticsearch と同じく置き換えない |
-| `num_sug` | integer | `1` | 語ごとの候補の最大数（1 以上）。collation には最もよいものを使う |
+| `replace_below` | integer | `0` | 検索の件数がこれ未満で、collation で文書が見つかったとき、検索結果と件数を、最初に見つかった collation のものにする。`0` では、Solr や Elasticsearch と同じく置き換えない |
+| `num_sug` | integer | `1` | 語ごとの候補の最大数（1 以上）。collation は候補を順に使う |
 | `suggest_mode`、`max_edits`、`min_prefix`、`max_inspections`、`accuracy`、`threshold_frequency`、`min_query_length`、`max_query_length`、`max_query_frequency`、`comparator` | | [`POST /v1/suggest`](#スペル修正の候補)と同じ | スペルチェッカーの設定 |
+| `max_collations` | integer | `1` | 返す collation の数の上限（1 以上）。どれも文書を見つけたもの |
+| `max_collation_tries` | integer | `1` | 候補の組み合わせを、よい順にいくつ取り出すか（1 以上）。クエリを変える組み合わせはそれぞれ検索する。サーバーの [`max_collation_tries`](configuration.md#indexquery_limits-セクション)（既定 100）以下 |
 
 `spell_correction` を指定しない検索と `null` の検索は修正せず、`"spell_correction"` のない本文を返します。調べるのは、索引つきの Text フィールドに対する `query` の単純なタームとフレーズだけです。`-` や `NOT` の下の語、ファジー、ワイルドカード、範囲、地理の値、ベクトルの句は調べず、collation でも元のまま残します。不正な `spell_correction` は、本文のほかのキーと同じく、キーを名指しして `400 Bad Request` で拒否されます。
 
 ```json
-{"error":{"code":400,"message":"unknown key \"size\" in spell_correction (expected \"field\", \"suggest_below\", \"replace_below\", \"num_sug\", \"suggest_mode\", \"max_edits\", \"min_prefix\", \"max_inspections\", \"accuracy\", \"threshold_frequency\", \"min_query_length\", \"max_query_length\", \"max_query_frequency\", or \"comparator\")"}}
+{"error":{"code":400,"message":"unknown key \"size\" in spell_correction (expected \"field\", \"suggest_below\", \"replace_below\", \"num_sug\", \"suggest_mode\", \"max_edits\", \"min_prefix\", \"max_inspections\", \"accuracy\", \"threshold_frequency\", \"min_query_length\", \"max_query_length\", \"max_query_frequency\", \"comparator\", \"max_collations\", or \"max_collation_tries\")"}}
 ```
 
-エンジンが拒否する値（`num_sug` が 0、`field` が索引つきの Text フィールドでない、など）も同じく拒否されます。
+エンジンが拒否する値（`num_sug` が 0、`field` が索引つきの Text フィールドでない、サーバーが許すより多い `max_collation_tries`、など）も同じく拒否されます。
 
 ```json
 {"error":{"code":400,"message":"Invalid argument: spell_correction: num_sug must be 1 or more, got 0"}}
+{"error":{"code":400,"message":"Invalid argument: spell_correction: max_collation_tries is 101, more than the engine's max_collation_tries (100)"}}
 ```
 
 #### 部分の結果を返す検索
@@ -657,7 +672,7 @@ curl -X POST http://localhost:8080/v1/search/batch \
 同じく、各クエリはそれぞれの [`spell_correction`](#スペル修正付き検索) を持ち、修正を求めたクエリの要素にだけ `"spell_correction"` が付きます（Issue #1960）。`{"queries": [{"query": "body:ownrship", "spell_correction": {}}, {"query": "body:garbage", "limit": 1}]}` では次のようになります。
 
 ```json
-{"results":[{"results":[],"spell_correction":{"collation":"body:ownership","replaced":false,"suggestions":[{"end_offset":13,"field":"body","start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"}]}},{"results":[{"fields":{"body":"Why Rust has no garbage collector"},"id":"faq","score":0.9227996468544006}]}]}
+{"results":[{"results":[],"spell_correction":{"collations":[{"corrections":[{"end_offset":13,"start_offset":5,"token":"ownrship","word":"ownership"}],"query":"body:ownership"}],"replaced":false,"suggestions":[{"end_offset":13,"field":"body","start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"}]}},{"results":[{"fields":{"body":"Why Rust has no garbage collector"},"id":"faq","score":0.9227996468544006}]}]}
 ```
 
 各クエリは、それぞれの [`allow_partial_results`](#部分の結果を返す検索) も持ち、

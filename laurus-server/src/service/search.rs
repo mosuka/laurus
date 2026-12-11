@@ -542,11 +542,18 @@ mod tests {
             .results;
         let collations: Vec<_> = responses
             .iter()
-            .map(|r| r.spell_correction.as_ref().map(|c| c.collation.clone()))
+            .map(|r| {
+                r.spell_correction.as_ref().map(|c| {
+                    c.collations
+                        .iter()
+                        .map(|collation| collation.query.clone())
+                        .collect::<Vec<_>>()
+                })
+            })
             .collect();
         assert_eq!(
             collations,
-            [Some(Some("title:rust".to_string())), None, Some(None)]
+            [Some(vec!["title:rust".to_string()]), None, Some(Vec::new())]
         );
     }
 }

@@ -741,9 +741,11 @@ few documents (Issue #1960), in the shape of Solr's spell-check component
 with collation; see
 [Spell Correction in a Search](../laurus/spelling_correction.md#spell-correction-in-a-search).
 When the search's total is below `suggest_below` (10 by default), each word
-of `query` gets suggestions from the terms of its field, the best of each
-replaces the word (the collation), and the collation is searched once to see
-that it finds documents. `{}` corrects with the defaults. With the four
+of `query` gets suggestions from the terms of its field, and `query` with its
+words replaced by them (a collation) is searched to see that it finds
+documents: by default once, with the best suggestion of each word, and with
+`max_collation_tries` and `max_collations`, the next combinations, best
+first (Issue #1991). `{}` corrects with the defaults. With the four
 chunks of the [grouping example](#search-with-grouping):
 
 ```bash
@@ -753,22 +755,38 @@ curl -X POST http://localhost:8080/v1/search \
 ```
 
 ```json
-{"results":[],"spell_correction":{"collation":"body:ownership body:rules","replaced":false,"suggestions":[{"end_offset":13,"field":"body","start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"end_offset":23,"field":"body","start_offset":19,"suggestions":[{"freq":1,"score":0.75,"word":"rules"}],"token":"ruls"}]}}
+{"results":[],"spell_correction":{"collations":[{"corrections":[{"end_offset":13,"start_offset":5,"token":"ownrship","word":"ownership"},{"end_offset":23,"start_offset":19,"token":"ruls","word":"rules"}],"query":"body:ownership body:rules"}],"replaced":false,"suggestions":[{"end_offset":13,"field":"body","start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"end_offset":23,"field":"body","start_offset":19,"suggestions":[{"freq":1,"score":0.75,"word":"rules"}],"token":"ruls"}]}}
 ```
 
 The response gains `"spell_correction"`. `suggestions` has one entry per
 word checked, in the order of the query, in the shape of a token of
 [`POST /v1/suggest`](#spelling-suggestions), with its byte offsets in
-`query`. `collation` is present when it changes the query and finds
-documents, and `replaced` tells whether the results are the collation's.
-They are the query's own unless `replace_below` asks otherwise: with
+`query`. `collations` holds the collations that found documents, best
+first, `[]` when none did: each its `query`, its `total_hits` when
+`track_total_hits` asked, and the `corrections` of its words, each with the
+word, its byte offsets in `query` and the suggestion put in its place.
+`replaced` tells whether the results are those of the first collation. They
+are the query's own unless `replace_below` asks otherwise: with
 `{"replace_below": 1}` and `"track_total_hits": true`, the query found no
-documents, so the results and `total_hits` are the collation's, and
-`collation_total_hits` is the collation's total, counted as
-`track_total_hits` asks:
+documents, so the results and `total_hits` are the collation's:
 
 ```json
-{"results":[{"fields":{"body":"Rust ownership rules for Rust programs"},"id":"manual","score":1.4912441968917847}],"spell_correction":{"collation":"body:ownership body:rules","collation_total_hits":{"relation":"eq","value":1},"replaced":true,"suggestions":[{"end_offset":13,"field":"body","start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"end_offset":23,"field":"body","start_offset":19,"suggestions":[{"freq":1,"score":0.75,"word":"rules"}],"token":"ruls"}]},"total_hits":{"relation":"eq","value":1}}
+{"results":[{"fields":{"body":"Rust ownership rules for Rust programs"},"id":"manual","score":1.4912441968917847}],"spell_correction":{"collations":[{"corrections":[{"end_offset":13,"start_offset":5,"token":"ownrship","word":"ownership"},{"end_offset":23,"start_offset":19,"token":"ruls","word":"rules"}],"query":"body:ownership body:rules","total_hits":{"relation":"eq","value":1}}],"replaced":true,"suggestions":[{"end_offset":13,"field":"body","start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"end_offset":23,"field":"body","start_offset":19,"suggestions":[{"freq":1,"score":0.75,"word":"rules"}],"token":"ruls"}]},"total_hits":{"relation":"eq","value":1}}
+```
+
+With `num_sug` 2, the word "ruls" gets "rules" and "rust", and
+`"max_collation_tries": 4, "max_collations": 3` tries the combinations best
+first: "ownrship" has one suggestion, so there are two, and both find
+documents (Issue #1991):
+
+```bash
+curl -X POST http://localhost:8080/v1/search \
+  -H 'Content-Type: application/json' \
+  -d '{"query": "body:ownrship body:ruls", "track_total_hits": true, "spell_correction": {"num_sug": 2, "max_collation_tries": 4, "max_collations": 3}}'
+```
+
+```json
+{"results":[],"spell_correction":{"collations":[{"corrections":[{"end_offset":13,"start_offset":5,"token":"ownrship","word":"ownership"},{"end_offset":23,"start_offset":19,"token":"ruls","word":"rules"}],"query":"body:ownership body:rules","total_hits":{"relation":"eq","value":1}},{"corrections":[{"end_offset":13,"start_offset":5,"token":"ownrship","word":"ownership"},{"end_offset":23,"start_offset":19,"token":"ruls","word":"rust"}],"query":"body:ownership body:rust","total_hits":{"relation":"eq","value":3}}],"replaced":false,"suggestions":[{"end_offset":13,"field":"body","start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"end_offset":23,"field":"body","start_offset":19,"suggestions":[{"freq":1,"score":0.75,"word":"rules"},{"freq":3,"score":0.5,"word":"rust"}],"token":"ruls"}]},"total_hits":{"relation":"eq","value":0}}
 ```
 
 The object takes these keys; a key left out or `null` keeps its default:
@@ -777,9 +795,11 @@ The object takes these keys; a key left out or `null` keeps its default:
 | :--- | :--- | :--- | :--- |
 | `field` | string | the schema's first default field | The indexed Text field a word with no field is checked in |
 | `suggest_below` | integer | `10` | The words get suggestions when the search's total is below this (Solr's `spellcheck.maxResultsForSuggest` plus one). A hybrid search's total counts its vector hits too |
-| `replace_below` | integer | `0` | When the search's total is below this and the collation finds documents, the results and the total are the collation's. `0` never replaces them, as in Solr and Elasticsearch |
-| `num_sug` | integer | `1` | The most suggestions per word, 1 or more; the collation uses the best |
+| `replace_below` | integer | `0` | When the search's total is below this and a collation finds documents, the results and the total are those of the first collation found. `0` never replaces them, as in Solr and Elasticsearch |
+| `num_sug` | integer | `1` | The most suggestions per word, 1 or more; the collations take them in order |
 | `suggest_mode`, `max_edits`, `min_prefix`, `max_inspections`, `accuracy`, `threshold_frequency`, `min_query_length`, `max_query_length`, `max_query_frequency`, `comparator` | | as in [`POST /v1/suggest`](#spelling-suggestions) | The spell checker's settings |
+| `max_collations` | integer | `1` | The most collations returned, each one that found documents, 1 or more |
+| `max_collation_tries` | integer | `1` | How many combinations of the suggestions are taken, best first, 1 or more; each that changes the query is searched. At most the server's [`max_collation_tries`](configuration.md#indexquery_limits-section) (100 by default) |
 
 A search without `spell_correction`, or with `null`, corrects nothing and
 returns the body without `"spell_correction"`. Only the plain terms and
@@ -789,14 +809,16 @@ the collation keeps as written. A malformed `spell_correction` is rejected
 with `400 Bad Request` naming the key, as for the other keys of the body:
 
 ```json
-{"error":{"code":400,"message":"unknown key \"size\" in spell_correction (expected \"field\", \"suggest_below\", \"replace_below\", \"num_sug\", \"suggest_mode\", \"max_edits\", \"min_prefix\", \"max_inspections\", \"accuracy\", \"threshold_frequency\", \"min_query_length\", \"max_query_length\", \"max_query_frequency\", or \"comparator\")"}}
+{"error":{"code":400,"message":"unknown key \"size\" in spell_correction (expected \"field\", \"suggest_below\", \"replace_below\", \"num_sug\", \"suggest_mode\", \"max_edits\", \"min_prefix\", \"max_inspections\", \"accuracy\", \"threshold_frequency\", \"min_query_length\", \"max_query_length\", \"max_query_frequency\", \"comparator\", \"max_collations\", or \"max_collation_tries\")"}}
 ```
 
-and so is a value the engine rejects, such as a `num_sug` of 0, or a
-`field` that is not an indexed Text field:
+and so is a value the engine rejects, such as a `num_sug` of 0, a `field`
+that is not an indexed Text field, or more `max_collation_tries` than the
+server allows:
 
 ```json
 {"error":{"code":400,"message":"Invalid argument: spell_correction: num_sug must be 1 or more, got 0"}}
+{"error":{"code":400,"message":"Invalid argument: spell_correction: max_collation_tries is 101, more than the engine's max_collation_tries (100)"}}
 ```
 
 #### Search with Partial Results
@@ -911,7 +933,7 @@ Likewise, each query takes its own
 `{"queries": [{"query": "body:ownrship", "spell_correction": {}}, {"query": "body:garbage", "limit": 1}]}`:
 
 ```json
-{"results":[{"results":[],"spell_correction":{"collation":"body:ownership","replaced":false,"suggestions":[{"end_offset":13,"field":"body","start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"}]}},{"results":[{"fields":{"body":"Why Rust has no garbage collector"},"id":"faq","score":0.9227996468544006}]}]}
+{"results":[{"results":[],"spell_correction":{"collations":[{"corrections":[{"end_offset":13,"start_offset":5,"token":"ownrship","word":"ownership"}],"query":"body:ownership"}],"replaced":false,"suggestions":[{"end_offset":13,"field":"body","start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"}]}},{"results":[{"fields":{"body":"Why Rust has no garbage collector"},"id":"faq","score":0.9227996468544006}]}]}
 ```
 
 Each query also takes its own

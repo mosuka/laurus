@@ -8,7 +8,10 @@
 //! so that their keys and checks cannot drift apart. The checker's settings
 //! are read as a suggest request's are ([`super::suggest`]).
 
-use laurus::{SpellCorrection, SpellCorrectionResult, SuggestMode, SuggestWordComparator};
+use laurus::{
+    Collation, Correction, SpellCorrection, SpellCorrectionResult, SuggestMode,
+    SuggestWordComparator,
+};
 use serde_json::{Value, json};
 
 use crate::convert::json::{
@@ -40,6 +43,8 @@ pub const SPELL_CORRECTION_KEYS: &[&str] = &[
     "max_query_length",
     "max_query_frequency",
     "comparator",
+    "max_collations",
+    "max_collation_tries",
 ];
 
 /// Build a [`SpellCorrection`] from the proto params. An unset setting, and
@@ -95,21 +100,46 @@ pub fn from_proto(proto: &v1::SpellCorrectionParams) -> Result<SpellCorrection, 
     if let Some(comparator) = comparator_from_proto(proto.comparator)? {
         correction.comparator = comparator;
     }
+    if let Some(max_collations) = proto.max_collations {
+        correction.max_collations = max_collations as usize;
+    }
+    if let Some(max_collation_tries) = proto.max_collation_tries {
+        correction.max_collation_tries = max_collation_tries as usize;
+    }
     Ok(correction)
 }
 
-/// Convert what the engine's spell correction found to proto: its best
-/// collation, the only one a request that cannot ask for more tries finds
+/// Convert what the engine's spell correction found to proto: the
+/// suggestions, and the collations that found documents, best first
 /// (Issue #1991).
 pub fn result_to_proto(result: &SpellCorrectionResult) -> v1::SpellCorrectionResult {
-    let best = result.collations.first();
     v1::SpellCorrectionResult {
         suggestions: result.suggestions.iter().map(token_to_proto).collect(),
-        collation: best.map(|collation| collation.query.clone()),
-        collation_total_hits: best
-            .and_then(|collation| collation.total_hits.as_ref())
-            .map(total_hits_to_proto),
         replaced: result.replaced,
+        collations: result.collations.iter().map(collation_to_proto).collect(),
+    }
+}
+
+/// Convert a collation to proto.
+fn collation_to_proto(collation: &Collation) -> v1::Collation {
+    v1::Collation {
+        query: collation.query.clone(),
+        total_hits: collation.total_hits.as_ref().map(total_hits_to_proto),
+        corrections: collation
+            .corrections
+            .iter()
+            .map(correction_to_proto)
+            .collect(),
+    }
+}
+
+/// Convert a word a collation replaced to proto.
+fn correction_to_proto(correction: &Correction) -> v1::Correction {
+    v1::Correction {
+        token: correction.token.clone(),
+        start_offset: correction.start_offset as u64,
+        end_offset: correction.end_offset as u64,
+        word: correction.word.clone(),
     }
 }
 
@@ -118,7 +148,8 @@ pub fn result_to_proto(result: &SpellCorrectionResult) -> v1::SpellCorrectionRes
 /// `--spell-correction`:
 ///
 /// ```json
-/// {"suggest_below": 5, "replace_below": 1, "suggest_mode": "more_popular"}
+/// {"suggest_below": 5, "replace_below": 1, "suggest_mode": "more_popular",
+///  "num_sug": 2, "max_collation_tries": 4, "max_collations": 2}
 /// ```
 ///
 /// Every key of [`SPELL_CORRECTION_KEYS`] is optional, and a missing key
@@ -163,6 +194,8 @@ pub fn params_from_json(json: &Value) -> Result<v1::SpellCorrectionParams, Strin
         max_query_length: u32_key("max_query_length")?,
         max_query_frequency: f32_key("max_query_frequency")?,
         comparator: comparator.into(),
+        max_collations: u32_key("max_collations")?,
+        max_collation_tries: u32_key("max_collation_tries")?,
     })
 }
 
@@ -179,20 +212,39 @@ fn named<T>(result: Result<T, String>) -> Result<T, String> {
 /// ```json
 /// {"suggestions": [{"field": "title", "token": "serch", "start_offset": 0, "end_offset": 5,
 ///                   "suggestions": [{"word": "search", "score": 0.8, "freq": 2}]}],
-///  "collation": "search", "replaced": false}
+///  "collations": [{"query": "search",
+///                  "corrections": [{"token": "serch", "start_offset": 0, "end_offset": 5,
+///                                   "word": "search"}]}],
+///  "replaced": false}
 /// ```
 ///
-/// `"collation"` and `"collation_total_hits"` are present only when set.
+/// `"collations"` is present always, `[]` when none found documents (Issue
+/// #1991); a collation's `"total_hits"` only when set.
 pub fn result_to_json(result: &v1::SpellCorrectionResult) -> Value {
-    let mut body = json!({
+    json!({
         "suggestions": result.suggestions.iter().map(token_to_json).collect::<Vec<_>>(),
+        "collations": result.collations.iter().map(collation_to_json).collect::<Vec<_>>(),
         "replaced": result.replaced,
+    })
+}
+
+/// The JSON form of a proto collation, its `"total_hits"` only when set.
+fn collation_to_json(collation: &v1::Collation) -> Value {
+    let mut body = json!({
+        "query": collation.query,
+        "corrections": collation
+            .corrections
+            .iter()
+            .map(|correction| json!({
+                "token": correction.token,
+                "start_offset": correction.start_offset,
+                "end_offset": correction.end_offset,
+                "word": correction.word,
+            }))
+            .collect::<Vec<_>>(),
     });
-    if let Some(collation) = &result.collation {
-        body["collation"] = json!(collation);
-    }
-    if let Some(total) = &result.collation_total_hits {
-        body["collation_total_hits"] = total_hits_to_json(total);
+    if let Some(total) = &collation.total_hits {
+        body["total_hits"] = total_hits_to_json(total);
     }
     body
 }
@@ -200,7 +252,7 @@ pub fn result_to_json(result: &v1::SpellCorrectionResult) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use laurus::{Collation, SuggestWord, TermSuggestions, TotalHits};
+    use laurus::{SuggestWord, TermSuggestions, TotalHits};
 
     fn proto(json: Value) -> v1::SpellCorrectionParams {
         params_from_json(&json).unwrap()
@@ -238,6 +290,8 @@ mod tests {
             "max_query_length": 9,
             "max_query_frequency": 0.5,
             "comparator": "frequency",
+            "max_collations": 2,
+            "max_collation_tries": 4,
         })))
         .unwrap();
         let expected = SpellCorrection::new()
@@ -254,9 +308,11 @@ mod tests {
             .min_query_length(3)
             .max_query_length(9)
             .max_query_frequency(0.5)
-            .comparator(SuggestWordComparator::Frequency);
+            .comparator(SuggestWordComparator::Frequency)
+            .max_collations(2)
+            .max_collation_tries(4);
         assert_eq!(correction, expected);
-        assert_eq!(SPELL_CORRECTION_KEYS.len(), 14);
+        assert_eq!(SPELL_CORRECTION_KEYS.len(), 16);
     }
 
     /// A key the form does not take is refused, naming it; `null` keeps
@@ -267,7 +323,12 @@ mod tests {
         assert!(error.contains("unknown key \"text\""), "{error}");
         assert!(error.contains("spell_correction"), "{error}");
         assert_eq!(
-            proto(json!({"num_sug": null, "field": null})),
+            proto(json!({
+                "num_sug": null,
+                "field": null,
+                "max_collations": null,
+                "max_collation_tries": null,
+            })),
             v1::SpellCorrectionParams::default()
         );
     }
@@ -301,6 +362,14 @@ mod tests {
             (
                 json!({"comparator": "length"}),
                 "spell_correction.comparator",
+            ),
+            (
+                json!({"max_collations": -1}),
+                "spell_correction.max_collations",
+            ),
+            (
+                json!({"max_collation_tries": "4"}),
+                "spell_correction.max_collation_tries",
             ),
         ];
         let mut accepted = Vec::new();
@@ -340,7 +409,8 @@ mod tests {
     }
 
     /// The result keeps each word with its field, offsets and suggestions,
-    /// and writes the collation and its total only when set.
+    /// and each collation, best first, with the words it replaced, its total
+    /// only when set; `collations` is `[]` when none was found.
     #[test]
     fn the_result_keeps_each_word_and_writes_what_is_set() {
         let result = SpellCorrectionResult {
@@ -355,11 +425,28 @@ mod tests {
                     freq: 2,
                 }],
             }],
-            collations: vec![Collation {
-                query: "title:greeting".to_string(),
-                total_hits: Some(TotalHits::exact(2)),
-                corrections: Vec::new(),
-            }],
+            collations: vec![
+                Collation {
+                    query: "title:greeting".to_string(),
+                    total_hits: Some(TotalHits::exact(2)),
+                    corrections: vec![Correction {
+                        token: "greting".to_string(),
+                        start_offset: 6,
+                        end_offset: 13,
+                        word: "greeting".to_string(),
+                    }],
+                },
+                Collation {
+                    query: "title:greetings".to_string(),
+                    total_hits: None,
+                    corrections: vec![Correction {
+                        token: "greting".to_string(),
+                        start_offset: 6,
+                        end_offset: 13,
+                        word: "greetings".to_string(),
+                    }],
+                },
+            ],
             replaced: true,
         };
         assert_eq!(
@@ -369,14 +456,29 @@ mod tests {
                     "field": "title", "token": "greting", "start_offset": 6, "end_offset": 13,
                     "suggestions": [{"word": "greeting", "score": 0.875, "freq": 2}],
                 }],
-                "collation": "title:greeting",
-                "collation_total_hits": {"value": 2, "relation": "eq"},
+                "collations": [
+                    {
+                        "query": "title:greeting",
+                        "total_hits": {"value": 2, "relation": "eq"},
+                        "corrections": [{
+                            "token": "greting", "start_offset": 6, "end_offset": 13,
+                            "word": "greeting",
+                        }],
+                    },
+                    {
+                        "query": "title:greetings",
+                        "corrections": [{
+                            "token": "greting", "start_offset": 6, "end_offset": 13,
+                            "word": "greetings",
+                        }],
+                    },
+                ],
                 "replaced": true,
             })
         );
         assert_eq!(
             result_to_json(&result_to_proto(&SpellCorrectionResult::default())),
-            json!({"suggestions": [], "replaced": false})
+            json!({"suggestions": [], "collations": [], "replaced": false})
         );
     }
 }

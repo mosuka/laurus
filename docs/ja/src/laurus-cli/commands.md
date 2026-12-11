@@ -765,7 +765,7 @@ error: invalid value 'yes' for '--track-total-hits <N|true|false>': expected an 
 
 ### スペル修正
 
-`--spell-correction` を指定すると、検索で見つかった文書が少ないとき、クエリのスペルを修正します（Issue #1960）。HTTP ゲートウェイの [`spell_correction`](../laurus-server/http_gateway.md#スペル修正付き検索) と同じく、検索の件数が `suggest_below`（既定は 10）未満なら、クエリの各語がそのフィールドのタームから候補を受け、各語を最もよい候補で置き換えたクエリ（collation）で 1 回検索して、文書が見つかるかを確かめます。文書が見つかった collation は、検索結果の下に表示されます。上のグループ化の例の 4 つの chunk に対して実行すると、次のようになります。
+`--spell-correction` を指定すると、検索で見つかった文書が少ないとき、クエリのスペルを修正します（Issue #1960）。HTTP ゲートウェイの [`spell_correction`](../laurus-server/http_gateway.md#スペル修正付き検索) と同じく、検索の件数が `suggest_below`（既定は 10）未満なら、クエリの各語がそのフィールドのタームから候補を受け、語を候補で置き換えたクエリ（collation）で検索して、文書が見つかるかを確かめます。既定では各語の最もよい候補で 1 回だけ試し、`max_collation_tries` と `max_collations` を指定すると、次の組み合わせもよい順に試します（Issue #1991）。文書が見つかった collation は、検索結果の下に 1 行ずつ表示されます。上のグループ化の例の 4 つの chunk に対して実行すると、次のようになります。
 
 ```bash
 laurus search "body:ownrship body:ruls" --spell-correction
@@ -791,6 +791,18 @@ laurus search "body:ownrship body:ruls" --spell-correction='{"replace_below": 1}
 Showing results for: body:ownership body:rules
 ```
 
+`num_sug` を 2 にすると、「ruls」は「rules」と「rust」を受け、2 つの組み合わせがどちらも文書を見つけます。2 つ目からは `Or:` で表示されます。
+
+```bash
+laurus search "body:ownrship body:ruls" --spell-correction='{"num_sug": 2, "max_collation_tries": 4, "max_collations": 3}'
+```
+
+```text
+No results found.
+Did you mean: body:ownership body:rules
+Or: body:ownership body:rust
+```
+
 値を渡すには `=` が要ります。`=` がなければ次の引数は値として読まれないので、`laurus search --spell-correction "body:ownrship"` は `body:ownrship` をクエリとして受けます。JSON では、オブジェクトにゲートウェイと同じ `"spell_correction"` が付きます。
 
 ```bash
@@ -801,7 +813,25 @@ laurus --format json search "body:ownrship body:ruls" --spell-correction
 {
   "results": [],
   "spell_correction": {
-    "collation": "body:ownership body:rules",
+    "collations": [
+      {
+        "corrections": [
+          {
+            "end_offset": 13,
+            "start_offset": 5,
+            "token": "ownrship",
+            "word": "ownership"
+          },
+          {
+            "end_offset": 23,
+            "start_offset": 19,
+            "token": "ruls",
+            "word": "rules"
+          }
+        ],
+        "query": "body:ownership body:rules"
+      }
+    ],
     "replaced": false,
     "suggestions": [
       {
@@ -838,7 +868,7 @@ laurus --format json search "body:ownrship body:ruls" --spell-correction
 オブジェクトが受けないキーや、型の違う値は、索引を開く前に拒否されます。
 
 ```text
-error: invalid value '{"size": 3}' for '--spell-correction[=<JSON>]': unknown key "size" in spell_correction (expected "field", "suggest_below", "replace_below", "num_sug", "suggest_mode", "max_edits", "min_prefix", "max_inspections", "accuracy", "threshold_frequency", "min_query_length", "max_query_length", "max_query_frequency", or "comparator")
+error: invalid value '{"size": 3}' for '--spell-correction[=<JSON>]': unknown key "size" in spell_correction (expected "field", "suggest_below", "replace_below", "num_sug", "suggest_mode", "max_edits", "min_prefix", "max_inspections", "accuracy", "threshold_frequency", "min_query_length", "max_query_length", "max_query_frequency", "comparator", "max_collations", or "max_collation_tries")
 ```
 
 ---

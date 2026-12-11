@@ -779,17 +779,19 @@ Issue #1551 より前は、この 3 つのフィールドが proto3 の素のス
 
 ### SpellCorrectionParams
 
-検索がクエリのスペルをどう修正するかを決めます（Issue #1960）。`laurus` クレートの `SpellCorrection` にあたります。[検索の中のスペル修正](../laurus/spelling_correction.md#検索の中のスペル修正)を参照してください。検索は、`track_total_hits` の指定によらず、しきい値が求めるところまで一致を数えます。件数が `suggest_below` 未満なら、`query` の各語がそのフィールドのタームから候補を受け、各語を最もよい候補で置き換えたクエリ（collation）で 1 回検索して、文書が見つかるかを確かめます。未指定のフィールドは `laurus` の既定値になります。
+検索がクエリのスペルをどう修正するかを決めます（Issue #1960）。`laurus` クレートの `SpellCorrection` にあたります。[検索の中のスペル修正](../laurus/spelling_correction.md#検索の中のスペル修正)を参照してください。検索は、`track_total_hits` の指定によらず、しきい値が求めるところまで一致を数えます。件数が `suggest_below` 未満なら、`query` の各語がそのフィールドのタームから候補を受け、語を候補で置き換えたクエリ（collation）で検索して、文書が見つかるかを確かめます。まず各語の最もよい候補で、次に候補のほかの組み合わせで、よい順に、`max_collation_tries` 回の試しと `max_collations` 個の collation が見つかるまで試します（Issue #1991。[試す collation](../laurus/spelling_correction.md#試す-collation) を参照）。未指定のフィールドは `laurus` の既定値になります。
 
 | フィールド | 型 | 説明 |
 | :--- | :--- | :--- |
 | `field` | `optional string` | フィールドの無い語を調べる、索引つきの Text フィールド。未指定ならスキーマの最初のデフォルトのフィールド |
 | `suggest_below` | `optional uint64` | 検索の件数がこれ未満のとき、語が候補を受ける。ハイブリッド検索の件数はベクトルの一致も数える。未指定なら 10 |
-| `replace_below` | `optional uint64` | 検索の件数がこれ未満で、collation で文書が見つかったとき、応答の `results` と `total_hits` を collation のものにする。未指定なら 0 で、置き換えない |
+| `replace_below` | `optional uint64` | 検索の件数がこれ未満で、collation で文書が見つかったとき、応答の `results` と `total_hits` を、最初に見つかった collation のものにする。未指定なら 0 で、置き換えない |
 | `num_sug` | `optional uint32` | 語ごとの候補の最大数（1 以上）。未指定なら 1 |
 | `suggest_mode` … `comparator` | | スペルチェッカーの設定。型・番号・既定値は [`Suggest`](#suggest) の要求と同じ（フィールド 5〜14） |
+| `max_collations` | `optional uint32` | 返す collation の数の上限（1 以上）。どれも文書を見つけたもの。未指定なら 1 |
+| `max_collation_tries` | `optional uint32` | 候補の組み合わせを、よい順にいくつ取り出して試すか（1 以上）。`query` を変える組み合わせはそれぞれ検索する。組み合わせを増やすには、語に 2 つ以上の候補（`num_sug`）が要る。未指定なら 1 |
 
-値はエンジンが確かめます。索引つきの Text フィールドでない `field`、エンジンが拒否する設定、サーバーが知らない `suggest_mode`・`comparator` の番号は、何も検索する前に `INVALID_ARGUMENT` で拒否されます。調べる語が [`max_suggest_tokens`](configuration.md#indexquery_limits-セクション) より多い `query` も同じです。
+値はエンジンが確かめます。索引つきの Text フィールドでない `field`、エンジンが拒否する設定（0 の `max_collations`・`max_collation_tries` を含む）、サーバーが知らない `suggest_mode`・`comparator` の番号は、何も検索する前に `INVALID_ARGUMENT` で拒否されます。調べる語が [`max_suggest_tokens`](configuration.md#indexquery_limits-セクション) より多い `query` と、サーバーの [`max_collation_tries`](configuration.md#indexquery_limits-セクション)（既定 100）より大きい `max_collation_tries` も同じです。
 
 ### SpellCorrectionResult
 
@@ -798,9 +800,20 @@ Issue #1551 より前は、この 3 つのフィールドが proto3 の素のス
 | フィールド | 型 | 説明 |
 | :--- | :--- | :--- |
 | `suggestions` | `repeated TokenSuggestions` | 調べたクエリの語ごとの候補。クエリの中の順で、それぞれ `field` と `query` の中のバイトの位置を持つ。検索で十分な文書が見つかり、候補を求めなかったときは空。`SUGGEST_MODE_ALWAYS` では、Solr と同じく、索引にある語はそれ自身を最初の候補にする |
-| `collation` | `optional string` | 各語を最もよい候補で置き換えたクエリ。クエリが変わり、collation で文書が見つかったときだけ入る |
-| `collation_total_hits` | `optional TotalHits` | `track_total_hits` のとおりに数えた collation の件数。求めないときと、collation が無いときは入らない |
-| `replaced` | `bool` | 応答の `results` と `total_hits` が collation のものか |
+| `replaced` | `bool` | 応答の `results` と `total_hits` が、最初の collation のものか |
+| `collations` | `repeated Collation` | 文書を見つけた collation。よい順に、`max_collations` 個まで（Issue #1991）。検索で十分な文書が見つかり候補を求めなかったときと、試したどの collation も文書を見つけなかったときは空 |
+
+フィールド 2 と 3（Issue #1991 の前の、1 つの collation とその件数）は reserved です。
+
+### Collation
+
+文書を見つけた collation（Issue #1991）。
+
+| フィールド | 型 | 説明 |
+| :--- | :--- | :--- |
+| `query` | `string` | 語のいくつかを候補で置き換えたクエリ |
+| `total_hits` | `optional TotalHits` | `track_total_hits` のとおりに数えた件数。求めないときは入らない。2 つの部分の結果を合わせる hybrid のクエリでは、試した語の部分だけの件数 |
+| `corrections` | `repeated Correction` | 置き換えた語。クエリの中の順で、それぞれ解析した形の `token`、クエリの中のバイトの位置（`start_offset`・`end_offset`、`uint64`）、その場所に置いた候補の `word` を持つ |
 
 ### TotalHits
 

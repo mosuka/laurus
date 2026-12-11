@@ -484,7 +484,9 @@ pub struct SearchCommand {
     /// below `suggest_below` (default 10), each word of the query gets
     /// suggestions, and a corrected query that finds documents is shown as
     /// "Did you mean"; below `replace_below` (default 0, never), its
-    /// results are shown instead.
+    /// results are shown instead. `max_collation_tries` and
+    /// `max_collations` (default 1 each) try and show more of them, each on
+    /// its own line (Issue #1991).
     #[arg(
         long,
         value_name = "JSON",
@@ -779,6 +781,19 @@ mod tests {
                 SpellCorrection::new()
                     .replace_below(1)
                     .suggest_mode(SuggestMode::Always)
+            )
+        );
+        // Issue #1991: the settings of several collations.
+        assert_eq!(
+            correction(&[
+                "title:rust",
+                r#"--spell-correction={"max_collation_tries": 4, "max_collations": 2}"#
+            ])
+            .unwrap(),
+            Some(
+                SpellCorrection::new()
+                    .max_collation_tries(4)
+                    .max_collations(2)
             )
         );
         let search = search_args(&["--spell-correction", "title:rsut"]).unwrap();

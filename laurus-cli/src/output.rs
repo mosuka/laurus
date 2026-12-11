@@ -83,7 +83,7 @@ fn total_hits_line(total_hits: &TotalHits) -> String {
 /// The table [`print_search_response`] prints: the results, or "No results
 /// found." when there are none, followed by [`total_hits_line`] when the
 /// search asked for a total (Issue #1472), and by
-/// [`spell_correction_line`] when its spell correction found a collation
+/// [`spell_correction_lines`] when its spell correction found collations
 /// (Issue #1960).
 fn search_response_table(response: &SearchResponse) -> String {
     let mut text = search_results_table(&response.results);
@@ -91,28 +91,34 @@ fn search_response_table(response: &SearchResponse) -> String {
         text.push('\n');
         text.push_str(&total_hits_line(total_hits));
     }
-    if let Some(line) = response
-        .spell_correction
-        .as_ref()
-        .and_then(spell_correction_line)
-    {
-        text.push('\n');
-        text.push_str(&line);
+    if let Some(correction) = &response.spell_correction {
+        for line in spell_correction_lines(correction) {
+            text.push('\n');
+            text.push_str(&line);
+        }
     }
     text
 }
 
-/// The line under a table that shows a spell correction's best collation
-/// (Issue #1960): `Showing results for: <collation>` when the results are
-/// the collation's, `Did you mean: <collation>` otherwise; none without a
-/// collation.
-fn spell_correction_line(correction: &SpellCorrectionResult) -> Option<String> {
-    let collation = &correction.collations.first()?.query;
-    Some(if correction.replaced {
-        format!("Showing results for: {collation}")
-    } else {
-        format!("Did you mean: {collation}")
-    })
+/// The lines under a table that show a spell correction's collations, one
+/// per line, since a query string can hold spaces and commas: the best
+/// as `Showing results for: <collation>` when the results are its,
+/// `Did you mean: <collation>` otherwise (Issue #1960), and each further
+/// one as `Or: <collation>` (Issue #1991); none without a collation.
+fn spell_correction_lines(correction: &SpellCorrectionResult) -> Vec<String> {
+    correction
+        .collations
+        .iter()
+        .enumerate()
+        .map(|(i, collation)| {
+            let query = &collation.query;
+            match i {
+                0 if correction.replaced => format!("Showing results for: {query}"),
+                0 => format!("Did you mean: {query}"),
+                _ => format!("Or: {query}"),
+            }
+        })
+        .collect()
 }
 
 /// Search results as a table, or "No results found." when there are none.
@@ -812,18 +818,18 @@ mod tests {
 
     /// Issue #1960: the JSON has `"spell_correction"`, in the HTTP
     /// gateway's form, only when the search asked for one, and the table
-    /// shows the collation under the results.
+    /// shows the collations under the results, one per line (Issue #1991).
     #[test]
     fn a_spell_correction_is_shown_only_when_asked() {
-        let correction = |replaced: bool, collation: Option<&str>| SpellCorrectionResult {
+        let correction = |replaced: bool, collations: &[&str]| SpellCorrectionResult {
             suggestions: Vec::new(),
-            collations: collation
+            collations: collations
+                .iter()
                 .map(|query| laurus::Collation {
                     query: query.to_string(),
                     total_hits: None,
                     corrections: Vec::new(),
                 })
-                .into_iter()
                 .collect(),
             replaced,
         };
@@ -838,20 +844,32 @@ mod tests {
                 .is_none()
         );
         assert_eq!(
-            search_response_to_json(&with(correction(false, Some("search"))))["spell_correction"],
-            json!({"suggestions": [], "collation": "search", "replaced": false})
+            search_response_to_json(&with(correction(false, &["search"])))["spell_correction"],
+            json!({
+                "suggestions": [],
+                "collations": [{"query": "search", "corrections": []}],
+                "replaced": false,
+            })
         );
 
         let table = |result: SpellCorrectionResult| search_response_table(&with(result));
         assert_eq!(
-            table(correction(false, Some("search"))),
+            table(correction(false, &["search"])),
             "No results found.\nDid you mean: search"
         );
         assert_eq!(
-            table(correction(true, Some("search"))),
+            table(correction(true, &["search"])),
             "No results found.\nShowing results for: search"
         );
-        assert_eq!(table(correction(false, None)), "No results found.");
+        assert_eq!(
+            table(correction(false, &["a b", "a, c", "d"])),
+            "No results found.\nDid you mean: a b\nOr: a, c\nOr: d"
+        );
+        assert_eq!(
+            table(correction(true, &["a b", "d"])),
+            "No results found.\nShowing results for: a b\nOr: d"
+        );
+        assert_eq!(table(correction(false, &[])), "No results found.");
     }
 
     /// Issue #1472: the JSON output is an object, as the HTTP gateway's
