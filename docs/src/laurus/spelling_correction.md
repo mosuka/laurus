@@ -1,6 +1,6 @@
 # Spelling Correction
 
-Laurus suggests spelling corrections from the terms the index holds. `DirectSpellChecker` suggests corrections for one word; `Engine::suggest` suggests corrections for each word of a text, as Elasticsearch's term suggester does; `SpellCorrectedSearchEngine` corrects the words of a query and searches the correction.
+Laurus suggests spelling corrections from the terms the index holds. `DirectSpellChecker` suggests corrections for one word; `Engine::suggest` suggests corrections for each word of a text, as Elasticsearch's term suggester does; a search corrects the words of its query and searches the correction when its request asks for it (`SearchRequest::spell_correction`).
 
 ## Suggestions from the Index
 
@@ -158,68 +158,84 @@ Every token the analyzer gives is listed, one with no suggestions too, as in Ela
 - a Text field with `indexed: false`, which has no terms;
 - a `num_sug` or `max_inspections` of 0, or a setting the checker refuses or that is not finite.
 
-## Spell-Corrected Search
+## Spell Correction in a Search
 
-`SpellCorrectedSearchEngine` searches a query and, when the query finds too few documents, corrects its words from the index's terms and searches the correction. It follows Solr's spell-check component with collation:
+A search corrects the spelling of its query when its request asks for it with `SearchRequest::spell_correction` and the search finds few documents. It follows Solr's spell-check component with collation:
 
-1. The query is searched as written.
-2. If it finds fewer documents than the strategy allows (by default, fewer than 10), each word of the query is analyzed as the query parser analyzes it, and `DirectSpellChecker` suggests corrections for each token from the terms of its field.
+1. The query is searched as written. To decide, it counts its matches exactly as far as the correction's thresholds need, whatever `track_total_hits` asks; the response still reports the total that `track_total_hits` asks for.
+2. If its total is below `suggest_below` (by default, 10), each word of the query string is analyzed as the query parser analyzes it, and `DirectSpellChecker` suggests corrections for each token from the terms of its field, all from one snapshot of the index.
 3. The best suggestion of each token replaces the token in the query string, giving one collation.
-4. The collation is searched once and kept only if it finds documents. If the query as written found fewer than `min_results_for_suggestions` documents and `retry_with_correction` is set, the collation's results are returned. Otherwise the collation is the "did you mean" suggestion.
+4. The collation is searched once and kept only if it finds documents. If the query as written found fewer than `replace_below` documents (by default 0, so never), the response's results and total are the collation's. Otherwise they are the query's own, as in Solr and Elasticsearch, and the collation is a "did you mean" suggestion.
 
 ```rust
-use std::sync::Arc;
+use laurus::storage::memory::MemoryStorageConfig;
+use laurus::{
+    Document, Engine, FieldOption, Schema, SearchRequestBuilder, SpellCorrection,
+    StorageConfig, StorageFactory, TextOption,
+};
 
-use laurus::Document;
-use laurus::lexical::search::features::spell_correct::SpellCorrectedSearchEngine;
-use laurus::lexical::store::LexicalStore;
-use laurus::lexical::store::config::LexicalIndexConfig;
-use laurus::storage::memory::{MemoryStorage, MemoryStorageConfig};
-
-let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
-let store = LexicalStore::new(storage, LexicalIndexConfig::default())?;
-for (id, title) in [(1, "search engine"), (2, "search index")] {
-    store.upsert_document(id, Document::builder().add_text("title", title).build())?;
+let storage = StorageFactory::create(StorageConfig::Memory(MemoryStorageConfig::default()))?;
+let schema = Schema::builder()
+    .add_field("title", FieldOption::Text(TextOption::default()))
+    .add_default_field("title")
+    .build();
+let engine = Engine::new(storage, schema).await?;
+for (id, title) in [("1", "search engine"), ("2", "search index")] {
+    let doc = Document::builder().add_text("title", title).build();
+    engine.put_document(id, doc).await?;
 }
-store.commit()?;
+engine.commit().await?;
 
-let engine = SpellCorrectedSearchEngine::new(store);
-let results = engine.search_with_correction("serch engne", "title")?;
-assert_eq!(results.collation.as_deref(), Some("search engine"));
-assert!(results.used_correction);
-assert_eq!(results.results.hits.len(), 2);
+let request = SearchRequestBuilder::new()
+    .query_dsl("serch engne")
+    .spell_correction(SpellCorrection::new().replace_below(1))
+    .build();
+let response = engine.search(request).await?;
+let correction = response.spell_correction.unwrap();
+assert_eq!(correction.collation.as_deref(), Some("search engine"));
+assert!(correction.replaced);
+assert_eq!(response.results.len(), 2);
 ```
 
-`search_with_correction` takes a query in the [Query DSL](../concepts/query_dsl.md). It checks the plain terms and phrases of the query, each in its field, and a term with no field in the default field. It does not check a term under `-` or `NOT`, a fuzzy, wildcard, range or geo value, or a term or phrase with an escape. `search_field_with_correction` takes a text searched in one field, as `LexicalQueryParser::parse_field` reads it. A suggestion that the grammar would read differently in place of the word, such as one with a `:` in a plain term, is left out of the collation.
+The query must be a query string: a [Query DSL](../concepts/query_dsl.md) string (`SearchQuery::Dsl`, or `DslWithVectors` with its vectors), or a lexical `LexicalSearchQuery::Dsl`, alone or in a hybrid query. Its words are read with the lexical grammar from the query string itself, so that their byte offsets are the string's. The correction checks the plain terms and phrases of the query, each in its field, and a term with no field in `field`, or else the schema's first default field. It does not check a term under `-` or `NOT`, a fuzzy, wildcard, range or geo value, a term or phrase with an escape, or a word on a field that is not an indexed Text field, such as a vector clause. A suggestion that the grammar would read differently in place of the word, such as one with a `:` in a plain term, is left out of the collation. The collation of a hybrid query keeps its vectors.
+
+The suggestions and the collation's search stop at the search's time limit or cancellation (see `Engine::search_with`), and the search then fails with `DeadlineExceeded` or `OperationCancelled`. A collation that the parser cannot read, or whose search fails otherwise, is dropped and logged.
 
 ### Configuration
 
-| `SpellCorrectedSearchConfig` field | Default | Solr | Description |
+| `SpellCorrection` field | Default | Solr | Description |
 | :--- | :--- | :--- | :--- |
-| `enabled` | `true` | `spellcheck` | Whether to correct spelling at all |
-| `strategy` | `OnLowResults { threshold: 10 }` | `spellcheck.maxResultsForSuggest` | When to ask for suggestions: `Always`, `Never`, or when the query finds fewer documents than the threshold. Solr asks when the query finds at most `maxResultsForSuggest` documents, and always when it is unset |
-| `checker` | `DirectSpellChecker::default()` | the spell checker's settings | How suggestions are chosen; lowercasing is turned off, since the tokens are already analyzed |
-| `suggest_mode` | `WhenNotInIndex` | `spellcheck.onlyMorePopular`, `spellcheck.alternativeTermCount` | When a token gets suggestions. In `Always`, a token that the index holds is its own first suggestion, as in Solr, so that a correctly spelled word is kept |
-| `suggestion_count` | `1` | `spellcheck.count` | The most suggestions reported per token; the collation uses the best |
-| `retry_with_correction` | `true` | — | Whether to return the collation's results when the query as written finds fewer than `min_results_for_suggestions` documents |
-| `min_results_for_suggestions` | `2` | — | How many documents the query as written must find for its results to be kept |
-| `show_did_you_mean` | `true` | — | Whether to report the collation as `did_you_mean` when the results are those of the query as written |
+| `field` | `None` | the spell checker's `field` | Where a word with no field is checked: an indexed Text field. `None` takes the schema's first default field |
+| `suggest_below` | `10` | `spellcheck.maxResultsForSuggest` | The words get suggestions when the search's total is below this. The total of a hybrid search counts its vector hits too, so a hybrid search whose vector part finds enough documents gets none. Solr asks when the query finds at most `maxResultsForSuggest` documents, and always when it is unset |
+| `replace_below` | `0` | — | When the search's total is below this and the collation finds documents, the response's results and total are the collation's |
+| `num_sug` | `1` | `spellcheck.count` | The most suggestions reported per word, at least 1; the collation uses the best |
+| `suggest_mode` | `WhenNotInIndex` | `spellcheck.onlyMorePopular`, `spellcheck.alternativeTermCount` | When a word gets suggestions. In `Always`, a word that the index holds is its own first suggestion, as in Solr, so that a correctly spelled word is kept |
+| `max_edits`, `min_prefix`, `max_inspections`, `accuracy`, `threshold_frequency`, `min_query_length`, `max_query_length`, `max_query_frequency`, `comparator` | `DirectSpellChecker`'s | the spell checker's settings | The checker's [settings](#settings), checked as those of [the request](#the-request) of `Engine::suggest`; lowercasing is turned off, since the tokens are already analyzed |
+
+The search fails with `InvalidArgument`, before anything is searched, for:
+
+- a query that is not a query string: a query object (`LexicalSearchQuery::Obj`) or a vector query;
+- a `field` that is not an indexed Text field, as under [Errors](#errors);
+- a `num_sug` or `max_inspections` of 0, or a setting the checker refuses or that is not finite.
+
+It also fails with `InvalidArgument` if the query has more words to check than `QueryLimits::max_suggest_tokens` (1,000 by default).
 
 ### Results
 
-| `SpellCorrectedSearchResults` field | Description |
+`SearchResponse::spell_correction` is a `SpellCorrectionResult` when the request asked for a correction, and `None` otherwise.
+
+| `SpellCorrectionResult` field | Description |
 | :--- | :--- |
-| `results` | The results: those of the collation if `used_correction`, else those of the query as written |
-| `suggestions` | For each token checked, in the order of the query: its field, the token as analyzed, its byte offsets in the query, and its suggestions |
-| `collation` | The query with each token replaced by its best suggestion, if that changed the query and the changed query finds documents |
-| `used_correction` | Whether `results` are those of the collation |
-| `did_you_mean` | The collation, when the results are those of the query as written and `show_did_you_mean` is set |
+| `suggestions` | For each word checked, in the order of the query: its field, the token as analyzed, its byte offsets in the query string, and its suggestions. Empty when the search found enough documents not to ask |
+| `collation` | The query string with each word replaced by its best suggestion, if that changed it and the collation finds documents |
+| `collation_total_hits` | The collation's total, counted as `track_total_hits` asks; `None` when it asks for none or there is no collation. Unless the results are replaced, the collation is searched for a page of one hit, so the total of a hybrid search, which counts the fused candidates of its page, is a lower bound of the one its own search would report |
+| `replaced` | Whether the response's results and total are the collation's |
 
 ### Differences from Solr
 
 - Laurus finds the words of a query with the query parser's own grammar, where Solr's `SpellingQueryConverter` uses a regular expression. A term under `-` or `NOT` is not checked, since correcting a word the query excludes cannot find more documents.
 - There is one collation, tried once (Solr's `spellcheck.maxCollations` 1 and `spellcheck.maxCollationTries` 1). Solr's default, `spellcheck.maxCollationTries` 0, reports collations without searching them.
-- With `retry_with_correction`, Laurus returns the collation's results. Solr only reports collations.
+- With `replace_below`, Laurus returns the collation's results. Solr only reports collations.
 
 ## Next Steps
 

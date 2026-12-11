@@ -140,6 +140,7 @@ A collection of named field values.
 | `.vector_overfetch(f32)` | Set the overfetch factor for per-field vector candidates (default `2.0`; `<= 1.0` disables it) |
 | `.rescore(RescoreOptions)` | Reorder the top first-stage candidates with late interaction ([Late-Interaction Rescore](../concepts/search/vector_search.md#late-interaction-rescore)) |
 | `.group_by(GroupBy)` | Group the ranked hits by a field's value; `limit` and `offset` then count groups ([Result Grouping](../concepts/search/result_grouping.md)) |
+| `.spell_correction(SpellCorrection)` | Correct the spelling of the query string when the search finds few documents ([SpellCorrection](#spellcorrection)) |
 | `.build()` | Build the `SearchRequest` |
 
 ### LexicalSearchQuery
@@ -208,6 +209,19 @@ The request of `engine.suggest` ([Suggestions for a Text](spelling_correction.md
 | `.suggest_mode(mode)` | When a token gets suggestions: `SuggestMode::WhenNotInIndex` (default), `MorePopular` or `Always` |
 | `.max_edits(n)`, `.min_prefix(n)`, `.max_inspections(n)`, `.accuracy(f)`, `.threshold_frequency(f)`, `.min_query_length(n)`, `.max_query_length(n)`, `.max_query_frequency(f)`, `.comparator(c)` | `DirectSpellChecker`'s settings, with its defaults ([Settings](spelling_correction.md#settings)) |
 | `SuggestResponse::tokens` | One `TermSuggestions` per token: `token`, `start_offset` and `end_offset` (UTF-8 bytes in the text) and `words` (`SuggestWord`s, best first) |
+
+### SpellCorrection
+
+The option of a search that corrects the spelling of its query when it finds few documents ([Spell Correction in a Search](spelling_correction.md#spell-correction-in-a-search)).
+
+| Item | Description |
+| :--- | :--- |
+| `SpellCorrection::new()` | Suggestions below 10 documents, no results replaced, one suggestion per word, the checker's defaults |
+| `.field(name)` | Where a word with no field is checked (default: the schema's first default field) |
+| `.suggest_below(n)` | Ask for suggestions when the search's total is below `n` (default `10`) |
+| `.replace_below(n)` | Return the collation's results when the search's total is below `n` and the collation finds documents (default `0`, never) |
+| `.num_sug(n)`, `.suggest_mode(mode)`, `.max_edits(n)`, `.min_prefix(n)`, `.max_inspections(n)`, `.accuracy(f)`, `.threshold_frequency(f)`, `.min_query_length(n)`, `.max_query_length(n)`, `.max_query_frequency(f)`, `.comparator(c)` | As in `SuggestRequest`, but for `num_sug`, whose default is `1` |
+| `SearchResponse::spell_correction` | A `SpellCorrectionResult` when the request asked for a correction: `suggestions` (`TermSuggestions` per word, with byte offsets in the query string), `collation`, `collation_total_hits` and `replaced` |
 
 ## Query Types (Lexical)
 

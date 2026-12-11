@@ -16,6 +16,7 @@ use async_trait::async_trait;
 use super::limits::QueryLimits;
 use super::schema::{FieldOption, Schema};
 use super::search::{SearchRequest, SearchRequestBuilder, VectorSearchQuery};
+use super::spell_correction::SpellCorrection;
 use super::suggest::SuggestRequest;
 use super::{Engine, EngineBuilder};
 use crate::data::{DataValue, Document};
@@ -220,6 +221,26 @@ async fn a_suggest_text_of_more_than_max_suggest_tokens_tokens_is_refused() {
         .unwrap();
     let message = refused(
         engine.suggest(SuggestRequest::new("title", words(1001))),
+        "max_suggest_tokens (1000)",
+    );
+    assert!(message.contains("1001 tokens"), "{message}");
+}
+
+/// Issue #1960: a search's spell correction checks each word of its query
+/// as a suggest checks each token, under the same limit.
+#[tokio::test]
+async fn a_corrected_query_of_more_than_max_suggest_tokens_words_is_refused() {
+    let engine = engine().await;
+    let corrected = |n: usize| {
+        let mut request = dsl(&words(n));
+        request.spell_correction = Some(SpellCorrection::new());
+        request
+    };
+    let response = engine.search(corrected(1000)).await.unwrap();
+    let suggestions = response.spell_correction.unwrap().suggestions;
+    assert_eq!(suggestions.len(), 1000);
+    let message = refused(
+        engine.search(corrected(1001)).await,
         "max_suggest_tokens (1000)",
     );
     assert!(message.contains("1001 tokens"), "{message}");

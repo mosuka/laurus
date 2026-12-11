@@ -55,7 +55,8 @@ pub struct QueryLimits {
     /// [`Self::MAX_NESTED_DEPTH_CEILING`]: the parser recurses once per
     /// group.
     pub max_nested_depth: NonZeroUsize,
-    /// The tokens a suggest request's text may analyze to.
+    /// The tokens a suggest request's text may analyze to, and the words
+    /// of a query a search's spell correction may check (Issue #1960).
     pub max_suggest_tokens: NonZeroUsize,
 }
 

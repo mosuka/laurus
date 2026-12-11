@@ -99,7 +99,7 @@ max_clause_count (1024)` のように上限を名指す `LaurusError::InvalidArg
 | :--- | :--- | :--- |
 | `max_clause_count` | 1024 | 検索の節を合わせた数。語のクエリと filter の葉の節（組み立てた後の数で、2 つのデフォルトフィールドに展開された語は 2、fuzzy・wildcard・prefix の語は 1、span のクエリはその語ごとに 1）と、vector の節・クエリのベクトル 1 つずつ。DSL の vector の節は、埋め込みの前に数えます |
 | `max_nested_depth` | 30 | 組み立てた後の、クエリ・filter の合成のクエリの入れ子の深さ。Boolean・`ConstantScoreQuery`（`^=`）・filter を持つ `AdvancedQuery`・ほかの span を持つ span のクエリが、それぞれ 1 段です。クエリ文字列のグループも解析の前に数えます。phrase と range の値の中の `(` は数えず、geo の形の括弧はさらに 2 段まで、`QueryLimits::MAX_NESTED_DEPTH_CEILING`（256、パーサーが安全に再帰できる深さ）を超えることはありません |
-| `max_suggest_tokens` | 1000 | suggest の要求のテキストを解析した token の数。解析は上限の 1 つ先で止めます |
+| `max_suggest_tokens` | 1000 | suggest の要求のテキストを解析した token の数と、検索のスペル修正が調べる単語の数。suggest の解析は上限の 1 つ先で止めます |
 
 どのフィールドも `NonZeroUsize` です。
 

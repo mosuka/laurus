@@ -140,6 +140,7 @@ cargo doc --open
 | `.vector_overfetch(f32)` | フィールドごとのベクトル候補の overfetch 係数を設定（既定 `2.0`、`<= 1.0` で無効） |
 | `.rescore(RescoreOptions)` | 1段目の上位候補を late interaction で並べ替える（[late interaction による再採点](../concepts/search/vector_search.md#late-interaction-による再採点rescore)） |
 | `.group_by(GroupBy)` | 順位付けした hit をフィールド値でグループ化する。`limit` と `offset` はグループの数を数える（[検索結果のグループ化](../concepts/search/result_grouping.md)） |
+| `.spell_correction(SpellCorrection)` | 見つかったドキュメントが少ないとき、クエリ文字列のスペルを修正する（[SpellCorrection](#spellcorrection)） |
 | `.build()` | `SearchRequest` を構築 |
 
 ### VectorSearchRequestBuilder
@@ -206,6 +207,19 @@ cargo doc --open
 | `.suggest_mode(mode)` | トークンが修正候補を受けるとき。`SuggestMode::WhenNotInIndex`（既定）、`MorePopular`、`Always` |
 | `.max_edits(n)`、`.min_prefix(n)`、`.max_inspections(n)`、`.accuracy(f)`、`.threshold_frequency(f)`、`.min_query_length(n)`、`.max_query_length(n)`、`.max_query_frequency(f)`、`.comparator(c)` | 同じ既定値の、`DirectSpellChecker` の設定（[設定](spelling_correction.md#設定)） |
 | `SuggestResponse::tokens` | トークンごとに 1 つの `TermSuggestions`。`token`、`start_offset` と `end_offset`（文字列の中の UTF-8 のバイトの位置）、`words`（良い順の `SuggestWord`）を持つ |
+
+### SpellCorrection
+
+見つかったドキュメントが少ないとき、クエリのスペルを修正する検索の option（[検索の中のスペル修正](spelling_correction.md#検索の中のスペル修正)）。
+
+| 項目 | 説明 |
+| :--- | :--- |
+| `SpellCorrection::new()` | 10 件未満で修正候補を求め、検索結果は置き換えず、単語ごとに修正候補 1 つ、スペルチェッカーは既定の設定 |
+| `.field(name)` | フィールドの無い単語を調べるフィールド（既定はスキーマの最初のデフォルトのフィールド） |
+| `.suggest_below(n)` | 検索の件数が `n` 未満のとき修正候補を求める（既定 `10`） |
+| `.replace_below(n)` | 検索の件数が `n` 未満で、collation でドキュメントが見つかったとき、collation の検索結果を返す（既定 `0` で、置き換えない） |
+| `.num_sug(n)`、`.suggest_mode(mode)`、`.max_edits(n)`、`.min_prefix(n)`、`.max_inspections(n)`、`.accuracy(f)`、`.threshold_frequency(f)`、`.min_query_length(n)`、`.max_query_length(n)`、`.max_query_frequency(f)`、`.comparator(c)` | `SuggestRequest` と同じ。ただし `num_sug` の既定は `1` |
+| `SearchResponse::spell_correction` | 要求がスペル修正を求めたときの `SpellCorrectionResult`。`suggestions`（単語ごとの `TermSuggestions`。クエリ文字列の中のバイトのオフセットを持つ）、`collation`、`collation_total_hits`、`replaced` を持つ |
 
 ## クエリタイプ（Lexical）
 

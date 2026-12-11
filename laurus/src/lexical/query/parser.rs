@@ -1381,48 +1381,6 @@ impl LexicalQueryParser {
         Ok(tokens)
     }
 
-    /// The tokens of `text` whose spelling a corrector checks, when `text`
-    /// is searched in `field` with [`Self::parse_field`] (Issue #598).
-    ///
-    /// They are the [`Self::spelling_tokens`] of the query string
-    /// [`Self::parse_field`] builds, so `text` is read as it is there: a text
-    /// with a space is a phrase, and one without is read by the grammar (a
-    /// wildcard or fuzzy term is not checked, nor a slop or boost after a
-    /// quoted phrase). A text whose quotes that query string escapes gives
-    /// none, as a phrase with an escape does.
-    ///
-    /// # Arguments
-    ///
-    /// * `field` - The field `text` is searched in.
-    /// * `text` - The text, as given to [`Self::parse_field`].
-    ///
-    /// # Returns
-    ///
-    /// The tokens, in the order of `text`, their offsets in `text`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if [`Self::parse_field`] cannot read `text`, or if
-    /// analysis fails.
-    pub(crate) fn field_spelling_tokens(
-        &self,
-        field: &str,
-        text: &str,
-    ) -> Result<Vec<SpellingToken>> {
-        let (query, at) = field_query_string(field, text);
-        let mut tokens = self.spelling_tokens(&query)?;
-        if query.get(at..at + text.len()) != Some(text) {
-            // Escaped quotes: the text is not in the query string as given.
-            tokens.clear();
-        }
-        tokens.retain(|token| token.start >= at && token.end <= at + text.len());
-        for token in &mut tokens {
-            token.start -= at;
-            token.end -= at;
-        }
-        Ok(tokens)
-    }
-
     /// Adds the tokens of `query_str[start..end]`, analyzed for `field`, to
     /// `tokens`, their offsets in `query_str`.
     fn push_spelling_tokens(
@@ -2142,47 +2100,6 @@ mod tests {
                 .unwrap()
                 .len(),
             1
-        );
-    }
-
-    /// A field search's text is one value of the field, read as a phrase
-    /// when it has a space, as `parse_field` reads it.
-    #[test]
-    fn field_spelling_tokens_read_the_text_as_parse_field_does() {
-        let parser = create_test_parser();
-        let tokens = parser.field_spelling_tokens("body", "Helo wrld").unwrap();
-        let found: Vec<_> = tokens
-            .iter()
-            .map(|t| (t.text.as_str(), t.start, t.end, t.in_phrase))
-            .collect();
-        assert_eq!(found, [("helo", 0, 4, true), ("wrld", 5, 9, true)]);
-        let tokens = parser.field_spelling_tokens("body", "helo").unwrap();
-        assert!(!tokens[0].in_phrase);
-        // Without a space, the grammar reads the text: a wildcard or fuzzy
-        // term is not checked, nor the slop after a quoted phrase.
-        for text in ["helo*", "helo~1"] {
-            assert!(
-                parser
-                    .field_spelling_tokens("body", text)
-                    .unwrap()
-                    .is_empty(),
-                "{text}"
-            );
-        }
-        let tokens = parser
-            .field_spelling_tokens("body", "\"helo wrld\"~1000")
-            .unwrap();
-        let found: Vec<_> = tokens
-            .iter()
-            .map(|t| (t.text.as_str(), t.start, t.end))
-            .collect();
-        assert_eq!(found, [("helo", 1, 5), ("wrld", 6, 10)]);
-        // A quote inside a text with a space is escaped there: no tokens.
-        assert!(
-            parser
-                .field_spelling_tokens("body", "say \"helo\"")
-                .unwrap()
-                .is_empty()
         );
     }
 

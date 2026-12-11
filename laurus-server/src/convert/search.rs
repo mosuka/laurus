@@ -1627,6 +1627,7 @@ mod tests {
             response_to_proto(&laurus::SearchResponse {
                 results: Vec::new(),
                 total_hits,
+                spell_correction: None,
             })
             .total_hits
         };
