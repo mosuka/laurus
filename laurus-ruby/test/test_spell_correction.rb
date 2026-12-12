@@ -2,7 +2,8 @@
 
 require_relative "test_helper"
 
-# The spell correction of a search's query string (Issue #1960).
+# The spell correction of a search's query string (Issue #1960), with several
+# collations (Issue #1991).
 class TestSpellCorrection < Minitest::Test
   # The body of each document, as in test_suggest.rb: "search" is in 2 of
   # them, "engine" in 2 and the misspelling "engin" in 1.
@@ -47,11 +48,18 @@ class TestSpellCorrection < Minitest::Test
     search = tokens[0]["suggestions"][0]
     assert_in_delta 0.8, search["score"], 1e-6
     assert_equal 2, search["freq"]
-    assert_equal "search engine", correction.collation
+    assert_equal 1, correction.collations.length
+    collation = correction.collations[0]
+    assert_equal "search engine", collation["query"]
+    # The words it replaced, with their byte offsets in the query string.
+    assert_equal [
+      { "token" => "serch", "start_offset" => 0, "end_offset" => 5, "word" => "search" },
+      { "token" => "engne", "start_offset" => 6, "end_offset" => 11, "word" => "engine" }
+    ], collation["corrections"]
     # The collation is counted as `track_total_hits:` asks, and the results
     # stay the query's: it found none.
-    assert_equal 3, correction.collation_total_hits.value
-    assert_equal "eq", correction.collation_total_hits.relation
+    assert_equal 3, collation["total_hits"].value
+    assert_equal "eq", collation["total_hits"].relation
     assert_equal false, correction.replaced
     assert_empty response.results
     assert_equal 0, response.total_hits.value
@@ -61,15 +69,29 @@ class TestSpellCorrection < Minitest::Test
     assert_nil @index.search("serch engne").spell_correction
     # Without a total asked for, the collation has none either.
     correction = @index.search("serch engne", spell_correction: {}).spell_correction
-    assert_equal "search engine", correction.collation
-    assert_nil correction.collation_total_hits
+    assert_equal ["search engine"], correction.collations.map { |c| c["query"] }
+    assert_nil correction.collations[0]["total_hits"]
+    # "search" is in the index, so there is no collation.
+    assert_empty @index.search("search", spell_correction: {}).spell_correction.collations
   end
 
   def test_replace_below_replaces_the_results
     response = @index.search("serch", spell_correction: { replace_below: 1 })
     assert_equal true, response.spell_correction.replaced
-    assert_equal "search", response.spell_correction.collation
+    assert_equal "search", response.spell_correction.collations[0]["query"]
     assert_equal %w[doc0 doc1], ids(response)
+  end
+
+  def test_several_collations_come_best_first
+    # Issue #1991: "engim" suggests "engin" (1 edit) and "engine" (2), and
+    # both find documents.
+    settings = { num_sug: 2, max_collation_tries: 2, "max_collations" => 2 }
+    correction = @index.search("engim", spell_correction: settings).spell_correction
+    assert_equal %w[engin engine], correction.collations.map { |c| c["query"] }
+    # One collation by default.
+    correction = @index.search("engim", spell_correction: { num_sug: 2 }).spell_correction
+    assert_equal %w[engin], correction.collations.map { |c| c["query"] }
+    assert_includes correction.inspect, "collations=1"
   end
 
   def test_the_settings_reach_the_engine
@@ -130,6 +152,11 @@ class TestSpellCorrection < Minitest::Test
       { size: 3 } => "spell_correction: unknown key: :size",
       { size: 3, "sort" => 1 } => 'spell_correction: unknown keys: :size, "sort"',
       { num_sug: -1 } => "spell_correction[:num_sug] must be an Integer from 0 to 4294967295, got -1",
+      { max_collations: 0 } => "max_collations must be 1 or more",
+      { max_collation_tries: 0 } => "max_collation_tries must be 1 or more",
+      { max_collation_tries: 101 } => "more than the engine's max_collation_tries (100)",
+      { max_collations: -1 } =>
+        "spell_correction[:max_collations] must be an Integer from 0 to 4294967295, got -1",
       { replace_below: -1 } =>
         "spell_correction[:replace_below] must be an Integer from 0 to 18446744073709551615, got -1"
     }.each do |settings, message|
@@ -146,7 +173,9 @@ class TestSpellCorrection < Minitest::Test
         "spell_correction[:suggest_below] must be an Integer from 0 to 18446744073709551615, got \"1\"",
       { field: 3 } => "spell_correction[:field] must be a String, got 3",
       { accuracy: "high" } => "spell_correction[:accuracy] must be a Numeric, got \"high\"",
-      { comparator: :frequency } => "spell_correction[:comparator] must be a String, got :frequency"
+      { comparator: :frequency } => "spell_correction[:comparator] must be a String, got :frequency",
+      { max_collation_tries: 2.5 } =>
+        "spell_correction[:max_collation_tries] must be an Integer from 0 to 4294967295, got 2.5"
     }.each do |settings, message|
       error = assert_raises(TypeError) { @index.search("serch", spell_correction: settings) }
       assert_equal message, error.message, settings.inspect
@@ -165,7 +194,7 @@ class TestSpellCorrection < Minitest::Test
   def test_search_batch_corrects_each_query
     plain = Laurus::SearchRequest.new(query: "engne")
     responses = @index.search_batch(["serch", "engne", plain], spell_correction: { replace_below: 1 })
-    assert_equal %w[search engine], responses[0, 2].map { |r| r.spell_correction.collation }
+    assert_equal %w[search engine], responses[0, 2].map { |r| r.spell_correction.collations[0]["query"] }
     assert_equal [%w[doc0 doc1], %w[doc0 doc2]], responses[0, 2].map { |r| ids(r) }
     # A SearchRequest uses its own.
     assert_nil responses[2].spell_correction

@@ -40,6 +40,8 @@ const SPELL_CORRECTION = {
   maxQueryLength: 10,
   maxQueryFrequency: 0.01,
   comparator: "score",
+  maxCollations: 1,
+  maxCollationTries: 1,
 };
 const OPTIONS = {
   queryDsl: "body:hello",

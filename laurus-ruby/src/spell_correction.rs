@@ -2,7 +2,7 @@
 //! [`SpellCorrection`] from a search's `spell_correction:` Hash, and what
 //! it found as a `Laurus::SpellCorrectionResult`.
 
-use laurus::{SpellCorrection, SpellCorrectionResult, TermSuggestions, TotalHits};
+use laurus::{Collation, SpellCorrection, SpellCorrectionResult, TermSuggestions};
 use magnus::prelude::*;
 use magnus::r_hash::ForEach;
 use magnus::{Error, Integer, RArray, RHash, RModule, RString, Ruby, Symbol, TryConvert, Value};
@@ -16,7 +16,13 @@ const CONTEXT: &str = "spell_correction";
 /// The keys of a `spell_correction:` Hash besides the spell checker's
 /// [`SETTINGS`]: the HTTP gateway's, the names of laurus's
 /// `SpellCorrection` fields.
-const OWN_KEYS: [&str; 3] = ["field", "suggest_below", "replace_below"];
+const OWN_KEYS: [&str; 5] = [
+    "field",
+    "suggest_below",
+    "replace_below",
+    "max_collations",
+    "max_collation_tries",
+];
 
 /// The value of `key` in `hash`, under the Symbol or else the String key,
 /// as `highlight:` is read; `None` when the key is left out or `nil`.
@@ -78,9 +84,34 @@ fn threshold(ruby: &Ruby, value: Value, key: &str) -> Result<u64, Error> {
     }
 }
 
+/// Read a count of collations (Issue #1991), an Integer from 0 to
+/// `u32::MAX`, as the checker's counts are read.
+///
+/// # Errors
+///
+/// Raises `ArgumentError` for an Integer out of range and `TypeError` for a
+/// value of another class.
+fn collation_count(ruby: &Ruby, value: Value, key: &str) -> Result<usize, Error> {
+    let message = || {
+        format!(
+            "{CONTEXT}[:{key}] must be an Integer from 0 to {}, got {}",
+            u32::MAX,
+            value.inspect()
+        )
+    };
+    match Integer::from_value(value) {
+        Some(integer) => integer
+            .to_u32()
+            .map(|n| n as usize)
+            .map_err(|_| Error::new(ruby.exception_arg_error(), message())),
+        None => Err(Error::new(ruby.exception_type_error(), message())),
+    }
+}
+
 /// Read a search's `spell_correction:` as the HTTP gateway reads its
 /// `"spell_correction"`: a Hash with any of the keys `field`,
-/// `suggest_below`, `replace_below` and the settings of `Index#suggest`, as
+/// `suggest_below`, `replace_below`, `max_collations`,
+/// `max_collation_tries` and the settings of `Index#suggest`, as
 /// Symbols or Strings, each left out or `nil` keeping the
 /// [`SpellCorrection`] default. An empty Hash corrects with the defaults.
 /// The values are checked by the engine.
@@ -120,6 +151,16 @@ pub fn rb_to_spell_correction(value: Value) -> Result<SpellCorrection, Error> {
     if let Some(replace_below) = get(&ruby, hash, "replace_below") {
         correction.replace_below = threshold(&ruby, replace_below, "replace_below")?;
     }
+    for key in ["max_collations", "max_collation_tries"] {
+        if let Some(value) = get(&ruby, hash, key) {
+            let count = collation_count(&ruby, value, key)?;
+            if key == "max_collations" {
+                correction.max_collations = count;
+            } else {
+                correction.max_collation_tries = count;
+            }
+        }
+    }
     set_checker_settings!(settings, &mut correction);
     Ok(correction)
 }
@@ -135,20 +176,45 @@ pub fn rb_to_spell_correction(value: Value) -> Result<SpellCorrection, Error> {
 ///     the query string (`"start_offset"`, `"end_offset"`, in UTF-8) and its
 ///     `"suggestions"`, best first, each with `"word"`, `"score"` and
 ///     `"freq"`. Empty when the search found enough documents not to ask.
-///   - `collation` (String | nil): The query string with each word replaced
-///     by its best suggestion, when that changes it and the collation finds
-///     documents.
-///   - `collation_total_hits` (TotalHits | nil): The collation's total,
-///     counted as `track_total_hits:` asks; `nil` when it asks for none or
-///     there is no collation.
+///   - `collations` (Array of Hash): The collations that found documents,
+///     best first, at most `max_collations` (Issue #1991); empty when the
+///     search found enough documents not to ask, or none found any. Each
+///     is a Hash of `"query"`, the query string with some of its words
+///     replaced; `"total_hits"`, its total as a `TotalHits`, counted as
+///     `track_total_hits:` asks, `nil` when it asks for none; and
+///     `"corrections"`, the words it replaced, each a Hash of `"token"`,
+///     its byte offsets in the query string (`"start_offset"`,
+///     `"end_offset"`) and the `"word"` put in its place.
 ///   - `replaced` (true | false): Whether the response's results and total
-///     are the collation's (`replace_below`).
+///     are those of the first collation (`replace_below`).
 #[magnus::wrap(class = "Laurus::SpellCorrectionResult")]
 pub struct RbSpellCorrectionResult {
     suggestions: Vec<TermSuggestions>,
-    collation: Option<String>,
-    collation_total_hits: Option<TotalHits>,
+    collations: Vec<Collation>,
     replaced: bool,
+}
+
+/// A collation as a Hash with String keys: `"query"`, `"total_hits"` (a
+/// `TotalHits` or nil) and `"corrections"` (Issue #1991).
+fn collation_to_hash(ruby: &Ruby, collation: &Collation) -> Result<RHash, Error> {
+    let corrections = ruby.ary_new_capa(collation.corrections.len());
+    for correction in &collation.corrections {
+        let entry = ruby.hash_new();
+        entry.aset(ruby.str_new("token"), correction.token.as_str())?;
+        entry.aset(ruby.str_new("start_offset"), correction.start_offset)?;
+        entry.aset(ruby.str_new("end_offset"), correction.end_offset)?;
+        entry.aset(ruby.str_new("word"), correction.word.as_str())?;
+        corrections.push(entry)?;
+    }
+    let hash = ruby.hash_new();
+    hash.aset(ruby.str_new("query"), collation.query.as_str())?;
+    let total_hits = match collation.total_hits {
+        Some(total) => ruby.into_value(RbTotalHits::from(total)),
+        None => ruby.qnil().as_value(),
+    };
+    hash.aset(ruby.str_new("total_hits"), total_hits)?;
+    hash.aset(ruby.str_new("corrections"), corrections)?;
+    Ok(hash)
 }
 
 impl RbSpellCorrectionResult {
@@ -162,33 +228,26 @@ impl RbSpellCorrectionResult {
         Ok(arr)
     }
 
-    /// Return the collation, or nil.
-    fn collation(&self) -> Option<String> {
-        self.collation.clone()
-    }
-
-    /// Return the collation's total as a `TotalHits`, or nil.
-    fn collation_total_hits(&self) -> Value {
+    /// Return the collations as an Array of Hash, best first.
+    fn collations(&self) -> Result<RArray, Error> {
         let ruby = Ruby::get().expect("called from Ruby thread");
-        match self.collation_total_hits {
-            Some(total) => ruby.into_value(RbTotalHits::from(total)),
-            None => ruby.qnil().as_value(),
+        let arr = ruby.ary_new_capa(self.collations.len());
+        for collation in &self.collations {
+            arr.push(collation_to_hash(&ruby, collation)?)?;
         }
+        Ok(arr)
     }
 
-    /// Return whether the response's results are the collation's.
+    /// Return whether the response's results are the first collation's.
     fn replaced(&self) -> bool {
         self.replaced
     }
 
     fn inspect(&self) -> String {
-        let collation = self
-            .collation
-            .as_ref()
-            .map_or_else(|| "nil".to_string(), |c| format!("{c:?}"));
         format!(
-            "SpellCorrectionResult(suggestions={}, collation={collation}, replaced={})",
+            "SpellCorrectionResult(suggestions={}, collations={}, replaced={})",
             self.suggestions.len(),
+            self.collations.len(),
             self.replaced
         )
     }
@@ -198,10 +257,7 @@ impl From<SpellCorrectionResult> for RbSpellCorrectionResult {
     fn from(result: SpellCorrectionResult) -> Self {
         Self {
             suggestions: result.suggestions,
-            // Issue #1991: the best collation, the only one a binding asks
-            // for until it takes the settings that ask for more.
-            collation: result.collations.first().map(|best| best.query.clone()),
-            collation_total_hits: result.collations.first().and_then(|best| best.total_hits),
+            collations: result.collations,
             replaced: result.replaced,
         }
     }
@@ -215,12 +271,8 @@ pub fn define(ruby: &Ruby, module: &RModule) -> Result<(), Error> {
         magnus::method!(RbSpellCorrectionResult::suggestions, 0),
     )?;
     class.define_method(
-        "collation",
-        magnus::method!(RbSpellCorrectionResult::collation, 0),
-    )?;
-    class.define_method(
-        "collation_total_hits",
-        magnus::method!(RbSpellCorrectionResult::collation_total_hits, 0),
+        "collations",
+        magnus::method!(RbSpellCorrectionResult::collations, 0),
     )?;
     class.define_method(
         "replaced",

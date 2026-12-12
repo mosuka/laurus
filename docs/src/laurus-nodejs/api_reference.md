@@ -111,13 +111,15 @@ A `NaN` or infinite number in `options` is refused by napi-rs itself, with `Fail
 
 ### Spell correction
 
-`search`, `searchBatch` and `SearchRequest` take `spellCorrection` (Issue #1960), which corrects the spelling of the query when the search finds few documents, as Solr's spell-check component with collation does: each word gets suggestions, the best of each make up a collation, and the collation is searched. See [Spell Correction in a Search](../laurus/spelling_correction.md#spell-correction-in-a-search). It is an object (`SpellCorrectionOptions`) with any of the keys of the HTTP gateway's `"spell_correction"` in camelCase; one left out, `undefined` or `null` keeps its default, and `{}` corrects with the defaults:
+`search`, `searchBatch` and `SearchRequest` take `spellCorrection` (Issue #1960), which corrects the spelling of the query when the search finds few documents, as Solr's spell-check component with collation does: each word gets suggestions, their combinations make up collations, best first, and the collations are searched. See [Spell Correction in a Search](../laurus/spelling_correction.md#spell-correction-in-a-search). It is an object (`SpellCorrectionOptions`) with any of the keys of the HTTP gateway's `"spell_correction"` in camelCase; one left out, `undefined` or `null` keeps its default, and `{}` corrects with the defaults:
 
 | Option | Default | Description |
 | :--- | :--- | :--- |
 | `field` | the schema's first default field | Where a word of the query with no field is checked: an indexed Text field |
 | `suggestBelow` | `10` | The words get suggestions when the search's total is below this; `0` never asks |
-| `replaceBelow` | `0` | When the search's total is below this and the collation finds documents, the response's results and total are the collation's |
+| `replaceBelow` | `0` | When the search's total is below this and a collation finds documents, the response's results and total are those of the first collation found |
+| `maxCollations` | `1` | The most collations returned, each one that found documents, 1 or more |
+| `maxCollationTries` | `1` | How many combinations of the suggestions are taken, best first, to find the collations, 1 or more and at most the engine's limit (100 by default); each that changes the query string is searched. More combinations need `numSug` above 1 |
 | `numSug` | `1` | The most suggestions per word, 1 or more. In `"always"` mode a word the index holds is its own first suggestion, before these |
 | `suggestMode`, `maxEdits`, `minPrefix`, `maxInspections`, `accuracy`, `thresholdFrequency`, `minQueryLength`, `maxQueryLength`, `maxQueryFrequency`, `comparator` | as for `suggest` | The options of [`suggest`](#spelling-suggestions), with the same types |
 
@@ -131,16 +133,33 @@ const request = new SearchRequest({
 });
 const response = await index.searchWithRequest(request);
 console.log(JSON.stringify(response.spellCorrection));
-// {"suggestions":[{"field":"body","token":"ownrship","startOffset":5,"endOffset":13,"suggestions":[{"word":"ownership","score":0.875,"freq":1}]},{"field":"body","token":"ruls","startOffset":19,"endOffset":23,"suggestions":[{"word":"rules","score":0.75,"freq":1}]}],"replaced":true,"collation":"body:ownership body:rules","collationTotalHits":{"value":1,"relation":"eq"}}
+// {"suggestions":[{"field":"body","token":"ownrship","startOffset":5,"endOffset":13,"suggestions":[{"word":"ownership","score":0.875,"freq":1}]},{"field":"body","token":"ruls","startOffset":19,"endOffset":23,"suggestions":[{"word":"rules","score":0.75,"freq":1}]}],"collations":[{"query":"body:ownership body:rules","corrections":[{"token":"ownrship","startOffset":5,"endOffset":13,"word":"ownership"},{"token":"ruls","startOffset":19,"endOffset":23,"word":"rules"}],"totalHits":{"value":1,"relation":"eq"}}],"replaced":true}
 console.log(JSON.stringify(response.results.map((r) => r.id))); // ["manual"]
 ```
 
-The query finds no document, so each word gets suggestions, with its byte offsets in the query string. The collation finds one, and `replaceBelow` 1 makes its results the response's. The response's `spellCorrection` is described under [SearchResponse](#searchresponse); it is absent when the search did not ask. `searchBatch` corrects each query.
+The query finds no document, so each word gets suggestions, with its byte offsets in the query string. The collation finds one, and `replaceBelow` 1 makes its results the response's. Each collation has the corrected `query`, its `totalHits`, counted as `trackTotalHits` asks (absent when it asks for none), and the `corrections` that make it up. The response's `spellCorrection` is described under [SearchResponse](#searchresponse); it is absent when the search did not ask. `searchBatch` corrects each query.
 
-The counts and `suggestBelow` and `replaceBelow` are integers from 0 to 4294967295, as every integer argument is. The object is read as `suggest`'s options are: a value that is not an object rejects with code `ObjectExpected`; a key it does not take, a value of the wrong type and a count out of range reject with code `InvalidArg`, the error naming `spellCorrection` (`spellCorrection.numSug` for a count); and a key it does not take is not reported when it is `undefined` or `null`, as for the HTTP gateway. A mode or comparator name laurus does not read, and a value the engine refuses, reject with the engine's error, as for `suggest`:
+With `numSug` 2, "ruls" gets "rules" and "rust", and both combinations find documents (Issue #1991):
+
+```javascript
+const several = await index.search(
+  "body:ownrship body:ruls",
+  undefined,
+  undefined,
+  undefined,
+  undefined,
+  undefined,
+  undefined,
+  { numSug: 2, maxCollationTries: 4, maxCollations: 3 },
+);
+console.log(JSON.stringify(several.spellCorrection.collations.map((c) => c.query)));
+// ["body:ownership body:rules","body:ownership body:rust"]
+```
+
+The counts, `maxCollations`, `maxCollationTries`, `suggestBelow` and `replaceBelow` are integers from 0 to 4294967295, as every integer argument is. The object is read as `suggest`'s options are: a value that is not an object rejects with code `ObjectExpected`; a key it does not take, a value of the wrong type and a count out of range reject with code `InvalidArg`, the error naming `spellCorrection` (`spellCorrection.numSug` for a count); and a key it does not take is not reported when it is `undefined` or `null`, as for the HTTP gateway. A mode or comparator name laurus does not read, and a value the engine refuses, reject with the engine's error, as for `suggest`:
 
 ```text
-Error: Index.search: spellCorrection: unknown field `size`, expected one of `field`, `suggestBelow`, `replaceBelow`, `numSug`, `suggestMode`, `maxEdits`, `minPrefix`, `maxInspections`, `accuracy`, `thresholdFrequency`, `minQueryLength`, `maxQueryLength`, `maxQueryFrequency`, `comparator`
+Error: Index.search: spellCorrection: unknown field `size`, expected one of `field`, `suggestBelow`, `replaceBelow`, `maxCollations`, `maxCollationTries`, `numSug`, `suggestMode`, `maxEdits`, `minPrefix`, `maxInspections`, `accuracy`, `thresholdFrequency`, `minQueryLength`, `maxQueryLength`, `maxQueryFrequency`, `comparator`
 Error: Invalid argument: spell_correction: num_sug must be 1 or more, got 0
 ```
 
@@ -1063,15 +1082,27 @@ interface TotalHits {
 
 interface SpellCorrectionResult {
   suggestions: TokenSuggestions[]; // Each word checked, as a token of suggest, in query order
-  collation?: string;              // The query with each word replaced by its best suggestion
-  collationTotalHits?: TotalHits;  // With trackTotalHits, the collation's total
-  replaced: boolean;               // Whether the results and total are the collation's
+  collations: Collation[];         // The collations that found documents, best first, at most maxCollations
+  replaced: boolean;               // Whether the results and total are those of the first collation
+}
+
+interface Collation {
+  query: string;                   // The query with the corrections made
+  totalHits?: TotalHits;           // Counted as trackTotalHits asks; absent when it asks for none
+  corrections: Correction[];       // The words replaced, in query order
+}
+
+interface Correction {
+  token: string;                   // The word as analyzed
+  startOffset: number;             // Its byte offsets in the query string
+  endOffset: number;
+  word: string;                    // The suggestion that replaced it
 }
 ```
 
 `totalHits` is absent unless asked for, as `groupKey` is for an ungrouped search. The relation is written as the HTTP gateway, MCP and the CLI write it. See [Total hits](#total-hits).
 
-`spellCorrection` is absent unless asked for (Issue #1960); the TypeScript declarations name its type `JsSpellCorrectionResult`, and a token `JsTokenSuggestions`. `suggestions` is empty when the search found enough documents not to ask. `collation` is absent when it would not change the query or finds no document, and `collationTotalHits` when there is no collation or no total was asked for. See [Spell correction](#spell-correction) and [Results](../laurus/spelling_correction.md#results).
+`spellCorrection` is absent unless asked for (Issue #1960); the TypeScript declarations name its type `JsSpellCorrectionResult`, a token `JsTokenSuggestions`, a collation `JsCollation` and a correction `JsCorrection` (Issue #1991). `suggestions` is empty when the search found enough documents not to ask, and `collations` when it did not ask or no collation tried found any. See [Spell correction](#spell-correction) and [Results](../laurus/spelling_correction.md#results).
 
 ---
 

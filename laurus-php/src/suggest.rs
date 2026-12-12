@@ -145,14 +145,14 @@ pub fn suggest_request(
 }
 
 /// Insert `value` under `key`, naming the key if the table refuses it.
-fn insert(table: &mut ZendHashTable, key: &str, value: Zval) -> PhpResult<()> {
+pub(crate) fn insert(table: &mut ZendHashTable, key: &str, value: Zval) -> PhpResult<()> {
     table
         .insert(key, value)
         .map_err(|_| PhpException::from(format!("failed to insert {key}")))
 }
 
 /// A Zval holding `value`.
-fn long(value: i64) -> Zval {
+pub(crate) fn long(value: i64) -> Zval {
     let mut zval = Zval::new();
     zval.set_long(value);
     zval

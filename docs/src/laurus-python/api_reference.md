@@ -131,13 +131,15 @@ A count that is negative or past 4294967295 raises `OverflowError`, as the serve
 
 ### Spell correction
 
-`search`, `search_batch` and `SearchRequest` take `spell_correction` (Issue #1960), which corrects the spelling of the query string when the search finds few documents, as Solr's spell-check component with collation does: each word gets suggestions, the best of each make up a collation, and the collation is searched. See [Spell Correction in a Search](../laurus/spelling_correction.md#spell-correction-in-a-search). It is a dict with any of the keys of the HTTP gateway's `"spell_correction"`; one left out, or `None`, keeps its default, and `{}` corrects with the defaults:
+`search`, `search_batch` and `SearchRequest` take `spell_correction` (Issue #1960), which corrects the spelling of the query string when the search finds few documents, as Solr's spell-check component with collation does: each word gets suggestions, their combinations make up collations, best first, and the collations are searched. See [Spell Correction in a Search](../laurus/spelling_correction.md#spell-correction-in-a-search). It is a dict with any of the keys of the HTTP gateway's `"spell_correction"`; one left out, or `None`, keeps its default, and `{}` corrects with the defaults:
 
 | Key | Default | Description |
 | :--- | :--- | :--- |
 | `field` | the schema's first default field | Where a word of the query with no field is checked: an indexed Text field |
 | `suggest_below` | `10` | The words get suggestions when the search's total is below this; `0` never asks |
-| `replace_below` | `0` | When the search's total is below this and the collation finds documents, the response's results and total are the collation's |
+| `replace_below` | `0` | When the search's total is below this and a collation finds documents, the response's results and total are those of the first collation found |
+| `max_collations` | `1` | The most collations returned, each one that found documents, 1 or more |
+| `max_collation_tries` | `1` | How many combinations of the suggestions are taken, best first, to find the collations, 1 or more and at most the engine's limit (100 by default); each that changes the query string is searched. More combinations need `num_sug` above 1 |
 | `num_sug` | `1` | The most suggestions per word, 1 or more. In `"always"` mode a word the index holds is its own first suggestion, before these |
 | `suggest_mode`, `max_edits`, `min_prefix`, `max_inspections`, `accuracy`, `threshold_frequency`, `min_query_length`, `max_query_length`, `max_query_frequency`, `comparator` | as for `suggest` | The settings of [`suggest`](#spelling-suggestions), with the same types |
 
@@ -150,21 +152,33 @@ response = index.search(
     track_total_hits=True,
 )
 correction = response.spell_correction
-print(correction.collation)             # body:ownership body:rules
+print(correction.collations)
+# [{'query': 'body:ownership body:rules', 'total_hits': TotalHits(value=1, relation='eq'), 'corrections': [{'token': 'ownrship', 'start_offset': 5, 'end_offset': 13, 'word': 'ownership'}, {'token': 'ruls', 'start_offset': 19, 'end_offset': 23, 'word': 'rules'}]}]
 print(correction.replaced)              # True
-print(correction.collation_total_hits)  # TotalHits(value=1, relation='eq')
 print([r.id for r in response.results]) # ['manual']
 print(correction.suggestions[1])
 # {'field': 'body', 'token': 'ruls', 'start_offset': 19, 'end_offset': 23, 'suggestions': [{'word': 'rules', 'score': 0.75, 'freq': 1}]}
+print(correction)                       # SpellCorrectionResult(suggestions=2, collations=1, replaced=True)
 ```
 
-The query finds no document, so each word gets suggestions, with its byte offsets in the query string. The collation finds one, and `replace_below` 1 makes its results the response's. `response.spell_correction` is a [`SpellCorrectionResult`](#spellcorrectionresult), and `None` when the search did not ask. `search_batch` corrects each query string; a `SearchRequest` element uses its own.
+The query finds no document, so each word gets suggestions, with its byte offsets in the query string. The collation finds one, and `replace_below` 1 makes its results the response's. Each collation is a dict with the corrected `query`, its `total_hits`, counted as `track_total_hits` asks (`None` when it asks for none), and the `corrections` that make it up. `response.spell_correction` is a [`SpellCorrectionResult`](#spellcorrectionresult), and `None` when the search did not ask. `search_batch` corrects each query string; a `SearchRequest` element uses its own.
+
+With `num_sug` 2, "ruls" gets "rules" and "rust", and both combinations find documents (Issue #1991):
+
+```python
+several = index.search(
+    "body:ownrship body:ruls",
+    spell_correction={"num_sug": 2, "max_collation_tries": 4, "max_collations": 3},
+)
+print([c["query"] for c in several.spell_correction.collations])
+# ['body:ownership body:rules', 'body:ownership body:rust']
+```
 
 A value that is not a dict raises `TypeError` and a key it does not take `ValueError`. A value of the wrong type raises `TypeError` (`OverflowError` for an `int` out of range), its message naming the key as `spell_correction['num_sug']`. The counts are read as `suggest` reads them, and `suggest_below` and `replace_below` take an `int` from 0 to `u64::MAX`. The engine's checks raise `ValueError`:
 
 ```python
 index.search("body:ownrship", spell_correction={"size": 3})
-# ValueError: spell_correction: unknown key 'size', expected one of field, suggest_below, replace_below, num_sug, suggest_mode, max_edits, min_prefix, max_inspections, accuracy, threshold_frequency, min_query_length, max_query_length, max_query_frequency, comparator
+# ValueError: spell_correction: unknown key 'size', expected one of field, suggest_below, replace_below, num_sug, suggest_mode, max_edits, min_prefix, max_inspections, accuracy, threshold_frequency, min_query_length, max_query_length, max_query_frequency, comparator, max_collations, max_collation_tries
 index.search("body:ownrship", spell_correction={"num_sug": 0})
 # ValueError: Invalid argument: spell_correction: num_sug must be 1 or more, got 0
 ```
@@ -939,12 +953,11 @@ What a search's spell correction found (Issue #1960), in `SearchResponse.spell_c
 ```python
 class SpellCorrectionResult:
     suggestions: list[dict]  # Each word checked, as a token of suggest(), in query order
-    collation: str | None    # The query string with each word replaced by its best suggestion
-    collation_total_hits: TotalHits | None  # With track_total_hits, the collation's total
-    replaced: bool           # Whether the response's results and total are the collation's
+    collations: list[dict]   # The collations that found documents, best first, at most max_collations
+    replaced: bool           # Whether the response's results and total are those of the first collation
 ```
 
-`suggestions` is empty when the search found enough documents not to ask. `collation` is `None` when it would not change the query string or finds no document, and `collation_total_hits` when there is no collation or no total was asked for. `repr` gives `SpellCorrectionResult(suggestions=2, collation="body:ownership body:rules", replaced=True)`. See [Spell correction](#spell-correction) and [Results](../laurus/spelling_correction.md#results).
+Each collation is a dict `{"query": str, "total_hits": TotalHits | None, "corrections": [{"token", "start_offset", "end_offset", "word"}]}`: the query string with the corrections made, its total, counted as `track_total_hits` asks and `None` when it asks for none, and each word replaced, with its byte offsets in the query string and the suggestion that replaced it (Issue #1991). `suggestions` is empty when the search found enough documents not to ask, and `collations` when it did not ask or no collation tried found any. `repr` gives `SpellCorrectionResult(suggestions=2, collations=1, replaced=True)`. See [Spell correction](#spell-correction) and [Results](../laurus/spelling_correction.md#results).
 
 ### TotalHits
 

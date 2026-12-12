@@ -232,7 +232,7 @@ Solr's spell-check collation does, when it asks with `spellCorrection`:
 ```javascript
 const request = new SearchRequest({ queryDsl: "title:serch", spellCorrection: { replaceBelow: 1 } });
 const { spellCorrection } = await index.searchWithRequest(request);
-console.log(spellCorrection.collation, spellCorrection.replaced);
+console.log(spellCorrection.collations.map((c) => c.query), spellCorrection.replaced);
 ```
 
 ### Text Analysis

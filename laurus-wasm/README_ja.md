@@ -102,7 +102,7 @@ const suggestions = await index.suggest("title", "serch engne", { numSug: 3 });
 const corrected = await index.search("title:serch", undefined, undefined,
   undefined, undefined, undefined, undefined, undefined, { replaceBelow: 1 });
 // corrected.spellCorrection:
-//   { suggestions, collation, collationTotalHits, replaced }
+//   { suggestions, collations: [{ query, totalHits, corrections }], replaced }
 ```
 
 ### 永続性 / WAL

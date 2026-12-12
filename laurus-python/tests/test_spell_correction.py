@@ -1,4 +1,5 @@
-"""The spell correction of a search's query string (Issue #1960)."""
+"""The spell correction of a search's query string (Issue #1960), with
+several collations (Issue #1991)."""
 
 import math
 
@@ -60,11 +61,17 @@ def test_a_search_reports_its_correction(index):
             "suggestions": [{"word": "engine", "score": pytest.approx(0.8), "freq": 2}],
         },
     ]
-    assert correction.collation == "search engine"
+    [collation] = correction.collations
+    assert collation["query"] == "search engine"
+    # The words it replaced, with their byte offsets in the query string.
+    assert collation["corrections"] == [
+        {"token": "serch", "start_offset": 0, "end_offset": 5, "word": "search"},
+        {"token": "engne", "start_offset": 6, "end_offset": 11, "word": "engine"},
+    ]
     # The collation is counted as `track_total_hits` asks, and the results
     # stay the query's: it found none.
-    assert correction.collation_total_hits.value == 3
-    assert correction.collation_total_hits.relation == "eq"
+    assert collation["total_hits"].value == 3
+    assert collation["total_hits"].relation == "eq"
     assert correction.replaced is False
     assert response.results == []
     assert response.total_hits.value == 0
@@ -75,15 +82,29 @@ def test_the_result_is_none_unless_asked_for(index):
     assert response.spell_correction is None
     # Without a total asked for, the collation has none either.
     correction = index.search("serch engne", spell_correction={}).spell_correction
-    assert correction.collation == "search engine"
-    assert correction.collation_total_hits is None
+    assert [c["query"] for c in correction.collations] == ["search engine"]
+    assert correction.collations[0]["total_hits"] is None
+    # "search" is in the index, so there is no collation.
+    assert index.search("search", spell_correction={}).spell_correction.collations == []
 
 
 def test_replace_below_replaces_the_results(index):
     response = index.search("serch", spell_correction={"replace_below": 1})
     assert response.spell_correction.replaced is True
-    assert response.spell_correction.collation == "search"
+    assert response.spell_correction.collations[0]["query"] == "search"
     assert sorted(r.id for r in response.results) == ["doc0", "doc1"]
+
+
+def test_several_collations_come_best_first(index):
+    # Issue #1991: "engim" suggests "engin" (1 edit) and "engine" (2), and
+    # both find documents.
+    settings = {"num_sug": 2, "max_collation_tries": 2, "max_collations": 2}
+    correction = index.search("engim", spell_correction=settings).spell_correction
+    assert [c["query"] for c in correction.collations] == ["engin", "engine"]
+    # One collation by default.
+    correction = index.search("engim", spell_correction={"num_sug": 2}).spell_correction
+    assert [c["query"] for c in correction.collations] == ["engin"]
+    assert "collations=1" in repr(correction)
 
 
 def test_the_settings_reach_the_engine(index):
@@ -144,6 +165,9 @@ def test_a_key_set_to_none_keeps_its_default(index):
         ({"suggest_mode": "missing"}, r"spell_correction\['suggest_mode'\].*unknown suggest mode"),
         ({"comparator": "sort"}, r"spell_correction\['comparator'\].*unknown comparator"),
         ({"size": 3}, "spell_correction: unknown key 'size'"),
+        ({"max_collations": 0}, "max_collations must be 1 or more"),
+        ({"max_collation_tries": 0}, "max_collation_tries must be 1 or more"),
+        ({"max_collation_tries": 101}, r"more than the engine's max_collation_tries \(100\)"),
     ],
 )
 def test_an_invalid_setting_is_a_value_error(index, settings, message):
@@ -179,7 +203,10 @@ def test_search_batch_corrects_each_query(index):
     responses = index.search_batch(
         ["serch", "engne", plain], spell_correction={"replace_below": 1}
     )
-    assert [r.spell_correction.collation for r in responses[:2]] == ["search", "engine"]
+    assert [r.spell_correction.collations[0]["query"] for r in responses[:2]] == [
+        "search",
+        "engine",
+    ]
     assert [sorted(h.id for h in r.results) for r in responses[:2]] == [
         ["doc0", "doc1"],
         ["doc0", "doc2"],

@@ -2,7 +2,7 @@
 //! [`SpellCorrection`] from a search's `spellCorrection` object, and what
 //! it found as a [`JsSpellCorrectionResult`].
 
-use laurus::{SpellCorrection, SpellCorrectionResult};
+use laurus::{Collation, SpellCorrection, SpellCorrectionResult};
 use napi::Status;
 use napi_derive::napi;
 use serde_json::Value;
@@ -15,8 +15,9 @@ use crate::suggest::{
 };
 
 /// The options of a search's spell correction, the fields of laurus's
-/// `SpellCorrection` in camelCase: `field`, `suggestBelow`, `replaceBelow`
-/// and the settings of `Index.suggest` (`SuggestOptions`). One left out,
+/// `SpellCorrection` in camelCase: `field`, `suggestBelow`, `replaceBelow`,
+/// `maxCollations`, `maxCollationTries` and the settings of `Index.suggest`
+/// (`SuggestOptions`). One left out,
 /// `undefined` or `null` keeps its default; `{}` corrects with the
 /// defaults.
 ///
@@ -32,10 +33,17 @@ pub struct SpellCorrectionOptions {
     /// The words get suggestions when the search's total is below this, an
     /// integer from 0 to 4294967295 (default 10; 0 never asks).
     pub suggest_below: Option<f64>,
-    /// When the search's total is below this and the collation finds
-    /// documents, the response's results and total are the collation's
-    /// (default 0: never).
+    /// When the search's total is below this and a collation finds
+    /// documents, the response's results and total are those of the first
+    /// collation found (default 0: never).
     pub replace_below: Option<f64>,
+    /// The most collations returned, each one that found documents, 1 or
+    /// more (default 1; Issue #1991).
+    pub max_collations: Option<f64>,
+    /// How many combinations of the words' suggestions are taken, best
+    /// first, to find the collations, 1 or more (default 1, at most the
+    /// engine's limit, 100 by default; Issue #1991).
+    pub max_collation_tries: Option<f64>,
     /// The most suggestions per word, 1 or more (default 1, not
     /// `suggest`'s 5).
     pub num_sug: Option<f64>,
@@ -131,8 +139,66 @@ pub fn spell_correction_from_js(
     )? {
         correction.replace_below = u64::from(replace_below);
     }
+    if let Some(max_collations) = optional_unsigned_param(
+        context,
+        "spellCorrection.maxCollations",
+        options.max_collations,
+    )? {
+        correction.max_collations = max_collations as usize;
+    }
+    if let Some(max_collation_tries) = optional_unsigned_param(
+        context,
+        "spellCorrection.maxCollationTries",
+        options.max_collation_tries,
+    )? {
+        correction.max_collation_tries = max_collation_tries as usize;
+    }
     set_checker_settings!(settings, &mut correction);
     Ok(Some(correction))
+}
+
+/// A word a collation replaced (Issue #1991).
+#[napi(object)]
+pub struct JsCorrection {
+    /// The word, as analyzed.
+    pub token: String,
+    /// Its byte offset in the query string where it starts, in UTF-8.
+    pub start_offset: f64,
+    /// Its byte offset in the query string where it ends.
+    pub end_offset: f64,
+    /// The suggestion put in its place.
+    pub word: String,
+}
+
+/// A collation that found documents (Issue #1991).
+#[napi(object)]
+pub struct JsCollation {
+    /// The query string with some of its words replaced by their
+    /// suggestions.
+    pub query: String,
+    /// Its total, counted as `trackTotalHits` asks; absent when it asks for
+    /// none.
+    pub total_hits: Option<JsTotalHits>,
+    /// The words it replaced, in the order of the query string.
+    pub corrections: Vec<JsCorrection>,
+}
+
+/// Convert the engine's [`Collation`] into a [`JsCollation`].
+fn to_js_collation(collation: Collation) -> JsCollation {
+    JsCollation {
+        query: collation.query,
+        total_hits: collation.total_hits.map(to_js_total_hits),
+        corrections: collation
+            .corrections
+            .into_iter()
+            .map(|correction| JsCorrection {
+                token: correction.token,
+                start_offset: correction.start_offset as f64,
+                end_offset: correction.end_offset as f64,
+                word: correction.word,
+            })
+            .collect(),
+    }
 }
 
 /// What a search's spell correction found (Issue #1960), in the response's
@@ -144,14 +210,12 @@ pub struct JsSpellCorrectionResult {
     /// its byte offsets in the query string and its suggestions, best
     /// first. Empty when the search found enough documents not to ask.
     pub suggestions: Vec<JsTokenSuggestions>,
-    /// The query string with each word replaced by its best suggestion,
-    /// when that changes it and the collation finds documents.
-    pub collation: Option<String>,
-    /// The collation's total, counted as `trackTotalHits` asks; absent when
-    /// it asks for none or there is no collation.
-    pub collation_total_hits: Option<JsTotalHits>,
-    /// Whether the response's results and total are the collation's
-    /// (`replaceBelow`).
+    /// The collations that found documents, best first, at most
+    /// `maxCollations`; empty when the search found enough documents not to
+    /// ask, or none found any (Issue #1991).
+    pub collations: Vec<JsCollation>,
+    /// Whether the response's results and total are those of the first
+    /// collation (`replaceBelow`).
     pub replaced: bool,
 }
 
@@ -164,14 +228,7 @@ pub fn to_js_spell_correction_result(result: SpellCorrectionResult) -> JsSpellCo
             .into_iter()
             .map(to_js_token_suggestions)
             .collect(),
-        // Issue #1991: the best collation, the only one a binding asks for
-        // until it takes the settings that ask for more.
-        collation: result.collations.first().map(|best| best.query.clone()),
-        collation_total_hits: result
-            .collations
-            .first()
-            .and_then(|best| best.total_hits)
-            .map(to_js_total_hits),
+        collations: result.collations.into_iter().map(to_js_collation).collect(),
         replaced: result.replaced,
     }
 }

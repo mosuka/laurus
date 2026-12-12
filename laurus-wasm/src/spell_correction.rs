@@ -2,7 +2,7 @@
 //! [`SpellCorrection`] from a search's `spellCorrection` object, and what
 //! it found as the response's `spellCorrection`.
 
-use laurus::{SpellCorrection, SpellCorrectionResult, TotalHits, TotalHitsRelation};
+use laurus::{Collation, SpellCorrection, SpellCorrectionResult, TotalHits, TotalHitsRelation};
 use wasm_bindgen::JsValue;
 
 use crate::convert::{optional_unsigned_param, reject_unknown_keys};
@@ -13,12 +13,18 @@ use crate::suggest::{
 
 /// The keys of a `spellCorrection` object besides the spell checker's
 /// settings: the fields of laurus's `SpellCorrection` in camelCase.
-const OWN_KEYS: [&str; 3] = ["field", "suggestBelow", "replaceBelow"];
+const OWN_KEYS: [&str; 5] = [
+    "field",
+    "suggestBelow",
+    "replaceBelow",
+    "maxCollations",
+    "maxCollationTries",
+];
 
 /// The options of a search's spell correction, the fields of laurus's
-/// `SpellCorrection` in camelCase: `field`, `suggestBelow`, `replaceBelow`
-/// and the settings of `Index.suggest`. One left out, `undefined` or
-/// `null` keeps its default.
+/// `SpellCorrection` in camelCase: `field`, `suggestBelow`, `replaceBelow`,
+/// `maxCollations`, `maxCollationTries` (Issue #1991) and the settings of
+/// `Index.suggest`. One left out, `undefined` or `null` keeps its default.
 ///
 /// It is read straight from the JS object, as `Index.suggest`'s options
 /// are, so that `NaN` reaches the checks; a key it does not declare is
@@ -29,6 +35,8 @@ struct SpellCorrectionOptions {
     field: Option<String>,
     suggest_below: Option<f64>,
     replace_below: Option<f64>,
+    max_collations: Option<f64>,
+    max_collation_tries: Option<f64>,
     num_sug: Option<f64>,
     suggest_mode: Option<String>,
     max_edits: Option<f64>,
@@ -103,6 +111,20 @@ pub fn parse_spell_correction(
     )? {
         correction.replace_below = u64::from(replace_below);
     }
+    if let Some(max_collations) = optional_unsigned_param(
+        context,
+        "spellCorrection.maxCollations",
+        parsed.max_collations,
+    )? {
+        correction.max_collations = max_collations as usize;
+    }
+    if let Some(max_collation_tries) = optional_unsigned_param(
+        context,
+        "spellCorrection.maxCollationTries",
+        parsed.max_collation_tries,
+    )? {
+        correction.max_collation_tries = max_collation_tries as usize;
+    }
     set_checker_settings!(settings, &mut correction);
     Ok(Some(correction))
 }
@@ -118,21 +140,43 @@ pub fn total_hits_to_json(total: TotalHits) -> serde_json::Value {
     serde_json::json!({ "value": total.value, "relation": relation })
 }
 
-/// What a search's spell correction found, as `{ suggestions, collation,
-/// collationTotalHits, replaced }`: each word of `suggestions` as a token
-/// of `Index.suggest`, and `collation` and `collationTotalHits` only when
-/// there are.
+/// What a search's spell correction found, as `{ suggestions, collations,
+/// replaced }`: each word of `suggestions` as a token of `Index.suggest`,
+/// and each collation that found documents, best first, as `{ query,
+/// totalHits, corrections: [{ token, startOffset, endOffset, word }] }`,
+/// `totalHits` only when there is one (Issue #1991).
 pub fn spell_correction_result_to_json(result: SpellCorrectionResult) -> serde_json::Value {
     let suggestions: Vec<serde_json::Value> =
         result.suggestions.into_iter().map(token_to_json).collect();
-    let mut json = serde_json::json!({ "suggestions": suggestions, "replaced": result.replaced });
-    // Issue #1991: the best collation, the only one a binding asks for
-    // until it takes the settings that ask for more.
-    if let Some(best) = result.collations.into_iter().next() {
-        json["collation"] = serde_json::json!(best.query);
-        if let Some(total) = best.total_hits {
-            json["collationTotalHits"] = total_hits_to_json(total);
-        }
+    let collations: Vec<serde_json::Value> = result
+        .collations
+        .into_iter()
+        .map(collation_to_json)
+        .collect();
+    serde_json::json!({
+        "suggestions": suggestions,
+        "collations": collations,
+        "replaced": result.replaced,
+    })
+}
+
+/// A collation as `{ query, totalHits, corrections }` (Issue #1991).
+fn collation_to_json(collation: Collation) -> serde_json::Value {
+    let corrections: Vec<serde_json::Value> = collation
+        .corrections
+        .into_iter()
+        .map(|correction| {
+            serde_json::json!({
+                "token": correction.token,
+                "startOffset": correction.start_offset,
+                "endOffset": correction.end_offset,
+                "word": correction.word,
+            })
+        })
+        .collect();
+    let mut json = serde_json::json!({ "query": collation.query, "corrections": corrections });
+    if let Some(total) = collation.total_hits {
+        json["totalHits"] = total_hits_to_json(total);
     }
     json
 }

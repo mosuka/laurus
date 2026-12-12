@@ -132,13 +132,15 @@ index.suggest("body", "ruls", size: 3)
 
 ### スペル修正
 
-`search`、`search_batch`、`SearchRequest.new` は `spell_correction:` を受けます（Issue #1960）。検索で見つかる文書が少ないときに、Solr の spell-check コンポーネントの collation と同じく、クエリ文字列のスペルを修正する引数です。各語が候補を得て、各語の最もよい候補で collation を作り、その collation で検索します。[検索の中のスペル修正](../laurus/spelling_correction.md#検索の中のスペル修正)を参照してください。値は、HTTP ゲートウェイの `"spell_correction"` のキーを Symbol か String で任意に持つ Hash です。省いたキー、`nil` にしたキーは既定値になり、`{}` は既定値で修正します。
+`search`、`search_batch`、`SearchRequest.new` は `spell_correction:` を受けます（Issue #1960）。検索で見つかる文書が少ないときに、Solr の spell-check コンポーネントの collation と同じく、クエリ文字列のスペルを修正する引数です。各語が候補を得て、候補の組み合わせでよい順に collation を作り、その collation で検索します。[検索の中のスペル修正](../laurus/spelling_correction.md#検索の中のスペル修正)を参照してください。値は、HTTP ゲートウェイの `"spell_correction"` のキーを Symbol か String で任意に持つ Hash です。省いたキー、`nil` にしたキーは既定値になり、`{}` は既定値で修正します。
 
 | キー | 既定値 | 説明 |
 | :--- | :--- | :--- |
 | `field` | スキーマの最初のデフォルトのフィールド | クエリの中のフィールドの無い語を調べるフィールド。索引済みの Text フィールドでなければならない |
 | `suggest_below` | `10` | 検索の件数がこれ未満のとき、各語が候補を得る。`0` では候補を求めない |
-| `replace_below` | `0` | 検索の件数がこれ未満で、collation で文書が見つかったとき、レスポンスの結果と件数を collation のものにする |
+| `replace_below` | `0` | 検索の件数がこれ未満で、collation で文書が見つかったとき、レスポンスの結果と件数を、最初に見つかった collation のものにする |
+| `max_collations` | `1` | 返す collation の最大数。1 以上。どれも文書を見つけたもの |
+| `max_collation_tries` | `1` | collation を探すために、候補の組み合わせを、よい順にいくつ取り出すか。1 以上で、エンジンの上限（既定値は 100）以下。クエリ文字列を変える組み合わせは、それぞれ検索する。組み合わせを増やすには、`num_sug` を 2 以上にする |
 | `num_sug` | `1` | 1 語あたりの候補の最大数。1 以上。`"always"` モードでは、索引にある語は、これらの候補の前に、それ自身を最初の候補にする |
 | `suggest_mode`、`max_edits`、`min_prefix`、`max_inspections`、`accuracy`、`threshold_frequency`、`min_query_length`、`max_query_length`、`max_query_frequency`、`comparator` | `suggest` と同じ | [`suggest`](#スペル修正の候補) の設定。型も同じ |
 
@@ -151,15 +153,27 @@ response = index.search(
   track_total_hits: true
 )
 correction = response.spell_correction
-correction.collation            # => "body:ownership body:rules"
+correction.collations
+# => [{"query" => "body:ownership body:rules", "total_hits" => TotalHits(value=1, relation='eq'), "corrections" => [{"token" => "ownrship", "start_offset" => 5, "end_offset" => 13, "word" => "ownership"}, {"token" => "ruls", "start_offset" => 19, "end_offset" => 23, "word" => "rules"}]}]
 correction.replaced             # => true
-correction.collation_total_hits # => TotalHits(value=1, relation='eq')
 response.results.map(&:id)      # => ["manual"]
 correction.suggestions[1]
 # => {"field" => "body", "token" => "ruls", "start_offset" => 19, "end_offset" => 23, "suggestions" => [{"word" => "rules", "score" => 0.75, "freq" => 1}]}
+correction                      # => SpellCorrectionResult(suggestions=2, collations=1, replaced=true)
 ```
 
-クエリに一致する文書は無いので、各語が、クエリ文字列の中のバイトの位置とともに候補を得ます。collation は 1 件の文書を見つけ、`replace_below` が 1 なので、その結果がレスポンスの結果になります。`response.spell_correction` は [`SpellCorrectionResult`](#spellcorrectionresult) で、検索が修正を求めなかったときは `nil` です。`search_batch` は各クエリ文字列を修正します。ただし要素の `SearchRequest` には、その要素自身の値を使います。
+クエリに一致する文書は無いので、各語が、クエリ文字列の中のバイトの位置とともに候補を得ます。collation は 1 件の文書を見つけ、`replace_below` が 1 なので、その結果がレスポンスの結果になります。各 collation は String のキーを持つ Hash で、修正したクエリ `"query"`、`track_total_hits:` の求めに従って数えた総ヒット数 `"total_hits"`（総数を求めないときは `nil`）、collation を作った修正 `"corrections"` を持ちます。`response.spell_correction` は [`SpellCorrectionResult`](#spellcorrectionresult) で、検索が修正を求めなかったときは `nil` です。`search_batch` は各クエリ文字列を修正します。ただし要素の `SearchRequest` には、その要素自身の値を使います。
+
+`num_sug` を 2 にすると、「ruls」は「rules」と「rust」を候補に得て、2 つの組み合わせがどちらも文書を見つけます（Issue #1991）。
+
+```ruby
+several = index.search(
+  "body:ownrship body:ruls",
+  spell_correction: { num_sug: 2, max_collation_tries: 4, max_collations: 3 }
+)
+several.spell_correction.collations.map { |c| c["query"] }
+# => ["body:ownership body:rules", "body:ownership body:rust"]
+```
 
 Hash でない値は `TypeError`、受けないキーは `ArgumentError` になります。型の違う値は `TypeError`、範囲外の Integer は `ArgumentError` になり、メッセージはキーを `spell_correction[:num_sug]` の形で示します。数の設定（`num_sug` など）は `suggest` と同じように読み、`suggest_below` と `replace_below` は 0 から `u64::MAX` までの Integer を受けます。エンジンの検査に通らない値は `ArgumentError` になります。
 
@@ -808,12 +822,11 @@ response.spell_correction # => SpellCorrectionResult|nil -- spell_correction: �
 
 ```ruby
 correction.suggestions          # => Array          -- 調べた各語。suggest のトークンの形で、クエリの中の順
-correction.collation            # => String|nil     -- 各語を最もよい候補で置き換えたクエリ文字列
-correction.collation_total_hits # => TotalHits|nil  -- track_total_hits: を指定したときの collation の総ヒット数
-correction.replaced             # => true|false     -- レスポンスの結果と件数が collation のものか
+correction.collations           # => Array          -- 文書を見つけた collation。よい順に、max_collations 個まで
+correction.replaced             # => true|false     -- レスポンスの結果と件数が、最初の collation のものか
 ```
 
-検索で十分な文書が見つかり、候補を求めなかったときは、`suggestions` は空です。`collation` は、クエリ文字列を変えないとき、または文書が見つからないときに `nil` です。`collation_total_hits` は、collation が無いとき、または総数を求めなかったときに `nil` です。`inspect` は `SpellCorrectionResult(suggestions=2, collation="body:ownership body:rules", replaced=true)` です。[スペル修正](#スペル修正)と[結果](../laurus/spelling_correction.md#結果)を参照してください。
+各 collation は String のキーを持つ Hash `{"query" => String, "total_hits" => TotalHits|nil, "corrections" => [{"token", "start_offset", "end_offset", "word"}]}` です。修正したクエリ文字列、`track_total_hits:` の求めに従って数えた総ヒット数（総数を求めないときは `nil`）、置き換えた各語（クエリ文字列の中のバイトの位置と、置き換えた候補）を持ちます（Issue #1991）。検索で十分な文書が見つかり、候補を求めなかったときは、`suggestions` は空です。`collations` は、候補を求めなかったとき、または試したどの collation も文書を見つけなかったときに空です。`inspect` は `SpellCorrectionResult(suggestions=2, collations=1, replaced=true)` です。[スペル修正](#スペル修正)と[結果](../laurus/spelling_correction.md#結果)を参照してください。
 
 ### TotalHits
 

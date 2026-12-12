@@ -269,7 +269,7 @@ A search corrects the spelling of its query when it finds few documents, as Solr
 ```php
 $response = $index->search("title:serch", spellCorrection: ["replace_below" => 1]);
 $correction = $response->getSpellCorrection();
-echo $correction->getCollation(), "\n"; // the corrected query, when it finds documents
+echo $correction->getCollations()[0]["query"] ?? "", "\n"; // the best corrected query that finds documents
 ```
 
 ## Text Analysis
