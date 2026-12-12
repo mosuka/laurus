@@ -189,6 +189,39 @@ class TestSpellCorrection < Minitest::Test
     assert_equal [["search"]], corrected("serch", suggest_below: 2**64 - 1)
   end
 
+  # An in-memory index of `bodies` in `body`, its default field.
+  def index_of(*bodies)
+    schema = Laurus::Schema.new
+    schema.add_text_field("body")
+    schema.set_default_fields(["body"])
+    index = Laurus::Index.new(schema: schema)
+    bodies.each_with_index { |body, i| index.put_document("doc#{i}", { "body" => body }) }
+    index.commit
+    index
+  end
+
+  # The queries of the collations `query` gets in `index` with `settings`.
+  def collations(index, query, **settings)
+    index.search(query, spell_correction: settings).spell_correction.collations.map { |c| c["query"] }
+  end
+
+  # Issue #1998: a word written as one is split, and two written apart are
+  # joined, only with the switch.
+  def test_words_are_split_and_joined_when_asked
+    split = index_of("ice cream", "vanilla")
+    assert_equal [], collations(split, "icecream")
+    assert_equal ['"ice cream"'], collations(split, "icecream", break_words: true)
+    assert_equal [], collations(split, "icecream", break_words: nil)
+    join = index_of("icecream parlor")
+    assert_equal [], collations(join, "ice cream")
+    assert_equal ["icecream"], collations(join, "ice cream", "combine_words" => true)
+    assert_equal [], collations(join, "ice cream", combine_words: false)
+    %w[break_words combine_words].each do |key|
+      error = assert_raises(TypeError) { join.search("ice cream", spell_correction: { key.to_sym => 1 }) }
+      assert_equal "spell_correction[:#{key}] must be true or false, got 1", error.message
+    end
+  end
+
   def test_a_query_object_cannot_be_corrected
     error = assert_raises(ArgumentError) do
       @index.search(Laurus::TermQuery.new("body", "serch"), spell_correction: {})

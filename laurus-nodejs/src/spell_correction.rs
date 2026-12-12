@@ -16,7 +16,8 @@ use crate::suggest::{
 
 /// The options of a search's spell correction, the fields of laurus's
 /// `SpellCorrection` in camelCase: `field`, `suggestBelow`, `replaceBelow`,
-/// `maxCollations`, `maxCollationTries` and the settings of `Index.suggest`
+/// `maxCollations`, `maxCollationTries`, `breakWords`, `combineWords`
+/// (Issue #1998) and the settings of `Index.suggest`
 /// (`SuggestOptions`). One left out,
 /// `undefined` or `null` keeps its default; `{}` corrects with the
 /// defaults.
@@ -44,6 +45,13 @@ pub struct SpellCorrectionOptions {
     /// first, to find the collations, 1 or more (default 1, at most the
     /// engine's limit, 100 by default; Issue #1991).
     pub max_collation_tries: Option<f64>,
+    /// Whether a word is also split into two terms of its field,
+    /// "icecream" into "ice cream" (a phrase in a collation), as Solr's
+    /// `WordBreakSolrSpellChecker` does (default false; Issue #1998).
+    pub break_words: Option<bool>,
+    /// Whether two adjacent words are also joined into one term of their
+    /// field, "ice cream" into "icecream" (default false; Issue #1998).
+    pub combine_words: Option<bool>,
     /// The most suggestions per word, 1 or more (default 1, not
     /// `suggest`'s 5).
     pub num_sug: Option<f64>,
@@ -157,6 +165,12 @@ pub fn spell_correction_from_js(
         options.max_collation_tries,
     )? {
         correction.max_collation_tries = max_collation_tries as usize;
+    }
+    if let Some(break_words) = options.break_words {
+        correction.break_words = break_words;
+    }
+    if let Some(combine_words) = options.combine_words {
+        correction.combine_words = combine_words;
     }
     set_checker_settings!(settings, &mut correction);
     Ok(Some(correction))

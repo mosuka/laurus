@@ -256,7 +256,11 @@ struct SearchParams {
     /// (default 1) collations found (Issue #1991). Below `replace_below`
     /// (default 0, never), the results are the first collation's. The
     /// other keys are the `suggest` tool's settings (`num_sug` defaults to
-    /// 1 here; more collations need more suggestions per word). The result
+    /// 1 here; more collations need more suggestions per word).
+    /// `break_words` also splits a word into two terms ("icecream" to
+    /// `"ice cream"`, a phrase in the collation) and `combine_words` joins
+    /// two adjacent words into one ("ice cream" to "icecream"); both are
+    /// false by default (Issue #1998). The result
     /// then has a `spell_correction` object: `suggestions` (each word with
     /// its field, offsets and suggestions), `collations` (best first, each
     /// with its `query`, its `total_hits` when `track_total_hits` asked,
@@ -298,6 +302,7 @@ fn track_total_hits_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schem
 fn spell_correction_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
     let count = json!({"type": ["integer", "null"], "minimum": 0});
     let number = json!({"type": ["number", "null"]});
+    let switch = json!({"type": ["boolean", "null"]});
     let names = |names: &[&str]| {
         let mut values: Vec<Value> = names.iter().map(|name| json!(name)).collect();
         values.push(Value::Null);
@@ -326,6 +331,8 @@ fn spell_correction_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schem
             "max_collations": count,
             "max_collation_tries": count,
             "string_distance": names(&distances),
+            "break_words": switch,
+            "combine_words": switch,
         },
         "additionalProperties": false,
     })
@@ -1183,7 +1190,7 @@ impl LaurusMcpServer {
 
     /// Search documents using the laurus unified query DSL.
     #[tool(
-        description = "Search documents using the laurus unified query DSL. Supports three modes: (1) Lexical search: term queries (title:hello), boolean operators in capitals (AND, OR, NOT; lowercase and/or/not are terms), phrase queries (\"exact phrase\"), fuzzy queries (roam~2), range queries (field:[from TO to]). (2) Vector search: field:\"text\" on a vector field of the schema for semantic similarity (content:\"cute kitten\", content:\"cute kitten\"^0.8). (3) Hybrid search: mix both in one query (title:hello content:\"cute kitten\"). Optionally rescores the top results with late interaction over a MultiVector field (rescore parameter; query text needs a candle_colbert embedder on the field), and groups the results by a field's value (group_by parameter, e.g. _id to return each chunked document once). Counts the matching documents when asked (track_total_hits parameter: an integer threshold, true for an exact count; none by default). Corrects the spelling of the query when it finds few documents (spell_correction parameter, an object; {} for the defaults): suggests a correction for each word from the index's terms and reports the corrected queries (collations) that find documents, best first (max_collation_tries and max_collations try and return more than one), searching the first in place of the query only below replace_below. Returns what the search collected instead of an error when the server's time limit cuts it, if asked (allow_partial_results parameter; the search then stops at 90% of the limit, and a stage whose partial work would give wrong hits gives none; the call still fails at the full limit when its work is not done by then). Returns JSON with the array of results (id, score, fields, highlights when requested via the highlight parameter, group_key and inner_hits when grouped), total_hits ({value, relation: eq or gte}) when track_total_hits asked for it, spell_correction ({suggestions, collations: [{query, total_hits, corrections}], replaced}) when asked for, and partial (true) with partial_reason when the time limit cut a search that allowed partial results."
+        description = "Search documents using the laurus unified query DSL. Supports three modes: (1) Lexical search: term queries (title:hello), boolean operators in capitals (AND, OR, NOT; lowercase and/or/not are terms), phrase queries (\"exact phrase\"), fuzzy queries (roam~2), range queries (field:[from TO to]). (2) Vector search: field:\"text\" on a vector field of the schema for semantic similarity (content:\"cute kitten\", content:\"cute kitten\"^0.8). (3) Hybrid search: mix both in one query (title:hello content:\"cute kitten\"). Optionally rescores the top results with late interaction over a MultiVector field (rescore parameter; query text needs a candle_colbert embedder on the field), and groups the results by a field's value (group_by parameter, e.g. _id to return each chunked document once). Counts the matching documents when asked (track_total_hits parameter: an integer threshold, true for an exact count; none by default). Corrects the spelling of the query when it finds few documents (spell_correction parameter, an object; {} for the defaults): suggests a correction for each word from the index's terms and reports the corrected queries (collations) that find documents, best first (max_collation_tries and max_collations try and return more than one; break_words and combine_words also split a word into two terms and join two adjacent words into one), searching the first in place of the query only below replace_below. Returns what the search collected instead of an error when the server's time limit cuts it, if asked (allow_partial_results parameter; the search then stops at 90% of the limit, and a stage whose partial work would give wrong hits gives none; the call still fails at the full limit when its work is not done by then). Returns JSON with the array of results (id, score, fields, highlights when requested via the highlight parameter, group_key and inner_hits when grouped), total_hits ({value, relation: eq or gte}) when track_total_hits asked for it, spell_correction ({suggestions, collations: [{query, total_hits, corrections}], replaced}) when asked for, and partial (true) with partial_reason when the time limit cut a search that allowed partial results."
     )]
     async fn search(
         &self,
@@ -2163,6 +2170,15 @@ mod tests {
                 ..Default::default()
             }))
         );
+        // Issue #1998: the switches of word breaks.
+        assert_eq!(
+            request(Some(json!({"break_words": true, "combine_words": true}))),
+            Ok(Some(SpellCorrectionParams {
+                break_words: true,
+                combine_words: true,
+                ..Default::default()
+            }))
+        );
         assert_eq!(request(Some(Value::Null)), Ok(None));
         assert_eq!(request(None), Ok(None));
 
@@ -2230,6 +2246,14 @@ mod tests {
                 laurus_server::convert::spell_correction::SPELL_CORRECTION_KEYS.to_vec();
             expected.sort_unstable();
             assert_eq!(keys, expected, "{name}");
+            // Issue #1998: the switches are booleans.
+            for key in ["break_words", "combine_words"] {
+                assert_eq!(
+                    schema["properties"][key]["type"],
+                    json!(["boolean", "null"]),
+                    "{name}: {key}"
+                );
+            }
             assert!(
                 schema["description"]
                     .as_str()

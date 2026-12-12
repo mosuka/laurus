@@ -152,6 +152,40 @@ def test_the_settings_reach_the_engine(index):
         index.search("serch", spell_correction={"field": "count"})
 
 
+def index_of(*bodies):
+    """An in-memory index of `bodies` in `body`, its default field."""
+    schema = laurus.Schema()
+    schema.add_text_field("body")
+    schema.set_default_fields(["body"])
+    idx = laurus.Index(schema=schema)
+    for i, body in enumerate(bodies):
+        idx.put_document(f"doc{i}", {"body": body})
+    idx.commit()
+    return idx
+
+
+def collations(index, query, **settings):
+    """The queries of the collations `query` gets with `settings`."""
+    response = index.search(query, spell_correction=settings)
+    return [c["query"] for c in response.spell_correction.collations]
+
+
+def test_words_are_split_and_joined_when_asked():
+    # Issue #1998: a word written as one is split, and two written apart
+    # are joined, only with the switch.
+    split = index_of("ice cream", "vanilla")
+    assert collations(split, "icecream") == []
+    assert collations(split, "icecream", break_words=True) == ['"ice cream"']
+    assert collations(split, "icecream", break_words=None) == []
+    join = index_of("icecream parlor")
+    assert collations(join, "ice cream") == []
+    assert collations(join, "ice cream", combine_words=True) == ["icecream"]
+    assert collations(join, "ice cream", combine_words=False) == []
+    for key in ["break_words", "combine_words"]:
+        with pytest.raises(TypeError, match=rf"spell_correction\['{key}'\]"):
+            join.search("ice cream", spell_correction={key: 1})
+
+
 def test_a_key_set_to_none_keeps_its_default(index):
     settings = {"num_sug": None, "field": None, "comparator": None, "replace_below": None}
     response = index.search("engim", spell_correction=settings)

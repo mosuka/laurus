@@ -4776,6 +4776,50 @@ class LaurusTest extends TestCase
         }
     }
 
+    /** An in-memory index of `$bodies` in `body`, its default field. */
+    private function createIndexOfBodies(string ...$bodies): Laurus\Index
+    {
+        $schema = new Laurus\Schema();
+        $schema->addTextField("body");
+        $schema->setDefaultFields(["body"]);
+        $idx = new Laurus\Index(null, $schema);
+        foreach ($bodies as $i => $body) {
+            $idx->putDocument("doc{$i}", ["body" => $body]);
+        }
+        $idx->commit();
+        return $idx;
+    }
+
+    /** The queries of the collations `$query` gets with `$settings`. */
+    private function collationQueries(Laurus\Index $idx, string $query, array $settings): array
+    {
+        $correction = $idx->search($query, spellCorrection: $settings)->getSpellCorrection();
+        return array_column($correction->getCollations(), "query");
+    }
+
+    public function testSpellCorrectionSplitsAndJoinsWordsWhenAsked(): void
+    {
+        // Issue #1998: a word written as one is split, and two written
+        // apart are joined, only with the switch.
+        $split = $this->createIndexOfBodies("ice cream", "vanilla");
+        $this->assertSame([], $this->collationQueries($split, "icecream", []));
+        $this->assertSame(['"ice cream"'], $this->collationQueries($split, "icecream", ["break_words" => true]));
+        $this->assertSame([], $this->collationQueries($split, "icecream", ["break_words" => null]));
+        $join = $this->createIndexOfBodies("icecream parlor");
+        $this->assertSame([], $this->collationQueries($join, "ice cream", []));
+        $this->assertSame(["icecream"], $this->collationQueries($join, "ice cream", ["combine_words" => true]));
+        $this->assertSame([], $this->collationQueries($join, "ice cream", ["combine_words" => false]));
+        foreach (["break_words", "combine_words"] as $key) {
+            $e = $this->thrown(fn () => $join->search("ice cream", spellCorrection: [$key => 1]));
+            $this->assertInstanceOf(\TypeError::class, $e, $key);
+            $this->assertStringContainsString(
+                "Index::search: spellCorrection['{$key}'] must be a bool, got a value of type Long",
+                $e->getMessage(),
+                $key,
+            );
+        }
+    }
+
     public function testSpellCorrectionCannotCorrectAQueryObject(): void
     {
         $idx = $this->createSpellCorrectionIndex();

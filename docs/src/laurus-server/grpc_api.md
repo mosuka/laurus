@@ -871,6 +871,8 @@ An unset field keeps the `laurus` default.
 | `max_collations` | `optional uint32` | The most collations returned, each one that found documents, 1 or more. Unset means 1 |
 | `max_collation_tries` | `optional uint32` | How many combinations of the suggestions are taken, best first, to find the collations, 1 or more; each that changes `query` is searched. More combinations need more than one suggestion for a word (`num_sug`). Unset means 1 |
 | `string_distance` | `StringDistance` | As in the [`Suggest`](#suggest) request (field 17, Issue #1994) |
+| `break_words` | `bool` | Whether a word is also split into two terms of its field ("icecream" into "ice cream", a phrase in the collation), as Solr's `WordBreakSolrSpellChecker` does (field 18, Issue #1998; [Word Breaks](../laurus/spelling_correction.md#word-breaks)). False by default |
+| `combine_words` | `bool` | Whether two adjacent words are also joined into one term of their field ("ice cream" into "icecream") (field 19, Issue #1998). False by default |
 
 The engine validates the values: a `field` that is not an indexed Text
 field, a setting it rejects, and a `suggest_mode`, `comparator` or

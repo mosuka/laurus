@@ -265,7 +265,7 @@ Each takes the settings below, with their names and defaults.
 
 ### Word Breaks
 
-`break_words` and `combine_words` (Issue #1998) also correct a word written as two or two written as one, as Solr's `WordBreakSolrSpellChecker` does with `breakWords` and `combineWords` beside the usual checker. Both are off by default, and they are taken by the Rust API only for now, not yet by the server, MCP, the CLI or the bindings.
+`break_words` and `combine_words` (Issue #1998) also correct a word written as two or two written as one, as Solr's `WordBreakSolrSpellChecker` does with `breakWords` and `combineWords` beside the usual checker. Both are off by default. gRPC, the HTTP gateway, MCP, the CLI and the Python, Ruby and PHP bindings take them by these names, and the Node.js and WASM bindings as `breakWords` and `combineWords`.
 
 - **Breaks:** a token is split where both parts are terms of its field, "icecream" into "ice cream", and the split is put among the token's suggestions one by one after each of the checker's, as Solr interleaves two dictionaries, up to `num_sug`. Its frequency is the larger of the parts', and its score the checker's `string_distance` between the token and the parts with a space between them.
 - **Joins:** two adjacent tokens are joined where the joined word is a term of their field, "ice cream" into "icecream". Each join is an entry of its own in `suggestions`, after the tokens': its token is the two with a space between them, its offsets span them, and its one suggestion is the joined word. At most `num_sug` joins are reported for the whole query, as Solr's `spellcheck.count` bounds them.
@@ -299,8 +299,8 @@ A pair is correctable when the index holds its parts, or its joined word; the sh
 | `max_collation_tries` | `1` | `spellcheck.maxCollationTries` | How many combinations of the suggestions are taken, best first, at least 1 and at most the engine's `QueryLimits::max_collation_tries`; each that changes the query string is searched (see [Which Collations Are Tried](#which-collations-are-tried)) |
 | `num_sug` | `1` | `spellcheck.count` | The most suggestions reported per word, at least 1; the collations take them in order. In `Always`, a word the index holds comes first, before these |
 | `suggest_mode` | `WhenNotInIndex` | `spellcheck.onlyMorePopular`, `spellcheck.alternativeTermCount` | When a word gets suggestions. In `Always`, a word that the index holds is its own first suggestion, as in Solr, so that a correctly spelled word is kept |
-| `break_words` | `false` | `WordBreakSolrSpellChecker`'s `breakWords` | Also suggest splitting a word into two terms of its field ([Word Breaks](#word-breaks)). The Rust API only, for now |
-| `combine_words` | `false` | `WordBreakSolrSpellChecker`'s `combineWords` | Also suggest joining two adjacent words into one term of their field ([Word Breaks](#word-breaks)). The Rust API only, for now |
+| `break_words` | `false` | `WordBreakSolrSpellChecker`'s `breakWords` | Also suggest splitting a word into two terms of its field ([Word Breaks](#word-breaks)) |
+| `combine_words` | `false` | `WordBreakSolrSpellChecker`'s `combineWords` | Also suggest joining two adjacent words into one term of their field ([Word Breaks](#word-breaks)) |
 | `max_edits`, `min_prefix`, `max_inspections`, `accuracy`, `threshold_frequency`, `min_query_length`, `max_query_length`, `max_query_frequency`, `comparator`, `string_distance` | `DirectSpellChecker`'s | the spell checker's settings | The checker's [settings](#settings), checked as those of [the request](#the-request) of `Engine::suggest`; lowercasing is turned off, since the tokens are already analyzed |
 
 The search fails with `InvalidArgument`, before anything is searched, for:

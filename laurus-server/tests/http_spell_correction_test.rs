@@ -336,6 +336,40 @@ async fn the_string_distance_reaches_the_correction() {
     assert_eq!(suggested("LEVENSHTEIN").await, ["mantha", "marta"]);
 }
 
+/// Issue #1998: a word written as one is split, and two written apart are
+/// joined, only when the correction asks for it.
+#[tokio::test]
+async fn words_are_split_and_joined_when_asked() {
+    let queries = |body: &Value| -> Vec<String> {
+        body["spell_correction"]["collations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|collation| collation["query"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let split_dir = tempfile::tempdir().unwrap();
+    let split = gateway_over(&split_dir, &["ice cream", "vanilla"]).await;
+    for (correction, expected) in [
+        (json!({}), Vec::<&str>::new()),
+        (json!({"break_words": true}), vec!["body:\"ice cream\""]),
+    ] {
+        let body = json!({"query": "body:icecream", "spell_correction": correction});
+        let response = ok(&split, "POST", "/v1/search", body).await;
+        assert_eq!(queries(&response), expected, "{response}");
+    }
+    let join_dir = tempfile::tempdir().unwrap();
+    let join = gateway_over(&join_dir, &["icecream parlor"]).await;
+    for (correction, expected) in [
+        (json!({}), Vec::<&str>::new()),
+        (json!({"combine_words": true}), vec!["body:icecream"]),
+    ] {
+        let body = json!({"query": "body:ice body:cream", "spell_correction": correction});
+        let response = ok(&join, "POST", "/v1/search", body).await;
+        assert_eq!(queries(&response), expected, "{response}");
+    }
+}
+
 /// A malformed correction is refused by the gateway, an invalid setting by
 /// the engine, and a streamed search refuses any correction: its stream
 /// has no place for one.

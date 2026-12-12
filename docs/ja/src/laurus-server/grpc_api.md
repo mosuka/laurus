@@ -792,6 +792,8 @@ Issue #1551 より前は、この 3 つのフィールドが proto3 の素のス
 | `max_collations` | `optional uint32` | 返す collation の数の上限（1 以上）。どれも文書を見つけたもの。未指定なら 1 |
 | `max_collation_tries` | `optional uint32` | 候補の組み合わせを、よい順にいくつ取り出して試すか（1 以上）。`query` を変える組み合わせはそれぞれ検索する。組み合わせを増やすには、語に 2 つ以上の候補（`num_sug`）が要る。未指定なら 1 |
 | `string_distance` | `StringDistance` | [`Suggest`](#suggest) の要求と同じ（フィールド 17、Issue #1994） |
+| `break_words` | `bool` | 語を、そのフィールドのターム 2 つに分ける候補も出すか（"icecream" を "ice cream" に。collation では句にする）。Solr の `WordBreakSolrSpellChecker` と同じ（フィールド 18、Issue #1998。[語の分割と結合](../laurus/spelling_correction.md#語の分割と結合)）。既定は false |
+| `combine_words` | `bool` | 隣り合う 2 語を、そのフィールドのターム 1 つにつなぐ候補も出すか（"ice cream" を "icecream" に。フィールド 19、Issue #1998）。既定は false |
 
 値はエンジンが確かめます。索引つきの Text フィールドでない `field`、エンジンが拒否する設定（0 の `max_collations`・`max_collation_tries` を含む）、サーバーが知らない `suggest_mode`・`comparator`・`string_distance` の番号は、何も検索する前に `INVALID_ARGUMENT` で拒否されます。調べる語が [`max_suggest_tokens`](configuration.md#indexquery_limits-セクション) より多い `query` と、サーバーの [`max_collation_tries`](configuration.md#indexquery_limits-セクション)（既定 100）より大きい `max_collation_tries` も同じです。
 

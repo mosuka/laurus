@@ -152,6 +152,32 @@ describe("a search's spell correction", () => {
     await expect(search(index, "serch", { field: "count" })).rejects.toThrow(/is not a Text field/);
   });
 
+  // Issue #1998: a word written as one is split, and two written apart
+  // are joined, only with the switch.
+  it("splits and joins words when asked", async () => {
+    const indexOf = async (...bodies) => {
+      const schema = new Schema();
+      schema.addTextField("body");
+      schema.setDefaultFields(["body"]);
+      const idx = await Index.create(null, schema);
+      for (const [i, body] of bodies.entries()) {
+        await idx.putDocument(`doc${i}`, { body });
+      }
+      await idx.commit();
+      return idx;
+    };
+    const collations = async (idx, query, settings) =>
+      (await search(idx, query, settings)).spellCorrection.collations.map((c) => c.query);
+    const split = await indexOf("ice cream", "vanilla");
+    expect(await collations(split, "icecream", {})).toEqual([]);
+    expect(await collations(split, "icecream", { breakWords: true })).toEqual(['"ice cream"']);
+    expect(await collations(split, "icecream", { breakWords: null })).toEqual([]);
+    const join = await indexOf("icecream parlor");
+    expect(await collations(join, "ice cream", {})).toEqual([]);
+    expect(await collations(join, "ice cream", { combineWords: true })).toEqual(["icecream"]);
+    expect(await collations(join, "ice cream", { combineWords: false })).toEqual([]);
+  });
+
   it("keeps a setting's default for null and undefined", async () => {
     const settings = { numSug: null, field: undefined, comparator: null, replaceBelow: null, size: null };
     const response = await search(index, "engim", settings);
@@ -187,6 +213,8 @@ describe("a search's spell correction", () => {
     ],
     ["an unknown key", { size: 3 }, /Index\.search: spellCorrection: unknown field `size`/],
     ["a value of the wrong type", { numSug: "3" }, /Index\.search: spellCorrection: invalid type: string "3"/],
+    ["a breakWords that is not a boolean", { breakWords: 1 }, /Index\.search: spellCorrection: invalid type: integer `1`, expected a boolean/],
+    ["a combineWords that is not a boolean", { combineWords: "true" }, /Index\.search: spellCorrection: invalid type: string "true", expected a boolean/],
   ])("refuses %s", async (_label, settings, message) => {
     await expect(search(index, "serch", settings)).rejects.toThrow(message);
   });

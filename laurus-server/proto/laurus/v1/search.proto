@@ -176,6 +176,16 @@ message SpellCorrectionParams {
   // The string distance that scores the candidates (Issue #1994).
   // Unspecified means STRING_DISTANCE_INTERNAL.
   StringDistance string_distance = 17;
+
+  // Whether a word is also split into two terms of its field, "icecream"
+  // into "ice cream", as Solr's WordBreakSolrSpellChecker does (Issue
+  // #1998). In a collation, a split in a plain term is written as a
+  // phrase. False by default.
+  bool break_words = 18;
+
+  // Whether two adjacent words are also joined into one term of their
+  // field, "ice cream" into "icecream" (Issue #1998). False by default.
+  bool combine_words = 19;
 }
 
 // What a search's spell correction found (Issue #1960).

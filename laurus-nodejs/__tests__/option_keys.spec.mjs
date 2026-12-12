@@ -44,6 +44,9 @@ const SPELL_CORRECTION = {
   maxCollationTries: 1,
   // Issue #1994.
   stringDistance: "internal",
+  // Issue #1998.
+  breakWords: false,
+  combineWords: false,
 };
 const OPTIONS = {
   queryDsl: "body:hello",
