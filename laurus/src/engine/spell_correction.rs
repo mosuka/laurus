@@ -23,7 +23,7 @@ use crate::lexical::search::features::spell_correct::{
     Correction, TermSuggestions, collations, suggest_tokens,
 };
 use crate::lexical::search::searcher::{LexicalSearchQuery, TotalHits, TrackTotalHits};
-use crate::spelling::{DirectSpellChecker, SuggestMode, SuggestWordComparator};
+use crate::spelling::{DirectSpellChecker, StringDistance, SuggestMode, SuggestWordComparator};
 
 /// How a search corrects the spelling of its query, when it finds few
 /// documents (Issue #1960).
@@ -122,6 +122,8 @@ pub struct SpellCorrection {
     pub max_query_frequency: f32,
     /// See [`DirectSpellChecker::comparator`].
     pub comparator: SuggestWordComparator,
+    /// See [`DirectSpellChecker::string_distance`] (Issue #1994).
+    pub string_distance: StringDistance,
 }
 
 impl Default for SpellCorrection {
@@ -153,6 +155,7 @@ impl SpellCorrection {
             max_query_length: None,
             max_query_frequency: defaults.max_query_frequency(),
             comparator: defaults.comparator(),
+            string_distance: defaults.string_distance(),
         }
     }
 
@@ -252,6 +255,12 @@ impl SpellCorrection {
         self
     }
 
+    /// Sets [`Self::string_distance`].
+    pub fn string_distance(mut self, string_distance: StringDistance) -> Self {
+        self.string_distance = string_distance;
+        self
+    }
+
     /// The checker, its settings checked as a
     /// [`SuggestRequest`](super::suggest::SuggestRequest)'s are.
     ///
@@ -281,6 +290,7 @@ impl SpellCorrection {
             max_query_length: self.max_query_length,
             max_query_frequency: self.max_query_frequency,
             comparator: self.comparator,
+            string_distance: self.string_distance,
         }
         .checker(invalid)
     }
@@ -755,11 +765,25 @@ mod tests {
         assert_eq!(correction.max_collation_tries, 1);
         assert_eq!(correction.num_sug, 1);
         assert_eq!(correction.suggest_mode, SuggestMode::WhenNotInIndex);
+        assert_eq!(correction.string_distance, StringDistance::Internal);
         assert_eq!(
             correction.checker().unwrap(),
             DirectSpellChecker::default().with_lower_case_terms(false)
         );
         assert_eq!(SpellCorrection::default(), correction);
+    }
+
+    /// Issue #1994: the string distance reaches the checker, as every other
+    /// setting of it does.
+    #[test]
+    fn the_checker_takes_the_string_distance() {
+        for distance in StringDistance::ALL {
+            let checker = SpellCorrection::new()
+                .string_distance(distance)
+                .checker()
+                .unwrap();
+            assert_eq!(checker.string_distance(), distance);
+        }
     }
 
     /// A setting the checker refuses is refused, naming the option.

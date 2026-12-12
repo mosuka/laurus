@@ -83,6 +83,11 @@ describe("Index.suggest", () => {
     expect(await suggest("engim", { minQueryLength: 6 })).toEqual([[]]);
     expect(await suggest("engim", { minQueryLength: 2, maxQueryLength: 4 })).toEqual([[]]);
     expect(await suggest("engim", { accuracy: 0.7 })).toEqual([["engin"]]);
+    // Issue #1994: "engine" scores 0.6 by the internal distance, under an
+    // accuracy of 0.7, and 0.89 by Jaro-Winkler.
+    expect(await suggest("engim", { accuracy: 0.7, stringDistance: "JARO_WINKLER" })).toEqual([
+      ["engin", "engine"],
+    ]);
     expect(await suggest("engim", { thresholdFrequency: 1 })).toEqual([["engine"]]);
     // The other settings at their defaults change nothing, and undefined
     // and null are the same as leaving an option out.
@@ -99,6 +104,7 @@ describe("Index.suggest", () => {
     ["maxEdits 3", { maxEdits: 3 }, /max_edits/],
     ["an unknown mode", { suggestMode: "missing" }, /unknown suggest mode "missing"/],
     ["an unknown comparator", { comparator: "sort" }, /unknown comparator "sort"/],
+    ["an unknown string distance", { stringDistance: "hamming" }, /unknown string distance "hamming"/],
     ["a negative count", { numSug: -1 }, /Index\.suggest: numSug must be an integer from 0 to 4294967295, got -1/],
     ["a fractional count", { minPrefix: 1.5 }, /Index\.suggest: minPrefix must be an integer/],
     ["an unknown option", { size: 3 }, /Index\.suggest: unknown field `size`/],

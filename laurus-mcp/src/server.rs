@@ -305,6 +305,7 @@ fn spell_correction_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schem
     };
     let modes = laurus::SuggestMode::ALL.map(laurus::SuggestMode::as_str);
     let comparators = laurus::SuggestWordComparator::ALL.map(laurus::SuggestWordComparator::as_str);
+    let distances = laurus::StringDistance::ALL.map(laurus::StringDistance::as_str);
     schemars::json_schema!({
         "type": ["object", "null"],
         "properties": {
@@ -324,6 +325,7 @@ fn spell_correction_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schem
             "comparator": names(&comparators),
             "max_collations": count,
             "max_collation_tries": count,
+            "string_distance": names(&distances),
         },
         "additionalProperties": false,
     })
@@ -415,8 +417,8 @@ struct SuggestParams {
     /// more. Defaults to `5`.
     max_inspections: Option<u32>,
 
-    /// The least score of a suggestion, `1 - edits / length`. Defaults to
-    /// `0.5`.
+    /// The least score of a suggestion, by `string_distance`
+    /// (`1 - edits / length` by default). Defaults to `0.5`.
     accuracy: Option<f64>,
 
     /// How many documents a suggestion must be in: from 1 up, a whole
@@ -444,6 +446,15 @@ struct SuggestParams {
     #[serde(default)]
     #[schemars(schema_with = "comparator_schema")]
     comparator: Option<String>,
+
+    /// The string distance that scores the candidates (Issue #1994):
+    /// `internal` (the default; `1 − edits ÷ the shorter length`),
+    /// `damerau_levenshtein` (the same values), `levenshtein`
+    /// (`1 − edits ÷ the longer length`, a swap two edits), `jaro_winkler`
+    /// or `ngram`, as Elasticsearch's term suggester's `string_distance`.
+    #[serde(default)]
+    #[schemars(schema_with = "string_distance_schema")]
+    string_distance: Option<String>,
 }
 
 /// The input schema of the `suggest` tool's `suggest_mode`: one of the
@@ -456,6 +467,13 @@ fn suggest_mode_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
 /// [`laurus::SuggestWordComparator::as_str`] gives, or `null`.
 fn comparator_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
     names_schema(laurus::SuggestWordComparator::ALL.map(laurus::SuggestWordComparator::as_str))
+}
+
+/// The input schema of the `suggest` tool's `string_distance`: one of the
+/// names [`laurus::StringDistance::as_str`] gives, or `null` (Issue
+/// #1994).
+fn string_distance_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    names_schema(laurus::StringDistance::ALL.map(laurus::StringDistance::as_str))
 }
 
 /// A schema that takes one of `names`, or `null` for the default.
@@ -1249,7 +1267,7 @@ impl LaurusMcpServer {
 
     /// Suggest spelling corrections for each word of a text (Issue #1945).
     #[tool(
-        description = "Suggest spelling corrections for each word of a text from the terms of an indexed Text field, as Elasticsearch's term suggester does. The text is analyzed with the field's analyzer, and each token gets up to num_sug suggestions (default 5) from the committed index, best first. By default only a token no document holds gets suggestions (suggest_mode: when_not_in_index, more_popular or always), and a token is never its own suggestion. The other parameters are the spell checker's settings: max_edits, min_prefix, max_inspections, accuracy, threshold_frequency, min_query_length, max_query_length, max_query_frequency and comparator (noisy_channel, the default, score or frequency). Returns JSON {tokens: [{token, start_offset, end_offset, suggestions: [{word, score, freq}]}]}, with the token's byte offsets in the text, one entry per token, a token without suggestions too. Useful to correct a query's words before searching it, or to offer \"did you mean\" when a search finds little."
+        description = "Suggest spelling corrections for each word of a text from the terms of an indexed Text field, as Elasticsearch's term suggester does. The text is analyzed with the field's analyzer, and each token gets up to num_sug suggestions (default 5) from the committed index, best first. By default only a token no document holds gets suggestions (suggest_mode: when_not_in_index, more_popular or always), and a token is never its own suggestion. The other parameters are the spell checker's settings: max_edits, min_prefix, max_inspections, accuracy, threshold_frequency, min_query_length, max_query_length, max_query_frequency, comparator (noisy_channel, the default, score or frequency) and string_distance (internal, the default, damerau_levenshtein, levenshtein, jaro_winkler or ngram, the measure that scores the candidates). Returns JSON {tokens: [{token, start_offset, end_offset, suggestions: [{word, score, freq}]}]}, with the token's byte offsets in the text, one entry per token, a token without suggestions too. Useful to correct a query's words before searching it, or to offer \"did you mean\" when a search finds little."
     )]
     async fn suggest(
         &self,
@@ -1290,8 +1308,8 @@ impl LaurusMcpServer {
 ///
 /// # Errors
 ///
-/// Returns the tool error message: a mode or comparator name the parser
-/// does not know, naming the parameter.
+/// Returns the tool error message: a mode, comparator or string distance
+/// name the parser does not know, naming the parameter.
 fn suggest_request(params: &SuggestParams) -> Result<SuggestRequest, String> {
     let json = serde_json::to_value(params).map_err(|e| format!("Invalid parameters: {e}"))?;
     laurus_server::convert::suggest::request_from_json(&json)
@@ -2137,6 +2155,14 @@ mod tests {
                 ..Default::default()
             }))
         );
+        // Issue #1994: the string distance, by its name.
+        assert_eq!(
+            request(Some(json!({"string_distance": "NGRAM"}))),
+            Ok(Some(SpellCorrectionParams {
+                string_distance: laurus_server::proto::laurus::v1::StringDistance::Ngram.into(),
+                ..Default::default()
+            }))
+        );
         assert_eq!(request(Some(Value::Null)), Ok(None));
         assert_eq!(request(None), Ok(None));
 
@@ -2302,6 +2328,18 @@ mod tests {
             schema["properties"]["comparator"]["enum"],
             json!(["noisy_channel", "score", "frequency", null])
         );
+        // Issue #1994.
+        assert_eq!(
+            schema["properties"]["string_distance"]["enum"],
+            json!([
+                "internal",
+                "damerau_levenshtein",
+                "levenshtein",
+                "jaro_winkler",
+                "ngram",
+                null
+            ])
+        );
     }
 
     /// Issue #1945: the `suggest` tool's request is the one the gateway
@@ -2322,6 +2360,7 @@ mod tests {
             "max_query_length": 20,
             "max_query_frequency": 3.0,
             "comparator": "frequency",
+            "string_distance": "jaro_winkler",
         });
         let only_required = json!({"field": "body", "text": "serch"});
         for json in [every, only_required] {

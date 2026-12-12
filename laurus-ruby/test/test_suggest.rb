@@ -77,6 +77,10 @@ class TestSuggest < Minitest::Test
     assert_equal [[]], words(@index.suggest("body", "engim", min_query_length: 6))
     assert_equal [[]], words(@index.suggest("body", "engim", min_query_length: 2, max_query_length: 4))
     assert_equal [["engin"]], words(@index.suggest("body", "engim", accuracy: 0.7))
+    # Issue #1994: "engine" scores 0.6 by the internal distance, under an
+    # accuracy of 0.7, and 0.89 by Jaro-Winkler.
+    assert_equal [%w[engin engine]],
+                 words(@index.suggest("body", "engim", accuracy: 0.7, string_distance: "JARO_WINKLER"))
     assert_equal [["engine"]], words(@index.suggest("body", "engim", threshold_frequency: 1))
     # The other settings at their defaults change nothing, and nil is the
     # same as leaving a keyword out.
@@ -91,7 +95,8 @@ class TestSuggest < Minitest::Test
       { max_edits: 3 } => "max_edits",
       { accuracy: Float::NAN } => "accuracy must be finite",
       { suggest_mode: "missing" } => 'unknown suggest mode "missing"',
-      { comparator: "sort" } => 'unknown comparator "sort"'
+      { comparator: "sort" } => 'unknown comparator "sort"',
+      { string_distance: "hamming" } => 'unknown string distance "hamming"'
     }.each do |keywords, message|
       error = assert_raises(ArgumentError) { @index.suggest("body", "serch", **keywords) }
       assert_includes error.message, message, keywords.inspect

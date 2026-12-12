@@ -81,6 +81,12 @@ def test_the_settings_reach_the_engine(index):
     assert words(index.suggest("body", "engim")) == [["engin", "engine"]]
     assert words(index.suggest("body", "engim", num_sug=1)) == [["engin"]]
     assert words(index.suggest("body", "engim", comparator="frequency")) == [["engine", "engin"]]
+    # Issue #1994: "engine" scores 0.6 by the internal distance, under an
+    # accuracy of 0.7, and 0.89 by Jaro-Winkler.
+    assert words(index.suggest("body", "engim", accuracy=0.7)) == [["engin"]]
+    assert words(
+        index.suggest("body", "engim", accuracy=0.7, string_distance="JARO_WINKLER")
+    ) == [["engin", "engine"]]
     # The other settings reach it too: none of these changes the default's
     # suggestions, and each is checked by the engine below.
     assert words(
@@ -110,6 +116,7 @@ def test_the_settings_reach_the_engine(index):
         ({"accuracy": float("nan")}, "accuracy must be finite"),
         ({"suggest_mode": "missing"}, 'unknown suggest mode "missing"'),
         ({"comparator": "sort"}, 'unknown comparator "sort"'),
+        ({"string_distance": "hamming"}, 'unknown string distance "hamming"'),
     ],
 )
 def test_an_invalid_setting_is_a_value_error(index, kwargs, message):

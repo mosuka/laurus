@@ -122,6 +122,9 @@ class TestSpellCorrection < Minitest::Test
     assert_equal [%w[engin engine]], corrected("engim", num_sug: 2)
     assert_equal [%w[engine engin]], corrected("engim", num_sug: 2, comparator: "frequency")
     assert_equal [["engin"]], corrected("engim", num_sug: 2, accuracy: 0.7)
+    # Issue #1994: Jaro-Winkler scores "engine" 0.89, over the accuracy.
+    assert_equal [%w[engin engine]],
+                 corrected("engim", num_sug: 2, accuracy: 0.7, string_distance: "jaro_winkler")
     assert_equal [["engine"]], corrected("engim", num_sug: 2, threshold_frequency: 1)
     assert_equal [[]], corrected("engim", min_query_length: 6)
     assert_equal [[]], corrected("engim", max_query_length: 4, min_query_length: 2)
@@ -149,6 +152,8 @@ class TestSpellCorrection < Minitest::Test
       { accuracy: Float::NAN } => "accuracy must be finite",
       { suggest_mode: "missing" } => 'spell_correction[:suggest_mode]: Invalid argument: unknown suggest mode "missing"',
       { comparator: "sort" } => 'spell_correction[:comparator]: Invalid argument: unknown comparator "sort"',
+      { string_distance: "hamming" } =>
+        'spell_correction[:string_distance]: Invalid argument: unknown string distance "hamming"',
       { size: 3 } => "spell_correction: unknown key: :size",
       { size: 3, "sort" => 1 } => 'spell_correction: unknown keys: :size, "sort"',
       { num_sug: -1 } => "spell_correction[:num_sug] must be an Integer from 0 to 4294967295, got -1",

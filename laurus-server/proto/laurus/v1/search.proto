@@ -172,6 +172,10 @@ message SpellCorrectionParams {
   // searched. At most the server's `[index.query_limits]
   // max_collation_tries` (100 by default). Unset means 1.
   optional uint32 max_collation_tries = 16;
+
+  // The string distance that scores the candidates (Issue #1994).
+  // Unspecified means STRING_DISTANCE_INTERNAL.
+  StringDistance string_distance = 17;
 }
 
 // What a search's spell correction found (Issue #1960).
@@ -573,6 +577,10 @@ message SuggestRequest {
   // The order of the suggestions. Unspecified means
   // SUGGEST_WORD_COMPARATOR_NOISY_CHANNEL (Issue #1944).
   SuggestWordComparator comparator = 13;
+
+  // The string distance that scores the candidates (Issue #1994).
+  // Unspecified means STRING_DISTANCE_INTERNAL.
+  StringDistance string_distance = 14;
 }
 
 // When a token gets suggestions (Issue #1945).
@@ -607,6 +615,31 @@ enum SuggestWordComparator {
   // By a noisy-channel score, ln(freq + 1) + edits * ln 0.003, then as
   // SUGGEST_WORD_COMPARATOR_SCORE (Issue #1944).
   SUGGEST_WORD_COMPARATOR_NOISY_CHANNEL = 3;
+}
+
+// The string distance that scores a token's candidates (Issue #1994), as
+// Elasticsearch's term suggester's `string_distance` selects it.
+enum StringDistance {
+  // STRING_DISTANCE_INTERNAL.
+  STRING_DISTANCE_UNSPECIFIED = 0;
+
+  // Lucene's internal edit distance: 1 - edits / the shorter length, in
+  // code points, an adjacent swap one edit.
+  STRING_DISTANCE_INTERNAL = 1;
+
+  // Lucene's LuceneLevenshteinDistance, the same values as
+  // STRING_DISTANCE_INTERNAL.
+  STRING_DISTANCE_DAMERAU_LEVENSHTEIN = 2;
+
+  // Lucene's LevenshteinDistance: 1 - edits / the longer length, in UTF-16
+  // code units, a swap two edits.
+  STRING_DISTANCE_LEVENSHTEIN = 3;
+
+  // Lucene's JaroWinklerDistance, with a threshold of 0.7.
+  STRING_DISTANCE_JARO_WINKLER = 4;
+
+  // Lucene's NGramDistance, with n = 2.
+  STRING_DISTANCE_NGRAM = 5;
 }
 
 message SuggestResponse {
@@ -644,8 +677,9 @@ message Suggestion {
   // The suggested word, a term of the field.
   string word = 1;
 
-  // 1 - edits / length, the length being the shorter of the token and the
-  // word in code points.
+  // The word's score by the request's string distance (Issue #1994): by
+  // default 1 - edits / length, the length being the shorter of the token
+  // and the word in code points.
   float score = 2;
 
   // How many documents hold the word, deleted ones included until a merge

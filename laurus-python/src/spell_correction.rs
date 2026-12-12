@@ -11,12 +11,12 @@ use pyo3::types::{PyDict, PyList};
 use crate::errors::with_context;
 use crate::search::{PyTotalHits, to_py_total_hits};
 use crate::suggest::{
-    CheckerOptions, comparator, set_checker_settings, suggest_mode, token_to_dict,
+    CheckerOptions, comparator, set_checker_settings, string_distance, suggest_mode, token_to_dict,
 };
 
 /// The keys of a `spell_correction` dict: the HTTP gateway's, the names of
 /// laurus's `SpellCorrection` fields.
-const KEYS: [&str; 16] = [
+const KEYS: [&str; 17] = [
     "field",
     "suggest_below",
     "replace_below",
@@ -33,6 +33,7 @@ const KEYS: [&str; 16] = [
     "comparator",
     "max_collations",
     "max_collation_tries",
+    "string_distance",
 ];
 
 /// The value of `key` in `dict`, `None` when the key is left out or set to
@@ -90,8 +91,8 @@ fn get_named<T>(
 /// Raises `TypeError` if `value` is not a dict or has a key that is not a
 /// `str`, `ValueError` for a key it does not take, and, with the key named,
 /// `TypeError` for a value of the wrong type, `OverflowError` for an int
-/// out of range and `ValueError` for a `suggest_mode` or `comparator` that
-/// is not one of the names laurus reads.
+/// out of range and `ValueError` for a `suggest_mode`, `comparator` or
+/// `string_distance` that is not one of the names laurus reads.
 pub fn spell_correction_from_py(value: &Bound<'_, PyAny>) -> PyResult<SpellCorrection> {
     let dict = value.cast::<PyDict>().map_err(|_| {
         PyTypeError::new_err(format!(
@@ -125,6 +126,7 @@ pub fn spell_correction_from_py(value: &Bound<'_, PyAny>) -> PyResult<SpellCorre
         max_query_length: get::<u32>(dict, "max_query_length")?.map(|n| n as usize),
         max_query_frequency: get(dict, "max_query_frequency")?,
         comparator: get_named(dict, "comparator", comparator)?,
+        string_distance: get_named(dict, "string_distance", string_distance)?,
     };
     let mut correction = SpellCorrection::new();
     correction.field = get(dict, "field")?;

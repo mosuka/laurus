@@ -8,7 +8,10 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
-use laurus::{LaurusError, SpellCorrection, SuggestMode, SuggestWordComparator, TrackTotalHits};
+use laurus::{
+    LaurusError, SpellCorrection, StringDistance, SuggestMode, SuggestWordComparator,
+    TrackTotalHits,
+};
 
 use crate::output::OutputFormat;
 
@@ -578,8 +581,8 @@ pub struct SuggestCommand {
     #[arg(long, value_name = "N")]
     pub max_inspections: Option<u32>,
 
-    /// The least score of a suggestion, `1 - edits / length` (default
-    /// 0.5).
+    /// The least score of a suggestion, by `--string-distance`
+    /// (`1 - edits / length` by default; default 0.5).
     #[arg(long, value_name = "SCORE")]
     pub accuracy: Option<f32>,
 
@@ -611,6 +614,14 @@ pub struct SuggestCommand {
     /// document frequency, then score).
     #[arg(long, value_name = "ORDER", value_parser = parse_comparator)]
     pub comparator: Option<SuggestWordComparator>,
+
+    /// The string distance that scores the candidates (Issue #1994):
+    /// `internal` (the default; `1 − edits ÷ the shorter length`),
+    /// `damerau_levenshtein` (the same values), `levenshtein`
+    /// (`1 − edits ÷ the longer length`, a swap two edits), `jaro_winkler`
+    /// or `ngram`, as Elasticsearch's term suggester's `string_distance`.
+    #[arg(long, value_name = "NAME", value_parser = parse_string_distance)]
+    pub string_distance: Option<StringDistance>,
 }
 
 /// Parse `--suggest-mode` with [`SuggestMode`]'s `FromStr`, as the HTTP
@@ -633,6 +644,16 @@ fn parse_comparator(value: &str) -> Result<SuggestWordComparator, String> {
     value.parse().map_err(reason)
 }
 
+/// Parse `--string-distance` with [`StringDistance`]'s `FromStr`, as the
+/// HTTP gateway reads `string_distance` (Issue #1994).
+///
+/// # Errors
+///
+/// Returns a message for clap, listing the names, for any other value.
+fn parse_string_distance(value: &str) -> Result<StringDistance, String> {
+    value.parse().map_err(reason)
+}
+
 /// The reason an invalid-argument error gives, without its prefix.
 fn reason(error: LaurusError) -> String {
     match error {
@@ -646,7 +667,7 @@ mod tests {
     use clap::Parser;
     use laurus::TrackTotalHits;
 
-    use laurus::{SuggestMode, SuggestWordComparator};
+    use laurus::{StringDistance, SuggestMode, SuggestWordComparator};
 
     use super::{Cli, Command, SearchCommand, SuggestCommand};
     use laurus::SpellCorrection;
@@ -796,6 +817,15 @@ mod tests {
                     .max_collations(2)
             )
         );
+        // Issue #1994: the string distance, by its name.
+        assert_eq!(
+            correction(&[
+                "title:rust",
+                r#"--spell-correction={"string_distance": "levenshtein"}"#
+            ])
+            .unwrap(),
+            Some(SpellCorrection::new().string_distance(StringDistance::Levenshtein))
+        );
         let search = search_args(&["--spell-correction", "title:rsut"]).unwrap();
         assert_eq!(search.query, "title:rsut");
         assert_eq!(search.spell_correction, Some(SpellCorrection::new()));
@@ -885,6 +915,8 @@ mod tests {
             "0.5",
             "--comparator",
             "frequency",
+            "--string-distance",
+            "jaro_winkler",
         ])
         .unwrap();
         assert_eq!(cmd.num_sug, Some(3));
@@ -898,6 +930,7 @@ mod tests {
         assert_eq!(cmd.max_query_length, Some(9));
         assert_eq!(cmd.max_query_frequency, Some(0.5));
         assert_eq!(cmd.comparator, Some(SuggestWordComparator::Frequency));
+        assert_eq!(cmd.string_distance, Some(StringDistance::JaroWinkler));
     }
 
     /// Issue #1945: the mode and comparator are read by the names the HTTP
@@ -934,6 +967,35 @@ mod tests {
         assert!(
             error.contains(
                 "unknown comparator \"sort\", expected one of: noisy_channel, score, frequency"
+            ),
+            "{error}"
+        );
+    }
+
+    /// Issue #1994: `--string-distance` is read by the names the HTTP
+    /// gateway reads, in any ASCII case; another name is refused, listing
+    /// the names.
+    #[test]
+    fn suggest_reads_the_string_distance_names() {
+        let cmd = suggest(&["t", "--field", "f"]).unwrap();
+        assert_eq!(cmd.string_distance, None);
+        for distance in StringDistance::ALL {
+            for name in [
+                distance.as_str().to_string(),
+                distance.as_str().to_uppercase(),
+            ] {
+                let cmd = suggest(&["t", "--field", "f", "--string-distance", &name]).unwrap();
+                assert_eq!(cmd.string_distance, Some(distance), "{name}");
+            }
+        }
+        let error = suggest(&["t", "--field", "f", "--string-distance", "hamming"])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains(
+                "unknown string distance \"hamming\", expected one of: internal, \
+                 damerau_levenshtein, levenshtein, jaro_winkler, ngram"
             ),
             "{error}"
         );

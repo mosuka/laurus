@@ -797,7 +797,7 @@ The object takes these keys; a key left out or `null` keeps its default:
 | `suggest_below` | integer | `10` | The words get suggestions when the search's total is below this (Solr's `spellcheck.maxResultsForSuggest` plus one). A hybrid search's total counts its vector hits too |
 | `replace_below` | integer | `0` | When the search's total is below this and a collation finds documents, the results and the total are those of the first collation found. `0` never replaces them, as in Solr and Elasticsearch |
 | `num_sug` | integer | `1` | The most suggestions per word, 1 or more; the collations take them in order |
-| `suggest_mode`, `max_edits`, `min_prefix`, `max_inspections`, `accuracy`, `threshold_frequency`, `min_query_length`, `max_query_length`, `max_query_frequency`, `comparator` | | as in [`POST /v1/suggest`](#spelling-suggestions) | The spell checker's settings |
+| `suggest_mode`, `max_edits`, `min_prefix`, `max_inspections`, `accuracy`, `threshold_frequency`, `min_query_length`, `max_query_length`, `max_query_frequency`, `comparator`, `string_distance` | | as in [`POST /v1/suggest`](#spelling-suggestions) | The spell checker's settings |
 | `max_collations` | integer | `1` | The most collations returned, each one that found documents, 1 or more |
 | `max_collation_tries` | integer | `1` | How many combinations of the suggestions are taken, best first, 1 or more; each that changes the query is searched. At most the server's [`max_collation_tries`](configuration.md#indexquery_limits-section) (100 by default) |
 
@@ -809,7 +809,7 @@ the collation keeps as written. A malformed `spell_correction` is rejected
 with `400 Bad Request` naming the key, as for the other keys of the body:
 
 ```json
-{"error":{"code":400,"message":"unknown key \"size\" in spell_correction (expected \"field\", \"suggest_below\", \"replace_below\", \"num_sug\", \"suggest_mode\", \"max_edits\", \"min_prefix\", \"max_inspections\", \"accuracy\", \"threshold_frequency\", \"min_query_length\", \"max_query_length\", \"max_query_frequency\", \"comparator\", \"max_collations\", or \"max_collation_tries\")"}}
+{"error":{"code":400,"message":"unknown key \"size\" in spell_correction (expected \"field\", \"suggest_below\", \"replace_below\", \"num_sug\", \"suggest_mode\", \"max_edits\", \"min_prefix\", \"max_inspections\", \"accuracy\", \"threshold_frequency\", \"min_query_length\", \"max_query_length\", \"max_query_frequency\", \"comparator\", \"max_collations\", \"max_collation_tries\", or \"string_distance\")"}}
 ```
 
 and so is a value the engine rejects, such as a `num_sug` of 0, a `field`
@@ -1005,12 +1005,13 @@ out or `null` keeps its default:
 | `max_edits` | integer | `2` | The most edits between a suggestion and the token, 1 or 2 |
 | `min_prefix` | integer | `1` | How many leading code points a suggestion shares with the token (Elasticsearch's `prefix_length`) |
 | `max_inspections` | integer | `5` | How many candidates are kept for each suggestion asked for, 1 or more |
-| `accuracy` | number | `0.5` | The least score of a suggestion, `1 - edits / length` |
+| `accuracy` | number | `0.5` | The least score of a suggestion, by `string_distance` (`1 - edits / length` by default) |
 | `threshold_frequency` | number | `0` | How many documents a suggestion must be in: from 1 up, a whole number it must be in more than; below 1, a fraction of the documents (Elasticsearch's `min_doc_freq`) |
 | `min_query_length` | integer | `4` | The shortest token, in code points, that gets suggestions (Elasticsearch's `min_word_length`) |
 | `max_query_length` | integer | no limit | The longest token, in code points, that gets suggestions, at least `min_query_length` |
 | `max_query_frequency` | number | `0.01` | The most documents that can hold a token that gets suggestions: from 1 up, a whole number; below 1, a fraction of the documents (Elasticsearch's `max_term_freq`) |
 | `comparator` | string | `"noisy_channel"` | The order of the suggestions: `"noisy_channel"` (by a noisy-channel score of the document frequency and the edits), `"score"` (by score, then document frequency; Lucene's and Elasticsearch's default) or `"frequency"` (by document frequency, then score; Elasticsearch's `sort`) |
+| `string_distance` | string | `"internal"` | The string distance that scores the candidates (Issue #1994): `"internal"` (`1 - edits / length`, the length being the shorter in code points, an adjacent swap one edit), `"damerau_levenshtein"` (the same values), `"levenshtein"` (`1 - edits / length`, the length being the longer in UTF-16 code units, a swap two edits), `"jaro_winkler"` or `"ngram"`, as Elasticsearch's `string_distance` ([String Distances](../laurus/spelling_correction.md#string-distances)) |
 
 The settings are those of `SuggestRequest`, described under
 [The Request](../laurus/spelling_correction.md#the-request). With
@@ -1022,8 +1023,8 @@ The settings are those of `SuggestRequest`, described under
 
 A malformed body is rejected with `400 Bad Request` naming the key, as for
 the search endpoints: a key the request does not take, a value of the wrong
-type, a missing `field` or `text`, or a mode or comparator name it does not
-know:
+type, a missing `field` or `text`, or a mode, comparator or string distance
+name it does not know:
 
 ```json
 {"error":{"code":400,"message":"suggest_mode: unknown suggest mode \"missing\", expected one of: when_not_in_index, more_popular, always"}}

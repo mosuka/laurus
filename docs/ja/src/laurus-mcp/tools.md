@@ -656,12 +656,13 @@ Batch search failed: code: 'Client specified an invalid argument', message: "que
 | `max_edits` | 整数 | いいえ | 候補とトークンの編集距離の上限。1 か 2（デフォルト: 2） |
 | `min_prefix` | 整数 | いいえ | 候補がトークンと共有する先頭のコードポイントの数（デフォルト: 1） |
 | `max_inspections` | 整数 | いいえ | 求める候補 1 つあたりに残す候補の数。1 以上（デフォルト: 5） |
-| `accuracy` | 数値 | いいえ | 候補のスコアの下限。スコアは `1 - 編集距離 / 長さ`（デフォルト: 0.5） |
+| `accuracy` | 数値 | いいえ | 候補のスコアの下限。スコアは `string_distance` による（既定では `1 - 編集距離 / 長さ`）（デフォルト: 0.5） |
 | `threshold_frequency` | 数値 | いいえ | 候補が含まれていなければならない文書の数。1 以上なら、その数を超える文書の数（整数）。1 未満なら、文書の数に対する割合（デフォルト: 0） |
 | `min_query_length` | 整数 | いいえ | 候補を出すトークンの最短の長さ（コードポイント。デフォルト: 4） |
 | `max_query_length` | 整数 | いいえ | 候補を出すトークンの最長の長さ（コードポイント。デフォルトは上限なし）。`min_query_length` 以上 |
 | `max_query_frequency` | 数値 | いいえ | 候補を出すトークンを含んでよい文書の数の上限。1 以上なら文書の数（整数）、1 未満なら文書の数に対する割合（デフォルト: 0.01） |
 | `comparator` | 文字列 | いいえ | 候補の順序。`noisy_channel`（デフォルト。文書頻度と編集距離による noisy channel のスコアの順）、`score`（スコア、次に文書頻度の順。Lucene の既定）か `frequency`（文書頻度、次にスコアの順） |
+| `string_distance` | 文字列 | いいえ | 候補に点を付ける文字列の距離（Issue #1994）。`internal`（デフォルト。`1 - 編集距離 / 長さ`。長さは短いほうのコードポイントの数）、`damerau_levenshtein`（同じ値）、`levenshtein`（`1 - 編集距離 / 長さ`。長さは長いほうの UTF-16 の code unit の数で、入れ替えは 2 回の編集）、`jaro_winkler` か `ngram`。Elasticsearch の `string_distance` と同じ（[文字列の距離](../laurus/spelling_correction.md#文字列の距離)） |
 
 ### 結果
 
@@ -671,7 +672,7 @@ HTTP ゲートウェイが返すのと同じ JSON です。トークンごとに
 {"tokens":[{"end_offset":4,"field":"body","start_offset":0,"suggestions":[],"token":"rust"},{"end_offset":13,"field":"body","start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"end_offset":18,"field":"body","start_offset":14,"suggestions":[{"freq":1,"score":0.75,"word":"rules"},{"freq":3,"score":0.5,"word":"rust"}],"token":"ruls"}]}
 ```
 
-"rust" は索引にあるので、既定のモードでは候補が出ません。パーサーが知らないモードや順序の名前は、サーバーに問い合わせる前に、パラメータの名前を示したツールエラーになります。
+"rust" は索引にあるので、既定のモードでは候補が出ません。パーサーが知らないモード・順序・文字列の距離の名前は、サーバーに問い合わせる前に、パラメータの名前を示したツールエラーになります。
 
 ```text
 suggest_mode: unknown suggest mode "missing", expected one of: when_not_in_index, more_popular, always

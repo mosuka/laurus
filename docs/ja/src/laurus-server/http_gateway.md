@@ -563,14 +563,14 @@ curl -X POST http://localhost:8080/v1/search \
 | `suggest_below` | integer | `10` | 検索の件数がこれ未満のとき、語が候補を受ける（Solr の `spellcheck.maxResultsForSuggest` に 1 を足した値）。ハイブリッド検索の件数はベクトルの一致も数える |
 | `replace_below` | integer | `0` | 検索の件数がこれ未満で、collation で文書が見つかったとき、検索結果と件数を、最初に見つかった collation のものにする。`0` では、Solr や Elasticsearch と同じく置き換えない |
 | `num_sug` | integer | `1` | 語ごとの候補の最大数（1 以上）。collation は候補を順に使う |
-| `suggest_mode`、`max_edits`、`min_prefix`、`max_inspections`、`accuracy`、`threshold_frequency`、`min_query_length`、`max_query_length`、`max_query_frequency`、`comparator` | | [`POST /v1/suggest`](#スペル修正の候補)と同じ | スペルチェッカーの設定 |
+| `suggest_mode`、`max_edits`、`min_prefix`、`max_inspections`、`accuracy`、`threshold_frequency`、`min_query_length`、`max_query_length`、`max_query_frequency`、`comparator`、`string_distance` | | [`POST /v1/suggest`](#スペル修正の候補)と同じ | スペルチェッカーの設定 |
 | `max_collations` | integer | `1` | 返す collation の数の上限（1 以上）。どれも文書を見つけたもの |
 | `max_collation_tries` | integer | `1` | 候補の組み合わせを、よい順にいくつ取り出すか（1 以上）。クエリを変える組み合わせはそれぞれ検索する。サーバーの [`max_collation_tries`](configuration.md#indexquery_limits-セクション)（既定 100）以下 |
 
 `spell_correction` を指定しない検索と `null` の検索は修正せず、`"spell_correction"` のない本文を返します。調べるのは、索引つきの Text フィールドに対する `query` の単純なタームとフレーズだけです。`-` や `NOT` の下の語、ファジー、ワイルドカード、範囲、地理の値、ベクトルの句は調べず、collation でも元のまま残します。不正な `spell_correction` は、本文のほかのキーと同じく、キーを名指しして `400 Bad Request` で拒否されます。
 
 ```json
-{"error":{"code":400,"message":"unknown key \"size\" in spell_correction (expected \"field\", \"suggest_below\", \"replace_below\", \"num_sug\", \"suggest_mode\", \"max_edits\", \"min_prefix\", \"max_inspections\", \"accuracy\", \"threshold_frequency\", \"min_query_length\", \"max_query_length\", \"max_query_frequency\", \"comparator\", \"max_collations\", or \"max_collation_tries\")"}}
+{"error":{"code":400,"message":"unknown key \"size\" in spell_correction (expected \"field\", \"suggest_below\", \"replace_below\", \"num_sug\", \"suggest_mode\", \"max_edits\", \"min_prefix\", \"max_inspections\", \"accuracy\", \"threshold_frequency\", \"min_query_length\", \"max_query_length\", \"max_query_frequency\", \"comparator\", \"max_collations\", \"max_collation_tries\", or \"string_distance\")"}}
 ```
 
 エンジンが拒否する値（`num_sug` が 0、`field` が索引つきの Text フィールドでない、サーバーが許すより多い `max_collation_tries`、など）も同じく拒否されます。
@@ -721,12 +721,13 @@ curl -X POST http://localhost:8080/v1/suggest \
 | `max_edits` | integer | `2` | 候補とトークンの編集距離の上限。1 か 2 |
 | `min_prefix` | integer | `1` | 候補がトークンと共有する先頭のコードポイントの数（Elasticsearch の `prefix_length`） |
 | `max_inspections` | integer | `5` | 求める候補 1 つあたりに残す候補の数。1 以上 |
-| `accuracy` | number | `0.5` | 候補のスコアの下限。スコアは `1 - 編集距離 / 長さ` |
+| `accuracy` | number | `0.5` | 候補のスコアの下限。スコアは `string_distance` による（既定では `1 - 編集距離 / 長さ`） |
 | `threshold_frequency` | number | `0` | 候補が含まれていなければならない文書の数。1 以上なら、その数を超える文書の数（整数）。1 未満なら、文書の数に対する割合（Elasticsearch の `min_doc_freq`） |
 | `min_query_length` | integer | `4` | 候補を出すトークンの最短の長さ（コードポイント。Elasticsearch の `min_word_length`） |
 | `max_query_length` | integer | 上限なし | 候補を出すトークンの最長の長さ（コードポイント）。`min_query_length` 以上 |
 | `max_query_frequency` | number | `0.01` | 候補を出すトークンを含んでよい文書の数の上限。1 以上なら文書の数（整数）、1 未満なら文書の数に対する割合（Elasticsearch の `max_term_freq`） |
 | `comparator` | string | `"noisy_channel"` | 候補の順序。`"noisy_channel"`（文書頻度と編集距離による noisy channel のスコアの順）、`"score"`（スコア、次に文書頻度の順。Lucene と Elasticsearch の既定）か `"frequency"`（文書頻度、次にスコアの順。Elasticsearch の `sort`） |
+| `string_distance` | string | `"internal"` | 候補に点を付ける文字列の距離（Issue #1994）。`"internal"`（`1 - 編集距離 / 長さ`。長さは短いほうのコードポイントの数で、隣どうしの入れ替えは 1 回の編集）、`"damerau_levenshtein"`（同じ値）、`"levenshtein"`（`1 - 編集距離 / 長さ`。長さは長いほうの UTF-16 の code unit の数で、入れ替えは 2 回の編集）、`"jaro_winkler"` か `"ngram"`。Elasticsearch の `string_distance` と同じ（[文字列の距離](../laurus/spelling_correction.md#文字列の距離)） |
 
 設定は `SuggestRequest` のもので、[要求](../laurus/spelling_correction.md#要求)で説明しています。`"num_sug": 1` では、"ruls" の候補は "rules" だけになります。
 
@@ -734,7 +735,7 @@ curl -X POST http://localhost:8080/v1/suggest \
 {"tokens":[{"end_offset":4,"field":"body","start_offset":0,"suggestions":[],"token":"rust"},{"end_offset":13,"field":"body","start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"end_offset":18,"field":"body","start_offset":14,"suggestions":[{"freq":1,"score":0.75,"word":"rules"}],"token":"ruls"}]}
 ```
 
-不正な本文は、検索のエンドポイントと同じく、キーを示した `400 Bad Request` で拒否されます。受けないキー、型の違う値、`field` か `text` が無いこと、知らないモードや順序の名前が対象です。
+不正な本文は、検索のエンドポイントと同じく、キーを示した `400 Bad Request` で拒否されます。受けないキー、型の違う値、`field` か `text` が無いこと、知らないモード・順序・文字列の距離の名前が対象です。
 
 ```json
 {"error":{"code":400,"message":"suggest_mode: unknown suggest mode \"missing\", expected one of: when_not_in_index, more_popular, always"}}

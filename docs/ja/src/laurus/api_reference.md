@@ -206,7 +206,7 @@ cargo doc --open
 | `SuggestRequest::new(field, text)` | `text` を `field` のアナライザーで解析し、トークンごとに `field` のタームから修正候補を提案 |
 | `.num_sug(n)` | トークンごとの修正候補の最大数（既定 `5`、1 以上） |
 | `.suggest_mode(mode)` | トークンが修正候補を受けるとき。`SuggestMode::WhenNotInIndex`（既定）、`MorePopular`、`Always` |
-| `.max_edits(n)`、`.min_prefix(n)`、`.max_inspections(n)`、`.accuracy(f)`、`.threshold_frequency(f)`、`.min_query_length(n)`、`.max_query_length(n)`、`.max_query_frequency(f)`、`.comparator(c)` | 同じ既定値の、`DirectSpellChecker` の設定（[設定](spelling_correction.md#設定)） |
+| `.max_edits(n)`、`.min_prefix(n)`、`.max_inspections(n)`、`.accuracy(f)`、`.threshold_frequency(f)`、`.min_query_length(n)`、`.max_query_length(n)`、`.max_query_frequency(f)`、`.comparator(c)`、`.string_distance(d)` | 同じ既定値の、`DirectSpellChecker` の設定（[設定](spelling_correction.md#設定)） |
 | `SuggestResponse::tokens` | トークンごとに 1 つの `TermSuggestions`。`token`、`start_offset` と `end_offset`（文字列の中の UTF-8 のバイトの位置）、`words`（良い順の `SuggestWord`）を持つ |
 
 ### SpellCorrection
@@ -221,7 +221,7 @@ cargo doc --open
 | `.replace_below(n)` | 検索の件数が `n` 未満で、collation でドキュメントが見つかったとき、最初の collation の検索結果を返す（既定 `0` で、置き換えない） |
 | `.max_collations(n)` | 返す collation の数の上限。どれもドキュメントを見つけたもの（既定 `1`） |
 | `.max_collation_tries(n)` | 修正候補の組み合わせを、よい順にいくつ取り出して試すか（既定 `1`。エンジンの `QueryLimits::max_collation_tries` 以下） |
-| `.num_sug(n)`、`.suggest_mode(mode)`、`.max_edits(n)`、`.min_prefix(n)`、`.max_inspections(n)`、`.accuracy(f)`、`.threshold_frequency(f)`、`.min_query_length(n)`、`.max_query_length(n)`、`.max_query_frequency(f)`、`.comparator(c)` | `SuggestRequest` と同じ。ただし `num_sug` の既定は `1` |
+| `.num_sug(n)`、`.suggest_mode(mode)`、`.max_edits(n)`、`.min_prefix(n)`、`.max_inspections(n)`、`.accuracy(f)`、`.threshold_frequency(f)`、`.min_query_length(n)`、`.max_query_length(n)`、`.max_query_frequency(f)`、`.comparator(c)`、`.string_distance(d)` | `SuggestRequest` と同じ。ただし `num_sug` の既定は `1` |
 | `SearchResponse::spell_correction` | 要求がスペル修正を求めたときの `SpellCorrectionResult`。`suggestions`（単語ごとの `TermSuggestions`。クエリ文字列の中のバイトのオフセットを持つ）、`collations`（見つかった collation ごとの `Collation`。よい順で、`query`、`total_hits`、単語ごとの `Correction` からなる `corrections` を持つ）、`replaced` を持つ |
 
 ## クエリタイプ（Lexical）

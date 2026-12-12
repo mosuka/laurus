@@ -1198,8 +1198,10 @@ impl WasmIndex {
     ///   `maxInspections`, `accuracy`, `thresholdFrequency`,
     ///   `minQueryLength`, `maxQueryLength`, `maxQueryFrequency` and
     ///   `comparator` (`noisy_channel`, the default, `score` or
-    ///   `frequency`). One left out, `undefined`
-    ///   or `null` keeps its default.
+    ///   `frequency`) and `stringDistance` (Issue #1994: `internal`, the
+    ///   default, `damerau_levenshtein`, `levenshtein`, `jaro_winkler` or
+    ///   `ngram`, the measure that scores the candidates). One left out,
+    ///   `undefined` or `null` keeps its default.
     ///
     /// # Returns
     ///
@@ -1213,8 +1215,8 @@ impl WasmIndex {
     ///
     /// Rejects for an option the method does not take, a value of the
     /// wrong type, a count that is not an integer from 0 to 4294967295, a
-    /// mode or comparator name laurus does not read, a field that is not
-    /// an indexed Text field, or a setting out of range.
+    /// mode, comparator or string distance name laurus does not read, a
+    /// field that is not an indexed Text field, or a setting out of range.
     #[wasm_bindgen]
     pub async fn suggest(
         &self,
@@ -4104,6 +4106,20 @@ mod tests {
             words(json!({"comparator": "frequency"}), "engim").await,
             [vec!["engine", "engin"]]
         );
+        // Issue #1994: "engine" scores 0.6 by the internal distance, under
+        // an accuracy of 0.7, and 0.89 by Jaro-Winkler.
+        assert_eq!(
+            words(json!({"accuracy": 0.7}), "engim").await,
+            [vec!["engin"]]
+        );
+        assert_eq!(
+            words(
+                json!({"accuracy": 0.7, "stringDistance": "JARO_WINKLER"}),
+                "engim"
+            )
+            .await,
+            [vec!["engin", "engine"]]
+        );
         assert_eq!(words(json!({"minQueryLength": 6}), "engim").await, none);
         assert_eq!(
             words(json!({"minQueryLength": 2, "maxQueryLength": 4}), "engim").await,
@@ -4149,6 +4165,10 @@ mod tests {
                 "unknown suggest mode \"missing\"",
             ),
             (json!({"comparator": "sort"}), "unknown comparator \"sort\""),
+            (
+                json!({"stringDistance": "hamming"}),
+                "unknown string distance \"hamming\"",
+            ),
         ];
         for (options, message) in cases {
             let error = suggest_json(&index, "body", "serch", Some(options.clone()))
@@ -4475,6 +4495,15 @@ mod tests {
             words(json!({"numSug": 2, "accuracy": 0.7}), "engim").await,
             [vec!["engin"]]
         );
+        // Issue #1994: Jaro-Winkler scores "engine" 0.89, over the accuracy.
+        assert_eq!(
+            words(
+                json!({"numSug": 2, "accuracy": 0.7, "stringDistance": "jaro_winkler"}),
+                "engim"
+            )
+            .await,
+            [vec!["engin", "engine"]]
+        );
         assert_eq!(
             words(json!({"numSug": 2, "thresholdFrequency": 1}), "engim").await,
             [vec!["engine"]]
@@ -4536,6 +4565,10 @@ mod tests {
                 "unknown suggest mode \"missing\"",
             ),
             (json!({"comparator": "sort"}), "unknown comparator \"sort\""),
+            (
+                json!({"stringDistance": "hamming"}),
+                "unknown string distance \"hamming\"",
+            ),
             (json!({"field": "nope"}), "unknown field 'nope'"),
             // Issue #1991.
             (

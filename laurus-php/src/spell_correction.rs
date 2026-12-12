@@ -8,8 +8,8 @@ use ext_php_rs::types::array::ArrayKey;
 use ext_php_rs::types::{ZendHashTable, Zval};
 use ext_php_rs::zend::ce;
 use laurus::{
-    Collation, SpellCorrection, SpellCorrectionResult, SuggestMode, SuggestWordComparator,
-    TermSuggestions,
+    Collation, SpellCorrection, SpellCorrectionResult, StringDistance, SuggestMode,
+    SuggestWordComparator, TermSuggestions,
 };
 
 use crate::convert::unsigned_param;
@@ -18,7 +18,7 @@ use crate::suggest::{CheckerOptions, insert, long, set_checker_settings, tokens_
 
 /// The keys of a `$spellCorrection` array: the HTTP gateway's, the names of
 /// laurus's `SpellCorrection` fields.
-const KEYS: [&str; 16] = [
+const KEYS: [&str; 17] = [
     "field",
     "suggest_below",
     "replace_below",
@@ -35,6 +35,7 @@ const KEYS: [&str; 16] = [
     "comparator",
     "max_collations",
     "max_collation_tries",
+    "string_distance",
 ];
 
 /// An exception of `class`, its message starting with `context`.
@@ -154,8 +155,8 @@ impl Values<'_> {
 /// Throws `\TypeError` if `value` is not an array, `\ValueError` for a key
 /// it does not take, and, naming the key as `spellCorrection['num_sug']`,
 /// `\TypeError` for a value of the wrong type and `\ValueError` for an int
-/// out of range or a `suggest_mode` or `comparator` that is not one of the
-/// names laurus reads.
+/// out of range or a `suggest_mode`, `comparator` or `string_distance` that
+/// is not one of the names laurus reads.
 pub fn parse_spell_correction(
     context: &str,
     value: Option<&Zval>,
@@ -204,6 +205,7 @@ pub fn parse_spell_correction(
         max_query_length: values.count("max_query_length")?,
         max_query_frequency: values.number("max_query_frequency")?,
         comparator: values.named("comparator", |name| name.parse::<SuggestWordComparator>())?,
+        string_distance: values.named("string_distance", |name| name.parse::<StringDistance>())?,
     };
     let mut correction = SpellCorrection::new();
     correction.field = values.string("field")?;

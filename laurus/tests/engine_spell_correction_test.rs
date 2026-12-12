@@ -21,7 +21,7 @@ use laurus::{
     CancelFlag, Document, EmbedInput, EmbedInputType, Embedder, Engine, HybridMode, Interrupt,
     LaurusError, LexicalSearchQuery, QueryVector, Schema, SearchQuery, SearchRequest,
     SearchRequestBuilder, SearchResponse, SpellCorrection, SpellCorrectionResult, StorageConfig,
-    StorageFactory, SuggestMode, TotalHits, TrackTotalHits, VectorSearchQuery,
+    StorageFactory, StringDistance, SuggestMode, TotalHits, TrackTotalHits, VectorSearchQuery,
 };
 
 /// `body` is the default field, `tag` keeps its capitals, `count` is not a
@@ -518,6 +518,40 @@ async fn a_hybrid_collation_keeps_its_vectors() {
     let response = engine.search(lexical).await.unwrap();
     assert_eq!(collations(&response), ["hello"]);
     assert_eq!(ids(&response), ["d1", "d2"]);
+}
+
+/// Issue #1994: the correction's string distance scores the suggestions.
+/// For "martha", "marhta" is one swap away: 0.83 internally, kept by an
+/// accuracy of 0.7, but 0.67 by Levenshtein, which counts a swap as two
+/// edits, and left out.
+#[tokio::test]
+async fn the_string_distance_scores_the_suggestions() {
+    let engine = engine_of(&["marhta", "marta", "mantha", "martin"]).await;
+    let suggested = |distance: StringDistance| {
+        let correction = SpellCorrection::new()
+            .num_sug(5)
+            .accuracy(0.7)
+            .string_distance(distance);
+        let engine = &engine;
+        async move {
+            let response = corrected(engine, "martha", correction).await;
+            let mut words: Vec<String> = result(&response).suggestions[0]
+                .words
+                .iter()
+                .map(|w| w.string.clone())
+                .collect();
+            words.sort();
+            words
+        }
+    };
+    assert_eq!(
+        suggested(StringDistance::Internal).await,
+        ["mantha", "marhta", "marta"]
+    );
+    assert_eq!(
+        suggested(StringDistance::Levenshtein).await,
+        ["mantha", "marta"]
+    );
 }
 
 /// A query that is not a query string has no words to correct, and a

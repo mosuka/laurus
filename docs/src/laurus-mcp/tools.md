@@ -786,12 +786,13 @@ where the gateway ignores it, and so is a value of the wrong type.
 | `max_edits` | integer | No | The most edits between a suggestion and the token, 1 or 2 (default: 2) |
 | `min_prefix` | integer | No | How many leading code points a suggestion shares with the token (default: 1) |
 | `max_inspections` | integer | No | How many candidates are kept for each suggestion asked for, 1 or more (default: 5) |
-| `accuracy` | number | No | The least score of a suggestion, `1 - edits / length` (default: 0.5) |
+| `accuracy` | number | No | The least score of a suggestion, by `string_distance` (`1 - edits / length` by default) (default: 0.5) |
 | `threshold_frequency` | number | No | How many documents a suggestion must be in: from 1 up, a whole number it must be in more than; below 1, a fraction of the documents (default: 0) |
 | `min_query_length` | integer | No | The shortest token, in code points, that gets suggestions (default: 4) |
 | `max_query_length` | integer | No | The longest token, in code points, that gets suggestions, at least `min_query_length` (no limit by default) |
 | `max_query_frequency` | number | No | The most documents that can hold a token that gets suggestions: from 1 up, a whole number; below 1, a fraction of the documents (default: 0.01) |
 | `comparator` | string | No | The order of the suggestions: `noisy_channel` (the default; by a noisy-channel score of the document frequency and the edits), `score` (by score, then document frequency; Lucene's default) or `frequency` (by document frequency, then score) |
+| `string_distance` | string | No | The string distance that scores the candidates (Issue #1994): `internal` (the default; `1 - edits / length`, the length being the shorter in code points), `damerau_levenshtein` (the same values), `levenshtein` (`1 - edits / length`, the length being the longer in UTF-16 code units, a swap two edits), `jaro_winkler` or `ngram`, as Elasticsearch's `string_distance` ([String Distances](../laurus/spelling_correction.md#string-distances)) |
 
 ### Result
 
@@ -804,9 +805,9 @@ byte offsets in the text and its suggestions, best first. For
 {"tokens":[{"end_offset":4,"field":"body","start_offset":0,"suggestions":[],"token":"rust"},{"end_offset":13,"field":"body","start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"end_offset":18,"field":"body","start_offset":14,"suggestions":[{"freq":1,"score":0.75,"word":"rules"},{"freq":3,"score":0.5,"word":"rust"}],"token":"ruls"}]}
 ```
 
-"rust" is in the index, so in the default mode it gets none. A mode or
-comparator name the parser does not know is a tool error naming the
-parameter, before the server is asked:
+"rust" is in the index, so in the default mode it gets none. A mode,
+comparator or string distance name the parser does not know is a tool
+error naming the parameter, before the server is asked:
 
 ```text
 suggest_mode: unknown suggest mode "missing", expected one of: when_not_in_index, more_popular, always

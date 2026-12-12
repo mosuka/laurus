@@ -9,7 +9,7 @@
 //! are read as a suggest request's are ([`super::suggest`]).
 
 use laurus::{
-    Collation, Correction, SpellCorrection, SpellCorrectionResult, SuggestMode,
+    Collation, Correction, SpellCorrection, SpellCorrectionResult, StringDistance, SuggestMode,
     SuggestWordComparator,
 };
 use serde_json::{Value, json};
@@ -20,14 +20,16 @@ use crate::convert::json::{
 use crate::convert::search::{total_hits_to_json, total_hits_to_proto};
 use crate::convert::suggest::{
     comparator_from_proto, comparator_to_proto, json_optional_f32, parse_name,
-    suggest_mode_from_proto, suggest_mode_to_proto, token_to_json, token_to_proto,
+    string_distance_from_proto, string_distance_to_proto, suggest_mode_from_proto,
+    suggest_mode_to_proto, token_to_json, token_to_proto,
 };
 use crate::proto::laurus::v1;
 
 /// The keys of the JSON form of a spell correction, which
 /// [`params_from_json`] takes: the fields of [`v1::SpellCorrectionParams`],
-/// with `suggest_mode` and `comparator` as the names
-/// [`SuggestMode::as_str`] and [`SuggestWordComparator::as_str`] give.
+/// with `suggest_mode`, `comparator` and `string_distance` as the names
+/// [`SuggestMode::as_str`], [`SuggestWordComparator::as_str`] and
+/// [`StringDistance::as_str`] give.
 pub const SPELL_CORRECTION_KEYS: &[&str] = &[
     "field",
     "suggest_below",
@@ -45,16 +47,18 @@ pub const SPELL_CORRECTION_KEYS: &[&str] = &[
     "comparator",
     "max_collations",
     "max_collation_tries",
+    "string_distance",
 ];
 
 /// Build a [`SpellCorrection`] from the proto params. An unset setting, and
-/// an unspecified mode or comparator, keep the `laurus` default; the engine
-/// checks the values.
+/// an unspecified mode, comparator or string distance, keep the `laurus`
+/// default; the engine checks the values.
 ///
 /// # Errors
 ///
-/// Returns `INVALID_ARGUMENT` for a `suggest_mode` or `comparator` number
-/// this server does not know, instead of reading it as the default.
+/// Returns `INVALID_ARGUMENT` for a `suggest_mode`, `comparator` or
+/// `string_distance` number this server does not know, instead of reading
+/// it as the default.
 #[allow(clippy::result_large_err)]
 pub fn from_proto(proto: &v1::SpellCorrectionParams) -> Result<SpellCorrection, tonic::Status> {
     let mut correction = SpellCorrection::new();
@@ -106,6 +110,9 @@ pub fn from_proto(proto: &v1::SpellCorrectionParams) -> Result<SpellCorrection, 
     if let Some(max_collation_tries) = proto.max_collation_tries {
         correction.max_collation_tries = max_collation_tries as usize;
     }
+    if let Some(string_distance) = string_distance_from_proto(proto.string_distance)? {
+        correction.string_distance = string_distance;
+    }
     Ok(correction)
 }
 
@@ -154,16 +161,17 @@ fn correction_to_proto(correction: &Correction) -> v1::Correction {
 ///
 /// Every key of [`SPELL_CORRECTION_KEYS`] is optional, and a missing key
 /// or `null` keeps the default: `{}` corrects with the defaults.
-/// `suggest_mode` and `comparator` take the names
-/// [`SuggestMode::as_str`] and [`SuggestWordComparator::as_str`] give, in
-/// any ASCII case. The values themselves are checked by the engine.
+/// `suggest_mode`, `comparator` and `string_distance` take the names
+/// [`SuggestMode::as_str`], [`SuggestWordComparator::as_str`] and
+/// [`StringDistance::as_str`] give, in any ASCII case. The values
+/// themselves are checked by the engine.
 ///
 /// # Errors
 ///
 /// Returns a message naming the offending key when `json` is not an
 /// object, has a key it does not take, or has a value of the wrong type, an
-/// integer that does not fit its type, or a mode or comparator name it does
-/// not know.
+/// integer that does not fit its type, or a mode, comparator or string
+/// distance name it does not know.
 pub fn params_from_json(json: &Value) -> Result<v1::SpellCorrectionParams, String> {
     let obj = json
         .as_object()
@@ -177,6 +185,10 @@ pub fn params_from_json(json: &Value) -> Result<v1::SpellCorrectionParams, Strin
         .map(|name| named(parse_name::<SuggestWordComparator>("comparator", name)))
         .transpose()?
         .map_or(v1::SuggestWordComparator::Unspecified, comparator_to_proto);
+    let string_distance = named(json_optional_str(obj, "string_distance"))?
+        .map(|name| named(parse_name::<StringDistance>("string_distance", name)))
+        .transpose()?
+        .map_or(v1::StringDistance::Unspecified, string_distance_to_proto);
     let u32_key = |key: &str| named(json_optional_u32(obj, key));
     let f32_key = |key: &str| named(json_optional_f32(obj, key));
     Ok(v1::SpellCorrectionParams {
@@ -196,6 +208,7 @@ pub fn params_from_json(json: &Value) -> Result<v1::SpellCorrectionParams, Strin
         comparator: comparator.into(),
         max_collations: u32_key("max_collations")?,
         max_collation_tries: u32_key("max_collation_tries")?,
+        string_distance: string_distance.into(),
     })
 }
 
@@ -292,6 +305,7 @@ mod tests {
             "comparator": "frequency",
             "max_collations": 2,
             "max_collation_tries": 4,
+            "string_distance": "jaro_winkler",
         })))
         .unwrap();
         let expected = SpellCorrection::new()
@@ -310,9 +324,10 @@ mod tests {
             .max_query_frequency(0.5)
             .comparator(SuggestWordComparator::Frequency)
             .max_collations(2)
-            .max_collation_tries(4);
+            .max_collation_tries(4)
+            .string_distance(StringDistance::JaroWinkler);
         assert_eq!(correction, expected);
-        assert_eq!(SPELL_CORRECTION_KEYS.len(), 16);
+        assert_eq!(SPELL_CORRECTION_KEYS.len(), 17);
     }
 
     /// A key the form does not take is refused, naming it; `null` keeps
@@ -380,6 +395,32 @@ mod tests {
             }
         }
         assert!(accepted.is_empty(), "{accepted:?}");
+    }
+
+    /// Issue #1994: the string distance is read from its name and number,
+    /// and an unknown one is refused, naming the key.
+    #[test]
+    fn the_string_distance_is_read() {
+        assert_eq!(
+            from_proto(&proto(json!({}))).unwrap().string_distance,
+            StringDistance::Internal
+        );
+        for distance in StringDistance::ALL {
+            let params = proto(json!({"string_distance": distance.as_str().to_ascii_uppercase()}));
+            assert_eq!(from_proto(&params).unwrap().string_distance, distance);
+        }
+        let error = params_from_json(&json!({"string_distance": "hamming"})).unwrap_err();
+        assert!(
+            error.starts_with("spell_correction.string_distance: unknown string distance"),
+            "{error}"
+        );
+        let status = from_proto(&v1::SpellCorrectionParams {
+            string_distance: 6,
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert_eq!(status.message(), "unknown string_distance 6");
     }
 
     /// A mode or comparator number this server does not know is refused,

@@ -992,8 +992,8 @@ impl PyIndex {
     ///         with the token (default 1).
     ///     max_inspections: How many candidates are kept for each
     ///         suggestion asked for, 1 or more (default 5).
-    ///     accuracy: The least score of a suggestion, `1 - edits / length`
-    ///         (default 0.5).
+    ///     accuracy: The least score of a suggestion, by `string_distance`
+    ///         (`1 - edits / length` by default; default 0.5).
     ///     threshold_frequency: How many documents a suggestion must be
     ///         in: from 1 up, a whole number it must be in more than; below
     ///         1, a fraction of the documents (default 0).
@@ -1010,6 +1010,12 @@ impl PyIndex {
     ///         frequency and the edits), `"score"` (by score, then document
     ///         frequency; Lucene's default) or `"frequency"` (by document
     ///         frequency, then score).
+    ///     string_distance: The string distance that scores the candidates
+    ///         (Issue #1994): `"internal"` (the default; 1 - edits / the
+    ///         shorter length), `"damerau_levenshtein"` (the same values),
+    ///         `"levenshtein"` (1 - edits / the longer length, a swap two
+    ///         edits), `"jaro_winkler"` or `"ngram"`, as Elasticsearch's
+    ///         term suggester's `string_distance`.
     ///
     /// Returns:
     ///     A dict `{"tokens": [...]}` with one entry per token, in the
@@ -1022,10 +1028,10 @@ impl PyIndex {
     ///
     /// Raises:
     ///     `ValueError` for a field that is not an indexed Text field, a
-    ///     setting out of range, or a mode or comparator name laurus does
-    ///     not read; `OverflowError` for a negative count; `TypeError` for
+    ///     setting out of range, or a mode, comparator or string distance
+    ///     name laurus does not read; `OverflowError` for a negative count; `TypeError` for
     ///     a keyword the method does not take.
-    #[pyo3(signature = (field, text, *, num_sug=None, suggest_mode=None, max_edits=None, min_prefix=None, max_inspections=None, accuracy=None, threshold_frequency=None, min_query_length=None, max_query_length=None, max_query_frequency=None, comparator=None))]
+    #[pyo3(signature = (field, text, *, num_sug=None, suggest_mode=None, max_edits=None, min_prefix=None, max_inspections=None, accuracy=None, threshold_frequency=None, min_query_length=None, max_query_length=None, max_query_frequency=None, comparator=None, string_distance=None))]
     #[allow(clippy::too_many_arguments)]
     pub fn suggest(
         &self,
@@ -1043,6 +1049,7 @@ impl PyIndex {
         max_query_length: Option<u32>,
         max_query_frequency: Option<f32>,
         comparator: Option<String>,
+        string_distance: Option<String>,
     ) -> PyResult<Py<PyAny>> {
         let request = suggest_request(
             field,
@@ -1059,6 +1066,7 @@ impl PyIndex {
                 max_query_length,
                 max_query_frequency,
                 comparator,
+                string_distance,
             },
         )?;
         let engine = self.engine()?;

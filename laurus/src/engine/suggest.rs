@@ -11,7 +11,9 @@ use crate::analysis::token::Token;
 use crate::engine::schema::{FieldOption, RESERVED_ID_FIELD, Schema};
 use crate::error::{LaurusError, Result};
 use crate::lexical::search::features::spell_correct::TermSuggestions;
-use crate::spelling::{DirectSpellChecker, SuggestMode, SuggestWord, SuggestWordComparator};
+use crate::spelling::{
+    DirectSpellChecker, StringDistance, SuggestMode, SuggestWord, SuggestWordComparator,
+};
 
 /// A request for spelling suggestions: the text to correct, the field whose
 /// terms are suggested, and [`DirectSpellChecker`]'s settings.
@@ -65,6 +67,8 @@ pub struct SuggestRequest {
     pub max_query_frequency: f32,
     /// See [`DirectSpellChecker::comparator`].
     pub comparator: SuggestWordComparator,
+    /// See [`DirectSpellChecker::string_distance`] (Issue #1994).
+    pub string_distance: StringDistance,
 }
 
 impl SuggestRequest {
@@ -95,6 +99,7 @@ impl SuggestRequest {
             max_query_length: None,
             max_query_frequency: defaults.max_query_frequency(),
             comparator: defaults.comparator(),
+            string_distance: defaults.string_distance(),
         }
     }
 
@@ -165,6 +170,12 @@ impl SuggestRequest {
         self
     }
 
+    /// Set [`string_distance`](Self::string_distance).
+    pub fn string_distance(mut self, string_distance: StringDistance) -> Self {
+        self.string_distance = string_distance;
+        self
+    }
+
     /// The checker these settings describe, the one place they are checked.
     ///
     /// [`DirectSpellChecker`]'s setters check what they check. The minimum
@@ -197,6 +208,7 @@ impl SuggestRequest {
             max_query_length: self.max_query_length,
             max_query_frequency: self.max_query_frequency,
             comparator: self.comparator,
+            string_distance: self.string_distance,
         }
     }
 }
@@ -216,6 +228,7 @@ pub(super) struct CheckerSettings {
     pub(super) max_query_length: Option<usize>,
     pub(super) max_query_frequency: f32,
     pub(super) comparator: SuggestWordComparator,
+    pub(super) string_distance: StringDistance,
 }
 
 impl CheckerSettings {
@@ -268,6 +281,7 @@ impl CheckerSettings {
         Ok(checker
             .with_max_query_frequency(self.max_query_frequency)?
             .with_comparator(self.comparator)
+            .with_string_distance(self.string_distance)
             .with_lower_case_terms(false))
     }
 }
@@ -359,6 +373,8 @@ mod tests {
         assert_eq!(request.suggest_mode, SuggestMode::WhenNotInIndex);
         // The checker's default order, not Lucene's (Issue #1944).
         assert_eq!(request.comparator, SuggestWordComparator::NoisyChannel);
+        // Lucene's internal edit distance (Issue #1994).
+        assert_eq!(request.string_distance, StringDistance::Internal);
         assert_eq!(
             request.checker().unwrap(),
             DirectSpellChecker::default().with_lower_case_terms(false)
@@ -378,6 +394,7 @@ mod tests {
             .max_query_length(9)
             .max_query_frequency(0.5)
             .comparator(SuggestWordComparator::Frequency)
+            .string_distance(StringDistance::JaroWinkler)
             .checker()
             .unwrap();
         assert_eq!(checker.max_edits(), 1);
@@ -389,6 +406,7 @@ mod tests {
         assert_eq!(checker.max_query_length(), 9);
         assert_eq!(checker.max_query_frequency(), 0.5);
         assert_eq!(checker.comparator(), SuggestWordComparator::Frequency);
+        assert_eq!(checker.string_distance(), StringDistance::JaroWinkler);
         assert!(!checker.lower_case_terms());
     }
 

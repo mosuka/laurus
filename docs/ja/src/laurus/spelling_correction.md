@@ -164,7 +164,7 @@ assert_eq!(response.tokens[1].words[0].string, "engine");
 | `text` | — | `text` | 修正する文字列 |
 | `num_sug` | `5` | `size` | トークンごとの修正候補の最大数。1 以上 |
 | `suggest_mode` | `WhenNotInIndex` | `suggest_mode` | トークンが修正候補を受けるとき（[提案のモード](#提案のモード)） |
-| `max_edits`、`min_prefix`、`max_inspections`、`accuracy`、`threshold_frequency`、`min_query_length`、`max_query_length`、`max_query_frequency`、`comparator` | `DirectSpellChecker` と同じ | [設定](#設定)を参照 | 同じ名前と既定値の、`DirectSpellChecker` の設定 |
+| `max_edits`、`min_prefix`、`max_inspections`、`accuracy`、`threshold_frequency`、`min_query_length`、`max_query_length`、`max_query_frequency`、`comparator`、`string_distance` | `DirectSpellChecker` と同じ | [設定](#設定)を参照 | 同じ名前と既定値の、`DirectSpellChecker` の設定 |
 
 `max_query_length` は `Option` です。既定の `None` は上限を設けず、`.max_query_length(n)` で上限を設けます。設定は `DirectSpellChecker` の setter が確かめます。そのほか、`num_sug` と `max_inspections` は 1 以上、`accuracy`、`threshold_frequency`、`max_query_frequency` は有限でなければなりません。トークンはフィールドのアナライザーで解析済みなので、Elasticsearch と同じく、改めて小文字にはしません。
 
@@ -259,7 +259,7 @@ collation は、各トークンについて、その場所に置ける修正候�
 | `max_collation_tries` | `1` | `spellcheck.maxCollationTries` | 修正候補の組み合わせを、よい順にいくつ取り出すか。1 以上で、エンジンの `QueryLimits::max_collation_tries` 以下。クエリ文字列を変える組み合わせはそれぞれ検索する（[試す collation](#試す-collation) を参照） |
 | `num_sug` | `1` | `spellcheck.count` | 単語ごとに返す修正候補の数の上限（1 以上）。collation は修正候補を順に使う。`Always` では、インデックスにある単語が、これらの修正候補の前に最初に来る |
 | `suggest_mode` | `WhenNotInIndex` | `spellcheck.onlyMorePopular`、`spellcheck.alternativeTermCount` | 単語が修正候補を得る場合。`Always` では、Solr と同じく、インデックスにある単語はそれ自身を最初の修正候補にするので、正しい綴りの単語はそのまま残る |
-| `max_edits`、`min_prefix`、`max_inspections`、`accuracy`、`threshold_frequency`、`min_query_length`、`max_query_length`、`max_query_frequency`、`comparator` | `DirectSpellChecker` のもの | スペルチェッカーの設定 | スペルチェッカーの[設定](#設定)。`Engine::suggest` の[要求](#要求)と同じく確かめる。トークンは解析済みなので、小文字への変換は切る |
+| `max_edits`、`min_prefix`、`max_inspections`、`accuracy`、`threshold_frequency`、`min_query_length`、`max_query_length`、`max_query_frequency`、`comparator`、`string_distance` | `DirectSpellChecker` のもの | スペルチェッカーの設定 | スペルチェッカーの[設定](#設定)。`Engine::suggest` の[要求](#要求)と同じく確かめる。トークンは解析済みなので、小文字への変換は切る |
 
 次の場合、検索は何も検索する前に `InvalidArgument` で失敗します。
 

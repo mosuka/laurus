@@ -9,7 +9,8 @@
 //! [`to_js_token_suggestions`].
 
 use laurus::{
-    SuggestMode, SuggestRequest, SuggestResponse, SuggestWordComparator, TermSuggestions,
+    StringDistance, SuggestMode, SuggestRequest, SuggestResponse, SuggestWordComparator,
+    TermSuggestions,
 };
 use napi::Status;
 use napi_derive::napi;
@@ -45,7 +46,8 @@ pub struct SuggestOptions {
     /// How many candidates are kept for each suggestion asked for, 1 or
     /// more (default 5).
     pub max_inspections: Option<f64>,
-    /// The least score of a suggestion, `1 - edits / length` (default 0.5).
+    /// The least score of a suggestion, by `stringDistance`
+    /// (`1 - edits / length` by default; default 0.5).
     pub accuracy: Option<f64>,
     /// How many documents a suggestion must be in: from 1 up, a whole
     /// number it must be in more than; below 1, a fraction of the
@@ -67,6 +69,16 @@ pub struct SuggestOptions {
     /// document frequency, then score), in any ASCII case.
     #[napi(ts_type = "'noisy_channel' | 'score' | 'frequency'")]
     pub comparator: Option<String>,
+    /// The string distance that scores the candidates (Issue #1994):
+    /// `internal` (the default; `1 - edits / the shorter length`),
+    /// `damerau_levenshtein` (the same values), `levenshtein`
+    /// (`1 - edits / the longer length`, a swap two edits), `jaro_winkler`
+    /// or `ngram`, as Elasticsearch's term suggester's `string_distance`,
+    /// in any ASCII case.
+    #[napi(
+        ts_type = "'internal' | 'damerau_levenshtein' | 'levenshtein' | 'jaro_winkler' | 'ngram'"
+    )]
+    pub string_distance: Option<String>,
 }
 
 /// The spell checker's settings of a request, read and named: those of
@@ -86,6 +98,7 @@ pub struct CheckerOptions {
     pub max_query_length: Option<usize>,
     pub max_query_frequency: Option<f32>,
     pub comparator: Option<SuggestWordComparator>,
+    pub string_distance: Option<StringDistance>,
 }
 
 /// Read the spell checker's settings of `$options`, a [`SuggestOptions`] or
@@ -93,7 +106,8 @@ pub struct CheckerOptions {
 /// names, into a `napi::Result<CheckerOptions>`. A count must be an
 /// integer from 0 to 4294967295, as every integer parameter of this
 /// binding (Issue #1612), its error naming the setting as `$prefix` and
-/// its camelCase name; a mode or comparator one of the names laurus reads.
+/// its camelCase name; a mode, comparator or string distance one of the
+/// names laurus reads.
 macro_rules! read_checker_options {
     ($context:expr, $prefix:expr, $options:expr) => {{
         let context: &str = $context;
@@ -131,6 +145,14 @@ macro_rules! read_checker_options {
                     .as_deref()
                     .map(|name| {
                         name.parse::<laurus::SuggestWordComparator>()
+                            .map_err($crate::errors::laurus_err)
+                    })
+                    .transpose()?,
+                string_distance: options
+                    .string_distance
+                    .as_deref()
+                    .map(|name| {
+                        name.parse::<laurus::StringDistance>()
                             .map_err($crate::errors::laurus_err)
                     })
                     .transpose()?,
@@ -180,6 +202,9 @@ macro_rules! set_checker_settings {
         if let Some(comparator) = options.comparator {
             target.comparator = comparator;
         }
+        if let Some(string_distance) = options.string_distance {
+            target.string_distance = string_distance;
+        }
     }};
 }
 pub(crate) use set_checker_settings;
@@ -189,6 +214,7 @@ pub(crate) use set_checker_settings;
 pub struct JsSuggestion {
     /// The suggested word, a term of the field.
     pub word: String,
+    /// The word's score by the string distance: by default
     /// `1 - edits / length`, the length being the shorter of the token and
     /// the word in code points.
     pub score: f64,
@@ -232,8 +258,8 @@ pub fn invalid(context: &str, reason: impl std::fmt::Display) -> napi::Error {
 ///
 /// Returns an `InvalidArg` error if `options` is not an object of
 /// [`SuggestOptions`]' keys with values of their types, if a count is not
-/// an integer from 0 to 4294967295, or if a mode or comparator is not one
-/// of the names laurus reads.
+/// an integer from 0 to 4294967295, or if a mode, comparator or string
+/// distance is not one of the names laurus reads.
 pub fn suggest_request(
     field: String,
     text: String,

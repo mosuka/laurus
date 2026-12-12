@@ -13,8 +13,9 @@ use laurus::analysis::token_filter::synonym_graph::SynonymGraphFilter;
 use laurus::analysis::tokenizer::whitespace::WhitespaceTokenizer;
 use laurus::storage::memory::MemoryStorageConfig;
 use laurus::{
-    Document, Engine, FieldOption, LaurusError, Schema, StorageConfig, StorageFactory, SuggestMode,
-    SuggestRequest, SuggestResponse, SuggestWordComparator, TextOption,
+    Document, Engine, FieldOption, LaurusError, Schema, StorageConfig, StorageFactory,
+    StringDistance, SuggestMode, SuggestRequest, SuggestResponse, SuggestWordComparator,
+    TextOption,
 };
 
 /// `body` takes the default analyzer, `tag` the keyword analyzer, `syn` one
@@ -308,6 +309,40 @@ async fn each_setting_changes_the_suggestions() {
         .map(|(name, default, set)| (*name, default.as_deref(), set.as_deref()))
         .collect();
     assert_eq!(actual, expected);
+}
+
+/// Issue #1994: the request's string distance scores the candidates. For
+/// "martha", "marhta" is one swap away: 0.83 internally, kept by an
+/// accuracy of 0.7, but two edits by Levenshtein, which does not count a
+/// swap as one, 0.67, and left out.
+#[tokio::test]
+async fn the_string_distance_scores_the_suggestions() {
+    let storage =
+        StorageFactory::create(StorageConfig::Memory(MemoryStorageConfig::default())).unwrap();
+    let engine = Engine::builder(storage, Schema::from_toml(SCHEMA_TOML).unwrap())
+        .register_runtime_analyzer("syn", synonyms())
+        .register_runtime_analyzer("stop", stop_words())
+        .build()
+        .await
+        .unwrap();
+    for (id, body) in ["marhta", "marta", "mantha", "martin"].iter().enumerate() {
+        let doc = Document::builder().add_text("body", *body).build();
+        engine.put_document(&format!("d{id}"), doc).await.unwrap();
+    }
+    engine.commit().await.unwrap();
+    let suggested = |distance: StringDistance| {
+        let request = SuggestRequest::new("body", "martha")
+            .accuracy(0.7)
+            .string_distance(distance);
+        let mut words = words(&engine.suggest(request).unwrap())[0].1.clone();
+        words.sort();
+        words
+    };
+    assert_eq!(
+        suggested(StringDistance::Internal),
+        ["mantha", "marhta", "marta"]
+    );
+    assert_eq!(suggested(StringDistance::Levenshtein), ["mantha", "marta"]);
 }
 
 /// Only an indexed Text field of the schema can be asked for suggestions:

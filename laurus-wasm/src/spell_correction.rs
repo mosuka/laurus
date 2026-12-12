@@ -48,6 +48,7 @@ struct SpellCorrectionOptions {
     max_query_length: Option<f64>,
     max_query_frequency: Option<f64>,
     comparator: Option<String>,
+    string_distance: Option<String>,
 }
 
 /// Read a search's `spellCorrection` as the HTTP gateway reads its
@@ -68,7 +69,7 @@ struct SpellCorrectionOptions {
 /// Returns an error if `options` is not an object, for a key it does not
 /// take, a value of the wrong type, a count or threshold that is not an
 /// integer from 0 to 4294967295 (named as `spellCorrection.numSug`), or a
-/// mode or comparator name laurus does not read.
+/// mode, comparator or string distance name laurus does not read.
 pub fn parse_spell_correction(
     options: Option<js_sys::Object>,
     context: &str,
