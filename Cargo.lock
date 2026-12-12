@@ -2858,7 +2858,7 @@ dependencies = [
  "parking_lot",
  "pest",
  "pest_derive",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rayon",
  "regex",
  "regex-syntax",
@@ -3082,9 +3082,9 @@ dependencies = [
 
 [[package]]
 name = "lindera"
-version = "7.3.0"
+version = "7.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "06c867012384b2606e4fdc1bacddf882d11de33fbf765596b456da5ef80db544"
+checksum = "c145a80003b5380a77bf4272d63863942754640ff30763f654c50639d7e8ca9d"
 dependencies = [
  "lindera-analysis",
  "lindera-segmenter",
@@ -3092,9 +3092,9 @@ dependencies = [
 
 [[package]]
 name = "lindera-analysis"
-version = "7.3.0"
+version = "7.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47abc349746a182e1f358bb98000f4999b8989cc329b6fd8d4d0a76211fd355f"
+checksum = "14b47dd01aa60a4e50ee0e91338f771f1e0d971c7b0d6e272675398ff0458fbb"
 dependencies = [
  "anyhow",
  "daachorse 5.0.0",
@@ -3113,18 +3113,18 @@ dependencies = [
 
 [[package]]
 name = "lindera-cc-cedict"
-version = "7.3.0"
+version = "7.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d1dc8c74c0c1d8ce6a57cfbfd8b0fcae59e14e2edc5b1f9396f5bec68c0ef9b7"
+checksum = "b749c70a51e8a5229353c85da1febe5c7c17f36ddee1178dbbfd5a4cce7d02a6"
 dependencies = [
  "lindera-dictionary",
 ]
 
 [[package]]
 name = "lindera-crf"
-version = "7.3.0"
+version = "7.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef6315eb168b6222b60c5df51b8d14f7e9b2344108139e58416424798c07904c"
+checksum = "dd46095a8a523234d69e7d7e886805e6dccdc1f8a701a859a87324f59b291989"
 dependencies = [
  "hashbrown 0.17.2",
  "rkyv",
@@ -3132,9 +3132,9 @@ dependencies = [
 
 [[package]]
 name = "lindera-dictionary"
-version = "7.3.0"
+version = "7.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e1d5a8d1ba54341270352eb50760492573a70df405e591169b298df49b5e8e3c"
+checksum = "7837c9b66265abcb62753b95c43995d5c1f1b4cfc6f66641a9b637ee91b0b412"
 dependencies = [
  "anyhow",
  "byteorder",
@@ -3150,7 +3150,7 @@ dependencies = [
  "memchr",
  "memmap2",
  "once_cell",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rayon",
  "rkyv",
  "serde",
@@ -3166,27 +3166,27 @@ dependencies = [
 
 [[package]]
 name = "lindera-ipadic"
-version = "7.3.0"
+version = "7.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b0b9104743d9694d577782cd0c5ea3ff743cc4782dc6429aaf746b85ed0bea0"
+checksum = "64b9712ab570defd9d753ed49ab1b6eb890e9ba46fd87b5b6b3ca46881abc523"
 dependencies = [
  "lindera-dictionary",
 ]
 
 [[package]]
 name = "lindera-ko-dic"
-version = "7.3.0"
+version = "7.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11b98012984d0b6c1d46cbbda3845eee5cb1ab7d1f79e9ddb9578ef30b85b52a"
+checksum = "88833260b41a1d3e5ea22568c14036160df33ccc89c326bd6b912b1e30fd863b"
 dependencies = [
  "lindera-dictionary",
 ]
 
 [[package]]
 name = "lindera-segmenter"
-version = "7.3.0"
+version = "7.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "42b845ff7bef6f2bacd37a0cbecca2086705edc7693500f15af77160e4a635d2"
+checksum = "8b0f81057b23704e80e803f5118c971d5e9e3edf07c1988c9812bf11d4f1804e"
 dependencies = [
  "anyhow",
  "lindera-cc-cedict",
@@ -4506,9 +4506,9 @@ dependencies = [
 
 [[package]]
 name = "rand"
-version = "0.10.4"
+version = "0.10.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f6fa277c67e6ea590466f04c3fe82cb509f0864fe470643e5570de9514a9b11"
+checksum = "c3c39e495a89562f371647a166266ac5e2e5e1734a9961edbf41222eab2697d7"
 dependencies = [
  "chacha20",
  "getrandom 0.4.4",
@@ -4883,9 +4883,9 @@ dependencies = [
 
 [[package]]
 name = "rmcp"
-version = "3.12.1"
+version = "3.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cd5a841e76c67fd1268613d8117baaf6b021019b07bc152b2dca77865865fc2d"
+checksum = "3649431065fbd379791432dfdf5568c27223f07b1ee12f3f911242c8766f2fe7"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -4913,9 +4913,9 @@ dependencies = [
 
 [[package]]
 name = "rmcp-macros"
-version = "3.12.1"
+version = "3.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "770b1a7541a18229dcd4a79c60ef01b0ac44b6559cc93bb1b379df1eaf6cffa4"
+checksum = "03d22c4a0b99627a9517664b6d23ca9f641cc0c1aa25a3a48d100056592874fb"
 dependencies = [
  "darling 0.24.0",
  "proc-macro2",
@@ -5183,9 +5183,9 @@ checksum = "1bc711410fbe7399f390ca1c3b60ad0f53f80e95c5eb935e52268a0e2cd49acc"
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -5204,18 +5204,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5920,7 +5920,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4a129d95275ebf4c493ec53bf0f8cd95f5ac161bc4f381700809a54f595d4470"
 dependencies = [
  "pin-project-lite",
- "rand 0.10.4",
+ "rand 0.10.5",
  "tokio",
 ]
 
@@ -6330,9 +6330,9 @@ dependencies = [
 
 [[package]]
 name = "unicode-segmentation"
-version = "1.13.3"
+version = "1.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c6f5d3c3b1bf09027a88a6bc961fc00497d651009560b5463668dc81b0fa87a8"
+checksum = "8d309bcbf7a8c8c9b320728bfe9b8c49c0f177e26fd5bff47528db4cb7df8ddc"
 
 [[package]]
 name = "unicode-width"
@@ -7112,7 +7112,7 @@ dependencies = [
  "http",
  "hyper",
  "more-asserts",
- "rand 0.10.4",
+ "rand 0.10.5",
  "redb",
  "reqwest",
  "reqwest-middleware",
@@ -7152,7 +7152,7 @@ dependencies = [
  "itertools 0.14.0",
  "lz4_flex 0.13.1",
  "more-asserts",
- "rand 0.10.4",
+ "rand 0.10.5",
  "regex",
  "safe-transmute",
  "serde",
@@ -7180,7 +7180,7 @@ dependencies = [
  "http",
  "itertools 0.14.0",
  "more-asserts",
- "rand 0.10.4",
+ "rand 0.10.5",
  "serde",
  "serde_json",
  "sha2",
@@ -7220,7 +7220,7 @@ dependencies = [
  "more-asserts",
  "oneshot",
  "pin-project",
- "rand 0.10.4",
+ "rand 0.10.5",
  "reqwest",
  "serde",
  "serde_json",
