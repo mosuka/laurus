@@ -7,7 +7,8 @@
 //! [`CheckerOptions`], `set_checker_settings!` and [`token_to_dict`].
 
 use laurus::{
-    SuggestMode, SuggestRequest, SuggestResponse, SuggestWordComparator, TermSuggestions,
+    StringDistance, SuggestMode, SuggestRequest, SuggestResponse, SuggestWordComparator,
+    TermSuggestions,
 };
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
@@ -28,6 +29,7 @@ pub struct SuggestOptions {
     pub max_query_length: Option<u32>,
     pub max_query_frequency: Option<f32>,
     pub comparator: Option<String>,
+    pub string_distance: Option<String>,
 }
 
 /// The spell checker's settings of a request, read and named: those of
@@ -47,6 +49,7 @@ pub struct CheckerOptions {
     pub max_query_length: Option<usize>,
     pub max_query_frequency: Option<f32>,
     pub comparator: Option<SuggestWordComparator>,
+    pub string_distance: Option<StringDistance>,
 }
 
 /// Set each setting a [`CheckerOptions`] holds on a [`SuggestRequest`] or a
@@ -89,6 +92,9 @@ macro_rules! set_checker_settings {
         if let Some(comparator) = options.comparator {
             target.comparator = comparator;
         }
+        if let Some(string_distance) = options.string_distance {
+            target.string_distance = string_distance;
+        }
     }};
 }
 pub(crate) use set_checker_settings;
@@ -111,13 +117,24 @@ pub fn comparator(name: &str) -> PyResult<SuggestWordComparator> {
     name.parse::<SuggestWordComparator>().map_err(laurus_err)
 }
 
+/// A string distance name, as laurus reads it (in any ASCII case; Issue
+/// #1994).
+///
+/// # Errors
+///
+/// Raises `ValueError` for a name laurus does not read.
+pub fn string_distance(name: &str) -> PyResult<StringDistance> {
+    name.parse::<StringDistance>().map_err(laurus_err)
+}
+
 /// The engine's request for `field`, `text` and `options`. The values are
 /// checked by the engine.
 ///
 /// # Errors
 ///
-/// Raises `ValueError` for a `suggest_mode` or `comparator` that is not one
-/// of the names laurus reads (in any ASCII case).
+/// Raises `ValueError` for a `suggest_mode`, `comparator` or
+/// `string_distance` that is not one of the names laurus reads (in any
+/// ASCII case).
 pub fn suggest_request(
     field: String,
     text: String,
@@ -139,6 +156,11 @@ pub fn suggest_request(
         max_query_length: options.max_query_length.map(|n| n as usize),
         max_query_frequency: options.max_query_frequency,
         comparator: options.comparator.as_deref().map(comparator).transpose()?,
+        string_distance: options
+            .string_distance
+            .as_deref()
+            .map(string_distance)
+            .transpose()?,
     };
     let mut request = SuggestRequest::new(field, text);
     set_checker_settings!(settings, &mut request);

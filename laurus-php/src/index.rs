@@ -832,7 +832,10 @@ impl PhpIndex {
     /// a token no document holds), `'more_popular'` (only words more
     /// documents hold than hold the token) or `'always'`, and
     /// `$comparator` is `'noisy_channel'` (the default), `'score'` or
-    /// `'frequency'`, in any ASCII case.
+    /// `'frequency'`, and `$stringDistance` (Issue #1994), the measure
+    /// that scores the candidates, is `'internal'` (the default),
+    /// `'damerau_levenshtein'`, `'levenshtein'`, `'jaro_winkler'` or
+    /// `'ngram'`, in any ASCII case.
     ///
     /// # Returns
     ///
@@ -845,8 +848,8 @@ impl PhpIndex {
     /// # Errors
     ///
     /// Throws `\ValueError` for a field that is not an indexed Text field,
-    /// a setting out of range (a negative count included), or a mode or
-    /// comparator name laurus does not read.
+    /// a setting out of range (a negative count included), or a mode,
+    /// comparator or string distance name laurus does not read.
     #[allow(clippy::too_many_arguments)]
     pub fn suggest(
         &self,
@@ -863,6 +866,7 @@ impl PhpIndex {
         maxQueryLength: Option<i64>,
         maxQueryFrequency: Option<f64>,
         comparator: Option<String>,
+        stringDistance: Option<String>,
     ) -> PhpResult<Zval> {
         let request = suggest_request(
             field,
@@ -879,6 +883,7 @@ impl PhpIndex {
                 maxQueryLength,
                 maxQueryFrequency,
                 comparator,
+                stringDistance,
             },
         )?;
         let engine = self.engine()?;

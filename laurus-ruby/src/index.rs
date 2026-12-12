@@ -659,8 +659,10 @@ impl RbIndex {
     /// `SuggestRequest`: `num_sug:`, `suggest_mode:`, `max_edits:`,
     /// `min_prefix:`, `max_inspections:`, `accuracy:`,
     /// `threshold_frequency:`, `min_query_length:`, `max_query_length:`,
-    /// `max_query_frequency:` and `comparator:`; one left out, or `nil`,
-    /// keeps its default.
+    /// `max_query_frequency:`, `comparator:` and `string_distance:` (Issue
+    /// #1994: `"internal"`, the default, `"damerau_levenshtein"`,
+    /// `"levenshtein"`, `"jaro_winkler"` or `"ngram"`, the measure that
+    /// scores the candidates); one left out, or `nil`, keeps its default.
     ///
     /// # Returns
     ///
@@ -675,8 +677,8 @@ impl RbIndex {
     ///
     /// Raises `ArgumentError` for a field that is not an indexed Text
     /// field, a setting out of range (a count that is negative or past
-    /// 4294967295 included), a mode or comparator name laurus does not
-    /// read, or a keyword the method does not take; `TypeError` for a value
+    /// 4294967295 included), a mode, comparator or string distance name
+    /// laurus does not read, or a keyword the method does not take; `TypeError` for a value
     /// of the wrong type (a count that is not an Integer included).
     fn suggest(&self, args: &[Value]) -> Result<RHash, Error> {
         let args = scan_args::<(String, String), (), (), (), RHash, ()>(args)?;

@@ -7,7 +7,8 @@
 //! [`checker_options`], `set_checker_settings!` and [`token_to_hash`].
 
 use laurus::{
-    SuggestMode, SuggestRequest, SuggestResponse, SuggestWordComparator, TermSuggestions,
+    StringDistance, SuggestMode, SuggestRequest, SuggestResponse, SuggestWordComparator,
+    TermSuggestions,
 };
 use magnus::prelude::*;
 use magnus::r_hash::ForEach;
@@ -20,7 +21,7 @@ use crate::errors::laurus_err;
 /// `spell_correction:` Hash. There are more of them than magnus's
 /// `get_kwargs` takes as optional keywords, so they are read from the
 /// keyword Hash here.
-pub const SETTINGS: [&str; 11] = [
+pub const SETTINGS: [&str; 12] = [
     "num_sug",
     "suggest_mode",
     "max_edits",
@@ -32,6 +33,7 @@ pub const SETTINGS: [&str; 11] = [
     "max_query_length",
     "max_query_frequency",
     "comparator",
+    "string_distance",
 ];
 
 /// The spell checker's settings of a request, read and named: those of
@@ -51,6 +53,7 @@ pub struct CheckerOptions {
     pub max_query_length: Option<usize>,
     pub max_query_frequency: Option<f32>,
     pub comparator: Option<SuggestWordComparator>,
+    pub string_distance: Option<StringDistance>,
 }
 
 /// Set each setting a [`CheckerOptions`] holds on a [`SuggestRequest`] or a
@@ -93,6 +96,9 @@ macro_rules! set_checker_settings {
         if let Some(comparator) = options.comparator {
             target.comparator = comparator;
         }
+        if let Some(string_distance) = options.string_distance {
+            target.string_distance = string_distance;
+        }
     }};
 }
 pub(crate) use set_checker_settings;
@@ -120,8 +126,8 @@ fn label(context: Option<&str>, name: &str) -> String {
 /// # Errors
 ///
 /// Raises `ArgumentError` for a count that is not from 0 to `u32::MAX` (as
-/// the server reads the counts) and for a `suggest_mode` or `comparator`
-/// that is not one of the names laurus reads; `TypeError` for a value of
+/// the server reads the counts) and for a `suggest_mode`, `comparator` or
+/// `string_distance` that is not one of the names laurus reads; `TypeError` for a value of
 /// the wrong type, a count that is not an Integer included.
 pub fn checker_options(
     get: impl Fn(&str) -> Option<Value>,
@@ -224,6 +230,13 @@ pub fn checker_options(
         comparator: named(&ruby, get("comparator"), context, "comparator", |name| {
             name.parse::<SuggestWordComparator>()
         })?,
+        string_distance: named(
+            &ruby,
+            get("string_distance"),
+            context,
+            "string_distance",
+            |name| name.parse::<StringDistance>(),
+        )?,
     })
 }
 

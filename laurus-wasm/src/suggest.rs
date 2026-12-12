@@ -8,7 +8,8 @@
 //! `read_checker_options!`, `set_checker_settings!` and [`token_to_json`].
 
 use laurus::{
-    SuggestMode, SuggestRequest, SuggestResponse, SuggestWordComparator, TermSuggestions,
+    StringDistance, SuggestMode, SuggestRequest, SuggestResponse, SuggestWordComparator,
+    TermSuggestions,
 };
 use wasm_bindgen::{JsCast, JsValue};
 
@@ -20,7 +21,7 @@ const CONTEXT: &str = "Index.suggest";
 /// The keys of the options `Index.suggest` takes: [`SuggestOptions`]'
 /// fields in camelCase, the spell checker's settings, which a search's
 /// `spellCorrection` takes too (Issue #1960).
-pub const KEYS: [&str; 11] = [
+pub const KEYS: [&str; 12] = [
     "numSug",
     "suggestMode",
     "maxEdits",
@@ -32,6 +33,7 @@ pub const KEYS: [&str; 11] = [
     "maxQueryLength",
     "maxQueryFrequency",
     "comparator",
+    "stringDistance",
 ];
 
 /// The settings `Index.suggest` takes, the settings of laurus's
@@ -58,6 +60,7 @@ struct SuggestOptions {
     max_query_length: Option<f64>,
     max_query_frequency: Option<f64>,
     comparator: Option<String>,
+    string_distance: Option<String>,
 }
 
 /// The spell checker's settings of a request, read and named: those of
@@ -77,6 +80,7 @@ pub struct CheckerOptions {
     pub max_query_length: Option<usize>,
     pub max_query_frequency: Option<f32>,
     pub comparator: Option<SuggestWordComparator>,
+    pub string_distance: Option<StringDistance>,
 }
 
 /// Read the spell checker's settings of `$options`, a [`SuggestOptions`] or
@@ -84,7 +88,8 @@ pub struct CheckerOptions {
 /// names, into a `Result<CheckerOptions, JsValue>`. A count must be an
 /// integer from 0 to 4294967295, as every integer parameter of this
 /// binding (Issue #1612), its error naming the setting as `$prefix` and
-/// its camelCase name; a mode or comparator one of the names laurus reads.
+/// its camelCase name; a mode, comparator or string distance one of the
+/// names laurus reads.
 macro_rules! read_checker_options {
     ($context:expr, $prefix:expr, $options:expr) => {{
         let context: &str = $context;
@@ -122,6 +127,14 @@ macro_rules! read_checker_options {
                     .as_deref()
                     .map(|name| {
                         name.parse::<laurus::SuggestWordComparator>()
+                            .map_err($crate::errors::laurus_err)
+                    })
+                    .transpose()?,
+                string_distance: options
+                    .string_distance
+                    .as_deref()
+                    .map(|name| {
+                        name.parse::<laurus::StringDistance>()
                             .map_err($crate::errors::laurus_err)
                     })
                     .transpose()?,
@@ -171,6 +184,9 @@ macro_rules! set_checker_settings {
         if let Some(comparator) = options.comparator {
             target.comparator = comparator;
         }
+        if let Some(string_distance) = options.string_distance {
+            target.string_distance = string_distance;
+        }
     }};
 }
 pub(crate) use set_checker_settings;
@@ -195,8 +211,8 @@ pub fn serde_message(error: serde_wasm_bindgen::Error) -> String {
 ///
 /// Returns an error if `options` is not an object of the keys
 /// `Index.suggest` takes with values of their types, if a count is not an
-/// integer from 0 to 4294967295, or if a mode or comparator is not one of
-/// the names laurus reads.
+/// integer from 0 to 4294967295, or if a mode, comparator or string
+/// distance is not one of the names laurus reads.
 pub fn suggest_request(
     field: String,
     text: String,

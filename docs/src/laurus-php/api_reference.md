@@ -110,14 +110,15 @@ The other arguments are the settings of `SuggestRequest` in camelCase, described
 | `$maxEdits` | `2` | The most edits between a suggestion and the token, 1 or 2 |
 | `$minPrefix` | `1` | How many leading code points a suggestion shares with the token |
 | `$maxInspections` | `5` | How many candidates are kept for each suggestion asked for, 1 or more |
-| `$accuracy` | `0.5` | The least score of a suggestion, `1 - edits / length` |
+| `$accuracy` | `0.5` | The least score of a suggestion, by the string distance (`1 - edits / length` by default) |
 | `$thresholdFrequency` | `0` | How many documents a suggestion must be in: from 1 up, a whole number it must be in more than; below 1, a fraction of the documents |
 | `$minQueryLength` | `4` | The shortest token, in code points, that gets suggestions |
 | `$maxQueryLength` | no limit | The longest token, in code points, that gets suggestions, at least `$minQueryLength` |
 | `$maxQueryFrequency` | `0.01` | The most documents that can hold a token that gets suggestions: from 1 up, a whole number; below 1, a fraction of the documents |
 | `$comparator` | `'noisy_channel'` | The order of the suggestions: `'noisy_channel'` (by a noisy-channel score of the document frequency and the edits), `'score'` (by score, then document frequency; Lucene's default) or `'frequency'` (by document frequency, then score) |
+| `$stringDistance` | `'internal'` | The string distance that scores the candidates (Issue #1994): `'internal'` (`1 - edits / length`, the length being the shorter in code points), `'damerau_levenshtein'` (the same values), `'levenshtein'` (`1 - edits / length`, the length being the longer in UTF-16 code units, a swap two edits), `'jaro_winkler'` or `'ngram'`, as Elasticsearch's `string_distance`, in any ASCII case |
 
-A field that is not an indexed Text field, a setting out of range (a negative count included), and a mode or comparator name laurus does not read throw `\ValueError`:
+A field that is not an indexed Text field, a setting out of range (a negative count included), and a mode, comparator or string distance name laurus does not read throw `\ValueError`:
 
 ```php
 $index->suggest("body", "ruls", suggestMode: "missing");
@@ -138,7 +139,7 @@ A name the method does not take is PHP's own `\Error` (`Unknown named parameter 
 | `max_collations` | `1` | The most collations returned, each one that found documents, 1 or more |
 | `max_collation_tries` | `1` | How many combinations of the suggestions are taken, best first, to find the collations, 1 or more and at most the engine's limit (100 by default); each that changes the query string is searched. More combinations need `num_sug` above 1 |
 | `num_sug` | `1` | The most suggestions per word, 1 or more. In `'always'` mode a word the index holds is its own first suggestion, before these |
-| `suggest_mode`, `max_edits`, `min_prefix`, `max_inspections`, `accuracy`, `threshold_frequency`, `min_query_length`, `max_query_length`, `max_query_frequency`, `comparator` | as for `suggest` | The settings of [`suggest`](#spelling-suggestions) (`$suggestMode`, `$maxEdits`, ...), with the same types |
+| `suggest_mode`, `max_edits`, `min_prefix`, `max_inspections`, `accuracy`, `threshold_frequency`, `min_query_length`, `max_query_length`, `max_query_frequency`, `comparator`, `string_distance` | as for `suggest` | The settings of [`suggest`](#spelling-suggestions) (`$suggestMode`, `$maxEdits`, ...), with the same types |
 
 The query must be a DSL string; a query object throws `\ValueError` from the engine. Over the four chunks of the suggestions' example:
 
@@ -178,7 +179,7 @@ The values are read as they are, without PHP's type juggling, as `$trackTotalHit
 
 ```php
 $index->search("body:ownrship", spellCorrection: ["size" => 3]);
-// ValueError: Index::search: unknown key 'size' in spellCorrection, expected one of field, suggest_below, replace_below, num_sug, suggest_mode, max_edits, min_prefix, max_inspections, accuracy, threshold_frequency, min_query_length, max_query_length, max_query_frequency, comparator, max_collations, max_collation_tries
+// ValueError: Index::search: unknown key 'size' in spellCorrection, expected one of field, suggest_below, replace_below, num_sug, suggest_mode, max_edits, min_prefix, max_inspections, accuracy, threshold_frequency, min_query_length, max_query_length, max_query_frequency, comparator, max_collations, max_collation_tries, string_distance
 $index->search("body:ownrship", spellCorrection: ["num_sug" => 0]);
 // ValueError: Invalid argument: spell_correction: num_sug must be 1 or more, got 0
 ```

@@ -71,6 +71,11 @@ pub struct SpellCorrectionOptions {
     /// As for `suggest`.
     #[napi(ts_type = "'noisy_channel' | 'score' | 'frequency'")]
     pub comparator: Option<String>,
+    /// As for `suggest` (Issue #1994).
+    #[napi(
+        ts_type = "'internal' | 'damerau_levenshtein' | 'levenshtein' | 'jaro_winkler' | 'ngram'"
+    )]
+    pub string_distance: Option<String>,
 }
 
 /// What a JSON value is, as an error names it (`a string`).
@@ -101,8 +106,8 @@ fn kind(value: &Value) -> &'static str {
 /// Returns an `ObjectExpected` error if `value` is not an object, and an
 /// `InvalidArg` error for a key it does not take, a value of the wrong
 /// type, a count or threshold that is not an integer from 0 to 4294967295
-/// (named as `spellCorrection.numSug`), or a mode or comparator name laurus
-/// does not read.
+/// (named as `spellCorrection.numSug`), or a mode, comparator or string
+/// distance name laurus does not read.
 pub fn spell_correction_from_js(
     context: &str,
     value: Option<Value>,

@@ -93,18 +93,19 @@ The promise resolves to `{ tokens }`, with one entry per token, in the order the
 | `maxEdits` | `2` | The most edits between a suggestion and the token, 1 or 2 |
 | `minPrefix` | `1` | How many leading code points a suggestion shares with the token |
 | `maxInspections` | `5` | How many candidates are kept for each suggestion asked for, 1 or more |
-| `accuracy` | `0.5` | The least score of a suggestion, `1 - edits / length` |
+| `accuracy` | `0.5` | The least score of a suggestion, by the string distance (`1 - edits / length` by default) |
 | `thresholdFrequency` | `0` | How many documents a suggestion must be in: from 1 up, a whole number it must be in more than; below 1, a fraction of the documents |
 | `minQueryLength` | `4` | The shortest token, in code points, that gets suggestions |
 | `maxQueryLength` | no limit | The longest token, in code points, that gets suggestions, at least `minQueryLength` |
 | `maxQueryFrequency` | `0.01` | The most documents that can hold a token that gets suggestions: from 1 up, a whole number; below 1, a fraction of the documents |
 | `comparator` | `"noisy_channel"` | The order of the suggestions: `"noisy_channel"` (by a noisy-channel score of the document frequency and the edits), `"score"` (by score, then document frequency; Lucene's default) or `"frequency"` (by document frequency, then score) |
+| `stringDistance` | `"internal"` | The string distance that scores the candidates (Issue #1994): `"internal"` (`1 - edits / length`, the length being the shorter in code points), `"damerau_levenshtein"` (the same values), `"levenshtein"` (`1 - edits / length`, the length being the longer in UTF-16 code units, a swap two edits), `"jaro_winkler"` or `"ngram"`, as Elasticsearch's `string_distance`, in any ASCII case |
 
-The promise rejects for an option the method does not take, a value of the wrong type, a count that is not an integer from 0 to 4294967295, a mode or comparator name laurus does not read, a field that is not an indexed Text field, and a setting out of range:
+The promise rejects for an option the method does not take, a value of the wrong type, a count that is not an integer from 0 to 4294967295, a mode, comparator or string distance name laurus does not read, a field that is not an indexed Text field, and a setting out of range:
 
 ```text
 Error: Invalid argument: unknown suggest mode "missing", expected one of: when_not_in_index, more_popular, always
-Error: Index.suggest: unknown field `size`, expected one of `numSug`, `suggestMode`, `maxEdits`, `minPrefix`, `maxInspections`, `accuracy`, `thresholdFrequency`, `minQueryLength`, `maxQueryLength`, `maxQueryFrequency`, `comparator`
+Error: Index.suggest: unknown field `size`, expected one of `numSug`, `suggestMode`, `maxEdits`, `minPrefix`, `maxInspections`, `accuracy`, `thresholdFrequency`, `minQueryLength`, `maxQueryLength`, `maxQueryFrequency`, `comparator`, `stringDistance`
 ```
 
 A `NaN` or infinite number in `options` is refused by napi-rs itself, with `Failed to convert js number to serde_json::Number`, thrown when the method is called rather than through the promise, as for `search`'s `trackTotalHits`.
@@ -121,7 +122,7 @@ A `NaN` or infinite number in `options` is refused by napi-rs itself, with `Fail
 | `maxCollations` | `1` | The most collations returned, each one that found documents, 1 or more |
 | `maxCollationTries` | `1` | How many combinations of the suggestions are taken, best first, to find the collations, 1 or more and at most the engine's limit (100 by default); each that changes the query string is searched. More combinations need `numSug` above 1 |
 | `numSug` | `1` | The most suggestions per word, 1 or more. In `"always"` mode a word the index holds is its own first suggestion, before these |
-| `suggestMode`, `maxEdits`, `minPrefix`, `maxInspections`, `accuracy`, `thresholdFrequency`, `minQueryLength`, `maxQueryLength`, `maxQueryFrequency`, `comparator` | as for `suggest` | The options of [`suggest`](#spelling-suggestions), with the same types |
+| `suggestMode`, `maxEdits`, `minPrefix`, `maxInspections`, `accuracy`, `thresholdFrequency`, `minQueryLength`, `maxQueryLength`, `maxQueryFrequency`, `comparator`, `stringDistance` | as for `suggest` | The options of [`suggest`](#spelling-suggestions), with the same types |
 
 It is the 8th argument of `search`, after `trackTotalHits`, the 7th of `searchBatch`, and the `spellCorrection` option of `SearchRequest`. Over the four chunks of the suggestions' example:
 
@@ -156,10 +157,10 @@ console.log(JSON.stringify(several.spellCorrection.collations.map((c) => c.query
 // ["body:ownership body:rules","body:ownership body:rust"]
 ```
 
-The counts, `maxCollations`, `maxCollationTries`, `suggestBelow` and `replaceBelow` are integers from 0 to 4294967295, as every integer argument is. The object is read as `suggest`'s options are: a value that is not an object rejects with code `ObjectExpected`; a key it does not take, a value of the wrong type and a count out of range reject with code `InvalidArg`, the error naming `spellCorrection` (`spellCorrection.numSug` for a count); and a key it does not take is not reported when it is `undefined` or `null`, as for the HTTP gateway. A mode or comparator name laurus does not read, and a value the engine refuses, reject with the engine's error, as for `suggest`:
+The counts, `maxCollations`, `maxCollationTries`, `suggestBelow` and `replaceBelow` are integers from 0 to 4294967295, as every integer argument is. The object is read as `suggest`'s options are: a value that is not an object rejects with code `ObjectExpected`; a key it does not take, a value of the wrong type and a count out of range reject with code `InvalidArg`, the error naming `spellCorrection` (`spellCorrection.numSug` for a count); and a key it does not take is not reported when it is `undefined` or `null`, as for the HTTP gateway. A mode, comparator or string distance name laurus does not read, and a value the engine refuses, reject with the engine's error, as for `suggest`:
 
 ```text
-Error: Index.search: spellCorrection: unknown field `size`, expected one of `field`, `suggestBelow`, `replaceBelow`, `maxCollations`, `maxCollationTries`, `numSug`, `suggestMode`, `maxEdits`, `minPrefix`, `maxInspections`, `accuracy`, `thresholdFrequency`, `minQueryLength`, `maxQueryLength`, `maxQueryFrequency`, `comparator`
+Error: Index.search: spellCorrection: unknown field `size`, expected one of `field`, `suggestBelow`, `replaceBelow`, `maxCollations`, `maxCollationTries`, `numSug`, `suggestMode`, `maxEdits`, `minPrefix`, `maxInspections`, `accuracy`, `thresholdFrequency`, `minQueryLength`, `maxQueryLength`, `maxQueryFrequency`, `comparator`, `stringDistance`
 Error: Invalid argument: spell_correction: num_sug must be 1 or more, got 0
 ```
 

@@ -14,8 +14,8 @@
 use std::str::FromStr;
 
 use laurus::{
-    LaurusError, SuggestMode, SuggestRequest, SuggestResponse, SuggestWordComparator,
-    TermSuggestions,
+    LaurusError, StringDistance, SuggestMode, SuggestRequest, SuggestResponse,
+    SuggestWordComparator, TermSuggestions,
 };
 use serde_json::{Value, json};
 
@@ -26,9 +26,10 @@ use crate::proto::laurus::v1;
 
 /// The keys of the JSON form of a suggest request, which
 /// [`request_from_json`] takes: the fields of [`v1::SuggestRequest`], with
-/// `suggest_mode` and `comparator` as the names
-/// [`SuggestMode::as_str`] and [`SuggestWordComparator::as_str`] give. The
-/// MCP `suggest` tool's parameters are these keys.
+/// `suggest_mode`, `comparator` and `string_distance` as the names
+/// [`SuggestMode::as_str`], [`SuggestWordComparator::as_str`] and
+/// [`StringDistance::as_str`] give. The MCP `suggest` tool's parameters
+/// are these keys.
 pub const SUGGEST_REQUEST_KEYS: &[&str] = &[
     "field",
     "text",
@@ -43,16 +44,17 @@ pub const SUGGEST_REQUEST_KEYS: &[&str] = &[
     "max_query_length",
     "max_query_frequency",
     "comparator",
+    "string_distance",
 ];
 
 /// Build a [`SuggestRequest`] from the proto request. An unset setting, and
-/// an unspecified mode or comparator, keep the `laurus` default; the engine
-/// checks the values.
+/// an unspecified mode, comparator or string distance, keep the `laurus`
+/// default; the engine checks the values.
 ///
 /// # Errors
 ///
-/// Returns `INVALID_ARGUMENT` for a `suggest_mode` or `comparator` number
-/// this server does not know, such as one a newer client sends, instead of
+/// Returns `INVALID_ARGUMENT` for a `suggest_mode`, `comparator` or
+/// `string_distance` number this server does not know, such as one a newer client sends, instead of
 /// reading it as the default.
 #[allow(clippy::result_large_err)]
 pub fn from_proto(proto: &v1::SuggestRequest) -> Result<SuggestRequest, tonic::Status> {
@@ -90,6 +92,9 @@ pub fn from_proto(proto: &v1::SuggestRequest) -> Result<SuggestRequest, tonic::S
     if let Some(comparator) = comparator_from_proto(proto.comparator)? {
         request.comparator = comparator;
     }
+    if let Some(string_distance) = string_distance_from_proto(proto.string_distance)? {
+        request.string_distance = string_distance;
+    }
     Ok(request)
 }
 
@@ -125,6 +130,25 @@ pub(crate) fn comparator_from_proto(
     }
 }
 
+/// The string distance a proto `string_distance` names; `None` for
+/// unspecified (Issue #1994).
+#[allow(clippy::result_large_err)]
+pub(crate) fn string_distance_from_proto(
+    value: i32,
+) -> Result<Option<StringDistance>, tonic::Status> {
+    match v1::StringDistance::try_from(value) {
+        Ok(v1::StringDistance::Unspecified) => Ok(None),
+        Ok(v1::StringDistance::Internal) => Ok(Some(StringDistance::Internal)),
+        Ok(v1::StringDistance::DamerauLevenshtein) => Ok(Some(StringDistance::DamerauLevenshtein)),
+        Ok(v1::StringDistance::Levenshtein) => Ok(Some(StringDistance::Levenshtein)),
+        Ok(v1::StringDistance::JaroWinkler) => Ok(Some(StringDistance::JaroWinkler)),
+        Ok(v1::StringDistance::Ngram) => Ok(Some(StringDistance::NGram)),
+        Err(_) => Err(tonic::Status::invalid_argument(format!(
+            "unknown string_distance {value}"
+        ))),
+    }
+}
+
 /// The proto number of a mode.
 pub(crate) fn suggest_mode_to_proto(mode: SuggestMode) -> v1::SuggestMode {
     match mode {
@@ -140,6 +164,17 @@ pub(crate) fn comparator_to_proto(comparator: SuggestWordComparator) -> v1::Sugg
         SuggestWordComparator::NoisyChannel => v1::SuggestWordComparator::NoisyChannel,
         SuggestWordComparator::Score => v1::SuggestWordComparator::Score,
         SuggestWordComparator::Frequency => v1::SuggestWordComparator::Frequency,
+    }
+}
+
+/// The proto number of a string distance (Issue #1994).
+pub(crate) fn string_distance_to_proto(distance: StringDistance) -> v1::StringDistance {
+    match distance {
+        StringDistance::Internal => v1::StringDistance::Internal,
+        StringDistance::DamerauLevenshtein => v1::StringDistance::DamerauLevenshtein,
+        StringDistance::Levenshtein => v1::StringDistance::Levenshtein,
+        StringDistance::JaroWinkler => v1::StringDistance::JaroWinkler,
+        StringDistance::NGram => v1::StringDistance::Ngram,
     }
 }
 
@@ -181,16 +216,17 @@ pub(crate) fn token_to_proto(token: &TermSuggestions) -> v1::TokenSuggestions {
 ///
 /// `field` and `text` are required; the other [`SUGGEST_REQUEST_KEYS`] are
 /// optional, and a missing key or `null` keeps the default.
-/// `suggest_mode` and `comparator` take the names
-/// [`SuggestMode::as_str`] and [`SuggestWordComparator::as_str`] give, in
-/// any ASCII case. The values themselves are checked by the engine.
+/// `suggest_mode`, `comparator` and `string_distance` take the names
+/// [`SuggestMode::as_str`], [`SuggestWordComparator::as_str`] and
+/// [`StringDistance::as_str`] give, in any ASCII case. The values
+/// themselves are checked by the engine.
 ///
 /// # Errors
 ///
 /// Returns a message naming the offending key when `json` is not an
 /// object, has a key it does not take, lacks `field` or `text`, or has a
-/// value of the wrong type, an integer that does not fit `u32`, or a mode
-/// or comparator name it does not know.
+/// value of the wrong type, an integer that does not fit `u32`, or a
+/// mode, comparator or string distance name it does not know.
 pub fn request_from_json(json: &Value) -> Result<v1::SuggestRequest, String> {
     let obj = json
         .as_object()
@@ -209,6 +245,10 @@ pub fn request_from_json(json: &Value) -> Result<v1::SuggestRequest, String> {
         .map(|name| parse_name::<SuggestWordComparator>("comparator", name))
         .transpose()?
         .map_or(v1::SuggestWordComparator::Unspecified, comparator_to_proto);
+    let string_distance = json_optional_str(obj, "string_distance")?
+        .map(|name| parse_name::<StringDistance>("string_distance", name))
+        .transpose()?
+        .map_or(v1::StringDistance::Unspecified, string_distance_to_proto);
     Ok(v1::SuggestRequest {
         field: required("field")?,
         text: required("text")?,
@@ -223,11 +263,12 @@ pub fn request_from_json(json: &Value) -> Result<v1::SuggestRequest, String> {
         max_query_length: json_optional_u32(obj, "max_query_length")?,
         max_query_frequency: json_optional_f32(obj, "max_query_frequency")?,
         comparator: comparator.into(),
+        string_distance: string_distance.into(),
     })
 }
 
-/// Read a mode or comparator name with its `FromStr`, naming `key` in the
-/// error.
+/// Read a mode, comparator or string distance name with its `FromStr`,
+/// naming `key` in the error.
 pub(crate) fn parse_name<T>(key: &str, name: &str) -> Result<T, String>
 where
     T: FromStr<Err = LaurusError>,
@@ -317,6 +358,7 @@ mod tests {
             "max_query_length": 9,
             "max_query_frequency": 0.5,
             "comparator": "frequency",
+            "string_distance": "jaro_winkler",
         })))
         .unwrap();
         assert_eq!(request.field, "title");
@@ -332,6 +374,8 @@ mod tests {
         assert_eq!(request.max_query_length, Some(9));
         assert_eq!(request.max_query_frequency, 0.5);
         assert_eq!(request.comparator, SuggestWordComparator::Frequency);
+        assert_eq!(request.string_distance, StringDistance::JaroWinkler);
+        assert_eq!(SUGGEST_REQUEST_KEYS.len(), 14);
     }
 
     /// Every mode and comparator is read from its name, in any ASCII case,
@@ -427,6 +471,66 @@ mod tests {
     fn a_number_too_large_for_f32_is_infinite() {
         let request = proto(json!({"field": "f", "text": "t", "accuracy": 1e300}));
         assert_eq!(request.accuracy, Some(f32::INFINITY));
+    }
+
+    /// Issue #1994: every string distance is read from its name, in any
+    /// ASCII case, and reaches the engine's request; an unknown name is
+    /// refused, naming the key.
+    #[test]
+    fn string_distances_are_read_by_name() {
+        let request = from_proto(&proto(json!({"field": "f", "text": "t"}))).unwrap();
+        assert_eq!(request.string_distance, StringDistance::Internal);
+        for distance in StringDistance::ALL {
+            let name = distance.as_str();
+            for written in [name.to_string(), name.to_ascii_uppercase()] {
+                let request = proto(json!({"field": "f", "text": "t", "string_distance": written}));
+                assert_eq!(from_proto(&request).unwrap().string_distance, distance);
+            }
+        }
+        let error =
+            request_from_json(&json!({"field": "f", "text": "t", "string_distance": "hamming"}))
+                .unwrap_err();
+        assert!(
+            error.starts_with("string_distance: unknown string distance \"hamming\""),
+            "{error}"
+        );
+    }
+
+    /// Issue #1994: each proto string distance number reaches the engine's
+    /// request as the value of its name, checked against a table; a number
+    /// this server does not know is refused.
+    #[test]
+    fn each_string_distance_number_reaches_the_request() {
+        let distances = [
+            (1, StringDistance::Internal),
+            (2, StringDistance::DamerauLevenshtein),
+            (3, StringDistance::Levenshtein),
+            (4, StringDistance::JaroWinkler),
+            (5, StringDistance::NGram),
+        ];
+        for (number, distance) in distances {
+            let request = v1::SuggestRequest {
+                string_distance: number,
+                ..Default::default()
+            };
+            assert_eq!(
+                from_proto(&request).unwrap().string_distance,
+                distance,
+                "{number}"
+            );
+            assert_eq!(
+                i32::from(string_distance_to_proto(distance)),
+                number,
+                "{distance:?}"
+            );
+        }
+        let unknown = v1::SuggestRequest {
+            string_distance: 6,
+            ..Default::default()
+        };
+        let status = from_proto(&unknown).unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert_eq!(status.message(), "unknown string_distance 6");
     }
 
     /// A mode or comparator number this server does not know is refused,

@@ -4459,6 +4459,12 @@ class LaurusTest extends TestCase
         $this->assertSame([[]], $words("body", "engim", minQueryLength: 6));
         $this->assertSame([[]], $words("body", "engim", minQueryLength: 2, maxQueryLength: 4));
         $this->assertSame([["engin"]], $words("body", "engim", accuracy: 0.7));
+        // Issue #1994: "engine" scores 0.6 by the internal distance, under an
+        // accuracy of 0.7, and 0.89 by Jaro-Winkler.
+        $this->assertSame(
+            [["engin", "engine"]],
+            $words("body", "engim", accuracy: 0.7, stringDistance: "JARO_WINKLER"),
+        );
         $this->assertSame([["engine"]], $words("body", "engim", thresholdFrequency: 1.0));
         // The other settings at their defaults change nothing, and null is
         // the same as leaving an argument out.
@@ -4478,6 +4484,7 @@ class LaurusTest extends TestCase
             [["accuracy" => NAN], \ValueError::class, "accuracy must be finite"],
             [["suggestMode" => "missing"], \ValueError::class, 'unknown suggest mode "missing"'],
             [["comparator" => "sort"], \ValueError::class, 'unknown comparator "sort"'],
+            [["stringDistance" => "hamming"], \ValueError::class, 'unknown string distance "hamming"'],
             [["numSug" => -1], \ValueError::class, "Index::suggest: numSug must be at least 0, got -1"],
             [["numSug" => 4294967296], \ValueError::class, "Index::suggest: numSug is too large, got 4294967296"],
             [["size" => 3], \Error::class, "Unknown named parameter \$size"],
@@ -4654,6 +4661,11 @@ class LaurusTest extends TestCase
             $corrected("engim", ["num_sug" => 2, "comparator" => "frequency"]),
         );
         $this->assertSame([["engin"]], $corrected("engim", ["num_sug" => 2, "accuracy" => 0.7]));
+        // Issue #1994: Jaro-Winkler scores "engine" 0.89, over the accuracy.
+        $this->assertSame(
+            [["engin", "engine"]],
+            $corrected("engim", ["num_sug" => 2, "accuracy" => 0.7, "string_distance" => "jaro_winkler"]),
+        );
         $this->assertSame(
             [["engine"]],
             $corrected("engim", ["num_sug" => 2, "threshold_frequency" => 1]),
@@ -4710,6 +4722,11 @@ class LaurusTest extends TestCase
                 ["comparator" => "sort"],
                 \ValueError::class,
                 "Index::search: spellCorrection['comparator']: Invalid argument: unknown comparator",
+            ],
+            [
+                ["string_distance" => "hamming"],
+                \ValueError::class,
+                "Index::search: spellCorrection['string_distance']: Invalid argument: unknown string distance",
             ],
             [["size" => 3], \ValueError::class, "Index::search: unknown key 'size' in spellCorrection"],
             [[1, 2], \ValueError::class, "Index::search: unknown key '0' in spellCorrection"],

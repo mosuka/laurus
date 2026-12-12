@@ -597,6 +597,7 @@ rpc Suggest(SuggestRequest) returns (SuggestResponse);
 | `max_query_length` | `optional uint32` | 候補を出すトークンの最長の長さ（コードポイント）。`min_query_length` 以上。未設定なら上限なし |
 | `max_query_frequency` | `optional float` | 候補を出すトークンを含んでよい文書の数の上限。1 以上なら文書の数（整数）、1 未満なら文書の数に対する割合。有限であること。未設定なら 0.01 |
 | `comparator` | `SuggestWordComparator` | 候補の順序。`SUGGEST_WORD_COMPARATOR_NOISY_CHANNEL`（文書頻度と編集距離による noisy channel のスコアの順）、`SUGGEST_WORD_COMPARATOR_SCORE`（スコア、次に文書頻度の順。Lucene の既定）か `SUGGEST_WORD_COMPARATOR_FREQUENCY`（文書頻度、次にスコアの順）。`SUGGEST_WORD_COMPARATOR_UNSPECIFIED` は `SUGGEST_WORD_COMPARATOR_NOISY_CHANNEL` |
+| `string_distance` | `StringDistance` | 候補に点を付ける文字列の距離（Issue #1994）。`STRING_DISTANCE_INTERNAL`（`1 - 編集距離 / 長さ`。長さは短いほうのコードポイントの数で、隣どうしの入れ替えは 1 回の編集）、`STRING_DISTANCE_DAMERAU_LEVENSHTEIN`（同じ値）、`STRING_DISTANCE_LEVENSHTEIN`（`1 - 編集距離 / 長さ`。長さは長いほうの UTF-16 の code unit の数で、入れ替えは 2 回の編集）、`STRING_DISTANCE_JARO_WINKLER` か `STRING_DISTANCE_NGRAM`。Elasticsearch の term suggester の `string_distance` と同じ（[文字列の距離](../laurus/spelling_correction.md#文字列の距離)）。`STRING_DISTANCE_UNSPECIFIED` は `STRING_DISTANCE_INTERNAL` |
 
 **レスポンスフィールド:**
 
@@ -618,10 +619,10 @@ rpc Suggest(SuggestRequest) returns (SuggestResponse);
 | フィールド | 型 | 説明 |
 | :--- | :--- | :--- |
 | `word` | `string` | 候補の語。フィールドのターム |
-| `score` | `float` | `1 - 編集距離 / 長さ`。長さはトークンと語の短いほうのコードポイントの数 |
+| `score` | `float` | 要求の `string_distance` による語の点。既定では `1 - 編集距離 / 長さ`で、長さはトークンと語の短いほうのコードポイントの数 |
 | `freq` | `uint64` | その語を含む文書の数。削除した文書も、マージで消えるまでは数える |
 
-スキーマに無いフィールド、`_id`、索引済みの Text フィールドでないフィールド、エンジンが拒否する設定、サーバーが知らない `suggest_mode` や `comparator` の番号は、`INVALID_ARGUMENT` で拒否されます。索引が無いときは、検索と同じく `FAILED_PRECONDITION` で失敗します。処理の量はトークンの数とともに増えます。トークンごとにフィールドのタームをたどるためです。長い文字列がサーバーの非同期の worker を占有しないよう、この呼び出しはブロッキング用のスレッドで動きます。検索と同じく、終わるまでサーバーの engine の読み取りのロックを持つので、`CreateIndex` はその終わりを待ち、その `CreateIndex` の後に来る呼び出しも待ちます。サーバーは、メッセージの大きさのほかに、文字列の長さの上限を設けていません。HTTP ゲートウェイの [`POST /v1/suggest`](http_gateway.md#スペル修正の候補) は、同じフィールドを JSON で受け（モードと順序は名前で受けます）、応答の例を示しています。
+スキーマに無いフィールド、`_id`、索引済みの Text フィールドでないフィールド、エンジンが拒否する設定、サーバーが知らない `suggest_mode`・`comparator`・`string_distance` の番号は、`INVALID_ARGUMENT` で拒否されます。索引が無いときは、検索と同じく `FAILED_PRECONDITION` で失敗します。処理の量はトークンの数とともに増えます。トークンごとにフィールドのタームをたどるためです。長い文字列がサーバーの非同期の worker を占有しないよう、この呼び出しはブロッキング用のスレッドで動きます。検索と同じく、終わるまでサーバーの engine の読み取りのロックを持つので、`CreateIndex` はその終わりを待ち、その `CreateIndex` の後に来る呼び出しも待ちます。サーバーは、メッセージの大きさのほかに、文字列の長さの上限を設けていません。HTTP ゲートウェイの [`POST /v1/suggest`](http_gateway.md#スペル修正の候補) は、同じフィールドを JSON で受け（モード・順序・文字列の距離は名前で受けます）、応答の例を示しています。
 
 ### SearchRequest フィールド
 
@@ -790,8 +791,9 @@ Issue #1551 より前は、この 3 つのフィールドが proto3 の素のス
 | `suggest_mode` … `comparator` | | スペルチェッカーの設定。型・番号・既定値は [`Suggest`](#suggest) の要求と同じ（フィールド 5〜14） |
 | `max_collations` | `optional uint32` | 返す collation の数の上限（1 以上）。どれも文書を見つけたもの。未指定なら 1 |
 | `max_collation_tries` | `optional uint32` | 候補の組み合わせを、よい順にいくつ取り出して試すか（1 以上）。`query` を変える組み合わせはそれぞれ検索する。組み合わせを増やすには、語に 2 つ以上の候補（`num_sug`）が要る。未指定なら 1 |
+| `string_distance` | `StringDistance` | [`Suggest`](#suggest) の要求と同じ（フィールド 17、Issue #1994） |
 
-値はエンジンが確かめます。索引つきの Text フィールドでない `field`、エンジンが拒否する設定（0 の `max_collations`・`max_collation_tries` を含む）、サーバーが知らない `suggest_mode`・`comparator` の番号は、何も検索する前に `INVALID_ARGUMENT` で拒否されます。調べる語が [`max_suggest_tokens`](configuration.md#indexquery_limits-セクション) より多い `query` と、サーバーの [`max_collation_tries`](configuration.md#indexquery_limits-セクション)（既定 100）より大きい `max_collation_tries` も同じです。
+値はエンジンが確かめます。索引つきの Text フィールドでない `field`、エンジンが拒否する設定（0 の `max_collations`・`max_collation_tries` を含む）、サーバーが知らない `suggest_mode`・`comparator`・`string_distance` の番号は、何も検索する前に `INVALID_ARGUMENT` で拒否されます。調べる語が [`max_suggest_tokens`](configuration.md#indexquery_limits-セクション) より多い `query` と、サーバーの [`max_collation_tries`](configuration.md#indexquery_limits-セクション)（既定 100）より大きい `max_collation_tries` も同じです。
 
 ### SpellCorrectionResult
 

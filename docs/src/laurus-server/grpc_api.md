@@ -631,6 +631,7 @@ an unset one keeps its default; see
 | `max_query_length` | `optional uint32` | The longest token, in code points, that gets suggestions, at least `min_query_length`. Unset sets no limit |
 | `max_query_frequency` | `optional float` | The most documents that can hold a token that gets suggestions: from 1 up, a whole number; below 1, a fraction of the documents. Must be finite. Unset means 0.01 |
 | `comparator` | `SuggestWordComparator` | The order of the suggestions: `SUGGEST_WORD_COMPARATOR_NOISY_CHANNEL` (by a noisy-channel score of the document frequency and the edits), `SUGGEST_WORD_COMPARATOR_SCORE` (by score, then document frequency; Lucene's default) or `SUGGEST_WORD_COMPARATOR_FREQUENCY` (by document frequency, then score). `SUGGEST_WORD_COMPARATOR_UNSPECIFIED` means `SUGGEST_WORD_COMPARATOR_NOISY_CHANNEL` |
+| `string_distance` | `StringDistance` | The string distance that scores the candidates (Issue #1994): `STRING_DISTANCE_INTERNAL` (`1 - edits / length`, the length being the shorter in code points, an adjacent swap one edit), `STRING_DISTANCE_DAMERAU_LEVENSHTEIN` (the same values), `STRING_DISTANCE_LEVENSHTEIN` (`1 - edits / length`, the length being the longer in UTF-16 code units, a swap two edits), `STRING_DISTANCE_JARO_WINKLER` or `STRING_DISTANCE_NGRAM`, as Elasticsearch's term suggester's `string_distance` ([String Distances](../laurus/spelling_correction.md#string-distances)). `STRING_DISTANCE_UNSPECIFIED` means `STRING_DISTANCE_INTERNAL` |
 
 **Response fields:**
 
@@ -652,13 +653,13 @@ an unset one keeps its default; see
 | Field | Type | Description |
 | :--- | :--- | :--- |
 | `word` | `string` | The suggested word, a term of the field |
-| `score` | `float` | `1 - edits / length`, the length being the shorter of the token and the word in code points |
+| `score` | `float` | The word's score by the request's `string_distance`: by default `1 - edits / length`, the length being the shorter of the token and the word in code points |
 | `freq` | `uint64` | How many documents hold the word, deleted ones included until a merge removes them |
 
 A field the schema does not have, `_id`, a field that is not an indexed
-Text field, a setting the engine rejects, and a `suggest_mode` or
-`comparator` number the server does not know are rejected with
-`INVALID_ARGUMENT`. Without an index, the call fails with
+Text field, a setting the engine rejects, and a `suggest_mode`,
+`comparator` or `string_distance` number the server does not know are
+rejected with `INVALID_ARGUMENT`. Without an index, the call fails with
 `FAILED_PRECONDITION`, as a search does. The work grows with the number of
 tokens, since each token walks the field's terms. The call runs on a
 blocking thread, so that a long text does not occupy one of the server's
@@ -667,8 +668,8 @@ engine until it ends, so a `CreateIndex` waits for it, and so do the
 calls that come after that `CreateIndex`. The server sets no limit on the
 text beyond the size of the message. The HTTP gateway's
 [`POST /v1/suggest`](http_gateway.md#spelling-suggestions) takes the same
-fields as JSON, with the mode and comparator by name, and shows a
-response.
+fields as JSON, with the mode, comparator and string distance by name, and
+shows a response.
 
 ### SearchRequest Fields
 
@@ -869,10 +870,11 @@ An unset field keeps the `laurus` default.
 | `suggest_mode` … `comparator` | | The spell checker's settings, with the types, numbers and defaults of the [`Suggest`](#suggest) request (fields 5 to 14) |
 | `max_collations` | `optional uint32` | The most collations returned, each one that found documents, 1 or more. Unset means 1 |
 | `max_collation_tries` | `optional uint32` | How many combinations of the suggestions are taken, best first, to find the collations, 1 or more; each that changes `query` is searched. More combinations need more than one suggestion for a word (`num_sug`). Unset means 1 |
+| `string_distance` | `StringDistance` | As in the [`Suggest`](#suggest) request (field 17, Issue #1994) |
 
 The engine validates the values: a `field` that is not an indexed Text
-field, a setting it rejects, and a `suggest_mode` or `comparator` number the
-server does not know are rejected with `INVALID_ARGUMENT`, before anything is
+field, a setting it rejects, and a `suggest_mode`, `comparator` or
+`string_distance` number the server does not know are rejected with `INVALID_ARGUMENT`, before anything is
 searched, among them a `max_collations` or `max_collation_tries` of 0. So are
 a `query` with more words to check than
 [`max_suggest_tokens`](configuration.md#indexquery_limits-section), and a

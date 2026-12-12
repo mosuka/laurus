@@ -11,7 +11,8 @@
 use ext_php_rs::prelude::*;
 use ext_php_rs::types::{ZendHashTable, Zval};
 use laurus::{
-    SuggestMode, SuggestRequest, SuggestResponse, SuggestWordComparator, TermSuggestions,
+    StringDistance, SuggestMode, SuggestRequest, SuggestResponse, SuggestWordComparator,
+    TermSuggestions,
 };
 
 use crate::convert::unsigned_param;
@@ -34,6 +35,7 @@ pub struct SuggestOptions {
     pub maxQueryLength: Option<i64>,
     pub maxQueryFrequency: Option<f64>,
     pub comparator: Option<String>,
+    pub stringDistance: Option<String>,
 }
 
 /// The spell checker's settings of a request, read and named: those of
@@ -53,6 +55,7 @@ pub struct CheckerOptions {
     pub max_query_length: Option<usize>,
     pub max_query_frequency: Option<f32>,
     pub comparator: Option<SuggestWordComparator>,
+    pub string_distance: Option<StringDistance>,
 }
 
 /// Set each setting a [`CheckerOptions`] holds on a [`SuggestRequest`] or a
@@ -95,6 +98,9 @@ macro_rules! set_checker_settings {
         if let Some(comparator) = options.comparator {
             target.comparator = comparator;
         }
+        if let Some(string_distance) = options.string_distance {
+            target.string_distance = string_distance;
+        }
     }};
 }
 pub(crate) use set_checker_settings;
@@ -113,8 +119,8 @@ fn count(name: &str, value: Option<i64>) -> PhpResult<Option<usize>> {
 /// # Errors
 ///
 /// Throws `\ValueError` for a negative count or one past `u32`, and for a
-/// `suggestMode` or `comparator` that is not one of the names laurus reads
-/// (in any ASCII case).
+/// `suggestMode`, `comparator` or `stringDistance` that is not one of the
+/// names laurus reads (in any ASCII case).
 pub fn suggest_request(
     field: String,
     text: String,
@@ -137,6 +143,10 @@ pub fn suggest_request(
         comparator: options
             .comparator
             .map(|name| name.parse::<SuggestWordComparator>().map_err(laurus_err))
+            .transpose()?,
+        string_distance: options
+            .stringDistance
+            .map(|name| name.parse::<StringDistance>().map_err(laurus_err))
             .transpose()?,
     };
     let mut request = SuggestRequest::new(field, text);

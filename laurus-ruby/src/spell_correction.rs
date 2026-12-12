@@ -121,8 +121,8 @@ fn collation_count(ruby: &Ruby, value: Value, key: &str) -> Result<usize, Error>
 /// Raises `TypeError` if `value` is not a Hash, `ArgumentError` for a key
 /// it does not take, and, naming the key as `spell_correction[:num_sug]`,
 /// `TypeError` for a value of the wrong type and `ArgumentError` for an
-/// Integer out of range or a `suggest_mode` or `comparator` that is not
-/// one of the names laurus reads.
+/// Integer out of range or a `suggest_mode`, `comparator` or
+/// `string_distance` that is not one of the names laurus reads.
 pub fn rb_to_spell_correction(value: Value) -> Result<SpellCorrection, Error> {
     let ruby = Ruby::get().expect("called from Ruby thread");
     let hash = RHash::from_value(value).ok_or_else(|| {

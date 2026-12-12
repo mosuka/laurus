@@ -42,6 +42,8 @@ const SPELL_CORRECTION = {
   comparator: "score",
   maxCollations: 1,
   maxCollationTries: 1,
+  // Issue #1994.
+  stringDistance: "internal",
 };
 const OPTIONS = {
   queryDsl: "body:hello",

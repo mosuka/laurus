@@ -285,6 +285,17 @@ async fn the_settings_reach_the_engine() {
         suggest(json!({"text": "engim", "comparator": "frequency"})).await,
         [vec!["engine", "engin"]]
     );
+
+    // Issue #1994: "engine" scores 0.6 by the internal distance, under an
+    // accuracy of 0.7, and 0.89 by Jaro-Winkler.
+    assert_eq!(
+        suggest(json!({"text": "engim", "accuracy": 0.7})).await,
+        [vec!["engin"]]
+    );
+    assert_eq!(
+        suggest(json!({"text": "engim", "accuracy": 0.7, "string_distance": "JARO_WINKLER"})).await,
+        [vec!["engin", "engine"]]
+    );
 }
 
 /// A field that is not an indexed Text field, a value the engine refuses
@@ -342,6 +353,13 @@ async fn an_invalid_request_is_refused() {
         json!({"field": "body", "text": "serch", "suggest_mode": "missing"}),
         bad,
         "suggest_mode: unknown suggest mode \"missing\"",
+    )
+    .await;
+    refused(
+        &router,
+        json!({"field": "body", "text": "serch", "string_distance": "hamming"}),
+        bad,
+        "string_distance: unknown string distance \"hamming\"",
     )
     .await;
     refused(

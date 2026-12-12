@@ -136,6 +136,10 @@ def test_the_settings_reach_the_engine(index):
     assert corrected(index, "engim", num_sug=2) == [["engin", "engine"]]
     assert corrected(index, "engim", num_sug=2, comparator="frequency") == [["engine", "engin"]]
     assert corrected(index, "engim", num_sug=2, accuracy=0.7) == [["engin"]]
+    # Issue #1994: Jaro-Winkler scores "engine" 0.89, over the accuracy.
+    assert corrected(
+        index, "engim", num_sug=2, accuracy=0.7, string_distance="jaro_winkler"
+    ) == [["engin", "engine"]]
     assert corrected(index, "engim", num_sug=2, threshold_frequency=1) == [["engine"]]
     assert corrected(index, "engim", min_query_length=6) == [[]]
     assert corrected(index, "engim", max_query_length=4, min_query_length=2) == [[]]
@@ -164,6 +168,10 @@ def test_a_key_set_to_none_keeps_its_default(index):
         ({"accuracy": math.nan}, "accuracy must be finite"),
         ({"suggest_mode": "missing"}, r"spell_correction\['suggest_mode'\].*unknown suggest mode"),
         ({"comparator": "sort"}, r"spell_correction\['comparator'\].*unknown comparator"),
+        (
+            {"string_distance": "hamming"},
+            r"spell_correction\['string_distance'\].*unknown string distance",
+        ),
         ({"size": 3}, "spell_correction: unknown key 'size'"),
         ({"max_collations": 0}, "max_collations must be 1 or more"),
         ({"max_collation_tries": 0}, "max_collation_tries must be 1 or more"),

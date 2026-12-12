@@ -112,14 +112,15 @@ The keywords are the settings of `SuggestRequest`, described under [The Request]
 | `max_edits:` | `2` | The most edits between a suggestion and the token, 1 or 2 |
 | `min_prefix:` | `1` | How many leading code points a suggestion shares with the token |
 | `max_inspections:` | `5` | How many candidates are kept for each suggestion asked for, 1 or more |
-| `accuracy:` | `0.5` | The least score of a suggestion, `1 - edits / length` |
+| `accuracy:` | `0.5` | The least score of a suggestion, by the string distance (`1 - edits / length` by default) |
 | `threshold_frequency:` | `0` | How many documents a suggestion must be in: from 1 up, a whole number it must be in more than; below 1, a fraction of the documents |
 | `min_query_length:` | `4` | The shortest token, in code points, that gets suggestions |
 | `max_query_length:` | no limit | The longest token, in code points, that gets suggestions, at least `min_query_length:` |
 | `max_query_frequency:` | `0.01` | The most documents that can hold a token that gets suggestions: from 1 up, a whole number; below 1, a fraction of the documents |
 | `comparator:` | `"noisy_channel"` | The order of the suggestions: `"noisy_channel"` (by a noisy-channel score of the document frequency and the edits), `"score"` (by score, then document frequency; Lucene's default) or `"frequency"` (by document frequency, then score) |
+| `string_distance:` | `"internal"` | The string distance that scores the candidates (Issue #1994): `"internal"` (`1 - edits / length`, the length being the shorter in code points), `"damerau_levenshtein"` (the same values), `"levenshtein"` (`1 - edits / length`, the length being the longer in UTF-16 code units, a swap two edits), `"jaro_winkler"` or `"ngram"`, as Elasticsearch's `string_distance`, in any ASCII case |
 
-A field that is not an indexed Text field, a setting out of range, a mode or comparator name laurus does not read, and a keyword the method does not take raise `ArgumentError`:
+A field that is not an indexed Text field, a setting out of range, a mode, comparator or string distance name laurus does not read, and a keyword the method does not take raise `ArgumentError`:
 
 ```ruby
 index.suggest("body", "ruls", suggest_mode: "missing")
@@ -142,7 +143,7 @@ A count that is negative or past 4294967295 raises `ArgumentError`, as the serve
 | `max_collations` | `1` | The most collations returned, each one that found documents, 1 or more |
 | `max_collation_tries` | `1` | How many combinations of the suggestions are taken, best first, to find the collations, 1 or more and at most the engine's limit (100 by default); each that changes the query string is searched. More combinations need `num_sug` above 1 |
 | `num_sug` | `1` | The most suggestions per word, 1 or more. In `"always"` mode a word the index holds is its own first suggestion, before these |
-| `suggest_mode`, `max_edits`, `min_prefix`, `max_inspections`, `accuracy`, `threshold_frequency`, `min_query_length`, `max_query_length`, `max_query_frequency`, `comparator` | as for `suggest` | The settings of [`suggest`](#spelling-suggestions), with the same types |
+| `suggest_mode`, `max_edits`, `min_prefix`, `max_inspections`, `accuracy`, `threshold_frequency`, `min_query_length`, `max_query_length`, `max_query_frequency`, `comparator`, `string_distance` | as for `suggest` | The settings of [`suggest`](#spelling-suggestions), with the same types |
 
 The query must be a DSL string; a query object raises `ArgumentError` from the engine. Over the four chunks of the suggestions' example:
 

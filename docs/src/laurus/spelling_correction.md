@@ -164,7 +164,7 @@ assert_eq!(response.tokens[1].words[0].string, "engine");
 | `text` | — | `text` | The text to correct |
 | `num_sug` | `5` | `size` | The most suggestions per token, 1 or more |
 | `suggest_mode` | `WhenNotInIndex` | `suggest_mode` | When a token gets suggestions (see [Suggest Modes](#suggest-modes)) |
-| `max_edits`, `min_prefix`, `max_inspections`, `accuracy`, `threshold_frequency`, `min_query_length`, `max_query_length`, `max_query_frequency`, `comparator` | as `DirectSpellChecker` | see [Settings](#settings) | The checker's settings, with its names and defaults |
+| `max_edits`, `min_prefix`, `max_inspections`, `accuracy`, `threshold_frequency`, `min_query_length`, `max_query_length`, `max_query_frequency`, `comparator`, `string_distance` | as `DirectSpellChecker` | see [Settings](#settings) | The checker's settings, with its names and defaults |
 
 `max_query_length` is an `Option`: `None`, the default, sets no limit, and `.max_query_length(n)` sets one. The checker's setters check the settings; besides, `num_sug` and `max_inspections` must be 1 or more, and `accuracy`, `threshold_frequency` and `max_query_frequency` must be finite. The tokens are not lowercased again, since the field's analyzer has analyzed them, as in Elasticsearch.
 
@@ -274,7 +274,7 @@ Each takes the settings below, with their names and defaults.
 | `max_collation_tries` | `1` | `spellcheck.maxCollationTries` | How many combinations of the suggestions are taken, best first, at least 1 and at most the engine's `QueryLimits::max_collation_tries`; each that changes the query string is searched (see [Which Collations Are Tried](#which-collations-are-tried)) |
 | `num_sug` | `1` | `spellcheck.count` | The most suggestions reported per word, at least 1; the collations take them in order. In `Always`, a word the index holds comes first, before these |
 | `suggest_mode` | `WhenNotInIndex` | `spellcheck.onlyMorePopular`, `spellcheck.alternativeTermCount` | When a word gets suggestions. In `Always`, a word that the index holds is its own first suggestion, as in Solr, so that a correctly spelled word is kept |
-| `max_edits`, `min_prefix`, `max_inspections`, `accuracy`, `threshold_frequency`, `min_query_length`, `max_query_length`, `max_query_frequency`, `comparator` | `DirectSpellChecker`'s | the spell checker's settings | The checker's [settings](#settings), checked as those of [the request](#the-request) of `Engine::suggest`; lowercasing is turned off, since the tokens are already analyzed |
+| `max_edits`, `min_prefix`, `max_inspections`, `accuracy`, `threshold_frequency`, `min_query_length`, `max_query_length`, `max_query_frequency`, `comparator`, `string_distance` | `DirectSpellChecker`'s | the spell checker's settings | The checker's [settings](#settings), checked as those of [the request](#the-request) of `Engine::suggest`; lowercasing is turned off, since the tokens are already analyzed |
 
 The search fails with `InvalidArgument`, before anything is searched, for:
 

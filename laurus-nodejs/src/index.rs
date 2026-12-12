@@ -746,8 +746,9 @@ impl JsIndex {
     ///
     /// Rejects with an `InvalidArg` error for an option the method does not
     /// take, a value of the wrong type, a count that is not an integer from
-    /// 0 to 4294967295, a mode or comparator name laurus does not read, a
-    /// field that is not an indexed Text field, or a setting out of range.
+    /// 0 to 4294967295, a mode, comparator or string distance name laurus
+    /// does not read, a field that is not an indexed Text field, or a
+    /// setting out of range.
     #[napi]
     pub async fn suggest(
         &self,

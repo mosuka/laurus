@@ -110,14 +110,15 @@ echo json_encode($index->suggest("body", "Rust ownrship ruls"));
 | `$maxEdits` | `2` | 候補とトークンの編集距離の上限。1 か 2 |
 | `$minPrefix` | `1` | 候補がトークンと共有する先頭のコードポイントの数 |
 | `$maxInspections` | `5` | 求める候補 1 つあたりに残す候補の数。1 以上 |
-| `$accuracy` | `0.5` | 候補のスコアの下限。スコアは `1 - 編集距離 / 長さ` |
+| `$accuracy` | `0.5` | 候補のスコアの下限。スコアは文字列の距離による（既定では `1 - 編集距離 / 長さ`） |
 | `$thresholdFrequency` | `0` | 候補が含まれていなければならない文書の数。1 以上なら、その数を超える文書の数（整数）。1 未満なら、文書の数に対する割合 |
 | `$minQueryLength` | `4` | 候補を出すトークンの最短の長さ（コードポイント） |
 | `$maxQueryLength` | 上限なし | 候補を出すトークンの最長の長さ（コードポイント）。`$minQueryLength` 以上 |
 | `$maxQueryFrequency` | `0.01` | 候補を出すトークンを含んでよい文書の数の上限。1 以上なら文書の数（整数）、1 未満なら文書の数に対する割合 |
 | `$comparator` | `'noisy_channel'` | 候補の順序。`'noisy_channel'`（文書頻度と編集距離による noisy channel のスコアの順）、`'score'`（スコア、次に文書頻度の順。Lucene の既定）か `'frequency'`（文書頻度、次にスコアの順） |
+| `$stringDistance` | `'internal'` | 候補に点を付ける文字列の距離（Issue #1994）。`'internal'`（`1 - 編集距離 / 長さ`。長さは短いほうのコードポイントの数）、`'damerau_levenshtein'`（同じ値）、`'levenshtein'`（`1 - 編集距離 / 長さ`。長さは長いほうの UTF-16 の code unit の数で、入れ替えは 2 回の編集）、`'jaro_winkler'` か `'ngram'`。Elasticsearch の `string_distance` と同じで、ASCII の大文字小文字を区別しない |
 
-索引済みの Text フィールドでないフィールド、範囲外の設定（負の数を含む）、laurus が読まないモードや順序の名前は、`\ValueError` になります。
+索引済みの Text フィールドでないフィールド、範囲外の設定（負の数を含む）、laurus が読まないモード・順序・文字列の距離の名前は、`\ValueError` になります。
 
 ```php
 $index->suggest("body", "ruls", suggestMode: "missing");
@@ -138,7 +139,7 @@ $index->suggest("body", "ruls", suggestMode: "missing");
 | `max_collations` | `1` | 返す collation の最大数。1 以上。どれも文書を見つけたもの |
 | `max_collation_tries` | `1` | collation を探すために、候補の組み合わせを、よい順にいくつ取り出すか。1 以上で、エンジンの上限（既定値は 100）以下。クエリ文字列を変える組み合わせは、それぞれ検索する。組み合わせを増やすには、`num_sug` を 2 以上にする |
 | `num_sug` | `1` | 1 語あたりの候補の最大数。1 以上。`'always'` モードでは、索引にある語は、これらの候補の前に、それ自身を最初の候補にする |
-| `suggest_mode`、`max_edits`、`min_prefix`、`max_inspections`、`accuracy`、`threshold_frequency`、`min_query_length`、`max_query_length`、`max_query_frequency`、`comparator` | `suggest` と同じ | [`suggest`](#スペル修正の候補) の設定（`$suggestMode`、`$maxEdits`、...）。型も同じ |
+| `suggest_mode`、`max_edits`、`min_prefix`、`max_inspections`、`accuracy`、`threshold_frequency`、`min_query_length`、`max_query_length`、`max_query_frequency`、`comparator`、`string_distance` | `suggest` と同じ | [`suggest`](#スペル修正の候補) の設定（`$suggestMode`、`$maxEdits`、...）。型も同じ |
 
 クエリは DSL 文字列でなければなりません。クエリオブジェクトを渡すと、エンジンが `\ValueError` を投げます。候補の例と同じ 4 つの chunk に対しては、次のようになります。
 
@@ -178,7 +179,7 @@ echo json_encode(array_column($several->getSpellCorrection()->getCollations(), "
 
 ```php
 $index->search("body:ownrship", spellCorrection: ["size" => 3]);
-// ValueError: Index::search: unknown key 'size' in spellCorrection, expected one of field, suggest_below, replace_below, num_sug, suggest_mode, max_edits, min_prefix, max_inspections, accuracy, threshold_frequency, min_query_length, max_query_length, max_query_frequency, comparator, max_collations, max_collation_tries
+// ValueError: Index::search: unknown key 'size' in spellCorrection, expected one of field, suggest_below, replace_below, num_sug, suggest_mode, max_edits, min_prefix, max_inspections, accuracy, threshold_frequency, min_query_length, max_query_length, max_query_frequency, comparator, max_collations, max_collation_tries, string_distance
 $index->search("body:ownrship", spellCorrection: ["num_sug" => 0]);
 // ValueError: Invalid argument: spell_correction: num_sug must be 1 or more, got 0
 ```

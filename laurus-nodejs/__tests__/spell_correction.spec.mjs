@@ -138,6 +138,10 @@ describe("a search's spell correction", () => {
     expect(await corrected("engim", { numSug: 2 })).toEqual([["engin", "engine"]]);
     expect(await corrected("engim", { numSug: 2, comparator: "frequency" })).toEqual([["engine", "engin"]]);
     expect(await corrected("engim", { numSug: 2, accuracy: 0.7 })).toEqual([["engin"]]);
+    // Issue #1994: Jaro-Winkler scores "engine" 0.89, over the accuracy.
+    expect(
+      await corrected("engim", { numSug: 2, accuracy: 0.7, stringDistance: "jaro_winkler" }),
+    ).toEqual([["engin", "engine"]]);
     expect(await corrected("engim", { numSug: 2, thresholdFrequency: 1 })).toEqual([["engine"]]);
     expect(await corrected("engim", { minQueryLength: 6 })).toEqual([[]]);
     expect(await corrected("engim", { maxQueryLength: 4, minQueryLength: 2 })).toEqual([[]]);
@@ -169,6 +173,7 @@ describe("a search's spell correction", () => {
     ["maxEdits 3", { maxEdits: 3 }, /max_edits/],
     ["an unknown mode", { suggestMode: "missing" }, /unknown suggest mode "missing"/],
     ["an unknown comparator", { comparator: "sort" }, /unknown comparator "sort"/],
+    ["an unknown string distance", { stringDistance: "hamming" }, /unknown string distance "hamming"/],
     [
       "a negative count",
       { numSug: -1 },

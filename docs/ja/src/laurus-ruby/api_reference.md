@@ -112,14 +112,15 @@ index.suggest("body", "Rust ownrship ruls")
 | `max_edits:` | `2` | 候補とトークンの編集距離の上限。1 か 2 |
 | `min_prefix:` | `1` | 候補がトークンと共有する先頭のコードポイントの数 |
 | `max_inspections:` | `5` | 求める候補 1 つあたりに残す候補の数。1 以上 |
-| `accuracy:` | `0.5` | 候補のスコアの下限。スコアは `1 - 編集距離 / 長さ` |
+| `accuracy:` | `0.5` | 候補のスコアの下限。スコアは文字列の距離による（既定では `1 - 編集距離 / 長さ`） |
 | `threshold_frequency:` | `0` | 候補が含まれていなければならない文書の数。1 以上なら、その数を超える文書の数（整数）。1 未満なら、文書の数に対する割合 |
 | `min_query_length:` | `4` | 候補を出すトークンの最短の長さ（コードポイント） |
 | `max_query_length:` | 上限なし | 候補を出すトークンの最長の長さ（コードポイント）。`min_query_length:` 以上 |
 | `max_query_frequency:` | `0.01` | 候補を出すトークンを含んでよい文書の数の上限。1 以上なら文書の数（整数）、1 未満なら文書の数に対する割合 |
 | `comparator:` | `"noisy_channel"` | 候補の順序。`"noisy_channel"`（文書頻度と編集距離による noisy channel のスコアの順）、`"score"`（スコア、次に文書頻度の順。Lucene の既定）か `"frequency"`（文書頻度、次にスコアの順） |
+| `string_distance:` | `"internal"` | 候補に点を付ける文字列の距離（Issue #1994）。`"internal"`（`1 - 編集距離 / 長さ`。長さは短いほうのコードポイントの数）、`"damerau_levenshtein"`（同じ値）、`"levenshtein"`（`1 - 編集距離 / 長さ`。長さは長いほうの UTF-16 の code unit の数で、入れ替えは 2 回の編集）、`"jaro_winkler"` か `"ngram"`。Elasticsearch の `string_distance` と同じで、ASCII の大文字小文字を区別しない |
 
-索引済みの Text フィールドでないフィールド、範囲外の設定、laurus が読まないモードや順序の名前、メソッドが受けないキーワードは、`ArgumentError` になります。
+索引済みの Text フィールドでないフィールド、範囲外の設定、laurus が読まないモード・順序・文字列の距離の名前、メソッドが受けないキーワードは、`ArgumentError` になります。
 
 ```ruby
 index.suggest("body", "ruls", suggest_mode: "missing")
@@ -142,7 +143,7 @@ index.suggest("body", "ruls", size: 3)
 | `max_collations` | `1` | 返す collation の最大数。1 以上。どれも文書を見つけたもの |
 | `max_collation_tries` | `1` | collation を探すために、候補の組み合わせを、よい順にいくつ取り出すか。1 以上で、エンジンの上限（既定値は 100）以下。クエリ文字列を変える組み合わせは、それぞれ検索する。組み合わせを増やすには、`num_sug` を 2 以上にする |
 | `num_sug` | `1` | 1 語あたりの候補の最大数。1 以上。`"always"` モードでは、索引にある語は、これらの候補の前に、それ自身を最初の候補にする |
-| `suggest_mode`、`max_edits`、`min_prefix`、`max_inspections`、`accuracy`、`threshold_frequency`、`min_query_length`、`max_query_length`、`max_query_frequency`、`comparator` | `suggest` と同じ | [`suggest`](#スペル修正の候補) の設定。型も同じ |
+| `suggest_mode`、`max_edits`、`min_prefix`、`max_inspections`、`accuracy`、`threshold_frequency`、`min_query_length`、`max_query_length`、`max_query_frequency`、`comparator`、`string_distance` | `suggest` と同じ | [`suggest`](#スペル修正の候補) の設定。型も同じ |
 
 クエリは DSL 文字列でなければなりません。クエリオブジェクトを渡すと、エンジンが `ArgumentError` を発生させます。候補の例と同じ 4 つの chunk に対しては、次のようになります。
 

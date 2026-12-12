@@ -51,6 +51,9 @@ fn request(cmd: &SuggestCommand) -> SuggestRequest {
     if let Some(comparator) = cmd.comparator {
         request.comparator = comparator;
     }
+    if let Some(string_distance) = cmd.string_distance {
+        request.string_distance = string_distance;
+    }
     request
 }
 
@@ -85,7 +88,7 @@ pub async fn run(cmd: SuggestCommand, index_dir: &Path, format: OutputFormat) ->
 
 #[cfg(test)]
 mod tests {
-    use laurus::{Document, SuggestMode, SuggestWordComparator};
+    use laurus::{Document, StringDistance, SuggestMode, SuggestWordComparator};
 
     use super::*;
 
@@ -116,6 +119,7 @@ indexed = true
             max_query_length: None,
             max_query_frequency: None,
             comparator: None,
+            string_distance: None,
         }
     }
 
@@ -162,6 +166,7 @@ indexed = true
             max_query_length: Some(9),
             max_query_frequency: Some(0.5),
             comparator: Some(SuggestWordComparator::Frequency),
+            string_distance: Some(StringDistance::JaroWinkler),
             ..command("serch")
         };
         let expected = SuggestRequest::new("body", "serch")
@@ -175,7 +180,8 @@ indexed = true
             .min_query_length(2)
             .max_query_length(9)
             .max_query_frequency(0.5)
-            .comparator(SuggestWordComparator::Frequency);
+            .comparator(SuggestWordComparator::Frequency)
+            .string_distance(StringDistance::JaroWinkler);
         assert_eq!(request(&cmd), expected);
     }
 

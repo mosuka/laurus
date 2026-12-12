@@ -936,7 +936,7 @@ A key the object does not take, or a value of the wrong type, is rejected
 before the index is opened:
 
 ```text
-error: invalid value '{"size": 3}' for '--spell-correction[=<JSON>]': unknown key "size" in spell_correction (expected "field", "suggest_below", "replace_below", "num_sug", "suggest_mode", "max_edits", "min_prefix", "max_inspections", "accuracy", "threshold_frequency", "min_query_length", "max_query_length", "max_query_frequency", "comparator", "max_collations", or "max_collation_tries")
+error: invalid value '{"size": 3}' for '--spell-correction[=<JSON>]': unknown key "size" in spell_correction (expected "field", "suggest_below", "replace_below", "num_sug", "suggest_mode", "max_edits", "min_prefix", "max_inspections", "accuracy", "threshold_frequency", "min_query_length", "max_query_length", "max_query_frequency", "comparator", "max_collations", "max_collation_tries", or "string_distance")
 ```
 
 ---
@@ -955,6 +955,7 @@ laurus suggest <TEXT> --field <FIELD> [--num-sug <N>] [--suggest-mode <MODE>]
                [--accuracy <SCORE>] [--threshold-frequency <N>]
                [--min-query-length <N>] [--max-query-length <N>]
                [--max-query-frequency <N>] [--comparator <ORDER>]
+               [--string-distance <NAME>]
 ```
 
 **Arguments:**
@@ -968,12 +969,13 @@ laurus suggest <TEXT> --field <FIELD> [--num-sug <N>] [--suggest-mode <MODE>]
 | `--max-edits <N>` | No | `2` | The most edits between a suggestion and the token, 1 or 2 |
 | `--min-prefix <N>` | No | `1` | How many leading code points a suggestion shares with the token |
 | `--max-inspections <N>` | No | `5` | How many candidates are kept for each suggestion asked for, 1 or more |
-| `--accuracy <SCORE>` | No | `0.5` | The least score of a suggestion, `1 - edits / length` |
+| `--accuracy <SCORE>` | No | `0.5` | The least score of a suggestion, by `--string-distance` (`1 - edits / length` by default) |
 | `--threshold-frequency <N>` | No | `0` | How many documents a suggestion must be in: from 1 up, a whole number it must be in more than; below 1, a fraction of the documents |
 | `--min-query-length <N>` | No | `4` | The shortest token, in code points, that gets suggestions |
 | `--max-query-length <N>` | No | (no limit) | The longest token, in code points, that gets suggestions, at least `--min-query-length` |
 | `--max-query-frequency <N>` | No | `0.01` | The most documents that can hold a token that gets suggestions: from 1 up, a whole number; below 1, a fraction of the documents |
 | `--comparator <ORDER>` | No | `noisy_channel` | The order of the suggestions: `noisy_channel` (by a noisy-channel score of the document frequency and the edits), `score` (by score, then document frequency; Lucene's default) or `frequency` (by document frequency, then score) |
+| `--string-distance <NAME>` | No | `internal` | The string distance that scores the candidates (Issue #1994): `internal` (`1 - edits / length`, the length being the shorter in code points), `damerau_levenshtein` (the same values), `levenshtein` (`1 - edits / length`, the length being the longer in UTF-16 code units, a swap two edits), `jaro_winkler` or `ngram`, as Elasticsearch's `string_distance`, in any ASCII case ([String Distances](../laurus/spelling_correction.md#string-distances)) |
 
 The settings are those of `SuggestRequest`, described under
 [The Request](../laurus/spelling_correction.md#the-request). Over the four chunks
@@ -1050,8 +1052,8 @@ laurus --format json suggest "Rust ownrship ruls" --field body
 ```
 
 A field that is not an indexed Text field, and a setting out of range, are
-rejected with the engine's error. A mode or comparator name that is not one
-of those above is rejected before the index is opened:
+rejected with the engine's error. A mode, comparator or string distance name
+that is not one of those above is rejected before the index is opened:
 
 ```text
 error: invalid value 'missing' for '--suggest-mode <MODE>': unknown suggest mode "missing", expected one of: when_not_in_index, more_popular, always

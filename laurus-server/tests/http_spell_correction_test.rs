@@ -305,6 +305,37 @@ async fn each_query_of_a_batch_takes_its_own_correction() {
     assert!(entries[1].get("spell_correction").is_none(), "{body}");
 }
 
+/// Issue #1994: the correction's string distance scores the suggestions.
+/// For "martha", "marhta" is one swap away: 0.83 internally, kept by an
+/// accuracy of 0.7, but 0.67 by Levenshtein, which counts a swap as two
+/// edits, and left out.
+#[tokio::test]
+async fn the_string_distance_reaches_the_correction() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = gateway_over(&dir, &["marhta", "marta", "mantha", "martin"]).await;
+    let suggested = |distance: &str| {
+        let router = router.clone();
+        let body = json!({
+            "query": "body:martha",
+            "spell_correction": {"num_sug": 5, "accuracy": 0.7, "string_distance": distance},
+        });
+        async move {
+            let response = ok(&router, "POST", "/v1/search", body).await;
+            let mut words: Vec<String> =
+                response["spell_correction"]["suggestions"][0]["suggestions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|word| word["word"].as_str().unwrap().to_string())
+                    .collect();
+            words.sort();
+            words
+        }
+    };
+    assert_eq!(suggested("internal").await, ["mantha", "marhta", "marta"]);
+    assert_eq!(suggested("LEVENSHTEIN").await, ["mantha", "marta"]);
+}
+
 /// A malformed correction is refused by the gateway, an invalid setting by
 /// the engine, and a streamed search refuses any correction: its stream
 /// has no place for one.
@@ -348,6 +379,11 @@ async fn an_invalid_correction_is_refused() {
         (
             json!({"max_collations": "2"}),
             "spell_correction.max_collations",
+        ),
+        // Issue #1994.
+        (
+            json!({"string_distance": "hamming"}),
+            "spell_correction.string_distance: unknown string distance",
         ),
     ] {
         refused(&router, "/v1/search", search(correction), part).await;

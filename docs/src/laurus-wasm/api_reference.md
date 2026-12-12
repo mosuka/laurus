@@ -365,7 +365,7 @@ console.log((await index.search("body:rust", 2)).totalHits); // undefined
 | `maxCollations` | `1` | The most collations returned, each one that found documents, 1 or more |
 | `maxCollationTries` | `1` | How many combinations of the suggestions are taken, best first, to find the collations, 1 or more and at most the engine's limit (100 by default); each that changes the query string is searched. More combinations need `numSug` above 1 |
 | `numSug` | `1` | The most suggestions per word, 1 or more. In `"always"` mode a word the index holds is its own first suggestion, before these |
-| `suggestMode`, `maxEdits`, `minPrefix`, `maxInspections`, `accuracy`, `thresholdFrequency`, `minQueryLength`, `maxQueryLength`, `maxQueryFrequency`, `comparator` | as for `suggest` | The options of [`suggest`](#suggestfield-text-options), with the same types |
+| `suggestMode`, `maxEdits`, `minPrefix`, `maxInspections`, `accuracy`, `thresholdFrequency`, `minQueryLength`, `maxQueryLength`, `maxQueryFrequency`, `comparator`, `stringDistance` | as for `suggest` | The options of [`suggest`](#suggestfield-text-options), with the same types |
 
 Over the four chunks of the suggestions' example:
 
@@ -395,10 +395,10 @@ console.log(JSON.stringify(several.spellCorrection.collations.map((c) => c.query
 // ["body:ownership body:rules","body:ownership body:rust"]
 ```
 
-The counts, `maxCollations`, `maxCollationTries`, `suggestBelow` and `replaceBelow` are integers from 0 to 4294967295, as for the [integer arguments](#integer-arguments). The object is read as `suggest`'s options are: `search` rejects a value that is not an object, a key it does not take, a value of the wrong type and a count out of range with an error naming `spellCorrection` (`spellCorrection.numSug` for a count), and a key it does not take is not reported when it is `undefined` or `null`. A mode or comparator name laurus does not read, and a value the engine refuses (`NaN` and the infinities included), reject with the engine's error, as for `suggest`:
+The counts, `maxCollations`, `maxCollationTries`, `suggestBelow` and `replaceBelow` are integers from 0 to 4294967295, as for the [integer arguments](#integer-arguments). The object is read as `suggest`'s options are: `search` rejects a value that is not an object, a key it does not take, a value of the wrong type and a count out of range with an error naming `spellCorrection` (`spellCorrection.numSug` for a count), and a key it does not take is not reported when it is `undefined` or `null`. A mode, comparator or string distance name laurus does not read, and a value the engine refuses (`NaN` and the infinities included), reject with the engine's error, as for `suggest`:
 
 ```text
-Error: Index.search: unknown field `size` in spellCorrection, expected one of `field`, `suggestBelow`, `replaceBelow`, `maxCollations`, `maxCollationTries`, `numSug`, `suggestMode`, `maxEdits`, `minPrefix`, `maxInspections`, `accuracy`, `thresholdFrequency`, `minQueryLength`, `maxQueryLength`, `maxQueryFrequency`, `comparator`
+Error: Index.search: unknown field `size` in spellCorrection, expected one of `field`, `suggestBelow`, `replaceBelow`, `maxCollations`, `maxCollationTries`, `numSug`, `suggestMode`, `maxEdits`, `minPrefix`, `maxInspections`, `accuracy`, `thresholdFrequency`, `minQueryLength`, `maxQueryLength`, `maxQueryFrequency`, `comparator`, `stringDistance`
 Error: Invalid argument: spell_correction: num_sug must be 1 or more, got 0
 ```
 
@@ -572,8 +572,8 @@ console.log(JSON.stringify(await index.suggest("body", "Rust ownrship ruls")));
       shares with the token.
     - `maxInspections` (default 5) -- How many candidates are kept for each
       suggestion asked for, 1 or more.
-    - `accuracy` (default 0.5) -- The least score of a suggestion,
-      `1 - edits / length`.
+    - `accuracy` (default 0.5) -- The least score of a suggestion, by the
+      string distance (`1 - edits / length` by default).
     - `thresholdFrequency` (default 0) -- How many documents a suggestion
       must be in: from 1 up, a whole number it must be in more than; below
       1, a fraction of the documents.
@@ -589,6 +589,11 @@ console.log(JSON.stringify(await index.suggest("body", "Rust ownrship ruls")));
       document frequency and the edits), `"score"` (by score, then document
       frequency; Lucene's default) or `"frequency"` (by document frequency,
       then score).
+    - `stringDistance` (default `"internal"`) -- The string distance that
+      scores the candidates (Issue #1994): `"internal"`, `"damerau_levenshtein"`
+      (the same values), `"levenshtein"`, `"jaro_winkler"` or `"ngram"`, as
+      Elasticsearch's `string_distance`
+      ([String Distances](../laurus/spelling_correction.md#string-distances)).
 - **Returns:** `Promise<{ tokens }>`: one entry per token, in the order the
   analyzer gives them, with `field` (Issue #1960), `token`, its byte offsets
   in the text
@@ -597,8 +602,8 @@ console.log(JSON.stringify(await index.suggest("body", "Rust ownrship ruls")));
   empty list: "rust" is in the index, so in the default mode it gets none.
   A token is never its own suggestion.
 - **Rejects** for an option the method does not take, a value of the wrong
-  type, a count that is not an integer from 0 to 4294967295, a mode or
-  comparator name laurus does not read, a field that is not an indexed Text
+  type, a count that is not an integer from 0 to 4294967295, a mode,
+  comparator or string distance name laurus does not read, a field that is not an indexed Text
   field, and a setting out of range (`NaN` and the infinities included),
   e.g. ``Index.suggest: unknown field `size`, expected one of `numSug`, ...``.
   An option set to `undefined` or `null`, known or not, is left out.
