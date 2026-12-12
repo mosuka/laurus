@@ -1357,11 +1357,11 @@ impl LexicalQueryParser {
             .map_err(|e| LaurusError::parse(format!("Parse error: {e}")))?;
         let mut spans = Vec::new();
         for pair in pairs {
-            collect_spelling_spans(pair, &mut spans);
+            collect_spelling_spans(pair, None, &mut spans);
         }
         let mut tokens = Vec::new();
-        for span in spans {
-            let field = match span.field {
+        for (index, span) in spans.into_iter().enumerate() {
+            let field = match span.field.clone() {
                 Some(field) => field,
                 None => self
                     .default_fields
@@ -1369,29 +1369,26 @@ impl LexicalQueryParser {
                     .cloned()
                     .ok_or_else(|| LaurusError::parse("No field specified".to_string()))?,
             };
-            self.push_spelling_tokens(
-                &field,
-                query_str,
-                span.start,
-                span.end,
-                span.in_phrase,
-                &mut tokens,
-            )?;
+            self.push_spelling_tokens(&field, query_str, index, &span, &mut tokens)?;
+        }
+        for at in 1..tokens.len() {
+            tokens[at].joins_previous = joins(query_str, &tokens[at - 1], &tokens[at]);
         }
         Ok(tokens)
     }
 
-    /// Adds the tokens of `query_str[start..end]`, analyzed for `field`, to
-    /// `tokens`, their offsets in `query_str`.
+    /// Adds the tokens of `span`, the `index`th term or phrase of
+    /// `query_str`, analyzed for `field`, to `tokens`, their offsets in
+    /// `query_str`.
     fn push_spelling_tokens(
         &self,
         field: &str,
         query_str: &str,
-        start: usize,
-        end: usize,
-        in_phrase: bool,
+        index: usize,
+        span: &SpellingSpan,
         tokens: &mut Vec<SpellingToken>,
     ) -> Result<()> {
+        let (start, end) = (span.start, span.end);
         let text = &query_str[start..end];
         for token in self.analyze_tokens(Some(field), text)? {
             // An offset that does not fall on the text's characters cannot
@@ -1408,8 +1405,13 @@ impl LexicalQueryParser {
                 text: token.text,
                 start: start + token.start_offset,
                 end: start + token.end_offset,
-                in_phrase,
+                in_phrase: span.in_phrase,
                 position_increment: token.position_increment,
+                span: index,
+                span_start: start,
+                span_end: end,
+                clause_start: span.clause_start,
+                joins_previous: false,
             });
         }
         Ok(())
@@ -1433,6 +1435,62 @@ pub(crate) struct SpellingToken {
     /// The analyzer's position increment: 0 for a token stacked on the one
     /// before it, such as a synonym.
     pub(crate) position_increment: usize,
+    /// The index of the term or phrase the token belongs to, among the
+    /// query string's (Issue #1998).
+    pub(crate) span: usize,
+    /// The byte offset in the query string where the text of the token's
+    /// term or phrase starts (inside a phrase's quotes).
+    pub(crate) span_start: usize,
+    /// The byte offset in the query string where it ends.
+    pub(crate) span_end: usize,
+    /// The byte offset in the query string where the token's clause
+    /// starts: at its `+`, its field's name or its text, so that
+    /// `query[clause_start..span_start]` is what comes before the text.
+    pub(crate) clause_start: usize,
+    /// Whether the token may be joined with the one before it into one
+    /// word (Issue #1998): the two follow each other in one term or
+    /// phrase with no letter or digit between them, or are each the whole
+    /// of a plain term written with the same field name and `+`, with only
+    /// whitespace between them and no boost after the second. Tokens whose
+    /// texts overlap are never joined.
+    pub(crate) joins_previous: bool,
+}
+
+impl SpellingToken {
+    /// Whether the token is the whole text of a plain term, so that the
+    /// term can be written again in its place (Issue #1998).
+    pub(crate) fn is_whole_term(&self) -> bool {
+        !self.in_phrase && self.start == self.span_start && self.end == self.span_end
+    }
+}
+
+/// Whether `next` may be joined with `previous`, the token before it, of
+/// `query_str` ([`SpellingToken::joins_previous`]).
+fn joins(query_str: &str, previous: &SpellingToken, next: &SpellingToken) -> bool {
+    if previous.position_increment != 1 || next.position_increment != 1 || previous.end > next.start
+    {
+        return false;
+    }
+    if previous.span == next.span {
+        // No letter or digit between them, such as a stop word the analyzer
+        // dropped, which joining them would lose.
+        return query_str[previous.end..next.start]
+            .chars()
+            .all(|c| !c.is_alphanumeric());
+    }
+    previous.is_whole_term()
+        && next.is_whole_term()
+        && previous.span_end <= next.clause_start
+        // Written with the same `+` and field name, which the joined term
+        // keeps: so of one field (a term's field is its own or the first
+        // default field) and both required or neither.
+        && query_str[previous.clause_start..previous.span_start]
+            == query_str[next.clause_start..next.span_start]
+        && query_str[previous.span_end..next.clause_start]
+            .chars()
+            .all(char::is_whitespace)
+        // A boost of the second term would weigh the joined word alone.
+        && !query_str[next.span_end..].starts_with('^')
 }
 
 /// The query string [`LexicalQueryParser::parse_field`] reads for `text` in
@@ -1466,43 +1524,67 @@ struct SpellingSpan {
     start: usize,
     end: usize,
     in_phrase: bool,
+    /// Where its clause starts ([`SpellingToken::clause_start`], Issue
+    /// #1998).
+    clause_start: usize,
 }
 
 /// Adds the spans of the plain terms and phrases under `pair` to `spans`,
 /// leaving out prohibited clauses ([`LexicalQueryParser::spelling_tokens`]).
-fn collect_spelling_spans(pair: pest::iterators::Pair<Rule>, spans: &mut Vec<SpellingSpan>) {
+/// `clause` is the start of the required clause `pair` is in, if any; a
+/// group's clauses start their own.
+fn collect_spelling_spans(
+    pair: pest::iterators::Pair<Rule>,
+    clause: Option<usize>,
+    spans: &mut Vec<SpellingSpan>,
+) {
     match pair.as_rule() {
         Rule::prohibited_clause => {}
+        Rule::required_clause => {
+            let start = pair.as_span().start();
+            for inner in pair.into_inner() {
+                collect_spelling_spans(inner, Some(start), spans);
+            }
+        }
+        Rule::grouped_query => {
+            for inner in pair.into_inner() {
+                collect_spelling_spans(inner, None, spans);
+            }
+        }
         Rule::field_query => {
+            let at = clause.unwrap_or(pair.as_span().start());
             let mut field = None;
             for inner in pair.into_inner() {
                 match inner.as_rule() {
                     Rule::field => field = Some(inner.as_str().to_string()),
-                    Rule::field_value => collect_value_span(inner, field.clone(), spans),
+                    Rule::field_value => collect_value_span(inner, field.clone(), at, spans),
                     _ => {}
                 }
             }
         }
         Rule::term_query => {
+            let at = clause.unwrap_or(pair.as_span().start());
             for inner in pair.into_inner() {
                 if inner.as_rule() == Rule::field_value {
-                    collect_value_span(inner, None, spans);
+                    collect_value_span(inner, None, at, spans);
                 }
             }
         }
         _ => {
             for inner in pair.into_inner() {
-                collect_spelling_spans(inner, spans);
+                collect_spelling_spans(inner, clause, spans);
             }
         }
     }
 }
 
 /// Adds the span of the plain term or phrase that `value` (a `field_value`)
-/// holds, if it holds one without an escape.
+/// holds, if it holds one without an escape. `clause_start` is where its
+/// clause starts: the required clause it is in, or its own.
 fn collect_value_span(
     value: pest::iterators::Pair<Rule>,
     field: Option<String>,
+    clause_start: usize,
     spans: &mut Vec<SpellingSpan>,
 ) {
     for inner in value.into_inner() {
@@ -1528,6 +1610,7 @@ fn collect_value_span(
                 start: span.start(),
                 end: span.end(),
                 in_phrase,
+                clause_start,
             });
         }
     }
@@ -2088,6 +2171,107 @@ mod tests {
         );
         // A boost is not part of its term.
         assert_eq!(spelling("helo^2"), [token("body", "helo", "helo", false)]);
+    }
+
+    /// Issue #1998: each token knows its term or phrase, where its clause
+    /// starts (its `+` or field name included); a group starts clauses of
+    /// its own.
+    #[test]
+    fn spelling_tokens_know_their_clause() {
+        let query = "ice title:cream +foo \"xy zw\" ice-cream bar^2 +(baz)";
+        let tokens = create_test_parser()
+            .with_default_field("body")
+            .spelling_tokens(query)
+            .unwrap();
+        let got: Vec<(&str, usize, &str, &str)> = tokens
+            .iter()
+            .map(|t| {
+                (
+                    t.text.as_str(),
+                    t.span,
+                    &query[t.span_start..t.span_end],
+                    &query[t.clause_start..t.span_end],
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("ice", 0, "ice", "ice"),
+                ("cream", 1, "cream", "title:cream"),
+                ("foo", 2, "foo", "+foo"),
+                ("xy", 3, "xy zw", "\"xy zw"),
+                ("zw", 3, "xy zw", "\"xy zw"),
+                ("ice", 4, "ice-cream", "ice-cream"),
+                ("cream", 4, "ice-cream", "ice-cream"),
+                ("bar", 5, "bar", "bar"),
+                ("baz", 6, "baz", "baz"),
+            ]
+        );
+    }
+
+    /// Issue #1998: a word may be joined with the one before it within one
+    /// term or phrase, or across whitespace alone between plain terms of
+    /// one field and one required state; not across an operator, a group,
+    /// a quote, a boost or another field.
+    #[test]
+    fn adjacent_words_join_only_across_whitespace() {
+        let joins = |query: &str| -> Vec<bool> {
+            create_test_parser()
+                .with_default_field("body")
+                .spelling_tokens(query)
+                .unwrap()
+                .iter()
+                .map(|t| t.joins_previous)
+                .collect()
+        };
+        assert_eq!(
+            joins("ice title:cream +foo \"xy zw\" ice-cream bar^2 +(baz)"),
+            [false, false, false, false, true, false, true, false, false]
+        );
+        assert_eq!(joins("ice cream"), [false, true]);
+        assert_eq!(joins("title:ice title:cream"), [false, true]);
+        assert_eq!(joins("+ice +cream"), [false, true]);
+        assert_eq!(joins("ice  \tcream"), [false, true]);
+        // "ice" is one of the two tokens of "x-ice", not the whole of a term.
+        assert_eq!(joins("x-ice cream"), [false, true, false]);
+        // A separator in a phrase is not a word.
+        assert_eq!(joins("\"ice, cream\""), [false, true]);
+        for apart in [
+            "ice AND cream",
+            "ice OR cream",
+            "+ice cream",
+            "title:ice body:cream",
+            "(ice) cream",
+            "ice (cream)",
+            "ice^2 cream",
+            "\"ice\" cream",
+            "ice \"cream\"",
+            // A boost of the second term would weigh the joined word alone.
+            "ice cream^2",
+            // Written with different prefixes, though both search `body`.
+            "ice body:cream",
+            // The stop word "the" between them would be lost.
+            "\"choco the late\"",
+        ] {
+            assert_eq!(joins(apart), [false, false], "{apart}");
+        }
+    }
+
+    /// Issue #1998: tokens whose texts overlap, an n-gram analyzer's, are
+    /// never joined.
+    #[test]
+    fn overlapping_tokens_are_not_joined() {
+        let analyzer: Arc<dyn Analyzer> =
+            Arc::new(crate::analysis::analyzer::pipeline::PipelineAnalyzer::new(
+                Arc::new(crate::analysis::tokenizer::ngram::NgramTokenizer::new(1, 2).unwrap()),
+            ));
+        let tokens = LexicalQueryParser::new(analyzer)
+            .with_default_field("body")
+            .spelling_tokens("abc")
+            .unwrap();
+        assert!(tokens.len() > 2, "{tokens:?}");
+        assert!(tokens.iter().all(|t| !t.joins_previous), "{tokens:?}");
     }
 
     /// A term with no field needs a default field, as parsing does.

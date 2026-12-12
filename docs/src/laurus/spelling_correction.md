@@ -263,6 +263,31 @@ and the [Python](../laurus-python/api_reference.md#spell-correction),
 option of their search, with the keys in camelCase in Node.js and WASM.
 Each takes the settings below, with their names and defaults.
 
+### Word Breaks
+
+`break_words` and `combine_words` (Issue #1998) also correct a word written as two or two written as one, as Solr's `WordBreakSolrSpellChecker` does with `breakWords` and `combineWords` beside the usual checker. Both are off by default, and they are taken by the Rust API only for now, not yet by the server, MCP, the CLI or the bindings.
+
+- **Breaks:** a token is split where both parts are terms of its field, "icecream" into "ice cream", and the split is put among the token's suggestions one by one after each of the checker's, as Solr interleaves two dictionaries, up to `num_sug`. Its frequency is the larger of the parts', and its score the checker's `string_distance` between the token and the parts with a space between them.
+- **Joins:** two adjacent tokens are joined where the joined word is a term of their field, "ice cream" into "icecream". Each join is an entry of its own in `suggestions`, after the tokens': its token is the two with a space between them, its offsets span them, and its one suggestion is the joined word. At most `num_sug` joins are reported for the whole query, as Solr's `spellcheck.count` bounds them.
+- **Which words are joined:** two tokens of one term or one phrase with no letter or digit between them (`ice-cream`, `"ice cream"`), or two plain terms written with the same field name and `+`, with only whitespace between them and no boost after the second (`ice cream`, `title:ice title:cream`, `+ice +cream`). Not two words with an operator, a parenthesis, a quote or a boost between them (`ice AND cream`, `(ice) cream`, `ice^2 cream`), with a boost after the second (`ice cream^2`), written with different prefixes (`ice title:cream`, `+ice cream`), or with a stop word the analyzer dropped between them (`"choco the late"`).
+- **The settings are Lucene's defaults, fixed:** a word is split into two parts and two words are joined (Lucene's `maxChanges` 1); each part is at least one code point long and a joined word at most 20; each part and joined word must be in at least one document; at most 1,000 split points of a word are examined; splits are ordered by the larger part frequency, then by the shorter left part. The `suggest_mode` applies as in Lucene: in `WhenNotInIndex` a word the field holds is not split and two words are joined only if the field lacks one of them; in `MorePopular` each part, or the joined word, must be in at least as many documents as the word, or as the more frequent of the two.
+
+In a collation, a split put in a plain term is written as a phrase, keeping the clause's field, `+` and boost: `title:icecream` becomes `title:"ice cream"`, and `icecream^2` becomes `"ice cream"^2`; in a phrase, the space is put in. A split of a token that is not the whole of its term (one of the two of `x-icecream`) is not put in. A join replaces both of its tokens: `title:ice title:cream` becomes `title:icecream`. The `Correction` of a split names the token and the parts (`icecream` to `ice cream`), and that of a join the two tokens and the joined word (`ice cream` to `icecream`), as Solr's `misspellingsAndCorrections` reports them.
+
+The ranking is Solr's. A collation never uses a join together with a suggestion for one of its tokens. For each set of joins that do not overlap, the other tokens' combinations are ranked as above, a join counting 0, and the combinations of all the sets are taken by rank, then by set: the empty set first, then by the positions of their joins, a set before its extensions. So of one rank the collation with no join comes first, as in Solr. When no token can change (none has a suggestion, or in `Always` each keeps its own word), the empty set gives no combination, so that a join does not wait behind the query left as it is. The tries bound the sets too: with `max_collation_tries` 1, only the best combination of all is tried.
+
+`laurus::spelling::WordBreakSpellChecker` makes the splits and joins of words from a reader's terms, for a caller that corrects words itself.
+
+**How often the correction is found.** `spelling_ranking_eval --word-breaks` measures `WordBreakSpellChecker` on the pairs of the two sets of [How the Orderings Compare](#how-the-orderings-compare) that only a split or a join corrects, changing nothing but the spaces, over the first million MS MARCO passages, with `num_sug` 5. Thirty Webis corrections into three or more words are left out; of the Wikipedia list's 28 splits, 10 are left after the analyzer (a part such as "a" in "alot" is a stop word).
+
+| Set | Kind | Pairs | Correctable | Misspelling in the index | `WhenNotInIndex` top-1 | `Always` top-1 | `Always` top-5 |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Wikipedia | split | 10 | 10 | 4 | 60.0% [30.0, 90.0] | 100% | 100% |
+| Webis | split | 286 | 281 | 156 | 43.4% [37.7, 49.1] | 94.3% [91.5, 96.8] | 100% |
+| Webis | join | 664 | 534 | 651 | 0.7% [0.2, 1.5] | 100% | 100% |
+
+A pair is correctable when the index holds its parts, or its joined word; the shares are of those pairs, with 95% intervals. In `WhenNotInIndex`, a word the index holds is not split, and two words the index both holds are not joined, which is so for 651 of the 664 joins: words written apart by mistake are mostly words in their own right ("pick up" for "pickup"). So with the default mode a join is rarely suggested. In `Always`, a join is found whenever the index holds the joined word, its only candidate.
+
 ### Configuration
 
 | `SpellCorrection` field | Default | Solr | Description |
@@ -274,6 +299,8 @@ Each takes the settings below, with their names and defaults.
 | `max_collation_tries` | `1` | `spellcheck.maxCollationTries` | How many combinations of the suggestions are taken, best first, at least 1 and at most the engine's `QueryLimits::max_collation_tries`; each that changes the query string is searched (see [Which Collations Are Tried](#which-collations-are-tried)) |
 | `num_sug` | `1` | `spellcheck.count` | The most suggestions reported per word, at least 1; the collations take them in order. In `Always`, a word the index holds comes first, before these |
 | `suggest_mode` | `WhenNotInIndex` | `spellcheck.onlyMorePopular`, `spellcheck.alternativeTermCount` | When a word gets suggestions. In `Always`, a word that the index holds is its own first suggestion, as in Solr, so that a correctly spelled word is kept |
+| `break_words` | `false` | `WordBreakSolrSpellChecker`'s `breakWords` | Also suggest splitting a word into two terms of its field ([Word Breaks](#word-breaks)). The Rust API only, for now |
+| `combine_words` | `false` | `WordBreakSolrSpellChecker`'s `combineWords` | Also suggest joining two adjacent words into one term of their field ([Word Breaks](#word-breaks)). The Rust API only, for now |
 | `max_edits`, `min_prefix`, `max_inspections`, `accuracy`, `threshold_frequency`, `min_query_length`, `max_query_length`, `max_query_frequency`, `comparator`, `string_distance` | `DirectSpellChecker`'s | the spell checker's settings | The checker's [settings](#settings), checked as those of [the request](#the-request) of `Engine::suggest`; lowercasing is turned off, since the tokens are already analyzed |
 
 The search fails with `InvalidArgument`, before anything is searched, for:
@@ -291,7 +318,7 @@ It also fails with `InvalidArgument` if the query has more words to check than `
 
 | `SpellCorrectionResult` field | Description |
 | :--- | :--- |
-| `suggestions` | For each word checked, in the order of the query: its field, the token as analyzed, its byte offsets in the query string, and its suggestions. Empty when the search found enough documents not to ask |
+| `suggestions` | For each word checked, in the order of the query: its field, the token as analyzed, its byte offsets in the query string, and its suggestions; then, with `combine_words`, each join of two words ([Word Breaks](#word-breaks)). Empty when the search found enough documents not to ask |
 | `collations` | The collations that found documents, best first, at most `max_collations`. Empty when the search found enough documents not to ask, or no collation tried found any |
 | `replaced` | Whether the response's results and total are those of the first collation |
 
@@ -308,6 +335,7 @@ It also fails with `InvalidArgument` if the query has more words to check than `
 - Solr ranks the combinations by the same sum, over all of a token's suggestions, but enumerates them in another order, up to `spellcheck.maxCollationEvaluations` (10,000), and keeps the best it reached; past that limit it never reaches a combination that changes an earlier word, whatever its rank. Laurus takes them best first, with no such limit, and bounds the tries instead (`QueryLimits::max_collation_tries`).
 - A collation reports its corrections and its total always, as Solr does with `spellcheck.collateExtendedResults`.
 - With `replace_below`, Laurus returns the collation's results. Solr only reports collations.
+- Word breaks ([Word Breaks](#word-breaks)): Laurus writes a split in a plain term as a phrase, where Solr writes the parts as clauses, each with the token's `+` or `-`, joined by `AND` in parentheses in a query with an explicit operator: Laurus's grammar has no group after a field, and its clauses are optional by default, so the parts as clauses would lose the field or find documents with either word. Laurus joins no words across an operator, where Solr joins `zxcv AND qwtp` into `zxcvqwtp`. Lucene's settings are fixed at their defaults, where Solr takes each (its guide gives `breakWords` and `combineWords` a default of true; its code, false). Of one rank, Solr orders the collations with joins as its greedy split of overlapping corrections meets them; Laurus by the positions of their joins, which agrees with Solr on the cases worked by hand.
 
 ## Next Steps
 

@@ -248,6 +248,31 @@ collation は、各トークンについて、その場所に置ける修正候�
 
 サーバーは、gRPC の [`Search`](../laurus-server/grpc_api.md#spellcorrectionparams) と `SearchBatch`、HTTP ゲートウェイの [`POST /v1/search`](../laurus-server/http_gateway.md#スペル修正付き検索) と `/v1/search/batch` の `spell_correction` でこの option を受けます。ストリーミングの検索は、修正で見つかったものを返す場所が無いので受けません。MCP は [`search`](../laurus-mcp/tools.md#スペル修正の例) と `search_batch` ツールの `spell_correction` で、CLI は [`laurus search --spell-correction`](../laurus-cli/commands.md#スペル修正) で、[Python](../laurus-python/api_reference.md#スペル修正)、[Node.js](../laurus-nodejs/api_reference.md#スペル修正)、[Ruby](../laurus-ruby/api_reference.md#スペル修正)、[PHP](../laurus-php/api_reference.md#スペル修正)、[WASM](../laurus-wasm/api_reference.md#スペル修正) のバインディングは検索の option で受けます。Node.js と WASM では、キーは camelCase です。どれも下の設定を、同じ名前と既定値で受けます。
 
+### 語の分割と結合
+
+`break_words` と `combine_words`（Issue #1998）は、2 語を 1 語に書いた誤りと、1 語を 2 語に書いた誤りも直します。Solr の `WordBreakSolrSpellChecker` を、ふつうのチェッカーと並べて `breakWords` と `combineWords` で使うのと同じです。どちらも既定では無効で、いまは Rust の API だけが受けます。サーバー、MCP、CLI、バインディングはまだ受けません。
+
+- **分割:** 2 つの部分がどちらもフィールドのタームになる位置でトークンを分けます（"icecream" を "ice cream" に）。分割は、Solr が 2 つの辞書を交互に並べるのと同じく、チェッカーの修正候補の 1 つずつの後に、`num_sug` まで並べます。頻度は部分の頻度の大きいほうで、点はトークンと、部分を空白でつないだものとの、チェッカーの `string_distance` です。
+- **結合:** 隣り合う 2 つのトークンを、つないだ語がフィールドのタームのときにつなぎます（"ice cream" を "icecream" に）。結合は、`suggestions` の中で、トークンのものの後に 1 件ずつ並びます。トークンは 2 つを空白でつないだもの、オフセットは 2 つにまたがる範囲、修正候補はつないだ語 1 つです。Solr の `spellcheck.count` と同じく、クエリ全体で `num_sug` 件までです。
+- **つなぐ語:** 1 つのタームか 1 つの句の中で、間に文字も数字も無い 2 つのトークン（`ice-cream`、`"ice cream"`）か、同じフィールド名と `+` で書かれ、間が空白だけで、2 つ目の後に boost が無いプレーンなターム 2 つ（`ice cream`、`title:ice title:cream`、`+ice +cream`）です。間に演算子・括弧・引用符・boost がある 2 語（`ice AND cream`、`(ice) cream`、`ice^2 cream`）、2 つ目の後に boost がある 2 語（`ice cream^2`）、前置きの違う 2 語（`ice title:cream`、`+ice cream`）、解析が落とした stop word を挟む 2 語（`"choco the late"`）はつなぎません。
+- **設定は Lucene の既定値で固定です:** 語は 2 つに分け、2 語をつなぎます（Lucene の `maxChanges` 1）。部分は 1 コードポイント以上、つないだ語は 20 コードポイント以下です。部分とつないだ語は、どれも 1 つ以上のドキュメントにあること。1 語について調べる分割の位置は 1,000 までです。分割は、部分の頻度の大きいほうの順に、同じなら左の部分が短い順に並べます。`suggest_mode` は Lucene と同じく効きます。`WhenNotInIndex` では、フィールドにある語は分割せず、2 語のどちらかがフィールドに無いときだけつなぎます。`MorePopular` では、各部分かつないだ語が、元の語（つなぐときは 2 語の頻度の大きいほう）以上のドキュメントにあることが要ります。
+
+collation では、プレーンなタームに入れる分割を句として書き、節のフィールド・`+`・boost を残します。`title:icecream` は `title:"ice cream"` に、`icecream^2` は `"ice cream"^2` になります。句の中では空白を入れるだけです。タームの全体でないトークン（`x-icecream` の 2 つのうちの 1 つ）の分割は入れません。結合は 2 つのトークンをまとめて置き換え、`title:ice title:cream` は `title:icecream` になります。分割の `Correction` は、トークンと部分（`icecream` を `ice cream` に）を、結合の `Correction` は、2 つのトークンとつないだ語（`ice cream` を `icecream` に）を示します。Solr の `misspellingsAndCorrections` と同じ形です。
+
+順位は Solr と同じです。結合と、そのトークンの修正候補を 1 つの collation で一緒には使いません。互いに重ならない結合の組ごとに、残りのトークンの組み合わせを上と同じく順位付けし（結合は 0 と数えます）、すべての組の組み合わせを、順位、次に組の順に取ります。組の順は、空の組が先で、次に結合の位置の順、組を伸ばしたものより元の組が先です。そのため、同じ順位では、Solr と同じく結合を使わない collation が先になります。どのトークンも変えられないとき（どれにも修正候補が無いか、`Always` でどれも自身しか選べないとき）は、空の組は組み合わせを作りません。何も変えないクエリのために、結合が後回しにならないようにするためです。試す回数は組にも効きます。`max_collation_tries` が 1 なら、すべての中で最もよい組み合わせだけを試します。
+
+`laurus::spelling::WordBreakSpellChecker` は、読み手のタームから語の分割と結合を作ります。単語を自分で直す呼び出し側のためのものです。
+
+**修正が見つかる割合.** `spelling_ranking_eval --word-breaks` は、[並べ方の比較](#並べ方の比較)の 2 つのデータのうち、分割か結合だけで直る組（空白のほかは何も変えない組）で、`WordBreakSpellChecker` を測ります。索引は MS MARCO の先頭 100 万件、`num_sug` は 5 です。Webis の 3 語以上への修正 30 件は除きます。Wikipedia の一覧の分割 28 件のうち、解析の後に残るのは 10 件です（"alot" の "a" のような部分は stop word です）。
+
+| データ | 種類 | 組 | 直せる組 | 誤りが索引にある組 | `WhenNotInIndex` 上位 1 件 | `Always` 上位 1 件 | `Always` 上位 5 件 |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Wikipedia | 分割 | 10 | 10 | 4 | 60.0% [30.0, 90.0] | 100% | 100% |
+| Webis | 分割 | 286 | 281 | 156 | 43.4% [37.7, 49.1] | 94.3% [91.5, 96.8] | 100% |
+| Webis | 結合 | 664 | 534 | 651 | 0.7% [0.2, 1.5] | 100% | 100% |
+
+直せる組は、索引が部分（結合ではつないだ語）を持つ組で、割合はその組についての値と 95% の区間です。`WhenNotInIndex` では、索引にある語は分割せず、2 語とも索引にあるときはつなぎません。結合の 664 組のうち 651 組がそうです。誤って分けて書いた語は、たいていそれぞれが語として成り立つためです（"pickup" に対する "pick up"）。そのため、既定のモードでは結合はほとんど出ません。`Always` では、索引がつないだ語（ただ 1 つの候補）を持てば、結合は必ず見つかります。
+
 ### 検索の設定
 
 | `SpellCorrection` のフィールド | デフォルト | Solr | 説明 |
@@ -259,6 +284,8 @@ collation は、各トークンについて、その場所に置ける修正候�
 | `max_collation_tries` | `1` | `spellcheck.maxCollationTries` | 修正候補の組み合わせを、よい順にいくつ取り出すか。1 以上で、エンジンの `QueryLimits::max_collation_tries` 以下。クエリ文字列を変える組み合わせはそれぞれ検索する（[試す collation](#試す-collation) を参照） |
 | `num_sug` | `1` | `spellcheck.count` | 単語ごとに返す修正候補の数の上限（1 以上）。collation は修正候補を順に使う。`Always` では、インデックスにある単語が、これらの修正候補の前に最初に来る |
 | `suggest_mode` | `WhenNotInIndex` | `spellcheck.onlyMorePopular`、`spellcheck.alternativeTermCount` | 単語が修正候補を得る場合。`Always` では、Solr と同じく、インデックスにある単語はそれ自身を最初の修正候補にするので、正しい綴りの単語はそのまま残る |
+| `break_words` | `false` | `WordBreakSolrSpellChecker` の `breakWords` | 語を、そのフィールドのターム 2 つに分ける候補も出す（[語の分割と結合](#語の分割と結合)）。いまは Rust の API だけ |
+| `combine_words` | `false` | `WordBreakSolrSpellChecker` の `combineWords` | 隣り合う 2 語を、そのフィールドのターム 1 つにつなぐ候補も出す（[語の分割と結合](#語の分割と結合)）。いまは Rust の API だけ |
 | `max_edits`、`min_prefix`、`max_inspections`、`accuracy`、`threshold_frequency`、`min_query_length`、`max_query_length`、`max_query_frequency`、`comparator`、`string_distance` | `DirectSpellChecker` のもの | スペルチェッカーの設定 | スペルチェッカーの[設定](#設定)。`Engine::suggest` の[要求](#要求)と同じく確かめる。トークンは解析済みなので、小文字への変換は切る |
 
 次の場合、検索は何も検索する前に `InvalidArgument` で失敗します。
@@ -276,7 +303,7 @@ collation は、各トークンについて、その場所に置ける修正候�
 
 | `SpellCorrectionResult` のフィールド | 説明 |
 | :--- | :--- |
-| `suggestions` | 調べた各単語について、クエリの中の順に、フィールド、解析した形のトークン、クエリ文字列の中のバイトのオフセット、修正候補。検索で十分なドキュメントが見つかり、修正候補を求めなかったときは空 |
+| `suggestions` | 調べた各単語について、クエリの中の順に、フィールド、解析した形のトークン、クエリ文字列の中のバイトのオフセット、修正候補。`combine_words` のときは、その後に 2 語の各結合（[語の分割と結合](#語の分割と結合)）。検索で十分なドキュメントが見つかり、修正候補を求めなかったときは空 |
 | `collations` | ドキュメントを見つけた collation。よい順に、`max_collations` 個まで。検索で十分なドキュメントが見つかり修正候補を求めなかったときと、試したどの collation もドキュメントを見つけなかったときは空 |
 | `replaced` | 応答の検索結果と件数が、最初の collation のものか |
 
@@ -293,6 +320,7 @@ collation は、各トークンについて、その場所に置ける修正候�
 - Solr も組み合わせを同じ和（ただし、トークンのすべての修正候補の中の位置の和）で並べますが、別の順で `spellcheck.maxCollationEvaluations`（10,000）個まで数え上げ、届いたものからよいものを選びます。その上限を超えると、順位によらず、前の単語を変える組み合わせには届きません。Laurus はよい順に取り出すので、その上限は要らず、代わりに試しの数を `QueryLimits::max_collation_tries` で抑えます。
 - collation は、置き換えた単語と件数を常に返します。Solr は `spellcheck.collateExtendedResults` のときに返します。
 - `replace_below` を設定すると、Laurus は collation の検索結果を返します。Solr は collation を返すだけです。
+- 語の分割と結合（[語の分割と結合](#語の分割と結合)）: Laurus はプレーンなタームに入れる分割を句として書きます。Solr は部分を節として書き、各部分にトークンの `+` か `-` を付け、明示の演算子のあるクエリでは括弧の中で `AND` でつなぎます。Laurus の文法はフィールドの後に括弧を書けず、節は既定で任意なので、部分を節にすると、フィールドが外れるか、どちらかの語だけのドキュメントも見つかるためです。Laurus は演算子をまたいで語をつなぎません。Solr は `zxcv AND qwtp` を `zxcvqwtp` につなぎます。Lucene の設定は既定値で固定です。Solr はそれぞれを受けます（ガイドは `breakWords` と `combineWords` の既定を true としますが、コードでは false です）。同じ順位では、Solr は重なる修正を貪欲に分ける処理が出会う順に結合を含む collation を並べ、Laurus は結合の位置の順に並べます。手でたどった例では Solr と一致します。
 
 ## 次のステップ
 
