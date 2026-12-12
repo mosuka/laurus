@@ -49,6 +49,23 @@
 //! distance's, taken in the same run: the difference of their top-1 and
 //! top-5 accuracy and its 95% interval over the same bootstrap.
 //!
+//! `--word-breaks` (Issue #1998) measures `WordBreakSpellChecker` instead,
+//! on the pairs that only a split or a join corrects: in the Wikipedia
+//! list, a word whose correction is two words that join back to it; in
+//! Webis, after the words a query and a correction of another number of
+//! words share at both ends, one word whose correction is two that join
+//! back to it (a split) or two words whose correction is the one they join
+//! into (a join). A part, a word and a joined word must be one token each
+//! through the standard analyzer, and the analyzed parts must join into the
+//! analyzed word; corrections into three or more words are counted and left
+//! out, as the checker splits into two. No setting is tuned, so every pair
+//! is used. For each set and each of `WhenNotInIndex` and `Always`, it
+//! prints how many pairs the field can correct (both parts, or the joined
+//! word, held), how many `WhenNotInIndex` leaves out as the field holds the
+//! misspelling, and the share of the correctable pairs whose correction is
+//! the checker's first suggestion and among its first five (with `num_sug`
+//! 5), with its 95% interval over the same bootstrap.
+//!
 //! The pairs are split into a development and an evaluation half by the
 //! parity of the FNV-1a hash of the misspelling. It prints, per set and
 //! mode, the share of pairs whose correction is in the index and among the
@@ -67,7 +84,7 @@
 //! ./scripts/fetch-spelling-eval.sh
 //! cargo run --release -p laurus --example spelling_ranking_eval -- \
 //!     [--docs 1000000] [--rebuild] [--json results.json] [--p 0.003] \
-//!     [--distance internal]
+//!     [--distance internal] [--word-breaks]
 //! ```
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -84,6 +101,7 @@ use laurus::lexical::index::LexicalIndex;
 use laurus::lexical::index::inverted::InvertedIndex;
 use laurus::spelling::{
     DirectSpellChecker, StringDistance, SuggestMode, SuggestWord, SuggestWordComparator,
+    WordBreakSpellChecker,
 };
 use laurus::storage::Storage;
 use laurus::storage::file::{FileStorage, FileStorageConfig};
@@ -376,6 +394,7 @@ struct Args {
     json: Option<PathBuf>,
     p: Option<f64>,
     distance: StringDistance,
+    word_breaks: bool,
 }
 
 fn parse_args() -> Args {
@@ -385,12 +404,14 @@ fn parse_args() -> Args {
         json: None,
         p: None,
         distance: StringDistance::Internal,
+        word_breaks: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
             "--docs" => args.docs = it.next().expect("--docs needs a value").parse().unwrap(),
             "--rebuild" => args.rebuild = true,
+            "--word-breaks" => args.word_breaks = true,
             "--json" => args.json = Some(PathBuf::from(it.next().expect("--json needs a value"))),
             "--p" => args.p = Some(it.next().expect("--p needs a value").parse().unwrap()),
             "--distance" => {
@@ -483,6 +504,228 @@ fn mode_name(mode: SuggestMode) -> &'static str {
         SuggestMode::MorePopular => "more_popular",
         SuggestMode::Always => "always",
     }
+}
+
+/// A pair that a word break corrects (Issue #1998): a word and the two
+/// words it splits into, or two words and the word they join into.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum BreakPair {
+    /// A word written as one, and its two parts.
+    Split(String, [String; 2]),
+    /// Two words written apart, and the word they join into.
+    Join([String; 2], String),
+}
+
+/// The raw pairs that a word break corrects, before the analyzer, and the
+/// number of corrections into three or more words, which are left out.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RawBreaks {
+    pairs: Vec<BreakPair>,
+    longer: usize,
+}
+
+impl RawBreaks {
+    /// Count `wrong` against `right`, the words that differ: a split or a
+    /// join that changes nothing but the spaces is a pair.
+    fn add(&mut self, wrong: &[&str], right: &[&str]) {
+        match (wrong, right) {
+            ([word], [left, rest]) if format!("{left}{rest}") == *word => self.pairs.push(
+                BreakPair::Split(word.to_string(), [left.to_string(), rest.to_string()]),
+            ),
+            ([left, rest], [word]) if format!("{left}{rest}") == *word => self.pairs.push(
+                BreakPair::Join([left.to_string(), rest.to_string()], word.to_string()),
+            ),
+            ([word], parts) if parts.len() > 2 && parts.concat() == *word => self.longer += 1,
+            (parts, [word]) if parts.len() > 2 && parts.concat() == *word => self.longer += 1,
+            _ => {}
+        }
+    }
+}
+
+/// The Wikipedia list's pairs that a split corrects: a correction of two or
+/// more words that join back to the misspelling.
+fn wikipedia_breaks(text: &str) -> RawBreaks {
+    let mut breaks = RawBreaks::default();
+    for (misspelling, corrections) in wikipedia_pairs(text) {
+        for correction in &corrections {
+            let words: Vec<&str> = correction.split_whitespace().collect();
+            if words.len() >= 2 {
+                breaks.add(&[misspelling.as_str()], &words);
+            }
+        }
+    }
+    breaks
+}
+
+/// Webis-QSpell-17's pairs that a split or a join corrects: for each
+/// correction with another number of words than its query, the words left
+/// after those both share at the start and at the end.
+fn webis_breaks(text: &str) -> RawBreaks {
+    let mut breaks = RawBreaks::default();
+    for line in text.lines() {
+        let mut fields = line.split(';');
+        let (Some(_id), Some(query)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        let query: Vec<&str> = query.split_whitespace().collect();
+        for correction in fields {
+            let words: Vec<&str> = correction.split_whitespace().collect();
+            if words.is_empty() || words.len() == query.len() {
+                continue;
+            }
+            let shorter = query.len().min(words.len());
+            let head = (0..shorter).take_while(|&i| query[i] == words[i]).count();
+            let tail = (0..shorter - head)
+                .take_while(|&i| query[query.len() - 1 - i] == words[words.len() - 1 - i])
+                .count();
+            breaks.add(
+                &query[head..query.len() - tail],
+                &words[head..words.len() - tail],
+            );
+        }
+    }
+    breaks
+}
+
+/// Raw word-break pairs through the analyzer: each word one token, and the
+/// analyzed parts joining into the analyzed word. Sorted and deduplicated.
+fn analyzed_breaks(analyzer: &dyn Analyzer, raw: &[BreakPair]) -> Vec<BreakPair> {
+    let token = |word: &str| one_token(analyzer, word);
+    let mut pairs: BTreeSet<BreakPair> = BTreeSet::new();
+    for pair in raw {
+        let analyzed = match pair {
+            BreakPair::Split(word, [left, right]) => match (token(word), token(left), token(right))
+            {
+                (Some(w), Some(l), Some(r)) if format!("{l}{r}") == w => {
+                    Some(BreakPair::Split(w, [l, r]))
+                }
+                _ => None,
+            },
+            BreakPair::Join([left, right], word) => {
+                match (token(left), token(right), token(word)) {
+                    (Some(l), Some(r), Some(w)) if format!("{l}{r}") == w => {
+                        Some(BreakPair::Join([l, r], w))
+                    }
+                    _ => None,
+                }
+            }
+        };
+        pairs.extend(analyzed);
+    }
+    pairs.into_iter().collect()
+}
+
+/// The tally of one kind of word-break pair (Issue #1998).
+#[derive(Default)]
+struct BreakTally {
+    /// The pairs.
+    pairs: usize,
+    /// Those the field can correct: both parts, or the joined word, held.
+    correctable: usize,
+    /// Those whose misspelling the field holds.
+    held: usize,
+    /// Over the correctable pairs, whether the correction is first.
+    top1: Vec<f64>,
+    /// Over the correctable pairs, whether it is among the first five.
+    top5: Vec<f64>,
+}
+
+/// Measure `WordBreakSpellChecker` on one set's `pairs` in one mode
+/// (Issue #1998); returns its JSON and prints its lines.
+fn evaluate_breaks(
+    set: &str,
+    mode: SuggestMode,
+    pairs: &[BreakPair],
+    longer: usize,
+    reader: &dyn laurus::lexical::LexicalIndexReader,
+) -> serde_json::Value {
+    let checker = WordBreakSpellChecker;
+    let freq = |word: &str| reader.term_doc_freq(FIELD, word).expect("read a frequency");
+    let mut kinds: BTreeMap<&str, BreakTally> = BTreeMap::new();
+    for pair in pairs {
+        let (kind, held, correctable, rank) = match pair {
+            BreakPair::Split(word, parts) => {
+                let breaks = checker
+                    .suggest_word_breaks(reader, FIELD, word, 5, mode)
+                    .expect("suggest breaks");
+                let rank = breaks.iter().position(|b| b.parts == *parts);
+                (
+                    "split",
+                    freq(word) > 0,
+                    parts.iter().all(|p| freq(p) > 0),
+                    rank,
+                )
+            }
+            BreakPair::Join(words, word) => {
+                let combinations = checker
+                    .suggest_word_combinations(
+                        reader,
+                        FIELD,
+                        &[words[0].as_str(), words[1].as_str()],
+                        &[true],
+                        5,
+                        mode,
+                    )
+                    .expect("suggest combinations");
+                let rank = combinations.iter().position(|c| c.word == *word);
+                (
+                    "join",
+                    words.iter().all(|w| freq(w) > 0),
+                    freq(word) > 0,
+                    rank,
+                )
+            }
+        };
+        let tally = kinds.entry(kind).or_default();
+        tally.pairs += 1;
+        tally.held += usize::from(held);
+        if correctable {
+            tally.correctable += 1;
+            tally.top1.push(f64::from(u8::from(rank == Some(0))));
+            tally
+                .top5
+                .push(f64::from(u8::from(rank.is_some_and(|r| r < 5))));
+        }
+    }
+    let mut json = serde_json::Map::new();
+    for (kind, tally) in kinds {
+        let BreakTally {
+            pairs: all,
+            correctable,
+            held,
+            top1,
+            top5,
+        } = tally;
+        let (t1, t1_lo, t1_hi) = bootstrap(&top1, SEED);
+        let (t5, t5_lo, t5_hi) = bootstrap(&top5, SEED ^ 5);
+        println!(
+            "{set} {} {kind}: {all} pairs, {correctable} correctable, {held} with the misspelling held; \
+             top-1 {:.1}% [{:.1}, {:.1}], top-5 {:.1}% [{:.1}, {:.1}]",
+            mode_name(mode),
+            t1 * 100.0,
+            t1_lo * 100.0,
+            t1_hi * 100.0,
+            t5 * 100.0,
+            t5_lo * 100.0,
+            t5_hi * 100.0,
+        );
+        json.insert(
+            kind.to_string(),
+            serde_json::json!({
+                "pairs": all,
+                "correctable": correctable,
+                "misspelling_held": held,
+                "top1": [t1, t1_lo, t1_hi],
+                "top5": [t5, t5_lo, t5_hi],
+            }),
+        );
+    }
+    serde_json::json!({
+        "set": set,
+        "mode": mode_name(mode),
+        "longer": longer,
+        "kinds": json,
+    })
 }
 
 /// Measure one set in one mode; returns its JSON and prints its table.
@@ -783,6 +1026,10 @@ fn evaluate(
 fn main() {
     let args = parse_args();
     let analyzer = StandardAnalyzer::new().expect("standard analyzer");
+    if args.word_breaks {
+        main_word_breaks(&args, &analyzer);
+        return;
+    }
     let sets = [
         (
             "wikipedia",
@@ -820,6 +1067,46 @@ fn main() {
         let json = serde_json::json!({ "docs": reader.doc_count(), "results": results });
         std::fs::write(
             &path,
+            serde_json::to_string_pretty(&json).expect("serialize"),
+        )
+        .expect("write the JSON");
+        eprintln!("[eval] wrote {}", path.display());
+    }
+}
+
+/// `--word-breaks` (Issue #1998): measure `WordBreakSpellChecker` on both
+/// sets' split and join pairs, in `WhenNotInIndex` and `Always`.
+fn main_word_breaks(args: &Args, analyzer: &dyn Analyzer) {
+    let sets = [
+        (
+            "wikipedia",
+            wikipedia_breaks(&read_set("wikipedia-misspellings.txt")),
+        ),
+        (
+            "webis",
+            webis_breaks(&read_set("corpus-webis-qspell-17.csv")),
+        ),
+    ];
+    let index = index_for(args.docs, args.rebuild);
+    let reader = index.reader().expect("open a reader");
+    eprintln!("[eval] {} documents", reader.doc_count());
+    let mut results = Vec::new();
+    for (set, raw) in &sets {
+        let pairs = analyzed_breaks(analyzer, &raw.pairs);
+        for mode in [SuggestMode::WhenNotInIndex, SuggestMode::Always] {
+            results.push(evaluate_breaks(
+                set,
+                mode,
+                &pairs,
+                raw.longer,
+                reader.as_ref(),
+            ));
+        }
+    }
+    if let Some(path) = &args.json {
+        let json = serde_json::json!({ "docs": reader.doc_count(), "word_breaks": results });
+        std::fs::write(
+            path,
             serde_json::to_string_pretty(&json).expect("serialize"),
         )
         .expect("write the JSON");
@@ -1052,5 +1339,106 @@ mod tests {
             let gain = &result["against_internal"][top5]["top1_diff_from_internal"][0];
             assert!(gain.as_f64().unwrap() > 0.0, "{top5}: {result}");
         }
+    }
+
+    /// Issue #1998: the pairs a word break corrects, from both sets: a split
+    /// or a join that changes only the spaces; a correction into three or
+    /// more words is counted and left out, and one that changes a letter
+    /// is not a pair.
+    #[test]
+    fn word_break_pairs_change_only_the_spaces() {
+        let wikipedia = wikipedia_breaks(
+            "alot->a lot\naboutit->about it, about\nalotof->a lot of\nshouldnt->should not\n",
+        );
+        assert_eq!(
+            wikipedia.pairs,
+            [
+                BreakPair::Split("alot".into(), ["a".into(), "lot".into()]),
+                BreakPair::Split("aboutit".into(), ["about".into(), "it".into()]),
+            ]
+        );
+        assert_eq!(wikipedia.longer, 1);
+        let webis = webis_breaks(
+            "1;cheap highschool books;cheap high school books\n\
+             2;pick up truck;pickup truck;pick up truck\n\
+             3;nyc hotels;new york city hotels\n\
+             4;e cards;e-cards\n",
+        );
+        assert_eq!(
+            webis.pairs,
+            [
+                BreakPair::Split("highschool".into(), ["high".into(), "school".into()]),
+                BreakPair::Join(["pick".into(), "up".into()], "pickup".into()),
+            ]
+        );
+        assert_eq!(webis.longer, 0);
+    }
+
+    /// Issue #1998: through the analyzer, each word one token and the parts
+    /// joining into the word; duplicates merged.
+    #[test]
+    fn word_break_pairs_are_analyzed() {
+        let analyzer = StandardAnalyzer::new().unwrap();
+        let raw = [
+            BreakPair::Split("HighSchool".into(), ["High".into(), "School".into()]),
+            BreakPair::Split("highschool".into(), ["high".into(), "school".into()]),
+            BreakPair::Join(["Ice".into(), "Cream".into()], "icecream".into()),
+            // A stop word, which the analyzer drops, as it does in a query.
+            BreakPair::Join(["pick".into(), "up".into()], "pickup".into()),
+            // Two tokens.
+            BreakPair::Split("high-school".into(), ["high".into(), "school".into()]),
+            // A stop word.
+            BreakPair::Split("alot".into(), ["a".into(), "lot".into()]),
+        ];
+        assert_eq!(
+            analyzed_breaks(&analyzer, &raw),
+            [
+                BreakPair::Split("highschool".into(), ["high".into(), "school".into()]),
+                BreakPair::Join(["ice".into(), "cream".into()], "icecream".into()),
+            ]
+        );
+    }
+
+    /// Issue #1998: the word-break measurement end to end, on a few passages.
+    #[test]
+    fn word_breaks_are_evaluated_end_to_end() {
+        use laurus::storage::memory::{MemoryStorage, MemoryStorageConfig};
+
+        let storage: Arc<dyn Storage> =
+            Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let index = InvertedIndex::create(storage, config(10)).unwrap();
+        {
+            let mut writer = index.writer().unwrap();
+            for text in ["high school", "pickup truck", "ice cream"] {
+                writer
+                    .add_document(Document::builder().add_text(FIELD, text).build())
+                    .unwrap();
+            }
+            writer.commit().unwrap();
+        }
+        let reader = index.reader().unwrap();
+        let pairs = [
+            BreakPair::Split("highschool".into(), ["high".into(), "school".into()]),
+            BreakPair::Split("icecreams".into(), ["ice".into(), "creams".into()]),
+            BreakPair::Join(["pick".into(), "up".into()], "pickup".into()),
+        ];
+        let result = evaluate_breaks(
+            "synthetic",
+            SuggestMode::WhenNotInIndex,
+            &pairs,
+            2,
+            reader.as_ref(),
+        );
+        assert_eq!(result["longer"], 2);
+        let split = &result["kinds"]["split"];
+        assert_eq!(split["pairs"], 2);
+        // "creams" is not held, so only "highschool" can be corrected.
+        assert_eq!(split["correctable"], 1);
+        assert_eq!(split["top1"][0], 1.0);
+        let join = &result["kinds"]["join"];
+        assert_eq!(join["pairs"], 1);
+        assert_eq!(join["correctable"], 1);
+        assert_eq!(join["misspelling_held"], 0);
+        assert_eq!(join["top1"][0], 1.0);
     }
 }

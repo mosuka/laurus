@@ -221,6 +221,7 @@ cargo doc --open
 | `.replace_below(n)` | 検索の件数が `n` 未満で、collation でドキュメントが見つかったとき、最初の collation の検索結果を返す（既定 `0` で、置き換えない） |
 | `.max_collations(n)` | 返す collation の数の上限。どれもドキュメントを見つけたもの（既定 `1`） |
 | `.max_collation_tries(n)` | 修正候補の組み合わせを、よい順にいくつ取り出して試すか（既定 `1`。エンジンの `QueryLimits::max_collation_tries` 以下） |
+| `.break_words(b)`、`.combine_words(b)` | 語をターム 2 つに分ける候補と、隣り合う 2 語を 1 つにつなぐ候補も出す（[語の分割と結合](spelling_correction.md#語の分割と結合)。既定はどちらも `false`） |
 | `.num_sug(n)`、`.suggest_mode(mode)`、`.max_edits(n)`、`.min_prefix(n)`、`.max_inspections(n)`、`.accuracy(f)`、`.threshold_frequency(f)`、`.min_query_length(n)`、`.max_query_length(n)`、`.max_query_frequency(f)`、`.comparator(c)`、`.string_distance(d)` | `SuggestRequest` と同じ。ただし `num_sug` の既定は `1` |
 | `SearchResponse::spell_correction` | 要求がスペル修正を求めたときの `SpellCorrectionResult`。`suggestions`（単語ごとの `TermSuggestions`。クエリ文字列の中のバイトのオフセットを持つ）、`collations`（見つかった collation ごとの `Collation`。よい順で、`query`、`total_hits`、単語ごとの `Correction` からなる `corrections` を持つ）、`replaced` を持つ |
 

@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::Result;
 use crate::lexical::LexicalIndexReader;
 use crate::lexical::query::parser::{SpellingToken, reads_as_plain_term};
-use crate::spelling::{DirectSpellChecker, SuggestMode, SuggestWord};
+use crate::spelling::word_break_spell_checker::WordBreakSpellChecker;
+use crate::spelling::{DirectSpellChecker, StringDistance, SuggestMode, SuggestWord};
 
 /// The suggestions for one token of a text: a query, as Solr reports them
 /// per token, or the text of an [`Engine::suggest`] request, as
@@ -61,13 +62,38 @@ pub struct Correction {
     pub word: String,
 }
 
-/// The suggestions for each of `tokens`, from `reader`.
+/// Whether a search's spell correction also splits words and joins
+/// adjacent words (Issue #1998), as Solr's `WordBreakSolrSpellChecker` with
+/// `breakWords` and `combineWords`. Both are off by default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct WordBreaks {
+    /// Suggest splitting a word into two terms of its field.
+    pub(crate) break_words: bool,
+    /// Suggest joining two adjacent words into one term of their field.
+    pub(crate) combine_words: bool,
+}
+
+/// The suggestions for each of `tokens`, from `reader`, and then the
+/// combinations of adjacent tokens, when `word_breaks` asks for them.
 ///
 /// In [`SuggestMode::Always`], a token that the index holds is its own
 /// first suggestion, as Solr's `DirectSolrSpellChecker` makes it with
 /// `spellcheck.alternativeTermCount`, so that the collation keeps a
 /// correctly spelled word. Its score is 1, a word's score against itself
 /// (Solr leaves it unset).
+///
+/// With [`WordBreaks::break_words`], a token's splits are put among its
+/// suggestions one by one after each of the checker's, as Solr's
+/// `ConjunctionSolrSpellChecker` interleaves two dictionaries, up to
+/// `num_sug` (and the token itself in `Always`): each is the two parts with
+/// a space between them, with the larger of their document frequencies and
+/// the checker's string distance from the token as its score. With
+/// [`WordBreaks::combine_words`], each pair of adjacent tokens that joins
+/// into a term of their field is a [`TermSuggestions`] of its own after the
+/// tokens', up to `num_sug` for the whole query (Solr's `spellcheck.count`):
+/// its token is the two tokens with a space between them, its offsets span
+/// them, and its one suggestion is the joined word. Only the tokens the
+/// parser marks joinable are joined ([`SpellingToken::joins_previous`]).
 ///
 /// # Arguments
 ///
@@ -76,6 +102,7 @@ pub struct Correction {
 /// * `checker` - The checker, which does not lowercase the analyzed tokens.
 /// * `num_sug` - The most suggestions per token.
 /// * `mode` - When a token gets suggestions.
+/// * `word_breaks` - Whether words are also split and joined.
 /// * `tokens` - The query's tokens, with their fields.
 /// * `check` - Called before each token, to stop at an interrupt.
 ///
@@ -87,15 +114,18 @@ pub(crate) fn suggest_tokens(
     checker: &DirectSpellChecker,
     num_sug: usize,
     mode: SuggestMode,
+    word_breaks: WordBreaks,
     tokens: &[SpellingToken],
     check: impl Fn() -> Result<()>,
 ) -> Result<Vec<TermSuggestions>> {
-    tokens
+    let distance = checker.string_distance();
+    let mut suggestions = tokens
         .iter()
         .map(|token| {
             check()?;
             let mut words =
                 checker.suggest_similar(reader, &token.field, &token.text, num_sug, mode)?;
+            let mut most = num_sug;
             if mode == SuggestMode::Always {
                 let freq = reader.term_doc_freq(&token.field, &token.text)?;
                 if freq > 0 && !words.iter().any(|word| word.string == token.text) {
@@ -105,7 +135,23 @@ pub(crate) fn suggest_tokens(
                         freq,
                     };
                     words.insert(0, own);
+                    most += 1;
                 }
+            }
+            if word_breaks.break_words {
+                let breaks = WordBreakSpellChecker
+                    .suggest_word_breaks(reader, &token.field, &token.text, num_sug, mode)?
+                    .into_iter()
+                    .map(|split| {
+                        let string = split.words();
+                        SuggestWord {
+                            score: distance.score(&token.text, &string),
+                            freq: split.freq(),
+                            string,
+                        }
+                    })
+                    .collect();
+                words = interleave(words, breaks, most);
             }
             Ok(TermSuggestions {
                 field: token.field.clone(),
@@ -115,7 +161,81 @@ pub(crate) fn suggest_tokens(
                 words,
             })
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    if word_breaks.combine_words {
+        check()?;
+        suggestions.extend(combinations(reader, num_sug, mode, distance, tokens)?);
+    }
+    Ok(suggestions)
+}
+
+/// `first` and `second` taken one by one in turn, `first` first, up to
+/// `most`; a word already taken is left out.
+fn interleave(first: Vec<SuggestWord>, second: Vec<SuggestWord>, most: usize) -> Vec<SuggestWord> {
+    let mut words: Vec<SuggestWord> = Vec::with_capacity(most);
+    let (mut first, mut second) = (first.into_iter().fuse(), second.into_iter().fuse());
+    while words.len() < most {
+        let (a, b) = (first.next(), second.next());
+        if a.is_none() && b.is_none() {
+            break;
+        }
+        for word in [a, b].into_iter().flatten() {
+            if words.len() < most && !words.iter().any(|w| w.string == word.string) {
+                words.push(word);
+            }
+        }
+    }
+    words
+}
+
+/// The combinations of adjacent `tokens` that join into a term of their
+/// field, best first, up to `num_sug`, each as a [`TermSuggestions`]
+/// ([`suggest_tokens`]).
+fn combinations(
+    reader: &dyn LexicalIndexReader,
+    num_sug: usize,
+    mode: SuggestMode,
+    distance: StringDistance,
+    tokens: &[SpellingToken],
+) -> Result<Vec<TermSuggestions>> {
+    let words: Vec<&str> = tokens.iter().map(|token| token.text.as_str()).collect();
+    let mut fields: Vec<&str> = Vec::new();
+    for token in tokens {
+        if !fields.contains(&token.field.as_str()) {
+            fields.push(&token.field);
+        }
+    }
+    let mut found = Vec::new();
+    for field in fields {
+        let joinable: Vec<bool> = tokens
+            .windows(2)
+            .map(|pair| pair[1].joins_previous && pair[0].field == field)
+            .collect();
+        found.extend(
+            WordBreakSpellChecker
+                .suggest_word_combinations(reader, field, &words, &joinable, num_sug, mode)?,
+        );
+    }
+    found.sort_by(|a, b| b.freq.cmp(&a.freq).then(a.start.cmp(&b.start)));
+    found.truncate(num_sug);
+    Ok(found
+        .into_iter()
+        .map(|combination| {
+            let (first, second) = (&tokens[combination.start], &tokens[combination.start + 1]);
+            let token = format!("{} {}", first.text, second.text);
+            TermSuggestions {
+                field: first.field.clone(),
+                start_offset: first.start,
+                end_offset: second.end,
+                words: vec![SuggestWord {
+                    score: distance.score(&token, &combination.word),
+                    string: combination.word,
+                    freq: combination.freq,
+                }],
+                token,
+            }
+        })
+        .collect())
 }
 
 /// A collation to try: the query string with some of its tokens replaced,
@@ -135,31 +255,37 @@ struct Slot<'a> {
     choices: Vec<Option<&'a str>>,
 }
 
-/// The tokens of `tokens` a collation may change, each with its choices.
+/// The tokens of `tokens` a collation may change, each with its choices,
+/// leaving out those `taken` marks (joined by a combination).
 ///
 /// A token stacked on the one before it (position increment 0, such as a
 /// synonym) is left as written, as Solr's collator skips it, and so is any
 /// token over text an earlier token covers. A suggestion equal to the token
 /// keeps it. Any other is put in only where the grammar reads it as the
-/// same kind of text: in a phrase, one without a quote or a backslash; in a
-/// plain term, a plain term with no escape that does not start with `-`
-/// (which would prohibit the clause) and is not an operator. A token with
-/// no choice is left as written.
-fn slots<'a>(tokens: &'a [SpellingToken], suggestions: &'a [TermSuggestions]) -> Vec<Slot<'a>> {
+/// same kind of text ([`fits`]). A token with no choice is left as written.
+fn slots<'a>(
+    tokens: &'a [SpellingToken],
+    suggestions: &'a [TermSuggestions],
+    taken: &[bool],
+    breaks: bool,
+) -> Vec<Slot<'a>> {
     let mut slots = Vec::new();
     let mut covered = 0;
-    for (token, suggestion) in tokens.iter().zip(suggestions) {
+    for ((token, suggestion), &taken) in tokens.iter().zip(suggestions).zip(taken) {
         if token.position_increment == 0 || token.start < covered {
             continue;
         }
         covered = token.end;
+        if taken {
+            continue;
+        }
         let choices: Vec<Option<&str>> = suggestion
             .words
             .iter()
             .filter_map(|word| {
                 if word.string == token.text {
                     Some(None)
-                } else if fits(&word.string, token.in_phrase) {
+                } else if fits(&word.string, token, breaks) {
                     Some(Some(word.string.as_str()))
                 } else {
                     None
@@ -176,6 +302,10 @@ fn slots<'a>(tokens: &'a [SpellingToken], suggestions: &'a [TermSuggestions]) ->
 /// An entry of the queue of combinations: its rank and choices, its key, and
 /// the slot its parent changed to make it (`None` for the first one).
 type Entry = Reverse<(usize, Vec<usize>, Option<usize>)>;
+
+/// A set's next combination in [`collations`]: its rank, the set's index,
+/// its order among the set's combinations, and its choices; the least first.
+type Head = Reverse<(usize, usize, usize, Vec<usize>)>;
 
 /// The first child of the combination `choices`, made from it by taking the
 /// next choice of one slot: the last slot that can, at or after the last
@@ -211,67 +341,192 @@ fn next_sibling(slots: &[Slot], choices: &[usize], rank: usize, slot: usize) -> 
     Some(Reverse((rank, parent, Some(next))))
 }
 
-/// The combinations of `slots`' choices, best first, and the number of
-/// entries the queue took.
+/// The combinations of `slots`' choices, best first, each with its rank,
+/// one at a time.
 ///
 /// A combination's rank is the sum of the positions of its choices, 0 for
 /// each slot's first, as Solr's `PossibilityIterator` ranks them; of one
 /// rank, the earlier slots keep their earlier choices. Each combination
 /// taken from the queue puts back its first child and its next sibling only,
 /// each of a key no smaller, so that every combination is reached once, in
-/// order, and the queue takes at most `2 × tries + 1` entries.
-fn plan(query_str: &str, slots: &[Slot], tries: usize) -> (Vec<Candidate>, usize) {
-    let mut candidates = Vec::new();
-    let mut seen: HashSet<String> = HashSet::from([query_str.to_string()]);
-    let mut queue: BinaryHeap<Entry> = BinaryHeap::new();
-    queue.push(Reverse((0, vec![0; slots.len()], None)));
-    let mut pushed = 1;
-    for _ in 0..tries {
-        let Some(Reverse((rank, choices, changed))) = queue.pop() else {
-            break;
-        };
-        let (query, corrections) = spell(query_str, slots, &choices);
-        // A combination that spells the query, or one already taken, is not
-        // tried again; it still uses up its try.
-        if seen.insert(query.clone()) {
-            candidates.push(Candidate { query, corrections });
-        }
-        let from = changed.unwrap_or(0);
-        if let Some(child) = first_child(slots, &choices, rank, from) {
-            queue.push(child);
-            pushed += 1;
-        }
-        if let Some(slot) = changed
-            && let Some(sibling) = next_sibling(slots, &choices, rank, slot)
-        {
-            queue.push(sibling);
-            pushed += 1;
-        }
-    }
-    (candidates, pushed)
+/// order, and the queue takes at most `2 × n + 1` entries for `n` taken.
+struct Ranked<'s, 'a> {
+    slots: &'s [Slot<'a>],
+    queue: BinaryHeap<Entry>,
+    /// The entries the queue took.
+    pushed: usize,
 }
 
-/// `query_str` with each slot's chosen word put in, and the words put in.
-fn spell(query_str: &str, slots: &[Slot], choices: &[usize]) -> (String, Vec<Correction>) {
-    let mut query = String::with_capacity(query_str.len());
-    let mut corrections = Vec::new();
-    let mut at = 0;
+impl<'s, 'a> Ranked<'s, 'a> {
+    fn new(slots: &'s [Slot<'a>]) -> Self {
+        let mut queue = BinaryHeap::new();
+        queue.push(Reverse((0, vec![0; slots.len()], None)));
+        Self {
+            slots,
+            queue,
+            pushed: 1,
+        }
+    }
+}
+
+impl Iterator for Ranked<'_, '_> {
+    type Item = (usize, Vec<usize>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let Reverse((rank, choices, changed)) = self.queue.pop()?;
+        let from = changed.unwrap_or(0);
+        if let Some(child) = first_child(self.slots, &choices, rank, from) {
+            self.queue.push(child);
+            self.pushed += 1;
+        }
+        if let Some(slot) = changed
+            && let Some(sibling) = next_sibling(self.slots, &choices, rank, slot)
+        {
+            self.queue.push(sibling);
+            self.pushed += 1;
+        }
+        Some((rank, choices))
+    }
+}
+
+/// Two adjacent tokens a collation may join, and the word it puts in their
+/// place (Issue #1998).
+struct Join<'a> {
+    /// The index of the first of the two tokens.
+    first: usize,
+    /// The byte offsets in the query string the join replaces: from the
+    /// first token's start to the second's end.
+    start: usize,
+    end: usize,
+    /// The two tokens with a space between them, as the correction names
+    /// them.
+    token: &'a str,
+    /// The joined word.
+    word: &'a str,
+}
+
+impl Join<'_> {
+    /// Whether the join replaces any of `start..end`.
+    fn covers(&self, start: usize, end: usize) -> bool {
+        start < self.end && self.start < end
+    }
+}
+
+/// The joins of `suggestions`: those past the tokens', each over two
+/// adjacent tokens that may be joined, whose joined word the grammar reads
+/// in their place; in the order of the query.
+fn joins<'a>(tokens: &'a [SpellingToken], suggestions: &'a [TermSuggestions]) -> Vec<Join<'a>> {
+    let mut joins: Vec<Join> = suggestions
+        .iter()
+        .skip(tokens.len())
+        .filter_map(|suggestion| {
+            let first = tokens.windows(2).position(|pair| {
+                pair[1].joins_previous
+                    && pair[0].start == suggestion.start_offset
+                    && pair[1].end == suggestion.end_offset
+            })?;
+            let word = suggestion.words.first()?.string.as_str();
+            fits(word, &tokens[first], false).then_some(Join {
+                first,
+                start: tokens[first].start,
+                end: tokens[first + 1].end,
+                token: &suggestion.token,
+                word,
+            })
+        })
+        .collect();
+    joins.sort_by_key(|join| join.first);
+    joins.dedup_by_key(|join| join.first);
+    joins
+}
+
+/// The sets of `joins` whose texts do not overlap, as indexes, the empty set
+/// first, then in the order of their joins' positions, a set before its
+/// extensions; at most `limit` of them.
+fn join_sets(joins: &[Join], limit: usize) -> Vec<Vec<usize>> {
+    fn extend(
+        joins: &[Join],
+        set: &mut Vec<usize>,
+        from: usize,
+        limit: usize,
+        sets: &mut Vec<Vec<usize>>,
+    ) {
+        if sets.len() >= limit {
+            return;
+        }
+        sets.push(set.clone());
+        for next in from..joins.len() {
+            let join = &joins[next];
+            if set
+                .iter()
+                .any(|&taken| joins[taken].covers(join.start, join.end))
+            {
+                continue;
+            }
+            set.push(next);
+            extend(joins, set, next + 1, limit, sets);
+            set.pop();
+        }
+    }
+    let mut sets = Vec::new();
+    extend(joins, &mut Vec::new(), 0, limit, &mut sets);
+    sets
+}
+
+/// `query_str` with each slot's chosen word put in, and `joins` too, and
+/// the words put in, in the order of the query. A word with a space in a
+/// plain term, a break, is put in as a phrase; a join replaces both of its
+/// tokens. `None` if two of them would replace overlapping text, which
+/// [`collations`] does not choose.
+fn spell(
+    query_str: &str,
+    slots: &[Slot],
+    choices: &[usize],
+    joins: &[&Join],
+) -> Option<(String, Vec<Correction>)> {
+    let mut edits: Vec<(usize, usize, String, Correction)> = Vec::new();
     for (slot, &choice) in slots.iter().zip(choices) {
         let Some(word) = slot.choices[choice] else {
             continue;
         };
-        query.push_str(&query_str[at..slot.token.start]);
-        query.push_str(word);
-        at = slot.token.end;
-        corrections.push(Correction {
-            token: slot.token.text.clone(),
-            start_offset: slot.token.start,
-            end_offset: slot.token.end,
+        let token = slot.token;
+        let text = if !token.in_phrase && word.contains(' ') {
+            format!("\"{word}\"")
+        } else {
+            word.to_string()
+        };
+        let correction = Correction {
+            token: token.text.clone(),
+            start_offset: token.start,
+            end_offset: token.end,
             word: word.to_string(),
-        });
+        };
+        edits.push((token.start, token.end, text, correction));
+    }
+    for join in joins {
+        let correction = Correction {
+            token: join.token.to_string(),
+            start_offset: join.start,
+            end_offset: join.end,
+            word: join.word.to_string(),
+        };
+        edits.push((join.start, join.end, join.word.to_string(), correction));
+    }
+    edits.sort_by_key(|edit| edit.0);
+    let mut query = String::with_capacity(query_str.len());
+    let mut corrections = Vec::with_capacity(edits.len());
+    let mut at = 0;
+    for (start, end, text, correction) in edits {
+        if start < at {
+            return None;
+        }
+        query.push_str(&query_str[at..start]);
+        query.push_str(&text);
+        at = end;
+        corrections.push(correction);
     }
     query.push_str(&query_str[at..]);
-    (query, corrections)
+    Some((query, corrections))
 }
 
 /// The collations of `query_str` to try, best first (Issue #1991): its
@@ -280,20 +535,96 @@ fn spell(query_str: &str, slots: &[Slot], choices: &[usize]) -> (String, Vec<Cor
 /// first. Each combination uses up a try; one that spells the query as it
 /// is, or a string an earlier one spelled, is left out. With `tries` 1 it
 /// is the query with each token replaced by its best suggestion, or none.
+///
+/// The suggestions past the tokens' are joins of two tokens (Issue #1998).
+/// For each set of joins that do not overlap ([`join_sets`]), the tokens
+/// whose text no join of the set covers are ranked as above, a join counting
+/// 0; the combinations of all the sets are taken by rank, then by set, so
+/// that of one rank the collation with no join comes first, as in Solr.
+/// When no token can change, the empty set gives no combination, so that it
+/// uses up no try. A word with a space, a break, is put in a plain term only
+/// with `breaks`, as a phrase.
 pub(crate) fn collations(
     query_str: &str,
     tokens: &[SpellingToken],
     suggestions: &[TermSuggestions],
     tries: usize,
+    breaks: bool,
 ) -> Vec<Candidate> {
-    plan(query_str, &slots(tokens, suggestions), tries).0
+    let own = &suggestions[..tokens.len().min(suggestions.len())];
+    let joins = joins(tokens, suggestions);
+    // The empty set may give no combination (below), so one set more.
+    let sets = join_sets(&joins, tries.saturating_add(1));
+    let sets_slots: Vec<Vec<Slot>> = sets
+        .iter()
+        .map(|set| {
+            let taken: Vec<bool> = tokens
+                .iter()
+                .map(|token| {
+                    set.iter()
+                        .any(|&join| joins[join].covers(token.start, token.end))
+                })
+                .collect();
+            slots(tokens, own, &taken, breaks)
+        })
+        .collect();
+    // With no join and no token that can change, a combination would spell
+    // the query as it is: none is taken, so that the joins get the tries, as
+    // Solr skips a selection that changes nothing.
+    let mut streams: Vec<Option<Ranked>> = sets
+        .iter()
+        .zip(&sets_slots)
+        .map(|(set, slots)| {
+            let unchanged = set.is_empty()
+                && slots
+                    .iter()
+                    .all(|slot| slot.choices.iter().all(Option::is_none));
+            (!unchanged).then(|| Ranked::new(slots))
+        })
+        .collect();
+    // Each set's next combination, by rank, then set, then its order.
+    let mut heads: BinaryHeap<Head> = BinaryHeap::new();
+    for (at, stream) in streams.iter_mut().enumerate() {
+        if let Some((rank, choices)) = stream.as_mut().and_then(Iterator::next) {
+            heads.push(Reverse((rank, at, 0, choices)));
+        }
+    }
+    let mut candidates = Vec::new();
+    let mut seen: HashSet<String> = HashSet::from([query_str.to_string()]);
+    for _ in 0..tries {
+        let Some(Reverse((_, at, order, choices))) = heads.pop() else {
+            break;
+        };
+        if let Some((rank, next)) = streams[at].as_mut().and_then(Iterator::next) {
+            heads.push(Reverse((rank, at, order + 1, next)));
+        }
+        let set: Vec<&Join> = sets[at].iter().map(|&join| &joins[join]).collect();
+        let Some((query, corrections)) = spell(query_str, &sets_slots[at], &choices, &set) else {
+            continue;
+        };
+        // A combination that spells the query, or one already taken, is not
+        // tried again; it still uses up its try.
+        if seen.insert(query.clone()) {
+            candidates.push(Candidate { query, corrections });
+        }
+    }
+    candidates
 }
 
-/// Whether `word` reads as the same kind of text where a token stood
-/// ([`slots`]).
-fn fits(word: &str, in_phrase: bool) -> bool {
-    if in_phrase {
+/// Whether `word` reads as the same kind of text where `token` stood
+/// ([`slots`]): in a phrase, one without a quote or a backslash; with
+/// `breaks`, a word with a space (a break) in a plain term that the token is
+/// the whole of, which is put in as a phrase; otherwise, a plain term with
+/// no escape that does not start with `-` (which would prohibit the clause)
+/// and is not an operator.
+fn fits(word: &str, token: &SpellingToken, breaks: bool) -> bool {
+    if token.in_phrase {
         return !word.contains(['"', '\\']);
+    }
+    if breaks && word.contains(' ') {
+        return token.is_whole_term()
+            && !word.contains(['"', '\\'])
+            && word.split(' ').all(|part| !part.is_empty());
     }
     reads_as_plain_term(word) && !word.starts_with('-') && !matches!(word, "AND" | "OR" | "NOT")
 }
@@ -301,6 +632,16 @@ fn fits(word: &str, in_phrase: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The collations of a query without breaks, as before Issue #1998.
+    fn collations(
+        query: &str,
+        tokens: &[SpellingToken],
+        suggestions: &[TermSuggestions],
+        tries: usize,
+    ) -> Vec<Candidate> {
+        super::collations(query, tokens, suggestions, tries, false)
+    }
 
     fn token(start: usize, end: usize, in_phrase: bool) -> SpellingToken {
         SpellingToken {
@@ -310,6 +651,12 @@ mod tests {
             end,
             in_phrase,
             position_increment: 1,
+            // A term or phrase of its own, of its own clause.
+            span: start,
+            span_start: start,
+            span_end: end,
+            clause_start: start,
+            joins_previous: false,
         }
     }
 
@@ -662,6 +1009,275 @@ mod tests {
         );
     }
 
+    /// A token that may be joined with the one before it.
+    fn joining(query: &str, start: usize, end: usize) -> SpellingToken {
+        SpellingToken {
+            joins_previous: true,
+            ..named(query, start, end)
+        }
+    }
+
+    /// The join of the tokens over `start..end`, `token` their texts.
+    fn join(token: &str, start: usize, end: usize, word: &str) -> TermSuggestions {
+        TermSuggestions {
+            token: token.to_string(),
+            start_offset: start,
+            end_offset: end,
+            ..words(&[word])
+        }
+    }
+
+    fn breaking(
+        query: &str,
+        tokens: &[SpellingToken],
+        suggestions: &[TermSuggestions],
+    ) -> Vec<String> {
+        queries(super::collations(query, tokens, suggestions, 5, true))
+    }
+
+    /// Issue #1998: a break, a word with a space, is put in a plain term as
+    /// a phrase, keeping the clause's field, `+` and boost, and in a phrase
+    /// as it is; not in a term of several tokens, and not without breaks.
+    #[test]
+    fn a_break_is_written_as_a_phrase() {
+        let cases: [(&str, usize, usize, &str); 4] = [
+            ("title:icecream", 6, 14, "title:\"ice cream\""),
+            ("+icecream", 1, 9, "+\"ice cream\""),
+            ("icecream^2", 0, 8, "\"ice cream\"^2"),
+            ("foo icecream", 4, 12, "foo \"ice cream\""),
+        ];
+        for (query, start, end, expected) in cases {
+            let tokens = [named(query, start, end)];
+            assert_eq!(
+                breaking(query, &tokens, &[words(&["ice cream"])]),
+                [expected],
+                "{query}"
+            );
+            // Without breaks, as before Issue #1998.
+            assert!(collations(query, &tokens, &[words(&["ice cream"])], 5).is_empty());
+        }
+        let phrase = "\"chocolate icecream\"";
+        let tokens = [
+            SpellingToken {
+                text: "chocolate".to_string(),
+                ..token(1, 10, true)
+            },
+            SpellingToken {
+                text: "icecream".to_string(),
+                ..token(11, 19, true)
+            },
+        ];
+        assert_eq!(
+            breaking(phrase, &tokens, &[words(&[]), words(&["ice cream"])]),
+            ["\"chocolate ice cream\""]
+        );
+        // "x-icecream" is one term of two tokens: a phrase in its place would
+        // not read as the term.
+        let query = "x-icecream";
+        let part = SpellingToken {
+            span: 0,
+            span_start: 0,
+            span_end: 10,
+            ..named(query, 2, 10)
+        };
+        assert!(breaking(query, &[part], &[words(&["ice cream"])]).is_empty());
+        // A part with a quote is left out.
+        assert!(
+            breaking(
+                "icecream",
+                &[named("icecream", 0, 8)],
+                &[words(&["ic\"e cream"])]
+            )
+            .is_empty()
+        );
+    }
+
+    /// Issue #1998: a break's correction names the token and the parts.
+    #[test]
+    fn a_break_and_a_join_list_their_corrections() {
+        let query = "icecream ice cream";
+        let tokens = [
+            named(query, 0, 8),
+            named(query, 9, 12),
+            joining(query, 13, 18),
+        ];
+        let suggestions = [
+            words(&["ice cream"]),
+            words(&[]),
+            words(&[]),
+            join("ice cream", 9, 18, "icecream"),
+        ];
+        let got = super::collations(query, &tokens, &suggestions, 5, true);
+        assert_eq!(
+            queries(got.clone()),
+            ["\"ice cream\" ice cream", "\"ice cream\" icecream"]
+        );
+        let correction = |token: &str, start, end, word: &str| Correction {
+            token: token.to_string(),
+            start_offset: start,
+            end_offset: end,
+            word: word.to_string(),
+        };
+        assert_eq!(
+            got[1].corrections,
+            [
+                correction("icecream", 0, 8, "ice cream"),
+                correction("ice cream", 9, 18, "icecream")
+            ]
+        );
+    }
+
+    /// Issue #1998: a join replaces both of its tokens, the field of the
+    /// first kept; only tokens the parser marks joinable are joined.
+    #[test]
+    fn a_join_replaces_both_tokens() {
+        let query = "title:ice title:cream";
+        let tokens = [named(query, 6, 9), joining(query, 16, 21)];
+        let suggestions = [words(&[]), words(&[]), join("ice cream", 6, 21, "icecream")];
+        assert_eq!(
+            queries(collations(query, &tokens, &suggestions, 5)),
+            ["title:icecream"]
+        );
+        let apart = [named(query, 6, 9), named(query, 16, 21)];
+        assert!(collations(query, &apart, &suggestions, 5).is_empty());
+        // A joined word the grammar would not read as a term is left out.
+        let bad = [
+            words(&[]),
+            words(&[]),
+            join("ice cream", 6, 21, "ice:cream"),
+        ];
+        assert!(collations(query, &tokens, &bad, 5).is_empty());
+    }
+
+    /// Issue #1998: Solr's ranking with word breaks. For "aaa bbb", "aaa"
+    /// has a correction then a break, "bbb" a correction, and the two join:
+    /// the plain corrections (rank 0), the join (rank 0, after them), then
+    /// the break (rank 1); the join never with a correction of its tokens.
+    #[test]
+    fn a_join_comes_after_the_corrections_of_its_rank() {
+        let query = "aaa bbb";
+        let tokens = [named(query, 0, 3), joining(query, 4, 7)];
+        let suggestions = [
+            words(&["aab", "aa a"]),
+            words(&["bbc"]),
+            join("aaa bbb", 0, 7, "aaabbb"),
+        ];
+        assert_eq!(
+            queries(super::collations(query, &tokens, &suggestions, 5, true)),
+            ["aab bbc", "aaabbb", "\"aa a\" bbc"]
+        );
+    }
+
+    /// Issue #1998: the sets of joins that do not overlap, the empty set
+    /// first, then by their joins' positions, a set before its extensions;
+    /// `max_collation_tries` bounds them. Each set's first combination is of
+    /// rank 0, so the sets come in their order.
+    #[test]
+    fn the_sets_of_joins_come_in_order() {
+        let query = "a b c d";
+        let tokens = [
+            named(query, 0, 1),
+            joining(query, 2, 3),
+            joining(query, 4, 5),
+            joining(query, 6, 7),
+        ];
+        let none = words(&[]);
+        let suggestions = [
+            none.clone(),
+            none.clone(),
+            none.clone(),
+            none.clone(),
+            join("a b", 0, 3, "ab"),
+            join("b c", 2, 5, "bc"),
+            join("c d", 4, 7, "cd"),
+        ];
+        // With no word to change, the empty set uses up no try.
+        assert_eq!(
+            queries(collations(query, &tokens, &suggestions, 5)),
+            ["ab c d", "ab cd", "a bc d", "a b cd"]
+        );
+        assert_eq!(
+            queries(collations(query, &tokens, &suggestions, 2)),
+            ["ab c d", "ab cd"]
+        );
+        assert_eq!(
+            queries(collations(query, &tokens, &suggestions, 1)),
+            ["ab c d"]
+        );
+    }
+
+    /// Issue #1998: tokens whose texts overlap (an n-gram analyzer's) are
+    /// never replaced together: a join takes out every token it covers, and
+    /// two joins over overlapping text are not combined.
+    #[test]
+    fn overlapping_text_is_replaced_once() {
+        let query = "abc";
+        let tokens = [
+            named(query, 0, 1),
+            joining(query, 0, 2),
+            named(query, 1, 2),
+            joining(query, 1, 3),
+        ];
+        let suggestions = [
+            words(&[]),
+            words(&[]),
+            words(&["x"]),
+            words(&[]),
+            join("a ab", 0, 2, "aab"),
+            join("b bc", 1, 3, "bbc"),
+        ];
+        assert_eq!(
+            queries(collations(query, &tokens, &suggestions, 10)),
+            ["axc", "aabc", "abbc"]
+        );
+    }
+
+    /// Issue #1998: when every token's only choice is itself (`Always`, the
+    /// words held), the query as it is uses up no try, and a join is tried.
+    #[test]
+    fn a_join_is_tried_when_every_word_is_kept() {
+        let query = "ice cream";
+        let tokens = [named(query, 0, 3), joining(query, 4, 9)];
+        let suggestions = [
+            words(&["ice"]),
+            words(&["cream"]),
+            join("ice cream", 0, 9, "icecream"),
+        ];
+        assert_eq!(
+            queries(collations(query, &tokens, &suggestions, 1)),
+            ["icecream"]
+        );
+    }
+
+    /// Issue #1998: a token's breaks are put after each of the checker's
+    /// suggestions in turn, up to the most; a word taken already is left out.
+    #[test]
+    fn breaks_interleave_with_the_suggestions() {
+        let word = |s: &str| SuggestWord {
+            string: s.to_string(),
+            score: 0.5,
+            freq: 1,
+        };
+        let strings = |words: Vec<SuggestWord>| -> Vec<String> {
+            words.into_iter().map(|w| w.string).collect()
+        };
+        let checker = vec![word("a"), word("b"), word("c")];
+        let breaks = vec![word("x y"), word("z w")];
+        assert_eq!(
+            strings(interleave(checker.clone(), breaks.clone(), 4)),
+            ["a", "x y", "b", "z w"]
+        );
+        assert_eq!(
+            strings(interleave(checker.clone(), breaks.clone(), 10)),
+            ["a", "x y", "b", "z w", "c"]
+        );
+        assert_eq!(strings(interleave(Vec::new(), breaks, 1)), ["x y"]);
+        assert_eq!(
+            strings(interleave(checker, vec![word("a"), word("q r")], 3)),
+            ["a", "b", "q r"]
+        );
+    }
+
     /// The queue takes at most two entries per try and one, however many
     /// tokens there are.
     #[test]
@@ -670,9 +1286,9 @@ mod tests {
         let tokens: Vec<SpellingToken> =
             (0..1000).map(|i| named(&query, i * 3, i * 3 + 2)).collect();
         let suggestions: Vec<TermSuggestions> = (0..1000).map(|_| words(&["cd", "ef"])).collect();
-        let slots = slots(&tokens, &suggestions);
-        let (candidates, pushed) = plan(&query, &slots, 100);
-        assert_eq!(candidates.len(), 100);
-        assert!(pushed <= 2 * 100 + 1, "{pushed}");
+        let slots = slots(&tokens, &suggestions, &[false; 1000], false);
+        let mut ranked = Ranked::new(&slots);
+        assert_eq!(ranked.by_ref().take(100).count(), 100);
+        assert!(ranked.pushed <= 2 * 100 + 1, "{}", ranked.pushed);
     }
 }

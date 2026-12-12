@@ -20,7 +20,7 @@ use super::suggest::{CheckerSettings, field_problem};
 use crate::error::{LaurusError, Result};
 use crate::lexical::query::parser::SpellingToken;
 use crate::lexical::search::features::spell_correct::{
-    Correction, TermSuggestions, collations, suggest_tokens,
+    Correction, TermSuggestions, WordBreaks, collations, suggest_tokens,
 };
 use crate::lexical::search::searcher::{LexicalSearchQuery, TotalHits, TrackTotalHits};
 use crate::spelling::{DirectSpellChecker, StringDistance, SuggestMode, SuggestWordComparator};
@@ -124,6 +124,16 @@ pub struct SpellCorrection {
     pub comparator: SuggestWordComparator,
     /// See [`DirectSpellChecker::string_distance`] (Issue #1994).
     pub string_distance: StringDistance,
+    /// Also suggest splitting a word into two terms of its field, put in
+    /// a plain term as a phrase (Issue #1998), as Solr's
+    /// `WordBreakSolrSpellChecker` with `breakWords`. `false`, the
+    /// default, splits nothing.
+    pub break_words: bool,
+    /// Also suggest joining two adjacent words with only whitespace
+    /// between them into one term of their field (Issue #1998), as
+    /// Solr's `WordBreakSolrSpellChecker` with `combineWords`. `false`,
+    /// the default, joins nothing.
+    pub combine_words: bool,
 }
 
 impl Default for SpellCorrection {
@@ -156,6 +166,8 @@ impl SpellCorrection {
             max_query_frequency: defaults.max_query_frequency(),
             comparator: defaults.comparator(),
             string_distance: defaults.string_distance(),
+            break_words: false,
+            combine_words: false,
         }
     }
 
@@ -259,6 +271,26 @@ impl SpellCorrection {
     pub fn string_distance(mut self, string_distance: StringDistance) -> Self {
         self.string_distance = string_distance;
         self
+    }
+
+    /// Sets [`Self::break_words`].
+    pub fn break_words(mut self, break_words: bool) -> Self {
+        self.break_words = break_words;
+        self
+    }
+
+    /// Sets [`Self::combine_words`].
+    pub fn combine_words(mut self, combine_words: bool) -> Self {
+        self.combine_words = combine_words;
+        self
+    }
+
+    /// The word breaks the correction asks for.
+    fn word_breaks(&self) -> WordBreaks {
+        WordBreaks {
+            break_words: self.break_words,
+            combine_words: self.combine_words,
+        }
     }
 
     /// The checker, its settings checked as a
@@ -525,6 +557,7 @@ impl Engine {
                 &tokens,
                 &result.suggestions,
                 correction.max_collation_tries,
+                correction.break_words,
             );
             for candidate in candidates {
                 if result.collations.len() >= correction.max_collations || interrupt.cut().is_some()
@@ -729,6 +762,7 @@ impl Engine {
                 checker,
                 correction.num_sug,
                 correction.suggest_mode,
+                correction.word_breaks(),
                 tokens,
                 || interrupt.check_at(Site::SuggestToken),
             )
@@ -784,6 +818,26 @@ mod tests {
                 .unwrap();
             assert_eq!(checker.string_distance(), distance);
         }
+    }
+
+    /// Issue #1998: neither words are split nor joined by default.
+    #[test]
+    fn word_breaks_are_off_by_default() {
+        let correction = SpellCorrection::new();
+        assert!(!correction.break_words && !correction.combine_words);
+        assert_eq!(correction.word_breaks(), WordBreaks::default());
+        let breaks = SpellCorrection::new().break_words(true);
+        assert!(breaks.word_breaks().break_words && !breaks.word_breaks().combine_words);
+        let joins = SpellCorrection::new().combine_words(true);
+        assert!(!joins.word_breaks().break_words && joins.word_breaks().combine_words);
+        let both = SpellCorrection::new().break_words(true).combine_words(true);
+        assert_eq!(
+            both.word_breaks(),
+            WordBreaks {
+                break_words: true,
+                combine_words: true
+            }
+        );
     }
 
     /// A setting the checker refuses is refused, naming the option.

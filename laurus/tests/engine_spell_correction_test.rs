@@ -554,6 +554,65 @@ async fn the_string_distance_scores_the_suggestions() {
     );
 }
 
+/// Issue #1998: with `break_words`, a word written as one is split into
+/// two terms of its field and put in as a phrase; with `combine_words`, two
+/// words written apart are joined into one term. Neither without its
+/// switch: "icecream" and "cream" are more than two edits from the words
+/// the checker could suggest, and "ice" is too short to get suggestions.
+#[tokio::test]
+async fn words_are_split_and_joined_when_asked() {
+    let split = engine_of(&["ice cream", "vanilla"]).await;
+    let breaks = SpellCorrection::new().break_words(true);
+    let response = corrected(&split, "vanila icecream", breaks.clone()).await;
+    assert_eq!(collations(&response), ["vanilla \"ice cream\""]);
+    let corrections = &result(&response).collations[0].corrections;
+    assert_eq!(corrections[1].token, "icecream");
+    assert_eq!(corrections[1].word, "ice cream");
+    assert!(
+        collations(&corrected(&split, "vanila icecream", SpellCorrection::new()).await)
+            .iter()
+            .all(|c| !c.contains("ice cream"))
+    );
+    // In `Always`, a word the index holds is its own first suggestion, and
+    // its split still comes after it, within `num_sug` 1.
+    let held = engine_of(&["icecream", "ice cream"]).await;
+    let always = SpellCorrection::new()
+        .break_words(true)
+        .suggest_mode(SuggestMode::Always);
+    let response = corrected(&held, "icecream", always).await;
+    let first: Vec<&str> = result(&response).suggestions[0]
+        .words
+        .iter()
+        .map(|w| w.string.as_str())
+        .collect();
+    assert_eq!(first, ["icecream", "ice cream"]);
+    // In a phrase, the space is put in.
+    let response = corrected(&split, "\"icecream\"", breaks).await;
+    assert_eq!(collations(&response), ["\"ice cream\""]);
+
+    let joined = engine_of(&["icecream parlor"]).await;
+    let combine = SpellCorrection::new().combine_words(true);
+    let response = corrected(&joined, "ice cream", combine.clone()).await;
+    assert_eq!(collations(&response), ["icecream"]);
+    let correction = &result(&response).collations[0].corrections[0];
+    assert_eq!(
+        (
+            correction.token.as_str(),
+            correction.start_offset,
+            correction.end_offset
+        ),
+        ("ice cream", 0, 9)
+    );
+    // The join is reported after the words' suggestions.
+    let suggestions = &result(&response).suggestions;
+    assert_eq!(suggestions.len(), 3);
+    assert_eq!(suggestions[2].token, "ice cream");
+    assert_eq!(suggestions[2].words[0].string, "icecream");
+    assert!(collations(&corrected(&joined, "ice cream", SpellCorrection::new()).await).is_empty());
+    // Not across an operator.
+    assert!(collations(&corrected(&joined, "ice OR cream", combine).await).is_empty());
+}
+
 /// A query that is not a query string has no words to correct, and a
 /// setting the checker refuses is refused, before anything is searched.
 #[tokio::test]
