@@ -81,7 +81,7 @@ You can compose custom analyzers from the following components:
 
 - **Tokenizers:** `whitespace`, `unicode_word`, `regex`, `ngram`, `lindera`, `whole`
 - **Char filters:** `unicode_normalization`, `pattern_replace`, `mapping`, `japanese_iteration_mark`
-- **Token filters:** `lowercase`, `stop`, `stem`, `boost`, `limit`, `strip`, `remove_empty`, `flatten_graph`
+- **Token filters:** `lowercase`, `stop`, `stem`, `boost`, `limit`, `strip`, `remove_empty`, `flatten_graph`, `shingle`
 
 ### Embedders
 

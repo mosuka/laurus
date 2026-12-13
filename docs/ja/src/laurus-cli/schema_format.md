@@ -598,9 +598,10 @@ token_filters = [{ type = "...", ... }, ...]  # 省略可能
 | `type` | 必須キー | 省略可能キー | 説明 |
 | :--- | :--- | :--- | :--- |
 | `"lowercase"` | -- | -- | 各トークンを小文字にする |
-| `"stop"` | -- | `words`（デフォルト: 英語のストップワード） | ストップワードを取り除く |
+| `"stop"` | -- | `words`（デフォルト: 英語のストップワード）、`remove_stopped`（デフォルト `true`） | ストップワードを取り除く。`remove_stopped = false` なら取り除かずに印を付けて残し、後ろの `shingle` フィルターが埋める。後ろのフィルターが落とさない印付きの語はインデックスに入り、`remove_empty` は落とす。取り除いたストップワードは位置を空けないので、既定の `stop` の後ろの `shingle` は前後の語をつなぐ（Lucene と Elasticsearch は空きを埋める）（Issue #2004） |
 | `"stem"` | -- | `stem_type`（`"porter"`（デフォルト）/ `"simple"` / `"identity"`） | 各トークンを語幹にする |
 | `"boost"` | `boost` | -- | 各トークンのブーストに `boost` を掛ける。`boost` は有限で 0 以上。フィールドへのクエリは各語のブーストにトークンのブーストを掛けるので、このフィルターはフィールドのクエリの語に重みを付ける。索引の時にはトークンのブーストを使わない（Issue #1701。[クエリ DSL → ブースト](../concepts/query_dsl.md#ブースト) を参照） |
+| `"shingle"` | -- | `min_shingle_size`（デフォルト `2`）、`max_shingle_size`（デフォルト `2`。`min_shingle_size` との差は 3 まで）、`output_unigrams`（デフォルト `true`）、`output_unigrams_if_no_shingles`（デフォルト `false`）、`token_separator`（デフォルト `" "`）、`filler_token`（デフォルト `"_"`） | 隣り合うトークンを語の n-gram につなぐ（Lucene の `ShingleFilter` と同じ）。サイズ 2〜3 なら "ice cream sundae" から "ice"、"ice cream"、"ice cream sundae"、"cream"、"cream sundae"、"sundae" を出す。位置の空きと、`remove_stopped = false` の `stop` が印を付けたストップワードは `filler_token` になる。Lucene と違い、積まれたトークン（同義語）は shingle につながない。こう解析したフィールドは語の並びの頻度を持ち、言語モデルが読む。検索に使うためのものではなく、位置も本文の位置ではないので、このフィールドへの句の検索は本文と同じには一致しない（Issue #2004） |
 | `"limit"` | `limit` | -- | 先頭の `limit` 個のトークンだけを残す |
 | `"strip"` | -- | -- | 各トークンの前後の空白を取り除く |
 | `"remove_empty"` | -- | -- | 空のトークンを取り除く |

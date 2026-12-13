@@ -602,9 +602,10 @@ Each component is a table whose `type` key selects the component; its other keys
 | `type` | Required keys | Optional keys | Description |
 | :--- | :--- | :--- | :--- |
 | `"lowercase"` | -- | -- | Lowercases each token |
-| `"stop"` | -- | `words` (default: English stop words) | Removes stop words |
+| `"stop"` | -- | `words` (default: English stop words), `remove_stopped` (default `true`) | Removes stop words. With `remove_stopped = false` it keeps them, marked as stopped, for a later `shingle` filter to fill; a marked word that no later filter drops is indexed, and `remove_empty` drops it. A removed stop word leaves no gap, so a `shingle` filter after the default `stop` joins the words around it, where Lucene's and Elasticsearch's fill the gap (Issue #2004) |
 | `"stem"` | -- | `stem_type` (`"porter"` (default) / `"simple"` / `"identity"`) | Reduces each token to its stem |
 | `"boost"` | `boost` | -- | Multiplies each token's boost by `boost`, which must be finite and at least 0. A query on the field multiplies each term's boost by its tokens' boost, so the filter weights the field's query terms; indexing does not use a token's boost (Issue #1701, see [Query DSL → Boost](../concepts/query_dsl.md#boost)) |
+| `"shingle"` | -- | `min_shingle_size` (default `2`), `max_shingle_size` (default `2`, at most 3 more than `min_shingle_size`), `output_unigrams` (default `true`), `output_unigrams_if_no_shingles` (default `false`), `token_separator` (default `" "`), `filler_token` (default `"_"`) | Joins adjacent tokens into word n-grams, as Lucene's `ShingleFilter`: "ice cream sundae" with sizes 2 to 3 gives "ice", "ice cream", "ice cream sundae", "cream", "cream sundae" and "sundae". A position gap, and a stop word marked by `stop` with `remove_stopped = false`, become `filler_token`. Unlike Lucene's, a stacked token (a synonym) is not joined into shingles. A field analyzed so holds how often words follow each other, for a language model; it is not meant to be searched, and its positions are not those of the text, so a phrase query on it does not match as on the text (Issue #2004) |
 | `"limit"` | `limit` | -- | Keeps at most `limit` tokens |
 | `"strip"` | -- | -- | Trims leading and trailing whitespace from each token |
 | `"remove_empty"` | -- | -- | Removes empty tokens |

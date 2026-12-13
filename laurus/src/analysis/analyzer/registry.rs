@@ -39,6 +39,7 @@ use crate::analysis::token_filter::flatten_graph::FlattenGraphFilter;
 use crate::analysis::token_filter::limit::LimitFilter;
 use crate::analysis::token_filter::lowercase::LowercaseFilter;
 use crate::analysis::token_filter::remove_empty::RemoveEmptyFilter;
+use crate::analysis::token_filter::shingle::ShingleFilter;
 use crate::analysis::token_filter::stem::{StemFilter, identity::IdentityStemmer};
 use crate::analysis::token_filter::stop::StopFilter;
 use crate::analysis::token_filter::strip::StripFilter;
@@ -334,13 +335,17 @@ pub fn create_analyzer_from_definition(
     for (i, tf_config) in definition.token_filters.iter().enumerate() {
         let tf: Arc<dyn Filter> = match tf_config {
             TokenFilterConfig::Lowercase => Arc::new(LowercaseFilter::new()),
-            TokenFilterConfig::Stop { words } => {
-                if let Some(word_list) = words {
+            TokenFilterConfig::Stop {
+                words,
+                remove_stopped,
+            } => {
+                let filter = if let Some(word_list) = words {
                     let set: HashSet<String> = word_list.iter().cloned().collect();
-                    Arc::new(StopFilter::with_stop_words(set))
+                    StopFilter::with_stop_words(set)
                 } else {
-                    Arc::new(StopFilter::new())
-                }
+                    StopFilter::new()
+                };
+                Arc::new(filter.remove_stopped(*remove_stopped))
             }
             TokenFilterConfig::Stem { stem_type } => {
                 let stemmer_name = stem_type.as_deref().unwrap_or("porter");
@@ -373,6 +378,30 @@ pub fn create_analyzer_from_definition(
             TokenFilterConfig::Strip => Arc::new(StripFilter::new()),
             TokenFilterConfig::RemoveEmpty => Arc::new(RemoveEmptyFilter::new()),
             TokenFilterConfig::FlattenGraph => Arc::new(FlattenGraphFilter::new()),
+            TokenFilterConfig::Shingle {
+                min_shingle_size,
+                max_shingle_size,
+                output_unigrams,
+                output_unigrams_if_no_shingles,
+                token_separator,
+                filler_token,
+            } => {
+                if let Some(problem) =
+                    ShingleFilter::size_problem(*min_shingle_size, *max_shingle_size)
+                {
+                    return Err(LaurusError::invalid_argument(format!(
+                        "Analyzer '{name}': token_filters[{i}]: {problem}"
+                    )));
+                }
+                let filter = ShingleFilter::new(*min_shingle_size, *max_shingle_size)?;
+                Arc::new(
+                    filter
+                        .output_unigrams(*output_unigrams)
+                        .output_unigrams_if_no_shingles(*output_unigrams_if_no_shingles)
+                        .token_separator(token_separator.clone())
+                        .filler_token(filler_token.clone()),
+                )
+            }
         };
         pipeline = pipeline.add_filter(tf);
     }
@@ -555,6 +584,7 @@ mod tests {
                 TokenFilterConfig::Lowercase,
                 TokenFilterConfig::Stop {
                     words: Some(vec!["the".into(), "a".into()]),
+                    remove_stopped: true,
                 },
             ],
         };
@@ -562,6 +592,69 @@ mod tests {
         let tokens: Vec<_> = analyzer.analyze("The quick brown fox").unwrap().collect();
         // "The" is filtered out (lowercased to "the", then stopped).
         assert_eq!(tokens.len(), 3);
+    }
+
+    /// Issue #2004: a stop filter that marks its words and a shingle filter
+    /// after it fill the stop words' places, and a shingle filter's sizes
+    /// are checked, naming the analyzer and the filter.
+    #[test]
+    fn test_create_from_definition_with_shingles() {
+        let shingles = |min: usize, max: usize| AnalyzerDefinition {
+            char_filters: vec![],
+            tokenizer: TokenizerConfig::Regex {
+                pattern: r"\w+".into(),
+                gaps: false,
+            },
+            token_filters: vec![
+                TokenFilterConfig::Lowercase,
+                TokenFilterConfig::Stop {
+                    words: Some(vec!["the".into(), "of".into()]),
+                    remove_stopped: false,
+                },
+                TokenFilterConfig::Shingle {
+                    min_shingle_size: min,
+                    max_shingle_size: max,
+                    output_unigrams: true,
+                    output_unigrams_if_no_shingles: false,
+                    token_separator: " ".into(),
+                    filler_token: "_".into(),
+                },
+            ],
+        };
+        let analyzer = create_analyzer_from_definition("shingles", &shingles(2, 2)).unwrap();
+        let texts: Vec<String> = analyzer
+            .analyze("The cream of the crop")
+            .unwrap()
+            .map(|t| t.text)
+            .collect();
+        assert_eq!(texts, ["_ cream", "cream", "cream _", "_ crop", "crop"]);
+        // Each setting reaches the filter.
+        let mut def = shingles(2, 2);
+        def.token_filters[2] = TokenFilterConfig::Shingle {
+            min_shingle_size: 2,
+            max_shingle_size: 2,
+            output_unigrams: false,
+            output_unigrams_if_no_shingles: true,
+            token_separator: "+".into(),
+            filler_token: "*".into(),
+        };
+        let analyzer = create_analyzer_from_definition("shingles", &def).unwrap();
+        let texts = |text: &str| -> Vec<String> {
+            analyzer.analyze(text).unwrap().map(|t| t.text).collect()
+        };
+        assert_eq!(
+            texts("The cream of the crop"),
+            ["*+cream", "cream+*", "*+crop"]
+        );
+        assert_eq!(texts("Cream"), ["cream"]);
+        let Err(error) = create_analyzer_from_definition("shingles", &shingles(3, 2)) else {
+            panic!("max below min is refused");
+        };
+        let error = error.to_string();
+        assert!(
+            error.contains("Analyzer 'shingles': token_filters[2]: shingle: max_shingle_size"),
+            "{error}"
+        );
     }
 
     #[test]

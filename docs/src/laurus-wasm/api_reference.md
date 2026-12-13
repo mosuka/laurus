@@ -1126,13 +1126,14 @@ See [Schema Format Reference → Analyzers](../laurus-cli/schema_format.md#analy
 | `type` | Required keys | Optional keys |
 | :--- | :--- | :--- |
 | `"lowercase"` | -- | -- |
-| `"stop"` | -- | `words` (default: English stop words) |
+| `"stop"` | -- | `words` (default: English stop words), `remove_stopped` (default `true`; `false` marks stop words for a later `"shingle"`, Issue #2004) |
 | `"stem"` | -- | `stem_type` (`"porter"`/`"simple"`/`"identity"`) |
 | `"boost"` | `boost` | -- |
 | `"limit"` | `limit` | -- |
 | `"strip"` | -- | -- |
 | `"remove_empty"` | -- | -- |
 | `"flatten_graph"` | -- | -- |
+| `"shingle"` | -- | `min_shingle_size`, `max_shingle_size`, `output_unigrams`, `output_unigrams_if_no_shingles`, `token_separator`, `filler_token` (Issue #2004; see the [schema format](../laurus-cli/schema_format.md#token-filters)) |
 
 Note that the `"lindera"` tokenizer here is a distinct path from the
 Japanese analyzer built via `JapaneseAnalyzer.fromBytes` (above): a

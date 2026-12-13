@@ -349,7 +349,7 @@ let analyzer = PipelineAnalyzer::new(Arc::new(RegexTokenizer::new()?))
 | フィルタ | 説明 |
 | :--- | :--- |
 | `LowercaseFilter` | トークンを小文字に変換 |
-| `StopFilter` | 一般的な単語を除去（"the"、"is"、"a"） |
+| `StopFilter` | 一般的な単語を除去（"the"、"is"、"a"）。`remove_stopped(false)` なら除去せずに印を付け、後ろの `ShingleFilter` が埋める（Issue #2004） |
 | `StemFilter` | 単語を語幹に縮約（"running" → "run"） |
 | `SynonymGraphFilter` | 同義語辞書でトークンを展開 |
 | `BoostFilter` | トークンのブースト値に掛ける。クエリは各語のブーストにトークンのブーストを掛ける（Issue #1701）。索引の時には使わない |
@@ -357,6 +357,7 @@ let analyzer = PipelineAnalyzer::new(Arc::new(RegexTokenizer::new()?))
 | `StripFilter` | トークンの先頭/末尾の空白を除去 |
 | `FlattenGraphFilter` | トークングラフをフラット化。インデックス時は自動でフラット化されるため、クエリのパースにも使うアナライザーには入れない（[トークングラフ](#トークングラフ)を参照） |
 | `RemoveEmptyFilter` | 空トークンを除去 |
+| `ShingleFilter` | 隣り合うトークンを語の n-gram につなぐ（"ice" と "cream" から "ice cream"）。Lucene の `ShingleFilter` と同じだが、積まれたトークンはつながない。位置の空きと印付きのストップワードは `_` になる。こう解析したフィールドは言語モデルが読むためのもので、検索に使うものではない。位置は本文の位置ではない（Issue #2004） |
 
 ### 同義語展開
 
