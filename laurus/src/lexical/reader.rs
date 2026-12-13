@@ -170,10 +170,21 @@ pub struct FieldStats {
     /// The field name.
     pub field: String,
 
-    /// Number of unique terms in this field.
+    /// Number of distinct terms in this field. A reader over several
+    /// segments sums the segments' counts, so a term several segments hold
+    /// counts once in each, and the count is exact only for one segment;
+    /// a reader of one segment gives its own (Issue #2004).
     pub unique_terms: u64,
 
-    /// Total number of term occurrences.
+    /// Total number of term occurrences in this field: every term the
+    /// analyzer emitted, stacked ones (synonyms, shingles) included, so
+    /// it can exceed the sum of the field lengths, which count positions
+    /// (Issue #2004).
+    ///
+    /// Both totals are written when a segment is, and count a document
+    /// deleted after that until a merge rewrites the segment without it,
+    /// as `doc_count` does and as Lucene's do. A field whose documents
+    /// record no length records no totals (0 and 0).
     pub total_terms: u64,
 
     /// Number of documents with this field.
@@ -198,7 +209,7 @@ pub struct FieldStatistics {
     /// Number of documents with this field.
     pub doc_count: u64,
 
-    /// Total number of terms.
+    /// Total number of term occurrences, [`FieldStats::total_terms`].
     pub total_terms: u64,
 }
 

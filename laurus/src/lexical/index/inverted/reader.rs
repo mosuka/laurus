@@ -3964,6 +3964,10 @@ impl crate::lexical::reader::LexicalIndexReader for InvertedIndexReader {
         let mut total_length_sum = 0.0f64;
         let mut min_length = u64::MAX;
         let mut max_length = 0u64;
+        // Term totals, summed (Issue #2004): a term several segments hold
+        // counts once in each `unique_terms`.
+        let mut unique_terms = 0u64;
+        let mut total_terms = 0u64;
         let mut found = false;
 
         // Aggregate statistics from all segments
@@ -3976,6 +3980,8 @@ impl crate::lexical::reader::LexicalIndexReader for InvertedIndexReader {
                 total_length_sum += segment_stats.avg_length * segment_stats.doc_count as f64;
                 min_length = min_length.min(segment_stats.min_length);
                 max_length = max_length.max(segment_stats.max_length);
+                unique_terms = unique_terms.saturating_add(segment_stats.unique_terms);
+                total_terms = total_terms.saturating_add(segment_stats.total_terms);
                 found = true;
             }
         }
@@ -3983,8 +3989,8 @@ impl crate::lexical::reader::LexicalIndexReader for InvertedIndexReader {
         if found {
             Ok(Some(crate::lexical::reader::FieldStats {
                 field: field.to_string(),
-                unique_terms: 0, // Not aggregated
-                total_terms: 0,  // Not aggregated
+                unique_terms,
+                total_terms,
                 doc_count: total_doc_count,
                 avg_length: if total_doc_count > 0 {
                     total_length_sum / total_doc_count as f64
