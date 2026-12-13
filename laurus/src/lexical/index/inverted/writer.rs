@@ -34,7 +34,7 @@ use crate::lexical::index::structures::doc_values;
 use crate::lexical::index::structures::highlight_offsets::{
     HIGHLIGHT_OFFSETS_SUFFIX, HighlightOffsetsBuilder, RecordEncoder,
 };
-use crate::lexical::index::structures::norms::NormsBuilder;
+use crate::lexical::index::structures::norms::{NormsBuilder, TermTotals};
 use crate::lexical::writer::LexicalIndexWriter;
 
 use crate::storage::Storage;
@@ -1871,8 +1871,11 @@ impl InvertedIndexWriter {
         // independent traversals of `buffered_docs` (as `.lens`/`.fstats`
         // did) is how the score bound and the on-disk length could
         // silently diverge once quantisation was introduced.
-        let norms = NormsBuilder::from_buffered(&self.buffered_docs);
-        self.write_inverted_index(&mut sink, &norms)?;
+        let mut norms = NormsBuilder::from_buffered(&self.buffered_docs);
+        let term_totals = self.write_inverted_index(&mut sink, &norms)?;
+        // Each field's term totals, counted as the dictionary was written,
+        // go in `.norms` (Issue #2004).
+        norms.set_term_totals(term_totals);
         self.write_stored_documents(&mut sink)?;
         // `.lens`/`.fstats` are no longer written (#555 Phase 5); `.norms`
         // is the sole field-length/statistics source. A segment that still
@@ -1934,12 +1937,19 @@ impl InvertedIndexWriter {
     }
 
     /// Write the inverted index to storage.
-    fn write_inverted_index(&self, sink: &mut PartSink<'_>, norms: &NormsBuilder) -> Result<()> {
+    /// Write the `.post` and `.dict` parts, and return each field's term
+    /// totals (Issue #2004), counted on the way.
+    fn write_inverted_index(
+        &self,
+        sink: &mut PartSink<'_>,
+        norms: &NormsBuilder,
+    ) -> Result<BTreeMap<String, TermTotals>> {
         // Write posting lists
         let posting_output = sink.part("post")?;
         let mut posting_writer = StructWriter::new(posting_output);
 
         let mut term_dict_builder = TermDictionaryBuilder::new();
+        let mut term_totals: BTreeMap<String, TermTotals> = BTreeMap::new();
 
         // Collect and sort terms for deterministic output
         let mut terms: Vec<_> = self.inverted_index.terms().collect();
@@ -1963,6 +1973,20 @@ impl InvertedIndexWriter {
                 // the first `:` to recover the field name. Terms that
                 // somehow lack a field prefix get a `0.0` factor and
                 // the BM25 scorer will fall back to the loose bound.
+                // The term's field for its totals (Issue #2004): the longest
+                // field name with lengths that the key starts with, since a
+                // field name may hold `:`. A field with no lengths has no
+                // `.norms` column to keep totals in.
+                if let Some(field_name) = norms.field_of_term_key(term) {
+                    match term_totals.get_mut(field_name) {
+                        Some(totals) => totals.add_term(posting_list.total_frequency),
+                        None => {
+                            let mut totals = TermTotals::default();
+                            totals.add_term(posting_list.total_frequency);
+                            term_totals.insert(field_name.to_string(), totals);
+                        }
+                    }
+                }
                 let (max_score_factor, block_max) = match term.split_once(':') {
                     Some((field_name, _)) => {
                         let avg_len = norms.avg_length_f32(field_name);
@@ -2007,7 +2031,7 @@ impl InvertedIndexWriter {
         dict_writer.close()?;
         sink.seal()?;
 
-        Ok(())
+        Ok(term_totals)
     }
 
     /// Compute the per-term tightened BM25 TF-component upper bound

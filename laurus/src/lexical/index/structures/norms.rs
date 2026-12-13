@@ -24,7 +24,8 @@
 //! delta(varint) x (N-1)     // ids[0] = min_doc_id; ids[i] = ids[i-1] + 1 + delta[i]
 //! -- field directory (num_fields entries, in field-name order) --
 //! { name(string) | present_count(varint) | sum_length(varint) | min_length(varint)
-//!   | max_length(varint) | encoding(1B: 0=all present, 1=presence bitmap follows)
+//!   | max_length(varint) | unique_terms(varint) | total_terms(varint)
+//!   | encoding(1B: 0=all present, 1=presence bitmap follows)
 //!   | [presence bitmap: ceil(N/8) bytes, LSB-first] | norms: N bytes }
 //! -- footer: CRC-32 of everything above + magic (StructWriter::close) --
 //! ```
@@ -70,7 +71,9 @@ use crate::util::alloc_bounds::{checked_capacity, checked_len};
 const NORMS_EXTENSION: &str = ".norms";
 
 const MAGIC: &[u8; 4] = b"NRMS";
-const VERSION: [u8; 2] = [1, 0];
+/// Version 2 (Issue #2004) adds each field's `unique_terms` and
+/// `total_terms`; version 1 is refused, asking to rebuild the index.
+const VERSION: [u8; 2] = [2, 0];
 const CODEC_TANTIVY_TABLE_V1: u8 = 0;
 
 /// Set in the header's `flags` byte when the segment's doc ids are
@@ -197,6 +200,30 @@ pub(crate) struct NormsBuilder {
     /// average once per term, so re-summing the field on every call made a
     /// flush O(terms x documents) (Issue #1398).
     avg_lengths: BTreeMap<String, f32>,
+    /// Field name -> the field's term totals in this segment, set by the
+    /// flush's term loop ([`Self::set_term_totals`], Issue #2004). A field
+    /// with lengths but no entry here records 0 and 0.
+    term_totals: BTreeMap<String, TermTotals>,
+}
+
+/// A field's terms in one segment (Issue #2004): how many distinct terms
+/// it holds, and how often they occur in all, every term the analyzer
+/// emitted counted (stacked ones, such as a shingle filter's, included),
+/// as Lucene keeps a field's `Terms.size` and `sumTotalTermFreq`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TermTotals {
+    /// The number of distinct terms.
+    pub(crate) unique_terms: u64,
+    /// The sum of the terms' total frequencies.
+    pub(crate) total_terms: u64,
+}
+
+impl TermTotals {
+    /// Count one more term, occurring `total_frequency` times.
+    pub(crate) fn add_term(&mut self, total_frequency: u64) {
+        self.unique_terms = self.unique_terms.saturating_add(1);
+        self.total_terms = self.total_terms.saturating_add(total_frequency);
+    }
 }
 
 impl NormsBuilder {
@@ -233,6 +260,7 @@ impl NormsBuilder {
             doc_ids,
             fields,
             avg_lengths,
+            term_totals: BTreeMap::new(),
         }
     }
 
@@ -267,6 +295,26 @@ impl NormsBuilder {
     /// (Issue #1398).
     pub(crate) fn avg_length_f32(&self, field: &str) -> f32 {
         self.avg_lengths.get(field).copied().unwrap_or(0.0)
+    }
+
+    /// The field of the term key `key` (`"<field>:<term>"`): the longest
+    /// field name this segment records lengths for that `key` starts with,
+    /// followed by `:`. A field name may itself hold `:` (`a` and `a:b`), so
+    /// the key's first `:` does not tell (Issue #2004). `None` when no
+    /// field matches.
+    pub(crate) fn field_of_term_key<'k>(&self, key: &'k str) -> Option<&'k str> {
+        self.fields
+            .keys()
+            .filter(|name| key.len() > name.len() && key.starts_with(name.as_str()))
+            .filter(|name| key.as_bytes()[name.len()] == b':')
+            .map(|name| &key[..name.len()])
+            .max_by_key(|field| field.len())
+    }
+
+    /// Record each field's term totals, which the flush counts as it
+    /// writes the term dictionary (Issue #2004).
+    pub(crate) fn set_term_totals(&mut self, term_totals: BTreeMap<String, TermTotals>) {
+        self.term_totals = term_totals;
     }
 
     /// Serialize into the `.norms` format documented in the module docs.
@@ -328,6 +376,9 @@ impl NormsBuilder {
             writer.write_varint(sum_length)?;
             writer.write_varint(min_length as u64)?;
             writer.write_varint(max_length as u64)?;
+            let totals = self.term_totals.get(name).copied().unwrap_or_default();
+            writer.write_varint(totals.unique_terms)?;
+            writer.write_varint(totals.total_terms)?;
             writer.write_u8(if presence.is_some() {
                 ENCODING_PRESENCE_BITMAP
             } else {
@@ -376,6 +427,8 @@ struct NormsField {
     sum_length: u64,
     min_length: u32,
     max_length: u32,
+    unique_terms: u64,
+    total_terms: u64,
     /// `None` when every doc in the segment has this field (the common
     /// case); `Some(bitmap)` otherwise, LSB-first per byte.
     presence: Option<Box<[u8]>>,
@@ -449,8 +502,9 @@ impl NormsHeader {
         let version = reader.read_raw(VERSION.len())?;
         if version[0] != VERSION[0] {
             return Err(LaurusError::index(format!(
-                "Unsupported .norms version: {}.{}",
-                version[0], version[1]
+                "Unsupported .norms version: {}.{} (expected {}.{}). Pre-release format changes do \
+                 not support older revisions; rebuild the index.",
+                version[0], version[1], VERSION[0], VERSION[1]
             )));
         }
         let codec_id = reader.read_u8()?;
@@ -657,6 +711,8 @@ impl NormsReader {
             let sum_length = reader.read_varint()?;
             let min_length = reader.read_varint()? as u32;
             let max_length = reader.read_varint()? as u32;
+            let unique_terms = reader.read_varint()?;
+            let total_terms = reader.read_varint()?;
             let encoding = reader.read_u8()?;
 
             let presence = match encoding {
@@ -685,6 +741,8 @@ impl NormsReader {
                 sum_length,
                 min_length,
                 max_length,
+                unique_terms,
+                total_terms,
                 presence,
                 norms,
             });
@@ -747,7 +805,8 @@ impl NormsReader {
 
     /// Exact field statistics for `field`, folded from the header's
     /// pre-quantisation aggregates (not from the quantised column) so
-    /// `avg_length` matches what `.fstats` used to report.
+    /// `avg_length` matches what `.fstats` used to report, with the
+    /// field's term totals in this segment (Issue #2004).
     pub(crate) fn field_stats(&self, field: &str) -> Option<FieldStats> {
         let f = self.columns.get(self.column(field)?.0)?;
         let avg_length = if f.present_count > 0 {
@@ -757,8 +816,8 @@ impl NormsReader {
         };
         Some(FieldStats {
             field: field.to_string(),
-            unique_terms: 0,
-            total_terms: 0,
+            unique_terms: f.unique_terms,
+            total_terms: f.total_terms,
             doc_count: f.present_count,
             avg_length,
             min_length: f.min_length as u64,
@@ -822,6 +881,48 @@ mod format_tests {
         assert_eq!(reader.field_length(2, "body"), Some(200));
         assert_eq!(reader.field_length(3, "title"), None); // doc doesn't exist
         assert_eq!(reader.field_length(0, "unknown"), None); // field doesn't exist
+    }
+
+    /// Issue #2004: each field's term totals round-trip; a field the flush
+    /// counted none for reads 0 and 0.
+    #[test]
+    fn term_totals_round_trip() {
+        let storage = MemoryStorage::new(MemoryStorageConfig::default());
+        let docs = vec![
+            (0u64, doc(&[("title", 3), ("body", 120)])),
+            (1u64, doc(&[("title", 5), ("body", 80)])),
+        ];
+        let mut builder = NormsBuilder::from_buffered(&docs);
+        let mut totals = BTreeMap::new();
+        totals.insert(
+            "body".to_string(),
+            TermTotals {
+                unique_terms: 150,
+                total_terms: 200,
+            },
+        );
+        builder.set_term_totals(totals);
+        let reader = round_trip(&storage, "seg_totals", &builder);
+        let body = reader.field_stats("body").unwrap();
+        assert_eq!((body.unique_terms, body.total_terms), (150, 200));
+        assert_eq!(body.doc_count, 2);
+        let title = reader.field_stats("title").unwrap();
+        assert_eq!((title.unique_terms, title.total_terms), (0, 0));
+    }
+
+    /// Issue #2004: a version-1 part, written before the term totals, is
+    /// refused, asking to rebuild the index.
+    #[test]
+    fn a_version_1_part_asks_for_a_rebuild() {
+        let err = load_edited(|bytes| bytes[MAGIC.len()] = 1).unwrap_err();
+        match err {
+            LaurusError::Index(msg) => assert!(
+                msg.contains("Unsupported .norms version: 1.0 (expected 2.0)")
+                    && msg.contains("rebuild the index"),
+                "{msg}"
+            ),
+            other => panic!("expected Index error, got {other:?}"),
+        }
     }
 
     /// Writes a small `.norms` part for `seg`, lets `edit` change its bytes,
@@ -1349,7 +1450,7 @@ mod format_tests {
         let storage = MemoryStorage::new(MemoryStorageConfig::default());
         let mut output = storage.create_output("bad_version.norms").unwrap();
         output.write_all(MAGIC).unwrap();
-        output.write_all(&[2u8, 0u8]).unwrap(); // major 2, doesn't exist yet
+        output.write_all(&[3u8, 0u8]).unwrap(); // major 3, doesn't exist yet
         output.close().unwrap();
 
         let err = NormsReader::load(&storage, "bad_version").unwrap_err();

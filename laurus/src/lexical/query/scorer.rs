@@ -1396,8 +1396,9 @@ impl CombinedFieldsScorer {
         for &(field, weight) in fields {
             let stats = reader.field_stats(field)?;
             if let Some(stats) = &stats {
-                // `FieldStats::total_terms` is not filled in, so a field's
-                // total length is its average times its document count.
+                // A field's total length is its average times its document
+                // count: `FieldStats::total_terms` counts stacked terms too,
+                // while lengths count positions.
                 weighted_total_length +=
                     f64::from(weight) * stats.avg_length * stats.doc_count as f64;
                 max_doc_count = max_doc_count.max(stats.doc_count);
