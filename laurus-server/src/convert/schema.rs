@@ -2340,11 +2340,21 @@ mod tests {
                 TokenFilterConfig::Lowercase,
                 TokenFilterConfig::Stop {
                     words: Some(vec!["new,york".into(), " padded ".into(), "a,b".into()]),
+                    remove_stopped: true,
                 },
                 TokenFilterConfig::Stop {
                     words: Some(vec![]),
+                    remove_stopped: true,
                 },
-                TokenFilterConfig::Stop { words: None },
+                TokenFilterConfig::Stop {
+                    words: None,
+                    remove_stopped: true,
+                },
+                // Issue #2004.
+                TokenFilterConfig::Stop {
+                    words: None,
+                    remove_stopped: false,
+                },
                 TokenFilterConfig::Stem {
                     stem_type: Some("simple".into()),
                 },
@@ -2354,6 +2364,15 @@ mod tests {
                 TokenFilterConfig::Strip,
                 TokenFilterConfig::RemoveEmpty,
                 TokenFilterConfig::FlattenGraph,
+                // Issue #2004.
+                TokenFilterConfig::Shingle {
+                    min_shingle_size: 2,
+                    max_shingle_size: 3,
+                    output_unigrams: false,
+                    output_unigrams_if_no_shingles: true,
+                    token_separator: "+".into(),
+                    filler_token: "*".into(),
+                },
             ];
             for token_filter in &all {
                 match token_filter {
@@ -2364,7 +2383,8 @@ mod tests {
                     | TokenFilterConfig::Limit { .. }
                     | TokenFilterConfig::Strip
                     | TokenFilterConfig::RemoveEmpty
-                    | TokenFilterConfig::FlattenGraph => {}
+                    | TokenFilterConfig::FlattenGraph
+                    | TokenFilterConfig::Shingle { .. } => {}
                 }
             }
             all
@@ -2399,17 +2419,22 @@ mod tests {
                 (
                     component_to_proto(&TokenFilterConfig::Stop {
                         words: Some(vec!["a,b".into(), " c".into()]),
+                        remove_stopped: true,
                     }),
                     json!({"type": "stop", "words": ["a,b", " c"]}),
                 ),
                 (
                     component_to_proto(&TokenFilterConfig::Stop {
                         words: Some(vec![]),
+                        remove_stopped: true,
                     }),
                     json!({"type": "stop", "words": []}),
                 ),
                 (
-                    component_to_proto(&TokenFilterConfig::Stop { words: None }),
+                    component_to_proto(&TokenFilterConfig::Stop {
+                        words: None,
+                        remove_stopped: true,
+                    }),
                     json!({"type": "stop"}),
                 ),
                 (
@@ -2604,7 +2629,7 @@ mod tests {
             ));
             let stop: TokenFilterConfig =
                 component_from_proto(&component(json!({"type": "stop", "words": null}))).unwrap();
-            assert!(matches!(stop, TokenFilterConfig::Stop { words: None }));
+            assert!(matches!(stop, TokenFilterConfig::Stop { words: None, .. }));
         }
 
         #[test]

@@ -15,6 +15,7 @@
 //! - [`strip::StripFilter`] - Removes specific characters
 //! - [`remove_empty::RemoveEmptyFilter`] - Removes empty tokens
 //! - [`flatten_graph::FlattenGraphFilter`] - Flattens token graphs
+//! - [`shingle::ShingleFilter`] - Joins adjacent tokens into word n-grams
 //!
 //! # Examples
 //!
@@ -131,6 +132,7 @@ pub mod flatten_graph;
 pub mod limit;
 pub mod lowercase;
 pub mod remove_empty;
+pub mod shingle;
 pub mod stem;
 pub mod stop;
 pub mod strip;

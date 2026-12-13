@@ -266,6 +266,11 @@ pub enum TokenFilterConfig {
         /// stop words.
         #[serde(default)]
         words: Option<Vec<String>>,
+        /// Whether stop words are removed (the default), or kept and
+        /// marked as stopped, for a later `shingle` filter to fill
+        /// (Issue #2004). A marked word no later filter drops is indexed.
+        #[serde(default = "default_true", skip_serializing_if = "is_true")]
+        remove_stopped: bool,
     },
 
     /// Applies stemming to tokens.
@@ -301,6 +306,31 @@ pub enum TokenFilterConfig {
     /// quoted multi-word synonyms inexact there.
     #[serde(deserialize_with = "super::no_parameters::deserialize")]
     FlattenGraph,
+
+    /// Joins adjacent tokens into word n-grams, as Lucene's
+    /// `ShingleFilter` (Issue #2004). The defaults are Lucene's.
+    Shingle {
+        /// The fewest words of a shingle, 2 or more (default 2).
+        #[serde(default = "default_shingle_size")]
+        min_shingle_size: usize,
+        /// The most words of a shingle, at least `min_shingle_size` and
+        /// at most 3 more (default 2).
+        #[serde(default = "default_shingle_size")]
+        max_shingle_size: usize,
+        /// Whether each token is emitted too (default true).
+        #[serde(default = "default_true")]
+        output_unigrams: bool,
+        /// Whether, without unigrams, the tokens are emitted when no
+        /// shingle forms (default false).
+        #[serde(default)]
+        output_unigrams_if_no_shingles: bool,
+        /// The text between a shingle's words (default a space).
+        #[serde(default = "default_token_separator")]
+        token_separator: String,
+        /// The text for a missing word (default `_`).
+        #[serde(default = "default_filler_token")]
+        filler_token: String,
+    },
 }
 
 fn default_regex_pattern() -> String {
@@ -309,6 +339,23 @@ fn default_regex_pattern() -> String {
 
 fn default_true() -> bool {
     true
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+fn default_shingle_size() -> usize {
+    2
+}
+
+fn default_token_separator() -> String {
+    crate::analysis::token_filter::shingle::ShingleFilter::DEFAULT_TOKEN_SEPARATOR.to_string()
+}
+
+fn default_filler_token() -> String {
+    crate::analysis::token_filter::shingle::ShingleFilter::DEFAULT_FILLER_TOKEN.to_string()
 }
 
 #[cfg(test)]
@@ -329,6 +376,7 @@ mod tests {
                 TokenFilterConfig::Lowercase,
                 TokenFilterConfig::Stop {
                     words: Some(vec!["the".into(), "a".into()]),
+                    remove_stopped: true,
                 },
                 TokenFilterConfig::Stem { stem_type: None },
             ],
@@ -338,6 +386,70 @@ mod tests {
         let deserialized: AnalyzerDefinition = serde_json::from_str(&json).unwrap();
         assert_eq!(deserialized.token_filters.len(), 3);
         assert_eq!(deserialized.char_filters.len(), 1);
+    }
+
+    /// Issue #2004: a shingle filter takes Lucene's defaults, and a stop
+    /// filter removes its words unless `remove_stopped` is false, which is
+    /// written only then.
+    #[test]
+    fn shingle_and_stop_settings_are_read() {
+        let config: TokenFilterConfig = serde_json::from_str(r#"{"type": "shingle"}"#).unwrap();
+        match config {
+            TokenFilterConfig::Shingle {
+                min_shingle_size,
+                max_shingle_size,
+                output_unigrams,
+                output_unigrams_if_no_shingles,
+                token_separator,
+                filler_token,
+            } => {
+                assert_eq!((min_shingle_size, max_shingle_size), (2, 2));
+                assert!(output_unigrams && !output_unigrams_if_no_shingles);
+                assert_eq!(
+                    (token_separator.as_str(), filler_token.as_str()),
+                    (" ", "_")
+                );
+            }
+            other => panic!("expected a shingle filter, got {other:?}"),
+        }
+        let full = r#"{"type":"shingle","min_shingle_size":2,"max_shingle_size":3,"output_unigrams":false,"output_unigrams_if_no_shingles":true,"token_separator":"+","filler_token":"*"}"#;
+        let config: TokenFilterConfig = serde_json::from_str(full).unwrap();
+        let back: serde_json::Value = serde_json::to_value(&config).unwrap();
+        assert_eq!(
+            back,
+            serde_json::from_str::<serde_json::Value>(full).unwrap()
+        );
+        assert!(
+            serde_json::from_str::<TokenFilterConfig>(r#"{"type":"shingle","size":3}"#).is_err()
+        );
+
+        let stop: TokenFilterConfig = serde_json::from_str(r#"{"type": "stop"}"#).unwrap();
+        assert!(matches!(
+            stop,
+            TokenFilterConfig::Stop {
+                remove_stopped: true,
+                ..
+            }
+        ));
+        assert!(
+            serde_json::to_value(&stop)
+                .unwrap()
+                .get("remove_stopped")
+                .is_none()
+        );
+        let kept: TokenFilterConfig =
+            serde_json::from_str(r#"{"type": "stop", "remove_stopped": false}"#).unwrap();
+        assert!(matches!(
+            kept,
+            TokenFilterConfig::Stop {
+                remove_stopped: false,
+                ..
+            }
+        ));
+        assert_eq!(
+            serde_json::to_value(&kept).unwrap()["remove_stopped"],
+            serde_json::json!(false)
+        );
     }
 
     #[test]

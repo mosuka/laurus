@@ -369,7 +369,7 @@ let analyzer = PipelineAnalyzer::new(Arc::new(RegexTokenizer::new()?))
 | Filter | Description |
 | :--- | :--- |
 | `LowercaseFilter` | Converts tokens to lowercase |
-| `StopFilter` | Removes common words ("the", "is", "a") |
+| `StopFilter` | Removes common words ("the", "is", "a"), or, with `remove_stopped(false)`, marks them as stopped for a later `ShingleFilter` (Issue #2004) |
 | `StemFilter` | Reduces words to their root form ("running" → "run") |
 | `SynonymGraphFilter` | Expands tokens with synonyms from a dictionary |
 | `BoostFilter` | Multiplies token boost values; a query multiplies each term's boost by its tokens' boost (Issue #1701), while indexing does not use them |
@@ -377,6 +377,7 @@ let analyzer = PipelineAnalyzer::new(Arc::new(RegexTokenizer::new()?))
 | `StripFilter` | Strips leading/trailing whitespace from tokens |
 | `FlattenGraphFilter` | Flattens token graphs. Indexing already does this, so leave it out of an analyzer that also parses queries (see [The token graph](#the-token-graph)) |
 | `RemoveEmptyFilter` | Removes empty tokens |
+| `ShingleFilter` | Joins adjacent tokens into word n-grams ("ice cream" from "ice" and "cream"), as Lucene's `ShingleFilter` except that a stacked token is not joined; a position gap and a marked stop word become `_`. A field analyzed so is for a language model to read, not to be searched: its positions are not the text's (Issue #2004) |
 
 ### Synonym Expansion
 

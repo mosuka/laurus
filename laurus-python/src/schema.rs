@@ -848,13 +848,14 @@ impl PySchema {
     /// | token filter type   | required keys | optional keys |
     /// |-----------------------|----------------|-----------------|
     /// | `"lowercase"`          | —              | —               |
-    /// | `"stop"`               | —              | `words`         |
+    /// | `"stop"`               | —              | `words`, `remove_stopped` |
     /// | `"stem"`               | —              | `stem_type`     |
     /// | `"boost"`              | `boost`        | —               |
     /// | `"limit"`              | `limit`        | —               |
     /// | `"strip"`              | —              | —               |
     /// | `"remove_empty"`       | —              | —               |
     /// | `"flatten_graph"`      | —              | —               |
+    /// | `"shingle"`            | —              | `min_shingle_size`, `max_shingle_size`, `output_unigrams`, `output_unigrams_if_no_shingles`, `token_separator`, `filler_token` |
     ///
     /// Args:
     ///     name: Unique analyzer name, referenced from

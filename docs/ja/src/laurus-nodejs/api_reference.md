@@ -384,13 +384,14 @@ class Schema {
 | `type` | 必須キー | 省略可能キー |
 | :--- | :--- | :--- |
 | `"lowercase"` | -- | -- |
-| `"stop"` | -- | `words`（デフォルト: 英語のストップワード） |
+| `"stop"` | -- | `words`（デフォルト: 英語のストップワード）、`remove_stopped`（デフォルト `true`。`false` なら後ろの `"shingle"` のために印を付ける。Issue #2004） |
 | `"stem"` | -- | `stem_type`（`"porter"`/`"simple"`/`"identity"`） |
 | `"boost"` | `boost` | -- |
 | `"limit"` | `limit` | -- |
 | `"strip"` | -- | -- |
 | `"remove_empty"` | -- | -- |
 | `"flatten_graph"` | -- | -- |
+| `"shingle"` | -- | `min_shingle_size`、`max_shingle_size`、`output_unigrams`、`output_unigrams_if_no_shingles`、`token_separator`、`filler_token`（Issue #2004。[スキーマの形式](../laurus-cli/schema_format.md#トークンフィルタ)を参照） |
 
 ```javascript
 const schema = new Schema();

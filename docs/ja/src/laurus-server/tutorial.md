@@ -81,7 +81,7 @@ curl -X POST http://localhost:8080/v1/index \
 
 - **トークナイザー:** `whitespace`, `unicode_word`, `regex`, `ngram`, `lindera`, `whole`
 - **文字フィルター:** `unicode_normalization`, `pattern_replace`, `mapping`, `japanese_iteration_mark`
-- **トークンフィルター:** `lowercase`, `stop`, `stem`, `boost`, `limit`, `strip`, `remove_empty`, `flatten_graph`
+- **トークンフィルター:** `lowercase`, `stop`, `stem`, `boost`, `limit`, `strip`, `remove_empty`, `flatten_graph`, `shingle`
 
 ### エンベッダー
 

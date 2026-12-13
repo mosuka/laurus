@@ -63,9 +63,13 @@ fn fixture() -> Schema {
                 TokenFilterConfig::Lowercase,
                 TokenFilterConfig::Stop {
                     words: Some(vec!["the".to_string()]),
+                    remove_stopped: true,
                 },
                 // Serialized to JSON as `"words": null`.
-                TokenFilterConfig::Stop { words: None },
+                TokenFilterConfig::Stop {
+                    words: None,
+                    remove_stopped: true,
+                },
                 TokenFilterConfig::Stem {
                     stem_type: Some("porter".to_string()),
                 },
@@ -74,6 +78,19 @@ fn fixture() -> Schema {
                 TokenFilterConfig::Strip,
                 TokenFilterConfig::RemoveEmpty,
                 TokenFilterConfig::FlattenGraph,
+                // Issue #2004.
+                TokenFilterConfig::Stop {
+                    words: None,
+                    remove_stopped: false,
+                },
+                TokenFilterConfig::Shingle {
+                    min_shingle_size: 2,
+                    max_shingle_size: 3,
+                    output_unigrams: false,
+                    output_unigrams_if_no_shingles: true,
+                    token_separator: "+".to_string(),
+                    filler_token: "*".to_string(),
+                },
             ],
         },
     );
