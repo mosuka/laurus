@@ -121,6 +121,8 @@ Error: Index.suggest: unknown field `size`, expected one of `numSug`, `suggestMo
 | `replaceBelow` | `0` | 検索の件数がこれ未満で、collation で文書が見つかったとき、レスポンスの結果と件数を、最初に見つかった collation のものにする |
 | `maxCollations` | `1` | 返す collation の最大数。1 以上。どれも文書を見つけたもの |
 | `maxCollationTries` | `1` | collation を探すために、候補の組み合わせを、よい順にいくつ取り出すか。1 以上で、エンジンの上限（既定値は 100）以下。クエリ文字列を変える組み合わせは、それぞれ検索する。組み合わせを増やすには、`numSug` を 2 以上にする |
+| `breakWords` | `false` | 語を、そのフィールドのターム 2 つに分ける候補も出すか（"icecream" を "ice cream" に。collation では句にする）。Solr の `WordBreakSolrSpellChecker` と同じ（Issue #1998。[語の分割と結合](../laurus/spelling_correction.md#語の分割と結合)） |
+| `combineWords` | `false` | 隣り合う 2 語を、そのフィールドのターム 1 つにつなぐ候補も出すか（"ice cream" を "icecream" に。Issue #1998） |
 | `numSug` | `1` | 1 語あたりの候補の最大数。1 以上。`"always"` モードでは、索引にある語は、これらの候補の前に、それ自身を最初の候補にする |
 | `suggestMode`、`maxEdits`、`minPrefix`、`maxInspections`、`accuracy`、`thresholdFrequency`、`minQueryLength`、`maxQueryLength`、`maxQueryFrequency`、`comparator`、`stringDistance` | `suggest` と同じ | [`suggest`](#スペル修正の候補) のオプション。型も同じ |
 
@@ -160,7 +162,7 @@ console.log(JSON.stringify(several.spellCorrection.collations.map((c) => c.query
 数の設定（`numSug` など）と `maxCollations`、`maxCollationTries`、`suggestBelow`、`replaceBelow` は、ほかの整数の引数と同じく、0 から 4294967295 までの整数です。オブジェクトは `suggest` のオプションと同じように読みます。オブジェクトでない値は code `ObjectExpected` で reject します。受けないキー、型の違う値、範囲外の数は code `InvalidArg` で reject し、エラーは `spellCorrection` を示します（数なら `spellCorrection.numSug`）。受けないキーでも、`undefined` か `null` なら、HTTP ゲートウェイと同じく報告しません。laurus が読まないモード・並べ方・文字列の距離の名前と、エンジンが断る値は、`suggest` と同じくエンジンのエラーで reject します。
 
 ```text
-Error: Index.search: spellCorrection: unknown field `size`, expected one of `field`, `suggestBelow`, `replaceBelow`, `maxCollations`, `maxCollationTries`, `numSug`, `suggestMode`, `maxEdits`, `minPrefix`, `maxInspections`, `accuracy`, `thresholdFrequency`, `minQueryLength`, `maxQueryLength`, `maxQueryFrequency`, `comparator`, `stringDistance`
+Error: Index.search: spellCorrection: unknown field `size`, expected one of `field`, `suggestBelow`, `replaceBelow`, `maxCollations`, `maxCollationTries`, `breakWords`, `combineWords`, `numSug`, `suggestMode`, `maxEdits`, `minPrefix`, `maxInspections`, `accuracy`, `thresholdFrequency`, `minQueryLength`, `maxQueryLength`, `maxQueryFrequency`, `comparator`, `stringDistance`
 Error: Invalid argument: spell_correction: num_sug must be 1 or more, got 0
 ```
 

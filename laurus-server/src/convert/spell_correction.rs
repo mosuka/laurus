@@ -15,7 +15,8 @@ use laurus::{
 use serde_json::{Value, json};
 
 use crate::convert::json::{
-    json_optional_str, json_optional_u32, json_optional_u64, reject_unknown_keys,
+    json_optional_bool, json_optional_str, json_optional_u32, json_optional_u64,
+    reject_unknown_keys,
 };
 use crate::convert::search::{total_hits_to_json, total_hits_to_proto};
 use crate::convert::suggest::{
@@ -48,6 +49,8 @@ pub const SPELL_CORRECTION_KEYS: &[&str] = &[
     "max_collations",
     "max_collation_tries",
     "string_distance",
+    "break_words",
+    "combine_words",
 ];
 
 /// Build a [`SpellCorrection`] from the proto params. An unset setting, and
@@ -113,6 +116,9 @@ pub fn from_proto(proto: &v1::SpellCorrectionParams) -> Result<SpellCorrection, 
     if let Some(string_distance) = string_distance_from_proto(proto.string_distance)? {
         correction.string_distance = string_distance;
     }
+    // Issue #1998.
+    correction.break_words = proto.break_words;
+    correction.combine_words = proto.combine_words;
     Ok(correction)
 }
 
@@ -209,6 +215,8 @@ pub fn params_from_json(json: &Value) -> Result<v1::SpellCorrectionParams, Strin
         max_collations: u32_key("max_collations")?,
         max_collation_tries: u32_key("max_collation_tries")?,
         string_distance: string_distance.into(),
+        break_words: named(json_optional_bool(obj, "break_words"))?.unwrap_or_default(),
+        combine_words: named(json_optional_bool(obj, "combine_words"))?.unwrap_or_default(),
     })
 }
 
@@ -306,6 +314,8 @@ mod tests {
             "max_collations": 2,
             "max_collation_tries": 4,
             "string_distance": "jaro_winkler",
+            "break_words": true,
+            "combine_words": true,
         })))
         .unwrap();
         let expected = SpellCorrection::new()
@@ -325,9 +335,11 @@ mod tests {
             .comparator(SuggestWordComparator::Frequency)
             .max_collations(2)
             .max_collation_tries(4)
-            .string_distance(StringDistance::JaroWinkler);
+            .string_distance(StringDistance::JaroWinkler)
+            .break_words(true)
+            .combine_words(true);
         assert_eq!(correction, expected);
-        assert_eq!(SPELL_CORRECTION_KEYS.len(), 17);
+        assert_eq!(SPELL_CORRECTION_KEYS.len(), 19);
     }
 
     /// A key the form does not take is refused, naming it; `null` keeps
@@ -343,6 +355,8 @@ mod tests {
                 "field": null,
                 "max_collations": null,
                 "max_collation_tries": null,
+                "break_words": null,
+                "combine_words": null,
             })),
             v1::SpellCorrectionParams::default()
         );
@@ -386,6 +400,11 @@ mod tests {
                 json!({"max_collation_tries": "4"}),
                 "spell_correction.max_collation_tries",
             ),
+            (json!({"break_words": 1}), "spell_correction.break_words"),
+            (
+                json!({"combine_words": "true"}),
+                "spell_correction.combine_words",
+            ),
         ];
         let mut accepted = Vec::new();
         for (json, key) in cases {
@@ -395,6 +414,26 @@ mod tests {
             }
         }
         assert!(accepted.is_empty(), "{accepted:?}");
+    }
+
+    /// Issue #1998: each switch reaches its own setting, from the JSON form
+    /// and from the proto.
+    #[test]
+    fn each_word_break_switch_is_read() {
+        let read = |json: Value| {
+            let correction = from_proto(&proto(json)).unwrap();
+            (correction.break_words, correction.combine_words)
+        };
+        assert_eq!(read(json!({})), (false, false));
+        assert_eq!(read(json!({"break_words": true})), (true, false));
+        assert_eq!(read(json!({"combine_words": true})), (false, true));
+        assert_eq!(read(json!({"break_words": false})), (false, false));
+        let correction = from_proto(&v1::SpellCorrectionParams {
+            combine_words: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!correction.break_words && correction.combine_words);
     }
 
     /// Issue #1994: the string distance is read from its name and number,

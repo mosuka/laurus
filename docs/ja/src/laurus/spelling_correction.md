@@ -250,7 +250,7 @@ collation は、各トークンについて、その場所に置ける修正候�
 
 ### 語の分割と結合
 
-`break_words` と `combine_words`（Issue #1998）は、2 語を 1 語に書いた誤りと、1 語を 2 語に書いた誤りも直します。Solr の `WordBreakSolrSpellChecker` を、ふつうのチェッカーと並べて `breakWords` と `combineWords` で使うのと同じです。どちらも既定では無効で、いまは Rust の API だけが受けます。サーバー、MCP、CLI、バインディングはまだ受けません。
+`break_words` と `combine_words`（Issue #1998）は、2 語を 1 語に書いた誤りと、1 語を 2 語に書いた誤りも直します。Solr の `WordBreakSolrSpellChecker` を、ふつうのチェッカーと並べて `breakWords` と `combineWords` で使うのと同じです。どちらも既定では無効です。gRPC、HTTP ゲートウェイ、MCP、CLI と、Python・Ruby・PHP のバインディングはこの名前で、Node.js と WASM のバインディングは `breakWords` と `combineWords` で受けます。
 
 - **分割:** 2 つの部分がどちらもフィールドのタームになる位置でトークンを分けます（"icecream" を "ice cream" に）。分割は、Solr が 2 つの辞書を交互に並べるのと同じく、チェッカーの修正候補の 1 つずつの後に、`num_sug` まで並べます。頻度は部分の頻度の大きいほうで、点はトークンと、部分を空白でつないだものとの、チェッカーの `string_distance` です。
 - **結合:** 隣り合う 2 つのトークンを、つないだ語がフィールドのタームのときにつなぎます（"ice cream" を "icecream" に）。結合は、`suggestions` の中で、トークンのものの後に 1 件ずつ並びます。トークンは 2 つを空白でつないだもの、オフセットは 2 つにまたがる範囲、修正候補はつないだ語 1 つです。Solr の `spellcheck.count` と同じく、クエリ全体で `num_sug` 件までです。
@@ -284,8 +284,8 @@ collation では、プレーンなタームに入れる分割を句として書�
 | `max_collation_tries` | `1` | `spellcheck.maxCollationTries` | 修正候補の組み合わせを、よい順にいくつ取り出すか。1 以上で、エンジンの `QueryLimits::max_collation_tries` 以下。クエリ文字列を変える組み合わせはそれぞれ検索する（[試す collation](#試す-collation) を参照） |
 | `num_sug` | `1` | `spellcheck.count` | 単語ごとに返す修正候補の数の上限（1 以上）。collation は修正候補を順に使う。`Always` では、インデックスにある単語が、これらの修正候補の前に最初に来る |
 | `suggest_mode` | `WhenNotInIndex` | `spellcheck.onlyMorePopular`、`spellcheck.alternativeTermCount` | 単語が修正候補を得る場合。`Always` では、Solr と同じく、インデックスにある単語はそれ自身を最初の修正候補にするので、正しい綴りの単語はそのまま残る |
-| `break_words` | `false` | `WordBreakSolrSpellChecker` の `breakWords` | 語を、そのフィールドのターム 2 つに分ける候補も出す（[語の分割と結合](#語の分割と結合)）。いまは Rust の API だけ |
-| `combine_words` | `false` | `WordBreakSolrSpellChecker` の `combineWords` | 隣り合う 2 語を、そのフィールドのターム 1 つにつなぐ候補も出す（[語の分割と結合](#語の分割と結合)）。いまは Rust の API だけ |
+| `break_words` | `false` | `WordBreakSolrSpellChecker` の `breakWords` | 語を、そのフィールドのターム 2 つに分ける候補も出す（[語の分割と結合](#語の分割と結合)） |
+| `combine_words` | `false` | `WordBreakSolrSpellChecker` の `combineWords` | 隣り合う 2 語を、そのフィールドのターム 1 つにつなぐ候補も出す（[語の分割と結合](#語の分割と結合)） |
 | `max_edits`、`min_prefix`、`max_inspections`、`accuracy`、`threshold_frequency`、`min_query_length`、`max_query_length`、`max_query_frequency`、`comparator`、`string_distance` | `DirectSpellChecker` のもの | スペルチェッカーの設定 | スペルチェッカーの[設定](#設定)。`Engine::suggest` の[要求](#要求)と同じく確かめる。トークンは解析済みなので、小文字への変換は切る |
 
 次の場合、検索は何も検索する前に `InvalidArgument` で失敗します。

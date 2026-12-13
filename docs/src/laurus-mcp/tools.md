@@ -630,7 +630,10 @@ with its words replaced by them (a collation) is searched to see that it
 finds documents: by default once, with the best suggestion of each word, and
 with `max_collation_tries` and `max_collations`, the next combinations, best
 first (Issue #1991). Below `replace_below` (0 by default, never), the results
-are the first collation's. The other keys are the
+are the first collation's. `break_words` also splits a word into two terms
+("icecream" into `"ice cream"`, a phrase in the collation) and `combine_words`
+joins two adjacent words into one ("ice cream" into "icecream"); both are
+false by default (Issue #1998). The other keys are the
 [`suggest`](#suggest) tool's settings, but for `num_sug`, whose default
 is 1. Like `track_total_hits`, it is a JSON value, an object, not a string; `{}`
 corrects with the defaults. Over the chunks of the

@@ -566,11 +566,13 @@ curl -X POST http://localhost:8080/v1/search \
 | `suggest_mode`、`max_edits`、`min_prefix`、`max_inspections`、`accuracy`、`threshold_frequency`、`min_query_length`、`max_query_length`、`max_query_frequency`、`comparator`、`string_distance` | | [`POST /v1/suggest`](#スペル修正の候補)と同じ | スペルチェッカーの設定 |
 | `max_collations` | integer | `1` | 返す collation の数の上限（1 以上）。どれも文書を見つけたもの |
 | `max_collation_tries` | integer | `1` | 候補の組み合わせを、よい順にいくつ取り出すか（1 以上）。クエリを変える組み合わせはそれぞれ検索する。サーバーの [`max_collation_tries`](configuration.md#indexquery_limits-セクション)（既定 100）以下 |
+| `break_words` | boolean | `false` | 語を、そのフィールドのターム 2 つに分ける候補も出すか（"icecream" を "ice cream" に。collation では句にする）。Solr の `WordBreakSolrSpellChecker` と同じ（Issue #1998。[語の分割と結合](../laurus/spelling_correction.md#語の分割と結合)） |
+| `combine_words` | boolean | `false` | 隣り合う 2 語を、そのフィールドのターム 1 つにつなぐ候補も出すか（"ice cream" を "icecream" に。Issue #1998） |
 
 `spell_correction` を指定しない検索と `null` の検索は修正せず、`"spell_correction"` のない本文を返します。調べるのは、索引つきの Text フィールドに対する `query` の単純なタームとフレーズだけです。`-` や `NOT` の下の語、ファジー、ワイルドカード、範囲、地理の値、ベクトルの句は調べず、collation でも元のまま残します。不正な `spell_correction` は、本文のほかのキーと同じく、キーを名指しして `400 Bad Request` で拒否されます。
 
 ```json
-{"error":{"code":400,"message":"unknown key \"size\" in spell_correction (expected \"field\", \"suggest_below\", \"replace_below\", \"num_sug\", \"suggest_mode\", \"max_edits\", \"min_prefix\", \"max_inspections\", \"accuracy\", \"threshold_frequency\", \"min_query_length\", \"max_query_length\", \"max_query_frequency\", \"comparator\", \"max_collations\", \"max_collation_tries\", or \"string_distance\")"}}
+{"error":{"code":400,"message":"unknown key \"size\" in spell_correction (expected \"field\", \"suggest_below\", \"replace_below\", \"num_sug\", \"suggest_mode\", \"max_edits\", \"min_prefix\", \"max_inspections\", \"accuracy\", \"threshold_frequency\", \"min_query_length\", \"max_query_length\", \"max_query_frequency\", \"comparator\", \"max_collations\", \"max_collation_tries\", \"string_distance\", \"break_words\", or \"combine_words\")"}}
 ```
 
 エンジンが拒否する値（`num_sug` が 0、`field` が索引つきの Text フィールドでない、サーバーが許すより多い `max_collation_tries`、など）も同じく拒否されます。

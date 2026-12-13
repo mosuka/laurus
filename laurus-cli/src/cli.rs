@@ -489,7 +489,9 @@ pub struct SearchCommand {
     /// "Did you mean"; below `replace_below` (default 0, never), its
     /// results are shown instead. `max_collation_tries` and
     /// `max_collations` (default 1 each) try and show more of them, each on
-    /// its own line (Issue #1991).
+    /// its own line (Issue #1991). `break_words` and `combine_words`
+    /// (default false) also split a word into two and join two adjacent
+    /// words into one (Issue #1998).
     #[arg(
         long,
         value_name = "JSON",
@@ -825,6 +827,15 @@ mod tests {
             ])
             .unwrap(),
             Some(SpellCorrection::new().string_distance(StringDistance::Levenshtein))
+        );
+        // Issue #1998: the switches of word breaks.
+        assert_eq!(
+            correction(&[
+                "title:rust",
+                r#"--spell-correction={"break_words": true, "combine_words": true}"#
+            ])
+            .unwrap(),
+            Some(SpellCorrection::new().break_words(true).combine_words(true))
         );
         let search = search_args(&["--spell-correction", "title:rsut"]).unwrap();
         assert_eq!(search.query, "title:rsut");

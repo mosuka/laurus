@@ -16,12 +16,14 @@ const CONTEXT: &str = "spell_correction";
 /// The keys of a `spell_correction:` Hash besides the spell checker's
 /// [`SETTINGS`]: the HTTP gateway's, the names of laurus's
 /// `SpellCorrection` fields.
-const OWN_KEYS: [&str; 5] = [
+const OWN_KEYS: [&str; 7] = [
     "field",
     "suggest_below",
     "replace_below",
     "max_collations",
     "max_collation_tries",
+    "break_words",
+    "combine_words",
 ];
 
 /// The value of `key` in `hash`, under the Symbol or else the String key,
@@ -108,10 +110,32 @@ fn collation_count(ruby: &Ruby, value: Value, key: &str) -> Result<usize, Error>
     }
 }
 
+/// Read a switch (Issue #1998), `true` or `false`.
+///
+/// # Errors
+///
+/// Raises `TypeError` for a value of another class.
+fn switch(ruby: &Ruby, value: Value, key: &str) -> Result<bool, Error> {
+    if value.is_kind_of(ruby.class_true_class()) {
+        Ok(true)
+    } else if value.is_kind_of(ruby.class_false_class()) {
+        Ok(false)
+    } else {
+        Err(Error::new(
+            ruby.exception_type_error(),
+            format!(
+                "{CONTEXT}[:{key}] must be true or false, got {}",
+                value.inspect()
+            ),
+        ))
+    }
+}
+
 /// Read a search's `spell_correction:` as the HTTP gateway reads its
 /// `"spell_correction"`: a Hash with any of the keys `field`,
 /// `suggest_below`, `replace_below`, `max_collations`,
-/// `max_collation_tries` and the settings of `Index#suggest`, as
+/// `max_collation_tries`, `break_words`, `combine_words` (Issue #1998)
+/// and the settings of `Index#suggest`, as
 /// Symbols or Strings, each left out or `nil` keeping the
 /// [`SpellCorrection`] default. An empty Hash corrects with the defaults.
 /// The values are checked by the engine.
@@ -160,6 +184,12 @@ pub fn rb_to_spell_correction(value: Value) -> Result<SpellCorrection, Error> {
                 correction.max_collation_tries = count;
             }
         }
+    }
+    if let Some(value) = get(&ruby, hash, "break_words") {
+        correction.break_words = switch(&ruby, value, "break_words")?;
+    }
+    if let Some(value) = get(&ruby, hash, "combine_words") {
+        correction.combine_words = switch(&ruby, value, "combine_words")?;
     }
     set_checker_settings!(settings, &mut correction);
     Ok(correction)

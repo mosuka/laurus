@@ -18,7 +18,7 @@ use crate::suggest::{CheckerOptions, insert, long, set_checker_settings, tokens_
 
 /// The keys of a `$spellCorrection` array: the HTTP gateway's, the names of
 /// laurus's `SpellCorrection` fields.
-const KEYS: [&str; 17] = [
+const KEYS: [&str; 19] = [
     "field",
     "suggest_below",
     "replace_below",
@@ -36,6 +36,8 @@ const KEYS: [&str; 17] = [
     "max_collations",
     "max_collation_tries",
     "string_distance",
+    "break_words",
+    "combine_words",
 ];
 
 /// An exception of `class`, its message starting with `context`.
@@ -106,6 +108,13 @@ impl Values<'_> {
             .transpose()
     }
 
+    /// A bool (Issue #1998).
+    fn switch(&self, key: &str) -> PhpResult<Option<bool>> {
+        self.get(key)
+            .map(|zv| zv.bool().ok_or_else(|| self.wrong_type(key, "a bool", zv)))
+            .transpose()
+    }
+
     /// A string.
     fn string(&self, key: &str) -> PhpResult<Option<String>> {
         self.get(key)
@@ -135,7 +144,8 @@ impl Values<'_> {
 /// Read a search's `$spellCorrection` as the HTTP gateway reads its
 /// `"spell_correction"`: an associative array with any of the keys
 /// `field`, `suggest_below`, `replace_below`, `max_collations`,
-/// `max_collation_tries` and the settings of
+/// `max_collation_tries`, `break_words`, `combine_words` (Issue #1998)
+/// and the settings of
 /// `Index::suggest` in snake_case (`num_sug`, `suggest_mode`, ...), each
 /// left out or `null` keeping the [`SpellCorrection`] default; `null` for
 /// the whole is no correction. An empty array corrects with the defaults.
@@ -221,6 +231,13 @@ pub fn parse_spell_correction(
     }
     if let Some(max_collation_tries) = values.count("max_collation_tries")? {
         correction.max_collation_tries = max_collation_tries;
+    }
+    // Issue #1998.
+    if let Some(break_words) = values.switch("break_words")? {
+        correction.break_words = break_words;
+    }
+    if let Some(combine_words) = values.switch("combine_words")? {
+        correction.combine_words = combine_words;
     }
     set_checker_settings!(settings, &mut correction);
     Ok(Some(correction))

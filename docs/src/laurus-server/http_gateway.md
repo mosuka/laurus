@@ -800,6 +800,8 @@ The object takes these keys; a key left out or `null` keeps its default:
 | `suggest_mode`, `max_edits`, `min_prefix`, `max_inspections`, `accuracy`, `threshold_frequency`, `min_query_length`, `max_query_length`, `max_query_frequency`, `comparator`, `string_distance` | | as in [`POST /v1/suggest`](#spelling-suggestions) | The spell checker's settings |
 | `max_collations` | integer | `1` | The most collations returned, each one that found documents, 1 or more |
 | `max_collation_tries` | integer | `1` | How many combinations of the suggestions are taken, best first, 1 or more; each that changes the query is searched. At most the server's [`max_collation_tries`](configuration.md#indexquery_limits-section) (100 by default) |
+| `break_words` | boolean | `false` | Whether a word is also split into two terms of its field ("icecream" into "ice cream", a phrase in the collation), as Solr's `WordBreakSolrSpellChecker` does (Issue #1998; [Word Breaks](../laurus/spelling_correction.md#word-breaks)) |
+| `combine_words` | boolean | `false` | Whether two adjacent words are also joined into one term of their field ("ice cream" into "icecream") (Issue #1998) |
 
 A search without `spell_correction`, or with `null`, corrects nothing and
 returns the body without `"spell_correction"`. Only the plain terms and
@@ -809,7 +811,7 @@ the collation keeps as written. A malformed `spell_correction` is rejected
 with `400 Bad Request` naming the key, as for the other keys of the body:
 
 ```json
-{"error":{"code":400,"message":"unknown key \"size\" in spell_correction (expected \"field\", \"suggest_below\", \"replace_below\", \"num_sug\", \"suggest_mode\", \"max_edits\", \"min_prefix\", \"max_inspections\", \"accuracy\", \"threshold_frequency\", \"min_query_length\", \"max_query_length\", \"max_query_frequency\", \"comparator\", \"max_collations\", \"max_collation_tries\", or \"string_distance\")"}}
+{"error":{"code":400,"message":"unknown key \"size\" in spell_correction (expected \"field\", \"suggest_below\", \"replace_below\", \"num_sug\", \"suggest_mode\", \"max_edits\", \"min_prefix\", \"max_inspections\", \"accuracy\", \"threshold_frequency\", \"min_query_length\", \"max_query_length\", \"max_query_frequency\", \"comparator\", \"max_collations\", \"max_collation_tries\", \"string_distance\", \"break_words\", or \"combine_words\")"}}
 ```
 
 and so is a value the engine rejects, such as a `num_sug` of 0, a `field`

@@ -4538,7 +4538,8 @@ mod tests {
             (
                 json!({"size": 3}),
                 "Index.search: unknown field `size` in spellCorrection, expected one of `field`, \
-                 `suggestBelow`, `replaceBelow`, `maxCollations`, `maxCollationTries`, `numSug`",
+                 `suggestBelow`, `replaceBelow`, `maxCollations`, `maxCollationTries`, \
+                 `breakWords`, `combineWords`, `numSug`",
             ),
             (
                 json!({"numSug": "3"}),
@@ -4583,6 +4584,16 @@ mod tests {
                 json!({"maxCollationTries": 101}),
                 "more than the engine's max_collation_tries (100)",
             ),
+            // Issue #1998.
+            (
+                json!({"breakWords": 1}),
+                "Index.search: spellCorrection: invalid type: floating point `1.0`, expected a \
+                 boolean",
+            ),
+            (
+                json!({"combineWords": "true"}),
+                "Index.search: spellCorrection: invalid type: string \"true\", expected a boolean",
+            ),
             (
                 json!({"maxCollations": 1.5}),
                 "Index.search: spellCorrection.maxCollations must be an integer from 0 to \
@@ -4618,6 +4629,80 @@ mod tests {
         assert_eq!(
             error,
             "Index.search: spellCorrection must be an object, got string"
+        );
+    }
+
+    /// An in-memory index of `bodies` in `body`, its default field.
+    async fn index_of_bodies(bodies: &[&str]) -> WasmIndex {
+        let mut schema = WasmSchema::new();
+        schema
+            .add_text_field(
+                "body".to_string(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("addTextField must succeed");
+        schema.set_default_fields(vec!["body".to_string()]);
+        let index = WasmIndex::create(Some(schema), None, None)
+            .await
+            .expect("index creation must succeed");
+        for (i, body) in bodies.iter().enumerate() {
+            let doc = js_object(json!({ "body": body }));
+            index
+                .put_document(format!("doc{i}"), doc.into())
+                .await
+                .expect("put_document must succeed");
+        }
+        index.commit().await.expect("commit must succeed");
+        index
+    }
+
+    /// Issue #1998: a word written as one is split, and two written apart
+    /// are joined, only with the switch.
+    #[wasm_bindgen_test]
+    async fn spell_correction_splits_and_joins_words_when_asked() {
+        async fn collations(
+            index: &WasmIndex,
+            query: &str,
+            options: serde_json::Value,
+        ) -> Vec<String> {
+            let response = corrected_search(index, query, Some(js_object(options)), false)
+                .await
+                .unwrap();
+            response["spellCorrection"]["collations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|collation| collation["query"].as_str().unwrap().to_string())
+                .collect()
+        }
+        let split = index_of_bodies(&["ice cream", "vanilla"]).await;
+        assert!(collations(&split, "icecream", json!({})).await.is_empty());
+        assert_eq!(
+            collations(&split, "icecream", json!({"breakWords": true})).await,
+            ["\"ice cream\""]
+        );
+        assert!(
+            collations(&split, "icecream", json!({"breakWords": null}))
+                .await
+                .is_empty()
+        );
+        let join = index_of_bodies(&["icecream parlor"]).await;
+        assert!(collations(&join, "ice cream", json!({})).await.is_empty());
+        assert_eq!(
+            collations(&join, "ice cream", json!({"combineWords": true})).await,
+            ["icecream"]
+        );
+        assert!(
+            collations(&join, "ice cream", json!({"combineWords": false}))
+                .await
+                .is_empty()
         );
     }
 

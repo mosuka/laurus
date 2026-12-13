@@ -13,17 +13,20 @@ use crate::suggest::{
 
 /// The keys of a `spellCorrection` object besides the spell checker's
 /// settings: the fields of laurus's `SpellCorrection` in camelCase.
-const OWN_KEYS: [&str; 5] = [
+const OWN_KEYS: [&str; 7] = [
     "field",
     "suggestBelow",
     "replaceBelow",
     "maxCollations",
     "maxCollationTries",
+    "breakWords",
+    "combineWords",
 ];
 
 /// The options of a search's spell correction, the fields of laurus's
 /// `SpellCorrection` in camelCase: `field`, `suggestBelow`, `replaceBelow`,
-/// `maxCollations`, `maxCollationTries` (Issue #1991) and the settings of
+/// `maxCollations`, `maxCollationTries` (Issue #1991), `breakWords`,
+/// `combineWords` (Issue #1998) and the settings of
 /// `Index.suggest`. One left out, `undefined` or `null` keeps its default.
 ///
 /// It is read straight from the JS object, as `Index.suggest`'s options
@@ -37,6 +40,8 @@ struct SpellCorrectionOptions {
     replace_below: Option<f64>,
     max_collations: Option<f64>,
     max_collation_tries: Option<f64>,
+    break_words: Option<bool>,
+    combine_words: Option<bool>,
     num_sug: Option<f64>,
     suggest_mode: Option<String>,
     max_edits: Option<f64>,
@@ -125,6 +130,13 @@ pub fn parse_spell_correction(
         parsed.max_collation_tries,
     )? {
         correction.max_collation_tries = max_collation_tries as usize;
+    }
+    // Issue #1998.
+    if let Some(break_words) = parsed.break_words {
+        correction.break_words = break_words;
+    }
+    if let Some(combine_words) = parsed.combine_words {
+        correction.combine_words = combine_words;
     }
     set_checker_settings!(settings, &mut correction);
     Ok(Some(correction))
