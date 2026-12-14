@@ -191,6 +191,98 @@ Every token the analyzer gives is listed, one with no suggestions too, as in Ela
 - a Text field with `indexed: false`, which has no terms;
 - a `num_sug` or `max_inspections` of 0, or a setting the checker refuses or that is not finite.
 
+## Phrase Suggestions
+
+`Engine::suggest_phrase` suggests corrections of a whole text, as Elasticsearch's phrase suggester does (Issue #2004). Each word's candidates come from a field's terms, as for [`Engine::suggest`](#suggestions-for-a-text), and every combination of them is scored by how likely each word was written for its candidate and how likely the candidates follow each other in the field. So of two candidates the same distance away, the one that fits the next word wins: "atomc bomb" gets "atomic bomb", where the word alone would get the more frequent "atoms".
+
+The field must be analyzed with a [`shingle`](../laurus-cli/schema_format.md#token-filters) filter that emits unigrams, so that its terms hold the words and their runs of 2 to 3 words with their frequencies. laurus has no `copy_to`: index the text a second time in that field.
+
+```toml
+[analyzers.shingles]
+tokenizer = { type = "regex" }
+token_filters = [
+    { type = "lowercase" },
+    { type = "shingle", min_shingle_size = 2, max_shingle_size = 3 },
+]
+
+[fields.title.Text]
+
+[fields.title_shingles.Text]
+analyzer = "shingles"
+```
+
+```rust
+use laurus::{PhraseSuggestRequest, SuggestMode};
+
+let request = PhraseSuggestRequest::new("title_shingles", "noble prize")
+    .suggest_mode(SuggestMode::Always)
+    .highlight("<em>", "</em>");
+let response = engine.suggest_phrase(request)?;
+assert_eq!(response.suggestions[0].text, "nobel prize");
+assert_eq!(
+    response.suggestions[0].highlighted.as_deref(),
+    Some("<em>nobel</em> prize")
+);
+```
+
+### How a Phrase Is Scored
+
+The text is analyzed with the field's analyzer; its shingles, and tokens stacked on another, are left out, so that each word is one position. A word's candidates are the word itself and the suggestions `DirectSpellChecker` gives for it, but for those holding the `separator`, the field's shingles; of the suggestions, the most promising `max(size, 5)` are kept, by the similarity times the candidate's share of the field, as Elasticsearch keeps them. A choice of one candidate per position scores `exp(Σ log10(channel × P))`:
+
+- **Channel:** a kept word scores `real_word_error_likelihood`; a candidate, its similarity to the word (the checker's `string_distance`).
+- **Language model:** `P` is the probability of the candidate after the chosen words before it, from the field's total term frequencies: a unigram at the first position or with a gram size of 1, a bigram at the second or with a gram size of 2, a trigram otherwise. A unigram's probability is `(1 + f(w)) / (V + N)`, `V` the field's total term occurrences and `N` its distinct terms, which laurus stores per segment (Issue #2004). With several segments, `N` is the number of documents, as Elasticsearch takes it, since distinct terms do not add up over segments; so the same correction scores differently before and after a merge.
+- **Smoothing:** stupid backoff (default, discount 0.4): a bigram the field holds scores its frequency over that of its first word, a trigram over that of its last two words, as Elasticsearch takes them, and an n-gram it lacks 0.4 times the next lower order; Laplace (alpha 0.5): alpha is added to every frequency, a trigram's again over its last two words; linear interpolation: the three orders weighted by lambdas that sum to 1.
+
+Every choice that changes at most `max_errors` words is scored, and those that score above `confidence` times the text as written are returned, best first. The search stops with an error past 10,000,000 steps, asking for a lower `max_errors` or `token_limit`, as Elasticsearch does.
+
+### The Phrase Request
+
+| `PhraseSuggestRequest` field | Default | Elasticsearch | Description |
+| :--- | :--- | :--- | :--- |
+| `field` | — | `field` | The Text field of shingles, whose terms give the candidates and the n-grams |
+| `text` | — | `text` | The text to correct |
+| `size` | `5` | `size` | The most suggestions, 1 to 100 |
+| `gram_size` | the field's shingle filter's `max_shingle_size`, else `1` | `gram_size` | The largest n-gram scored. laurus reads it from the schema's analyzer of the field |
+| `real_word_error_likelihood` | `0.95` | `real_word_error_likelihood` | The channel score of a kept word, above 0 |
+| `confidence` | `1.0` | `confidence` | A suggestion must score above the text as written times this; `0` returns the best whatever they score |
+| `max_errors` | `0.5` | `max_errors` | The most words changed: a number from 1, a share of the words below, at least 1. Elasticsearch's docs say 1.0; its code says 0.5 |
+| `separator` | `" "` | `separator` | What joins an n-gram's words in the field's terms: set it to the shingle filter's `token_separator`, which laurus does not read from the schema |
+| `token_limit` | `10` | `token_limit` | A text of this many words or more gets no suggestion, 1 to 1000 |
+| `smoothing` | stupid backoff, 0.4 | `smoothing` | `Smoothing::StupidBackoff { discount }`, `Laplace { alpha }` or `LinearInterpolation { trigram_lambda, bigram_lambda, unigram_lambda }` |
+| `highlight` | none | `highlight` | `.highlight(pre_tag, post_tag)` wraps each run of changed words |
+| `num_sug` | `5` | the direct generator's `size` | The most candidates per word |
+| `suggest_mode` | `WhenNotInIndex` | `suggest_mode` (`missing`) | When a word gets candidates. A word the field holds gets none in `WhenNotInIndex`, so a real-word error ("noble" for "nobel") needs `Always` |
+| `comparator` | `Score` | `sort` (`score`) | The order of a word's candidates before the most promising are kept |
+| `max_edits`, `min_prefix`, `max_inspections`, `accuracy`, `threshold_frequency`, `min_query_length`, `max_query_length`, `max_query_frequency`, `string_distance` | as `DirectSpellChecker` | the direct generator's settings | See [Settings](#settings); `min_query_length` is Elasticsearch's `min_word_length`, `threshold_frequency` its `min_doc_freq`, `max_query_frequency` its `max_term_freq` |
+
+### The Phrase Response
+
+`PhraseSuggestResponse::suggestions` holds the suggestions, best first, and of one score the earlier text first. Each `PhraseSuggestion` has `text` (the analyzed words, joined by spaces), `highlighted` (when the request asked for it) and `score`. A text of no words, of `token_limit` words or more, or of a field with no terms gets none.
+
+`Engine::suggest_phrase` returns `InvalidArgument` for the fields `Engine::suggest` refuses ([Errors](#errors)), for a `size` outside 1 to 100, a `num_sug` or `gram_size` of 0, a `token_limit` outside 1 to 1000, a `real_word_error_likelihood` or `max_errors` that is not finite and above 0, a `confidence` that is not finite and at least 0, an empty `separator`, a refused smoothing or checker setting, more words than the engine's `max_suggest_tokens`, and a search past 10,000,000 steps.
+
+### Differences from Elasticsearch
+
+- One candidate generator, on the suggest field itself; no `direct_generator` list, `pre_filter` or `post_filter`. A synonym the analyzer stacks is left out, where Elasticsearch adds it as a candidate.
+- A term holding the `separator`, a shingle, is no candidate for a word, which is one position; Elasticsearch's generator draws from every term of its field, shingles among them.
+- No `collate`: [Spell Correction in a Search](#spell-correction-in-a-search) searches its corrections already.
+- In `MorePopular`, the candidates are those of [Suggest Modes](#suggest-modes), more documents holding them than the word, without Elasticsearch's further threshold that grows with the word's document frequency.
+- Linear interpolation looks the trigram up in the text's order; Elasticsearch joins it in reverse order, which a field of shingles rarely holds.
+- No shards: the statistics are the index's, and there is no merge of shards' suggestions.
+
+### How Often the Correction Is Found
+
+`spelling_ranking_eval --phrase` reads the Webis queries of two words or more whose correction has as many words, each replaced or kept (4,983 queries after the analyzer), over the first million MS MARCO passages in one field analyzed with shingles of 2 to 3 words. It compares how often the first suggestion is a correction against the first collation a search's spell correction tries (each word's best suggestion), taken from the same passages in a field of the standard analyzer, with 95% intervals:
+
+| Queries | First collation | `suggest_phrase`, `WhenNotInIndex` | `suggest_phrase`, `Always` |
+| :--- | ---: | ---: | ---: |
+| All (4,983) | 16.3% [15.3, 17.4] | 17.2% [16.1, 18.2] | 30.6% [29.3, 31.8] |
+| Correctable (4,584) | 17.7% [16.6, 18.8] | 18.6% [17.5, 19.7] | 33.1% [31.8, 34.4] |
+
+A query is correctable when the field of shingles holds every word of one of its corrections. In `Always`, the phrase suggester finds the correction 14.3 points more often than the first collation (95% interval [12.9, 15.7]): many of these errors are real words, which the next word tells apart. In `WhenNotInIndex` it finds it 0.9 points more often [0.3, 1.5]. A call took 20 µs (median) in `WhenNotInIndex` and 30 ms in `Always` (90th percentile 56 ms, at most 129 ms), in one thread on evo-x2 (AMD Ryzen AI Max+ 395), over two runs whose medians and 90th percentiles agreed within 1 ms, with a load average of 2.2 to 4.7 and no other build running. Over 20,000 passages instead, the phrase suggester did worse than the first collation (21.5% in `WhenNotInIndex` and 14.1% in `Always`, against 25.3%): its n-grams are too sparse there.
+
+The field of shingles is large: over a million passages, the index with it was 5.7 times as large (4.2 GB against 0.7 GB) and took 10.6 times as long to build (Phase 0 of Issue #2004). A field of 2-word shingles, or a sample of the documents, costs less.
+
 ## Spell Correction in a Search
 
 A search corrects the spelling of its query when its request asks for it with `SearchRequest::spell_correction` and the search finds few documents. It follows Solr's spell-check component with collation:

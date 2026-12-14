@@ -191,6 +191,98 @@ Elasticsearch と同じく、アナライザーが出したトークンは、修
 - `indexed: false` の Text フィールド。タームを持ちません
 - `num_sug` か `max_inspections` が 0 の要求、`DirectSpellChecker` が断る設定、有限でない設定
 
+## 句の修正候補
+
+`Engine::suggest_phrase` は、Elasticsearch の phrase suggester と同じく、文字列全体の修正候補を提案します（Issue #2004）。単語ごとの候補は、[`Engine::suggest`](#文字列の修正候補) と同じくフィールドのタームから取ります。そのうえで、候補の組み合わせのすべてに、「各単語がその候補の書き損じである確からしさ」と「フィールドの中で候補どうしが続いて現れる確からしさ」から点を付けます。そのため、距離の同じ 2 つの候補のうち、次の単語に合うほうが選ばれます。「atomc bomb」には「atomic bomb」を返します。単語だけを見れば、頻度の高い「atoms」が選ばれるところです。
+
+フィールドは、unigram も出す [`shingle`](../laurus-cli/schema_format.md#トークンフィルタ) フィルターで解析します。こうすると、フィールドのタームが、単語と、2〜3 語の並びを、その頻度とともに持ちます。laurus には `copy_to` が無いので、同じ文字列をこのフィールドにもう一度入れます。
+
+```toml
+[analyzers.shingles]
+tokenizer = { type = "regex" }
+token_filters = [
+    { type = "lowercase" },
+    { type = "shingle", min_shingle_size = 2, max_shingle_size = 3 },
+]
+
+[fields.title.Text]
+
+[fields.title_shingles.Text]
+analyzer = "shingles"
+```
+
+```rust
+use laurus::{PhraseSuggestRequest, SuggestMode};
+
+let request = PhraseSuggestRequest::new("title_shingles", "noble prize")
+    .suggest_mode(SuggestMode::Always)
+    .highlight("<em>", "</em>");
+let response = engine.suggest_phrase(request)?;
+assert_eq!(response.suggestions[0].text, "nobel prize");
+assert_eq!(
+    response.suggestions[0].highlighted.as_deref(),
+    Some("<em>nobel</em> prize")
+);
+```
+
+### 句の点の付け方
+
+文字列はフィールドのアナライザーで解析します。shingle のトークンと、ほかのトークンに積まれたトークンは除き、1 つの位置に 1 つの単語を置きます。単語の候補は、その単語自身と、`DirectSpellChecker` が出す修正候補です。ただし、`separator` を含む修正候補（フィールドの shingle）は除きます。修正候補は、Elasticsearch と同じく、類似度とフィールドの中の候補の割合の積が大きい順に `max(size, 5)` 個まで残します。位置ごとに 1 つずつ候補を選んだ組み合わせの点は `exp(Σ log10(channel × P))` です。
+
+- **channel:** 元の単語を残すと `real_word_error_likelihood`、候補に変えると単語との類似度（`DirectSpellChecker` の `string_distance`）。
+- **言語モデル（language model）:** `P` は、前の位置で選んだ単語の後に候補が続く確率で、フィールドのタームの出現の総数から出します。最初の位置か gram size が 1 なら unigram、2 番目の位置か gram size が 2 なら bigram、それ以外は trigram の確率です。unigram の確率は `(1 + f(w)) / (V + N)` です。`V` はフィールドのタームの出現の総数、`N` はタームの種類の数で、laurus は segment ごとに保存します（Issue #2004）。segment が複数あるときは、Elasticsearch と同じく、`N` に文書の数を使います。タームの種類の数は segment をまたいで足し合わせられないためです。そのため、同じ修正候補でも、merge の前と後で点が変わります。
+- **平滑化（smoothing）:** stupid backoff（既定、discount 0.4）は、フィールドにある bigram にはその頻度を先頭の単語の頻度で割った値を、trigram には後ろの 2 語の頻度で割った値を（Elasticsearch と同じ）、無い n-gram には 1 つ下の次数の確率の 0.4 倍を与えます。Laplace（alpha 0.5）は、すべての頻度に alpha を足します。trigram は、ここでも後ろの 2 語の頻度で割ります。linear interpolation は、和が 1 の lambda で 3 つの次数を重み付けします。
+
+変える単語が `max_errors` 個までの組み合わせをすべて調べ、元の文字列の点の `confidence` 倍を上回るものを、点の高い順に返します。Elasticsearch と同じく、探索が 10,000,000 手を超えるとエラーで止め、`max_errors` か `token_limit` を下げるよう求めます。
+
+### 句の要求
+
+| `PhraseSuggestRequest` のフィールド | 既定値 | Elasticsearch | 説明 |
+| :--- | :--- | :--- | :--- |
+| `field` | — | `field` | shingle の Text フィールド。タームが候補と n-gram になる |
+| `text` | — | `text` | 修正する文字列 |
+| `size` | `5` | `size` | 修正候補の最大数。1〜100 |
+| `gram_size` | フィールドの shingle フィルターの `max_shingle_size`。無ければ `1` | `gram_size` | 点を付ける n-gram の最大の長さ。laurus はスキーマのフィールドのアナライザーから読む |
+| `real_word_error_likelihood` | `0.95` | `real_word_error_likelihood` | 元の単語を残したときの channel の点。0 より大きい |
+| `confidence` | `1.0` | `confidence` | 修正候補の点は、元の文字列の点のこの倍を上回らなければならない。`0` なら点にかかわらず良いものを返す |
+| `max_errors` | `0.5` | `max_errors` | 変える単語の最大数。1 以上なら数、1 未満なら単語の数に対する割合で、少なくとも 1。Elasticsearch の docs は 1.0、コードは 0.5 |
+| `separator` | `" "` | `separator` | フィールドのタームの中で n-gram の単語をつなぐ文字列。shingle フィルターの `token_separator` に合わせる。laurus はスキーマから読まない |
+| `token_limit` | `10` | `token_limit` | 単語がこの数以上の文字列には修正候補を返さない。1〜1000 |
+| `smoothing` | stupid backoff、0.4 | `smoothing` | `Smoothing::StupidBackoff { discount }`、`Laplace { alpha }`、`LinearInterpolation { trigram_lambda, bigram_lambda, unigram_lambda }` |
+| `highlight` | なし | `highlight` | `.highlight(pre_tag, post_tag)` で、変えた単語の連なりごとに囲む |
+| `num_sug` | `5` | direct generator の `size` | 単語ごとの候補の最大数 |
+| `suggest_mode` | `WhenNotInIndex` | `suggest_mode`（`missing`） | 単語が候補を受けるとき。`WhenNotInIndex` では、フィールドにある単語は候補を受けないので、実在する単語の誤り（「nobel」のつもりの「noble」）を直すには `Always` が要る |
+| `comparator` | `Score` | `sort`（`score`） | 有望な候補を残す前の、単語の候補の並べ方 |
+| `max_edits`、`min_prefix`、`max_inspections`、`accuracy`、`threshold_frequency`、`min_query_length`、`max_query_length`、`max_query_frequency`、`string_distance` | `DirectSpellChecker` と同じ | direct generator の設定 | [設定](#設定)を参照。`min_query_length` は Elasticsearch の `min_word_length`、`threshold_frequency` は `min_doc_freq`、`max_query_frequency` は `max_term_freq` |
+
+### 句の応答
+
+`PhraseSuggestResponse::suggestions` は、修正候補を良いものから順に持ちます。点が同じなら、文字列が前に並ぶものが先です。`PhraseSuggestion` は、`text`（解析した単語を空白でつないだもの）、`highlighted`（要求したとき）、`score` を持ちます。単語の無い文字列、単語が `token_limit` 以上の文字列、タームの無いフィールドでは、何も返しません。
+
+`Engine::suggest_phrase` は、次の場合に `InvalidArgument` を返します。`Engine::suggest` が断るフィールド（[エラー](#エラー)）、`size` が 1〜100 の外、`num_sug`・`gram_size` が 0、`token_limit` が 1〜1000 の外、`real_word_error_likelihood` か `max_errors` が有限で 0 より大きい値でない、`confidence` が有限で 0 以上の値でない、空の `separator`、平滑化か `DirectSpellChecker` が断る設定、エンジンの `max_suggest_tokens` より多い単語、10,000,000 手を超える探索です。
+
+### Elasticsearch との違い
+
+- 候補を作るのは 1 つで、修正候補を出すフィールドそのものから作ります。`direct_generator` の並び、`pre_filter`、`post_filter` はありません。アナライザーが積んだ同義語は除きます。Elasticsearch は候補に加えます。
+- `separator` を含むターム（shingle）は、単語の候補にしません。単語は 1 つの位置だからです。Elasticsearch の候補の生成は、shingle も含めて、フィールドのすべてのタームから取ります。
+- `collate` はありません。[検索の中のスペル修正](#検索の中のスペル修正)が、修正した文字列ですでに検索します。
+- `MorePopular` の候補は、[提案のモード](#提案のモード)のとおり、単語より多くの文書が持つものです。単語の文書頻度とともに大きくなる Elasticsearch の追加のしきい値はありません。
+- linear interpolation は、trigram を文字列の順で引きます。Elasticsearch は逆の順でつなぐので、shingle のフィールドにはまず見つかりません。
+- shard はありません。統計はインデックス全体のもので、shard ごとの修正候補を統合する処理もありません。
+
+### 修正の見つかる割合
+
+`spelling_ranking_eval --phrase` は、Webis のクエリのうち、2 単語以上で、修正後の単語の数が同じもの（各単語を置き換えるか残す）を使います（アナライザーを通して 4,983 件）。MS MARCO の先頭 100 万件の文章を、2〜3 語の shingle で解析した 1 つのフィールドに入れ、先頭の修正候補が正解と一致する割合を、検索のスペル修正が最初に試す collation（単語ごとの最良の修正候補）と比べます。collation は、同じ文章を standard アナライザーで解析したフィールドから取ります。括弧の中は 95% の区間です。
+
+| クエリ | 最初の collation | `suggest_phrase`、`WhenNotInIndex` | `suggest_phrase`、`Always` |
+| :--- | ---: | ---: | ---: |
+| すべて（4,983 件） | 16.3% [15.3, 17.4] | 17.2% [16.1, 18.2] | 30.6% [29.3, 31.8] |
+| 直せるもの（4,584 件） | 17.7% [16.6, 18.8] | 18.6% [17.5, 19.7] | 33.1% [31.8, 34.4] |
+
+直せるクエリとは、正解のどれかの単語をすべて shingle のフィールドが持つものです。`Always` の phrase suggester は、最初の collation より 14.3 ポイント多く正解を見つけました（95% の区間は [12.9, 15.7]）。これらの誤りの多くは実在する単語で、次の単語で見分けられます。`WhenNotInIndex` では 0.9 ポイント多く見つけました（[0.3, 1.5]）。1 回の呼び出しは、`WhenNotInIndex` で 20 µs（中央値）、`Always` で 30 ms（90 パーセンタイルは 56 ms、最大 129 ms）でした。evo-x2（AMD Ryzen AI Max+ 395）の 1 スレッドで 2 回測り、中央値と 90 パーセンタイルの 2 回の差は 1 ms 以内でした。load average は 2.2〜4.7 で、ほかのビルドは動いていません。文章を 2 万件にすると、phrase suggester は最初の collation より低くなりました（`WhenNotInIndex` で 21.5%、`Always` で 14.1%、最初の collation は 25.3%）。n-gram が疎すぎるためです。
+
+shingle のフィールドは大きくなります。100 万件の文章では、このフィールドを加えたインデックスは 5.7 倍の大きさ（0.7 GB に対して 4.2 GB）で、作るのに 10.6 倍の時間がかかりました（Issue #2004 の Phase 0）。2 語の shingle のフィールドや、文書の一部だけを入れたフィールドなら、費用は小さくなります。
+
 ## 検索の中のスペル修正
 
 検索は、要求が `SearchRequest::spell_correction` でスペル修正を求め、見つかったドキュメントが少ないとき、クエリのスペルを修正します。手順は Solr の spell-check コンポーネントと collation に沿っています。

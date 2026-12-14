@@ -21,6 +21,7 @@ cargo doc --open
 | `engine.get_documents(id).await?` | 外部IDによるすべてのドキュメント/チャンクの取得 |
 | `engine.search(request).await?` | 検索リクエストの実行 |
 | `engine.suggest(request)?` | 文字列の単語ごとに、Text フィールドのタームからスペルの修正候補を提案（[スペル修正](spelling_correction.md#文字列の修正候補)参照） |
+| `engine.suggest_phrase(request)?` | 文字列全体の修正候補を、shingle のフィールドの言語モデルで点を付けて提案（[句の修正候補](spelling_correction.md#句の修正候補)参照） |
 | `engine.commit().await?` | 保留中のすべての変更をストレージにフラッシュ |
 | `engine.flush_wal()?` | full commit なしで WAL を durable 化（[WAL 耐久性ポリシー](persistence.md#wal-耐久性ポリシー)参照） |
 | `engine.add_field(name, field_option).await?` | 稼働中のエンジンにフィールドを動的に追加 |
@@ -208,6 +209,22 @@ cargo doc --open
 | `.suggest_mode(mode)` | トークンが修正候補を受けるとき。`SuggestMode::WhenNotInIndex`（既定）、`MorePopular`、`Always` |
 | `.max_edits(n)`、`.min_prefix(n)`、`.max_inspections(n)`、`.accuracy(f)`、`.threshold_frequency(f)`、`.min_query_length(n)`、`.max_query_length(n)`、`.max_query_frequency(f)`、`.comparator(c)`、`.string_distance(d)` | 同じ既定値の、`DirectSpellChecker` の設定（[設定](spelling_correction.md#設定)） |
 | `SuggestResponse::tokens` | トークンごとに 1 つの `TermSuggestions`。`token`、`start_offset` と `end_offset`（文字列の中の UTF-8 のバイトの位置）、`words`（良い順の `SuggestWord`）を持つ |
+
+### PhraseSuggestRequest
+
+`engine.suggest_phrase` の要求（[句の修正候補](spelling_correction.md#句の修正候補)）。
+
+| 項目 | 説明 |
+| :--- | :--- |
+| `PhraseSuggestRequest::new(field, text)` | `text` 全体を `field` のアナライザーで解析し、shingle で解析した `field` のタームから修正候補を提案 |
+| `.size(n)` | 修正候補の最大数（既定 `5`、`1`〜`PhraseSuggestRequest::MAX_SIZE` = `100`） |
+| `.gram_size(n)` | 点を付ける n-gram の最大の長さ（既定はフィールドの shingle フィルターの `max_shingle_size`、無ければ `1`） |
+| `.real_word_error_likelihood(f)`、`.confidence(f)`、`.max_errors(f)` | 元の単語を残したときの channel の点（既定 `0.95`）、修正候補が上回るべき元の文字列の点の倍率（既定 `1.0`）、変える単語の最大数（1 以上なら数、1 未満なら割合。既定 `0.5`） |
+| `.separator(s)`、`.token_limit(n)` | n-gram の単語をつなぐ文字列（既定 `" "`）と、修正候補を返さない単語の数（既定 `10`、1〜1000） |
+| `.smoothing(s)` | `Smoothing::StupidBackoff { discount }`（既定、`0.4`）、`Laplace { alpha }`、`LinearInterpolation { trigram_lambda, bigram_lambda, unigram_lambda }` |
+| `.highlight(pre, post)` | `highlighted` で、変えた単語の連なりごとに囲む |
+| `.num_sug(n)`、`.suggest_mode(mode)`、`.max_edits(n)`、`.min_prefix(n)`、`.max_inspections(n)`、`.accuracy(f)`、`.threshold_frequency(f)`、`.min_query_length(n)`、`.max_query_length(n)`、`.max_query_frequency(f)`、`.comparator(c)`、`.string_distance(d)` | 候補を出す `DirectSpellChecker` の設定。`SuggestRequest` と同じだが、`comparator` の既定は `Score` |
+| `PhraseSuggestResponse::suggestions` | 良い順の `PhraseSuggestion`。`text`、`highlighted`、`score` を持つ |
 
 ### SpellCorrection
 
