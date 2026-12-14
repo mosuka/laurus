@@ -72,6 +72,7 @@ laurus --index-dir ./my_index repl
 | `commit` | Commit pending changes to disk |
 | `search <QUERY> [--limit N] [--offset N]` | Execute a search query |
 | `suggest <TEXT> --field <FIELD>` | Suggest spelling corrections for each word of a text |
+| `suggest-phrase <TEXT> --field <FIELD>` | Suggest corrections of a whole text from a field of shingles |
 | `repl` | Start an interactive REPL session |
 | `serve [OPTIONS]` | Start the gRPC server |
 | `mcp [--endpoint <URL>]` | Start the MCP server on stdio |

@@ -867,6 +867,46 @@ Did you mean: body:ownership body:rules
 Or: body:ownership body:rust
 ```
 
+`language_model` (Issue #2004) tries the collations in the order of an
+n-gram language model's score over a field of shingles instead, as
+[`suggest-phrase`](#suggest-phrase) scores a text: of two suggestions for a
+word, the one the next word fits comes first; see
+[Ordering by a Language Model](../laurus/spelling_correction.md#ordering-by-a-language-model).
+Over the index of the [`suggest-phrase`](#suggest-phrase) example below,
+"bxll" gets "bell", in three documents, before "ball", in one, so without
+a language model "bell game" comes first:
+
+```bash
+laurus search "bxll game" --spell-correction='{"num_sug": 2, "max_collations": 2, "max_collation_tries": 2}'
+```
+
+```text
+╭────┬────────┬──────────────────╮
+│ ID │ Score  │ Fields           │
+├────┼────────┼──────────────────┤
+│ 3  │ 1.2993 │ title: ball game │
+╰────┴────────┴──────────────────╯
+Did you mean: bell game
+Or: ball game
+```
+
+With a language model over `title_shingles`, which holds "ball game",
+"ball game" comes first:
+
+```bash
+laurus search "bxll game" --spell-correction='{"num_sug": 2, "max_collations": 2, "max_collation_tries": 2, "language_model": {"field": "title_shingles"}}'
+```
+
+```text
+╭────┬────────┬──────────────────╮
+│ ID │ Score  │ Fields           │
+├────┼────────┼──────────────────┤
+│ 3  │ 1.2993 │ title: ball game │
+╰────┴────────┴──────────────────╯
+Did you mean: ball game
+Or: bell game
+```
+
 The value needs the `=`: without it, the next argument is not read as the
 value, so `laurus search --spell-correction "body:ownrship"` takes
 `body:ownrship` as the query. In JSON, the object gains the gateway's
@@ -936,7 +976,7 @@ A key the object does not take, or a value of the wrong type, is rejected
 before the index is opened:
 
 ```text
-error: invalid value '{"size": 3}' for '--spell-correction[=<JSON>]': unknown key "size" in spell_correction (expected "field", "suggest_below", "replace_below", "num_sug", "suggest_mode", "max_edits", "min_prefix", "max_inspections", "accuracy", "threshold_frequency", "min_query_length", "max_query_length", "max_query_frequency", "comparator", "max_collations", "max_collation_tries", "string_distance", "break_words", or "combine_words")
+error: invalid value '{"size": 3}' for '--spell-correction[=<JSON>]': unknown key "size" in spell_correction (expected "field", "suggest_below", "replace_below", "num_sug", "suggest_mode", "max_edits", "min_prefix", "max_inspections", "accuracy", "threshold_frequency", "min_query_length", "max_query_length", "max_query_frequency", "comparator", "max_collations", "max_collation_tries", "string_distance", "break_words", "combine_words", or "language_model")
 ```
 
 ---
@@ -1057,6 +1097,142 @@ that is not one of those above is rejected before the index is opened:
 
 ```text
 error: invalid value 'missing' for '--suggest-mode <MODE>': unknown suggest mode "missing", expected one of: when_not_in_index, more_popular, always
+```
+
+---
+
+## `suggest-phrase`
+
+Suggest corrections of a whole text from an indexed Text field analyzed
+with shingles, as Elasticsearch's phrase suggester does (Issue #2004). Each
+word's candidates come from the field's terms, and each combination of them
+is scored by how likely each word was written for its candidate and how
+likely the candidates follow each other in the field, so that of two
+candidates the one that fits the next word wins; see
+[Phrase Suggestions](../laurus/spelling_correction.md#phrase-suggestions).
+
+```bash
+laurus suggest-phrase <TEXT> --field <FIELD> [--size <N>] [--gram-size <N>]
+                      [--real-word-error-likelihood <SCORE>] [--confidence <FACTOR>]
+                      [--max-errors <N>] [--separator <TEXT>] [--token-limit <N>]
+                      [--smoothing <JSON>] [--pre-tag <TAG> --post-tag <TAG>]
+                      [--num-sug <N>] [--suggest-mode <MODE>] [--max-edits <N>]
+                      [--min-prefix <N>] [--max-inspections <N>] [--accuracy <SCORE>]
+                      [--threshold-frequency <N>] [--min-query-length <N>]
+                      [--max-query-length <N>] [--max-query-frequency <N>]
+                      [--comparator <ORDER>] [--string-distance <NAME>]
+```
+
+**Arguments:**
+
+| Argument / Flag | Required | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `<TEXT>` | Yes | — | The text to correct |
+| `--field <FIELD>` | Yes | — | The indexed Text field whose terms give the candidates and the n-gram frequencies, analyzed with a shingle filter that emits unigrams; the text is analyzed with its analyzer |
+| `--size <N>` | No | `5` | The most suggestions returned, 1 to 100 |
+| `--gram-size <N>` | No | the field's shingle filter's `max_shingle_size`, else `1` | The largest n-gram scored, 1 or more |
+| `--real-word-error-likelihood <SCORE>` | No | `0.95` | The channel score of a word kept as written, above 0 |
+| `--confidence <FACTOR>` | No | `1.0` | A suggestion must score above the text as written times this, 0 or more; `0` returns the best suggestions whatever they score |
+| `--max-errors <N>` | No | `0.5` | The most words a suggestion changes, above 0: from 1, a number; below 1, a share of the words, at least 1 |
+| `--separator <TEXT>` | No | a space | What joins an n-gram's words in the field's terms: the shingle filter's `token_separator` |
+| `--token-limit <N>` | No | `10` | A text of this many words or more gets no suggestion, 1 to 1000 |
+| `--smoothing <JSON>` | No | stupid backoff, `0.4` | How an n-gram the field holds rarely or never gets a probability: the HTTP gateway's `smoothing` object, one of `{"stupid_backoff": {"discount": 0.4}}`, `{"laplace": {"alpha": 0.5}}` and `{"linear_interpolation": {"trigram_lambda": 0.6, "bigram_lambda": 0.3, "unigram_lambda": 0.1}}` |
+| `--pre-tag <TAG>`, `--post-tag <TAG>` | No | (none) | The tags around each run of changed words in a suggestion's highlighted text, both or neither |
+| `--num-sug <N>` | No | `5` | The most candidates per word, 1 or more |
+| `--suggest-mode <MODE>` | No | `when_not_in_index` | When a word gets candidates, as in [`suggest`](#suggest). A word the field holds gets none in `when_not_in_index`, so a real-word error needs `always` |
+| `--comparator <ORDER>` | No | `score` | The order of a word's candidates before the most promising are kept: `score` (as Elasticsearch's phrase suggester), `noisy_channel` or `frequency` |
+| `--max-edits <N>`, `--min-prefix <N>`, `--max-inspections <N>`, `--accuracy <SCORE>`, `--threshold-frequency <N>`, `--min-query-length <N>`, `--max-query-length <N>`, `--max-query-frequency <N>`, `--string-distance <NAME>` | No | as in [`suggest`](#suggest) | The candidates' checker |
+
+The settings are those of `PhraseSuggestRequest`, described under
+[The Phrase Request](../laurus/spelling_correction.md#the-phrase-request).
+The field must be analyzed with a
+[`shingle`](schema_format.md#token-filters) filter that emits unigrams;
+index the text a second time in that field. With Elasticsearch's example,
+"noble warriors" and "nobel prize", and the "ball game" and "bell tower"
+of the [language model example](#spell-correction):
+
+```toml
+default_fields = ["title"]
+
+[analyzers.words]
+tokenizer = { type = "regex" }
+token_filters = [{ type = "lowercase" }]
+
+[analyzers.shingles]
+tokenizer = { type = "regex" }
+token_filters = [
+    { type = "lowercase" },
+    { type = "shingle", min_shingle_size = 2, max_shingle_size = 3 },
+]
+
+[fields.title.Text]
+analyzer = "words"
+
+[fields.title_shingles.Text]
+analyzer = "shingles"
+stored = false
+```
+
+```bash
+cat > docs.jsonl <<'JSONL'
+{"id": "1", "fields": {"title": "noble warriors", "title_shingles": "noble warriors"}}
+{"id": "2", "fields": {"title": "nobel prize", "title_shingles": "nobel prize"}}
+{"id": "3", "fields": {"title": "ball game", "title_shingles": "ball game"}}
+{"id": "4", "fields": {"title": "bell tower", "title_shingles": "bell tower"}}
+{"id": "5", "fields": {"title": "bell tower", "title_shingles": "bell tower"}}
+{"id": "6", "fields": {"title": "bell tower", "title_shingles": "bell tower"}}
+JSONL
+laurus create index --schema schema.toml
+laurus put docs --file docs.jsonl
+```
+
+"noble prize" is a real-word error: "noble" is a word the field holds, so
+it gets candidates only with `--suggest-mode always`. `--pre-tag` and
+`--post-tag` mark the words changed:
+
+```bash
+laurus suggest-phrase "noble prize" --field title_shingles --suggest-mode always --pre-tag '<em>' --post-tag '</em>'
+```
+
+```text
+╭─────────────┬───────────┬──────────────────────╮
+│ Text        │ Score     │ Highlighted          │
+├─────────────┼───────────┼──────────────────────┤
+│ nobel prize │ 2.7382e-1 │ <em>nobel</em> prize │
+╰─────────────┴───────────┴──────────────────────╯
+```
+
+Each suggestion is a row, best first; the `Highlighted` column is shown
+only with the tags. In the default mode, the same text gets
+`No suggestions.`, since both its words are in the field. In JSON, the
+object is the one the HTTP gateway's
+[`POST /v1/suggest_phrase`](../laurus-server/http_gateway.md#phrase-suggestions)
+returns:
+
+```bash
+laurus --format json suggest-phrase "noble prize" --field title_shingles --suggest-mode always --pre-tag '<em>' --post-tag '</em>'
+```
+
+```json
+{
+  "suggestions": [
+    {
+      "highlighted": "<em>nobel</em> prize",
+      "score": 0.2738218307495117,
+      "text": "nobel prize"
+    }
+  ]
+}
+```
+
+A field that is not an indexed Text field, and a setting out of range, are
+rejected with the engine's error. A malformed `--smoothing`, a mode,
+comparator or string distance name that is not one of those above, and a
+`--pre-tag` without `--post-tag` or the reverse are rejected before the
+index is opened:
+
+```text
+error: invalid value '{}' for '--smoothing <JSON>': smoothing must have exactly one of "stupid_backoff", "laplace" and "linear_interpolation"
 ```
 
 ---

@@ -9,7 +9,7 @@
 | `HealthService` | `Check` | ヘルスチェック |
 | `IndexService` | `CreateIndex`, `GetIndex`, `GetSchema`, `AddField`, `DeleteField`, `UpdateField` | インデックスのライフサイクルとスキーマ |
 | `DocumentService` | `PutDocument`, `AddDocument`, `PutDocuments`, `AddDocuments`, `GetDocuments`, `DeleteDocuments`, `Commit`, `FlushWal` | ドキュメント CRUD・バルクインジェスト・コミット・WAL flush |
-| `SearchService` | `Search`, `SearchStream`, `SearchBatch`, `Suggest` | 単発検索、ストリーミング検索、バッチ検索、スペル修正の候補 |
+| `SearchService` | `Search`, `SearchStream`, `SearchBatch`, `Suggest`, `SuggestPhrase` | 単発検索、ストリーミング検索、バッチ検索、スペル修正の候補、句の修正候補 |
 
 ---
 
@@ -624,6 +624,61 @@ rpc Suggest(SuggestRequest) returns (SuggestResponse);
 
 スキーマに無いフィールド、`_id`、索引済みの Text フィールドでないフィールド、エンジンが拒否する設定、サーバーが知らない `suggest_mode`・`comparator`・`string_distance` の番号は、`INVALID_ARGUMENT` で拒否されます。索引が無いときは、検索と同じく `FAILED_PRECONDITION` で失敗します。処理の量はトークンの数とともに増えます。トークンごとにフィールドのタームをたどるためです。長い文字列がサーバーの非同期の worker を占有しないよう、この呼び出しはブロッキング用のスレッドで動きます。検索と同じく、終わるまでサーバーの engine の読み取りのロックを持つので、`CreateIndex` はその終わりを待ち、その `CreateIndex` の後に来る呼び出しも待ちます。サーバーは、メッセージの大きさのほかに、文字列の長さの上限を設けていません。HTTP ゲートウェイの [`POST /v1/suggest`](http_gateway.md#スペル修正の候補) は、同じフィールドを JSON で受け（モード・順序・文字列の距離は名前で受けます）、応答の例を示しています。
 
+### `SuggestPhrase`
+
+文字列全体の修正候補を、shingle で解析した索引済みの Text フィールドから提案します。Elasticsearch の phrase suggester と同じ働きです（Issue #2004）。単語ごとの候補はフィールドのタームから取り、候補の組み合わせのそれぞれに、「各単語がその候補の書き損じである確からしさ」と「フィールドの中で候補どうしが続いて現れる確からしさ」から点を付けます。そのため、2 つの候補のうち、次の単語に合うほうが選ばれます。文字列をフィールドのアナライザーで解析し、すべての単語を commit 済みの索引の 1 つのスナップショットで確かめます。[句の修正候補](../laurus/spelling_correction.md#句の修正候補)を参照してください。
+
+```protobuf
+rpc SuggestPhrase(SuggestPhraseRequest) returns (SuggestPhraseResponse);
+```
+
+**リクエストフィールド:**
+
+設定は `laurus` クレートの `PhraseSuggestRequest` と同じ名前と既定値で、Elasticsearch の phrase suggester の受け方に合わせています。設定しないものは既定値になります。[句の要求](../laurus/spelling_correction.md#句の要求)を参照してください。
+
+| フィールド | 型 | 説明 |
+| :--- | :--- | :--- |
+| `field` | `string` | 候補と n-gram の頻度を取る、索引済みの Text フィールド。unigram も出す shingle フィルターで解析する。`text` はこのフィールドのアナライザーで解析する。`_id` は不可 |
+| `text` | `string` | 修正する文字列。単語の無い文字列には修正候補を返さない |
+| `size` | `optional uint32` | 返す修正候補の最大数。1〜100。未設定なら 5 |
+| `gram_size` | `optional uint32` | 点を付ける n-gram の最大の長さ。1 以上。未設定なら、フィールドの shingle フィルターの `max_shingle_size`。shingle フィルターが無ければ 1 |
+| `real_word_error_likelihood` | `optional float` | 元の単語を残したときの channel の点。0 より大きい。未設定なら 0.95 |
+| `confidence` | `optional float` | 修正候補の点は、元の文字列の点のこの倍を上回らなければならない。0 以上。未設定なら 1.0。0 なら点にかかわらず良いものを返す |
+| `max_errors` | `optional float` | 修正候補が変える単語の最大数。0 より大きい。1 以上なら数、1 未満なら単語の数に対する割合（丸めて、少なくとも 1）。未設定なら 0.5 |
+| `separator` | `optional string` | フィールドのタームの中で n-gram の単語をつなぐ文字列。shingle フィルターの `token_separator` に合わせる。空は不可。未設定なら空白 1 つ |
+| `token_limit` | `optional uint32` | 単語がこの数以上の文字列には修正候補を返さない。1〜1,000。未設定なら 10 |
+| `smoothing` | `Smoothing` | フィールドにまれにしか無い、または無い n-gram に確率を与える方法（下を参照）。未設定なら discount 0.4 の stupid backoff |
+| `pre_tag`, `post_tag` | `optional string` | 修正候補の `highlighted` で、変えた単語の連なりごとに前後に置くタグ。両方を設定するか、どちらも設定しない。未設定なら `highlighted` は無い |
+| `num_sug` | `optional uint32` | 単語ごとの候補の最大数。1 以上（Elasticsearch の direct generator の `size`）。未設定なら 5 |
+| `suggest_mode` | `SuggestMode` | 単語が候補を受けるとき。[`Suggest`](#suggest) の要求と同じ。`SUGGEST_MODE_UNSPECIFIED` は `SUGGEST_MODE_WHEN_NOT_IN_INDEX` で、フィールドにある単語は候補を受けないので、実在する単語の誤り（「nobel」のつもりの「noble」）を直すには `SUGGEST_MODE_ALWAYS` が要る |
+| `max_edits` … `max_query_frequency` | | 候補を出すチェッカーの設定。型と既定値は [`Suggest`](#suggest) の要求と同じ（フィールド 15〜22） |
+| `comparator` | `SuggestWordComparator` | 有望な候補を残す前の、単語の候補の並べ方。`SUGGEST_WORD_COMPARATOR_UNSPECIFIED` は、Elasticsearch の phrase suggester と同じく `SUGGEST_WORD_COMPARATOR_SCORE`。`Suggest` の要求では `SUGGEST_WORD_COMPARATOR_NOISY_CHANNEL` になる |
+| `string_distance` | `StringDistance` | 候補に点を付ける文字列の距離。[`Suggest`](#suggest) の要求と同じ |
+
+`Smoothing` は、Elasticsearch の phrase suggester の `smoothing` と同じく、次のどれか 1 つを設定します。どれも設定しなければ、discount 0.4 の stupid backoff です。
+
+| フィールド | 型 | 説明 |
+| :--- | :--- | :--- |
+| `stupid_backoff` | `StupidBackoff` | フィールドに無い n-gram には、1 つ下の次数の確率の `discount` 倍を与える。`discount` は 0 より大きい `optional double`。未設定なら 0.4 |
+| `laplace` | `Laplace` | すべての頻度に `alpha` を足す。`alpha` は 0 より大きい `optional double`。未設定なら 0.5 |
+| `linear_interpolation` | `LinearInterpolation` | trigram・bigram・unigram の確率を、`trigram_lambda`・`bigram_lambda`・`unigram_lambda`（`double`）で重み付けする。3 つの和は 1 でなければならない |
+
+**レスポンスフィールド:**
+
+| フィールド | 型 | 説明 |
+| :--- | :--- | :--- |
+| `suggestions` | `repeated PhraseSuggestion` | 良い順の修正候補。点が同じなら、文字列が前に並ぶものが先。元の文字列の点の `confidence` 倍を上回るものが無ければ空 |
+
+`PhraseSuggestion`:
+
+| フィールド | 型 | 説明 |
+| :--- | :--- | :--- |
+| `text` | `string` | 修正した文字列の、解析した単語を空白でつないだもの |
+| `score` | `float` | 修正候補の点。単語ごとの `exp(Σ log10(channel × P))`（[句の点の付け方](../laurus/spelling_correction.md#句の点の付け方)） |
+| `highlighted` | `optional string` | 変えた単語の連なりごとに、要求の `pre_tag` と `post_tag` で囲んだ文字列。タグを設定しなければ未設定 |
+
+スキーマに無いフィールド、`_id`、索引済みの Text フィールドでないフィールド、エンジンが拒否する設定（1〜100 の外の `size`、lambda の和が 1 でない平滑化など）、`post_tag` の無い `pre_tag` とその逆、サーバーが知らない `suggest_mode`・`comparator`・`string_distance` の番号は、`INVALID_ARGUMENT` で拒否されます。単語が [`max_suggest_tokens`](configuration.md#indexquery_limits-セクション) より多い文字列と、組み合わせの探索が 10,000,000 手を超えるもの（`max_errors` か `token_limit` を下げるよう求めます）も同じです。索引が無いときは、検索と同じく `FAILED_PRECONDITION` で失敗します。この呼び出しは、`Suggest` と同じく、サーバーの時間の上限の下でブロッキング用のスレッドで動き、終わるまでサーバーの engine の読み取りのロックを持ちます。HTTP ゲートウェイの [`POST /v1/suggest_phrase`](http_gateway.md#句の修正候補) は、同じフィールドを JSON で受け（モード・順序・文字列の距離は名前で、`smoothing` はオブジェクトで受けます）、応答の例を示しています。
+
 ### SearchRequest フィールド
 
 | フィールド | 型 | 必須 | 説明 |
@@ -794,8 +849,20 @@ Issue #1551 より前は、この 3 つのフィールドが proto3 の素のス
 | `string_distance` | `StringDistance` | [`Suggest`](#suggest) の要求と同じ（フィールド 17、Issue #1994） |
 | `break_words` | `bool` | 語を、そのフィールドのターム 2 つに分ける候補も出すか（"icecream" を "ice cream" に。collation では句にする）。Solr の `WordBreakSolrSpellChecker` と同じ（フィールド 18、Issue #1998。[語の分割と結合](../laurus/spelling_correction.md#語の分割と結合)）。既定は false |
 | `combine_words` | `bool` | 隣り合う 2 語を、そのフィールドのターム 1 つにつなぐ候補も出すか（"ice cream" を "icecream" に。フィールド 19、Issue #1998）。既定は false |
+| `language_model` | `CollationLanguageModel` | 試す collation を、Solr の順位の代わりに、shingle のフィールドの n-gram の言語モデルの点の順に並べる。単語の 2 つの修正候補のうち、次の単語に合うほうを先に試す（フィールド 20、Issue #2004。[言語モデルの順](../laurus/spelling_correction.md#言語モデルの順)）。未設定なら Solr の順のまま |
 
-値はエンジンが確かめます。索引つきの Text フィールドでない `field`、エンジンが拒否する設定（0 の `max_collations`・`max_collation_tries` を含む）、サーバーが知らない `suggest_mode`・`comparator`・`string_distance` の番号は、何も検索する前に `INVALID_ARGUMENT` で拒否されます。調べる語が [`max_suggest_tokens`](configuration.md#indexquery_limits-セクション) より多い `query` と、サーバーの [`max_collation_tries`](configuration.md#indexquery_limits-セクション)（既定 100）より大きい `max_collation_tries` も同じです。
+`CollationLanguageModel` は、`laurus` クレートの同じ名前の型にあたります。未設定のフィールドは既定値になります。
+
+| フィールド | 型 | 説明 |
+| :--- | :--- | :--- |
+| `field` | `string` | n-gram を数える shingle の索引つきの Text フィールド。クエリのフィールドと同じトークナイザーとフィルターに、unigram も出す shingle フィルターを加えて解析する |
+| `smoothing` | `Smoothing` | [`SuggestPhrase`](#suggestphrase) の要求と同じ。未設定なら discount 0.4 の stupid backoff |
+| `real_word_error_likelihood` | `optional float` | 書いたままの単語の channel の点。0 より大きい。未設定なら 0.95 |
+| `max_errors` | `optional float` | collation が変える単語の最大数。1 以上なら数、1 未満ならクエリの単語の数に対する割合で、少なくとも 1。未設定ならすべての単語 |
+| `gram_size` | `optional uint32` | 点を付ける n-gram の最大の長さ。1 以上。未設定なら、フィールドの shingle フィルターの `max_shingle_size`。shingle フィルターが無ければ 1 |
+| `separator` | `optional string` | フィールドのタームの中で n-gram の単語をつなぐ文字列。shingle フィルターの `token_separator` に合わせる。空は不可。未設定なら空白 1 つ |
+
+値はエンジンが確かめます。索引つきの Text フィールドでない `field`、エンジンが拒否する設定（0 の `max_collations`・`max_collation_tries` を含む）、`field` が索引つきの Text フィールドでないか、エンジンが拒否する設定を持つ `language_model`、サーバーが知らない `suggest_mode`・`comparator`・`string_distance` の番号は、何も検索する前に `INVALID_ARGUMENT` で拒否されます。調べる語が [`max_suggest_tokens`](configuration.md#indexquery_limits-セクション) より多い `query` と、サーバーの [`max_collation_tries`](configuration.md#indexquery_limits-セクション)（既定 100）より大きい `max_collation_tries` も同じです。
 
 ### SpellCorrectionResult
 
@@ -939,7 +1006,7 @@ Issue #1551 より前は、この 3 つのフィールドが proto3 の素のス
 
 ## 時間の上限と取り消し
 
-`Search`・`SearchStream`・`SearchBatch`・`Suggest` は、どれも server の時間の上限
+`Search`・`SearchStream`・`SearchBatch`・`Suggest`・`SuggestPhrase` は、どれも server の時間の上限
 `server.search_timeout_ms`（既定 30 秒、`0` で無し。[設定](configuration.md) を参照）の下で
 走ります。上限は server が呼び出しを始めた時点から数え、インデックスを待つ時間も含みます
 （Issue #1965）。上限を超えた呼び出しは仕事を止め、インデックスを放し、`DEADLINE_EXCEEDED`
@@ -978,7 +1045,7 @@ exact のままです。
   複数の field で点を足し合わせる vector の検索）は、代わりに何も返しません。段ごとの
   扱いは engine の [部分の結果](../laurus/engine.md#部分の結果) を参照してください。
 - **しないこと:** 取り消された呼び出しや、client が去った呼び出しは、部分の結果に
-  なりません。`Suggest` は上限で失敗します。
+  なりません。`Suggest` と `SuggestPhrase` は上限で失敗します。
 - **`SearchBatch` の各問い**は、それぞれの `allow_partial_results` を読み、それぞれの
   印を持ちます。部分の結果を求めずに切れた問いは、これまでどおり batch 全体を失敗させます。
 - **`SearchStream`** は、メッセージに印を付ける場所がないので、`allow_partial_results`

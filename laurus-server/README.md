@@ -55,6 +55,7 @@ laurus serve --config config.toml
 | `POST` | `/v1/search/stream` | Streaming search (SSE) |
 | `POST` | `/v1/search/batch` | Batch search |
 | `POST` | `/v1/suggest` | Spelling suggestions for each word of a text |
+| `POST` | `/v1/suggest_phrase` | Corrections of a whole text from a field of shingles |
 
 ## Documentation
 

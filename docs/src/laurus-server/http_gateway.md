@@ -46,6 +46,7 @@ If `http_port` is not set, only the gRPC server starts.
 | POST | `/v1/search/stream` | `SearchService/SearchStream` | Search (Server-Sent Events) |
 | POST | `/v1/search/batch` | `SearchService/SearchBatch` | Run several searches in one request |
 | POST | `/v1/suggest` | `SearchService/Suggest` | Suggest spelling corrections for each word of a text |
+| POST | `/v1/suggest_phrase` | `SearchService/SuggestPhrase` | Suggest corrections of a whole text from a field of shingles |
 
 ## API Examples
 
@@ -789,6 +790,27 @@ curl -X POST http://localhost:8080/v1/search \
 {"results":[],"spell_correction":{"collations":[{"corrections":[{"end_offset":13,"start_offset":5,"token":"ownrship","word":"ownership"},{"end_offset":23,"start_offset":19,"token":"ruls","word":"rules"}],"query":"body:ownership body:rules","total_hits":{"relation":"eq","value":1}},{"corrections":[{"end_offset":13,"start_offset":5,"token":"ownrship","word":"ownership"},{"end_offset":23,"start_offset":19,"token":"ruls","word":"rust"}],"query":"body:ownership body:rust","total_hits":{"relation":"eq","value":3}}],"replaced":false,"suggestions":[{"end_offset":13,"field":"body","start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"end_offset":23,"field":"body","start_offset":19,"suggestions":[{"freq":1,"score":0.75,"word":"rules"},{"freq":3,"score":0.5,"word":"rust"}],"token":"ruls"}]},"total_hits":{"relation":"eq","value":0}}
 ```
 
+`language_model` (Issue #2004) tries the collations in the order of an
+n-gram language model's score over a field of shingles instead, as
+[`POST /v1/suggest_phrase`](#phrase-suggestions) scores a text: of two
+suggestions for a word, the one the next word fits comes first; see
+[Ordering by a Language Model](../laurus/spelling_correction.md#ordering-by-a-language-model).
+Over the index of the [phrase suggestions example](#phrase-suggestions),
+"bxll" gets "bell", in three documents, before "ball", in one. Without a
+language model, `"num_sug": 2, "max_collations": 2, "max_collation_tries": 2`
+returns "bell game" first; with one over `title_shingles`, which holds
+"ball game", "ball game" comes first:
+
+```bash
+curl -X POST http://localhost:8080/v1/search \
+  -H 'Content-Type: application/json' \
+  -d '{"query": "bxll game", "spell_correction": {"num_sug": 2, "max_collations": 2, "max_collation_tries": 2, "language_model": {"field": "title_shingles"}}}'
+```
+
+```json
+{"results":[{"fields":{"title":"ball game"},"id":"3","score":1.2992830276489258}],"spell_correction":{"collations":[{"corrections":[{"end_offset":4,"start_offset":0,"token":"bxll","word":"ball"}],"query":"ball game"},{"corrections":[{"end_offset":4,"start_offset":0,"token":"bxll","word":"bell"}],"query":"bell game"}],"replaced":false,"suggestions":[{"end_offset":4,"field":"title","start_offset":0,"suggestions":[{"freq":3,"score":0.75,"word":"bell"},{"freq":1,"score":0.75,"word":"ball"}],"token":"bxll"},{"end_offset":9,"field":"title","start_offset":5,"suggestions":[],"token":"game"}]}}
+```
+
 The object takes these keys; a key left out or `null` keeps its default:
 
 | Key | Type | Default | Description |
@@ -802,6 +824,7 @@ The object takes these keys; a key left out or `null` keeps its default:
 | `max_collation_tries` | integer | `1` | How many combinations of the suggestions are taken, best first, 1 or more; each that changes the query is searched. At most the server's [`max_collation_tries`](configuration.md#indexquery_limits-section) (100 by default) |
 | `break_words` | boolean | `false` | Whether a word is also split into two terms of its field ("icecream" into "ice cream", a phrase in the collation), as Solr's `WordBreakSolrSpellChecker` does (Issue #1998; [Word Breaks](../laurus/spelling_correction.md#word-breaks)) |
 | `combine_words` | boolean | `false` | Whether two adjacent words are also joined into one term of their field ("ice cream" into "icecream") (Issue #1998) |
+| `language_model` | object | none: Solr's order | Order the collations to try by an n-gram language model over a field of shingles (Issue #2004): an object with `field`, required, the indexed Text field of shingles whose n-grams are counted, and `smoothing` (as in [`POST /v1/suggest_phrase`](#phrase-suggestions)), `real_word_error_likelihood` (`0.95`), `max_errors` (a number from 1, a share of the query's words below; every word by default), `gram_size` (the field's shingle filter's `max_shingle_size`, 1 without one) and `separator` (`" "`), each left out or `null` for its default |
 
 A search without `spell_correction`, or with `null`, corrects nothing and
 returns the body without `"spell_correction"`. Only the plain terms and
@@ -811,16 +834,18 @@ the collation keeps as written. A malformed `spell_correction` is rejected
 with `400 Bad Request` naming the key, as for the other keys of the body:
 
 ```json
-{"error":{"code":400,"message":"unknown key \"size\" in spell_correction (expected \"field\", \"suggest_below\", \"replace_below\", \"num_sug\", \"suggest_mode\", \"max_edits\", \"min_prefix\", \"max_inspections\", \"accuracy\", \"threshold_frequency\", \"min_query_length\", \"max_query_length\", \"max_query_frequency\", \"comparator\", \"max_collations\", \"max_collation_tries\", \"string_distance\", \"break_words\", or \"combine_words\")"}}
+{"error":{"code":400,"message":"unknown key \"size\" in spell_correction (expected \"field\", \"suggest_below\", \"replace_below\", \"num_sug\", \"suggest_mode\", \"max_edits\", \"min_prefix\", \"max_inspections\", \"accuracy\", \"threshold_frequency\", \"min_query_length\", \"max_query_length\", \"max_query_frequency\", \"comparator\", \"max_collations\", \"max_collation_tries\", \"string_distance\", \"break_words\", \"combine_words\", or \"language_model\")"}}
+{"error":{"code":400,"message":"spell_correction.language_model.field is required"}}
 ```
 
 and so is a value the engine rejects, such as a `num_sug` of 0, a `field`
-that is not an indexed Text field, or more `max_collation_tries` than the
-server allows:
+that is not an indexed Text field, more `max_collation_tries` than the
+server allows, or a `language_model` with a `gram_size` of 0:
 
 ```json
 {"error":{"code":400,"message":"Invalid argument: spell_correction: num_sug must be 1 or more, got 0"}}
 {"error":{"code":400,"message":"Invalid argument: spell_correction: max_collation_tries is 101, more than the engine's max_collation_tries (100)"}}
+{"error":{"code":400,"message":"Invalid argument: spell_correction: language_model.gram_size must be 1 or more, got 0"}}
 ```
 
 #### Search with Partial Results
@@ -1048,6 +1073,149 @@ The work grows with the number of tokens, since each token walks the
 field's terms; the server sets no limit on the text beyond the size of the
 request body.
 
+### Phrase Suggestions
+
+`POST /v1/suggest_phrase` suggests corrections of a whole text, as
+Elasticsearch's phrase suggester does (Issue #2004). Each word's candidates
+come from the terms of an indexed Text field, and each combination of them
+is scored by how likely each word was written for its candidate and how
+likely the candidates follow each other in the field, so that of two
+candidates the one that fits the next word wins; see
+[Phrase Suggestions](../laurus/spelling_correction.md#phrase-suggestions).
+As [`POST /v1/suggest`](#spelling-suggestions), it is a request of its own.
+
+The field must be analyzed with a
+[`shingle`](../laurus-cli/schema_format.md#token-filters) filter that emits
+unigrams, so that its terms hold the words and their runs of 2 to 3 words
+with their frequencies; index the text a second time in that field. With
+Elasticsearch's example, "noble warriors" and "nobel prize", and the "ball
+game" and "bell tower" of the
+[language model example](#search-with-spell-correction):
+
+```bash
+curl -X POST http://localhost:8080/v1/index \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "schema": {
+      "fields": {
+        "title": {"text": {"analyzer": "words"}},
+        "title_shingles": {"text": {"analyzer": "shingles", "stored": false}}
+      },
+      "default_fields": ["title"],
+      "analyzers": {
+        "words": {"tokenizer": {"type": "regex"}, "token_filters": [{"type": "lowercase"}]},
+        "shingles": {
+          "tokenizer": {"type": "regex"},
+          "token_filters": [{"type": "lowercase"}, {"type": "shingle", "min_shingle_size": 2, "max_shingle_size": 3}]
+        }
+      }
+    }
+  }'
+curl -X POST 'http://localhost:8080/v1/documents:bulk' \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "documents": [
+      {"id": "1", "fields": {"title": "noble warriors", "title_shingles": "noble warriors"}},
+      {"id": "2", "fields": {"title": "nobel prize", "title_shingles": "nobel prize"}},
+      {"id": "3", "fields": {"title": "ball game", "title_shingles": "ball game"}},
+      {"id": "4", "fields": {"title": "bell tower", "title_shingles": "bell tower"}},
+      {"id": "5", "fields": {"title": "bell tower", "title_shingles": "bell tower"}},
+      {"id": "6", "fields": {"title": "bell tower", "title_shingles": "bell tower"}}
+    ]
+  }'
+curl -X POST http://localhost:8080/v1/commit
+```
+
+"noble prize" is a real-word error: "noble" is a word the field holds, so
+it gets candidates only with `"suggest_mode": "always"`. `pre_tag` and
+`post_tag` mark the words changed:
+
+```bash
+curl -X POST http://localhost:8080/v1/suggest_phrase \
+  -H 'Content-Type: application/json' \
+  -d '{"field": "title_shingles", "text": "noble prize", "suggest_mode": "always", "pre_tag": "<em>", "post_tag": "</em>"}'
+```
+
+```json
+{"suggestions":[{"highlighted":"<em>nobel</em> prize","score":0.2738218307495117,"text":"nobel prize"}]}
+```
+
+`suggestions` holds the suggestions, best first, each with its `text` (the
+analyzed words, joined by spaces), its `score`, and its `highlighted` text
+when `pre_tag` and `post_tag` ask for it. Only those that score above the
+text as written times `confidence` (1.0 by default) are returned; with
+`"suggest_mode": "always", "confidence": 0` and no tags, the text as
+written follows:
+
+```json
+{"suggestions":[{"score":0.2738218307495117,"text":"nobel prize"},{"score":0.06113471835851669,"text":"noble prize"}]}
+```
+
+In the default mode, `"when_not_in_index"`, the same text gets
+`{"suggestions":[]}`, since both its words are in the field. A word the
+field lacks gets candidates in that mode: for
+`{"field": "title_shingles", "text": "nobl prize"}`, "nobel" and "noble"
+are one edit away each, and the bigram "nobel prize" puts "nobel" first:
+
+```json
+{"suggestions":[{"score":0.2662535011768341,"text":"nobel prize"},{"score":0.055169906467199326,"text":"noble prize"}]}
+```
+
+The body takes these keys; `field` and `text` are required, and a key left
+out or `null` keeps its default:
+
+| Key | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `field` | string | — | The indexed Text field whose terms give the candidates and the n-gram frequencies, analyzed with a shingle filter that emits unigrams; `text` is analyzed with its analyzer. Not `_id` |
+| `text` | string | — | The text to correct. A text of no words gets no suggestion; one of more words than [`max_suggest_tokens`](configuration.md#indexquery_limits-section) (1000 by default) is rejected with `400 Bad Request`, before `token_limit` is applied |
+| `size` | integer | `5` | The most suggestions returned, 1 to 100 |
+| `gram_size` | integer | the field's shingle filter's `max_shingle_size`, else `1` | The largest n-gram scored, 1 or more |
+| `real_word_error_likelihood` | number | `0.95` | The channel score of a word kept as written, above 0 |
+| `confidence` | number | `1.0` | A suggestion must score above the text as written times this, 0 or more; `0` returns the best suggestions whatever they score |
+| `max_errors` | number | `0.5` | The most words a suggestion changes, above 0: from 1, a number; below 1, a share of the words, at least 1 |
+| `separator` | string | `" "` | What joins an n-gram's words in the field's terms: the shingle filter's `token_separator`, not empty |
+| `token_limit` | integer | `10` | A text of this many words or more gets no suggestion, 1 to 1,000 |
+| `smoothing` | object | stupid backoff, `0.4` | How an n-gram the field holds rarely or never gets a probability: exactly one of `{"stupid_backoff": {"discount": 0.4}}`, `{"laplace": {"alpha": 0.5}}` and `{"linear_interpolation": {"trigram_lambda": 0.6, "bigram_lambda": 0.3, "unigram_lambda": 0.1}}`. A `discount` or `alpha` left out keeps the value shown; the three lambdas are required and must sum to 1 |
+| `pre_tag`, `post_tag` | string | none | The tags around each run of changed words in a suggestion's `highlighted`, both or neither |
+| `num_sug` | integer | `5` | The most candidates per word, 1 or more (the `size` of Elasticsearch's direct generator) |
+| `suggest_mode` | string | `"when_not_in_index"` | When a word gets candidates, as in [`POST /v1/suggest`](#spelling-suggestions). A word the field holds gets none in `"when_not_in_index"`, so a real-word error needs `"always"` |
+| `comparator` | string | `"score"` | The order of a word's candidates before the most promising are kept: `"score"` (by score, then document frequency, as Elasticsearch's phrase suggester), `"noisy_channel"` or `"frequency"` |
+| `max_edits`, `min_prefix`, `max_inspections`, `accuracy`, `threshold_frequency`, `min_query_length`, `max_query_length`, `max_query_frequency`, `string_distance` | | as in [`POST /v1/suggest`](#spelling-suggestions) | The candidates' checker |
+
+The settings are those of `PhraseSuggestRequest`, described under
+[The Phrase Request](../laurus/spelling_correction.md#the-phrase-request).
+
+A malformed body is rejected with `400 Bad Request` naming the key, as for
+the other endpoints: a key the request does not take, a value of the wrong
+type, a missing `field` or `text`, a mode, comparator or string distance
+name it does not know, or a malformed `smoothing`:
+
+```json
+{"error":{"code":400,"message":"smoothing must have exactly one of \"stupid_backoff\", \"laplace\" and \"linear_interpolation\""}}
+```
+
+So is a `pre_tag` without a `post_tag`, or the reverse:
+
+```json
+{"error":{"code":400,"message":"pre_tag and post_tag must be set together"}}
+```
+
+a field that is not an indexed Text field, such as `_id`:
+
+```json
+{"error":{"code":400,"message":"Invalid argument: suggest_phrase: field '_id' holds the document ids; suggestions come from the words of a Text field"}}
+```
+
+and a value the engine rejects, such as a `size` of 0:
+
+```json
+{"error":{"code":400,"message":"Invalid argument: suggest_phrase: size must be 1 to 100, got 0"}}
+```
+
+The work grows with the words and their candidates. A search over the
+combinations past 10,000,000 steps is rejected with `400 Bad Request` too,
+asking for a lower `max_errors` or `token_limit`.
+
 ## JSON Field Value Inference
 
 When the gateway accepts a document body (`PUT /v1/documents/{id}` or
@@ -1115,7 +1283,7 @@ See [Query DSL → 3D Geographic Queries](../concepts/query_dsl.md#3d-geographic
 
 ## Request/Response Format
 
-A search, batch search or suggestion past the server's time limit,
+A search, batch search, suggestion or phrase suggestion past the server's time limit,
 `server.search_timeout_ms` (30 seconds by default), or past a lexical
 `timeout_ms`, fails with `504 Gateway Timeout` whose message names the limit
 (Issue #1965), unless a search that allows

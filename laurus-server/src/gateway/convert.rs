@@ -5095,6 +5095,9 @@ mod tests {
             ("POST", ["v1", "suggest"]) => {
                 Some(|b| crate::convert::suggest::request_from_json(b).map(drop))
             }
+            ("POST", ["v1", "suggest_phrase"]) => {
+                Some(|b| crate::convert::phrase_suggest::request_from_json(b).map(drop))
+            }
             _ => None,
         }
     }

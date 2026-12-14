@@ -12,7 +12,7 @@
 use crate::analysis::token::{Token, TokenType};
 use crate::engine::schema::analyzer::{AnalyzerSpec, TokenFilterConfig};
 use crate::engine::schema::{FieldOption, Schema};
-use crate::engine::suggest::CheckerSettings;
+use crate::engine::suggest::{CheckerSettings, field_problem};
 use crate::error::{LaurusError, Result};
 use crate::lexical::reader::LexicalIndexReader;
 use crate::spelling::{
@@ -475,6 +475,13 @@ fn highlighted(words: &[String], changed: &[bool], pre: &str, post: &str) -> Str
 pub(super) fn is_word(token: &Token) -> bool {
     token.position_increment > 0
         && token.metadata.as_ref().and_then(|m| m.token_type) != Some(TokenType::Shingle)
+}
+
+/// Refuse a field the phrase suggester cannot draw words from, as
+/// [`crate::Engine::suggest`] refuses it, with this API's name in the
+/// error.
+pub(super) fn validate_field(schema: &Schema, field: &str) -> Result<()> {
+    field_problem(schema, field).map_or(Ok(()), |reason| Err(invalid(reason)))
 }
 
 fn invalid(reason: String) -> LaurusError {

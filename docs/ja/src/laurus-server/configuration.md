@@ -88,7 +88,7 @@ Caused by:
 | `port` | Integer | `50051` | gRPC サーバーのリッスンポート |
 | `http_port` | Integer | -- | HTTP ゲートウェイポート。設定すると gRPC と並行して HTTP/JSON ゲートウェイが起動 |
 | `max_result_window` | Integer | `10000` | 1 回の検索で要求できる `offset + limit` の上限（`limit` 未指定時は既定の 10 を数える）。超える検索（gRPC・HTTP・MCP）は `INVALID_ARGUMENT` / HTTP 400 で拒否される。1 以上。Elasticsearch の `index.max_result_window` に相当（Issue #1367） |
-| `search_timeout_ms` | Integer | `30000` | `Search`・`SearchStream`・`SearchBatch`・`Suggest` の 1 回の呼び出し（その上の HTTP・MCP の呼び出しも含む）の時間の上限。ミリ秒で、server が呼び出しを始めた時点から数える。超えた呼び出しは仕事を止め、index を放し、この設定を名指して `DEADLINE_EXCEEDED` / HTTP 504 で失敗する。client のより短い期限（gRPC の `grpc-timeout`）でも止まる。部分の結果を求めた検索（`allow_partial_results`）は、この 90% で止まり、集めたものを返す（Issue #1980）。`0` で上限無し（Issue #1965）。 |
+| `search_timeout_ms` | Integer | `30000` | `Search`・`SearchStream`・`SearchBatch`・`Suggest`・`SuggestPhrase` の 1 回の呼び出し（その上の HTTP・MCP の呼び出しも含む）の時間の上限。ミリ秒で、server が呼び出しを始めた時点から数える。超えた呼び出しは仕事を止め、index を放し、この設定を名指して `DEADLINE_EXCEEDED` / HTTP 504 で失敗する。client のより短い期限（gRPC の `grpc-timeout`）でも止まる。部分の結果を求めた検索（`allow_partial_results`）は、この 90% で止まり、集めたものを返す（Issue #1980）。`0` で上限無し（Issue #1965）。 |
 
 #### `[index]` セクション
 
@@ -163,7 +163,7 @@ WebAssembly では background thread がないため no-op になります。
 | :--- | :--- | :--- | :--- |
 | `max_clause_count` | Integer | `1024` | 検索の節の数。語のクエリ（組み立てた後の数で、2 つのデフォルトフィールドに展開された語は 2、fuzzy・wildcard・prefix の語は 1 と数えます）・filter の節と、vector の節・クエリのベクトル 1 つずつを合わせて、埋め込みの前に数えます。Lucene の `IndexSearcher.maxClauseCount`、Solr の `maxBooleanClauses` と同じ |
 | `max_nested_depth` | Integer | `30` | 組み立てた後の合成のクエリの入れ子の深さ。グループが 1 段で、複数のデフォルトフィールドに展開された語や `^=` の句も 1 段です。クエリ文字列のグループも、解析の前に数えます（phrase と range の値の中の `(` は数えず、geo の形の括弧はさらに 2 段まで）。最大 `256`（パーサーが安全に再帰できる深さ）で、それより大きい値はエラーです。Elasticsearch の `indices.query.bool.max_nested_depth` と同じ |
-| `max_suggest_tokens` | Integer | `1000` | suggest の要求のテキストを解析した token の数。Elasticsearch の phrase suggester の `token_limit` の上限と同じ |
+| `max_suggest_tokens` | Integer | `1000` | suggest の要求のテキストを解析した token の数と、phrase suggest の要求（`SuggestPhrase`）のテキストの単語の数（shingle は数えない）の上限。Elasticsearch の phrase suggester の `token_limit` の上限と同じ |
 | `max_collation_tries` | Integer | `100` | 検索のスペル修正が求められる collation の試しの数。試しはそれぞれ 1 回の検索になりうる。Solr と Elasticsearch にこの上限は無い |
 
 fuzzy の語の編集距離も 2 までです（`term~3` は断られます）。Lucene・Elasticsearch・

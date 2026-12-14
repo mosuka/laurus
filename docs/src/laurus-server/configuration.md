@@ -88,7 +88,7 @@ Caused by:
 | `port` | Integer | `50051` | Listen port for the gRPC server |
 | `http_port` | Integer | -- | HTTP Gateway port. When set, the HTTP/JSON gateway starts alongside gRPC. |
 | `max_result_window` | Integer | `10000` | Largest `offset + limit` a search may request (the default `limit` of 10 counts when `limit` is unset). Larger searches (gRPC, HTTP and MCP) are rejected with `INVALID_ARGUMENT` / HTTP 400. Must be at least 1. Like Elasticsearch's `index.max_result_window` (Issue #1367). |
-| `search_timeout_ms` | Integer | `30000` | Time limit, in milliseconds, of one `Search`, `SearchStream`, `SearchBatch` or `Suggest` call (and of the HTTP and MCP calls over them), from when the server starts it. A call past it stops its work, frees the index and fails with `DEADLINE_EXCEEDED` / HTTP 504, naming this setting. A client's shorter deadline (gRPC `grpc-timeout`) also stops it. A search that allows partial results (`allow_partial_results`) stops at 90% of it and returns what it collected (Issue #1980). `0` sets no limit (Issue #1965). |
+| `search_timeout_ms` | Integer | `30000` | Time limit, in milliseconds, of one `Search`, `SearchStream`, `SearchBatch`, `Suggest` or `SuggestPhrase` call (and of the HTTP and MCP calls over them), from when the server starts it. A call past it stops its work, frees the index and fails with `DEADLINE_EXCEEDED` / HTTP 504, naming this setting. A client's shorter deadline (gRPC `grpc-timeout`) also stops it. A search that allows partial results (`allow_partial_results`) stops at 90% of it and returns what it collected (Issue #1980). `0` sets no limit (Issue #1965). |
 
 #### `[index]` Section
 
@@ -165,7 +165,7 @@ opened at boot and any index created later through `CreateIndex`.
 | :--- | :--- | :--- | :--- |
 | `max_clause_count` | Integer | `1024` | The clauses a search may have: those of its lexical query, as built (a word expanded over two default fields counts twice, and a fuzzy, wildcard or prefix term once), and each vector clause or query vector, counted before anything is embedded. Like Lucene's `IndexSearcher.maxClauseCount` and Solr's `maxBooleanClauses` |
 | `max_nested_depth` | Integer | `30` | How deep a query's compound queries may nest, as built: a group is a level, and so is a word expanded over several default fields or a `^=` clause. The groups of the query string are also counted before it is parsed, a `(` in a phrase or a range bound aside (a geo shape's own parentheses may add 2 more). At most `256`, how deep the parser can safely recurse; a larger value is an error. Like Elasticsearch's `indices.query.bool.max_nested_depth` |
-| `max_suggest_tokens` | Integer | `1000` | The tokens a suggest request's text may analyze to. The ceiling of Elasticsearch's phrase suggester `token_limit` |
+| `max_suggest_tokens` | Integer | `1000` | The tokens a suggest request's text may analyze to, and the words of a phrase suggest request's text (`SuggestPhrase`, the shingles not counted). The ceiling of Elasticsearch's phrase suggester `token_limit` |
 | `max_collation_tries` | Integer | `100` | The collations a search's spell correction may ask to try, each of which can be a search of its own. Solr and Elasticsearch set no such limit |
 
 A fuzzy term also takes at most 2 edits (`term~3` is refused), as in Lucene,

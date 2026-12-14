@@ -9,8 +9,8 @@ use std::collections::HashMap;
 use base64::Engine as _;
 use clap::ValueEnum;
 use laurus::{
-    DataValue, Document, EngineStats, SearchResponse, SearchResult, SpellCorrectionResult,
-    SuggestResponse, TotalHits, TotalHitsRelation,
+    DataValue, Document, EngineStats, PhraseSuggestResponse, SearchResponse, SearchResult,
+    SpellCorrectionResult, SuggestResponse, TotalHits, TotalHitsRelation,
 };
 use serde_json::json;
 use tabled::settings::location::ByColumnName;
@@ -289,6 +289,56 @@ fn suggest_response_table(response: &SuggestResponse) -> String {
     table.to_string()
 }
 
+/// Print a phrase suggest response (Issue #2004): a table of the
+/// suggestions, best first, or the JSON the HTTP gateway's
+/// `POST /v1/suggest_phrase` returns.
+pub fn print_phrase_suggest_response(response: &PhraseSuggestResponse, format: OutputFormat) {
+    match format {
+        OutputFormat::Json => {
+            let json = phrase_suggest_response_to_json(response);
+            println!("{}", serde_json::to_string_pretty(&json).unwrap());
+        }
+        OutputFormat::Table => println!("{}", phrase_suggest_response_table(response)),
+    }
+}
+
+/// The JSON [`print_phrase_suggest_response`] prints:
+/// `{"suggestions": [{"text", "score", "highlighted"}]}`, through the
+/// conversion the HTTP gateway and laurus-mcp use.
+fn phrase_suggest_response_to_json(response: &PhraseSuggestResponse) -> serde_json::Value {
+    use laurus_server::convert::phrase_suggest;
+
+    phrase_suggest::response_to_json(&phrase_suggest::response_to_proto(response))
+}
+
+/// The table [`print_phrase_suggest_response`] prints: one row per
+/// suggestion, with its highlighted text when the request asked for one;
+/// "No suggestions." when there are none.
+fn phrase_suggest_response_table(response: &PhraseSuggestResponse) -> String {
+    if response.suggestions.is_empty() {
+        return "No suggestions.".to_string();
+    }
+    let rows: Vec<PhraseSuggestionRow> = response
+        .suggestions
+        .iter()
+        .map(|suggestion| PhraseSuggestionRow {
+            text: suggestion.text.clone(),
+            score: format!("{:.4e}", suggestion.score),
+            highlighted: suggestion.highlighted.clone().unwrap_or_default(),
+        })
+        .collect();
+    let mut table = Table::new(&rows);
+    table.with(Style::rounded());
+    if response
+        .suggestions
+        .iter()
+        .all(|suggestion| suggestion.highlighted.is_none())
+    {
+        table.with(Remove::column(ByColumnName::new("Highlighted")));
+    }
+    table.to_string()
+}
+
 /// Print documents to stdout.
 ///
 /// # Arguments
@@ -387,6 +437,17 @@ pub fn print_stats(stats: &EngineStats, format: OutputFormat) {
 }
 
 // --- Helper types and functions ---
+
+/// One table row of [`phrase_suggest_response_table`] (Issue #2004).
+#[derive(Tabled)]
+struct PhraseSuggestionRow {
+    #[tabled(rename = "Text")]
+    text: String,
+    #[tabled(rename = "Score")]
+    score: String,
+    #[tabled(rename = "Highlighted")]
+    highlighted: String,
+}
 
 /// One table row of [`suggest_response_table`]: a suggestion, with its
 /// token's cells set on the token's first row only.
@@ -1025,6 +1086,86 @@ mod tests {
         assert_eq!(
             suggest_response_to_json(&SuggestResponse::default()),
             json!({"tokens": []})
+        );
+    }
+
+    /// Two phrase suggestions, the first with a highlighted text when
+    /// `highlighted`.
+    fn phrase_suggestions(highlighted: bool) -> PhraseSuggestResponse {
+        PhraseSuggestResponse {
+            suggestions: vec![
+                laurus::PhraseSuggestion {
+                    text: "nobel prize".to_string(),
+                    highlighted: highlighted.then(|| "<em>nobel</em> prize".to_string()),
+                    score: 0.5,
+                },
+                laurus::PhraseSuggestion {
+                    text: "noble prize".to_string(),
+                    highlighted: highlighted.then(|| "noble prize".to_string()),
+                    score: 0.25,
+                },
+            ],
+        }
+    }
+
+    /// Issue #2004: the table lists each suggestion, best first, with the
+    /// highlighted text only when the request asked for one, and its score
+    /// in scientific notation: a text of many words scores far below 1e-6.
+    #[test]
+    fn phrase_suggest_response_table_lists_each_suggestion() {
+        let expected = "\
+╭─────────────┬───────────┬──────────────────────╮
+│ Text        │ Score     │ Highlighted          │
+├─────────────┼───────────┼──────────────────────┤
+│ nobel prize │ 5.0000e-1 │ <em>nobel</em> prize │
+│ noble prize │ 2.5000e-1 │ noble prize          │
+╰─────────────┴───────────┴──────────────────────╯";
+        assert_eq!(
+            phrase_suggest_response_table(&phrase_suggestions(true)),
+            expected
+        );
+        let expected = "\
+╭─────────────┬───────────╮
+│ Text        │ Score     │
+├─────────────┼───────────┤
+│ nobel prize │ 5.0000e-1 │
+│ noble prize │ 2.5000e-1 │
+╰─────────────┴───────────╯";
+        assert_eq!(
+            phrase_suggest_response_table(&phrase_suggestions(false)),
+            expected
+        );
+        let tiny = PhraseSuggestResponse {
+            suggestions: vec![laurus::PhraseSuggestion {
+                text: "a b c d e f g h".to_string(),
+                highlighted: None,
+                score: 1.25e-7,
+            }],
+        };
+        let table = phrase_suggest_response_table(&tiny);
+        assert!(table.contains("│ 1.2500e-7 │"), "{table}");
+        assert_eq!(
+            phrase_suggest_response_table(&PhraseSuggestResponse::default()),
+            "No suggestions."
+        );
+    }
+
+    /// Issue #2004: the JSON is the HTTP gateway's.
+    #[test]
+    fn phrase_suggest_response_json_is_the_gateways() {
+        assert_eq!(
+            phrase_suggest_response_to_json(&phrase_suggestions(true)),
+            json!({"suggestions": [
+                {"text": "nobel prize", "score": 0.5, "highlighted": "<em>nobel</em> prize"},
+                {"text": "noble prize", "score": 0.25, "highlighted": "noble prize"},
+            ]})
+        );
+        assert_eq!(
+            phrase_suggest_response_to_json(&phrase_suggestions(false)),
+            json!({"suggestions": [
+                {"text": "nobel prize", "score": 0.5},
+                {"text": "noble prize", "score": 0.25},
+            ]})
         );
     }
 }

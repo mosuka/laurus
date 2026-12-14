@@ -5,7 +5,8 @@
 //! (including vector clauses like `field:"text"`) is handled by the engine
 //! internally — no query-syntax branching is needed in the service layer.
 //! `Suggest` suggests spelling corrections for a text from a field's terms
-//! (Issue #1945).
+//! (Issue #1945), and `SuggestPhrase` corrections of the whole text from a
+//! field of shingles (Issue #2004).
 //!
 //! Each call runs under a time limit and stops when its client goes away
 //! (Issue #1965; see
@@ -21,10 +22,14 @@ use tonic::{Request, Response, Status};
 
 use laurus::{Engine, TrackTotalHits};
 
-use crate::convert::{error, search as search_convert, suggest as suggest_convert};
+use crate::convert::{
+    error, phrase_suggest as phrase_suggest_convert, search as search_convert,
+    suggest as suggest_convert,
+};
 use crate::proto::laurus::v1::{
     SearchBatchRequest, SearchBatchResponse, SearchRequest, SearchResponse, SearchResult,
-    SuggestRequest, SuggestResponse, search_service_server::SearchService as SearchServiceTrait,
+    SuggestPhraseRequest, SuggestPhraseResponse, SuggestRequest, SuggestResponse,
+    search_service_server::SearchService as SearchServiceTrait,
 };
 use crate::service::call_limit::{self, CallLimit, opened};
 
@@ -222,6 +227,31 @@ impl SearchServiceTrait for SearchService {
         .await?;
 
         Ok(Response::new(suggest_convert::response_to_proto(&response)))
+    }
+
+    /// Suggests corrections of a whole text from a field of shingles, as
+    /// Elasticsearch's phrase suggester does (Issue #2004).
+    ///
+    /// [`laurus::Engine::suggest_phrase_with`] is synchronous, and its work
+    /// grows with the number of words and their candidates. It runs on a
+    /// blocking thread under the call's time limit, as `suggest` does.
+    async fn suggest_phrase(
+        &self,
+        request: Request<SuggestPhraseRequest>,
+    ) -> Result<Response<SuggestPhraseResponse>, Status> {
+        let limit = CallLimit::from_now(self.search_timeout);
+        let phrase_request = phrase_suggest_convert::from_proto(&request.into_inner())?;
+
+        let response = call_limit::run_blocking(&self.engine, limit, |guard, interrupt| {
+            opened(&guard)?
+                .suggest_phrase_with(phrase_request, &interrupt)
+                .map_err(error::to_status)
+        })
+        .await?;
+
+        Ok(Response::new(phrase_suggest_convert::response_to_proto(
+            &response,
+        )))
     }
 }
 

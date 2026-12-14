@@ -35,7 +35,9 @@ use laurus_server::config::DEFAULT_MAX_RESULT_WINDOW;
 use laurus_server::gateway::{self, GatewayState};
 use laurus_server::proto::laurus::v1::search_service_client::SearchServiceClient;
 use laurus_server::proto::laurus::v1::search_service_server::SearchServiceServer;
-use laurus_server::proto::laurus::v1::{SearchBatchRequest, SearchRequest, SuggestRequest};
+use laurus_server::proto::laurus::v1::{
+    SearchBatchRequest, SearchRequest, SuggestPhraseRequest, SuggestRequest,
+};
 use laurus_server::service::search::SearchService;
 
 /// An embedder that counts its calls and never answers.
@@ -146,7 +148,7 @@ fn with_timeout<T>(message: T, timeout: Option<Duration>) -> tonic::Request<T> {
     request
 }
 
-/// The status of each of the four calls, with `timeout` as the client's
+/// The status of each of the five calls, with `timeout` as the client's
 /// deadline.
 async fn every_call(
     channel: &Channel,
@@ -184,6 +186,21 @@ async fn every_call(
             "Suggest",
             client
                 .suggest(with_timeout(suggest_request(), timeout))
+                .await
+                .unwrap_err(),
+        ),
+        // Issue #2004.
+        (
+            "SuggestPhrase",
+            client
+                .suggest_phrase(with_timeout(
+                    SuggestPhraseRequest {
+                        field: "title".to_string(),
+                        text: "hellp world".to_string(),
+                        ..Default::default()
+                    },
+                    timeout,
+                ))
                 .await
                 .unwrap_err(),
         ),
@@ -249,6 +266,10 @@ async fn the_server_limit_stops_a_call_waiting_for_the_index() {
     for (uri, body) in [
         ("/v1/search", json!({"query": "title:hello"})),
         ("/v1/suggest", json!({"field": "title", "text": "hellp"})),
+        (
+            "/v1/suggest_phrase",
+            json!({"field": "title", "text": "hellp world"}),
+        ),
     ] {
         let (status, body) =
             tokio::time::timeout(Duration::from_secs(10), send(&server.router, uri, body))

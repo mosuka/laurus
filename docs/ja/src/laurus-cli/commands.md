@@ -803,6 +803,38 @@ Did you mean: body:ownership body:rules
 Or: body:ownership body:rust
 ```
 
+`language_model`（Issue #2004）は、collation を、shingle のフィールドの n-gram の言語モデルの点の順に試します。点の付け方は [`suggest-phrase`](#suggest-phrase) と同じで、単語の 2 つの修正候補のうち、次の単語に合うほうが先になります。[言語モデルの順](../laurus/spelling_correction.md#言語モデルの順)を参照してください。下の [`suggest-phrase`](#suggest-phrase) の例の索引では、「bxll」は、3 つの文書にある「bell」を、1 つの文書にある「ball」より先に受けるので、言語モデルが無いと「bell game」が先になります。
+
+```bash
+laurus search "bxll game" --spell-correction='{"num_sug": 2, "max_collations": 2, "max_collation_tries": 2}'
+```
+
+```text
+╭────┬────────┬──────────────────╮
+│ ID │ Score  │ Fields           │
+├────┼────────┼──────────────────┤
+│ 3  │ 1.2993 │ title: ball game │
+╰────┴────────┴──────────────────╯
+Did you mean: bell game
+Or: ball game
+```
+
+「ball game」を持つ `title_shingles` の言語モデルでは、「ball game」が先になります。
+
+```bash
+laurus search "bxll game" --spell-correction='{"num_sug": 2, "max_collations": 2, "max_collation_tries": 2, "language_model": {"field": "title_shingles"}}'
+```
+
+```text
+╭────┬────────┬──────────────────╮
+│ ID │ Score  │ Fields           │
+├────┼────────┼──────────────────┤
+│ 3  │ 1.2993 │ title: ball game │
+╰────┴────────┴──────────────────╯
+Did you mean: ball game
+Or: bell game
+```
+
 値を渡すには `=` が要ります。`=` がなければ次の引数は値として読まれないので、`laurus search --spell-correction "body:ownrship"` は `body:ownrship` をクエリとして受けます。JSON では、オブジェクトにゲートウェイと同じ `"spell_correction"` が付きます。
 
 ```bash
@@ -868,7 +900,7 @@ laurus --format json search "body:ownrship body:ruls" --spell-correction
 オブジェクトが受けないキーや、型の違う値は、索引を開く前に拒否されます。
 
 ```text
-error: invalid value '{"size": 3}' for '--spell-correction[=<JSON>]': unknown key "size" in spell_correction (expected "field", "suggest_below", "replace_below", "num_sug", "suggest_mode", "max_edits", "min_prefix", "max_inspections", "accuracy", "threshold_frequency", "min_query_length", "max_query_length", "max_query_frequency", "comparator", "max_collations", "max_collation_tries", "string_distance", "break_words", or "combine_words")
+error: invalid value '{"size": 3}' for '--spell-correction[=<JSON>]': unknown key "size" in spell_correction (expected "field", "suggest_below", "replace_below", "num_sug", "suggest_mode", "max_edits", "min_prefix", "max_inspections", "accuracy", "threshold_frequency", "min_query_length", "max_query_length", "max_query_frequency", "comparator", "max_collations", "max_collation_tries", "string_distance", "break_words", "combine_words", or "language_model")
 ```
 
 ---
@@ -977,6 +1009,119 @@ laurus --format json suggest "Rust ownrship ruls" --field body
 
 ```text
 error: invalid value 'missing' for '--suggest-mode <MODE>': unknown suggest mode "missing", expected one of: when_not_in_index, more_popular, always
+```
+
+---
+
+## `suggest-phrase`
+
+文字列全体の修正候補を、shingle で解析した索引済みの Text フィールドから提案します。Elasticsearch の phrase suggester と同じ働きです（Issue #2004）。単語ごとの候補はフィールドのタームから取り、候補の組み合わせのそれぞれに、「各単語がその候補の書き損じである確からしさ」と「フィールドの中で候補どうしが続いて現れる確からしさ」から点を付けます。そのため、2 つの候補のうち、次の単語に合うほうが選ばれます。[句の修正候補](../laurus/spelling_correction.md#句の修正候補)を参照してください。
+
+```bash
+laurus suggest-phrase <TEXT> --field <FIELD> [--size <N>] [--gram-size <N>]
+                      [--real-word-error-likelihood <SCORE>] [--confidence <FACTOR>]
+                      [--max-errors <N>] [--separator <TEXT>] [--token-limit <N>]
+                      [--smoothing <JSON>] [--pre-tag <TAG> --post-tag <TAG>]
+                      [--num-sug <N>] [--suggest-mode <MODE>] [--max-edits <N>]
+                      [--min-prefix <N>] [--max-inspections <N>] [--accuracy <SCORE>]
+                      [--threshold-frequency <N>] [--min-query-length <N>]
+                      [--max-query-length <N>] [--max-query-frequency <N>]
+                      [--comparator <ORDER>] [--string-distance <NAME>]
+```
+
+**引数:**
+
+| 引数 / フラグ | 必須 | デフォルト | 説明 |
+| :--- | :--- | :--- | :--- |
+| `<TEXT>` | はい | — | 修正する文字列 |
+| `--field <FIELD>` | はい | — | 候補と n-gram の頻度を取る、索引済みの Text フィールド。unigram も出す shingle フィルターで解析する。文字列はこのフィールドのアナライザーで解析する |
+| `--size <N>` | いいえ | `5` | 返す修正候補の最大数。1〜100 |
+| `--gram-size <N>` | いいえ | フィールドの shingle フィルターの `max_shingle_size`。無ければ `1` | 点を付ける n-gram の最大の長さ。1 以上 |
+| `--real-word-error-likelihood <SCORE>` | いいえ | `0.95` | 元の単語を残したときの channel の点。0 より大きい |
+| `--confidence <FACTOR>` | いいえ | `1.0` | 修正候補の点は、元の文字列の点のこの倍を上回らなければならない。0 以上。`0` なら点にかかわらず良いものを返す |
+| `--max-errors <N>` | いいえ | `0.5` | 修正候補が変える単語の最大数。0 より大きい。1 以上なら数、1 未満なら単語の数に対する割合で、少なくとも 1 |
+| `--separator <TEXT>` | いいえ | 空白 1 つ | フィールドのタームの中で n-gram の単語をつなぐ文字列。shingle フィルターの `token_separator` に合わせる |
+| `--token-limit <N>` | いいえ | `10` | 単語がこの数以上の文字列には修正候補を返さない。1〜1000 |
+| `--smoothing <JSON>` | いいえ | stupid backoff、`0.4` | フィールドにまれにしか無い、または無い n-gram に確率を与える方法。HTTP ゲートウェイの `smoothing` のオブジェクトで、`{"stupid_backoff": {"discount": 0.4}}`、`{"laplace": {"alpha": 0.5}}`、`{"linear_interpolation": {"trigram_lambda": 0.6, "bigram_lambda": 0.3, "unigram_lambda": 0.1}}` のどれか 1 つ |
+| `--pre-tag <TAG>`, `--post-tag <TAG>` | いいえ | （なし） | 修正候補の強調した文字列で、変えた単語の連なりごとに前後に置くタグ。両方を指定するか、どちらも指定しない |
+| `--num-sug <N>` | いいえ | `5` | 単語ごとの候補の最大数。1 以上 |
+| `--suggest-mode <MODE>` | いいえ | `when_not_in_index` | 単語が候補を受けるとき。[`suggest`](#suggest) と同じ。`when_not_in_index` では、フィールドにある単語は候補を受けないので、実在する単語の誤りを直すには `always` が要る |
+| `--comparator <ORDER>` | いいえ | `score` | 有望な候補を残す前の、単語の候補の並べ方。`score`（Elasticsearch の phrase suggester と同じ）、`noisy_channel`、`frequency` のいずれか |
+| `--max-edits <N>`、`--min-prefix <N>`、`--max-inspections <N>`、`--accuracy <SCORE>`、`--threshold-frequency <N>`、`--min-query-length <N>`、`--max-query-length <N>`、`--max-query-frequency <N>`、`--string-distance <NAME>` | いいえ | [`suggest`](#suggest) と同じ | 候補を出すチェッカーの設定 |
+
+設定は `PhraseSuggestRequest` のもので、[句の要求](../laurus/spelling_correction.md#句の要求)で説明しています。フィールドは、unigram も出す [`shingle`](schema_format.md#トークンフィルタ) フィルターで解析し、同じ文字列をこのフィールドにもう一度入れます。Elasticsearch の例の「noble warriors」と「nobel prize」に、[言語モデルの例](#スペル修正)の「ball game」と「bell tower」を加えると、次のようになります。
+
+```toml
+default_fields = ["title"]
+
+[analyzers.words]
+tokenizer = { type = "regex" }
+token_filters = [{ type = "lowercase" }]
+
+[analyzers.shingles]
+tokenizer = { type = "regex" }
+token_filters = [
+    { type = "lowercase" },
+    { type = "shingle", min_shingle_size = 2, max_shingle_size = 3 },
+]
+
+[fields.title.Text]
+analyzer = "words"
+
+[fields.title_shingles.Text]
+analyzer = "shingles"
+stored = false
+```
+
+```bash
+cat > docs.jsonl <<'JSONL'
+{"id": "1", "fields": {"title": "noble warriors", "title_shingles": "noble warriors"}}
+{"id": "2", "fields": {"title": "nobel prize", "title_shingles": "nobel prize"}}
+{"id": "3", "fields": {"title": "ball game", "title_shingles": "ball game"}}
+{"id": "4", "fields": {"title": "bell tower", "title_shingles": "bell tower"}}
+{"id": "5", "fields": {"title": "bell tower", "title_shingles": "bell tower"}}
+{"id": "6", "fields": {"title": "bell tower", "title_shingles": "bell tower"}}
+JSONL
+laurus create index --schema schema.toml
+laurus put docs --file docs.jsonl
+```
+
+「noble prize」は実在する単語の誤りです。「noble」はフィールドにある単語なので、`--suggest-mode always` のときだけ候補を受けます。`--pre-tag` と `--post-tag` で、変えた単語に印を付けます。
+
+```bash
+laurus suggest-phrase "noble prize" --field title_shingles --suggest-mode always --pre-tag '<em>' --post-tag '</em>'
+```
+
+```text
+╭─────────────┬───────────┬──────────────────────╮
+│ Text        │ Score     │ Highlighted          │
+├─────────────┼───────────┼──────────────────────┤
+│ nobel prize │ 2.7382e-1 │ <em>nobel</em> prize │
+╰─────────────┴───────────┴──────────────────────╯
+```
+
+修正候補を良い順に 1 行ずつ並べます。`Highlighted` の列は、タグを指定したときだけ表示します。既定のモードでは、2 つの単語がどちらもフィールドにあるので、同じ文字列は `No suggestions.` になります。JSON では、HTTP ゲートウェイの [`POST /v1/suggest_phrase`](../laurus-server/http_gateway.md#句の修正候補) が返すオブジェクトと同じになります。
+
+```bash
+laurus --format json suggest-phrase "noble prize" --field title_shingles --suggest-mode always --pre-tag '<em>' --post-tag '</em>'
+```
+
+```json
+{
+  "suggestions": [
+    {
+      "highlighted": "<em>nobel</em> prize",
+      "score": 0.2738218307495117,
+      "text": "nobel prize"
+    }
+  ]
+}
+```
+
+索引済みの Text フィールドでないフィールドと、範囲外の設定は、エンジンのエラーで拒否されます。不正な `--smoothing`、上に挙げた以外のモード・順序・文字列の距離の名前、`--post-tag` の無い `--pre-tag` とその逆は、索引を開く前に拒否されます。
+
+```text
+error: invalid value '{}' for '--smoothing <JSON>': smoothing must have exactly one of "stupid_backoff", "laplace" and "linear_interpolation"
 ```
 
 ---

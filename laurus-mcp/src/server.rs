@@ -22,9 +22,10 @@ use laurus_server::proto::laurus::v1::{
     AddDocumentRequest, AddDocumentsRequest, AddFieldRequest, CommitRequest, CreateIndexRequest,
     DeleteDocumentsRequest, DeleteFieldRequest, DocumentEntry, FieldChangeKind,
     GetDocumentsRequest, GetIndexRequest, GetSchemaRequest, PutDocumentRequest,
-    PutDocumentsRequest, SearchBatchRequest, SearchRequest, SpellCorrectionParams, SuggestRequest,
-    TrackTotalHits, UpdateFieldRequest, document_service_client::DocumentServiceClient,
-    index_service_client::IndexServiceClient, search_service_client::SearchServiceClient,
+    PutDocumentsRequest, SearchBatchRequest, SearchRequest, SpellCorrectionParams,
+    SuggestPhraseRequest, SuggestRequest, TrackTotalHits, UpdateFieldRequest,
+    document_service_client::DocumentServiceClient, index_service_client::IndexServiceClient,
+    search_service_client::SearchServiceClient,
 };
 
 use crate::convert;
@@ -260,7 +261,13 @@ struct SearchParams {
     /// `break_words` also splits a word into two terms ("icecream" to
     /// `"ice cream"`, a phrase in the collation) and `combine_words` joins
     /// two adjacent words into one ("ice cream" to "icecream"); both are
-    /// false by default (Issue #1998). The result
+    /// false by default (Issue #1998). `language_model`, an object with a
+    /// `field` of shingles, tries the collations in the order of an n-gram
+    /// language model's score over that field instead, so that of two
+    /// suggestions for a word the one the next word fits comes first; its
+    /// other keys are the `suggest_phrase` tool's `smoothing`,
+    /// `real_word_error_likelihood`, `gram_size` and `separator`, and
+    /// `max_errors` (every word by default) (Issue #2004). The result
     /// then has a `spell_correction` object: `suggestions` (each word with
     /// its field, offsets and suggestions), `collations` (best first, each
     /// with its `query`, its `total_hits` when `track_total_hits` asked,
@@ -333,7 +340,72 @@ fn spell_correction_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schem
             "string_distance": names(&distances),
             "break_words": switch,
             "combine_words": switch,
+            "language_model": language_model_schema_value(),
         },
+        "additionalProperties": false,
+    })
+}
+
+/// The input schema of a smoothing (Issue #2004): an object with one of the
+/// keys
+/// [`SMOOTHING_KEYS`](laurus_server::convert::phrase_suggest::SMOOTHING_KEYS),
+/// each an object of the model's numbers, or `null` for the default. A
+/// discount or alpha may be left out for its default; the three lambdas are
+/// required, as the gateway requires them. A model set to `null` counts as
+/// left out, so the object needs at least one key, and the gateway refuses
+/// more than one model set.
+fn smoothing_schema_value() -> Value {
+    let optional = json!({"type": ["number", "null"]});
+    let model = |keys: &[&str], number: &Value, required: bool| {
+        let properties: serde_json::Map<String, Value> = keys
+            .iter()
+            .map(|key| (key.to_string(), number.clone()))
+            .collect();
+        let mut schema = json!({
+            "type": ["object", "null"],
+            "properties": properties,
+            "additionalProperties": false,
+        });
+        if required {
+            schema["required"] = json!(keys);
+        }
+        schema
+    };
+    let lambdas = ["trigram_lambda", "bigram_lambda", "unigram_lambda"];
+    json!({
+        "type": ["object", "null"],
+        "properties": {
+            "stupid_backoff": model(&["discount"], &optional, false),
+            "laplace": model(&["alpha"], &optional, false),
+            "linear_interpolation": model(&lambdas, &json!({"type": "number"}), true),
+        },
+        "minProperties": 1,
+        "additionalProperties": false,
+    })
+}
+
+/// The input schema of the `suggest_phrase` tool's `smoothing`.
+fn smoothing_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::Schema::try_from(smoothing_schema_value()).expect("an object schema")
+}
+
+/// The input schema of a spell correction's `language_model` (Issue
+/// #2004): an object with the keys
+/// [`LANGUAGE_MODEL_KEYS`](laurus_server::convert::phrase_suggest::LANGUAGE_MODEL_KEYS),
+/// `field` required, or `null`.
+fn language_model_schema_value() -> Value {
+    let number = json!({"type": ["number", "null"]});
+    json!({
+        "type": ["object", "null"],
+        "properties": {
+            "field": {"type": "string"},
+            "smoothing": smoothing_schema_value(),
+            "real_word_error_likelihood": number,
+            "max_errors": number,
+            "gram_size": {"type": ["integer", "null"], "minimum": 0},
+            "separator": {"type": ["string", "null"]},
+        },
+        "required": ["field"],
         "additionalProperties": false,
     })
 }
@@ -459,6 +531,120 @@ struct SuggestParams {
     /// `damerau_levenshtein` (the same values), `levenshtein`
     /// (`1 − edits ÷ the longer length`, a swap two edits), `jaro_winkler`
     /// or `ngram`, as Elasticsearch's term suggester's `string_distance`.
+    #[serde(default)]
+    #[schemars(schema_with = "string_distance_schema")]
+    string_distance: Option<String>,
+}
+
+/// Parameters for the `suggest_phrase` tool (Issue #2004): the keys of the
+/// HTTP gateway's `POST /v1/suggest_phrase` body.
+/// [`suggest_phrase_request`] writes them back as that JSON and reads it
+/// with the gateway's parser, so the two take the same values and refuse
+/// the same ones.
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SuggestPhraseParams {
+    /// The indexed Text field whose terms give the candidates and the
+    /// n-gram frequencies, analyzed with a shingle filter that emits
+    /// unigrams; the text is analyzed with its analyzer.
+    field: String,
+
+    /// The text to correct.
+    text: String,
+
+    /// The most suggestions returned, 1 to 100. Defaults to `5`.
+    size: Option<u32>,
+
+    /// The largest n-gram scored, 1 or more. Defaults to the field's
+    /// shingle filter's `max_shingle_size`, or 1 without one.
+    gram_size: Option<u32>,
+
+    /// The channel score of a word kept as written, above 0. Defaults to
+    /// `0.95`.
+    real_word_error_likelihood: Option<f64>,
+
+    /// A suggestion must score above the text as written times this, 0 or
+    /// more. Defaults to `1.0`; `0` returns the best suggestions whatever
+    /// they score.
+    confidence: Option<f64>,
+
+    /// The most words a suggestion changes, above 0: from 1, a number;
+    /// below 1, a share of the words, at least 1. Defaults to `0.5`.
+    max_errors: Option<f64>,
+
+    /// What joins an n-gram's words in the field's terms: the shingle
+    /// filter's `token_separator`. Defaults to a space.
+    separator: Option<String>,
+
+    /// A text of this many words or more gets no suggestion, 1 to 1000.
+    /// Defaults to `10`.
+    token_limit: Option<u32>,
+
+    /// How an n-gram the field holds rarely or never gets a probability:
+    /// one of `{"stupid_backoff": {"discount": 0.4}}` (the default),
+    /// `{"laplace": {"alpha": 0.5}}` and `{"linear_interpolation":
+    /// {"trigram_lambda": ..., "bigram_lambda": ..., "unigram_lambda":
+    /// ...}}`, the lambdas summing to 1.
+    #[serde(default)]
+    #[schemars(schema_with = "smoothing_schema")]
+    smoothing: Option<Value>,
+
+    /// The tag before each run of changed words in a suggestion's
+    /// `highlighted`, with `post_tag`. No `highlighted` by default.
+    pre_tag: Option<String>,
+
+    /// The tag after each run of changed words, with `pre_tag`.
+    post_tag: Option<String>,
+
+    /// The most candidates per word, 1 or more. Defaults to `5`.
+    num_sug: Option<u32>,
+
+    /// When a word gets candidates: `when_not_in_index` (the default),
+    /// `more_popular` or `always`, as the `suggest` tool's.
+    #[serde(default)]
+    #[schemars(schema_with = "suggest_mode_schema")]
+    suggest_mode: Option<String>,
+
+    /// The most edits between a candidate and the word, 1 or 2. Defaults
+    /// to `2`.
+    max_edits: Option<u32>,
+
+    /// How many leading code points a candidate shares with the word.
+    /// Defaults to `1`.
+    min_prefix: Option<u32>,
+
+    /// How many candidates are kept for each asked for, 1 or more.
+    /// Defaults to `5`.
+    max_inspections: Option<u32>,
+
+    /// The least score of a candidate. Defaults to `0.5`.
+    accuracy: Option<f64>,
+
+    /// How many documents a candidate must be in, as the `suggest` tool's.
+    /// Defaults to `0`.
+    threshold_frequency: Option<f64>,
+
+    /// The shortest word, in code points, that gets candidates. Defaults
+    /// to `4`.
+    min_query_length: Option<u32>,
+
+    /// The longest word, in code points, that gets candidates. No limit
+    /// by default.
+    max_query_length: Option<u32>,
+
+    /// The most documents that can hold a word that gets candidates, as
+    /// the `suggest` tool's. Defaults to `0.01`.
+    max_query_frequency: Option<f64>,
+
+    /// The order of a word's candidates before the most promising are
+    /// kept: `score` (the default, as Elasticsearch's phrase suggester),
+    /// `noisy_channel` or `frequency`.
+    #[serde(default)]
+    #[schemars(schema_with = "comparator_schema")]
+    comparator: Option<String>,
+
+    /// The string distance that scores the candidates, as the `suggest`
+    /// tool's. Defaults to `internal`.
     #[serde(default)]
     #[schemars(schema_with = "string_distance_schema")]
     string_distance: Option<String>,
@@ -1190,7 +1376,7 @@ impl LaurusMcpServer {
 
     /// Search documents using the laurus unified query DSL.
     #[tool(
-        description = "Search documents using the laurus unified query DSL. Supports three modes: (1) Lexical search: term queries (title:hello), boolean operators in capitals (AND, OR, NOT; lowercase and/or/not are terms), phrase queries (\"exact phrase\"), fuzzy queries (roam~2), range queries (field:[from TO to]). (2) Vector search: field:\"text\" on a vector field of the schema for semantic similarity (content:\"cute kitten\", content:\"cute kitten\"^0.8). (3) Hybrid search: mix both in one query (title:hello content:\"cute kitten\"). Optionally rescores the top results with late interaction over a MultiVector field (rescore parameter; query text needs a candle_colbert embedder on the field), and groups the results by a field's value (group_by parameter, e.g. _id to return each chunked document once). Counts the matching documents when asked (track_total_hits parameter: an integer threshold, true for an exact count; none by default). Corrects the spelling of the query when it finds few documents (spell_correction parameter, an object; {} for the defaults): suggests a correction for each word from the index's terms and reports the corrected queries (collations) that find documents, best first (max_collation_tries and max_collations try and return more than one; break_words and combine_words also split a word into two terms and join two adjacent words into one), searching the first in place of the query only below replace_below. Returns what the search collected instead of an error when the server's time limit cuts it, if asked (allow_partial_results parameter; the search then stops at 90% of the limit, and a stage whose partial work would give wrong hits gives none; the call still fails at the full limit when its work is not done by then). Returns JSON with the array of results (id, score, fields, highlights when requested via the highlight parameter, group_key and inner_hits when grouped), total_hits ({value, relation: eq or gte}) when track_total_hits asked for it, spell_correction ({suggestions, collations: [{query, total_hits, corrections}], replaced}) when asked for, and partial (true) with partial_reason when the time limit cut a search that allowed partial results."
+        description = "Search documents using the laurus unified query DSL. Supports three modes: (1) Lexical search: term queries (title:hello), boolean operators in capitals (AND, OR, NOT; lowercase and/or/not are terms), phrase queries (\"exact phrase\"), fuzzy queries (roam~2), range queries (field:[from TO to]). (2) Vector search: field:\"text\" on a vector field of the schema for semantic similarity (content:\"cute kitten\", content:\"cute kitten\"^0.8). (3) Hybrid search: mix both in one query (title:hello content:\"cute kitten\"). Optionally rescores the top results with late interaction over a MultiVector field (rescore parameter; query text needs a candle_colbert embedder on the field), and groups the results by a field's value (group_by parameter, e.g. _id to return each chunked document once). Counts the matching documents when asked (track_total_hits parameter: an integer threshold, true for an exact count; none by default). Corrects the spelling of the query when it finds few documents (spell_correction parameter, an object; {} for the defaults): suggests a correction for each word from the index's terms and reports the corrected queries (collations) that find documents, best first (max_collation_tries and max_collations try and return more than one; break_words and combine_words also split a word into two terms and join two adjacent words into one; language_model, with a field of shingles, tries them in the order of an n-gram language model instead, so that the suggestion the next word fits comes first), searching the first in place of the query only below replace_below. Returns what the search collected instead of an error when the server's time limit cuts it, if asked (allow_partial_results parameter; the search then stops at 90% of the limit, and a stage whose partial work would give wrong hits gives none; the call still fails at the full limit when its work is not done by then). Returns JSON with the array of results (id, score, fields, highlights when requested via the highlight parameter, group_key and inner_hits when grouped), total_hits ({value, relation: eq or gte}) when track_total_hits asked for it, spell_correction ({suggestions, collations: [{query, total_hits, corrections}], replaced}) when asked for, and partial (true) with partial_reason when the time limit cut a search that allowed partial results."
     )]
     async fn search(
         &self,
@@ -1304,6 +1490,57 @@ impl LaurusMcpServer {
             Err(e) => Ok(Self::tool_error(format!("Suggest failed: {e}"))),
         }
     }
+
+    /// Suggest corrections of a whole text (Issue #2004).
+    #[tool(
+        description = "Suggest corrections of a whole text from an indexed Text field analyzed with shingles (word n-grams that include the single words), as Elasticsearch's phrase suggester does: each word's candidates come from the field's terms, and each combination is scored by how likely each word is written for its correction and how likely the corrected words follow each other, from the n-grams' frequencies in the field. Returns up to size suggestions (default 5) that score above the text as written times confidence (default 1.0; 0 returns the best whatever they score). Settings: gram_size, real_word_error_likelihood (0.95), max_errors (0.5: a number from 1, a share of the words below), separator (the shingle filter's token_separator), token_limit (10), smoothing (an object with one of stupid_backoff {discount}, laplace {alpha} and linear_interpolation {trigram_lambda, bigram_lambda, unigram_lambda}), pre_tag and post_tag (around each run of changed words in highlighted), and the spell checker's settings as the suggest tool's (num_sug 5, suggest_mode, comparator score by default, ...). Returns JSON {suggestions: [{text, score, highlighted}]}, best first, highlighted only when pre_tag and post_tag are set."
+    )]
+    async fn suggest_phrase(
+        &self,
+        Parameters(params): Parameters<SuggestPhraseParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let channel = match self.channel.read().await.clone() {
+            Some(ch) => ch,
+            None => {
+                return Ok(Self::tool_error(
+                    "Not connected. Call the connect tool first.",
+                ));
+            }
+        };
+
+        let request = match suggest_phrase_request(&params) {
+            Ok(request) => request,
+            Err(e) => return Ok(Self::tool_error(e)),
+        };
+
+        match SearchServiceClient::new(channel)
+            .suggest_phrase(request)
+            .await
+        {
+            Ok(resp) => {
+                let output =
+                    laurus_server::convert::phrase_suggest::response_to_json(&resp.into_inner());
+                Ok(CallToolResult::success(vec![ContentBlock::text(
+                    output.to_string(),
+                )]))
+            }
+            Err(e) => Ok(Self::tool_error(format!("Phrase suggest failed: {e}"))),
+        }
+    }
+}
+
+/// Build the `suggest_phrase` tool's gRPC request from its parameters
+/// (Issue #2004): write them back as the JSON body of the HTTP gateway's
+/// `POST /v1/suggest_phrase`, an unset parameter as `null`, and read it
+/// with the gateway's parser.
+///
+/// # Errors
+///
+/// Returns the tool error message: a name the parser does not know, or a
+/// malformed smoothing, naming the parameter.
+fn suggest_phrase_request(params: &SuggestPhraseParams) -> Result<SuggestPhraseRequest, String> {
+    let json = serde_json::to_value(params).map_err(|e| format!("Invalid parameters: {e}"))?;
+    laurus_server::convert::phrase_suggest::request_from_json(&json)
 }
 
 // ── Suggest requests ──────────────────────────────────────────────────────────
@@ -1462,7 +1699,8 @@ impl ServerHandler for LaurusMcpServer {
                 "Laurus search engine MCP server (gRPC client). \
              Tools: connect, create_index, get_stats, get_schema, add_field, delete_field, \
              update_field, put_document, add_document, put_documents, add_documents, \
-             get_documents, delete_documents, commit, search, search_batch, suggest. \
+             get_documents, delete_documents, commit, search, search_batch, suggest, \
+             suggest_phrase. \
              Start by calling connect(endpoint) to connect to a running laurus-server, \
              then use the other tools to manage and search the index."
                     .to_string(),
@@ -1581,6 +1819,8 @@ mod tests {
             ("search", vec!["query"]),
             ("search_batch", vec!["queries"]),
             ("suggest", vec!["field", "text"]),
+            // Issue #2004.
+            ("suggest_phrase", vec!["field", "text"]),
             ("update_field", vec!["field_option_json", "name"]),
         ];
         let mut actual: Vec<(String, Vec<String>)> = LaurusMcpServer::tool_router()
@@ -2179,11 +2419,40 @@ mod tests {
                 ..Default::default()
             }))
         );
+        // Issue #2004: the language model, with its smoothing.
+        assert_eq!(
+            request(Some(json!({"language_model": {
+                "field": "body_lm",
+                "smoothing": {"laplace": {"alpha": 0.7}},
+                "max_errors": 1.0,
+            }}))),
+            Ok(Some(SpellCorrectionParams {
+                language_model: Some(laurus_server::proto::laurus::v1::CollationLanguageModel {
+                    field: "body_lm".into(),
+                    smoothing: Some(laurus_server::proto::laurus::v1::Smoothing {
+                        model: Some(laurus_server::proto::laurus::v1::smoothing::Model::Laplace(
+                            laurus_server::proto::laurus::v1::Laplace { alpha: Some(0.7) }
+                        )),
+                    }),
+                    max_errors: Some(1.0),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+        );
         assert_eq!(request(Some(Value::Null)), Ok(None));
         assert_eq!(request(None), Ok(None));
 
         let err = request(Some(json!("{}"))).unwrap_err();
         assert_eq!(err, "spell_correction must be an object");
+        let err = request(Some(
+            json!({"language_model": {"field": "f", "smoothing": {}}}),
+        ))
+        .unwrap_err();
+        assert!(
+            err.starts_with("spell_correction.language_model.smoothing must have exactly one of"),
+            "{err}"
+        );
         let err = request(Some(json!({"text": "serch"}))).unwrap_err();
         assert!(
             err.starts_with("unknown key \"text\" in spell_correction"),
@@ -2254,6 +2523,26 @@ mod tests {
                     "{name}: {key}"
                 );
             }
+            // Issue #2004: the language model is a closed object with the
+            // gateway's keys, `field` required, and its smoothing one.
+            let model = &schema["properties"]["language_model"];
+            assert_eq!(model["additionalProperties"], json!(false), "{name}");
+            assert_eq!(model["required"], json!(["field"]), "{name}");
+            let mut model_keys: Vec<&str> = model["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            model_keys.sort_unstable();
+            let mut expected = laurus_server::convert::phrase_suggest::LANGUAGE_MODEL_KEYS.to_vec();
+            expected.sort_unstable();
+            assert_eq!(model_keys, expected, "{name}");
+            assert_eq!(
+                model["properties"]["smoothing"],
+                smoothing_schema_value(),
+                "{name}"
+            );
             assert!(
                 schema["description"]
                     .as_str()
@@ -2428,6 +2717,164 @@ mod tests {
         let text = result["content"][0]["text"].as_str().unwrap_or_default();
         assert!(
             text.starts_with("suggest_mode: unknown suggest mode \"missing\""),
+            "{result}"
+        );
+
+        client.cancel().await.expect("the client cancels");
+        server_task
+            .await
+            .expect("the server task")
+            .expect("the server");
+    }
+
+    /// The `suggest_phrase` tool's input schema.
+    fn suggest_phrase_input_schema() -> Value {
+        let tool = LaurusMcpServer::tool_router()
+            .list_all()
+            .into_iter()
+            .find(|tool| tool.name == "suggest_phrase")
+            .expect("the suggest_phrase tool is listed");
+        Value::Object((*tool.input_schema).clone())
+    }
+
+    /// Issue #2004: the `suggest_phrase` tool takes the keys of the HTTP
+    /// gateway's `POST /v1/suggest_phrase` body, no more and no fewer,
+    /// requires `field` and `text`, and declares `smoothing` as an object.
+    #[test]
+    fn the_suggest_phrase_tool_takes_the_gateways_keys() {
+        let schema = suggest_phrase_input_schema();
+        let mut properties: Vec<&str> = schema["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        properties.sort_unstable();
+        let mut keys = laurus_server::convert::phrase_suggest::PHRASE_SUGGEST_REQUEST_KEYS.to_vec();
+        keys.sort_unstable();
+        assert_eq!(properties, keys);
+
+        let mut required: Vec<&str> = schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|key| key.as_str().unwrap())
+            .collect();
+        required.sort_unstable();
+        assert_eq!(required, ["field", "text"]);
+
+        let smoothing = &schema["properties"]["smoothing"];
+        assert_eq!(smoothing["type"], json!(["object", "null"]), "{smoothing}");
+        let mut models: Vec<&str> = smoothing["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        models.sort_unstable();
+        let mut expected = laurus_server::convert::phrase_suggest::SMOOTHING_KEYS.to_vec();
+        expected.sort_unstable();
+        assert_eq!(models, expected);
+        // `{}` and a linear interpolation without its lambdas are refused by
+        // the gateway, so the schema refuses them too.
+        assert_eq!(smoothing["minProperties"], json!(1), "{smoothing}");
+        let linear = &smoothing["properties"]["linear_interpolation"];
+        assert_eq!(
+            linear["required"],
+            json!(["trigram_lambda", "bigram_lambda", "unigram_lambda"]),
+            "{linear}"
+        );
+        assert_eq!(
+            linear["properties"]["unigram_lambda"]["type"],
+            json!("number")
+        );
+        assert!(
+            smoothing["properties"]["laplace"].get("required").is_none(),
+            "{smoothing}"
+        );
+        assert_eq!(
+            schema["properties"]["comparator"]["enum"],
+            json!(["noisy_channel", "score", "frequency", null])
+        );
+    }
+
+    /// Issue #2004: the `suggest_phrase` tool's request is the one the
+    /// gateway reads from the same JSON, with every parameter set or none.
+    #[test]
+    fn suggest_phrase_request_is_the_gateways() {
+        let every = json!({
+            "field": "body_lm",
+            "text": "noble prize",
+            "size": 3,
+            "gram_size": 2,
+            "real_word_error_likelihood": 0.5,
+            "confidence": 0.0,
+            "max_errors": 2.0,
+            "separator": "_",
+            "token_limit": 20,
+            "smoothing": {"linear_interpolation": {
+                "trigram_lambda": 0.5, "bigram_lambda": 0.3, "unigram_lambda": 0.2,
+            }},
+            "pre_tag": "<em>",
+            "post_tag": "</em>",
+            "num_sug": 4,
+            "suggest_mode": "always",
+            "max_edits": 1,
+            "min_prefix": 0,
+            "max_inspections": 2,
+            "accuracy": 0.25,
+            "threshold_frequency": 0.5,
+            "min_query_length": 1,
+            "max_query_length": 20,
+            "max_query_frequency": 3.0,
+            "comparator": "frequency",
+            "string_distance": "ngram",
+        });
+        let only_required = json!({"field": "body_lm", "text": "noble prize"});
+        for json in [every, only_required] {
+            let params: SuggestPhraseParams = serde_json::from_value(json.clone()).unwrap();
+            assert_eq!(
+                suggest_phrase_request(&params).unwrap(),
+                laurus_server::convert::phrase_suggest::request_from_json(&json).unwrap(),
+                "{json}"
+            );
+        }
+    }
+
+    /// Issue #2004: a malformed smoothing is a tool error naming it,
+    /// through rmcp as a client sends it, before the server is asked. The
+    /// laurus server's endpoint here accepts no connection, so a call that
+    /// got through to it would fail with a connection error instead.
+    #[tokio::test]
+    async fn suggest_phrase_with_a_malformed_smoothing_is_a_tool_error_through_rmcp() {
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let channel = Channel::from_static("http://127.0.0.1:1").connect_lazy();
+        let server = LaurusMcpServer::new(Some(channel));
+        let server_task = tokio::spawn(async move {
+            let running = server.serve(server_io).await?;
+            running.waiting().await?;
+            anyhow::Ok(())
+        });
+        let client = ().serve(client_io).await.expect("the client connects");
+
+        let arguments = json!({
+            "field": "body_lm",
+            "text": "noble prize",
+            "smoothing": {"laplace": {}, "stupid_backoff": {}},
+        });
+        let result = client
+            .call_tool(
+                CallToolRequestParams::new("suggest_phrase")
+                    .with_arguments(arguments.as_object().unwrap().clone()),
+            )
+            .await
+            .expect("the call returns a result");
+
+        let result = serde_json::to_value(result).unwrap();
+        assert_eq!(result["isError"], json!(true), "{result}");
+        let text = result["content"][0]["text"].as_str().unwrap_or_default();
+        assert!(
+            text.starts_with("smoothing must have exactly one of"),
             "{result}"
         );
 
