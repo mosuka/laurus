@@ -67,6 +67,7 @@ Add the following to your Claude Desktop configuration file (`claude_desktop_con
 | `commit` | Commit pending changes to disk |
 | `search` | Search documents using the Laurus unified query DSL (lexical, vector, hybrid) |
 | `suggest` | Suggest spelling corrections for each word of a text from a field's terms |
+| `suggest_phrase` | Suggest corrections of a whole text from a field of shingles, scored by an n-gram language model |
 
 ## Documentation
 

@@ -9,7 +9,7 @@ All services are defined under the `laurus.v1` protobuf package.
 | `HealthService` | `Check` | Health checking |
 | `IndexService` | `CreateIndex`, `GetIndex`, `GetSchema`, `AddField`, `DeleteField`, `UpdateField` | Index lifecycle and schema |
 | `DocumentService` | `PutDocument`, `AddDocument`, `PutDocuments`, `AddDocuments`, `GetDocuments`, `DeleteDocuments`, `Commit`, `FlushWal` | Document CRUD, bulk ingestion, commit, and WAL flush |
-| `SearchService` | `Search`, `SearchStream`, `SearchBatch`, `Suggest` | Unary, streaming and batch search, and spelling suggestions |
+| `SearchService` | `Search`, `SearchStream`, `SearchBatch`, `Suggest`, `SuggestPhrase` | Unary, streaming and batch search, spelling suggestions, and phrase suggestions |
 
 ---
 
@@ -671,6 +671,87 @@ text beyond the size of the message. The HTTP gateway's
 fields as JSON, with the mode, comparator and string distance by name, and
 shows a response.
 
+### `SuggestPhrase`
+
+Suggest corrections of a whole text from an indexed Text field analyzed
+with shingles, as Elasticsearch's phrase suggester does (Issue #2004). Each
+word's candidates come from the field's terms, and each combination of them
+is scored by how likely each word was written for its candidate and how
+likely the candidates follow each other in the field, so that of two
+candidates the one that fits the next word wins. The text is analyzed with
+the field's analyzer, and every word is checked on one snapshot of the
+committed index; see
+[Phrase Suggestions](../laurus/spelling_correction.md#phrase-suggestions).
+
+```protobuf
+rpc SuggestPhrase(SuggestPhraseRequest) returns (SuggestPhraseResponse);
+```
+
+**Request fields:**
+
+The settings have the names and defaults of `PhraseSuggestRequest` in the
+`laurus` crate, as Elasticsearch's phrase suggester takes them, and an unset
+one keeps its default; see
+[The Phrase Request](../laurus/spelling_correction.md#the-phrase-request).
+
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `field` | `string` | The indexed Text field whose terms give the candidates and the n-gram frequencies, analyzed with a shingle filter that emits unigrams; `text` is analyzed with its analyzer. Not `_id` |
+| `text` | `string` | The text to correct. A text of no words gets no suggestion |
+| `size` | `optional uint32` | The most suggestions returned, 1 to 100. Unset means 5 |
+| `gram_size` | `optional uint32` | The largest n-gram scored, 1 or more. Unset means the field's shingle filter's `max_shingle_size`, or 1 without one |
+| `real_word_error_likelihood` | `optional float` | The channel score of a word kept as written, above 0. Unset means 0.95 |
+| `confidence` | `optional float` | A suggestion must score above the text as written times this, 0 or more. Unset means 1.0; 0 returns the best suggestions whatever they score |
+| `max_errors` | `optional float` | The most words a suggestion changes, above 0: from 1, a number; below 1, a share of the words, rounded, at least 1. Unset means 0.5 |
+| `separator` | `optional string` | What joins an n-gram's words in the field's terms: the shingle filter's `token_separator`, not empty. Unset means a space |
+| `token_limit` | `optional uint32` | A text of this many words or more gets no suggestion, 1 to 1,000. Unset means 10 |
+| `smoothing` | `Smoothing` | How an n-gram the field holds rarely or never gets a probability (see below). Unset means stupid backoff with a discount of 0.4 |
+| `pre_tag`, `post_tag` | `optional string` | The tags around each run of changed words of a suggestion's `highlighted`, both or neither. Unset means no `highlighted` |
+| `num_sug` | `optional uint32` | The most candidates per word, 1 or more (the `size` of Elasticsearch's direct generator). Unset means 5 |
+| `suggest_mode` | `SuggestMode` | When a word gets candidates, as in the [`Suggest`](#suggest) request. `SUGGEST_MODE_UNSPECIFIED` means `SUGGEST_MODE_WHEN_NOT_IN_INDEX`, in which a word the field holds gets none, so a real-word error ("noble" for "nobel") needs `SUGGEST_MODE_ALWAYS` |
+| `max_edits` … `max_query_frequency` | | The candidates' checker, with the types and defaults of the [`Suggest`](#suggest) request (fields 15 to 22) |
+| `comparator` | `SuggestWordComparator` | The order of a word's candidates before the most promising are kept. `SUGGEST_WORD_COMPARATOR_UNSPECIFIED` means `SUGGEST_WORD_COMPARATOR_SCORE`, as in Elasticsearch's phrase suggester; in a `Suggest` request it means `SUGGEST_WORD_COMPARATOR_NOISY_CHANNEL` |
+| `string_distance` | `StringDistance` | The string distance that scores the candidates, as in the [`Suggest`](#suggest) request |
+
+`Smoothing` has one of these set, as Elasticsearch's phrase suggester's
+`smoothing`; with none, it is stupid backoff with a discount of 0.4:
+
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `stupid_backoff` | `StupidBackoff` | An n-gram the field lacks scores `discount` times the next lower order. `discount` is an `optional double` above 0; unset means 0.4 |
+| `laplace` | `Laplace` | `alpha` is added to every frequency. `alpha` is an `optional double` above 0; unset means 0.5 |
+| `linear_interpolation` | `LinearInterpolation` | The trigram, bigram and unigram probabilities weighted by `trigram_lambda`, `bigram_lambda` and `unigram_lambda` (`double`), which must sum to 1 |
+
+**Response fields:**
+
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `suggestions` | `repeated PhraseSuggestion` | The suggestions, best first, and of one score the earlier text first; empty if none scores above the text as written times `confidence` |
+
+`PhraseSuggestion`:
+
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `text` | `string` | The analyzed words of the correction, joined by spaces |
+| `score` | `float` | The correction's score, `exp(Σ log10(channel × P))` over its words ([How a Phrase Is Scored](../laurus/spelling_correction.md#how-a-phrase-is-scored)) |
+| `highlighted` | `optional string` | The text with each run of changed words between the request's `pre_tag` and `post_tag`; unset when they are |
+
+A field the schema does not have, `_id`, a field that is not an indexed
+Text field, a setting the engine rejects (such as a `size` outside 1 to 100,
+or a smoothing whose lambdas do not sum to 1), a `pre_tag` without a
+`post_tag` or the reverse, and a `suggest_mode`, `comparator` or
+`string_distance` number the server does not know are rejected with
+`INVALID_ARGUMENT`. So are a text of more words than
+[`max_suggest_tokens`](configuration.md#indexquery_limits-section), and a
+search over the combinations past 10,000,000 steps, which asks for a lower
+`max_errors` or `token_limit`. Without an index, the call fails with
+`FAILED_PRECONDITION`, as a search does. The call runs on a blocking thread
+under the server's time limit, and holds the server's read lock on the
+engine until it ends, as `Suggest` does. The HTTP gateway's
+[`POST /v1/suggest_phrase`](http_gateway.md#phrase-suggestions) takes the
+same fields as JSON, with the names of the mode, comparator and string
+distance and `smoothing` as an object, and shows a response.
+
 ### SearchRequest Fields
 
 | Field | Type | Required | Description |
@@ -873,10 +954,25 @@ An unset field keeps the `laurus` default.
 | `string_distance` | `StringDistance` | As in the [`Suggest`](#suggest) request (field 17, Issue #1994) |
 | `break_words` | `bool` | Whether a word is also split into two terms of its field ("icecream" into "ice cream", a phrase in the collation), as Solr's `WordBreakSolrSpellChecker` does (field 18, Issue #1998; [Word Breaks](../laurus/spelling_correction.md#word-breaks)). False by default |
 | `combine_words` | `bool` | Whether two adjacent words are also joined into one term of their field ("ice cream" into "icecream") (field 19, Issue #1998). False by default |
+| `language_model` | `CollationLanguageModel` | Orders the collations to try by the score of an n-gram language model over a field of shingles instead of Solr's rank, so that of two suggestions for a word the one the next word fits is tried first (field 20, Issue #2004; [Ordering by a Language Model](../laurus/spelling_correction.md#ordering-by-a-language-model)). Unset keeps Solr's order |
+
+`CollationLanguageModel`, the `laurus` crate's type of that name; an unset
+field keeps its default:
+
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `field` | `string` | The indexed Text field of shingles whose n-grams are counted, analyzed with a shingle filter that emits unigrams, from the tokenizer and filters of the query's fields |
+| `smoothing` | `Smoothing` | As in the [`SuggestPhrase`](#suggestphrase) request. Unset means stupid backoff with a discount of 0.4 |
+| `real_word_error_likelihood` | `optional float` | The channel score of a word kept as written, above 0. Unset means 0.95 |
+| `max_errors` | `optional float` | The most words a collation changes: from 1, a number; below 1, a share of the query's words, at least 1. Unset means every word |
+| `gram_size` | `optional uint32` | The largest n-gram scored, 1 or more. Unset means the field's shingle filter's `max_shingle_size`, or 1 without one |
+| `separator` | `optional string` | What joins an n-gram's words in the field's terms: the shingle filter's `token_separator`, not empty. Unset means a space |
 
 The engine validates the values: a `field` that is not an indexed Text
-field, a setting it rejects, and a `suggest_mode`, `comparator` or
-`string_distance` number the server does not know are rejected with `INVALID_ARGUMENT`, before anything is
+field, a setting it rejects, a `language_model` whose `field` is not an
+indexed Text field or whose setting it rejects, and a `suggest_mode`,
+`comparator` or `string_distance` number the server does not know are
+rejected with `INVALID_ARGUMENT`, before anything is
 searched, among them a `max_collations` or `max_collation_tries` of 0. So are
 a `query` with more words to check than
 [`max_suggest_tokens`](configuration.md#indexquery_limits-section), and a
@@ -1028,8 +1124,8 @@ Each `SearchResult` is then a group's best chunk:
 
 ## Time Limit and Cancellation
 
-`Search`, `SearchStream`, `SearchBatch` and `Suggest` each run under the
-server's time limit, `server.search_timeout_ms` (30 seconds by default; `0`
+`Search`, `SearchStream`, `SearchBatch`, `Suggest` and `SuggestPhrase` each
+run under the server's time limit, `server.search_timeout_ms` (30 seconds by default; `0`
 for none; see [Configuration](configuration.md)), counted from when the
 server starts the call, waiting for the index included (Issue #1965). A
 call past it stops its work, frees the index, and fails with
@@ -1076,7 +1172,8 @@ while highlighting leaves it exact.
   [Partial results](../laurus/engine.md#partial-results) lists each
   stage.
 - **What it does not do.** A call that is cancelled, or whose client goes
-  away, is never partial. A `Suggest` call fails at its limit.
+  away, is never partial. A `Suggest` or `SuggestPhrase` call fails at its
+  limit.
 - **Each query of a `SearchBatch`** reads its own `allow_partial_results`
   and has its own mark. A query that does not allow partial results and
   is cut fails the whole batch, as before.

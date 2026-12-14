@@ -26,7 +26,7 @@ use laurus_server::proto::laurus::v1::document_service_server::DocumentServiceSe
 use laurus_server::proto::laurus::v1::index_service_server::IndexServiceServer;
 use laurus_server::proto::laurus::v1::search_service_client::SearchServiceClient;
 use laurus_server::proto::laurus::v1::search_service_server::SearchServiceServer;
-use laurus_server::proto::laurus::v1::{SearchRequest, SuggestRequest};
+use laurus_server::proto::laurus::v1::{SearchRequest, SuggestPhraseRequest, SuggestRequest};
 use laurus_server::service::document::DocumentService;
 use laurus_server::service::index::IndexService;
 use laurus_server::service::search::SearchService;
@@ -166,6 +166,50 @@ async fn a_suggest_past_max_suggest_tokens_is_a_400_and_invalid_argument() {
     let mut client = SearchServiceClient::new(channel);
     let status = client
         .suggest(SuggestRequest {
+            field: "body".to_string(),
+            text: "alpah betta gamam".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+    assert!(
+        status.message().contains("max_suggest_tokens (2)"),
+        "{status:?}"
+    );
+}
+
+/// Issue #2004: a phrase suggestion's words count against
+/// `max_suggest_tokens` too, before its `token_limit`.
+#[tokio::test]
+async fn a_phrase_suggestion_past_max_suggest_tokens_is_a_400_and_invalid_argument() {
+    let (_dir, router, channel) = server_with_index().await;
+    let suggest = |text: &str| json!({"field": "body", "text": text, "token_limit": 1000});
+
+    let (status, body) = send(
+        &router,
+        "POST",
+        "/v1/suggest_phrase",
+        suggest("alpah betta"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = send(
+        &router,
+        "POST",
+        "/v1/suggest_phrase",
+        suggest("alpah betta gamam"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body.to_string().contains("max_suggest_tokens (2)"),
+        "{body}"
+    );
+
+    let mut client = SearchServiceClient::new(channel);
+    let status = client
+        .suggest_phrase(SuggestPhraseRequest {
             field: "body".to_string(),
             text: "alpah betta gamam".to_string(),
             ..Default::default()

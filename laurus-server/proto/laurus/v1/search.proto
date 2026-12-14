@@ -34,6 +34,15 @@ service SearchService {
   // INVALID_ARGUMENT. The work grows with the number of tokens, since each
   // token walks the field's terms.
   rpc Suggest(SuggestRequest) returns (SuggestResponse);
+
+  // Suggest corrections of a whole text, scored by how likely each word is
+  // written for its correction and how likely the corrected words follow
+  // each other, from an indexed Text field analyzed with shingles, as
+  // Elasticsearch's phrase suggester does (Issue #2004). The text is
+  // analyzed with the field's analyzer, and every word is checked on one
+  // snapshot of the committed index. A field that is not an indexed Text
+  // field, and an invalid setting, are rejected with INVALID_ARGUMENT.
+  rpc SuggestPhrase(SuggestPhraseRequest) returns (SuggestPhraseResponse);
 }
 
 message SearchBatchRequest {
@@ -186,6 +195,41 @@ message SpellCorrectionParams {
   // Whether two adjacent words are also joined into one term of their
   // field, "ice cream" into "icecream" (Issue #1998). False by default.
   bool combine_words = 19;
+
+  // Orders the collations to try by the score of an n-gram language model
+  // over a field of shingles instead of Solr's rank (Issue #2004). Unset
+  // keeps Solr's order.
+  CollationLanguageModel language_model = 20;
+}
+
+// The language model that orders a search's collations (Issue #2004), the
+// `laurus` crate's `CollationLanguageModel`. An unset setting keeps the
+// `laurus` default; the engine checks the values.
+message CollationLanguageModel {
+  // The indexed Text field of shingles whose n-grams are counted, analyzed
+  // with a shingle filter that emits unigrams.
+  string field = 1;
+
+  // How an n-gram the field holds rarely or never gets a probability.
+  // Unset means stupid backoff with a discount of 0.4.
+  Smoothing smoothing = 2;
+
+  // The channel score of a word kept as written, above 0. Unset means
+  // 0.95.
+  optional float real_word_error_likelihood = 3;
+
+  // The most words a collation changes, above 0: from 1, a number; below
+  // 1, a share of the query's words, rounded, at least 1. Unset means every
+  // word.
+  optional float max_errors = 4;
+
+  // The largest n-gram scored, 1 or more. Unset means the field's shingle
+  // filter's `max_shingle_size`, or 1 without one.
+  optional uint32 gram_size = 5;
+
+  // What joins an n-gram's words in the field's terms: the shingle
+  // filter's `token_separator`, not empty. Unset means a space.
+  optional string separator = 6;
 }
 
 // What a search's spell correction found (Issue #1960).
@@ -695,4 +739,127 @@ message Suggestion {
   // How many documents hold the word, deleted ones included until a merge
   // removes them.
   uint64 freq = 3;
+}
+
+// A request for the phrase suggestions of a text (Issue #2004), with the
+// names and defaults of the `laurus` crate's `PhraseSuggestRequest`, as
+// Elasticsearch's phrase suggester takes them. An unset setting keeps the
+// `laurus` default. Values are validated by the engine: an invalid one is
+// INVALID_ARGUMENT.
+message SuggestPhraseRequest {
+  // The indexed Text field whose terms give the candidates and the n-gram
+  // frequencies, analyzed with a shingle filter that emits unigrams; the
+  // text is analyzed with its analyzer.
+  string field = 1;
+
+  // The text to correct.
+  string text = 2;
+
+  // The most suggestions returned, 1 to 100. Unset means 5.
+  optional uint32 size = 3;
+
+  // The largest n-gram scored, 1 or more. Unset means the field's shingle
+  // filter's `max_shingle_size`, or 1 without one.
+  optional uint32 gram_size = 4;
+
+  // The channel score of a word kept as written, above 0. Unset means
+  // 0.95.
+  optional float real_word_error_likelihood = 5;
+
+  // A suggestion must score above the text as written times this, 0 or
+  // more. Unset means 1.0; 0 returns the best suggestions whatever they
+  // score.
+  optional float confidence = 6;
+
+  // The most words a suggestion changes, above 0: from 1, a number; below
+  // 1, a share of the words, rounded, at least 1. Unset means 0.5.
+  optional float max_errors = 7;
+
+  // What joins an n-gram's words in the field's terms: the shingle
+  // filter's `token_separator`, not empty. Unset means a space.
+  optional string separator = 8;
+
+  // A text of this many words or more gets no suggestion, 1 to 1,000.
+  // Unset means 10.
+  optional uint32 token_limit = 9;
+
+  // How an n-gram the field holds rarely or never gets a probability.
+  // Unset means stupid backoff with a discount of 0.4.
+  Smoothing smoothing = 10;
+
+  // The tags around each run of changed words of a suggestion's
+  // `highlighted`, both or neither. Unset means no `highlighted`.
+  optional string pre_tag = 11;
+  optional string post_tag = 12;
+
+  // The most candidates per word, 1 or more. Unset means 5.
+  optional uint32 num_sug = 13;
+
+  // The checker's settings, as in SuggestRequest, with the `laurus`
+  // crate's `PhraseSuggestRequest` defaults: SUGGEST_MODE_WHEN_NOT_IN_INDEX
+  // and SUGGEST_WORD_COMPARATOR_SCORE when unspecified.
+  SuggestMode suggest_mode = 14;
+  optional uint32 max_edits = 15;
+  optional uint32 min_prefix = 16;
+  optional uint32 max_inspections = 17;
+  optional float accuracy = 18;
+  optional float threshold_frequency = 19;
+  optional uint32 min_query_length = 20;
+  optional uint32 max_query_length = 21;
+  optional float max_query_frequency = 22;
+  SuggestWordComparator comparator = 23;
+  StringDistance string_distance = 24;
+}
+
+// How a language model gives a probability to an n-gram the field holds
+// rarely or never (Issue #2004), as Elasticsearch's phrase suggester's
+// `smoothing`. Unset, or with no model set, means stupid backoff with a
+// discount of 0.4.
+message Smoothing {
+  oneof model {
+    StupidBackoff stupid_backoff = 1;
+    Laplace laplace = 2;
+    LinearInterpolation linear_interpolation = 3;
+  }
+}
+
+// Stupid backoff: an n-gram the field lacks scores `discount` times the
+// next lower order.
+message StupidBackoff {
+  // Above 0. Unset means 0.4.
+  optional double discount = 1;
+}
+
+// Additive smoothing: `alpha` is added to every frequency.
+message Laplace {
+  // Above 0. Unset means 0.5.
+  optional double alpha = 1;
+}
+
+// Linear interpolation of the trigram, bigram and unigram probabilities,
+// by weights that sum to 1.
+message LinearInterpolation {
+  double trigram_lambda = 1;
+  double bigram_lambda = 2;
+  double unigram_lambda = 3;
+}
+
+message SuggestPhraseResponse {
+  // The suggestions, best first; empty if none scores above the text as
+  // written times `confidence`.
+  repeated PhraseSuggestion suggestions = 1;
+}
+
+// A corrected text (Issue #2004).
+message PhraseSuggestion {
+  // The analyzed words of the correction, joined by spaces.
+  string text = 1;
+
+  // The correction's score: exp of the sum of log10(channel × P) of its
+  // words.
+  float score = 2;
+
+  // The text with each run of changed words between the request's
+  // `pre_tag` and `post_tag`; unset when they are.
+  optional string highlighted = 3;
 }

@@ -29,7 +29,8 @@ use crate::cli::{
     PutResource, TrainResource, UpdateResource,
 };
 use crate::commands::{
-    add, bulk, commit, create, delete, get, mcp, put, repl, search, serve, suggest, train, update,
+    add, bulk, commit, create, delete, get, mcp, put, repl, search, serve, suggest, suggest_phrase,
+    train, update,
 };
 
 #[tokio::main]
@@ -126,6 +127,7 @@ async fn main() -> Result<()> {
         },
         Command::Search(cmd) => search::run(*cmd, &index_dir, format).await,
         Command::Suggest(cmd) => suggest::run(cmd, &index_dir, format).await,
+        Command::SuggestPhrase(cmd) => suggest_phrase::run(*cmd, &index_dir, format).await,
         Command::Repl => repl::run(&index_dir, format).await,
         Command::Serve(cmd) => serve::run(cmd, &index_dir).await,
         Command::Mcp(McpCommand { endpoint }) => mcp::run(endpoint.as_deref()).await,

@@ -6797,7 +6797,7 @@ impl Engine {
         let _entered = interrupt.enter();
         let gram_size = {
             let schema = self.schema.read();
-            self::suggest::validate_field(&schema, &request.field)?;
+            self::phrase_suggest::validate_field(&schema, &request.field)?;
             request.gram_size.unwrap_or_else(|| {
                 self::phrase_suggest::shingle_gram_size(&schema, &request.field).unwrap_or(1)
             })

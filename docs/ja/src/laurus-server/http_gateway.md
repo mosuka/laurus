@@ -46,6 +46,7 @@ laurus serve --config config.toml
 | POST | `/v1/search/stream` | `SearchService/SearchStream` | 検索（Server-Sent Events） |
 | POST | `/v1/search/batch` | `SearchService/SearchBatch` | 複数の検索を 1 回のリクエストで実行 |
 | POST | `/v1/suggest` | `SearchService/Suggest` | 文字列の各語のスペル修正の候補を提案 |
+| POST | `/v1/suggest_phrase` | `SearchService/SuggestPhrase` | shingle のフィールドから文字列全体の修正候補を提案 |
 
 ## API の使用例
 
@@ -555,6 +556,18 @@ curl -X POST http://localhost:8080/v1/search \
 {"results":[],"spell_correction":{"collations":[{"corrections":[{"end_offset":13,"start_offset":5,"token":"ownrship","word":"ownership"},{"end_offset":23,"start_offset":19,"token":"ruls","word":"rules"}],"query":"body:ownership body:rules","total_hits":{"relation":"eq","value":1}},{"corrections":[{"end_offset":13,"start_offset":5,"token":"ownrship","word":"ownership"},{"end_offset":23,"start_offset":19,"token":"ruls","word":"rust"}],"query":"body:ownership body:rust","total_hits":{"relation":"eq","value":3}}],"replaced":false,"suggestions":[{"end_offset":13,"field":"body","start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"end_offset":23,"field":"body","start_offset":19,"suggestions":[{"freq":1,"score":0.75,"word":"rules"},{"freq":3,"score":0.5,"word":"rust"}],"token":"ruls"}]},"total_hits":{"relation":"eq","value":0}}
 ```
 
+`language_model`（Issue #2004）は、collation を、shingle のフィールドの n-gram の言語モデルの点の順に試します。点の付け方は [`POST /v1/suggest_phrase`](#句の修正候補) と同じで、単語の 2 つの修正候補のうち、次の単語に合うほうが先になります。[言語モデルの順](../laurus/spelling_correction.md#言語モデルの順)を参照してください。[句の修正候補の例](#句の修正候補)の索引では、「bxll」は、3 つの文書にある「bell」を、1 つの文書にある「ball」より先に受けます。言語モデルが無いと、`"num_sug": 2, "max_collations": 2, "max_collation_tries": 2` は「bell game」を先に返します。「ball game」を持つ `title_shingles` の言語モデルでは、「ball game」が先になります。
+
+```bash
+curl -X POST http://localhost:8080/v1/search \
+  -H 'Content-Type: application/json' \
+  -d '{"query": "bxll game", "spell_correction": {"num_sug": 2, "max_collations": 2, "max_collation_tries": 2, "language_model": {"field": "title_shingles"}}}'
+```
+
+```json
+{"results":[{"fields":{"title":"ball game"},"id":"3","score":1.2992830276489258}],"spell_correction":{"collations":[{"corrections":[{"end_offset":4,"start_offset":0,"token":"bxll","word":"ball"}],"query":"ball game"},{"corrections":[{"end_offset":4,"start_offset":0,"token":"bxll","word":"bell"}],"query":"bell game"}],"replaced":false,"suggestions":[{"end_offset":4,"field":"title","start_offset":0,"suggestions":[{"freq":3,"score":0.75,"word":"bell"},{"freq":1,"score":0.75,"word":"ball"}],"token":"bxll"},{"end_offset":9,"field":"title","start_offset":5,"suggestions":[],"token":"game"}]}}
+```
+
 オブジェクトは次のキーを受けます。省いたキーと `null` は既定値になります。
 
 | キー | 型 | 既定値 | 説明 |
@@ -568,18 +581,21 @@ curl -X POST http://localhost:8080/v1/search \
 | `max_collation_tries` | integer | `1` | 候補の組み合わせを、よい順にいくつ取り出すか（1 以上）。クエリを変える組み合わせはそれぞれ検索する。サーバーの [`max_collation_tries`](configuration.md#indexquery_limits-セクション)（既定 100）以下 |
 | `break_words` | boolean | `false` | 語を、そのフィールドのターム 2 つに分ける候補も出すか（"icecream" を "ice cream" に。collation では句にする）。Solr の `WordBreakSolrSpellChecker` と同じ（Issue #1998。[語の分割と結合](../laurus/spelling_correction.md#語の分割と結合)） |
 | `combine_words` | boolean | `false` | 隣り合う 2 語を、そのフィールドのターム 1 つにつなぐ候補も出すか（"ice cream" を "icecream" に。Issue #1998） |
+| `language_model` | object | なし（Solr の順） | 試す collation を、shingle のフィールドの n-gram の言語モデルで並べる（Issue #2004）。オブジェクトは、必須の `field`（n-gram を数える shingle の索引つきの Text フィールド）と、`smoothing`（[`POST /v1/suggest_phrase`](#句の修正候補) と同じ）、`real_word_error_likelihood`（`0.95`）、`max_errors`（1 以上なら数、1 未満ならクエリの単語の数に対する割合。既定ではすべての単語）、`gram_size`（フィールドの shingle フィルターの `max_shingle_size`。無ければ 1）、`separator`（`" "`）を持つ。省いたキーと `null` は既定値になる |
 
 `spell_correction` を指定しない検索と `null` の検索は修正せず、`"spell_correction"` のない本文を返します。調べるのは、索引つきの Text フィールドに対する `query` の単純なタームとフレーズだけです。`-` や `NOT` の下の語、ファジー、ワイルドカード、範囲、地理の値、ベクトルの句は調べず、collation でも元のまま残します。不正な `spell_correction` は、本文のほかのキーと同じく、キーを名指しして `400 Bad Request` で拒否されます。
 
 ```json
-{"error":{"code":400,"message":"unknown key \"size\" in spell_correction (expected \"field\", \"suggest_below\", \"replace_below\", \"num_sug\", \"suggest_mode\", \"max_edits\", \"min_prefix\", \"max_inspections\", \"accuracy\", \"threshold_frequency\", \"min_query_length\", \"max_query_length\", \"max_query_frequency\", \"comparator\", \"max_collations\", \"max_collation_tries\", \"string_distance\", \"break_words\", or \"combine_words\")"}}
+{"error":{"code":400,"message":"unknown key \"size\" in spell_correction (expected \"field\", \"suggest_below\", \"replace_below\", \"num_sug\", \"suggest_mode\", \"max_edits\", \"min_prefix\", \"max_inspections\", \"accuracy\", \"threshold_frequency\", \"min_query_length\", \"max_query_length\", \"max_query_frequency\", \"comparator\", \"max_collations\", \"max_collation_tries\", \"string_distance\", \"break_words\", \"combine_words\", or \"language_model\")"}}
+{"error":{"code":400,"message":"spell_correction.language_model.field is required"}}
 ```
 
-エンジンが拒否する値（`num_sug` が 0、`field` が索引つきの Text フィールドでない、サーバーが許すより多い `max_collation_tries`、など）も同じく拒否されます。
+エンジンが拒否する値（`num_sug` が 0、`field` が索引つきの Text フィールドでない、サーバーが許すより多い `max_collation_tries`、`gram_size` が 0 の `language_model`、など）も同じく拒否されます。
 
 ```json
 {"error":{"code":400,"message":"Invalid argument: spell_correction: num_sug must be 1 or more, got 0"}}
 {"error":{"code":400,"message":"Invalid argument: spell_correction: max_collation_tries is 101, more than the engine's max_collation_tries (100)"}}
+{"error":{"code":400,"message":"Invalid argument: spell_correction: language_model.gram_size must be 1 or more, got 0"}}
 ```
 
 #### 部分の結果を返す検索
@@ -757,6 +773,118 @@ curl -X POST http://localhost:8080/v1/suggest \
 
 処理の量はトークンの数とともに増えます。トークンごとにフィールドのタームをたどるためです。サーバーは、要求の本文の大きさのほかに、文字列の長さの上限を設けていません。
 
+### 句の修正候補
+
+`POST /v1/suggest_phrase` は、Elasticsearch の phrase suggester と同じく、文字列全体の修正候補を提案します（Issue #2004）。単語ごとの候補は索引済みの Text フィールドのタームから取り、候補の組み合わせのそれぞれに、「各単語がその候補の書き損じである確からしさ」と「フィールドの中で候補どうしが続いて現れる確からしさ」から点を付けます。そのため、2 つの候補のうち、次の単語に合うほうが選ばれます。[句の修正候補](../laurus/spelling_correction.md#句の修正候補)を参照してください。[`POST /v1/suggest`](#スペル修正の候補) と同じく、独立した要求です。
+
+フィールドは、unigram も出す [`shingle`](../laurus-cli/schema_format.md#トークンフィルタ) フィルターで解析します。こうすると、フィールドのタームが、単語と、2〜3 語の並びを、その頻度とともに持ちます。同じ文字列をこのフィールドにもう一度入れます。Elasticsearch の例の「noble warriors」と「nobel prize」に、[言語モデルの例](#スペル修正付き検索)の「ball game」と「bell tower」を加えると、次のようになります。
+
+```bash
+curl -X POST http://localhost:8080/v1/index \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "schema": {
+      "fields": {
+        "title": {"text": {"analyzer": "words"}},
+        "title_shingles": {"text": {"analyzer": "shingles", "stored": false}}
+      },
+      "default_fields": ["title"],
+      "analyzers": {
+        "words": {"tokenizer": {"type": "regex"}, "token_filters": [{"type": "lowercase"}]},
+        "shingles": {
+          "tokenizer": {"type": "regex"},
+          "token_filters": [{"type": "lowercase"}, {"type": "shingle", "min_shingle_size": 2, "max_shingle_size": 3}]
+        }
+      }
+    }
+  }'
+curl -X POST 'http://localhost:8080/v1/documents:bulk' \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "documents": [
+      {"id": "1", "fields": {"title": "noble warriors", "title_shingles": "noble warriors"}},
+      {"id": "2", "fields": {"title": "nobel prize", "title_shingles": "nobel prize"}},
+      {"id": "3", "fields": {"title": "ball game", "title_shingles": "ball game"}},
+      {"id": "4", "fields": {"title": "bell tower", "title_shingles": "bell tower"}},
+      {"id": "5", "fields": {"title": "bell tower", "title_shingles": "bell tower"}},
+      {"id": "6", "fields": {"title": "bell tower", "title_shingles": "bell tower"}}
+    ]
+  }'
+curl -X POST http://localhost:8080/v1/commit
+```
+
+「noble prize」は実在する単語の誤りです。「noble」はフィールドにある単語なので、`"suggest_mode": "always"` のときだけ候補を受けます。`pre_tag` と `post_tag` で、変えた単語に印を付けます。
+
+```bash
+curl -X POST http://localhost:8080/v1/suggest_phrase \
+  -H 'Content-Type: application/json' \
+  -d '{"field": "title_shingles", "text": "noble prize", "suggest_mode": "always", "pre_tag": "<em>", "post_tag": "</em>"}'
+```
+
+```json
+{"suggestions":[{"highlighted":"<em>nobel</em> prize","score":0.2738218307495117,"text":"nobel prize"}]}
+```
+
+`suggestions` は良い順の修正候補を持ち、それぞれ `text`（解析した単語を空白でつないだもの）、`score`、`pre_tag` と `post_tag` を指定したときの `highlighted` を持ちます。返すのは、元の文字列の点の `confidence` 倍（既定は 1.0）を上回るものだけです。`"suggest_mode": "always", "confidence": 0` でタグを指定しないと、元の文字列が後に続きます。
+
+```json
+{"suggestions":[{"score":0.2738218307495117,"text":"nobel prize"},{"score":0.06113471835851669,"text":"noble prize"}]}
+```
+
+既定のモードの `"when_not_in_index"` では、2 つの単語がどちらもフィールドにあるので、同じ文字列は `{"suggestions":[]}` になります。フィールドに無い単語は、このモードでも候補を受けます。`{"field": "title_shingles", "text": "nobl prize"}` では、「nobel」と「noble」はどちらも 1 回の編集で届き、bigram の「nobel prize」によって「nobel」が先になります。
+
+```json
+{"suggestions":[{"score":0.2662535011768341,"text":"nobel prize"},{"score":0.055169906467199326,"text":"noble prize"}]}
+```
+
+本文は次のキーを受けます。`field` と `text` は必須で、省いたキーと `null` は既定値になります。
+
+| キー | 型 | 既定値 | 説明 |
+| :--- | :--- | :--- | :--- |
+| `field` | string | — | 候補と n-gram の頻度を取る、索引済みの Text フィールド。unigram も出す shingle フィルターで解析する。`text` はこのフィールドのアナライザーで解析する。`_id` は不可 |
+| `text` | string | — | 修正する文字列。単語の無い文字列には修正候補を返さない。単語が [`max_suggest_tokens`](configuration.md#indexquery_limits-セクション)（既定 1000）を超える文字列は、`token_limit` を見る前に `400 Bad Request` で拒否される |
+| `size` | integer | `5` | 返す修正候補の最大数。1〜100 |
+| `gram_size` | integer | フィールドの shingle フィルターの `max_shingle_size`。無ければ `1` | 点を付ける n-gram の最大の長さ。1 以上 |
+| `real_word_error_likelihood` | number | `0.95` | 元の単語を残したときの channel の点。0 より大きい |
+| `confidence` | number | `1.0` | 修正候補の点は、元の文字列の点のこの倍を上回らなければならない。0 以上。`0` なら点にかかわらず良いものを返す |
+| `max_errors` | number | `0.5` | 修正候補が変える単語の最大数。0 より大きい。1 以上なら数、1 未満なら単語の数に対する割合で、少なくとも 1 |
+| `separator` | string | `" "` | フィールドのタームの中で n-gram の単語をつなぐ文字列。shingle フィルターの `token_separator` に合わせる。空は不可 |
+| `token_limit` | integer | `10` | 単語がこの数以上の文字列には修正候補を返さない。1〜1,000 |
+| `smoothing` | object | stupid backoff、`0.4` | フィールドにまれにしか無い、または無い n-gram に確率を与える方法。`{"stupid_backoff": {"discount": 0.4}}`、`{"laplace": {"alpha": 0.5}}`、`{"linear_interpolation": {"trigram_lambda": 0.6, "bigram_lambda": 0.3, "unigram_lambda": 0.1}}` のどれか 1 つ。`discount` と `alpha` は省くと示した値になる。3 つの lambda は必須で、和が 1 でなければならない |
+| `pre_tag`, `post_tag` | string | なし | 修正候補の `highlighted` で、変えた単語の連なりごとに前後に置くタグ。両方を指定するか、どちらも指定しない |
+| `num_sug` | integer | `5` | 単語ごとの候補の最大数。1 以上（Elasticsearch の direct generator の `size`） |
+| `suggest_mode` | string | `"when_not_in_index"` | 単語が候補を受けるとき。[`POST /v1/suggest`](#スペル修正の候補) と同じ。`"when_not_in_index"` では、フィールドにある単語は候補を受けないので、実在する単語の誤りを直すには `"always"` が要る |
+| `comparator` | string | `"score"` | 有望な候補を残す前の、単語の候補の並べ方。`"score"`（スコア、次に文書頻度の順。Elasticsearch の phrase suggester と同じ）、`"noisy_channel"`、`"frequency"` のいずれか |
+| `max_edits`、`min_prefix`、`max_inspections`、`accuracy`、`threshold_frequency`、`min_query_length`、`max_query_length`、`max_query_frequency`、`string_distance` | | [`POST /v1/suggest`](#スペル修正の候補)と同じ | 候補を出すチェッカーの設定 |
+
+設定は `PhraseSuggestRequest` のもので、[句の要求](../laurus/spelling_correction.md#句の要求)で説明しています。
+
+不正な本文は、ほかのエンドポイントと同じく、キーを示した `400 Bad Request` で拒否されます。受けないキー、型の違う値、`field` か `text` が無いこと、知らないモード・順序・文字列の距離の名前、不正な `smoothing` が対象です。
+
+```json
+{"error":{"code":400,"message":"smoothing must have exactly one of \"stupid_backoff\", \"laplace\" and \"linear_interpolation\""}}
+```
+
+`post_tag` の無い `pre_tag` とその逆も拒否されます。
+
+```json
+{"error":{"code":400,"message":"pre_tag and post_tag must be set together"}}
+```
+
+`_id` のように、索引済みの Text フィールドでないフィールドも拒否されます。
+
+```json
+{"error":{"code":400,"message":"Invalid argument: suggest_phrase: field '_id' holds the document ids; suggestions come from the words of a Text field"}}
+```
+
+`size` の 0 のように、エンジンが拒否する値も同じです。
+
+```json
+{"error":{"code":400,"message":"Invalid argument: suggest_phrase: size must be 1 to 100, got 0"}}
+```
+
+処理の量は、単語とその候補の数とともに増えます。組み合わせの探索が 10,000,000 手を超えると、これも `400 Bad Request` で拒否され、`max_errors` か `token_limit` を下げるよう求めます。
+
 ## JSON フィールド値の型推論
 
 ドキュメント投入リクエスト（`PUT /v1/documents/{id}` または
@@ -823,7 +951,7 @@ curl -X POST http://localhost:8080/v1/search \
 ## リクエスト/レスポンス形式
 
 server の時間の上限 `server.search_timeout_ms`（既定 30 秒）か lexical の `timeout_ms` を
-超えた検索・batch の検索・綴りの候補は、上限を名指すメッセージとともに
+超えた検索・batch の検索・綴りの候補・句の修正候補は、上限を名指すメッセージとともに
 `504 Gateway Timeout` で失敗します（Issue #1965）。
 [部分の結果](#部分の結果を返す検索)を求めた検索が、呼び出しの上限の前に切れたときを除きます。接続を閉じると、server の側でその呼び出しの
 仕事が止まります。gRPC のサービスが取り消しと報告した呼び出しは `499`（Client Closed Request）

@@ -55,6 +55,7 @@ laurus serve --config config.toml
 | `POST` | `/v1/search/stream` | ストリーミング検索（SSE） |
 | `POST` | `/v1/search/batch` | バッチ検索 |
 | `POST` | `/v1/suggest` | 文字列の各語のスペル修正の候補 |
+| `POST` | `/v1/suggest_phrase` | shingle のフィールドから求めた、文字列全体の修正候補 |
 
 ## ドキュメント
 

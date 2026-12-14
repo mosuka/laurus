@@ -8,6 +8,7 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
+use laurus::spelling::Smoothing;
 use laurus::{
     LaurusError, SpellCorrection, StringDistance, SuggestMode, SuggestWordComparator,
     TrackTotalHits,
@@ -54,6 +55,9 @@ pub enum Command {
     Search(Box<SearchCommand>),
     /// Suggest spelling corrections for each word of a text.
     Suggest(SuggestCommand),
+    /// Suggest corrections of a whole text from a field of shingles.
+    // Boxed: its many options make it far larger than the other commands.
+    SuggestPhrase(Box<SuggestPhraseCommand>),
     /// Start an interactive REPL session.
     Repl,
     /// Start the gRPC server.
@@ -626,6 +630,155 @@ pub struct SuggestCommand {
     pub string_distance: Option<StringDistance>,
 }
 
+// --- Suggest phrase ---
+
+/// CLI arguments for the `suggest-phrase` subcommand (Issue #2004).
+///
+/// Suggests corrections of a whole text from an indexed Text field analyzed
+/// with shingles, as `laurus::Engine::suggest_phrase` does, as
+/// Elasticsearch's phrase suggester. Each setting has the name of a
+/// `laurus::PhraseSuggestRequest` field, and one left out keeps that
+/// field's default.
+#[derive(Parser)]
+pub struct SuggestPhraseCommand {
+    /// The text to correct.
+    pub text: String,
+
+    /// The indexed Text field whose terms give the candidates and the
+    /// n-gram frequencies, analyzed with a shingle filter that emits
+    /// unigrams; the text is analyzed with its analyzer.
+    #[arg(long, value_name = "FIELD")]
+    pub field: String,
+
+    /// The most suggestions returned, 1 to 100 (default 5).
+    #[arg(long, value_name = "N")]
+    pub size: Option<u32>,
+
+    /// The largest n-gram scored, 1 or more (default: the field's shingle
+    /// filter's `max_shingle_size`, or 1 without one).
+    #[arg(long, value_name = "N")]
+    pub gram_size: Option<u32>,
+
+    /// The channel score of a word kept as written, above 0 (default
+    /// 0.95).
+    #[arg(long, value_name = "SCORE")]
+    pub real_word_error_likelihood: Option<f32>,
+
+    /// A suggestion must score above the text as written times this, 0 or
+    /// more (default 1.0; 0 returns the best suggestions whatever they
+    /// score).
+    #[arg(long, value_name = "FACTOR")]
+    pub confidence: Option<f32>,
+
+    /// The most words a suggestion changes, above 0: from 1, a number;
+    /// below 1, a share of the words, at least 1 (default 0.5).
+    #[arg(long, value_name = "N")]
+    pub max_errors: Option<f32>,
+
+    /// What joins an n-gram's words in the field's terms: the shingle
+    /// filter's `token_separator` (default a space).
+    #[arg(long, value_name = "TEXT")]
+    pub separator: Option<String>,
+
+    /// A text of this many words or more gets no suggestion, 1 to 1000
+    /// (default 10).
+    #[arg(long, value_name = "N")]
+    pub token_limit: Option<u32>,
+
+    /// How an n-gram the field holds rarely or never gets a probability:
+    /// the HTTP gateway's `smoothing` object, one of
+    /// `{"stupid_backoff": {"discount": 0.4}}` (the default),
+    /// `{"laplace": {"alpha": 0.5}}` and `{"linear_interpolation":
+    /// {"trigram_lambda": 0.6, "bigram_lambda": 0.3, "unigram_lambda":
+    /// 0.1}}`.
+    #[arg(long, value_name = "JSON", value_parser = parse_smoothing)]
+    pub smoothing: Option<Smoothing>,
+
+    /// The tag before each run of changed words in a suggestion's
+    /// highlighted text; with `--post-tag`.
+    #[arg(long, value_name = "TAG", requires = "post_tag")]
+    pub pre_tag: Option<String>,
+
+    /// The tag after each run of changed words; with `--pre-tag`.
+    #[arg(long, value_name = "TAG", requires = "pre_tag")]
+    pub post_tag: Option<String>,
+
+    /// The most candidates per word, 1 or more (default 5).
+    #[arg(long, value_name = "N")]
+    pub num_sug: Option<u32>,
+
+    /// When a word gets candidates: `when_not_in_index` (the default),
+    /// `more_popular` or `always`, as `suggest`'s.
+    #[arg(long, value_name = "MODE", value_parser = parse_suggest_mode)]
+    pub suggest_mode: Option<SuggestMode>,
+
+    /// The most edits between a candidate and the word, 1 or 2 (default
+    /// 2).
+    #[arg(long, value_name = "N")]
+    pub max_edits: Option<u32>,
+
+    /// How many leading code points a candidate shares with the word
+    /// (default 1).
+    #[arg(long, value_name = "N")]
+    pub min_prefix: Option<u32>,
+
+    /// How many candidates are kept for each asked for, 1 or more (default
+    /// 5).
+    #[arg(long, value_name = "N")]
+    pub max_inspections: Option<u32>,
+
+    /// The least score of a candidate (default 0.5).
+    #[arg(long, value_name = "SCORE")]
+    pub accuracy: Option<f32>,
+
+    /// How many documents a candidate must be in, as `suggest`'s (default
+    /// 0).
+    #[arg(long, value_name = "N")]
+    pub threshold_frequency: Option<f32>,
+
+    /// The shortest word, in code points, that gets candidates (default
+    /// 4).
+    #[arg(long, value_name = "N")]
+    pub min_query_length: Option<u32>,
+
+    /// The longest word, in code points, that gets candidates (no limit by
+    /// default).
+    #[arg(long, value_name = "N")]
+    pub max_query_length: Option<u32>,
+
+    /// The most documents that can hold a word that gets candidates, as
+    /// `suggest`'s (default 0.01).
+    #[arg(long, value_name = "N")]
+    pub max_query_frequency: Option<f32>,
+
+    /// The order of a word's candidates before the most promising are
+    /// kept: `score` (the default, as Elasticsearch's phrase suggester),
+    /// `noisy_channel` or `frequency`.
+    #[arg(long, value_name = "ORDER", value_parser = parse_comparator)]
+    pub comparator: Option<SuggestWordComparator>,
+
+    /// The string distance that scores the candidates, as `suggest`'s
+    /// (default `internal`).
+    #[arg(long, value_name = "NAME", value_parser = parse_string_distance)]
+    pub string_distance: Option<StringDistance>,
+}
+
+/// Parse `--smoothing`: the HTTP gateway's `smoothing` object, read by the
+/// conversion it uses (Issue #2004).
+///
+/// # Errors
+///
+/// Returns a message for clap for a value that is not JSON or not a
+/// smoothing the gateway takes, naming the key.
+fn parse_smoothing(value: &str) -> Result<Smoothing, String> {
+    use laurus_server::convert::phrase_suggest;
+
+    let json: serde_json::Value =
+        serde_json::from_str(value).map_err(|e| format!("smoothing must be JSON: {e}"))?;
+    let proto = phrase_suggest::smoothing_from_json(&json, "smoothing")?;
+    Ok(phrase_suggest::smoothing_from_proto(Some(&proto)))
+}
+
 /// Parse `--suggest-mode` with [`SuggestMode`]'s `FromStr`, as the HTTP
 /// gateway reads `suggest_mode`: its snake-case name, in any ASCII case.
 ///
@@ -671,8 +824,9 @@ mod tests {
 
     use laurus::{StringDistance, SuggestMode, SuggestWordComparator};
 
-    use super::{Cli, Command, SearchCommand, SuggestCommand};
+    use super::{Cli, Command, SearchCommand, SuggestCommand, SuggestPhraseCommand};
     use laurus::SpellCorrection;
+    use laurus::spelling::Smoothing;
 
     fn serve_max_result_window(args: &[&str]) -> Result<Option<usize>, clap::Error> {
         let cli = Cli::try_parse_from(["laurus", "serve"].iter().chain(args))?;
@@ -836,6 +990,21 @@ mod tests {
             ])
             .unwrap(),
             Some(SpellCorrection::new().break_words(true).combine_words(true))
+        );
+        // Issue #2004: the language model, with its smoothing.
+        assert_eq!(
+            correction(&[
+                "title:rust",
+                r#"--spell-correction={"language_model": {"field": "title_lm", "smoothing": {"laplace": {}}}}"#
+            ])
+            .unwrap(),
+            Some(
+                SpellCorrection::new().language_model(
+                    laurus::CollationLanguageModel::new("title_lm").smoothing(Smoothing::Laplace {
+                        alpha: Smoothing::DEFAULT_ALPHA
+                    })
+                )
+            )
         );
         let search = search_args(&["--spell-correction", "title:rsut"]).unwrap();
         assert_eq!(search.query, "title:rsut");
@@ -1010,5 +1179,112 @@ mod tests {
             ),
             "{error}"
         );
+    }
+
+    fn suggest_phrase(args: &[&str]) -> Result<SuggestPhraseCommand, clap::Error> {
+        let cli = Cli::try_parse_from(["laurus", "suggest-phrase"].iter().chain(args))?;
+        match cli.command {
+            Command::SuggestPhrase(cmd) => Ok(*cmd),
+            _ => unreachable!("parsed a suggest-phrase command"),
+        }
+    }
+
+    /// Issue #2004: `suggest-phrase` takes the text and `--field`, reads
+    /// each flag into its setting, and leaves the others unset.
+    #[test]
+    fn suggest_phrase_reads_each_flag() {
+        let cmd = suggest_phrase(&["noble prize", "--field", "title"]).unwrap();
+        assert_eq!(
+            (cmd.text.as_str(), cmd.field.as_str()),
+            ("noble prize", "title")
+        );
+        assert_eq!((cmd.size, cmd.smoothing, cmd.pre_tag), (None, None, None));
+        assert!(suggest_phrase(&["noble prize"]).is_err());
+
+        let cmd = suggest_phrase(&[
+            "noble prize",
+            "--field",
+            "title",
+            "--size",
+            "3",
+            "--gram-size",
+            "2",
+            "--real-word-error-likelihood",
+            "0.5",
+            "--confidence",
+            "0",
+            "--max-errors",
+            "2",
+            "--separator",
+            "_",
+            "--token-limit",
+            "20",
+            "--smoothing",
+            r#"{"laplace": {"alpha": 0.7}}"#,
+            "--pre-tag",
+            "<b>",
+            "--post-tag",
+            "</b>",
+            "--num-sug",
+            "4",
+            "--suggest-mode",
+            "always",
+            "--comparator",
+            "noisy_channel",
+            "--string-distance",
+            "ngram",
+        ])
+        .unwrap();
+        assert_eq!(cmd.size, Some(3));
+        assert_eq!(cmd.gram_size, Some(2));
+        assert_eq!(cmd.real_word_error_likelihood, Some(0.5));
+        assert_eq!(cmd.confidence, Some(0.0));
+        assert_eq!(cmd.max_errors, Some(2.0));
+        assert_eq!(cmd.separator.as_deref(), Some("_"));
+        assert_eq!(cmd.token_limit, Some(20));
+        assert_eq!(cmd.smoothing, Some(Smoothing::Laplace { alpha: 0.7 }));
+        assert_eq!(cmd.pre_tag.as_deref(), Some("<b>"));
+        assert_eq!(cmd.post_tag.as_deref(), Some("</b>"));
+        assert_eq!(cmd.num_sug, Some(4));
+        assert_eq!(cmd.suggest_mode, Some(SuggestMode::Always));
+        assert_eq!(cmd.comparator, Some(SuggestWordComparator::NoisyChannel));
+        assert_eq!(cmd.string_distance, Some(StringDistance::NGram));
+    }
+
+    /// Issue #2004: `--smoothing` is read as the HTTP gateway reads
+    /// `smoothing`, and a malformed one is refused naming the key; a
+    /// highlight tag needs the other one.
+    #[test]
+    fn suggest_phrase_refuses_a_malformed_smoothing_and_a_lone_tag() {
+        let smoothing = |value: &str| {
+            suggest_phrase(&["t", "--field", "f", "--smoothing", value])
+                .map(|cmd| cmd.smoothing)
+                .map_err(|error| error.to_string())
+        };
+        assert_eq!(
+            smoothing(r#"{"stupid_backoff": {}}"#),
+            Ok(Some(Smoothing::StupidBackoff {
+                discount: Smoothing::DEFAULT_DISCOUNT
+            }))
+        );
+        for (value, expected) in [
+            ("laplace", "smoothing must be JSON"),
+            ("{}", "smoothing must have exactly one of"),
+            (
+                r#"{"laplace": {"alpha": "1"}}"#,
+                "smoothing.laplace.alpha must be a number",
+            ),
+            (
+                r#"{"linear_interpolation": {"trigram_lambda": 1}}"#,
+                "smoothing.linear_interpolation.bigram_lambda is required",
+            ),
+        ] {
+            let error = smoothing(value).unwrap_err();
+            assert!(error.contains(expected), "{value}: {error}");
+        }
+        for lone in [["--pre-tag", "<b>"], ["--post-tag", "</b>"]] {
+            let args: Vec<&str> = ["t", "--field", "f"].into_iter().chain(lone).collect();
+            assert!(suggest_phrase(&args).is_err(), "{lone:?}");
+        }
     }
 }

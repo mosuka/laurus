@@ -633,7 +633,13 @@ first (Issue #1991). Below `replace_below` (0 by default, never), the results
 are the first collation's. `break_words` also splits a word into two terms
 ("icecream" into `"ice cream"`, a phrase in the collation) and `combine_words`
 joins two adjacent words into one ("ice cream" into "icecream"); both are
-false by default (Issue #1998). The other keys are the
+false by default (Issue #1998). `language_model`, an object with a `field`
+of shingles, tries the collations in the order of an n-gram language
+model's score over that field instead of Solr's rank, so that of two
+suggestions for a word the one the next word fits comes first; its other
+keys are the [`suggest_phrase`](#suggest_phrase) tool's `smoothing`,
+`real_word_error_likelihood`, `gram_size` and `separator`, and
+`max_errors` (every word by default) (Issue #2004). The other keys are the
 [`suggest`](#suggest) tool's settings, but for `num_sug`, whose default
 is 1. Like `track_total_hits`, it is a JSON value, an object, not a string; `{}`
 corrects with the defaults. Over the chunks of the
@@ -658,6 +664,17 @@ finds documents is returned (Issue #1991):
 
 ```json
 {"results":[],"spell_correction":{"collations":[{"corrections":[{"end_offset":13,"start_offset":5,"token":"ownrship","word":"ownership"},{"end_offset":23,"start_offset":19,"token":"ruls","word":"rules"}],"query":"body:ownership body:rules"},{"corrections":[{"end_offset":13,"start_offset":5,"token":"ownrship","word":"ownership"},{"end_offset":23,"start_offset":19,"token":"ruls","word":"rust"}],"query":"body:ownership body:rust"}],"replaced":false,"suggestions":[{"end_offset":13,"field":"body","start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"end_offset":23,"field":"body","start_offset":19,"suggestions":[{"freq":1,"score":0.75,"word":"rules"},{"freq":3,"score":0.5,"word":"rust"}],"token":"ruls"}]}}
+```
+
+Over the index of the HTTP gateway's
+[phrase suggestions example](../laurus-server/http_gateway.md#phrase-suggestions),
+where "bxll" gets "bell", in three documents, before "ball", in one,
+`{"query": "bxll game", "spell_correction": {"num_sug": 2, "max_collations": 2, "max_collation_tries": 2, "language_model": {"field": "title_shingles"}}}`
+returns "ball game" first, which `title_shingles` holds, and "bell game"
+after it (Issue #2004):
+
+```json
+{"results":[{"fields":{"title":"ball game"},"id":"3","score":1.2992830276489258}],"spell_correction":{"collations":[{"corrections":[{"end_offset":4,"start_offset":0,"token":"bxll","word":"ball"}],"query":"ball game"},{"corrections":[{"end_offset":4,"start_offset":0,"token":"bxll","word":"bell"}],"query":"bell game"}],"replaced":false,"suggestions":[{"end_offset":4,"field":"title","start_offset":0,"suggestions":[{"freq":3,"score":0.75,"word":"bell"},{"freq":1,"score":0.75,"word":"ball"}],"token":"bxll"},{"end_offset":9,"field":"title","start_offset":5,"suggestions":[],"token":"game"}]}}
 ```
 
 A value that is not an object, such as the string `"{}"`, is a tool error:
@@ -821,6 +838,80 @@ are the server's error:
 
 ```text
 Suggest failed: code: 'Client specified an invalid argument', message: "Invalid argument: suggest: field '_id' holds the document ids; suggestions come from the words of a Text field"
+```
+
+---
+
+## suggest_phrase
+
+Suggest corrections of a whole text from an indexed Text field analyzed
+with shingles, as Elasticsearch's phrase suggester does (Issue #2004). Each
+word's candidates come from the field's terms, and each combination of them
+is scored by how likely each word was written for its candidate and how
+likely the candidates follow each other in the field, so that of two
+candidates the one that fits the next word wins; see
+[Phrase Suggestions](../laurus/spelling_correction.md#phrase-suggestions).
+Useful to correct a misspelling that is itself a word ("noble prize" for
+"nobel prize"), which the `suggest` tool, checking each word alone, cannot
+tell from a correct word.
+
+### Parameters
+
+The parameters are the keys of the HTTP gateway's
+[`POST /v1/suggest_phrase`](../laurus-server/http_gateway.md#phrase-suggestions)
+body, read by the same parser, and plain values rather than JSON strings;
+`smoothing` is an object. One left out keeps its default; see
+[The Phrase Request](../laurus/spelling_correction.md#the-phrase-request).
+As for every tool, the arguments are first read into the tool's
+parameters, so an argument the tool does not take is a tool error even when
+it is `null`, where the gateway ignores it, and so is a value of the wrong
+type.
+
+| Name | Type | Required | Description |
+| :--- | :--- | :--- | :--- |
+| `field` | string | Yes | The indexed Text field whose terms give the candidates and the n-gram frequencies, analyzed with a shingle filter that emits unigrams; `text` is analyzed with its analyzer |
+| `text` | string | Yes | The text to correct |
+| `size` | integer | No | The most suggestions returned, 1 to 100 (default: 5) |
+| `gram_size` | integer | No | The largest n-gram scored, 1 or more (default: the field's shingle filter's `max_shingle_size`, or 1 without one) |
+| `real_word_error_likelihood` | number | No | The channel score of a word kept as written, above 0 (default: 0.95) |
+| `confidence` | number | No | A suggestion must score above the text as written times this, 0 or more; `0` returns the best suggestions whatever they score (default: 1.0) |
+| `max_errors` | number | No | The most words a suggestion changes, above 0: from 1, a number; below 1, a share of the words, at least 1 (default: 0.5) |
+| `separator` | string | No | What joins an n-gram's words in the field's terms: the shingle filter's `token_separator` (default: a space) |
+| `token_limit` | integer | No | A text of this many words or more gets no suggestion, 1 to 1000 (default: 10) |
+| `smoothing` | object | No | How an n-gram the field holds rarely or never gets a probability: one of `{"stupid_backoff": {"discount": 0.4}}` (the default), `{"laplace": {"alpha": 0.5}}` and `{"linear_interpolation": {"trigram_lambda": 0.6, "bigram_lambda": 0.3, "unigram_lambda": 0.1}}`, the lambdas summing to 1 |
+| `pre_tag`, `post_tag` | string | No | The tags around each run of changed words in a suggestion's `highlighted`, both or neither (no `highlighted` by default) |
+| `num_sug` | integer | No | The most candidates per word, 1 or more (default: 5) |
+| `suggest_mode` | string | No | When a word gets candidates: `when_not_in_index` (the default), `more_popular` or `always`, as the `suggest` tool's. A word the field holds gets none in `when_not_in_index`, so a real-word error needs `always` |
+| `comparator` | string | No | The order of a word's candidates before the most promising are kept: `score` (the default, as Elasticsearch's phrase suggester), `noisy_channel` or `frequency` |
+| `max_edits`, `min_prefix`, `max_inspections`, `accuracy`, `threshold_frequency`, `min_query_length`, `max_query_length`, `max_query_frequency`, `string_distance` | | No | The candidates' checker, with the types and defaults of the [`suggest`](#suggest) tool's |
+
+### Result
+
+The JSON the HTTP gateway returns: the suggestions, best first, each with
+its `text` (the analyzed words, joined by spaces), its `score`, and its
+`highlighted` text when `pre_tag` and `post_tag` are set. Over the index of
+the HTTP gateway's
+[phrase suggestions example](../laurus-server/http_gateway.md#phrase-suggestions),
+`{"field": "title_shingles", "text": "noble prize", "suggest_mode": "always", "pre_tag": "<em>", "post_tag": "</em>"}`
+returns:
+
+```json
+{"suggestions":[{"highlighted":"<em>nobel</em> prize","score":0.2738218307495117,"text":"nobel prize"}]}
+```
+
+A malformed `smoothing`, and a mode, comparator or string distance name the
+parser does not know, are a tool error naming the parameter, before the
+server is asked:
+
+```text
+smoothing must have exactly one of "stupid_backoff", "laplace" and "linear_interpolation"
+```
+
+A field that is not an indexed Text field, a `pre_tag` without a
+`post_tag`, and a value the engine rejects are the server's error:
+
+```text
+Phrase suggest failed: code: 'Client specified an invalid argument', message: "Invalid argument: suggest_phrase: field '_id' holds the document ids; suggestions come from the words of a Text field"
 ```
 
 ---

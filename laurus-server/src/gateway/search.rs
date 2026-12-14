@@ -1,5 +1,5 @@
-//! Search endpoints (unary + SSE streaming + batch), and spelling
-//! suggestions (Issue #1945).
+//! Search endpoints (unary + SSE streaming + batch), spelling suggestions
+//! (Issue #1945) and phrase suggestions (Issue #2004).
 
 use std::convert::Infallible;
 
@@ -13,7 +13,7 @@ use tokio_stream::StreamExt;
 use super::GatewayState;
 use super::convert;
 use super::error::{BadRequest, GatewayError};
-use crate::convert::suggest;
+use crate::convert::{phrase_suggest, suggest};
 
 /// `POST /v1/search` — Executes a search and returns all results at once.
 pub async fn search(
@@ -129,4 +129,30 @@ pub async fn suggest(
         .map_err(|s| GatewayError(s).into_response())?;
 
     Ok(Json(suggest::response_to_json(&response.into_inner())))
+}
+
+/// `POST /v1/suggest_phrase` — Suggests corrections of a whole text from an
+/// indexed Text field of shingles, as Elasticsearch's phrase suggester does
+/// (Issue #2004).
+///
+/// The body is the JSON form [`phrase_suggest::request_from_json`] reads,
+/// which the MCP `suggest_phrase` tool shares; a malformed body is a 400
+/// naming the key. The response is the one
+/// [`phrase_suggest::response_to_json`] builds: `{"suggestions": [...]}`.
+pub async fn suggest_phrase(
+    State(mut state): State<GatewayState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, Response> {
+    let request =
+        phrase_suggest::request_from_json(&body).map_err(|e| BadRequest(e).into_response())?;
+
+    let response = state
+        .search_client
+        .suggest_phrase(request)
+        .await
+        .map_err(|s| GatewayError(s).into_response())?;
+
+    Ok(Json(phrase_suggest::response_to_json(
+        &response.into_inner(),
+    )))
 }

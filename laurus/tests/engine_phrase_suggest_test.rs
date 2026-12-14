@@ -202,7 +202,11 @@ async fn limits_and_errors() {
         .suggest_phrase(PhraseSuggestRequest::new("missing", "atomc"))
         .unwrap_err()
         .to_string();
-    assert!(error.contains("unknown field 'missing'"), "{error}");
+    // The error names this API, not the term suggester's.
+    assert!(
+        error.contains("suggest_phrase: unknown field 'missing'"),
+        "{error}"
+    );
     let error = engine
         .suggest_phrase(PhraseSuggestRequest::new("title", "atomc").max_errors(0.0))
         .unwrap_err()

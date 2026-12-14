@@ -540,7 +540,7 @@ track_total_hits must be true, false or an integer between 0 and 184467440737095
 
 ### スペル修正の例
 
-`spell_correction` を指定すると、検索で見つかった文書が少ないとき、クエリのスペルを修正します（Issue #1960）。キーと既定値は HTTP ゲートウェイの [`spell_correction`](../laurus-server/http_gateway.md#スペル修正付き検索) と同じです。検索の件数が `suggest_below`（既定は 10）未満なら、クエリの各語がそのフィールドのタームから候補を受け、語を候補で置き換えたクエリ（collation）で検索して、文書が見つかるかを確かめます。既定では各語の最もよい候補で 1 回だけ試し、`max_collation_tries` と `max_collations` を指定すると、次の組み合わせもよい順に試します（Issue #1991）。件数が `replace_below`（既定は 0 で、置き換えない）未満なら、検索結果は最初の collation のものになります。`break_words` は語をターム 2 つに分け（"icecream" を `"ice cream"` に。collation では句にする）、`combine_words` は隣り合う 2 語を 1 つにつなぎます（"ice cream" を "icecream" に）。どちらも既定では無効です（Issue #1998）。ほかのキーは [`suggest`](#suggest) ツールの設定と同じですが、`num_sug` の既定は 1 です。`track_total_hits` と同じく、文字列ではなく JSON の値（オブジェクト）で渡し、`{}` は既定の設定で修正します。[グループ化の例](#グループ化の例)の chunk に対して `{"query": "body:ownrship body:ruls", "spell_correction": {}}` を実行すると、次のようになります。
+`spell_correction` を指定すると、検索で見つかった文書が少ないとき、クエリのスペルを修正します（Issue #1960）。キーと既定値は HTTP ゲートウェイの [`spell_correction`](../laurus-server/http_gateway.md#スペル修正付き検索) と同じです。検索の件数が `suggest_below`（既定は 10）未満なら、クエリの各語がそのフィールドのタームから候補を受け、語を候補で置き換えたクエリ（collation）で検索して、文書が見つかるかを確かめます。既定では各語の最もよい候補で 1 回だけ試し、`max_collation_tries` と `max_collations` を指定すると、次の組み合わせもよい順に試します（Issue #1991）。件数が `replace_below`（既定は 0 で、置き換えない）未満なら、検索結果は最初の collation のものになります。`break_words` は語をターム 2 つに分け（"icecream" を `"ice cream"` に。collation では句にする）、`combine_words` は隣り合う 2 語を 1 つにつなぎます（"ice cream" を "icecream" に）。どちらも既定では無効です（Issue #1998）。`language_model` は shingle のフィールドを `field` に持つオブジェクトで、collation を、Solr の順位の代わりに、そのフィールドの n-gram の言語モデルの点の順に試します。単語の 2 つの修正候補のうち、次の単語に合うほうが先になります。`language_model` の残りのキーは [`suggest_phrase`](#suggest_phrase) ツールの `smoothing`・`real_word_error_likelihood`・`gram_size`・`separator` と、`max_errors`（既定ではすべての単語）です（Issue #2004）。ほかのキーは [`suggest`](#suggest) ツールの設定と同じですが、`num_sug` の既定は 1 です。`track_total_hits` と同じく、文字列ではなく JSON の値（オブジェクト）で渡し、`{}` は既定の設定で修正します。[グループ化の例](#グループ化の例)の chunk に対して `{"query": "body:ownrship body:ruls", "spell_correction": {}}` を実行すると、次のようになります。
 
 ```json
 {"results":[],"spell_correction":{"collations":[{"corrections":[{"end_offset":13,"start_offset":5,"token":"ownrship","word":"ownership"},{"end_offset":23,"start_offset":19,"token":"ruls","word":"rules"}],"query":"body:ownership body:rules"}],"replaced":false,"suggestions":[{"end_offset":13,"field":"body","start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"end_offset":23,"field":"body","start_offset":19,"suggestions":[{"freq":1,"score":0.75,"word":"rules"}],"token":"ruls"}]}}
@@ -552,6 +552,12 @@ track_total_hits must be true, false or an integer between 0 and 184467440737095
 
 ```json
 {"results":[],"spell_correction":{"collations":[{"corrections":[{"end_offset":13,"start_offset":5,"token":"ownrship","word":"ownership"},{"end_offset":23,"start_offset":19,"token":"ruls","word":"rules"}],"query":"body:ownership body:rules"},{"corrections":[{"end_offset":13,"start_offset":5,"token":"ownrship","word":"ownership"},{"end_offset":23,"start_offset":19,"token":"ruls","word":"rust"}],"query":"body:ownership body:rust"}],"replaced":false,"suggestions":[{"end_offset":13,"field":"body","start_offset":5,"suggestions":[{"freq":1,"score":0.875,"word":"ownership"}],"token":"ownrship"},{"end_offset":23,"field":"body","start_offset":19,"suggestions":[{"freq":1,"score":0.75,"word":"rules"},{"freq":3,"score":0.5,"word":"rust"}],"token":"ruls"}]}}
+```
+
+HTTP ゲートウェイの[句の修正候補の例](../laurus-server/http_gateway.md#句の修正候補)の索引では、「bxll」は、3 つの文書にある「bell」を、1 つの文書にある「ball」より先に受けます。この索引で `{"query": "bxll game", "spell_correction": {"num_sug": 2, "max_collations": 2, "max_collation_tries": 2, "language_model": {"field": "title_shingles"}}}` を実行すると、`title_shingles` が持つ「ball game」が先に、「bell game」がその後に返ります（Issue #2004）。
+
+```json
+{"results":[{"fields":{"title":"ball game"},"id":"3","score":1.2992830276489258}],"spell_correction":{"collations":[{"corrections":[{"end_offset":4,"start_offset":0,"token":"bxll","word":"ball"}],"query":"ball game"},{"corrections":[{"end_offset":4,"start_offset":0,"token":"bxll","word":"bell"}],"query":"bell game"}],"replaced":false,"suggestions":[{"end_offset":4,"field":"title","start_offset":0,"suggestions":[{"freq":3,"score":0.75,"word":"bell"},{"freq":1,"score":0.75,"word":"ball"}],"token":"bxll"},{"end_offset":9,"field":"title","start_offset":5,"suggestions":[],"token":"game"}]}}
 ```
 
 オブジェクトでない値（文字列の `"{}"` など）はツールのエラーになります。
@@ -682,6 +688,54 @@ suggest_mode: unknown suggest mode "missing", expected one of: when_not_in_index
 
 ```text
 Suggest failed: code: 'Client specified an invalid argument', message: "Invalid argument: suggest: field '_id' holds the document ids; suggestions come from the words of a Text field"
+```
+
+---
+
+## suggest_phrase
+
+文字列全体の修正候補を、shingle で解析した索引済みの Text フィールドから提案します。Elasticsearch の phrase suggester と同じ働きです（Issue #2004）。単語ごとの候補はフィールドのタームから取り、候補の組み合わせのそれぞれに、「各単語がその候補の書き損じである確からしさ」と「フィールドの中で候補どうしが続いて現れる確からしさ」から点を付けます。そのため、2 つの候補のうち、次の単語に合うほうが選ばれます。[句の修正候補](../laurus/spelling_correction.md#句の修正候補)を参照してください。単語を 1 つずつ調べる `suggest` ツールでは正しい単語と見分けられない、実在する単語の誤り（「nobel prize」のつもりの「noble prize」）を直すときに使えます。
+
+### パラメータ
+
+パラメータは HTTP ゲートウェイの [`POST /v1/suggest_phrase`](../laurus-server/http_gateway.md#句の修正候補) の本文のキーと同じで、同じパーサーで読みます。値は JSON の文字列ではなく、そのままの値で、`smoothing` はオブジェクトです。省いたものは既定値になります。[句の要求](../laurus/spelling_correction.md#句の要求)を参照してください。ほかのツールと同じく、引数はまずツールのパラメータとして読むので、ツールが受けない引数は、`null` でも（ゲートウェイは無視します）ツールエラーになり、型の違う値も同じです。
+
+| 名前 | 型 | 必須 | 説明 |
+| :--- | :--- | :--- | :--- |
+| `field` | 文字列 | はい | 候補と n-gram の頻度を取る、索引済みの Text フィールド。unigram も出す shingle フィルターで解析する。`text` はこのフィールドのアナライザーで解析する |
+| `text` | 文字列 | はい | 修正する文字列 |
+| `size` | 整数 | いいえ | 返す修正候補の最大数。1〜100（デフォルト: 5） |
+| `gram_size` | 整数 | いいえ | 点を付ける n-gram の最大の長さ。1 以上（デフォルト: フィールドの shingle フィルターの `max_shingle_size`。無ければ 1） |
+| `real_word_error_likelihood` | 数値 | いいえ | 元の単語を残したときの channel の点。0 より大きい（デフォルト: 0.95） |
+| `confidence` | 数値 | いいえ | 修正候補の点は、元の文字列の点のこの倍を上回らなければならない。0 以上。`0` なら点にかかわらず良いものを返す（デフォルト: 1.0） |
+| `max_errors` | 数値 | いいえ | 修正候補が変える単語の最大数。0 より大きい。1 以上なら数、1 未満なら単語の数に対する割合で、少なくとも 1（デフォルト: 0.5） |
+| `separator` | 文字列 | いいえ | フィールドのタームの中で n-gram の単語をつなぐ文字列。shingle フィルターの `token_separator` に合わせる（デフォルト: 空白 1 つ） |
+| `token_limit` | 整数 | いいえ | 単語がこの数以上の文字列には修正候補を返さない。1〜1000（デフォルト: 10） |
+| `smoothing` | オブジェクト | いいえ | フィールドにまれにしか無い、または無い n-gram に確率を与える方法。`{"stupid_backoff": {"discount": 0.4}}`（デフォルト）、`{"laplace": {"alpha": 0.5}}`、`{"linear_interpolation": {"trigram_lambda": 0.6, "bigram_lambda": 0.3, "unigram_lambda": 0.1}}` のどれか 1 つ。lambda の和は 1 |
+| `pre_tag`, `post_tag` | 文字列 | いいえ | 修正候補の `highlighted` で、変えた単語の連なりごとに前後に置くタグ。両方を指定するか、どちらも指定しない（デフォルトでは `highlighted` は無い） |
+| `num_sug` | 整数 | いいえ | 単語ごとの候補の最大数。1 以上（デフォルト: 5） |
+| `suggest_mode` | 文字列 | いいえ | 単語が候補を受けるとき。`when_not_in_index`（デフォルト）、`more_popular`、`always` のいずれかで、`suggest` ツールと同じ。`when_not_in_index` では、フィールドにある単語は候補を受けないので、実在する単語の誤りを直すには `always` が要る |
+| `comparator` | 文字列 | いいえ | 有望な候補を残す前の、単語の候補の並べ方。`score`（デフォルト。Elasticsearch の phrase suggester と同じ）、`noisy_channel`、`frequency` のいずれか |
+| `max_edits`、`min_prefix`、`max_inspections`、`accuracy`、`threshold_frequency`、`min_query_length`、`max_query_length`、`max_query_frequency`、`string_distance` | | いいえ | 候補を出すチェッカーの設定。型とデフォルトは [`suggest`](#suggest) ツールと同じ |
+
+### 結果
+
+HTTP ゲートウェイが返すのと同じ JSON です。良い順の修正候補を持ち、それぞれ `text`（解析した単語を空白でつないだもの）、`score`、`pre_tag` と `post_tag` を指定したときの `highlighted` を持ちます。HTTP ゲートウェイの[句の修正候補の例](../laurus-server/http_gateway.md#句の修正候補)の索引に対して `{"field": "title_shingles", "text": "noble prize", "suggest_mode": "always", "pre_tag": "<em>", "post_tag": "</em>"}` を渡すと、次のようになります。
+
+```json
+{"suggestions":[{"highlighted":"<em>nobel</em> prize","score":0.2738218307495117,"text":"nobel prize"}]}
+```
+
+不正な `smoothing` と、パーサーが知らないモード・順序・文字列の距離の名前は、サーバーに問い合わせる前に、パラメータの名前を示したツールエラーになります。
+
+```text
+smoothing must have exactly one of "stupid_backoff", "laplace" and "linear_interpolation"
+```
+
+索引済みの Text フィールドでないフィールド、`post_tag` の無い `pre_tag`、エンジンが拒否する値は、サーバーのエラーになります。
+
+```text
+Phrase suggest failed: code: 'Client specified an invalid argument', message: "Invalid argument: suggest_phrase: field '_id' holds the document ids; suggestions come from the words of a Text field"
 ```
 
 ---

@@ -67,6 +67,7 @@ Claude Desktop の設定ファイル（`claude_desktop_config.json`）に以下�
 | `commit` | 保留中の変更をディスクにコミット |
 | `search` | Laurus 統一クエリ DSL でドキュメントを検索（Lexical / Vector / ハイブリッド） |
 | `suggest` | 文字列の各語のスペル修正の候補を、フィールドのタームから提案 |
+| `suggest_phrase` | 文字列全体の修正候補を、shingle のフィールドから n-gram の言語モデルの点で提案 |
 
 ## ドキュメント
 

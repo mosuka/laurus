@@ -18,6 +18,7 @@ use crate::convert::json::{
     json_optional_bool, json_optional_str, json_optional_u32, json_optional_u64,
     reject_unknown_keys,
 };
+use crate::convert::phrase_suggest::{language_model_from_json, language_model_from_proto};
 use crate::convert::search::{total_hits_to_json, total_hits_to_proto};
 use crate::convert::suggest::{
     comparator_from_proto, comparator_to_proto, json_optional_f32, parse_name,
@@ -30,7 +31,8 @@ use crate::proto::laurus::v1;
 /// [`params_from_json`] takes: the fields of [`v1::SpellCorrectionParams`],
 /// with `suggest_mode`, `comparator` and `string_distance` as the names
 /// [`SuggestMode::as_str`], [`SuggestWordComparator::as_str`] and
-/// [`StringDistance::as_str`] give.
+/// [`StringDistance::as_str`] give, and `language_model` as
+/// [`language_model_from_json`] reads it.
 pub const SPELL_CORRECTION_KEYS: &[&str] = &[
     "field",
     "suggest_below",
@@ -51,6 +53,7 @@ pub const SPELL_CORRECTION_KEYS: &[&str] = &[
     "string_distance",
     "break_words",
     "combine_words",
+    "language_model",
 ];
 
 /// Build a [`SpellCorrection`] from the proto params. An unset setting, and
@@ -119,6 +122,8 @@ pub fn from_proto(proto: &v1::SpellCorrectionParams) -> Result<SpellCorrection, 
     // Issue #1998.
     correction.break_words = proto.break_words;
     correction.combine_words = proto.combine_words;
+    // Issue #2004.
+    correction.language_model = proto.language_model.as_ref().map(language_model_from_proto);
     Ok(correction)
 }
 
@@ -169,15 +174,17 @@ fn correction_to_proto(correction: &Correction) -> v1::Correction {
 /// or `null` keeps the default: `{}` corrects with the defaults.
 /// `suggest_mode`, `comparator` and `string_distance` take the names
 /// [`SuggestMode::as_str`], [`SuggestWordComparator::as_str`] and
-/// [`StringDistance::as_str`] give, in any ASCII case. The values
-/// themselves are checked by the engine.
+/// [`StringDistance::as_str`] give, in any ASCII case. `language_model`
+/// (Issue #2004) is an object that [`language_model_from_json`] reads,
+/// `{"field": "title_shingles"}` for its defaults. The values themselves
+/// are checked by the engine.
 ///
 /// # Errors
 ///
 /// Returns a message naming the offending key when `json` is not an
 /// object, has a key it does not take, or has a value of the wrong type, an
-/// integer that does not fit its type, or a mode, comparator or string
-/// distance name it does not know.
+/// integer that does not fit its type, a mode, comparator or string
+/// distance name it does not know, or a malformed `language_model`.
 pub fn params_from_json(json: &Value) -> Result<v1::SpellCorrectionParams, String> {
     let obj = json
         .as_object()
@@ -217,6 +224,13 @@ pub fn params_from_json(json: &Value) -> Result<v1::SpellCorrectionParams, Strin
         string_distance: string_distance.into(),
         break_words: named(json_optional_bool(obj, "break_words"))?.unwrap_or_default(),
         combine_words: named(json_optional_bool(obj, "combine_words"))?.unwrap_or_default(),
+        language_model: match obj.get("language_model") {
+            None | Some(Value::Null) => None,
+            Some(model) => Some(language_model_from_json(
+                model,
+                "spell_correction.language_model",
+            )?),
+        },
     })
 }
 
@@ -273,7 +287,8 @@ fn collation_to_json(collation: &v1::Collation) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use laurus::{SuggestWord, TermSuggestions, TotalHits};
+    use laurus::spelling::Smoothing;
+    use laurus::{CollationLanguageModel, SuggestWord, TermSuggestions, TotalHits};
 
     fn proto(json: Value) -> v1::SpellCorrectionParams {
         params_from_json(&json).unwrap()
@@ -316,6 +331,7 @@ mod tests {
             "string_distance": "jaro_winkler",
             "break_words": true,
             "combine_words": true,
+            "language_model": {"field": "title_shingles"},
         })))
         .unwrap();
         let expected = SpellCorrection::new()
@@ -337,9 +353,10 @@ mod tests {
             .max_collation_tries(4)
             .string_distance(StringDistance::JaroWinkler)
             .break_words(true)
-            .combine_words(true);
+            .combine_words(true)
+            .language_model(CollationLanguageModel::new("title_shingles"));
         assert_eq!(correction, expected);
-        assert_eq!(SPELL_CORRECTION_KEYS.len(), 19);
+        assert_eq!(SPELL_CORRECTION_KEYS.len(), 20);
     }
 
     /// A key the form does not take is refused, naming it; `null` keeps
@@ -357,6 +374,7 @@ mod tests {
                 "max_collation_tries": null,
                 "break_words": null,
                 "combine_words": null,
+                "language_model": null,
             })),
             v1::SpellCorrectionParams::default()
         );
@@ -405,6 +423,30 @@ mod tests {
                 json!({"combine_words": "true"}),
                 "spell_correction.combine_words",
             ),
+            (
+                json!({"language_model": "title_shingles"}),
+                "spell_correction.language_model must be an object",
+            ),
+            (
+                json!({"language_model": {}}),
+                "spell_correction.language_model.field is required",
+            ),
+            (
+                json!({"language_model": {"field": "f", "gram_size": -1}}),
+                "spell_correction.language_model.gram_size",
+            ),
+            (
+                json!({"language_model": {"field": "f", "max_errors": "1"}}),
+                "spell_correction.language_model.max_errors",
+            ),
+            (
+                json!({"language_model": {"field": "f", "fields": "g"}}),
+                "unknown key \"fields\" in spell_correction.language_model",
+            ),
+            (
+                json!({"language_model": {"field": "f", "smoothing": {"laplace": {"alpha": "1"}}}}),
+                "spell_correction.language_model.smoothing.laplace.alpha must be a number",
+            ),
         ];
         let mut accepted = Vec::new();
         for (json, key) in cases {
@@ -434,6 +476,50 @@ mod tests {
         })
         .unwrap();
         assert!(!correction.break_words && correction.combine_words);
+    }
+
+    /// Issue #2004: each key of `language_model` reaches the correction's
+    /// language model, from the JSON form and from the proto; an unset one
+    /// keeps the default, and an unset model keeps Solr's order.
+    #[test]
+    fn the_language_model_is_read() {
+        let model = |json: Value| from_proto(&proto(json)).unwrap().language_model;
+        assert_eq!(model(json!({})), None);
+        assert_eq!(
+            model(json!({"language_model": {"field": "t"}})),
+            Some(CollationLanguageModel::new("t"))
+        );
+        assert_eq!(
+            model(json!({"language_model": {
+                "field": "t",
+                "smoothing": {"laplace": {"alpha": 0.7}},
+                "real_word_error_likelihood": 0.5,
+                "max_errors": 2.0,
+                "gram_size": 2,
+                "separator": "_",
+            }})),
+            Some(
+                CollationLanguageModel::new("t")
+                    .smoothing(Smoothing::Laplace { alpha: 0.7 })
+                    .real_word_error_likelihood(0.5)
+                    .max_errors(2.0)
+                    .gram_size(2)
+                    .separator("_")
+            )
+        );
+        let correction = from_proto(&v1::SpellCorrectionParams {
+            language_model: Some(v1::CollationLanguageModel {
+                field: "t".into(),
+                max_errors: Some(1.0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            correction.language_model,
+            Some(CollationLanguageModel::new("t").max_errors(1.0))
+        );
     }
 
     /// Issue #1994: the string distance is read from its name and number,

@@ -193,7 +193,7 @@ Every token the analyzer gives is listed, one with no suggestions too, as in Ela
 
 ## Phrase Suggestions
 
-`Engine::suggest_phrase` suggests corrections of a whole text, as Elasticsearch's phrase suggester does (Issue #2004). Each word's candidates come from a field's terms, as for [`Engine::suggest`](#suggestions-for-a-text), and every combination of them is scored by how likely each word was written for its candidate and how likely the candidates follow each other in the field. So of two candidates the same distance away, the one that fits the next word wins: "atomc bomb" gets "atomic bomb", where the word alone would get the more frequent "atoms".
+`Engine::suggest_phrase` suggests corrections of a whole text, as Elasticsearch's phrase suggester does (Issue #2004). Each word's candidates come from a field's terms, as for [`Engine::suggest`](#suggestions-for-a-text), and every combination of them is scored by how likely each word was written for its candidate and how likely the candidates follow each other in the field. So of two candidates the same distance away, the one that fits the next word wins: "atomc bomb" gets "atomic bomb", where the word alone would get the more frequent "atoms". The server offers it as the gRPC [`SuggestPhrase`](../laurus-server/grpc_api.md#suggestphrase) call and the HTTP gateway's [`POST /v1/suggest_phrase`](../laurus-server/http_gateway.md#phrase-suggestions), the CLI as [`laurus suggest-phrase`](../laurus-cli/commands.md#suggest-phrase), and MCP as the [`suggest_phrase`](../laurus-mcp/tools.md#suggest_phrase) tool, each with the settings of [The Phrase Request](#the-phrase-request); the bindings do not take it yet.
 
 The field must be analyzed with a [`shingle`](../laurus-cli/schema_format.md#token-filters) filter that emits unigrams, so that its terms hold the words and their runs of 2 to 3 words with their frequencies. laurus has no `copy_to`: index the text a second time in that field.
 
@@ -353,7 +353,9 @@ and the [Python](../laurus-python/api_reference.md#spell-correction),
 [PHP](../laurus-php/api_reference.md#spell-correction) and
 [WASM](../laurus-wasm/api_reference.md#spell-correction) bindings as an
 option of their search, with the keys in camelCase in Node.js and WASM.
-Each takes the settings below, with their names and defaults.
+Each takes the settings below, with their names and defaults, but for
+`language_model`, which the bindings do not take yet
+([Ordering by a Language Model](#ordering-by-a-language-model)).
 
 ### Word Breaks
 
@@ -382,7 +384,7 @@ A pair is correctable when the index holds its parts, or its joined word; the sh
 
 ### Ordering by a Language Model
 
-`language_model` (Issue #2004) orders the collations to try by the score of an n-gram language model over a field of shingles, as [Phrase Suggestions](#phrase-suggestions) scores a text, instead of Solr's rank: of two suggestions for a word, the one the next word fits is tried first. `None`, the default, keeps Solr's order. Only the Rust API takes it so far.
+`language_model` (Issue #2004) orders the collations to try by the score of an n-gram language model over a field of shingles, as [Phrase Suggestions](#phrase-suggestions) scores a text, instead of Solr's rank: of two suggestions for a word, the one the next word fits is tried first. `None`, the default, keeps Solr's order. gRPC, the HTTP gateway, MCP and the CLI take it as the spell correction's `language_model`, an object with the fields of the table below; the bindings do not take it yet.
 
 ```rust
 use laurus::{CollationLanguageModel, SearchRequestBuilder, SpellCorrection};
