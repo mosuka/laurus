@@ -21,8 +21,8 @@ pub use direct_spell_checker::{
     DirectSpellChecker, SuggestMode, SuggestWord, SuggestWordComparator,
 };
 pub use phrase::{
-    CandidateSet, LanguageModel, NoisyChannel, PhraseCandidate, PhraseCorrection, PhraseCorrector,
-    Smoothing, TermFrequencies,
+    CandidateSet, Choice, ChoiceCombination, ChoiceRanking, ChoiceSearch, LanguageModel,
+    NoisyChannel, PhraseCandidate, PhraseCorrection, PhraseCorrector, Smoothing, TermFrequencies,
 };
 pub use string_distance::StringDistance;
 pub use word_break_spell_checker::{WordBreak, WordBreakSpellChecker, WordCombination};

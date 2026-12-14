@@ -380,6 +380,55 @@ The ranking is Solr's. A collation never uses a join together with a suggestion 
 
 A pair is correctable when the index holds its parts, or its joined word; the shares are of those pairs, with 95% intervals. In `WhenNotInIndex`, a word the index holds is not split, and two words the index both holds are not joined, which is so for 651 of the 664 joins: words written apart by mistake are mostly words in their own right ("pick up" for "pickup"). So with the default mode a join is rarely suggested. In `Always`, a join is found whenever the index holds the joined word, its only candidate.
 
+### Ordering by a Language Model
+
+`language_model` (Issue #2004) orders the collations to try by the score of an n-gram language model over a field of shingles, as [Phrase Suggestions](#phrase-suggestions) scores a text, instead of Solr's rank: of two suggestions for a word, the one the next word fits is tried first. `None`, the default, keeps Solr's order. Only the Rust API takes it so far.
+
+```rust
+use laurus::{CollationLanguageModel, SearchRequestBuilder, SpellCorrection};
+
+// The index holds "ball game" once and "bell tower" three times, in `body`,
+// the default field, and in `body_shingles`, a field of shingles. "bell" is
+// more frequent, so the checker suggests it first for "bxll".
+let correction = SpellCorrection::new()
+    .num_sug(2)
+    .max_collations(2)
+    .max_collation_tries(2)
+    .language_model(CollationLanguageModel::new("body_shingles"));
+let request = SearchRequestBuilder::new()
+    .query_dsl("bxll game")
+    .spell_correction(correction)
+    .build();
+let response = engine.search(request).await?;
+let collations = response.spell_correction.unwrap().collations;
+assert_eq!(collations[0].query, "ball game");
+assert_eq!(collations[1].query, "bell game");
+```
+
+- **The phrase:** the query's tokens, in the order of the query string and whatever their fields, are one phrase; a token stacked on another (a synonym) is left out. A token's choices are the suggestions that can be put in its place and the token as written, always; a token with no suggestion is kept. A split is two words of the phrase, and a join one word in place of its two tokens.
+- **The score:** each position scores its channel, the suggestion's `score` (its string similarity to the token, the checker's `string_distance`) or `real_word_error_likelihood` for the token as written, times the probability of its words after the words before them, from the total frequencies of the n-grams in the model's `field`, as [How a Phrase Is Scored](#how-a-phrase-is-scored) describes. A combination scores `exp(Σ log10(channel × P))`.
+- **Which combinations:** every combination that changes at most `max_errors` words, by default any number, and at least one. The query as written is not ranked and uses up no try, since the correction runs because it found few documents. A join counts as one change. The combinations are taken by score, best first; of one score, by Solr's rank, the token as written counting as its last suggestion (its first in `Always`, for a word the index holds), then by set of joins, then by their choices, so that the order is the same on every run. Each uses up one of the `max_collation_tries` tries, and one that spells a string taken before is not searched, as above.
+- **The bound:** once `max_collation_tries` combinations are kept, a branch that cannot beat the weakest of them, even with the best channel score at each word left, is not followed. That loses nothing, as no n-gram of a field of shingles that emits unigrams is more probable than 1. At most 10,000,000 positions (`laurus::spelling::phrase::MAX_STEPS`) are scored; past it, the best of those scored are tried and a warning is logged, rather than the search failing, as a collation that cannot be searched is dropped and logged. Without `max_errors`, a query of many words, each with several suggestions, can reach it; `max_errors` bounds the combinations.
+- **The field:** `field` must be an indexed Text field analyzed with a shingle filter that emits unigrams, from the same tokenizer and filters as the query's fields, so that its words are theirs. A field with no terms leaves Solr's order. `gram_size` defaults to the shingle filter's `max_shingle_size`, and `separator` must match its `token_separator`.
+
+| `CollationLanguageModel` field | Default | Elasticsearch's phrase suggester | Description |
+| :--- | :--- | :--- | :--- |
+| `field` | — | `field` | The Text field of shingles whose n-grams are counted |
+| `smoothing` | stupid backoff, 0.4 | `smoothing` | As in [The Phrase Request](#the-phrase-request) |
+| `real_word_error_likelihood` | `0.95` | `real_word_error_likelihood` | The channel score of a token kept as written, above 0 |
+| `max_errors` | `None`: every word | `max_errors` (`0.5`) | The most words a collation changes: a number from 1, a share of the words below, at least 1. With Elasticsearch's 0.5, a query of two misspelled words could change only one |
+| `gram_size` | the field's shingle filter's `max_shingle_size`, else `1` | `gram_size` | The largest n-gram scored, at least 1 |
+| `separator` | `" "` | `separator` | What joins an n-gram's words in the field's terms: the shingle filter's `token_separator`, which laurus does not read from the schema |
+
+**How often the correction is found.** `spelling_ranking_eval --phrase` also measures the first collation tried with a language model, on the queries and passages of [How Often the Correction Is Found](#how-often-the-correction-is-found): each word's five best suggestions from the field of the standard analyzer and the word as written, ordered by a trigram model over the field of shingles with the defaults. It approximates the engine's order, as it leaves out no suggestion for the grammar. The share of queries whose first collation is a correction, with 95% intervals:
+
+| Queries | Solr's order | Language model, `WhenNotInIndex` | Language model, `Always` |
+| :--- | ---: | ---: | ---: |
+| All (4,983) | 16.3% [15.3, 17.4] | 16.4% [15.3, 17.3] | 26.9% [25.7, 28.2] |
+| Correctable (4,584) | 17.7% [16.6, 18.8] | 17.7% [16.6, 18.7] | 29.1% [27.8, 30.4] |
+
+In `Always`, the language model's first collation is a correction 10.6 points more often than Solr's (95% interval [9.2, 11.9]), and 3.7 points less often than the first suggestion of `suggest_phrase`, whose suggestions come from the field of shingles. In `WhenNotInIndex`, where a word the index holds gets no suggestion, it is as often (+0.0 points [−0.6, +0.7]). Taking the suggestions and ordering them took 0.9 ms (median) in `Always` (90th percentile 1.6 ms, at most 128 ms) and 24 µs in `WhenNotInIndex` (90th percentile 0.29 ms, at most 1.1 ms), in one thread on evo-x2, over two runs, with a load average of 2.2 to 3.9 and no other build running. Over 20,000 passages instead, it did worse than Solr's order (20.5% in `WhenNotInIndex` and 12.5% in `Always`, against 25.3%), as the phrase suggester does: the n-grams of a small field are too sparse to order by.
+
 ### Configuration
 
 | `SpellCorrection` field | Default | Solr | Description |
@@ -393,6 +442,7 @@ A pair is correctable when the index holds its parts, or its joined word; the sh
 | `suggest_mode` | `WhenNotInIndex` | `spellcheck.onlyMorePopular`, `spellcheck.alternativeTermCount` | When a word gets suggestions. In `Always`, a word that the index holds is its own first suggestion, as in Solr, so that a correctly spelled word is kept |
 | `break_words` | `false` | `WordBreakSolrSpellChecker`'s `breakWords` | Also suggest splitting a word into two terms of its field ([Word Breaks](#word-breaks)) |
 | `combine_words` | `false` | `WordBreakSolrSpellChecker`'s `combineWords` | Also suggest joining two adjacent words into one term of their field ([Word Breaks](#word-breaks)) |
+| `language_model` | `None` | — | A `CollationLanguageModel` that orders the collations to try by an n-gram model over a field of shingles ([Ordering by a Language Model](#ordering-by-a-language-model)) |
 | `max_edits`, `min_prefix`, `max_inspections`, `accuracy`, `threshold_frequency`, `min_query_length`, `max_query_length`, `max_query_frequency`, `comparator`, `string_distance` | `DirectSpellChecker`'s | the spell checker's settings | The checker's [settings](#settings), checked as those of [the request](#the-request) of `Engine::suggest`; lowercasing is turned off, since the tokens are already analyzed |
 
 The search fails with `InvalidArgument`, before anything is searched, for:
@@ -400,7 +450,8 @@ The search fails with `InvalidArgument`, before anything is searched, for:
 - a query that is not a query string: a query object (`LexicalSearchQuery::Obj`) or a vector query;
 - a `field` that is not an indexed Text field, as under [Errors](#errors);
 - a `max_collations`, `max_collation_tries`, `num_sug` or `max_inspections` of 0, or a setting the checker refuses or that is not finite;
-- a `max_collation_tries` above the engine's `QueryLimits::max_collation_tries` (100 by default).
+- a `max_collation_tries` above the engine's `QueryLimits::max_collation_tries` (100 by default);
+- a `language_model` whose `field` is not an indexed Text field, or whose `real_word_error_likelihood` or `max_errors` is not finite and above 0, `gram_size` is 0, `separator` is empty, or smoothing is refused.
 
 It also fails with `InvalidArgument` if the query has more words to check than `QueryLimits::max_suggest_tokens` (1,000 by default).
 
@@ -427,6 +478,7 @@ It also fails with `InvalidArgument` if the query has more words to check than `
 - Solr ranks the combinations by the same sum, over all of a token's suggestions, but enumerates them in another order, up to `spellcheck.maxCollationEvaluations` (10,000), and keeps the best it reached; past that limit it never reaches a combination that changes an earlier word, whatever its rank. Laurus takes them best first, with no such limit, and bounds the tries instead (`QueryLimits::max_collation_tries`).
 - A collation reports its corrections and its total always, as Solr does with `spellcheck.collateExtendedResults`.
 - With `replace_below`, Laurus returns the collation's results. Solr only reports collations.
+- With `language_model`, Laurus orders the collations by an n-gram model, as Elasticsearch's phrase suggester scores its suggestions; Solr has no such ordering.
 - Word breaks ([Word Breaks](#word-breaks)): Laurus writes a split in a plain term as a phrase, where Solr writes the parts as clauses, each with the token's `+` or `-`, joined by `AND` in parentheses in a query with an explicit operator: Laurus's grammar has no group after a field, and its clauses are optional by default, so the parts as clauses would lose the field or find documents with either word. Laurus joins no words across an operator, where Solr joins `zxcv AND qwtp` into `zxcvqwtp`. Lucene's settings are fixed at their defaults, where Solr takes each (its guide gives `breakWords` and `combineWords` a default of true; its code, false). Of one rank, Solr orders the collations with joins as its greedy split of overlapping corrections meets them; Laurus by the positions of their joins, which agrees with Solr on the cases worked by hand.
 
 ## Next Steps

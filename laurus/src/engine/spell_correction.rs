@@ -15,15 +15,21 @@
 
 use super::Engine;
 use super::interrupt::{Interrupt, Site};
+use super::phrase_suggest::shingle_gram_size;
 use super::search::{HybridMode, SearchQuery, SearchRequest, SearchResponse};
 use super::suggest::{CheckerSettings, field_problem};
 use crate::error::{LaurusError, Result};
+use crate::lexical::LexicalIndexReader;
 use crate::lexical::query::parser::SpellingToken;
 use crate::lexical::search::features::spell_correct::{
-    Correction, TermSuggestions, WordBreaks, collations, suggest_tokens,
+    Candidate, CollationScoring, Correction, TermSuggestions, WordBreaks, collations,
+    ranked_collations, suggest_tokens,
 };
 use crate::lexical::search::searcher::{LexicalSearchQuery, TotalHits, TrackTotalHits};
-use crate::spelling::{DirectSpellChecker, StringDistance, SuggestMode, SuggestWordComparator};
+use crate::spelling::phrase::{LanguageModel, MAX_STEPS, ReaderFrequencies, model_statistics};
+use crate::spelling::{
+    DirectSpellChecker, Smoothing, StringDistance, SuggestMode, SuggestWordComparator,
+};
 
 /// How a search corrects the spelling of its query, when it finds few
 /// documents (Issue #1960).
@@ -134,6 +140,11 @@ pub struct SpellCorrection {
     /// Solr's `WordBreakSolrSpellChecker` with `combineWords`. `false`,
     /// the default, joins nothing.
     pub combine_words: bool,
+    /// Order the collations to try by an n-gram language model over a
+    /// field of shingles (Issue #2004), instead of Solr's rank: the context
+    /// of each word then picks between its suggestions. `None`, the
+    /// default, keeps Solr's order.
+    pub language_model: Option<CollationLanguageModel>,
 }
 
 impl Default for SpellCorrection {
@@ -168,6 +179,7 @@ impl SpellCorrection {
             string_distance: defaults.string_distance(),
             break_words: false,
             combine_words: false,
+            language_model: None,
         }
     }
 
@@ -285,6 +297,12 @@ impl SpellCorrection {
         self
     }
 
+    /// Sets [`Self::language_model`].
+    pub fn language_model(mut self, language_model: CollationLanguageModel) -> Self {
+        self.language_model = Some(language_model);
+        self
+    }
+
     /// The word breaks the correction asks for.
     fn word_breaks(&self) -> WordBreaks {
         WordBreaks {
@@ -301,7 +319,9 @@ impl SpellCorrection {
     /// Returns [`LaurusError::InvalidArgument`] if `max_collations`,
     /// `max_collation_tries`, `num_sug` or `max_inspections` is 0, if
     /// `accuracy`, `threshold_frequency` or `max_query_frequency` is not
-    /// finite, or if a setter of [`DirectSpellChecker`] refuses its value.
+    /// finite, if a setter of [`DirectSpellChecker`] refuses its value, or
+    /// for a setting of [`Self::language_model`] that
+    /// [`CollationLanguageModel`] refuses.
     pub(super) fn checker(&self) -> Result<DirectSpellChecker> {
         for (name, value) in [
             ("max_collations", self.max_collations),
@@ -311,6 +331,9 @@ impl SpellCorrection {
             if value == 0 {
                 return Err(invalid(format!("{name} must be 1 or more, got 0")));
             }
+        }
+        if let Some(model) = &self.language_model {
+            model.validate()?;
         }
         CheckerSettings {
             max_edits: self.max_edits,
@@ -338,6 +361,125 @@ impl SpellCorrection {
             (TrackTotalHits::Disabled, n) => TrackTotalHits::UpTo(n),
             (TrackTotalHits::UpTo(k), n) => TrackTotalHits::UpTo(k.max(n)),
         }
+    }
+}
+
+/// The language model that orders a search's collations (Issue #2004), in
+/// [`SpellCorrection::language_model`].
+///
+/// The collations' words, in the order of the query, are one phrase, scored
+/// as [`Engine::suggest_phrase`](super::Engine::suggest_phrase) scores a
+/// text: each word's channel score, its suggestion's string similarity or
+/// `real_word_error_likelihood` for the word as written, times the
+/// probability of the word after the ones before it, from the total
+/// frequencies of the n-grams in `field`, a field analyzed with a shingle
+/// filter that emits unigrams. The settings have the names and defaults of
+/// [`PhraseSuggestRequest`](super::phrase_suggest::PhraseSuggestRequest), but
+/// for `max_errors`, which sets no limit by default, so that every word of
+/// the query can change, as in Solr's order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CollationLanguageModel {
+    /// The field whose n-grams are counted: an indexed Text field analyzed
+    /// with shingles of the same words as the query's fields.
+    pub field: String,
+    /// How unseen n-grams are scored. Defaults to stupid backoff.
+    pub smoothing: Smoothing,
+    /// The channel score of a word kept as written, finite and above 0.
+    /// Defaults to 0.95.
+    pub real_word_error_likelihood: f32,
+    /// The most words a collation changes: a number when 1 or more, else a
+    /// share of the query's words, rounded, and at least 1; finite and
+    /// above 0. `None`, the default, sets no limit.
+    pub max_errors: Option<f32>,
+    /// The largest n-gram scored, 1 or more. `None`, the default, takes the
+    /// `max_shingle_size` of the field's shingle filter, or 1 without one.
+    pub gram_size: Option<usize>,
+    /// What joins an n-gram's words in the field's terms: the shingle
+    /// filter's `token_separator`, which is not read from the schema; not
+    /// empty. Defaults to a space.
+    pub separator: String,
+}
+
+impl CollationLanguageModel {
+    /// The default model over `field`.
+    pub fn new(field: impl Into<String>) -> Self {
+        Self {
+            field: field.into(),
+            smoothing: Smoothing::default(),
+            real_word_error_likelihood: 0.95,
+            max_errors: None,
+            gram_size: None,
+            separator: " ".to_string(),
+        }
+    }
+
+    /// Sets [`Self::smoothing`].
+    pub fn smoothing(mut self, smoothing: Smoothing) -> Self {
+        self.smoothing = smoothing;
+        self
+    }
+
+    /// Sets [`Self::real_word_error_likelihood`].
+    pub fn real_word_error_likelihood(mut self, likelihood: f32) -> Self {
+        self.real_word_error_likelihood = likelihood;
+        self
+    }
+
+    /// Sets [`Self::max_errors`].
+    pub fn max_errors(mut self, max_errors: f32) -> Self {
+        self.max_errors = Some(max_errors);
+        self
+    }
+
+    /// Sets [`Self::gram_size`].
+    pub fn gram_size(mut self, gram_size: usize) -> Self {
+        self.gram_size = Some(gram_size);
+        self
+    }
+
+    /// Sets [`Self::separator`].
+    pub fn separator(mut self, separator: impl Into<String>) -> Self {
+        self.separator = separator.into();
+        self
+    }
+
+    /// Checks the settings that need no schema.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LaurusError::InvalidArgument`] for a
+    /// `real_word_error_likelihood` or `max_errors` that is not finite and
+    /// above 0, a `gram_size` of 0, an empty `separator`, or a refused
+    /// smoothing.
+    fn validate(&self) -> Result<()> {
+        let likelihood = self.real_word_error_likelihood;
+        if !likelihood.is_finite() || likelihood <= 0.0 {
+            return Err(invalid(format!(
+                "language_model.real_word_error_likelihood must be finite and above 0, got \
+                 {likelihood}"
+            )));
+        }
+        if let Some(max_errors) = self.max_errors
+            && (!max_errors.is_finite() || max_errors <= 0.0)
+        {
+            return Err(invalid(format!(
+                "language_model.max_errors must be finite and above 0, got {max_errors}"
+            )));
+        }
+        if self.gram_size == Some(0) {
+            return Err(invalid(
+                "language_model.gram_size must be 1 or more, got 0".to_string(),
+            ));
+        }
+        if self.separator.is_empty() {
+            return Err(invalid(
+                "language_model.separator must not be empty".to_string(),
+            ));
+        }
+        self.smoothing.validate().map_err(|error| match error {
+            LaurusError::InvalidArgument(reason) => invalid(format!("language_model.{reason}")),
+            other => other,
+        })
     }
 }
 
@@ -467,6 +609,73 @@ fn stops_the_search(error: &LaurusError) -> bool {
     )
 }
 
+/// What a search's suggestions found: the words' suggestions, and, with a
+/// language model (Issue #2004), the collations it ordered or the error
+/// that stopped the ordering.
+type Suggested = (Vec<TermSuggestions>, Result<Option<Vec<Candidate>>>);
+
+/// How a search's collations are ordered by its language model (Issue
+/// #2004): the model's settings, its gram size, and the query string.
+struct Order<'a> {
+    model: &'a CollationLanguageModel,
+    gram_size: usize,
+    query: &'a str,
+}
+
+impl Order<'_> {
+    /// The collations to try, best first, ordered by the language model
+    /// over `reader`; `None` when the model's field has no terms. A search
+    /// past [`MAX_STEPS`] keeps the best it scored, and is logged.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of reading the index, or the interrupt's.
+    fn collations(
+        &self,
+        reader: &dyn LexicalIndexReader,
+        correction: &SpellCorrection,
+        tokens: &[SpellingToken],
+        suggestions: &[TermSuggestions],
+        interrupt: &Interrupt,
+    ) -> Result<Option<Vec<Candidate>>> {
+        let field = self.model.field.as_str();
+        let Some((vocabulary, distinct)) = model_statistics(reader, field)? else {
+            return Ok(None);
+        };
+        let frequencies = ReaderFrequencies { reader, field };
+        let model = LanguageModel::new(
+            &frequencies,
+            self.model.separator.as_str(),
+            self.gram_size,
+            vocabulary,
+            distinct,
+            self.model.smoothing,
+        );
+        let scoring = CollationScoring {
+            model: &model,
+            real_word_error_likelihood: f64::from(self.model.real_word_error_likelihood),
+            max_errors: self.model.max_errors.map(f64::from),
+        };
+        let (candidates, complete) = ranked_collations(
+            self.query,
+            tokens,
+            suggestions,
+            correction.max_collation_tries,
+            correction.break_words,
+            &scoring,
+            || interrupt.check_at(Site::SuggestToken),
+        )?;
+        if !complete {
+            log::warn!(
+                "ordering the spelling collations of {:?} stopped after {MAX_STEPS} steps; \
+                 the best of those scored are tried",
+                self.query
+            );
+        }
+        Ok(Some(candidates))
+    }
+}
+
 /// What a collation's try found, when it found documents.
 struct Found {
     /// Its total, counted as the request asks.
@@ -503,10 +712,12 @@ impl Engine {
     /// As [`Engine::search_with`], and [`LaurusError::InvalidArgument`] for
     /// a query that is not a query string, a setting the checker refuses,
     /// more collation tries than the engine's limit, a
-    /// [`SpellCorrection::field`] that is not an indexed lexical Text
-    /// field, or more words than the engine's limit on suggested tokens. A
-    /// collation the parser cannot read or whose search fails otherwise is
-    /// dropped and logged, and uses up its try.
+    /// [`SpellCorrection::field`] or [`CollationLanguageModel::field`] that
+    /// is not an indexed lexical Text field, a setting of
+    /// [`SpellCorrection::language_model`] it refuses, or more words than
+    /// the engine's limit on suggested tokens. A collation the parser cannot
+    /// read or whose search fails otherwise is dropped and logged, and uses
+    /// up its try.
     pub(super) async fn correct_spelling(
         &self,
         mut request: SearchRequest,
@@ -525,6 +736,24 @@ impl Engine {
         {
             return Err(invalid(reason));
         }
+        // Issue #2004: the language model's field, and its gram size.
+        let order = match &correction.language_model {
+            Some(model) => {
+                let schema = self.schema.read();
+                if let Some(reason) = field_problem(&schema, &model.field) {
+                    return Err(invalid(format!("language_model.field: {reason}")));
+                }
+                let gram_size = model
+                    .gram_size
+                    .unwrap_or_else(|| shingle_gram_size(&schema, &model.field).unwrap_or(1));
+                Some(Order {
+                    model,
+                    gram_size,
+                    query: &query,
+                })
+            }
+            None => None,
+        };
 
         let asked = request.track_total_hits;
         request.track_total_hits = correction.track_total_hits(asked);
@@ -543,22 +772,40 @@ impl Engine {
         // collation that finds none; no try starts after a cut.
         if total < correction.suggest_below && interrupt.cut().is_none() {
             let tokens = self.spelling_tokens(&query, correction.field.as_deref())?;
-            result.suggestions =
-                match self.suggest_spelling(&checker, &correction, &tokens, interrupt) {
-                    Ok(suggestions) => suggestions,
-                    Err(err) => {
-                        interrupt.keep_at_cut(err)?;
-                        Vec::new()
-                    }
-                };
-            let replace = total < correction.replace_below;
-            let candidates = collations(
-                &query,
+            let ranked = match self.suggest_spelling(
+                &checker,
+                &correction,
                 &tokens,
-                &result.suggestions,
-                correction.max_collation_tries,
-                correction.break_words,
-            );
+                order.as_ref(),
+                interrupt,
+            ) {
+                Ok((suggestions, ranked)) => {
+                    result.suggestions = suggestions;
+                    // A cut while the collations are ordered keeps the
+                    // suggestions, and no try starts after it.
+                    match ranked {
+                        Ok(ranked) => ranked,
+                        Err(err) => {
+                            interrupt.keep_at_cut(err)?;
+                            None
+                        }
+                    }
+                }
+                Err(err) => {
+                    interrupt.keep_at_cut(err)?;
+                    None
+                }
+            };
+            let replace = total < correction.replace_below;
+            let candidates = ranked.unwrap_or_else(|| {
+                collations(
+                    &query,
+                    &tokens,
+                    &result.suggestions,
+                    correction.max_collation_tries,
+                    correction.break_words,
+                )
+            });
             for candidate in candidates {
                 if result.collations.len() >= correction.max_collations || interrupt.cut().is_some()
                 {
@@ -742,22 +989,27 @@ impl Engine {
     }
 
     /// The suggestions for `tokens`, all on one reader, stopping at
-    /// `interrupt`; none for a token when there is no reader yet.
+    /// `interrupt`; none for a token when there is no reader yet. With
+    /// `order`, also the collations to try, ordered on the same reader by
+    /// the language model (Issue #2004), or the error that stopped the
+    /// ordering, which leaves the suggestions; `None` when there is no
+    /// reader or the model's field has no terms, which leaves Solr's order.
     fn suggest_spelling(
         &self,
         checker: &DirectSpellChecker,
         correction: &SpellCorrection,
         tokens: &[SpellingToken],
+        order: Option<&Order<'_>>,
         interrupt: &Interrupt,
-    ) -> Result<Vec<TermSuggestions>> {
+    ) -> Result<Suggested> {
         if tokens.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Ok(None)));
         }
         // The walks over the fields' terms read it as this thread's current
         // one (Issue #1965).
         let _entered = interrupt.enter();
-        let suggestions = self.lexical.with_index_reader(|reader| {
-            suggest_tokens(
+        let found = self.lexical.with_index_reader(|reader| {
+            let suggestions = suggest_tokens(
                 reader,
                 checker,
                 correction.num_sug,
@@ -765,10 +1017,17 @@ impl Engine {
                 correction.word_breaks(),
                 tokens,
                 || interrupt.check_at(Site::SuggestToken),
-            )
+            )?;
+            let ranked = match order {
+                Some(order) => {
+                    order.collations(reader, correction, tokens, &suggestions, interrupt)
+                }
+                None => Ok(None),
+            };
+            Ok((suggestions, ranked))
         })?;
-        Ok(suggestions.unwrap_or_else(|| {
-            tokens
+        Ok(found.unwrap_or_else(|| {
+            let suggestions = tokens
                 .iter()
                 .map(|token| TermSuggestions {
                     field: token.field.clone(),
@@ -777,7 +1036,8 @@ impl Engine {
                     end_offset: token.end,
                     words: Vec::new(),
                 })
-                .collect()
+                .collect();
+            (suggestions, Ok(None))
         }))
     }
 }
@@ -805,6 +1065,23 @@ mod tests {
             DirectSpellChecker::default().with_lower_case_terms(false)
         );
         assert_eq!(SpellCorrection::default(), correction);
+        assert_eq!(correction.language_model, None);
+    }
+
+    /// Issue #2004: the language model's defaults are the phrase
+    /// suggester's, but for `max_errors`, which sets no limit.
+    #[test]
+    fn the_language_models_defaults_are_the_phrase_suggesters_but_max_errors() {
+        let model = CollationLanguageModel::new("shingles");
+        assert_eq!(model.field, "shingles");
+        assert_eq!(model.smoothing, Smoothing::default());
+        assert_eq!(model.real_word_error_likelihood, 0.95);
+        assert_eq!(model.max_errors, None);
+        assert_eq!(model.gram_size, None);
+        assert_eq!(model.separator, " ");
+        let correction = SpellCorrection::new().language_model(model.clone());
+        assert_eq!(correction.language_model, Some(model));
+        assert!(correction.checker().is_ok());
     }
 
     /// Issue #1994: the string distance reaches the checker, as every other
@@ -851,11 +1128,40 @@ mod tests {
             SpellCorrection::new().max_edits(3),
             SpellCorrection::new().accuracy(f32::NAN),
         ];
+        // Issue #2004: the language model's settings.
+        let model = || CollationLanguageModel::new("shingles");
+        let models = [
+            (
+                model().real_word_error_likelihood(0.0),
+                "real_word_error_likelihood",
+            ),
+            (
+                model().real_word_error_likelihood(f32::NAN),
+                "real_word_error_likelihood",
+            ),
+            (model().max_errors(0.0), "max_errors"),
+            (model().max_errors(f32::INFINITY), "max_errors"),
+            (model().gram_size(0), "gram_size"),
+            (model().separator(""), "separator"),
+            (
+                model().smoothing(Smoothing::Laplace { alpha: 0.0 }),
+                "language_model.",
+            ),
+        ];
+        let cases: Vec<(SpellCorrection, &str)> = cases
+            .into_iter()
+            .map(|correction| (correction, ""))
+            .chain(
+                models
+                    .into_iter()
+                    .map(|(model, name)| (SpellCorrection::new().language_model(model), name)),
+            )
+            .collect();
         let mut accepted = Vec::new();
-        for (i, correction) in cases.iter().enumerate() {
+        for (i, (correction, name)) in cases.iter().enumerate() {
             match correction.checker() {
                 Err(LaurusError::InvalidArgument(reason))
-                    if reason.starts_with("spell_correction: ") => {}
+                    if reason.starts_with("spell_correction: ") && reason.contains(name) => {}
                 other => accepted.push(format!("{i}: {other:?}")),
             }
         }

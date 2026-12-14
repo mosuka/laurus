@@ -1,4 +1,4 @@
-//! Criterion benchmarks for spelling correction (Issue #598, #1960).
+//! Criterion benchmarks for spelling correction (Issue #598, #1960, #2004).
 //!
 //! Measures [`DirectSpellChecker::suggest_similar`] through
 //! [`LexicalStore::suggest_similar`], which draws the suggestions from the
@@ -17,6 +17,10 @@
 //! - `search_with_correction`: a two-word misspelled query that finds
 //!   nothing, corrected and searched again, its results replaced by the
 //!   collation's.
+//! - `search_with_language_model`: the same search, its collations ordered
+//!   by a language model (Issue #2004) over a second field of the same
+//!   texts with shingles of 2 to 3 words, from 5 suggestions per word, in
+//!   an engine of its own.
 //!
 //! # Run
 //!
@@ -47,8 +51,8 @@ use laurus::lexical::store::LexicalStore;
 use laurus::lexical::store::config::LexicalIndexConfig;
 use laurus::spelling::{DirectSpellChecker, SuggestMode};
 use laurus::{
-    Document, Engine, FieldOption, Schema, SearchRequest, SearchRequestBuilder, SpellCorrection,
-    TextOption,
+    CollationLanguageModel, Document, Engine, FieldOption, Schema, SearchRequest,
+    SearchRequestBuilder, SpellCorrection, TextOption,
 };
 use tokio::runtime::Runtime;
 
@@ -115,6 +119,43 @@ fn engine(rt: &Runtime, texts: &[String]) -> Engine {
         let engine = Engine::new(common::select_storage(), schema).await?;
         for (id, text) in texts.iter().enumerate() {
             let doc = Document::builder().add_text("body", text.as_str()).build();
+            engine.put_document(&format!("doc{id}"), doc).await?;
+        }
+        engine.commit().await?;
+        Ok::<_, laurus::LaurusError>(engine)
+    })
+    .expect("build the engine")
+}
+
+/// An engine over `texts` in `body`, its default field, and in `body_lm`,
+/// analyzed with shingles of 2 to 3 words for a language model (Issue
+/// #2004).
+fn engine_with_shingles(rt: &Runtime, texts: &[String]) -> Engine {
+    let schema = Schema::from_toml(
+        r#"
+default_fields = ["body"]
+
+[analyzers.shingles]
+tokenizer = { type = "regex" }
+token_filters = [
+    { type = "lowercase" },
+    { type = "shingle", min_shingle_size = 2, max_shingle_size = 3 },
+]
+
+[fields.body.Text]
+
+[fields.body_lm.Text]
+analyzer = "shingles"
+"#,
+    )
+    .expect("the schema");
+    rt.block_on(async {
+        let engine = Engine::new(common::select_storage(), schema).await?;
+        for (id, text) in texts.iter().enumerate() {
+            let doc = Document::builder()
+                .add_text("body", text.as_str())
+                .add_text("body_lm", text.as_str())
+                .build();
             engine.put_document(&format!("doc{id}"), doc).await?;
         }
         engine.commit().await?;
@@ -198,6 +239,43 @@ fn bench_spell_correction(c: &mut Criterion) {
         b.iter(|| {
             let response = rt
                 .block_on(engine.search(request(black_box(&query))))
+                .expect("search");
+            black_box(response);
+        });
+    });
+    group.finish();
+
+    // Issue #2004: the same search, its collations ordered by a language
+    // model over the texts' n-grams.
+    let modeled = engine_with_shingles(&rt, &texts);
+    let modeled_request = |query: &str| -> SearchRequest {
+        SearchRequestBuilder::new()
+            .query_dsl(query)
+            .spell_correction(
+                SpellCorrection::new()
+                    .replace_below(1)
+                    .num_sug(5)
+                    .language_model(CollationLanguageModel::new("body_lm")),
+            )
+            .build()
+    };
+    let response = rt
+        .block_on(modeled.search(modeled_request(&query)))
+        .expect("search");
+    assert!(
+        response
+            .spell_correction
+            .as_ref()
+            .is_some_and(|correction| correction.replaced),
+        "the misspelled query {query:?} was not corrected with the language model"
+    );
+
+    let mut group = c.benchmark_group("spell_correction");
+    group.sample_size(common::SAMPLE_SIZE_FAST);
+    group.bench_function("search_with_language_model", |b| {
+        b.iter(|| {
+            let response = rt
+                .block_on(modeled.search(modeled_request(black_box(&query))))
                 .expect("search");
             black_box(response);
         });
