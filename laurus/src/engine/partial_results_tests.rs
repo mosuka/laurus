@@ -990,3 +990,86 @@ async fn a_cut_try_ends_the_tries() {
     assert!(stops.contains(&Site::Scan), "{stops:?}");
     assert!(!stops.contains(&Site::Start), "a try started: {stops:?}");
 }
+
+/// Issue #2004: a cut while a language model orders the collations keeps
+/// the words' suggestions, starts no try, and marks the response partial.
+/// Every word and suggestion is unseen in the model's field, and the kept
+/// words score as the suggestions do, so every combination ties and none
+/// is cut by the bound: the 13 words' 16,382 steps reach the check at the
+/// 4,096th.
+#[tokio::test]
+async fn a_cut_while_the_collations_are_ordered_keeps_the_suggestions() {
+    use super::spell_correction::{CollationLanguageModel, SpellCorrection};
+
+    let schema = crate::Schema::from_toml(
+        r#"
+default_fields = ["body"]
+
+[analyzers.shingles]
+tokenizer = { type = "regex" }
+token_filters = [{ type = "lowercase" }, { type = "shingle", max_shingle_size = 3 }]
+
+[fields.body.Text]
+
+[fields.body_lm.Text]
+analyzer = "shingles"
+"#,
+    )
+    .unwrap();
+    let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new(Default::default()));
+    let engine = Engine::new(storage, schema).await.unwrap();
+    let words = [
+        "apple", "bread", "chair", "dance", "eagle", "flame", "grape", "house", "igloo", "jelly",
+        "knife", "lemon", "mango",
+    ];
+    let doc = Document::builder()
+        .add_text("body", words.join(" "))
+        .add_text("body_lm", "zzzz yyyy")
+        .build();
+    engine.put_document("1", doc).await.unwrap();
+    engine.commit().await.unwrap();
+
+    // Each word with its last letter replaced: one suggestion each, of one
+    // score.
+    let query: Vec<String> = words
+        .iter()
+        .map(|word| format!("{}x", &word[..4]))
+        .collect();
+    let request = || {
+        SearchRequestBuilder::new()
+            .query_dsl(query.join(" "))
+            .spell_correction(
+                SpellCorrection::new()
+                    .max_collation_tries(100)
+                    .language_model(
+                        CollationLanguageModel::new("body_lm").real_word_error_likelihood(0.8),
+                    ),
+            )
+            .limit(5)
+    };
+    let complete = engine
+        .search_with(
+            request().allow_partial_results(true).build(),
+            &Interrupt::never(),
+        )
+        .await
+        .unwrap();
+    let corrected = complete.spell_correction.unwrap();
+    assert!(
+        corrected
+            .suggestions
+            .iter()
+            .all(|suggestion| suggestion.words.len() == 1
+                && suggestion.words[0].score == corrected.suggestions[0].words[0].score),
+        "{corrected:?}"
+    );
+    assert!(!corrected.collations.is_empty());
+
+    // The 13 words' checks, then the ordering's first.
+    let (response, stops) = cut(&engine, request(), Site::SuggestToken, 14, true).await;
+    let ordered = response.spell_correction.unwrap();
+    assert_eq!(ordered.suggestions.len(), 13);
+    assert!(ordered.collations.is_empty());
+    assert_eq!(response.partial_reason, reason("while suggesting"));
+    assert!(!stops.contains(&Site::Start), "a try started: {stops:?}");
+}

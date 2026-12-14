@@ -17,7 +17,10 @@
 //! a given number of words, and keeps those that score above the text as it
 //! is.
 //! [`PhraseCorrector`] takes the candidates from an index and runs the
-//! search, as `Engine::suggest_phrase` does.
+//! search, as `Engine::suggest_phrase` does. [`ChoiceSearch`] ranks
+//! combinations of choices whose channel scores the caller gives and which
+//! may put several words in one position, as a search's spell correction
+//! orders its collations with a language model.
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -30,7 +33,8 @@ use crate::spelling::{DirectSpellChecker, SuggestMode};
 
 /// The most positions a phrase is scored for while searching its
 /// corrections, as Elasticsearch bounds the work of one request; past it the
-/// search fails, asking for fewer words.
+/// phrase suggester's search fails, asking for fewer words, and a search's
+/// spell correction tries the best collations it scored (Issue #2004).
 pub const MAX_STEPS: u64 = 10_000_000;
 
 /// The small number Elasticsearch's stupid backoff adds to a denominator.
@@ -558,9 +562,40 @@ impl<'s, 'm, 'f, F: TermFrequencies + ?Sized, C: FnMut() -> Result<()>> Search<'
 }
 
 /// A field's total term frequencies, read from an index reader.
-struct ReaderFrequencies<'r> {
-    reader: &'r dyn LexicalIndexReader,
-    field: &'r str,
+pub(crate) struct ReaderFrequencies<'r> {
+    /// The index reader.
+    pub(crate) reader: &'r dyn LexicalIndexReader,
+    /// The field of the n-grams.
+    pub(crate) field: &'r str,
+}
+
+/// The statistics of a language model over `field` in `reader`: the
+/// field's total term occurrences, and its distinct terms when the index
+/// has one segment, the number of documents otherwise, as Elasticsearch
+/// over Lucene takes them (distinct terms do not add up over segments);
+/// `None` when either is 0, a field with no terms.
+///
+/// # Errors
+///
+/// Returns the error of reading the field's statistics.
+pub(crate) fn model_statistics(
+    reader: &dyn LexicalIndexReader,
+    field: &str,
+) -> Result<Option<(u64, u64)>> {
+    let Some(stats) = reader.field_stats(field)? else {
+        return Ok(None);
+    };
+    let single = reader
+        .as_any()
+        .downcast_ref::<InvertedIndexReader>()
+        .is_some_and(|inverted| inverted.segment_count() == 1);
+    let vocabulary = stats.total_terms;
+    let distinct = if single {
+        stats.unique_terms
+    } else {
+        reader.max_doc()
+    };
+    Ok((vocabulary > 0 && distinct > 0).then_some((vocabulary, distinct)))
 }
 
 impl TermFrequencies for ReaderFrequencies<'_> {
@@ -624,20 +659,10 @@ impl PhraseCorrector<'_> {
         words: &[String],
         mut check: impl FnMut() -> Result<()>,
     ) -> Result<Vec<PhraseCorrection>> {
-        let Some(stats) = reader.field_stats(field)? else {
+        let Some((vocabulary, distinct)) = model_statistics(reader, field)? else {
             return Ok(Vec::new());
         };
-        let single = reader
-            .as_any()
-            .downcast_ref::<InvertedIndexReader>()
-            .is_some_and(|inverted| inverted.segment_count() == 1);
-        let vocabulary = stats.total_terms;
-        let distinct = if single {
-            stats.unique_terms
-        } else {
-            reader.max_doc()
-        };
-        if vocabulary == 0 || distinct == 0 || words.is_empty() {
+        if words.is_empty() {
             return Ok(Vec::new());
         }
         let frequencies = ReaderFrequencies { reader, field };
@@ -685,6 +710,277 @@ impl PhraseCorrector<'_> {
         }
         let (corrections, _) = self.channel.corrections(&model, &sets, &mut check)?;
         Ok(corrections)
+    }
+}
+
+/// One choice at a position of a [`ChoiceSearch`]: the words it puts
+/// there, its channel score, and whether it changes the text.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Choice {
+    /// The words, one or more: a word split in two puts two, and two words
+    /// joined into one take one position.
+    pub words: Vec<String>,
+    /// How likely the text was written for this choice: the string
+    /// similarity of a suggestion, or `real_word_error_likelihood` for the
+    /// text as written. It counts once for the position, whatever the
+    /// number of words.
+    pub channel: f64,
+    /// Whether the choice changes the text, which uses up one of the
+    /// search's changes.
+    pub change: bool,
+}
+
+/// A combination of choices, one per position, that a [`ChoiceSearch`]
+/// ranked.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChoiceCombination {
+    /// The index of the choice taken at each position.
+    pub choices: Vec<usize>,
+    /// The sum of those indexes; of one score, the smaller rank comes
+    /// first.
+    pub rank: usize,
+    /// `Σ log10(channel × P)` of the combination: the log of its score,
+    /// kept as a log so that a long phrase, whose score underflows, is
+    /// still ranked.
+    pub log_score: f64,
+}
+
+/// What a [`ChoiceSearch`] found.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChoiceRanking {
+    /// The best combinations, best first.
+    pub best: Vec<ChoiceCombination>,
+    /// The positions scored, each choice tried counting one.
+    pub steps: u64,
+    /// Whether every combination was scored; `false` when the search
+    /// stopped at its bound of steps, keeping the best of those it scored.
+    pub complete: bool,
+}
+
+/// The search over combinations of choices, one per position, by the noisy
+/// channel score of [`NoisyChannel`]: each position adds the log of its
+/// channel score and of the language model's probability of each of its
+/// words after the words before them. A choice may put several words; the
+/// caller gives every choice's channel score. It knows no query grammar; a
+/// search's spell correction orders its collations with it (Issue #2004).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChoiceSearch {
+    /// The most choices that change the text in a combination.
+    pub most_changes: usize,
+    /// The most combinations kept.
+    pub size: usize,
+    /// Whether a combination must change the text: when `true`, the one
+    /// that keeps every position as written is not ranked.
+    pub require_change: bool,
+}
+
+impl ChoiceSearch {
+    /// The best combinations of `positions`' choices, best first: by score,
+    /// then rank, then the choices, earlier indexes first, so that the order
+    /// does not depend on the walk.
+    ///
+    /// Once `size` combinations are kept, a branch whose log sum, with the
+    /// best channel score of each position left, is below the weakest of
+    /// them is not walked further. That loses nothing while no probability
+    /// is above 1, which holds for a field of shingles that emits unigrams:
+    /// an n-gram occurs at most as often as its first words, or its last
+    /// two.
+    ///
+    /// # Arguments
+    ///
+    /// * `model` - The language model.
+    /// * `positions` - Each position's choices, each with at least one
+    ///   word.
+    /// * `max_steps` - The most positions scored; past it the search stops
+    ///   and keeps the best of what it scored.
+    /// * `check` - Called every few thousand steps, to stop the search.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of reading a frequency or of `check`.
+    pub fn best<F: TermFrequencies + ?Sized>(
+        &self,
+        model: &LanguageModel<'_, F>,
+        positions: &[Vec<Choice>],
+        max_steps: u64,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<ChoiceRanking> {
+        // The most each position from `at` on can add: the log of its best
+        // channel score, as no probability is above 1.
+        let mut rest = vec![0.0; positions.len() + 1];
+        for at in (0..positions.len()).rev() {
+            let best = positions[at]
+                .iter()
+                .map(|choice| choice.channel.log10())
+                .fold(f64::NEG_INFINITY, f64::max);
+            rest[at] = rest[at + 1] + best;
+        }
+        let mut walk = Walk {
+            search: self,
+            model,
+            positions,
+            rest,
+            words: Vec::new(),
+            choices: Vec::with_capacity(positions.len()),
+            heap: BinaryHeap::new(),
+            steps: 0,
+            max_steps,
+            stopped: false,
+            check: &mut check,
+        };
+        if self.size > 0 {
+            walk.visit(0, 0.0, 0, self.most_changes, false)?;
+        }
+        let (steps, complete) = (walk.steps, !walk.stopped);
+        let mut best: Vec<ChoiceCombination> = walk.heap.into_iter().map(|c| c.0).collect();
+        best.sort_by(|a, b| RankedChoice::order(b, a));
+        Ok(ChoiceRanking {
+            best,
+            steps,
+            complete,
+        })
+    }
+}
+
+/// A combination in the heap of the best ones: the weakest on top.
+struct RankedChoice(ChoiceCombination);
+
+impl RankedChoice {
+    /// How `a` compares with `b` in strength: the higher score, then the
+    /// smaller rank, then the choices with the earlier indexes.
+    fn order(a: &ChoiceCombination, b: &ChoiceCombination) -> Ordering {
+        a.log_score
+            .total_cmp(&b.log_score)
+            .then_with(|| b.rank.cmp(&a.rank))
+            .then_with(|| b.choices.cmp(&a.choices))
+    }
+}
+
+impl PartialEq for RankedChoice {
+    fn eq(&self, other: &Self) -> bool {
+        Self::order(&self.0, &other.0) == Ordering::Equal
+    }
+}
+
+impl Eq for RankedChoice {}
+
+impl PartialOrd for RankedChoice {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for RankedChoice {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // The weakest is the greatest, at the top of the max-heap.
+        Self::order(&other.0, &self.0)
+    }
+}
+
+/// The depth-first walk of [`ChoiceSearch::best`].
+struct Walk<'s, 'm, 'c, F: TermFrequencies + ?Sized, C: FnMut() -> Result<()>> {
+    search: &'s ChoiceSearch,
+    model: &'s LanguageModel<'m, F>,
+    positions: &'s [Vec<Choice>],
+    /// The most the positions from each index on can add to a log sum.
+    rest: Vec<f64>,
+    /// The words chosen so far, every word of every position.
+    words: Vec<&'s str>,
+    /// The choice taken at each position so far.
+    choices: Vec<usize>,
+    heap: BinaryHeap<RankedChoice>,
+    steps: u64,
+    max_steps: u64,
+    /// Whether the walk stopped at `max_steps`.
+    stopped: bool,
+    check: &'c mut C,
+}
+
+impl<'s, F: TermFrequencies + ?Sized, C: FnMut() -> Result<()>> Walk<'s, '_, '_, F, C> {
+    /// Choose position `at` onwards, with `sum` the log sum so far, `rank`
+    /// the sum of the indexes so far, `budget` changes left, and `changed`
+    /// whether a choice so far changed the text.
+    fn visit(
+        &mut self,
+        at: usize,
+        sum: f64,
+        rank: usize,
+        budget: usize,
+        changed: bool,
+    ) -> Result<()> {
+        if at == self.positions.len() {
+            if changed || !self.search.require_change {
+                self.offer(ChoiceCombination {
+                    choices: self.choices.clone(),
+                    rank,
+                    log_score: sum,
+                });
+            }
+            return Ok(());
+        }
+        // A branch that cannot beat the weakest of a full heap is cut; one
+        // that could tie it goes on, as the rank breaks the tie.
+        if self.heap.len() == self.search.size
+            && let Some(weakest) = self.heap.peek()
+            && sum + self.rest[at] < weakest.0.log_score
+        {
+            return Ok(());
+        }
+        for (index, choice) in self.positions[at].iter().enumerate() {
+            if choice.change && budget == 0 {
+                continue;
+            }
+            if self.steps >= self.max_steps {
+                self.stopped = true;
+                return Ok(());
+            }
+            self.steps += 1;
+            if self.steps.is_multiple_of(4096) {
+                (self.check)()?;
+            }
+            let from = self.words.len();
+            self.words.extend(choice.words.iter().map(String::as_str));
+            self.choices.push(index);
+            let result = self.score(from, choice.channel).and_then(|add| {
+                self.visit(
+                    at + 1,
+                    sum + add,
+                    rank + index,
+                    budget - usize::from(choice.change),
+                    changed || choice.change,
+                )
+            });
+            self.words.truncate(from);
+            self.choices.pop();
+            result?;
+            if self.stopped {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// The log of `channel` and of the probability of each word from
+    /// `from` on, after the words before it.
+    fn score(&self, from: usize, channel: f64) -> Result<f64> {
+        let mut add = channel.log10();
+        for at in from..self.words.len() {
+            add += self.model.probability(&self.words, at)?.log10();
+        }
+        Ok(add)
+    }
+
+    /// Keep `combination` if it is among the best `size`.
+    fn offer(&mut self, combination: ChoiceCombination) {
+        let ranked = RankedChoice(combination);
+        if self.heap.len() < self.search.size {
+            self.heap.push(ranked);
+        } else if let Some(weakest) = self.heap.peek()
+            && RankedChoice::order(&ranked.0, &weakest.0) == Ordering::Greater
+        {
+            self.heap.pop();
+            self.heap.push(ranked);
+        }
     }
 }
 
@@ -1017,5 +1313,248 @@ mod tests {
         assert!(linear(0.5, 0.3, 0.2).validate().is_ok());
         assert!(linear(0.5, 0.3, 0.3).validate().is_err());
         assert!(linear(-0.1, 0.9, 0.2).validate().is_err());
+    }
+
+    /// A choice of the words of `text`, split at spaces.
+    fn choice(text: &str, channel: f64, change: bool) -> Choice {
+        Choice {
+            words: text.split(' ').map(str::to_string).collect(),
+            channel,
+            change,
+        }
+    }
+
+    fn choice_search(most_changes: usize, size: usize, require_change: bool) -> ChoiceSearch {
+        ChoiceSearch {
+            most_changes,
+            size,
+            require_change,
+        }
+    }
+
+    /// The choices of each combination `ranking` kept, best first.
+    fn choices_of(ranking: &ChoiceRanking) -> Vec<Vec<usize>> {
+        ranking.best.iter().map(|c| c.choices.clone()).collect()
+    }
+
+    /// Issue #2004: a choice of two words, a word split in two, scores each
+    /// word after the words before it and its channel once, as the phrase of
+    /// the words chosen would score; it then counts for the next position's
+    /// n-grams.
+    #[test]
+    fn a_choice_of_two_words_scores_each_word_and_its_channel_once() {
+        let table = Table::of(&[
+            ("ice", 2),
+            ("cream", 2),
+            ("cone", 1),
+            ("icecream", 1),
+            ("ice cream", 2),
+            ("cream cone", 1),
+            ("ice cream cone", 1),
+        ]);
+        let model = LanguageModel::new(&table, " ", 3, 10, 7, Smoothing::default());
+        let positions = vec![
+            vec![
+                choice("icecream", 0.9, false),
+                choice("ice cream", 0.8, true),
+            ],
+            vec![choice("cone", 0.9, false)],
+        ];
+        let ranking = choice_search(1, 5, false)
+            .best(&model, &positions, MAX_STEPS, || Ok(()))
+            .unwrap();
+        assert_eq!(choices_of(&ranking), [[1, 0], [0, 0]]);
+        let close = |a: f64, b: f64| assert!((a - b).abs() < 1e-12, "{a} != {b}");
+        let split = ["ice", "cream", "cone"];
+        let p = |words: &[&str], at| model.probability(words, at).unwrap().log10();
+        close(
+            ranking.best[0].log_score,
+            0.8_f64.log10() + p(&split, 0) + p(&split, 1) + 0.9_f64.log10() + p(&split, 2),
+        );
+        let whole = ["icecream", "cone"];
+        close(
+            ranking.best[1].log_score,
+            0.9_f64.log10() + p(&whole, 0) + 0.9_f64.log10() + p(&whole, 1),
+        );
+        assert_eq!(ranking.best[0].rank, 1);
+        // Two choices at the first position, each with the one of the second.
+        assert_eq!(ranking.steps, 4);
+        assert!(ranking.complete);
+    }
+
+    /// Issue #2004: with `require_change`, the combination that keeps every
+    /// position as written is not ranked; without, it is.
+    #[test]
+    fn the_text_as_written_is_ranked_only_when_no_change_is_required() {
+        let table = Table::of(&[]);
+        let model = LanguageModel::new(&table, " ", 1, 10, 10, Smoothing::default());
+        let positions = vec![
+            vec![choice("a", 0.95, false), choice("b", 0.5, true)],
+            vec![choice("c", 0.95, false)],
+        ];
+        let required = choice_search(1, 5, true)
+            .best(&model, &positions, MAX_STEPS, || Ok(()))
+            .unwrap();
+        assert_eq!(choices_of(&required), [[1, 0]]);
+        let any = choice_search(1, 5, false)
+            .best(&model, &positions, MAX_STEPS, || Ok(()))
+            .unwrap();
+        assert_eq!(choices_of(&any), [[0, 0], [1, 0]]);
+    }
+
+    /// Issue #2004: a combination changes at most `most_changes` positions,
+    /// and at most `size` combinations are kept.
+    #[test]
+    fn the_changes_and_the_count_are_bounded() {
+        let table = Table::of(&[]);
+        let model = LanguageModel::new(&table, " ", 1, 10, 10, Smoothing::default());
+        let both = vec![choice("a", 0.95, false), choice("x", 0.9, true)];
+        let positions = vec![both.clone(), both];
+        let best = |most, size| {
+            choices_of(
+                &choice_search(most, size, true)
+                    .best(&model, &positions, MAX_STEPS, || Ok(()))
+                    .unwrap(),
+            )
+        };
+        assert_eq!(best(1, 5), [[0, 1], [1, 0]]);
+        assert_eq!(best(2, 5), [vec![0, 1], vec![1, 0], vec![1, 1]]);
+        assert_eq!(best(2, 1), [[0, 1]]);
+        // Keeping none, it does not walk at all.
+        let none = choice_search(2, 0, true)
+            .best(&model, &positions, MAX_STEPS, || Ok(()))
+            .unwrap();
+        assert!(none.best.is_empty());
+        assert_eq!(none.steps, 0);
+    }
+
+    /// Issue #2004: of one score, the smaller rank comes first, then the
+    /// choices with the earlier indexes.
+    #[test]
+    fn ties_go_to_the_smaller_rank_then_the_earlier_choices() {
+        let table = Table::of(&[]);
+        let model = LanguageModel::new(&table, " ", 1, 10, 10, Smoothing::default());
+        let positions = vec![
+            vec![
+                choice("a", 0.5, false),
+                choice("x", 0.5, true),
+                choice("y", 0.5, true),
+            ],
+            vec![choice("b", 0.5, false), choice("z", 0.5, true)],
+        ];
+        let ranking = choice_search(2, 10, false)
+            .best(&model, &positions, MAX_STEPS, || Ok(()))
+            .unwrap();
+        assert_eq!(
+            choices_of(&ranking),
+            [[0, 0], [0, 1], [1, 0], [1, 1], [2, 0], [2, 1]]
+        );
+        assert_eq!(
+            ranking.best.iter().map(|c| c.rank).collect::<Vec<_>>(),
+            [0, 1, 1, 2, 2, 3]
+        );
+    }
+
+    /// Issue #2004: the search stops at `max_steps`, keeping the best of the
+    /// combinations it scored, and says it did not score them all.
+    #[test]
+    fn the_search_stops_at_its_bound_with_the_best_it_scored() {
+        let table = Table::of(&[]);
+        let model = LanguageModel::new(&table, " ", 1, 10, 10, Smoothing::default());
+        let three = vec![
+            choice("a", 0.95, false),
+            choice("x", 0.5, true),
+            choice("y", 0.4, true),
+        ];
+        let positions = vec![three.clone(), three];
+        let search = choice_search(2, 10, false);
+        let cut = search.best(&model, &positions, 4, || Ok(())).unwrap();
+        // "a" then each of the second position's three, before "x".
+        assert_eq!(choices_of(&cut), [[0, 0], [0, 1], [0, 2]]);
+        assert_eq!(cut.steps, 4);
+        assert!(!cut.complete);
+        // 3 choices at the first position, each with 3 at the second.
+        let whole = search.best(&model, &positions, 12, || Ok(())).unwrap();
+        assert_eq!(whole.best.len(), 9);
+        assert_eq!(whole.steps, 12);
+        assert!(whole.complete);
+    }
+
+    /// Issue #2004: the search calls `check` every 4096 steps and stops at
+    /// its error.
+    #[test]
+    fn the_choice_search_can_be_stopped() {
+        let table = Table::of(&[]);
+        let model = LanguageModel::new(&table, " ", 1, 10, 10, Smoothing::default());
+        let three = vec![
+            choice("a", 0.95, false),
+            choice("x", 0.5, true),
+            choice("y", 0.4, true),
+        ];
+        // 3 + 9 + ... + 3^8 = 9,840 steps; the heap holds all 3^8
+        // combinations, so no branch is cut.
+        let positions = vec![three; 8];
+        let search = choice_search(8, 10_000, false);
+        let error = search
+            .best(&model, &positions, MAX_STEPS, || {
+                Err(LaurusError::invalid_argument("stop"))
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("stop"), "{error}");
+        let mut calls = 0;
+        let whole = search
+            .best(&model, &positions, MAX_STEPS, || {
+                calls += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(whole.steps, 9_840);
+        assert_eq!(calls, 2);
+    }
+
+    /// Issue #2004: once the heap is full, a branch that cannot beat its
+    /// weakest is cut, which keeps the same best combinations with fewer
+    /// steps; a channel score above 1 counts in the bound.
+    #[test]
+    fn branches_that_cannot_win_are_cut() {
+        let table = Table::of(&[("x", 9), ("y", 1)]);
+        let model = LanguageModel::new(&table, " ", 1, 20, 4, Smoothing::default());
+        let three = vec![
+            choice("a", 0.95, false),
+            choice("x", 0.5, true),
+            choice("y", 0.4, true),
+        ];
+        // The best kept choice is "x": channel 0.5 times (1 + 9) / 24 beats
+        // "a" at 0.95 / 24.
+        let positions = vec![three.clone(); 6];
+        for size in [1, 3] {
+            let whole = choice_search(6, 10_000, false)
+                .best(&model, &positions, MAX_STEPS, || Ok(()))
+                .unwrap();
+            let cut = choice_search(6, size, false)
+                .best(&model, &positions, MAX_STEPS, || Ok(()))
+                .unwrap();
+            assert_eq!(cut.best, whole.best[..size], "{size}");
+            assert_eq!(whole.steps, 1_092);
+            assert!(cut.steps < whole.steps / 2, "{size}: {}", cut.steps);
+            assert!(cut.complete);
+        }
+        // A channel score far above 1 at the last position lifts every
+        // branch that reaches it by more than the positions before it can
+        // lower it: the bound of each earlier position counts it, so no
+        // branch is cut before it gets there.
+        let table = Table::of(&[("x", 5), ("y", 1)]);
+        let model = LanguageModel::new(&table, " ", 1, 20, 4, Smoothing::default());
+        let mut lifted = vec![three.clone(); 3];
+        lifted.push(vec![choice("a", 0.95, false), choice("y", 1e6, true)]);
+        let whole = choice_search(4, 10_000, false)
+            .best(&model, &lifted, MAX_STEPS, || Ok(()))
+            .unwrap();
+        for size in 1..=4 {
+            let cut = choice_search(4, size, false)
+                .best(&model, &lifted, MAX_STEPS, || Ok(()))
+                .unwrap();
+            assert_eq!(cut.best, whole.best[..size], "lifted, {size}");
+        }
     }
 }

@@ -121,9 +121,13 @@ use laurus::analysis::tokenizer::regex::RegexTokenizer;
 use laurus::lexical::InvertedIndexConfig;
 use laurus::lexical::index::LexicalIndex;
 use laurus::lexical::index::inverted::InvertedIndex;
+use laurus::lexical::index::inverted::reader::InvertedIndexReader;
+use laurus::lexical::reader::LexicalIndexReader;
+use laurus::spelling::phrase::MAX_STEPS;
 use laurus::spelling::{
-    DirectSpellChecker, NoisyChannel, PhraseCorrector, Smoothing, StringDistance, SuggestMode,
-    SuggestWord, SuggestWordComparator, WordBreakSpellChecker,
+    Choice, ChoiceSearch, DirectSpellChecker, LanguageModel, NoisyChannel, PhraseCorrector,
+    Smoothing, StringDistance, SuggestMode, SuggestWord, SuggestWordComparator, TermFrequencies,
+    WordBreakSpellChecker,
 };
 use laurus::storage::Storage;
 use laurus::storage::file::{FileStorage, FileStorageConfig};
@@ -1191,6 +1195,94 @@ fn phrase_index_for(docs: usize, rebuild: bool) -> InvertedIndex {
     cached_index(&format!("phrase_{docs}"), config, docs, rebuild)
 }
 
+/// A field's total term frequencies, read from a reader (Issue #2004).
+struct FieldFrequencies<'r> {
+    reader: &'r dyn LexicalIndexReader,
+    field: &'r str,
+}
+
+impl TermFrequencies for FieldFrequencies<'_> {
+    fn total_frequency(&self, term: &str) -> laurus::Result<u64> {
+        Ok(self
+            .reader
+            .term_info(self.field, term)?
+            .map_or(0, |info| info.total_freq))
+    }
+}
+
+/// The language model's statistics of `field`: its total term
+/// occurrences, and its distinct terms with one segment, the number of
+/// documents with several, as `Engine::suggest_phrase` takes them.
+fn model_statistics(reader: &dyn LexicalIndexReader, field: &str) -> (u64, u64) {
+    let stats = reader
+        .field_stats(field)
+        .expect("field stats")
+        .expect("the field's stats");
+    let single = reader
+        .as_any()
+        .downcast_ref::<InvertedIndexReader>()
+        .is_some_and(|inverted| inverted.segment_count() == 1);
+    let distinct = if single {
+        stats.unique_terms
+    } else {
+        reader.max_doc()
+    };
+    (stats.total_terms, distinct)
+}
+
+/// The first collation a search's spell correction with a language model
+/// tries (Issue #2004): each word's choices are its suggestions, which a
+/// word the index holds gets only in `Always`, and the word as written; the
+/// best combination that changes a word, with no limit on how many. The
+/// words are plain words of the query, so no suggestion is left out for the
+/// grammar, as the engine leaves out one it would read differently; and the
+/// word as written is the last choice, which only breaks ties.
+fn ranked_collation<F: TermFrequencies + ?Sized>(
+    model: &LanguageModel<'_, F>,
+    query: &[String],
+    suggestions: &[Vec<SuggestWord>],
+) -> Vec<String> {
+    let positions: Vec<Vec<Choice>> = query
+        .iter()
+        .zip(suggestions)
+        .map(|(word, suggested)| {
+            let mut choices: Vec<Choice> = suggested
+                .iter()
+                .filter(|s| s.string != *word)
+                .map(|s| Choice {
+                    words: vec![s.string.clone()],
+                    channel: f64::from(s.score),
+                    change: true,
+                })
+                .collect();
+            choices.push(Choice {
+                words: vec![word.clone()],
+                channel: 0.95,
+                change: false,
+            });
+            choices
+        })
+        .collect();
+    let search = ChoiceSearch {
+        most_changes: positions.len(),
+        size: 1,
+        require_change: true,
+    };
+    let ranking = search
+        .best(model, &positions, MAX_STEPS, || Ok(()))
+        .expect("rank the collations");
+    ranking.best.first().map_or_else(
+        || query.to_vec(),
+        |best| {
+            best.choices
+                .iter()
+                .zip(&positions)
+                .map(|(&choice, choices)| choices[choice].words.join(" "))
+                .collect()
+        },
+    )
+}
+
 /// The share of `hits` and its 95% interval, as fractions.
 fn share(hits: &[f64], seed: u64) -> serde_json::Value {
     let (mean, lo, hi) = bootstrap(hits, seed);
@@ -1234,10 +1326,27 @@ fn main_phrase(args: &Args) {
         },
     };
     let modes = [SuggestMode::WhenNotInIndex, SuggestMode::Always];
+    // Issue #2004: the language model of a search's spell correction, over
+    // the field of shingles, its words' suggestions from the standard field.
+    let frequencies = FieldFrequencies {
+        reader: reader.as_ref(),
+        field: FIELD,
+    };
+    let (vocabulary, distinct) = model_statistics(reader.as_ref(), FIELD);
+    let model = LanguageModel::new(
+        &frequencies,
+        " ",
+        3,
+        vocabulary,
+        distinct,
+        Smoothing::default(),
+    );
     let mut base = Vec::new();
     let mut base_plain = Vec::new();
     let mut hits = vec![Vec::new(); modes.len()];
+    let mut ranked_hits = vec![Vec::new(); modes.len()];
     let mut micros = vec![Vec::new(); modes.len()];
+    let mut ranked_micros = vec![Vec::new(); modes.len()];
     let mut correctable = Vec::new();
     for (query, corrections) in &phrases {
         let held = corrections.iter().any(|correction| {
@@ -1262,15 +1371,18 @@ fn main_phrase(args: &Args) {
         base.push(f64::from(u8::from(corrections.contains(&collation))));
         // A word the standard analyzer drops (a stop word) or changes is
         // left as written, as a search's spell correction leaves it.
+        let checked = |word: &String| {
+            let tokens: Vec<String> = standard
+                .analyze(word)
+                .expect("analyze")
+                .map(|token| token.text)
+                .collect();
+            tokens.len() == 1 && tokens[0] == *word
+        };
         let plain_collation: Vec<String> = query
             .iter()
             .map(|word| {
-                let tokens: Vec<String> = standard
-                    .analyze(word)
-                    .expect("analyze")
-                    .map(|token| token.text)
-                    .collect();
-                if tokens.len() != 1 || tokens[0] != *word {
+                if !checked(word) {
                     return word.clone();
                 }
                 first
@@ -1288,6 +1400,23 @@ fn main_phrase(args: &Args) {
             .collect();
         base_plain.push(f64::from(u8::from(corrections.contains(&plain_collation))));
         for (at, &mode) in modes.iter().enumerate() {
+            // Issue #2004: 5 suggestions per word from the standard field,
+            // the collations ordered by the language model.
+            let started = Instant::now();
+            let suggestions: Vec<Vec<SuggestWord>> = query
+                .iter()
+                .map(|word| {
+                    if !checked(word) {
+                        return Vec::new();
+                    }
+                    first
+                        .suggest_similar(plain_reader.as_ref(), FIELD, word, 5, mode)
+                        .expect("suggest")
+                })
+                .collect();
+            let top = ranked_collation(&model, query, &suggestions);
+            ranked_micros[at].push(started.elapsed().as_secs_f64() * 1e6);
+            ranked_hits[at].push(f64::from(u8::from(corrections.contains(&top))));
             let started = Instant::now();
             let found = corrector(mode)
                 .corrections(reader.as_ref(), FIELD, query, || Ok(()))
@@ -1334,22 +1463,31 @@ fn main_phrase(args: &Args) {
                 "minus_first_collation": share(&diffs, SEED ^ (at as u64 + 11)),
                 "minus_first_collation_plain": share(&plain_diffs, SEED ^ (at as u64 + 31)),
             });
+            let ranked = pick(&ranked_hits[at], only);
+            let ranked_diffs: Vec<f64> =
+                ranked.iter().zip(&plain_hits).map(|(a, b)| a - b).collect();
+            row[format!("ranked_collation_{mode:?}")] = serde_json::json!({
+                "top1": share(&ranked, SEED ^ (at as u64 + 41)),
+                "minus_first_collation_plain": share(&ranked_diffs, SEED ^ (at as u64 + 51)),
+            });
         }
         eprintln!("[eval] {row}");
         results.push(row);
     }
     let mut times = serde_json::Map::new();
     for (at, mode) in modes.iter().enumerate() {
-        let mut sorted = micros[at].clone();
-        if sorted.is_empty() {
-            continue;
+        for (name, samples) in [("", &micros[at]), ("ranked_collation_", &ranked_micros[at])] {
+            let mut sorted = samples.clone();
+            if sorted.is_empty() {
+                continue;
+            }
+            sorted.sort_by(f64::total_cmp);
+            let q = |f: f64| sorted[((sorted.len() - 1) as f64 * f).round() as usize];
+            times.insert(
+                format!("{name}{mode:?}"),
+                serde_json::json!({ "median_us": q(0.5), "p90_us": q(0.9), "max_us": q(1.0) }),
+            );
         }
-        sorted.sort_by(f64::total_cmp);
-        let q = |f: f64| sorted[((sorted.len() - 1) as f64 * f).round() as usize];
-        times.insert(
-            format!("{mode:?}"),
-            serde_json::json!({ "median_us": q(0.5), "p90_us": q(0.9), "max_us": q(1.0) }),
-        );
     }
     eprintln!(
         "[eval] phrase times {}",

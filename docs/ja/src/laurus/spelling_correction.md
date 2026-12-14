@@ -365,6 +365,55 @@ collation では、プレーンなタームに入れる分割を句として書�
 
 直せる組は、索引が部分（結合ではつないだ語）を持つ組で、割合はその組についての値と 95% の区間です。`WhenNotInIndex` では、索引にある語は分割せず、2 語とも索引にあるときはつなぎません。結合の 664 組のうち 651 組がそうです。誤って分けて書いた語は、たいていそれぞれが語として成り立つためです（"pickup" に対する "pick up"）。そのため、既定のモードでは結合はほとんど出ません。`Always` では、索引がつないだ語（ただ 1 つの候補）を持てば、結合は必ず見つかります。
 
+### 言語モデルの順
+
+`language_model`（Issue #2004）は、試す collation を、Solr の順位の代わりに、shingle のフィールドの n-gram の言語モデルの点の順に並べます。点の付け方は[句の修正候補](#句の修正候補)と同じです。単語の 2 つの修正候補のうち、次の単語に合うほうを先に試します。デフォルトの `None` では Solr の順のままです。今のところ、受けるのは Rust の API だけです。
+
+```rust
+use laurus::{CollationLanguageModel, SearchRequestBuilder, SpellCorrection};
+
+// The index holds "ball game" once and "bell tower" three times, in `body`,
+// the default field, and in `body_shingles`, a field of shingles. "bell" is
+// more frequent, so the checker suggests it first for "bxll".
+let correction = SpellCorrection::new()
+    .num_sug(2)
+    .max_collations(2)
+    .max_collation_tries(2)
+    .language_model(CollationLanguageModel::new("body_shingles"));
+let request = SearchRequestBuilder::new()
+    .query_dsl("bxll game")
+    .spell_correction(correction)
+    .build();
+let response = engine.search(request).await?;
+let collations = response.spell_correction.unwrap().collations;
+assert_eq!(collations[0].query, "ball game");
+assert_eq!(collations[1].query, "bell game");
+```
+
+- **句:** クエリのトークンを、クエリ文字列の中の順に、フィールドにかかわらず 1 つの句とします。ほかのトークンに積まれたトークン（同義語）は除きます。トークンの選択肢は、その場所に置ける修正候補と、書いたままのトークンです。書いたままのトークンは常に選択肢に入ります。修正候補の無いトークンはそのまま残します。分割は句の 2 語、結合は 2 つのトークンの代わりの 1 語です。
+- **点:** 各位置は、channel の点（修正候補の `score`、つまりトークンとの文字列の類似度（`string_distance`）か、書いたままのトークンでは `real_word_error_likelihood`）と、前の単語の後にその位置の単語が続く確率を掛けます。確率は、言語モデルの `field` の n-gram の出現の総数から、[句の点の付け方](#句の点の付け方)のとおりに出します。組み合わせの点は `exp(Σ log10(channel × P))` です。
+- **調べる組み合わせ:** 変える単語が `max_errors` 個まで（デフォルトでは数の制限なし）で、少なくとも 1 つの単語を変える組み合わせです。スペル修正は、書いたままのクエリの見つけたドキュメントが少ないから動くので、書いたままのクエリは順位に入れず、試しの回数も使いません。結合は 1 つの変更と数えます。組み合わせは点の高い順に取り出し、点が同じなら Solr の順位、結合の組、選択肢の順に並べるので、順はいつも同じです。順位では、書いたままのトークンを最後の修正候補と数えます（`Always` でインデックスにある単語では最初）。取り出した組み合わせはそれぞれ `max_collation_tries` の 1 回を使い、前に取り出したものと同じ文字列になる組み合わせは、上と同じく検索しません。
+- **上限:** `max_collation_tries` 個の組み合わせを持った後は、残りの各単語で最もよい channel の点を取っても、持っているものの最も弱いものに届かない枝は、たどりません。unigram も出す shingle のフィールドでは、どの n-gram の確率も 1 を超えないので、これで失うものはありません。点を付けるのは 10,000,000 位置（`laurus::spelling::phrase::MAX_STEPS`）までです。超えたら、検索を失敗させず、点を付けたものの中でよいものを試し、警告をログに出します。検索できない collation を捨ててログに出すのと同じ扱いです。`max_errors` を設定しないと、修正候補の多い単語が並ぶ長いクエリでは上限に届くことがあります。`max_errors` で組み合わせを抑えられます。
+- **フィールド:** `field` は、unigram も出す shingle フィルターで解析する、索引つきの Text フィールドでなければなりません。単語がクエリのフィールドと同じになるよう、トークナイザーとフィルターをクエリのフィールドと揃えます。タームの無いフィールドでは Solr の順のままです。`gram_size` のデフォルトは shingle フィルターの `max_shingle_size` で、`separator` はその `token_separator` に合わせます。
+
+| `CollationLanguageModel` のフィールド | デフォルト | Elasticsearch の phrase suggester | 説明 |
+| :--- | :--- | :--- | :--- |
+| `field` | — | `field` | n-gram を数える shingle の Text フィールド |
+| `smoothing` | stupid backoff、0.4 | `smoothing` | [句の要求](#句の要求)と同じ |
+| `real_word_error_likelihood` | `0.95` | `real_word_error_likelihood` | 書いたままのトークンの channel の点。0 より大きい |
+| `max_errors` | `None`（すべての単語） | `max_errors`（`0.5`） | collation が変える単語の最大数。1 以上なら数、1 未満なら単語の数に対する割合で、少なくとも 1。Elasticsearch の 0.5 では、誤った単語が 2 つのクエリで 1 つしか直せない |
+| `gram_size` | フィールドの shingle フィルターの `max_shingle_size`。無ければ `1` | `gram_size` | 点を付ける n-gram の最大の長さ。1 以上 |
+| `separator` | `" "` | `separator` | フィールドのタームの中で n-gram の単語をつなぐ文字列。shingle フィルターの `token_separator` に合わせる。laurus はスキーマから読まない |
+
+**修正の見つかる割合:** `spelling_ranking_eval --phrase` は、[修正の見つかる割合](#修正の見つかる割合)と同じクエリと文章で、言語モデルで最初に試す collation も測ります。単語ごとに、standard アナライザーのフィールドから取った上位 5 つの修正候補と書いたままの単語を、shingle のフィールドの trigram のモデル（デフォルトの設定）で並べます。文法のために修正候補を除くことはしないので、エンジンの順の近似です。最初の collation が正解と一致する割合で、括弧の中は 95% の区間です。
+
+| クエリ | Solr の順 | 言語モデル、`WhenNotInIndex` | 言語モデル、`Always` |
+| :--- | ---: | ---: | ---: |
+| すべて（4,983 件） | 16.3% [15.3, 17.4] | 16.4% [15.3, 17.3] | 26.9% [25.7, 28.2] |
+| 直せるもの（4,584 件） | 17.7% [16.6, 18.8] | 17.7% [16.6, 18.7] | 29.1% [27.8, 30.4] |
+
+`Always` では、言語モデルの最初の collation は、Solr の順より 10.6 ポイント多く正解と一致しました（95% の区間は [9.2, 11.9]）。shingle のフィールドから修正候補を取る `suggest_phrase` の先頭の修正候補よりは、3.7 ポイント少なくなりました。インデックスにある単語に修正候補が出ない `WhenNotInIndex` では、同じ割合でした（+0.0 ポイント [−0.6, +0.7]）。修正候補を取って並べる時間は、`Always` で 0.9 ms（中央値。90 パーセンタイルは 1.6 ms、最大 128 ms）、`WhenNotInIndex` で 24 µs（90 パーセンタイルは 0.29 ms、最大 1.1 ms）でした。evo-x2 の 1 スレッドで 2 回測りました。load average は 2.2〜3.9 で、ほかのビルドは動いていません。文章を 2 万件にすると、Solr の順より低くなりました（`WhenNotInIndex` で 20.5%、`Always` で 12.5%、Solr の順は 25.3%）。phrase suggester と同じく、小さいフィールドの n-gram は疎すぎて、順を決められません。
+
 ### 検索の設定
 
 | `SpellCorrection` のフィールド | デフォルト | Solr | 説明 |
@@ -378,6 +427,7 @@ collation では、プレーンなタームに入れる分割を句として書�
 | `suggest_mode` | `WhenNotInIndex` | `spellcheck.onlyMorePopular`、`spellcheck.alternativeTermCount` | 単語が修正候補を得る場合。`Always` では、Solr と同じく、インデックスにある単語はそれ自身を最初の修正候補にするので、正しい綴りの単語はそのまま残る |
 | `break_words` | `false` | `WordBreakSolrSpellChecker` の `breakWords` | 語を、そのフィールドのターム 2 つに分ける候補も出す（[語の分割と結合](#語の分割と結合)） |
 | `combine_words` | `false` | `WordBreakSolrSpellChecker` の `combineWords` | 隣り合う 2 語を、そのフィールドのターム 1 つにつなぐ候補も出す（[語の分割と結合](#語の分割と結合)） |
+| `language_model` | `None` | — | 試す collation を、shingle のフィールドの n-gram のモデルで並べる `CollationLanguageModel`（[言語モデルの順](#言語モデルの順)） |
 | `max_edits`、`min_prefix`、`max_inspections`、`accuracy`、`threshold_frequency`、`min_query_length`、`max_query_length`、`max_query_frequency`、`comparator`、`string_distance` | `DirectSpellChecker` のもの | スペルチェッカーの設定 | スペルチェッカーの[設定](#設定)。`Engine::suggest` の[要求](#要求)と同じく確かめる。トークンは解析済みなので、小文字への変換は切る |
 
 次の場合、検索は何も検索する前に `InvalidArgument` で失敗します。
@@ -386,6 +436,7 @@ collation では、プレーンなタームに入れる分割を句として書�
 - `field` が索引つきの Text フィールドでない（[エラー](#エラー)と同じ）。
 - `max_collations`、`max_collation_tries`、`num_sug`、`max_inspections` のどれかが 0、またはスペルチェッカーが拒む設定か、有限でない設定。
 - `max_collation_tries` がエンジンの `QueryLimits::max_collation_tries`（デフォルトは 100）より大きい。
+- `language_model` の `field` が索引つきの Text フィールドでない。または、`real_word_error_likelihood` か `max_errors` が有限で 0 より大きい値でない、`gram_size` が 0、`separator` が空、平滑化の設定が拒まれる。
 
 調べる単語が `QueryLimits::max_suggest_tokens`（デフォルトは 1,000）より多いときも、`InvalidArgument` で失敗します。
 
@@ -412,6 +463,7 @@ collation では、プレーンなタームに入れる分割を句として書�
 - Solr も組み合わせを同じ和（ただし、トークンのすべての修正候補の中の位置の和）で並べますが、別の順で `spellcheck.maxCollationEvaluations`（10,000）個まで数え上げ、届いたものからよいものを選びます。その上限を超えると、順位によらず、前の単語を変える組み合わせには届きません。Laurus はよい順に取り出すので、その上限は要らず、代わりに試しの数を `QueryLimits::max_collation_tries` で抑えます。
 - collation は、置き換えた単語と件数を常に返します。Solr は `spellcheck.collateExtendedResults` のときに返します。
 - `replace_below` を設定すると、Laurus は collation の検索結果を返します。Solr は collation を返すだけです。
+- `language_model` を設定すると、Laurus は、Elasticsearch の phrase suggester が修正候補に点を付けるのと同じく、n-gram のモデルで collation を並べます。Solr にはこの並べ方はありません。
 - 語の分割と結合（[語の分割と結合](#語の分割と結合)）: Laurus はプレーンなタームに入れる分割を句として書きます。Solr は部分を節として書き、各部分にトークンの `+` か `-` を付け、明示の演算子のあるクエリでは括弧の中で `AND` でつなぎます。Laurus の文法はフィールドの後に括弧を書けず、節は既定で任意なので、部分を節にすると、フィールドが外れるか、どちらかの語だけのドキュメントも見つかるためです。Laurus は演算子をまたいで語をつなぎません。Solr は `zxcv AND qwtp` を `zxcvqwtp` につなぎます。Lucene の設定は既定値で固定です。Solr はそれぞれを受けます（ガイドは `breakWords` と `combineWords` の既定を true としますが、コードでは false です）。同じ順位では、Solr は重なる修正を貪欲に分ける処理が出会う順に結合を含む collation を並べ、Laurus は結合の位置の順に並べます。手でたどった例では Solr と一致します。
 
 ## 次のステップ
