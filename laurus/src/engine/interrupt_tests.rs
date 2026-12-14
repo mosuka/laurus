@@ -480,6 +480,43 @@ fn a_suggest_stops_at_its_start_a_token_and_the_walk_over_the_terms() {
     assert!(matches!(err, LaurusError::DeadlineExceeded(_)), "{err:?}");
 }
 
+/// Issue #2004: a phrase suggestion stops at its start, at each word, and
+/// in the checker's walk over the terms. The search's own check, every
+/// 4096 steps, is tested by `the_search_can_be_stopped` in
+/// `spelling::phrase`, since a search this small ends before it.
+#[test]
+fn a_phrase_suggestion_stops_at_its_start_a_word_and_the_walk_over_the_terms() {
+    let engine = tokio::runtime::Runtime::new().unwrap().block_on(engine());
+    let request = || super::phrase_suggest::PhraseSuggestRequest::new("title", "wrd hellp");
+    engine
+        .suggest_phrase_with(request(), &Interrupt::never())
+        .unwrap();
+
+    for site in [Site::Start, Site::SuggestToken, Site::Terms] {
+        let flag = CancelFlag::new();
+        let armed = test_hooks::arm(&flag, Some(site));
+        let err = engine
+            .suggest_phrase_with(request(), &Interrupt::never().cancelled_by(&flag))
+            .unwrap_err();
+        assert!(
+            matches!(err, LaurusError::OperationCancelled(_)),
+            "{site:?}: {err:?}"
+        );
+        assert!(
+            armed.stops().contains(&site),
+            "{site:?}: stopped at {:?}",
+            armed.stops()
+        );
+    }
+    let err = engine
+        .suggest_phrase_with(
+            request(),
+            &Interrupt::after(Duration::ZERO, "the test's limit"),
+        )
+        .unwrap_err();
+    assert!(matches!(err, LaurusError::DeadlineExceeded(_)), "{err:?}");
+}
+
 /// Each job of a vector search reads the search's own interrupt: the jobs
 /// that probe the segments, and, with four query vectors, the jobs that
 /// search each one. The search runs from a thread that is not one of

@@ -86,6 +86,23 @@
 //!     [--docs 1000000] [--rebuild] [--json results.json] [--p 0.003] \
 //!     [--distance internal] [--word-breaks]
 //! ```
+//!
+//! With `--phrase` (Issue #2004), it reads each Webis query as a whole:
+//! those of two words or more whose correction has as many words, each
+//! word replaced or kept, through an analyzer of regex words and lowercase.
+//! It builds a second index, of the same passages in one field analyzed
+//! with shingles of 2 to 3 words with unigrams, cached under
+//! `.cache/spelling_ranking_eval/phrase_<docs>/`, and compares how often the
+//! first suggestion is a correction: the search spell correction's first
+//! collation (each word's best suggestion, `num_sug` 1, `WhenNotInIndex`),
+//! from the field of shingles and from the `one_<docs>` index, where a
+//! word the standard analyzer drops is left as written,
+//! against `PhraseCorrector` with Elasticsearch's phrase suggester's
+//! defaults, in `WhenNotInIndex` and in `Always`. A query with no
+//! suggestion is left as written. Each share comes with its 95% interval,
+//! and the phrase suggester's with the difference from the first
+//! collation, over the same bootstrap; a query is correctable when the
+//! field holds every word of one of its corrections.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader};
@@ -95,13 +112,18 @@ use std::time::Instant;
 
 use laurus::Document;
 use laurus::analysis::analyzer::analyzer::Analyzer;
+use laurus::analysis::analyzer::pipeline::PipelineAnalyzer;
 use laurus::analysis::analyzer::standard::StandardAnalyzer;
+use laurus::analysis::token::TokenType;
+use laurus::analysis::token_filter::lowercase::LowercaseFilter;
+use laurus::analysis::token_filter::shingle::ShingleFilter;
+use laurus::analysis::tokenizer::regex::RegexTokenizer;
 use laurus::lexical::InvertedIndexConfig;
 use laurus::lexical::index::LexicalIndex;
 use laurus::lexical::index::inverted::InvertedIndex;
 use laurus::spelling::{
-    DirectSpellChecker, StringDistance, SuggestMode, SuggestWord, SuggestWordComparator,
-    WordBreakSpellChecker,
+    DirectSpellChecker, NoisyChannel, PhraseCorrector, Smoothing, StringDistance, SuggestMode,
+    SuggestWord, SuggestWordComparator, WordBreakSpellChecker,
 };
 use laurus::storage::Storage;
 use laurus::storage::file::{FileStorage, FileStorageConfig};
@@ -395,6 +417,7 @@ struct Args {
     p: Option<f64>,
     distance: StringDistance,
     word_breaks: bool,
+    phrase: bool,
 }
 
 fn parse_args() -> Args {
@@ -405,6 +428,7 @@ fn parse_args() -> Args {
         p: None,
         distance: StringDistance::Internal,
         word_breaks: false,
+        phrase: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -412,6 +436,7 @@ fn parse_args() -> Args {
             "--docs" => args.docs = it.next().expect("--docs needs a value").parse().unwrap(),
             "--rebuild" => args.rebuild = true,
             "--word-breaks" => args.word_breaks = true,
+            "--phrase" => args.phrase = true,
             "--json" => args.json = Some(PathBuf::from(it.next().expect("--json needs a value"))),
             "--p" => args.p = Some(it.next().expect("--p needs a value").parse().unwrap()),
             "--distance" => {
@@ -449,17 +474,25 @@ fn open_storage(dir: &Path) -> Arc<dyn Storage> {
 
 /// Build the index over the first `docs` passages, or open the cached one.
 fn index_for(docs: usize, rebuild: bool) -> InvertedIndex {
-    let dir = repo_root()
-        .join(".cache/spelling_ranking_eval")
-        .join(format!("one_{docs}"));
+    cached_index(&format!("one_{docs}"), config(docs), docs, rebuild)
+}
+
+/// An index of the first `docs` passages built with `config` in one
+/// segment, cached under `.cache/spelling_ranking_eval/<name>/`.
+fn cached_index(
+    name: &str,
+    config: InvertedIndexConfig,
+    docs: usize,
+    rebuild: bool,
+) -> InvertedIndex {
+    let dir = repo_root().join(".cache/spelling_ranking_eval").join(name);
     let marker = dir.join("BUILT");
     if rebuild && dir.exists() {
         std::fs::remove_dir_all(&dir).expect("remove the cached index");
     }
     if marker.exists() {
         eprintln!("[eval] opening the cached index at {}", dir.display());
-        return InvertedIndex::open(open_storage(&dir), config(docs))
-            .expect("open the cached index");
+        return InvertedIndex::open(open_storage(&dir), config).expect("open the cached index");
     }
     if dir.exists() {
         std::fs::remove_dir_all(&dir).expect("remove a partial index");
@@ -468,7 +501,7 @@ fn index_for(docs: usize, rebuild: bool) -> InvertedIndex {
     let file = std::fs::File::open(&tsv)
         .unwrap_or_else(|e| panic!("{}: {e}; run ./scripts/fetch-msmarco.sh", tsv.display()));
     let started = Instant::now();
-    let index = InvertedIndex::create(open_storage(&dir), config(docs)).expect("create the index");
+    let index = InvertedIndex::create(open_storage(&dir), config).expect("create the index");
     {
         let mut writer = index.writer().expect("open the writer");
         for (i, line) in BufReader::new(file).lines().take(docs).enumerate() {
@@ -1030,6 +1063,10 @@ fn main() {
         main_word_breaks(&args, &analyzer);
         return;
     }
+    if args.phrase {
+        main_phrase(&args);
+        return;
+    }
     let sets = [
         (
             "wikipedia",
@@ -1067,6 +1104,265 @@ fn main() {
         let json = serde_json::json!({ "docs": reader.doc_count(), "results": results });
         std::fs::write(
             &path,
+            serde_json::to_string_pretty(&json).expect("serialize"),
+        )
+        .expect("write the JSON");
+        eprintln!("[eval] wrote {}", path.display());
+    }
+}
+
+/// A Webis query read as a whole (Issue #2004): its words, and its
+/// corrections of as many words.
+type RawPhrase = (Vec<String>, Vec<Vec<String>>);
+
+/// The Webis queries whose corrections keep their number of words.
+fn webis_phrases(text: &str) -> Vec<RawPhrase> {
+    let mut phrases = Vec::new();
+    for line in text.lines() {
+        let mut fields = line.split(';');
+        let (Some(_id), Some(query)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        let words: Vec<String> = query.split_whitespace().map(str::to_string).collect();
+        let corrections: Vec<Vec<String>> = fields
+            .map(|c| c.split_whitespace().map(str::to_string).collect::<Vec<_>>())
+            .filter(|c| c.len() == words.len())
+            .collect();
+        if !corrections.is_empty() {
+            phrases.push((words, corrections));
+        }
+    }
+    phrases
+}
+
+/// The analyzer of the phrase index's field: regex words, lowercase, and
+/// shingles of 2 to 3 words with unigrams.
+fn shingle_analyzer() -> Arc<dyn Analyzer> {
+    Arc::new(
+        PipelineAnalyzer::new(Arc::new(RegexTokenizer::new().expect("regex tokenizer")))
+            .add_filter(Arc::new(LowercaseFilter::new()))
+            .add_filter(Arc::new(ShingleFilter::new(2, 3).expect("shingle filter"))),
+    )
+}
+
+/// The words of `text` through `analyzer`, its shingles left out.
+fn phrase_words(analyzer: &dyn Analyzer, text: &str) -> Vec<String> {
+    analyzer
+        .analyze(text)
+        .expect("analyze")
+        .filter(|token| {
+            token.position_increment > 0
+                && token.metadata.as_ref().and_then(|m| m.token_type) != Some(TokenType::Shingle)
+        })
+        .map(|token| token.text)
+        .collect()
+}
+
+/// A query to correct: its analyzed words, and its corrections.
+type Phrase = (Vec<String>, BTreeSet<Vec<String>>);
+
+/// The phrases of `raw` through `analyzer`: two words or more, each
+/// correction as many words and different; queries with the same words
+/// merged.
+fn analyzed_phrases(analyzer: &dyn Analyzer, raw: &[RawPhrase]) -> Vec<Phrase> {
+    let mut merged: BTreeMap<Vec<String>, BTreeSet<Vec<String>>> = BTreeMap::new();
+    for (words, corrections) in raw {
+        let query = phrase_words(analyzer, &words.join(" "));
+        if query.len() < 2 {
+            continue;
+        }
+        for correction in corrections {
+            let fixed = phrase_words(analyzer, &correction.join(" "));
+            if fixed.len() == query.len() && fixed != query {
+                merged.entry(query.clone()).or_default().insert(fixed);
+            }
+        }
+    }
+    merged.into_iter().collect()
+}
+
+/// The index of the phrase evaluation: the passages in one field analyzed
+/// with shingles, built once and cached.
+fn phrase_index_for(docs: usize, rebuild: bool) -> InvertedIndex {
+    let config = InvertedIndexConfig {
+        analyzer: shingle_analyzer(),
+        ..config(docs)
+    };
+    cached_index(&format!("phrase_{docs}"), config, docs, rebuild)
+}
+
+/// The share of `hits` and its 95% interval, as fractions.
+fn share(hits: &[f64], seed: u64) -> serde_json::Value {
+    let (mean, lo, hi) = bootstrap(hits, seed);
+    serde_json::json!({ "share": mean, "lo": lo, "hi": hi })
+}
+
+fn main_phrase(args: &Args) {
+    let analyzer = shingle_analyzer();
+    let phrases = analyzed_phrases(
+        analyzer.as_ref(),
+        &webis_phrases(&read_set("corpus-webis-qspell-17.csv")),
+    );
+    let index = phrase_index_for(args.docs, args.rebuild);
+    let reader = index.reader().expect("open a reader");
+    // The first collation over the field a search would correct: the
+    // standard analyzer's, without shingles among the candidates.
+    let plain_index = index_for(args.docs, args.rebuild);
+    let plain_reader = plain_index.reader().expect("open a reader");
+    let standard = StandardAnalyzer::new().expect("standard analyzer");
+    eprintln!(
+        "[eval] {} documents, {} queries",
+        reader.doc_count(),
+        phrases.len()
+    );
+    let first = DirectSpellChecker::default().with_lower_case_terms(false);
+    let phrase_checker = DirectSpellChecker::default()
+        .with_comparator(SuggestWordComparator::Score)
+        .with_lower_case_terms(false);
+    let corrector = |suggest_mode| PhraseCorrector {
+        checker: &phrase_checker,
+        num_sug: 5,
+        suggest_mode,
+        separator: " ",
+        gram_size: 3,
+        smoothing: Smoothing::default(),
+        channel: NoisyChannel {
+            real_word_error_likelihood: 0.95,
+            max_errors: 0.5,
+            confidence: 1.0,
+            size: 5,
+        },
+    };
+    let modes = [SuggestMode::WhenNotInIndex, SuggestMode::Always];
+    let mut base = Vec::new();
+    let mut base_plain = Vec::new();
+    let mut hits = vec![Vec::new(); modes.len()];
+    let mut micros = vec![Vec::new(); modes.len()];
+    let mut correctable = Vec::new();
+    for (query, corrections) in &phrases {
+        let held = corrections.iter().any(|correction| {
+            correction.iter().all(|word| {
+                reader
+                    .term_doc_freq(FIELD, word)
+                    .map(|df| df > 0)
+                    .unwrap_or(false)
+            })
+        });
+        correctable.push(held);
+        let collation: Vec<String> = query
+            .iter()
+            .map(|word| {
+                first
+                    .suggest_similar(reader.as_ref(), FIELD, word, 1, SuggestMode::WhenNotInIndex)
+                    .expect("suggest")
+                    .first()
+                    .map_or_else(|| word.clone(), |s| s.string.clone())
+            })
+            .collect();
+        base.push(f64::from(u8::from(corrections.contains(&collation))));
+        // A word the standard analyzer drops (a stop word) or changes is
+        // left as written, as a search's spell correction leaves it.
+        let plain_collation: Vec<String> = query
+            .iter()
+            .map(|word| {
+                let tokens: Vec<String> = standard
+                    .analyze(word)
+                    .expect("analyze")
+                    .map(|token| token.text)
+                    .collect();
+                if tokens.len() != 1 || tokens[0] != *word {
+                    return word.clone();
+                }
+                first
+                    .suggest_similar(
+                        plain_reader.as_ref(),
+                        FIELD,
+                        word,
+                        1,
+                        SuggestMode::WhenNotInIndex,
+                    )
+                    .expect("suggest")
+                    .first()
+                    .map_or_else(|| word.clone(), |s| s.string.clone())
+            })
+            .collect();
+        base_plain.push(f64::from(u8::from(corrections.contains(&plain_collation))));
+        for (at, &mode) in modes.iter().enumerate() {
+            let started = Instant::now();
+            let found = corrector(mode)
+                .corrections(reader.as_ref(), FIELD, query, || Ok(()))
+                .expect("phrase corrections");
+            micros[at].push(started.elapsed().as_secs_f64() * 1e6);
+            let top = found
+                .first()
+                .map_or_else(|| query.clone(), |c| c.words.clone());
+            hits[at].push(f64::from(u8::from(corrections.contains(&top))));
+        }
+    }
+    let pick = |values: &[f64], only: bool| -> Vec<f64> {
+        values
+            .iter()
+            .zip(&correctable)
+            .filter(|(_, held)| !only || **held)
+            .map(|(v, _)| *v)
+            .collect()
+    };
+    let mut results = Vec::new();
+    for only in [false, true] {
+        let base_hits = pick(&base, only);
+        let plain_hits = pick(&base_plain, only);
+        let mut row = serde_json::json!({
+            "queries": if only { "correctable" } else { "all" },
+            "count": base_hits.len(),
+            "first_collation": share(&base_hits, SEED),
+            "first_collation_plain": share(&plain_hits, SEED ^ 21),
+        });
+        for (at, mode) in modes.iter().enumerate() {
+            let mode_hits = pick(&hits[at], only);
+            let diffs: Vec<f64> = mode_hits
+                .iter()
+                .zip(&base_hits)
+                .map(|(a, b)| a - b)
+                .collect();
+            let plain_diffs: Vec<f64> = mode_hits
+                .iter()
+                .zip(&plain_hits)
+                .map(|(a, b)| a - b)
+                .collect();
+            row[format!("phrase_{mode:?}")] = serde_json::json!({
+                "top1": share(&mode_hits, SEED ^ (at as u64 + 1)),
+                "minus_first_collation": share(&diffs, SEED ^ (at as u64 + 11)),
+                "minus_first_collation_plain": share(&plain_diffs, SEED ^ (at as u64 + 31)),
+            });
+        }
+        eprintln!("[eval] {row}");
+        results.push(row);
+    }
+    let mut times = serde_json::Map::new();
+    for (at, mode) in modes.iter().enumerate() {
+        let mut sorted = micros[at].clone();
+        if sorted.is_empty() {
+            continue;
+        }
+        sorted.sort_by(f64::total_cmp);
+        let q = |f: f64| sorted[((sorted.len() - 1) as f64 * f).round() as usize];
+        times.insert(
+            format!("{mode:?}"),
+            serde_json::json!({ "median_us": q(0.5), "p90_us": q(0.9), "max_us": q(1.0) }),
+        );
+    }
+    eprintln!(
+        "[eval] phrase times {}",
+        serde_json::Value::Object(times.clone())
+    );
+    if let Some(path) = &args.json {
+        let json = serde_json::json!({
+            "docs": reader.doc_count(),
+            "phrase": results,
+            "times": times,
+        });
+        std::fs::write(
+            path,
             serde_json::to_string_pretty(&json).expect("serialize"),
         )
         .expect("write the JSON");
@@ -1139,6 +1435,33 @@ mod tests {
                     ]
                 ),
             ]
+        );
+    }
+
+    /// Issue #2004: a Webis query is read as a whole, with its corrections
+    /// of as many words; through the analyzer, one-word queries and
+    /// corrections that change nothing or the number of words are left out.
+    #[test]
+    fn webis_phrases_are_read_as_wholes() {
+        let text = "1;atomc bomb;atomic bomb\n2;icecream;ice cream\n3;New York;new york\n4;nyc;new york city\n";
+        let raw = webis_phrases(text);
+        assert_eq!(raw.len(), 2);
+        let phrases = analyzed_phrases(shingle_analyzer().as_ref(), &raw);
+        assert_eq!(phrases.len(), 1);
+        let (query, corrections) = &phrases[0];
+        assert_eq!(query, &["atomc", "bomb"]);
+        assert_eq!(
+            corrections.iter().collect::<Vec<_>>(),
+            [&vec!["atomic".to_string(), "bomb".to_string()]]
+        );
+    }
+
+    /// Issue #2004: the phrase index's analyzer gives one word per position.
+    #[test]
+    fn phrase_words_leave_out_shingles() {
+        assert_eq!(
+            phrase_words(shingle_analyzer().as_ref(), "The Atomic Bomb"),
+            ["the", "atomic", "bomb"]
         );
     }
 

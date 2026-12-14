@@ -227,6 +227,20 @@ async fn a_suggest_text_of_more_than_max_suggest_tokens_tokens_is_refused() {
     assert!(message.contains("1001 tokens"), "{message}");
 }
 
+/// Issue #2004: a phrase suggestion's text is held to the same limit, over
+/// its words.
+#[tokio::test]
+async fn a_phrase_text_of_more_than_max_suggest_tokens_words_is_refused() {
+    let engine = engine().await;
+    let request = |n| super::phrase_suggest::PhraseSuggestRequest::new("title", words(n));
+    engine.suggest_phrase(request(1000)).unwrap();
+    let message = refused(
+        engine.suggest_phrase(request(1001)),
+        "max_suggest_tokens (1000)",
+    );
+    assert!(message.contains("1001 tokens"), "{message}");
+}
+
 /// Issue #1960: a search's spell correction checks each word of its query
 /// as a suggest checks each token, under the same limit.
 #[tokio::test]

@@ -13,6 +13,7 @@ pub mod limits;
 mod multi_vector_tests;
 #[cfg(test)]
 mod partial_results_tests;
+pub mod phrase_suggest;
 pub mod query;
 #[cfg(test)]
 mod query_limits_tests;
@@ -6713,6 +6714,119 @@ impl Engine {
             tokens,
             words.unwrap_or_default(),
         ))
+    }
+
+    /// The phrase suggestions of a text (Issue #2004), as Elasticsearch's
+    /// phrase suggester gives them: corrections of the whole text, scored
+    /// by a noisy channel model over the word n-grams of `request.field`, a
+    /// Text field analyzed with a shingle filter that emits unigrams.
+    ///
+    /// The text is analyzed with the field's analyzer; its shingles, and
+    /// tokens stacked on another (synonyms), are left out, so that each
+    /// word is one position. Each word gets candidates from the field's
+    /// terms, as [`Self::suggest`] gives them. Every combination that
+    /// changes at most `max_errors` words is scored, and those that score
+    /// above `confidence` times the text as written are returned, best
+    /// first. See `laurus/spelling_correction.md` for the scores and the
+    /// settings.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LaurusError::InvalidArgument`] for a field that is not an
+    /// indexed Text field, a refused setting, a text of more words than the
+    /// engine's `max_suggest_tokens`, or a search past
+    /// [`crate::spelling::phrase::MAX_STEPS`]; and the error of reading the
+    /// index.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// use laurus::storage::memory::MemoryStorageConfig;
+    /// use laurus::{
+    ///     Document, Engine, PhraseSuggestRequest, Schema, StorageConfig, StorageFactory,
+    ///     SuggestMode,
+    /// };
+    ///
+    /// let schema = Schema::from_toml(
+    ///     r#"
+    /// [analyzers.shingles]
+    /// tokenizer = { type = "regex" }
+    /// token_filters = [{ type = "lowercase" }, { type = "shingle", max_shingle_size = 3 }]
+    ///
+    /// [fields.title.Text]
+    /// analyzer = "shingles"
+    /// "#,
+    /// )?;
+    /// let storage = StorageFactory::create(StorageConfig::Memory(MemoryStorageConfig::default()))?;
+    /// let engine = Engine::new(storage, schema).await?;
+    /// for (id, title) in [("1", "noble warriors"), ("2", "nobel prize")] {
+    ///     let doc = Document::builder().add_text("title", title).build();
+    ///     engine.put_document(id, doc).await?;
+    /// }
+    /// engine.commit().await?;
+    ///
+    /// let request = PhraseSuggestRequest::new("title", "noble prize")
+    ///     .suggest_mode(SuggestMode::Always)
+    ///     .min_query_length(1);
+    /// let response = engine.suggest_phrase(request)?;
+    /// assert_eq!(response.suggestions[0].text, "nobel prize");
+    /// # Ok::<(), laurus::LaurusError>(())
+    /// # }).unwrap();
+    /// ```
+    pub fn suggest_phrase(
+        &self,
+        request: self::phrase_suggest::PhraseSuggestRequest,
+    ) -> Result<self::phrase_suggest::PhraseSuggestResponse> {
+        self.suggest_phrase_with(request, &Interrupt::never())
+    }
+
+    /// [`Self::suggest_phrase`], stopping at `interrupt`: it is checked at
+    /// the start, at each word, and every few thousand steps of the search.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::suggest_phrase`], and the interrupt's error once it stops
+    /// the work.
+    pub fn suggest_phrase_with(
+        &self,
+        request: self::phrase_suggest::PhraseSuggestRequest,
+        interrupt: &Interrupt,
+    ) -> Result<self::phrase_suggest::PhraseSuggestResponse> {
+        interrupt.check_at(Site::Start)?;
+        let _entered = interrupt.enter();
+        let gram_size = {
+            let schema = self.schema.read();
+            self::suggest::validate_field(&schema, &request.field)?;
+            request.gram_size.unwrap_or_else(|| {
+                self::phrase_suggest::shingle_gram_size(&schema, &request.field).unwrap_or(1)
+            })
+        };
+        let checker = request.checker()?;
+
+        let index_analyzer = self.lexical.analyzer()?;
+        let analyzer = match index_analyzer.as_any().downcast_ref::<PerFieldAnalyzer>() {
+            Some(per_field) => per_field.get_analyzer(&request.field),
+            None => Arc::clone(&index_analyzer),
+        };
+        // One word per position: the shingles the field's analyzer adds,
+        // and stacked tokens, are not words of the text.
+        let words: Vec<String> = analyzer
+            .analyze(&request.text)?
+            .filter(self::phrase_suggest::is_word)
+            .take(self.query_limits.max_suggest_tokens.get().saturating_add(1))
+            .map(|token| token.text)
+            .collect();
+        self.query_limits.check_suggest_tokens(words.len())?;
+        if words.is_empty() || words.len() >= request.token_limit {
+            return Ok(self::phrase_suggest::PhraseSuggestResponse::default());
+        }
+        let response = self.lexical.with_index_reader(|reader| {
+            self::phrase_suggest::suggest(reader, &request, gram_size, &checker, &words, || {
+                interrupt.check_at(Site::SuggestToken)
+            })
+        })?;
+        Ok(response.unwrap_or_default())
     }
 }
 

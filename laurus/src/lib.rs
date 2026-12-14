@@ -96,6 +96,7 @@ pub use engine::SchemaPersistHook;
 pub use engine::interrupt::{CancelFlag, Interrupt, RaiseOnDrop};
 pub use engine::json_document::json_to_document;
 pub use engine::limits::QueryLimits;
+pub use engine::phrase_suggest::{PhraseSuggestRequest, PhraseSuggestResponse, PhraseSuggestion};
 pub use engine::query::UnifiedQueryParser;
 pub use engine::schema::analyzer::{
     AnalyzerDefinition, AnalyzerSpec, BuiltinAnalyzerSpec, CharFilterConfig, TokenFilterConfig,

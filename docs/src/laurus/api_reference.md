@@ -21,6 +21,7 @@ The central coordinator for all indexing and search operations.
 | `engine.get_documents(id).await?` | Get all documents/chunks by external ID |
 | `engine.search(request).await?` | Execute a search request |
 | `engine.suggest(request)?` | Suggest spelling corrections for each word of a text from a Text field's terms (see [Spelling Correction](spelling_correction.md#suggestions-for-a-text)) |
+| `engine.suggest_phrase(request)?` | Suggest corrections of a whole text, scored by a language model over a field of shingles (see [Phrase Suggestions](spelling_correction.md#phrase-suggestions)) |
 | `engine.commit().await?` | Flush all pending changes to storage |
 | `engine.flush_wal()?` | Force the WAL durable without a full commit (see [WAL Durability Policy](persistence.md#wal-durability-policy)) |
 | `engine.add_field(name, field_option).await?` | Dynamically add a new field to the schema at runtime |
@@ -210,6 +211,22 @@ The request of `engine.suggest` ([Suggestions for a Text](spelling_correction.md
 | `.suggest_mode(mode)` | When a token gets suggestions: `SuggestMode::WhenNotInIndex` (default), `MorePopular` or `Always` |
 | `.max_edits(n)`, `.min_prefix(n)`, `.max_inspections(n)`, `.accuracy(f)`, `.threshold_frequency(f)`, `.min_query_length(n)`, `.max_query_length(n)`, `.max_query_frequency(f)`, `.comparator(c)`, `.string_distance(d)` | `DirectSpellChecker`'s settings, with its defaults ([Settings](spelling_correction.md#settings)) |
 | `SuggestResponse::tokens` | One `TermSuggestions` per token: `token`, `start_offset` and `end_offset` (UTF-8 bytes in the text) and `words` (`SuggestWord`s, best first) |
+
+### PhraseSuggestRequest
+
+The request of `engine.suggest_phrase` ([Phrase Suggestions](spelling_correction.md#phrase-suggestions)).
+
+| Item | Description |
+| :--- | :--- |
+| `PhraseSuggestRequest::new(field, text)` | Suggest corrections of the whole `text`, analyzed with `field`'s analyzer, from `field`'s terms, a field analyzed with shingles |
+| `.size(n)` | The most suggestions (default `5`, `1` to `PhraseSuggestRequest::MAX_SIZE` = `100`) |
+| `.gram_size(n)` | The largest n-gram scored (default: the field's shingle filter's `max_shingle_size`, else `1`) |
+| `.real_word_error_likelihood(f)`, `.confidence(f)`, `.max_errors(f)` | The channel score of a kept word (default `0.95`), the share of the text's score a suggestion must exceed (default `1.0`), and the most words changed, a number from 1 or a share below (default `0.5`) |
+| `.separator(s)`, `.token_limit(n)` | What joins an n-gram's words (default `" "`), and the word count from which a text gets no suggestion (default `10`, 1 to 1000) |
+| `.smoothing(s)` | `Smoothing::StupidBackoff { discount }` (default, `0.4`), `Laplace { alpha }` or `LinearInterpolation { trigram_lambda, bigram_lambda, unigram_lambda }` |
+| `.highlight(pre, post)` | Wrap each run of changed words in `highlighted` |
+| `.num_sug(n)`, `.suggest_mode(mode)`, `.max_edits(n)`, `.min_prefix(n)`, `.max_inspections(n)`, `.accuracy(f)`, `.threshold_frequency(f)`, `.min_query_length(n)`, `.max_query_length(n)`, `.max_query_frequency(f)`, `.comparator(c)`, `.string_distance(d)` | The candidates' checker, as in `SuggestRequest`, but for `comparator`, whose default is `Score` |
+| `PhraseSuggestResponse::suggestions` | The `PhraseSuggestion`s, best first: `text`, `highlighted` and `score` |
 
 ### SpellCorrection
 
