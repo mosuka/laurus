@@ -19,6 +19,7 @@ mod convert;
 mod errors;
 mod index;
 mod option_keys;
+mod phrase_suggest;
 mod query;
 mod schema;
 mod search;

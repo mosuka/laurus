@@ -42,6 +42,7 @@ class Index:
 | `search_batch(queries, *, limit=10, offset=0, highlight=None, group_by=None, track_total_hits=None, spell_correction=None) -> list[SearchResponse]` | Execute multiple independent searches in one call. Each query is dispatched in parallel on the underlying tokio runtime. `responses[i]` is the [`SearchResponse`](#searchresponse) of `queries[i]`, with its own `total_hits` and `spell_correction`. Empty input returns `[]`. `highlight`, `group_by`, `track_total_hits` and `spell_correction` apply identically to every query in the batch, except that a `SearchRequest` element uses its own. There is no `rescore` keyword; pass a `SearchRequest` with `rescore=` for each query that needs one. A query that cannot be converted or that the engine rejects raises the exception `search` raises for it, with the query's position in front of the message: `queries[1]: ...` (Issue #1627). |
 | `stats() -> dict` | Return index statistics (`document_count`, `vector_fields`). |
 | `suggest(field, text, *, num_sug=None, suggest_mode=None, ...) -> dict` | Suggest spelling corrections for each word of a text from the terms of an indexed Text field (Issue #1945). See [Spelling suggestions](#spelling-suggestions). |
+| `suggest_phrase(field, text, *, size=None, smoothing=None, ...) -> dict` | Suggest corrections of a whole text from a field of shingles, as Elasticsearch's phrase suggester does (Issue #2004). See [Phrase suggestions](#phrase-suggestions). |
 
 ### `search` query argument
 
@@ -130,6 +131,69 @@ index.suggest("body", "ruls", suggest_mode="missing")
 
 A count that is negative or past 4294967295 raises `OverflowError`, as the server reads the counts as 32-bit; a count that is not an `int`, and a keyword the method does not take, raise `TypeError`.
 
+### Phrase suggestions
+
+`suggest_phrase(field, text, ...)` suggests corrections of a whole text, as Elasticsearch's phrase suggester does (Issue #2004). Each word's candidates come from the terms of an indexed Text field, and each combination of them is scored by how likely each word was written for its candidate and how likely the candidates follow each other in the field, so that of two candidates the one that fits the next word wins; see [Phrase Suggestions](../laurus/spelling_correction.md#phrase-suggestions). The field must be analyzed with a `shingle` filter that emits unigrams, so that its terms hold the words and their runs of 2 to 3 words; index the text a second time in that field. With the HTTP gateway's [phrase suggestion example](../laurus-server/http_gateway.md#phrase-suggestions):
+
+```python
+schema = laurus.Schema()
+schema.add_analyzer("words", {"type": "regex"}, token_filters=[{"type": "lowercase"}])
+schema.add_analyzer(
+    "shingles",
+    {"type": "regex"},
+    token_filters=[
+        {"type": "lowercase"},
+        {"type": "shingle", "min_shingle_size": 2, "max_shingle_size": 3},
+    ],
+)
+schema.add_text_field("title", analyzer="words")
+schema.add_text_field("title_shingles", analyzer="shingles", stored=False)
+schema.set_default_fields(["title"])
+index = laurus.Index(schema=schema)
+titles = ["noble warriors", "nobel prize", "ball game", "bell tower", "bell tower", "bell tower"]
+for i, title in enumerate(titles, start=1):
+    index.put_document(str(i), {"title": title, "title_shingles": title})
+index.commit()
+
+index.suggest_phrase(
+    "title_shingles", "noble prize", suggest_mode="always", pre_tag="<em>", post_tag="</em>"
+)
+# {'suggestions': [{'text': 'nobel prize', 'score': 0.2738218307495117, 'highlighted': '<em>nobel</em> prize'}]}
+index.suggest_phrase("title_shingles", "noble prize", suggest_mode="always", confidence=0)
+# {'suggestions': [{'text': 'nobel prize', 'score': 0.2738218307495117, 'highlighted': None}, {'text': 'noble prize', 'score': 0.06113471835851669, 'highlighted': None}]}
+```
+
+"noble prize" is a real-word error: "noble" is a word the field holds, so it gets candidates only with `suggest_mode="always"`. The result has the suggestions, best first, each with its text (the analyzed words, joined by spaces), its score, and its `highlighted` text, with each run of changed words between `pre_tag` and `post_tag` (`None` without them). Only those that score above the text as written times `confidence` (1.0 by default) are returned; with a `confidence` of 0, the text as written follows. In the default mode a word the field lacks gets candidates: `index.suggest_phrase("title_shingles", "nobl prize")` gives "nobel prize", then "noble prize".
+
+The keyword arguments are the settings of `PhraseSuggestRequest`, described under [The Phrase Request](../laurus/spelling_correction.md#the-phrase-request); one left out, or `None`, keeps its default:
+
+| Keyword | Default | Description |
+| :--- | :--- | :--- |
+| `size` | `5` | The most suggestions returned, 1 to 100 |
+| `gram_size` | the field's shingle filter's `max_shingle_size`, else `1` | The largest n-gram scored, 1 or more |
+| `real_word_error_likelihood` | `0.95` | The channel score of a word kept as written, above 0 |
+| `confidence` | `1.0` | A suggestion must score above the text as written times this, 0 or more; `0` returns the best suggestions whatever they score |
+| `max_errors` | `0.5` | The most words a suggestion changes, above 0: from 1, a number; below 1, a share of the words, at least 1 |
+| `separator` | `" "` | What joins an n-gram's words in the field's terms: the shingle filter's `token_separator`, not empty |
+| `token_limit` | `10` | A text of this many words or more gets no suggestion, 1 to 1000 |
+| `smoothing` | stupid backoff, `0.4` | How an n-gram the field holds rarely or never gets a probability: a dict with exactly one of the keys `"stupid_backoff"` (`{"discount": 0.4}`), `"laplace"` (`{"alpha": 0.5}`) and `"linear_interpolation"` (`{"trigram_lambda": 0.6, "bigram_lambda": 0.3, "unigram_lambda": 0.1}`). A `discount` or `alpha` left out keeps the value shown; the three lambdas are required and must sum to 1 |
+| `pre_tag`, `post_tag` | none | The tags around each run of changed words in a suggestion's `highlighted`, both or neither |
+| `num_sug` | `5` | The most candidates per word, 1 or more |
+| `suggest_mode` | `"when_not_in_index"` | When a word gets candidates, as for `suggest`. A word the field holds gets none in `"when_not_in_index"`, so a real-word error needs `"always"` |
+| `comparator` | `"score"` | The order of a word's candidates before the most promising are kept: `"score"`, `"noisy_channel"` or `"frequency"` |
+| `max_edits`, `min_prefix`, `max_inspections`, `accuracy`, `threshold_frequency`, `min_query_length`, `max_query_length`, `max_query_frequency`, `string_distance` | as for `suggest` | The candidates' checker, with the same types |
+
+A field that is not an indexed Text field, a setting out of range, a mode, comparator or string distance name laurus does not read, a `pre_tag` without a `post_tag` or the reverse, and a malformed `smoothing` raise `ValueError`, the last naming the key; a `smoothing` or a model's value that is not a dict, or a number of the wrong type, raises `TypeError`. Counts are read as `suggest` reads them:
+
+```python
+index.suggest_phrase("title_shingles", "nobl prize", smoothing={"laplace": {}, "stupid_backoff": {}})
+# ValueError: smoothing must have exactly one of 'stupid_backoff', 'laplace' and 'linear_interpolation'
+index.suggest_phrase("title_shingles", "nobl prize", smoothing={"laplace": {"beta": 1}})
+# ValueError: smoothing['laplace']: unknown key 'beta', expected one of alpha
+index.suggest_phrase("title_shingles", "nobl prize", size=0)
+# ValueError: Invalid argument: suggest_phrase: size must be 1 to 100, got 0
+```
+
 ### Spell correction
 
 `search`, `search_batch` and `SearchRequest` take `spell_correction` (Issue #1960), which corrects the spelling of the query string when the search finds few documents, as Solr's spell-check component with collation does: each word gets suggestions, their combinations make up collations, best first, and the collations are searched. See [Spell Correction in a Search](../laurus/spelling_correction.md#spell-correction-in-a-search). It is a dict with any of the keys of the HTTP gateway's `"spell_correction"`; one left out, or `None`, keeps its default, and `{}` corrects with the defaults:
@@ -143,6 +207,7 @@ A count that is negative or past 4294967295 raises `OverflowError`, as the serve
 | `max_collation_tries` | `1` | How many combinations of the suggestions are taken, best first, to find the collations, 1 or more and at most the engine's limit (100 by default); each that changes the query string is searched. More combinations need `num_sug` above 1 |
 | `break_words` | `False` | Whether a word is also split into two terms of its field ("icecream" into "ice cream", a phrase in the collation), as Solr's `WordBreakSolrSpellChecker` does (Issue #1998; [Word Breaks](../laurus/spelling_correction.md#word-breaks)) |
 | `combine_words` | `False` | Whether two adjacent words are also joined into one term of their field ("ice cream" into "icecream") (Issue #1998) |
+| `language_model` | none: Solr's order | Order the collations to try by an n-gram language model over a field of shingles (Issue #2004; [Ordering by a Language Model](../laurus/spelling_correction.md#ordering-by-a-language-model)): a dict with `field`, required, the indexed Text field of shingles whose n-grams are counted, and `smoothing` (as for [`suggest_phrase`](#phrase-suggestions)), `real_word_error_likelihood` (`0.95`), `max_errors` (a number from 1, a share of the query's words below; every word by default), `gram_size` (the field's shingle filter's `max_shingle_size`, 1 without one) and `separator` (`" "`), each left out or `None` for its default |
 | `num_sug` | `1` | The most suggestions per word, 1 or more. In `"always"` mode a word the index holds is its own first suggestion, before these |
 | `suggest_mode`, `max_edits`, `min_prefix`, `max_inspections`, `accuracy`, `threshold_frequency`, `min_query_length`, `max_query_length`, `max_query_frequency`, `comparator`, `string_distance` | as for `suggest` | The settings of [`suggest`](#spelling-suggestions), with the same types |
 
@@ -177,11 +242,26 @@ print([c["query"] for c in several.spell_correction.collations])
 # ['body:ownership body:rules', 'body:ownership body:rust']
 ```
 
-A value that is not a dict raises `TypeError` and a key it does not take `ValueError`. A value of the wrong type raises `TypeError` (`OverflowError` for an `int` out of range), its message naming the key as `spell_correction['num_sug']`. The counts are read as `suggest` reads them, and `suggest_below` and `replace_below` take an `int` from 0 to `u64::MAX`. The engine's checks raise `ValueError`:
+`language_model` tries the collations in the order of an n-gram language model over a field of shingles, instead of Solr's (Issue #2004). Over the index of [Phrase suggestions](#phrase-suggestions), "bxll" gets "bell", in three documents, before "ball", in one, so Solr's order tries "bell game" first; the field of shingles holds "ball game", so the model tries it first:
+
+```python
+correction = {"num_sug": 2, "max_collations": 2, "max_collation_tries": 2}
+plain = index.search("bxll game", spell_correction=correction)
+print([c["query"] for c in plain.spell_correction.collations])
+# ['bell game', 'ball game']
+modeled = index.search(
+    "bxll game",
+    spell_correction={**correction, "language_model": {"field": "title_shingles"}},
+)
+print([c["query"] for c in modeled.spell_correction.collations])
+# ['ball game', 'bell game']
+```
+
+A value that is not a dict raises `TypeError` and a key it does not take `ValueError`. A value of the wrong type raises `TypeError` (`OverflowError` for an `int` out of range), its message naming the key as `spell_correction['num_sug']`, or as `spell_correction['language_model']['field']` within the language model, whose `field` left out raises `ValueError`. The counts are read as `suggest` reads them, and `suggest_below` and `replace_below` take an `int` from 0 to `u64::MAX`. The engine's checks raise `ValueError`:
 
 ```python
 index.search("body:ownrship", spell_correction={"size": 3})
-# ValueError: spell_correction: unknown key 'size', expected one of field, suggest_below, replace_below, num_sug, suggest_mode, max_edits, min_prefix, max_inspections, accuracy, threshold_frequency, min_query_length, max_query_length, max_query_frequency, comparator, max_collations, max_collation_tries, string_distance, break_words, combine_words
+# ValueError: spell_correction: unknown key 'size', expected one of field, suggest_below, replace_below, num_sug, suggest_mode, max_edits, min_prefix, max_inspections, accuracy, threshold_frequency, min_query_length, max_query_length, max_query_frequency, comparator, max_collations, max_collation_tries, string_distance, break_words, combine_words, language_model
 index.search("body:ownrship", spell_correction={"num_sug": 0})
 # ValueError: Invalid argument: spell_correction: num_sug must be 1 or more, got 0
 ```

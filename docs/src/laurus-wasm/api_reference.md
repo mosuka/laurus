@@ -366,6 +366,7 @@ console.log((await index.search("body:rust", 2)).totalHits); // undefined
 | `maxCollationTries` | `1` | How many combinations of the suggestions are taken, best first, to find the collations, 1 or more and at most the engine's limit (100 by default); each that changes the query string is searched. More combinations need `numSug` above 1 |
 | `breakWords` | `false` | Whether a word is also split into two terms of its field ("icecream" into "ice cream", a phrase in the collation), as Solr's `WordBreakSolrSpellChecker` does (Issue #1998; [Word Breaks](../laurus/spelling_correction.md#word-breaks)) |
 | `combineWords` | `false` | Whether two adjacent words are also joined into one term of their field ("ice cream" into "icecream") (Issue #1998) |
+| `languageModel` | none: Solr's order | Order the collations to try by an n-gram language model over a field of shingles (Issue #2004; [Ordering by a Language Model](../laurus/spelling_correction.md#ordering-by-a-language-model)): an object with `field`, required, the indexed Text field of shingles whose n-grams are counted, and `smoothing` (as for [`suggestPhrase`](#suggestphrasefield-text-options)), `realWordErrorLikelihood` (`0.95`), `maxErrors` (a number from 1, a share of the query's words below; every word by default), `gramSize` (the field's shingle filter's `max_shingle_size`, 1 without one) and `separator` (`" "`), each left out, `undefined` or `null` for its default |
 | `numSug` | `1` | The most suggestions per word, 1 or more. In `"always"` mode a word the index holds is its own first suggestion, before these |
 | `suggestMode`, `maxEdits`, `minPrefix`, `maxInspections`, `accuracy`, `thresholdFrequency`, `minQueryLength`, `maxQueryLength`, `maxQueryFrequency`, `comparator`, `stringDistance` | as for `suggest` | The options of [`suggest`](#suggestfield-text-options), with the same types |
 
@@ -397,10 +398,26 @@ console.log(JSON.stringify(several.spellCorrection.collations.map((c) => c.query
 // ["body:ownership body:rules","body:ownership body:rust"]
 ```
 
-The counts, `maxCollations`, `maxCollationTries`, `suggestBelow` and `replaceBelow` are integers from 0 to 4294967295, as for the [integer arguments](#integer-arguments). The object is read as `suggest`'s options are: `search` rejects a value that is not an object, a key it does not take, a value of the wrong type and a count out of range with an error naming `spellCorrection` (`spellCorrection.numSug` for a count), and a key it does not take is not reported when it is `undefined` or `null`. A mode, comparator or string distance name laurus does not read, and a value the engine refuses (`NaN` and the infinities included), reject with the engine's error, as for `suggest`:
+`languageModel` tries the collations in the order of an n-gram language model over a field of shingles, instead of Solr's (Issue #2004). Over the index of [`suggestPhrase`](#suggestphrasefield-text-options), "bxll" gets "bell", in three documents, before "ball", in one, so Solr's order tries "bell game" first; the field of shingles holds "ball game", so the model tries it first:
+
+```javascript
+const correction = { numSug: 2, maxCollations: 2, maxCollationTries: 2 };
+const queries = (response) => response.spellCorrection.collations.map((c) => c.query);
+const search = (query, spellCorrection) =>
+  index.search(query, undefined, undefined, undefined, undefined, undefined, undefined, undefined, spellCorrection);
+console.log(JSON.stringify(queries(await search("bxll game", correction))));
+// ["bell game","ball game"]
+console.log(JSON.stringify(queries(await search("bxll game", {
+  ...correction,
+  languageModel: { field: "title_shingles" },
+}))));
+// ["ball game","bell game"]
+```
+
+The counts, `maxCollations`, `maxCollationTries`, `suggestBelow` and `replaceBelow` are integers from 0 to 4294967295, as for the [integer arguments](#integer-arguments). The object is read as `suggest`'s options are: `search` rejects a value that is not an object, a key it does not take, a value of the wrong type and a count out of range with an error naming `spellCorrection` (`spellCorrection.numSug` for a count, `spellCorrection.languageModel` for a key of the language model), and a key it does not take is not reported when it is `undefined` or `null`. A mode, comparator or string distance name laurus does not read, and a value the engine refuses (`NaN` and the infinities included), reject with the engine's error, as for `suggest`:
 
 ```text
-Error: Index.search: unknown field `size` in spellCorrection, expected one of `field`, `suggestBelow`, `replaceBelow`, `maxCollations`, `maxCollationTries`, `breakWords`, `combineWords`, `numSug`, `suggestMode`, `maxEdits`, `minPrefix`, `maxInspections`, `accuracy`, `thresholdFrequency`, `minQueryLength`, `maxQueryLength`, `maxQueryFrequency`, `comparator`, `stringDistance`
+Error: Index.search: unknown field `size` in spellCorrection, expected one of `field`, `suggestBelow`, `replaceBelow`, `maxCollations`, `maxCollationTries`, `breakWords`, `combineWords`, `languageModel`, `numSug`, `suggestMode`, `maxEdits`, `minPrefix`, `maxInspections`, `accuracy`, `thresholdFrequency`, `minQueryLength`, `maxQueryLength`, `maxQueryFrequency`, `comparator`, `stringDistance`
 Error: Invalid argument: spell_correction: num_sug must be 1 or more, got 0
 ```
 
@@ -609,6 +626,114 @@ console.log(JSON.stringify(await index.suggest("body", "Rust ownrship ruls")));
   field, and a setting out of range (`NaN` and the infinities included),
   e.g. ``Index.suggest: unknown field `size`, expected one of `numSug`, ...``.
   An option set to `undefined` or `null`, known or not, is left out.
+
+#### `suggestPhrase(field, text, options?)`
+
+Suggest corrections of a whole text, as Elasticsearch's phrase suggester does
+(Issue #2004). Each word's candidates come from the terms of an indexed Text
+field, and each combination of them is scored by how likely each word was
+written for its candidate and how likely the candidates follow each other in
+the field, so that of two candidates the one that fits the next word wins; see
+[Phrase Suggestions](../laurus/spelling_correction.md#phrase-suggestions). The
+field must be analyzed with a `shingle` filter that emits unigrams, so that its
+terms hold the words and their runs of 2 to 3 words; index the text a second
+time in that field. With the HTTP gateway's
+[phrase suggestion example](../laurus-server/http_gateway.md#phrase-suggestions):
+
+```javascript
+const schema = new Schema();
+schema.addAnalyzerDefinition("words", {
+  tokenizer: { type: "regex" },
+  tokenFilters: [{ type: "lowercase" }],
+});
+schema.addAnalyzerDefinition("shingles", {
+  tokenizer: { type: "regex" },
+  tokenFilters: [{ type: "lowercase" }, { type: "shingle", min_shingle_size: 2, max_shingle_size: 3 }],
+});
+schema.addTextField("title", undefined, undefined, undefined, undefined, "words");
+schema.addTextField("title_shingles", false, undefined, undefined, undefined, "shingles");
+schema.setDefaultFields(["title"]);
+const index = await Index.create(schema);
+const titles = ["noble warriors", "nobel prize", "ball game", "bell tower", "bell tower", "bell tower"];
+for (const [i, title] of titles.entries()) {
+  await index.putDocument(String(i + 1), { title, title_shingles: title });
+}
+await index.commit();
+
+console.log(JSON.stringify(await index.suggestPhrase("title_shingles", "noble prize", {
+  suggestMode: "always",
+  preTag: "<em>",
+  postTag: "</em>",
+})));
+// {"suggestions":[{"highlighted":"<em>nobel</em> prize","score":0.2738218307495117,"text":"nobel prize"}]}
+console.log(JSON.stringify(await index.suggestPhrase("title_shingles", "noble prize", {
+  suggestMode: "always",
+  confidence: 0,
+})));
+// {"suggestions":[{"score":0.2738218307495117,"text":"nobel prize"},{"score":0.06113471835851669,"text":"noble prize"}]}
+```
+
+"noble prize" is a real-word error: "noble" is a word the field holds, so it
+gets candidates only with `suggestMode: "always"`. Only the suggestions that
+score above the text as written times `confidence` (1.0 by default) are
+returned; with a `confidence` of 0, the text as written follows. In the
+default mode a word the field lacks gets candidates: `"nobl prize"` gets
+"nobel prize", then "noble prize".
+
+- **Parameters:**
+  - `field` (string) -- The indexed Text field whose terms give the candidates
+    and the n-gram frequencies; `text` is analyzed with its analyzer. Not
+    `_id`.
+  - `text` (string) -- The text to correct.
+  - `options` (object, optional) -- The settings of `PhraseSuggestRequest` in
+    camelCase, described under
+    [The Phrase Request](../laurus/spelling_correction.md#the-phrase-request);
+    one left out, `undefined` or `null` keeps its default:
+    - `size` (default 5) -- The most suggestions returned, 1 to 100.
+    - `gramSize` (default: the field's shingle filter's `max_shingle_size`,
+      else 1) -- The largest n-gram scored, 1 or more.
+    - `realWordErrorLikelihood` (default 0.95) -- The channel score of a word
+      kept as written, above 0.
+    - `confidence` (default 1.0) -- A suggestion must score above the text as
+      written times this, 0 or more; 0 returns the best suggestions whatever
+      they score.
+    - `maxErrors` (default 0.5) -- The most words a suggestion changes, above
+      0: from 1, a number; below 1, a share of the words, at least 1.
+    - `separator` (default `" "`) -- What joins an n-gram's words in the
+      field's terms: the shingle filter's `token_separator`, not empty.
+    - `tokenLimit` (default 10) -- A text of this many words or more gets no
+      suggestion, 1 to 1000.
+    - `smoothing` (default stupid backoff, 0.4) -- How an n-gram the field
+      holds rarely or never gets a probability: an object with exactly one of
+      the keys `stupidBackoff` (`{ discount: 0.4 }`), `laplace`
+      (`{ alpha: 0.5 }`) and `linearInterpolation`
+      (`{ trigramLambda: 0.6, bigramLambda: 0.3, unigramLambda: 0.1 }`). A
+      `discount` or `alpha` left out keeps the value shown; the three lambdas
+      are required and must sum to 1.
+    - `preTag`, `postTag` (none by default) -- The tags around each run of
+      changed words in a suggestion's `highlighted`, both or neither.
+    - `numSug` (default 5) -- The most candidates per word, 1 or more.
+    - `suggestMode` (default `"when_not_in_index"`) -- When a word gets
+      candidates, as for `suggest`. A word the field holds gets none in
+      `"when_not_in_index"`, so a real-word error needs `"always"`.
+    - `comparator` (default `"score"`) -- The order of a word's candidates
+      before the most promising are kept: `"score"`, `"noisy_channel"` or
+      `"frequency"`.
+    - `maxEdits`, `minPrefix`, `maxInspections`, `accuracy`,
+      `thresholdFrequency`, `minQueryLength`, `maxQueryLength`,
+      `maxQueryFrequency`, `stringDistance` -- The candidates' checker, as for
+      `suggest`.
+- **Returns:** `Promise<{ suggestions }>`: the suggestions, best first, each
+  with `text` (the analyzed words, joined by spaces), `score` and, when
+  `preTag` and `postTag` ask for it, `highlighted`.
+- **Rejects** as `suggest` does, and also for a `preTag` without a `postTag`
+  or the reverse, and for a malformed `smoothing`, naming the key:
+
+```text
+Error: Index.suggestPhrase: smoothing must have exactly one of `stupidBackoff`, `laplace` and `linearInterpolation`
+Error: Index.suggestPhrase: unknown field `beta` in smoothing.laplace, expected `alpha`
+Error: Invalid argument: suggest_phrase: size must be 1 to 100, got 0
+```
 
 ## WAL sync policy / durability
 

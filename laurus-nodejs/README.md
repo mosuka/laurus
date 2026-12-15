@@ -235,6 +235,22 @@ const { spellCorrection } = await index.searchWithRequest(request);
 console.log(spellCorrection.collations.map((c) => c.query), spellCorrection.replaced);
 ```
 
+`suggestPhrase` suggests corrections of a whole text, as Elasticsearch's
+phrase suggester does, from a field analyzed with a `shingle` filter, and a
+search's `spellCorrection` orders its collations by the same n-gram language
+model with `languageModel`:
+
+```javascript
+const { suggestions } = await index.suggestPhrase("title_shingles", "noble prize", { suggestMode: "always" });
+console.log(suggestions.map((s) => s.text)); // the corrected texts, best first
+const modeled = new SearchRequest({
+  queryDsl: "title:bxll",
+  spellCorrection: { numSug: 2, languageModel: { field: "title_shingles" } },
+});
+const ordered = (await index.searchWithRequest(modeled)).spellCorrection;
+console.log(ordered.collations.map((c) => c.query)); // the next word decides the order
+```
+
 ### Text Analysis
 
 ```javascript

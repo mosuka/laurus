@@ -8,6 +8,7 @@ use napi_derive::napi;
 use serde_json::Value;
 
 use crate::convert::optional_unsigned_param;
+use crate::phrase_suggest::language_model_from_json;
 use crate::search::{JsTotalHits, to_js_total_hits};
 use crate::suggest::{
     JsTokenSuggestions, invalid, read_checker_options, set_checker_settings,
@@ -17,8 +18,8 @@ use crate::suggest::{
 /// The options of a search's spell correction, the fields of laurus's
 /// `SpellCorrection` in camelCase: `field`, `suggestBelow`, `replaceBelow`,
 /// `maxCollations`, `maxCollationTries`, `breakWords`, `combineWords`
-/// (Issue #1998) and the settings of `Index.suggest`
-/// (`SuggestOptions`). One left out,
+/// (Issue #1998), `languageModel` (Issue #2004) and the settings of
+/// `Index.suggest` (`SuggestOptions`). One left out,
 /// `undefined` or `null` keeps its default; `{}` corrects with the
 /// defaults.
 ///
@@ -52,6 +53,12 @@ pub struct SpellCorrectionOptions {
     /// Whether two adjacent words are also joined into one term of their
     /// field, "ice cream" into "icecream" (default false; Issue #1998).
     pub combine_words: Option<bool>,
+    /// Order the collations by an n-gram language model over a field of
+    /// shingles (Issue #2004): a `LanguageModelOptions`, with `field` and
+    /// any of `smoothing`, `realWordErrorLikelihood`, `maxErrors`,
+    /// `gramSize` and `separator`.
+    #[napi(ts_type = "LanguageModelOptions")]
+    pub language_model: Option<Value>,
     /// The most suggestions per word, 1 or more (default 1, not
     /// `suggest`'s 5).
     pub num_sug: Option<f64>,
@@ -115,7 +122,8 @@ fn kind(value: &Value) -> &'static str {
 /// `InvalidArg` error for a key it does not take, a value of the wrong
 /// type, a count or threshold that is not an integer from 0 to 4294967295
 /// (named as `spellCorrection.numSug`), or a mode, comparator or string
-/// distance name laurus does not read.
+/// distance name laurus does not read; and what
+/// [`language_model_from_json`] returns for `languageModel`.
 pub fn spell_correction_from_js(
     context: &str,
     value: Option<Value>,
@@ -171,6 +179,10 @@ pub fn spell_correction_from_js(
     }
     if let Some(combine_words) = options.combine_words {
         correction.combine_words = combine_words;
+    }
+    // Issue #2004.
+    if let Some(model) = &options.language_model {
+        correction.language_model = Some(language_model_from_json(context, model)?);
     }
     set_checker_settings!(settings, &mut correction);
     Ok(Some(correction))

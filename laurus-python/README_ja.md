@@ -232,6 +232,16 @@ correction = response.spell_correction
 print([c["query"] for c in correction.collations], correction.replaced)  # 修正したクエリと、結果が最初のクエリのものか
 ```
 
+`suggest_phrase` は、Elasticsearch の phrase suggester と同じく、`shingle` フィルターで解析したフィールドから、文字列全体の修正候補を提案します。検索の `spell_correction` は、`language_model` を指定すると、同じ n-gram の言語モデルで collation を並べます。
+
+```python
+response = index.suggest_phrase("title_shingles", "noble prize", suggest_mode="always")
+print([s["text"] for s in response["suggestions"]])  # 修正した文字列。良い順
+response = index.search(
+    "title:bxll", spell_correction={"num_sug": 2, "language_model": {"field": "title_shingles"}}
+)
+```
+
 ## テキスト解析
 
 ```python

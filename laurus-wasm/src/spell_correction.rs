@@ -6,6 +6,7 @@ use laurus::{Collation, SpellCorrection, SpellCorrectionResult, TotalHits, Total
 use wasm_bindgen::JsValue;
 
 use crate::convert::{optional_unsigned_param, reject_unknown_keys};
+use crate::phrase_suggest::language_model_from_js;
 use crate::suggest::{
     KEYS as SETTINGS, invalid, read_checker_options, serde_message, set_checker_settings,
     token_to_json,
@@ -13,7 +14,7 @@ use crate::suggest::{
 
 /// The keys of a `spellCorrection` object besides the spell checker's
 /// settings: the fields of laurus's `SpellCorrection` in camelCase.
-const OWN_KEYS: [&str; 7] = [
+const OWN_KEYS: [&str; 8] = [
     "field",
     "suggestBelow",
     "replaceBelow",
@@ -21,17 +22,20 @@ const OWN_KEYS: [&str; 7] = [
     "maxCollationTries",
     "breakWords",
     "combineWords",
+    "languageModel",
 ];
 
 /// The options of a search's spell correction, the fields of laurus's
 /// `SpellCorrection` in camelCase: `field`, `suggestBelow`, `replaceBelow`,
 /// `maxCollations`, `maxCollationTries` (Issue #1991), `breakWords`,
-/// `combineWords` (Issue #1998) and the settings of
-/// `Index.suggest`. One left out, `undefined` or `null` keeps its default.
+/// `combineWords` (Issue #1998), `languageModel` (Issue #2004) and the
+/// settings of `Index.suggest`. One left out, `undefined` or `null` keeps
+/// its default.
 ///
 /// It is read straight from the JS object, as `Index.suggest`'s options
 /// are, so that `NaN` reaches the checks; a key it does not declare is
-/// refused by [`reject_unknown_keys`].
+/// refused by [`reject_unknown_keys`]. The language model is kept as the JS
+/// value, for [`language_model_from_js`].
 #[derive(Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SpellCorrectionOptions {
@@ -42,6 +46,8 @@ struct SpellCorrectionOptions {
     max_collation_tries: Option<f64>,
     break_words: Option<bool>,
     combine_words: Option<bool>,
+    #[serde(default, with = "serde_wasm_bindgen::preserve")]
+    language_model: JsValue,
     num_sug: Option<f64>,
     suggest_mode: Option<String>,
     max_edits: Option<f64>,
@@ -74,7 +80,8 @@ struct SpellCorrectionOptions {
 /// Returns an error if `options` is not an object, for a key it does not
 /// take, a value of the wrong type, a count or threshold that is not an
 /// integer from 0 to 4294967295 (named as `spellCorrection.numSug`), or a
-/// mode, comparator or string distance name laurus does not read.
+/// mode, comparator or string distance name laurus does not read; and what
+/// [`language_model_from_js`] returns for `languageModel`.
 pub fn parse_spell_correction(
     options: Option<js_sys::Object>,
     context: &str,
@@ -138,6 +145,8 @@ pub fn parse_spell_correction(
     if let Some(combine_words) = parsed.combine_words {
         correction.combine_words = combine_words;
     }
+    // Issue #2004.
+    correction.language_model = language_model_from_js(context, &parsed.language_model)?;
     set_checker_settings!(settings, &mut correction);
     Ok(Some(correction))
 }

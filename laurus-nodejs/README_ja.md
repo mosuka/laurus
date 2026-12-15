@@ -231,6 +231,22 @@ const { spellCorrection } = await index.searchWithRequest(request);
 console.log(spellCorrection.collations.map((c) => c.query), spellCorrection.replaced);
 ```
 
+`suggestPhrase` は、Elasticsearch の phrase suggester と同じく、`shingle`
+フィルターで解析したフィールドから、文字列全体の修正候補を提案します。検索の
+`spellCorrection` は、`languageModel` を指定すると、同じ n-gram の言語モデルで
+collation を並べます。
+
+```javascript
+const { suggestions } = await index.suggestPhrase("title_shingles", "noble prize", { suggestMode: "always" });
+console.log(suggestions.map((s) => s.text)); // 修正した文字列。良い順
+const modeled = new SearchRequest({
+  queryDsl: "title:bxll",
+  spellCorrection: { numSug: 2, languageModel: { field: "title_shingles" } },
+});
+const ordered = (await index.searchWithRequest(modeled)).spellCorrection;
+console.log(ordered.collations.map((c) => c.query)); // 次の単語で順が決まる
+```
+
 ### テキスト解析
 
 ```javascript

@@ -232,6 +232,16 @@ correction = response.spell_correction
 print([c["query"] for c in correction.collations], correction.replaced)  # the corrected queries, and whether the results are the first one's
 ```
 
+`suggest_phrase` suggests corrections of a whole text, as Elasticsearch's phrase suggester does, from a field analyzed with a `shingle` filter, and a search's `spell_correction` orders its collations by the same n-gram language model with `language_model`:
+
+```python
+response = index.suggest_phrase("title_shingles", "noble prize", suggest_mode="always")
+print([s["text"] for s in response["suggestions"]])  # the corrected texts, best first
+response = index.search(
+    "title:bxll", spell_correction={"num_sug": 2, "language_model": {"field": "title_shingles"}}
+)
+```
+
 ## Text Analysis
 
 ```python

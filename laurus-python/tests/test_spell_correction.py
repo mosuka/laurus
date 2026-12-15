@@ -270,3 +270,146 @@ def test_a_search_request_carries_the_correction(index):
     assert response.spell_correction.replaced is True
     with pytest.raises(ValueError, match="unknown key 'size'"):
         laurus.SearchRequest(query="serch", spell_correction={"size": 1})
+
+
+def shingle_index(*bodies):
+    """An in-memory index of `bodies`, each in `body`, its default field,
+    and in `body_lm`, analyzed with lowercased words and their shingles of
+    up to 3 words, as in test_suggest_phrase.py."""
+    schema = laurus.Schema()
+    schema.add_analyzer(
+        "shingles",
+        {"type": "regex"},
+        token_filters=[{"type": "lowercase"}, {"type": "shingle", "max_shingle_size": 3}],
+    )
+    schema.add_text_field("body")
+    schema.add_text_field("body_lm", analyzer="shingles")
+    schema.set_default_fields(["body"])
+    idx = laurus.Index(schema=schema)
+    for i, body in enumerate(bodies):
+        idx.put_document(f"doc{i}", {"body": body, "body_lm": body})
+    idx.commit()
+    return idx
+
+
+# Two suggestions for "bxll", and two collations, each tried.
+TWO_COLLATIONS = {"num_sug": 2, "max_collations": 2, "max_collation_tries": 2}
+
+
+def test_a_language_model_orders_the_collations_by_the_next_word():
+    # Issue #2004: "bell" is the more frequent word, so Solr's order tries
+    # "bell game" first; the field of shingles holds "ball game", so the
+    # language model tries it first.
+    index = shingle_index("ball game", "bell tower", "bell tower", "bell tower")
+    assert collations(index, "bxll game", **TWO_COLLATIONS) == ["bell game", "ball game"]
+    model = {"field": "body_lm"}
+    assert collations(index, "bxll game", language_model=model, **TWO_COLLATIONS) == [
+        "ball game",
+        "bell game",
+    ]
+    assert collations(index, "bxll game", language_model=None, **TWO_COLLATIONS) == [
+        "bell game",
+        "ball game",
+    ]
+    # Each setting reaches the model: by unigrams only, or with a separator
+    # the field's shingles do not have, "bell" wins again.
+    for settings in [{"gram_size": 1}, {"separator": "_"}]:
+        assert collations(
+            index, "bxll game", language_model={**model, **settings}, **TWO_COLLATIONS
+        ) == ["bell game", "ball game"], settings
+    for settings in [
+        {"max_errors": 1, "real_word_error_likelihood": 0.5},
+        {"smoothing": {"laplace": {"alpha": 0.5}}, "gram_size": None},
+        {"smoothing": {"stupid_backoff": {"discount": 0.5}}},
+        {
+            "smoothing": {
+                "linear_interpolation": {
+                    "trigram_lambda": 0.5,
+                    "bigram_lambda": 0.3,
+                    "unigram_lambda": 0.2,
+                }
+            }
+        },
+    ]:
+        assert collations(
+            index, "bxll game", language_model={**model, **settings}, **TWO_COLLATIONS
+        ) == ["ball game", "bell game"], settings
+
+
+@pytest.mark.parametrize(
+    "model, error, message",
+    [
+        ("body_lm", TypeError, r"^spell_correction\['language_model'\] must be a dict, got str$"),
+        ({}, ValueError, r"^spell_correction\['language_model'\]\['field'\] is required$"),
+        (
+            {"field": "body_lm", "size": 1},
+            ValueError,
+            r"^spell_correction\['language_model'\]: unknown key 'size', expected one of field, ",
+        ),
+        ({"field": 3}, TypeError, r"^spell_correction\['language_model'\]\['field'\]"),
+        (
+            {"field": "body_lm", "gram_size": -1},
+            OverflowError,
+            r"^spell_correction\['language_model'\]\['gram_size'\]",
+        ),
+        (
+            {"field": "body_lm", "smoothing": {}},
+            ValueError,
+            r"^spell_correction\['language_model'\]\['smoothing'\] must have exactly one of",
+        ),
+        (
+            {"field": "body_lm", "smoothing": {"laplace": {"beta": 1}}},
+            ValueError,
+            r"^spell_correction\['language_model'\]\['smoothing'\]\['laplace'\]: unknown key 'beta'",
+        ),
+        # The engine checks the values.
+        ({"field": "nope"}, ValueError, r"language_model\.field: unknown field 'nope'"),
+        ({"field": "body_lm", "separator": ""}, ValueError, r"language_model\.separator"),
+        ({"field": "body_lm", "gram_size": 0}, ValueError, r"language_model\.gram_size"),
+        ({"field": "body_lm", "max_errors": 0}, ValueError, r"language_model\.max_errors"),
+        (
+            {"field": "body_lm", "real_word_error_likelihood": 0},
+            ValueError,
+            r"language_model\.real_word_error_likelihood",
+        ),
+        (
+            {"field": "body_lm", "smoothing": {"laplace": {"alpha": 0}}},
+            ValueError,
+            r"language_model\.smoothing: alpha must be finite and above 0",
+        ),
+        (
+            {"field": "body_lm", "smoothing": {"stupid_backoff": {"discount": 0}}},
+            ValueError,
+            r"language_model\.smoothing: discount must be finite and above 0",
+        ),
+        (
+            {
+                "field": "body_lm",
+                "smoothing": {
+                    "linear_interpolation": {
+                        "trigram_lambda": 0.5,
+                        "bigram_lambda": 0.5,
+                        "unigram_lambda": 0.5,
+                    }
+                },
+            },
+            ValueError,
+            r"language_model\.smoothing: the lambdas must sum to 1",
+        ),
+    ],
+)
+def test_a_malformed_language_model_is_refused(model, error, message):
+    index = shingle_index("ball game", "bell tower")
+    with pytest.raises(error, match=message):
+        index.search("bxll game", spell_correction={"language_model": model, **TWO_COLLATIONS})
+
+
+def test_a_search_request_carries_the_language_model():
+    index = shingle_index("ball game", "bell tower", "bell tower", "bell tower")
+    settings = {"language_model": {"field": "body_lm"}, **TWO_COLLATIONS}
+    request = laurus.SearchRequest(query="bxll game", spell_correction=settings)
+    response = index.search(request)
+    assert [c["query"] for c in response.spell_correction.collations] == [
+        "ball game",
+        "bell game",
+    ]

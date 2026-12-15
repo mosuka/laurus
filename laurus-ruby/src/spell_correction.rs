@@ -7,6 +7,7 @@ use magnus::prelude::*;
 use magnus::r_hash::ForEach;
 use magnus::{Error, Integer, RArray, RHash, RModule, RString, Ruby, Symbol, TryConvert, Value};
 
+use crate::phrase_suggest::language_model_from_rb;
 use crate::search::RbTotalHits;
 use crate::suggest::{SETTINGS, checker_options, set_checker_settings, token_to_hash};
 
@@ -16,7 +17,7 @@ const CONTEXT: &str = "spell_correction";
 /// The keys of a `spell_correction:` Hash besides the spell checker's
 /// [`SETTINGS`]: the HTTP gateway's, the names of laurus's
 /// `SpellCorrection` fields.
-const OWN_KEYS: [&str; 7] = [
+const OWN_KEYS: [&str; 8] = [
     "field",
     "suggest_below",
     "replace_below",
@@ -24,6 +25,7 @@ const OWN_KEYS: [&str; 7] = [
     "max_collation_tries",
     "break_words",
     "combine_words",
+    "language_model",
 ];
 
 /// The value of `key` in `hash`, under the Symbol or else the String key,
@@ -134,8 +136,9 @@ fn switch(ruby: &Ruby, value: Value, key: &str) -> Result<bool, Error> {
 /// Read a search's `spell_correction:` as the HTTP gateway reads its
 /// `"spell_correction"`: a Hash with any of the keys `field`,
 /// `suggest_below`, `replace_below`, `max_collations`,
-/// `max_collation_tries`, `break_words`, `combine_words` (Issue #1998)
-/// and the settings of `Index#suggest`, as
+/// `max_collation_tries`, `break_words`, `combine_words` (Issue #1998),
+/// `language_model` (Issue #2004, read by [`language_model_from_rb`]) and
+/// the settings of `Index#suggest`, as
 /// Symbols or Strings, each left out or `nil` keeping the
 /// [`SpellCorrection`] default. An empty Hash corrects with the defaults.
 /// The values are checked by the engine.
@@ -190,6 +193,13 @@ pub fn rb_to_spell_correction(value: Value) -> Result<SpellCorrection, Error> {
     }
     if let Some(value) = get(&ruby, hash, "combine_words") {
         correction.combine_words = switch(&ruby, value, "combine_words")?;
+    }
+    // Issue #2004.
+    if let Some(value) = get(&ruby, hash, "language_model") {
+        correction.language_model = Some(language_model_from_rb(
+            value,
+            &format!("{CONTEXT}[:language_model]"),
+        )?);
     }
     set_checker_settings!(settings, &mut correction);
     Ok(correction)

@@ -18,6 +18,7 @@ mod convert;
 mod embedder;
 mod errors;
 mod index;
+mod phrase_suggest;
 mod query;
 mod schema;
 mod search;

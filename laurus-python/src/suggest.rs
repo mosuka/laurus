@@ -4,7 +4,9 @@
 //!
 //! A search's `spell_correction` (Issue #1960) takes the same settings and
 //! writes its words as this response writes its tokens, through
-//! [`CheckerOptions`], `set_checker_settings!` and [`token_to_dict`].
+//! [`CheckerOptions`], `set_checker_settings!` and [`token_to_dict`];
+//! `Index.suggest_phrase` (Issue #2004) takes them through
+//! [`checker_options`].
 
 use laurus::{
     StringDistance, SuggestMode, SuggestRequest, SuggestResponse, SuggestWordComparator,
@@ -52,9 +54,10 @@ pub struct CheckerOptions {
     pub string_distance: Option<StringDistance>,
 }
 
-/// Set each setting a [`CheckerOptions`] holds on a [`SuggestRequest`] or a
+/// Set each setting a [`CheckerOptions`] holds on a [`SuggestRequest`], a
+/// [`laurus::PhraseSuggestRequest`] (Issue #2004) or a
 /// [`laurus::SpellCorrection`], which have the spell checker's settings
-/// under the same names and types, so that one list serves both.
+/// under the same names and types, so that one list serves them all.
 macro_rules! set_checker_settings {
     ($options:expr, $target:expr) => {{
         let options: $crate::suggest::CheckerOptions = $options;
@@ -140,7 +143,23 @@ pub fn suggest_request(
     text: String,
     options: SuggestOptions,
 ) -> PyResult<SuggestRequest> {
-    let settings = CheckerOptions {
+    let settings = checker_options(options)?;
+    let mut request = SuggestRequest::new(field, text);
+    set_checker_settings!(settings, &mut request);
+    Ok(request)
+}
+
+/// The spell checker's settings of `options`, the keyword arguments of
+/// `Index.suggest` and of `Index.suggest_phrase` (Issue #2004), which take
+/// them under the same names.
+///
+/// # Errors
+///
+/// Raises `ValueError` for a `suggest_mode`, `comparator` or
+/// `string_distance` that is not one of the names laurus reads (in any
+/// ASCII case).
+pub fn checker_options(options: SuggestOptions) -> PyResult<CheckerOptions> {
+    Ok(CheckerOptions {
         num_sug: options.num_sug.map(|n| n as usize),
         suggest_mode: options
             .suggest_mode
@@ -161,10 +180,7 @@ pub fn suggest_request(
             .as_deref()
             .map(string_distance)
             .transpose()?,
-    };
-    let mut request = SuggestRequest::new(field, text);
-    set_checker_settings!(settings, &mut request);
-    Ok(request)
+    })
 }
 
 /// A token and its suggestions as `{"field", "token", "start_offset",

@@ -13,12 +13,13 @@ use laurus::{
 };
 
 use crate::convert::unsigned_param;
+use crate::phrase_suggest::language_model_from_zval;
 use crate::search::PhpTotalHits;
 use crate::suggest::{CheckerOptions, insert, long, set_checker_settings, tokens_to_zval};
 
 /// The keys of a `$spellCorrection` array: the HTTP gateway's, the names of
 /// laurus's `SpellCorrection` fields.
-const KEYS: [&str; 19] = [
+const KEYS: [&str; 20] = [
     "field",
     "suggest_below",
     "replace_below",
@@ -38,10 +39,11 @@ const KEYS: [&str; 19] = [
     "string_distance",
     "break_words",
     "combine_words",
+    "language_model",
 ];
 
 /// An exception of `class`, its message starting with `context`.
-fn error(
+pub(crate) fn error(
     context: &str,
     message: String,
     class: &'static ext_php_rs::zend::ClassEntry,
@@ -49,22 +51,26 @@ fn error(
     PhpException::new(format!("{context}: {message}"), 0, class)
 }
 
-/// How a key is named in an error: `spellCorrection['num_sug']`.
-fn label(key: &str) -> String {
-    format!("spellCorrection['{key}']")
-}
-
-/// The values of a `$spellCorrection` array, read as they are, without
-/// PHP's type juggling, as `$trackTotalHits` is read: `"3"` is not an int.
-struct Values<'a> {
+/// The values of an associative array such as `$spellCorrection`, read as
+/// they are, without PHP's type juggling, as `$trackTotalHits` is read:
+/// `"3"` is not an int.
+pub(crate) struct Values<'a> {
     /// The method, such as `Index::search`, which starts each error.
-    context: &'a str,
-    table: &'a ext_php_rs::types::ZendHashTable,
+    pub(crate) context: &'a str,
+    /// How the errors name the array: `spellCorrection`, or
+    /// `spellCorrection['language_model']` for one inside it (Issue #2004).
+    pub(crate) path: &'a str,
+    pub(crate) table: &'a ext_php_rs::types::ZendHashTable,
 }
 
 impl Values<'_> {
+    /// How a key is named in an error: `spellCorrection['num_sug']`.
+    pub(crate) fn label(&self, key: &str) -> String {
+        format!("{}['{key}']", self.path)
+    }
+
     /// The value of `key`, `None` when it is left out or `null`.
-    fn get(&self, key: &str) -> Option<&Zval> {
+    pub(crate) fn get(&self, key: &str) -> Option<&Zval> {
         self.table.get(key).filter(|zv| !zv.is_null())
     }
 
@@ -74,7 +80,7 @@ impl Values<'_> {
             self.context,
             format!(
                 "{} must be {expected}, got a value of type {:?}",
-                label(key),
+                self.label(key),
                 zv.get_type()
             ),
             ce::type_error(),
@@ -85,7 +91,7 @@ impl Values<'_> {
     fn int<T: TryFrom<i64>>(&self, key: &str) -> PhpResult<Option<T>> {
         self.get(key)
             .map(|zv| match zv.long() {
-                Some(n) => unsigned_param::<T>(self.context, &label(key), n),
+                Some(n) => unsigned_param::<T>(self.context, &self.label(key), n),
                 None => Err(self.wrong_type(key, "an int", zv)),
             })
             .transpose()
@@ -93,16 +99,22 @@ impl Values<'_> {
 
     /// A count, an int from 0 to `u32::MAX`, as `Index::suggest` reads its
     /// counts.
-    fn count(&self, key: &str) -> PhpResult<Option<usize>> {
+    pub(crate) fn count(&self, key: &str) -> PhpResult<Option<usize>> {
         Ok(self.int::<u32>(key)?.map(|n| n as usize))
     }
 
     /// A float or an int.
-    fn number(&self, key: &str) -> PhpResult<Option<f32>> {
+    pub(crate) fn number(&self, key: &str) -> PhpResult<Option<f32>> {
+        Ok(self.float(key)?.map(|n| n as f32))
+    }
+
+    /// A float or an int, as a double (Issue #2004: a smoothing's
+    /// settings).
+    pub(crate) fn float(&self, key: &str) -> PhpResult<Option<f64>> {
         self.get(key)
             .map(|zv| match (zv.double(), zv.long()) {
-                (Some(n), _) => Ok(n as f32),
-                (None, Some(n)) => Ok(n as f32),
+                (Some(n), _) => Ok(n),
+                (None, Some(n)) => Ok(n as f64),
                 (None, None) => Err(self.wrong_type(key, "a float or an int", zv)),
             })
             .transpose()
@@ -116,7 +128,7 @@ impl Values<'_> {
     }
 
     /// A string.
-    fn string(&self, key: &str) -> PhpResult<Option<String>> {
+    pub(crate) fn string(&self, key: &str) -> PhpResult<Option<String>> {
         self.get(key)
             .map(|zv| {
                 zv.string()
@@ -132,7 +144,7 @@ impl Values<'_> {
                 parse(&name).map_err(|e| {
                     error(
                         self.context,
-                        format!("{}: {e}", label(key)),
+                        format!("{}: {e}", self.label(key)),
                         ce::value_error(),
                     )
                 })
@@ -141,10 +153,41 @@ impl Values<'_> {
     }
 }
 
+/// Throw `\ValueError` for the first key of `table`, the array `path` names
+/// (`spellCorrection`), that is not one of `keys`, `context` (such as
+/// `Index::search`) starting the error. An int key is named as its number.
+pub(crate) fn reject_unknown_keys(
+    context: &str,
+    table: &ZendHashTable,
+    path: &str,
+    keys: &[&str],
+) -> PhpResult<()> {
+    for (key, _) in table.iter() {
+        let name = match key {
+            ArrayKey::String(name) => name,
+            ArrayKey::Str(name) => name.to_string(),
+            ArrayKey::ZendString(name) => name.as_str().unwrap_or("").to_string(),
+            ArrayKey::Long(index) => index.to_string(),
+        };
+        if !keys.contains(&name.as_str()) {
+            return Err(error(
+                context,
+                format!(
+                    "unknown key '{name}' in {path}, expected one of {}",
+                    keys.join(", ")
+                ),
+                ce::value_error(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Read a search's `$spellCorrection` as the HTTP gateway reads its
 /// `"spell_correction"`: an associative array with any of the keys
 /// `field`, `suggest_below`, `replace_below`, `max_collations`,
-/// `max_collation_tries`, `break_words`, `combine_words` (Issue #1998)
+/// `max_collation_tries`, `break_words`, `combine_words` (Issue #1998),
+/// `language_model` (Issue #2004, read by [`language_model_from_zval`])
 /// and the settings of
 /// `Index::suggest` in snake_case (`num_sug`, `suggest_mode`, ...), each
 /// left out or `null` keeping the [`SpellCorrection`] default; `null` for
@@ -184,25 +227,12 @@ pub fn parse_spell_correction(
             ce::type_error(),
         ));
     };
-    for (key, _) in table.iter() {
-        let name = match key {
-            ArrayKey::String(name) => name,
-            ArrayKey::Str(name) => name.to_string(),
-            ArrayKey::ZendString(name) => name.as_str().unwrap_or("").to_string(),
-            ArrayKey::Long(index) => index.to_string(),
-        };
-        if !KEYS.contains(&name.as_str()) {
-            return Err(error(
-                context,
-                format!(
-                    "unknown key '{name}' in spellCorrection, expected one of {}",
-                    KEYS.join(", ")
-                ),
-                ce::value_error(),
-            ));
-        }
-    }
-    let values = Values { context, table };
+    reject_unknown_keys(context, table, "spellCorrection", &KEYS)?;
+    let values = Values {
+        context,
+        path: "spellCorrection",
+        table,
+    };
     let settings = CheckerOptions {
         num_sug: values.count("num_sug")?,
         suggest_mode: values.named("suggest_mode", |name| name.parse::<SuggestMode>())?,
@@ -238,6 +268,14 @@ pub fn parse_spell_correction(
     }
     if let Some(combine_words) = values.switch("combine_words")? {
         correction.combine_words = combine_words;
+    }
+    // Issue #2004.
+    if let Some(model) = values.get("language_model") {
+        correction.language_model = Some(language_model_from_zval(
+            context,
+            model,
+            &values.label("language_model"),
+        )?);
     }
     set_checker_settings!(settings, &mut correction);
     Ok(Some(correction))

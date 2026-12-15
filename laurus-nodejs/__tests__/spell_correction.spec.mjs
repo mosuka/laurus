@@ -7,7 +7,7 @@
  * `spellCorrection` option.
  */
 
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { Index, Schema, SearchRequest } from "../index.js";
 
 // The body of each document, as in suggest.spec.mjs: "search" is in 2 of
@@ -254,5 +254,135 @@ describe("a search's spell correction", () => {
     expect(() => new SearchRequest({ queryDsl: "serch", spellCorrection: { size: 1 } })).toThrow(
       /SearchRequest: spellCorrection: unknown field `size`/,
     );
+  });
+});
+
+// An in-memory index of `bodies`, each in `body`, its default field, and in
+// `body_lm`, analyzed with lowercased words and their shingles of up to 3
+// words, as in suggest_phrase.spec.mjs.
+async function shingleIndex(...bodies) {
+  const schema = new Schema();
+  schema.addAnalyzer("shingles", { type: "regex" }, undefined, [
+    { type: "lowercase" },
+    { type: "shingle", max_shingle_size: 3 },
+  ]);
+  schema.addTextField("body");
+  schema.addTextField("body_lm", true, true, true, true, "shingles");
+  schema.setDefaultFields(["body"]);
+  const index = await Index.create(null, schema);
+  for (const [i, body] of bodies.entries()) {
+    await index.putDocument(`doc${i}`, { body, body_lm: body });
+  }
+  await index.commit();
+  return index;
+}
+
+// Two suggestions for "bxll", and two collations, each tried.
+const TWO_COLLATIONS = { numSug: 2, maxCollations: 2, maxCollationTries: 2 };
+
+// Issue #2004.
+describe("a search's language model", () => {
+  let index;
+  beforeAll(async () => {
+    index = await shingleIndex("ball game", "bell tower", "bell tower", "bell tower");
+  });
+
+  const collations = async (languageModel) =>
+    (await search(index, "bxll game", { ...TWO_COLLATIONS, languageModel })).spellCorrection.collations.map(
+      (c) => c.query,
+    );
+
+  it("orders the collations by the next word", async () => {
+    // "bell" is the more frequent word, so Solr's order tries "bell game"
+    // first; the field of shingles holds "ball game", so the language
+    // model tries it first.
+    expect(await collations(undefined)).toEqual(["bell game", "ball game"]);
+    expect(await collations(null)).toEqual(["bell game", "ball game"]);
+    const model = { field: "body_lm" };
+    expect(await collations(model)).toEqual(["ball game", "bell game"]);
+    // Each setting reaches the model: by unigrams only, or with a separator
+    // the field's shingles do not have, "bell" wins again.
+    for (const settings of [{ gramSize: 1 }, { separator: "_" }]) {
+      expect(await collations({ ...model, ...settings })).toEqual(["bell game", "ball game"]);
+    }
+    for (const settings of [
+      { maxErrors: 1, realWordErrorLikelihood: 0.5 },
+      { smoothing: { laplace: { alpha: 0.5 } }, gramSize: null },
+      { smoothing: { stupidBackoff: { discount: 0.5 } } },
+      { smoothing: { linearInterpolation: { trigramLambda: 0.5, bigramLambda: 0.3, unigramLambda: 0.2 } } },
+    ]) {
+      expect(await collations({ ...model, ...settings })).toEqual(["ball game", "bell game"]);
+    }
+    // A SearchRequest carries it.
+    const request = new SearchRequest({
+      queryDsl: "bxll game",
+      spellCorrection: { ...TWO_COLLATIONS, languageModel: model },
+    });
+    const response = await index.searchWithRequest(request);
+    expect(response.spellCorrection.collations.map((c) => c.query)).toEqual(["ball game", "bell game"]);
+  });
+
+  it.each([
+    [
+      "a model that is not an object",
+      "body_lm",
+      "Index.search: spellCorrection.languageModel must be an object, got a string",
+    ],
+    ["a model without a field", {}, "Index.search: spellCorrection.languageModel.field is required"],
+    [
+      "an unknown key",
+      { field: "body_lm", size: 1 },
+      "Index.search: spellCorrection.languageModel: unknown field `size`, expected one of `field`, ",
+    ],
+    [
+      "a field of the wrong type",
+      { field: 3 },
+      "Index.search: spellCorrection.languageModel: invalid type: integer `3`, expected a string",
+    ],
+    [
+      "a negative gramSize",
+      { field: "body_lm", gramSize: -1 },
+      "Index.search: spellCorrection.languageModel.gramSize must be an integer from 0 to 4294967295, got -1",
+    ],
+    [
+      "a smoothing of no model",
+      { field: "body_lm", smoothing: {} },
+      "Index.search: spellCorrection.languageModel.smoothing must have exactly one of",
+    ],
+    [
+      "an unknown key of a model",
+      { field: "body_lm", smoothing: { laplace: { beta: 1 } } },
+      "Index.search: unknown field `beta` in spellCorrection.languageModel.smoothing.laplace, expected `alpha`",
+    ],
+    // The engine checks the values.
+    ["an unknown field", { field: "nope" }, "language_model.field: unknown field 'nope'"],
+    ["an empty separator", { field: "body_lm", separator: "" }, "language_model.separator"],
+    ["gramSize 0", { field: "body_lm", gramSize: 0 }, "language_model.gram_size"],
+    ["maxErrors 0", { field: "body_lm", maxErrors: 0 }, "language_model.max_errors"],
+    [
+      "realWordErrorLikelihood 0",
+      { field: "body_lm", realWordErrorLikelihood: 0 },
+      "language_model.real_word_error_likelihood",
+    ],
+    [
+      "an alpha of 0",
+      { field: "body_lm", smoothing: { laplace: { alpha: 0 } } },
+      "language_model.smoothing: alpha must be finite and above 0",
+    ],
+    [
+      "a discount of 0",
+      { field: "body_lm", smoothing: { stupidBackoff: { discount: 0 } } },
+      "language_model.smoothing: discount must be finite and above 0",
+    ],
+    [
+      "lambdas that do not sum to 1",
+      {
+        field: "body_lm",
+        smoothing: { linearInterpolation: { trigramLambda: 0.5, bigramLambda: 0.5, unigramLambda: 0.5 } },
+      },
+      "language_model.smoothing: the lambdas must sum to 1",
+    ],
+  ])("refuses %s", async (_label, languageModel, message) => {
+    await expect(collations(languageModel)).rejects.toThrow(message);
   });
 });

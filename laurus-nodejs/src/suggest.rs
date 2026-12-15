@@ -101,10 +101,11 @@ pub struct CheckerOptions {
     pub string_distance: Option<StringDistance>,
 }
 
-/// Read the spell checker's settings of `$options`, a [`SuggestOptions`] or
-/// a search's `SpellCorrectionOptions`, which declare them under the same
-/// names, into a `napi::Result<CheckerOptions>`. A count must be an
-/// integer from 0 to 4294967295, as every integer parameter of this
+/// Read the spell checker's settings of `$options`, a [`SuggestOptions`], a
+/// `PhraseSuggestOptions` (Issue #2004) or a search's
+/// `SpellCorrectionOptions`, which declare them under the same names,
+/// into a `napi::Result<CheckerOptions>`. A count must be an integer from
+/// 0 to 4294967295, as every integer parameter of this
 /// binding (Issue #1612), its error naming the setting as `$prefix` and
 /// its camelCase name; a mode, comparator or string distance one of the
 /// names laurus reads.
@@ -162,9 +163,10 @@ macro_rules! read_checker_options {
 }
 pub(crate) use read_checker_options;
 
-/// Set each setting a [`CheckerOptions`] holds on a [`SuggestRequest`] or a
+/// Set each setting a [`CheckerOptions`] holds on a [`SuggestRequest`], a
+/// [`laurus::PhraseSuggestRequest`] (Issue #2004) or a
 /// [`laurus::SpellCorrection`], which have the spell checker's settings
-/// under the same names and types, so that one list serves both.
+/// under the same names and types, so that one list serves them all.
 macro_rules! set_checker_settings {
     ($options:expr, $target:expr) => {{
         let options: $crate::suggest::CheckerOptions = $options;
