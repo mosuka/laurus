@@ -272,6 +272,17 @@ $correction = $response->getSpellCorrection();
 echo $correction->getCollations()[0]["query"] ?? "", "\n"; // the best corrected query that finds documents
 ```
 
+`suggestPhrase` suggests corrections of a whole text, as Elasticsearch's phrase suggester does, from a field analyzed with a `shingle` filter, and a search's `$spellCorrection` orders its collations by the same n-gram language model with `language_model`:
+
+```php
+$response = $index->suggestPhrase("title_shingles", "noble prize", suggestMode: "always");
+echo json_encode(array_column($response["suggestions"], "text")), "\n"; // the corrected texts, best first
+$response = $index->search(
+    "title:bxll",
+    spellCorrection: ["num_sug" => 2, "language_model" => ["field" => "title_shingles"]],
+);
+```
+
 ## Text Analysis
 
 ```php

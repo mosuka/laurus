@@ -4,7 +4,8 @@
 //!
 //! A search's `spell_correction:` (Issue #1960) takes the same settings and
 //! writes its words as this response writes its tokens, through
-//! [`checker_options`], `set_checker_settings!` and [`token_to_hash`].
+//! [`checker_options`], `set_checker_settings!` and [`token_to_hash`];
+//! `Index#suggest_phrase` (Issue #2004) takes them too.
 
 use laurus::{
     StringDistance, SuggestMode, SuggestRequest, SuggestResponse, SuggestWordComparator,
@@ -56,9 +57,10 @@ pub struct CheckerOptions {
     pub string_distance: Option<StringDistance>,
 }
 
-/// Set each setting a [`CheckerOptions`] holds on a [`SuggestRequest`] or a
+/// Set each setting a [`CheckerOptions`] holds on a [`SuggestRequest`], a
+/// [`laurus::PhraseSuggestRequest`] (Issue #2004) or a
 /// [`laurus::SpellCorrection`], which have the spell checker's settings
-/// under the same names and types, so that one list serves both.
+/// under the same names and types, so that one list serves them all.
 macro_rules! set_checker_settings {
     ($options:expr, $target:expr) => {{
         let options: $crate::suggest::CheckerOptions = $options;
@@ -255,7 +257,7 @@ pub fn suggest_request(
     keywords: RHash,
 ) -> Result<SuggestRequest, Error> {
     let ruby = Ruby::get().expect("called from Ruby thread");
-    reject_unknown_keywords(&ruby, keywords)?;
+    reject_unknown_keywords(&ruby, keywords, &SETTINGS)?;
     let settings = checker_options(|name| keywords.get(ruby.to_symbol(name)), None)?;
     let mut request = SuggestRequest::new(field, text);
     set_checker_settings!(settings, &mut request);
@@ -263,9 +265,14 @@ pub fn suggest_request(
 }
 
 /// Raise `ArgumentError` naming each keyword of `keywords` that is not one
-/// of [`SETTINGS`], as Ruby does for a method that declares its keywords.
-fn reject_unknown_keywords(ruby: &Ruby, keywords: RHash) -> Result<(), Error> {
-    let known: Vec<Value> = SETTINGS
+/// of `names` (such as [`SETTINGS`]), as Ruby does for a method that
+/// declares its keywords.
+pub(crate) fn reject_unknown_keywords(
+    ruby: &Ruby,
+    keywords: RHash,
+    names: &[&str],
+) -> Result<(), Error> {
+    let known: Vec<Value> = names
         .iter()
         .map(|name| ruby.to_symbol(name).as_value())
         .collect();

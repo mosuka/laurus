@@ -363,6 +363,7 @@ console.log((await index.search("body:rust", 2)).totalHits); // undefined
 | `maxCollationTries` | `1` | collation を探すために、候補の組み合わせを、よい順にいくつ取り出すか。1 以上で、エンジンの上限（既定値は 100）以下。クエリ文字列を変える組み合わせは、それぞれ検索する。組み合わせを増やすには、`numSug` を 2 以上にする |
 | `breakWords` | `false` | 語を、そのフィールドのターム 2 つに分ける候補も出すか（"icecream" を "ice cream" に。collation では句にする）。Solr の `WordBreakSolrSpellChecker` と同じ（Issue #1998。[語の分割と結合](../laurus/spelling_correction.md#語の分割と結合)） |
 | `combineWords` | `false` | 隣り合う 2 語を、そのフィールドのターム 1 つにつなぐ候補も出すか（"ice cream" を "icecream" に。Issue #1998） |
+| `languageModel` | なし（Solr の順） | 試す collation を、shingle のフィールドの n-gram の言語モデルで並べる（Issue #2004。[言語モデルの順](../laurus/spelling_correction.md#言語モデルの順)）。オブジェクトは、必須の `field`（n-gram を数える shingle の索引済みの Text フィールド）と、`smoothing`（[`suggestPhrase`](#suggestphrasefield-text-options) と同じ）、`realWordErrorLikelihood`（`0.95`）、`maxErrors`（1 以上なら数、1 未満ならクエリの単語の数に対する割合。既定ではすべての単語）、`gramSize`（フィールドの shingle フィルターの `max_shingle_size`。無ければ 1）、`separator`（`" "`）を持つ。省いたキー、`undefined`、`null` は既定値になる |
 | `numSug` | `1` | 1 語あたりの候補の最大数。1 以上。`"always"` モードでは、索引にある語は、これらの候補の前に、それ自身を最初の候補にする |
 | `suggestMode`、`maxEdits`、`minPrefix`、`maxInspections`、`accuracy`、`thresholdFrequency`、`minQueryLength`、`maxQueryLength`、`maxQueryFrequency`、`comparator`、`stringDistance` | `suggest` と同じ | [`suggest`](#suggestfield-text-options) のオプション。型も同じ |
 
@@ -394,10 +395,26 @@ console.log(JSON.stringify(several.spellCorrection.collations.map((c) => c.query
 // ["body:ownership body:rules","body:ownership body:rust"]
 ```
 
-数の設定（`numSug` など）と `maxCollations`、`maxCollationTries`、`suggestBelow`、`replaceBelow` は、[整数の引数](#整数の引数)と同じく、0 から 4294967295 までの整数です。オブジェクトは `suggest` のオプションと同じように読みます。オブジェクトでない値、受けないキー、型の違う値、範囲外の数では、`search` は `spellCorrection` を示すエラー（数なら `spellCorrection.numSug`）で reject します。受けないキーでも、`undefined` か `null` なら報告しません。laurus が読まないモード・並べ方・文字列の距離の名前と、エンジンが断る値（`NaN` と無限大を含む）は、`suggest` と同じくエンジンのエラーで reject します。
+`languageModel` は、collation を、Solr の順の代わりに、shingle のフィールドの n-gram の言語モデルの点の順に試します（Issue #2004）。[`suggestPhrase`](#suggestphrasefield-text-options) の索引では、「bxll」は、3 つの文書にある「bell」を、1 つの文書にある「ball」より先に受けるので、Solr の順では「bell game」を先に試します。shingle のフィールドは「ball game」を持つので、言語モデルではこちらを先に試します。
+
+```javascript
+const correction = { numSug: 2, maxCollations: 2, maxCollationTries: 2 };
+const queries = (response) => response.spellCorrection.collations.map((c) => c.query);
+const search = (query, spellCorrection) =>
+  index.search(query, undefined, undefined, undefined, undefined, undefined, undefined, undefined, spellCorrection);
+console.log(JSON.stringify(queries(await search("bxll game", correction))));
+// ["bell game","ball game"]
+console.log(JSON.stringify(queries(await search("bxll game", {
+  ...correction,
+  languageModel: { field: "title_shingles" },
+}))));
+// ["ball game","bell game"]
+```
+
+数の設定（`numSug` など）と `maxCollations`、`maxCollationTries`、`suggestBelow`、`replaceBelow` は、[整数の引数](#整数の引数)と同じく、0 から 4294967295 までの整数です。オブジェクトは `suggest` のオプションと同じように読みます。オブジェクトでない値、受けないキー、型の違う値、範囲外の数では、`search` は `spellCorrection` を示すエラー（数なら `spellCorrection.numSug`、言語モデルのキーなら `spellCorrection.languageModel`）で reject します。受けないキーでも、`undefined` か `null` なら報告しません。laurus が読まないモード・並べ方・文字列の距離の名前と、エンジンが断る値（`NaN` と無限大を含む）は、`suggest` と同じくエンジンのエラーで reject します。
 
 ```text
-Error: Index.search: unknown field `size` in spellCorrection, expected one of `field`, `suggestBelow`, `replaceBelow`, `maxCollations`, `maxCollationTries`, `breakWords`, `combineWords`, `numSug`, `suggestMode`, `maxEdits`, `minPrefix`, `maxInspections`, `accuracy`, `thresholdFrequency`, `minQueryLength`, `maxQueryLength`, `maxQueryFrequency`, `comparator`, `stringDistance`
+Error: Index.search: unknown field `size` in spellCorrection, expected one of `field`, `suggestBelow`, `replaceBelow`, `maxCollations`, `maxCollationTries`, `breakWords`, `combineWords`, `languageModel`, `numSug`, `suggestMode`, `maxEdits`, `minPrefix`, `maxInspections`, `accuracy`, `thresholdFrequency`, `minQueryLength`, `maxQueryLength`, `maxQueryFrequency`, `comparator`, `stringDistance`
 Error: Invalid argument: spell_correction: num_sug must be 1 or more, got 0
 ```
 
@@ -561,6 +578,71 @@ console.log(JSON.stringify(await index.suggest("body", "Rust ownrship ruls")));
     - `stringDistance`（既定 `"internal"`）-- 候補に点を付ける文字列の距離（Issue #1994）。`"internal"`、`"damerau_levenshtein"`（同じ値）、`"levenshtein"`、`"jaro_winkler"` か `"ngram"`。Elasticsearch の `string_distance` と同じ（[文字列の距離](../laurus/spelling_correction.md#文字列の距離)）。
 - **戻り値:** `Promise<{ tokens }>`。アナライザーが返す順に、トークンごとに 1 つの要素を持ち、各要素は `field`（Issue #1960）、`token`、文字列の中のバイトの位置（`startOffset`、`endOffset`。UTF-8）、良い順の `suggestions` を持ちます。候補はそれぞれ `word`、`score`、`freq` を持ちます。候補の無いトークンは空の配列を持ちます。"rust" は索引にあるので、既定のモードでは候補が出ません。トークンそのものが候補になることはありません。
 - **reject:** メソッドが受けないオプション、型の違う値、0 から 4294967295 までの整数でない数、laurus が読まないモード・順序・文字列の距離の名前、索引済みの Text フィールドでないフィールド、範囲外の設定（`NaN` と無限大を含む）。例: ``Index.suggest: unknown field `size`, expected one of `numSug`, ...``。`undefined` や `null` にしたオプションは、受けるものも受けないものも、省いたものとして扱います。
+
+#### `suggestPhrase(field, text, options?)`
+
+Elasticsearch の phrase suggester と同じく、文字列全体の修正候補を提案します（Issue #2004）。単語ごとの候補は索引済みの Text フィールドのタームから取り、候補の組み合わせのそれぞれに、「各単語がその候補の書き損じである確からしさ」と「フィールドの中で候補どうしが続いて現れる確からしさ」から点を付けます。そのため、2 つの候補のうち、次の単語に合うほうが選ばれます。[句の修正候補](../laurus/spelling_correction.md#句の修正候補)を参照してください。フィールドは、unigram も出す `shingle` フィルターで解析します。こうすると、フィールドのタームが、単語と、2〜3 語の並びを持ちます。同じ文字列をこのフィールドにもう一度入れます。HTTP ゲートウェイの[句の修正候補の例](../laurus-server/http_gateway.md#句の修正候補)では、次のようになります。
+
+```javascript
+const schema = new Schema();
+schema.addAnalyzerDefinition("words", {
+  tokenizer: { type: "regex" },
+  tokenFilters: [{ type: "lowercase" }],
+});
+schema.addAnalyzerDefinition("shingles", {
+  tokenizer: { type: "regex" },
+  tokenFilters: [{ type: "lowercase" }, { type: "shingle", min_shingle_size: 2, max_shingle_size: 3 }],
+});
+schema.addTextField("title", undefined, undefined, undefined, undefined, "words");
+schema.addTextField("title_shingles", false, undefined, undefined, undefined, "shingles");
+schema.setDefaultFields(["title"]);
+const index = await Index.create(schema);
+const titles = ["noble warriors", "nobel prize", "ball game", "bell tower", "bell tower", "bell tower"];
+for (const [i, title] of titles.entries()) {
+  await index.putDocument(String(i + 1), { title, title_shingles: title });
+}
+await index.commit();
+
+console.log(JSON.stringify(await index.suggestPhrase("title_shingles", "noble prize", {
+  suggestMode: "always",
+  preTag: "<em>",
+  postTag: "</em>",
+})));
+// {"suggestions":[{"highlighted":"<em>nobel</em> prize","score":0.2738218307495117,"text":"nobel prize"}]}
+console.log(JSON.stringify(await index.suggestPhrase("title_shingles", "noble prize", {
+  suggestMode: "always",
+  confidence: 0,
+})));
+// {"suggestions":[{"score":0.2738218307495117,"text":"nobel prize"},{"score":0.06113471835851669,"text":"noble prize"}]}
+```
+
+「noble prize」は実在する単語の誤りです。「noble」はフィールドにある単語なので、`suggestMode: "always"` のときだけ候補を受けます。返すのは、元の文字列の点の `confidence` 倍（既定は 1.0）を上回る修正候補だけです。`confidence` を 0 にすると、元の文字列が後に続きます。既定のモードでは、フィールドに無い単語が候補を受けます。`"nobl prize"` は「nobel prize」、続いて「noble prize」を受けます。
+
+- **引数:**
+  - `field`（string）-- 候補と n-gram の頻度を取る、索引済みの Text フィールド。`text` はこのフィールドのアナライザーで解析する。`_id` は不可。
+  - `text`（string）-- 修正する文字列。
+  - `options`（object、省略可）-- `PhraseSuggestRequest` の設定を camelCase にしたもので、[句の要求](../laurus/spelling_correction.md#句の要求)で説明しています。省いたもの、`undefined` や `null` にしたものは既定値になります。
+    - `size`（既定 5）-- 返す修正候補の最大数。1〜100。
+    - `gramSize`（既定はフィールドの shingle フィルターの `max_shingle_size`。無ければ 1）-- 点を付ける n-gram の最大の長さ。1 以上。
+    - `realWordErrorLikelihood`（既定 0.95）-- 元の単語を残したときの channel の点。0 より大きい。
+    - `confidence`（既定 1.0）-- 修正候補の点は、元の文字列の点のこの倍を上回らなければならない。0 以上。0 なら点にかかわらず良いものを返す。
+    - `maxErrors`（既定 0.5）-- 修正候補が変える単語の最大数。0 より大きい。1 以上なら数、1 未満なら単語の数に対する割合で、少なくとも 1。
+    - `separator`（既定 `" "`）-- フィールドのタームの中で n-gram の単語をつなぐ文字列。shingle フィルターの `token_separator` に合わせる。空は不可。
+    - `tokenLimit`（既定 10）-- 単語がこの数以上の文字列には修正候補を返さない。1〜1000。
+    - `smoothing`（既定は stupid backoff、0.4）-- フィールドにまれにしか無い、または無い n-gram に確率を与える方法。キー `stupidBackoff`（`{ discount: 0.4 }`）、`laplace`（`{ alpha: 0.5 }`）、`linearInterpolation`（`{ trigramLambda: 0.6, bigramLambda: 0.3, unigramLambda: 0.1 }`）のどれか 1 つだけを持つオブジェクト。`discount` と `alpha` は省くと示した値になる。3 つの lambda は必須で、和が 1 でなければならない。
+    - `preTag`、`postTag`（既定はなし）-- 修正候補の `highlighted` で、変えた単語の連なりごとに前後に置くタグ。両方を指定するか、どちらも指定しない。
+    - `numSug`（既定 5）-- 単語ごとの候補の最大数。1 以上。
+    - `suggestMode`（既定 `"when_not_in_index"`）-- 単語が候補を受けるとき。`suggest` と同じ。`"when_not_in_index"` では、フィールドにある単語は候補を受けないので、実在する単語の誤りを直すには `"always"` が要る。
+    - `comparator`（既定 `"score"`）-- 有望な候補を残す前の、単語の候補の並べ方。`"score"`、`"noisy_channel"`、`"frequency"` のいずれか。
+    - `maxEdits`、`minPrefix`、`maxInspections`、`accuracy`、`thresholdFrequency`、`minQueryLength`、`maxQueryLength`、`maxQueryFrequency`、`stringDistance` -- 候補を出すチェッカーの設定。`suggest` と同じ。
+- **戻り値:** `Promise<{ suggestions }>`。良い順の修正候補で、それぞれ `text`（解析した単語を空白でつないだもの）、`score`、`preTag` と `postTag` を指定したときの `highlighted` を持ちます。
+- **reject:** `suggest` と同じ場合に加え、`postTag` の無い `preTag` とその逆、不正な `smoothing` でも、キーを示して reject します。
+
+```text
+Error: Index.suggestPhrase: smoothing must have exactly one of `stupidBackoff`, `laplace` and `linearInterpolation`
+Error: Index.suggestPhrase: unknown field `beta` in smoothing.laplace, expected `alpha`
+Error: Invalid argument: suggest_phrase: size must be 1 to 100, got 0
+```
 
 ## WAL 同期ポリシー / 永続性
 

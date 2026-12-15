@@ -6,6 +6,7 @@ use crate::commit::WasmCommitPolicy;
 use crate::convert::unsigned_param;
 use crate::convert::{data_value_to_json, json_to_document, track_total_hits_param};
 use crate::errors::laurus_err;
+use crate::phrase_suggest::{phrase_suggest_request, phrase_suggest_response_to_js};
 use crate::query::{
     JsDateTimeRangeQuery, JsGeo3dBoundingBoxQuery, JsGeo3dDistanceQuery, JsGeo3dNearestQuery,
     JsQuery, JsTermQuery, JsVectorQuery, JsVectorQueryInner, JsVectorTextQuery, geo_polygon_query,
@@ -580,7 +581,11 @@ impl WasmIndex {
     ///   replaceBelow? }` and the options of `suggest` (`numSug`,
     ///   `suggestMode`, ...), each left out, `undefined` or `null` keeping
     ///   its default; `{}` corrects with the defaults
-    ///   (`laurus/spelling_correction.md`).
+    ///   (`laurus/spelling_correction.md`). `languageModel` (Issue #2004)
+    ///   orders the collations by an n-gram language model over a field of
+    ///   shingles: `{ field, smoothing?, realWordErrorLikelihood?,
+    ///   maxErrors?, gramSize?, separator? }`, `smoothing` as for
+    ///   `suggestPhrase`.
     ///
     /// # Returns
     ///
@@ -1227,6 +1232,72 @@ impl WasmIndex {
         let request = suggest_request(field, text, options)?;
         let response = self.engine.suggest(request).map_err(laurus_err)?;
         suggest_response_to_js(response)
+    }
+
+    /// Suggest corrections of a whole text, as Elasticsearch's phrase
+    /// suggester does (Issue #2004).
+    ///
+    /// ```javascript
+    /// await index.suggestPhrase("title_shingles", "noble prize", {
+    ///   suggestMode: "always",
+    ///   preTag: "<em>",
+    ///   postTag: "</em>",
+    /// });
+    /// ```
+    ///
+    /// Each word's candidates come from the terms of an indexed Text field,
+    /// and each combination of them is scored by how likely each word was
+    /// written for its candidate and how likely the candidates follow each
+    /// other in the field. The field must be analyzed with a `shingle`
+    /// filter that emits unigrams, so that its terms hold the words and
+    /// their runs of words with their frequencies.
+    ///
+    /// # Arguments
+    ///
+    /// * `field` - The indexed Text field whose terms give the candidates
+    ///   and the n-gram frequencies; `text` is analyzed with its analyzer.
+    ///   Not `_id`.
+    /// * `text` - The text to correct.
+    /// * `options` - The settings of laurus's `PhraseSuggestRequest` in
+    ///   camelCase: `size` (1 to 100, default 5), `gramSize` (default: the
+    ///   field's shingle filter's `max_shingle_size`, else 1),
+    ///   `realWordErrorLikelihood` (default 0.95), `confidence` (default
+    ///   1.0; 0 returns the best suggestions whatever they score),
+    ///   `maxErrors` (default 0.5), `separator` (default a space),
+    ///   `tokenLimit` (1 to 1000, default 10), `smoothing` (exactly one of
+    ///   `{ stupidBackoff: { discount } }`, the default with 0.4,
+    ///   `{ laplace: { alpha } }`, 0.5 by default, and
+    ///   `{ linearInterpolation: { trigramLambda, bigramLambda,
+    ///   unigramLambda } }`, all three required), `preTag` and `postTag`
+    ///   (both or neither), and the options of `suggest` (`numSug`,
+    ///   `suggestMode`, ...; `comparator` defaults to `score`). One left
+    ///   out, `undefined` or `null` keeps its default.
+    ///
+    /// # Returns
+    ///
+    /// `{suggestions}`, best first, each with `text` (the analyzed words,
+    /// joined by spaces), `score` and, when `preTag` and `postTag` ask for
+    /// it, `highlighted`. Only those that score above the text as written
+    /// times `confidence` are returned.
+    ///
+    /// # Errors
+    ///
+    /// Rejects for an option the method does not take, a value of the
+    /// wrong type, a count that is not an integer from 0 to 4294967295, a
+    /// mode, comparator or string distance name laurus does not read, a
+    /// `preTag` without a `postTag` or the reverse, a malformed `smoothing`
+    /// (naming the key), a field that is not an indexed Text field, or a
+    /// setting out of range.
+    #[wasm_bindgen(js_name = "suggestPhrase")]
+    pub async fn suggest_phrase(
+        &self,
+        field: String,
+        text: String,
+        options: Option<js_sys::Object>,
+    ) -> Result<JsValue, JsValue> {
+        let request = phrase_suggest_request(field, text, options)?;
+        let response = self.engine.suggest_phrase(request).map_err(laurus_err)?;
+        phrase_suggest_response_to_js(response)
     }
 }
 
@@ -4539,7 +4610,10 @@ mod tests {
                 json!({"size": 3}),
                 "Index.search: unknown field `size` in spellCorrection, expected one of `field`, \
                  `suggestBelow`, `replaceBelow`, `maxCollations`, `maxCollationTries`, \
-                 `breakWords`, `combineWords`, `numSug`",
+                 `breakWords`, `combineWords`, `languageModel`, `numSug`, `suggestMode`, \
+                 `maxEdits`, `minPrefix`, `maxInspections`, `accuracy`, `thresholdFrequency`, \
+                 `minQueryLength`, `maxQueryLength`, `maxQueryFrequency`, `comparator`, \
+                 `stringDistance`",
             ),
             (
                 json!({"numSug": "3"}),
@@ -4965,6 +5039,582 @@ mod tests {
                 error.starts_with("Invalid fusion options: Error: invalid type"),
                 "{name}: {error}"
             );
+        }
+    }
+
+    // ── Phrase suggestions and a language model (Issue #2004) ─────────────
+
+    /// An in-memory index of `bodies`, each in `body`, its default field,
+    /// and in `body_lm`, analyzed with lowercased words and their shingles
+    /// of up to 3 words; with an Integer field `count`.
+    async fn shingle_index(bodies: &[&str]) -> WasmIndex {
+        let mut schema = WasmSchema::new();
+        schema
+            .add_analyzer_definition(
+                "shingles".to_string(),
+                js_object(json!({
+                    "tokenizer": {"type": "regex"},
+                    "tokenFilters": [
+                        {"type": "lowercase"},
+                        {"type": "shingle", "max_shingle_size": 3},
+                    ],
+                })),
+            )
+            .expect("addAnalyzerDefinition must succeed");
+        for (name, analyzer) in [("body", None), ("body_lm", Some("shingles".to_string()))] {
+            schema
+                .add_text_field(
+                    name.to_string(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    analyzer,
+                    None,
+                    None,
+                    None,
+                )
+                .expect("addTextField must succeed");
+        }
+        schema
+            .add_integer_field("count".to_string(), None, None, None, None)
+            .expect("addIntegerField must succeed");
+        schema.set_default_fields(vec!["body".to_string()]);
+        let index = WasmIndex::create(Some(schema), None, None)
+            .await
+            .expect("index creation must succeed");
+        for (i, body) in bodies.iter().enumerate() {
+            let doc = js_object(json!({ "body": body, "body_lm": body }));
+            index
+                .put_document(format!("doc{i}"), doc.into())
+                .await
+                .expect("put_document must succeed");
+        }
+        index.commit().await.expect("commit must succeed");
+        index
+    }
+
+    /// `index.suggestPhrase(field, text, options)` as JSON, or its error.
+    async fn phrase_json(
+        index: &WasmIndex,
+        field: &str,
+        text: &str,
+        options: Option<js_sys::Object>,
+    ) -> Result<serde_json::Value, String> {
+        index
+            .suggest_phrase(field.to_string(), text.to_string(), options)
+            .await
+            .map(|response| serde_wasm_bindgen::from_value(response).unwrap())
+            .map_err(|error| error.as_string().unwrap_or_default())
+    }
+
+    /// The texts of a phrase suggest response's suggestions, best first.
+    fn phrase_texts(response: &serde_json::Value) -> Vec<String> {
+        response["suggestions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["text"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// The score of the suggestion of `text`.
+    fn phrase_score(response: &serde_json::Value, text: &str) -> f64 {
+        response["suggestions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["text"] == json!(text))
+            .and_then(|s| s["score"].as_f64())
+            .unwrap_or_else(|| panic!("no suggestion {text}: {response}"))
+    }
+
+    /// Elasticsearch's example: the field of shingles holds the bigram
+    /// "nobel prize", so "nobel" wins over "noble", which the field holds
+    /// too; the tags mark the changed word.
+    #[wasm_bindgen_test]
+    async fn suggest_phrase_corrects_a_phrase_by_the_next_word() {
+        let index = shingle_index(&["noble warriors", "nobel prize"]).await;
+        let options = json!({"suggestMode": "always", "preTag": "<em>", "postTag": "</em>"});
+        let response = phrase_json(&index, "body_lm", "noble prize", Some(js_object(options)))
+            .await
+            .unwrap();
+        let suggestions = response["suggestions"].as_array().unwrap();
+        assert_eq!(suggestions.len(), 1, "{response}");
+        assert_eq!(suggestions[0]["text"], json!("nobel prize"));
+        assert_eq!(suggestions[0]["highlighted"], json!("<em>nobel</em> prize"));
+        assert!(suggestions[0]["score"].as_f64().unwrap() > 0.0);
+        // Without the tags there is no highlight.
+        let plain = phrase_json(
+            &index,
+            "body_lm",
+            "noble prize",
+            Some(js_object(json!({"suggestMode": "always"}))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            plain,
+            json!({"suggestions": [{"text": "nobel prize", "score": suggestions[0]["score"]}]})
+        );
+        // In the default mode both words are in the field, so neither gets
+        // candidates; "nobl" is not, and gets "nobel" and "noble".
+        assert_eq!(
+            phrase_json(&index, "body_lm", "noble prize", None)
+                .await
+                .unwrap(),
+            json!({"suggestions": []})
+        );
+        assert_eq!(
+            phrase_texts(
+                &phrase_json(&index, "body_lm", "nobl prize", None)
+                    .await
+                    .unwrap()
+            ),
+            ["nobel prize", "noble prize"]
+        );
+    }
+
+    /// The options reach the engine, by their camelCase names.
+    #[wasm_bindgen_test]
+    async fn suggest_phrase_passes_each_option_to_the_engine() {
+        let index = shingle_index(&["noble warriors", "nobel prize"]).await;
+        // "noble" is in the index, so it gets candidates only in "always",
+        // and with a confidence of 0 the text as written is returned too.
+        let suggest = |options: serde_json::Value| {
+            let index = &index;
+            async move {
+                let mut every = json!({"suggestMode": "always", "confidence": 0});
+                for (key, value) in options.as_object().unwrap() {
+                    every[key] = value.clone();
+                }
+                phrase_json(index, "body_lm", "noble prize", Some(js_object(every))).await
+            }
+        };
+        let every = suggest(json!({})).await.unwrap();
+        assert_eq!(phrase_texts(&every), ["nobel prize", "noble prize"]);
+        // `confidence`, 1.0 by default, keeps only the suggestions that
+        // score above the text as written.
+        let texts = |response: Result<serde_json::Value, String>| phrase_texts(&response.unwrap());
+        assert_eq!(
+            texts(suggest(json!({"confidence": null})).await),
+            ["nobel prize"]
+        );
+        assert_eq!(texts(suggest(json!({"size": 1})).await), ["nobel prize"]);
+        // Without the bigram, "noble" is the more likely word: by unigrams
+        // only, or with a separator the field's shingles do not have.
+        for options in [json!({"gramSize": 1}), json!({"separator": "_"})] {
+            assert_eq!(
+                texts(suggest(options.clone()).await),
+                ["noble prize", "nobel prize"],
+                "{options}"
+            );
+        }
+        // A text of `tokenLimit` words or more gets no suggestion.
+        assert!(texts(suggest(json!({"tokenLimit": 2})).await).is_empty());
+        // A word kept as written scores lower with a lower likelihood.
+        let unlikely = suggest(json!({"realWordErrorLikelihood": 0.5}))
+            .await
+            .unwrap();
+        assert!(
+            phrase_score(&unlikely, "noble prize") < phrase_score(&every, "noble prize"),
+            "{unlikely}"
+        );
+        // Each smoothing scores the n-grams the field lacks its own way;
+        // stupid backoff with its default discount is the default.
+        for smoothing in [
+            json!({"stupidBackoff": {"discount": 0.3}}),
+            json!({"laplace": {"alpha": 0.7}}),
+            json!({"linearInterpolation": {
+                "trigramLambda": 0.5, "bigramLambda": 0.3, "unigramLambda": 0.2,
+            }}),
+        ] {
+            let smoothed = suggest(json!({ "smoothing": smoothing })).await.unwrap();
+            assert_ne!(smoothed, every, "{smoothing}");
+        }
+        assert_eq!(
+            suggest(json!({"smoothing": {"stupidBackoff": {}}}))
+                .await
+                .unwrap(),
+            every
+        );
+        assert_eq!(
+            suggest(json!({"smoothing": {"laplace": {"alpha": null}}}))
+                .await
+                .unwrap(),
+            suggest(json!({"smoothing": {"laplace": {"alpha": 0.5}}}))
+                .await
+                .unwrap()
+        );
+        // A model set to null is left out, and so is the whole smoothing.
+        assert_eq!(
+            suggest(json!({"smoothing": {"laplace": {"alpha": 0.7}, "stupidBackoff": null}}))
+                .await
+                .unwrap(),
+            suggest(json!({"smoothing": {"laplace": {"alpha": 0.7}}}))
+                .await
+                .unwrap()
+        );
+        assert_eq!(suggest(json!({"smoothing": null})).await.unwrap(), every);
+        // A model the smoothing's prototype has is not set: only its own
+        // `laplace` counts.
+        let smoothing = js_sys::Object::create(&js_object(json!({"stupidBackoff": {}})));
+        js_sys::Reflect::set(
+            &smoothing,
+            &JsValue::from_str("laplace"),
+            &js_object(json!({"alpha": 0.7})),
+        )
+        .unwrap();
+        let options = js_object(json!({"suggestMode": "always", "confidence": 0}));
+        js_sys::Reflect::set(&options, &JsValue::from_str("smoothing"), &smoothing).unwrap();
+        assert_eq!(
+            phrase_json(&index, "body_lm", "noble prize", Some(options))
+                .await
+                .unwrap(),
+            suggest(json!({"smoothing": {"laplace": {"alpha": 0.7}}}))
+                .await
+                .unwrap()
+        );
+        // Levenshtein divides the edits by the longer length.
+        let levenshtein = suggest(json!({"stringDistance": "levenshtein"}))
+            .await
+            .unwrap();
+        assert!(
+            phrase_score(&levenshtein, "nobel prize") < phrase_score(&every, "nobel prize"),
+            "{levenshtein}"
+        );
+        // The candidates' checker: each of these leaves "noble" no
+        // candidate.
+        for options in [
+            json!({"minPrefix": 4}),
+            json!({"minQueryLength": 6}),
+            json!({"maxQueryLength": 4, "minQueryLength": 2}),
+            json!({"accuracy": 0.9}),
+            json!({"thresholdFrequency": 2}),
+        ] {
+            assert_eq!(
+                texts(suggest(options.clone()).await),
+                ["noble prize"],
+                "{options}"
+            );
+        }
+        // The other settings change nothing here; the engine checks each.
+        let refused = [
+            (json!({"size": 0}), "size must be 1 to 100, got 0"),
+            (json!({"gramSize": 0}), "gram_size must be 1 or more, got 0"),
+            (
+                json!({"realWordErrorLikelihood": 0}),
+                "real_word_error_likelihood must be finite and above 0",
+            ),
+            (
+                json!({"confidence": -1}),
+                "confidence must be finite and at least 0",
+            ),
+            (
+                json!({"maxErrors": 0}),
+                "max_errors must be finite and above 0",
+            ),
+            (json!({"separator": ""}), "separator must not be empty"),
+            (
+                json!({"tokenLimit": 0}),
+                "token_limit must be 1 to 1000, got 0",
+            ),
+            (json!({"numSug": 0}), "num_sug must be 1 or more"),
+            (json!({"maxEdits": 3}), "max_edits"),
+            (
+                json!({"maxInspections": 0}),
+                "max_inspections must be 1 or more",
+            ),
+            (
+                json!({"suggestMode": "missing"}),
+                "unknown suggest mode \"missing\"",
+            ),
+            (json!({"comparator": "sort"}), "unknown comparator \"sort\""),
+            (
+                json!({"stringDistance": "hamming"}),
+                "unknown string distance \"hamming\"",
+            ),
+        ];
+        for (options, message) in refused {
+            let error = suggest(options.clone()).await.unwrap_err();
+            assert!(error.contains(message), "{options}: {error}");
+        }
+        // `NaN` reaches the checks, as for `suggest`.
+        let error = index
+            .suggest_phrase(
+                "body_lm".to_string(),
+                "noble prize".to_string(),
+                Some(options_with(
+                    "maxQueryFrequency",
+                    JsValue::from_f64(f64::NAN),
+                )),
+            )
+            .await
+            .unwrap_err()
+            .as_string()
+            .unwrap_or_default();
+        assert!(
+            error.contains("max_query_frequency must be finite"),
+            "{error}"
+        );
+    }
+
+    /// A malformed smoothing, an option the method does not take, one tag
+    /// without the other, a count out of range and a field that is not an
+    /// indexed Text field are errors naming the problem.
+    #[wasm_bindgen_test]
+    async fn suggest_phrase_refuses_invalid_options() {
+        let index = shingle_index(&["noble warriors", "nobel prize"]).await;
+        let cases = [
+            (
+                json!({"smoothing": "laplace"}),
+                "Index.suggestPhrase: smoothing must be an object, got string",
+            ),
+            (
+                json!({"smoothing": {}}),
+                "Index.suggestPhrase: smoothing must have exactly one of `stupidBackoff`, \
+                 `laplace` and `linearInterpolation`",
+            ),
+            (
+                json!({"smoothing": {"laplace": {}, "stupidBackoff": {}}}),
+                "Index.suggestPhrase: smoothing must have exactly one of",
+            ),
+            (
+                json!({"smoothing": {"laplaces": {}}}),
+                "Index.suggestPhrase: unknown field `laplaces` in smoothing, expected one of \
+                 `stupidBackoff`, `laplace`, `linearInterpolation`",
+            ),
+            (
+                json!({"smoothing": {"laplace": 0.5}}),
+                "Index.suggestPhrase: smoothing.laplace must be an object, got number",
+            ),
+            (
+                json!({"smoothing": {"laplace": {"beta": 1}}}),
+                "Index.suggestPhrase: unknown field `beta` in smoothing.laplace, expected `alpha`",
+            ),
+            (
+                json!({"smoothing": {"laplace": {"alpha": "0.5"}}}),
+                "Index.suggestPhrase: smoothing.laplace.alpha must be a number, got string",
+            ),
+            (
+                json!({"smoothing": {"stupidBackoff": {"alpha": 0.5}}}),
+                "Index.suggestPhrase: unknown field `alpha` in smoothing.stupidBackoff",
+            ),
+            (
+                json!({"smoothing": {"linearInterpolation": {
+                    "trigramLambda": 0.5, "bigramLambda": 0.5,
+                }}}),
+                "Index.suggestPhrase: smoothing.linearInterpolation.unigramLambda is required",
+            ),
+            // The engine checks the values.
+            (
+                json!({"smoothing": {"laplace": {"alpha": -1}}}),
+                "alpha must be finite and above 0",
+            ),
+            (
+                json!({"smoothing": {"stupidBackoff": {"discount": 0}}}),
+                "discount must be finite and above 0",
+            ),
+            (
+                json!({"smoothing": {"linearInterpolation": {
+                    "trigramLambda": 0.5, "bigramLambda": 0.5, "unigramLambda": 0.5,
+                }}}),
+                "the lambdas must sum to 1",
+            ),
+            (
+                json!({"preTag": "<em>"}),
+                "Index.suggestPhrase: preTag and postTag must be set together",
+            ),
+            (
+                json!({"postTag": "</em>"}),
+                "Index.suggestPhrase: preTag and postTag must be set together",
+            ),
+            (
+                json!({"sise": 3}),
+                "Index.suggestPhrase: unknown field `sise`",
+            ),
+            (
+                json!({"size": -1}),
+                "Index.suggestPhrase: size must be an integer from 0 to 4294967295, got -1",
+            ),
+            (
+                json!({"tokenLimit": 2.5}),
+                "Index.suggestPhrase: tokenLimit must be an integer from 0 to 4294967295, got 2.5",
+            ),
+            (
+                json!({"confidence": "0"}),
+                "Index.suggestPhrase: invalid type: string \"0\"",
+            ),
+        ];
+        for (options, message) in cases {
+            let error = phrase_json(
+                &index,
+                "body_lm",
+                "noble prize",
+                Some(js_object(options.clone())),
+            )
+            .await
+            .unwrap_err();
+            assert!(error.contains(message), "{options}: {error}");
+        }
+        for (field, message) in [
+            ("nope", "unknown field 'nope'"),
+            ("_id", "holds the document ids"),
+            ("count", "is not a Text field"),
+        ] {
+            let error = phrase_json(&index, field, "noble prize", None)
+                .await
+                .unwrap_err();
+            assert!(error.contains(message), "{field}: {error}");
+        }
+    }
+
+    /// The queries of the collations of "bxll game", with two suggestions
+    /// for "bxll" and two collations, each tried, and `language_model`.
+    async fn modeled_collations(
+        index: &WasmIndex,
+        language_model: serde_json::Value,
+    ) -> Result<Vec<String>, String> {
+        let options = json!({
+            "numSug": 2,
+            "maxCollations": 2,
+            "maxCollationTries": 2,
+            "languageModel": language_model,
+        });
+        let response =
+            corrected_search(index, "bxll game", Some(js_object(options)), false).await?;
+        Ok(response["spellCorrection"]["collations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|collation| collation["query"].as_str().unwrap().to_string())
+            .collect())
+    }
+
+    /// "bell" is the more frequent word, so Solr's order tries "bell game"
+    /// first; the field of shingles holds "ball game", so the language
+    /// model tries it first.
+    #[wasm_bindgen_test]
+    async fn spell_correction_orders_its_collations_by_a_language_model() {
+        let index = shingle_index(&["ball game", "bell tower", "bell tower", "bell tower"]).await;
+        let solr = ["bell game", "ball game"];
+        let modeled = ["ball game", "bell game"];
+        assert_eq!(modeled_collations(&index, json!(null)).await.unwrap(), solr);
+        assert_eq!(
+            modeled_collations(&index, json!({"field": "body_lm"}))
+                .await
+                .unwrap(),
+            modeled
+        );
+        // Each setting reaches the model: by unigrams only, or with a
+        // separator the field's shingles do not have, "bell" wins again.
+        for (settings, expected) in [
+            (json!({"gramSize": 1}), solr),
+            (json!({"separator": "_"}), solr),
+            (
+                json!({"maxErrors": 1, "realWordErrorLikelihood": 0.5}),
+                modeled,
+            ),
+            (
+                json!({"smoothing": {"laplace": {"alpha": 0.5}}, "gramSize": null}),
+                modeled,
+            ),
+            (
+                json!({"smoothing": {"stupidBackoff": {"discount": 0.5}}}),
+                modeled,
+            ),
+            (
+                json!({"smoothing": {"linearInterpolation": {
+                    "trigramLambda": 0.5, "bigramLambda": 0.3, "unigramLambda": 0.2,
+                }}}),
+                modeled,
+            ),
+        ] {
+            let mut model = settings.clone();
+            model["field"] = json!("body_lm");
+            assert_eq!(
+                modeled_collations(&index, model).await.unwrap(),
+                expected,
+                "{settings}"
+            );
+        }
+    }
+
+    /// A malformed language model is an error naming the key.
+    #[wasm_bindgen_test]
+    async fn spell_correction_refuses_a_malformed_language_model() {
+        let index = shingle_index(&["ball game", "bell tower"]).await;
+        let cases = [
+            (
+                json!("body_lm"),
+                "Index.search: spellCorrection.languageModel must be an object, got string",
+            ),
+            (
+                json!({}),
+                "Index.search: spellCorrection.languageModel.field is required",
+            ),
+            (
+                json!({"field": "body_lm", "size": 1}),
+                "Index.search: unknown field `size` in spellCorrection.languageModel, expected \
+                 one of `field`, ",
+            ),
+            (
+                json!({"field": 3}),
+                "Index.search: spellCorrection.languageModel: invalid type",
+            ),
+            (
+                json!({"field": "body_lm", "gramSize": -1}),
+                "Index.search: spellCorrection.languageModel.gramSize must be an integer from 0 \
+                 to 4294967295, got -1",
+            ),
+            (
+                json!({"field": "body_lm", "smoothing": {}}),
+                "Index.search: spellCorrection.languageModel.smoothing must have exactly one of",
+            ),
+            (
+                json!({"field": "body_lm", "smoothing": {"laplace": {"beta": 1}}}),
+                "Index.search: unknown field `beta` in \
+                 spellCorrection.languageModel.smoothing.laplace, expected `alpha`",
+            ),
+            // The engine checks the values.
+            (
+                json!({"field": "nope"}),
+                "language_model.field: unknown field 'nope'",
+            ),
+            (
+                json!({"field": "body_lm", "separator": ""}),
+                "language_model.separator",
+            ),
+            (
+                json!({"field": "body_lm", "gramSize": 0}),
+                "language_model.gram_size",
+            ),
+            (
+                json!({"field": "body_lm", "maxErrors": 0}),
+                "language_model.max_errors",
+            ),
+            (
+                json!({"field": "body_lm", "realWordErrorLikelihood": 0}),
+                "language_model.real_word_error_likelihood",
+            ),
+            (
+                json!({"field": "body_lm", "smoothing": {"laplace": {"alpha": 0}}}),
+                "language_model.smoothing: alpha must be finite and above 0",
+            ),
+            (
+                json!({"field": "body_lm", "smoothing": {"stupidBackoff": {"discount": 0}}}),
+                "language_model.smoothing: discount must be finite and above 0",
+            ),
+            (
+                json!({"field": "body_lm", "smoothing": {"linearInterpolation": {
+                    "trigramLambda": 0.5, "bigramLambda": 0.5, "unigramLambda": 0.5,
+                }}}),
+                "language_model.smoothing: the lambdas must sum to 1",
+            ),
+        ];
+        for (model, message) in cases {
+            let error = modeled_collations(&index, model.clone()).await.unwrap_err();
+            assert!(error.contains(message), "{model}: {error}");
         }
     }
 }

@@ -47,6 +47,8 @@ const SPELL_CORRECTION = {
   // Issue #1998.
   breakWords: false,
   combineWords: false,
+  // Issue #2004.
+  languageModel: { field: "body" },
 };
 const OPTIONS = {
   queryDsl: "body:hello",

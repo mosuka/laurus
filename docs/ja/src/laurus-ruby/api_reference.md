@@ -39,6 +39,7 @@ Laurus::Index.new(path: nil, schema: nil, wal_sync_policy: nil, commit_policy: n
 | `search_batch(queries, limit: 10, offset: 0, highlight: nil, group_by: nil, track_total_hits: nil, spell_correction: nil) -> Array<SearchResponse>` | 独立した複数の検索を 1 回の呼び出しで実行します。各クエリは内部の tokio ランタイム上で並列に dispatch されます。`responses[i]` は `queries[i]` の [`SearchResponse`](#searchresponse) で、自分の `total_hits` と `spell_correction` を持ちます。入力が空の配列の場合は `[]` を返します。`highlight:`、`group_by:`、`track_total_hits:`、`spell_correction:` はバッチ内のすべてのクエリに同一に適用されます。ただし要素の `SearchRequest` には、その要素自身の値を使います。`rescore:` キーワードはありません。要素の `SearchRequest` は、その `rescore:` で再採点されます。変換できないクエリやエンジンが断ったクエリは、`search` がそのクエリで発生させるのと同じ例外が発生し、メッセージの先頭にクエリの位置が付きます: `queries[1]: ...`（Issue #1627）。 |
 | `stats -> Hash` | インデックス統計（`"document_count"`、`"vector_fields"`）を返します。 |
 | `suggest(field, text, num_sug: nil, suggest_mode: nil, ...) -> Hash` | 文字列の各語のスペル修正の候補を、索引済みの Text フィールドのタームから提案します（Issue #1945）。[スペル修正の候補](#スペル修正の候補)を参照してください。 |
+| `suggest_phrase(field, text, size: nil, smoothing: nil, ...) -> Hash` | Elasticsearch の phrase suggester と同じく、文字列全体の修正候補を shingle のフィールドから提案します（Issue #2004）。[句の修正候補](#句の修正候補)を参照してください。 |
 
 ### `search` の query 引数
 
@@ -131,6 +132,65 @@ index.suggest("body", "ruls", size: 3)
 
 サーバーが件数を 32 ビットで読むのと同じく、負の数と 4294967295 を超える数は `ArgumentError` になります。型の違う値は、Integer でない件数（`num_sug: 2.9`）を含めて `TypeError` になります。
 
+### 句の修正候補
+
+`suggest_phrase(field, text, ...)` は、Elasticsearch の phrase suggester と同じく、文字列全体の修正候補を提案します（Issue #2004）。単語ごとの候補は索引済みの Text フィールドのタームから取り、候補の組み合わせのそれぞれに、「各単語がその候補の書き損じである確からしさ」と「フィールドの中で候補どうしが続いて現れる確からしさ」から点を付けます。そのため、2 つの候補のうち、次の単語に合うほうが選ばれます。[句の修正候補](../laurus/spelling_correction.md#句の修正候補)を参照してください。フィールドは、unigram も出す `shingle` フィルターで解析します。こうすると、フィールドのタームが、単語と、2〜3 語の並びを持ちます。同じ文字列をこのフィールドにもう一度入れます。HTTP ゲートウェイの[句の修正候補の例](../laurus-server/http_gateway.md#句の修正候補)では、次のようになります。
+
+```ruby
+schema = Laurus::Schema.new
+schema.add_analyzer("words", { type: "regex" }, token_filters: [{ type: "lowercase" }])
+schema.add_analyzer(
+  "shingles",
+  { type: "regex" },
+  token_filters: [{ type: "lowercase" }, { type: "shingle", min_shingle_size: 2, max_shingle_size: 3 }]
+)
+schema.add_text_field("title", analyzer: "words")
+schema.add_text_field("title_shingles", analyzer: "shingles", stored: false)
+schema.set_default_fields(["title"])
+index = Laurus::Index.new(schema: schema)
+titles = ["noble warriors", "nobel prize", "ball game", "bell tower", "bell tower", "bell tower"]
+titles.each.with_index(1) do |title, i|
+  index.put_document(i.to_s, { "title" => title, "title_shingles" => title })
+end
+index.commit
+
+index.suggest_phrase("title_shingles", "noble prize", suggest_mode: "always", pre_tag: "<em>", post_tag: "</em>")
+# => {"suggestions" => [{"text" => "nobel prize", "score" => 0.2738218307495117, "highlighted" => "<em>nobel</em> prize"}]}
+index.suggest_phrase("title_shingles", "noble prize", suggest_mode: "always", confidence: 0)
+# => {"suggestions" => [{"text" => "nobel prize", "score" => 0.2738218307495117, "highlighted" => nil}, {"text" => "noble prize", "score" => 0.06113471835851669, "highlighted" => nil}]}
+```
+
+「noble prize」は実在する単語の誤りです。「noble」はフィールドにある単語なので、`suggest_mode: "always"` のときだけ候補を受けます。結果は良い順の Hash `{"suggestions" => [...]}` です。修正候補はそれぞれ、`"text"`（解析した単語を空白でつないだもの）、`"score"`、`"highlighted"`（変えた単語の連なりを `pre_tag:` と `post_tag:` で囲んだ文字列。タグが無ければ `nil`）を持ちます。返すのは、元の文字列の点の `confidence:` 倍（既定は 1.0）を上回るものだけです。`confidence:` を 0 にすると、元の文字列が後に続きます。既定のモードでは、フィールドに無い単語が候補を受けます。`"nobl prize"` は「nobel prize」、続いて「noble prize」を受けます。
+
+キーワードは `PhraseSuggestRequest` の設定で、[句の要求](../laurus/spelling_correction.md#句の要求)で説明しています。省いたもの、`nil` にしたものは既定値になります。
+
+| キーワード | 既定値 | 説明 |
+| :--- | :--- | :--- |
+| `size:` | `5` | 返す修正候補の最大数。1〜100 |
+| `gram_size:` | フィールドの shingle フィルターの `max_shingle_size`。無ければ `1` | 点を付ける n-gram の最大の長さ。1 以上 |
+| `real_word_error_likelihood:` | `0.95` | 元の単語を残したときの channel の点。0 より大きい |
+| `confidence:` | `1.0` | 修正候補の点は、元の文字列の点のこの倍を上回らなければならない。0 以上。`0` なら点にかかわらず良いものを返す |
+| `max_errors:` | `0.5` | 修正候補が変える単語の最大数。0 より大きい。1 以上なら数、1 未満なら単語の数に対する割合で、少なくとも 1 |
+| `separator:` | `" "` | フィールドのタームの中で n-gram の単語をつなぐ文字列。shingle フィルターの `token_separator` に合わせる。空は不可 |
+| `token_limit:` | `10` | 単語がこの数以上の文字列には修正候補を返さない。1〜1000 |
+| `smoothing:` | stupid backoff、`0.4` | フィールドにまれにしか無い、または無い n-gram に確率を与える方法。キー `stupid_backoff`（`{ discount: 0.4 }`）、`laplace`（`{ alpha: 0.5 }`）、`linear_interpolation`（`{ trigram_lambda: 0.6, bigram_lambda: 0.3, unigram_lambda: 0.1 }`）のどれか 1 つだけを持つ Hash。キーは Symbol でも String でもよい。`discount` と `alpha` は省くと示した値になる。3 つの lambda は必須で、和が 1 でなければならない |
+| `pre_tag:`、`post_tag:` | なし | 修正候補の `"highlighted"` で、変えた単語の連なりごとに前後に置くタグ。両方を指定するか、どちらも指定しない |
+| `num_sug:` | `5` | 単語ごとの候補の最大数。1 以上 |
+| `suggest_mode:` | `"when_not_in_index"` | 単語が候補を受けるとき。`suggest` と同じ。`"when_not_in_index"` では、フィールドにある単語は候補を受けないので、実在する単語の誤りを直すには `"always"` が要る |
+| `comparator:` | `"score"` | 有望な候補を残す前の、単語の候補の並べ方。`"score"`、`"noisy_channel"`、`"frequency"` のいずれか |
+| `max_edits:`、`min_prefix:`、`max_inspections:`、`accuracy:`、`threshold_frequency:`、`min_query_length:`、`max_query_length:`、`max_query_frequency:`、`string_distance:` | `suggest` と同じ | 候補を出すチェッカーの設定。型も同じ |
+
+索引済みの Text フィールドでないフィールド、範囲外の設定（負の数と 4294967295 を超える数を含む）、laurus が読まないモード・順序・文字列の距離の名前、`post_tag:` の無い `pre_tag:` とその逆、不正な `smoothing:`（キーを示す）、メソッドが受けないキーワードは `ArgumentError` になります。型の違う値は、キーワードかキー（`smoothing[:laplace][:alpha]`）を示して `TypeError` になります。
+
+```ruby
+index.suggest_phrase("title_shingles", "nobl prize", smoothing: { laplace: {}, stupid_backoff: {} })
+# ArgumentError: smoothing must have exactly one of :stupid_backoff, :laplace and :linear_interpolation
+index.suggest_phrase("title_shingles", "nobl prize", smoothing: { laplace: { beta: 1 } })
+# ArgumentError: smoothing[:laplace]: unknown key: :beta
+index.suggest_phrase("title_shingles", "nobl prize", size: 0)
+# ArgumentError: Invalid argument: suggest_phrase: size must be 1 to 100, got 0
+```
+
 ### スペル修正
 
 `search`、`search_batch`、`SearchRequest.new` は `spell_correction:` を受けます（Issue #1960）。検索で見つかる文書が少ないときに、Solr の spell-check コンポーネントの collation と同じく、クエリ文字列のスペルを修正する引数です。各語が候補を得て、候補の組み合わせでよい順に collation を作り、その collation で検索します。[検索の中のスペル修正](../laurus/spelling_correction.md#検索の中のスペル修正)を参照してください。値は、HTTP ゲートウェイの `"spell_correction"` のキーを Symbol か String で任意に持つ Hash です。省いたキー、`nil` にしたキーは既定値になり、`{}` は既定値で修正します。
@@ -144,6 +204,7 @@ index.suggest("body", "ruls", size: 3)
 | `max_collation_tries` | `1` | collation を探すために、候補の組み合わせを、よい順にいくつ取り出すか。1 以上で、エンジンの上限（既定値は 100）以下。クエリ文字列を変える組み合わせは、それぞれ検索する。組み合わせを増やすには、`num_sug` を 2 以上にする |
 | `break_words` | `false` | 語を、そのフィールドのターム 2 つに分ける候補も出すか（"icecream" を "ice cream" に。collation では句にする）。Solr の `WordBreakSolrSpellChecker` と同じ（Issue #1998。[語の分割と結合](../laurus/spelling_correction.md#語の分割と結合)） |
 | `combine_words` | `false` | 隣り合う 2 語を、そのフィールドのターム 1 つにつなぐ候補も出すか（"ice cream" を "icecream" に。Issue #1998） |
+| `language_model` | なし（Solr の順） | 試す collation を、shingle のフィールドの n-gram の言語モデルで並べる（Issue #2004。[言語モデルの順](../laurus/spelling_correction.md#言語モデルの順)）。Hash は、必須の `field`（n-gram を数える shingle の索引済みの Text フィールド）と、`smoothing`（[`suggest_phrase`](#句の修正候補) と同じ）、`real_word_error_likelihood`（`0.95`）、`max_errors`（1 以上なら数、1 未満ならクエリの単語の数に対する割合。既定ではすべての単語）、`gram_size`（フィールドの shingle フィルターの `max_shingle_size`。無ければ 1）、`separator`（`" "`）を、Symbol か String のキーで持つ。省いたキーと `nil` は既定値になる |
 | `num_sug` | `1` | 1 語あたりの候補の最大数。1 以上。`"always"` モードでは、索引にある語は、これらの候補の前に、それ自身を最初の候補にする |
 | `suggest_mode`、`max_edits`、`min_prefix`、`max_inspections`、`accuracy`、`threshold_frequency`、`min_query_length`、`max_query_length`、`max_query_frequency`、`comparator`、`string_distance` | `suggest` と同じ | [`suggest`](#スペル修正の候補) の設定。型も同じ |
 
@@ -178,7 +239,18 @@ several.spell_correction.collations.map { |c| c["query"] }
 # => ["body:ownership body:rules", "body:ownership body:rust"]
 ```
 
-Hash でない値は `TypeError`、受けないキーは `ArgumentError` になります。型の違う値は `TypeError`、範囲外の Integer は `ArgumentError` になり、メッセージはキーを `spell_correction[:num_sug]` の形で示します。数の設定（`num_sug` など）は `suggest` と同じように読み、`suggest_below` と `replace_below` は 0 から `u64::MAX` までの Integer を受けます。エンジンの検査に通らない値は `ArgumentError` になります。
+`language_model` は、collation を、Solr の順の代わりに、shingle のフィールドの n-gram の言語モデルの点の順に試します（Issue #2004）。[句の修正候補](#句の修正候補)の索引では、「bxll」は、3 つの文書にある「bell」を、1 つの文書にある「ball」より先に受けるので、Solr の順では「bell game」を先に試します。shingle のフィールドは「ball game」を持つので、言語モデルではこちらを先に試します。
+
+```ruby
+correction = { num_sug: 2, max_collations: 2, max_collation_tries: 2 }
+index.search("bxll game", spell_correction: correction).spell_correction.collations.map { |c| c["query"] }
+# => ["bell game", "ball game"]
+modeled = index.search("bxll game", spell_correction: correction.merge(language_model: { field: "title_shingles" }))
+modeled.spell_correction.collations.map { |c| c["query"] }
+# => ["ball game", "bell game"]
+```
+
+Hash でない値は `TypeError`、受けないキーは `ArgumentError` になります。型の違う値は `TypeError`、範囲外の Integer は `ArgumentError` になり、メッセージはキーを `spell_correction[:num_sug]` の形で、言語モデルの中では `spell_correction[:language_model][:field]` の形で示します。言語モデルの `field` を省くと `ArgumentError` になります。数の設定（`num_sug` など）は `suggest` と同じように読み、`suggest_below` と `replace_below` は 0 から `u64::MAX` までの Integer を受けます。エンジンの検査に通らない値は `ArgumentError` になります。
 
 ```ruby
 index.search("body:ownrship", spell_correction: { size: 3 })

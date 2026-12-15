@@ -4866,4 +4866,399 @@ class LaurusTest extends TestCase
         $this->assertInstanceOf(\ValueError::class, $e);
         $this->assertStringContainsString("SearchRequest: unknown key 'size'", $e->getMessage());
     }
+
+    // ── Phrase suggestions and a language model (Issue #2004) ─────────────
+
+    /**
+     * An in-memory index of `$bodies`, each in `body`, its default field,
+     * and in `body_lm`, analyzed with lowercased words and their shingles
+     * of up to 3 words; with an Integer field `count`.
+     */
+    private function createShingleIndex(string ...$bodies): Laurus\Index
+    {
+        $schema = new Laurus\Schema();
+        $schema->addAnalyzer(
+            "shingles",
+            ["type" => "regex"],
+            tokenFilters: [["type" => "lowercase"], ["type" => "shingle", "max_shingle_size" => 3]],
+        );
+        $schema->addTextField("body");
+        $schema->addTextField("body_lm", analyzer: "shingles");
+        $schema->addIntegerField("count");
+        $schema->setDefaultFields(["body"]);
+        $idx = new Laurus\Index(null, $schema);
+        foreach ($bodies as $i => $body) {
+            $idx->putDocument("doc{$i}", ["body" => $body, "body_lm" => $body]);
+        }
+        $idx->commit();
+        return $idx;
+    }
+
+    /** The texts of a phrase suggest response's suggestions, best first. */
+    private function phraseTexts(array $response): array
+    {
+        return array_column($response["suggestions"], "text");
+    }
+
+    /** The score of each suggestion, by its text. */
+    private function phraseScores(array $response): array
+    {
+        return array_column($response["suggestions"], "score", "text");
+    }
+
+    public function testSuggestPhraseCorrectsAPhraseByTheNextWord(): void
+    {
+        // Elasticsearch's example: the field of shingles holds the bigram
+        // "nobel prize", so "nobel" wins over "noble", which it holds too.
+        $idx = $this->createShingleIndex("noble warriors", "nobel prize");
+        $response = $idx->suggestPhrase(
+            "body_lm",
+            "noble prize",
+            suggestMode: "always",
+            preTag: "<em>",
+            postTag: "</em>",
+        );
+        $this->assertCount(1, $response["suggestions"]);
+        $suggestion = $response["suggestions"][0];
+        $this->assertSame("nobel prize", $suggestion["text"]);
+        $this->assertSame("<em>nobel</em> prize", $suggestion["highlighted"]);
+        $this->assertGreaterThan(0.0, $suggestion["score"]);
+        // Without the tags there is no highlight.
+        $this->assertSame(
+            ["suggestions" => [["text" => "nobel prize", "score" => $suggestion["score"], "highlighted" => null]]],
+            $idx->suggestPhrase("body_lm", "noble prize", suggestMode: "always"),
+        );
+        // In the default mode both words are in the field, so neither gets
+        // candidates; "nobl" is not, and gets "nobel" and "noble".
+        $this->assertSame(["suggestions" => []], $idx->suggestPhrase("body_lm", "noble prize"));
+        $this->assertSame(
+            ["nobel prize", "noble prize"],
+            $this->phraseTexts($idx->suggestPhrase("body_lm", "nobl prize")),
+        );
+    }
+
+    public function testSuggestPhrasePassesEachSettingToTheEngine(): void
+    {
+        $idx = $this->createShingleIndex("noble warriors", "nobel prize");
+        // "noble" is in the index, so it gets candidates only in "always",
+        // and with a confidence of 0 the text as written is returned too.
+        $suggest = fn (...$settings) => $idx->suggestPhrase(
+            "body_lm",
+            "noble prize",
+            ...($settings + ["suggestMode" => "always", "confidence" => 0.0]),
+        );
+        $every = $suggest();
+        $this->assertSame(["nobel prize", "noble prize"], $this->phraseTexts($every));
+        // `$confidence`, 1.0 by default, keeps only the suggestions that
+        // score above the text as written.
+        $this->assertSame(
+            ["nobel prize"],
+            $this->phraseTexts($idx->suggestPhrase("body_lm", "noble prize", suggestMode: "always")),
+        );
+        $this->assertSame(["nobel prize"], $this->phraseTexts($suggest(size: 1)));
+        // Without the bigram, "noble" is the more likely word: by unigrams
+        // only, or with a separator the field's shingles do not have.
+        $this->assertSame(["noble prize", "nobel prize"], $this->phraseTexts($suggest(gramSize: 1)));
+        $this->assertSame(["noble prize", "nobel prize"], $this->phraseTexts($suggest(separator: "_")));
+        // A text of `$tokenLimit` words or more gets no suggestion.
+        $this->assertSame([], $this->phraseTexts($suggest(tokenLimit: 2)));
+        // A word kept as written scores lower with a lower likelihood.
+        $this->assertLessThan(
+            $this->phraseScores($every)["noble prize"],
+            $this->phraseScores($suggest(realWordErrorLikelihood: 0.5))["noble prize"],
+        );
+        // Each smoothing scores the n-grams the field lacks its own way;
+        // stupid backoff with its default discount is the default.
+        foreach ([
+            ["stupid_backoff" => ["discount" => 0.3]],
+            ["laplace" => ["alpha" => 0.7]],
+            ["linear_interpolation" => ["trigram_lambda" => 0.5, "bigram_lambda" => 0.3, "unigram_lambda" => 0.2]],
+        ] as $smoothing) {
+            $this->assertNotSame(
+                $this->phraseScores($every),
+                $this->phraseScores($suggest(smoothing: $smoothing)),
+                json_encode($smoothing),
+            );
+        }
+        $this->assertSame($every, $suggest(smoothing: ["stupid_backoff" => []]));
+        $this->assertSame(
+            $suggest(smoothing: ["laplace" => ["alpha" => 0.5]]),
+            $suggest(smoothing: ["laplace" => ["alpha" => null]]),
+        );
+        // A model set to null is left out, and so is the whole smoothing.
+        $this->assertSame(
+            $suggest(smoothing: ["laplace" => ["alpha" => 0.7]]),
+            $suggest(smoothing: ["laplace" => ["alpha" => 0.7], "stupid_backoff" => null]),
+        );
+        $this->assertSame($every, $suggest(smoothing: null));
+        // Levenshtein divides the edits by the longer length.
+        $this->assertLessThan(
+            $this->phraseScores($every)["nobel prize"],
+            $this->phraseScores($suggest(stringDistance: "levenshtein"))["nobel prize"],
+        );
+        // The candidates' checker: each of these leaves "noble" no
+        // candidate.
+        foreach ([
+            ["minPrefix" => 4],
+            ["minQueryLength" => 6],
+            ["maxQueryLength" => 4, "minQueryLength" => 2],
+            ["accuracy" => 0.9],
+            ["thresholdFrequency" => 2.0],
+        ] as $settings) {
+            $this->assertSame(["noble prize"], $this->phraseTexts($suggest(...$settings)), json_encode($settings));
+        }
+        // The other settings change nothing here; the engine checks each.
+        foreach ([
+            [["size" => 0], "size must be 1 to 100, got 0"],
+            [["gramSize" => 0], "gram_size must be 1 or more, got 0"],
+            [["realWordErrorLikelihood" => 0.0], "real_word_error_likelihood must be finite and above 0"],
+            [["confidence" => -1.0], "confidence must be finite and at least 0"],
+            [["maxErrors" => 0.0], "max_errors must be finite and above 0"],
+            [["separator" => ""], "separator must not be empty"],
+            [["tokenLimit" => 0], "token_limit must be 1 to 1000, got 0"],
+            [["numSug" => 0], "num_sug must be 1 or more"],
+            [["maxEdits" => 3], "max_edits"],
+            [["maxInspections" => 0], "max_inspections must be 1 or more"],
+            [["maxQueryFrequency" => NAN], "max_query_frequency must be finite"],
+            [["suggestMode" => "missing"], 'unknown suggest mode "missing"'],
+            [["comparator" => "sort"], 'unknown comparator "sort"'],
+            [["stringDistance" => "hamming"], 'unknown string distance "hamming"'],
+        ] as [$settings, $message]) {
+            $e = $this->thrown(fn () => $suggest(...$settings));
+            $label = var_export($settings, true);
+            $this->assertInstanceOf(\ValueError::class, $e, $label);
+            $this->assertStringContainsString($message, $e->getMessage(), $label);
+        }
+    }
+
+    public function testSuggestPhraseRefusesAMalformedSmoothing(): void
+    {
+        $idx = $this->createShingleIndex("noble warriors", "nobel prize");
+        $cases = [
+            [
+                "laplace",
+                \TypeError::class,
+                "Index::suggestPhrase: smoothing must be an array, got a value of type String",
+            ],
+            [
+                [],
+                \ValueError::class,
+                "Index::suggestPhrase: smoothing must have exactly one of 'stupid_backoff', 'laplace' and "
+                    . "'linear_interpolation'",
+            ],
+            [["laplace" => [], "stupid_backoff" => []], \ValueError::class, "smoothing must have exactly one of"],
+            [
+                ["laplaces" => []],
+                \ValueError::class,
+                "Index::suggestPhrase: unknown key 'laplaces' in smoothing, expected one of stupid_backoff, ",
+            ],
+            [
+                ["laplace" => 0.5],
+                \TypeError::class,
+                "Index::suggestPhrase: smoothing['laplace'] must be an array, got a value of type Double",
+            ],
+            [
+                ["laplace" => ["beta" => 1]],
+                \ValueError::class,
+                "Index::suggestPhrase: unknown key 'beta' in smoothing['laplace'], expected one of alpha",
+            ],
+            [
+                ["laplace" => ["alpha" => "0.5"]],
+                \TypeError::class,
+                "Index::suggestPhrase: smoothing['laplace']['alpha'] must be a float or an int",
+            ],
+            [
+                ["stupid_backoff" => ["alpha" => 0.5]],
+                \ValueError::class,
+                "unknown key 'alpha' in smoothing['stupid_backoff']",
+            ],
+            [
+                ["linear_interpolation" => ["trigram_lambda" => 0.5, "bigram_lambda" => 0.5]],
+                \ValueError::class,
+                "Index::suggestPhrase: smoothing['linear_interpolation']['unigram_lambda'] is required",
+            ],
+            // The engine checks the values.
+            [["laplace" => ["alpha" => -1]], \ValueError::class, "alpha must be finite and above 0"],
+            [["stupid_backoff" => ["discount" => 0]], \ValueError::class, "discount must be finite and above 0"],
+            [
+                ["linear_interpolation" => ["trigram_lambda" => 0.5, "bigram_lambda" => 0.5, "unigram_lambda" => 0.5]],
+                \ValueError::class,
+                "the lambdas must sum to 1",
+            ],
+        ];
+        foreach ($cases as [$smoothing, $class, $message]) {
+            $e = $this->thrown(fn () => $idx->suggestPhrase("body_lm", "noble prize", smoothing: $smoothing));
+            $label = var_export($smoothing, true);
+            $this->assertInstanceOf($class, $e, $label);
+            $this->assertStringContainsString($message, $e->getMessage(), $label);
+        }
+    }
+
+    public function testSuggestPhraseRefusesAnInvalidArgument(): void
+    {
+        $idx = $this->createShingleIndex("noble warriors", "nobel prize");
+        $cases = [
+            [["preTag" => "<em>"], \ValueError::class, "Index::suggestPhrase: preTag and postTag must be set together"],
+            [["postTag" => "</em>"], \ValueError::class, "Index::suggestPhrase: preTag and postTag must be set together"],
+            [["sise" => 3], \Error::class, "Unknown named parameter \$sise"],
+            [["size" => -1], \ValueError::class, "Index::suggestPhrase: size must be at least 0, got -1"],
+            [
+                ["tokenLimit" => 4294967296],
+                \ValueError::class,
+                "Index::suggestPhrase: tokenLimit is too large, got 4294967296",
+            ],
+            [["numSug" => -1], \ValueError::class, "Index::suggestPhrase: numSug must be at least 0, got -1"],
+        ];
+        foreach ($cases as [$arguments, $class, $message]) {
+            $e = $this->thrown(fn () => $idx->suggestPhrase("body_lm", "noble prize", ...$arguments));
+            $label = var_export($arguments, true);
+            $this->assertInstanceOf($class, $e, $label);
+            $this->assertStringContainsString($message, $e->getMessage(), $label);
+        }
+        foreach ([
+            "nope" => "unknown field 'nope'",
+            "_id" => "holds the document ids",
+            "count" => "is not a Text field",
+        ] as $field => $message) {
+            $e = $this->thrown(fn () => $idx->suggestPhrase($field, "noble prize"));
+            $this->assertInstanceOf(\ValueError::class, $e, $field);
+            $this->assertStringContainsString($message, $e->getMessage(), $field);
+        }
+    }
+
+    /** The queries of the collations of "bxll game" with `$languageModel`. */
+    private function modeledCollations(Laurus\Index $idx, mixed $languageModel): array
+    {
+        $settings = [
+            "num_sug" => 2,
+            "max_collations" => 2,
+            "max_collation_tries" => 2,
+            "language_model" => $languageModel,
+        ];
+        return $this->collationQueries($idx, "bxll game", $settings);
+    }
+
+    public function testSpellCorrectionOrdersItsCollationsByALanguageModel(): void
+    {
+        // "bell" is the more frequent word, so Solr's order tries "bell
+        // game" first; the field of shingles holds "ball game", so the
+        // language model tries it first.
+        $idx = $this->createShingleIndex("ball game", "bell tower", "bell tower", "bell tower");
+        $this->assertSame(["bell game", "ball game"], $this->modeledCollations($idx, null));
+        $model = ["field" => "body_lm"];
+        $this->assertSame(["ball game", "bell game"], $this->modeledCollations($idx, $model));
+        // Each setting reaches the model: by unigrams only, or with a
+        // separator the field's shingles do not have, "bell" wins again.
+        foreach ([["gram_size" => 1], ["separator" => "_"]] as $settings) {
+            $this->assertSame(
+                ["bell game", "ball game"],
+                $this->modeledCollations($idx, $model + $settings),
+                json_encode($settings),
+            );
+        }
+        foreach ([
+            ["max_errors" => 1, "real_word_error_likelihood" => 0.5],
+            ["smoothing" => ["laplace" => ["alpha" => 0.5]], "gram_size" => null],
+            ["smoothing" => ["stupid_backoff" => ["discount" => 0.5]]],
+            ["smoothing" => ["linear_interpolation" => [
+                "trigram_lambda" => 0.5,
+                "bigram_lambda" => 0.3,
+                "unigram_lambda" => 0.2,
+            ]]],
+        ] as $settings) {
+            $this->assertSame(
+                ["ball game", "bell game"],
+                $this->modeledCollations($idx, $model + $settings),
+                json_encode($settings),
+            );
+        }
+        // A SearchRequest carries it.
+        $request = new Laurus\SearchRequest(
+            query: "bxll game",
+            spellCorrection: ["num_sug" => 2, "max_collations" => 2, "max_collation_tries" => 2, "language_model" => $model],
+        );
+        $this->assertSame(
+            ["ball game", "bell game"],
+            array_column($idx->search($request)->getSpellCorrection()->getCollations(), "query"),
+        );
+    }
+
+    public function testSpellCorrectionRefusesAMalformedLanguageModel(): void
+    {
+        $idx = $this->createShingleIndex("ball game", "bell tower");
+        $cases = [
+            [
+                "body_lm",
+                \TypeError::class,
+                "Index::search: spellCorrection['language_model'] must be an array, got a value of type String",
+            ],
+            [[], \ValueError::class, "Index::search: spellCorrection['language_model']['field'] is required"],
+            [
+                ["field" => "body_lm", "size" => 1],
+                \ValueError::class,
+                "Index::search: unknown key 'size' in spellCorrection['language_model'], expected one of field, ",
+            ],
+            [
+                ["field" => 3],
+                \TypeError::class,
+                "Index::search: spellCorrection['language_model']['field'] must be a string, got a value of type Long",
+            ],
+            [
+                ["field" => "body_lm", "gram_size" => -1],
+                \ValueError::class,
+                "Index::search: spellCorrection['language_model']['gram_size'] must be at least 0, got -1",
+            ],
+            [
+                ["field" => "body_lm", "max_errors" => "1"],
+                \TypeError::class,
+                "Index::search: spellCorrection['language_model']['max_errors'] must be a float or an int",
+            ],
+            [
+                ["field" => "body_lm", "smoothing" => []],
+                \ValueError::class,
+                "Index::search: spellCorrection['language_model']['smoothing'] must have exactly one of",
+            ],
+            [
+                ["field" => "body_lm", "smoothing" => ["laplace" => ["beta" => 1]]],
+                \ValueError::class,
+                "Index::search: unknown key 'beta' in spellCorrection['language_model']['smoothing']['laplace']",
+            ],
+            // The engine checks the values.
+            [["field" => "nope"], \ValueError::class, "language_model.field: unknown field 'nope'"],
+            [["field" => "body_lm", "separator" => ""], \ValueError::class, "language_model.separator"],
+            [["field" => "body_lm", "gram_size" => 0], \ValueError::class, "language_model.gram_size"],
+            [["field" => "body_lm", "max_errors" => 0], \ValueError::class, "language_model.max_errors"],
+            [
+                ["field" => "body_lm", "real_word_error_likelihood" => 0],
+                \ValueError::class,
+                "language_model.real_word_error_likelihood",
+            ],
+            [
+                ["field" => "body_lm", "smoothing" => ["laplace" => ["alpha" => 0]]],
+                \ValueError::class,
+                "language_model.smoothing: alpha must be finite and above 0",
+            ],
+            [
+                ["field" => "body_lm", "smoothing" => ["stupid_backoff" => ["discount" => 0]]],
+                \ValueError::class,
+                "language_model.smoothing: discount must be finite and above 0",
+            ],
+            [
+                [
+                    "field" => "body_lm",
+                    "smoothing" => ["linear_interpolation" => [
+                        "trigram_lambda" => 0.5, "bigram_lambda" => 0.5, "unigram_lambda" => 0.5,
+                    ]],
+                ],
+                \ValueError::class,
+                "language_model.smoothing: the lambdas must sum to 1",
+            ],
+        ];
+        foreach ($cases as [$model, $class, $message]) {
+            $e = $this->thrown(fn () => $this->modeledCollations($idx, $model));
+            $label = var_export($model, true);
+            $this->assertInstanceOf($class, $e, $label);
+            $this->assertStringContainsString($message, $e->getMessage(), $label);
+        }
+    }
 }

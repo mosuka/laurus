@@ -5,7 +5,9 @@
 //!
 //! A search's `$spellCorrection` (Issue #1960) takes the same settings and
 //! writes its words as this response writes its tokens, through
-//! [`CheckerOptions`], `set_checker_settings!` and [`token_to_zval`].
+//! [`CheckerOptions`], `set_checker_settings!` and [`token_to_zval`];
+//! `Index::suggestPhrase` (Issue #2004) takes them through
+//! [`checker_options`].
 #![allow(non_snake_case)]
 
 use ext_php_rs::prelude::*;
@@ -58,9 +60,10 @@ pub struct CheckerOptions {
     pub string_distance: Option<StringDistance>,
 }
 
-/// Set each setting a [`CheckerOptions`] holds on a [`SuggestRequest`] or a
+/// Set each setting a [`CheckerOptions`] holds on a [`SuggestRequest`], a
+/// [`laurus::PhraseSuggestRequest`] (Issue #2004) or a
 /// [`laurus::SpellCorrection`], which have the spell checker's settings
-/// under the same names and types, so that one list serves both.
+/// under the same names and types, so that one list serves them all.
 macro_rules! set_checker_settings {
     ($options:expr, $target:expr) => {{
         let options: $crate::suggest::CheckerOptions = $options;
@@ -106,10 +109,10 @@ macro_rules! set_checker_settings {
 pub(crate) use set_checker_settings;
 
 /// Read the optional count `name`, which must fit `u32`, as the server
-/// reads the counts.
-fn count(name: &str, value: Option<i64>) -> PhpResult<Option<usize>> {
+/// reads the counts, `context` starting the error.
+pub(crate) fn count(context: &str, name: &str, value: Option<i64>) -> PhpResult<Option<usize>> {
     value
-        .map(|value| unsigned_param::<u32>(CONTEXT, name, value).map(|n| n as usize))
+        .map(|value| unsigned_param::<u32>(context, name, value).map(|n| n as usize))
         .transpose()
 }
 
@@ -126,7 +129,30 @@ pub fn suggest_request(
     text: String,
     options: SuggestOptions,
 ) -> PhpResult<SuggestRequest> {
-    let settings = CheckerOptions {
+    let settings = checker_options(CONTEXT, options)?;
+    let mut request = SuggestRequest::new(field, text);
+    set_checker_settings!(settings, &mut request);
+    Ok(request)
+}
+
+/// The spell checker's settings of `options`, the named arguments of
+/// `Index::suggest` and of `Index::suggestPhrase` (Issue #2004), which take
+/// them under the same names.
+///
+/// # Arguments
+///
+/// * `context` - The method, such as `Index::suggest`, which starts the
+///   error of a count out of range.
+/// * `options` - The settings passed.
+///
+/// # Errors
+///
+/// Throws `\ValueError` for a negative count or one past `u32`, and for a
+/// `suggestMode`, `comparator` or `stringDistance` that is not one of the
+/// names laurus reads (in any ASCII case).
+pub fn checker_options(context: &str, options: SuggestOptions) -> PhpResult<CheckerOptions> {
+    let count = |name: &str, value: Option<i64>| count(context, name, value);
+    Ok(CheckerOptions {
         num_sug: count("numSug", options.numSug)?,
         suggest_mode: options
             .suggestMode
@@ -148,10 +174,7 @@ pub fn suggest_request(
             .stringDistance
             .map(|name| name.parse::<StringDistance>().map_err(laurus_err))
             .transpose()?,
-    };
-    let mut request = SuggestRequest::new(field, text);
-    set_checker_settings!(settings, &mut request);
-    Ok(request)
+    })
 }
 
 /// Insert `value` under `key`, naming the key if the table refuses it.

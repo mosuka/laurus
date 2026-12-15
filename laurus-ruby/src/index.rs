@@ -7,6 +7,7 @@ use crate::commit_policy::RbCommitPolicy;
 use crate::convert::{document_to_hash, hash_to_document};
 use crate::errors::{closed_err, index_dir_err, laurus_err, with_context};
 use crate::gvl::without_gvl;
+use crate::phrase_suggest::{phrase_suggest_request, phrase_suggest_response_to_hash};
 use crate::schema::RbSchema;
 use crate::search::{
     RbSearchResponse, build_request_from_rb, rb_to_group_by, rb_to_highlight_options,
@@ -399,8 +400,12 @@ impl RbIndex {
     ///     of the keys `field`, `suggest_below`, `replace_below` and the
     ///     settings of `suggest` (`num_sug`, `suggest_mode`, ...), as Symbols
     ///     or Strings, each left out or `nil` keeping its default; `{}`
-    ///     corrects with the defaults (`laurus/spelling_correction.md`). The
-    ///     query must be a DSL string.
+    ///     corrects with the defaults (`laurus/spelling_correction.md`).
+    ///     `language_model` (Issue #2004) orders the collations by an n-gram
+    ///     language model over a field of shingles: a Hash with `field` and
+    ///     any of `smoothing` (as for `suggest_phrase`),
+    ///     `real_word_error_likelihood`, `max_errors`, `gram_size` and
+    ///     `separator`. The query must be a DSL string.
     ///
     /// When `query` is a `SearchRequest`, the keyword arguments are ignored
     /// in favor of the request's own values.
@@ -689,6 +694,59 @@ impl RbIndex {
         suggest_response_to_hash(&response)
     }
 
+    /// Suggest corrections of a whole text, as Elasticsearch's phrase
+    /// suggester does (Issue #2004).
+    ///
+    /// ```ruby
+    /// index.suggest_phrase("title_shingles", "noble prize", suggest_mode: "always",
+    ///                      pre_tag: "<em>", post_tag: "</em>")
+    /// ```
+    ///
+    /// Each word's candidates come from the terms of an indexed Text field,
+    /// and each combination of them is scored by how likely each word was
+    /// written for its candidate and how likely the candidates follow each
+    /// other in the field. The field must be analyzed with a `shingle`
+    /// filter that emits unigrams, so that its terms hold the words and
+    /// their runs of words with their frequencies. The keywords are the
+    /// settings of laurus's `PhraseSuggestRequest`: `size:` (1 to 100,
+    /// default 5), `gram_size:` (default: the field's shingle filter's
+    /// `max_shingle_size`, else 1), `real_word_error_likelihood:` (default
+    /// 0.95), `confidence:` (default 1.0; 0 returns the best suggestions
+    /// whatever they score), `max_errors:` (default 0.5), `separator:`
+    /// (default a space), `token_limit:` (1 to 1000, default 10),
+    /// `smoothing:` (a Hash with exactly one of the keys `stupid_backoff`
+    /// (`{ discount: 0.4 }`, the default), `laplace` (`{ alpha: 0.5 }`) and
+    /// `linear_interpolation` (`{ trigram_lambda:, bigram_lambda:,
+    /// unigram_lambda: }`, all three required)), `pre_tag:` and `post_tag:`
+    /// (both or neither), and the spell checker's settings of `suggest`
+    /// (`num_sug:`, `suggest_mode:`, ...; `comparator:` defaults to
+    /// `"score"`); one left out, or `nil`, keeps its default.
+    ///
+    /// # Returns
+    ///
+    /// A Hash `{"suggestions" => [...]}`, best first, each a Hash with
+    /// `"text"` (the analyzed words, joined by spaces), `"score"` and
+    /// `"highlighted"` (the text with each run of changed words between
+    /// `pre_tag:` and `post_tag:`, `nil` without them). Only those that
+    /// score above the text as written times `confidence:` are returned.
+    ///
+    /// # Errors
+    ///
+    /// Raises `ArgumentError` for a field that is not an indexed Text field,
+    /// a setting out of range (a count that is negative or past 4294967295
+    /// included), a mode, comparator or string distance name laurus does
+    /// not read, a `pre_tag:` without a `post_tag:` or the reverse, a
+    /// malformed `smoothing:` (naming the key), or a keyword the method does
+    /// not take; `TypeError` for a value of the wrong type.
+    fn suggest_phrase(&self, args: &[Value]) -> Result<RHash, Error> {
+        let args = scan_args::<(String, String), (), (), (), RHash, ()>(args)?;
+        let (field, text) = args.required;
+        let request = phrase_suggest_request(field, text, args.keywords)?;
+        let engine = self.engine()?;
+        let response = without_gvl(|| engine.suggest_phrase(request)).map_err(laurus_err)?;
+        phrase_suggest_response_to_hash(&response)
+    }
+
     fn inspect(&self) -> String {
         "Index()".to_string()
     }
@@ -859,6 +917,10 @@ pub fn define(ruby: &Ruby, module: &RModule) -> Result<(), Error> {
     class.define_method("search_batch", magnus::method!(RbIndex::search_batch, -1))?;
     class.define_method("stats", magnus::method!(RbIndex::stats, 0))?;
     class.define_method("suggest", magnus::method!(RbIndex::suggest, -1))?;
+    class.define_method(
+        "suggest_phrase",
+        magnus::method!(RbIndex::suggest_phrase, -1),
+    )?;
     class.define_method("close", magnus::method!(RbIndex::close, 0))?;
     class.define_method("inspect", magnus::method!(RbIndex::inspect, 0))?;
     class.define_method("to_s", magnus::method!(RbIndex::inspect, 0))?;

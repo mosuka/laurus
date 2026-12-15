@@ -193,7 +193,7 @@ Elasticsearch と同じく、アナライザーが出したトークンは、修
 
 ## 句の修正候補
 
-`Engine::suggest_phrase` は、Elasticsearch の phrase suggester と同じく、文字列全体の修正候補を提案します（Issue #2004）。単語ごとの候補は、[`Engine::suggest`](#文字列の修正候補) と同じくフィールドのタームから取ります。そのうえで、候補の組み合わせのすべてに、「各単語がその候補の書き損じである確からしさ」と「フィールドの中で候補どうしが続いて現れる確からしさ」から点を付けます。そのため、距離の同じ 2 つの候補のうち、次の単語に合うほうが選ばれます。「atomc bomb」には「atomic bomb」を返します。単語だけを見れば、頻度の高い「atoms」が選ばれるところです。サーバーは gRPC の [`SuggestPhrase`](../laurus-server/grpc_api.md#suggestphrase) と HTTP ゲートウェイの [`POST /v1/suggest_phrase`](../laurus-server/http_gateway.md#句の修正候補) で、CLI は [`laurus suggest-phrase`](../laurus-cli/commands.md#suggest-phrase) で、MCP は [`suggest_phrase`](../laurus-mcp/tools.md#suggest_phrase) ツールで、それぞれ[句の要求](#句の要求)の設定とともに提供します。バインディングはまだ受けません。
+`Engine::suggest_phrase` は、Elasticsearch の phrase suggester と同じく、文字列全体の修正候補を提案します（Issue #2004）。単語ごとの候補は、[`Engine::suggest`](#文字列の修正候補) と同じくフィールドのタームから取ります。そのうえで、候補の組み合わせのすべてに、「各単語がその候補の書き損じである確からしさ」と「フィールドの中で候補どうしが続いて現れる確からしさ」から点を付けます。そのため、距離の同じ 2 つの候補のうち、次の単語に合うほうが選ばれます。「atomc bomb」には「atomic bomb」を返します。単語だけを見れば、頻度の高い「atoms」が選ばれるところです。サーバーは gRPC の [`SuggestPhrase`](../laurus-server/grpc_api.md#suggestphrase) と HTTP ゲートウェイの [`POST /v1/suggest_phrase`](../laurus-server/http_gateway.md#句の修正候補) で、CLI は [`laurus suggest-phrase`](../laurus-cli/commands.md#suggest-phrase) で、MCP は [`suggest_phrase`](../laurus-mcp/tools.md#suggest_phrase) ツールで、[Python](../laurus-python/api_reference.md#句の修正候補)・[Node.js](../laurus-nodejs/api_reference.md#句の修正候補)・[Ruby](../laurus-ruby/api_reference.md#句の修正候補)・[PHP](../laurus-php/api_reference.md#句の修正候補)・[WASM](../laurus-wasm/api_reference.md#suggestphrasefield-text-options) のバインディングは索引の `suggest_phrase`（Node.js・PHP・WASM では `suggestPhrase`）で、それぞれ[句の要求](#句の要求)の設定とともに提供します。
 
 フィールドは、unigram も出す [`shingle`](../laurus-cli/schema_format.md#トークンフィルタ) フィルターで解析します。こうすると、フィールドのタームが、単語と、2〜3 語の並びを、その頻度とともに持ちます。laurus には `copy_to` が無いので、同じ文字列をこのフィールドにもう一度入れます。
 
@@ -338,7 +338,7 @@ collation は、各トークンについて、その場所に置ける修正候�
 
 組み合わせを増やすには、トークンに 2 つ以上の修正候補が要ります。`Always` でなく `num_sug` が 1 なら、組み合わせは 1 つです。試しはそれぞれ 1 回の検索なので、エンジンは要求が求められる試しの数を `QueryLimits::max_collation_tries`（デフォルトは 100。[クエリの上限](engine.md#クエリの上限) を参照）で抑えます。
 
-サーバーは、gRPC の [`Search`](../laurus-server/grpc_api.md#spellcorrectionparams) と `SearchBatch`、HTTP ゲートウェイの [`POST /v1/search`](../laurus-server/http_gateway.md#スペル修正付き検索) と `/v1/search/batch` の `spell_correction` でこの option を受けます。ストリーミングの検索は、修正で見つかったものを返す場所が無いので受けません。MCP は [`search`](../laurus-mcp/tools.md#スペル修正の例) と `search_batch` ツールの `spell_correction` で、CLI は [`laurus search --spell-correction`](../laurus-cli/commands.md#スペル修正) で、[Python](../laurus-python/api_reference.md#スペル修正)、[Node.js](../laurus-nodejs/api_reference.md#スペル修正)、[Ruby](../laurus-ruby/api_reference.md#スペル修正)、[PHP](../laurus-php/api_reference.md#スペル修正)、[WASM](../laurus-wasm/api_reference.md#スペル修正) のバインディングは検索の option で受けます。Node.js と WASM では、キーは camelCase です。どれも下の設定を、同じ名前と既定値で受けます。ただし、バインディングは `language_model` をまだ受けません（[言語モデルの順](#言語モデルの順)）。
+サーバーは、gRPC の [`Search`](../laurus-server/grpc_api.md#spellcorrectionparams) と `SearchBatch`、HTTP ゲートウェイの [`POST /v1/search`](../laurus-server/http_gateway.md#スペル修正付き検索) と `/v1/search/batch` の `spell_correction` でこの option を受けます。ストリーミングの検索は、修正で見つかったものを返す場所が無いので受けません。MCP は [`search`](../laurus-mcp/tools.md#スペル修正の例) と `search_batch` ツールの `spell_correction` で、CLI は [`laurus search --spell-correction`](../laurus-cli/commands.md#スペル修正) で、[Python](../laurus-python/api_reference.md#スペル修正)、[Node.js](../laurus-nodejs/api_reference.md#スペル修正)、[Ruby](../laurus-ruby/api_reference.md#スペル修正)、[PHP](../laurus-php/api_reference.md#スペル修正)、[WASM](../laurus-wasm/api_reference.md#スペル修正) のバインディングは検索の option で受けます。Node.js と WASM では、キーは camelCase です。どれも下の設定を、`language_model`（[言語モデルの順](#言語モデルの順)）も含めて、同じ名前と既定値で受けます。
 
 ### 語の分割と結合
 
@@ -367,7 +367,7 @@ collation では、プレーンなタームに入れる分割を句として書�
 
 ### 言語モデルの順
 
-`language_model`（Issue #2004）は、試す collation を、Solr の順位の代わりに、shingle のフィールドの n-gram の言語モデルの点の順に並べます。点の付け方は[句の修正候補](#句の修正候補)と同じです。単語の 2 つの修正候補のうち、次の単語に合うほうを先に試します。デフォルトの `None` では Solr の順のままです。gRPC、HTTP ゲートウェイ、MCP、CLI は、スペル修正の `language_model` として、下の表のフィールドを持つオブジェクトで受けます。バインディングはまだ受けません。
+`language_model`（Issue #2004）は、試す collation を、Solr の順位の代わりに、shingle のフィールドの n-gram の言語モデルの点の順に並べます。点の付け方は[句の修正候補](#句の修正候補)と同じです。単語の 2 つの修正候補のうち、次の単語に合うほうを先に試します。デフォルトの `None` では Solr の順のままです。gRPC、HTTP ゲートウェイ、MCP、CLI と、Python・Ruby・PHP のバインディングはスペル修正の `language_model` として、Node.js と WASM のバインディングは `languageModel` として、下の表のフィールドを持つオブジェクトで受けます（Node.js と WASM ではキーは camelCase です）。
 
 ```rust
 use laurus::{CollationLanguageModel, SearchRequestBuilder, SpellCorrection};

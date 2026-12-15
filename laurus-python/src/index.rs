@@ -7,6 +7,9 @@ use crate::convert::{dict_to_document, document_to_dict};
 use crate::errors::{
     closed_err, index_dir_err, laurus_err, reload_requires_path_err, with_context,
 };
+use crate::phrase_suggest::{
+    PhraseOptions, phrase_suggest_request, phrase_suggest_response_to_dict,
+};
 use crate::schema::PySchema;
 use crate::search::{
     PyGroupBy, PyLateInteractionRescore, PySearchResponse, build_request_from_py,
@@ -779,7 +782,12 @@ impl PyIndex {
     ///         of the keys `field`, `suggest_below`, `replace_below` and
     ///         the settings of `suggest()` (`num_sug`, `suggest_mode`, ...),
     ///         each left out or `None` keeping its default; `{}` corrects
-    ///         with the defaults (`laurus/spelling_correction.md`). The
+    ///         with the defaults (`laurus/spelling_correction.md`).
+    ///         `language_model` (Issue #2004) orders the collations by an
+    ///         n-gram language model over a field of shingles: a dict with
+    ///         `field` and any of `smoothing` (as for `suggest_phrase()`),
+    ///         `real_word_error_likelihood`, `max_errors`, `gram_size` and
+    ///         `separator`. The
     ///         query must be a DSL string. Ignored when `query` is a
     ///         `SearchRequest`, which carries its own.
     ///
@@ -1072,6 +1080,149 @@ impl PyIndex {
         let engine = self.engine()?;
         let response = py.detach(|| engine.suggest(request)).map_err(laurus_err)?;
         suggest_response_to_dict(py, &response)
+    }
+
+    /// Suggest corrections of a whole text, as Elasticsearch's phrase
+    /// suggester does (Issue #2004).
+    ///
+    /// Each word's candidates come from the terms of an indexed Text field,
+    /// and each combination of them is scored by how likely each word was
+    /// written for its candidate and how likely the candidates follow each
+    /// other in the field. The field must be analyzed with a `shingle`
+    /// filter that emits unigrams, so that its terms hold the words and
+    /// their runs of words with their frequencies. The settings have the
+    /// names of laurus's `PhraseSuggestRequest`, and one left out (or
+    /// `None`) keeps its default.
+    ///
+    /// Args:
+    ///     field: The indexed Text field whose terms give the candidates and
+    ///         the n-gram frequencies; `text` is analyzed with its analyzer.
+    ///         Not `_id`.
+    ///     text: The text to correct.
+    ///     size: The most suggestions returned, 1 to 100 (default 5).
+    ///     gram_size: The largest n-gram scored, 1 or more (default: the
+    ///         field's shingle filter's `max_shingle_size`, else 1).
+    ///     real_word_error_likelihood: The channel score of a word kept as
+    ///         written, above 0 (default 0.95).
+    ///     confidence: A suggestion must score above the text as written
+    ///         times this, 0 or more (default 1.0); 0 returns the best
+    ///         suggestions whatever they score.
+    ///     max_errors: The most words a suggestion changes, above 0: from 1,
+    ///         a number; below 1, a share of the words, at least 1 (default
+    ///         0.5).
+    ///     separator: What joins an n-gram's words in the field's terms, the
+    ///         shingle filter's `token_separator`, not empty (default a
+    ///         space).
+    ///     token_limit: A text of this many words or more gets no
+    ///         suggestion, 1 to 1000 (default 10).
+    ///     smoothing: How an n-gram the field holds rarely or never gets a
+    ///         probability: a dict with exactly one of the keys
+    ///         `"stupid_backoff"` (`{"discount": 0.4}`, the default),
+    ///         `"laplace"` (`{"alpha": 0.5}`) and `"linear_interpolation"`
+    ///         (`{"trigram_lambda": ..., "bigram_lambda": ...,
+    ///         "unigram_lambda": ...}`). A `discount` or `alpha` left out
+    ///         keeps the value shown; the three lambdas are required and
+    ///         must sum to 1.
+    ///     pre_tag: The tag before each run of changed words in a
+    ///         suggestion's `"highlighted"`, with `post_tag`.
+    ///     post_tag: The tag after each run, with `pre_tag`.
+    ///     num_sug: The most candidates per word, 1 or more (default 5).
+    ///     suggest_mode: When a word gets candidates, as for `suggest()`
+    ///         (default `"when_not_in_index"`). A word the field holds gets
+    ///         none in `"when_not_in_index"`, so a real-word error needs
+    ///         `"always"`.
+    ///     comparator: The order of a word's candidates before the most
+    ///         promising are kept: `"score"` (the default), `"noisy_channel"`
+    ///         or `"frequency"`.
+    ///     max_edits: As for `suggest()`.
+    ///     min_prefix: As for `suggest()`.
+    ///     max_inspections: As for `suggest()`.
+    ///     accuracy: As for `suggest()`.
+    ///     threshold_frequency: As for `suggest()`.
+    ///     min_query_length: As for `suggest()`.
+    ///     max_query_length: As for `suggest()`.
+    ///     max_query_frequency: As for `suggest()`.
+    ///     string_distance: As for `suggest()`.
+    ///
+    /// Returns:
+    ///     A dict `{"suggestions": [...]}`, best first, each a dict with
+    ///     `"text"` (the analyzed words, joined by spaces), `"score"` and
+    ///     `"highlighted"` (the text with each run of changed words between
+    ///     `pre_tag` and `post_tag`, `None` without them). Only those that
+    ///     score above the text as written times `confidence` are returned.
+    ///
+    /// Raises:
+    ///     `ValueError` for a field that is not an indexed Text field, a
+    ///     setting out of range, a mode, comparator or string distance name
+    ///     laurus does not read, a `pre_tag` without a `post_tag` or the
+    ///     reverse, or a malformed `smoothing` (naming the key);
+    ///     `TypeError` for a value of the wrong type or a keyword the method
+    ///     does not take; `OverflowError` for a negative count.
+    #[pyo3(signature = (field, text, *, size=None, gram_size=None, real_word_error_likelihood=None, confidence=None, max_errors=None, separator=None, token_limit=None, smoothing=None, pre_tag=None, post_tag=None, num_sug=None, suggest_mode=None, max_edits=None, min_prefix=None, max_inspections=None, accuracy=None, threshold_frequency=None, min_query_length=None, max_query_length=None, max_query_frequency=None, comparator=None, string_distance=None))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn suggest_phrase(
+        &self,
+        py: Python,
+        field: String,
+        text: String,
+        size: Option<u32>,
+        gram_size: Option<u32>,
+        real_word_error_likelihood: Option<f32>,
+        confidence: Option<f32>,
+        max_errors: Option<f32>,
+        separator: Option<String>,
+        token_limit: Option<u32>,
+        smoothing: Option<&Bound<PyAny>>,
+        pre_tag: Option<String>,
+        post_tag: Option<String>,
+        num_sug: Option<u32>,
+        suggest_mode: Option<String>,
+        max_edits: Option<u32>,
+        min_prefix: Option<u32>,
+        max_inspections: Option<u32>,
+        accuracy: Option<f32>,
+        threshold_frequency: Option<f32>,
+        min_query_length: Option<u32>,
+        max_query_length: Option<u32>,
+        max_query_frequency: Option<f32>,
+        comparator: Option<String>,
+        string_distance: Option<String>,
+    ) -> PyResult<Py<PyAny>> {
+        let request = phrase_suggest_request(
+            field,
+            text,
+            PhraseOptions {
+                size,
+                gram_size,
+                real_word_error_likelihood,
+                confidence,
+                max_errors,
+                separator,
+                token_limit,
+                smoothing,
+                pre_tag,
+                post_tag,
+            },
+            SuggestOptions {
+                num_sug,
+                suggest_mode,
+                max_edits,
+                min_prefix,
+                max_inspections,
+                accuracy,
+                threshold_frequency,
+                min_query_length,
+                max_query_length,
+                max_query_frequency,
+                comparator,
+                string_distance,
+            },
+        )?;
+        let engine = self.engine()?;
+        let response = py
+            .detach(|| engine.suggest_phrase(request))
+            .map_err(laurus_err)?;
+        phrase_suggest_response_to_dict(py, &response)
     }
 
     fn __repr__(&self) -> String {

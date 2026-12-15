@@ -103,6 +103,13 @@ const corrected = await index.search("title:serch", undefined, undefined,
   undefined, undefined, undefined, undefined, undefined, { replaceBelow: 1 });
 // corrected.spellCorrection:
 //   { suggestions, collations: [{ query, totalHits, corrections }], replaced }
+
+// Corrections of a whole text, scored by an n-gram language model over a
+// field analyzed with a shingle filter; `languageModel` in spellCorrection
+// orders the collations by the same model
+const phrases = await index.suggestPhrase("title_shingles", "noble prize",
+  { suggestMode: "always" });
+// { suggestions: [{ text, score, highlighted? }, ...] }
 ```
 
 ### Durability / WAL

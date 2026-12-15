@@ -9,6 +9,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
 use crate::errors::with_context;
+use crate::phrase_suggest::language_model_from_py;
 use crate::search::{PyTotalHits, to_py_total_hits};
 use crate::suggest::{
     CheckerOptions, comparator, set_checker_settings, string_distance, suggest_mode, token_to_dict,
@@ -16,7 +17,7 @@ use crate::suggest::{
 
 /// The keys of a `spell_correction` dict: the HTTP gateway's, the names of
 /// laurus's `SpellCorrection` fields.
-const KEYS: [&str; 19] = [
+const KEYS: [&str; 20] = [
     "field",
     "suggest_below",
     "replace_below",
@@ -36,6 +37,7 @@ const KEYS: [&str; 19] = [
     "string_distance",
     "break_words",
     "combine_words",
+    "language_model",
 ];
 
 /// The value of `key` in `dict`, `None` when the key is left out or set to
@@ -87,6 +89,8 @@ fn get_named<T>(
 /// The counts are ints from 0 to 4294967295, as `Index.suggest` reads
 /// them, and `suggest_below` and `replace_below` ints from 0 to
 /// `u64::MAX`. `break_words` and `combine_words` are bools (Issue #1998).
+/// `language_model` is a dict read by [`language_model_from_py`] (Issue
+/// #2004).
 ///
 /// # Errors
 ///
@@ -153,11 +157,18 @@ pub fn spell_correction_from_py(value: &Bound<'_, PyAny>) -> PyResult<SpellCorre
     if let Some(combine_words) = get::<bool>(dict, "combine_words")? {
         correction.combine_words = combine_words;
     }
+    // Issue #2004.
+    if let Some(model) = dict.get_item("language_model")?.filter(|v| !v.is_none()) {
+        correction.language_model = Some(language_model_from_py(
+            &model,
+            "spell_correction['language_model']",
+        )?);
+    }
     Ok(correction)
 }
 
 /// The name of `value`'s type, for an error.
-fn type_name(value: &Bound<'_, PyAny>) -> String {
+pub(crate) fn type_name(value: &Bound<'_, PyAny>) -> String {
     value.get_type().name().map_or_else(
         |_| "an unprintable type".to_string(),
         |name| name.to_string(),

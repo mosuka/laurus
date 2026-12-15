@@ -7,6 +7,9 @@ use crate::commit::JsCommitPolicy;
 use crate::convert::{data_value_to_json, json_to_document, track_total_hits_param};
 use crate::errors::{closed_err, index_dir_err, laurus_err};
 use crate::option_keys::Checked;
+use crate::phrase_suggest::{
+    JsPhraseSuggestResponse, phrase_suggest_request, to_js_phrase_suggest_response,
+};
 use crate::query::{JsQuery, JsTermQuery, JsVectorQuery, JsVectorQueryInner, JsVectorTextQuery};
 use crate::schema::JsSchema;
 use crate::search::{
@@ -759,6 +762,60 @@ impl JsIndex {
         let request = suggest_request(field, text, options)?;
         let response = self.engine()?.suggest(request).map_err(laurus_err)?;
         Ok(to_js_suggest_response(response))
+    }
+
+    /// Suggest corrections of a whole text, as Elasticsearch's phrase
+    /// suggester does (Issue #2004).
+    ///
+    /// ```javascript
+    /// await index.suggestPhrase("title_shingles", "noble prize", {
+    ///   suggestMode: "always",
+    ///   preTag: "<em>",
+    ///   postTag: "</em>",
+    /// });
+    /// ```
+    ///
+    /// Each word's candidates come from the terms of an indexed Text field,
+    /// and each combination of them is scored by how likely each word was
+    /// written for its candidate and how likely the candidates follow each
+    /// other in the field. The field must be analyzed with a `shingle`
+    /// filter that emits unigrams, so that its terms hold the words and
+    /// their runs of words with their frequencies.
+    ///
+    /// # Parameters
+    ///
+    /// - `field` - The indexed Text field whose terms give the candidates
+    ///   and the n-gram frequencies; `text` is analyzed with its analyzer.
+    ///   Not `_id`.
+    /// - `text` - The text to correct.
+    /// - `options` - The settings (`PhraseSuggestOptions`); one left out
+    ///   keeps its default.
+    ///
+    /// # Returns
+    ///
+    /// `{suggestions}`, best first, each with `text` (the analyzed words,
+    /// joined by spaces), `score` and, when `preTag` and `postTag` ask for
+    /// it, `highlighted`. Only those that score above the text as written
+    /// times `confidence` are returned.
+    ///
+    /// # Errors
+    ///
+    /// Rejects with an `InvalidArg` error for an option the method does not
+    /// take, a value of the wrong type, a count that is not an integer from
+    /// 0 to 4294967295, a mode, comparator or string distance name laurus
+    /// does not read, a `preTag` without a `postTag` or the reverse, a
+    /// malformed `smoothing` (naming the key), a field that is not an
+    /// indexed Text field, or a setting out of range.
+    #[napi]
+    pub async fn suggest_phrase(
+        &self,
+        field: String,
+        text: String,
+        #[napi(ts_arg_type = "PhraseSuggestOptions | null")] options: Option<Value>,
+    ) -> Result<JsPhraseSuggestResponse> {
+        let request = phrase_suggest_request(field, text, options)?;
+        let response = self.engine()?.suggest_phrase(request).map_err(laurus_err)?;
+        Ok(to_js_phrase_suggest_response(response))
     }
 }
 

@@ -20,6 +20,9 @@ use laurus::{
 
 use crate::convert::{document_to_hashtable, hashtable_to_document, unsigned_param};
 use crate::errors::{closed_err, index_dir_err, laurus_err, with_context};
+use crate::phrase_suggest::{
+    PhraseOptions, phrase_suggest_request, phrase_suggest_response_to_zval,
+};
 use crate::schema::PhpSchema;
 use crate::search::{
     PhpSearchResponse, build_request_from_php, parse_group_by_option, parse_highlight_option,
@@ -595,8 +598,12 @@ impl PhpIndex {
     ///   with any of the keys `field`, `suggest_below`, `replace_below` and
     ///   the settings of `suggest` in snake_case (`num_sug`, `suggest_mode`,
     ///   ...), each left out or `null` keeping its default; `[]` corrects
-    ///   with the defaults (`laurus/spelling_correction.md`). The query must
-    ///   be a DSL string.
+    ///   with the defaults (`laurus/spelling_correction.md`).
+    ///   `language_model` (Issue #2004) orders the collations by an n-gram
+    ///   language model over a field of shingles: an array with `field` and
+    ///   any of `smoothing` (as for `suggestPhrase`),
+    ///   `real_word_error_likelihood`, `max_errors`, `gram_size` and
+    ///   `separator`. The query must be a DSL string.
     ///
     /// When `$query` is a `SearchRequest`, the other arguments are ignored
     /// in favor of the request's own values, though they are still checked.
@@ -889,6 +896,114 @@ impl PhpIndex {
         let engine = self.engine()?;
         let response = engine.suggest(request).map_err(laurus_err)?;
         suggest_response_to_zval(&response)
+    }
+
+    /// Suggest corrections of a whole text, as Elasticsearch's phrase
+    /// suggester does (Issue #2004).
+    ///
+    /// ```php
+    /// $index->suggestPhrase('title_shingles', 'noble prize', suggestMode: 'always', preTag: '<em>', postTag: '</em>');
+    /// ```
+    ///
+    /// Each word's candidates come from the terms of an indexed Text field,
+    /// and each combination of them is scored by how likely each word was
+    /// written for its candidate and how likely the candidates follow each
+    /// other in the field. The field must be analyzed with a `shingle`
+    /// filter that emits unigrams, so that its terms hold the words and
+    /// their runs of words with their frequencies. The other arguments are
+    /// the settings of laurus's `PhraseSuggestRequest`, in camelCase; one
+    /// left out, or `null`, keeps its default: `$size` (1 to 100, default
+    /// 5), `$gramSize` (default: the field's shingle filter's
+    /// `max_shingle_size`, else 1), `$realWordErrorLikelihood` (default
+    /// 0.95), `$confidence` (default 1.0; 0 returns the best suggestions
+    /// whatever they score), `$maxErrors` (default 0.5), `$separator`
+    /// (default a space), `$tokenLimit` (1 to 1000, default 10),
+    /// `$smoothing` (an array with exactly one of the keys
+    /// `'stupid_backoff'` (`['discount' => 0.4]`, the default), `'laplace'`
+    /// (`['alpha' => 0.5]`) and `'linear_interpolation'`
+    /// (`['trigram_lambda' => ..., 'bigram_lambda' => ...,
+    /// 'unigram_lambda' => ...]`, all three required)), `$preTag` and
+    /// `$postTag` (both or neither), and the spell checker's settings of
+    /// `suggest` (`$numSug`, `$suggestMode`, ...; `$comparator` defaults to
+    /// `'score'`).
+    ///
+    /// # Returns
+    ///
+    /// An associative array `['suggestions' => [...]]`, best first, each
+    /// with `'text'` (the analyzed words, joined by spaces), `'score'` and
+    /// `'highlighted'` (the text with each run of changed words between
+    /// `$preTag` and `$postTag`, null without them). Only those that score
+    /// above the text as written times `$confidence` are returned.
+    ///
+    /// # Errors
+    ///
+    /// Throws `\ValueError` for a field that is not an indexed Text field,
+    /// a setting out of range (a negative count included), a mode,
+    /// comparator or string distance name laurus does not read, a
+    /// `$preTag` without a `$postTag` or the reverse, or a malformed
+    /// `$smoothing` key (naming it); `\TypeError` for a `$smoothing` value
+    /// of the wrong type.
+    #[allow(clippy::too_many_arguments)]
+    pub fn suggest_phrase(
+        &self,
+        field: String,
+        text: String,
+        size: Option<i64>,
+        gramSize: Option<i64>,
+        realWordErrorLikelihood: Option<f64>,
+        confidence: Option<f64>,
+        maxErrors: Option<f64>,
+        separator: Option<String>,
+        tokenLimit: Option<i64>,
+        smoothing: Option<&Zval>,
+        preTag: Option<String>,
+        postTag: Option<String>,
+        numSug: Option<i64>,
+        suggestMode: Option<String>,
+        maxEdits: Option<i64>,
+        minPrefix: Option<i64>,
+        maxInspections: Option<i64>,
+        accuracy: Option<f64>,
+        thresholdFrequency: Option<f64>,
+        minQueryLength: Option<i64>,
+        maxQueryLength: Option<i64>,
+        maxQueryFrequency: Option<f64>,
+        comparator: Option<String>,
+        stringDistance: Option<String>,
+    ) -> PhpResult<Zval> {
+        let request = phrase_suggest_request(
+            field,
+            text,
+            PhraseOptions {
+                size,
+                gramSize,
+                realWordErrorLikelihood,
+                confidence,
+                maxErrors,
+                separator,
+                tokenLimit,
+                smoothing,
+                preTag,
+                postTag,
+            },
+            SuggestOptions {
+                numSug,
+                suggestMode,
+                maxEdits,
+                minPrefix,
+                maxInspections,
+                accuracy,
+                thresholdFrequency,
+                minQueryLength,
+                maxQueryLength,
+                maxQueryFrequency,
+                comparator,
+                stringDistance,
+            },
+        )?;
+        let engine = self.engine()?;
+        let response = engine.suggest_phrase(request).map_err(laurus_err)?;
+        phrase_suggest_response_to_zval(&response)
     }
 
     /// Return a string representation.

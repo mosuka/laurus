@@ -29,6 +29,7 @@ pub mod analysis;
 pub mod convert;
 pub mod errors;
 pub mod index;
+pub mod phrase_suggest;
 pub mod query;
 pub mod schema;
 pub mod search;

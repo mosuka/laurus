@@ -271,6 +271,17 @@ $correction = $response->getSpellCorrection();
 echo $correction->getCollations()[0]["query"] ?? "", "\n"; // ドキュメントが見つかった最もよい修正したクエリ
 ```
 
+`suggestPhrase` は、Elasticsearch の phrase suggester と同じく、`shingle` フィルターで解析したフィールドから、文字列全体の修正候補を提案します。検索の `$spellCorrection` は、`language_model` を指定すると、同じ n-gram の言語モデルで collation を並べます。
+
+```php
+$response = $index->suggestPhrase("title_shingles", "noble prize", suggestMode: "always");
+echo json_encode(array_column($response["suggestions"], "text")), "\n"; // 修正した文字列。良い順
+$response = $index->search(
+    "title:bxll",
+    spellCorrection: ["num_sug" => 2, "language_model" => ["field" => "title_shingles"]],
+);
+```
+
 ## テキスト解析
 
 ```php

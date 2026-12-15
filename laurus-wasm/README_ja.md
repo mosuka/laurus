@@ -103,6 +103,13 @@ const corrected = await index.search("title:serch", undefined, undefined,
   undefined, undefined, undefined, undefined, undefined, { replaceBelow: 1 });
 // corrected.spellCorrection:
 //   { suggestions, collations: [{ query, totalHits, corrections }], replaced }
+
+// shingle フィルターで解析したフィールドの n-gram の言語モデルで点を付けた、
+// 文字列全体の修正候補。spellCorrection の languageModel は、同じモデルで
+// collation を並べる
+const phrases = await index.suggestPhrase("title_shingles", "noble prize",
+  { suggestMode: "always" });
+// { suggestions: [{ text, score, highlighted? }, ...] }
 ```
 
 ### 永続性 / WAL

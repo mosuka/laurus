@@ -254,4 +254,100 @@ class TestSpellCorrection < Minitest::Test
     end
     assert_includes error.message, "unknown key: :size"
   end
+
+  # An in-memory index of `bodies`, each in `body`, its default field, and in
+  # `body_lm`, analyzed with lowercased words and their shingles of up to 3
+  # words, as in test_suggest_phrase.rb.
+  def shingle_index(*bodies)
+    schema = Laurus::Schema.new
+    schema.add_analyzer(
+      "shingles",
+      { type: "regex" },
+      token_filters: [{ type: "lowercase" }, { type: "shingle", max_shingle_size: 3 }]
+    )
+    schema.add_text_field("body")
+    schema.add_text_field("body_lm", analyzer: "shingles")
+    schema.set_default_fields(["body"])
+    index = Laurus::Index.new(schema: schema)
+    bodies.each_with_index { |body, i| index.put_document("doc#{i}", { "body" => body, "body_lm" => body }) }
+    index.commit
+    index
+  end
+
+  # Two suggestions for "bxll", and two collations, each tried.
+  TWO_COLLATIONS = { num_sug: 2, max_collations: 2, max_collation_tries: 2 }.freeze
+
+  # Issue #2004: "bell" is the more frequent word, so Solr's order tries
+  # "bell game" first; the field of shingles holds "ball game", so the
+  # language model tries it first.
+  def test_a_language_model_orders_the_collations_by_the_next_word
+    index = shingle_index("ball game", "bell tower", "bell tower", "bell tower")
+    assert_equal ["bell game", "ball game"], collations(index, "bxll game", **TWO_COLLATIONS)
+    model = { field: "body_lm" }
+    assert_equal ["ball game", "bell game"],
+                 collations(index, "bxll game", language_model: model, **TWO_COLLATIONS)
+    assert_equal ["ball game", "bell game"],
+                 collations(index, "bxll game", "language_model" => { "field" => "body_lm" }, **TWO_COLLATIONS)
+    assert_equal ["bell game", "ball game"],
+                 collations(index, "bxll game", language_model: nil, **TWO_COLLATIONS)
+    # Each setting reaches the model: by unigrams only, or with a separator
+    # the field's shingles do not have, "bell" wins again.
+    [{ gram_size: 1 }, { separator: "_" }].each do |settings|
+      assert_equal ["bell game", "ball game"],
+                   collations(index, "bxll game", language_model: model.merge(settings), **TWO_COLLATIONS),
+                   settings.inspect
+    end
+    [
+      { max_errors: 1, real_word_error_likelihood: 0.5 },
+      { smoothing: { laplace: { alpha: 0.5 } }, gram_size: nil },
+      { smoothing: { stupid_backoff: { discount: 0.5 } } },
+      { smoothing: { linear_interpolation: { trigram_lambda: 0.5, bigram_lambda: 0.3, unigram_lambda: 0.2 } } }
+    ].each do |settings|
+      assert_equal ["ball game", "bell game"],
+                   collations(index, "bxll game", language_model: model.merge(settings), **TWO_COLLATIONS),
+                   settings.inspect
+    end
+    # A SearchRequest carries it.
+    request = Laurus::SearchRequest.new(query: "bxll game",
+                                        spell_correction: { language_model: model, **TWO_COLLATIONS })
+    assert_equal ["ball game", "bell game"],
+                 index.search(request).spell_correction.collations.map { |c| c["query"] }
+  end
+
+  def test_a_malformed_language_model_is_refused
+    index = shingle_index("ball game", "bell tower")
+    {
+      "body_lm" => [TypeError, 'spell_correction[:language_model] must be a Hash, got "body_lm"'],
+      {} => [ArgumentError, "spell_correction[:language_model][:field] is required"],
+      { field: "body_lm", size: 1 } => [ArgumentError, "spell_correction[:language_model]: unknown key: :size"],
+      { field: 3 } => [TypeError, "spell_correction[:language_model][:field] must be a String, got 3"],
+      { field: "body_lm", gram_size: -1 } =>
+        [ArgumentError, "spell_correction[:language_model][:gram_size] must be an Integer from 0 to 4294967295, got -1"],
+      { field: "body_lm", max_errors: "1" } =>
+        [TypeError, 'spell_correction[:language_model][:max_errors] must be a Numeric, got "1"'],
+      { field: "body_lm", smoothing: {} } =>
+        [ArgumentError, "spell_correction[:language_model][:smoothing] must have exactly one of"],
+      { field: "body_lm", smoothing: { laplace: { beta: 1 } } } =>
+        [ArgumentError, "spell_correction[:language_model][:smoothing][:laplace]: unknown key: :beta"],
+      # The engine checks the values.
+      { field: "nope" } => [ArgumentError, "language_model.field: unknown field 'nope'"],
+      { field: "body_lm", separator: "" } => [ArgumentError, "language_model.separator"],
+      { field: "body_lm", gram_size: 0 } => [ArgumentError, "language_model.gram_size"],
+      { field: "body_lm", max_errors: 0 } => [ArgumentError, "language_model.max_errors"],
+      { field: "body_lm", real_word_error_likelihood: 0 } =>
+        [ArgumentError, "language_model.real_word_error_likelihood"],
+      { field: "body_lm", smoothing: { laplace: { alpha: 0 } } } =>
+        [ArgumentError, "language_model.smoothing: alpha must be finite and above 0"],
+      { field: "body_lm", smoothing: { stupid_backoff: { discount: 0 } } } =>
+        [ArgumentError, "language_model.smoothing: discount must be finite and above 0"],
+      { field: "body_lm",
+        smoothing: { linear_interpolation: { trigram_lambda: 0.5, bigram_lambda: 0.5, unigram_lambda: 0.5 } } } =>
+        [ArgumentError, "language_model.smoothing: the lambdas must sum to 1"]
+    }.each do |model, (klass, message)|
+      error = assert_raises(klass) do
+        index.search("bxll game", spell_correction: { language_model: model, **TWO_COLLATIONS })
+      end
+      assert_includes error.message, message, model.inspect
+    end
+  end
 end

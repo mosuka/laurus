@@ -37,6 +37,7 @@ new \Laurus\Index(?string $path = null, ?Schema $schema = null, ?WalSyncPolicy $
 | `searchBatch(array $queries, int $limit = 10, int $offset = 0, ?array $highlight = null, ?GroupBy $groupBy = null, int\|bool\|null $trackTotalHits = null, ?array $spellCorrection = null): array` | 独立した複数の検索を 1 回の呼び出しで実行します。各クエリは内部の tokio ランタイム上で並列に dispatch されます。[`SearchResponse`](#searchresponse) の配列を返し、`responses[i]` は `queries[i]` のレスポンスで、自分の `getTotalHits()` と `getSpellCorrection()` を持ちます。入力が空の配列の場合は `[]` を返します。`$highlight`、`$groupBy`、`$trackTotalHits`、`$spellCorrection` はバッチ内のすべてのクエリに同一に適用されます。ただし `SearchRequest` の要素には、その要素自身の値を使います。`$rescore` パラメータはありません。`SearchRequest` の要素は、その要素自身の `$rescore` で再採点されます。`$limit` か `$offset` が負なら、`$queries` が空でも `\ValueError` を投げます（Issue #1609）。変換できないクエリやエンジンが断ったクエリは、`search` がそのクエリに投げるのと同じクラスと code の例外を投げ、メッセージの先頭に、要素の並びでのクエリの位置（配列のキーによらない）が付きます: `queries[1]: ...`（Issue #1627）。 |
 | `stats(): array` | インデックス統計（`"documentCount"`、`"vectorFields"`）を返します。 |
 | `suggest(string $field, string $text, ?int $numSug = null, ?string $suggestMode = null, ...): array` | 文字列の各語のスペル修正の候補を、索引済みの Text フィールドのタームから提案します（Issue #1945）。[スペル修正の候補](#スペル修正の候補)を参照してください。 |
+| `suggestPhrase(string $field, string $text, ?int $size = null, ..., mixed $smoothing = null, ...): array` | Elasticsearch の phrase suggester と同じく、文字列全体の修正候補を shingle のフィールドから提案します（Issue #2004）。[句の修正候補](#句の修正候補)を参照してください。 |
 
 ### `search` の query 引数
 
@@ -127,6 +128,67 @@ $index->suggest("body", "ruls", suggestMode: "missing");
 
 メソッドが受けない名前は、PHP 自身の `\Error`（`Unknown named parameter $size`）になります。
 
+### 句の修正候補
+
+`suggestPhrase($field, $text, ...)` は、Elasticsearch の phrase suggester と同じく、文字列全体の修正候補を提案します（Issue #2004）。単語ごとの候補は索引済みの Text フィールドのタームから取り、候補の組み合わせのそれぞれに、「各単語がその候補の書き損じである確からしさ」と「フィールドの中で候補どうしが続いて現れる確からしさ」から点を付けます。そのため、2 つの候補のうち、次の単語に合うほうが選ばれます。[句の修正候補](../laurus/spelling_correction.md#句の修正候補)を参照してください。フィールドは、unigram も出す `shingle` フィルターで解析します。こうすると、フィールドのタームが、単語と、2〜3 語の並びを持ちます。同じ文字列をこのフィールドにもう一度入れます。HTTP ゲートウェイの[句の修正候補の例](../laurus-server/http_gateway.md#句の修正候補)では、次のようになります。
+
+```php
+$schema = new Laurus\Schema();
+$schema->addAnalyzer("words", ["type" => "regex"], tokenFilters: [["type" => "lowercase"]]);
+$schema->addAnalyzer(
+    "shingles",
+    ["type" => "regex"],
+    tokenFilters: [["type" => "lowercase"], ["type" => "shingle", "min_shingle_size" => 2, "max_shingle_size" => 3]],
+);
+$schema->addTextField("title", analyzer: "words");
+$schema->addTextField("title_shingles", stored: false, analyzer: "shingles");
+$schema->setDefaultFields(["title"]);
+$index = new Laurus\Index(null, $schema);
+$titles = ["noble warriors", "nobel prize", "ball game", "bell tower", "bell tower", "bell tower"];
+foreach ($titles as $i => $title) {
+    $index->putDocument((string) ($i + 1), ["title" => $title, "title_shingles" => $title]);
+}
+$index->commit();
+
+echo json_encode($index->suggestPhrase("title_shingles", "noble prize", suggestMode: "always", preTag: "<em>", postTag: "</em>"));
+// {"suggestions":[{"text":"nobel prize","score":0.2738218307495117,"highlighted":"<em>nobel<\/em> prize"}]}
+echo json_encode($index->suggestPhrase("title_shingles", "noble prize", suggestMode: "always", confidence: 0.0));
+// {"suggestions":[{"text":"nobel prize","score":0.2738218307495117,"highlighted":null},{"text":"noble prize","score":0.06113471835851669,"highlighted":null}]}
+```
+
+「noble prize」は実在する単語の誤りです。「noble」はフィールドにある単語なので、`suggestMode: 'always'` のときだけ候補を受けます。結果は良い順の連想配列 `['suggestions' => [...]]` です。修正候補はそれぞれ、`'text'`（解析した単語を空白でつないだもの）、`'score'`、`'highlighted'`（変えた単語の連なりを `$preTag` と `$postTag` で囲んだ文字列。タグが無ければ `null`）を持ちます。返すのは、元の文字列の点の `$confidence` 倍（既定は 1.0）を上回るものだけです。`$confidence` を 0 にすると、元の文字列が後に続きます。既定のモードでは、フィールドに無い単語が候補を受けます。`"nobl prize"` は「nobel prize」、続いて「noble prize」を受けます。
+
+ほかの引数は `PhraseSuggestRequest` の設定を camelCase にしたもので、[句の要求](../laurus/spelling_correction.md#句の要求)で説明しています。名前つきで渡してください。省いたもの、`null` にしたものは既定値になります。
+
+| 名前つき引数 | 既定値 | 説明 |
+| :--- | :--- | :--- |
+| `$size` | `5` | 返す修正候補の最大数。1〜100 |
+| `$gramSize` | フィールドの shingle フィルターの `max_shingle_size`。無ければ `1` | 点を付ける n-gram の最大の長さ。1 以上 |
+| `$realWordErrorLikelihood` | `0.95` | 元の単語を残したときの channel の点。0 より大きい |
+| `$confidence` | `1.0` | 修正候補の点は、元の文字列の点のこの倍を上回らなければならない。0 以上。`0` なら点にかかわらず良いものを返す |
+| `$maxErrors` | `0.5` | 修正候補が変える単語の最大数。0 より大きい。1 以上なら数、1 未満なら単語の数に対する割合で、少なくとも 1 |
+| `$separator` | `' '` | フィールドのタームの中で n-gram の単語をつなぐ文字列。shingle フィルターの `token_separator` に合わせる。空は不可 |
+| `$tokenLimit` | `10` | 単語がこの数以上の文字列には修正候補を返さない。1〜1000 |
+| `$smoothing` | stupid backoff、`0.4` | フィールドにまれにしか無い、または無い n-gram に確率を与える方法。キー `'stupid_backoff'`（`['discount' => 0.4]`）、`'laplace'`（`['alpha' => 0.5]`）、`'linear_interpolation'`（`['trigram_lambda' => 0.6, 'bigram_lambda' => 0.3, 'unigram_lambda' => 0.1]`）のどれか 1 つだけを持つ連想配列。キーは HTTP ゲートウェイと同じ snake_case。`discount` と `alpha` は省くと示した値になる。3 つの lambda は必須で、和が 1 でなければならない |
+| `$preTag`、`$postTag` | なし | 修正候補の `'highlighted'` で、変えた単語の連なりごとに前後に置くタグ。両方を指定するか、どちらも指定しない |
+| `$numSug` | `5` | 単語ごとの候補の最大数。1 以上 |
+| `$suggestMode` | `'when_not_in_index'` | 単語が候補を受けるとき。`suggest` と同じ。`'when_not_in_index'` では、フィールドにある単語は候補を受けないので、実在する単語の誤りを直すには `'always'` が要る |
+| `$comparator` | `'score'` | 有望な候補を残す前の、単語の候補の並べ方。`'score'`、`'noisy_channel'`、`'frequency'` のいずれか |
+| `$maxEdits`、`$minPrefix`、`$maxInspections`、`$accuracy`、`$thresholdFrequency`、`$minQueryLength`、`$maxQueryLength`、`$maxQueryFrequency`、`$stringDistance` | `suggest` と同じ | 候補を出すチェッカーの設定。型も同じ |
+
+索引済みの Text フィールドでないフィールド、範囲外の設定（負の数を含む）、laurus が読まないモード・順序・文字列の距離の名前、`$postTag` の無い `$preTag` とその逆、`$smoothing` の不正なキーは、キーを示して `\ValueError` になります。配列でない `$smoothing` やモデルの値、型の違う数は `\TypeError` になります。値は PHP の型変換をせずにそのまま読みます。
+
+```php
+$index->suggestPhrase("title_shingles", "nobl prize", smoothing: ["laplace" => [], "stupid_backoff" => []]);
+// ValueError: Index::suggestPhrase: smoothing must have exactly one of 'stupid_backoff', 'laplace' and 'linear_interpolation'
+$index->suggestPhrase("title_shingles", "nobl prize", smoothing: ["laplace" => ["beta" => 1]]);
+// ValueError: Index::suggestPhrase: unknown key 'beta' in smoothing['laplace'], expected one of alpha
+$index->suggestPhrase("title_shingles", "nobl prize", smoothing: ["laplace" => 0.5]);
+// TypeError: Index::suggestPhrase: smoothing['laplace'] must be an array, got a value of type Double
+$index->suggestPhrase("title_shingles", "nobl prize", size: 0);
+// ValueError: Invalid argument: suggest_phrase: size must be 1 to 100, got 0
+```
+
 ### スペル修正
 
 `search`、`searchBatch`、`SearchRequest` は `$spellCorrection` を受けます（Issue #1960）。検索で見つかる文書が少ないときに、Solr の spell-check コンポーネントの collation と同じく、クエリ文字列のスペルを修正する引数です。各語が候補を得て、候補の組み合わせでよい順に collation を作り、その collation で検索します。[検索の中のスペル修正](../laurus/spelling_correction.md#検索の中のスペル修正)を参照してください。値は、HTTP ゲートウェイの `"spell_correction"` のキーを、`$highlight` のキーと同じく snake_case で任意に持つ連想配列です。省いたキー、`null` にしたキーは既定値になり、`[]` は既定値で修正します。
@@ -140,6 +202,7 @@ $index->suggest("body", "ruls", suggestMode: "missing");
 | `max_collation_tries` | `1` | collation を探すために、候補の組み合わせを、よい順にいくつ取り出すか。1 以上で、エンジンの上限（既定値は 100）以下。クエリ文字列を変える組み合わせは、それぞれ検索する。組み合わせを増やすには、`num_sug` を 2 以上にする |
 | `break_words` | `false` | 語を、そのフィールドのターム 2 つに分ける候補も出すか（"icecream" を "ice cream" に。collation では句にする）。Solr の `WordBreakSolrSpellChecker` と同じ（Issue #1998。[語の分割と結合](../laurus/spelling_correction.md#語の分割と結合)） |
 | `combine_words` | `false` | 隣り合う 2 語を、そのフィールドのターム 1 つにつなぐ候補も出すか（"ice cream" を "icecream" に。Issue #1998） |
+| `language_model` | なし（Solr の順） | 試す collation を、shingle のフィールドの n-gram の言語モデルで並べる（Issue #2004。[言語モデルの順](../laurus/spelling_correction.md#言語モデルの順)）。連想配列は、必須の `field`（n-gram を数える shingle の索引済みの Text フィールド）と、`smoothing`（[`suggestPhrase`](#句の修正候補) の `$smoothing` と同じ）、`real_word_error_likelihood`（`0.95`）、`max_errors`（1 以上なら数、1 未満ならクエリの単語の数に対する割合。既定ではすべての単語）、`gram_size`（フィールドの shingle フィルターの `max_shingle_size`。無ければ 1）、`separator`（`' '`）を持つ。省いたキーと `null` は既定値になる |
 | `num_sug` | `1` | 1 語あたりの候補の最大数。1 以上。`'always'` モードでは、索引にある語は、これらの候補の前に、それ自身を最初の候補にする |
 | `suggest_mode`、`max_edits`、`min_prefix`、`max_inspections`、`accuracy`、`threshold_frequency`、`min_query_length`、`max_query_length`、`max_query_frequency`、`comparator`、`string_distance` | `suggest` と同じ | [`suggest`](#スペル修正の候補) の設定（`$suggestMode`、`$maxEdits`、...）。型も同じ |
 
@@ -177,11 +240,25 @@ echo json_encode(array_column($several->getSpellCorrection()->getCollations(), "
 // ["body:ownership body:rules","body:ownership body:rust"]
 ```
 
-値は、`$trackTotalHits` と同じく、PHP の型変換をせずにそのまま読みます。配列でない値は `\TypeError`、受けないキーは `\ValueError` になります。型の違う値は `\TypeError`、範囲外の int は `\ValueError` になり、メッセージはキーを `spellCorrection['num_sug']` の形で示します。数の設定（`num_sug` など）は `suggest` と同じように読み、`suggest_below` と `replace_below` は 0 以上の int を受けます。エンジンの検査に通らない値は `\ValueError` になります。
+`language_model` は、collation を、Solr の順の代わりに、shingle のフィールドの n-gram の言語モデルの点の順に試します（Issue #2004）。[句の修正候補](#句の修正候補)の索引では、「bxll」は、3 つの文書にある「bell」を、1 つの文書にある「ball」より先に受けるので、Solr の順では「bell game」を先に試します。shingle のフィールドは「ball game」を持つので、言語モデルではこちらを先に試します。
+
+```php
+$correction = ["num_sug" => 2, "max_collations" => 2, "max_collation_tries" => 2];
+$queries = fn ($response) => array_column($response->getSpellCorrection()->getCollations(), "query");
+echo json_encode($queries($index->search("bxll game", spellCorrection: $correction)));
+// ["bell game","ball game"]
+echo json_encode($queries($index->search(
+    "bxll game",
+    spellCorrection: $correction + ["language_model" => ["field" => "title_shingles"]],
+)));
+// ["ball game","bell game"]
+```
+
+値は、`$trackTotalHits` と同じく、PHP の型変換をせずにそのまま読みます。配列でない値は `\TypeError`、受けないキーは `\ValueError` になります。型の違う値は `\TypeError`、範囲外の int は `\ValueError` になり、メッセージはキーを `spellCorrection['num_sug']` の形で、言語モデルの中では `spellCorrection['language_model']['field']` の形で示します。言語モデルの `field` を省くと `\ValueError` になります。数の設定（`num_sug` など）は `suggest` と同じように読み、`suggest_below` と `replace_below` は 0 以上の int を受けます。エンジンの検査に通らない値は `\ValueError` になります。
 
 ```php
 $index->search("body:ownrship", spellCorrection: ["size" => 3]);
-// ValueError: Index::search: unknown key 'size' in spellCorrection, expected one of field, suggest_below, replace_below, num_sug, suggest_mode, max_edits, min_prefix, max_inspections, accuracy, threshold_frequency, min_query_length, max_query_length, max_query_frequency, comparator, max_collations, max_collation_tries, string_distance, break_words, combine_words
+// ValueError: Index::search: unknown key 'size' in spellCorrection, expected one of field, suggest_below, replace_below, num_sug, suggest_mode, max_edits, min_prefix, max_inspections, accuracy, threshold_frequency, min_query_length, max_query_length, max_query_frequency, comparator, max_collations, max_collation_tries, string_distance, break_words, combine_words, language_model
 $index->search("body:ownrship", spellCorrection: ["num_sug" => 0]);
 // ValueError: Invalid argument: spell_correction: num_sug must be 1 or more, got 0
 ```
