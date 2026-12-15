@@ -31,6 +31,9 @@ use crate::vector::core::field::{FlatOption, HnswOption, IvfOption, MultiVectorO
 /// - [`Ignore`](Self::Ignore): Unknown fields are silently dropped. Use when
 ///   you want to ingest partially-structured data without rejecting it but
 ///   also without expanding the schema.
+///
+/// Under every policy, a field whose name [`validate_field_name`] rejects (a
+/// reserved `_` name, or one holding `:`) fails the ingest.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DynamicFieldPolicy {
     /// Fail the ingest when any field is not declared in the schema.
@@ -38,7 +41,8 @@ pub enum DynamicFieldPolicy {
     /// Infer the type of unknown fields and add them to the schema.
     #[default]
     Dynamic,
-    /// Silently drop unknown fields.
+    /// Silently drop unknown fields, except those [`validate_field_name`]
+    /// rejects, which fail the ingest.
     Ignore,
 }
 
@@ -86,12 +90,19 @@ pub fn is_allowed_reserved_field(name: &str) -> bool {
 }
 
 /// Validates that a user-supplied field name does not collide with the
-/// engine's reserved namespace.
+/// engine's reserved namespace, and can be told apart from its terms in the
+/// index.
 ///
 /// Field names whose first character is `_` are reserved for the engine
 /// (e.g. `RESERVED_ID_FIELD`) and cannot be declared by users. The only
 /// exception is the allow-listed names returned by
 /// `is_allowed_reserved_field`.
+///
+/// A field name cannot contain `:` either (Issue #2007). The lexical index
+/// keys a term as `<field>:<term>` and finds a key's field by its first
+/// `:`, so fields `a` and `a:b` would mix up their terms in merges, field
+/// rebuilds and term enumeration. Neither query syntax can name such a
+/// field anyway.
 ///
 /// # Arguments
 ///
@@ -100,7 +111,7 @@ pub fn is_allowed_reserved_field(name: &str) -> bool {
 /// # Errors
 ///
 /// Returns [`crate::error::LaurusError::invalid_argument`] if the name starts
-/// with `_` and is not in the allow-list.
+/// with `_` and is not in the allow-list, or contains `:`.
 pub fn validate_field_name(name: &str) -> crate::error::Result<()> {
     if name.starts_with('_') && !is_allowed_reserved_field(name) {
         return Err(crate::error::LaurusError::invalid_argument(format!(
@@ -108,7 +119,41 @@ pub fn validate_field_name(name: &str) -> crate::error::Result<()> {
              reserved for system fields (allowed: '{RESERVED_ID_FIELD}')"
         )));
     }
+    if let Some(reason) = field_name_colon_error(name) {
+        return Err(crate::error::LaurusError::invalid_argument(reason));
+    }
     Ok(())
+}
+
+/// The error for a field name holding `:`, or `None` if it holds none
+/// (Issue #2007).
+///
+/// Shared by [`validate_field_name`] and [`field_name_colon_open_error`].
+pub(crate) fn field_name_colon_error(name: &str) -> Option<String> {
+    name.contains(':').then(|| {
+        format!(
+            "Field name '{name}' is invalid: ':' separates a field from its terms in the \
+             index, so a field name cannot contain it"
+        )
+    })
+}
+
+/// The error that stops an `Engine` from being built over a schema, or
+/// opened over segments, holding a field whose name holds `:`, or `None` if
+/// `name` holds none (Issue #2007).
+///
+/// It adds to [`field_name_colon_error`] how to recover: the data such a
+/// field wrote is already mixed up in merges and field rebuilds, so the
+/// index has to be built again from the source data.
+pub(crate) fn field_name_colon_open_error(name: &str) -> Option<crate::error::LaurusError> {
+    field_name_colon_error(name).map(|reason| {
+        crate::error::LaurusError::invalid_argument(format!(
+            "{reason}; an index holding such a field mixes its terms with another field's in \
+             merges and field rebuilds, so rebuild it from the source data with the field \
+             renamed (renaming the field in schema.toml does not repair the data already \
+             written)"
+        ))
+    })
 }
 
 /// Check that `option` describes a usable field named `name`: a vector
@@ -258,7 +303,8 @@ impl Schema {
     /// Call this before the schema is persisted for a new index. A schema
     /// persisted earlier is not re-checked as a whole when its index is
     /// reopened, so a rule added here does not stop an existing index from
-    /// opening unless `Engine` checks it again (see the last rule below).
+    /// opening unless `Engine` checks it again (the `:` rule and the last
+    /// rule below).
     ///
     /// # Errors
     ///
@@ -267,6 +313,10 @@ impl Schema {
     /// - An entry in [`Self::fields`] uses a name reserved for the engine
     ///   (see [`validate_field_name`]). Such a field could never receive a
     ///   value, because ingestion rejects it.
+    /// - An entry in [`Self::fields`] has a name holding `:` (see
+    ///   [`validate_field_name`], Issue #2007). Like the product quantizer
+    ///   rule below, this one is also checked when the index is reopened,
+    ///   against the schema and against the field names its segments record.
     /// - An entry in [`Self::analyzers`] uses a name reserved for a built-in
     ///   analyzer (see [`validate_analyzer_name`]). Such an entry would
     ///   never be used, because the built-in is resolved first.
@@ -290,8 +340,8 @@ impl Schema {
     /// - A [`FieldOption::Flat`] or [`FieldOption::Ivf`] field uses a
     ///   product quantizer, which only HNSW implements (see
     ///   [`FlatOption::validate`] / [`IvfOption::validate`]). Unlike the
-    ///   rules above, this one is also checked when the index is reopened
-    ///   (Issue #1457).
+    ///   rules above but the `:` rule, this one is also checked when the
+    ///   index is reopened (Issue #1457).
     ///
     /// [`validate_analyzer_name`]: crate::analysis::analyzer::registry::validate_analyzer_name
     /// [`validate_analyzer_definition`]: crate::analysis::analyzer::registry::validate_analyzer_definition
@@ -728,17 +778,29 @@ pub(crate) fn classify_by_data(
 /// closed, is not checked, nor is a recorded field the schema does not have
 /// as a lexical field.
 ///
+/// Every recorded name is checked for `:` first (Issue #2007), whether or
+/// not the schema has the field: renaming such a field in `schema.toml`
+/// leaves its data in the segments, where merges keep mixing its terms with
+/// another field's.
+///
 /// [`Engine::update_field`]: crate::engine::Engine::update_field
 ///
 /// # Errors
 ///
 /// Returns [`LaurusError::InvalidArgument`](crate::error::LaurusError::InvalidArgument)
-/// naming the first such field in name order, its recorded and configured
-/// options and the change's classification.
+/// naming the first recorded field, in name order, whose name holds `:`;
+/// or else the first changed field in name order, its recorded and
+/// configured options and the change's classification.
 pub(crate) fn check_lexical_field_records(
     schema: &Schema,
     recorded: &std::collections::BTreeMap<String, crate::lexical::core::field::FieldOption>,
 ) -> crate::error::Result<()> {
+    if let Some(err) = recorded
+        .keys()
+        .find_map(|name| field_name_colon_open_error(name))
+    {
+        return Err(err);
+    }
     for (name, written) in recorded {
         let Some(configured) = schema.fields.get(name).filter(|option| option.is_lexical()) else {
             continue;
@@ -1273,7 +1335,8 @@ impl SchemaBuilder {
     /// # Errors
     ///
     /// Returns an error for any schema [`Schema::validate_for_create`]
-    /// rejects: a reserved field or analyzer name, or a field option its
+    /// rejects: a reserved field or analyzer name, a field name holding
+    /// `:`, or a field option its
     /// index cannot use (such as a product quantizer on a Flat or IVF
     /// field).
     pub fn try_build(self) -> crate::error::Result<Schema> {
@@ -1377,6 +1440,42 @@ mod tests {
             msg.contains("Field name '_score' is reserved"),
             "got: {msg}"
         );
+    }
+
+    /// Issue #2007: `:` separates a field from its terms in a term key.
+    #[test]
+    fn validate_field_name_rejects_a_colon() {
+        let mut wrong = Vec::new();
+        for name in ["a:b", ":a", "a:", "a::b"] {
+            match validate_field_name(name) {
+                Ok(()) => wrong.push(format!("{name}: accepted")),
+                Err(err) => {
+                    let expected = format!(
+                        "Field name '{name}' is invalid: ':' separates a field from its \
+                         terms in the index, so a field name cannot contain it"
+                    );
+                    if !err.to_string().contains(&expected) {
+                        wrong.push(format!("{name}: {err}"));
+                    }
+                }
+            }
+        }
+        for name in ["a.b", "a_b", "a-b", "日本語"] {
+            if let Err(err) = validate_field_name(name) {
+                wrong.push(format!("{name}: {err}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn validate_for_create_rejects_a_field_name_holding_a_colon() {
+        let mut schema = Schema::new();
+        schema
+            .fields
+            .insert("a:b".to_string(), FieldOption::Text(TextOption::default()));
+        let msg = schema.validate_for_create().unwrap_err().to_string();
+        assert!(msg.contains("Field name 'a:b' is invalid"), "got: {msg}");
     }
 
     #[test]

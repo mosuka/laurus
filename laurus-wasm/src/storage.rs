@@ -347,6 +347,26 @@ mod tests {
         assert!(schema.fields.contains_key("_secret"));
     }
 
+    /// Issue #2007: a field name holding `:`.
+    #[wasm_bindgen_test]
+    fn fresh_index_rejects_a_field_name_holding_a_colon() {
+        let schema = Schema::from_toml(
+            r#"
+            [fields.a.Text]
+            [fields."a:b".Text]
+            "#,
+        )
+        .unwrap();
+        let err = schema_for_unpersisted_index("idx", Some(schema), true).unwrap_err();
+        let msg = err.as_string().unwrap();
+        assert!(
+            msg.contains(
+                "Field name 'a:b' is invalid: ':' separates a field from its terms in the index"
+            ),
+            "got: {msg}"
+        );
+    }
+
     #[wasm_bindgen_test]
     fn fresh_index_without_schema_uses_default() {
         let schema = schema_for_unpersisted_index("idx", None, true).unwrap();

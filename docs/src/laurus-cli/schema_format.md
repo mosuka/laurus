@@ -72,8 +72,9 @@ Remove the key, or open the index with the laurus version that wrote it. A new o
 
 ## Field Naming
 
-- Field names are arbitrary strings (e.g., `title`, `body_vec`, `created_at`).
+- Field names are strings (e.g., `title`, `body_vec`, `created_at`), with the rules below.
 - **Field names starting with `_` are reserved** for the engine. The only allow-listed name is `_id` (managed automatically). Declaring any other `_`-prefixed field is rejected when the index is created, with `Field name '_score' is reserved: names starting with '_' are reserved for system fields (allowed: '_id')`; `create index` creates nothing. An index created before this check keeps opening, and the field stays unusable — a document that sets it is still rejected at ingestion, exactly as it is today.
+- **Field names cannot contain `:`** (Issue #2007). The index keys a term as `<field>:<term>`, so fields such as `a` and `a:b` would mix up their terms in merges and field rebuilds; neither query syntax can name such a field either. Declaring one is rejected when the index is created, with `Field name 'a:b' is invalid: ':' separates a field from its terms in the index, so a field name cannot contain it`; `create index` creates nothing. `add field` rejects the name the same way, and so does ingestion for a document that carries such a key, under every `dynamic_field_policy` (`Ignore` included). Unlike a reserved name, an index created before this check no longer opens, with the same message followed by `; an index holding such a field mixes its terms with another field's in merges and field rebuilds, so rebuild it from the source data with the field renamed (renaming the field in schema.toml does not repair the data already written)`. Opening checks both the schema and the field names the index's segments record, so renaming the field in `schema.toml` does not open the index again (for an index written before the segments recorded their fields, it opens but the mixed-up data stays): ingest the documents again into a new index.
 - Field names must be unique within a schema.
 
 ## Field Types

@@ -401,6 +401,16 @@ how an index created before this check is handled.
 The only `_`-prefixed name that is accepted is the allow-listed `_id`
 system field described below.
 
+A field name cannot contain `:` either. The lexical index keys a term as
+`<field>:<term>`, so fields such as `a` and `a:b` would mix up their terms
+in merges and field rebuilds. The same checks refuse such a name: when the
+index is created, when a field is added, at ingest time (whatever the
+dynamic field policy) and in the bindings' field-adding methods. Unlike a
+`_`-prefixed name, an index created before this check no longer opens and
+has to be rebuilt from the source data with the field renamed: renaming
+the field in `schema.toml` does not repair the data already written (see
+[Field Naming](../laurus-cli/schema_format.md#field-naming)).
+
 ### `_id` — external document identifier
 
 Stores the external document ID supplied to `put_document` / `add_document`.
@@ -418,6 +428,10 @@ declared in the schema. The behaviour is controlled by the
 | `Strict` | Reject the document with a descriptive error. |
 | `Dynamic` (default) | Infer the field's type from the value and add it to the schema. |
 | `Ignore` | Silently drop the field and continue indexing the rest. |
+
+Under every policy, a document with a field whose name is not allowed (a
+`_`-prefixed name other than `_id`, or one holding `:`; see [Reserved
+Fields](#reserved-fields)) is rejected.
 
 Set the policy on the builder:
 

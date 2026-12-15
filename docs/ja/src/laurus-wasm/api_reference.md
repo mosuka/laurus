@@ -936,7 +936,7 @@ schema.addMultiVectorField("tokens", 2, "dot_product");
 await index.putDocument("doc1", { title: "Rust", tokens: [[0.9, 0.2], [0.1, 0.8]] });
 ```
 
-上記のどの `add*Field` メソッドも、`name` が `_`（`_id` を除く）で始まる場合は例外を投げ、何も追加しない。`fromToml` で読み込んだスキーマはそのようなフィールドを引き続き受け付けるため、永続化済みのスキーマも読み込めるが、そのスキーマから新しい `Index` を作成すると例外を投げる。詳細は[フィールド命名規則](../laurus-cli/schema_format.md#フィールド命名規則)を参照。
+上記のどの `add*Field` メソッドも、`name` が `_`（`_id` を除く）で始まる場合と、`:` を含む場合は例外を投げ、何も追加しない。`fromToml` で読み込んだスキーマはそのようなフィールドを引き続き受け付けるため、永続化済みのスキーマも読み込めるが、そのスキーマから新しい `Index` を作成すると例外を投げる。`:` を含むフィールド名をスキーマかセグメントに持つ既存のインデックスを開くときも、例外を投げる。詳細は[フィールド命名規則](../laurus-cli/schema_format.md#フィールド命名規則)を参照。
 
 #### `addAnalyzer(name, analyzer)`
 

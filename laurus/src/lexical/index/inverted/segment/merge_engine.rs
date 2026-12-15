@@ -1805,6 +1805,10 @@ impl MergeEngine {
 /// Split a source segment's dictionary key into its field and term, refusing
 /// a key without the `:` separator (Issue #1235).
 ///
+/// The first `:` ends the field in an index written through `Engine`, which
+/// refuses a field name holding one (`validate_field_name`, Issue #2007);
+/// the lexical store under it does not check names.
+///
 /// The segment's dictionary load already refuses such a key, so this is
 /// defence in depth. The merge used to skip it, which dropped the term's
 /// postings from every rebuilt document for good.

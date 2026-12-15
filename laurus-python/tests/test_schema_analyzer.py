@@ -270,6 +270,53 @@ def test_existing_index_with_reserved_field_name_still_opens(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# Field names holding `:` (Issue #2007)
+# ---------------------------------------------------------------------------
+
+COLON_FIELD_SCHEMA_TOML = """
+[fields.a.Text]
+[fields."a:b".Text]
+"""
+
+COLON_FIELD_ERROR = (
+    "Field name 'a:b' is invalid: ':' separates a field from its terms in the index"
+)
+
+
+@pytest.mark.parametrize(
+    ("method", "args"), ADD_FIELD_CALLS, ids=[m for m, _ in ADD_FIELD_CALLS]
+)
+def test_add_field_rejects_a_name_holding_a_colon(method, args):
+    schema = laurus.Schema()
+    with pytest.raises(ValueError, match=COLON_FIELD_ERROR):
+        getattr(schema, method)("a:b", *args)
+    assert schema.field_names() == []
+
+
+def test_in_memory_index_rejects_a_field_name_holding_a_colon():
+    schema = laurus.Schema.from_toml(COLON_FIELD_SCHEMA_TOML)
+    with pytest.raises(ValueError, match=COLON_FIELD_ERROR) as excinfo:
+        laurus.Index(schema=schema)
+    # Refused by the schema check, not by the engine's check on open.
+    assert "rebuild" not in str(excinfo.value)
+
+
+def test_path_index_rejects_a_field_name_holding_a_colon_and_writes_nothing(tmp_path):
+    schema = laurus.Schema.from_toml(COLON_FIELD_SCHEMA_TOML)
+    index_dir = tmp_path / "idx"
+    with pytest.raises(ValueError, match=COLON_FIELD_ERROR) as excinfo:
+        laurus.Index(str(index_dir), schema=schema)
+    assert "rebuild" not in str(excinfo.value)
+    assert not index_dir.exists()
+
+
+def test_existing_index_with_a_field_name_holding_a_colon_fails_to_open(tmp_path):
+    (tmp_path / "schema.toml").write_text(COLON_FIELD_SCHEMA_TOML)
+    with pytest.raises(ValueError, match=r"'a:b'.*rebuild"):
+        laurus.Index(str(tmp_path))
+
+
+# ---------------------------------------------------------------------------
 # from_toml / from_toml_file
 # ---------------------------------------------------------------------------
 

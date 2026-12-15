@@ -72,8 +72,9 @@ Caused by:
 
 ## フィールド命名規則
 
-- フィールド名は任意の文字列です（例: `title`、`body_vec`、`created_at`）。
+- フィールド名は文字列です（例: `title`、`body_vec`、`created_at`）。ただし、次の規則があります。
 - **アンダースコア（`_`）で始まるフィールド名はエンジンの予約領域**です。例外として `_id`（自動管理）のみ許可されます。それ以外の `_` プレフィックス名はインデックス作成時に拒否され、`Field name '_score' is reserved: names starting with '_' are reserved for system fields (allowed: '_id')` というエラーになります。このとき `create index` は何も作りません。この検査より前に作成したインデックスは引き続き開けますが、そのフィールドは使えないままです — 投入時には今までどおり拒否されます。
+- **フィールド名に `:` は使えません**（Issue #2007）。インデックスは語を `<フィールド>:<語>` の形のキーで持つため、`a` と `a:b` のようなフィールドは、マージやフィールドの作り直しで互いの語が混ざります。どちらのクエリ構文でも、そのようなフィールドは指定できません。宣言するとインデックス作成時に拒否され、`Field name 'a:b' is invalid: ':' separates a field from its terms in the index, so a field name cannot contain it` というエラーになります。このとき `create index` は何も作りません。`add field` も同じエラーで拒否し、そのようなキーを含むドキュメントも、`dynamic_field_policy` がどれでも（`Ignore` を含む）投入時に拒否されます。予約名と違い、この検査より前に作成したインデックスは開けなくなり、同じエラー文に `; an index holding such a field mixes its terms with another field's in merges and field rebuilds, so rebuild it from the source data with the field renamed (renaming the field in schema.toml does not repair the data already written)` が続くエラーになります。開くときは、スキーマとセグメントに記録されたフィールド名の両方を検査するため、`schema.toml` の上でフィールド名を変えても開けるようにはなりません（セグメントがフィールドを記録する前に書いたインデックスは開けますが、混ざったデータは残ります）。新しいインデックスにドキュメントを投入し直してください。
 - フィールド名はスキーマ内で一意である必要があります。
 
 ## フィールド型

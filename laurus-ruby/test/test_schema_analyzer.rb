@@ -261,6 +261,56 @@ class TestSchemaAnalyzer < Minitest::Test
   end
 
   # ---------------------------------------------------------------------
+  # Field names holding `:` (Issue #2007)
+  # ---------------------------------------------------------------------
+
+  COLON_FIELD_SCHEMA_TOML = <<~TOML
+    [fields.a.Text]
+    [fields."a:b".Text]
+  TOML
+
+  COLON_FIELD_ERROR =
+    "Field name 'a:b' is invalid: ':' separates a field from its terms in the index"
+
+  def test_add_field_methods_reject_a_name_holding_a_colon
+    FIELD_ADDERS.each do |method, extra_args|
+      schema = Laurus::Schema.new
+      err = assert_raises(ArgumentError, "#{method} must reject 'a:b'") do
+        schema.public_send(method, "a:b", *extra_args)
+      end
+      assert_includes err.message, COLON_FIELD_ERROR
+      assert_equal [], schema.field_names, "#{method} must add nothing"
+    end
+  end
+
+  def test_in_memory_index_rejects_a_field_name_holding_a_colon
+    schema = Laurus::Schema.from_toml(COLON_FIELD_SCHEMA_TOML)
+    err = assert_raises(ArgumentError) { Laurus::Index.new(schema: schema) }
+    assert_includes err.message, COLON_FIELD_ERROR
+    # Refused by the schema check, not by the engine's check on open.
+    refute_includes err.message, "rebuild"
+  end
+
+  def test_path_index_rejects_a_field_name_holding_a_colon_and_writes_nothing
+    Dir.mktmpdir do |dir|
+      index_dir = File.join(dir, "idx")
+      schema = Laurus::Schema.from_toml(COLON_FIELD_SCHEMA_TOML)
+      err = assert_raises(ArgumentError) { Laurus::Index.new(path: index_dir, schema: schema) }
+      assert_includes err.message, COLON_FIELD_ERROR
+      refute_includes err.message, "rebuild"
+      refute File.exist?(index_dir), "a rejected create must write nothing"
+    end
+  end
+
+  def test_existing_index_with_a_field_name_holding_a_colon_fails_to_open
+    Dir.mktmpdir do |dir|
+      File.write(File.join(dir, "schema.toml"), COLON_FIELD_SCHEMA_TOML)
+      err = assert_raises(ArgumentError) { Laurus::Index.new(path: dir) }
+      assert_match(/'a:b'.*rebuild/, err.message)
+    end
+  end
+
+  # ---------------------------------------------------------------------
   # from_toml / from_toml_file
   # ---------------------------------------------------------------------
 

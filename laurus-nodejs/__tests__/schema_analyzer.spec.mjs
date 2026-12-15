@@ -262,6 +262,79 @@ describe("field names reserved for the engine", () => {
   });
 });
 
+// Issue #2007: `:` separates a field from its terms in the index.
+const COLON_FIELD_SCHEMA_TOML = `
+[fields.a.Text]
+[fields."a:b".Text]
+`;
+
+const COLON_FIELD_ERROR =
+  "Field name 'a:b' is invalid: ':' separates a field from its terms in the index";
+
+describe("field names holding a colon", () => {
+  it.each([
+    ["addTextField", (s, n) => s.addTextField(n)],
+    ["addIntegerField", (s, n) => s.addIntegerField(n)],
+    ["addFloatField", (s, n) => s.addFloatField(n)],
+    ["addBooleanField", (s, n) => s.addBooleanField(n)],
+    ["addDatetimeField", (s, n) => s.addDatetimeField(n)],
+    ["addGeoField", (s, n) => s.addGeoField(n)],
+    ["addGeo3dField", (s, n) => s.addGeo3dField(n)],
+    ["addBytesField", (s, n) => s.addBytesField(n)],
+    ["addHnswField", (s, n) => s.addHnswField(n, 4)],
+    ["addFlatField", (s, n) => s.addFlatField(n, 4)],
+    ["addIvfField", (s, n) => s.addIvfField(n, 4)],
+    ["addMultiVectorField", (s, n) => s.addMultiVectorField(n, 4)],
+  ])("%s rejects a name holding a colon and adds nothing", (_method, addField) => {
+    const schema = new Schema();
+    expect(() => addField(schema, "a:b")).toThrow(
+      expect.objectContaining({
+        code: "InvalidArg",
+        message: expect.stringContaining(COLON_FIELD_ERROR),
+      }),
+    );
+    expect(schema.fieldNames()).toEqual([]);
+  });
+
+  it("rejects an in-memory index", async () => {
+    const schema = Schema.fromToml(COLON_FIELD_SCHEMA_TOML);
+    const err = await Index.create(null, schema).then(
+      () => null,
+      (e) => e,
+    );
+    expect(err?.message).toContain(COLON_FIELD_ERROR);
+    // Refused by the schema check, not by the engine's check on open.
+    expect(err.message).not.toContain("rebuild");
+  });
+
+  it("rejects a file-backed index and writes nothing", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "laurus-colon-field-"));
+    try {
+      const indexDir = path.join(dir, "idx");
+      const schema = Schema.fromToml(COLON_FIELD_SCHEMA_TOML);
+      const err = await Index.create(indexDir, schema).then(
+        () => null,
+        (e) => e,
+      );
+      expect(err?.message).toContain(COLON_FIELD_ERROR);
+      expect(err.message).not.toContain("rebuild");
+      expect(fs.existsSync(indexDir)).toBe(false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails to open an existing index that holds such a field", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "laurus-colon-field-"));
+    try {
+      fs.writeFileSync(path.join(dir, "schema.toml"), COLON_FIELD_SCHEMA_TOML);
+      await expect(Index.create(dir)).rejects.toThrow(/'a:b'.*rebuild/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 // ---------------------------------------------------------------------------
 // fromToml / fromTomlFile
 // ---------------------------------------------------------------------------

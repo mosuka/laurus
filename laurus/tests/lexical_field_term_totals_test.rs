@@ -127,8 +127,9 @@ fn deleted_documents_count_until_a_merge() {
     assert_eq!(totals(&index, "body"), (2, 3));
 }
 
-/// A field name may hold `:`: the totals of `a:b`'s terms stay `a:b`'s,
-/// not `a`'s.
+/// The engine refuses a field name holding `:` (Issue #2007), but the
+/// inverted index under it does not check names: the totals of `a:b`'s
+/// terms stay `a:b`'s, not `a`'s.
 #[test]
 fn a_field_name_with_a_colon_keeps_its_totals() {
     let index = index();
