@@ -3325,6 +3325,72 @@ class LaurusTest extends TestCase
         }
     }
 
+    // ── Field names holding `:` (Issue #2007) ─────────────────────────────
+
+    private const COLON_FIELD_SCHEMA_TOML = <<<'TOML'
+        [fields.a.Text]
+        [fields."a:b".Text]
+        TOML;
+
+    private const COLON_FIELD_ERROR =
+        "Field name 'a:b' is invalid: ':' separates a field from its terms in the index";
+
+    public function testAddFieldMethodsRejectANameHoldingAColon(): void
+    {
+        $adders = [
+            "addTextField" => fn ($s) => $s->addTextField("a:b"),
+            "addIntegerField" => fn ($s) => $s->addIntegerField("a:b"),
+            "addFloatField" => fn ($s) => $s->addFloatField("a:b"),
+            "addBooleanField" => fn ($s) => $s->addBooleanField("a:b"),
+            "addDatetimeField" => fn ($s) => $s->addDatetimeField("a:b"),
+            "addGeoField" => fn ($s) => $s->addGeoField("a:b"),
+            "addGeo3dField" => fn ($s) => $s->addGeo3dField("a:b"),
+            "addBytesField" => fn ($s) => $s->addBytesField("a:b"),
+            "addHnswField" => fn ($s) => $s->addHnswField("a:b", 4),
+            "addFlatField" => fn ($s) => $s->addFlatField("a:b", 4),
+            "addIvfField" => fn ($s) => $s->addIvfField("a:b", 4),
+            "addMultiVectorField" => fn ($s) => $s->addMultiVectorField("a:b", 4),
+        ];
+        foreach ($adders as $method => $add) {
+            $schema = new Laurus\Schema();
+            $e = $this->thrownBy(fn () => $add($schema));
+            $this->assertInstanceOf(\ValueError::class, $e, "$method must reject 'a:b'");
+            $this->assertStringContainsString(self::COLON_FIELD_ERROR, $e->getMessage());
+            $this->assertSame([], $schema->fieldNames(), "$method must add nothing");
+        }
+    }
+
+    public function testInMemoryIndexRejectsAFieldNameHoldingAColon(): void
+    {
+        $schema = Laurus\Schema::fromToml(self::COLON_FIELD_SCHEMA_TOML);
+        $e = $this->thrownBy(fn () => new Laurus\Index(null, $schema));
+        $this->assertInstanceOf(\ValueError::class, $e);
+        $this->assertStringContainsString(self::COLON_FIELD_ERROR, $e->getMessage());
+        // Refused by the schema check, not by the engine's check on open.
+        $this->assertStringNotContainsString("rebuild", $e->getMessage());
+    }
+
+    public function testPathIndexRejectsAFieldNameHoldingAColonAndWritesNothing(): void
+    {
+        $dir = sys_get_temp_dir() . "/laurus_colon_field_" . uniqid();
+        $schema = Laurus\Schema::fromToml(self::COLON_FIELD_SCHEMA_TOML);
+        $e = $this->thrownBy(fn () => new Laurus\Index($dir, $schema));
+        $this->assertInstanceOf(\ValueError::class, $e);
+        $this->assertStringContainsString(self::COLON_FIELD_ERROR, $e->getMessage());
+        $this->assertStringNotContainsString("rebuild", $e->getMessage());
+        $this->assertFalse(file_exists($dir), "a rejected create must write nothing");
+    }
+
+    public function testExistingIndexWithAFieldNameHoldingAColonFailsToOpen(): void
+    {
+        $dir = sys_get_temp_dir() . "/laurus_colon_field_" . uniqid();
+        mkdir($dir);
+        file_put_contents($dir . "/schema.toml", self::COLON_FIELD_SCHEMA_TOML);
+        $e = $this->thrownBy(fn () => new Laurus\Index($dir));
+        $this->assertInstanceOf(\ValueError::class, $e);
+        $this->assertMatchesRegularExpression("/'a:b'.*rebuild/", $e->getMessage());
+    }
+
     // ── Late-interaction rescore (Issue #1351) ────────────────────────────
     //
     // Uses the same corpus as the Rust test

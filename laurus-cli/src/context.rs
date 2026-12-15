@@ -713,6 +713,50 @@ mod tests {
         assert!(!index_dir.exists(), "a rejected create must write nothing");
     }
 
+    /// Issue #2007: a field name holding `:`.
+    const COLON_FIELD_SCHEMA_TOML: &str = r#"
+        [fields.a.Text]
+        [fields."a:b".Text]
+    "#;
+
+    #[tokio::test]
+    async fn create_index_from_schema_rejects_a_field_name_holding_a_colon() {
+        let dir = tempfile::tempdir().unwrap();
+        let index_dir = dir.path().join("idx");
+        let schema = Schema::from_toml(COLON_FIELD_SCHEMA_TOML).unwrap();
+
+        let err = create_index_from_schema(&index_dir, schema)
+            .await
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(
+                "Field name 'a:b' is invalid: ':' separates a field from its terms in the index"
+            ) && !msg.contains("rebuild"),
+            "got: {msg}"
+        );
+        assert!(!index_dir.exists(), "a rejected create must write nothing");
+    }
+
+    /// Unlike a reserved name, a persisted field name holding `:` stops the
+    /// index from opening: the field takes values, and merges would mix its
+    /// terms with another field's.
+    #[tokio::test]
+    async fn open_index_refuses_a_persisted_field_name_holding_a_colon() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(SCHEMA_FILE), COLON_FIELD_SCHEMA_TOML).unwrap();
+
+        let err = open_index(dir.path())
+            .await
+            .err()
+            .expect("opening must fail");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("'a:b'") && msg.contains("rebuild"),
+            "got: {msg}"
+        );
+    }
+
     /// The recovery branch reuses a persisted schema.toml, which predates
     /// the check and must not be rejected.
     #[tokio::test]

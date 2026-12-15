@@ -761,6 +761,77 @@ mod tests {
         assert!(service.engine.read().await.is_none());
     }
 
+    /// Issue #2007: CreateIndex rejects a field name holding `:` as
+    /// InvalidArgument, and writes nothing.
+    #[tokio::test]
+    async fn create_index_rejects_a_field_name_holding_a_colon() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let service = IndexService {
+            engine: Arc::new(RwLock::new(None)),
+            data_dir: data_dir.clone(),
+            wal_policy: WalSyncPolicy::PerRecord,
+            commit_policy: CommitPolicy::Manual,
+            query_limits: laurus::QueryLimits::default(),
+        };
+        let schema = Schema::from_toml(
+            r#"
+            [fields.a.Text]
+            [fields."a:b".Text]
+            "#,
+        )
+        .unwrap();
+
+        let status = service
+            .create_index(Request::new(CreateIndexRequest {
+                schema: Some(schema_convert::to_proto(&schema)),
+            }))
+            .await
+            .unwrap_err();
+
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert!(
+            status.message().contains(
+                "Field name 'a:b' is invalid: ':' separates a field from its terms in the index"
+            ) && !status.message().contains("rebuild"),
+            "got: {}",
+            status.message()
+        );
+        assert!(!data_dir.exists(), "a rejected create must write nothing");
+        assert!(service.engine.read().await.is_none());
+    }
+
+    /// Issue #2007: AddField rejects a name holding `:` as InvalidArgument
+    /// and leaves the schema as it was.
+    #[tokio::test]
+    async fn add_field_rejects_a_name_holding_a_colon() {
+        let (_dir, service) = service_with_index(
+            r#"
+            [fields.a.Text]
+            "#,
+        )
+        .await;
+        let before = schema_of(&service).await;
+
+        let status = service
+            .add_field(Request::new(AddFieldRequest {
+                name: "a:b".to_string(),
+                field_option: Some(schema_convert::field_option_to_proto(
+                    &laurus::FieldOption::Text(laurus::TextOption::default()),
+                )),
+            }))
+            .await
+            .unwrap_err();
+
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert!(
+            status.message().contains("Field name 'a:b' is invalid"),
+            "got: {}",
+            status.message()
+        );
+        assert_eq!(schema_of(&service).await, before);
+    }
+
     /// Issue #1457: CreateIndex rejects a Flat field with a product
     /// quantizer as InvalidArgument, and writes nothing.
     #[tokio::test]

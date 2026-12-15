@@ -397,7 +397,7 @@ new \Laurus\Schema()
 - `rerankStorage` — set to `"f32"` to write a full-precision `*.hnsw.f32` sidecar enabling exact Stage-2 rerank; omit to keep the int8-only segment.
 - `pqCodebookPath` — storage-relative file name of a shared PQ codebook (Issue #631), trained once via the `laurus train pq-codebook` CLI command. Only meaningful with `$quantizer = "product_quantization"`; commits then encode against the pre-trained codebook instead of re-training k-means per segment. Omit to keep per-segment training.
 
-Every `add*Field` method above throws `\ValueError` when `name` starts with `_` (other than `_id`), and adds nothing. A schema loaded with `fromToml` / `fromTomlFile` keeps accepting such a field, so a persisted schema still loads; creating a new `Index` from it throws `\ValueError`. See [Field Naming](../laurus-cli/schema_format.md#field-naming).
+Every `add*Field` method above throws `\ValueError` when `name` starts with `_` (other than `_id`) or holds `:`, and adds nothing. A schema loaded with `fromToml` / `fromTomlFile` keeps accepting such a field, so a persisted schema still loads; creating a new `Index` from it throws `\ValueError`. Opening an existing index whose schema, or whose segments, hold a field name with `:` throws `\ValueError` as well. See [Field Naming](../laurus-cli/schema_format.md#field-naming).
 
 A key the schema format does not declare throws an exception naming the key, instead of a setting that silently keeps its default (Issue #1700): in an `addAnalyzer` component (also one that takes no parameters, such as `["type" => "lowercase", "words" => ["the"]]`), in an `addEmbedder` `$config`, and in the TOML of `fromToml` / `fromTomlFile` (a `ValueError` there), as in ``invalid tokenizer: unknown field `gap` ...``.
 

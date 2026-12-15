@@ -3168,6 +3168,8 @@ impl Engine {
     /// # Errors
     ///
     /// Returns an error if:
+    /// - The name is reserved or holds `:`, as
+    ///   [`validate_field_name`](schema::validate_field_name) checks.
     /// - A field with the same name already exists.
     /// - Making the WAL durable fails, as in [`Self::flush_wal`].
     /// - The field references an unknown analyzer or embedder.
@@ -4977,6 +4979,22 @@ impl Engine {
                      reopen it unchanged"
                 )));
             }
+        }
+
+        // No such tolerance for a field name holding `:` either (Issue
+        // #2007): the field takes values, and every merge or field rebuild
+        // of the index would keep mixing its terms with those of the field
+        // its name starts with. A schema persisted before the check may
+        // hold one; `Engine::builder` called directly does not run
+        // `validate_for_create`, so this also catches a new schema. The
+        // names the segments record are checked when the lexical store
+        // opens (`check_lexical_field_records`).
+        if let Some(err) = schema
+            .fields
+            .keys()
+            .find_map(|name| schema::field_name_colon_open_error(name))
+        {
+            return Err(err);
         }
 
         // A vector field whose parameters `validate_for_create` rejects
@@ -7072,6 +7090,10 @@ impl EngineBuilder {
     /// as other than [`FieldChangeKind::MetadataOnly`](schema::FieldChangeKind::MetadataOnly)
     /// (Issue #1873). An index without segments, a field the index has no
     /// record of, and an index written before the record are not checked.
+    /// Returns [`LaurusError::InvalidArgument`](crate::error::LaurusError::InvalidArgument)
+    /// as well if a field name in the schema, or one the segments record,
+    /// holds `:` (Issue #2007); such an index has to be rebuilt from the
+    /// source data.
     pub async fn build(mut self) -> Result<Engine> {
         // Acquire an exclusive lock on the root storage before doing
         // anything else (Issue #1086): a second `Engine` built over the

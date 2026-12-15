@@ -1043,7 +1043,7 @@ schema.addMultiVectorField("tokens", 2, "dot_product");
 await index.putDocument("doc1", { title: "Rust", tokens: [[0.9, 0.2], [0.1, 0.8]] });
 ```
 
-Every `add*Field` method above throws when `name` starts with `_` (other than `_id`), and adds nothing. A schema loaded with `fromToml` keeps accepting such a field, so a persisted schema still loads; creating a new `Index` from it throws. See [Field Naming](../laurus-cli/schema_format.md#field-naming).
+Every `add*Field` method above throws when `name` starts with `_` (other than `_id`) or holds `:`, and adds nothing. A schema loaded with `fromToml` keeps accepting such a field, so a persisted schema still loads; creating a new `Index` from it throws. Opening an existing index whose schema, or whose segments, hold a field name with `:` throws as well. See [Field Naming](../laurus-cli/schema_format.md#field-naming).
 
 #### `addAnalyzer(name, analyzer)`
 

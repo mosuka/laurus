@@ -1121,6 +1121,32 @@ mod tests {
         assert!(!highlight_offsets(None));
     }
 
+    /// Issue #2007: every `add*Field` goes through `insert_field`, which
+    /// refuses a name holding `:` and adds nothing.
+    #[wasm_bindgen_test]
+    fn add_text_field_rejects_a_name_holding_a_colon() {
+        let mut schema = WasmSchema::new();
+        let message = error_message(schema.add_text_field(
+            "a:b".into(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ))
+        .expect("a name holding ':' must be rejected");
+        assert!(
+            message.contains(
+                "Field name 'a:b' is invalid: ':' separates a field from its terms in the index"
+            ),
+            "{message}"
+        );
+        assert!(schema.field_names().is_empty());
+    }
+
     /// Issue #1700: a key the definition or a component does not take
     /// (also on a component that takes no parameters) is an error naming
     /// it, not a setting that silently keeps its default. A property set to
