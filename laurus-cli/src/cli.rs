@@ -50,8 +50,9 @@ pub enum Command {
     Commit,
     /// Train an auxiliary index structure (e.g. a shared PQ codebook).
     Train(TrainCommand),
-    /// Execute a search query. Boxed: its options (a spell correction's
-    /// among them) make it far larger than the other commands.
+    /// Execute a search query.
+    // Boxed: its options (a spell correction's among them) make it far
+    // larger than the other commands.
     Search(Box<SearchCommand>),
     /// Suggest spelling corrections for each word of a text.
     Suggest(SuggestCommand),
@@ -873,6 +874,44 @@ mod tests {
             arg.get_env().and_then(|name| name.to_str()),
             Some("LAURUS_SEARCH_TIMEOUT_MS")
         );
+    }
+
+    /// Issue #2013: clap prints the first paragraph of a subcommand's doc
+    /// comment as its help, so a note for developers there, such as why
+    /// its variant is boxed, reaches the user. `search` says only what it
+    /// does, and no subcommand, nested ones included, mentions boxing.
+    #[test]
+    fn subcommand_help_holds_no_note_on_boxing() {
+        let command = <Cli as clap::CommandFactory>::command();
+        let search = command.find_subcommand("search").unwrap();
+        assert_eq!(
+            search.get_about().map(|about| about.to_string()),
+            Some("Execute a search query".to_string())
+        );
+        assert!(search.get_long_about().is_none());
+
+        let mut names = Vec::new();
+        let mut pending = vec![&command];
+        while let Some(parent) = pending.pop() {
+            for sub in parent.get_subcommands() {
+                for text in [sub.get_about(), sub.get_long_about()]
+                    .into_iter()
+                    .flatten()
+                {
+                    let text = text.to_string();
+                    assert!(
+                        !text.contains("Boxed"),
+                        "the help of `{}` mentions boxing: {text}",
+                        sub.get_name()
+                    );
+                }
+                names.push(sub.get_name().to_string());
+                pending.push(sub);
+            }
+        }
+        // Both boxed variants were checked.
+        assert!(names.iter().any(|name| name == "search"));
+        assert!(names.iter().any(|name| name == "suggest-phrase"));
     }
 
     fn search_group_by(args: &[&str]) -> Result<(Option<String>, Option<usize>), clap::Error> {
