@@ -1,7 +1,7 @@
 //! Reading the options of the WASM search methods (highlight, rescore,
 //! grouping and fusion) and building their search requests.
 
-use crate::convert::{optional_unsigned_param, reject_unknown_keys};
+use crate::convert::{optional_unsigned_param, own_keys_only, reject_unknown_keys};
 use crate::query::{JsQuery, JsVectorQuery, extract_lexical_query, vector_query_to_search_query};
 use laurus::vector::Vector;
 use laurus::{
@@ -69,6 +69,8 @@ pub fn parse_highlight_options(
     let Some(options) = options else {
         return Ok(None);
     };
+    // Issue #2016: only the object's own keys are read.
+    let options: js_sys::Object = own_keys_only(&options)?.unchecked_into();
     reject_unknown_keys(&options, HIGHLIGHT_KEYS, context, Some("highlight"))?;
     let parsed: WasmHighlightOptions = serde_wasm_bindgen::from_value(options.into())
         .map_err(|e| JsValue::from_str(&format!("Invalid highlight options: {e}")))?;
@@ -143,6 +145,8 @@ pub fn parse_rescore_options(
     let Some(options) = options else {
         return Ok(None);
     };
+    // Issue #2016: only the object's own keys are read.
+    let options: js_sys::Object = own_keys_only(&options)?.unchecked_into();
     reject_unknown_keys(&options, RESCORE_KEYS, context, Some("rescore"))?;
     let parsed: WasmRescoreOptions = serde_wasm_bindgen::from_value(options.into())
         .map_err(|e| JsValue::from_str(&format!("Invalid rescore options: {e}")))?;
@@ -209,6 +213,8 @@ pub fn parse_group_by_options(
     let Some(options) = options else {
         return Ok(None);
     };
+    // Issue #2016: only the object's own keys are read.
+    let options: js_sys::Object = own_keys_only(&options)?.unchecked_into();
     reject_unknown_keys(&options, GROUP_BY_KEYS, context, Some("groupBy"))?;
     let parsed: WasmGroupByOptions = serde_wasm_bindgen::from_value(options.into())
         .map_err(|e| JsValue::from_str(&format!("Invalid groupBy options: {e}")))?;
@@ -292,6 +298,8 @@ pub fn parse_fusion_options(
     let Some(options) = options else {
         return Ok(None);
     };
+    // Issue #2016: only the object's own keys are read.
+    let options: js_sys::Object = own_keys_only(&options)?.unchecked_into();
     reject_unknown_keys(&options, FUSION_KEYS, context, Some("fusion"))?;
     // `Reflect.get` throws on a value that is not an object, which is left
     // to the struct below, as `reject_unknown_keys` leaves it, so that the
@@ -301,7 +309,12 @@ pub fn parse_fusion_options(
             ("rrf", RRF_KEYS, "fusion.rrf"),
             ("weightedSum", WEIGHTED_SUM_KEYS, "fusion.weightedSum"),
         ] {
-            let inner = js_sys::Reflect::get(&options, &JsValue::from_str(key))?;
+            let key = JsValue::from_str(key);
+            // Issue #2016: the nested object's own keys only, too.
+            let inner = own_keys_only(&js_sys::Reflect::get(&options, &key)?)?;
+            if inner.is_object() {
+                js_sys::Reflect::set(&options, &key, &inner)?;
+            }
             // Not `dyn_ref`, which tests `instanceof Object` and so would
             // skip an object without a prototype or from another realm.
             reject_unknown_keys(inner.unchecked_ref(), keys, context, Some(what))?;

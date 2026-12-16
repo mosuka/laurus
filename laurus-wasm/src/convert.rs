@@ -4,7 +4,8 @@
 use chrono::DateTime;
 use laurus::{DataValue, Document, TrackTotalHits};
 use serde_json::Value;
-use wasm_bindgen::JsValue;
+use wasm_bindgen::prelude::wasm_bindgen;
+use wasm_bindgen::{JsCast, JsValue};
 
 /// Convert a number passed to an unsigned integer parameter to a `u32`.
 ///
@@ -75,8 +76,9 @@ pub fn optional_unsigned_param(
 /// reach their checks, which they would not through JSON. A key set to
 /// `undefined` or `null` is the same as one left out, as for the HTTP
 /// gateway (Issue #1706). Only the object's own keys are checked, as JSON
-/// has them. A value that is not an object is left to serde-wasm-bindgen,
-/// which refuses it with its type.
+/// has them; the options are read from [`own_keys_only`]'s copy, which has
+/// no other keys. A value that is not an object is left to
+/// serde-wasm-bindgen, which refuses it with its type.
 ///
 /// # Arguments
 ///
@@ -118,6 +120,52 @@ pub fn reject_unknown_keys(
         }
     }
     Ok(())
+}
+
+#[wasm_bindgen]
+extern "C" {
+    /// `Object.entries`, whose exception (a getter that throws) is
+    /// returned as an error: `js_sys::Object::entries` does not catch it,
+    /// and it would unwind through the binding.
+    #[wasm_bindgen(catch, js_namespace = Object, js_name = entries)]
+    fn object_entries(object: &JsValue) -> Result<js_sys::Array, JsValue>;
+}
+
+/// A copy of the options object `value` with its own enumerable keys only,
+/// as the Node.js binding reads an object (Issues #2014, #2016): the keys
+/// `Object.entries` lists.
+///
+/// serde-wasm-bindgen reads a struct by asking the object for each
+/// declared key (`obj[key]`, then `key in obj`), so it reads a key the
+/// object only inherits, such as a getter of its class or a key a library
+/// adds to `Object.prototype`. The copy has no prototype, so that neither
+/// serde-wasm-bindgen nor `Reflect.get` finds such a key on it, and
+/// [`reject_unknown_keys`] reads the same keys from it. Each key is read
+/// once, a getter included.
+///
+/// Only the object itself is copied, so that an unknown key is refused by
+/// its name before anything reads its value. Its values are kept as they
+/// are, so that `NaN`, the infinities, functions and iterables (an array,
+/// a typed array, a `Set`) are read as before; a nested options object is
+/// copied by the code that reads it. A value that is not an object is
+/// returned as it is, for its reader to refuse with its type. An array
+/// passed as the options object is copied as any object, its elements
+/// unknown keys (`0`, `1`, ...), as [`reject_unknown_keys`] refused them
+/// before.
+///
+/// # Errors
+///
+/// Returns the exception of a getter of the object that throws.
+pub fn own_keys_only(value: &JsValue) -> Result<JsValue, JsValue> {
+    if !value.is_object() {
+        return Ok(value.clone());
+    }
+    let copy: js_sys::Object = js_sys::Object::create(JsValue::NULL.unchecked_ref());
+    for entry in object_entries(value)?.iter() {
+        let entry: js_sys::Array = entry.unchecked_into();
+        js_sys::Reflect::set(&copy, &entry.get(0), &entry.get(1))?;
+    }
+    Ok(copy.into())
 }
 
 /// The keys an object takes, as serde's `deny_unknown_fields` words them

@@ -11,6 +11,17 @@ Index.search: highlight.fragmentSize must be an integer from 0 to 4294967295, go
 
 An argument used to become another number without an error: `-1` became 4294967295, `1.5` became 1 and 4294967296 became 0. The fields of the `highlight`, `rescore` and `groupBy` objects and of the tokens passed to `SynonymGraphFilter.apply` were rejected already, with a message that did not name the field. An integer in the range behaves as before, and the checks of the engine (such as a `dimension` greater than 0) still apply. `WalSyncPolicy.group`'s `maxIntervalMs` is a number of milliseconds instead; see [WAL sync policy / durability](#wal-sync-policy--durability).
 
+## Object arguments
+
+A document, an options object (`highlight`, `rescore`, `groupBy`, `fusion`, `spellCorrection`, and the options of `suggest` and `suggestPhrase`), an analyzer definition and an `addEmbedder` config are read with their own enumerable keys only, at every depth: the keys `Object.entries` lists, as the Node.js binding reads them (Issues #2014, #2016). A key the object only inherits, from its prototype or a getter of its class, is neither read nor refused, as the HTTP gateway never receives it. The values are read as before, so `NaN` still reaches its check and an iterable such as a `Set` is still taken where a list is:
+
+```javascript
+// The prototype's `extra` is not refused, and the prototype's `numSug` is not read.
+await index.suggest("body", "serch", Object.assign(Object.create({ extra: 1, numSug: 3 }), { maxEdits: 1 }));
+```
+
+Before, an options object and an `addEmbedder` config read a key they declare from the prototype too, a config without a prototype was refused (`Embedder config must be an object`), and a function holding the config's keys was taken as one; it is now refused. The vertices of the geo queries and the tokens `SynonymGraphFilter.apply` takes are read by their declared keys, inherited ones included, as before.
+
 ## Module Functions
 
 ### `version()`
@@ -187,7 +198,7 @@ interface HighlightOptions {
 
 Only `fields` is required; everything else falls back to the engine's default `HighlightConfig` (tag `"mark"`, up to 5 fragments of ~150 characters, `requireFieldMatch: true`). Highlighting follows the query passed to `search`/`searchTerm`, and only `stored: true` text fields can be highlighted — a field that isn't stored, isn't a text field, or had no match is simply absent from the result's `highlights` object. Omitting `highlight` (or passing `undefined`) leaves every result's `highlights` empty.
 
-A key the object does not take throws an error naming it (Issue #1969), for example ``Index.search: unknown field `tagg` in highlight, expected one of `fields`, `fragmentSize`, `maxFragments`, `tag`, `cssClass`, `requireFieldMatch` ``. Before, such a key was ignored. An unknown key set to `null` or `undefined` is left out. `rescore`, `groupBy` and `fusion` refuse an unknown key the same way.
+A key the object does not take throws an error naming it (Issue #1969), for example ``Index.search: unknown field `tagg` in highlight, expected one of `fields`, `fragmentSize`, `maxFragments`, `tag`, `cssClass`, `requireFieldMatch` ``. Before, such a key was ignored. An unknown key set to `null` or `undefined` is left out. Only the object's own keys are read; see [Object arguments](#object-arguments). `rescore`, `groupBy` and `fusion` refuse an unknown key the same way.
 
 ```js
 const { results } = await index.search("body:rust", 10, 0, {

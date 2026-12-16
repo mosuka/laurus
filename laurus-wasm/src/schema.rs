@@ -17,7 +17,7 @@ use laurus::{
 use wasm_bindgen::prelude::*;
 
 use crate::analysis::WasmJapaneseAnalyzer;
-use crate::convert::{optional_unsigned_param, unsigned_param};
+use crate::convert::{optional_unsigned_param, own_keys_only, unsigned_param};
 use crate::embedder::{JsCallbackEmbedder, JsTokenCallbackEmbedder};
 use crate::errors::laurus_err;
 
@@ -172,9 +172,12 @@ fn check_embedder_keys(
     embedder_type: &str,
     keys: &[&str],
 ) -> Result<(), JsValue> {
-    let Some(object) = config.dyn_ref::<js_sys::Object>() else {
+    // Not `dyn_ref`, which tests `instanceof Object` and so would refuse
+    // an object without a prototype, as `own_keys_only`'s copy is.
+    if !config.is_object() {
         return Err(JsValue::from_str("Embedder config must be an object"));
-    };
+    }
+    let object: &js_sys::Object = config.unchecked_ref();
     let unknown: Vec<String> = js_sys::Object::keys(object)
         .iter()
         .filter_map(|key| key.as_string())
@@ -791,7 +794,9 @@ impl WasmSchema {
     /// `"document"`, and returns one `dimension`-long vector per token.
     ///
     /// A key the type does not take is an error (Issue #1700), as in the
-    /// other bindings' embedder definitions.
+    /// other bindings' embedder definitions. Only the config's own
+    /// enumerable keys are read: a key it only inherits is neither read nor
+    /// refused (Issue #2016).
     ///
     /// ## Example — callback embedder with Transformers.js
     ///
@@ -807,6 +812,9 @@ impl WasmSchema {
     /// ```
     #[wasm_bindgen(js_name = "addEmbedder")]
     pub fn add_embedder(&mut self, name: String, config: JsValue) -> Result<(), JsValue> {
+        // Issue #2016: only the config's own keys are read, as for an
+        // options object; `embed` is a function and is kept as it is.
+        let config = own_keys_only(&config)?;
         // Read the "type" field from the config object
         let type_key = js_sys::Reflect::get(&config, &JsValue::from_str("type"))
             .map_err(|_| JsValue::from_str("Embedder config must have a 'type' key"))?;

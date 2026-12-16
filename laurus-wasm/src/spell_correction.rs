@@ -3,9 +3,9 @@
 //! it found as the response's `spellCorrection`.
 
 use laurus::{Collation, SpellCorrection, SpellCorrectionResult, TotalHits, TotalHitsRelation};
-use wasm_bindgen::JsValue;
+use wasm_bindgen::{JsCast, JsValue};
 
-use crate::convert::{optional_unsigned_param, reject_unknown_keys};
+use crate::convert::{optional_unsigned_param, own_keys_only, reject_unknown_keys};
 use crate::phrase_suggest::language_model_from_js;
 use crate::suggest::{
     KEYS as SETTINGS, invalid, read_checker_options, serde_message, set_checker_settings,
@@ -99,6 +99,9 @@ pub fn parse_spell_correction(
         ));
     }
     let keys: Vec<&str> = OWN_KEYS.iter().chain(SETTINGS.iter()).copied().collect();
+    // Issue #2016: only the object's own keys are read
+    // (`language_model_from_js` copies `languageModel`'s).
+    let options: js_sys::Object = own_keys_only(&options)?.unchecked_into();
     reject_unknown_keys(&options, &keys, context, Some("spellCorrection"))?;
     let parsed: SpellCorrectionOptions =
         serde_wasm_bindgen::from_value(options.into()).map_err(|error| {
