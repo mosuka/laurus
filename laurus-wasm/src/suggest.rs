@@ -13,7 +13,7 @@ use laurus::{
 };
 use wasm_bindgen::{JsCast, JsValue};
 
-use crate::convert::reject_unknown_keys;
+use crate::convert::{own_keys_only, reject_unknown_keys};
 
 /// The context that starts each error of `Index.suggest`.
 const CONTEXT: &str = "Index.suggest";
@@ -223,8 +223,10 @@ pub fn suggest_request(
     let options: SuggestOptions = match options {
         None => SuggestOptions::default(),
         Some(object) => {
-            reject_unknown_keys(&object, &KEYS, CONTEXT, None)?;
-            serde_wasm_bindgen::from_value(object.into())
+            // Issue #2016: only the object's own keys are read.
+            let object = own_keys_only(&object)?;
+            reject_unknown_keys(object.unchecked_ref(), &KEYS, CONTEXT, None)?;
+            serde_wasm_bindgen::from_value(object)
                 .map_err(|error| invalid(CONTEXT, serde_message(error)))?
         }
     };

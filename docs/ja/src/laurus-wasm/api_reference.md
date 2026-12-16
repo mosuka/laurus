@@ -11,6 +11,17 @@ Index.search: highlight.fragmentSize must be an integer from 0 to 4294967295, go
 
 以前は、引数がエラーにならずに別の数に変わっていました（`-1` は 4294967295、`1.5` は 1、4294967296 は 0）。`highlight`・`rescore`・`groupBy` のオブジェクトの欄と、`SynonymGraphFilter.apply` に渡すトークンの欄は以前から拒んでいましたが、メッセージに欄の名前が入っていませんでした。範囲内の整数の扱いは変わらず、エンジンの検査（`dimension` は 0 より大きい、など）もこれまでどおり行われます。`WalSyncPolicy.group` の `maxIntervalMs` はミリ秒の数値で、この規則の対象ではありません。[WAL 同期ポリシー / 永続性](#wal-同期ポリシー--永続性)を参照してください。
 
+## オブジェクトの引数
+
+文書、options オブジェクト（`highlight`・`rescore`・`groupBy`・`fusion`・`spellCorrection`、`suggest` と `suggestPhrase` の options）、アナライザーの定義、`addEmbedder` の設定は、どの深さでも、オブジェクト自身の列挙できるキーだけを読みます。`Object.entries` が並べるキーで、Node.js バインディングとも同じです（Issue #2014、#2016）。prototype やクラスの getter から継承しただけのキーは、読みも拒否もしません。HTTP ゲートウェイには、そうしたキーが届かないのと同じです。値の読み方はこれまでどおりで、`NaN` も検査まで届き、列を受ける位置には `Set` のような iterable も渡せます。
+
+```javascript
+// prototype の `extra` は拒否されず、prototype の `numSug` は読まれない。
+await index.suggest("body", "serch", Object.assign(Object.create({ extra: 1, numSug: 3 }), { maxEdits: 1 }));
+```
+
+以前は、options オブジェクトと `addEmbedder` の設定は、宣言しているキーを prototype からも読み、prototype の無い設定は拒否し（`Embedder config must be an object`）、設定のキーを持つ関数を設定として受けていました。関数は、今は拒否します。地理のクエリの頂点と、`SynonymGraphFilter.apply` が受け取るトークンは、これまでどおり、宣言したキーを継承したものも含めて読みます。
+
 ## モジュール関数
 
 ### `version()`
@@ -184,7 +195,7 @@ interface HighlightOptions {
 
 必須なのは `fields` のみで、それ以外はエンジンの既定 `HighlightConfig`（タグ `"mark"`、約150文字のフラグメントを最大5件、`requireFieldMatch: true`）にフォールバックします。ハイライトは `search`/`searchTerm` に渡したクエリに従い、`stored: true` のテキストフィールドのみハイライト可能です — 保存されていない、テキスト型でない、またはマッチしなかったフィールドは結果の `highlights` オブジェクトに現れません。`highlight` を省略する（または `undefined` を渡す）と、すべての結果の `highlights` は空のままになります。
 
-オブジェクトが受けないキーを渡すと、そのキーを名指しする例外になります（Issue #1969）。たとえば ``Index.search: unknown field `tagg` in highlight, expected one of `fields`, `fragmentSize`, `maxFragments`, `tag`, `cssClass`, `requireFieldMatch` `` です。以前は、このようなキーは無視されていました。値が `null` か `undefined` の未知のキーは、省いたものとして扱います。`rescore`、`groupBy`、`fusion` も、同じように未知のキーを断ります。
+オブジェクトが受けないキーを渡すと、そのキーを名指しする例外になります（Issue #1969）。たとえば ``Index.search: unknown field `tagg` in highlight, expected one of `fields`, `fragmentSize`, `maxFragments`, `tag`, `cssClass`, `requireFieldMatch` `` です。以前は、このようなキーは無視されていました。値が `null` か `undefined` の未知のキーは、省いたものとして扱います。読むのはオブジェクト自身のキーだけです（[オブジェクトの引数](#オブジェクトの引数)を参照）。`rescore`、`groupBy`、`fusion` も、同じように未知のキーを断ります。
 
 ```js
 const { results } = await index.search("body:rust", 10, 0, {

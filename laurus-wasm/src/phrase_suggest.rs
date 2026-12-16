@@ -10,9 +10,9 @@
 
 use laurus::spelling::Smoothing;
 use laurus::{CollationLanguageModel, PhraseSuggestRequest, PhraseSuggestResponse};
-use wasm_bindgen::JsValue;
+use wasm_bindgen::{JsCast, JsValue};
 
-use crate::convert::{optional_unsigned_param, reject_unknown_keys};
+use crate::convert::{optional_unsigned_param, own_keys_only, reject_unknown_keys};
 use crate::suggest::{
     KEYS as SETTINGS, invalid, read_checker_options, serde_message, set_checker_settings,
 };
@@ -266,7 +266,9 @@ pub fn language_model_from_js(
     if is_left_out(value) {
         return Ok(None);
     }
-    let object = object_of(context, value, PATH, &LANGUAGE_MODEL_KEYS)?;
+    // Issue #2016: only the object's own keys are read.
+    let value = own_keys_only(value)?;
+    let object = object_of(context, &value, PATH, &LANGUAGE_MODEL_KEYS)?;
     let options: LanguageModelOptions = serde_wasm_bindgen::from_value(object.into())
         .map_err(|error| invalid(context, format!("{PATH}: {}", serde_message(error))))?;
     let field = options
@@ -311,8 +313,10 @@ pub fn phrase_suggest_request(
         None => PhraseSuggestOptions::default(),
         Some(object) => {
             let keys: Vec<&str> = OWN_KEYS.iter().chain(SETTINGS.iter()).copied().collect();
-            reject_unknown_keys(&object, &keys, CONTEXT, None)?;
-            serde_wasm_bindgen::from_value(object.into())
+            // Issue #2016: only the object's own keys are read.
+            let object = own_keys_only(&object)?;
+            reject_unknown_keys(object.unchecked_ref(), &keys, CONTEXT, None)?;
+            serde_wasm_bindgen::from_value(object)
                 .map_err(|error| invalid(CONTEXT, serde_message(error)))?
         }
     };

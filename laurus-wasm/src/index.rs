@@ -5617,4 +5617,352 @@ mod tests {
             assert!(error.contains(message), "{model}: {error}");
         }
     }
+
+    // ── Own keys only (Issue #2016) ────────────────────────────────────────
+
+    /// `Object.assign(Object.create(inherited), own)`: a plain JS object of
+    /// `own`'s keys whose prototype holds `inherited`'s.
+    fn inheriting(inherited: serde_json::Value, own: serde_json::Value) -> js_sys::Object {
+        js_sys::Object::assign(
+            &js_sys::Object::create(&js_object(inherited)),
+            &js_object(own),
+        )
+    }
+
+    /// `own` with the keys of `declared`, its own when `own_declared`, else
+    /// only inherited.
+    fn with_declared(
+        own: serde_json::Value,
+        declared: serde_json::Value,
+        own_declared: bool,
+    ) -> js_sys::Object {
+        if own_declared {
+            js_sys::Object::assign(&js_object(own), &js_object(declared))
+        } else {
+            inheriting(declared, own)
+        }
+    }
+
+    /// `outer` with `inner` set as its own key `key`.
+    fn nesting(outer: serde_json::Value, key: &str, inner: js_sys::Object) -> js_sys::Object {
+        let outer = js_object(outer);
+        js_sys::Reflect::set(&outer, &JsValue::from_str(key), &inner).unwrap();
+        outer
+    }
+
+    /// Pass `options` to `kind` (`highlight`, `suggest`, ...) of `index`, or
+    /// to its parser for the options a lexical index cannot search with
+    /// (`rescore`, `groupBy`, `fusion`): `Ok` if taken, else the error.
+    async fn pass_options(
+        index: &WasmIndex,
+        kind: &str,
+        options: js_sys::Object,
+    ) -> Result<(), String> {
+        let error = |error: JsValue| error.as_string().unwrap_or_default();
+        let search = |highlight: Option<js_sys::Object>, spell: Option<js_sys::Object>| {
+            index.search(
+                "body:serch".to_string(),
+                None,
+                None,
+                highlight,
+                None,
+                None,
+                None,
+                None,
+                spell,
+            )
+        };
+        match kind {
+            "highlight" => search(Some(options), None).await.map(drop).map_err(error),
+            "spellCorrection" => search(None, Some(options)).await.map(drop).map_err(error),
+            "suggest" => index
+                .suggest("body".to_string(), "serch".to_string(), Some(options))
+                .await
+                .map(drop)
+                .map_err(error),
+            "suggestPhrase" => index
+                .suggest_phrase(
+                    "body_lm".to_string(),
+                    "serch engine".to_string(),
+                    Some(options),
+                )
+                .await
+                .map(drop)
+                .map_err(error),
+            "rescore" => crate::search::parse_rescore_options(Some(options), "test")
+                .map(drop)
+                .map_err(error),
+            "groupBy" => crate::search::parse_group_by_options(Some(options), "test")
+                .map(drop)
+                .map_err(error),
+            "fusion" => crate::search::parse_fusion_options(Some(options), "test")
+                .map(drop)
+                .map_err(error),
+            _ => unreachable!("{kind}"),
+        }
+    }
+
+    /// An options object, and each nested one, reads its own keys only, as
+    /// the Node.js binding does (Issue #2016): a declared key it only
+    /// inherits, set to a value refused if read, is not read, while the
+    /// same key of its own is refused.
+    #[wasm_bindgen_test]
+    async fn options_do_not_read_a_declared_key_they_only_inherit() {
+        let index = shingle_index(&["search engine", "search index", "nobel prize"]).await;
+        type Make = Box<dyn Fn(bool) -> js_sys::Object>;
+        let flat = |own: serde_json::Value, declared: serde_json::Value| -> Make {
+            Box::new(move |own_declared| with_declared(own.clone(), declared.clone(), own_declared))
+        };
+        let cases: Vec<(&str, &str, Make)> = vec![
+            (
+                "highlight",
+                "highlight",
+                flat(json!({"fields": ["body"]}), json!({"fragmentSize": "x"})),
+            ),
+            (
+                "rescore",
+                "rescore",
+                flat(
+                    json!({"field": "x", "text": "t"}),
+                    json!({"windowSize": "x"}),
+                ),
+            ),
+            (
+                "groupBy",
+                "groupBy",
+                flat(json!({"field": "_id"}), json!({"groupSize": "x"})),
+            ),
+            // Both set is refused: exactly one of them is.
+            (
+                "fusion",
+                "fusion",
+                flat(json!({"rrf": {}}), json!({"weightedSum": {}})),
+            ),
+            (
+                "fusion.rrf",
+                "fusion",
+                Box::new(|own_declared| {
+                    nesting(
+                        json!({}),
+                        "rrf",
+                        with_declared(json!({}), json!({"k": "x"}), own_declared),
+                    )
+                }),
+            ),
+            (
+                "suggest",
+                "suggest",
+                flat(json!({}), json!({"numSug": "x"})),
+            ),
+            (
+                "suggestPhrase",
+                "suggestPhrase",
+                flat(json!({"size": 1}), json!({"gramSize": "x"})),
+            ),
+            (
+                "suggestPhrase's smoothing",
+                "suggestPhrase",
+                flat(json!({}), json!({"smoothing": "x"})),
+            ),
+            (
+                "spellCorrection",
+                "spellCorrection",
+                flat(json!({"field": "body"}), json!({"numSug": "x"})),
+            ),
+            (
+                "spellCorrection.languageModel",
+                "spellCorrection",
+                Box::new(|own_declared| {
+                    nesting(
+                        json!({"field": "body"}),
+                        "languageModel",
+                        with_declared(
+                            json!({"field": "body_lm"}),
+                            json!({"gramSize": "x"}),
+                            own_declared,
+                        ),
+                    )
+                }),
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (label, kind, make) in &cases {
+            if pass_options(&index, kind, make(true)).await.is_ok() {
+                wrong.push(format!(
+                    "{label}: the declared key of its own was not refused"
+                ));
+            }
+            if let Err(error) = pass_options(&index, kind, make(false)).await {
+                wrong.push(format!(
+                    "{label}: the inherited declared key was read: {error}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// `addEmbedder` reads its config's own keys only (Issue #2016): a
+    /// `type` or an `embed` the config only inherits is not read, and a
+    /// config without a prototype is an object.
+    #[wasm_bindgen_test]
+    fn add_embedder_reads_its_own_keys_only() {
+        let mut schema = WasmSchema::new();
+        let mut add = |config: js_sys::Object| {
+            schema
+                .add_embedder("e".to_string(), config.into())
+                .err()
+                .map(|e| e.as_string().unwrap_or_default())
+        };
+        let precomputed = inheriting(json!({"type": "precomputed"}), json!({}));
+        let callback_proto = js_object(json!({}));
+        js_sys::Reflect::set(
+            &callback_proto,
+            &JsValue::from_str("embed"),
+            &js_sys::Function::new_no_args("return [];"),
+        )
+        .unwrap();
+        let callback = js_sys::Object::assign(
+            &js_sys::Object::create(&callback_proto),
+            &js_object(json!({"type": "callback"})),
+        );
+        let bare: js_sys::Object = js_sys::Object::create(&JsValue::NULL.unchecked_into());
+        js_sys::Reflect::set(&bare, &"type".into(), &"precomputed".into()).unwrap();
+        assert!(add(precomputed).is_some(), "an inherited type was read");
+        assert!(add(callback).is_some(), "an inherited embed was read");
+        assert_eq!(add(bare), None, "a config without a prototype was refused");
+    }
+
+    /// An options object's getter is read once (Issue #2016): the keys are
+    /// checked on the copy of its own keys that the options are read from.
+    #[wasm_bindgen_test]
+    async fn an_options_getter_is_read_once() {
+        let index = text_index().await;
+        let global = js_sys::global();
+        let counter = JsValue::from_str("__laurusTagReads");
+        js_sys::Reflect::set(&global, &counter, &JsValue::from_f64(0.0)).unwrap();
+        let getter =
+            js_sys::Function::new_no_args("globalThis.__laurusTagReads += 1; return 'em';");
+        let descriptor = js_object(json!({"enumerable": true}));
+        js_sys::Reflect::set(&descriptor, &JsValue::from_str("get"), &getter).unwrap();
+        let highlight = js_object(json!({"fields": ["body"]}));
+        js_sys::Object::define_property(&highlight, &JsValue::from_str("tag"), &descriptor);
+        let results = results_json(
+            index
+                .search(
+                    "body:rust".to_string(),
+                    None,
+                    None,
+                    Some(highlight),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .expect("search must succeed"),
+        );
+        let reads = js_sys::Reflect::get(&global, &counter).unwrap().as_f64();
+        js_sys::Reflect::delete_property(&global, &counter).unwrap();
+        assert_eq!(reads, Some(1.0));
+        let fragment = results[0]["highlights"]["body"][0]
+            .as_str()
+            .unwrap_or_default();
+        assert!(fragment.contains("<em>Rust</em>"), "{fragment}");
+    }
+
+    /// `index.search("body:rust")` with only `highlight`, its error as a
+    /// string.
+    async fn search_with_highlight(
+        index: &WasmIndex,
+        highlight: js_sys::Object,
+    ) -> Result<JsValue, String> {
+        index
+            .search(
+                "body:rust".to_string(),
+                None,
+                None,
+                Some(highlight),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .map_err(|error| error.as_string().unwrap_or_default())
+    }
+
+    /// The values of an options object are read as before (Issue #2016): a
+    /// `Set` where a list is taken is read as one, as serde-wasm-bindgen
+    /// reads any iterable.
+    #[wasm_bindgen_test]
+    async fn an_options_iterable_is_read_as_before() {
+        let index = text_index().await;
+        let fields = js_sys::Set::new(&js_sys::Array::of1(&JsValue::from_str("body")));
+        let highlight = nesting(json!({}), "fields", fields.unchecked_into());
+        let results = results_json(search_with_highlight(&index, highlight).await.unwrap());
+        let fragment = results[0]["highlights"]["body"][0]
+            .as_str()
+            .unwrap_or_default();
+        assert!(fragment.contains("<mark>Rust</mark>"), "{fragment}");
+    }
+
+    /// An unknown key is refused by its name before its value is read
+    /// (Issue #2016): a cyclic value does not change the error.
+    #[wasm_bindgen_test]
+    async fn an_unknown_key_is_refused_before_its_value_is_read() {
+        let index = text_index().await;
+        let cyclic = js_object(json!({}));
+        js_sys::Reflect::set(&cyclic, &JsValue::from_str("self"), &cyclic).unwrap();
+        let highlight = nesting(json!({"fields": ["body"]}), "ctx", cyclic);
+        let error = search_with_highlight(&index, highlight).await.unwrap_err();
+        assert!(
+            error.contains("unknown field `ctx` in highlight"),
+            "{error}"
+        );
+    }
+
+    /// An array passed as an options object is still refused, its elements
+    /// as unknown keys, now that the copy of its own keys is read (Issue
+    /// #2016), as the HTTP gateway refuses a list where it takes an object.
+    #[wasm_bindgen_test]
+    async fn an_array_as_options_is_refused() {
+        let index = suggest_index().await;
+        let error = index
+            .suggest(
+                "body".to_string(),
+                "engim".to_string(),
+                Some(js_sys::Array::of1(&JsValue::from_f64(1.0)).unchecked_into()),
+            )
+            .await
+            .map(drop)
+            .unwrap_err()
+            .as_string()
+            .unwrap_or_default();
+        assert!(error.contains("unknown field `0`"), "{error}");
+    }
+
+    /// A getter of an `addEmbedder` config that throws is an error, after
+    /// which the schema still takes a config (Issue #2016).
+    #[wasm_bindgen_test]
+    fn add_embedder_returns_a_throwing_getter_as_an_error() {
+        let mut schema = WasmSchema::new();
+        let descriptor = js_object(json!({"enumerable": true}));
+        js_sys::Reflect::set(
+            &descriptor,
+            &JsValue::from_str("get"),
+            &js_sys::Function::new_no_args("throw new Error('no type');"),
+        )
+        .unwrap();
+        let config = js_object(json!({}));
+        js_sys::Object::define_property(&config, &JsValue::from_str("type"), &descriptor);
+        assert!(schema.add_embedder("e".to_string(), config.into()).is_err());
+        let precomputed = js_object(json!({"type": "precomputed"}));
+        assert!(
+            schema
+                .add_embedder("e".to_string(), precomputed.into())
+                .is_ok()
+        );
+    }
 }
