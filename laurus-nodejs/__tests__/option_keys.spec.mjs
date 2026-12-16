@@ -342,20 +342,40 @@ describe("search options", () => {
     expect(error?.code).toBe("ObjectExpected");
   });
 
-  it("reads a declared key from the prototype, each getter once", async () => {
+  it("reads a declared key of the object's own, each getter once", async () => {
+    let reads = 0;
+    const highlight = {
+      fields: ["body"],
+      get tag() {
+        reads += 1;
+        return "em";
+      },
+    };
+    const { results } = await index.search("body:hello", 10, 0, highlight);
+    expect(results[0].highlights.body[0]).toContain("<em>hello</em>");
+    expect(reads).toBe(1);
+  });
+
+  it("does not read a declared key the object only inherits", async () => {
+    // As JSON.stringify writes an object (Issue #2014): a getter of a
+    // class is on its prototype, a class field is the object's own.
     let reads = 0;
     class Highlight {
-      get fields() {
-        return ["body"];
-      }
+      fields = ["body"];
       get tag() {
         reads += 1;
         return "em";
       }
     }
     const { results } = await index.search("body:hello", 10, 0, new Highlight());
-    expect(results[0].highlights.body[0]).toContain("<em>hello</em>");
-    expect(reads).toBe(1);
+    expect(results[0].highlights.body[0]).toContain("<mark>hello</mark>");
+    expect(reads).toBe(0);
+    // `fields`, which highlight requires, is left out.
+    const inherited = await outcome(() =>
+      index.search("body:hello", 10, 0, Object.create({ fields: ["body"] })),
+    );
+    expect(inherited).toHaveProperty("error");
+    expect(() => new SearchRequest(Object.create({ limit: "x" }))).not.toThrow();
   });
 
   it("is not swayed by a key added to Object.prototype", async () => {

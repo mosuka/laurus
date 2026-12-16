@@ -11,6 +11,18 @@ Index.search: highlight.fragmentSize must be an integer from 0 to 4294967295, go
 
 Such a value used to become another number without an error: `-1` became 4294967295, `1.5` became 1 and 4294967296 became 0. An integer in the range behaves as before, and the checks of the engine (such as a `dimension` greater than 0) still apply. `WalSyncPolicy.group`'s `maxIntervalMs` is a number of milliseconds instead; see [WAL sync policy / durability](#wal-sync-policy--durability).
 
+## Object arguments
+
+A document, an options object (`highlight`, `rescore`, `groupBy`, `spellCorrection`, `SearchRequest`'s options, and the options of `suggest` and `suggestPhrase`), an `addAnalyzer` component and an `addEmbedder` config are read with their own enumerable keys only, at every depth: the keys `JSON.stringify` writes (Issue #2014). A key the object only inherits, from its prototype or a getter of its class, is neither read nor refused, as the HTTP gateway never receives it. The values are converted as before: a `Date`, for one, is not turned into a string as `JSON.stringify` turns it.
+
+```javascript
+// The prototype's `extra` is not refused, and the prototype's `numSug` is not read.
+await index.suggest("body", "serch", Object.assign(Object.create({ extra: 1, numSug: 3 }), { maxEdits: 1 }));
+// A key a library adds to Object.prototype is not refused either, and not stored in a document.
+```
+
+So a document keeps only its own keys as fields, and an options object refuses only an unknown key of its own. Before, a key the object inherited was refused by `suggest`, `suggestPhrase`, `spellCorrection`, `addAnalyzer` and `addEmbedder`, stored as a field of a document, and read when the options object declared it. The vertices of the geo queries and the tokens `SynonymGraphFilter.apply` takes are read by their declared keys, inherited ones included, as before.
+
 ## Index
 
 The primary entry point. Wraps the Laurus search engine.
@@ -980,7 +992,7 @@ interface HighlightOptions {
 
 Only `fields` is required. Highlighting follows the query passed to the same call, and only `stored: true` text fields can be highlighted — a field that isn't stored, isn't a text field, or had no match is simply absent from the result's `highlights` object.
 
-A key the object does not take rejects with code `InvalidArg` and a message naming it (Issue #1969), for example ``Index.search: unknown field `tagg` in highlight, expected one of `fields`, `fragmentSize`, `maxFragments`, `tag`, `cssClass`, `requireFieldMatch` ``. A key set to `undefined` or `null`, taken or not, is the same as one left out (Issue #1971), and a value that is not an object rejects with code `ObjectExpected`, for example `Index.search: highlight must be an object, got a string`. `rescore` and `groupBy` read their keys the same way.
+A key the object does not take rejects with code `InvalidArg` and a message naming it (Issue #1969), for example ``Index.search: unknown field `tagg` in highlight, expected one of `fields`, `fragmentSize`, `maxFragments`, `tag`, `cssClass`, `requireFieldMatch` ``. A key set to `undefined` or `null`, taken or not, is the same as one left out (Issue #1971), and a value that is not an object rejects with code `ObjectExpected`, for example `Index.search: highlight must be an object, got a string`. Only the object's own keys are read; see [Object arguments](#object-arguments). `rescore` and `groupBy` read their keys the same way.
 
 ```javascript
 const { results } = await index.search("body:rust", 10, 0, { fields: ["body"], tag: "em" });
@@ -1303,7 +1315,8 @@ A token built by hand may leave `tokenType` out. A multi-word synonym then match
 ## Field value types
 
 JavaScript values are automatically converted to Laurus
-`DataValue` types:
+`DataValue` types. An object's own keys are read, not those it inherits; see
+[Object arguments](#object-arguments).
 
 | JavaScript type | Laurus type | Notes |
 | :--- | :--- | :--- |

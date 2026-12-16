@@ -18,6 +18,7 @@ mod commit;
 mod convert;
 mod errors;
 mod index;
+mod json;
 mod option_keys;
 mod phrase_suggest;
 mod query;

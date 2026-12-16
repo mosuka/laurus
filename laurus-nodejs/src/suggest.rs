@@ -25,7 +25,9 @@ const CONTEXT: &str = "Index.suggest";
 ///
 /// The object is read as JSON with serde, not by napi-rs, so that a key it
 /// does not declare is an error: napi-rs reads an object by asking for its
-/// declared keys only, and would drop a misspelled one.
+/// declared keys only, and would drop a misspelled one. Only its own
+/// enumerable keys are read, the keys `JSON.stringify` writes (Issue
+/// #2014): a key it only inherits is neither read nor refused.
 #[napi(object)]
 #[derive(Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -273,7 +275,7 @@ pub fn suggest_request(
             // A key set to `null` is the same as one left out, also a key
             // the method does not take, as for the HTTP gateway (Issue
             // #1706) and the WASM binding; `deny_unknown_fields` would
-            // refuse it. napi-rs already leaves out a key set to
+            // refuse it. `Json` already leaves out a key set to
             // `undefined`.
             if let Value::Object(entries) = &mut value {
                 entries.retain(|_, entry| !entry.is_null());

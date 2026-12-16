@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use crate::convert::{data_value_to_json, optional_unsigned_param, track_total_hits_param};
+use crate::json::Json;
 use crate::option_keys::{Checked, OptionKeys};
 use crate::query::{
     JsBooleanQuery, JsDateTimeRangeQuery, JsFuzzyQuery, JsGeo3dBoundingBoxQuery,
@@ -542,11 +543,11 @@ pub struct JsSearchRequestOptions {
     /// `true` counts every match, and `false` or `null` (the default)
     /// counts nothing.
     #[napi(ts_type = "number | boolean | null")]
-    pub track_total_hits: Option<serde_json::Value>,
+    pub track_total_hits: Option<Json>,
     /// Correct the spelling of the DSL string (Issue #1960), read as
     /// `Index.search`'s `spellCorrection`.
     #[napi(ts_type = "SpellCorrectionOptions | null")]
-    pub spell_correction: Option<serde_json::Value>,
+    pub spell_correction: Option<Json>,
 }
 
 impl OptionKeys for JsSearchRequestOptions {
@@ -629,8 +630,12 @@ impl JsSearchRequest {
             .map(|g| g.into_checked(CONTEXT))
             .transpose()?;
         let (limit, offset) = limit_and_offset(CONTEXT, options.limit, options.offset)?;
-        let track_total_hits = track_total_hits_param(CONTEXT, options.track_total_hits.as_ref())?;
-        let spell_correction = spell_correction_from_js(CONTEXT, options.spell_correction)?;
+        let track_total_hits = track_total_hits_param(
+            CONTEXT,
+            options.track_total_hits.map(Json::into_inner).as_ref(),
+        )?;
+        let spell_correction =
+            spell_correction_from_js(CONTEXT, options.spell_correction.map(Json::into_inner))?;
         Ok(Self {
             query_dsl: options.query_dsl,
             lexical_query: None,

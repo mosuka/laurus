@@ -6,6 +6,7 @@ use std::sync::Arc;
 use crate::commit::JsCommitPolicy;
 use crate::convert::{data_value_to_json, json_to_document, track_total_hits_param};
 use crate::errors::{closed_err, index_dir_err, laurus_err};
+use crate::json::Json;
 use crate::option_keys::Checked;
 use crate::phrase_suggest::{
     JsPhraseSuggestResponse, phrase_suggest_request, to_js_phrase_suggest_response,
@@ -189,15 +190,21 @@ impl JsIndex {
     /// # Arguments
     ///
     /// * `id` - External document identifier (string).
-    /// * `doc` - An object mapping field names to values.
+    /// * `doc` - An object mapping field names to values. Only its own
+    ///   enumerable keys are read, at every depth, as `JSON.stringify`
+    ///   writes them: a key it only inherits is not a field (Issue #2014).
     ///
     /// # Errors
     ///
     /// Rejects with `InvalidArg` if `doc` is not an object or one of its
     /// values cannot be converted (Issue #1630; it was `GenericFailure`).
     #[napi]
-    pub async fn put_document(&self, id: String, doc: Value) -> Result<()> {
-        let document = json_to_document(&doc)?;
+    pub async fn put_document(
+        &self,
+        id: String,
+        #[napi(ts_arg_type = "any")] doc: Json,
+    ) -> Result<()> {
+        let document = json_to_document(&doc.into_inner())?;
         self.engine()?
             .put_document(&id, document)
             .await
@@ -212,14 +219,19 @@ impl JsIndex {
     /// # Arguments
     ///
     /// * `id` - External document identifier.
-    /// * `doc` - An object mapping field names to values.
+    /// * `doc` - An object mapping field names to values, read as for
+    ///   `putDocument`.
     ///
     /// # Errors
     ///
     /// Rejects with `InvalidArg` as `putDocument` does (Issue #1630).
     #[napi]
-    pub async fn add_document(&self, id: String, doc: Value) -> Result<()> {
-        let document = json_to_document(&doc)?;
+    pub async fn add_document(
+        &self,
+        id: String,
+        #[napi(ts_arg_type = "any")] doc: Json,
+    ) -> Result<()> {
+        let document = json_to_document(&doc.into_inner())?;
         self.engine()?
             .add_document(&id, document)
             .await
@@ -245,11 +257,12 @@ impl JsIndex {
     ///
     /// # Arguments
     ///
-    /// * `docs` - An array of `[id, doc]` pairs.
+    /// * `docs` - An array of `[id, doc]` pairs, each `doc` read as for
+    ///   `putDocument`.
     #[napi]
     pub async fn put_documents(
         &self,
-        #[napi(ts_arg_type = "Array<[string, any]>")] docs: Vec<Value>,
+        #[napi(ts_arg_type = "Array<[string, any]>")] docs: Vec<Json>,
     ) -> Result<()> {
         let batch = pairs_to_documents(docs)?;
         if batch.is_empty() {
@@ -271,11 +284,12 @@ impl JsIndex {
     ///
     /// # Arguments
     ///
-    /// * `docs` - An array of `[id, doc]` pairs.
+    /// * `docs` - An array of `[id, doc]` pairs, each `doc` read as for
+    ///   `putDocument`.
     #[napi]
     pub async fn add_documents(
         &self,
-        #[napi(ts_arg_type = "Array<[string, any]>")] docs: Vec<Value>,
+        #[napi(ts_arg_type = "Array<[string, any]>")] docs: Vec<Json>,
     ) -> Result<()> {
         let batch = pairs_to_documents(docs)?;
         if batch.is_empty() {
@@ -420,15 +434,17 @@ impl JsIndex {
         #[napi(ts_arg_type = "JsGroupByOptions | undefined | null")] group_by: Option<
             Checked<JsGroupByOptions>,
         >,
-        #[napi(ts_arg_type = "number | boolean | null")] track_total_hits: Option<Value>,
+        #[napi(ts_arg_type = "number | boolean | null")] track_total_hits: Option<Json>,
         #[napi(ts_arg_type = "SpellCorrectionOptions | undefined | null")] spell_correction: Option<
-            Value,
+            Json,
         >,
     ) -> Result<JsSearchResponse> {
         const CONTEXT: &str = "Index.search";
         let (limit, offset) = limit_and_offset(CONTEXT, limit, offset)?;
-        let track_total_hits = track_total_hits_param(CONTEXT, track_total_hits.as_ref())?;
-        let spell_correction = spell_correction_from_js(CONTEXT, spell_correction)?;
+        let track_total_hits =
+            track_total_hits_param(CONTEXT, track_total_hits.map(Json::into_inner).as_ref())?;
+        let spell_correction =
+            spell_correction_from_js(CONTEXT, spell_correction.map(Json::into_inner))?;
         let mut request = build_dsl_request(query, limit, offset);
         request.track_total_hits = track_total_hits;
         request.spell_correction = spell_correction;
@@ -633,7 +649,7 @@ impl JsIndex {
         &self,
         // Each element is checked in `dsl_queries`, which names the one
         // that is not a string; the TypeScript type stays `string[]`.
-        #[napi(ts_arg_type = "Array<string>")] queries: Vec<Value>,
+        #[napi(ts_arg_type = "Array<string>")] queries: Vec<Json>,
         limit: Option<f64>,
         offset: Option<f64>,
         #[napi(ts_arg_type = "JsHighlightOptions | undefined | null")] highlight: Option<
@@ -642,15 +658,17 @@ impl JsIndex {
         #[napi(ts_arg_type = "JsGroupByOptions | undefined | null")] group_by: Option<
             Checked<JsGroupByOptions>,
         >,
-        #[napi(ts_arg_type = "number | boolean | null")] track_total_hits: Option<Value>,
+        #[napi(ts_arg_type = "number | boolean | null")] track_total_hits: Option<Json>,
         #[napi(ts_arg_type = "SpellCorrectionOptions | undefined | null")] spell_correction: Option<
-            Value,
+            Json,
         >,
     ) -> Result<Vec<JsSearchResponse>> {
         const CONTEXT: &str = "Index.searchBatch";
         let (limit, offset) = limit_and_offset(CONTEXT, limit, offset)?;
-        let track_total_hits = track_total_hits_param(CONTEXT, track_total_hits.as_ref())?;
-        let spell_correction = spell_correction_from_js(CONTEXT, spell_correction)?;
+        let track_total_hits =
+            track_total_hits_param(CONTEXT, track_total_hits.map(Json::into_inner).as_ref())?;
+        let spell_correction =
+            spell_correction_from_js(CONTEXT, spell_correction.map(Json::into_inner))?;
         let highlight = highlight
             .as_ref()
             .map(|h| js_highlight_options_to_core(h.get(CONTEXT)?, CONTEXT))
@@ -757,9 +775,9 @@ impl JsIndex {
         &self,
         field: String,
         text: String,
-        #[napi(ts_arg_type = "SuggestOptions | null")] options: Option<Value>,
+        #[napi(ts_arg_type = "SuggestOptions | null")] options: Option<Json>,
     ) -> Result<JsSuggestResponse> {
-        let request = suggest_request(field, text, options)?;
+        let request = suggest_request(field, text, options.map(Json::into_inner))?;
         let response = self.engine()?.suggest(request).map_err(laurus_err)?;
         Ok(to_js_suggest_response(response))
     }
@@ -811,9 +829,9 @@ impl JsIndex {
         &self,
         field: String,
         text: String,
-        #[napi(ts_arg_type = "PhraseSuggestOptions | null")] options: Option<Value>,
+        #[napi(ts_arg_type = "PhraseSuggestOptions | null")] options: Option<Json>,
     ) -> Result<JsPhraseSuggestResponse> {
-        let request = phrase_suggest_request(field, text, options)?;
+        let request = phrase_suggest_request(field, text, options.map(Json::into_inner))?;
         let response = self.engine()?.suggest_phrase(request).map_err(laurus_err)?;
         Ok(to_js_phrase_suggest_response(response))
     }
@@ -828,12 +846,12 @@ impl JsIndex {
 ///
 /// The error's code is `StringExpected`, the code napi gives a value that is
 /// not a string where one is expected (and `search` gives for one).
-fn dsl_queries(queries: Vec<Value>) -> Result<Vec<String>> {
+fn dsl_queries(queries: Vec<Json>) -> Result<Vec<String>> {
     queries
         .into_iter()
         .enumerate()
         .map(|(index, query)| {
-            let kind = match query {
+            let kind = match query.into_inner() {
                 Value::String(dsl) => return Ok(dsl),
                 Value::Null => "null",
                 Value::Bool(_) => "a boolean",
@@ -858,14 +876,14 @@ fn dsl_queries(queries: Vec<Value>) -> Result<Vec<String>> {
 /// converted them (napi named no position and took an array of three or
 /// more). A document that cannot be converted keeps the code `putDocument`
 /// gives it (`InvalidArg` for a caller's mistake).
-fn pairs_to_documents(docs: Vec<Value>) -> Result<Vec<(String, laurus::Document)>> {
+fn pairs_to_documents(docs: Vec<Json>) -> Result<Vec<(String, laurus::Document)>> {
     docs.into_iter()
         .enumerate()
         .map(|(index, pair)| {
             let invalid = |what: &str| {
                 napi::Error::new(Status::InvalidArg, format!("documents[{index}]: {what}"))
             };
-            let Value::Array(pair) = pair else {
+            let Value::Array(pair) = pair.into_inner() else {
                 return Err(invalid("expected an [id, doc] pair"));
             };
             let [id, doc]: [Value; 2] = pair.try_into().map_err(|pair: Vec<Value>| {

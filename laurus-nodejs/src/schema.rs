@@ -17,6 +17,7 @@ use napi_derive::napi;
 
 use crate::convert::{optional_unsigned_param, unsigned_param};
 use crate::errors::laurus_err;
+use crate::json::Json;
 
 /// Parse a distance metric string into [`DistanceMetric`].
 ///
@@ -760,9 +761,16 @@ impl JsSchema {
     /// # Errors
     ///
     /// Throws if `config` is not an object, has no or an unknown `type`, or
-    /// lacks a required key.
+    /// lacks a required key. Only the object's own enumerable keys are
+    /// read, as `JSON.stringify` writes them: a key it only inherits is
+    /// neither read nor refused (Issue #2014).
     #[napi]
-    pub fn add_embedder(&mut self, name: String, config: serde_json::Value) -> Result<()> {
+    pub fn add_embedder(
+        &mut self,
+        name: String,
+        #[napi(ts_arg_type = "any")] config: Json,
+    ) -> Result<()> {
+        let config = config.into_inner();
         if !config.is_object() {
             return Err(napi::Error::from_reason(
                 "embedder config must be an object, e.g. { type: \"candle_bert\", model: \"...\" }",
@@ -782,7 +790,9 @@ impl JsSchema {
     /// Each of `tokenizer`/`charFilters[i]`/`tokenFilters[i]` uses the same
     /// `{ type: "...", ... }` shape as the schema TOML/JSON format (keys
     /// stay snake_case, matching the wire format shared with the other
-    /// bindings and `laurus-cli`).
+    /// bindings and `laurus-cli`). Only each object's own enumerable keys
+    /// are read, as `JSON.stringify` writes them: a key it only inherits is
+    /// neither read nor refused (Issue #2014).
     ///
     /// # Arguments
     ///
@@ -804,19 +814,19 @@ impl JsSchema {
     pub fn add_analyzer(
         &mut self,
         name: String,
-        tokenizer: serde_json::Value,
-        char_filters: Option<Vec<serde_json::Value>>,
-        token_filters: Option<Vec<serde_json::Value>>,
+        #[napi(ts_arg_type = "any")] tokenizer: Json,
+        #[napi(ts_arg_type = "Array<any> | undefined | null")] char_filters: Option<Vec<Json>>,
+        #[napi(ts_arg_type = "Array<any> | undefined | null")] token_filters: Option<Vec<Json>>,
     ) -> Result<()> {
         laurus::analysis::analyzer::registry::validate_analyzer_name(&name).map_err(laurus_err)?;
-        let tokenizer: TokenizerConfig = serde_json::from_value(tokenizer)
+        let tokenizer: TokenizerConfig = serde_json::from_value(tokenizer.into_inner())
             .map_err(|e| napi::Error::from_reason(format!("invalid tokenizer: {e}")))?;
         let char_filters = char_filters
             .unwrap_or_default()
             .into_iter()
             .enumerate()
             .map(|(i, v)| -> Result<CharFilterConfig> {
-                serde_json::from_value(v)
+                serde_json::from_value(v.into_inner())
                     .map_err(|e| napi::Error::from_reason(format!("invalid charFilters[{i}]: {e}")))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -825,7 +835,7 @@ impl JsSchema {
             .into_iter()
             .enumerate()
             .map(|(i, v)| -> Result<TokenFilterConfig> {
-                serde_json::from_value(v).map_err(|e| {
+                serde_json::from_value(v.into_inner()).map_err(|e| {
                     napi::Error::from_reason(format!("invalid tokenFilters[{i}]: {e}"))
                 })
             })
