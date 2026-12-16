@@ -12,14 +12,17 @@
 //! values are checked as before (`unsigned_param`'s messages for `NaN` and
 //! `1.5` included), from a copy without the keys set to `null`, and notes a
 //! value that is not an object or the first key the struct does not
-//! declare. The method refuses
+//! declare. Only the object's own enumerable keys are read, as JSON reads
+//! them (Issue #2014): a key it only inherits is neither read nor
+//! refused. The method refuses
 //! those when it takes the object out with [`Checked::get`] or
 //! [`Checked::into_checked`], the only ways to reach it, so that the error
 //! starts with the method's name as its other errors do.
 //!
-//! `suggest`'s options are read through JSON instead. These are not, since
-//! JSON cannot hold `NaN`: napi-rs refuses it on the way there, with a
-//! message that names neither the method nor the option.
+//! `suggest`'s options are read through JSON instead ([`crate::json::Json`],
+//! which reads the same keys). These are not, since JSON cannot hold `NaN`:
+//! napi-rs refuses it on the way there, with a message that names neither
+//! the method nor the option.
 
 use napi::bindgen_prelude::*;
 
@@ -38,7 +41,8 @@ pub trait OptionKeys {
 ///
 /// A key set to `undefined` or `null` is the same as one left out, as for
 /// the HTTP gateway (Issue #1706): a key `T` takes is not passed to `T`,
-/// and a key `T` does not take is not refused.
+/// and a key `T` does not take is not refused. So is a key the object only
+/// inherits, which JSON does not hold (Issue #2014).
 pub struct Checked<T> {
     read: Read<T>,
 }
@@ -144,19 +148,22 @@ fn kind_unless_object(value: &Unknown) -> Result<Option<&'static str>> {
 
 /// A new object with an own data property for each key `T` declares: the
 /// key's value in `object`, or `undefined` for a key `object` leaves out or
-/// sets to `null`. The keys of `object` are read as napi-rs reads them, the
-/// prototype included, each getter once. The copy's keys are defined, not
-/// assigned, so that a setter or a read-only key on `Object.prototype`
-/// does not get in the way, and `T` reads each of them from the copy
-/// itself, never from its prototype.
+/// sets to `null`. Only the object's own enumerable keys, `own`, are read,
+/// as JSON reads them (Issue #2014): a key the object only inherits, such
+/// as a getter of its class, is left out. Each getter is read once. The
+/// copy's keys are defined, not assigned, so that a setter or a read-only
+/// key on `Object.prototype` does not get in the way, and `T` reads each
+/// of them from the copy itself, never from its prototype.
 ///
 /// # Safety
 ///
-/// `env` must be valid for the current call, as in
-/// [`FromNapiValue::from_napi_value`].
+/// `env` and `object` must be valid for the current call, as in
+/// [`FromNapiValue::from_napi_value`], and `own` the keys [`own_keys`]
+/// listed of `object`.
 unsafe fn declared_values<T: OptionKeys>(
     env: sys::napi_env,
-    object: &Object,
+    object: sys::napi_value,
+    own: &[OwnKey],
 ) -> Result<sys::napi_value> {
     let mut undefined = std::ptr::null_mut();
     check_status!(
@@ -170,10 +177,15 @@ unsafe fn declared_values<T: OptionKeys>(
         .map_err(|e| Error::new(Status::GenericFailure, e.to_string()))?;
     let mut descriptors = Vec::with_capacity(names.len());
     for (key, name) in T::KEYS.iter().zip(&names) {
-        // `get` gives `None` for `undefined`.
-        let value = match object.get::<Unknown>(key)? {
-            Some(value) if value.get_type()? != ValueType::Null => value.raw(),
-            _ => undefined,
+        let value = match own.iter().find(|own_key| own_key.name == *key) {
+            Some(own_key) => {
+                let value = unsafe { own_key.value_in(env, object)? };
+                match unsafe { type_of(env, value)? } {
+                    ValueType::Undefined | ValueType::Null => undefined,
+                    _ => value,
+                }
+            }
+            None => undefined,
         };
         descriptors.push(sys::napi_property_descriptor {
             utf8name: name.as_ptr(),
@@ -198,14 +210,57 @@ unsafe fn declared_values<T: OptionKeys>(
     Ok(copy)
 }
 
+/// An own key of a JS object: its name, and the key itself, which its
+/// value is read with.
+pub(crate) struct OwnKey {
+    /// The key as a Rust string. A lone UTF-16 surrogate in the key is
+    /// U+FFFD here.
+    pub(crate) name: String,
+    /// The JS string of the key.
+    key: sys::napi_value,
+}
+
+impl OwnKey {
+    /// The key's value in the JS object `object`, read with the key
+    /// itself, not with [`OwnKey::name`], so that a key holding a lone
+    /// UTF-16 surrogate is found, as napi-rs finds it.
+    ///
+    /// # Safety
+    ///
+    /// `env` and `object` must be valid for the current call, and `object`
+    /// the object [`own_keys`] listed the key of.
+    pub(crate) unsafe fn value_in(
+        &self,
+        env: sys::napi_env,
+        object: sys::napi_value,
+    ) -> Result<sys::napi_value> {
+        let mut value = std::ptr::null_mut();
+        check_status!(
+            unsafe { sys::napi_get_property(env, object, self.key, &mut value) },
+            "Failed to get the value of the key `{}`",
+            self.name,
+        )?;
+        Ok(value)
+    }
+}
+
+/// The type of the JS value `value`.
+///
+/// # Safety
+///
+/// `env` and `value` must be valid for the current call.
+pub(crate) unsafe fn type_of(env: sys::napi_env, value: sys::napi_value) -> Result<ValueType> {
+    unsafe { Unknown::from_napi_value(env, value)? }.get_type()
+}
+
 /// The own enumerable string keys of the JS object `object`, those
-/// `Object.keys` gives.
+/// `Object.keys` gives and `JSON.stringify` writes.
 ///
 /// # Safety
 ///
 /// `env` and `object` must be valid for the current call, as in
 /// [`FromNapiValue::from_napi_value`].
-unsafe fn own_keys(env: sys::napi_env, object: sys::napi_value) -> Result<Vec<String>> {
+pub(crate) unsafe fn own_keys(env: sys::napi_env, object: sys::napi_value) -> Result<Vec<OwnKey>> {
     let mut names = std::ptr::null_mut();
     check_status!(
         unsafe {
@@ -220,34 +275,47 @@ unsafe fn own_keys(env: sys::napi_env, object: sys::napi_value) -> Result<Vec<St
         },
         "Failed to get the keys of an options object"
     )?;
-    let names = unsafe { Array::from_napi_value(env, names)? };
-    (0..names.len())
-        .map(|i| names.get_element::<String>(i))
+    let mut length = 0;
+    check_status!(
+        unsafe { sys::napi_get_array_length(env, names, &mut length) },
+        "Failed to count the keys of an options object"
+    )?;
+    (0..length)
+        .map(|i| {
+            let mut key = std::ptr::null_mut();
+            check_status!(
+                unsafe { sys::napi_get_element(env, names, i, &mut key) },
+                "Failed to get the key at index {}",
+                i,
+            )?;
+            let name = unsafe { String::from_napi_value(env, key)? };
+            Ok(OwnKey { name, key })
+        })
         .collect()
 }
 
-/// The first key of the JS object `object` that `T` does not take,
-/// skipping one set to `undefined` or `null`. Only the object's own keys
-/// are checked, as JSON, the HTTP gateway and the WASM binding read them,
-/// so that a key added to `Object.prototype` is not refused everywhere.
+/// The first of `own`, the own keys of the JS object `object`, that `T`
+/// does not take, skipping one set to `undefined` or `null`. Only the
+/// object's own keys are checked, as JSON, the HTTP gateway and the WASM
+/// binding read them, so that a key added to `Object.prototype` is not
+/// refused everywhere.
 ///
 /// # Safety
 ///
-/// As for [`own_keys`].
+/// As for [`OwnKey::value_in`].
 unsafe fn first_unknown_key<T: OptionKeys>(
     env: sys::napi_env,
-    object: &Object,
+    object: sys::napi_value,
+    own: Vec<OwnKey>,
 ) -> Result<Option<String>> {
-    for key in unsafe { own_keys(env, object.raw())? } {
-        if T::KEYS.contains(&key.as_str()) {
+    for key in own {
+        if T::KEYS.contains(&key.name.as_str()) {
             continue;
         }
-        // `get` gives `None` for `undefined`.
-        let Some(value) = object.get::<Unknown>(&key)? else {
-            continue;
-        };
-        if value.get_type()? != ValueType::Null {
-            return Ok(Some(key));
+        let value = unsafe { key.value_in(env, object)? };
+        match unsafe { type_of(env, value)? } {
+            ValueType::Undefined | ValueType::Null => continue,
+            _ => return Ok(Some(key.name)),
         }
     }
     Ok(None)
@@ -261,9 +329,9 @@ impl<T: OptionKeys + FromNapiValue> FromNapiValue for Checked<T> {
                 read: Read::NotAnObject(kind),
             });
         }
-        let object = unsafe { Object::from_napi_value(env, napi_val)? };
-        let value = unsafe { T::from_napi_value(env, declared_values::<T>(env, &object)?)? };
-        let read = match unsafe { first_unknown_key::<T>(env, &object)? } {
+        let own = unsafe { own_keys(env, napi_val)? };
+        let value = unsafe { T::from_napi_value(env, declared_values::<T>(env, napi_val, &own)?)? };
+        let read = match unsafe { first_unknown_key::<T>(env, napi_val, own)? } {
             Some(key) => Read::UnknownKey(key),
             None => Read::Taken(value),
         };

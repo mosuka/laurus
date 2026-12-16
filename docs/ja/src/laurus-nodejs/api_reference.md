@@ -11,6 +11,18 @@ Index.search: highlight.fragmentSize must be an integer from 0 to 4294967295, go
 
 以前は、こうした値がエラーにならずに別の数に変わっていました（`-1` は 4294967295、`1.5` は 1、4294967296 は 0）。範囲内の整数の扱いは変わらず、エンジンの検査（`dimension` は 0 より大きい、など）もこれまでどおり行われます。`WalSyncPolicy.group` の `maxIntervalMs` はミリ秒の数値で、この規則の対象ではありません。[WAL 同期ポリシー / 永続性](#wal-同期ポリシー--永続性)を参照してください。
 
+## オブジェクトの引数
+
+文書、options オブジェクト（`highlight`・`rescore`・`groupBy`・`spellCorrection`・`SearchRequest` の options、`suggest` と `suggestPhrase` の options）、`addAnalyzer` のコンポーネント、`addEmbedder` の設定は、どの深さでも、オブジェクト自身の列挙できるキーだけを読みます。`JSON.stringify` が書き出すキーと同じです（Issue #2014）。prototype やクラスの getter から継承しただけのキーは、読みも拒否もしません。HTTP ゲートウェイには、そうしたキーが届かないのと同じです。値の変換はこれまでどおりで、たとえば `Date` は、`JSON.stringify` と違って文字列になりません。
+
+```javascript
+// prototype の `extra` は拒否されず、prototype の `numSug` は読まれない。
+await index.suggest("body", "serch", Object.assign(Object.create({ extra: 1, numSug: 3 }), { maxEdits: 1 }));
+// ライブラリが Object.prototype に足したキーも拒否されず、文書にも保存されない。
+```
+
+そのため、文書のフィールドになるのはオブジェクト自身のキーだけで、options オブジェクトが拒否するのは、自身の未知のキーだけです。以前は、継承したキーを `suggest`・`suggestPhrase`・`spellCorrection`・`addAnalyzer`・`addEmbedder` が拒否し、文書はフィールドとして保存し、options オブジェクトが宣言しているキーなら読んでいました。地理のクエリの頂点と、`SynonymGraphFilter.apply` が受け取るトークンは、これまでどおり、宣言したキーを継承したものも含めて読みます。
+
 ## Index
 
 主要なエントリポイント。Laurus 検索エンジンをラップします。
@@ -963,7 +975,7 @@ interface HighlightOptions {
 
 必須なのは `fields` のみです。ハイライトは同じ呼び出しに渡したクエリに従い、`stored: true` のテキストフィールドのみハイライト可能です — 保存されていない、テキスト型でない、またはマッチしなかったフィールドは結果の `highlights` オブジェクトに現れません。
 
-オブジェクトが受けないキーを渡すと、そのキーを名指しするメッセージと code `InvalidArg` で reject されます（Issue #1969）。たとえば ``Index.search: unknown field `tagg` in highlight, expected one of `fields`, `fragmentSize`, `maxFragments`, `tag`, `cssClass`, `requireFieldMatch` `` です。値が `undefined` か `null` のキーは、受けるキーでも受けないキーでも、省いたものとして扱います（Issue #1971）。オブジェクトでない値は、code `ObjectExpected` で reject されます。たとえば `Index.search: highlight must be an object, got a string` です。`rescore` と `groupBy` も、同じようにキーを読みます。
+オブジェクトが受けないキーを渡すと、そのキーを名指しするメッセージと code `InvalidArg` で reject されます（Issue #1969）。たとえば ``Index.search: unknown field `tagg` in highlight, expected one of `fields`, `fragmentSize`, `maxFragments`, `tag`, `cssClass`, `requireFieldMatch` `` です。値が `undefined` か `null` のキーは、受けるキーでも受けないキーでも、省いたものとして扱います（Issue #1971）。オブジェクトでない値は、code `ObjectExpected` で reject されます。たとえば `Index.search: highlight must be an object, got a string` です。読むのはオブジェクト自身のキーだけです（[オブジェクトの引数](#オブジェクトの引数)を参照）。`rescore` と `groupBy` も、同じようにキーを読みます。
 
 ```javascript
 const { results } = await index.search("body:rust", 10, 0, { fields: ["body"], tag: "em" });
@@ -1285,7 +1297,7 @@ interface Token {
 
 ## フィールド値の型
 
-JavaScript の値は自動的に Laurus の `DataValue` 型に変換されます:
+JavaScript の値は自動的に Laurus の `DataValue` 型に変換されます。読むのはオブジェクト自身のキーで、継承したキーは読みません（[オブジェクトの引数](#オブジェクトの引数)を参照）。
 
 | JavaScript 型 | Laurus 型 | 備考 |
 | :--- | :--- | :--- |

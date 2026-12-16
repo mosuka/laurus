@@ -24,7 +24,8 @@ use crate::suggest::{
 /// defaults.
 ///
 /// The object is read as JSON with serde, as `SuggestOptions` is, so that
-/// a key it does not declare is an error.
+/// a key it does not declare is an error, and only its own enumerable keys
+/// are read, at every depth (Issue #2014).
 #[napi(object)]
 #[derive(Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
