@@ -368,7 +368,7 @@ Laurus::Schema.new
 
 | メソッド | 説明 |
 | :--- | :--- |
-| `add_text_field(name, stored: true, indexed: true, term_vectors: true, doc_values: true, analyzer: nil, multi_valued: false, position_increment_gap: 100, highlight_offsets: false)` | 全文フィールド（転置インデックス、BM25）。`term_vectors:` はタームの位置を保存するかどうかを制御し、フレーズクエリ・スパンクエリが読み取ります。`doc_values:` は値を DocValues（ソート・ファセット・集計が読み取る列指向ストア）にもコピーするかどうかを制御します（Issue #1047）。`stored: true` の場合のみ有効です。`multi_valued: true` で String の Array を受け付けます（Issue #1175）: term クエリはいずれかの要素がタームを含めばマッチし、フレーズクエリは slop が `position_increment_gap:`（デフォルト 100。`0` にすると要素を連結したものとして付番）に達しない限り 2 つの要素をまたぎません。値は String の Array として読み戻されます。`analyzer:` にはパラメータ不要の組込名（`"standard"` / `"english"` / `"keyword"` / `"simple"` / `"noop"`、または `add_analyzer` で登録したカスタム名）を指定します。Lindera 辞書パスが必要な Japanese プリセットは、`lindera` tokenizer を含むカスタム analyzer として登録し、名前で参照してください。`highlight_offsets: true` を渡すと、フィールドのトークンをハイライトのために保存し（Issue #1879）、検索は hit ごとに本文を解析し直さずにハイライトします。効くのは、indexed かつ stored のフィールドだけです。 |
+| `add_text_field(name, stored: true, indexed: true, term_vectors: true, doc_values: true, analyzer: nil, multi_valued: false, position_increment_gap: 100, highlight_offsets: false, readings: false)` | 全文フィールド（転置インデックス、BM25）。`term_vectors:` はタームの位置を保存するかどうかを制御し、フレーズクエリ・スパンクエリが読み取ります。`doc_values:` は値を DocValues（ソート・ファセット・集計が読み取る列指向ストア）にもコピーするかどうかを制御します（Issue #1047）。`stored: true` の場合のみ有効です。`multi_valued: true` で String の Array を受け付けます（Issue #1175）: term クエリはいずれかの要素がタームを含めばマッチし、フレーズクエリは slop が `position_increment_gap:`（デフォルト 100。`0` にすると要素を連結したものとして付番）に達しない限り 2 つの要素をまたぎません。値は String の Array として読み戻されます。`analyzer:` にはパラメータ不要の組込名（`"standard"` / `"english"` / `"keyword"` / `"simple"` / `"noop"`、または `add_analyzer` で登録したカスタム名）を指定します。Lindera 辞書パスが必要な Japanese プリセットは、`lindera` tokenizer を含むカスタム analyzer として登録し、名前で参照してください。`highlight_offsets: true` を渡すと、フィールドのトークンをハイライトのために保存し（Issue #1879）、検索は hit ごとに本文を解析し直さずにハイライトします。効くのは、indexed かつ stored のフィールドだけです。`readings: true` を渡すと、フィールドの語がどう読まれたかを記録し（Issue #2019）、綴りの訂正が、打った語と同じ読みの語を候補にできるようにします。アナライザが読みを出す必要があり（`reading` を設定した `lindera` tokenizer）、効くのは indexed のフィールドだけです。 |
 | `add_integer_field(name, stored: true, indexed: true, multi_valued: false, doc_values: true)` | 64 ビット整数フィールド。`multi_valued: true` で整数配列を受け付け（範囲クエリは "any match"）。`doc_values:` は上記を参照。 |
 | `add_float_field(name, stored: true, indexed: true, multi_valued: false, doc_values: true)` | 64 ビット浮動小数点フィールド。`multi_valued: true` で浮動小数点配列を受け付け（範囲クエリは "any match"）。`doc_values:` は上記を参照。 |
 | `add_boolean_field(name, stored: true, indexed: true, multi_valued: false, doc_values: true)` | ブールフィールド。`multi_valued: true` で `true` / `false` の Array を受け付け（`flags:true` のような term クエリはいずれかの要素が値と等しければマッチ。値は `true` / `false` の Array として読み戻されます）。`doc_values:` は上記を参照。 |
@@ -456,7 +456,7 @@ schema.add_multi_vector_field("body_colbert", 128, embedder: "colbert")
 | `"unicode_word"` | -- | -- |
 | `"regex"` | -- | `pattern`（デフォルト `\w+`）、`gaps`（デフォルト `false`） |
 | `"ngram"` | `min_gram`、`max_gram` | -- |
-| `"lindera"` | `mode`、`dict` | `user_dict` |
+| `"lindera"` | `mode`、`dict` | `user_dict`、`reading` |
 | `"whole"` | -- | -- |
 
 **文字フィルタ**（`char_filters`、トークン化前の生テキストに適用）:

@@ -145,8 +145,10 @@ let opt = TextOption::default()
   ドキュメントの分も残ります。フィールドを作り直すと、保存された値から数え直します。
 - `indexed` のフィールドでだけ有効で、既定は無効です。有効にすると、保存された値からフィールドを
   作り直します（再インデックス）。無効にすると回数を読まなくなり、次のマージで消えます。
-- スキーマのファイルか `TextOption::readings` で設定します。gRPC の API・HTTP ゲートウェイ・
-  MCP・CLI・バインディングではまだ設定できません。
+- スキーマのファイル、`TextOption::readings`、gRPC の API・HTTP ゲートウェイ・MCP の text の
+  オプションの `readings`、`laurus create index` の wizard、バインディングの `add_text_field`
+  （`addTextField`）で設定します。`japanese` プリセットの `reading` も同じ方法で設定でき、WASM では
+  `JapaneseAnalyzer.fromBytes` の最後の引数で渡します。
 
 ### Vector フィールド
 

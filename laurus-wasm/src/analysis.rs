@@ -11,6 +11,7 @@ use laurus::analysis::token::{Token, TokenType};
 use laurus::analysis::token_filter::Filter;
 use laurus::analysis::token_filter::synonym_graph::SynonymGraphFilter;
 use laurus::analysis::tokenizer::Tokenizer;
+use laurus::analysis::tokenizer::lindera::LinderaTokenizer;
 use laurus::analysis::tokenizer::whitespace::WhitespaceTokenizer;
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
@@ -280,7 +281,9 @@ impl WasmJapaneseAnalyzer {
     /// The nine byte arrays must come from a built Lindera dictionary
     /// directory (e.g. `lindera-ipadic-X.Y.Z.zip` extracted to OPFS).
     /// A trailing `mode` argument (default `"normal"`) selects the
-    /// Lindera segmentation mode.
+    /// Lindera segmentation mode, and a `reading` argument after it names
+    /// the dictionary field each token's reading comes from, for a field
+    /// that records readings (Issue #2019).
     ///
     /// # Arguments
     ///
@@ -294,13 +297,17 @@ impl WasmJapaneseAnalyzer {
     /// * `char_def` - `char_def.bin`
     /// * `unk` - `unk.bin`
     /// * `mode` - `"normal"` (default) or `"decompose"`
+    /// * `reading` - The dictionary field of the tokens' readings:
+    ///   `"reading"` for IPADIC, `"phonological_surface_form"` for UniDic.
+    ///   Omitted, the tokens get no readings.
     ///
     /// # Errors
     ///
     /// Returns a JS error if the dictionary is of another format version
     /// than the Lindera laurus is built with reads (the archive has to
     /// match that Lindera version), any component fails to deserialize,
-    /// or the mode string is not recognized.
+    /// the mode string is not recognized, or the dictionary has no field
+    /// named `reading`.
     #[wasm_bindgen(js_name = "fromBytes")]
     #[allow(clippy::too_many_arguments)]
     pub fn from_bytes(
@@ -314,9 +321,10 @@ impl WasmJapaneseAnalyzer {
         char_def: &[u8],
         unk: &[u8],
         mode: Option<String>,
+        reading: Option<String>,
     ) -> Result<WasmJapaneseAnalyzer, JsValue> {
         let mode_str = mode.as_deref().unwrap_or("normal");
-        let analyzer = JapaneseAnalyzer::from_bytes(
+        let mut tokenizer = LinderaTokenizer::from_bytes(
             mode_str,
             metadata,
             dict_trie,
@@ -329,8 +337,11 @@ impl WasmJapaneseAnalyzer {
             unk,
         )
         .map_err(laurus_err)?;
+        if let Some(reading) = reading {
+            tokenizer = tokenizer.with_reading(&reading).map_err(laurus_err)?;
+        }
         Ok(Self {
-            inner: Arc::new(analyzer),
+            inner: Arc::new(JapaneseAnalyzer::with_tokenizer(tokenizer)),
         })
     }
 }
@@ -366,6 +377,7 @@ mod tests {
             empty,
             empty,
             None,
+            None,
         );
         assert!(result.is_err());
         let msg = result
@@ -399,6 +411,7 @@ mod tests {
             empty,
             empty,
             Some("not-a-mode".into()),
+            None,
         );
         assert!(result.is_err());
     }

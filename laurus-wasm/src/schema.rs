@@ -301,7 +301,14 @@ impl WasmSchema {
     ///   for highlighting, so a search highlights it without analyzing each
     ///   hit's text again, with the same highlights, at the cost of index
     ///   space (default `false`). Takes effect only when `indexed` and
-    ///   `stored` are both `true`. Appended last so existing positional
+    ///   `stored` are both `true`. Appended after `position_increment_gap`
+    ///   so earlier positional callers keep working.
+    /// * `readings` - When `true`, the field records how its terms are read,
+    ///   as its analyzer gives their readings (a Japanese analyzer built by
+    ///   [`JapaneseAnalyzer.fromBytes`] with a `reading` field), so that
+    ///   spell correction can suggest the terms that read as a typed word
+    ///   does, at the cost of index space (default `false`). Takes effect
+    ///   only when `indexed` is `true`. Appended last so existing positional
     ///   callers keep working.
     ///
     /// # Errors
@@ -322,6 +329,7 @@ impl WasmSchema {
         multi_valued: Option<bool>,
         position_increment_gap: Option<f64>,
         highlight_offsets: Option<bool>,
+        readings: Option<bool>,
     ) -> Result<(), JsValue> {
         let position_increment_gap = optional_unsigned_param(
             "Schema.addTextField",
@@ -339,7 +347,7 @@ impl WasmSchema {
                 term_vectors: term_vectors.unwrap_or(true),
                 doc_values: doc_values.unwrap_or(true),
                 highlight_offsets: highlight_offsets.unwrap_or(false),
-                readings: false,
+                readings: readings.unwrap_or(false),
                 analyzer: analyzer.map(laurus::AnalyzerSpec::Named),
             }),
         )
@@ -1118,6 +1126,7 @@ mod tests {
                     None,
                     None,
                     argument,
+                    None,
                 )
                 .expect("addTextField must succeed");
             match schema.inner.fields.get("body") {
@@ -1130,6 +1139,37 @@ mod tests {
         assert!(!highlight_offsets(None));
     }
 
+    /// Issue #2019: `addTextField`'s last argument sets the text field's
+    /// `readings`, which used to be fixed to `false`, and leaving it out
+    /// keeps the default, `false`.
+    #[wasm_bindgen_test]
+    fn add_text_field_sets_readings() {
+        let readings = |argument: Option<bool>| {
+            let mut schema = WasmSchema::new();
+            schema
+                .add_text_field(
+                    "body".into(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    argument,
+                )
+                .expect("addTextField must succeed");
+            match schema.inner.fields.get("body") {
+                Some(laurus::FieldOption::Text(option)) => option.readings,
+                other => panic!("expected a text field, got {other:?}"),
+            }
+        };
+        assert!(readings(Some(true)));
+        assert!(!readings(Some(false)));
+        assert!(!readings(None));
+    }
+
     /// Issue #2007: every `add*Field` goes through `insert_field`, which
     /// refuses a name holding `:` and adds nothing.
     #[wasm_bindgen_test]
@@ -1137,6 +1177,7 @@ mod tests {
         let mut schema = WasmSchema::new();
         let message = error_message(schema.add_text_field(
             "a:b".into(),
+            None,
             None,
             None,
             None,

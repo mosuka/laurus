@@ -232,7 +232,14 @@ impl PhpSchema {
     ///   highlighting, so a search highlights it without analyzing each
     ///   hit's text again, with the same highlights, at the cost of index
     ///   space (default: false). Takes effect only when `indexed` and
-    ///   `stored` are both true. Appended last so existing positional
+    ///   `stored` are both true. Appended after `positionIncrementGap` so
+    ///   earlier positional callers keep working.
+    /// * `readings` - When true, the field records how its terms are read,
+    ///   as its analyzer gives their readings (a Lindera tokenizer with
+    ///   `reading` set, registered via `addAnalyzer`), so that spell
+    ///   correction can suggest the terms that read as a typed word does,
+    ///   at the cost of index space (default: false). Takes effect only
+    ///   when `indexed` is true. Appended last so existing positional
     ///   callers keep working.
     ///
     /// # Errors
@@ -247,7 +254,8 @@ impl PhpSchema {
         docValues = true,
         multiValued = false,
         positionIncrementGap = 100,
-        highlightOffsets = false
+        highlightOffsets = false,
+        readings = false
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn add_text_field(
@@ -261,6 +269,7 @@ impl PhpSchema {
         multiValued: bool,
         positionIncrementGap: i64,
         highlightOffsets: bool,
+        readings: bool,
     ) -> PhpResult<()> {
         let positionIncrementGap = u32::try_from(positionIncrementGap)
             .map_err(|_| "positionIncrementGap must be between 0 and 4294967295")?;
@@ -274,7 +283,7 @@ impl PhpSchema {
                 term_vectors: termVectors,
                 doc_values: docValues,
                 highlight_offsets: highlightOffsets,
-                readings: false,
+                readings,
                 analyzer: analyzer.map(laurus::AnalyzerSpec::Named),
             }),
         )

@@ -382,6 +382,12 @@ impl RbSchema {
     ///     without analyzing each hit's text again, with the same
     ///     highlights, at the cost of index space. Takes effect only when
     ///     `indexed:` and `stored:` are both true.
+    ///   - `readings:` (bool, default false): Whether the field records
+    ///     how its terms are read, as its analyzer gives their readings
+    ///     (a Lindera tokenizer with `reading` set, registered via
+    ///     `add_analyzer`), so that spell correction can suggest the terms
+    ///     that read as a typed word does, at the cost of index space.
+    ///     Takes effect only when `indexed:` is true.
     ///
     /// # Errors
     ///
@@ -402,6 +408,7 @@ impl RbSchema {
                 Option<bool>,
                 Option<u32>,
                 Option<bool>,
+                Option<bool>,
             ),
             (),
         >(
@@ -416,6 +423,7 @@ impl RbSchema {
                 "multi_valued",
                 "position_increment_gap",
                 "highlight_offsets",
+                "readings",
             ],
         )?;
         let (
@@ -427,6 +435,7 @@ impl RbSchema {
             multi_valued,
             gap,
             highlight_offsets,
+            readings,
         ) = kwargs.optional;
         let stored = stored.unwrap_or(true);
         let indexed = indexed.unwrap_or(true);
@@ -451,7 +460,7 @@ impl RbSchema {
                 term_vectors,
                 doc_values,
                 highlight_offsets: highlight_offsets.unwrap_or(false),
-                readings: false,
+                readings: readings.unwrap_or(false),
                 analyzer,
             }),
         )

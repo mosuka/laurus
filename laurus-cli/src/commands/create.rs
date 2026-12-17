@@ -380,7 +380,8 @@ fn prompt_field_type_and_options() -> Result<FieldOption> {
 
 /// Prompt for TextOption (indexed, stored, term_vectors, doc_values,
 /// highlight_offsets for an indexed and stored field, multi_valued and
-/// its position_increment_gap, analyzer).
+/// its position_increment_gap, analyzer, and readings for an indexed field
+/// whose Japanese analyzer gives them).
 fn prompt_text_option() -> Result<FieldOption> {
     let indexed = Confirm::new()
         .with_prompt("Indexed?")
@@ -451,6 +452,11 @@ fn prompt_text_option() -> Result<FieldOption> {
             .with_prompt("User dictionary path (leave empty for none)")
             .allow_empty(true)
             .interact_text()?;
+        // Issue #2019: the dictionary field the tokens' readings come from.
+        let reading: String = dialoguer::Input::new()
+            .with_prompt("Reading field for spell correction by reading (reading for IPADIC, phonological_surface_form for UniDic; leave empty for none)")
+            .allow_empty(true)
+            .interact_text()?;
         Some(AnalyzerSpec::Builtin(BuiltinAnalyzerSpec::Japanese {
             mode: mode_choices[mode_idx].to_string(),
             dict,
@@ -459,12 +465,34 @@ fn prompt_text_option() -> Result<FieldOption> {
             } else {
                 Some(user_dict)
             },
-            reading: None,
+            reading: if reading.is_empty() {
+                None
+            } else {
+                Some(reading)
+            },
         }))
     } else {
         Some(AnalyzerSpec::Named(
             analyzer_choices[analyzer_idx].to_string(),
         ))
+    };
+    // Issue #2019: asked only when it takes effect, on an indexed field
+    // whose analyzer gives readings, which in the wizard is the Japanese
+    // preset with a reading field.
+    let gives_readings = matches!(
+        &analyzer,
+        Some(AnalyzerSpec::Builtin(BuiltinAnalyzerSpec::Japanese {
+            reading: Some(_),
+            ..
+        }))
+    );
+    let readings = if indexed && gives_readings {
+        Confirm::new()
+            .with_prompt("Record readings? (spell correction suggests the words that read as a typed one does; more index space)")
+            .default(true)
+            .interact()?
+    } else {
+        false
     };
 
     Ok(FieldOption::Text(TextOption {
@@ -475,7 +503,7 @@ fn prompt_text_option() -> Result<FieldOption> {
         term_vectors,
         doc_values,
         highlight_offsets,
-        readings: false,
+        readings,
         analyzer,
     }))
 }

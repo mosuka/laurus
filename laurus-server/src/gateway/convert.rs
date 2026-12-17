@@ -534,8 +534,8 @@ pub fn proto_schema_to_json(schema: &v1::Schema) -> Value {
 ///
 /// Returns an error when `value` is neither a string nor an object, when the
 /// object has no string `language` or names an unsupported one, when a
-/// Japanese analyzer has no string `dict`, or when its `mode` or `user_dict`
-/// is present and not `null` but not a string, instead of using the default
+/// Japanese analyzer has no string `dict`, or when its `mode`, `user_dict` or
+/// `reading` is present and not `null` but not a string, instead of using the default
 /// (Issue #1524).
 fn json_to_analyzer_spec(value: &Value) -> Result<v1::AnalyzerSpec, String> {
     use v1::analyzer_spec::Spec;
@@ -545,7 +545,7 @@ fn json_to_analyzer_spec(value: &Value) -> Result<v1::AnalyzerSpec, String> {
         reject_unknown_keys(
             obj,
             "the analyzer object",
-            &["language", "dict", "mode", "user_dict"],
+            &["language", "dict", "mode", "user_dict", "reading"],
         )?;
         let language = obj
             .get("language")
@@ -566,12 +566,18 @@ fn json_to_analyzer_spec(value: &Value) -> Result<v1::AnalyzerSpec, String> {
                     .map_err(error)?
                     .unwrap_or("")
                     .to_string();
+                // The dictionary field of the tokens' readings (Issue #2019).
+                let reading = json_optional_str(obj, "reading")
+                    .map_err(error)?
+                    .unwrap_or("")
+                    .to_string();
                 Spec::Builtin(v1::BuiltinAnalyzerSpec {
                     preset: Some(v1::builtin_analyzer_spec::Preset::Japanese(
                         v1::JapaneseAnalyzerSpec {
                             mode,
                             dict: dict.to_string(),
                             user_dict,
+                            reading,
                         },
                     )),
                 })
@@ -609,6 +615,9 @@ fn analyzer_spec_to_json(spec: &v1::AnalyzerSpec) -> Option<Value> {
                 obj.insert("dict".to_string(), Value::String(jp.dict.clone()));
                 if !jp.user_dict.is_empty() {
                     obj.insert("user_dict".to_string(), Value::String(jp.user_dict.clone()));
+                }
+                if !jp.reading.is_empty() {
+                    obj.insert("reading".to_string(), Value::String(jp.reading.clone()));
                 }
                 Some(Value::Object(obj))
             }
@@ -714,6 +723,8 @@ pub fn json_to_proto_field_option(json: &Value) -> Result<v1::FieldOption, Strin
                 position_increment_gap: json_optional_u32(v, "position_increment_gap")?,
                 // Same tri-state treatment as `term_vectors` (Issue #1879).
                 highlight_offsets: json_optional_bool(v, "highlight_offsets")?,
+                // Same tri-state treatment again (Issue #2019).
+                readings: json_optional_bool(v, "readings")?,
             })
         }
         "integer" => {
@@ -807,7 +818,7 @@ const FIELD_OPTION_TYPES: [&str; 12] = [
 ];
 
 /// The keys a `text` option takes.
-const TEXT_OPTION_KEYS: [&str; 8] = [
+const TEXT_OPTION_KEYS: [&str; 9] = [
     "indexed",
     "stored",
     "term_vectors",
@@ -816,6 +827,7 @@ const TEXT_OPTION_KEYS: [&str; 8] = [
     "multi_valued",
     "position_increment_gap",
     "highlight_offsets",
+    "readings",
 ];
 
 /// The keys an `integer`, `float`, `boolean`, `date_time`, `geo` or `geo3d`
@@ -891,6 +903,10 @@ fn proto_field_option_to_json(opt: &v1::FieldOption) -> Value {
             // As `term_vectors` (Issue #1879).
             if let Some(highlight_offsets) = v.highlight_offsets {
                 text_obj["highlight_offsets"] = json!(highlight_offsets);
+            }
+            // As `term_vectors` (Issue #2019).
+            if let Some(readings) = v.readings {
+                text_obj["readings"] = json!(readings);
             }
             if let Some(spec) = v.analyzer.as_ref().and_then(analyzer_spec_to_json) {
                 text_obj["analyzer"] = spec;
@@ -2734,6 +2750,7 @@ mod tests {
                 "term_vectors",
                 "doc_values",
                 "highlight_offsets",
+                "readings",
             ],
         ),
         (
@@ -4383,7 +4400,7 @@ mod tests {
             json!({"hnsw": {"dimension": 2, "pq_codebook_path": 1}}),
             "pq_codebook_path must be a string".to_string(),
         ));
-        for key in ["mode", "user_dict"] {
+        for key in ["mode", "user_dict", "reading"] {
             let analyzer = json!({"language": "japanese", "dict": "d", key: 1});
             cases.push((
                 json!({"text": {"analyzer": analyzer}}),
@@ -4457,17 +4474,18 @@ mod tests {
         assert_eq!(hnsw.embedder, "e");
         assert_eq!(hnsw.pq_codebook_path.as_deref(), Some("p"));
 
-        let japanese = |mode: Value, user_dict: Value| {
+        let japanese = |mode: Value, user_dict: Value, reading: Value| {
             let analyzer = json!({
                 "language": "japanese",
                 "dict": "d",
                 "mode": mode,
-                "user_dict": user_dict
+                "user_dict": user_dict,
+                "reading": reading
             });
             match json_to_analyzer_spec(&analyzer).unwrap().spec {
                 Some(v1::analyzer_spec::Spec::Builtin(builtin)) => match builtin.preset {
                     Some(v1::builtin_analyzer_spec::Preset::Japanese(jp)) => {
-                        (jp.mode, jp.user_dict)
+                        (jp.mode, jp.user_dict, jp.reading)
                     }
                     other => panic!("not a Japanese preset: {other:?}"),
                 },
@@ -4475,13 +4493,39 @@ mod tests {
             }
         };
         assert_eq!(
-            japanese(json!(null), json!(null)),
-            ("normal".to_string(), String::new())
+            japanese(json!(null), json!(null), json!(null)),
+            ("normal".to_string(), String::new(), String::new())
         );
         assert_eq!(
-            japanese(json!("search"), json!("u")),
-            ("search".to_string(), "u".to_string())
+            japanese(json!("search"), json!("u"), json!("reading")),
+            ("search".to_string(), "u".to_string(), "reading".to_string())
         );
+    }
+
+    /// Issue #2019: a text option's `readings` and its Japanese analyzer's
+    /// `reading` come back from the proto as they went in, and a text
+    /// option without them gives neither back.
+    #[test]
+    fn test_readings_and_the_presets_reading_round_trip() {
+        let with = json!({"text": {
+            "readings": true,
+            "analyzer": {"language": "japanese", "dict": "d", "mode": "normal",
+                         "reading": "phonological_surface_form"}
+        }});
+        let back = proto_field_option_to_json(&json_to_proto_field_option(&with).unwrap());
+        assert_eq!(back["text"]["readings"], json!(true), "{back}");
+        assert_eq!(
+            back["text"]["analyzer"]["reading"],
+            json!("phonological_surface_form"),
+            "{back}"
+        );
+
+        let without = json!({"text": {
+            "analyzer": {"language": "japanese", "dict": "d", "mode": "normal"}
+        }});
+        let back = proto_field_option_to_json(&json_to_proto_field_option(&without).unwrap());
+        assert!(back["text"].get("readings").is_none(), "{back}");
+        assert!(back["text"]["analyzer"].get("reading").is_none(), "{back}");
     }
 
     /// Issue #1524: a schema that is not an object, and a `default_fields`,
@@ -4818,9 +4862,10 @@ mod tests {
                         "t": {"text": {
                             "indexed": true, "stored": true, "term_vectors": true, "doc_values": true,
                             "analyzer": {"language": "japanese", "dict": "embedded://ipadic",
-                                         "mode": "normal", "user_dict": "user.csv"},
+                                         "mode": "normal", "user_dict": "user.csv",
+                                         "reading": "reading"},
                             "multi_valued": false, "position_increment_gap": 100,
-                            "highlight_offsets": true}},
+                            "highlight_offsets": true, "readings": true}},
                         "i": {"integer": lexical},
                         "f": {"float": lexical},
                         "b": {"boolean": lexical},

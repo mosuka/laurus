@@ -1778,6 +1778,44 @@ mod tests {
         }
     }
 
+    /// Issue #2019: as `highlight_offsets` above, the proto carries a text
+    /// field's `readings` and its Japanese analyzer's `reading` as set,
+    /// where it used to drop them.
+    #[test]
+    fn field_option_json_keeps_readings_on_the_way_to_the_server() {
+        use laurus_server::proto::laurus::v1::{
+            analyzer_spec::Spec, builtin_analyzer_spec::Preset, field_option::Option as Opt,
+        };
+
+        for (value, reading) in [(true, "reading"), (false, "")] {
+            let analyzer = if reading.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    r#", "analyzer": {{"language": "japanese", "dict": "d", "reading": "{reading}"}}"#
+                )
+            };
+            let json = format!(r#"{{"Text": {{"readings": {value}{analyzer}}}}}"#);
+            let field_option: laurus::FieldOption = serde_json::from_str(&json).unwrap();
+            let proto = laurus_server::convert::schema::field_option_to_proto(&field_option);
+            match proto.option {
+                Some(Opt::Text(text)) => {
+                    assert_eq!(text.readings, Some(value), "{json}");
+                    let sent = match text.analyzer.and_then(|a| a.spec) {
+                        Some(Spec::Builtin(builtin)) => match builtin.preset {
+                            Some(Preset::Japanese(jp)) => jp.reading,
+                            other => panic!("{json}: not a Japanese preset: {other:?}"),
+                        },
+                        None => String::new(),
+                        other => panic!("{json}: unexpected analyzer: {other:?}"),
+                    };
+                    assert_eq!(sent, reading, "{json}");
+                }
+                other => panic!("{json}: expected a text option, got {other:?}"),
+            }
+        }
+    }
+
     /// Issue #1707: every tool's input schema, generated from the type its
     /// arguments are read into, is closed (`"additionalProperties": false`),
     /// so every tool, including one added later, rejects an argument it
