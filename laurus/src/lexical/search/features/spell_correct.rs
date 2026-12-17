@@ -106,18 +106,23 @@ pub(crate) struct WordBreaks {
 /// * `num_sug` - The most suggestions per token.
 /// * `mode` - When a token gets suggestions.
 /// * `word_breaks` - Whether words are also split and joined.
+/// * `readings` - With the channel score of a word kept as written, also
+///   suggest for each token with a reading the terms that read as it does
+///   (Issue #2019); `None` suggests none.
 /// * `tokens` - The query's tokens, with their fields.
 /// * `check` - Called before each token, to stop at an interrupt.
 ///
 /// # Errors
 ///
 /// Returns an error if reading the terms fails, or what `check` returns.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn suggest_tokens(
     reader: &dyn LexicalIndexReader,
     checker: &DirectSpellChecker,
     num_sug: usize,
     mode: SuggestMode,
     word_breaks: WordBreaks,
+    readings: Option<f32>,
     tokens: &[SpellingToken],
     check: impl Fn() -> Result<()>,
 ) -> Result<Vec<TermSuggestions>> {
@@ -155,6 +160,25 @@ pub(crate) fn suggest_tokens(
                     })
                     .collect();
                 words = interleave(words, breaks, most);
+            }
+            // The terms that read as the token does (Issue #2019), whatever
+            // `mode` says and past `num_sug`, each with the channel score of
+            // a word kept as written; a term already suggested keeps the
+            // higher score.
+            if let (Some(score), Some(reading)) = (readings, token.reading.as_deref()) {
+                for read in reader.terms_read_as(&token.field, reading)? {
+                    if read.term == token.text {
+                        continue;
+                    }
+                    match words.iter_mut().find(|word| word.string == read.term) {
+                        Some(word) => word.score = word.score.max(score),
+                        None => words.push(SuggestWord {
+                            string: read.term,
+                            score,
+                            freq: read.doc_freq,
+                        }),
+                    }
+                }
             }
             Ok(TermSuggestions {
                 field: token.field.clone(),
@@ -636,6 +660,12 @@ pub(crate) struct CollationScoring<'s, 'm, F: TermFrequencies + ?Sized> {
     /// share of the query's words, rounded, and at least 1; `None` for every
     /// word.
     pub(crate) max_errors: Option<f64>,
+    /// How much better than the query as written a collation must score to
+    /// be tried (Issue #2019): its log sum above the query's plus
+    /// `ln(confidence)`, as [`NoisyChannel`](crate::spelling::NoisyChannel)
+    /// compares a correction with the text as written. `None` tries the
+    /// best collations whatever they score.
+    pub(crate) confidence: Option<f64>,
 }
 
 impl<F: TermFrequencies + ?Sized> CollationScoring<'_, '_, F> {
@@ -661,7 +691,9 @@ impl<F: TermFrequencies + ?Sized> CollationScoring<'_, '_, F> {
 /// and uses up no try. The combinations of all the sets are taken by score;
 /// of one score, by Solr's rank, then set, then choices. Each of the first
 /// `tries` uses up a try; one that spells a string an earlier one spelled
-/// is left out. The search scores at most [`MAX_STEPS`] positions over all
+/// is left out. With [`CollationScoring::confidence`], a combination is kept
+/// only when it scores above the query as written by that much
+/// (Issue #2019). The search scores at most [`MAX_STEPS`] positions over all
 /// the sets; past it, it keeps the best it scored.
 ///
 /// # Errors
@@ -699,6 +731,8 @@ pub(crate) fn ranked_collations<F: TermFrequencies + ?Sized>(
     let mut found: Vec<(ChoiceCombination, usize)> = Vec::new();
     let mut steps = 0;
     let mut complete = true;
+    // The log sum of the query as written, with a `confidence`.
+    let mut written: Option<f64> = None;
     for (at, set) in sets.iter().enumerate() {
         let set: Vec<&Join> = set.iter().map(|&join| &joins[join]).collect();
         let taken: Vec<bool> = tokens
@@ -714,6 +748,19 @@ pub(crate) fn ranked_collations<F: TermFrequencies + ?Sized>(
         }
         let (positions, slot_of) =
             positions(tokens, &slots, &set, scoring.real_word_error_likelihood);
+        if scoring.confidence.is_some() {
+            // The query as written: the one combination that changes
+            // nothing, which a set that joins words cannot spell.
+            let kept = ChoiceSearch {
+                most_changes: 0,
+                size: 1,
+                require_change: false,
+            }
+            .best(scoring.model, &positions, u64::MAX, &mut check)?;
+            if let Some(kept) = kept.best.first() {
+                written = Some(written.map_or(kept.log_score, |w: f64| w.max(kept.log_score)));
+            }
+        }
         let ranking = ChoiceSearch {
             most_changes,
             size: tries,
@@ -732,6 +779,15 @@ pub(crate) fn ranked_collations<F: TermFrequencies + ?Sized>(
         if !complete {
             break;
         }
+    }
+    // With a `confidence`, a collation is tried only when it scores above
+    // the query as written times it (Issue #2019); the sums are base-10 logs
+    // and the cutoff adds `ln(confidence)`, as `NoisyChannel` has it.
+    if let (Some(confidence), Some(written)) = (scoring.confidence, written)
+        && confidence > 0.0
+    {
+        let cutoff = written + confidence.ln();
+        found.retain(|(combination, _)| combination.log_score > cutoff);
     }
     found.sort_by(|(a, a_set), (b, b_set)| {
         b.log_score
@@ -877,6 +933,7 @@ mod tests {
         SpellingToken {
             field: "body".to_string(),
             text: String::new(),
+            reading: None,
             start,
             end,
             in_phrase,
@@ -1561,6 +1618,7 @@ mod tests {
             model: &model,
             real_word_error_likelihood: kept,
             max_errors,
+            confidence: None,
         };
         let (candidates, complete) =
             ranked_collations(query, tokens, suggestions, tries, breaks, &scoring, || {

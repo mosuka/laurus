@@ -18,6 +18,8 @@ pub mod query;
 #[cfg(test)]
 mod query_limits_tests;
 #[cfg(test)]
+mod reading_candidates_tests;
+#[cfg(test)]
 mod readings_tests;
 mod rescore;
 pub mod schema;
@@ -6818,6 +6820,9 @@ impl Engine {
         let gram_size = {
             let schema = self.schema.read();
             self::phrase_suggest::validate_field(&schema, &request.field)?;
+            if request.readings {
+                self::phrase_suggest::validate_readings(&schema, &request.field)?;
+            }
             request.gram_size.unwrap_or_else(|| {
                 self::phrase_suggest::shingle_gram_size(&schema, &request.field).unwrap_or(1)
             })
@@ -6831,20 +6836,35 @@ impl Engine {
         };
         // One word per position: the shingles the field's analyzer adds,
         // and stacked tokens, are not words of the text.
-        let words: Vec<String> = analyzer
+        let tokens: Vec<_> = analyzer
             .analyze(&request.text)?
             .filter(self::phrase_suggest::is_word)
             .take(self.query_limits.max_suggest_tokens.get().saturating_add(1))
-            .map(|token| token.text)
             .collect();
+        // Each word's reading, from its token (Issue #2019), when asked.
+        let readings: Vec<Option<String>> = if request.readings {
+            tokens
+                .iter()
+                .map(|token| token.reading().map(str::to_string))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let words: Vec<String> = tokens.into_iter().map(|token| token.text).collect();
         self.query_limits.check_suggest_tokens(words.len())?;
         if words.is_empty() || words.len() >= request.token_limit {
             return Ok(self::phrase_suggest::PhraseSuggestResponse::default());
         }
         let response = self.lexical.with_index_reader(|reader| {
-            self::phrase_suggest::suggest(reader, &request, gram_size, &checker, &words, || {
-                interrupt.check_at(Site::SuggestToken)
-            })
+            self::phrase_suggest::suggest(
+                reader,
+                &request,
+                gram_size,
+                &checker,
+                &words,
+                &readings,
+                || interrupt.check_at(Site::SuggestToken),
+            )
         })?;
         Ok(response.unwrap_or_default())
     }

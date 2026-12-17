@@ -12,7 +12,7 @@
 use crate::analysis::token::{Token, TokenType};
 use crate::engine::schema::analyzer::{AnalyzerSpec, TokenFilterConfig};
 use crate::engine::schema::{FieldOption, Schema};
-use crate::engine::suggest::{CheckerSettings, field_problem};
+use crate::engine::suggest::{CheckerSettings, field_problem, readings_problem};
 use crate::error::{LaurusError, Result};
 use crate::lexical::reader::LexicalIndexReader;
 use crate::spelling::{
@@ -102,6 +102,16 @@ pub struct PhraseSuggestRequest {
     pub comparator: SuggestWordComparator,
     /// See [`DirectSpellChecker::string_distance`].
     pub string_distance: StringDistance,
+    /// Also offer, for each word, the terms of the field that read as it
+    /// does (Issue #2019), for a word typed with the wrong kanji for its
+    /// reading, which edit distance does not find. They are offered for a
+    /// word the field holds too, whatever `suggest_mode` says, each with
+    /// the channel score of a word kept as written
+    /// (`real_word_error_likelihood`), so the language model and
+    /// `confidence` decide between them. The field must record readings
+    /// ([`TextOption::readings`](crate::lexical::core::field::TextOption::readings));
+    /// `false`, the default, offers none.
+    pub readings: bool,
 }
 
 impl PhraseSuggestRequest {
@@ -147,6 +157,7 @@ impl PhraseSuggestRequest {
             max_query_frequency: defaults.max_query_frequency(),
             comparator: SuggestWordComparator::Score,
             string_distance: defaults.string_distance(),
+            readings: false,
         }
     }
 
@@ -273,6 +284,12 @@ impl PhraseSuggestRequest {
     /// Set [`string_distance`](Self::string_distance).
     pub fn string_distance(mut self, string_distance: StringDistance) -> Self {
         self.string_distance = string_distance;
+        self
+    }
+
+    /// Sets [`Self::readings`].
+    pub fn readings(mut self, readings: bool) -> Self {
+        self.readings = readings;
         self
     }
 
@@ -405,6 +422,8 @@ pub(super) fn shingle_gram_size(schema: &Schema, field: &str) -> Option<usize> {
 /// * `gram_size` - The language model's gram size.
 /// * `checker` - The candidates' checker.
 /// * `words` - The text's words, one per position.
+/// * `readings` - Each word's reading, with `request.readings`; empty
+///   otherwise.
 /// * `check` - Called at each word and during the search, to stop it.
 ///
 /// # Errors
@@ -416,6 +435,7 @@ pub(super) fn suggest(
     gram_size: usize,
     checker: &DirectSpellChecker,
     words: &[String],
+    readings: &[Option<String>],
     check: impl FnMut() -> Result<()>,
 ) -> Result<PhraseSuggestResponse> {
     let corrector = PhraseCorrector {
@@ -433,7 +453,7 @@ pub(super) fn suggest(
             size: request.size.max(PhraseSuggestRequest::DEFAULT_SIZE),
         },
     };
-    let corrections = corrector.corrections(reader, &request.field, words, check)?;
+    let corrections = corrector.corrections(reader, &request.field, words, readings, check)?;
     Ok(PhraseSuggestResponse {
         suggestions: corrections
             .into_iter()
@@ -482,6 +502,11 @@ pub(super) fn is_word(token: &Token) -> bool {
 /// error.
 pub(super) fn validate_field(schema: &Schema, field: &str) -> Result<()> {
     field_problem(schema, field).map_or(Ok(()), |reason| Err(invalid(reason)))
+}
+
+/// Refuse `readings` on a field that records none (Issue #2019).
+pub(super) fn validate_readings(schema: &Schema, field: &str) -> Result<()> {
+    readings_problem(schema, field).map_or(Ok(()), |reason| Err(invalid(reason)))
 }
 
 fn invalid(reason: String) -> LaurusError {

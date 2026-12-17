@@ -253,19 +253,21 @@ Every choice that changes at most `max_errors` words is scored, and those that s
 | `num_sug` | `5` | the direct generator's `size` | The most candidates per word |
 | `suggest_mode` | `WhenNotInIndex` | `suggest_mode` (`missing`) | When a word gets candidates. A word the field holds gets none in `WhenNotInIndex`, so a real-word error ("noble" for "nobel") needs `Always` |
 | `comparator` | `Score` | `sort` (`score`) | The order of a word's candidates before the most promising are kept |
+| `readings` | `false` | — | Also offer each word the terms of the field that read as it does ([Reading Candidates](#reading-candidates)); the field must record readings |
 | `max_edits`, `min_prefix`, `max_inspections`, `accuracy`, `threshold_frequency`, `min_query_length`, `max_query_length`, `max_query_frequency`, `string_distance` | as `DirectSpellChecker` | the direct generator's settings | See [Settings](#settings); `min_query_length` is Elasticsearch's `min_word_length`, `threshold_frequency` its `min_doc_freq`, `max_query_frequency` its `max_term_freq` |
 
 ### The Phrase Response
 
 `PhraseSuggestResponse::suggestions` holds the suggestions, best first, and of one score the earlier text first. Each `PhraseSuggestion` has `text` (the analyzed words, joined by spaces), `highlighted` (when the request asked for it) and `score`. A text of no words, of `token_limit` words or more, or of a field with no terms gets none.
 
-`Engine::suggest_phrase` returns `InvalidArgument` for the fields `Engine::suggest` refuses ([Errors](#errors)), for a `size` outside 1 to 100, a `num_sug` or `gram_size` of 0, a `token_limit` outside 1 to 1000, a `real_word_error_likelihood` or `max_errors` that is not finite and above 0, a `confidence` that is not finite and at least 0, an empty `separator`, a refused smoothing or checker setting, more words than the engine's `max_suggest_tokens`, and a search past 10,000,000 steps.
+`Engine::suggest_phrase` returns `InvalidArgument` for the fields `Engine::suggest` refuses ([Errors](#errors)), for a `size` outside 1 to 100, a `num_sug` or `gram_size` of 0, a `token_limit` outside 1 to 1000, a `real_word_error_likelihood` or `max_errors` that is not finite and above 0, a `confidence` that is not finite and at least 0, an empty `separator`, a refused smoothing or checker setting, `readings` on a field that records no readings, more words than the engine's `max_suggest_tokens`, and a search past 10,000,000 steps.
 
 ### Differences from Elasticsearch
 
 - One candidate generator, on the suggest field itself; no `direct_generator` list, `pre_filter` or `post_filter`. A synonym the analyzer stacks is left out, where Elasticsearch adds it as a candidate.
 - A term holding the `separator`, a shingle, is no candidate for a word, which is one position; Elasticsearch's generator draws from every term of its field, shingles among them.
 - No `collate`: [Spell Correction in a Search](#spell-correction-in-a-search) searches its corrections already.
+- `readings`, the terms that read as a word does ([Reading Candidates](#reading-candidates)), is laurus's own; Elasticsearch has no such generator.
 - In `MorePopular`, the candidates are those of [Suggest Modes](#suggest-modes), more documents holding them than the word, without Elasticsearch's further threshold that grows with the word's document frequency.
 - Linear interpolation looks the trigram up in the text's order; Elasticsearch joins it in reverse order, which a field of shingles rarely holds.
 - No shards: the statistics are the index's, and there is no merge of shards' suggestions.
@@ -409,7 +411,7 @@ assert_eq!(collations[1].query, "bell game");
 
 - **The phrase:** the query's tokens, in the order of the query string and whatever their fields, are one phrase; a token stacked on another (a synonym) is left out. A token's choices are the suggestions that can be put in its place and the token as written, always; a token with no suggestion is kept. A split is two words of the phrase, and a join one word in place of its two tokens.
 - **The score:** each position scores its channel, the suggestion's `score` (its string similarity to the token, the checker's `string_distance`) or `real_word_error_likelihood` for the token as written, times the probability of its words after the words before them, from the total frequencies of the n-grams in the model's `field`, as [How a Phrase Is Scored](#how-a-phrase-is-scored) describes. A combination scores `exp(Σ log10(channel × P))`.
-- **Which combinations:** every combination that changes at most `max_errors` words, by default any number, and at least one. The query as written is not ranked and uses up no try, since the correction runs because it found few documents. A join counts as one change. The combinations are taken by score, best first; of one score, by Solr's rank, the token as written counting as its last suggestion (its first in `Always`, for a word the index holds), then by set of joins, then by their choices, so that the order is the same on every run. Each uses up one of the `max_collation_tries` tries, and one that spells a string taken before is not searched, as above.
+- **Which combinations:** every combination that changes at most `max_errors` words, by default any number, and at least one. The query as written is not ranked and uses up no try, since the correction runs because it found few documents; with the model's `confidence`, a combination is kept only when it scores above the query as written times it ([Reading Candidates](#reading-candidates)). A join counts as one change. The combinations are taken by score, best first; of one score, by Solr's rank, the token as written counting as its last suggestion (its first in `Always`, for a word the index holds), then by set of joins, then by their choices, so that the order is the same on every run. Each uses up one of the `max_collation_tries` tries, and one that spells a string taken before is not searched, as above.
 - **The bound:** once `max_collation_tries` combinations are kept, a branch that cannot beat the weakest of them, even with the best channel score at each word left, is not followed. That loses nothing, as no n-gram of a field of shingles that emits unigrams is more probable than 1. At most 10,000,000 positions (`laurus::spelling::phrase::MAX_STEPS`) are scored; past it, the best of those scored are tried and a warning is logged, rather than the search failing, as a collation that cannot be searched is dropped and logged. Without `max_errors`, a query of many words, each with several suggestions, can reach it; `max_errors` bounds the combinations.
 - **The field:** `field` must be an indexed Text field analyzed with a shingle filter that emits unigrams, from the same tokenizer and filters as the query's fields, so that its words are theirs. A field with no terms leaves Solr's order. `gram_size` defaults to the shingle filter's `max_shingle_size`, and `separator` must match its `token_separator`.
 
@@ -421,6 +423,7 @@ assert_eq!(collations[1].query, "bell game");
 | `max_errors` | `None`: every word | `max_errors` (`0.5`) | The most words a collation changes: a number from 1, a share of the words below, at least 1. With Elasticsearch's 0.5, a query of two misspelled words could change only one |
 | `gram_size` | the field's shingle filter's `max_shingle_size`, else `1` | `gram_size` | The largest n-gram scored, at least 1 |
 | `separator` | `" "` | `separator` | What joins an n-gram's words in the field's terms: the shingle filter's `token_separator`, which laurus does not read from the schema |
+| `confidence` | `None`: no bound; `1` with `readings` | `confidence` (`1.0`) | A collation is tried only when it scores above the query as written times this, as in [The Phrase Request](#the-phrase-request); `0` tries the best whatever they score |
 
 **How often the correction is found.** `spelling_ranking_eval --phrase` also measures the first collation tried with a language model, on the queries and passages of [How Often the Correction Is Found](#how-often-the-correction-is-found): each word's five best suggestions from the field of the standard analyzer and the word as written, ordered by a trigram model over the field of shingles with the defaults. It approximates the engine's order, as it leaves out no suggestion for the grammar. The share of queries whose first collation is a correction, with 95% intervals:
 
@@ -430,6 +433,27 @@ assert_eq!(collations[1].query, "bell game");
 | Correctable (4,584) | 17.7% [16.6, 18.8] | 17.7% [16.6, 18.7] | 29.1% [27.8, 30.4] |
 
 In `Always`, the language model's first collation is a correction 10.6 points more often than Solr's (95% interval [9.2, 11.9]), and 3.7 points less often than the first suggestion of `suggest_phrase`, whose suggestions come from the field of shingles. In `WhenNotInIndex`, where a word the index holds gets no suggestion, it is as often (+0.0 points [−0.6, +0.7]). Taking the suggestions and ordering them took 0.9 ms (median) in `Always` (90th percentile 1.6 ms, at most 128 ms) and 24 µs in `WhenNotInIndex` (90th percentile 0.29 ms, at most 1.1 ms), in one thread on evo-x2, over two runs, with a load average of 2.2 to 3.9 and no other build running. Over 20,000 passages instead, it did worse than Solr's order (20.5% in `WhenNotInIndex` and 12.5% in `Always`, against 25.3%), as the phrase suggester does: the n-grams of a small field are too sparse to order by.
+
+### Reading Candidates
+
+A Japanese word typed with the wrong kanji for its reading (機会学習 for 機械学習) is a real word, and no closer to the intended one by edit distance than to any other word, so neither suggester finds the correction on its own. With `readings` (Issue #2019), each word also gets the terms of its field that read as it does, from the field's [reading counts](../concepts/schema_and_fields.md#reading-counts):
+
+- **The field** records readings (`readings: true`) with an analyzer that gives them: a Lindera tokenizer with `reading` set (`reading` for IPADIC, `phonological_surface_form` for UniDic). A field of shingles that emits unigrams keeps them on its unigrams, so the language model's field can be the one that records them.
+- **The word's reading** is the one the analyzer gives its token in the text or query; a word with none gets no reading candidates. A term goes under a reading when at least 10% of its tokens were read so.
+- **The candidates** are offered for a word the field holds too, whatever `suggest_mode` says, and all of them, not cut to `size` or `num_sug`. Each has the channel score of a word kept as written, `real_word_error_likelihood`, so the language model alone decides between the word and the terms that read as it does.
+- **Keeping a correct word.** Most such typos are words the field holds, so the word as written must compete: `suggest_phrase` returns only what scores above it times `confidence` (1 by default), and a search's correction with `readings` tries a collation only when it scores above the query as written times the model's `confidence`, 1 unless set. The sums are base-10 logs and the cutoff adds `ln(confidence)`, as in Elasticsearch, so `confidence` c asks for a probability ratio of about c to the power 2.3: 4.9 at 2, 40.7 at 5, 200 at 10.
+- **The search's suggestions** still run only when the search finds fewer than `suggest_below` documents; a query with a typo of a real word often finds many, so raise `suggest_below` for it.
+
+**How often the correction is found.** `reading_correction_eval` (`./scripts/fetch-japanese-reading-eval.sh`) measures it on Japanese Wikipedia and the typo pairs of the Japanese Wikipedia Typo Dataset whose wrong and intended words differ by one token: each pair is the phrase of the typed word and the tokens around it, corrected by `PhraseCorrector` with the default checker and a bigram model, with and without `readings`. Top-1 is the share of pairs whose best correction of the typed word is the intended one, false corrections the share where the intended word, in the correct phrase, is changed:
+
+| `confidence` | Edit distance alone: top-1 | `readings`: top-1 | `readings`: false corrections |
+| ---: | ---: | ---: | ---: |
+| 1 | 0.0% | 76.3% [75.0, 77.6] | 20.4% [19.2, 21.7] |
+| 2 | 0.0% | 64.6% [63.1, 66.0] | 8.8% [7.9, 9.7] |
+| 5 | 0.0% | 44.8% [43.3, 46.3] | 1.8% [1.4, 2.2] |
+| 10 | 0.0% | 29.7% [28.3, 31.1] | 0.6% [0.4, 0.9] |
+
+The pairs are the 4,168 of JWTD v1's `kanji-conversion` and v2's `kanji-conversion_a` (the same reading) whose intended word the field holds, over the 1,389,467 articles of Hugging Face's `wikimedia/wikipedia` `20231101.ja`, read by IPADIC (`reading`), with 95% intervals. Edit distance alone corrects 1 pair and changes no correct word: with the default `WhenNotInIndex`, a typed word the field holds gets no candidate. With `readings` at the default `confidence` 1, the intended word is the best correction in three pairs out of four, and the correct word is changed in one out of five; a higher `confidence` gives up some of the corrections for fewer false ones. On the 126 pairs of v2's `kanji-conversion_b`, whose typed word reads close to, but not as, the intended one, `readings` corrects none, and changes the correct word in 4.8% at `confidence` 1 and in none from 5.
 
 ### Configuration
 
@@ -445,6 +469,7 @@ In `Always`, the language model's first collation is a correction 10.6 points mo
 | `break_words` | `false` | `WordBreakSolrSpellChecker`'s `breakWords` | Also suggest splitting a word into two terms of its field ([Word Breaks](#word-breaks)) |
 | `combine_words` | `false` | `WordBreakSolrSpellChecker`'s `combineWords` | Also suggest joining two adjacent words into one term of their field ([Word Breaks](#word-breaks)) |
 | `language_model` | `None` | — | A `CollationLanguageModel` that orders the collations to try by an n-gram model over a field of shingles ([Ordering by a Language Model](#ordering-by-a-language-model)) |
+| `readings` | `false` | — | Also suggest each word of the field the terms that read as it does ([Reading Candidates](#reading-candidates)); needs a `language_model` and a `field` that records readings |
 | `max_edits`, `min_prefix`, `max_inspections`, `accuracy`, `threshold_frequency`, `min_query_length`, `max_query_length`, `max_query_frequency`, `comparator`, `string_distance` | `DirectSpellChecker`'s | the spell checker's settings | The checker's [settings](#settings), checked as those of [the request](#the-request) of `Engine::suggest`; lowercasing is turned off, since the tokens are already analyzed |
 
 The search fails with `InvalidArgument`, before anything is searched, for:
@@ -453,7 +478,8 @@ The search fails with `InvalidArgument`, before anything is searched, for:
 - a `field` that is not an indexed Text field, as under [Errors](#errors);
 - a `max_collations`, `max_collation_tries`, `num_sug` or `max_inspections` of 0, or a setting the checker refuses or that is not finite;
 - a `max_collation_tries` above the engine's `QueryLimits::max_collation_tries` (100 by default);
-- a `language_model` whose `field` is not an indexed Text field, or whose `real_word_error_likelihood` or `max_errors` is not finite and above 0, `gram_size` is 0, `separator` is empty, or smoothing is refused.
+- a `language_model` whose `field` is not an indexed Text field, or whose `real_word_error_likelihood` or `max_errors` is not finite and above 0, `confidence` is not finite and at least 0, `gram_size` is 0, `separator` is empty, or smoothing is refused;
+- `readings` without a `language_model`, or with a `field` (or, without one, a first default field) that records no readings.
 
 It also fails with `InvalidArgument` if the query has more words to check than `QueryLimits::max_suggest_tokens` (1,000 by default).
 
