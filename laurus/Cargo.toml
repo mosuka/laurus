@@ -361,6 +361,10 @@ name = "posting_skip_to_bench"
 harness = false
 
 [[bench]]
+name = "posting_decode_bench"
+harness = false
+
+[[bench]]
 name = "bm25_simd_bench"
 harness = false
 
