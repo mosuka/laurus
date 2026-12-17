@@ -459,6 +459,7 @@ fn prompt_text_option() -> Result<FieldOption> {
             } else {
                 Some(user_dict)
             },
+            reading: None,
         }))
     } else {
         Some(AnalyzerSpec::Named(
@@ -474,6 +475,7 @@ fn prompt_text_option() -> Result<FieldOption> {
         term_vectors,
         doc_values,
         highlight_offsets,
+        readings: false,
         analyzer,
     }))
 }

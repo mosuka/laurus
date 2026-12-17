@@ -220,11 +220,10 @@ pub fn create_analyzer_from_spec(
             mode,
             dict,
             user_dict,
-        }) => Ok(Arc::new(JapaneseAnalyzer::new(
-            mode,
-            dict,
-            user_dict.as_deref(),
-        )?)),
+            reading,
+        }) => Ok(Arc::new(JapaneseAnalyzer::with_tokenizer(
+            lindera_tokenizer(mode, dict, user_dict.as_deref(), reading.as_deref())?,
+        ))),
         AnalyzerSpec::Named(name) => {
             if let Some(analyzer) = runtime_analyzers.get(name) {
                 return Ok(analyzer.clone());
@@ -242,6 +241,22 @@ pub fn create_analyzer_from_spec(
                 }
             }
         }
+    }
+}
+
+/// A Lindera tokenizer as a schema configures one: its mode, dictionary
+/// and user dictionary, and the dictionary field its tokens are read from
+/// when `reading` names one (Issue #2019).
+fn lindera_tokenizer(
+    mode: &str,
+    dict: &str,
+    user_dict: Option<&str>,
+    reading: Option<&str>,
+) -> Result<LinderaTokenizer> {
+    let tokenizer = LinderaTokenizer::new(mode, dict, user_dict)?;
+    match reading {
+        Some(field) => tokenizer.with_reading(field),
+        None => Ok(tokenizer),
     }
 }
 
@@ -293,7 +308,13 @@ pub fn create_analyzer_from_definition(
             mode,
             dict,
             user_dict,
-        } => Arc::new(LinderaTokenizer::new(mode, dict, user_dict.as_deref())?),
+            reading,
+        } => Arc::new(lindera_tokenizer(
+            mode,
+            dict,
+            user_dict.as_deref(),
+            reading.as_deref(),
+        )?),
         TokenizerConfig::Whole => Arc::new(WholeTokenizer::new()),
     };
 
@@ -447,6 +468,7 @@ mod tests {
             mode: "normal".into(),
             dict: "embedded://ipadic".into(),
             user_dict: None,
+            reading: None,
         });
         let analyzer =
             create_analyzer_from_spec(&spec, &Default::default(), &Default::default()).unwrap();
@@ -768,6 +790,7 @@ mod tests {
             mode: "nope".into(),
             dict: "/nonexistent".into(),
             user_dict: None,
+            reading: None,
         });
         match create_analyzer_from_spec(&japanese, &Default::default(), &Default::default())
             .map(|_| ())
@@ -790,6 +813,7 @@ mod tests {
             mode: "normal".into(),
             dict: "/nonexistent".into(),
             user_dict: None,
+            reading: None,
         });
         for result in [
             create_analyzer_from_definition("a", &definition),

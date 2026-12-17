@@ -48,6 +48,8 @@ pub mod posting_cache;
 pub mod query_cache;
 pub mod reader;
 #[cfg(test)]
+mod readings_tests;
+#[cfg(test)]
 mod search_read_error_tests;
 pub mod searcher;
 pub mod segment;
@@ -61,6 +63,7 @@ use self::segment::{Membership, SegmentInfo};
 use self::segment_reader_cache::delete_files_of_segments;
 use self::writer::{
     DEFAULT_SEGMENT_PREFIX, InvertedIndexWriter, InvertedIndexWriterConfig, highlight_offsets_for,
+    readings_for,
 };
 
 /// Metadata about an inverted index.
@@ -561,6 +564,7 @@ impl InvertedIndex {
             field_term_positions: HashMap::new(),
             field_doc_values: HashMap::new(),
             field_highlight_offsets: HashMap::new(),
+            field_readings: HashMap::new(),
         }
     }
 
@@ -646,6 +650,7 @@ impl InvertedIndex {
                     use_compound: self.config.use_compound,
                     field_doc_values: self.current_field_doc_values(),
                     field_highlight_offsets: self.current_field_highlight_offsets(),
+                    field_readings: self.current_field_readings(),
                     default_doc_values: self.config.store_doc_values,
                     index_analyzer: Some(self.config.analyzer.clone()),
                     ..MergeConfig::default()
@@ -1052,6 +1057,20 @@ impl InvertedIndex {
             .collect()
     }
 
+    /// Every currently-declared `Text` field's effective `readings` setting
+    /// (Issue #2019), from the index's current fields. Feeds
+    /// [`MergeConfig::field_readings`](self::segment::merge_engine::MergeConfig::field_readings),
+    /// so a merge drops the reading counts of a field whose schema turned
+    /// the option off.
+    fn current_field_readings(&self) -> HashMap<String, bool> {
+        self.fields
+            .read()
+            .iter()
+            .filter(|(_, option)| matches!(option, FieldOption::Text(_)))
+            .map(|(name, option)| (name.clone(), readings_for(Some(option))))
+            .collect()
+    }
+
     /// Merge a set of source segments, producing one or more new segments
     /// (Issue #1164: more than one only when `budget` is reached before
     /// every source has been replayed; `usize::MAX` always produces one,
@@ -1107,6 +1126,7 @@ impl InvertedIndex {
                 use_compound: self.config.use_compound,
                 field_doc_values: self.current_field_doc_values(),
                 field_highlight_offsets: self.current_field_highlight_offsets(),
+                field_readings: self.current_field_readings(),
                 default_doc_values: self.config.store_doc_values,
                 index_analyzer: Some(self.config.analyzer.clone()),
                 max_merge_buffer_memory: budget,

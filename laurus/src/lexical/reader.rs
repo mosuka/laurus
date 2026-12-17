@@ -11,6 +11,27 @@ use crate::lexical::index::structures::doc_values::GeoColumn;
 use roaring::RoaringTreemap;
 use std::sync::Arc;
 
+/// The least share of a term's tokens read one way for
+/// [`LexicalIndexReader::terms_read_as`] to give the term under that
+/// reading (Issue #2019). A rarer reading is more often an analyzer's
+/// mistake than a way the term is read: the measurement of Issue #2019
+/// kept a reading at 10% of a word's occurrences or more.
+pub const MIN_READING_SHARE: f64 = 0.1;
+
+/// A term read as a given reading, from
+/// [`LexicalIndexReader::terms_read_as`] (Issue #2019).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReadTerm {
+    /// The term.
+    pub term: String,
+    /// The number of documents holding the term, deleted ones included, as
+    /// [`LexicalIndexReader::term_doc_freq`] counts them.
+    pub doc_freq: u64,
+    /// The share of the term's tokens read so, between
+    /// [`MIN_READING_SHARE`] and 1.
+    pub share: f64,
+}
+
 /// A point field's DocValues over the segments whose BKD tree indexes the
 /// field (Issue #1951), from [`LexicalIndexReader::point_doc_values`]: the
 /// points of one dimensionality, as each segment's compact column of them
@@ -523,6 +544,25 @@ pub trait LexicalIndexReader: Send + Sync + std::fmt::Debug {
     fn point_doc_values(&self, field: &str, dimensions: usize) -> Result<Option<PointDocValues>> {
         let _ = (field, dimensions);
         Ok(None)
+    }
+
+    /// The terms of `field` read as `reading` (Issue #2019), from the
+    /// reading counts of a field that records them
+    /// ([`TextOption::readings`](crate::lexical::core::field::TextOption::readings)):
+    /// each term at least [`MIN_READING_SHARE`] of whose tokens were read
+    /// so, and that some document holds, most documents first.
+    ///
+    /// The counts include those of deleted documents, so a share is the
+    /// field's as it was indexed. The default, and a field that records no
+    /// readings, give none.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a segment's reading counts or term dictionary
+    /// cannot be read.
+    fn terms_read_as(&self, field: &str, reading: &str) -> Result<Vec<ReadTerm>> {
+        let _ = (field, reading);
+        Ok(Vec::new())
     }
 
     /// Get all document IDs available in the index.

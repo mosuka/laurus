@@ -51,7 +51,7 @@ Caused by:
       |
     2 | indexd = false
       | ^^^^^^
-    unknown field `indexd`, expected one of `indexed`, `stored`, `multi_valued`, `position_increment_gap`, `term_vectors`, `doc_values`, `highlight_offsets`, `analyzer`
+    unknown field `indexd`, expected one of `indexed`, `stored`, `multi_valued`, `position_increment_gap`, `term_vectors`, `doc_values`, `highlight_offsets`, `readings`, `analyzer`
 ```
 
 既存のインデックスの `schema.toml` にも同じ規則が当たります。laurus はそこに自分の知っているキーしか書かないので、知らないキーがあるなら、手で書き足したか、新しい版の laurus が書いたものです。そのようなインデックスは開けず、エラーはファイルとキーを名指しします。次の例は、`index/schema.toml` に同じ `indexd` を書き足したものです。
@@ -65,7 +65,7 @@ Caused by:
       |
     2 | indexd = false
       | ^^^^^^
-    unknown field `indexd`, expected one of `indexed`, `stored`, `multi_valued`, `position_increment_gap`, `term_vectors`, `doc_values`, `highlight_offsets`, `analyzer`
+    unknown field `indexd`, expected one of `indexed`, `stored`, `multi_valued`, `position_increment_gap`, `term_vectors`, `doc_values`, `highlight_offsets`, `readings`, `analyzer`
 ```
 
 キーを消すか、そのインデックスを書いた版の laurus で開いてください。新しく足す省略可能なキーは、デフォルト値以外を設定したときだけ `schema.toml` に書かれるので、古い版で開けなくなるのは、新しい設定を使ったインデックスだけです。
@@ -107,7 +107,8 @@ analyzer = "standard"        # このフィールドのインデックス時と�
 | `term_vectors` | `bool` | `true` | フレーズクエリ・スパンクエリが読み取るタームの位置を保存する。ハイライトは使用しない |
 | `doc_values` | `bool` | `true` | 値を DocValues（[ソート](../laurus/faceting.md)・ファセット・集計が読み取る列指向ストア）にもコピーする。`stored` も `true` の場合のみ有効 —— 詳細は後述の [共通オプション: `doc_values`](#共通オプション-doc_values) を参照 |
 | `highlight_offsets` | `bool` | `false` | フィールドのトークンを保存し、検索が hit ごとに本文を解析し直さずにハイライトできるようにする。`indexed` と `stored` の両方が `true` の場合のみ有効 —— 詳細は [ハイライトのためのトークンの保存](../concepts/schema_and_fields.md#ハイライトのためのトークンの保存) を参照 |
-| `analyzer` | `string` またはテーブル | *（省略）* | このフィールドのインデックス時とクエリ解析時の両方で使うアナライザ。文字列は組み込みアナライザ（`"standard"`、`"english"`、`"keyword"`、`"simple"`、`"noop"`）か [`[analyzers.*]`](#アナライザ) の名前を指す。テーブルはパラメータ付きの組み込みプリセットを選び、現在は `{ language = "japanese", mode = "normal", dict = "<path>" }` のみ（[テキスト解析](../concepts/analysis.md#schema-からの-per-field-analyzer-設定) を参照）。省略すると `"standard"` を使う |
+| `readings` | `bool` | `false` | フィールドの語がどう読まれたかを、アナライザが出す読み（`reading` を設定した Lindera のトークナイザー）で数え、綴りの訂正が語と同じ読みの語を候補にできるようにする。`indexed` が `true` の場合のみ有効 —— 詳細は [読みの回数](../concepts/schema_and_fields.md#読みの回数) を参照 |
+| `analyzer` | `string` またはテーブル | *（省略）* | このフィールドのインデックス時とクエリ解析時の両方で使うアナライザ。文字列は組み込みアナライザ（`"standard"`、`"english"`、`"keyword"`、`"simple"`、`"noop"`）か [`[analyzers.*]`](#アナライザ) の名前を指す。テーブルはパラメータ付きの組み込みプリセットを選び、現在は `{ language = "japanese", mode = "normal", dict = "<path>" }` のみ（`"lindera"` トークナイザーと同じく `user_dict` と `reading` も取る）（[テキスト解析](../concepts/analysis.md#schema-からの-per-field-analyzer-設定) を参照）。省略すると `"standard"` を使う |
 
 対話的なスキーマジェネレータ（`laurus create schema`。[スキーマの生成](#スキーマの生成) を参照）は、Text フィールドについて多値にするかどうかを尋ね、多値にする場合は position increment gap も尋ねます。
 
@@ -582,7 +583,7 @@ token_filters = [{ type = "...", ... }, ...]  # 省略可能
 | `"unicode_word"` | -- | -- | Unicode の単語境界で分割する |
 | `"regex"` | -- | `pattern`（デフォルト `\w+`）、`gaps`（デフォルト `false`） | `pattern` に一致した部分をトークンにする。`gaps = true` のときは、`pattern` がトークン間の区切りに一致するものとして扱う |
 | `"ngram"` | `min_gram`、`max_gram` | -- | `min_gram` 文字から `max_gram` 文字までのすべての n-gram を出力する |
-| `"lindera"` | `mode`、`dict` | `user_dict` | [Lindera](https://github.com/lindera/lindera) による形態素解析。`mode` は `"normal"` か `"decompose"`。`dict` は Lindera 辞書のディレクトリ、`user_dict` はユーザー辞書のパス。laurus は辞書を同梱しないため、`dict` は実在するパスでなければならない |
+| `"lindera"` | `mode`、`dict` | `user_dict`、`reading` | [Lindera](https://github.com/lindera/lindera) による形態素解析。`mode` は `"normal"` か `"decompose"`。`dict` は Lindera 辞書のディレクトリ、`user_dict` はユーザー辞書のパス。laurus は辞書を同梱しないため、`dict` は実在するパスでなければならない。`reading` は、各トークンの読みを取る辞書の欄の名前（IPADIC は `"reading"`、UniDic は `"phonological_surface_form"`）で、`readings` を設定したフィールドのために使う。辞書に無い名前は、アナライザを作るときに誤りになる |
 | `"whole"` | -- | -- | 入力全体を 1 つのトークンにする |
 
 ### 文字フィルタ

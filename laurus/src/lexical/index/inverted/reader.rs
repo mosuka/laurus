@@ -43,6 +43,7 @@ use crate::lexical::index::structures::highlight_offsets::{
     HIGHLIGHT_OFFSETS_SUFFIX, HighlightOffsetsReader, decode_record,
 };
 use crate::lexical::index::structures::norms::{NormsColumn, NormsReader};
+use crate::lexical::index::structures::readings::ReadingsReader;
 use crate::lexical::query::Query;
 use crate::lexical::reader::FieldStats;
 use crate::lexical::reader::PostingIterator;
@@ -472,6 +473,10 @@ pub(crate) struct SegmentCore {
     /// part. See [`Self::highlight_offsets`].
     highlight_offsets: RwLock<Option<Option<Arc<HighlightOffsetsReader>>>>,
 
+    /// The segment's `.rdg` part (Issue #2019), loaded on first use, as
+    /// [`Self::highlight_offsets`] is. See [`Self::readings`].
+    readings: RwLock<Option<Option<Arc<ReadingsReader>>>>,
+
     /// Cached BKD trees: field -> tree. Unfiltered; a reader applies its
     /// deletions when it hands one out.
     bkd_trees: RwLock<AHashMap<String, Arc<dyn BKDTree>>>,
@@ -579,6 +584,7 @@ impl SegmentCore {
             norms: RwLock::new(None),
             doc_values: RwLock::new(None),
             highlight_offsets: RwLock::new(None),
+            readings: RwLock::new(None),
             bkd_trees: RwLock::new(AHashMap::new()),
             loaded: AtomicBool::new(false),
             membership: OnceLock::new(),
@@ -961,6 +967,22 @@ impl SegmentCore {
         let loaded = HighlightOffsetsReader::load(self.storage.as_ref(), &self.key.segment_id)?
             .map(Arc::new);
         *self.highlight_offsets.write().unwrap() = Some(loaded.clone());
+        Ok(loaded)
+    }
+
+    /// This segment's `.rdg` part (Issue #2019), loaded on first use, or
+    /// `None` when the segment has none: no field of it records readings.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the part is corrupt.
+    fn readings(&self) -> Result<Option<Arc<ReadingsReader>>> {
+        if let Some(loaded) = self.readings.read().unwrap().as_ref() {
+            return Ok(loaded.clone());
+        }
+        let loaded =
+            ReadingsReader::load(self.storage.as_ref(), &self.key.segment_id)?.map(Arc::new);
+        *self.readings.write().unwrap() = Some(loaded.clone());
         Ok(loaded)
     }
 
@@ -1624,6 +1646,16 @@ impl SegmentReader {
     /// Returns an error when the part is corrupt.
     pub(crate) fn highlight_offsets(&self) -> Result<Option<Arc<HighlightOffsetsReader>>> {
         self.core.highlight_offsets()
+    }
+
+    /// This segment's `.rdg` part (Issue #2019), loaded on first use, or
+    /// `None` when the segment has none.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the part is corrupt.
+    pub(crate) fn readings(&self) -> Result<Option<Arc<ReadingsReader>>> {
+        self.core.readings()
     }
 
     /// Get field statistics for a specific field.
@@ -4075,6 +4107,60 @@ impl crate::lexical::reader::LexicalIndexReader for InvertedIndexReader {
             }
         }
         unread.map_or(Ok(false), Err)
+    }
+
+    fn terms_read_as(
+        &self,
+        field: &str,
+        reading: &str,
+    ) -> Result<Vec<crate::lexical::reader::ReadTerm>> {
+        use crate::lexical::reader::{MIN_READING_SHARE, ReadTerm};
+
+        self.check_closed()?;
+        let mut parts = Vec::with_capacity(self.segment_readers.len());
+        for segment_lock in &self.segment_readers {
+            if let Some(part) = segment_lock.read().unwrap().readings()? {
+                parts.push(part);
+            }
+        }
+        // The counts of the reading, added up over the segments, in the
+        // order the terms first occur.
+        let mut counts: Vec<(String, u64)> = Vec::new();
+        let mut at: ahash::AHashMap<&str, usize> = ahash::AHashMap::new();
+        for part in &parts {
+            for (term, count) in part.terms(field, reading) {
+                match at.get(term.as_str()) {
+                    Some(&index) => counts[index].1 += count,
+                    None => {
+                        at.insert(term.as_str(), counts.len());
+                        counts.push((term.clone(), *count));
+                    }
+                }
+            }
+        }
+        let mut terms = Vec::new();
+        for (term, count) in counts {
+            let total: u64 = parts.iter().map(|part| part.total(field, &term)).sum();
+            let share = count as f64 / total as f64;
+            if share < MIN_READING_SHARE {
+                continue;
+            }
+            let doc_freq = self.term_doc_freq(field, &term)?;
+            if doc_freq == 0 {
+                continue;
+            }
+            terms.push(ReadTerm {
+                term,
+                doc_freq,
+                share,
+            });
+        }
+        terms.sort_by(|a, b| {
+            b.doc_freq
+                .cmp(&a.doc_freq)
+                .then_with(|| a.term.cmp(&b.term))
+        });
+        Ok(terms)
     }
 
     /// Each segment's share of `field`'s point DocValues of `dimensions`

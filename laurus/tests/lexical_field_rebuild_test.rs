@@ -91,6 +91,7 @@ async fn update_field_switches_to_japanese_analyzer_and_changes_search_behavior(
             mode: "normal".into(),
             dict: "embedded://ipadic".into(),
             user_dict: None,
+            reading: None,
         },
     ));
     let outcome = engine

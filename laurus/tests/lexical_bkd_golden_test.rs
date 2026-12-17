@@ -132,6 +132,7 @@ fn analyzed_points(id: u64) -> AnalyzedDocument {
         field_lengths: AHashMap::new(),
         point_values,
         highlight_tokens: AHashMap::new(),
+        term_readings: AHashMap::new(),
     }
 }
 

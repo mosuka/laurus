@@ -451,6 +451,7 @@ impl RbSchema {
                 term_vectors,
                 doc_values,
                 highlight_offsets: highlight_offsets.unwrap_or(false),
+                readings: false,
                 analyzer,
             }),
         )

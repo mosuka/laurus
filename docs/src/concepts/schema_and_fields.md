@@ -91,6 +91,7 @@ let opt = TextOption::default()
 | `term_vectors` | `true` | Whether term positions are stored. Phrase queries of two or more terms and span queries need them; with `false`, a search that runs them on this field is rejected with a query error. Term queries, including a quoted value that analyzes to one token, do not need them, and neither does highlighting |
 | `doc_values` | `true` | Whether the value is also copied into DocValues, the column-oriented store [sorting](../laurus/faceting.md) and faceting/aggregation read from |
 | `highlight_offsets` | `false` | Whether the field's tokens are stored for highlighting, so a search highlights it without analyzing each hit's text again. See [Stored tokens for highlighting](#stored-tokens-for-highlighting) |
+| `readings` | `false` | Whether the field counts how its terms are read, for spell correction to suggest the terms that read as a word does. See [Reading counts](#reading-counts) |
 
 `doc_values` is not unique to `TextOption` — every lexical field option except
 `BytesOption` carries it (`IntegerOption`, `FloatOption`, `BooleanOption`,
@@ -130,6 +131,31 @@ needs their positions (Issue #1880).
   and MCP, by the CLI's `create schema` wizard (which asks for it on an
   indexed and stored field), and as the last parameter of each binding's
   `add_text_field` (Issue #1879).
+
+#### Reading counts
+
+A word typed with the wrong kanji for its reading (機会学習 for 機械学習) is no
+closer to the intended word by edit distance than any other word. With
+`readings: true` (Issue #2019), the writer counts, for each term of the field,
+how many of its tokens were read each way, and keeps the counts in a segment
+part of their own (`.rdg`). A reader then gives the terms that read as a word
+does (`LexicalIndexReader::terms_read_as`).
+
+- The readings come from the analyzer: a token's `reading` attribute, which a
+  Lindera tokenizer gives when its `reading` setting names the dictionary field
+  to read (`reading` for IPADIC, `phonological_surface_form` for UniDic), in the
+  built-in `japanese` preset or a custom analyzer. A field whose analyzer gives
+  no readings counts nothing.
+- A term goes under a reading only when at least 10% of its tokens were read so,
+  and only while some document holds it.
+- A merge adds up the counts of its segments, those of deleted documents
+  included, as it has no tokens to read again; rebuilding the field counts its
+  stored values again.
+- The option takes effect only on an `indexed` field and is off by default.
+  Turning it on rebuilds the field from its stored values (a reindex); turning
+  it off stops reading the counts, and the next merge drops them.
+- The option is set in a schema file or with `TextOption::readings`. The gRPC
+  API, the HTTP gateway, MCP, the CLI and the bindings do not set it yet.
 
 ### Vector Fields
 

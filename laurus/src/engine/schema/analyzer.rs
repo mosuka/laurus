@@ -105,6 +105,12 @@ pub enum BuiltinAnalyzerSpec {
         /// Optional user dictionary path.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         user_dict: Option<String>,
+        /// The dictionary field each token's reading is taken from
+        /// (`"reading"` for IPADIC, `"phonological_surface_form"` for
+        /// UniDic), for a field that records readings (Issue #2019).
+        /// `None`, the default, gives no readings.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reading: Option<String>,
     },
 }
 
@@ -204,6 +210,12 @@ pub enum TokenizerConfig {
         /// Optional user dictionary URI (filesystem path).
         #[serde(default)]
         user_dict: Option<String>,
+        /// The dictionary field each token's reading is taken from
+        /// (`"reading"` for IPADIC, `"phonological_surface_form"` for
+        /// UniDic), for a field that records readings (Issue #2019).
+        /// `None`, the default, gives no readings.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reading: Option<String>,
     },
 
     /// Treats the entire input as a single token.
@@ -541,10 +553,12 @@ mod tests {
                 mode,
                 dict,
                 user_dict,
+                reading,
             }) => {
                 assert_eq!(mode, "normal"); // default
                 assert_eq!(dict, "/var/lib/lindera/ipadic");
                 assert!(user_dict.is_none());
+                assert!(reading.is_none());
             }
             other => panic!("expected Japanese variant, got: {other:?}"),
         }
@@ -559,7 +573,8 @@ mod tests {
             "language": "japanese",
             "mode": "decompose",
             "dict": "/var/lib/lindera/ipadic",
-            "user_dict": "/etc/laurus/user.csv"
+            "user_dict": "/etc/laurus/user.csv",
+            "reading": "reading"
         }"#;
         let spec: AnalyzerSpec = serde_json::from_str(json).unwrap();
         match spec {
@@ -567,10 +582,12 @@ mod tests {
                 mode,
                 dict,
                 user_dict,
+                reading,
             }) => {
                 assert_eq!(mode, "decompose");
                 assert_eq!(dict, "/var/lib/lindera/ipadic");
                 assert_eq!(user_dict.as_deref(), Some("/etc/laurus/user.csv"));
+                assert_eq!(reading.as_deref(), Some("reading"));
             }
             other => panic!("expected Japanese variant, got: {other:?}"),
         }
@@ -582,6 +599,7 @@ mod tests {
             mode: "normal".into(),
             dict: "/var/lib/lindera/ipadic".into(),
             user_dict: None,
+            reading: None,
         });
         let serialized = serde_json::to_string(&spec).unwrap();
         // Round-trip and inspect.
@@ -589,8 +607,9 @@ mod tests {
         assert_eq!(spec, roundtrip);
         // The serialized form must include the language discriminator.
         assert!(serialized.contains(r#""language":"japanese""#));
-        // user_dict is None and skipped.
+        // user_dict and reading are None and skipped.
         assert!(!serialized.contains("user_dict"));
+        assert!(!serialized.contains("reading"));
     }
 
     #[test]

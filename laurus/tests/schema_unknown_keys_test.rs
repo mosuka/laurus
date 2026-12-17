@@ -110,6 +110,7 @@ fn fixture() -> Schema {
                 mode: "normal".to_string(),
                 dict: "/dict".to_string(),
                 user_dict: Some("/user_dict".to_string()),
+                reading: Some("reading".to_string()),
             },
         ),
         ("whole", TokenizerConfig::Whole),
@@ -170,6 +171,7 @@ fn fixture() -> Schema {
                 mode: "normal".to_string(),
                 dict: "/dict".to_string(),
                 user_dict: Some("/user_dict".to_string()),
+                reading: Some("reading".to_string()),
             })),
             ..TextOption::default()
         }),
@@ -643,6 +645,7 @@ fn analyzer_spec_reads_a_name_or_a_builtin_table() {
             mode: "normal".to_string(),
             dict: "/d".to_string(),
             user_dict: None,
+            reading: None,
         })
     );
 

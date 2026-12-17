@@ -283,6 +283,24 @@ pub struct TextOption {
     #[serde(default)]
     pub highlight_offsets: bool,
 
+    /// Whether this field records how its terms are read (Issue #2019),
+    /// for spell correction to suggest the terms that read as a word does.
+    ///
+    /// With `true`, the writer counts, for each term of the field, how
+    /// many times its tokens were read each way, as the analyzer gave
+    /// their reading (the token attribute
+    /// [`READING_ATTRIBUTE`](crate::analysis::token::READING_ATTRIBUTE),
+    /// which a Lindera tokenizer gives with its `reading` setting), and
+    /// keeps the counts in a segment part of their own. A merge adds up the
+    /// counts of its segments, those of deleted documents included, so the
+    /// counts are what the field was given rather than what it holds now;
+    /// rebuilding the field counts its stored values again.
+    ///
+    /// Takes effect only when `indexed` is `true`. Off by default. Turning
+    /// it on rebuilds the field from its stored values.
+    #[serde(default)]
+    pub readings: bool,
+
     /// Analyzer reference for this field. Either a bare name
     /// (e.g. `"standard"`, `"english"`) or a parameterized built-in
     /// preset (e.g. `{"language": "japanese", "dict": "/path/to/ipadic"}`).
@@ -377,6 +395,22 @@ impl TextOption {
         self
     }
 
+    /// Sets whether this field records how its terms are read
+    /// ([`Self::readings`], Issue #2019).
+    ///
+    /// # Arguments
+    ///
+    /// * `readings` - `true` to count each term's readings, as the
+    ///   analyzer gives them.
+    ///
+    /// # Returns
+    ///
+    /// The modified `TextOption` for method chaining.
+    pub fn readings(mut self, readings: bool) -> Self {
+        self.readings = readings;
+        self
+    }
+
     /// Sets the analyzer for this field.
     ///
     /// Accepts either a bare name (`&str` / `String`) for analyzers that
@@ -446,6 +480,7 @@ impl Default for TextOption {
             term_vectors: true,
             doc_values: true,
             highlight_offsets: false,
+            readings: false,
             analyzer: None,
         }
     }

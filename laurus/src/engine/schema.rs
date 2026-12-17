@@ -950,6 +950,18 @@ fn classify_text(old: &TextOption, new: &TextOption) -> FieldChangeKind {
             FieldChangeKind::Destructive
         });
     }
+    // Reading counts (Issue #2019) take effect only on an indexed field.
+    // Starting to record them counts the stored values, as an analyzer
+    // change does; stopping is metadata-only, as the engine reads them
+    // only where the schema says so, and the next merge drops them.
+    let records_readings = |opt: &TextOption| opt.readings && opt.indexed;
+    if !records_readings(old) && records_readings(new) {
+        kind = kind.max(if old.stored {
+            FieldChangeKind::Reindex
+        } else {
+            FieldChangeKind::Destructive
+        });
+    }
     kind
 }
 
@@ -2890,6 +2902,8 @@ mod tests {
                                         // Varied with `term_vectors`, which
                                         // takes both values (Issue #596).
                                         highlight_offsets: term_vectors,
+                                        // Varied with `doc_values` (Issue #2019).
+                                        readings: doc_values,
                                         position_increment_gap: gap,
                                         analyzer: analyzer.map(Into::into),
                                     }));
@@ -3106,9 +3120,46 @@ mod tests {
         assert!(
             unknown.contains(
                 "expected one of `indexed`, `stored`, `multi_valued`, `position_increment_gap`, \
-                 `term_vectors`, `doc_values`, `highlight_offsets`, `analyzer`"
+                 `term_vectors`, `doc_values`, `highlight_offsets`, `readings`, `analyzer`"
             ),
             "{unknown}"
         );
+    }
+
+    /// Issue #2019: starting to record a field's readings counts them from
+    /// its stored values, a `Reindex` (`Destructive` without them);
+    /// stopping is metadata-only. The option takes effect only on an
+    /// indexed field.
+    #[test]
+    fn readings_changes_are_classified_by_what_they_record() {
+        let text = |indexed: bool, stored: bool, readings: bool| {
+            FieldOption::Text(
+                TextOption::default()
+                    .indexed(indexed)
+                    .stored(stored)
+                    .readings(readings),
+            )
+        };
+        assert_eq!(
+            classify_change(&text(true, true, false), &text(true, true, true)),
+            FieldChangeKind::Reindex
+        );
+        assert_eq!(
+            classify_change(&text(true, false, false), &text(true, false, true)),
+            FieldChangeKind::Destructive,
+            "not stored: nothing to count again"
+        );
+        assert_eq!(
+            classify_change(&text(true, true, true), &text(true, true, false)),
+            FieldChangeKind::MetadataOnly
+        );
+        assert_eq!(
+            classify_change(&text(false, true, false), &text(false, true, true)),
+            FieldChangeKind::MetadataOnly,
+            "not indexed: no readings"
+        );
+        // A schema without the key reads as `false`.
+        let without: TextOption = serde_json::from_str("{}").unwrap();
+        assert!(!without.readings);
     }
 }

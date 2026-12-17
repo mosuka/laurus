@@ -51,7 +51,7 @@ Caused by:
       |
     2 | indexd = false
       | ^^^^^^
-    unknown field `indexd`, expected one of `indexed`, `stored`, `multi_valued`, `position_increment_gap`, `term_vectors`, `doc_values`, `highlight_offsets`, `analyzer`
+    unknown field `indexd`, expected one of `indexed`, `stored`, `multi_valued`, `position_increment_gap`, `term_vectors`, `doc_values`, `highlight_offsets`, `readings`, `analyzer`
 ```
 
 The same rule applies to the `schema.toml` of an existing index. laurus writes only keys it knows there, so an unknown key in it was added by hand or by a newer laurus; such an index does not open, and the error names the file and the key. Here `index/schema.toml` was edited to hold the same `indexd`:
@@ -65,7 +65,7 @@ Caused by:
       |
     2 | indexd = false
       | ^^^^^^
-    unknown field `indexd`, expected one of `indexed`, `stored`, `multi_valued`, `position_increment_gap`, `term_vectors`, `doc_values`, `highlight_offsets`, `analyzer`
+    unknown field `indexd`, expected one of `indexed`, `stored`, `multi_valued`, `position_increment_gap`, `term_vectors`, `doc_values`, `highlight_offsets`, `readings`, `analyzer`
 ```
 
 Remove the key, or open the index with the laurus version that wrote it. A new optional key is written to `schema.toml` only when it is set to something other than its default, so only an index that uses a newer setting stops opening on an older version.
@@ -107,7 +107,8 @@ analyzer = "standard"        # Analyzer for indexing and querying this field
 | `term_vectors` | `bool` | `true` | Stores term positions, read by phrase and span queries; highlighting does not use them |
 | `doc_values` | `bool` | `true` | Copies the value into DocValues, the column-oriented store [sorting](../laurus/faceting.md) and faceting/aggregation read from. Takes effect only when `stored` is also `true` — see [Common option: `doc_values`](#common-option-doc_values) below |
 | `highlight_offsets` | `bool` | `false` | Stores the field's tokens, so a search highlights the field without analyzing each hit's text again. Takes effect only when `indexed` and `stored` are both `true` — see [Stored tokens for highlighting](../concepts/schema_and_fields.md#stored-tokens-for-highlighting) |
-| `analyzer` | `string` or table | *(omit)* | Analyzer used both when indexing and when parsing queries against this field. A string names a built-in analyzer (`"standard"`, `"english"`, `"keyword"`, `"simple"`, `"noop"`) or an entry in [`[analyzers.*]`](#analyzers). A table selects a parameterized built-in preset; today only `{ language = "japanese", mode = "normal", dict = "<path>" }` (see [Text Analysis](../concepts/analysis.md#configuring-per-field-analyzers-from-a-schema)). When omitted, `"standard"` is used |
+| `readings` | `bool` | `false` | Counts how the field's terms are read, as its analyzer gives their readings (a Lindera tokenizer with `reading` set), for spell correction to suggest the terms that read as a word does. Takes effect only when `indexed` is `true` — see [Reading counts](../concepts/schema_and_fields.md#reading-counts) |
+| `analyzer` | `string` or table | *(omit)* | Analyzer used both when indexing and when parsing queries against this field. A string names a built-in analyzer (`"standard"`, `"english"`, `"keyword"`, `"simple"`, `"noop"`) or an entry in [`[analyzers.*]`](#analyzers). A table selects a parameterized built-in preset; today only `{ language = "japanese", mode = "normal", dict = "<path>" }`, which also takes `user_dict` and `reading` as the `"lindera"` tokenizer does (see [Text Analysis](../concepts/analysis.md#configuring-per-field-analyzers-from-a-schema)). When omitted, `"standard"` is used |
 
 The interactive generator (`laurus create schema`, see [Generating a Schema](#generating-a-schema)) asks whether a Text field is multi-valued and, when it is, for its position increment gap.
 
@@ -586,7 +587,7 @@ Each component is a table whose `type` key selects the component; its other keys
 | `"unicode_word"` | -- | -- | Splits on Unicode word boundaries |
 | `"regex"` | -- | `pattern` (default `\w+`), `gaps` (default `false`) | Emits each match of `pattern` as a token. With `gaps = true`, `pattern` matches the separators between tokens instead |
 | `"ngram"` | `min_gram`, `max_gram` | -- | Emits every n-gram from `min_gram` to `max_gram` characters long |
-| `"lindera"` | `mode`, `dict` | `user_dict` | Morphological analysis with [Lindera](https://github.com/lindera/lindera). `mode` is `"normal"` or `"decompose"`. `dict` is the path to a Lindera dictionary directory and `user_dict` the path to a user dictionary; laurus does not embed a dictionary, so `dict` must exist on disk |
+| `"lindera"` | `mode`, `dict` | `user_dict`, `reading` | Morphological analysis with [Lindera](https://github.com/lindera/lindera). `mode` is `"normal"` or `"decompose"`. `dict` is the path to a Lindera dictionary directory and `user_dict` the path to a user dictionary; laurus does not embed a dictionary, so `dict` must exist on disk. `reading` names the dictionary field each token's reading is taken from (`"reading"` for IPADIC, `"phonological_surface_form"` for UniDic), for a field that sets `readings`; a name the dictionary lacks is an error when the analyzer is built |
 | `"whole"` | -- | -- | Emits the whole input as a single token |
 
 ### Char filters

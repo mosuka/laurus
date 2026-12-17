@@ -274,6 +274,7 @@ impl PhpSchema {
                 term_vectors: termVectors,
                 doc_values: docValues,
                 highlight_offsets: highlightOffsets,
+                readings: false,
                 analyzer: analyzer.map(laurus::AnalyzerSpec::Named),
             }),
         )

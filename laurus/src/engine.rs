@@ -17,6 +17,8 @@ pub mod phrase_suggest;
 pub mod query;
 #[cfg(test)]
 mod query_limits_tests;
+#[cfg(test)]
+mod readings_tests;
 mod rescore;
 pub mod schema;
 pub mod search;

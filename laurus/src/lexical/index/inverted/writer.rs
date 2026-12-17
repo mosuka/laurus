@@ -15,7 +15,7 @@ use crate::analysis::token::{Token, TokenPositions, flatten_token_graph};
 use crate::data::DataValue;
 use crate::error::{LaurusError, Result};
 use crate::lexical::core::analyzed::{
-    AnalyzedDocument, AnalyzedTerm, BufferedDocument, field_length_from_terms,
+    AnalyzedDocument, AnalyzedTerm, BufferedDocument, TermReading, field_length_from_terms,
 };
 use crate::lexical::core::document::Document;
 
@@ -35,6 +35,9 @@ use crate::lexical::index::structures::highlight_offsets::{
     HIGHLIGHT_OFFSETS_SUFFIX, HighlightOffsetsBuilder, RecordEncoder,
 };
 use crate::lexical::index::structures::norms::{NormsBuilder, TermTotals};
+use crate::lexical::index::structures::readings::{
+    READINGS_SUFFIX, ReadingCounts, ReadingsReader, term_readings,
+};
 use crate::lexical::writer::LexicalIndexWriter;
 
 use crate::storage::Storage;
@@ -127,6 +130,18 @@ pub struct InvertedIndexWriterConfig {
     /// it to `true`. Empty in the normal document-indexing path, where
     /// `Self::stores_highlight_offsets` resolves from `fields`.
     pub field_highlight_offsets: HashMap<String, bool>,
+
+    /// Per-field override for whether a field records how its terms are
+    /// read (Issue #2019), keyed by field name.
+    ///
+    /// Set only when a segment merge or a field rebuild writes documents,
+    /// from the current schema, as [`Self::field_highlight_offsets`] is: a
+    /// merge adds up the counts a source segment has only for a field this
+    /// map does not set to `false`, and a field rebuild counts the target
+    /// field's readings only when this map sets it to `true`. Empty in the
+    /// normal document-indexing path, where `Self::records_readings`
+    /// resolves from `fields`.
+    pub field_readings: HashMap<String, bool>,
 }
 
 impl std::fmt::Debug for InvertedIndexWriterConfig {
@@ -157,6 +172,7 @@ impl Default for InvertedIndexWriterConfig {
             field_term_positions: HashMap::new(),
             field_doc_values: HashMap::new(),
             field_highlight_offsets: HashMap::new(),
+            field_readings: HashMap::new(),
         }
     }
 }
@@ -228,6 +244,29 @@ impl InvertedIndexWriterConfig {
         }
         highlight_offsets_for(self.fields.get(field_name))
     }
+
+    /// Resolves whether `field_name` records how its terms are read
+    /// (Issue #2019), as [`Self::stores_highlight_offsets`] resolves its
+    /// option: `field_readings[field_name]` when set, else the schema's
+    /// `readings` of an indexed `Text` field, else `false`.
+    pub(crate) fn records_readings(&self, field_name: &str) -> bool {
+        if let Some(&override_value) = self.field_readings.get(field_name) {
+            return override_value;
+        }
+        readings_for(self.fields.get(field_name))
+    }
+}
+
+/// Whether a field with `option` records how its terms are read
+/// (Issue #2019): a `Text` field that sets `readings` and is `indexed`.
+/// Shared by the writer and
+/// [`DocumentParser`](crate::lexical::core::parser::DocumentParser), as
+/// [`highlight_offsets_for`] is.
+pub(crate) fn readings_for(option: Option<&FieldOption>) -> bool {
+    matches!(
+        option,
+        Some(FieldOption::Text(opt)) if opt.readings && opt.indexed
+    )
 }
 
 /// Whether a field with `option` stores its tokens for highlighting
@@ -349,6 +388,13 @@ pub struct InvertedIndexWriter {
     /// emptied: removing an entry leaves its points in place, and the flush
     /// skips them because the entry is no longer in [`Self::buffered_docs`].
     point_columns: PointColumns,
+
+    /// The reading counts of the segment being buffered (Issue #2019), of
+    /// every field that records readings, added up as documents arrive and
+    /// as a merge adds its sources' counts. Kept for the whole segment
+    /// rather than per document, so the buffer grows with the fields'
+    /// vocabulary, not with the documents.
+    reading_counts: ReadingCounts,
 
     /// Sequence number the next buffered entry takes (Issue #1165). Reset
     /// with the buffer, so it also counts the entries since then, removed
@@ -557,17 +603,30 @@ pub(crate) fn analyze_field_value(
     analyzer: &Arc<dyn Analyzer>,
     position_increment_gap: u32,
 ) -> Result<(Vec<AnalyzedTerm>, Vec<Vec<f64>>)> {
-    let (terms, points, _) =
-        analyze_field_value_for(field_name, val, analyzer, position_increment_gap, false)?;
+    let (terms, points, _, _) = analyze_field_value_for(
+        field_name,
+        val,
+        analyzer,
+        position_increment_gap,
+        false,
+        false,
+    )?;
     Ok((terms, points))
 }
 
-/// A field value's analyzed terms, its BKD points, and its `.hlo` record
-/// (Issue #596): what [`analyze_field_value_for`] returns.
-pub(crate) type AnalyzedValue = (Vec<AnalyzedTerm>, Vec<Vec<f64>>, Option<Vec<u8>>);
+/// A field value's analyzed terms, its BKD points, its `.hlo` record
+/// (Issue #596) and its terms' readings (Issue #2019): what
+/// [`analyze_field_value_for`] returns.
+pub(crate) type AnalyzedValue = (
+    Vec<AnalyzedTerm>,
+    Vec<Vec<f64>>,
+    Option<Vec<u8>>,
+    Vec<TermReading>,
+);
 
 /// [`analyze_field_value`], and, with `highlight_offsets`, the `.hlo`
-/// record of a text value's tokens (Issue #596).
+/// record of a text value's tokens (Issue #596), and, with `readings`, how
+/// its tokens were read (Issue #2019).
 ///
 /// The record holds the tokens exactly as the analyzer produced them, one
 /// element per value of a [`DataValue::TextArray`], so the highlighter
@@ -575,18 +634,22 @@ pub(crate) type AnalyzedValue = (Vec<AnalyzedTerm>, Vec<Vec<f64>>, Option<Vec<u8
 ///
 /// # Returns
 ///
-/// `(terms, points, record)`, where `record` is `None` without
-/// `highlight_offsets` or for a value that is not text.
+/// `(terms, points, record, readings)`, where `record` is `None` without
+/// `highlight_offsets` or for a value that is not text, and `readings` is
+/// empty without `readings`, for a value that is not text, and for tokens
+/// the analyzer gave no reading.
 pub(crate) fn analyze_field_value_for(
     field_name: &str,
     val: &DataValue,
     analyzer: &Arc<dyn Analyzer>,
     position_increment_gap: u32,
     highlight_offsets: bool,
+    readings: bool,
 ) -> Result<AnalyzedValue> {
     let mut terms = Vec::new();
     let mut points = Vec::new();
     let mut record = None;
+    let mut read = Vec::new();
     match val {
         DataValue::Text(text) => {
             // Use analyzer from config (can be PerFieldAnalyzer for field-specific analysis)
@@ -601,6 +664,9 @@ pub(crate) fn analyze_field_value_for(
                 let mut encoder = RecordEncoder::new(1);
                 encoder.push_element(&token_vec);
                 record = Some(encoder.finish());
+            }
+            if readings {
+                read = term_readings(&token_vec);
             }
             terms = tokens_to_analyzed_terms(token_vec);
         }
@@ -798,6 +864,7 @@ pub(crate) fn analyze_field_value_for(
             // element's own text, as the engine highlights element by
             // element (#1175).
             let mut encoder = highlight_offsets.then(|| RecordEncoder::new(arr.len()));
+            let mut read_at: AHashMap<(String, String), usize> = AHashMap::new();
             for (idx, text) in arr.iter().enumerate() {
                 if idx > 0 {
                     base = base.saturating_add(position_increment_gap);
@@ -811,6 +878,26 @@ pub(crate) fn analyze_field_value_for(
                 let element_tokens: Vec<Token> = tokens.collect();
                 if let Some(encoder) = encoder.as_mut() {
                     encoder.push_element(&element_tokens);
+                }
+                if readings {
+                    // The same term and reading in two elements is one entry
+                    // with their counts added.
+                    for element_reading in term_readings(&element_tokens) {
+                        let key = (
+                            element_reading.term.clone(),
+                            element_reading.reading.clone(),
+                        );
+                        match read_at.get(&key) {
+                            Some(&index) => {
+                                let entry: &mut TermReading = &mut read[index];
+                                entry.count += element_reading.count;
+                            }
+                            None => {
+                                read_at.insert(key, read.len());
+                                read.push(element_reading);
+                            }
+                        }
+                    }
                 }
                 let element_terms = tokens_to_analyzed_terms(element_tokens);
                 // Positions, not tokens: stacked synonyms share one.
@@ -848,7 +935,7 @@ pub(crate) fn analyze_field_value_for(
             "field '{field_name}': a NaN value cannot be indexed"
         )));
     }
-    Ok((terms, points, record))
+    Ok((terms, points, record, read))
 }
 
 /// The position-increment gap [`analyze_field_value`] must use for
@@ -1067,6 +1154,7 @@ impl InvertedIndexWriter {
             stale_doc_ids: AHashSet::new(),
             buffered_doc_ids: AHashSet::new(),
             point_columns: PointColumns::default(),
+            reading_counts: ReadingCounts::default(),
             next_seq: 0,
             next_doc_id,
             current_segment,
@@ -1230,6 +1318,7 @@ impl InvertedIndexWriter {
             field_lengths,
             point_values,
             highlight_tokens,
+            term_readings,
         } = analyzed_doc;
 
         // The postings are the only consumer of the analyzed terms, so they
@@ -1245,6 +1334,13 @@ impl InvertedIndexWriter {
             self.point_columns.append(field, seq, points);
         }
         self.next_seq = next_seq;
+
+        // The readings go to the segment's counts (Issue #2019). A version
+        // of the document removed before the flush keeps its counts, as a
+        // deleted document does in a merge.
+        for (field, readings) in &term_readings {
+            self.reading_counts.add_document(field, readings);
+        }
 
         // Buffer the rest with the assigned ID
         let buffered = BufferedDocument {
@@ -1463,6 +1559,7 @@ impl InvertedIndexWriter {
         let mut stored_fields = AHashMap::new();
         let mut point_values = AHashMap::new();
         let mut highlight_tokens = AHashMap::new();
+        let mut term_readings = AHashMap::new();
 
         // Process each field in the document
         for (field_name, val) in fields {
@@ -1504,12 +1601,13 @@ impl InvertedIndexWriter {
 
             // Index the field if enabled
             if should_index {
-                let (terms, points, record) = analyze_field_value_for(
+                let (terms, points, record, readings) = analyze_field_value_for(
                     field_name,
                     val,
                     &self.config.analyzer,
                     position_increment_gap_for(option),
                     self.config.stores_highlight_offsets(field_name),
+                    self.config.records_readings(field_name),
                 )?;
                 if !terms.is_empty() {
                     field_terms.insert(field_name.to_string(), terms);
@@ -1519,6 +1617,9 @@ impl InvertedIndexWriter {
                 }
                 if let Some(record) = record {
                     highlight_tokens.insert(field_name.to_string(), record);
+                }
+                if !readings.is_empty() {
+                    term_readings.insert(field_name.to_string(), readings);
                 }
             }
 
@@ -1543,6 +1644,7 @@ impl InvertedIndexWriter {
             field_lengths,
             point_values,
             highlight_tokens,
+            term_readings,
         })
     }
 
@@ -1759,7 +1861,19 @@ impl InvertedIndexWriter {
         self.stale_doc_ids.clear();
         self.inverted_index = TermPostingIndex::new();
         self.point_columns = PointColumns::default();
+        self.reading_counts = ReadingCounts::default();
         self.next_seq = 0;
+    }
+
+    /// Add a source segment's reading counts (Issue #2019) to the segment
+    /// being buffered, for each field `keep` accepts: a merge adds up its
+    /// sources' counts, as it has no tokens to read them from.
+    pub(crate) fn add_reading_counts(
+        &mut self,
+        part: &ReadingsReader,
+        keep: impl Fn(&str) -> bool,
+    ) {
+        self.reading_counts.add_part(part, keep);
     }
 
     /// Flush the current segment to disk.
@@ -1887,7 +2001,22 @@ impl InvertedIndexWriter {
         self.write_doc_values(&mut sink)?;
         self.write_bkd_trees(&mut sink, &point_columns, &live)?;
         self.write_highlight_offsets(&mut sink, norms.doc_ids())?;
+        self.write_readings(&mut sink)?;
         sink.finish()
+    }
+
+    /// Write the `.rdg` part (Issue #2019): the reading counts of every
+    /// field that records them. A segment with none gets no part.
+    fn write_readings(&self, sink: &mut PartSink<'_>) -> Result<()> {
+        if self.reading_counts.is_empty() {
+            return Ok(());
+        }
+        let output = sink.part(READINGS_SUFFIX)?;
+        let mut writer = StructWriter::new(output);
+        self.reading_counts.write_to(&mut writer)?;
+        writer.close()?;
+        sink.seal()?;
+        Ok(())
     }
 
     /// Write the `.hlo` part (Issue #596): the tokens of every field that

@@ -5,5 +5,6 @@ pub mod doc_id_set;
 pub mod doc_values;
 pub(crate) mod highlight_offsets;
 pub mod norms;
+pub(crate) mod readings;
 pub mod stored_fields;
 pub mod visitor;
