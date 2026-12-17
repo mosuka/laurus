@@ -166,6 +166,13 @@ message TextOption {
   // the engine's default" (currently `false`), for the same reason as
   // `term_vectors` above (Issue #1879).
   optional bool highlight_offsets = 8;
+  // Whether the field records how its terms are read (Issue #2019), for
+  // spell correction to suggest the terms that read as a word does. It
+  // takes effect only on an indexed field whose analyzer gives readings
+  // (a Lindera tokenizer, or the Japanese preset, with `reading` set).
+  // Unset means "use the engine's default" (currently `false`), for the
+  // same reason as `term_vectors` above.
+  optional bool readings = 9;
 }
 
 // Reference to an analyzer for a text field.
@@ -201,6 +208,10 @@ message JapaneseAnalyzerSpec {
   string dict = 2;
   // Optional user dictionary path. Empty string means none.
   string user_dict = 3;
+  // The dictionary field each token's reading is taken from ("reading"
+  // for IPADIC, "phonological_surface_form" for UniDic), for a field that
+  // records readings (Issue #2019). Empty string means none.
+  string reading = 4;
 }
 
 message IntegerOption {

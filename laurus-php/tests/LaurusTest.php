@@ -4420,6 +4420,29 @@ class LaurusTest extends TestCase
         $this->assertStringNotContainsString("highlight_offsets = true", $toml);
     }
 
+    // ── readings (Issue #2019) ──────────────────────────────────────────────
+    //
+    // The option records how a text field's terms are read, so that spell
+    // correction can suggest the terms that read as a typed word does. It
+    // used to be fixed to false in the binding; the persisted schema.toml
+    // shows what reached the index. The parameter comes last, after
+    // highlightOffsets, so earlier positional callers keep working.
+
+    public function testReadingsReachesTheIndexSchema(): void
+    {
+        $on = $this->highlightOffsetsSchemaToml([true, true, true, true, null, false, 100, false, true]);
+        $this->assertStringContainsString("readings = true", $on);
+        $off = $this->highlightOffsetsSchemaToml([true, true, true, true, null, false, 100, false, false]);
+        $this->assertStringContainsString("readings = false", $off);
+    }
+
+    public function testReadingsDefaultsToFalse(): void
+    {
+        $toml = $this->highlightOffsetsSchemaToml([]);
+        $this->assertStringContainsString("readings = false", $toml);
+        $this->assertStringNotContainsString("readings = true", $toml);
+    }
+
     // ── Spelling suggestions (Issue #1945) ───────────────────────────────
 
     /**

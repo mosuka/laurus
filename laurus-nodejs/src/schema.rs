@@ -200,7 +200,14 @@ impl JsSchema {
     ///   highlighting, so a search highlights it without analyzing each
     ///   hit's text again, with the same highlights, at the cost of index
     ///   space (default `false`). Takes effect only when `indexed` and
-    ///   `stored` are both `true`. Appended last so existing positional
+    ///   `stored` are both `true`. Appended after `positionIncrementGap` so
+    ///   earlier positional callers keep working.
+    /// * `readings` - When `true`, the field records how its terms are read,
+    ///   as its analyzer gives their readings (a Lindera tokenizer with
+    ///   `reading` set, registered via `addAnalyzer`), so that spell
+    ///   correction can suggest the terms that read as a typed word does,
+    ///   at the cost of index space (default `false`). Takes effect only
+    ///   when `indexed` is `true`. Appended last so existing positional
     ///   callers keep working.
     ///
     /// # Errors
@@ -221,6 +228,7 @@ impl JsSchema {
         multi_valued: Option<bool>,
         position_increment_gap: Option<f64>,
         highlight_offsets: Option<bool>,
+        readings: Option<bool>,
     ) -> Result<()> {
         let position_increment_gap = optional_unsigned_param(
             "Schema.addTextField",
@@ -238,7 +246,7 @@ impl JsSchema {
                 term_vectors: term_vectors.unwrap_or(true),
                 doc_values: doc_values.unwrap_or(true),
                 highlight_offsets: highlight_offsets.unwrap_or(false),
-                readings: false,
+                readings: readings.unwrap_or(false),
                 analyzer: analyzer.map(laurus::AnalyzerSpec::Named),
             }),
         )

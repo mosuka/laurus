@@ -900,7 +900,7 @@ Create an empty schema.
 
 ### Methods
 
-#### `addTextField(name, stored?, indexed?, termVectors?, docValues?, analyzer?, multiValued?, positionIncrementGap?, highlightOffsets?)`
+#### `addTextField(name, stored?, indexed?, termVectors?, docValues?, analyzer?, multiValued?, positionIncrementGap?, highlightOffsets?, readings?)`
 
 Add a full-text field. `docValues` controls whether the value is also
 copied into DocValues, the column-oriented store sort/facet/aggregation
@@ -912,14 +912,19 @@ name of a runtime analyzer registered via `addAnalyzer()`. Pass
 query then matches if any element contains the term, and a phrase query
 never spans two elements unless its slop reaches `positionIncrementGap`
 (default `100`; `0` numbers the elements as if concatenated). Values are
-read back as an array of strings. Pass `true` as `highlightOffsets`, the
-last argument, to store the field's tokens for highlighting (Issue #1879):
-a search then highlights the field without analyzing each hit's text
-again. It takes effect only when the field is indexed and stored.
+read back as an array of strings. Pass `true` as `highlightOffsets` to
+store the field's tokens for highlighting (Issue #1879): a search then
+highlights the field without analyzing each hit's text again. It takes
+effect only when the field is indexed and stored. Pass `true` as
+`readings`, the last argument, to record how the field's terms are read
+(Issue #2019), so that spell correction can suggest the terms that read
+as a typed word does; the analyzer has to give readings (a
+`JapaneseAnalyzer` built with a `reading` field), and it takes effect
+only when the field is indexed.
 
 For Japanese morphological analysis, build a `JapaneseAnalyzer` from
 raw IPADIC bytes and register it with `addAnalyzer()` first; see
-[`JapaneseAnalyzer.fromBytes`](#japaneseanalyzerfrombytesmetadata-dicttrie--mode)
+[`JapaneseAnalyzer.fromBytes`](#japaneseanalyzerfrombytesmetadata-dicttrie--mode-reading)
 and [`addAnalyzer`](#addanalyzername-analyzer) below.
 
 #### `addIntegerField(name, stored?, indexed?, multiValued?, docValues?)`
@@ -1063,7 +1068,7 @@ parameter-less built-in names and before `schema.analyzers` definitions
 when text fields reference an analyzer by name.
 
 Currently only `JapaneseAnalyzer` instances built via
-[`JapaneseAnalyzer.fromBytes`](#japaneseanalyzerfrombytesmetadata-dicttrie--mode)
+[`JapaneseAnalyzer.fromBytes`](#japaneseanalyzerfrombytesmetadata-dicttrie--mode-reading)
 are accepted here. The runtime registry is the only practical way to use
 the Japanese analyzer in browser WASM, where the
 `{ "language": "japanese", "dict": ... }` preset cannot resolve a
@@ -1245,7 +1250,7 @@ See [Schema Format Reference → Analyzers](../laurus-cli/schema_format.md#analy
 | `"unicode_word"` | -- | -- |
 | `"regex"` | -- | `pattern` (default `\w+`), `gaps` (default `false`) |
 | `"ngram"` | `min_gram`, `max_gram` | -- |
-| `"lindera"` | `mode`, `dict` | `user_dict` |
+| `"lindera"` | `mode`, `dict` | `user_dict`, `reading` |
 | `"whole"` | -- | -- |
 
 **Char filters** (`charFilters`, applied to raw text before tokenization):
@@ -1328,11 +1333,11 @@ Lindera version laurus is built with (7.1.0): one of another dictionary
 format, such as an archive of Lindera 6.x, is refused with a message
 telling to rebuild or download a matching dictionary (Issue #1795).
 
-#### `JapaneseAnalyzer.fromBytes(metadata, dictTrie, ..., mode?)`
+#### `JapaneseAnalyzer.fromBytes(metadata, dictTrie, ..., mode?, reading?)`
 
 Static factory that builds an analyzer from raw IPADIC bytes.
 
-Arguments (all `Uint8Array` except `mode`):
+Arguments (all `Uint8Array` except `mode` and `reading`):
 
 | Argument | Source file |
 | ---- | ---- |
@@ -1346,9 +1351,10 @@ Arguments (all `Uint8Array` except `mode`):
 | `charDef` | `char_def.bin` |
 | `unk` | `unk.bin` |
 | `mode` | `"normal"` (default) or `"decompose"` |
+| `reading` | The dictionary field each token's reading comes from (Issue #2019): `"reading"` for IPADIC, `"phonological_surface_form"` for UniDic. Omitted, the tokens get no readings. Needed for a field with `readings` |
 
-Throws if any component fails to deserialize or the mode string is
-invalid.
+Throws if any component fails to deserialize, the mode string is
+invalid, or the dictionary has no field named `reading`.
 
 ```javascript
 import { JapaneseAnalyzer } from "laurus-wasm";

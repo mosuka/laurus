@@ -154,8 +154,11 @@ does (`LexicalIndexReader::terms_read_as`).
 - The option takes effect only on an `indexed` field and is off by default.
   Turning it on rebuilds the field from its stored values (a reindex); turning
   it off stops reading the counts, and the next merge drops them.
-- The option is set in a schema file or with `TextOption::readings`. The gRPC
-  API, the HTTP gateway, MCP, the CLI and the bindings do not set it yet.
+- The option is set in a schema file, with `TextOption::readings`, as a text
+  option's `readings` in the gRPC API, the HTTP gateway and MCP, in the
+  `laurus create index` wizard, or with the bindings' `add_text_field`
+  (`addTextField`). The `japanese` preset takes `reading` the same ways, and
+  WASM's `JapaneseAnalyzer.fromBytes` takes it as its last argument.
 
 ### Vector Fields
 

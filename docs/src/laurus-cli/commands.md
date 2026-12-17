@@ -105,7 +105,7 @@ The wizard guides you through:
 
 | Type | Category | Options |
 | :--- | :--- | :--- |
-| `Text` | Lexical | `indexed`, `stored`, `term_vectors`, `highlight_offsets` (asked for an indexed and stored field) |
+| `Text` | Lexical | `indexed`, `stored`, `term_vectors`, `highlight_offsets` (asked for an indexed and stored field), the `japanese` analyzer's `reading` field, and `readings` (asked for an indexed field whose `japanese` analyzer has a `reading` field) |
 | `Integer` | Lexical | `indexed`, `stored` |
 | `Float` | Lexical | `indexed`, `stored` |
 | `Boolean` | Lexical | `indexed`, `stored` |

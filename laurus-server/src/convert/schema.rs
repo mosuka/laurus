@@ -161,6 +161,7 @@ pub fn field_option_to_proto(fo: &FieldOption) -> v1::FieldOption {
             multi_valued: o.multi_valued,
             position_increment_gap: Some(o.position_increment_gap),
             highlight_offsets: Some(o.highlight_offsets),
+            readings: Some(o.readings),
         })),
         FieldOption::Integer(o) => Some(Opt::Integer(v1::IntegerOption {
             indexed: Some(o.indexed),
@@ -266,9 +267,9 @@ pub fn field_option_from_proto(fo: &v1::FieldOption) -> Result<FieldOption, Stri
         // An unset optional value of a lexical option is the core option's
         // default, as an omitted key in `schema.toml` is: `indexed` and
         // `stored` (Issue #1709), `term_vectors` (#1083), `doc_values`
-        // (#1047), `position_increment_gap` (#1175) and `highlight_offsets`
-        // (#1879). Each arm is a struct literal, so a field added to an
-        // option has to be handled here.
+        // (#1047), `position_increment_gap` (#1175), `highlight_offsets`
+        // (#1879) and `readings` (#2019). Each arm is a struct literal, so a
+        // field added to an option has to be handled here.
         Some(Opt::Text(o)) => {
             let default = TextOption::default();
             FieldOption::Text(TextOption {
@@ -281,7 +282,7 @@ pub fn field_option_from_proto(fo: &v1::FieldOption) -> Result<FieldOption, Stri
                 term_vectors: o.term_vectors.unwrap_or(default.term_vectors),
                 doc_values: o.doc_values.unwrap_or(default.doc_values),
                 highlight_offsets: o.highlight_offsets.unwrap_or(default.highlight_offsets),
-                readings: false,
+                readings: o.readings.unwrap_or(default.readings),
                 analyzer: o.analyzer.as_ref().and_then(analyzer_spec_from_proto),
             })
         }
@@ -621,12 +622,12 @@ fn builtin_analyzer_spec_to_proto(spec: &BuiltinAnalyzerSpec) -> v1::BuiltinAnal
             mode,
             dict,
             user_dict,
-            // Not in the proto yet (Issue #2019).
-            reading: _,
+            reading,
         } => v1::builtin_analyzer_spec::Preset::Japanese(v1::JapaneseAnalyzerSpec {
             mode: mode.clone(),
             dict: dict.clone(),
             user_dict: user_dict.clone().unwrap_or_default(),
+            reading: reading.clone().unwrap_or_default(),
         }),
     };
     v1::BuiltinAnalyzerSpec {
@@ -650,8 +651,11 @@ fn builtin_analyzer_spec_from_proto(
             } else {
                 Some(jp.user_dict.clone())
             },
-            // Not in the proto yet (Issue #2019).
-            reading: None,
+            reading: if jp.reading.is_empty() {
+                None
+            } else {
+                Some(jp.reading.clone())
+            },
         }),
     }
 }
@@ -2017,6 +2021,7 @@ mod tests {
                 multi_valued: true,
                 position_increment_gap: None,
                 highlight_offsets: None,
+                readings: None,
             })),
         };
         match field_option_from_proto(&proto) {
@@ -2235,6 +2240,83 @@ mod tests {
                 !o.highlight_offsets,
                 "unset highlight_offsets must default to false"
             ),
+            other => panic!("expected FieldOption::Text, got {other:?}"),
+        }
+    }
+
+    /// Issue #2019: a Text field's `readings` and the Japanese preset's
+    /// `reading` go through the proto both ways, and a client that leaves
+    /// them unset gets the defaults (`false`, none). They used to be set to
+    /// the defaults on the way in and dropped on the way out, so a field
+    /// made through the server could not record readings.
+    #[test]
+    fn readings_and_the_presets_reading_round_trip_through_proto() {
+        let text = |readings: bool, reading: Option<&str>| {
+            FieldOption::Text(TextOption {
+                readings,
+                analyzer: Some(AnalyzerSpec::Builtin(BuiltinAnalyzerSpec::Japanese {
+                    mode: "normal".to_string(),
+                    dict: "/dict".to_string(),
+                    user_dict: None,
+                    reading: reading.map(str::to_string),
+                })),
+                ..Default::default()
+            })
+        };
+        let schema = Schema::builder()
+            .add_field("on", text(true, Some("reading")))
+            .add_field("off", text(false, None))
+            .build();
+
+        let proto = to_proto(&schema);
+        let proto_text = |proto: &v1::Schema, name: &str| -> v1::TextOption {
+            match proto.fields[name].option.as_ref() {
+                Some(v1::field_option::Option::Text(t)) => t.clone(),
+                other => panic!("{name}: unexpected proto option: {other:?}"),
+            }
+        };
+        let proto_reading = |text: &v1::TextOption| -> String {
+            match text.analyzer.as_ref().and_then(|a| a.spec.as_ref()) {
+                Some(v1::analyzer_spec::Spec::Builtin(v1::BuiltinAnalyzerSpec {
+                    preset: Some(v1::builtin_analyzer_spec::Preset::Japanese(jp)),
+                })) => jp.reading.clone(),
+                other => panic!("unexpected proto analyzer: {other:?}"),
+            }
+        };
+        assert_eq!(proto_text(&proto, "on").readings, Some(true));
+        assert_eq!(proto_text(&proto, "off").readings, Some(false));
+        assert_eq!(proto_reading(&proto_text(&proto, "on")), "reading");
+        assert_eq!(proto_reading(&proto_text(&proto, "off")), "");
+
+        let back = from_proto(&proto).expect("from_proto must succeed");
+        for (name, readings, reading) in [("on", true, Some("reading")), ("off", false, None)] {
+            match back.fields.get(name) {
+                Some(FieldOption::Text(o)) => {
+                    assert_eq!(o.readings, readings, "{name}: readings");
+                    match o.analyzer.as_ref() {
+                        Some(AnalyzerSpec::Builtin(BuiltinAnalyzerSpec::Japanese {
+                            reading: back,
+                            ..
+                        })) => assert_eq!(back.as_deref(), reading, "{name}: reading"),
+                        other => panic!("{name}: unexpected analyzer: {other:?}"),
+                    }
+                }
+                other => panic!("{name}: expected FieldOption::Text, got {other:?}"),
+            }
+        }
+
+        // A client that leaves `readings` unset gets the default, `false`.
+        let mut unset = proto.clone();
+        if let Some(v1::field_option::Option::Text(t)) =
+            unset.fields.get_mut("on").and_then(|f| f.option.as_mut())
+        {
+            t.readings = None;
+        }
+        let back = from_proto(&unset).expect("from_proto must succeed");
+        match back.fields.get("on") {
+            Some(FieldOption::Text(o)) => {
+                assert!(!o.readings, "unset readings must default to false")
+            }
             other => panic!("expected FieldOption::Text, got {other:?}"),
         }
     }

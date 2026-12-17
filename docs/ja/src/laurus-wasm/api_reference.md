@@ -812,7 +812,7 @@ for (let i = 0; i < 10000; i++) {
 
 ### メソッド
 
-#### `addTextField(name, stored?, indexed?, termVectors?, docValues?, analyzer?, multiValued?, positionIncrementGap?, highlightOffsets?)`
+#### `addTextField(name, stored?, indexed?, termVectors?, docValues?, analyzer?, multiValued?, positionIncrementGap?, highlightOffsets?, readings?)`
 
 全文検索テキストフィールドを追加します。`docValues` は値を DocValues
 （ソート・ファセット・集計が読み取る列指向ストア）にもコピーするかどうかを
@@ -823,13 +823,16 @@ for (let i = 0; i < 10000; i++) {
 文字列の配列を受け付け（Issue #1175）、term クエリは**いずれかの要素**がタームを含めばマッチし、
 フレーズクエリは slop が `positionIncrementGap`（デフォルト `100`。`0` にすると要素を連結したものとして付番）
 に達しない限り 2 つの要素をまたぎません。値は文字列の配列として読み戻されます。
-最後の引数 `highlightOffsets` に `true` を渡すと、フィールドのトークンをハイライトのために
+`highlightOffsets` に `true` を渡すと、フィールドのトークンをハイライトのために
 保存し（Issue #1879）、検索は hit ごとに本文を解析し直さずにハイライトします。効くのは、
-indexed かつ stored のフィールドだけです。
+indexed かつ stored のフィールドだけです。最後の引数 `readings` に `true` を渡すと、
+フィールドの語がどう読まれたかを記録し（Issue #2019）、綴りの訂正が、打った語と同じ読みの語を
+候補にできるようにします。アナライザが読みを出す必要があり（`reading` を指定して構築した
+`JapaneseAnalyzer`）、効くのは indexed のフィールドだけです。
 
 日本語の形態素解析を行う場合は、まず `JapaneseAnalyzer` を IPADIC の
 バイト列から構築し、`addAnalyzer()` で登録してください。
-[`JapaneseAnalyzer.fromBytes`](#japaneseanalyzerfrombytesmetadata-dicttrie--mode)
+[`JapaneseAnalyzer.fromBytes`](#japaneseanalyzerfrombytesmetadata-dicttrie--mode-reading)
 と [`addAnalyzer`](#addanalyzername-analyzer) を参照。
 
 #### `addIntegerField(name, stored?, indexed?, multiValued?, docValues?)`
@@ -955,7 +958,7 @@ await index.putDocument("doc1", { title: "Rust", tokens: [[0.9, 0.2], [0.1, 0.8]
 フィールドが `Named` 形式で analyzer を参照するときに、組込名や
 `schema.analyzers` 定義よりも先に解決されます。
 
-現状は [`JapaneseAnalyzer.fromBytes`](#japaneseanalyzerfrombytesmetadata-dicttrie--mode)
+現状は [`JapaneseAnalyzer.fromBytes`](#japaneseanalyzerfrombytesmetadata-dicttrie--mode-reading)
 で構築した `JapaneseAnalyzer` のみ受け付けます。ブラウザ WASM では
 `{ "language": "japanese", "dict": ... }` プリセットがファイルシステム
 パスを解決できないため、ランタイムレジストリ経由が日本語 analyzer を
@@ -1126,7 +1129,7 @@ schema.addTextField("title", undefined, undefined, undefined, undefined, "ngram3
 | `"unicode_word"` | -- | -- |
 | `"regex"` | -- | `pattern`（デフォルト `\w+`）、`gaps`（デフォルト `false`） |
 | `"ngram"` | `min_gram`、`max_gram` | -- |
-| `"lindera"` | `mode`、`dict` | `user_dict` |
+| `"lindera"` | `mode`、`dict` | `user_dict`、`reading` |
 | `"whole"` | -- | -- |
 
 **文字フィルタ**（`charFilters`、トークン化前の生テキストに適用）:
@@ -1209,11 +1212,11 @@ Lindera の版（7.1.0）のものでなければなりません。Lindera 6.x �
 ように辞書の形式が違うものは、合う辞書を作り直すか取得するよう促す
 メッセージで拒否されます（Issue #1795）。
 
-#### `JapaneseAnalyzer.fromBytes(metadata, dictTrie, ..., mode?)`
+#### `JapaneseAnalyzer.fromBytes(metadata, dictTrie, ..., mode?, reading?)`
 
 IPADIC のバイト列から analyzer を構築する static ファクトリ。
 
-引数（`mode` 以外はすべて `Uint8Array`）:
+引数（`mode` と `reading` 以外はすべて `Uint8Array`）:
 
 | 引数 | 対応するファイル |
 | ---- | ---- |
@@ -1227,9 +1230,10 @@ IPADIC のバイト列から analyzer を構築する static ファクトリ。
 | `charDef` | `char_def.bin` |
 | `unk` | `unk.bin` |
 | `mode` | `"normal"`（デフォルト）/ `"decompose"` |
+| `reading` | 各トークンの読みを取る辞書の欄の名前（Issue #2019）。IPADIC は `"reading"`、UniDic は `"phonological_surface_form"`。省略するとトークンに読みは付かない。`readings` のフィールドに要る |
 
-いずれかのコンポーネントの deserialization に失敗した場合、または
-mode 文字列が不正な場合は throw します。
+いずれかのコンポーネントの deserialization に失敗した場合、mode 文字列が
+不正な場合、または辞書に `reading` という名前の欄が無い場合は throw します。
 
 ```javascript
 import { JapaneseAnalyzer } from "laurus-wasm";

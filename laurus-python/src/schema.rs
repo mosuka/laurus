@@ -27,8 +27,9 @@ use crate::errors::io_err_with_path;
 /// the core [`AnalyzerSpec`], in the shape `schema.toml` uses, as analyzer
 /// components are: a `"language"` key naming the preset (currently only
 /// `"japanese"`) plus its parameters (`"dict"` for Japanese, optionally
-/// `"mode"` and `"user_dict"`). A key the preset does not take raises
-/// `ValueError` (Issue #1700), as does a missing or mistyped parameter.
+/// `"mode"`, `"user_dict"` and `"reading"`). A key the preset does not take
+/// raises `ValueError` (Issue #1700), as does a missing or mistyped
+/// parameter.
 fn analyzer_spec_from_py(py: Python<'_>, obj: Py<PyAny>) -> PyResult<AnalyzerSpec> {
     if let Ok(name) = obj.extract::<String>(py) {
         return Ok(AnalyzerSpec::Named(name));
@@ -263,7 +264,10 @@ impl PySchema {
     ///         ``"english"``, ``"keyword"``, ``"simple"``, ``"noop"``, or
     ///         a custom name registered via ``add_analyzer``), or a dict
     ///         configuring a parameterized built-in preset such as
-    ///         ``{"language": "japanese", "dict": "/var/lib/lindera/ipadic"}``.
+    ///         ``{"language": "japanese", "dict": "/var/lib/lindera/ipadic"}``,
+    ///         whose optional ``"reading"`` names the dictionary field the
+    ///         tokens' readings come from (``"reading"`` for IPADIC,
+    ///         ``"phonological_surface_form"`` for UniDic).
     ///     multi_valued: When True, the field accepts a ``list[str]``; a
     ///         term query matches if any element contains the term, and a
     ///         phrase query never spans two elements (Lucene-style). Default
@@ -278,13 +282,19 @@ impl PySchema {
     ///         each hit's text again, with the same highlights, at the cost
     ///         of index space (default False). Takes effect only when
     ///         ``indexed`` and ``stored`` are both True.
+    ///     readings: When True, the field records how its terms are read,
+    ///         as its analyzer gives their readings (the Japanese preset
+    ///         with ``"reading"``), so that spell correction can suggest
+    ///         the terms that read as a typed word does, at the cost of
+    ///         index space (default False). Takes effect only when
+    ///         ``indexed`` is True.
     ///
     /// Raises:
     ///     ValueError: if ``name`` starts with ``_`` (other than ``_id``),
     ///         which is reserved for system fields, or if ``analyzer`` is
     ///         neither a str nor a dict, or is a dict that names an
     ///         unsupported ``language`` or lacks a required key.
-    #[pyo3(signature = (name, *, stored=true, indexed=true, term_vectors=true, doc_values=true, multi_valued=false, position_increment_gap=laurus::lexical::core::field::DEFAULT_POSITION_INCREMENT_GAP, analyzer=None, highlight_offsets=false))]
+    #[pyo3(signature = (name, *, stored=true, indexed=true, term_vectors=true, doc_values=true, multi_valued=false, position_increment_gap=laurus::lexical::core::field::DEFAULT_POSITION_INCREMENT_GAP, analyzer=None, highlight_offsets=false, readings=false))]
     #[allow(clippy::too_many_arguments)]
     pub fn add_text_field(
         &mut self,
@@ -298,6 +308,7 @@ impl PySchema {
         position_increment_gap: u32,
         analyzer: Option<Py<PyAny>>,
         highlight_offsets: bool,
+        readings: bool,
     ) -> PyResult<()> {
         let analyzer = analyzer
             .map(|obj| analyzer_spec_from_py(py, obj))
@@ -312,7 +323,7 @@ impl PySchema {
                 term_vectors,
                 doc_values,
                 highlight_offsets,
-                readings: false,
+                readings,
                 analyzer,
             }),
         )
@@ -836,7 +847,7 @@ impl PySchema {
     /// | `"unicode_word"`  | —                              | —               |
     /// | `"regex"`         | —                              | `pattern`, `gaps` |
     /// | `"ngram"`         | `min_gram`, `max_gram`         | —               |
-    /// | `"lindera"`       | `mode`, `dict`                 | `user_dict`     |
+    /// | `"lindera"`       | `mode`, `dict`                 | `user_dict`, `reading` |
     /// | `"whole"`         | —                              | —               |
     ///
     /// | char filter type              | required keys           |
