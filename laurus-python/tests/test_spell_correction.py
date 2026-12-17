@@ -368,6 +368,11 @@ def test_a_language_model_orders_the_collations_by_the_next_word():
         ({"field": "body_lm", "gram_size": 0}, ValueError, r"language_model\.gram_size"),
         ({"field": "body_lm", "max_errors": 0}, ValueError, r"language_model\.max_errors"),
         (
+            {"field": "body_lm", "confidence": -1},
+            ValueError,
+            r"language_model\.confidence must be finite and 0 or more",
+        ),
+        (
             {"field": "body_lm", "real_word_error_likelihood": 0},
             ValueError,
             r"language_model\.real_word_error_likelihood",
@@ -402,6 +407,31 @@ def test_a_malformed_language_model_is_refused(model, error, message):
     index = shingle_index("ball game", "bell tower")
     with pytest.raises(error, match=message):
         index.search("bxll game", spell_correction={"language_model": model, **TWO_COLLATIONS})
+
+
+def test_the_models_confidence_and_readings_reach_the_engine():
+    # Issue #2019: no collation scores above the query as written times a
+    # huge confidence, so none is tried; readings needs a language model
+    # and a field that records readings, which these do not.
+    index = shingle_index("ball game", "bell tower", "bell tower", "bell tower")
+    model = {"field": "body_lm"}
+    assert collations(
+        index, "bxll game", language_model={**model, "confidence": 0}, **TWO_COLLATIONS
+    ) == ["ball game", "bell game"]
+    assert (
+        collations(
+            index, "bxll game", language_model={**model, "confidence": 1e9}, **TWO_COLLATIONS
+        )
+        == []
+    )
+    with pytest.raises(ValueError, match="readings needs a language_model"):
+        index.search("bxll game", spell_correction={"readings": True})
+    with pytest.raises(ValueError, match="records no readings"):
+        index.search("bxll game", spell_correction={"readings": True, "language_model": model})
+    assert collations(index, "bxll game", readings=False, **TWO_COLLATIONS) == [
+        "bell game",
+        "ball game",
+    ]
 
 
 def test_a_search_request_carries_the_language_model():

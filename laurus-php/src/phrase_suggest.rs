@@ -31,13 +31,14 @@ const LAMBDAS: [&str; 3] = ["trigram_lambda", "bigram_lambda", "unigram_lambda"]
 
 /// The keys of a `language_model` array: the HTTP gateway's, the names of
 /// laurus's `CollationLanguageModel` fields.
-const LANGUAGE_MODEL_KEYS: [&str; 6] = [
+const LANGUAGE_MODEL_KEYS: [&str; 7] = [
     "field",
     "smoothing",
     "real_word_error_likelihood",
     "max_errors",
     "gram_size",
     "separator",
+    "confidence",
 ];
 
 /// The settings `Index::suggestPhrase` takes besides the spell checker's
@@ -54,6 +55,7 @@ pub struct PhraseOptions<'a> {
     pub smoothing: Option<&'a Zval>,
     pub preTag: Option<String>,
     pub postTag: Option<String>,
+    pub readings: Option<bool>,
 }
 
 /// The engine's request for `field`, `text`, `options` and the spell
@@ -108,6 +110,10 @@ pub fn phrase_suggest_request(
             ));
         }
     };
+    // Issue #2019.
+    if let Some(readings) = options.readings {
+        request.readings = readings;
+    }
     set_checker_settings!(settings, &mut request);
     Ok(request)
 }
@@ -276,6 +282,8 @@ pub fn language_model_from_zval(
     if let Some(separator) = values.string("separator")? {
         model.separator = separator;
     }
+    // Issue #2019.
+    model.confidence = values.number("confidence")?;
     Ok(model)
 }
 

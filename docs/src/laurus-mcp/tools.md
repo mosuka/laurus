@@ -638,8 +638,15 @@ of shingles, tries the collations in the order of an n-gram language
 model's score over that field instead of Solr's rank, so that of two
 suggestions for a word the one the next word fits comes first; its other
 keys are the [`suggest_phrase`](#suggest_phrase) tool's `smoothing`,
-`real_word_error_likelihood`, `gram_size` and `separator`, and
-`max_errors` (every word by default) (Issue #2004). The other keys are the
+`real_word_error_likelihood`, `gram_size` and `separator`, `max_errors`
+(every word by default) (Issue #2004), and `confidence`, which tries a
+collation only when it scores above the query as written times it (no
+bound by default, 1 with `readings`). `readings`, with a
+`language_model`, also suggests each word the terms of its field that read
+as it does, for a Japanese word typed with the wrong kanji for its reading,
+on a field that records readings (false by default, Issue #2019; see
+[Reading Candidates](../laurus/spelling_correction.md#reading-candidates)).
+The other keys are the
 [`suggest`](#suggest) tool's settings, but for `num_sug`, whose default
 is 1. Like `track_total_hits`, it is a JSON value, an object, not a string; `{}`
 corrects with the defaults. Over the chunks of the
@@ -884,6 +891,7 @@ type.
 | `suggest_mode` | string | No | When a word gets candidates: `when_not_in_index` (the default), `more_popular` or `always`, as the `suggest` tool's. A word the field holds gets none in `when_not_in_index`, so a real-word error needs `always` |
 | `comparator` | string | No | The order of a word's candidates before the most promising are kept: `score` (the default, as Elasticsearch's phrase suggester), `noisy_channel` or `frequency` |
 | `max_edits`, `min_prefix`, `max_inspections`, `accuracy`, `threshold_frequency`, `min_query_length`, `max_query_length`, `max_query_frequency`, `string_distance` | | No | The candidates' checker, with the types and defaults of the [`suggest`](#suggest) tool's |
+| `readings` | boolean | No | Also offer each word the terms of the field that read as it does, for a Japanese word typed with the wrong kanji for its reading; the field must record readings (Issue #2019; [Reading Candidates](../laurus/spelling_correction.md#reading-candidates)) (default: false) |
 
 ### Result
 

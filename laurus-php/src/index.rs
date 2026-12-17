@@ -602,8 +602,14 @@ impl PhpIndex {
     ///   `language_model` (Issue #2004) orders the collations by an n-gram
     ///   language model over a field of shingles: an array with `field` and
     ///   any of `smoothing` (as for `suggestPhrase`),
-    ///   `real_word_error_likelihood`, `max_errors`, `gram_size` and
-    ///   `separator`. The query must be a DSL string.
+    ///   `real_word_error_likelihood`, `max_errors`, `gram_size`,
+    ///   `separator` and `confidence` (Issue #2019: a collation is tried
+    ///   only when it scores above the query as written times it; no bound
+    ///   by default, 1 with `readings`). `readings` (Issue #2019), with a
+    ///   `language_model`, also suggests each word the terms of its field
+    ///   that read as it does, for a Japanese word typed with the wrong
+    ///   kanji for its reading, on a field that records readings. The
+    ///   query must be a DSL string.
     ///
     /// When `$query` is a `SearchRequest`, the other arguments are ignored
     /// in favor of the request's own values, though they are still checked.
@@ -925,7 +931,10 @@ impl PhpIndex {
     /// 'unigram_lambda' => ...]`, all three required)), `$preTag` and
     /// `$postTag` (both or neither), and the spell checker's settings of
     /// `suggest` (`$numSug`, `$suggestMode`, ...; `$comparator` defaults to
-    /// `'score'`).
+    /// `'score'`), and, last, `$readings` (default false; true also offers
+    /// each word the terms of the field that read as it does, for a
+    /// Japanese word typed with the wrong kanji for its reading, on a
+    /// field that records readings; Issue #2019).
     ///
     /// # Returns
     ///
@@ -970,6 +979,7 @@ impl PhpIndex {
         maxQueryFrequency: Option<f64>,
         comparator: Option<String>,
         stringDistance: Option<String>,
+        readings: Option<bool>,
     ) -> PhpResult<Zval> {
         let request = phrase_suggest_request(
             field,
@@ -985,6 +995,7 @@ impl PhpIndex {
                 smoothing,
                 preTag,
                 postTag,
+                readings,
             },
             SuggestOptions {
                 numSug,

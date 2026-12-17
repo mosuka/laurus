@@ -14,7 +14,7 @@ use crate::suggest::{
 
 /// The keys of a `spellCorrection` object besides the spell checker's
 /// settings: the fields of laurus's `SpellCorrection` in camelCase.
-const OWN_KEYS: [&str; 8] = [
+const OWN_KEYS: [&str; 9] = [
     "field",
     "suggestBelow",
     "replaceBelow",
@@ -23,13 +23,14 @@ const OWN_KEYS: [&str; 8] = [
     "breakWords",
     "combineWords",
     "languageModel",
+    "readings",
 ];
 
 /// The options of a search's spell correction, the fields of laurus's
 /// `SpellCorrection` in camelCase: `field`, `suggestBelow`, `replaceBelow`,
 /// `maxCollations`, `maxCollationTries` (Issue #1991), `breakWords`,
-/// `combineWords` (Issue #1998), `languageModel` (Issue #2004) and the
-/// settings of `Index.suggest`. One left out, `undefined` or `null` keeps
+/// `combineWords` (Issue #1998), `languageModel` (Issue #2004), `readings`
+/// (Issue #2019) and the settings of `Index.suggest`. One left out, `undefined` or `null` keeps
 /// its default.
 ///
 /// It is read straight from the JS object, as `Index.suggest`'s options
@@ -48,6 +49,7 @@ struct SpellCorrectionOptions {
     combine_words: Option<bool>,
     #[serde(default, with = "serde_wasm_bindgen::preserve")]
     language_model: JsValue,
+    readings: Option<bool>,
     num_sug: Option<f64>,
     suggest_mode: Option<String>,
     max_edits: Option<f64>,
@@ -150,6 +152,10 @@ pub fn parse_spell_correction(
     }
     // Issue #2004.
     correction.language_model = language_model_from_js(context, &parsed.language_model)?;
+    // Issue #2019.
+    if let Some(readings) = parsed.readings {
+        correction.readings = readings;
+    }
     set_checker_settings!(settings, &mut correction);
     Ok(Some(correction))
 }

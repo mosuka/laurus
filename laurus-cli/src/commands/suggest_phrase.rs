@@ -86,6 +86,8 @@ fn request(cmd: &SuggestPhraseCommand) -> PhraseSuggestRequest {
     if let Some(string_distance) = cmd.string_distance {
         request.string_distance = string_distance;
     }
+    // Issue #2019.
+    request.readings = cmd.readings;
     request
 }
 
@@ -166,6 +168,7 @@ indexed = true
             max_query_frequency: None,
             comparator: None,
             string_distance: None,
+            readings: false,
         }
     }
 
@@ -218,6 +221,7 @@ indexed = true
             max_query_frequency: Some(0.5),
             comparator: Some(SuggestWordComparator::Frequency),
             string_distance: Some(StringDistance::Levenshtein),
+            readings: true,
             ..command("noble prize")
         };
         let expected = PhraseSuggestRequest::new("title", "noble prize")
@@ -241,7 +245,8 @@ indexed = true
             .max_query_length(9)
             .max_query_frequency(0.5)
             .comparator(SuggestWordComparator::Frequency)
-            .string_distance(StringDistance::Levenshtein);
+            .string_distance(StringDistance::Levenshtein)
+            .readings(true);
         assert_eq!(request(&cmd), expected);
     }
 

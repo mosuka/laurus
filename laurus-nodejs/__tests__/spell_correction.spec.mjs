@@ -360,6 +360,11 @@ describe("a search's language model", () => {
     ["gramSize 0", { field: "body_lm", gramSize: 0 }, "language_model.gram_size"],
     ["maxErrors 0", { field: "body_lm", maxErrors: 0 }, "language_model.max_errors"],
     [
+      "a negative confidence",
+      { field: "body_lm", confidence: -1 },
+      "language_model.confidence must be finite and 0 or more",
+    ],
+    [
       "realWordErrorLikelihood 0",
       { field: "body_lm", realWordErrorLikelihood: 0 },
       "language_model.real_word_error_likelihood",
@@ -384,5 +389,24 @@ describe("a search's language model", () => {
     ],
   ])("refuses %s", async (_label, languageModel, message) => {
     await expect(collations(languageModel)).rejects.toThrow(message);
+  });
+
+  // Issue #2019.
+  it("passes confidence and readings to the engine", async () => {
+    // No collation scores above the query as written times a huge
+    // confidence, so none is tried.
+    const model = { field: "body_lm" };
+    expect(await collations({ ...model, confidence: 0 })).toEqual(["ball game", "bell game"]);
+    expect(await collations({ ...model, confidence: 1e9 })).toEqual([]);
+    // readings needs a language model and a field that records readings,
+    // which these do not.
+    await expect(search(index, "bxll game", { readings: true })).rejects.toThrow(
+      "readings needs a language_model",
+    );
+    await expect(search(index, "bxll game", { readings: true, languageModel: model })).rejects.toThrow(
+      "records no readings",
+    );
+    const words = await search(index, "bxll game", { ...TWO_COLLATIONS, readings: false });
+    expect(words.spellCorrection.collations.map((c) => c.query)).toEqual(["bell game", "ball game"]);
   });
 });

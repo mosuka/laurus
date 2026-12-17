@@ -584,8 +584,14 @@ impl WasmIndex {
     ///   (`laurus/spelling_correction.md`). `languageModel` (Issue #2004)
     ///   orders the collations by an n-gram language model over a field of
     ///   shingles: `{ field, smoothing?, realWordErrorLikelihood?,
-    ///   maxErrors?, gramSize?, separator? }`, `smoothing` as for
-    ///   `suggestPhrase`.
+    ///   maxErrors?, gramSize?, separator?, confidence? }`, `smoothing` as
+    ///   for `suggestPhrase`, and `confidence` (Issue #2019) keeping a
+    ///   collation only when it scores above the query as written times
+    ///   it (no bound by default, 1 with `readings`). `readings` (Issue
+    ///   #2019), with a `languageModel`, also suggests each word the terms
+    ///   of its field that read as it does, for a Japanese word typed with
+    ///   the wrong kanji for its reading, on a field that records
+    ///   readings.
     ///
     /// # Returns
     ///
@@ -1269,9 +1275,12 @@ impl WasmIndex {
     ///   `{ laplace: { alpha } }`, 0.5 by default, and
     ///   `{ linearInterpolation: { trigramLambda, bigramLambda,
     ///   unigramLambda } }`, all three required), `preTag` and `postTag`
-    ///   (both or neither), and the options of `suggest` (`numSug`,
-    ///   `suggestMode`, ...; `comparator` defaults to `score`). One left
-    ///   out, `undefined` or `null` keeps its default.
+    ///   (both or neither), `readings` (default false; true also offers
+    ///   each word the terms of the field that read as it does, for a
+    ///   Japanese word typed with the wrong kanji for its reading, on a
+    ///   field that records readings; Issue #2019), and the options of
+    ///   `suggest` (`numSug`, `suggestMode`, ...; `comparator` defaults to
+    ///   `score`). One left out, `undefined` or `null` keeps its default.
     ///
     /// # Returns
     ///
@@ -4620,8 +4629,9 @@ mod tests {
                 json!({"size": 3}),
                 "Index.search: unknown field `size` in spellCorrection, expected one of `field`, \
                  `suggestBelow`, `replaceBelow`, `maxCollations`, `maxCollationTries`, \
-                 `breakWords`, `combineWords`, `languageModel`, `numSug`, `suggestMode`, \
-                 `maxEdits`, `minPrefix`, `maxInspections`, `accuracy`, `thresholdFrequency`, \
+                 `breakWords`, `combineWords`, `languageModel`, `readings`, `numSug`, \
+                 `suggestMode`, `maxEdits`, `minPrefix`, `maxInspections`, `accuracy`, \
+                 `thresholdFrequency`, \
                  `minQueryLength`, `maxQueryLength`, `maxQueryFrequency`, `comparator`, \
                  `stringDistance`",
             ),
@@ -5457,6 +5467,8 @@ mod tests {
                 json!({"confidence": "0"}),
                 "Index.suggestPhrase: invalid type: string \"0\"",
             ),
+            // Issue #2019: body_lm records no readings.
+            (json!({"readings": true}), "records no readings"),
         ];
         for (options, message) in cases {
             let error = phrase_json(
@@ -5552,6 +5564,39 @@ mod tests {
         }
     }
 
+    /// Issue #2019: no collation scores above the query as written times a
+    /// huge confidence, so none is tried; `readings` needs a language
+    /// model and a field that records readings, which these do not.
+    #[wasm_bindgen_test]
+    async fn spell_correction_passes_confidence_and_readings_to_the_engine() {
+        let index = shingle_index(&["ball game", "bell tower", "bell tower", "bell tower"]).await;
+        assert_eq!(
+            modeled_collations(&index, json!({"field": "body_lm", "confidence": 0}))
+                .await
+                .unwrap(),
+            ["ball game", "bell game"]
+        );
+        assert!(
+            modeled_collations(&index, json!({"field": "body_lm", "confidence": 1e9}))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        for (options, message) in [
+            (json!({"readings": true}), "readings needs a language_model"),
+            (
+                json!({"readings": true, "languageModel": {"field": "body_lm"}}),
+                "records no readings",
+            ),
+        ] {
+            let error =
+                corrected_search(&index, "bxll game", Some(js_object(options.clone())), false)
+                    .await
+                    .unwrap_err();
+            assert!(error.contains(message), "{options}: {error}");
+        }
+    }
+
     /// A malformed language model is an error naming the key.
     #[wasm_bindgen_test]
     async fn spell_correction_refuses_a_malformed_language_model() {
@@ -5604,6 +5649,10 @@ mod tests {
             (
                 json!({"field": "body_lm", "maxErrors": 0}),
                 "language_model.max_errors",
+            ),
+            (
+                json!({"field": "body_lm", "confidence": -1}),
+                "language_model.confidence must be finite and 0 or more",
             ),
             (
                 json!({"field": "body_lm", "realWordErrorLikelihood": 0}),

@@ -656,6 +656,7 @@ rpc SuggestPhrase(SuggestPhraseRequest) returns (SuggestPhraseResponse);
 | `max_edits` … `max_query_frequency` | | 候補を出すチェッカーの設定。型と既定値は [`Suggest`](#suggest) の要求と同じ（フィールド 15〜22） |
 | `comparator` | `SuggestWordComparator` | 有望な候補を残す前の、単語の候補の並べ方。`SUGGEST_WORD_COMPARATOR_UNSPECIFIED` は、Elasticsearch の phrase suggester と同じく `SUGGEST_WORD_COMPARATOR_SCORE`。`Suggest` の要求では `SUGGEST_WORD_COMPARATOR_NOISY_CHANNEL` になる |
 | `string_distance` | `StringDistance` | 候補に点を付ける文字列の距離。[`Suggest`](#suggest) の要求と同じ |
+| `readings` | `bool` | 各単語に、フィールドで同じ読みの語も候補に出すかどうか。読みに対して違う漢字で打った日本語の語のため。フィールドが読みを記録していなければならない（フィールド 25、Issue #2019。[読みの候補](../laurus/spelling_correction.md#読みの候補)）。既定は false |
 
 `Smoothing` は、Elasticsearch の phrase suggester の `smoothing` と同じく、次のどれか 1 つを設定します。どれも設定しなければ、discount 0.4 の stupid backoff です。
 
@@ -852,6 +853,7 @@ Issue #1551 より前は、この 3 つのフィールドが proto3 の素のス
 | `break_words` | `bool` | 語を、そのフィールドのターム 2 つに分ける候補も出すか（"icecream" を "ice cream" に。collation では句にする）。Solr の `WordBreakSolrSpellChecker` と同じ（フィールド 18、Issue #1998。[語の分割と結合](../laurus/spelling_correction.md#語の分割と結合)）。既定は false |
 | `combine_words` | `bool` | 隣り合う 2 語を、そのフィールドのターム 1 つにつなぐ候補も出すか（"ice cream" を "icecream" に。フィールド 19、Issue #1998）。既定は false |
 | `language_model` | `CollationLanguageModel` | 試す collation を、Solr の順位の代わりに、shingle のフィールドの n-gram の言語モデルの点の順に並べる。単語の 2 つの修正候補のうち、次の単語に合うほうを先に試す（フィールド 20、Issue #2004。[言語モデルの順](../laurus/spelling_correction.md#言語モデルの順)）。未設定なら Solr の順のまま |
+| `readings` | `bool` | `language_model` があるとき、各単語に、そのフィールドで同じ読みの語も修正候補に出すかどうか。読みに対して違う漢字で打った日本語の語のため。フィールドが読みを記録していなければならない（フィールド 21、Issue #2019。[読みの候補](../laurus/spelling_correction.md#読みの候補)）。既定は false |
 
 `CollationLanguageModel` は、`laurus` クレートの同じ名前の型にあたります。未設定のフィールドは既定値になります。
 
@@ -863,6 +865,7 @@ Issue #1551 より前は、この 3 つのフィールドが proto3 の素のス
 | `max_errors` | `optional float` | collation が変える単語の最大数。1 以上なら数、1 未満ならクエリの単語の数に対する割合で、少なくとも 1。未設定ならすべての単語 |
 | `gram_size` | `optional uint32` | 点を付ける n-gram の最大の長さ。1 以上。未設定なら、フィールドの shingle フィルターの `max_shingle_size`。shingle フィルターが無ければ 1 |
 | `separator` | `optional string` | フィールドのタームの中で n-gram の単語をつなぐ文字列。shingle フィルターの `token_separator` に合わせる。空は不可。未設定なら空白 1 つ |
+| `confidence` | `optional float` | 書いたままのクエリの点にこれを掛けた値を超える collation だけを試す。0 以上。`SuggestPhrase` の `confidence` と同じ（フィールド 7、Issue #2019）。未設定なら制限なし。`readings` のときは 1 |
 
 値はエンジンが確かめます。索引つきの Text フィールドでない `field`、エンジンが拒否する設定（0 の `max_collations`・`max_collation_tries` を含む）、`field` が索引つきの Text フィールドでないか、エンジンが拒否する設定を持つ `language_model`、サーバーが知らない `suggest_mode`・`comparator`・`string_distance` の番号は、何も検索する前に `INVALID_ARGUMENT` で拒否されます。調べる語が [`max_suggest_tokens`](configuration.md#indexquery_limits-セクション) より多い `query` と、サーバーの [`max_collation_tries`](configuration.md#indexquery_limits-セクション)（既定 100）より大きい `max_collation_tries` も同じです。
 

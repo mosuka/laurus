@@ -17,7 +17,7 @@ const CONTEXT: &str = "spell_correction";
 /// The keys of a `spell_correction:` Hash besides the spell checker's
 /// [`SETTINGS`]: the HTTP gateway's, the names of laurus's
 /// `SpellCorrection` fields.
-const OWN_KEYS: [&str; 8] = [
+const OWN_KEYS: [&str; 9] = [
     "field",
     "suggest_below",
     "replace_below",
@@ -26,6 +26,7 @@ const OWN_KEYS: [&str; 8] = [
     "break_words",
     "combine_words",
     "language_model",
+    "readings",
 ];
 
 /// The value of `key` in `hash`, under the Symbol or else the String key,
@@ -200,6 +201,10 @@ pub fn rb_to_spell_correction(value: Value) -> Result<SpellCorrection, Error> {
             value,
             &format!("{CONTEXT}[:language_model]"),
         )?);
+    }
+    // Issue #2019.
+    if let Some(value) = get(&ruby, hash, "readings") {
+        correction.readings = switch(&ruby, value, "readings")?;
     }
     set_checker_settings!(settings, &mut correction);
     Ok(correction)

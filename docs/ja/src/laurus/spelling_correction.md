@@ -427,6 +427,8 @@ assert_eq!(collations[1].query, "bell game");
 - **正しい単語を残す:** このような誤りの多くはフィールドにある語なので、書いたままの単語と競わせます。`suggest_phrase` は、書いたままの点に `confidence`（デフォルト 1）を掛けた値を超えるものだけを返します。`readings` の検索のスペル修正は、書いたままのクエリの点にモデルの `confidence`（設定しなければ 1）を掛けた値を超える collation だけを試します。点の和は 10 を底とする対数で、Elasticsearch と同じく `ln(confidence)` を足して比べるので、`confidence` が c のとき、確率の比はおよそ c の 2.3 乗が要ります（2 で 4.9、5 で 40.7、10 で 200）。
 - **検索の修正候補** は、これまでどおり、見つけたドキュメントが `suggest_below` より少ないときだけ動きます。実在する語の誤りのあるクエリは多くのドキュメントを見つけることが多いので、`suggest_below` を上げて使います。
 
+gRPC・HTTP ゲートウェイ・MCP・CLI と、Python・Ruby・PHP のバインディングは、検索のスペル修正と句の要求の `readings`（CLI の `suggest-phrase` では `--readings`）と、言語モデルの `confidence` を、この名前で受け付けます。Node.js と WASM のバインディングも、camelCase で同じく受け付けます。
+
 **修正の見つかる割合.** `reading_correction_eval`（`./scripts/fetch-japanese-reading-eval.sh`）は、日本語の Wikipedia と、Japanese Wikipedia Typo Dataset のうち誤った語と意図した語が 1 トークンずつ違う組で測ります。各組を、打った語とその前後のトークンの句にし、既定の checker と bigram のモデルの `PhraseCorrector` で、`readings` の有無を比べて直します。1 位は打った語の最もよい修正が意図した語である組の割合、誤修正は正しい句の中で意図した語が変えられた組の割合です:
 
 | `confidence` | 編集距離だけ: 1 位 | `readings`: 1 位 | `readings`: 誤修正 |

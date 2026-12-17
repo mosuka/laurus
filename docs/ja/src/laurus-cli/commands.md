@@ -897,10 +897,12 @@ laurus --format json search "body:ownrship body:ruls" --spell-correction
 }
 ```
 
+`language_model` があるとき、`readings`（Issue #2019）は、各語に、そのフィールドで同じ読みの語も候補に出します。読みに対して違う漢字で打った日本語の語のためです。言語モデルの `confidence` は、書いたままのクエリの点にこれを掛けた値を超える collation だけを試します。[読みの候補](../laurus/spelling_correction.md#読みの候補)を参照してください。
+
 オブジェクトが受けないキーや、型の違う値は、索引を開く前に拒否されます。
 
 ```text
-error: invalid value '{"size": 3}' for '--spell-correction[=<JSON>]': unknown key "size" in spell_correction (expected "field", "suggest_below", "replace_below", "num_sug", "suggest_mode", "max_edits", "min_prefix", "max_inspections", "accuracy", "threshold_frequency", "min_query_length", "max_query_length", "max_query_frequency", "comparator", "max_collations", "max_collation_tries", "string_distance", "break_words", "combine_words", or "language_model")
+error: invalid value '{"size": 3}' for '--spell-correction[=<JSON>]': unknown key "size" in spell_correction (expected "field", "suggest_below", "replace_below", "num_sug", "suggest_mode", "max_edits", "min_prefix", "max_inspections", "accuracy", "threshold_frequency", "min_query_length", "max_query_length", "max_query_frequency", "comparator", "max_collations", "max_collation_tries", "string_distance", "break_words", "combine_words", "language_model", or "readings")
 ```
 
 ---
@@ -1027,6 +1029,7 @@ laurus suggest-phrase <TEXT> --field <FIELD> [--size <N>] [--gram-size <N>]
                       [--threshold-frequency <N>] [--min-query-length <N>]
                       [--max-query-length <N>] [--max-query-frequency <N>]
                       [--comparator <ORDER>] [--string-distance <NAME>]
+                      [--readings]
 ```
 
 **引数:**
@@ -1048,6 +1051,7 @@ laurus suggest-phrase <TEXT> --field <FIELD> [--size <N>] [--gram-size <N>]
 | `--suggest-mode <MODE>` | いいえ | `when_not_in_index` | 単語が候補を受けるとき。[`suggest`](#suggest) と同じ。`when_not_in_index` では、フィールドにある単語は候補を受けないので、実在する単語の誤りを直すには `always` が要る |
 | `--comparator <ORDER>` | いいえ | `score` | 有望な候補を残す前の、単語の候補の並べ方。`score`（Elasticsearch の phrase suggester と同じ）、`noisy_channel`、`frequency` のいずれか |
 | `--max-edits <N>`、`--min-prefix <N>`、`--max-inspections <N>`、`--accuracy <SCORE>`、`--threshold-frequency <N>`、`--min-query-length <N>`、`--max-query-length <N>`、`--max-query-frequency <N>`、`--string-distance <NAME>` | いいえ | [`suggest`](#suggest) と同じ | 候補を出すチェッカーの設定 |
+| `--readings` | いいえ | （無効） | 各単語に、フィールドで同じ読みの語も候補に出す。読みに対して違う漢字で打った日本語の語のため。フィールドが読みを記録していなければならない（Issue #2019。[読みの候補](../laurus/spelling_correction.md#読みの候補)） |
 
 設定は `PhraseSuggestRequest` のもので、[句の要求](../laurus/spelling_correction.md#句の要求)で説明しています。フィールドは、unigram も出す [`shingle`](schema_format.md#トークンフィルタ) フィルターで解析し、同じ文字列をこのフィールドにもう一度入れます。Elasticsearch の例の「noble warriors」と「nobel prize」に、[言語モデルの例](#スペル修正)の「ball game」と「bell tower」を加えると、次のようになります。
 

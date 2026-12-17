@@ -496,7 +496,11 @@ pub struct SearchCommand {
     /// `max_collations` (default 1 each) try and show more of them, each on
     /// its own line (Issue #1991). `break_words` and `combine_words`
     /// (default false) also split a word into two and join two adjacent
-    /// words into one (Issue #1998).
+    /// words into one (Issue #1998). With a `language_model`, `readings`
+    /// (default false) also suggests each word the terms that read as it
+    /// does, for a Japanese word typed with the wrong kanji for its
+    /// reading, and the model's `confidence` keeps a collation only when
+    /// it scores above the query as written times it (Issue #2019).
     #[arg(
         long,
         value_name = "JSON",
@@ -762,6 +766,12 @@ pub struct SuggestPhraseCommand {
     /// (default `internal`).
     #[arg(long, value_name = "NAME", value_parser = parse_string_distance)]
     pub string_distance: Option<StringDistance>,
+
+    /// Also offer each word the terms of the field that read as it does,
+    /// for a Japanese word typed with the wrong kanji for its reading
+    /// (Issue #2019). The field must record readings.
+    #[arg(long, default_value_t = false)]
+    pub readings: bool,
 }
 
 /// Parse `--smoothing`: the HTTP gateway's `smoothing` object, read by the
@@ -1272,6 +1282,7 @@ mod tests {
             "noisy_channel",
             "--string-distance",
             "ngram",
+            "--readings",
         ])
         .unwrap();
         assert_eq!(cmd.size, Some(3));
@@ -1288,6 +1299,7 @@ mod tests {
         assert_eq!(cmd.suggest_mode, Some(SuggestMode::Always));
         assert_eq!(cmd.comparator, Some(SuggestWordComparator::NoisyChannel));
         assert_eq!(cmd.string_distance, Some(StringDistance::NGram));
+        assert!(cmd.readings);
     }
 
     /// Issue #2004: `--smoothing` is read as the HTTP gateway reads
