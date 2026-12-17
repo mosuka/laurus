@@ -628,6 +628,49 @@ impl PostingBlocks {
         Some(u32::from_le_bytes(le))
     }
 
+    /// The first block at or after `from` whose last doc id is at least
+    /// `target`, or [`Self::block_count`] when there is none.
+    ///
+    /// It gallops over the directory's last doc ids from `from`, probing
+    /// `from`, `from + 1`, `from + 2`, `from + 4`, … and then
+    /// binary-searching the last interval, so a block `d` blocks ahead costs
+    /// about `2 · log2(d)` reads. A list of one block has no directory: its
+    /// block is the answer for `from` 0, as its last doc id is not known
+    /// without decoding it.
+    pub fn first_block_at_or_after(&self, from: usize, target: u32) -> usize {
+        let count = self.block_count;
+        if from >= count || count < 2 {
+            return from.min(count);
+        }
+        let last = |b: usize| {
+            let at = self.dir_start + 4 * b;
+            let mut le = [0u8; 4];
+            le.copy_from_slice(&self.bytes[at..at + 4]);
+            u32::from_le_bytes(le)
+        };
+        if last(from) >= target {
+            return from;
+        }
+        // Invariant: `last(lo) < target`; `hi` is the next probe.
+        let (mut lo, mut step) = (from, 1usize);
+        let mut hi = from + 1;
+        while hi < count && last(hi) < target {
+            lo = hi;
+            step *= 2;
+            hi = from + step;
+        }
+        let (mut lo, mut hi) = (lo + 1, hi.min(count));
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if last(mid) < target {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
     /// Block `b`'s range in the doc/freq area, as offsets into the list.
     fn doc_freq_range(&self, b: usize) -> (usize, usize) {
         if self.block_count < 2 {
@@ -1573,6 +1616,43 @@ mod tests {
                     v5 + header + 2 * 5000 <= v4 + 12 * blocks,
                     "{v5} bytes against v4's {v4}"
                 ),
+            }
+        }
+    }
+
+    /// `first_block_at_or_after` finds what a scan of the directory finds,
+    /// from every block, for targets on, between and past the blocks' last
+    /// doc ids.
+    #[test]
+    fn first_block_at_or_after_finds_what_a_scan_finds() {
+        let mut rng = Rng(21);
+        for n in [1usize, 127, 128, 129, 1000, 5000] {
+            let list = random_list(n, Positions::None, &mut rng);
+            let blocks = PostingBlocks::open(encode(&list), n as u64).unwrap();
+            let count = blocks.block_count();
+            let lasts: Vec<u32> = (0..count)
+                .map(|b| {
+                    let end = ((b + 1) * BLOCK_LEN).min(n);
+                    list.postings[end - 1].doc_id as u32
+                })
+                .collect();
+            let mut targets = vec![0, u32::MAX];
+            for &last in &lasts {
+                targets.extend([last.saturating_sub(1), last, last + 1]);
+            }
+            for from in 0..=count {
+                for &target in &targets {
+                    let expected = if count < 2 {
+                        from.min(count)
+                    } else {
+                        (from..count).find(|&b| lasts[b] >= target).unwrap_or(count)
+                    };
+                    assert_eq!(
+                        blocks.first_block_at_or_after(from, target),
+                        expected,
+                        "n={n} from={from} target={target}"
+                    );
+                }
             }
         }
     }

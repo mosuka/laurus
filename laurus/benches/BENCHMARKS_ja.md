@@ -112,7 +112,7 @@ laurus は Criterion を素の Rust 関数形式で使います。理由:
 | `bm25_simd_bench`             | Microbench     | n/a           | SIMD BM25 kernel のみ（engine なし）|
 | `posting_skip_to_bench`       | Microbench     | 独自 setup     | `skip_to` の seek microbench |
 | `posting_merge_bench`         | Microbench     | 独自 setup     | Segment-merge microbench |
-| `posting_decode_bench`        | Microbench     | 独自 setup     | posting の一覧全体の復号、形式 v4 と v5 の比較 |
+| `posting_decode_bench`        | Microbench     | 独自 setup     | posting の一覧全体の復号、形式 v4 と v5 の比較。復号済みの一覧のたどり、平らな iterator と block の iterator の比較 |
 | `dict_lookup_bench`           | Phase 3 / micro | 独自 setup     | 辞書 lookup バリエーション |
 | `hybrid_search_bench`         | Phase 3        | 使う           | Lexical + vector hybrid（`cached_hybrid_engine` で cache 化、#513 Stage 1）|
 | `bkd_bench`                   | Microbench     | 独自 setup     | Geo / numeric range |
