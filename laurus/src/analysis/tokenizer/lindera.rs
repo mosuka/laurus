@@ -72,8 +72,11 @@ use crate::error::{LaurusError, Result};
 /// let tokens: Vec<_> = tokenizer.tokenize("한국어").unwrap().collect();
 /// ```
 pub struct LinderaTokenizer {
-    // Add any necessary fields for the tokenizer
     inner: Segmenter,
+    /// The index among a token's details of the dictionary field whose
+    /// value is the token's reading ([`Self::with_reading`]), or `None`
+    /// to give no readings.
+    reading: Option<usize>,
 }
 
 impl LinderaTokenizer {
@@ -134,7 +137,63 @@ impl LinderaTokenizer {
         };
         let inner = Segmenter::new(mode, dict, user_dict);
 
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            reading: None,
+        })
+    }
+
+    /// Give each token its reading, the value of the dictionary field
+    /// `field`, as its [`READING_ATTRIBUTE`](crate::analysis::token::READING_ATTRIBUTE)
+    /// attribute (Issue #2019): for
+    /// IPADIC `reading`, for UniDic `phonological_surface_form`, the
+    /// fields that read a word as it is pronounced in context. A token
+    /// the dictionary gives no reading (`*`, as an unknown word) is read
+    /// as its text when that is all kana, in katakana, and is given no
+    /// reading otherwise.
+    ///
+    /// # Arguments
+    ///
+    /// * `field` - The name of a field of the dictionary's schema, other
+    ///   than the four every entry has (`surface`, `left_context_id`,
+    ///   `right_context_id`, `cost`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the dictionary's schema has no such field.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use laurus::analysis::tokenizer::lindera::LinderaTokenizer;
+    /// use laurus::analysis::tokenizer::Tokenizer;
+    ///
+    /// let tokenizer = LinderaTokenizer::new("normal", "embedded://ipadic", None)
+    ///     .unwrap()
+    ///     .with_reading("reading")
+    ///     .unwrap();
+    /// let tokens: Vec<_> = tokenizer.tokenize("機械学習").unwrap().collect();
+    /// assert_eq!(tokens[0].reading(), Some("キカイ"));
+    /// ```
+    pub fn with_reading(mut self, field: &str) -> Result<Self> {
+        let schema = &self.inner.dictionary.metadata.dictionary_schema;
+        let index = schema.get_custom_field_index(field).ok_or_else(|| {
+            LaurusError::invalid_argument(format!(
+                "the dictionary has no field '{field}' to read tokens from (its fields: {})",
+                schema.get_custom_fields().join(", ")
+            ))
+        })?;
+        self.reading = Some(index);
+        Ok(self)
+    }
+
+    /// The reading the dictionary gives in a token's detail `value`, or,
+    /// when it gives none, `surface` in katakana when it is all kana.
+    fn reading_of(value: Option<&str>, surface: &str) -> Option<String> {
+        match value {
+            Some(reading) if !reading.is_empty() && reading != "*" => Some(reading.to_string()),
+            _ => kana_in_katakana(surface),
+        }
     }
 
     /// Create a Lindera tokenizer from raw dictionary byte arrays.
@@ -233,7 +292,10 @@ impl LinderaTokenizer {
             metadata: Arc::new(meta),
         };
         let inner = Segmenter::new(mode, dict, None);
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            reading: None,
+        })
     }
 
     /// Detect token type based on character content.
@@ -306,25 +368,59 @@ impl LinderaTokenizer {
     }
 }
 
+/// `text` in katakana when it is all kana (hiragana, katakana and the
+/// prolonged sound mark), the reading of a word the dictionary gives
+/// none; `None` otherwise.
+fn kana_in_katakana(text: &str) -> Option<String> {
+    let hiragana = '\u{3041}'..='\u{3096}';
+    let katakana = '\u{30A1}'..='\u{30FA}';
+    if text.is_empty()
+        || !text
+            .chars()
+            .all(|c| hiragana.contains(&c) || katakana.contains(&c) || c == '\u{30FC}')
+    {
+        return None;
+    }
+    // A hiragana is its katakana 0x60 code points lower.
+    Some(
+        text.chars()
+            .map(|c| {
+                if hiragana.contains(&c) {
+                    char::from_u32(c as u32 + 0x60).unwrap_or(c)
+                } else {
+                    c
+                }
+            })
+            .collect(),
+    )
+}
+
 impl Tokenizer for LinderaTokenizer {
     fn tokenize(&self, text: &str) -> Result<TokenStream> {
         let mut tokens = Vec::new();
 
-        for token in self
+        for mut token in self
             .inner
             .segment(Cow::Borrowed(text))
             .map_err(|e| LaurusError::analysis(format!("Failed to segment text: {}", e)))?
         {
             let token_type = Self::detect_token_type(&token.surface);
-            tokens.push(
-                Token::with_offsets(
-                    token.surface,
-                    token.position,
-                    token.byte_start,
-                    token.byte_end,
-                )
-                .with_token_type(token_type),
-            );
+            let reading = self.reading.and_then(|index| {
+                // The detail as Lindera's `Token::get` reads a custom field.
+                let detail = token.get_detail(index).map(str::to_owned);
+                Self::reading_of(detail.as_deref(), &token.surface)
+            });
+            let mut out = Token::with_offsets(
+                token.surface,
+                token.position,
+                token.byte_start,
+                token.byte_end,
+            )
+            .with_token_type(token_type);
+            if let Some(reading) = reading {
+                out = out.with_reading(reading);
+            }
+            tokens.push(out);
         }
 
         Ok(Box::new(tokens.into_iter()))
@@ -574,5 +670,83 @@ mod tests {
             ),
             "expected mode error, got: {result:?}"
         );
+    }
+
+    fn readings_of(tokenizer: &LinderaTokenizer, text: &str) -> Vec<(String, Option<String>)> {
+        tokenizer
+            .tokenize(text)
+            .unwrap()
+            .map(|token| {
+                let reading = token.reading().map(str::to_string);
+                (token.text, reading)
+            })
+            .collect()
+    }
+
+    /// Issue #2019: with a reading field, each token carries the reading
+    /// the dictionary gives it; without one, none.
+    #[test]
+    fn test_with_reading_gives_each_token_its_reading() {
+        let plain = LinderaTokenizer::new("normal", "embedded://ipadic", None).unwrap();
+        let reading = LinderaTokenizer::new("normal", "embedded://ipadic", None)
+            .unwrap()
+            .with_reading("reading")
+            .unwrap();
+        let some = |text: &str, reading: &str| (text.to_string(), Some(reading.to_string()));
+
+        assert_eq!(
+            readings_of(&reading, "機械学習の機会"),
+            vec![
+                some("機械", "キカイ"),
+                some("学習", "ガクシュウ"),
+                some("の", "ノ"),
+                some("機会", "キカイ"),
+            ]
+        );
+        assert!(
+            readings_of(&plain, "機械学習の機会")
+                .iter()
+                .all(|(_, reading)| reading.is_none())
+        );
+        // A word the dictionary does not know, not all kana: no reading.
+        assert_eq!(
+            readings_of(&reading, "lindera"),
+            vec![("lindera".to_string(), None)]
+        );
+    }
+
+    /// A token the dictionary gives no reading is read as its text when
+    /// that is all kana, in katakana.
+    #[test]
+    fn test_a_token_without_a_reading_is_read_as_its_kana() {
+        let read =
+            |value: Option<&str>, surface: &str| LinderaTokenizer::reading_of(value, surface);
+        assert_eq!(read(Some("キカイ"), "機械").as_deref(), Some("キカイ"));
+        assert_eq!(read(Some("*"), "ふわふわ").as_deref(), Some("フワフワ"));
+        assert_eq!(read(Some(""), "ラーメン").as_deref(), Some("ラーメン"));
+        assert_eq!(read(None, "らーめん").as_deref(), Some("ラーメン"));
+        assert_eq!(read(Some("*"), "東京タワー"), None);
+        assert_eq!(read(Some("*"), ""), None);
+    }
+
+    /// A field the dictionary's schema does not have, or one of the four
+    /// every entry has, is refused when the tokenizer is made.
+    #[test]
+    fn test_with_reading_refuses_a_field_the_dictionary_lacks() {
+        for field in ["nope", "surface", "cost"] {
+            let result = LinderaTokenizer::new("normal", "embedded://ipadic", None)
+                .unwrap()
+                .with_reading(field)
+                .map(|_| ());
+            assert!(
+                matches!(
+                    &result,
+                    Err(LaurusError::InvalidArgument(m))
+                        if m.starts_with(&format!("the dictionary has no field '{field}'"))
+                            && m.contains("reading")
+                ),
+                "{field}: {result:?}"
+            );
+        }
     }
 }

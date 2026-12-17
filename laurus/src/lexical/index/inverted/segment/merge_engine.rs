@@ -19,7 +19,7 @@ use crate::lexical::index::inverted::segment::SegmentInfo;
 use crate::lexical::index::inverted::segment::{ManagedSegmentInfo, MergeCandidate, MergeStrategy};
 use crate::lexical::index::inverted::writer::{
     DEFAULT_SEGMENT_PREFIX, InvertedIndexWriter, InvertedIndexWriterConfig,
-    analyze_field_value_for, highlight_offsets_for,
+    analyze_field_value_for, highlight_offsets_for, readings_for,
 };
 use crate::lexical::index::structures::aabb::AABB;
 use crate::lexical::index::structures::doc_id_set::read_doc_id_set;
@@ -74,6 +74,16 @@ pub struct MergeConfig {
     /// `MergeConfig::default()`.
     pub field_highlight_offsets: HashMap<String, bool>,
 
+    /// Per-field "does the current schema record this field's readings"
+    /// (Issue #2019), as [`Self::field_highlight_offsets`] is for the
+    /// `.hlo` records: a merge adds up the reading counts of its sources
+    /// for every field except one this map sets to `false`. A field rebuild
+    /// sets its target field separately, from the target option.
+    ///
+    /// Populated by the caller from the owning index's fields; empty for a
+    /// bare `MergeConfig::default()`.
+    pub field_readings: HashMap<String, bool>,
+
     /// Index-wide default for whether a field's value is written to
     /// DocValues, used only for a field neither `field_doc_values` nor
     /// per-segment detection resolves (i.e. no source segment ever had a
@@ -116,6 +126,7 @@ impl Default for MergeConfig {
             verify_after_merge: true,
             field_doc_values: HashMap::new(),
             field_highlight_offsets: HashMap::new(),
+            field_readings: HashMap::new(),
             default_doc_values: true,
             index_analyzer: None,
             max_merge_buffer_memory: usize::MAX,
@@ -621,6 +632,7 @@ impl MergeEngine {
             field_term_positions,
             field_doc_values,
             field_highlight_offsets: self.config.field_highlight_offsets.clone(),
+            field_readings: self.config.field_readings.clone(),
         })
     }
 
@@ -765,6 +777,7 @@ impl MergeEngine {
             target_term_vectors,
             target_doc_values,
             highlight_offsets_for(Some(target_option)),
+            readings_for(Some(target_option)),
             target_position_increment_gap,
             TargetValue::CoerceTo(&option),
             keep_unstored,
@@ -804,6 +817,7 @@ impl MergeEngine {
             false,
             false,
             false,
+            false,
             0,
             TargetValue::Discard,
             false,
@@ -828,6 +842,7 @@ impl MergeEngine {
         target_term_vectors: bool,
         target_doc_values: bool,
         target_highlight_offsets: bool,
+        target_readings: bool,
         target_position_increment_gap: u32,
         target_value: TargetValue<'_>,
         keep_unstored: bool,
@@ -867,6 +882,7 @@ impl MergeEngine {
                 target_field,
                 analyzer,
                 target_highlight_offsets,
+                target_readings,
                 target_position_increment_gap,
                 target_value,
                 keep_unstored,
@@ -886,6 +902,9 @@ impl MergeEngine {
             // `perform_merge`'s identical comment above.
             let mut writer = InvertedIndexWriter::new(self.storage.clone(), writer_config)?;
             let replayed = (|| -> Result<Vec<String>> {
+                // Every other field's reading counts, as the source has
+                // them; the target field's come from its re-analysis.
+                self.add_reading_counts(&reader, Some(target_field), &mut writer)?;
                 for (doc_id, analyzed) in reconstructed {
                     writer.upsert_analyzed_document(doc_id, analyzed)?;
                 }
@@ -1251,6 +1270,11 @@ impl MergeEngine {
         // doesn't have, so unioning this segment-wide set in is safe.
         let recorded_length_fields = reader.norms_field_names()?;
 
+        // The source's reading counts, added once for the whole segment
+        // (Issue #2019): a merge adds up its sources' counts, those of
+        // deleted documents included.
+        self.add_reading_counts(reader, None, writer)?;
+
         // Pass 2: assemble and upsert each document this segment owns.
         let highlight = reader.highlight_offsets()?;
         for doc_id in reader.doc_ids()? {
@@ -1391,6 +1415,7 @@ impl MergeEngine {
         target_field: &str,
         analyzer: Option<&Arc<dyn Analyzer>>,
         target_highlight_offsets: bool,
+        target_readings: bool,
         target_position_increment_gap: u32,
         target_value: TargetValue<'_>,
         keep_unstored: bool,
@@ -1564,13 +1589,19 @@ impl MergeEngine {
                 &mut analyzed,
             );
             if let (Some(analyzer), Some(converted)) = (analyzer, stored.fields.get(target_field)) {
-                let (terms, pts, record) = analyze_field_value_for(
+                let (terms, pts, record, readings) = analyze_field_value_for(
                     target_field,
                     converted,
                     analyzer,
                     target_position_increment_gap,
                     target_highlight_offsets,
+                    target_readings,
                 )?;
+                if !readings.is_empty() {
+                    analyzed
+                        .term_readings
+                        .insert(target_field.to_string(), readings);
+                }
                 if !terms.is_empty() {
                     analyzed.field_terms.insert(target_field.to_string(), terms);
                 }
@@ -1671,6 +1702,28 @@ impl MergeEngine {
                     .insert(field.to_string(), record.to_vec());
             }
         }
+    }
+
+    /// Add a source segment's reading counts to `writer` (Issue #2019),
+    /// as they are.
+    ///
+    /// Skips `except` (a field rebuild's target, whose counts come from its
+    /// re-analysis) and every field [`MergeConfig::field_readings`] sets to
+    /// `false`: the schema turned the option off, and a merge is where its
+    /// counts go.
+    fn add_reading_counts(
+        &self,
+        reader: &SegmentReader,
+        except: Option<&str>,
+        writer: &mut InvertedIndexWriter,
+    ) -> Result<()> {
+        let Some(part) = reader.readings()? else {
+            return Ok(());
+        };
+        writer.add_reading_counts(&part, |field| {
+            Some(field) != except && self.config.field_readings.get(field) != Some(&false)
+        });
+        Ok(())
     }
 
     /// Verify the integrity of a merged segment.
@@ -2998,6 +3051,7 @@ mod tests {
                     "v",
                     Some(&analyzer),
                     false,
+                    false,
                     crate::lexical::core::field::DEFAULT_POSITION_INCREMENT_GAP,
                     TargetValue::CoerceTo(&option),
                     keep_unstored,
@@ -3477,6 +3531,7 @@ mod tests {
                     "num",
                     None,
                     false,
+                    false,
                     0,
                     TargetValue::Discard,
                     false,
@@ -3542,6 +3597,7 @@ mod tests {
                 &mut HashMap::new(),
                 "num",
                 None,
+                false,
                 false,
                 0,
                 TargetValue::Discard,
@@ -4300,6 +4356,7 @@ mod tests {
                     &mut HashMap::new(),
                     "title",
                     None,
+                    false,
                     false,
                     0,
                     TargetValue::Discard,

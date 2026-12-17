@@ -248,6 +248,16 @@ impl std::str::FromStr for TokenType {
     }
 }
 
+/// The [`TokenMetadata`] attribute holding how a token is read: for
+/// Japanese, its reading in katakana, which a tokenizer gives from its
+/// dictionary ([`LinderaTokenizer::with_reading`], Issue #2019). Filters
+/// that change a token's text keep its attributes, so the reading stays
+/// the one of the word as written. A field that records readings keeps
+/// its terms' readings from this attribute.
+///
+/// [`LinderaTokenizer::with_reading`]: crate::analysis::tokenizer::lindera::LinderaTokenizer::with_reading
+pub const READING_ATTRIBUTE: &str = "reading";
+
 /// Additional metadata that can be attached to tokens
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TokenMetadata {
@@ -355,6 +365,21 @@ impl Token {
         let metadata = self.metadata.get_or_insert_with(TokenMetadata::new);
         metadata.token_type = Some(token_type);
         self
+    }
+
+    /// Set how the token is read, its [`READING_ATTRIBUTE`] attribute.
+    pub fn with_reading<S: Into<String>>(mut self, reading: S) -> Self {
+        let metadata = self.metadata.get_or_insert_with(TokenMetadata::new);
+        metadata.set_attribute(READING_ATTRIBUTE, reading);
+        self
+    }
+
+    /// How the token is read, its [`READING_ATTRIBUTE`] attribute, or
+    /// `None` when its tokenizer gave none.
+    pub fn reading(&self) -> Option<&str> {
+        self.metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get_attribute(READING_ATTRIBUTE))
     }
 
     /// Clone this token with updated text.

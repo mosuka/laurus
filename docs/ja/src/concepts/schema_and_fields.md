@@ -91,6 +91,7 @@ let opt = TextOption::default()
 | `term_vectors` | `true` | ターム位置が保存されるかどうか。2 語以上のフレーズクエリとスパンクエリが使用し、`false` のフィールドにこれらを実行する検索はクエリエラーで拒否される。Term クエリ（1 トークンに解析される引用符付きの値を含む）とハイライトは使用しない |
 | `doc_values` | `true` | 値を DocValues（[ソート](../laurus/faceting.md)・ファセット・集計が読み取る列指向ストア）にもコピーするかどうか |
 | `highlight_offsets` | `false` | ハイライトのためにフィールドのトークンを保存するかどうか。保存すると、検索は hit ごとに本文を解析し直さずにハイライトする。[ハイライトのためのトークンの保存](#ハイライトのためのトークンの保存) を参照 |
+| `readings` | `false` | フィールドの語がどう読まれたかを数えるかどうか。数えると、綴りの訂正が語と同じ読みの語を候補にできる。[読みの回数](#読みの回数) を参照 |
 
 `doc_values` は `TextOption` 専用ではありません。`BytesOption` を除く全ての lexical
 フィールドオプション（`IntegerOption`, `FloatOption`, `BooleanOption`, `DateTimeOption`,
@@ -126,6 +127,26 @@ let opt = TextOption::default()
   HTTP ゲートウェイ・MCP の text のオプションの `highlight_offsets`、CLI の
   `create schema` ウィザード（indexed かつ stored のフィールドで問います）、各言語の
   バインディングの `add_text_field` の最後の引数で設定します（Issue #1879）。
+
+#### 読みの回数
+
+読みに対して違う漢字で打った語（機械学習のつもりの機会学習）は、編集距離では、ほかの語と比べて
+意図した語に近くなりません。`readings: true`（Issue #2019）にすると、writer はフィールドの語
+ごとに、そのトークンが読みごとに何回読まれたかを数え、セグメントの専用の part（`.rdg`）に
+保存します。reader は、ある語と同じ読みの語を返します（`LexicalIndexReader::terms_read_as`）。
+
+- 読みはアナライザが出します。トークンの `reading` 属性で、Lindera のトークナイザーの `reading`
+  に読む辞書の欄の名前（IPADIC は `reading`、UniDic は `phonological_surface_form`）を書くと
+  付きます。組み込みの `japanese` プリセットでもカスタムアナライザでも使えます。読みを出さない
+  アナライザのフィールドは何も数えません。
+- ある読みで返すのは、トークンの 10% 以上がその読みで読まれ、いずれかのドキュメントが今も持つ
+  語だけです。
+- マージは読み直すトークンを持たないので、元のセグメントの回数を足し合わせます。削除した
+  ドキュメントの分も残ります。フィールドを作り直すと、保存された値から数え直します。
+- `indexed` のフィールドでだけ有効で、既定は無効です。有効にすると、保存された値からフィールドを
+  作り直します（再インデックス）。無効にすると回数を読まなくなり、次のマージで消えます。
+- スキーマのファイルか `TextOption::readings` で設定します。gRPC の API・HTTP ゲートウェイ・
+  MCP・CLI・バインディングではまだ設定できません。
 
 ### Vector フィールド
 

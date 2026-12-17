@@ -56,6 +56,7 @@
 //!     field_lengths,
 //!     point_values: AHashMap::new(),
 //!     highlight_tokens: AHashMap::new(),
+//!     term_readings: AHashMap::new(),
 //! };
 //!
 //! assert_eq!(analyzed_doc.field_lengths["content"], 2);
@@ -111,6 +112,24 @@ pub struct AnalyzedDocument {
     /// [`TextOption::highlight_offsets`](crate::lexical::core::field::TextOption::highlight_offsets).
     /// Empty for every other field.
     pub highlight_tokens: AHashMap<String, Vec<u8>>,
+    /// Field name to how the field's terms were read (Issue #2019), for
+    /// the fields that opt into
+    /// [`TextOption::readings`](crate::lexical::core::field::TextOption::readings).
+    /// Empty for every other field.
+    pub term_readings: AHashMap<String, Vec<TermReading>>,
+}
+
+/// How many of a document's tokens of one term were read one way
+/// (Issue #2019): what a field that records readings counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TermReading {
+    /// The term, as the field indexes it.
+    pub term: String,
+    /// The reading the analyzer gave its tokens
+    /// ([`READING_ATTRIBUTE`](crate::analysis::token::READING_ATTRIBUTE)).
+    pub reading: String,
+    /// How many of the term's tokens were read so, 1 or more.
+    pub count: u64,
 }
 
 /// What an index writer keeps per document of an [`AnalyzedDocument`] once
@@ -161,6 +180,7 @@ impl AnalyzedDocument {
             field_lengths: AHashMap::new(),
             point_values: AHashMap::new(),
             highlight_tokens: AHashMap::new(),
+            term_readings: AHashMap::new(),
         }
     }
 

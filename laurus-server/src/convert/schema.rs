@@ -281,6 +281,7 @@ pub fn field_option_from_proto(fo: &v1::FieldOption) -> Result<FieldOption, Stri
                 term_vectors: o.term_vectors.unwrap_or(default.term_vectors),
                 doc_values: o.doc_values.unwrap_or(default.doc_values),
                 highlight_offsets: o.highlight_offsets.unwrap_or(default.highlight_offsets),
+                readings: false,
                 analyzer: o.analyzer.as_ref().and_then(analyzer_spec_from_proto),
             })
         }
@@ -620,6 +621,8 @@ fn builtin_analyzer_spec_to_proto(spec: &BuiltinAnalyzerSpec) -> v1::BuiltinAnal
             mode,
             dict,
             user_dict,
+            // Not in the proto yet (Issue #2019).
+            reading: _,
         } => v1::builtin_analyzer_spec::Preset::Japanese(v1::JapaneseAnalyzerSpec {
             mode: mode.clone(),
             dict: dict.clone(),
@@ -647,6 +650,8 @@ fn builtin_analyzer_spec_from_proto(
             } else {
                 Some(jp.user_dict.clone())
             },
+            // Not in the proto yet (Issue #2019).
+            reading: None,
         }),
     }
 }
@@ -2186,6 +2191,7 @@ mod tests {
         let text = |highlight_offsets: bool| {
             FieldOption::Text(TextOption {
                 highlight_offsets,
+                readings: false,
                 term_vectors: !highlight_offsets,
                 ..Default::default()
             })
@@ -2281,6 +2287,7 @@ mod tests {
                     mode: "decompose".into(),
                     dict: "/var/lib/lindera/ipadic".into(),
                     user_dict: Some("/var/lib/lindera/user.csv".into()),
+                    reading: Some("reading".into()),
                 },
                 TokenizerConfig::Whole,
             ];
@@ -2448,6 +2455,7 @@ mod tests {
                         mode: "normal".into(),
                         dict: "/d".into(),
                         user_dict: None,
+                        reading: None,
                     }),
                     json!({"type": "lindera", "mode": "normal", "dict": "/d"}),
                 ),

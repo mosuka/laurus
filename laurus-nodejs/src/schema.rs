@@ -238,6 +238,7 @@ impl JsSchema {
                 term_vectors: term_vectors.unwrap_or(true),
                 doc_values: doc_values.unwrap_or(true),
                 highlight_offsets: highlight_offsets.unwrap_or(false),
+                readings: false,
                 analyzer: analyzer.map(laurus::AnalyzerSpec::Named),
             }),
         )

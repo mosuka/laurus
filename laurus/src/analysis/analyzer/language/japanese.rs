@@ -167,6 +167,31 @@ impl JapaneseAnalyzer {
         })
     }
 
+    /// Create a Japanese analyzer around a Lindera tokenizer already made,
+    /// with the pipeline of [`Self::new`]: for one that gives readings
+    /// ([`LinderaTokenizer::with_reading`], Issue #2019).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use laurus::analysis::analyzer::analyzer::Analyzer;
+    /// use laurus::analysis::analyzer::language::japanese::JapaneseAnalyzer;
+    /// use laurus::analysis::tokenizer::lindera::LinderaTokenizer;
+    ///
+    /// let tokenizer = LinderaTokenizer::new("normal", "embedded://ipadic", None)
+    ///     .unwrap()
+    ///     .with_reading("reading")
+    ///     .unwrap();
+    /// let analyzer = JapaneseAnalyzer::with_tokenizer(tokenizer);
+    /// let tokens: Vec<_> = analyzer.analyze("機械学習").unwrap().collect();
+    /// assert_eq!(tokens[0].reading(), Some("キカイ"));
+    /// ```
+    pub fn with_tokenizer(tokenizer: LinderaTokenizer) -> Self {
+        Self {
+            inner: Self::build_pipeline(Arc::new(tokenizer)),
+        }
+    }
+
     fn build_pipeline(tokenizer: Arc<LinderaTokenizer>) -> PipelineAnalyzer {
         PipelineAnalyzer::new(tokenizer)
             .add_char_filter(Arc::new(UnicodeNormalizationCharFilter::new(

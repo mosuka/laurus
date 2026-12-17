@@ -312,6 +312,7 @@ impl PySchema {
                 term_vectors,
                 doc_values,
                 highlight_offsets,
+                readings: false,
                 analyzer,
             }),
         )
