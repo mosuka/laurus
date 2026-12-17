@@ -35,6 +35,7 @@ use crate::storage::Storage;
 use crate::storage::file::{FileStorage, FileStorageConfig};
 use crate::storage::manifest as manifest_io;
 
+pub mod block_postings;
 pub(crate) mod bmw;
 pub(crate) mod compound;
 pub mod core;

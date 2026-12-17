@@ -160,7 +160,7 @@ warrant a dedicated harness. Single-shot perf benches don't need it.
 | `bm25_simd_bench`             | Microbench     | n/a        | SIMD BM25 kernel only (no engine) |
 | `posting_skip_to_bench`       | Microbench     | (own setup)| `skip_to` seek microbench |
 | `posting_merge_bench`         | Microbench     | (own setup)| Segment-merge microbench |
-| `posting_decode_bench`        | Microbench     | (own setup)| Whole-list decode, posting format v4 against v5 |
+| `posting_decode_bench`        | Microbench     | (own setup)| Whole-list decode, posting format v4 against v5; walking a decoded list, flat against block iterator |
 | `dict_lookup_bench`           | Phase 3 / micro | (own setup) | Dictionary lookup variants |
 | `hybrid_search_bench`         | Phase 3        | Yes        | Lexical + vector hybrid (cached via `cached_hybrid_engine`, #513 Stage 1) |
 | `bkd_bench`                   | Microbench     | (own setup)| Geo / numeric range |

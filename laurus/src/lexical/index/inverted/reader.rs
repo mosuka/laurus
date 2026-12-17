@@ -285,7 +285,7 @@ impl InvertedIndexPostingIterator {
 ///
 /// `from` must be below `doc_ids.len()`, and `doc_ids[from]` is returned
 /// as is when it is already at least `target`.
-fn first_at_or_after(doc_ids: &[u32], from: usize, target: u32) -> usize {
+pub(crate) fn first_at_or_after(doc_ids: &[u32], from: usize, target: u32) -> usize {
     let rest = &doc_ids[from..];
     if rest[0] >= target {
         return from;
