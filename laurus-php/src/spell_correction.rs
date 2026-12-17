@@ -19,7 +19,7 @@ use crate::suggest::{CheckerOptions, insert, long, set_checker_settings, tokens_
 
 /// The keys of a `$spellCorrection` array: the HTTP gateway's, the names of
 /// laurus's `SpellCorrection` fields.
-const KEYS: [&str; 20] = [
+const KEYS: [&str; 21] = [
     "field",
     "suggest_below",
     "replace_below",
@@ -40,6 +40,7 @@ const KEYS: [&str; 20] = [
     "break_words",
     "combine_words",
     "language_model",
+    "readings",
 ];
 
 /// An exception of `class`, its message starting with `context`.
@@ -276,6 +277,10 @@ pub fn parse_spell_correction(
             model,
             &values.label("language_model"),
         )?);
+    }
+    // Issue #2019.
+    if let Some(readings) = values.switch("readings")? {
+        correction.readings = readings;
     }
     set_checker_settings!(settings, &mut correction);
     Ok(Some(correction))

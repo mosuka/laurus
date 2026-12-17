@@ -54,6 +54,7 @@ pub const SPELL_CORRECTION_KEYS: &[&str] = &[
     "break_words",
     "combine_words",
     "language_model",
+    "readings",
 ];
 
 /// Build a [`SpellCorrection`] from the proto params. An unset setting, and
@@ -124,6 +125,8 @@ pub fn from_proto(proto: &v1::SpellCorrectionParams) -> Result<SpellCorrection, 
     correction.combine_words = proto.combine_words;
     // Issue #2004.
     correction.language_model = proto.language_model.as_ref().map(language_model_from_proto);
+    // Issue #2019.
+    correction.readings = proto.readings;
     Ok(correction)
 }
 
@@ -224,6 +227,7 @@ pub fn params_from_json(json: &Value) -> Result<v1::SpellCorrectionParams, Strin
         string_distance: string_distance.into(),
         break_words: named(json_optional_bool(obj, "break_words"))?.unwrap_or_default(),
         combine_words: named(json_optional_bool(obj, "combine_words"))?.unwrap_or_default(),
+        readings: named(json_optional_bool(obj, "readings"))?.unwrap_or_default(),
         language_model: match obj.get("language_model") {
             None | Some(Value::Null) => None,
             Some(model) => Some(language_model_from_json(
@@ -332,6 +336,7 @@ mod tests {
             "break_words": true,
             "combine_words": true,
             "language_model": {"field": "title_shingles"},
+            "readings": true,
         })))
         .unwrap();
         let expected = SpellCorrection::new()
@@ -354,9 +359,10 @@ mod tests {
             .string_distance(StringDistance::JaroWinkler)
             .break_words(true)
             .combine_words(true)
-            .language_model(CollationLanguageModel::new("title_shingles"));
+            .language_model(CollationLanguageModel::new("title_shingles"))
+            .readings(true);
         assert_eq!(correction, expected);
-        assert_eq!(SPELL_CORRECTION_KEYS.len(), 20);
+        assert_eq!(SPELL_CORRECTION_KEYS.len(), 21);
     }
 
     /// A key the form does not take is refused, naming it; `null` keeps
@@ -375,6 +381,7 @@ mod tests {
                 "break_words": null,
                 "combine_words": null,
                 "language_model": null,
+                "readings": null,
             })),
             v1::SpellCorrectionParams::default()
         );
@@ -422,6 +429,11 @@ mod tests {
             (
                 json!({"combine_words": "true"}),
                 "spell_correction.combine_words",
+            ),
+            (json!({"readings": 1}), "spell_correction.readings"),
+            (
+                json!({"language_model": {"field": "f", "confidence": "1"}}),
+                "spell_correction.language_model.confidence",
             ),
             (
                 json!({"language_model": "title_shingles"}),
@@ -497,6 +509,7 @@ mod tests {
                 "max_errors": 2.0,
                 "gram_size": 2,
                 "separator": "_",
+                "confidence": 2.0,
             }})),
             Some(
                 CollationLanguageModel::new("t")
@@ -505,12 +518,14 @@ mod tests {
                     .max_errors(2.0)
                     .gram_size(2)
                     .separator("_")
+                    .confidence(2.0)
             )
         );
         let correction = from_proto(&v1::SpellCorrectionParams {
             language_model: Some(v1::CollationLanguageModel {
                 field: "t".into(),
                 max_errors: Some(1.0),
+                confidence: Some(5.0),
                 ..Default::default()
             }),
             ..Default::default()
@@ -518,8 +533,28 @@ mod tests {
         .unwrap();
         assert_eq!(
             correction.language_model,
-            Some(CollationLanguageModel::new("t").max_errors(1.0))
+            Some(
+                CollationLanguageModel::new("t")
+                    .max_errors(1.0)
+                    .confidence(5.0)
+            )
         );
+    }
+
+    /// Issue #2019: `readings` reaches the correction, from the JSON form
+    /// and from the proto, and is off by default.
+    #[test]
+    fn readings_is_read() {
+        let read = |json: Value| from_proto(&proto(json)).unwrap().readings;
+        assert!(!read(json!({})));
+        assert!(read(json!({"readings": true})));
+        assert!(!read(json!({"readings": false})));
+        let correction = from_proto(&v1::SpellCorrectionParams {
+            readings: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(correction.readings);
     }
 
     /// Issue #1994: the string distance is read from its name and number,

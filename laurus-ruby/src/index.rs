@@ -404,8 +404,14 @@ impl RbIndex {
     ///     `language_model` (Issue #2004) orders the collations by an n-gram
     ///     language model over a field of shingles: a Hash with `field` and
     ///     any of `smoothing` (as for `suggest_phrase`),
-    ///     `real_word_error_likelihood`, `max_errors`, `gram_size` and
-    ///     `separator`. The query must be a DSL string.
+    ///     `real_word_error_likelihood`, `max_errors`, `gram_size`,
+    ///     `separator` and `confidence` (Issue #2019: a collation is tried
+    ///     only when it scores above the query as written times it; no
+    ///     bound by default, 1 with `readings`). `readings` (Issue #2019),
+    ///     with a `language_model`, also suggests each word the terms of
+    ///     its field that read as it does, for a Japanese word typed with
+    ///     the wrong kanji for its reading, on a field that records
+    ///     readings. The query must be a DSL string.
     ///
     /// When `query` is a `SearchRequest`, the keyword arguments are ignored
     /// in favor of the request's own values.
@@ -718,7 +724,11 @@ impl RbIndex {
     /// (`{ discount: 0.4 }`, the default), `laplace` (`{ alpha: 0.5 }`) and
     /// `linear_interpolation` (`{ trigram_lambda:, bigram_lambda:,
     /// unigram_lambda: }`, all three required)), `pre_tag:` and `post_tag:`
-    /// (both or neither), and the spell checker's settings of `suggest`
+    /// (both or neither), `readings:` (default false; true also offers
+    /// each word the terms of the field that read as it does, for a
+    /// Japanese word typed with the wrong kanji for its reading, on a
+    /// field that records readings; Issue #2019), and the spell checker's
+    /// settings of `suggest`
     /// (`num_sug:`, `suggest_mode:`, ...; `comparator:` defaults to
     /// `"score"`); one left out, or `nil`, keeps its default.
     ///

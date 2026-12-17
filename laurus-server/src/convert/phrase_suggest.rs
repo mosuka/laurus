@@ -19,7 +19,8 @@ use laurus::{
 use serde_json::{Map, Value, json};
 
 use crate::convert::json::{
-    json_optional_f64, json_optional_str, json_optional_u32, reject_unknown_keys,
+    json_optional_bool, json_optional_f64, json_optional_str, json_optional_u32,
+    reject_unknown_keys,
 };
 use crate::convert::suggest::{
     comparator_from_proto, comparator_to_proto, json_optional_f32, parse_name,
@@ -60,6 +61,7 @@ pub const PHRASE_SUGGEST_REQUEST_KEYS: &[&str] = &[
     "max_query_frequency",
     "comparator",
     "string_distance",
+    "readings",
 ];
 
 /// The keys of the JSON form of a spell correction's `language_model`,
@@ -72,6 +74,7 @@ pub const LANGUAGE_MODEL_KEYS: &[&str] = &[
     "max_errors",
     "gram_size",
     "separator",
+    "confidence",
 ];
 
 /// The keys of the JSON form of a smoothing, one of which is set.
@@ -157,6 +160,8 @@ pub fn from_proto(proto: &v1::SuggestPhraseRequest) -> Result<PhraseSuggestReque
     if let Some(string_distance) = string_distance_from_proto(proto.string_distance)? {
         request.string_distance = string_distance;
     }
+    // Issue #2019.
+    request.readings = proto.readings;
     Ok(request)
 }
 
@@ -196,6 +201,8 @@ pub(crate) fn language_model_from_proto(
     if let Some(separator) = &proto.separator {
         model.separator = separator.clone();
     }
+    // Issue #2019.
+    model.confidence = proto.confidence;
     model
 }
 
@@ -292,6 +299,7 @@ pub fn request_from_json(json: &Value) -> Result<v1::SuggestPhraseRequest, Strin
         max_query_frequency: json_optional_f32(obj, "max_query_frequency")?,
         comparator: comparator.into(),
         string_distance: string_distance.into(),
+        readings: json_optional_bool(obj, "readings")?.unwrap_or_default(),
     })
 }
 
@@ -418,6 +426,7 @@ pub fn language_model_from_json(
         separator: json_optional_str(obj, "separator")
             .map_err(named)?
             .map(str::to_string),
+        confidence: json_optional_f32(obj, "confidence").map_err(named)?,
     })
 }
 
@@ -502,6 +511,7 @@ mod tests {
             "max_query_frequency": 0.5,
             "comparator": "frequency",
             "string_distance": "levenshtein",
+            "readings": true,
         })))
         .unwrap();
         let expected = PhraseSuggestRequest::new("f", "t")
@@ -525,9 +535,10 @@ mod tests {
             .max_query_length(9)
             .max_query_frequency(0.5)
             .comparator(SuggestWordComparator::Frequency)
-            .string_distance(StringDistance::Levenshtein);
+            .string_distance(StringDistance::Levenshtein)
+            .readings(true);
         assert_eq!(request, expected);
-        assert_eq!(PHRASE_SUGGEST_REQUEST_KEYS.len(), 24);
+        assert_eq!(PHRASE_SUGGEST_REQUEST_KEYS.len(), 25);
     }
 
     /// Each smoothing is read, an unset discount or alpha keeping its
@@ -641,6 +652,7 @@ mod tests {
                 "confidence must be a number",
             ),
             (with("separator", json!(1)), "separator must be a string"),
+            (with("readings", json!(1)), "readings must be true or false"),
             (with("pre_tag", json!(["<b>"])), "pre_tag must be a string"),
             (
                 with("comparator", json!("sort")),

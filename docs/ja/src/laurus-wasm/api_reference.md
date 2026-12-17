@@ -374,7 +374,8 @@ console.log((await index.search("body:rust", 2)).totalHits); // undefined
 | `maxCollationTries` | `1` | collation を探すために、候補の組み合わせを、よい順にいくつ取り出すか。1 以上で、エンジンの上限（既定値は 100）以下。クエリ文字列を変える組み合わせは、それぞれ検索する。組み合わせを増やすには、`numSug` を 2 以上にする |
 | `breakWords` | `false` | 語を、そのフィールドのターム 2 つに分ける候補も出すか（"icecream" を "ice cream" に。collation では句にする）。Solr の `WordBreakSolrSpellChecker` と同じ（Issue #1998。[語の分割と結合](../laurus/spelling_correction.md#語の分割と結合)） |
 | `combineWords` | `false` | 隣り合う 2 語を、そのフィールドのターム 1 つにつなぐ候補も出すか（"ice cream" を "icecream" に。Issue #1998） |
-| `languageModel` | なし（Solr の順） | 試す collation を、shingle のフィールドの n-gram の言語モデルで並べる（Issue #2004。[言語モデルの順](../laurus/spelling_correction.md#言語モデルの順)）。オブジェクトは、必須の `field`（n-gram を数える shingle の索引済みの Text フィールド）と、`smoothing`（[`suggestPhrase`](#suggestphrasefield-text-options) と同じ）、`realWordErrorLikelihood`（`0.95`）、`maxErrors`（1 以上なら数、1 未満ならクエリの単語の数に対する割合。既定ではすべての単語）、`gramSize`（フィールドの shingle フィルターの `max_shingle_size`。無ければ 1）、`separator`（`" "`）を持つ。省いたキー、`undefined`、`null` は既定値になる |
+| `languageModel` | なし（Solr の順） | 試す collation を、shingle のフィールドの n-gram の言語モデルで並べる（Issue #2004。[言語モデルの順](../laurus/spelling_correction.md#言語モデルの順)）。オブジェクトは、必須の `field`（n-gram を数える shingle の索引済みの Text フィールド）と、`smoothing`（[`suggestPhrase`](#suggestphrasefield-text-options) と同じ）、`realWordErrorLikelihood`（`0.95`）、`maxErrors`（1 以上なら数、1 未満ならクエリの単語の数に対する割合。既定ではすべての単語）、`gramSize`（フィールドの shingle フィルターの `max_shingle_size`。無ければ 1）、`separator`（`" "`）、`confidence`（Issue #2019。書いたままのクエリの点にこれを掛けた値を超える collation だけを試す。既定は制限なし、`readings` のときは 1）を持つ。省いたキー、`undefined`、`null` は既定値になる |
+| `readings` | `false` | `languageModel` があるとき、各単語に、そのフィールドで同じ読みの語も修正候補に出す。読みに対して違う漢字で打った日本語の語のため。フィールドが読みを記録していなければならない（Issue #2019。[読みの候補](../laurus/spelling_correction.md#読みの候補)） |
 | `numSug` | `1` | 1 語あたりの候補の最大数。1 以上。`"always"` モードでは、索引にある語は、これらの候補の前に、それ自身を最初の候補にする |
 | `suggestMode`、`maxEdits`、`minPrefix`、`maxInspections`、`accuracy`、`thresholdFrequency`、`minQueryLength`、`maxQueryLength`、`maxQueryFrequency`、`comparator`、`stringDistance` | `suggest` と同じ | [`suggest`](#suggestfield-text-options) のオプション。型も同じ |
 
@@ -425,7 +426,7 @@ console.log(JSON.stringify(queries(await search("bxll game", {
 数の設定（`numSug` など）と `maxCollations`、`maxCollationTries`、`suggestBelow`、`replaceBelow` は、[整数の引数](#整数の引数)と同じく、0 から 4294967295 までの整数です。オブジェクトは `suggest` のオプションと同じように読みます。オブジェクトでない値、受けないキー、型の違う値、範囲外の数では、`search` は `spellCorrection` を示すエラー（数なら `spellCorrection.numSug`、言語モデルのキーなら `spellCorrection.languageModel`）で reject します。受けないキーでも、`undefined` か `null` なら報告しません。laurus が読まないモード・並べ方・文字列の距離の名前と、エンジンが断る値（`NaN` と無限大を含む）は、`suggest` と同じくエンジンのエラーで reject します。
 
 ```text
-Error: Index.search: unknown field `size` in spellCorrection, expected one of `field`, `suggestBelow`, `replaceBelow`, `maxCollations`, `maxCollationTries`, `breakWords`, `combineWords`, `languageModel`, `numSug`, `suggestMode`, `maxEdits`, `minPrefix`, `maxInspections`, `accuracy`, `thresholdFrequency`, `minQueryLength`, `maxQueryLength`, `maxQueryFrequency`, `comparator`, `stringDistance`
+Error: Index.search: unknown field `size` in spellCorrection, expected one of `field`, `suggestBelow`, `replaceBelow`, `maxCollations`, `maxCollationTries`, `breakWords`, `combineWords`, `languageModel`, `readings`, `numSug`, `suggestMode`, `maxEdits`, `minPrefix`, `maxInspections`, `accuracy`, `thresholdFrequency`, `minQueryLength`, `maxQueryLength`, `maxQueryFrequency`, `comparator`, `stringDistance`
 Error: Invalid argument: spell_correction: num_sug must be 1 or more, got 0
 ```
 
@@ -646,6 +647,7 @@ console.log(JSON.stringify(await index.suggestPhrase("title_shingles", "noble pr
     - `suggestMode`（既定 `"when_not_in_index"`）-- 単語が候補を受けるとき。`suggest` と同じ。`"when_not_in_index"` では、フィールドにある単語は候補を受けないので、実在する単語の誤りを直すには `"always"` が要る。
     - `comparator`（既定 `"score"`）-- 有望な候補を残す前の、単語の候補の並べ方。`"score"`、`"noisy_channel"`、`"frequency"` のいずれか。
     - `maxEdits`、`minPrefix`、`maxInspections`、`accuracy`、`thresholdFrequency`、`minQueryLength`、`maxQueryLength`、`maxQueryFrequency`、`stringDistance` -- 候補を出すチェッカーの設定。`suggest` と同じ。
+    - `readings`（既定 false） -- 各単語に、フィールドで同じ読みの語も候補に出す。読みに対して違う漢字で打った日本語の語のため。フィールドが読みを記録していなければならない（Issue #2019。[読みの候補](../laurus/spelling_correction.md#読みの候補)）。
 - **戻り値:** `Promise<{ suggestions }>`。良い順の修正候補で、それぞれ `text`（解析した単語を空白でつないだもの）、`score`、`preTag` と `postTag` を指定したときの `highlighted` を持ちます。
 - **reject:** `suggest` と同じ場合に加え、`postTag` の無い `preTag` とその逆、不正な `smoothing` でも、キーを示して reject します。
 

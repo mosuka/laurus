@@ -22,7 +22,7 @@ const CONTEXT: &str = "Index.suggestPhrase";
 
 /// The keys of the options `Index.suggestPhrase` takes besides the spell
 /// checker's settings: [`PhraseSuggestOptions`]' own fields in camelCase.
-const OWN_KEYS: [&str; 10] = [
+const OWN_KEYS: [&str; 11] = [
     "size",
     "gramSize",
     "realWordErrorLikelihood",
@@ -33,6 +33,7 @@ const OWN_KEYS: [&str; 10] = [
     "smoothing",
     "preTag",
     "postTag",
+    "readings",
 ];
 
 /// The keys of a smoothing object, exactly one of which is set: the HTTP
@@ -45,13 +46,14 @@ const LAMBDAS: [&str; 3] = ["trigramLambda", "bigramLambda", "unigramLambda"];
 
 /// The keys of a `languageModel` object: [`LanguageModelOptions`]' fields
 /// in camelCase.
-const LANGUAGE_MODEL_KEYS: [&str; 6] = [
+const LANGUAGE_MODEL_KEYS: [&str; 7] = [
     "field",
     "smoothing",
     "realWordErrorLikelihood",
     "maxErrors",
     "gramSize",
     "separator",
+    "confidence",
 ];
 
 /// The settings `Index.suggestPhrase` takes, the settings of laurus's
@@ -76,6 +78,7 @@ struct PhraseSuggestOptions {
     smoothing: JsValue,
     pre_tag: Option<String>,
     post_tag: Option<String>,
+    readings: Option<bool>,
     num_sug: Option<f64>,
     suggest_mode: Option<String>,
     max_edits: Option<f64>,
@@ -103,6 +106,7 @@ struct LanguageModelOptions {
     max_errors: Option<f64>,
     gram_size: Option<f64>,
     separator: Option<String>,
+    confidence: Option<f64>,
 }
 
 /// Whether `value` is left out: `undefined` or `null`.
@@ -289,6 +293,8 @@ pub fn language_model_from_js(
     if let Some(separator) = options.separator {
         model.separator = separator;
     }
+    // Issue #2019.
+    model.confidence = options.confidence.map(|n| n as f32);
     Ok(Some(model))
 }
 
@@ -356,6 +362,10 @@ pub fn phrase_suggest_request(
             return Err(invalid(CONTEXT, "preTag and postTag must be set together"));
         }
     };
+    // Issue #2019.
+    if let Some(readings) = options.readings {
+        request.readings = readings;
+    }
     set_checker_settings!(settings, &mut request);
     Ok(request)
 }

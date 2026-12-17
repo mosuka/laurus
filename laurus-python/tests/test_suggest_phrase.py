@@ -206,6 +206,16 @@ def test_an_unknown_keyword_or_a_negative_count_is_refused(index):
         index.suggest_phrase("body_lm", "noble prize", size=2.5)
 
 
+def test_readings_reach_the_engine(index):
+    # Issue #2019: readings needs a field that records readings, which
+    # `body_lm` does not; false is the default.
+    with pytest.raises(ValueError, match="records no readings"):
+        index.suggest_phrase("body_lm", "noble prize", readings=True)
+    assert texts(index.suggest_phrase("body_lm", "noble prize", readings=False)) == texts(
+        index.suggest_phrase("body_lm", "noble prize")
+    )
+
+
 def test_a_field_that_is_not_an_indexed_text_field_is_refused(index):
     for field, message in [
         ("nope", "unknown field 'nope'"),

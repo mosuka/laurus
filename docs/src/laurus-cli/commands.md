@@ -972,11 +972,17 @@ laurus --format json search "body:ownrship body:ruls" --spell-correction
 }
 ```
 
+With a `language_model`, `readings` (Issue #2019) also suggests each word
+the terms of its field that read as it does, for a Japanese word typed
+with the wrong kanji for its reading, and the model's `confidence` tries a
+collation only when it scores above the query as written times it; see
+[Reading Candidates](../laurus/spelling_correction.md#reading-candidates).
+
 A key the object does not take, or a value of the wrong type, is rejected
 before the index is opened:
 
 ```text
-error: invalid value '{"size": 3}' for '--spell-correction[=<JSON>]': unknown key "size" in spell_correction (expected "field", "suggest_below", "replace_below", "num_sug", "suggest_mode", "max_edits", "min_prefix", "max_inspections", "accuracy", "threshold_frequency", "min_query_length", "max_query_length", "max_query_frequency", "comparator", "max_collations", "max_collation_tries", "string_distance", "break_words", "combine_words", or "language_model")
+error: invalid value '{"size": 3}' for '--spell-correction[=<JSON>]': unknown key "size" in spell_correction (expected "field", "suggest_below", "replace_below", "num_sug", "suggest_mode", "max_edits", "min_prefix", "max_inspections", "accuracy", "threshold_frequency", "min_query_length", "max_query_length", "max_query_frequency", "comparator", "max_collations", "max_collation_tries", "string_distance", "break_words", "combine_words", "language_model", or "readings")
 ```
 
 ---
@@ -1121,6 +1127,7 @@ laurus suggest-phrase <TEXT> --field <FIELD> [--size <N>] [--gram-size <N>]
                       [--threshold-frequency <N>] [--min-query-length <N>]
                       [--max-query-length <N>] [--max-query-frequency <N>]
                       [--comparator <ORDER>] [--string-distance <NAME>]
+                      [--readings]
 ```
 
 **Arguments:**
@@ -1142,6 +1149,7 @@ laurus suggest-phrase <TEXT> --field <FIELD> [--size <N>] [--gram-size <N>]
 | `--suggest-mode <MODE>` | No | `when_not_in_index` | When a word gets candidates, as in [`suggest`](#suggest). A word the field holds gets none in `when_not_in_index`, so a real-word error needs `always` |
 | `--comparator <ORDER>` | No | `score` | The order of a word's candidates before the most promising are kept: `score` (as Elasticsearch's phrase suggester), `noisy_channel` or `frequency` |
 | `--max-edits <N>`, `--min-prefix <N>`, `--max-inspections <N>`, `--accuracy <SCORE>`, `--threshold-frequency <N>`, `--min-query-length <N>`, `--max-query-length <N>`, `--max-query-frequency <N>`, `--string-distance <NAME>` | No | as in [`suggest`](#suggest) | The candidates' checker |
+| `--readings` | No | (off) | Also offer each word the terms of the field that read as it does, for a Japanese word typed with the wrong kanji for its reading; the field must record readings (Issue #2019; [Reading Candidates](../laurus/spelling_correction.md#reading-candidates)) |
 
 The settings are those of `PhraseSuggestRequest`, described under
 [The Phrase Request](../laurus/spelling_correction.md#the-phrase-request).

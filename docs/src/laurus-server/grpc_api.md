@@ -714,6 +714,7 @@ one keeps its default; see
 | `max_edits` … `max_query_frequency` | | The candidates' checker, with the types and defaults of the [`Suggest`](#suggest) request (fields 15 to 22) |
 | `comparator` | `SuggestWordComparator` | The order of a word's candidates before the most promising are kept. `SUGGEST_WORD_COMPARATOR_UNSPECIFIED` means `SUGGEST_WORD_COMPARATOR_SCORE`, as in Elasticsearch's phrase suggester; in a `Suggest` request it means `SUGGEST_WORD_COMPARATOR_NOISY_CHANNEL` |
 | `string_distance` | `StringDistance` | The string distance that scores the candidates, as in the [`Suggest`](#suggest) request |
+| `readings` | `bool` | Whether each word also gets the terms of the field that read as it does, for a Japanese word typed with the wrong kanji for its reading; the field must record readings (field 25, Issue #2019; [Reading Candidates](../laurus/spelling_correction.md#reading-candidates)). False by default |
 
 `Smoothing` has one of these set, as Elasticsearch's phrase suggester's
 `smoothing`; with none, it is stupid backoff with a discount of 0.4:
@@ -957,6 +958,7 @@ An unset field keeps the `laurus` default.
 | `break_words` | `bool` | Whether a word is also split into two terms of its field ("icecream" into "ice cream", a phrase in the collation), as Solr's `WordBreakSolrSpellChecker` does (field 18, Issue #1998; [Word Breaks](../laurus/spelling_correction.md#word-breaks)). False by default |
 | `combine_words` | `bool` | Whether two adjacent words are also joined into one term of their field ("ice cream" into "icecream") (field 19, Issue #1998). False by default |
 | `language_model` | `CollationLanguageModel` | Orders the collations to try by the score of an n-gram language model over a field of shingles instead of Solr's rank, so that of two suggestions for a word the one the next word fits is tried first (field 20, Issue #2004; [Ordering by a Language Model](../laurus/spelling_correction.md#ordering-by-a-language-model)). Unset keeps Solr's order |
+| `readings` | `bool` | With `language_model`, whether each word also gets the terms of its field that read as it does, for a Japanese word typed with the wrong kanji for its reading; the field must record readings (field 21, Issue #2019; [Reading Candidates](../laurus/spelling_correction.md#reading-candidates)). False by default |
 
 `CollationLanguageModel`, the `laurus` crate's type of that name; an unset
 field keeps its default:
@@ -969,6 +971,7 @@ field keeps its default:
 | `max_errors` | `optional float` | The most words a collation changes: from 1, a number; below 1, a share of the query's words, at least 1. Unset means every word |
 | `gram_size` | `optional uint32` | The largest n-gram scored, 1 or more. Unset means the field's shingle filter's `max_shingle_size`, or 1 without one |
 | `separator` | `optional string` | What joins an n-gram's words in the field's terms: the shingle filter's `token_separator`, not empty. Unset means a space |
+| `confidence` | `optional float` | A collation is tried only when it scores above the query as written times this, 0 or more, as `SuggestPhrase`'s `confidence` (field 7, Issue #2019). Unset means no bound, or 1 with `readings` |
 
 The engine validates the values: a `field` that is not an indexed Text
 field, a setting it rejects, a `language_model` whose `field` is not an

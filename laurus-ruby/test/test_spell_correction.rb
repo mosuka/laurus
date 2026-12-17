@@ -314,6 +314,28 @@ class TestSpellCorrection < Minitest::Test
                  index.search(request).spell_correction.collations.map { |c| c["query"] }
   end
 
+  # Issue #2019: no collation scores above the query as written times a
+  # huge confidence, so none is tried; readings needs a language model and
+  # a field that records readings, which these do not.
+  def test_the_models_confidence_and_readings_reach_the_engine
+    index = shingle_index("ball game", "bell tower", "bell tower", "bell tower")
+    model = { field: "body_lm" }
+    assert_equal ["ball game", "bell game"],
+                 collations(index, "bxll game", language_model: model.merge(confidence: 0), **TWO_COLLATIONS)
+    assert_equal [],
+                 collations(index, "bxll game", language_model: model.merge(confidence: 1e9), **TWO_COLLATIONS)
+    error = assert_raises(ArgumentError) { index.search("bxll game", spell_correction: { readings: true }) }
+    assert_includes error.message, "readings needs a language_model"
+    error = assert_raises(ArgumentError) do
+      index.search("bxll game", spell_correction: { readings: true, language_model: model })
+    end
+    assert_includes error.message, "records no readings"
+    error = assert_raises(TypeError) { index.search("bxll game", spell_correction: { readings: 1 }) }
+    assert_equal "spell_correction[:readings] must be true or false, got 1", error.message
+    assert_equal ["bell game", "ball game"],
+                 collations(index, "bxll game", readings: false, **TWO_COLLATIONS)
+  end
+
   def test_a_malformed_language_model_is_refused
     index = shingle_index("ball game", "bell tower")
     {
@@ -334,6 +356,10 @@ class TestSpellCorrection < Minitest::Test
       { field: "body_lm", separator: "" } => [ArgumentError, "language_model.separator"],
       { field: "body_lm", gram_size: 0 } => [ArgumentError, "language_model.gram_size"],
       { field: "body_lm", max_errors: 0 } => [ArgumentError, "language_model.max_errors"],
+      { field: "body_lm", confidence: "1" } =>
+        [TypeError, 'spell_correction[:language_model][:confidence] must be a Numeric, got "1"'],
+      { field: "body_lm", confidence: -1 } =>
+        [ArgumentError, "language_model.confidence must be finite and 0 or more"],
       { field: "body_lm", real_word_error_likelihood: 0 } =>
         [ArgumentError, "language_model.real_word_error_likelihood"],
       { field: "body_lm", smoothing: { laplace: { alpha: 0 } } } =>

@@ -57,9 +57,14 @@ pub struct SpellCorrectionOptions {
     /// Order the collations by an n-gram language model over a field of
     /// shingles (Issue #2004): a `LanguageModelOptions`, with `field` and
     /// any of `smoothing`, `realWordErrorLikelihood`, `maxErrors`,
-    /// `gramSize` and `separator`.
+    /// `gramSize`, `separator` and `confidence`.
     #[napi(ts_type = "LanguageModelOptions")]
     pub language_model: Option<Value>,
+    /// With a `languageModel`, also suggest each word the terms of its
+    /// field that read as it does, for a Japanese word typed with the
+    /// wrong kanji for its reading; the field must record readings
+    /// (default false; Issue #2019).
+    pub readings: Option<bool>,
     /// The most suggestions per word, 1 or more (default 1, not
     /// `suggest`'s 5).
     pub num_sug: Option<f64>,
@@ -184,6 +189,10 @@ pub fn spell_correction_from_js(
     // Issue #2004.
     if let Some(model) = &options.language_model {
         correction.language_model = Some(language_model_from_json(context, model)?);
+    }
+    // Issue #2019.
+    if let Some(readings) = options.readings {
+        correction.readings = readings;
     }
     set_checker_settings!(settings, &mut correction);
     Ok(Some(correction))

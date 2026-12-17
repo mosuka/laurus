@@ -106,6 +106,10 @@ pub struct PhraseSuggestOptions {
         ts_type = "'internal' | 'damerau_levenshtein' | 'levenshtein' | 'jaro_winkler' | 'ngram'"
     )]
     pub string_distance: Option<String>,
+    /// Also offer each word the terms of the field that read as it does,
+    /// for a Japanese word typed with the wrong kanji for its reading;
+    /// the field must record readings (default false; Issue #2019).
+    pub readings: Option<bool>,
 }
 
 /// The language model of a search's spell correction (Issue #2004), the
@@ -139,6 +143,10 @@ pub struct LanguageModelOptions {
     /// What joins an n-gram's words in the field's terms, the shingle
     /// filter's `token_separator`, not empty (default a space).
     pub separator: Option<String>,
+    /// A collation is tried only when it scores above the query as
+    /// written times this, 0 or more (no bound by default, 1 with the
+    /// spell correction's `readings`; Issue #2019).
+    pub confidence: Option<f64>,
 }
 
 /// A phrase suggestion.
@@ -346,6 +354,8 @@ pub fn language_model_from_json(
     if let Some(separator) = options.separator {
         model.separator = separator;
     }
+    // Issue #2019.
+    model.confidence = options.confidence.map(|n| n as f32);
     Ok(model)
 }
 
@@ -413,6 +423,10 @@ pub fn phrase_suggest_request(
             return Err(invalid(CONTEXT, "preTag and postTag must be set together"));
         }
     };
+    // Issue #2019.
+    if let Some(readings) = options.readings {
+        request.readings = readings;
+    }
     set_checker_settings!(settings, &mut request);
     Ok(request)
 }

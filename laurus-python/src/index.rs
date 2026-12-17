@@ -786,8 +786,14 @@ impl PyIndex {
     ///         `language_model` (Issue #2004) orders the collations by an
     ///         n-gram language model over a field of shingles: a dict with
     ///         `field` and any of `smoothing` (as for `suggest_phrase()`),
-    ///         `real_word_error_likelihood`, `max_errors`, `gram_size` and
-    ///         `separator`. The
+    ///         `real_word_error_likelihood`, `max_errors`, `gram_size`,
+    ///         `separator` and `confidence` (Issue #2019: a collation is
+    ///         tried only when it scores above the query as written times
+    ///         it; no bound by default, 1 with `readings`). `readings`
+    ///         (Issue #2019), with a `language_model`, also suggests each
+    ///         word the terms of its field that read as it does, for a
+    ///         Japanese word typed with the wrong kanji for its reading,
+    ///         on a field that records readings. The
     ///         query must be a DSL string. Ignored when `query` is a
     ///         `SearchRequest`, which carries its own.
     ///
@@ -1143,6 +1149,10 @@ impl PyIndex {
     ///     max_query_length: As for `suggest()`.
     ///     max_query_frequency: As for `suggest()`.
     ///     string_distance: As for `suggest()`.
+    ///     readings: Also offer each word the terms of the field that
+    ///         read as it does, for a Japanese word typed with the wrong
+    ///         kanji for its reading (Issue #2019); the field must record
+    ///         readings (default False).
     ///
     /// Returns:
     ///     A dict `{"suggestions": [...]}`, best first, each a dict with
@@ -1158,7 +1168,7 @@ impl PyIndex {
     ///     reverse, or a malformed `smoothing` (naming the key);
     ///     `TypeError` for a value of the wrong type or a keyword the method
     ///     does not take; `OverflowError` for a negative count.
-    #[pyo3(signature = (field, text, *, size=None, gram_size=None, real_word_error_likelihood=None, confidence=None, max_errors=None, separator=None, token_limit=None, smoothing=None, pre_tag=None, post_tag=None, num_sug=None, suggest_mode=None, max_edits=None, min_prefix=None, max_inspections=None, accuracy=None, threshold_frequency=None, min_query_length=None, max_query_length=None, max_query_frequency=None, comparator=None, string_distance=None))]
+    #[pyo3(signature = (field, text, *, size=None, gram_size=None, real_word_error_likelihood=None, confidence=None, max_errors=None, separator=None, token_limit=None, smoothing=None, pre_tag=None, post_tag=None, num_sug=None, suggest_mode=None, max_edits=None, min_prefix=None, max_inspections=None, accuracy=None, threshold_frequency=None, min_query_length=None, max_query_length=None, max_query_frequency=None, comparator=None, string_distance=None, readings=None))]
     #[allow(clippy::too_many_arguments)]
     pub fn suggest_phrase(
         &self,
@@ -1187,6 +1197,7 @@ impl PyIndex {
         max_query_frequency: Option<f32>,
         comparator: Option<String>,
         string_distance: Option<String>,
+        readings: Option<bool>,
     ) -> PyResult<Py<PyAny>> {
         let request = phrase_suggest_request(
             field,
@@ -1202,6 +1213,7 @@ impl PyIndex {
                 smoothing,
                 pre_tag,
                 post_tag,
+                readings,
             },
             SuggestOptions {
                 num_sug,

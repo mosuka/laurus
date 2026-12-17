@@ -179,6 +179,17 @@ class TestSuggestPhrase < Minitest::Test
     assert_equal "pre_tag must be a String, got 1", error.message
   end
 
+  # Issue #2019: readings needs a field that records readings, which
+  # `body_lm` does not; false is the default.
+  def test_readings_reach_the_engine
+    error = assert_raises(ArgumentError) { @index.suggest_phrase("body_lm", "noble prize", readings: true) }
+    assert_includes error.message, "records no readings"
+    error = assert_raises(TypeError) { @index.suggest_phrase("body_lm", "noble prize", readings: 1) }
+    assert_equal "readings must be true or false, got 1", error.message
+    assert_equal @index.suggest_phrase("body_lm", "noble prize"),
+                 @index.suggest_phrase("body_lm", "noble prize", readings: false)
+  end
+
   def test_a_field_that_is_not_an_indexed_text_field_is_refused
     {
       "nope" => "unknown field 'nope'",

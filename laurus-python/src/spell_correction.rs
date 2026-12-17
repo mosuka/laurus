@@ -17,7 +17,7 @@ use crate::suggest::{
 
 /// The keys of a `spell_correction` dict: the HTTP gateway's, the names of
 /// laurus's `SpellCorrection` fields.
-const KEYS: [&str; 20] = [
+const KEYS: [&str; 21] = [
     "field",
     "suggest_below",
     "replace_below",
@@ -38,6 +38,7 @@ const KEYS: [&str; 20] = [
     "break_words",
     "combine_words",
     "language_model",
+    "readings",
 ];
 
 /// The value of `key` in `dict`, `None` when the key is left out or set to
@@ -163,6 +164,10 @@ pub fn spell_correction_from_py(value: &Bound<'_, PyAny>) -> PyResult<SpellCorre
             &model,
             "spell_correction['language_model']",
         )?);
+    }
+    // Issue #2019.
+    if let Some(readings) = get::<bool>(dict, "readings")? {
+        correction.readings = readings;
     }
     Ok(correction)
 }

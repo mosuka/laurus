@@ -200,6 +200,12 @@ message SpellCorrectionParams {
   // over a field of shingles instead of Solr's rank (Issue #2004). Unset
   // keeps Solr's order.
   CollationLanguageModel language_model = 20;
+
+  // Whether each word of the field also gets the terms that read as it
+  // does (Issue #2019), for a word typed with the wrong kanji for its
+  // reading. Needs `language_model` and a field that records readings
+  // (`TextOption.readings`). False by default.
+  bool readings = 21;
 }
 
 // The language model that orders a search's collations (Issue #2004), the
@@ -230,6 +236,11 @@ message CollationLanguageModel {
   // What joins an n-gram's words in the field's terms: the shingle
   // filter's `token_separator`, not empty. Unset means a space.
   optional string separator = 6;
+
+  // A collation is tried only when it scores above the query as written
+  // times this, 0 or more (Issue #2019), as SuggestPhraseRequest's
+  // `confidence`. Unset means no bound, or 1 with `readings`.
+  optional float confidence = 7;
 }
 
 // What a search's spell correction found (Issue #1960).
@@ -809,6 +820,12 @@ message SuggestPhraseRequest {
   optional float max_query_frequency = 22;
   SuggestWordComparator comparator = 23;
   StringDistance string_distance = 24;
+
+  // Whether each word also gets the terms of the field that read as it
+  // does (Issue #2019), for a word typed with the wrong kanji for its
+  // reading. The field must record readings (`TextOption.readings`).
+  // False by default.
+  bool readings = 25;
 }
 
 // How a language model gives a probability to an n-gram the field holds

@@ -377,7 +377,8 @@ console.log((await index.search("body:rust", 2)).totalHits); // undefined
 | `maxCollationTries` | `1` | How many combinations of the suggestions are taken, best first, to find the collations, 1 or more and at most the engine's limit (100 by default); each that changes the query string is searched. More combinations need `numSug` above 1 |
 | `breakWords` | `false` | Whether a word is also split into two terms of its field ("icecream" into "ice cream", a phrase in the collation), as Solr's `WordBreakSolrSpellChecker` does (Issue #1998; [Word Breaks](../laurus/spelling_correction.md#word-breaks)) |
 | `combineWords` | `false` | Whether two adjacent words are also joined into one term of their field ("ice cream" into "icecream") (Issue #1998) |
-| `languageModel` | none: Solr's order | Order the collations to try by an n-gram language model over a field of shingles (Issue #2004; [Ordering by a Language Model](../laurus/spelling_correction.md#ordering-by-a-language-model)): an object with `field`, required, the indexed Text field of shingles whose n-grams are counted, and `smoothing` (as for [`suggestPhrase`](#suggestphrasefield-text-options)), `realWordErrorLikelihood` (`0.95`), `maxErrors` (a number from 1, a share of the query's words below; every word by default), `gramSize` (the field's shingle filter's `max_shingle_size`, 1 without one) and `separator` (`" "`), each left out, `undefined` or `null` for its default |
+| `languageModel` | none: Solr's order | Order the collations to try by an n-gram language model over a field of shingles (Issue #2004; [Ordering by a Language Model](../laurus/spelling_correction.md#ordering-by-a-language-model)): an object with `field`, required, the indexed Text field of shingles whose n-grams are counted, and `smoothing` (as for [`suggestPhrase`](#suggestphrasefield-text-options)), `realWordErrorLikelihood` (`0.95`), `maxErrors` (a number from 1, a share of the query's words below; every word by default), `gramSize` (the field's shingle filter's `max_shingle_size`, 1 without one), `separator` (`" "`) and `confidence` (Issue #2019: a collation is tried only when it scores above the query as written times it; no bound by default, 1 with `readings`), each left out, `undefined` or `null` for its default |
+| `readings` | `false` | With a `languageModel`, also suggest each word the terms of its field that read as it does, for a Japanese word typed with the wrong kanji for its reading; the field must record readings (Issue #2019; [Reading Candidates](../laurus/spelling_correction.md#reading-candidates)) |
 | `numSug` | `1` | The most suggestions per word, 1 or more. In `"always"` mode a word the index holds is its own first suggestion, before these |
 | `suggestMode`, `maxEdits`, `minPrefix`, `maxInspections`, `accuracy`, `thresholdFrequency`, `minQueryLength`, `maxQueryLength`, `maxQueryFrequency`, `comparator`, `stringDistance` | as for `suggest` | The options of [`suggest`](#suggestfield-text-options), with the same types |
 
@@ -428,7 +429,7 @@ console.log(JSON.stringify(queries(await search("bxll game", {
 The counts, `maxCollations`, `maxCollationTries`, `suggestBelow` and `replaceBelow` are integers from 0 to 4294967295, as for the [integer arguments](#integer-arguments). The object is read as `suggest`'s options are: `search` rejects a value that is not an object, a key it does not take, a value of the wrong type and a count out of range with an error naming `spellCorrection` (`spellCorrection.numSug` for a count, `spellCorrection.languageModel` for a key of the language model), and a key it does not take is not reported when it is `undefined` or `null`. A mode, comparator or string distance name laurus does not read, and a value the engine refuses (`NaN` and the infinities included), reject with the engine's error, as for `suggest`:
 
 ```text
-Error: Index.search: unknown field `size` in spellCorrection, expected one of `field`, `suggestBelow`, `replaceBelow`, `maxCollations`, `maxCollationTries`, `breakWords`, `combineWords`, `languageModel`, `numSug`, `suggestMode`, `maxEdits`, `minPrefix`, `maxInspections`, `accuracy`, `thresholdFrequency`, `minQueryLength`, `maxQueryLength`, `maxQueryFrequency`, `comparator`, `stringDistance`
+Error: Index.search: unknown field `size` in spellCorrection, expected one of `field`, `suggestBelow`, `replaceBelow`, `maxCollations`, `maxCollationTries`, `breakWords`, `combineWords`, `languageModel`, `readings`, `numSug`, `suggestMode`, `maxEdits`, `minPrefix`, `maxInspections`, `accuracy`, `thresholdFrequency`, `minQueryLength`, `maxQueryLength`, `maxQueryFrequency`, `comparator`, `stringDistance`
 Error: Invalid argument: spell_correction: num_sug must be 1 or more, got 0
 ```
 
@@ -734,6 +735,10 @@ default mode a word the field lacks gets candidates: `"nobl prize"` gets
       `thresholdFrequency`, `minQueryLength`, `maxQueryLength`,
       `maxQueryFrequency`, `stringDistance` -- The candidates' checker, as for
       `suggest`.
+    - `readings` (default false) -- Also offer each word the terms of the
+      field that read as it does, for a Japanese word typed with the wrong
+      kanji for its reading; the field must record readings (Issue #2019;
+      [Reading Candidates](../laurus/spelling_correction.md#reading-candidates)).
 - **Returns:** `Promise<{ suggestions }>`: the suggestions, best first, each
   with `text` (the analyzed words, joined by spaces), `score` and, when
   `preTag` and `postTag` ask for it, `highlighted`.

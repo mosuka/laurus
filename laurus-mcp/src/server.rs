@@ -267,7 +267,13 @@ struct SearchParams {
     /// suggestions for a word the one the next word fits comes first; its
     /// other keys are the `suggest_phrase` tool's `smoothing`,
     /// `real_word_error_likelihood`, `gram_size` and `separator`, and
-    /// `max_errors` (every word by default) (Issue #2004). The result
+    /// `max_errors` (every word by default) (Issue #2004), and `confidence`,
+    /// which tries a collation only when it scores above the query as
+    /// written times it (no bound by default, 1 with `readings`).
+    /// `readings`, with a `language_model`, also suggests each word the
+    /// terms of its field that read as it does, for a Japanese word typed
+    /// with the wrong kanji for its reading, on a field that records
+    /// readings (false by default, Issue #2019). The result
     /// then has a `spell_correction` object: `suggestions` (each word with
     /// its field, offsets and suggestions), `collations` (best first, each
     /// with its `query`, its `total_hits` when `track_total_hits` asked,
@@ -341,6 +347,7 @@ fn spell_correction_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schem
             "break_words": switch,
             "combine_words": switch,
             "language_model": language_model_schema_value(),
+            "readings": switch,
         },
         "additionalProperties": false,
     })
@@ -404,6 +411,7 @@ fn language_model_schema_value() -> Value {
             "max_errors": number,
             "gram_size": {"type": ["integer", "null"], "minimum": 0},
             "separator": {"type": ["string", "null"]},
+            "confidence": number,
         },
         "required": ["field"],
         "additionalProperties": false,
@@ -648,6 +656,11 @@ struct SuggestPhraseParams {
     #[serde(default)]
     #[schemars(schema_with = "string_distance_schema")]
     string_distance: Option<String>,
+
+    /// Whether each word also gets the terms of the field that read as it
+    /// does, for a Japanese word typed with the wrong kanji for its reading
+    /// (Issue #2019). The field must record readings. Defaults to `false`.
+    readings: Option<bool>,
 }
 
 /// The input schema of the `suggest` tool's `suggest_mode`: one of the
@@ -1376,7 +1389,7 @@ impl LaurusMcpServer {
 
     /// Search documents using the laurus unified query DSL.
     #[tool(
-        description = "Search documents using the laurus unified query DSL. Supports three modes: (1) Lexical search: term queries (title:hello), boolean operators in capitals (AND, OR, NOT; lowercase and/or/not are terms), phrase queries (\"exact phrase\"), fuzzy queries (roam~2), range queries (field:[from TO to]). (2) Vector search: field:\"text\" on a vector field of the schema for semantic similarity (content:\"cute kitten\", content:\"cute kitten\"^0.8). (3) Hybrid search: mix both in one query (title:hello content:\"cute kitten\"). Optionally rescores the top results with late interaction over a MultiVector field (rescore parameter; query text needs a candle_colbert embedder on the field), and groups the results by a field's value (group_by parameter, e.g. _id to return each chunked document once). Counts the matching documents when asked (track_total_hits parameter: an integer threshold, true for an exact count; none by default). Corrects the spelling of the query when it finds few documents (spell_correction parameter, an object; {} for the defaults): suggests a correction for each word from the index's terms and reports the corrected queries (collations) that find documents, best first (max_collation_tries and max_collations try and return more than one; break_words and combine_words also split a word into two terms and join two adjacent words into one; language_model, with a field of shingles, tries them in the order of an n-gram language model instead, so that the suggestion the next word fits comes first), searching the first in place of the query only below replace_below. Returns what the search collected instead of an error when the server's time limit cuts it, if asked (allow_partial_results parameter; the search then stops at 90% of the limit, and a stage whose partial work would give wrong hits gives none; the call still fails at the full limit when its work is not done by then). Returns JSON with the array of results (id, score, fields, highlights when requested via the highlight parameter, group_key and inner_hits when grouped), total_hits ({value, relation: eq or gte}) when track_total_hits asked for it, spell_correction ({suggestions, collations: [{query, total_hits, corrections}], replaced}) when asked for, and partial (true) with partial_reason when the time limit cut a search that allowed partial results."
+        description = "Search documents using the laurus unified query DSL. Supports three modes: (1) Lexical search: term queries (title:hello), boolean operators in capitals (AND, OR, NOT; lowercase and/or/not are terms), phrase queries (\"exact phrase\"), fuzzy queries (roam~2), range queries (field:[from TO to]). (2) Vector search: field:\"text\" on a vector field of the schema for semantic similarity (content:\"cute kitten\", content:\"cute kitten\"^0.8). (3) Hybrid search: mix both in one query (title:hello content:\"cute kitten\"). Optionally rescores the top results with late interaction over a MultiVector field (rescore parameter; query text needs a candle_colbert embedder on the field), and groups the results by a field's value (group_by parameter, e.g. _id to return each chunked document once). Counts the matching documents when asked (track_total_hits parameter: an integer threshold, true for an exact count; none by default). Corrects the spelling of the query when it finds few documents (spell_correction parameter, an object; {} for the defaults): suggests a correction for each word from the index's terms and reports the corrected queries (collations) that find documents, best first (max_collation_tries and max_collations try and return more than one; break_words and combine_words also split a word into two terms and join two adjacent words into one; language_model, with a field of shingles, tries them in the order of an n-gram language model instead, so that the suggestion the next word fits comes first, and with its confidence only those that score above the query as written times it; readings, with a language_model, also suggests the terms that read as each word does, for a Japanese word typed with the wrong kanji for its reading), searching the first in place of the query only below replace_below. Returns what the search collected instead of an error when the server's time limit cuts it, if asked (allow_partial_results parameter; the search then stops at 90% of the limit, and a stage whose partial work would give wrong hits gives none; the call still fails at the full limit when its work is not done by then). Returns JSON with the array of results (id, score, fields, highlights when requested via the highlight parameter, group_key and inner_hits when grouped), total_hits ({value, relation: eq or gte}) when track_total_hits asked for it, spell_correction ({suggestions, collations: [{query, total_hits, corrections}], replaced}) when asked for, and partial (true) with partial_reason when the time limit cut a search that allowed partial results."
     )]
     async fn search(
         &self,
@@ -1493,7 +1506,7 @@ impl LaurusMcpServer {
 
     /// Suggest corrections of a whole text (Issue #2004).
     #[tool(
-        description = "Suggest corrections of a whole text from an indexed Text field analyzed with shingles (word n-grams that include the single words), as Elasticsearch's phrase suggester does: each word's candidates come from the field's terms, and each combination is scored by how likely each word is written for its correction and how likely the corrected words follow each other, from the n-grams' frequencies in the field. Returns up to size suggestions (default 5) that score above the text as written times confidence (default 1.0; 0 returns the best whatever they score). Settings: gram_size, real_word_error_likelihood (0.95), max_errors (0.5: a number from 1, a share of the words below), separator (the shingle filter's token_separator), token_limit (10), smoothing (an object with one of stupid_backoff {discount}, laplace {alpha} and linear_interpolation {trigram_lambda, bigram_lambda, unigram_lambda}), pre_tag and post_tag (around each run of changed words in highlighted), and the spell checker's settings as the suggest tool's (num_sug 5, suggest_mode, comparator score by default, ...). Returns JSON {suggestions: [{text, score, highlighted}]}, best first, highlighted only when pre_tag and post_tag are set."
+        description = "Suggest corrections of a whole text from an indexed Text field analyzed with shingles (word n-grams that include the single words), as Elasticsearch's phrase suggester does: each word's candidates come from the field's terms, and each combination is scored by how likely each word is written for its correction and how likely the corrected words follow each other, from the n-grams' frequencies in the field. Returns up to size suggestions (default 5) that score above the text as written times confidence (default 1.0; 0 returns the best whatever they score). Settings: gram_size, real_word_error_likelihood (0.95), max_errors (0.5: a number from 1, a share of the words below), separator (the shingle filter's token_separator), token_limit (10), smoothing (an object with one of stupid_backoff {discount}, laplace {alpha} and linear_interpolation {trigram_lambda, bigram_lambda, unigram_lambda}), pre_tag and post_tag (around each run of changed words in highlighted), readings (false; true also offers each word the terms of the field that read as it does, for a Japanese word typed with the wrong kanji for its reading, on a field that records readings), and the spell checker's settings as the suggest tool's (num_sug 5, suggest_mode, comparator score by default, ...). Returns JSON {suggestions: [{text, score, highlighted}]}, best first, highlighted only when pre_tag and post_tag are set."
     )]
     async fn suggest_phrase(
         &self,
@@ -2478,6 +2491,22 @@ mod tests {
                 ..Default::default()
             }))
         );
+        // Issue #2019: readings, and the language model's confidence.
+        assert_eq!(
+            request(Some(json!({"readings": true, "language_model": {
+                "field": "body_lm",
+                "confidence": 2.0,
+            }}))),
+            Ok(Some(SpellCorrectionParams {
+                readings: true,
+                language_model: Some(laurus_server::proto::laurus::v1::CollationLanguageModel {
+                    field: "body_lm".into(),
+                    confidence: Some(2.0),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+        );
         assert_eq!(request(Some(Value::Null)), Ok(None));
         assert_eq!(request(None), Ok(None));
 
@@ -2553,8 +2582,9 @@ mod tests {
                 laurus_server::convert::spell_correction::SPELL_CORRECTION_KEYS.to_vec();
             expected.sort_unstable();
             assert_eq!(keys, expected, "{name}");
-            // Issue #1998: the switches are booleans.
-            for key in ["break_words", "combine_words"] {
+            // Issue #1998: the switches are booleans, as `readings` (Issue
+            // #2019) is.
+            for key in ["break_words", "combine_words", "readings"] {
                 assert_eq!(
                     schema["properties"][key]["type"],
                     json!(["boolean", "null"]),
@@ -2867,6 +2897,7 @@ mod tests {
             "max_query_frequency": 3.0,
             "comparator": "frequency",
             "string_distance": "ngram",
+            "readings": true,
         });
         let only_required = json!({"field": "body_lm", "text": "noble prize"});
         for json in [every, only_required] {

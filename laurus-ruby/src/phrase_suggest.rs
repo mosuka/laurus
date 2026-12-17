@@ -19,7 +19,7 @@ use crate::suggest::{SETTINGS, checker_options, reject_unknown_keywords, set_che
 /// The keywords `Index#suggest_phrase` takes besides the spell checker's
 /// [`SETTINGS`]: the settings of laurus's `PhraseSuggestRequest`, with the
 /// highlight's two tags.
-const PHRASE_SETTINGS: [&str; 10] = [
+const PHRASE_SETTINGS: [&str; 11] = [
     "size",
     "gram_size",
     "real_word_error_likelihood",
@@ -30,6 +30,7 @@ const PHRASE_SETTINGS: [&str; 10] = [
     "smoothing",
     "pre_tag",
     "post_tag",
+    "readings",
 ];
 
 /// The keys of a smoothing Hash, exactly one of which is set: the HTTP
@@ -42,13 +43,14 @@ const LAMBDAS: [&str; 3] = ["trigram_lambda", "bigram_lambda", "unigram_lambda"]
 
 /// The keys of a `language_model` Hash: the HTTP gateway's, the names of
 /// laurus's `CollationLanguageModel` fields.
-const LANGUAGE_MODEL_KEYS: [&str; 6] = [
+const LANGUAGE_MODEL_KEYS: [&str; 7] = [
     "field",
     "smoothing",
     "real_word_error_likelihood",
     "max_errors",
     "gram_size",
     "separator",
+    "confidence",
 ];
 
 /// The value of `key` in `hash`, under the Symbol or else the String key,
@@ -134,6 +136,24 @@ fn number(ruby: &Ruby, value: Value, label: &str) -> Result<f64, Error> {
             format!("{label} must be a Numeric, got {}", value.inspect()),
         )
     })
+}
+
+/// Read a switch named `label`, `true` or `false` (Issue #2019).
+///
+/// # Errors
+///
+/// Raises `TypeError` for a value of another class.
+fn switch(ruby: &Ruby, value: Value, label: &str) -> Result<bool, Error> {
+    if value.is_kind_of(ruby.class_true_class()) {
+        Ok(true)
+    } else if value.is_kind_of(ruby.class_false_class()) {
+        Ok(false)
+    } else {
+        Err(Error::new(
+            ruby.exception_type_error(),
+            format!("{label} must be true or false, got {}", value.inspect()),
+        ))
+    }
 }
 
 /// Read a String named `label`.
@@ -222,6 +242,10 @@ pub fn phrase_suggest_request(
             ));
         }
     };
+    // Issue #2019.
+    if let Some(value) = keyword("readings") {
+        request.readings = switch(&ruby, value, "readings")?;
+    }
     set_checker_settings!(settings, &mut request);
     Ok(request)
 }
@@ -350,6 +374,10 @@ pub fn language_model_from_rb(value: Value, path: &str) -> Result<CollationLangu
     }
     if let Some(value) = get(&ruby, hash, "separator") {
         model.separator = string(&ruby, value, &label("separator"))?;
+    }
+    // Issue #2019.
+    if let Some(value) = get(&ruby, hash, "confidence") {
+        model.confidence = Some(number(&ruby, value, &label("confidence"))? as f32);
     }
     Ok(model)
 }

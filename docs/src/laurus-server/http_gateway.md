@@ -824,7 +824,8 @@ The object takes these keys; a key left out or `null` keeps its default:
 | `max_collation_tries` | integer | `1` | How many combinations of the suggestions are taken, best first, 1 or more; each that changes the query is searched. At most the server's [`max_collation_tries`](configuration.md#indexquery_limits-section) (100 by default) |
 | `break_words` | boolean | `false` | Whether a word is also split into two terms of its field ("icecream" into "ice cream", a phrase in the collation), as Solr's `WordBreakSolrSpellChecker` does (Issue #1998; [Word Breaks](../laurus/spelling_correction.md#word-breaks)) |
 | `combine_words` | boolean | `false` | Whether two adjacent words are also joined into one term of their field ("ice cream" into "icecream") (Issue #1998) |
-| `language_model` | object | none: Solr's order | Order the collations to try by an n-gram language model over a field of shingles (Issue #2004): an object with `field`, required, the indexed Text field of shingles whose n-grams are counted, and `smoothing` (as in [`POST /v1/suggest_phrase`](#phrase-suggestions)), `real_word_error_likelihood` (`0.95`), `max_errors` (a number from 1, a share of the query's words below; every word by default), `gram_size` (the field's shingle filter's `max_shingle_size`, 1 without one) and `separator` (`" "`), each left out or `null` for its default |
+| `language_model` | object | none: Solr's order | Order the collations to try by an n-gram language model over a field of shingles (Issue #2004): an object with `field`, required, the indexed Text field of shingles whose n-grams are counted, and `smoothing` (as in [`POST /v1/suggest_phrase`](#phrase-suggestions)), `real_word_error_likelihood` (`0.95`), `max_errors` (a number from 1, a share of the query's words below; every word by default), `gram_size` (the field's shingle filter's `max_shingle_size`, 1 without one), `separator` (`" "`) and `confidence` (Issue #2019: a collation is tried only when it scores above the query as written times it; no bound by default, 1 with `readings`), each left out or `null` for its default |
+| `readings` | boolean | `false` | With a `language_model`, also suggest each word the terms of its field that read as it does, for a Japanese word typed with the wrong kanji for its reading; the field must record readings (Issue #2019; [Reading Candidates](../laurus/spelling_correction.md#reading-candidates)) |
 
 A search without `spell_correction`, or with `null`, corrects nothing and
 returns the body without `"spell_correction"`. Only the plain terms and
@@ -834,7 +835,7 @@ the collation keeps as written. A malformed `spell_correction` is rejected
 with `400 Bad Request` naming the key, as for the other keys of the body:
 
 ```json
-{"error":{"code":400,"message":"unknown key \"size\" in spell_correction (expected \"field\", \"suggest_below\", \"replace_below\", \"num_sug\", \"suggest_mode\", \"max_edits\", \"min_prefix\", \"max_inspections\", \"accuracy\", \"threshold_frequency\", \"min_query_length\", \"max_query_length\", \"max_query_frequency\", \"comparator\", \"max_collations\", \"max_collation_tries\", \"string_distance\", \"break_words\", \"combine_words\", or \"language_model\")"}}
+{"error":{"code":400,"message":"unknown key \"size\" in spell_correction (expected \"field\", \"suggest_below\", \"replace_below\", \"num_sug\", \"suggest_mode\", \"max_edits\", \"min_prefix\", \"max_inspections\", \"accuracy\", \"threshold_frequency\", \"min_query_length\", \"max_query_length\", \"max_query_frequency\", \"comparator\", \"max_collations\", \"max_collation_tries\", \"string_distance\", \"break_words\", \"combine_words\", \"language_model\", or \"readings\")"}}
 {"error":{"code":400,"message":"spell_correction.language_model.field is required"}}
 ```
 
@@ -1181,6 +1182,7 @@ out or `null` keeps its default:
 | `suggest_mode` | string | `"when_not_in_index"` | When a word gets candidates, as in [`POST /v1/suggest`](#spelling-suggestions). A word the field holds gets none in `"when_not_in_index"`, so a real-word error needs `"always"` |
 | `comparator` | string | `"score"` | The order of a word's candidates before the most promising are kept: `"score"` (by score, then document frequency, as Elasticsearch's phrase suggester), `"noisy_channel"` or `"frequency"` |
 | `max_edits`, `min_prefix`, `max_inspections`, `accuracy`, `threshold_frequency`, `min_query_length`, `max_query_length`, `max_query_frequency`, `string_distance` | | as in [`POST /v1/suggest`](#spelling-suggestions) | The candidates' checker |
+| `readings` | boolean | `false` | Also offer each word the terms of the field that read as it does, for a Japanese word typed with the wrong kanji for its reading; the field must record readings (Issue #2019; [Reading Candidates](../laurus/spelling_correction.md#reading-candidates)) |
 
 The settings are those of `PhraseSuggestRequest`, described under
 [The Phrase Request](../laurus/spelling_correction.md#the-phrase-request).

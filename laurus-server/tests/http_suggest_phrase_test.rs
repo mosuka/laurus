@@ -332,3 +332,61 @@ async fn a_search_orders_its_collations_by_the_language_model() {
     let message = response["error"]["message"].as_str().unwrap_or("");
     assert!(message.contains("language_model.separator"), "{message}");
 }
+
+/// Issue #2019: a search's `readings` and its language model's
+/// `confidence`, and `suggest_phrase`'s `readings`, reach the engine
+/// through the gateway and the server. No collation scores above the query
+/// as written times a huge confidence, so none is tried; `readings` needs
+/// a language model and a field that records readings, which `body_lm`
+/// does not, and the engine's refusal comes back as a 400.
+#[tokio::test]
+async fn confidence_and_readings_reach_the_engine() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = gateway_over(
+        &dir,
+        &["ball game", "bell tower", "bell tower", "bell tower"],
+    )
+    .await;
+    let collations = |body: &Value| -> Vec<String> {
+        body["spell_correction"]["collations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|collation| collation["query"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let search = |correction: Value| json!({"query": "bxll game", "spell_correction": correction});
+    let correction = json!({"num_sug": 2, "max_collations": 2, "max_collation_tries": 2});
+    for (confidence, expected) in [(0.0, vec!["ball game", "bell game"]), (1e9, vec![])] {
+        let mut with_model = correction.clone();
+        with_model["language_model"] = json!({"field": "body_lm", "confidence": confidence});
+        let body = ok(&router, "POST", "/v1/search", search(with_model)).await;
+        assert_eq!(collations(&body), expected, "{confidence}: {body}");
+    }
+
+    let mut wrong = Vec::new();
+    for (path, body, part) in [
+        (
+            "/v1/search",
+            search(json!({"readings": true})),
+            "readings needs a language_model",
+        ),
+        (
+            "/v1/search",
+            search(json!({"readings": true, "language_model": {"field": "body_lm"}})),
+            "records no readings",
+        ),
+        (
+            "/v1/suggest_phrase",
+            json!({"field": "body_lm", "text": "bxll game", "readings": true}),
+            "records no readings",
+        ),
+    ] {
+        let (status, response) = send(&router, "POST", path, body.clone()).await;
+        let message = response["error"]["message"].as_str().unwrap_or("");
+        if status != StatusCode::BAD_REQUEST || !message.contains(part) {
+            wrong.push(format!("{path} {body}: {status} {response}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

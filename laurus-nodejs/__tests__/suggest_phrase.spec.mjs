@@ -35,6 +35,8 @@ const OPTIONS = {
   maxQueryFrequency: 0.01,
   comparator: "score",
   stringDistance: "internal",
+  // Issue #2019.
+  readings: false,
 };
 
 // An in-memory index of `bodies`, each in `body`, its default field, and in
@@ -186,6 +188,8 @@ describe("Index.suggestPhrase", () => {
     ["an unknown mode", { suggestMode: "missing" }, /unknown suggest mode "missing"/],
     ["an unknown comparator", { comparator: "sort" }, /unknown comparator "sort"/],
     ["an unknown string distance", { stringDistance: "hamming" }, /unknown string distance "hamming"/],
+    // Issue #2019: body_lm records no readings.
+    ["readings on a field that records none", { readings: true }, /records no readings/],
   ])("passes %s to the engine, which refuses it", async (_label, settings, message) => {
     await expect(suggest(settings)).rejects.toThrow(message);
   });

@@ -5197,6 +5197,8 @@ class LaurusTest extends TestCase
                 "Index::suggestPhrase: tokenLimit is too large, got 4294967296",
             ],
             [["numSug" => -1], \ValueError::class, "Index::suggestPhrase: numSug must be at least 0, got -1"],
+            // Issue #2019: body_lm records no readings.
+            [["readings" => true], \ValueError::class, "records no readings"],
         ];
         foreach ($cases as [$arguments, $class, $message]) {
             $e = $this->thrown(fn () => $idx->suggestPhrase("body_lm", "noble prize", ...$arguments));
@@ -5272,6 +5274,35 @@ class LaurusTest extends TestCase
         );
     }
 
+    public function testSpellCorrectionPassesConfidenceAndReadingsToTheEngine(): void
+    {
+        // Issue #2019: no collation scores above the query as written times
+        // a huge confidence, so none is tried; readings needs a language
+        // model and a field that records readings, which these do not.
+        $idx = $this->createShingleIndex("ball game", "bell tower", "bell tower", "bell tower");
+        $model = ["field" => "body_lm"];
+        $this->assertSame(["ball game", "bell game"], $this->modeledCollations($idx, $model + ["confidence" => 0]));
+        $this->assertSame([], $this->modeledCollations($idx, $model + ["confidence" => 1e9]));
+        foreach ([
+            [["readings" => true], \ValueError::class, "readings needs a language_model"],
+            [["readings" => true, "language_model" => $model], \ValueError::class, "records no readings"],
+            [["readings" => 1], \TypeError::class, "spellCorrection['readings'] must be a bool"],
+        ] as [$settings, $class, $message]) {
+            $e = $this->thrown(fn () => $this->collationQueries($idx, "bxll game", $settings));
+            $this->assertInstanceOf($class, $e, $message);
+            $this->assertStringContainsString($message, $e->getMessage());
+        }
+        $this->assertSame(
+            ["bell game", "ball game"],
+            $this->collationQueries($idx, "bxll game", [
+                "num_sug" => 2,
+                "max_collations" => 2,
+                "max_collation_tries" => 2,
+                "readings" => false,
+            ]),
+        );
+    }
+
     public function testSpellCorrectionRefusesAMalformedLanguageModel(): void
     {
         $idx = $this->createShingleIndex("ball game", "bell tower");
@@ -5317,6 +5348,11 @@ class LaurusTest extends TestCase
             [["field" => "body_lm", "separator" => ""], \ValueError::class, "language_model.separator"],
             [["field" => "body_lm", "gram_size" => 0], \ValueError::class, "language_model.gram_size"],
             [["field" => "body_lm", "max_errors" => 0], \ValueError::class, "language_model.max_errors"],
+            [
+                ["field" => "body_lm", "confidence" => -1],
+                \ValueError::class,
+                "language_model.confidence must be finite and 0 or more",
+            ],
             [
                 ["field" => "body_lm", "real_word_error_likelihood" => 0],
                 \ValueError::class,
