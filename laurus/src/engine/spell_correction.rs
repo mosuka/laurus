@@ -17,7 +17,7 @@ use super::Engine;
 use super::interrupt::{Interrupt, Site};
 use super::phrase_suggest::shingle_gram_size;
 use super::search::{HybridMode, SearchQuery, SearchRequest, SearchResponse};
-use super::suggest::{CheckerSettings, field_problem};
+use super::suggest::{CheckerSettings, field_problem, readings_problem};
 use crate::error::{LaurusError, Result};
 use crate::lexical::LexicalIndexReader;
 use crate::lexical::query::parser::SpellingToken;
@@ -26,6 +26,12 @@ use crate::lexical::search::features::spell_correct::{
     ranked_collations, suggest_tokens,
 };
 use crate::lexical::search::searcher::{LexicalSearchQuery, TotalHits, TrackTotalHits};
+
+/// The [`CollationLanguageModel::confidence`] a search with
+/// [`SpellCorrection::readings`] holds its collations to when the model sets
+/// none (Issue #2019): that of Elasticsearch's phrase suggester and of
+/// [`PhraseSuggestRequest`](super::phrase_suggest::PhraseSuggestRequest).
+const DEFAULT_READINGS_CONFIDENCE: f64 = 1.0;
 use crate::spelling::phrase::{LanguageModel, MAX_STEPS, ReaderFrequencies, model_statistics};
 use crate::spelling::{
     DirectSpellChecker, Smoothing, StringDistance, SuggestMode, SuggestWordComparator,
@@ -145,6 +151,18 @@ pub struct SpellCorrection {
     /// of each word then picks between its suggestions. `None`, the
     /// default, keeps Solr's order.
     pub language_model: Option<CollationLanguageModel>,
+    /// Also suggest, for each word of the field, the terms that read as it
+    /// does (Issue #2019), for a word typed with the wrong kanji for its
+    /// reading, which edit distance does not find. They are suggested for
+    /// a word the field holds too, whatever `suggest_mode` says, each with
+    /// the channel score of a word kept as written, so the language model
+    /// decides between them, and a collation is tried only when it scores
+    /// above the query as written times the model's `confidence` (1 by
+    /// default). Needs a [`Self::language_model`], and a field that records
+    /// readings ([`TextOption::readings`](crate::lexical::core::field::TextOption::readings));
+    /// the words of another field get none. `false`, the default,
+    /// suggests none.
+    pub readings: bool,
 }
 
 impl Default for SpellCorrection {
@@ -180,6 +198,7 @@ impl SpellCorrection {
             break_words: false,
             combine_words: false,
             language_model: None,
+            readings: false,
         }
     }
 
@@ -303,6 +322,22 @@ impl SpellCorrection {
         self
     }
 
+    /// Sets [`Self::readings`].
+    pub fn readings(mut self, readings: bool) -> Self {
+        self.readings = readings;
+        self
+    }
+
+    /// The channel score of a reading candidate, the language model's
+    /// `real_word_error_likelihood`, with [`Self::readings`]; `None`
+    /// without.
+    fn readings_score(&self) -> Option<f32> {
+        match (&self.language_model, self.readings) {
+            (Some(model), true) => Some(model.real_word_error_likelihood),
+            _ => None,
+        }
+    }
+
     /// The word breaks the correction asks for.
     fn word_breaks(&self) -> WordBreaks {
         WordBreaks {
@@ -398,6 +433,14 @@ pub struct CollationLanguageModel {
     /// filter's `token_separator`, which is not read from the schema; not
     /// empty. Defaults to a space.
     pub separator: String,
+    /// How much better than the query as written a collation must score
+    /// to be tried (Issue #2019): its score above the query's times this,
+    /// as [`PhraseSuggestRequest::confidence`](super::phrase_suggest::PhraseSuggestRequest::confidence)
+    /// compares a suggestion with the text as written; finite and 0 or
+    /// more, 0 trying the best collations whatever they score. `None`, the
+    /// default, tries the best collations whatever they score, or, with
+    /// [`SpellCorrection::readings`], takes 1.
+    pub confidence: Option<f32>,
 }
 
 impl CollationLanguageModel {
@@ -410,6 +453,7 @@ impl CollationLanguageModel {
             max_errors: None,
             gram_size: None,
             separator: " ".to_string(),
+            confidence: None,
         }
     }
 
@@ -443,15 +487,37 @@ impl CollationLanguageModel {
         self
     }
 
+    /// Sets [`Self::confidence`].
+    pub fn confidence(mut self, confidence: f32) -> Self {
+        self.confidence = Some(confidence);
+        self
+    }
+
+    /// The confidence a search's collations are held to: [`Self::confidence`],
+    /// or 1 with `readings` (Issue #2019), where the reading candidates of a
+    /// word the field holds must beat the query as written.
+    fn effective_confidence(&self, readings: bool) -> Option<f64> {
+        self.confidence
+            .map(f64::from)
+            .or(readings.then_some(DEFAULT_READINGS_CONFIDENCE))
+    }
+
     /// Checks the settings that need no schema.
     ///
     /// # Errors
     ///
     /// Returns [`LaurusError::InvalidArgument`] for a
     /// `real_word_error_likelihood` or `max_errors` that is not finite and
-    /// above 0, a `gram_size` of 0, an empty `separator`, or a refused
-    /// smoothing.
+    /// above 0, a `confidence` that is not finite and 0 or more, a
+    /// `gram_size` of 0, an empty `separator`, or a refused smoothing.
     fn validate(&self) -> Result<()> {
+        if let Some(confidence) = self.confidence
+            && (!confidence.is_finite() || confidence < 0.0)
+        {
+            return Err(invalid(format!(
+                "language_model.confidence must be finite and 0 or more, got {confidence}"
+            )));
+        }
         let likelihood = self.real_word_error_likelihood;
         if !likelihood.is_finite() || likelihood <= 0.0 {
             return Err(invalid(format!(
@@ -655,6 +721,7 @@ impl Order<'_> {
             model: &model,
             real_word_error_likelihood: f64::from(self.model.real_word_error_likelihood),
             max_errors: self.model.max_errors.map(f64::from),
+            confidence: self.model.effective_confidence(correction.readings),
         };
         let (candidates, complete) = ranked_collations(
             self.query,
@@ -754,6 +821,26 @@ impl Engine {
             }
             None => None,
         };
+        // Issue #2019: the reading candidates of a word the field holds are
+        // weighed against it by the language model, and come from the
+        // counts of a field that records readings.
+        if correction.readings {
+            if correction.language_model.is_none() {
+                return Err(invalid(
+                    "readings needs a language_model, which weighs the terms that read as a \
+                     word against the word as written"
+                        .to_string(),
+                ));
+            }
+            let schema = self.schema.read();
+            let field = correction
+                .field
+                .clone()
+                .or_else(|| schema.default_fields.first().cloned());
+            if let Some(reason) = field.and_then(|field| readings_problem(&schema, &field)) {
+                return Err(invalid(reason));
+            }
+        }
 
         let asked = request.track_total_hits;
         request.track_total_hits = correction.track_total_hits(asked);
@@ -1015,6 +1102,7 @@ impl Engine {
                 correction.num_sug,
                 correction.suggest_mode,
                 correction.word_breaks(),
+                correction.readings_score(),
                 tokens,
                 || interrupt.check_at(Site::SuggestToken),
             )?;

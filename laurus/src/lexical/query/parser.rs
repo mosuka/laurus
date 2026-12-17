@@ -1402,6 +1402,7 @@ impl LexicalQueryParser {
             }
             tokens.push(SpellingToken {
                 field: field.to_string(),
+                reading: token.reading().map(str::to_string),
                 text: token.text,
                 start: start + token.start_offset,
                 end: start + token.end_offset,
@@ -1426,6 +1427,10 @@ pub(crate) struct SpellingToken {
     pub(crate) field: String,
     /// The token as analyzed, as the field's terms are.
     pub(crate) text: String,
+    /// How the token is read, as the analyzer gave it
+    /// ([`READING_ATTRIBUTE`](crate::analysis::token::READING_ATTRIBUTE),
+    /// Issue #2019), for the terms that read as it does.
+    pub(crate) reading: Option<String>,
     /// The byte offset in the query string where the token's text starts.
     pub(crate) start: usize,
     /// The byte offset in the query string where the token's text ends.

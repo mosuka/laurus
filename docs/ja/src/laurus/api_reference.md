@@ -222,6 +222,7 @@ cargo doc --open
 | `.real_word_error_likelihood(f)`、`.confidence(f)`、`.max_errors(f)` | 元の単語を残したときの channel の点（既定 `0.95`）、修正候補が上回るべき元の文字列の点の倍率（既定 `1.0`）、変える単語の最大数（1 以上なら数、1 未満なら割合。既定 `0.5`） |
 | `.separator(s)`、`.token_limit(n)` | n-gram の単語をつなぐ文字列（既定 `" "`）と、修正候補を返さない単語の数（既定 `10`、1〜1000） |
 | `.smoothing(s)` | `Smoothing::StupidBackoff { discount }`（既定、`0.4`）、`Laplace { alpha }`、`LinearInterpolation { trigram_lambda, bigram_lambda, unigram_lambda }` |
+| `.readings(b)` | 読みを記録するフィールドで、各単語に同じ読みの語も候補に出す（[読みの候補](spelling_correction.md#読みの候補)。既定 `false`） |
 | `.highlight(pre, post)` | `highlighted` で、変えた単語の連なりごとに囲む |
 | `.num_sug(n)`、`.suggest_mode(mode)`、`.max_edits(n)`、`.min_prefix(n)`、`.max_inspections(n)`、`.accuracy(f)`、`.threshold_frequency(f)`、`.min_query_length(n)`、`.max_query_length(n)`、`.max_query_frequency(f)`、`.comparator(c)`、`.string_distance(d)` | 候補を出す `DirectSpellChecker` の設定。`SuggestRequest` と同じだが、`comparator` の既定は `Score` |
 | `PhraseSuggestResponse::suggestions` | 良い順の `PhraseSuggestion`。`text`、`highlighted`、`score` を持つ |
@@ -239,7 +240,8 @@ cargo doc --open
 | `.max_collations(n)` | 返す collation の数の上限。どれもドキュメントを見つけたもの（既定 `1`） |
 | `.max_collation_tries(n)` | 修正候補の組み合わせを、よい順にいくつ取り出して試すか（既定 `1`。エンジンの `QueryLimits::max_collation_tries` 以下） |
 | `.break_words(b)`、`.combine_words(b)` | 語をターム 2 つに分ける候補と、隣り合う 2 語を 1 つにつなぐ候補も出す（[語の分割と結合](spelling_correction.md#語の分割と結合)。既定はどちらも `false`） |
-| `.language_model(CollationLanguageModel::new(field))` | 試す collation を、shingle のフィールド `field` の n-gram のモデルで並べる（[言語モデルの順](spelling_correction.md#言語モデルの順)。既定は Solr の順）。`CollationLanguageModel` は `.smoothing(s)`、`.real_word_error_likelihood(p)`、`.max_errors(m)`（既定はすべての単語）、`.gram_size(n)`、`.separator(s)` を持つ |
+| `.language_model(CollationLanguageModel::new(field))` | 試す collation を、shingle のフィールド `field` の n-gram のモデルで並べる（[言語モデルの順](spelling_correction.md#言語モデルの順)。既定は Solr の順）。`CollationLanguageModel` は `.smoothing(s)`、`.real_word_error_likelihood(p)`、`.max_errors(m)`（既定はすべての単語）、`.gram_size(n)`、`.separator(s)`、`.confidence(c)`（既定は制限なし、`readings` のときは `1`）を持つ |
+| `.readings(b)` | 各単語に同じ読みの語も修正候補に出す。言語モデルと、読みを記録するフィールドが要る（[読みの候補](spelling_correction.md#読みの候補)。既定 `false`） |
 | `.num_sug(n)`、`.suggest_mode(mode)`、`.max_edits(n)`、`.min_prefix(n)`、`.max_inspections(n)`、`.accuracy(f)`、`.threshold_frequency(f)`、`.min_query_length(n)`、`.max_query_length(n)`、`.max_query_frequency(f)`、`.comparator(c)`、`.string_distance(d)` | `SuggestRequest` と同じ。ただし `num_sug` の既定は `1` |
 | `SearchResponse::spell_correction` | 要求がスペル修正を求めたときの `SpellCorrectionResult`。`suggestions`（単語ごとの `TermSuggestions`。クエリ文字列の中のバイトのオフセットを持つ）、`collations`（見つかった collation ごとの `Collation`。よい順で、`query`、`total_hits`、単語ごとの `Correction` からなる `corrections` を持つ）、`replaced` を持つ |
 

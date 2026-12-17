@@ -253,19 +253,21 @@ assert_eq!(
 | `num_sug` | `5` | direct generator の `size` | 単語ごとの候補の最大数 |
 | `suggest_mode` | `WhenNotInIndex` | `suggest_mode`（`missing`） | 単語が候補を受けるとき。`WhenNotInIndex` では、フィールドにある単語は候補を受けないので、実在する単語の誤り（「nobel」のつもりの「noble」）を直すには `Always` が要る |
 | `comparator` | `Score` | `sort`（`score`） | 有望な候補を残す前の、単語の候補の並べ方 |
+| `readings` | `false` | — | 各単語に、その単語と同じ読みのフィールドの語も候補に出す（[読みの候補](#読みの候補)）。フィールドが読みを記録していなければならない |
 | `max_edits`、`min_prefix`、`max_inspections`、`accuracy`、`threshold_frequency`、`min_query_length`、`max_query_length`、`max_query_frequency`、`string_distance` | `DirectSpellChecker` と同じ | direct generator の設定 | [設定](#設定)を参照。`min_query_length` は Elasticsearch の `min_word_length`、`threshold_frequency` は `min_doc_freq`、`max_query_frequency` は `max_term_freq` |
 
 ### 句の応答
 
 `PhraseSuggestResponse::suggestions` は、修正候補を良いものから順に持ちます。点が同じなら、文字列が前に並ぶものが先です。`PhraseSuggestion` は、`text`（解析した単語を空白でつないだもの）、`highlighted`（要求したとき）、`score` を持ちます。単語の無い文字列、単語が `token_limit` 以上の文字列、タームの無いフィールドでは、何も返しません。
 
-`Engine::suggest_phrase` は、次の場合に `InvalidArgument` を返します。`Engine::suggest` が断るフィールド（[エラー](#エラー)）、`size` が 1〜100 の外、`num_sug`・`gram_size` が 0、`token_limit` が 1〜1000 の外、`real_word_error_likelihood` か `max_errors` が有限で 0 より大きい値でない、`confidence` が有限で 0 以上の値でない、空の `separator`、平滑化か `DirectSpellChecker` が断る設定、エンジンの `max_suggest_tokens` より多い単語、10,000,000 手を超える探索です。
+`Engine::suggest_phrase` は、次の場合に `InvalidArgument` を返します。`Engine::suggest` が断るフィールド（[エラー](#エラー)）、`size` が 1〜100 の外、`num_sug`・`gram_size` が 0、`token_limit` が 1〜1000 の外、`real_word_error_likelihood` か `max_errors` が有限で 0 より大きい値でない、`confidence` が有限で 0 以上の値でない、空の `separator`、平滑化か `DirectSpellChecker` が断る設定、読みを記録していないフィールドでの `readings`、エンジンの `max_suggest_tokens` より多い単語、10,000,000 手を超える探索です。
 
 ### Elasticsearch との違い
 
 - 候補を作るのは 1 つで、修正候補を出すフィールドそのものから作ります。`direct_generator` の並び、`pre_filter`、`post_filter` はありません。アナライザーが積んだ同義語は除きます。Elasticsearch は候補に加えます。
 - `separator` を含むターム（shingle）は、単語の候補にしません。単語は 1 つの位置だからです。Elasticsearch の候補の生成は、shingle も含めて、フィールドのすべてのタームから取ります。
 - `collate` はありません。[検索の中のスペル修正](#検索の中のスペル修正)が、修正した文字列ですでに検索します。
+- 同じ読みの語を出す `readings`（[読みの候補](#読みの候補)）は laurus 独自のものです。Elasticsearch にはありません。
 - `MorePopular` の候補は、[提案のモード](#提案のモード)のとおり、単語より多くの文書が持つものです。単語の文書頻度とともに大きくなる Elasticsearch の追加のしきい値はありません。
 - linear interpolation は、trigram を文字列の順で引きます。Elasticsearch は逆の順でつなぐので、shingle のフィールドにはまず見つかりません。
 - shard はありません。統計はインデックス全体のもので、shard ごとの修正候補を統合する処理もありません。
@@ -392,7 +394,7 @@ assert_eq!(collations[1].query, "bell game");
 
 - **句:** クエリのトークンを、クエリ文字列の中の順に、フィールドにかかわらず 1 つの句とします。ほかのトークンに積まれたトークン（同義語）は除きます。トークンの選択肢は、その場所に置ける修正候補と、書いたままのトークンです。書いたままのトークンは常に選択肢に入ります。修正候補の無いトークンはそのまま残します。分割は句の 2 語、結合は 2 つのトークンの代わりの 1 語です。
 - **点:** 各位置は、channel の点（修正候補の `score`、つまりトークンとの文字列の類似度（`string_distance`）か、書いたままのトークンでは `real_word_error_likelihood`）と、前の単語の後にその位置の単語が続く確率を掛けます。確率は、言語モデルの `field` の n-gram の出現の総数から、[句の点の付け方](#句の点の付け方)のとおりに出します。組み合わせの点は `exp(Σ log10(channel × P))` です。
-- **調べる組み合わせ:** 変える単語が `max_errors` 個まで（デフォルトでは数の制限なし）で、少なくとも 1 つの単語を変える組み合わせです。スペル修正は、書いたままのクエリの見つけたドキュメントが少ないから動くので、書いたままのクエリは順位に入れず、試しの回数も使いません。結合は 1 つの変更と数えます。組み合わせは点の高い順に取り出し、点が同じなら Solr の順位、結合の組、選択肢の順に並べるので、順はいつも同じです。順位では、書いたままのトークンを最後の修正候補と数えます（`Always` でインデックスにある単語では最初）。取り出した組み合わせはそれぞれ `max_collation_tries` の 1 回を使い、前に取り出したものと同じ文字列になる組み合わせは、上と同じく検索しません。
+- **調べる組み合わせ:** 変える単語が `max_errors` 個まで（デフォルトでは数の制限なし）で、少なくとも 1 つの単語を変える組み合わせです。スペル修正は、書いたままのクエリの見つけたドキュメントが少ないから動くので、書いたままのクエリは順位に入れず、試しの回数も使いません。モデルの `confidence` があるときは、書いたままのクエリの点にそれを掛けた値を超える組み合わせだけを残します（[読みの候補](#読みの候補)）。結合は 1 つの変更と数えます。組み合わせは点の高い順に取り出し、点が同じなら Solr の順位、結合の組、選択肢の順に並べるので、順はいつも同じです。順位では、書いたままのトークンを最後の修正候補と数えます（`Always` でインデックスにある単語では最初）。取り出した組み合わせはそれぞれ `max_collation_tries` の 1 回を使い、前に取り出したものと同じ文字列になる組み合わせは、上と同じく検索しません。
 - **上限:** `max_collation_tries` 個の組み合わせを持った後は、残りの各単語で最もよい channel の点を取っても、持っているものの最も弱いものに届かない枝は、たどりません。unigram も出す shingle のフィールドでは、どの n-gram の確率も 1 を超えないので、これで失うものはありません。点を付けるのは 10,000,000 位置（`laurus::spelling::phrase::MAX_STEPS`）までです。超えたら、検索を失敗させず、点を付けたものの中でよいものを試し、警告をログに出します。検索できない collation を捨ててログに出すのと同じ扱いです。`max_errors` を設定しないと、修正候補の多い単語が並ぶ長いクエリでは上限に届くことがあります。`max_errors` で組み合わせを抑えられます。
 - **フィールド:** `field` は、unigram も出す shingle フィルターで解析する、索引つきの Text フィールドでなければなりません。単語がクエリのフィールドと同じになるよう、トークナイザーとフィルターをクエリのフィールドと揃えます。タームの無いフィールドでは Solr の順のままです。`gram_size` のデフォルトは shingle フィルターの `max_shingle_size` で、`separator` はその `token_separator` に合わせます。
 
@@ -404,6 +406,7 @@ assert_eq!(collations[1].query, "bell game");
 | `max_errors` | `None`（すべての単語） | `max_errors`（`0.5`） | collation が変える単語の最大数。1 以上なら数、1 未満なら単語の数に対する割合で、少なくとも 1。Elasticsearch の 0.5 では、誤った単語が 2 つのクエリで 1 つしか直せない |
 | `gram_size` | フィールドの shingle フィルターの `max_shingle_size`。無ければ `1` | `gram_size` | 点を付ける n-gram の最大の長さ。1 以上 |
 | `separator` | `" "` | `separator` | フィールドのタームの中で n-gram の単語をつなぐ文字列。shingle フィルターの `token_separator` に合わせる。laurus はスキーマから読まない |
+| `confidence` | `None`: 制限なし。`readings` のときは `1` | `confidence`（`1.0`） | 書いたままのクエリの点にこれを掛けた値を超える collation だけを試す。[句の要求](#句の要求)と同じ。`0` は点に関わらずよいものを試す |
 
 **修正の見つかる割合:** `spelling_ranking_eval --phrase` は、[修正の見つかる割合](#修正の見つかる割合)と同じクエリと文章で、言語モデルで最初に試す collation も測ります。単語ごとに、standard アナライザーのフィールドから取った上位 5 つの修正候補と書いたままの単語を、shingle のフィールドの trigram のモデル（デフォルトの設定）で並べます。文法のために修正候補を除くことはしないので、エンジンの順の近似です。最初の collation が正解と一致する割合で、括弧の中は 95% の区間です。
 
@@ -413,6 +416,27 @@ assert_eq!(collations[1].query, "bell game");
 | 直せるもの（4,584 件） | 17.7% [16.6, 18.8] | 17.7% [16.6, 18.7] | 29.1% [27.8, 30.4] |
 
 `Always` では、言語モデルの最初の collation は、Solr の順より 10.6 ポイント多く正解と一致しました（95% の区間は [9.2, 11.9]）。shingle のフィールドから修正候補を取る `suggest_phrase` の先頭の修正候補よりは、3.7 ポイント少なくなりました。インデックスにある単語に修正候補が出ない `WhenNotInIndex` では、同じ割合でした（+0.0 ポイント [−0.6, +0.7]）。修正候補を取って並べる時間は、`Always` で 0.9 ms（中央値。90 パーセンタイルは 1.6 ms、最大 128 ms）、`WhenNotInIndex` で 24 µs（90 パーセンタイルは 0.29 ms、最大 1.1 ms）でした。evo-x2 の 1 スレッドで 2 回測りました。load average は 2.2〜3.9 で、ほかのビルドは動いていません。文章を 2 万件にすると、Solr の順より低くなりました（`WhenNotInIndex` で 20.5%、`Always` で 12.5%、Solr の順は 25.3%）。phrase suggester と同じく、小さいフィールドの n-gram は疎すぎて、順を決められません。
+
+### 読みの候補
+
+読みに対して違う漢字で打った語（機械学習のつもりの機会学習）は実在する語で、編集距離では、ほかの語と比べて意図した語に近くなりません。そのため、どちらの修正候補の出し方でも、それだけでは直せません。`readings`（Issue #2019）にすると、各単語に、フィールドの[読みの回数](../concepts/schema_and_fields.md#読みの回数)から引いた同じ読みの語も候補に出します。
+
+- **フィールド:** 読みを出すアナライザ（`reading` を設定した Lindera のトークナイザー。IPADIC は `reading`、UniDic は `phonological_surface_form`）で、読みを記録します（`readings: true`）。unigram も出す shingle のフィールドは unigram に読みを残すので、言語モデルのフィールドに読みを記録できます。
+- **単語の読み:** 文字列やクエリのトークンにアナライザが付けた読みです。読みの無い単語には読みの候補は出ません。語は、その語のトークンの 10% 以上がその読みで読まれたときに、その読みで引けます。
+- **候補:** `suggest_mode` に関わらず、フィールドにある単語にも出し、`size` や `num_sug` で切らずに全部を出します。どの候補も、書いたままの単語と同じ channel の点 `real_word_error_likelihood` を持つので、単語と同じ読みの語のどちらにするかは、言語モデルだけが決めます。
+- **正しい単語を残す:** このような誤りの多くはフィールドにある語なので、書いたままの単語と競わせます。`suggest_phrase` は、書いたままの点に `confidence`（デフォルト 1）を掛けた値を超えるものだけを返します。`readings` の検索のスペル修正は、書いたままのクエリの点にモデルの `confidence`（設定しなければ 1）を掛けた値を超える collation だけを試します。点の和は 10 を底とする対数で、Elasticsearch と同じく `ln(confidence)` を足して比べるので、`confidence` が c のとき、確率の比はおよそ c の 2.3 乗が要ります（2 で 4.9、5 で 40.7、10 で 200）。
+- **検索の修正候補** は、これまでどおり、見つけたドキュメントが `suggest_below` より少ないときだけ動きます。実在する語の誤りのあるクエリは多くのドキュメントを見つけることが多いので、`suggest_below` を上げて使います。
+
+**修正の見つかる割合.** `reading_correction_eval`（`./scripts/fetch-japanese-reading-eval.sh`）は、日本語の Wikipedia と、Japanese Wikipedia Typo Dataset のうち誤った語と意図した語が 1 トークンずつ違う組で測ります。各組を、打った語とその前後のトークンの句にし、既定の checker と bigram のモデルの `PhraseCorrector` で、`readings` の有無を比べて直します。1 位は打った語の最もよい修正が意図した語である組の割合、誤修正は正しい句の中で意図した語が変えられた組の割合です:
+
+| `confidence` | 編集距離だけ: 1 位 | `readings`: 1 位 | `readings`: 誤修正 |
+| ---: | ---: | ---: | ---: |
+| 1 | 0.0% | 76.3% [75.0, 77.6] | 20.4% [19.2, 21.7] |
+| 2 | 0.0% | 64.6% [63.1, 66.0] | 8.8% [7.9, 9.7] |
+| 5 | 0.0% | 44.8% [43.3, 46.3] | 1.8% [1.4, 2.2] |
+| 10 | 0.0% | 29.7% [28.3, 31.1] | 0.6% [0.4, 0.9] |
+
+組は、JWTD v1 の `kanji-conversion` と v2 の `kanji-conversion_a`（同じ読み）のうち、意図した語がフィールドにある 4,168 組です。Hugging Face の `wikimedia/wikipedia` の `20231101.ja`（1,389,467 記事）を IPADIC（`reading`）で読み、95% 区間を添えています。編集距離だけでは 1 組しか直らず、正しい語も変えません。デフォルトの `WhenNotInIndex` では、フィールドにある打った語には候補が出ないためです。`readings` では、デフォルトの `confidence` 1 で 4 組のうち 3 組の最もよい修正が意図した語になり、5 組のうち 1 組で正しい語を変えます。`confidence` を上げると、修正の一部と引き換えに誤修正が減ります。打った語の読みが意図した語と近いが同じではない v2 の `kanji-conversion_b` の 126 組では、`readings` は 1 組も直さず、正しい語を変えるのは `confidence` 1 で 4.8%、5 からは 0 組です。
 
 ### 検索の設定
 
@@ -428,6 +452,7 @@ assert_eq!(collations[1].query, "bell game");
 | `break_words` | `false` | `WordBreakSolrSpellChecker` の `breakWords` | 語を、そのフィールドのターム 2 つに分ける候補も出す（[語の分割と結合](#語の分割と結合)） |
 | `combine_words` | `false` | `WordBreakSolrSpellChecker` の `combineWords` | 隣り合う 2 語を、そのフィールドのターム 1 つにつなぐ候補も出す（[語の分割と結合](#語の分割と結合)） |
 | `language_model` | `None` | — | 試す collation を、shingle のフィールドの n-gram のモデルで並べる `CollationLanguageModel`（[言語モデルの順](#言語モデルの順)） |
+| `readings` | `false` | — | フィールドの各単語に、同じ読みの語も修正候補に出す（[読みの候補](#読みの候補)）。`language_model` と、読みを記録する `field` が要る |
 | `max_edits`、`min_prefix`、`max_inspections`、`accuracy`、`threshold_frequency`、`min_query_length`、`max_query_length`、`max_query_frequency`、`comparator`、`string_distance` | `DirectSpellChecker` のもの | スペルチェッカーの設定 | スペルチェッカーの[設定](#設定)。`Engine::suggest` の[要求](#要求)と同じく確かめる。トークンは解析済みなので、小文字への変換は切る |
 
 次の場合、検索は何も検索する前に `InvalidArgument` で失敗します。
@@ -436,7 +461,8 @@ assert_eq!(collations[1].query, "bell game");
 - `field` が索引つきの Text フィールドでない（[エラー](#エラー)と同じ）。
 - `max_collations`、`max_collation_tries`、`num_sug`、`max_inspections` のどれかが 0、またはスペルチェッカーが拒む設定か、有限でない設定。
 - `max_collation_tries` がエンジンの `QueryLimits::max_collation_tries`（デフォルトは 100）より大きい。
-- `language_model` の `field` が索引つきの Text フィールドでない。または、`real_word_error_likelihood` か `max_errors` が有限で 0 より大きい値でない、`gram_size` が 0、`separator` が空、平滑化の設定が拒まれる。
+- `language_model` の `field` が索引つきの Text フィールドでない。または、`real_word_error_likelihood` か `max_errors` が有限で 0 より大きい値でない、`confidence` が有限で 0 以上の値でない、`gram_size` が 0、`separator` が空、平滑化の設定が拒まれる。
+- `language_model` の無い `readings`。または、読みを記録していない `field`（無いときは最初のデフォルトのフィールド）での `readings`。
 
 調べる単語が `QueryLimits::max_suggest_tokens`（デフォルトは 1,000）より多いときも、`InvalidArgument` で失敗します。
 

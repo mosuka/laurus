@@ -1419,7 +1419,7 @@ fn main_phrase(args: &Args) {
             ranked_hits[at].push(f64::from(u8::from(corrections.contains(&top))));
             let started = Instant::now();
             let found = corrector(mode)
-                .corrections(reader.as_ref(), FIELD, query, || Ok(()))
+                .corrections(reader.as_ref(), FIELD, query, &[], || Ok(()))
                 .expect("phrase corrections");
             micros[at].push(started.elapsed().as_secs_f64() * 1e6);
             let top = found

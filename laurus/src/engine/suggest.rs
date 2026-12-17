@@ -349,6 +349,22 @@ pub(super) fn field_problem(schema: &Schema, field: &str) -> Option<String> {
     }
 }
 
+/// Why `field` cannot give the terms that read as a word (Issue #2019),
+/// or `None` for an indexed Text field that records readings: the reading
+/// candidates come from its counts, which a field without
+/// [`TextOption::readings`](crate::lexical::core::field::TextOption::readings)
+/// does not keep. Called after [`field_problem`], so a field it refuses
+/// is not asked about here.
+pub(super) fn readings_problem(schema: &Schema, field: &str) -> Option<String> {
+    match schema.fields.get(field) {
+        Some(FieldOption::Text(option)) if option.readings => None,
+        _ => Some(format!(
+            "field '{field}' records no readings; set `readings` on it, with an analyzer that \
+             gives readings, to suggest the terms that read as a word does"
+        )),
+    }
+}
+
 fn invalid(reason: String) -> LaurusError {
     LaurusError::invalid_argument(format!("suggest: {reason}"))
 }

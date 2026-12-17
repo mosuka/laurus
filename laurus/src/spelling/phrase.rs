@@ -646,6 +646,12 @@ impl PhraseCorrector<'_> {
     /// * `reader` - The index reader.
     /// * `field` - The field of the candidates and the n-grams.
     /// * `words` - The phrase's words.
+    /// * `readings` - Each word's reading, to also offer the terms of the
+    ///   field that read as it does (Issue #2019), or empty to offer none.
+    ///   A word with a reading gets them whatever
+    ///   [`Self::suggest_mode`] says, each with the channel score of a word
+    ///   kept as written, `real_word_error_likelihood`, and all of them:
+    ///   they are not cut to `channel.size` as the checker's are.
     /// * `check` - Called at each word and during the search, to stop it.
     ///
     /// # Errors
@@ -657,6 +663,7 @@ impl PhraseCorrector<'_> {
         reader: &dyn LexicalIndexReader,
         field: &str,
         words: &[String],
+        readings: &[Option<String>],
         mut check: impl FnMut() -> Result<()>,
     ) -> Result<Vec<PhraseCorrection>> {
         let Some((vocabulary, distinct)) = model_statistics(reader, field)? else {
@@ -675,7 +682,7 @@ impl PhraseCorrector<'_> {
             self.smoothing,
         );
         let mut sets = Vec::with_capacity(words.len());
-        for word in words {
+        for (at, word) in words.iter().enumerate() {
             check()?;
             let suggested = self.checker.suggest_similar(
                 reader,
@@ -703,9 +710,27 @@ impl PhraseCorrector<'_> {
             }
             candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
             candidates.truncate(self.channel.size);
+            let mut candidates: Vec<PhraseCandidate> =
+                candidates.into_iter().map(|(_, c)| c).collect();
+            if let Some(Some(reading)) = readings.get(at) {
+                let score = self.channel.real_word_error_likelihood as f32;
+                for read in reader.terms_read_as(field, reading)? {
+                    if read.term == *word || read.term.contains(self.separator) {
+                        continue;
+                    }
+                    // A term edit distance gave too keeps the higher score.
+                    match candidates.iter_mut().find(|c| c.term == read.term) {
+                        Some(candidate) => candidate.similarity = candidate.similarity.max(score),
+                        None => candidates.push(PhraseCandidate {
+                            term: read.term,
+                            similarity: score,
+                        }),
+                    }
+                }
+            }
             sets.push(CandidateSet {
                 original: word.clone(),
-                candidates: candidates.into_iter().map(|(_, c)| c).collect(),
+                candidates,
             });
         }
         let (corrections, _) = self.channel.corrections(&model, &sets, &mut check)?;

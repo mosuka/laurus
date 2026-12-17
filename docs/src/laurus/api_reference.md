@@ -225,6 +225,7 @@ The request of `engine.suggest_phrase` ([Phrase Suggestions](spelling_correction
 | `.separator(s)`, `.token_limit(n)` | What joins an n-gram's words (default `" "`), and the word count from which a text gets no suggestion (default `10`, 1 to 1000) |
 | `.smoothing(s)` | `Smoothing::StupidBackoff { discount }` (default, `0.4`), `Laplace { alpha }` or `LinearInterpolation { trigram_lambda, bigram_lambda, unigram_lambda }` |
 | `.highlight(pre, post)` | Wrap each run of changed words in `highlighted` |
+| `.readings(b)` | Also offer each word the terms of the field that read as it does, for a field that records readings ([Reading Candidates](spelling_correction.md#reading-candidates); default `false`) |
 | `.num_sug(n)`, `.suggest_mode(mode)`, `.max_edits(n)`, `.min_prefix(n)`, `.max_inspections(n)`, `.accuracy(f)`, `.threshold_frequency(f)`, `.min_query_length(n)`, `.max_query_length(n)`, `.max_query_frequency(f)`, `.comparator(c)`, `.string_distance(d)` | The candidates' checker, as in `SuggestRequest`, but for `comparator`, whose default is `Score` |
 | `PhraseSuggestResponse::suggestions` | The `PhraseSuggestion`s, best first: `text`, `highlighted` and `score` |
 
@@ -241,7 +242,8 @@ The option of a search that corrects the spelling of its query when it finds few
 | `.max_collations(n)` | The most collations returned, each one that found documents (default `1`) |
 | `.max_collation_tries(n)` | How many combinations of the suggestions are taken, best first, to find them (default `1`, at most the engine's `QueryLimits::max_collation_tries`) |
 | `.break_words(b)`, `.combine_words(b)` | Also split a word into two terms, and join two adjacent words into one ([Word Breaks](spelling_correction.md#word-breaks); default `false` each) |
-| `.language_model(CollationLanguageModel::new(field))` | Order the collations to try by an n-gram model over `field`, a field of shingles ([Ordering by a Language Model](spelling_correction.md#ordering-by-a-language-model); default: Solr's order). `CollationLanguageModel` has `.smoothing(s)`, `.real_word_error_likelihood(p)`, `.max_errors(m)` (default: every word), `.gram_size(n)` and `.separator(s)` |
+| `.language_model(CollationLanguageModel::new(field))` | Order the collations to try by an n-gram model over `field`, a field of shingles ([Ordering by a Language Model](spelling_correction.md#ordering-by-a-language-model); default: Solr's order). `CollationLanguageModel` has `.smoothing(s)`, `.real_word_error_likelihood(p)`, `.max_errors(m)` (default: every word), `.gram_size(n)`, `.separator(s)` and `.confidence(c)` (default: no bound, `1` with `readings`) |
+| `.readings(b)` | Also suggest each word the terms of the field that read as it does; needs a language model and a field that records readings ([Reading Candidates](spelling_correction.md#reading-candidates); default `false`) |
 | `.num_sug(n)`, `.suggest_mode(mode)`, `.max_edits(n)`, `.min_prefix(n)`, `.max_inspections(n)`, `.accuracy(f)`, `.threshold_frequency(f)`, `.min_query_length(n)`, `.max_query_length(n)`, `.max_query_frequency(f)`, `.comparator(c)`, `.string_distance(d)` | As in `SuggestRequest`, but for `num_sug`, whose default is `1` |
 | `SearchResponse::spell_correction` | A `SpellCorrectionResult` when the request asked for a correction: `suggestions` (`TermSuggestions` per word, with byte offsets in the query string), `collations` (a `Collation` for each collation found, best first: its `query`, `total_hits` and `corrections`, each a `Correction` of a word) and `replaced` |
 

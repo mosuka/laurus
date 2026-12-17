@@ -238,6 +238,12 @@ name = "total_hits_probe"
 name = "spelling_ranking_eval"
 test = true
 
+# The language model with reading candidates against edit distance on
+# Japanese typos (Issue #2019).
+[[example]]
+name = "reading_correction_eval"
+test = true
+
 # Instruction counts of the scoring hot paths: term, Boolean, synonym and
 # phrase searches, with and without weighted synonyms (Issue #1704).
 [[example]]
