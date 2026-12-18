@@ -284,6 +284,13 @@ impl InvertedIndexPostingIterator {
 ///
 /// `from` must be below `doc_ids.len()`, and `doc_ids[from]` is returned
 /// as is when it is already at least `target`.
+///
+/// Inlined because the posting iterators' `skip_to` calls it every time,
+/// mostly to stay where it is. The block iterator calls it from another
+/// module, where it was left out of line, and warm searches over a large
+/// segment took 3% (ORs) to 10% (ANDs) more instructions than with the
+/// flat iterator that inlined it (Issue #2028).
+#[inline]
 pub(crate) fn first_at_or_after(doc_ids: &[u32], from: usize, target: u32) -> usize {
     let rest = &doc_ids[from..];
     if rest[0] >= target {
