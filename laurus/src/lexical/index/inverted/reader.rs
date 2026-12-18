@@ -155,8 +155,7 @@ pub struct InvertedIndexPostingIterator {
     /// Shared, immutable decoded posting list backing this iterator. Holds the
     /// SoA arrays (`doc_ids` / `frequencies` / `positions`), which the
     /// iterator only adds a cursor over. It holds no skip table: `skip_to`
-    /// gallops over `doc_ids` (Issue #1854), and the decoder drops the
-    /// on-disk table once it has checked it (Issue #1858).
+    /// gallops over `doc_ids` (Issue #1854).
     ///
     /// Shared through an `Arc`, so that iterators over one list copy none of
     /// its arrays (#576).
@@ -209,7 +208,7 @@ impl InvertedIndexPostingIterator {
     }
 
     /// Construct an iterator directly from a SoA-decoded posting list, such
-    /// as [`PostingList::decode_soa`](crate::lexical::index::inverted::core::posting::PostingList::decode_soa)
+    /// as [`PostingBlocks::decode_all`](crate::lexical::index::inverted::core::posting_blocks::PostingBlocks::decode_all)
     /// produces, without paying an AoS reassembly. A segment's postings are
     /// read through a block iterator instead (Issue #589).
     ///
@@ -367,7 +366,7 @@ impl crate::lexical::reader::PostingIterator for InvertedIndexPostingIterator {
     /// It gallops over the decoded doc ids from the cursor (Issue #1854;
     /// see the module's `first_at_or_after`), so a target `d` postings ahead costs
     /// about `2 · log2(d)` comparisons, and never more than `O(log N)`. It
-    /// never moves backwards. The multi-level skip table is not read.
+    /// never moves backwards.
     fn skip_to(&mut self, target_doc_id: u64) -> Result<bool> {
         // Mark as started
         self.started = true;
@@ -7322,26 +7321,13 @@ mod tests {
 
     /// `skip_to` from a fresh iterator must agree with a naive linear scan
     /// across a sweep of corpus sizes and target positions. The sizes sit
-    /// below, at and around the skip table's strides (#503) and the powers
-    /// of two the galloping probes reach (Issue #1854).
+    /// below, at and around powers of two, among them those the galloping
+    /// probes reach (Issue #1854).
     #[test]
     fn test_skip_to_matches_linear_scan() {
-        use crate::lexical::index::inverted::core::posting::{Posting, SKIP_INTERVAL};
+        use crate::lexical::index::inverted::core::posting::Posting;
 
-        for &n in &[
-            1usize,
-            SKIP_INTERVAL - 1,
-            SKIP_INTERVAL,
-            SKIP_INTERVAL + 1,
-            SKIP_INTERVAL * SKIP_INTERVAL - 1,
-            SKIP_INTERVAL * SKIP_INTERVAL,
-            SKIP_INTERVAL * SKIP_INTERVAL + 1,
-            511,
-            513,
-            4_095,
-            4_097,
-            5_000,
-        ] {
+        for &n in &[1usize, 7, 8, 9, 63, 64, 65, 511, 513, 4_095, 4_097, 5_000] {
             // Build posting list with doc_id = i * 3 + 7 — gaps + offset
             // so equality-on-boundary cases get exercised, not just
             // contiguous ranges.

@@ -1,14 +1,14 @@
 //! Posting list format v5: blocks a reader can decode one at a time
 //! (Issue #589).
 //!
-//! Format v4 stores a list section by section: every doc-id block, then
-//! every frequency block, then each posting's positions in one stream with
-//! no offsets. A reader that needs one block's postings must decode, or at
-//! least walk, everything before it. Format v5 groups each block's doc ids
-//! and frequencies together, puts each block's positions in a separate
-//! area, and puts a fixed-width directory of the blocks' last doc ids and
-//! byte ends in front, so that a reader can reach block `b` without
-//! touching blocks `0..b`.
+//! Format v4, which this replaces, stored a list section by section: every
+//! doc-id block, then every frequency block, then each posting's positions
+//! in one stream with no offsets. A reader that needed one block's postings
+//! had to decode, or at least walk, everything before it. Format v5 groups
+//! each block's doc ids and frequencies together, puts each block's
+//! positions in a separate area, and puts a fixed-width directory of the
+//! blocks' last doc ids and byte ends in front, so that a reader can reach
+//! block `b` without touching blocks `0..b`.
 //!
 //! # Layout
 //!
@@ -59,7 +59,7 @@
 //! block spans exactly its directory range, that its doc ids strictly
 //! ascend from the previous block's last doc id to its own, and that its
 //! positions fill exactly their range. A reader that decodes every block
-//! has therefore checked as much as the v4 decoder does.
+//! has therefore checked the whole list.
 
 use std::borrow::Cow;
 
@@ -1124,9 +1124,6 @@ impl BlockPositions {
 mod tests {
     use super::*;
     use crate::lexical::index::inverted::core::posting::Posting;
-    use crate::storage::Storage;
-    use crate::storage::memory::{MemoryStorage, MemoryStorageConfig};
-    use crate::storage::structured::{StructReader, StructWriter};
 
     /// How the postings of a test list carry positions.
     #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1297,32 +1294,20 @@ mod tests {
         }
     }
 
-    /// v5 decodes to what v4 decodes, on random lists.
+    /// Random lists of random lengths, with and without positions, decode
+    /// to exactly the postings they were encoded from.
     #[test]
-    fn decodes_what_v4_decodes() {
-        let storage = MemoryStorage::new(MemoryStorageConfig::default());
+    fn random_lists_round_trip() {
         let mut rng = Rng(4);
         for round in 0..40 {
             let n = rng.below(1500) as usize;
             let positions = [Positions::None, Positions::All, Positions::Mixed][round % 3];
             let list = random_list(n, positions, &mut rng);
-            let name = format!("v4_{round}");
-            let mut writer = StructWriter::new(storage.create_output(&name).unwrap());
-            list.encode_v4(&mut writer).unwrap();
-            writer.close().unwrap();
-            let mut reader = StructReader::new(storage.open_input(&name).unwrap()).unwrap();
-            let v4 = PostingList::decode_soa_v4(&mut reader).unwrap();
-            let v5 = PostingBlocks::open(encode(&list), n as u64)
+            let decoded = PostingBlocks::open(encode(&list), n as u64)
                 .unwrap()
                 .decode_all()
                 .unwrap();
-            let label = format!("round {round}, n={n}");
-            assert_eq!(v5.term, v4.term, "{label}");
-            assert_eq!(v5.doc_ids, v4.doc_ids, "{label}");
-            assert_eq!(v5.frequencies, v4.frequencies, "{label}");
-            assert_eq!(v5.positions, v4.positions, "{label}");
-            assert_eq!(v5.total_frequency, v4.total_frequency, "{label}");
-            assert_eq!(v5.doc_frequency, v4.doc_frequency, "{label}");
+            assert_same(&list, &decoded, &format!("round {round}, n={n}"));
         }
     }
 
@@ -1688,34 +1673,6 @@ mod tests {
         assert_eq!(blocks.block_count(), 0);
         bytes.push(0);
         assert_corrupted(PostingBlocks::open(Bytes::from(bytes), 0), "trailing bytes");
-    }
-
-    /// Against v4, a list without positions grows by exactly its directory
-    /// less the header bytes v5 drops, and a list with positions shrinks
-    /// by at least the two bytes per posting v4 spends on a presence flag
-    /// and a count.
-    #[test]
-    fn v5_sizes_against_v4() {
-        let storage = MemoryStorage::new(MemoryStorageConfig::default());
-        let mut rng = Rng(9);
-        let blocks = 5000usize.div_ceil(BLOCK_LEN);
-        for positions in [Positions::None, Positions::All] {
-            let list = random_list(5000, positions, &mut rng);
-            let mut writer = StructWriter::new(storage.create_output("size").unwrap());
-            list.encode_v4(&mut writer).unwrap();
-            let v4 = writer.position() as usize;
-            let v5 = encode(&list).len();
-            // v4's header also has the doc frequency, two varint bytes for
-            // 5000, and two flag bytes where v5 has one.
-            let header = 3;
-            match positions {
-                Positions::None => assert_eq!(v5 + header, v4 + 8 * blocks),
-                _ => assert!(
-                    v5 + header + 2 * 5000 <= v4 + 12 * blocks,
-                    "{v5} bytes against v4's {v4}"
-                ),
-            }
-        }
     }
 
     /// `first_block_at_or_after` finds what a scan of the directory finds,
