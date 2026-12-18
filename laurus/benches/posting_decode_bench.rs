@@ -1,18 +1,12 @@
 //! Microbenchmark for decoding a whole posting list (Issue #589).
 //!
-//! `posting/decode_all` compares the two on-disk formats on the same list:
-//!
-//! - `v4`: `PostingList::decode_soa_v4`, the section-by-section format
-//!   segments are written in today, read from a reader that lends its
-//!   bytes in place, as a mapped segment does.
-//! - `v5`: `PostingBlocks::open` and `decode_all`, the block format of
-//!   Issue #589, over the same bytes held as `Bytes`.
+//! `posting/decode_all` decodes every block of a list in format v5 (`v5`):
+//! `PostingBlocks::open` and `decode_all` over the list's bytes held as
+//! `Bytes`. A search decodes only the blocks it reaches, which this
+//! benchmark does not measure.
 //!
 //! Each list has random doc-id gaps and frequencies, with and without
-//! positions, so that block bit widths vary. A search decodes the whole list
-//! today; with format v5 it can decode only the blocks it reaches, which
-//! this benchmark does not measure. It checks that decoding everything is
-//! not slower in the new format, as merge replay and cache-filling reads do.
+//! positions, so that block bit widths vary.
 //!
 //! `posting/iterate` compares walking a list already decoded, as a search
 //! walks a cached list, between the flat iterator over a whole decoded list
@@ -23,7 +17,6 @@
 //! ahead of the cursor.
 
 use std::hint::black_box;
-use std::io::SeekFrom;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,9 +28,6 @@ use laurus::lexical::index::inverted::core::posting::{DecodedPostingList, Postin
 use laurus::lexical::index::inverted::core::posting_blocks::{EncodeScratch, PostingBlocks};
 use laurus::lexical::index::inverted::reader::InvertedIndexPostingIterator;
 use laurus::lexical::reader::PostingIterator;
-use laurus::storage::Storage;
-use laurus::storage::memory::{MemoryStorage, MemoryStorageConfig};
-use laurus::storage::structured::{StructReader, StructWriter};
 
 /// A deterministic xorshift generator.
 struct Rng(u64);
@@ -84,7 +74,6 @@ fn list(n: usize, positions: bool) -> PostingList {
 }
 
 fn bench_decode_all(c: &mut Criterion) {
-    let storage = MemoryStorage::new(MemoryStorageConfig::default());
     let mut group = c.benchmark_group("posting/decode_all");
     group.measurement_time(Duration::from_secs(5));
     for &n in &[1_000usize, 100_000] {
@@ -92,19 +81,6 @@ fn bench_decode_all(c: &mut Criterion) {
             let list = list(n, positions);
             let label = format!("{n}/{}", if positions { "positions" } else { "freqs" });
             group.throughput(Throughput::Elements(n as u64));
-
-            let name = format!("v4_{label}");
-            let mut writer = StructWriter::new(storage.create_output(&name).unwrap());
-            list.encode_v4(&mut writer).unwrap();
-            writer.close().unwrap();
-            let mut reader = StructReader::new(storage.open_input(&name).unwrap()).unwrap();
-            group.bench_with_input(BenchmarkId::new("v4", &label), &n, |b, _| {
-                b.iter(|| {
-                    reader.seek(SeekFrom::Start(0)).unwrap();
-                    black_box(PostingList::decode_soa_v4(&mut reader).unwrap())
-                })
-            });
-
             let mut out = Vec::new();
             list.encode_v5(&mut out, &mut EncodeScratch::default())
                 .unwrap();

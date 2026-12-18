@@ -244,16 +244,16 @@ pub struct BlockTermDictionary {
     /// this dictionary (#503). The dictionary itself does not contain
     /// the posting lists, but it is the only segment-level file with a
     /// magic + version, so its version implies the format used by the
-    /// sibling `.post` file. `1` = legacy (no on-disk skip levels);
-    /// `2` = multi-level skip table embedded per posting list (#503);
-    /// `3` = the weights section is gated by an `any_weights` header
-    /// byte and omitted when every weight is `1.0` (#553); `4` = v3
-    /// without the skip table (Issue #1929).
+    /// sibling `.post` file. A dictionary is read only when this is `5`,
+    /// the format whose blocks a reader can decode one at a time (Issue
+    /// #589); `1` to `4`, the formats before it, are refused with an
+    /// error that asks to rebuild the index.
     ///
-    /// Because this drives which decoder `SegmentReader::postings`
-    /// selects, bumping the posting format **requires** bumping this
-    /// version in the same change — otherwise new payloads are handed to
-    /// an old decoder and misparse without erroring.
+    /// Because this decides whether `SegmentReader::postings` reads the
+    /// sibling `.post` file at all, bumping the posting format
+    /// **requires** bumping this version in the same change — otherwise
+    /// new payloads are handed to an old decoder and misparse without
+    /// erroring.
     posting_format_version: u32,
 }
 
@@ -582,9 +582,8 @@ impl BlockTermDictionary {
     }
 
     /// Return the on-disk posting-list format version implied by this
-    /// dictionary (#503): 1 to 4, of which a new dictionary records 4, the
-    /// format without the skip table (Issue #1929). Readers decode each
-    /// posting list by this value.
+    /// dictionary (#503): 5, the only one a dictionary is built or read
+    /// with (Issue #589).
     pub fn posting_format_version(&self) -> u32 {
         self.posting_format_version
     }
@@ -600,9 +599,7 @@ impl BlockTermDictionary {
         // claim a newer format than its sibling `.post` file holds
         // (#553).
         //
-        // v1 = no on-disk skip levels; v2 = skip table per posting list
-        // (#503); v3 = weights section gated by `any_weights` (#553);
-        // v4 = v3 without the skip table (Issue #1929).
+        // v5 since Issue #589; a reader refuses v1 to v4.
         writer.write_u32(self.posting_format_version)?;
 
         let fst_bytes = self.fst.as_fst().as_inner();
