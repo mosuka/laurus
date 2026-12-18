@@ -22,6 +22,7 @@ use crate::lexical::core::document::Document;
 use crate::lexical::core::field::FieldOption;
 use crate::lexical::index::inverted::IndexMetadata;
 use crate::lexical::index::inverted::core::posting::{Posting, TermPostingIndex};
+use crate::lexical::index::inverted::core::posting_blocks::EncodeScratch;
 use crate::lexical::index::inverted::point_columns::{PointColumn, PointColumns};
 use crate::lexical::index::inverted::reader::SegmentReader;
 use crate::lexical::index::inverted::segment::{Membership, SegmentInfo};
@@ -2084,16 +2085,20 @@ impl InvertedIndexWriter {
         let mut terms: Vec<_> = self.inverted_index.terms().collect();
         terms.sort();
 
+        // Reused from term to term.
+        let mut scratch = EncodeScratch::default();
+        let mut encoded = Vec::new();
         for term in terms {
             if let Some(posting_list) = self.inverted_index.get_posting_list(term) {
                 let start_offset = posting_writer.position();
 
-                // Write posting list (v4: no skip table, as nothing reads
-                // it (Issues #1854, #1929), and a weights section emitted
-                // only when some posting deviates from the 1.0 default —
-                // which nothing in this writer does, so it is always
-                // omitted (#553)). The `.dict` records version 4.
-                posting_list.encode_v4(&mut posting_writer)?;
+                // Write posting list in format v5, whose blocks a reader
+                // decodes one at a time (Issue #589). Every posting here has
+                // the default weight, which v5 does not store (#553). The
+                // `.dict` records version 5.
+                encoded.clear();
+                posting_list.encode_v5(&mut encoded, &mut scratch)?;
+                posting_writer.write_raw(&encoded)?;
 
                 let end_offset = posting_writer.position();
                 let length = end_offset - start_offset;

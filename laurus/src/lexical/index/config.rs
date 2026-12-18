@@ -208,12 +208,13 @@ pub struct InvertedIndexConfig {
     #[serde(default = "default_parsed_query_cache_capacity")]
     pub parsed_query_cache_capacity: usize,
 
-    /// Whether query readers cache decoded posting lists per segment
-    /// (Issue #612). Defaults to `true`.
+    /// Whether query readers cache posting lists per segment (Issue #612).
+    /// Defaults to `true`.
     ///
     /// A repeated `(field, term)` lookup on a segment reader reuses the
-    /// decoded, deletion-filtered list instead of re-reading and re-decoding
-    /// the segment's `.post`. Each segment's cache is bounded by
+    /// opened list and the blocks earlier searches decoded, with the
+    /// segment's deletions applied, instead of reading and decoding them
+    /// again (Issue #589). Each segment's cache is bounded by
     /// [`Self::max_cache_memory`]. A commit keeps the readers, and so the
     /// caches, of the segments it left unchanged; a segment whose deletions
     /// changed gets a new reader with an empty cache (Issue #1423).

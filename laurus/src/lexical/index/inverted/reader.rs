@@ -4,11 +4,13 @@
 //! handles multiple segments, caching, and optimized posting list access.
 
 use std::collections::BTreeMap;
+use std::io::{Read, Seek, SeekFrom};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use ahash::AHashMap;
+use bytes::Bytes;
 use lru::LruCache;
 use parking_lot::Mutex;
 use roaring::{RoaringBitmap, RoaringTreemap};
@@ -18,8 +20,10 @@ use crate::analysis::analyzer::standard::StandardAnalyzer;
 use crate::error::{LaurusError, Result};
 use crate::lexical::core::document::Document;
 use crate::lexical::core::field::FieldValue;
+use crate::lexical::index::inverted::block_postings::BlockPostingList;
 use crate::lexical::index::inverted::core::automaton::{Automaton, TermCheck};
-use crate::lexical::index::inverted::core::posting::{DecodedPostingList, Posting, PostingList};
+use crate::lexical::index::inverted::core::posting::{DecodedPostingList, Posting};
+use crate::lexical::index::inverted::core::posting_blocks::{BLOCK_LEN, PostingBlocks};
 use crate::lexical::index::inverted::core::terms::{
     InvertedIndexTerms, MergedInvertedIndexTerms, TermDictionaryAccess, Terms,
 };
@@ -33,9 +37,7 @@ use crate::lexical::index::inverted::query_cache::QueryFilterCache;
 use crate::lexical::index::inverted::segment::{Membership, SegmentInfo, SegmentKey};
 use crate::lexical::index::inverted::segment_reader_cache::{SegmentLease, SegmentReaderCache};
 use crate::lexical::index::structures::bkd_tree::{BKDReader, BKDTree};
-use crate::lexical::index::structures::dictionary::BLOCK_SIZE;
 use crate::lexical::index::structures::dictionary::BlockTermDictionary;
-use crate::lexical::index::structures::dictionary::POSTING_FORMAT_VERSION;
 use crate::lexical::index::structures::dictionary::TermCursor;
 use crate::lexical::index::structures::dictionary::TermInfo;
 use crate::lexical::index::structures::doc_values::{DocValuesReader, verify_doc_values};
@@ -49,6 +51,7 @@ use crate::lexical::reader::FieldStats;
 use crate::lexical::reader::PostingIterator;
 use crate::lexical::search::searcher::{DocValueLookup, HighlightTokensLookup};
 use crate::maintenance::deletion::DeletionBitmap;
+use crate::storage::in_place::{Content, content_in_place};
 use crate::storage::structured::{
     ChecksumStatus, StructReader, ends_in_footer, verify_file_checksum,
 };
@@ -138,9 +141,11 @@ impl Default for InvertedIndexReaderConfig {
 /// - Cost calculation for optimization
 ///
 /// # Use Cases
-/// - Returned as `Box<dyn reader::PostingIterator>` from `InvertedIndexReader.postings()`
+/// - Returned as `Box<dyn reader::PostingIterator>` for a list held whole in
+///   memory: the postings a segment without a `.post` part builds from its
+///   stored documents. A segment's `.post` lists are read through
+///   `BlockPostingIterator`, block by block (Issue #589).
 /// - Used during query execution (BooleanQuery, FuzzyQuery, etc.)
-/// - When efficient processing of multiple query conditions is needed
 ///
 /// # Difference from `posting::PostingIterator`
 /// - `posting::PostingIterator`: Simple in-memory iteration
@@ -153,10 +158,8 @@ pub struct InvertedIndexPostingIterator {
     /// gallops over `doc_ids` (Issue #1854), and the decoder drops the
     /// on-disk table once it has checked it (Issue #1858).
     ///
-    /// The posting cache (#612) stores `Arc<DecodedPostingList>`, so both the
-    /// cache-hit and cache-insert paths hand the iterator an `Arc::clone`
-    /// (refcount bump) instead of deep-copying the SoA `Vec<u32>` arrays — the
-    /// deep clone was ~60% of multi-segment BM25 search wall-time (#576).
+    /// Shared through an `Arc`, so that iterators over one list copy none of
+    /// its arrays (#576).
     data: Arc<DecodedPostingList>,
 
     /// Current position in the parallel arrays.
@@ -205,10 +208,10 @@ impl InvertedIndexPostingIterator {
         Self::new(postings)
     }
 
-    /// Construct an iterator directly from a SoA-decoded posting list,
-    /// without paying an AoS reassembly. This is the fast path used by
-    /// [`SegmentReader::postings`] / `term_postings` after
-    /// [`PostingList::decode_soa`].
+    /// Construct an iterator directly from a SoA-decoded posting list, such
+    /// as [`PostingList::decode_soa`](crate::lexical::index::inverted::core::posting::PostingList::decode_soa)
+    /// produces, without paying an AoS reassembly. A segment's postings are
+    /// read through a block iterator instead (Issue #589).
     ///
     /// # Arguments
     ///
@@ -218,14 +221,11 @@ impl InvertedIndexPostingIterator {
     }
 
     /// Construct an iterator that shares an already-`Arc`-wrapped decoded
-    /// posting list. This is the query hot path: [`SegmentReader::postings`]
-    /// hands the iterator an `Arc::clone` of the cached list, so no SoA array
-    /// is copied (#576).
+    /// posting list, so that no SoA array is copied (#576).
     ///
     /// # Arguments
     ///
-    /// * `data` - Shared SoA-decoded posting data (typically the same `Arc`
-    ///   held by the per-segment posting cache).
+    /// * `data` - Shared SoA-decoded posting data.
     pub fn from_decoded_soa_arc(data: Arc<DecodedPostingList>) -> Self {
         InvertedIndexPostingIterator {
             data,
@@ -499,6 +499,10 @@ pub(crate) struct SegmentCore {
     /// see [`Self::id_filter`].
     id_filter: OnceLock<Arc<SegmentIdFilter>>,
 
+    /// How the segment's `.post` part is read, found on first use (Issue
+    /// #589) — see [`Self::postings_part`].
+    postings_part: OnceLock<PostingsPart>,
+
     /// The segment's lease when the index's reader cache opened this core
     /// (Issue #1680): a merge that replaces the segment leaves its files
     /// until every core holding the lease is dropped, since the parts above
@@ -554,7 +558,91 @@ pub struct SegmentReader {
     live_doc_count: OnceLock<u64>,
 }
 
+/// How a segment's `.post` part is read (Issue #589).
+#[derive(Debug)]
+enum PostingsPart {
+    /// In place: a list is a slice of these bytes, which hold the part's
+    /// input (a mapped file, a compound container's part over one, or an
+    /// in-memory file) and the segment's lease.
+    InPlace(Bytes),
+    /// Through the storage: a list is read on its own, as a file read
+    /// without mmap must be.
+    ByRead,
+    /// The segment has no `.post` part (Issue #1196).
+    Missing,
+}
+
 impl SegmentCore {
+    /// How this segment's `.post` part is read, found the first time.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if whether the part exists cannot be told, or it
+    /// exists but cannot be opened. Nothing is stored then, so the next call
+    /// tries again.
+    fn postings_part(&self) -> Result<&PostingsPart> {
+        if let Some(part) = self.postings_part.get() {
+            return Ok(part);
+        }
+        let file = format!("{}.post", self.key.segment_id);
+        let part = if !self.storage.try_file_exists(&file)? {
+            PostingsPart::Missing
+        } else {
+            match content_in_place(self.storage.open_input(&file)?, self.lease.clone())? {
+                Content::InPlace(bytes) => PostingsPart::InPlace(bytes),
+                Content::Input(_) => PostingsPart::ByRead,
+            }
+        };
+        Ok(self.postings_part.get_or_init(|| part))
+    }
+
+    /// The bytes of the posting list `info` locates in `part`: a slice of the
+    /// part read in place, or the list read on its own.
+    ///
+    /// # Errors
+    ///
+    /// Returns a corruption error when the list's range falls outside the
+    /// part, and an error when the part cannot be read.
+    fn posting_bytes(&self, part: &PostingsPart, info: &TermInfo) -> Result<Bytes> {
+        let range = |len: u64| {
+            info.posting_offset
+                .checked_add(info.posting_length)
+                .filter(|&end| end <= len)
+                .and_then(|end| {
+                    Some((
+                        usize::try_from(info.posting_offset).ok()?,
+                        usize::try_from(end).ok()?,
+                    ))
+                })
+                .ok_or_else(|| {
+                    LaurusError::index(format!(
+                        "posting list: the dictionary places the list at byte {} with {} bytes, \
+                         past the {len} bytes of the postings part — segment is corrupted",
+                        info.posting_offset, info.posting_length
+                    ))
+                })
+        };
+        match part {
+            PostingsPart::InPlace(bytes) => {
+                let (start, end) = range(bytes.len() as u64)?;
+                Ok(bytes.slice(start..end))
+            }
+            PostingsPart::ByRead => {
+                let file = format!("{}.post", self.key.segment_id);
+                let mut input = self.storage.open_input(&file)?;
+                let (start, end) = range(input.size()?)?;
+                input.seek(SeekFrom::Start(start as u64))?;
+                let mut buf = vec![0u8; end - start];
+                input.read_exact(&mut buf)?;
+                Ok(Bytes::from(buf))
+            }
+            PostingsPart::Missing => Err(LaurusError::index(format!(
+                "segment {} has no .post part to read a posting list from",
+                self.key.segment_id
+            ))),
+        }
+    }
+
     /// Open the core of the segment `info` describes, holding `lease` (see
     /// [`Self::lease`]). Reads nothing but the compound container's part
     /// table; every part loads on first use.
@@ -590,6 +678,7 @@ impl SegmentCore {
             membership: OnceLock::new(),
             membership_warned: AtomicBool::new(false),
             id_filter: OnceLock::new(),
+            postings_part: OnceLock::new(),
             lease,
         })
     }
@@ -1027,14 +1116,6 @@ impl SegmentCore {
     }
 }
 
-/// Where the decode of a posting list ended, in the `.post` part.
-enum DecodedEnd {
-    /// The whole list was decoded.
-    OfList(u64),
-    /// The list was decoded as far as its doc ids (Issue #1740).
-    OfDocIds(u64),
-}
-
 /// The set of `ids`, which ascend strictly.
 fn ascending_bitmap(ids: &[u32]) -> RoaringBitmap {
     RoaringBitmap::from_sorted_iter(ids.iter().copied()).unwrap_or_else(|_| {
@@ -1448,53 +1529,13 @@ impl SegmentReader {
     /// Check whether a global doc_id is marked as deleted in this segment.
     pub fn is_deleted(&self, doc_id: u64) -> Result<bool> {
         // Hot on the scoring path, which probes deletion status per scored
-        // doc (often redundantly, since the posting iterator is already
-        // deletion-filtered at decode time via `filter_deleted_soa`). The
-        // deletions were read by `open`, so this is a lookup with no I/O and
-        // no lock.
+        // doc (often redundantly, since a posting list drops deleted
+        // documents as it decodes each block, Issue #589). The deletions
+        // were read by `open`, so this is a lookup with no I/O and no lock.
         Ok(self
             .deleted_docs
             .as_ref()
             .is_some_and(|deleted| deleted.contains(doc_id)))
-    }
-
-    /// Drop deleted entries from a SoA-decoded posting list in lockstep
-    /// across the parallel arrays (`doc_ids`, `frequencies`, optional
-    /// positions). Returns the same list unchanged when the segment has no
-    /// deletions, avoiding any allocation in the common case.
-    fn filter_deleted_soa(&self, decoded: DecodedPostingList) -> Result<DecodedPostingList> {
-        // Fast path: nothing to filter.
-        let Some(deleted) = self.deleted_docs.as_ref() else {
-            return Ok(decoded);
-        };
-
-        let n = decoded.doc_ids.len();
-        let mut doc_ids = Vec::with_capacity(n);
-        let mut frequencies = Vec::with_capacity(n);
-        let mut positions: Option<Vec<Option<Vec<u32>>>> =
-            decoded.positions.as_ref().map(|_| Vec::with_capacity(n));
-
-        for i in 0..n {
-            let did = decoded.doc_ids[i] as u64;
-            if deleted.contains(did) {
-                continue;
-            }
-            doc_ids.push(decoded.doc_ids[i]);
-            frequencies.push(decoded.frequencies[i]);
-            if let (Some(out), Some(src)) = (positions.as_mut(), decoded.positions.as_ref()) {
-                out.push(src[i].clone());
-            }
-        }
-
-        Ok(DecodedPostingList {
-            term: decoded.term,
-            doc_ids,
-            frequencies,
-            weights: Vec::new(), // weights are not consumed by the iterator API
-            positions,
-            total_frequency: decoded.total_frequency,
-            doc_frequency: decoded.doc_frequency,
-        })
     }
 
     /// This segment's DocValues column of `field`, loading the segment's
@@ -1904,10 +1945,8 @@ impl SegmentReader {
         term: &str,
         term_info: Option<TermInfo>,
     ) -> Result<Option<Box<dyn PostingIterator>>> {
-        // Load postings from storage
-        let postings_file = format!("{}.post", self.info.segment_id);
-
-        if !self.core.storage.try_file_exists(&postings_file)? {
+        let part = self.core.postings_part()?;
+        if matches!(part, PostingsPart::Missing) {
             // No postings part: answer from the stored documents. Warn once
             // per reader instance, not per term. The index keeps a segment's
             // reader across commits until the segment's deletions change
@@ -1923,11 +1962,10 @@ impl SegmentReader {
         }
 
         // Posting cache (#612): a repeated `(field, term)` lookup on this
-        // segment reader reuses the decoded, deletion-filtered list instead of
-        // re-opening + re-decoding the `.post` file (the read dominates on
-        // remote storage). The key allocation, lookup, and the clone are
-        // skipped entirely when the cache is disabled (budget 0), so the
-        // uncached path — merge / test readers — is byte-for-byte unchanged.
+        // segment reader reuses the opened list and the blocks earlier
+        // searches decoded (Issue #589). The key allocation and the lookup
+        // are skipped when the cache is disabled (budget 0), as for merge
+        // and test readers, whose lists keep no decoded blocks.
         let cache_key = self
             .posting_cache
             .is_enabled()
@@ -1935,101 +1973,47 @@ impl SegmentReader {
         if let Some(key) = &cache_key
             && let Some(cached) = self.posting_cache.get(key)
         {
-            // Share the cached `Arc<DecodedPostingList>` with the iterator
-            // instead of deep-copying the SoA arrays (#576).
-            return Ok(Some(Box::new(
-                InvertedIndexPostingIterator::from_decoded_soa_arc(cached),
-            )));
+            return Ok(Some(Box::new(cached.iter())));
         }
 
         let term_info = match term_info {
-            Some(term_info) => Some(term_info),
-            None => self.term_info(field, term)?,
+            Some(term_info) => term_info,
+            None => match self.term_info(field, term)? {
+                Some(term_info) => term_info,
+                None => return Ok(None),
+            },
         };
-        if let Some(term_info) = term_info {
-            let input = self.core.storage.open_input(&postings_file)?;
-            let mut reader = StructReader::new(input)?;
-
-            // Seek directly to the posting position
-            if term_info.posting_offset > 0 {
-                reader.seek(std::io::SeekFrom::Start(term_info.posting_offset))?;
-            }
-
-            // Decode the posting list in SoA-native form to skip the
-            // intermediate `Vec<Posting>` reassembly and keep the iterator
-            // backed by parallel `Vec<u32>` slices. Dispatched by on-disk
-            // posting format version: v2 segments carry the multi-level
-            // skip table inline (#503), which the decoder checks and drops
-            // (Issue #1858), while v1 segments have none; v3 additionally
-            // gates the weights section on a header byte (#553), and v4 is
-            // v3 without the table (Issue #1929).
-            //
-            // Matched exactly rather than with an ordered comparison. A
-            // `>=` would route a newer payload into an older decoder,
-            // which reads the added header byte as the next field and
-            // corrupts the list silently instead of failing.
-            let posting_format = self
-                .core
-                .term_dictionary
-                .read()
-                .unwrap()
-                .as_ref()
-                .map(|dict| dict.posting_format_version())
-                .unwrap_or(POSTING_FORMAT_VERSION);
+        let blocks = self
+            .core
+            .posting_bytes(part, &term_info)
             // Capped by the documents the segment holds, deleted ones
-            // included — they stay in the postings until
-            // `filter_deleted_soa` below — so a corrupt count cannot size
-            // the decode buffers (Issue #1220). Not `self.doc_count()`,
-            // which is the live count.
-            let decoded = PostingList::decode_soa_for_segment(
-                &mut reader,
-                posting_format,
-                self.info.doc_count,
-            )
-            // A list that decodes must still be the one the dictionary
-            // entry describes, inside this segment (Issue #1235).
-            .and_then(|decoded| {
-                self.check_posting_list(
-                    &decoded.term,
-                    &decoded.doc_ids,
-                    field,
-                    term,
-                    &term_info,
-                    DecodedEnd::OfList(reader.position()),
-                )?;
-                Ok(decoded)
-            })
+            // included, so a corrupt count is refused before it sizes
+            // anything (Issue #1220). Not `self.doc_count()`, which is the
+            // live count.
+            .and_then(|bytes| PostingBlocks::open(bytes, self.info.doc_count))
+            .and_then(|blocks| self.check_posting_list(blocks, field, term, &term_info))
             .map_err(|e| self.name_corruption(field, term, e))?;
-            let filtered = self.filter_deleted_soa(decoded)?;
-
-            if filtered.is_empty() {
-                // Empty lists are not cached — `None` is cheap to recompute.
-                Ok(None)
-            } else if let Some(key) = cache_key {
-                // Cache the shared decoded list and back the iterator with the
-                // same `Arc` — both the cache and the iterator point at one
-                // copy of the SoA arrays, so building the iterator is an
-                // `Arc::clone` (refcount bump) rather than a `Vec` deep copy
-                // (#576).
-                let shared = Arc::new(filtered);
-                self.posting_cache.put(key, Arc::clone(&shared));
-                Ok(Some(Box::new(
-                    InvertedIndexPostingIterator::from_decoded_soa_arc(shared),
-                )))
-            } else {
-                // Cache disabled — build directly from the owned list (a single
-                // `Arc::new`, no array copy).
-                Ok(Some(Box::new(
-                    InvertedIndexPostingIterator::from_decoded_soa(filtered),
-                )))
-            }
-        } else {
-            Ok(None)
+        let list = Arc::new(BlockPostingList::with_deletions(
+            blocks,
+            self.deleted_docs.clone(),
+            cache_key.is_some(),
+            format!("segment {}: {field}:{term}", self.info.segment_id),
+        ));
+        if let Some(key) = cache_key {
+            self.posting_cache.put(key, Arc::clone(&list));
         }
+        Ok(Some(Box::new(list.iter())))
     }
 
-    /// Name the segment and the term a corruption was found in; other errors
-    /// (I/O) keep their variant.
+    /// Drop the lists this reader's posting cache holds, so that the next
+    /// searches open and decode their lists again, as the first searches
+    /// after a commit do. For measuring searches whose postings are not
+    /// cached (Issue #589).
+    #[doc(hidden)]
+    pub fn clear_posting_cache(&self) {
+        self.posting_cache.clear();
+    }
+
     fn name_corruption(&self, field: &str, term: &str, error: LaurusError) -> LaurusError {
         match error {
             LaurusError::Index(msg) => LaurusError::Index(format!(
@@ -2171,8 +2155,8 @@ impl SegmentReader {
         /// A list of this many doc ids or more goes into the set on its own.
         const LONG: usize = 1 << 10;
 
-        let postings_file = format!("{}.post", self.info.segment_id);
-        if !self.core.storage.try_file_exists(&postings_file)? {
+        let part = self.core.postings_part()?;
+        if matches!(part, PostingsPart::Missing) {
             // No postings part: `postings` answers from the stored documents
             // (Issue #1196).
             let mut docs = RoaringTreemap::new();
@@ -2200,9 +2184,10 @@ impl SegmentReader {
             *docs |= ascending_bitmap(batch);
             batch.clear();
         };
-        let mut reader = None;
         let mut unchecked: u64 = 0;
-        self.for_each_matching_term(field, automaton, |term, cursor, dictionary| {
+        let mut ids = [0u32; BLOCK_LEN];
+        let mut list_ids: Vec<u32> = Vec::new();
+        self.for_each_matching_term(field, automaton, |term, cursor, _| {
             crate::engine::interrupt::Interrupt::check_current_after(
                 crate::engine::interrupt::Site::Postings,
                 &mut unchecked,
@@ -2210,36 +2195,26 @@ impl SegmentReader {
             // The whole entry: the list is checked against its block-max
             // entries too.
             let info = &cursor.term_info()?;
-            let reader = match &mut reader {
-                Some(reader) => reader,
-                None => {
-                    let input = self.core.storage.open_input(&postings_file)?;
-                    reader.insert(StructReader::new(input)?)
-                }
-            };
-            reader.seek(std::io::SeekFrom::Start(info.posting_offset))?;
-            let list = PostingList::decode_doc_ids_for_segment(
-                reader,
-                dictionary.posting_format_version(),
-                self.info.doc_count,
-            )
-            .and_then(|list| {
-                self.check_posting_list(
-                    &list.term,
-                    &list.doc_ids,
-                    field,
-                    term,
-                    info,
-                    DecodedEnd::OfDocIds(reader.position()),
-                )?;
-                Ok(list)
-            })
-            .map_err(|e| self.name_corruption(field, term, e))?;
-            unchecked += list.doc_ids.len() as u64;
-            if list.doc_ids.len() >= LONG {
-                docs |= ascending_bitmap(&list.doc_ids);
+            // Each block's doc ids only; its frequencies and positions are
+            // passed over by their byte ends (Issue #589).
+            list_ids.clear();
+            self.core
+                .posting_bytes(part, info)
+                .and_then(|bytes| PostingBlocks::open(bytes, self.info.doc_count))
+                .and_then(|blocks| self.check_posting_list(blocks, field, term, info))
+                .and_then(|blocks| {
+                    for b in 0..blocks.block_count() {
+                        let len = blocks.decode_block_doc_ids(b, &mut ids)?;
+                        list_ids.extend_from_slice(&ids[..len]);
+                    }
+                    Ok(())
+                })
+                .map_err(|e| self.name_corruption(field, term, e))?;
+            unchecked += list_ids.len() as u64;
+            if list_ids.len() >= LONG {
+                docs |= ascending_bitmap(&list_ids);
             } else {
-                batch.extend_from_slice(&list.doc_ids);
+                batch.extend_from_slice(&list_ids);
                 if batch.len() >= BATCH {
                     flush(&mut batch, &mut docs);
                 }
@@ -2255,44 +2230,48 @@ impl SegmentReader {
         })
     }
 
-    /// Check a posting list decoded for `field:term` against the dictionary
-    /// entry that located it and against this segment (Issue #1235).
+    /// Check the posting list opened for `field:term` against the dictionary
+    /// entry that located it and against this segment (Issue #1235), as far
+    /// as can be without decoding a block; the list checks the rest as its
+    /// blocks are decoded (Issue #589).
     ///
-    /// The decoder can only check what a list says about itself. A list
-    /// that decodes cleanly can still be another term's, shorter or longer
-    /// than the one written, or hold ids outside the segment, and would then
-    /// be served as this term's postings. Every check holds for a list the
-    /// writer produced: it records the term's own list, its byte span and
-    /// its posting count, derives the block-max entries from the same
-    /// postings, and the segment's id range from the documents it writes.
+    /// A list can only check what it says about itself. A list that opens
+    /// cleanly can still be another term's, or hold another count, ids
+    /// outside the segment, or blocks that end where the dictionary's
+    /// block-max entries do not, and would then be served as this term's
+    /// postings. Every check holds for a list the writer produced: it
+    /// records the term's own list, its byte span and its posting count,
+    /// derives the block-max entries from the same postings, and the
+    /// segment's id range from the documents it writes. The byte span is
+    /// the list's whole extent, which opening checks it fills exactly.
     ///
-    /// `key` and `doc_ids` are the list's own, and `end` is the reader's
-    /// position after the decode. Positions are relative to the `.post` part
-    /// in both layouts: a compound container serves the part through a window
-    /// that seeks and reports positions relative to the part's start, as the
-    /// writer's were.
+    /// The scorer finds a document's block as the first block-max entry
+    /// whose `last_doc_id` is not below it, and treats a document past the
+    /// last entry as unable to score, so entries that end too early, or too
+    /// few of them, would skip the term's remaining documents. Empty stays
+    /// allowed: the scorer then uses the term-level bound.
     fn check_posting_list(
         &self,
-        key: &str,
-        doc_ids: &[u32],
+        blocks: PostingBlocks,
         field: &str,
         term: &str,
         term_info: &TermInfo,
-        end: DecodedEnd,
-    ) -> Result<()> {
-        // A dictionary offset that points at another term's list decodes
+    ) -> Result<PostingBlocks> {
+        // A dictionary offset that points at another term's list opens
         // cleanly, so the list's own key is compared.
-        if key
-            .strip_prefix(field)
-            .and_then(|rest| rest.strip_prefix(':'))
-            != Some(term)
-        {
+        let key = blocks.term_bytes();
+        let own = key
+            .strip_prefix(field.as_bytes())
+            .and_then(|rest| rest.strip_prefix(b":"))
+            == Some(term.as_bytes());
+        if !own {
             return Err(LaurusError::index(format!(
-                "posting list: the dictionary entry leads to the list of {key:?} — segment is \
-                 corrupted"
+                "posting list: the dictionary entry leads to the list of {:?} — segment is \
+                 corrupted",
+                String::from_utf8_lossy(key)
             )));
         }
-        let n = doc_ids.len();
+        let n = blocks.len();
         if n as u64 != term_info.doc_frequency {
             return Err(LaurusError::index(format!(
                 "posting list: holds {n} postings but the dictionary declares {} documents — \
@@ -2300,79 +2279,12 @@ impl SegmentReader {
                 term_info.doc_frequency
             )));
         }
-        // A corrupt byte can change how much the decoder reads — a varint
-        // continuation bit, a block's bit width — and leave a list that
-        // still parses, with its values shifted. Only its end tells. A list
-        // read as far as its doc ids ends inside its span.
-        let (end, whole) = match end {
-            DecodedEnd::OfList(end) => (end, true),
-            DecodedEnd::OfDocIds(end) => (end, false),
-        };
-        let within = end
-            .checked_sub(term_info.posting_offset)
-            .is_some_and(|read| {
-                read == term_info.posting_length || (!whole && read < term_info.posting_length)
-            });
-        if !within {
-            return Err(LaurusError::index(format!(
-                "posting list: the decode ended at byte {end}, but the dictionary places the list \
-                 at byte {} with {} bytes — segment is corrupted",
-                term_info.posting_offset, term_info.posting_length
-            )));
-        }
-        // The doc ids are strictly ascending (the decoder checks it), so the
-        // ends bound the rest. An id outside the range is not this segment's
-        // document.
-        if let (Some(&first), Some(&last)) = (doc_ids.first(), doc_ids.last()) {
-            if u64::from(first) < self.info.min_doc_id {
-                return Err(LaurusError::index(format!(
-                    "posting list: doc id {first} is below the segment's min_doc_id {} — \
-                     segment is corrupted",
-                    self.info.min_doc_id
-                )));
-            }
-            if u64::from(last) > self.info.max_doc_id {
-                return Err(LaurusError::index(format!(
-                    "posting list: doc id {last} is above the segment's max_doc_id {} — \
-                     segment is corrupted",
-                    self.info.max_doc_id
-                )));
-            }
-        }
-        // The scorer finds a document's block as the first entry whose
-        // `last_doc_id` is not below it, and treats a document past the last
-        // entry as unable to score (`current_block_max_score`,
-        // `next_block_boundary`, `block_max_score_at` in the BM25 scorer).
-        // A last entry that ends too early, or an array cut short, would make
-        // it skip the term's remaining documents; a boundary off the list's
-        // own would apply one block's bound to another's documents. The
-        // entries' ascending order and factors are checked when the
-        // dictionary loads. Empty stays allowed: the scorer then uses the
-        // term-level bound, and it is what the writer stores for an empty
-        // list.
-        let block_max = &term_info.block_max;
-        if !block_max.is_empty() {
-            let blocks = n.div_ceil(BLOCK_SIZE);
-            if block_max.len() != blocks {
-                return Err(LaurusError::index(format!(
-                    "posting list: the dictionary has {} block-max entries for {n} postings, \
-                     not {blocks} — segment is corrupted",
-                    block_max.len()
-                )));
-            }
-            for (i, entry) in block_max.iter().enumerate() {
-                // `i < blocks` and `n > 0` here, so the index is in range.
-                let block_last = doc_ids[((i + 1) * BLOCK_SIZE).min(n) - 1];
-                if entry.last_doc_id != u64::from(block_last) {
-                    return Err(LaurusError::index(format!(
-                        "posting list: block-max entry {i} ends at doc id {}, but block {i} of \
-                         the list ends at {block_last} — segment is corrupted",
-                        entry.last_doc_id
-                    )));
-                }
-            }
-        }
-        Ok(())
+        let block_last: Vec<u64> = term_info
+            .block_max
+            .iter()
+            .map(|entry| entry.last_doc_id)
+            .collect();
+        blocks.check_against(self.info.min_doc_id, self.info.max_doc_id, &block_last)
     }
 
     /// Answer a term query from the stored documents when this segment has
@@ -3194,6 +3106,17 @@ impl InvertedIndexReader {
     /// can fire on each segment's local `block_max` table.
     pub fn segment_readers(&self) -> &[Arc<RwLock<SegmentReader>>] {
         &self.segment_readers
+    }
+
+    /// Drop every segment's cached posting lists, so that the next searches
+    /// open and decode their lists again, as the first searches after a
+    /// commit do. For measuring searches whose postings are not cached
+    /// (Issue #589).
+    #[doc(hidden)]
+    pub fn clear_posting_caches(&self) {
+        for segment in &self.segment_readers {
+            segment.read().unwrap().clear_posting_cache();
+        }
     }
 
     /// Every segment's term dictionary, collected once per reader (Issue
@@ -6520,7 +6443,10 @@ mod tests {
     /// pinned here — a test that fails when the invariant breaks is
     /// stronger protection than a runtime check that cannot.
     ///
-    /// This test covers the normal path through `filter_deleted_soa`: the
+    /// This test covers the normal path, where each block drops the deleted
+    /// documents as it is decoded (Issue #589), over several blocks: one
+    /// block deleted whole, deletions on blocks' edges, and walks by `next`,
+    /// `skip_to` and `fill_block`, without and with the posting cache. The
     /// fixture is written by the real writer, which always emits a `.post`
     /// part, so the `scan_documents_for_term` fallback never runs here. The
     /// fallback's half of the invariant is pinned by
@@ -6538,7 +6464,8 @@ mod tests {
         let index = InvertedIndex::create(storage.clone(), InvertedIndexConfig::default()).unwrap();
         let mut writer = index.writer().unwrap();
 
-        let doc_count = 60u64;
+        // Four blocks of postings, the last a short one.
+        let doc_count = 400u64;
         for _ in 0..doc_count {
             writer
                 .add_document(crate::Document::builder().add_text("body", "alpha").build())
@@ -6569,40 +6496,81 @@ mod tests {
         manager
             .initialize_segment(&info.segment_id, info.min_doc_id, info.max_doc_id)
             .unwrap();
-        let mut deleted_ids = Vec::new();
-        for doc_id in (info.min_doc_id..=info.max_doc_id).step_by(3) {
+        // Every third document, all of block 1, and the edges of the
+        // others.
+        let min = info.min_doc_id;
+        let mut deleted_ids: Vec<u64> = (min..=info.max_doc_id)
+            .step_by(3)
+            .chain(min + 128..min + 256)
+            .chain([min + 127, min + 256, min + 383, min + 384, info.max_doc_id])
+            .collect();
+        deleted_ids.sort_unstable();
+        deleted_ids.dedup();
+        for &doc_id in &deleted_ids {
             manager
                 .delete_document(&info.segment_id, doc_id, "test")
                 .unwrap();
-            deleted_ids.push(doc_id);
         }
         manager.flush().unwrap();
         assert!(!deleted_ids.is_empty(), "the fixture must delete something");
 
-        // Re-open with `has_deletions` set, the state the merge sees.
+        // Re-open with `has_deletions` set, the state the merge sees, and
+        // with the posting cache, as a search does.
         let mut info_with_deletions = info.clone();
         info_with_deletions.has_deletions = true;
-        let segment = SegmentReader::open(info_with_deletions, storage).unwrap();
+        let live: Vec<u64> = (min..=info.max_doc_id)
+            .filter(|id| deleted_ids.binary_search(id).is_err())
+            .collect();
+        assert_eq!(live.len(), (doc_count as usize) - deleted_ids.len());
+        for cache in [0, 1 << 20] {
+            let segment = SegmentReader::open(info_with_deletions.clone(), storage.clone())
+                .unwrap()
+                .with_posting_cache_bytes(cache);
+            let postings = || {
+                segment
+                    .postings("body", "alpha")
+                    .unwrap()
+                    .expect("term must have postings")
+            };
 
-        let mut iter = segment
-            .postings("body", "alpha")
-            .unwrap()
-            .expect("term must have postings");
-        let mut seen = Vec::new();
-        while iter.next().unwrap() {
-            seen.push(iter.doc_id());
-        }
-
-        assert_eq!(
-            seen.len(),
-            (doc_count as usize) - deleted_ids.len(),
-            "postings must yield exactly the live documents"
-        );
-        for id in &deleted_ids {
-            assert!(
-                !seen.contains(id),
-                "postings yielded deleted doc {id}; the merge relies on it not doing so"
+            let mut iter = postings();
+            let mut seen = Vec::new();
+            while iter.next().unwrap() {
+                seen.push(iter.doc_id());
+            }
+            assert_eq!(
+                seen, live,
+                "cache {cache}: postings must yield exactly the live documents; the merge \
+                 relies on them yielding no deleted one"
             );
+
+            // `skip_to` every id, deleted or not, lands on the next live one.
+            let mut iter = postings();
+            for id in min..=info.max_doc_id {
+                let next_live = live.iter().copied().find(|&l| l >= id);
+                assert_eq!(
+                    iter.skip_to(id).unwrap(),
+                    next_live.is_some(),
+                    "skip_to {id}"
+                );
+                if let Some(next_live) = next_live {
+                    assert_eq!(iter.doc_id(), next_live, "cache {cache}: skip_to {id}");
+                }
+            }
+
+            let mut iter = postings();
+            assert!(iter.next().unwrap());
+            let mut filled = Vec::new();
+            let mut docs = [0u64; 50];
+            let mut tfs = [0f32; 50];
+            loop {
+                let (n, more) = iter.fill_block(&mut docs, &mut tfs).unwrap();
+                filled.extend_from_slice(&docs[..n]);
+                if !more {
+                    break;
+                }
+            }
+            assert_eq!(filled, live, "cache {cache}: fill_block");
         }
     }
 
@@ -6634,7 +6602,8 @@ mod tests {
         segment.set_term_dictionary(dictionary);
         assert_alpha_rejected(
             &segment,
-            "posting list: header declares 3 postings but the segment holds only 1 documents",
+            "posting list: the header declares 3 postings but the segment holds only 1 \
+             documents",
         );
     }
 
@@ -6850,10 +6819,23 @@ mod tests {
 
     /// Asserts that `body:alpha`'s postings are refused as corruption with a
     /// message naming the segment, the term and `what`, read whole and as far
-    /// as their doc ids (Issue #1740).
+    /// as their doc ids (Issue #1740). Read whole means walked to the end
+    /// with every posting's positions: a list checks what it can when it is
+    /// opened, and the rest as its blocks are decoded (Issue #589).
     fn assert_alpha_rejected(segment: &SegmentReader, what: &str) {
-        assert_rejected(segment, what, segment.postings("body", "alpha").map(|_| ()));
+        assert_rejected(segment, what, read_alpha(segment));
         assert_rejected(segment, what, docs_with_prefix(segment, "al").map(|_| ()));
+    }
+
+    /// Walk `body:alpha`'s postings to the end, reading every posting's
+    /// positions.
+    fn read_alpha(segment: &SegmentReader) -> Result<()> {
+        if let Some(mut postings) = segment.postings("body", "alpha")? {
+            while postings.next()? {
+                postings.positions()?;
+            }
+        }
+        Ok(())
     }
 
     fn assert_rejected(segment: &SegmentReader, what: &str, read: Result<()>) {
@@ -6934,6 +6916,21 @@ mod tests {
         );
     }
 
+    /// A dictionary entry whose span runs past the end of the postings part
+    /// is refused before any of the list is read (Issue #589), in both
+    /// layouts: a compound container's part is a window of its own size.
+    #[test]
+    fn a_dictionary_entry_past_the_postings_part_is_rejected() {
+        for use_compound in [false, true] {
+            let (storage, info, dictionary) = segment_with_alphas_and_betas(use_compound);
+            let doctored = with_alpha_entry(&dictionary, |alpha| {
+                alpha.posting_offset += 1 << 20;
+            });
+            let segment = open_with_dictionary(&storage, info, doctored);
+            assert_alpha_rejected(&segment, "bytes of the postings part");
+        }
+    }
+
     /// A list must hold as many postings as its dictionary entry counts
     /// documents (Issue #1235). The doctored count stays within the segment's
     /// document count, which the dictionary load bounds.
@@ -6948,33 +6945,24 @@ mod tests {
         );
     }
 
-    /// The decode must end exactly where the dictionary entry says the list
-    /// does, one byte short or long included (Issue #1235).
+    /// The list must fill exactly the span the dictionary entry gives it,
+    /// one byte short or long included (Issue #1235). Opening it checks this
+    /// against its directory, so a read of the doc ids alone is refused too
+    /// (Issue #589).
     #[test]
     fn a_posting_list_ending_off_its_recorded_length_is_rejected() {
         let (storage, info, dictionary) = segment_with_alphas_and_betas(true);
-        let alpha = dictionary.get("body:alpha").unwrap();
-        let (offset, length) = (alpha.posting_offset, alpha.posting_length);
+        let length = dictionary.get("body:alpha").unwrap().posting_length;
         for doctored_length in [length - 1, length + 1] {
             let doctored =
                 with_alpha_entry(&dictionary, |alpha| alpha.posting_length = doctored_length);
             let segment = open_with_dictionary(&storage, info.clone(), doctored);
-            assert_rejected(
-                &segment,
-                &format!(
-                    "the decode ended at byte {}, but the dictionary places the list at byte \
-                     {offset} with {doctored_length} bytes",
-                    offset + length
-                ),
-                segment.postings("body", "alpha").map(|_| ()),
-            );
-            // The doc ids end before either.
-            assert_eq!(docs_with_prefix(&segment, "alpha").unwrap().len(), 200);
+            assert_alpha_rejected(&segment, "bytes follow it");
         }
-        // Doc ids that go past the recorded span (Issue #1740).
+        // A span too short for the list's directory.
         let doctored = with_alpha_entry(&dictionary, |alpha| alpha.posting_length = 20);
         let segment = open_with_dictionary(&storage, info, doctored);
-        assert_alpha_rejected(&segment, "with 20 bytes");
+        assert_alpha_rejected(&segment, "the directory of 2 blocks is longer than");
     }
 
     /// A doc id outside the segment's `[min_doc_id, max_doc_id]` is not the
@@ -7080,10 +7068,9 @@ mod tests {
     /// misparsed v3 payloads.
     ///
     /// This drives the whole production path: `InvertedIndexWriter`
-    /// writes a real segment (v4 postings + a v4 dictionary since Issue
-    /// #1929), and the reader dispatches on the dictionary version to
-    /// decode it back. The unit tests around `encode_v4` /
-    /// `decode_soa_v4` never touch this wiring.
+    /// writes a real segment (v5 postings + a v5 dictionary since Issue
+    /// #589), and the reader reads it back block by block. The unit tests
+    /// around `encode_v5` and `PostingBlocks` never touch this wiring.
     #[test]
     fn segment_reader_decodes_postings_written_by_the_writer() {
         use crate::lexical::index::LexicalIndex;
@@ -7117,16 +7104,16 @@ mod tests {
         let segment = inverted.segment_readers()[0].clone();
         let segment = segment.read().unwrap();
 
-        // The segment the writer just produced must be stamped v4 (Issue
-        // #1929), or the dispatch below is not testing what it claims to.
+        // The segment the writer just produced must be stamped v5 (Issue
+        // #589), or the reads below are not testing what they claim to.
         let dict = segment
             .term_dictionary()
             .unwrap()
             .expect("segment must have a term dictionary");
         assert_eq!(
             dict.posting_format_version(),
-            4,
-            "the writer must produce v4 segments"
+            5,
+            "the writer must produce v5 segments"
         );
 
         // "alpha" is in every document; "beta" in the even ones.
@@ -7165,12 +7152,12 @@ mod tests {
         );
     }
 
-    /// A merge writes v4 too, as it replays the segments into a writer:
-    /// two v4 segments merged by `optimize` make one v4 segment that holds
+    /// A merge writes v5 too, as it replays the segments into a writer:
+    /// two v5 segments merged by `optimize` make one v5 segment that holds
     /// every posting, and an index reopened from storage reads it back
-    /// (Issue #1929).
+    /// (Issues #1929, #589).
     #[test]
-    fn merged_and_reopened_segments_are_v4() {
+    fn merged_and_reopened_segments_are_v5() {
         use crate::lexical::index::LexicalIndex;
         use crate::lexical::index::inverted::{InvertedIndex, InvertedIndexConfig};
         use crate::storage::memory::{MemoryStorage, MemoryStorageConfig};
@@ -7224,14 +7211,14 @@ mod tests {
             writer.commit().unwrap();
         }
         drop(writer);
-        assert_eq!(versions_and_alphas(&index), vec![(4, 150), (4, 150)]);
+        assert_eq!(versions_and_alphas(&index), vec![(5, 150), (5, 150)]);
 
         index.optimize().unwrap();
-        assert_eq!(versions_and_alphas(&index), vec![(4, 300)]);
+        assert_eq!(versions_and_alphas(&index), vec![(5, 300)]);
 
         drop(index);
         let reopened = InvertedIndex::open(storage, InvertedIndexConfig::default()).unwrap();
-        assert_eq!(versions_and_alphas(&reopened), vec![(4, 300)]);
+        assert_eq!(versions_and_alphas(&reopened), vec![(5, 300)]);
     }
 
     #[test]
@@ -8501,6 +8488,71 @@ mod tests {
 
         assert_eq!(cache.get_term_info("a").unwrap().doc_frequency, 7);
         assert_eq!(cache.stats().memory_usage, EST_TERM_ENTRY_BYTES);
+    }
+
+    /// The posting cache keeps a list opened, so a later search over it
+    /// reuses the blocks an earlier one decoded, and a block no search
+    /// reaches is not decoded (Issue #589). The cache accounts what a list
+    /// has grown by when it is next looked up.
+    #[test]
+    fn a_cached_list_shares_the_blocks_searches_decode() {
+        use crate::lexical::index::LexicalIndex;
+        use crate::lexical::index::inverted::{InvertedIndex, InvertedIndexConfig};
+        use crate::storage::memory::{MemoryStorage, MemoryStorageConfig};
+
+        let storage: Arc<dyn crate::storage::Storage> =
+            Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let index = InvertedIndex::create(storage.clone(), InvertedIndexConfig::default()).unwrap();
+        let mut writer = index.writer().unwrap();
+        // Eight blocks of postings.
+        for _ in 0..1000 {
+            writer
+                .add_document(crate::Document::builder().add_text("body", "alpha").build())
+                .unwrap();
+        }
+        writer.commit().unwrap();
+        let reader = index.reader().unwrap();
+        let inverted = reader
+            .as_any()
+            .downcast_ref::<InvertedIndexReader>()
+            .unwrap();
+        let info = inverted.segment_readers()[0]
+            .read()
+            .unwrap()
+            .segment_info()
+            .clone();
+        let segment = SegmentReader::open(info.clone(), storage)
+            .unwrap()
+            .with_posting_cache_bytes(1 << 20);
+        let postings = || {
+            segment
+                .postings("body", "alpha")
+                .unwrap()
+                .expect("term must have postings")
+        };
+
+        // Into block 5, past blocks 0 to 4.
+        let target = info.min_doc_id + 5 * 128 + 3;
+        let mut first = postings();
+        let opened = segment.posting_cache.bytes();
+        assert!(first.skip_to(target).unwrap());
+        assert_eq!(first.doc_id(), target);
+
+        // The next lookup accounts the block the first search decoded.
+        let mut second = postings();
+        let one_block = segment.posting_cache.bytes();
+        assert!(one_block > opened, "{one_block} after {opened}");
+        assert!(second.skip_to(target).unwrap());
+        assert_eq!(second.doc_id(), target);
+        // The second search decoded nothing: it reused the block.
+        let _third = postings();
+        assert_eq!(segment.posting_cache.bytes(), one_block);
+
+        // A block no search had reached grows the list.
+        assert!(second.skip_to(info.min_doc_id + 990).unwrap());
+        let _fourth = postings();
+        assert!(segment.posting_cache.bytes() > one_block);
+        assert_eq!(segment.posting_cache_stats().misses, 1);
     }
 
     /// A repeated `postings(field, term)` within a snapshot is served from the

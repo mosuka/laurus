@@ -517,6 +517,10 @@ impl PostingFormat {
     /// The format a dictionary's posting-format `version` stands for: 1 to
     /// 3 by number, anything else v4. The dictionary refuses a version it
     /// does not know before this is asked.
+    ///
+    /// Only tests call it since segments are read in posting format v5
+    /// (Issue #589); it goes with the v1 to v4 readers.
+    #[cfg(test)]
     fn from_version(version: u32) -> Self {
         match version {
             1 => Self::V1,
@@ -1118,6 +1122,10 @@ impl PostingList {
     /// Writers before #400 could leave postings of deleted buffered
     /// documents behind, but their dictionaries (HTDC / STDC) are rejected
     /// before any posting list is decoded.
+    ///
+    /// Only tests call it since segments are read in posting format v5
+    /// (Issue #589); it goes with the v1 to v4 readers.
+    #[cfg(test)]
     pub(crate) fn decode_soa_for_segment<R: StorageInput>(
         reader: &mut StructReader<R>,
         version: u32,
@@ -1147,6 +1155,10 @@ impl PostingList {
     /// # Errors
     ///
     /// Returns an error if the list cannot be read or is corrupted.
+    ///
+    /// Only tests call it since segments are read in posting format v5
+    /// (Issue #589); it goes with the v1 to v4 readers.
+    #[cfg(test)]
     pub(crate) fn decode_doc_ids_for_segment<R: StorageInput>(
         reader: &mut StructReader<R>,
         version: u32,
@@ -1163,7 +1175,7 @@ impl PostingList {
     /// allocated for it, and narrow it to `usize` (Issue #1220).
     ///
     /// Two bounds apply: the segment's document count, when the caller
-    /// knows it (see [`Self::decode_soa_for_segment`]), and the fewest bytes
+    /// knows it (see `decode_soa_for_segment`), and the fewest bytes
     /// the rest of the list can occupy. Each full block of 128 postings
     /// costs at least its two `num_bits` bytes (doc ids and frequencies, the
     /// packed payloads possibly empty); each tail posting at least a
@@ -1402,7 +1414,7 @@ impl PostingList {
     ///   posting-list header.
     /// * `format` - The on-disk version the stream is known to be in.
     /// * `max_postings` - The segment's document count, when known: an upper
-    ///   bound on the list's postings (see [`Self::decode_soa_for_segment`]).
+    ///   bound on the list's postings (see `decode_soa_for_segment`).
     fn decode_soa_inner<R: StorageInput>(
         reader: &mut StructReader<R>,
         format: PostingFormat,

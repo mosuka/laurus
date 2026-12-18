@@ -20,8 +20,9 @@
 //! fixed for the reader's life, which makes a decoded block valid for as
 //! long as the list.
 
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use crate::error::{LaurusError, Result};
 use crate::lexical::index::inverted::core::posting_blocks::{
@@ -34,8 +35,7 @@ use crate::lexical::reader::{PostingIterator, fill_postings_one_at_a_time};
 /// One block, decoded, with the list's deletions applied.
 ///
 /// The doc ids and frequencies are held in place, so that a block is one
-/// allocation: an iterator moving into a block touches one new place in
-/// memory, as it does moving along a flat array, rather than three.
+/// allocation, which an iterator reads where it is.
 #[derive(Debug)]
 pub struct DecodedBlock {
     /// How many live postings the block holds.
@@ -158,12 +158,10 @@ impl BlockPostingList {
     pub fn iter(self: &Arc<Self>) -> BlockPostingIterator {
         BlockPostingIterator {
             list: Arc::clone(self),
-            len: 0,
-            pos: 0,
-            ids: [0; BLOCK_LEN],
-            freqs: [0; BLOCK_LEN],
+            cur: NonNull::from(&*EMPTY),
             b: 0,
             next_b: 0,
+            pos: 0,
             started: false,
             own: None,
         }
@@ -267,34 +265,36 @@ impl BlockPostingList {
     }
 }
 
+/// The block an iterator holds before its first move and after its last.
+static EMPTY: LazyLock<DecodedBlock> = LazyLock::new(DecodedBlock::empty);
+
 /// An iterator over a [`BlockPostingList`]'s live postings (see the
 /// [module docs](crate::lexical::index::inverted::block_postings)).
 ///
-/// It copies the current block's doc ids and frequencies into itself, so
-/// that reading a posting is an index into the iterator, and moving to the
-/// next block costs a copy rather than a reference count's two atomic
-/// updates. A block's positions, and which postings its deletions dropped,
-/// stay where the block was decoded, and are looked up there when asked
-/// for.
+/// It reads the current block where it was decoded, in its slot or in the
+/// iterator's own buffer, through a pointer: moving to another block costs
+/// neither a copy of the block nor a reference count's atomic updates.
 ///
 /// `cost` is the list's posting count before deletions: an exact count
 /// would decode every block.
 #[derive(Debug)]
 pub struct BlockPostingIterator {
     list: Arc<BlockPostingList>,
-    /// How many live postings the current block holds: 0 before the first
-    /// move and after the last.
-    len: usize,
-    /// The current posting's index in the current block.
-    pos: usize,
-    /// The current block's live doc ids, in the first `len` entries.
-    ids: [u32; BLOCK_LEN],
-    /// The current block's live frequencies, in the first `len` entries.
-    freqs: [u32; BLOCK_LEN],
+    /// The current block: `EMPTY` before the first move and after the last,
+    /// a block in one of `list`'s slots, or `own`'s block.
+    ///
+    /// It is valid for as long as the iterator: `EMPTY` is static; a slot,
+    /// once filled, keeps its boxed block in place for the life of the list,
+    /// which `list` keeps alive; and `own`'s box, once made, stays in place
+    /// for the life of the iterator, its contents rewritten only by
+    /// [`Self::load`], which then points here again.
+    cur: NonNull<DecodedBlock>,
     /// The current block's index.
     b: usize,
     /// The block to decode when the current one runs out.
     next_b: usize,
+    /// The current posting's index in the current block.
+    pos: usize,
     /// Whether `next` or `skip_to` has been called.
     started: bool,
     /// The buffer the iterator of an unshared list decodes into, reused
@@ -302,40 +302,42 @@ pub struct BlockPostingIterator {
     own: Option<Box<DecodedBlock>>,
 }
 
+// SAFETY: `cur` points into `EMPTY`, into a slot of the `BlockPostingList`
+// the iterator holds, or into the iterator's own box, all of which are
+// `Send + Sync`, and the iterator reads through it only by `&self` or
+// `&mut self`, as it would read a field it owned.
+unsafe impl Send for BlockPostingIterator {}
+
 impl BlockPostingIterator {
+    /// The current block.
+    #[inline]
+    fn cur(&self) -> &DecodedBlock {
+        // SAFETY: valid for as long as the iterator; see `cur`.
+        unsafe { self.cur.as_ref() }
+    }
+
     /// The current block's live doc ids.
     #[inline]
     fn ids(&self) -> &[u32] {
-        &self.ids[..self.len]
-    }
-
-    /// Where the current block was decoded: its slot, or the iterator's own
-    /// buffer.
-    fn block(&self) -> Option<&DecodedBlock> {
-        match &self.list.slots {
-            Some(slots) => slots[self.b].get().map(|block| &**block),
-            None => self.own.as_deref(),
-        }
+        let cur = self.cur();
+        &cur.ids[..cur.len]
     }
 
     /// Make block `b` the current one, at its first posting.
     fn load(&mut self, b: usize) -> Result<()> {
         let list = &self.list;
         let block = match &list.slots {
-            Some(slots) => list.shared_block(slots, b),
+            Some(slots) => list.shared_block(slots, b).map(NonNull::from),
             None => {
                 let own = self
                     .own
                     .get_or_insert_with(|| Box::new(DecodedBlock::empty()));
-                list.decode(b, own).map(|()| &**own)
+                list.decode(b, own).map(|()| NonNull::from(&**own))
             }
         };
         match block {
             Ok(block) => {
-                let len = block.len;
-                self.ids[..len].copy_from_slice(&block.ids[..len]);
-                self.freqs[..len].copy_from_slice(&block.freqs[..len]);
-                self.len = len;
+                self.cur = block;
                 self.b = b;
                 self.next_b = b + 1;
                 self.pos = 0;
@@ -350,7 +352,7 @@ impl BlockPostingIterator {
 
     /// Move past every posting.
     fn exhaust(&mut self) {
-        self.len = 0;
+        self.cur = NonNull::from(&*EMPTY);
         self.pos = 0;
         self.next_b = self.list.blocks.block_count();
     }
@@ -361,7 +363,7 @@ impl BlockPostingIterator {
     fn advance_block(&mut self) -> Result<bool> {
         while self.next_b < self.list.blocks.block_count() {
             self.load(self.next_b)?;
-            if self.len > 0 {
+            if self.cur().len > 0 {
                 return Ok(true);
             }
         }
@@ -398,16 +400,18 @@ impl BlockPostingIterator {
 
 impl PostingIterator for BlockPostingIterator {
     fn doc_id(&self) -> u64 {
-        if self.pos < self.len {
-            u64::from(self.ids[self.pos])
+        let cur = self.cur();
+        if self.pos < cur.len {
+            u64::from(cur.ids[self.pos])
         } else {
             u64::MAX
         }
     }
 
     fn term_freq(&self) -> u64 {
-        if self.pos < self.len {
-            u64::from(self.freqs[self.pos])
+        let cur = self.cur();
+        if self.pos < cur.len {
+            u64::from(cur.freqs[self.pos])
         } else {
             0
         }
@@ -420,12 +424,10 @@ impl PostingIterator for BlockPostingIterator {
     }
 
     fn positions_into(&self, out: &mut Vec<u64>) -> Result<()> {
-        if self.pos >= self.len || !self.list.blocks.has_positions() {
+        let block = self.cur();
+        if self.pos >= block.len || !self.list.blocks.has_positions() {
             return Ok(());
         }
-        let Some(block) = self.block() else {
-            return Ok(());
-        };
         let positions = self.list.positions(self.b, block)?;
         let i = match &block.deleted {
             Some(dropped) => usize::from(dropped.orig[self.pos]),
@@ -443,7 +445,7 @@ impl PostingIterator for BlockPostingIterator {
             return self.advance_block();
         }
         self.pos += 1;
-        if self.pos < self.len {
+        if self.pos < self.cur().len {
             return Ok(true);
         }
         self.advance_block()
@@ -483,13 +485,14 @@ impl PostingIterator for BlockPostingIterator {
         let capacity = docs.len().min(tfs.len());
         let mut n = 0;
         loop {
-            let len = self.len;
+            let cur = self.cur();
+            let len = cur.len;
             if self.pos >= len {
                 return Ok((n, false));
             }
             let take = (len - self.pos).min(capacity - n);
-            let ids = &self.ids[self.pos..self.pos + take];
-            let freqs = &self.freqs[self.pos..self.pos + take];
+            let ids = &cur.ids[self.pos..self.pos + take];
+            let freqs = &cur.freqs[self.pos..self.pos + take];
             for ((doc, tf), (&id, &freq)) in docs[n..n + take]
                 .iter_mut()
                 .zip(&mut tfs[n..n + take])
