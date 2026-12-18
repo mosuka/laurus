@@ -328,11 +328,12 @@ impl LexicalIndexConfigBuilder {
         self
     }
 
-    /// Enable or disable the per-segment cache of decoded posting lists
-    /// (Issue #612).
+    /// Enable or disable the per-segment cache of posting lists (Issue
+    /// #612).
     ///
-    /// A repeated term lookup within a reader snapshot reuses the decoded
-    /// list. See [`InvertedIndexConfig::enable_posting_cache`].
+    /// A repeated term lookup within a reader snapshot reuses the list and
+    /// the blocks earlier searches decoded (Issue #589). See
+    /// [`InvertedIndexConfig::enable_posting_cache`].
     /// Default: true
     pub fn enable_posting_cache(mut self, enable: bool) -> Self {
         self.enable_posting_cache = Some(enable);

@@ -13,7 +13,7 @@
 //! `has_deletions: false`, and deletions have been group-committed since
 //! #875, so the flag and the `.delmap` only reach storage at commit.
 //! `SegmentReader` short-circuits on that flag in `load_deletion_bitmap`,
-//! `is_deleted` and `filter_deleted_soa` alike — meaning a searcher that can
+//! `is_deleted` and the posting filter alike — meaning a searcher that can
 //! see such a segment cannot filter its deletions or its superseded upsert
 //! versions at all.
 //!

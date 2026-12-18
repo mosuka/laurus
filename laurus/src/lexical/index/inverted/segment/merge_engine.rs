@@ -1194,7 +1194,8 @@ impl MergeEngine {
                     while iter.next()? {
                         // No deletion check here: `SegmentReader::postings`
                         // already excludes deleted documents on both of its
-                        // paths — `filter_deleted_soa` for the normal one and
+                        // paths — each block dropping them as it is decoded
+                        // for the normal one (Issue #589) and
                         // `scan_documents_for_term` for the no-inverted-index
                         // fallback — gating on the same `has_deletions` flag
                         // and the same `.delmap` this merge reads.

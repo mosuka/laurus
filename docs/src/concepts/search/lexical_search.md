@@ -846,21 +846,25 @@ let config = LexicalIndexConfig::builder()
 
 ## Posting Cache
 
-Evaluating a term reads its posting list from the segment's `.post` file and decodes it
-(varint doc-ids, deletion filtering). Without caching, every query for the same
-term repeats that read + decode — and on cloud/remote storage the read dominates. Each segment
-reader keeps a small cache of decoded, deletion-filtered posting lists, so a repeated
-`(field, term)` lookup within a snapshot reuses the decoded list. The per-term iterator
-shares the cached list directly (a reference-count bump, not a copy), so evaluating a term
-never duplicates its posting arrays — this removed the dominant allocation cost on the
-multi-segment scoring path.
+Evaluating a term opens its posting list in the segment's `.post` file, and decodes the
+128-posting blocks the search reaches, applying the segment's deletions to each (see
+[Reading a Posting List Block by Block](../indexing/lexical_indexing.md#reading-a-posting-list-block-by-block)).
+Without caching, every query for the same term repeats that read and decode — and on
+cloud/remote storage the read dominates. Each segment reader keeps a cache of opened posting
+lists, so a repeated `(field, term)` lookup within a snapshot reuses the list and every block
+earlier searches decoded (Issue #589): a block is decoded once for all the searches over the
+cached list, on any thread, and a block no search reaches is never decoded. The iterators of
+one search, such as a Boolean query's matcher and its scorer, share the list's blocks the same
+way.
 
 A segment reader's deletions are fixed for its life, so a cached list is always consistent with
 them. A commit that leaves a segment unchanged keeps its reader, and the cache with it; a segment
 whose deletions changed gets a new reader with an empty cache (see
 [Reading After a Commit](../indexing/lexical_indexing.md#reading-after-a-commit)). The cache is **byte-budget
 bounded** (posting lists vary widely in size) — least-recently-used lists are evicted once the
-budget is exceeded, and a single list larger than the whole budget is not cached. It is enabled
+budget is exceeded, and a single list larger than the whole budget is not cached. A cached list
+grows as searches decode more of its blocks; a lookup that finds it accounts what it has grown
+by, and evicts in the same way, the grown list included once it no longer fits. It is enabled
 by default, and each segment's cache gets its own `max_cache_memory` budget (default 128 MiB, which
 also bounds the reader's term-info cache), so the worst case grows with the segment count. Control
 it via the index config:

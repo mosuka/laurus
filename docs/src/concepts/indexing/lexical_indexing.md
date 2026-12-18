@@ -65,79 +65,79 @@ Each entry in a posting list contains:
 | Document ID | Internal `u64` identifier (per-segment value must fit in `u32`) |
 | Term Frequency | How many times the term appears in this document |
 | Positions (optional) | Where in the document the term appears (needed for phrase queries). The elements of a multi-valued text field share one ascending sequence, separated by the field's `position_increment_gap` |
-| Weight | Score weight for this posting. Defaults to `1.0`, which is what every posting written by Laurus carries; a list in which every weight is `1.0` omits the weights section from disk entirely (v3 and v4) |
+| Weight | Score weight for this posting. Every posting Laurus writes carries the default `1.0`, which the on-disk format does not store |
 
 ### On-Disk Posting Layout
 
-Posting lists are stored in a **structure-of-arrays** layout with each field
-written as its own contiguous section. Document IDs and term frequencies are
-encoded in fixed-size **128-int blocks** using bit-packing (Frame-of-Reference
-plus sorted-delta for doc IDs), with any partial trailing block falling back
-to varint. This matches the on-disk format used by Tantivy and Lucene 9 and
-yields fast SIMD-accelerated decoding through the
-[`bitpacking`](https://crates.io/crates/bitpacking) crate.
+A posting list is stored in **128-posting blocks** that a reader can decode
+one at a time (posting format v5, Issue #589). Each block's document IDs are
+bit-packed as deltas from the previous block's last document ID
+(Frame-of-Reference plus sorted-delta), and its term frequencies are
+bit-packed beside them, through the
+[`bitpacking`](https://crates.io/crates/bitpacking) crate's SIMD decoding. A
+last block shorter than 128 postings falls back to varints. A list of two
+blocks or more starts with a fixed-width **directory** of each block's last
+document ID and the byte ends of its doc/frequency bytes and of its
+positions:
 
 ```text
-[term, total_frequency, doc_frequency, posting_count N, any_positions, any_weights]
-[Skip levels              — v2 and v3 only: num_levels + per-level (len + u32 doc_ids)]
-[Section 1: doc_ids       — N/128 bit-packed blocks + varint tail]
-[Section 2: frequencies   — N/128 bit-packed blocks + varint tail]
-[Section 3: weights       — N raw f32 values (only when any_weights == 1)]
-[Section 4: positions     — per-posting flag + varint deltas (only if any)]
+[term, total_frequency, posting_count N, flags]
+[Directory  — two blocks or more: last doc id (u32), doc/freq end, positions end, per block]
+[Doc/freq   — per block: doc-id width, bit-packed doc-id deltas, freq width, bit-packed freqs;
+              the last block, under 128 postings: doc-id delta varints, then freq varints]
+[Positions  — per block: a presence bitmap when some posting has none,
+              then each posting's positions as delta varints]
 ```
 
-Two header flags gate the two optional sections. `any_positions` has always
-gated Section 4; `any_weights` was added in **v3** and gates Section 3 the
-same way. Because every posting Laurus writes carries the default weight of
-`1.0`, Section 3 is absent from every segment the writer produces, and a
-posting list is `4N - 1` bytes smaller than its v2 equivalent — four bytes
-recovered per posting, less the one flag byte per list. At a billion
-postings that is roughly 4 GB that no longer has to be written, read, or
-cached.
+The flags say whether some posting carries positions, whether some carries
+none, and whether the directory's ends are 64-bit (only for an area past
+4 GiB). A posting's positions carry no count: it is the posting's
+frequency. No weights are stored, and the writer refuses a weight other
+than `1.0`.
 
-The saving does not make the format lossy: a single weight other than `1.0`
-sets the flag, restores Section 3, and every value round-trips exactly.
+The directory is what lets a search skip the blocks it does not need. Block
+`b`'s deltas start from block `b - 1`'s last document ID, which the
+directory gives without decoding block `b - 1`, and its bytes are found from
+the ends. Positions live in their own area, so a query that only scores
+never reads them. The directory costs 8 bytes per block, or 12 with
+positions, and a list of 128 postings or fewer has none; positions lose the
+per-posting presence byte and count of the format before, at least 2 bytes
+per posting.
+
+Block `b` holds the same 128 postings as entry `b` of the term's block-max
+scores in the dictionary.
 
 Per-segment doc IDs must fit in `u32`. Encoding a value beyond `u32::MAX`
 fails fast with a clear error to prevent silent corruption of the
 bit-packed segment.
 
-The decoder exposes a SoA-native fast path (`PostingList::decode_soa`) that
-produces parallel `Vec<u32>` slices for `doc_id` and `frequency` directly
-from disk without the intermediate `Vec<Posting>` reassembly. The query
-iterator stores those slices, so `next()` advances a single `u32` cursor
-over a dense slice instead of striding across a 40-byte `Posting` struct.
+This build reads posting format 5 only. A segment written in an older
+format (1 to 4) is refused with an error that asks to rebuild the index:
+Laurus keeps no compatibility between its versions before 1.0.
 
-### Multi-Level Skip Table
+### Reading a Posting List Block by Block
 
-A posting list of `N ≥ 8` postings in the v2 and v3 formats carries a
-Lucene-90-style multi-level skip table immediately after the header
-(introduced in the v2 format for `skip_to` performance on seek-heavy
-workloads). Since Issue #1854, `skip_to` no longer reads it (see
-below), and since Issue #1929 the writer no longer writes it: v4, the
-format new segments are written in, is v3 without the table. On
-1,000,000 MS MARCO passages the table was 6.3% of the postings' bytes
-in 10,000-document segments and 9.3% in one segment, and 4.9% of
-the instructions to encode them and 2.7% to decode them. The decoder
-reads the table of a v2 or v3 list only to check it against the doc ids
-(see below), then drops it: a decoded posting list keeps no table in
-memory, and the posting cache holds none (Issue #1858).
-Each level stores the "last doc id" of a fixed-stride window over
-`doc_ids`; level 0 has one entry per `SKIP_INTERVAL = 8` postings,
-level 1 covers `8²` postings, and so on until the top level
-collapses to a single entry.
+A search opens a term's list over its bytes, read in place from a mapped
+`.post` (or a part of a compound container over one, or an in-memory file),
+or read on its own from a file read without mmap. Opening it decodes no
+block. The iterator decodes a block when it first reaches it and applies the
+segment's deletions to it then, so it never yields a deleted document
+(Issue #589).
 
-`PostingIterator::skip_to(target)` searches the decoded `doc_ids` from
-the iterator's current position (Issue #1854). It stays put when the
-current doc id already reaches the target. Otherwise it gallops: it
-probes the postings 1, 2, 4, … ahead until one reaches the target, then
-binary-searches the last interval. A target `d` postings ahead costs
-about `2 · log2(d)` comparisons, and a far one never more than
-`O(log N)`. A conjunction's targets are mostly a few postings ahead, so
-it no longer pays for a descent of the table from its top level on every
-call, the way the walk of #503 did. Lucene's postings `advance` also
-searches the current block from its position, and reaches for skip data
-only past it.
+- `next()` steps through the current block and decodes the next one at its
+  end.
+- `skip_to(target)` stays put when the current doc id already reaches the
+  target. Inside the current block it gallops over the decoded doc ids: it
+  probes the postings 1, 2, 4, … ahead until one reaches the target, then
+  binary-searches the last interval (Issue #1854). Past the block, it
+  gallops the same way over the directory's last doc ids to the block that
+  can hold the target, and decodes only that one, so a far target costs a
+  search of the directory instead of decoding the blocks in between.
+- A posting's positions are decoded, a block at a time, when they are first
+  asked for.
+
+An iterator's cost, which plans a conjunction, is the posting count before
+deletions: an exact count would decode every block.
 
 A reader over several segments reads a term's postings through one
 iterator over each segment's iterator, in doc id order. Its `skip_to`
@@ -146,29 +146,27 @@ it moves only the segments' iterators behind the target, each with the
 `skip_to` above, and leaves the others where they are (Issue #1859). A
 target one posting ahead so costs one step, and a far one a gallop for
 each segment behind it; it used to walk the merged postings one at a time.
-The searches that run
-over the whole index rather than segment by segment reach it, such as
-the engine's filter and a count with `min_score`.
+The searches that run over the whole index rather than segment by segment
+reach it, such as the engine's filter and a count with `min_score`.
 
-The table is co-located with the posting list rather than stored in a
-separate file, matching Lucene 9 / Tantivy. Older segments remain
-readable: v1 segments, which carry no skip table, are read without one,
-v2 segments are read with their unconditional weights section intact,
-and v3 segments with their table checked. Which decoder applies is
-determined by the sibling `.dict` file's version — the only
-segment-level file carrying a magic and a version number — so the
-posting payload itself never has to be probed.
+A list is checked in two steps. When it is opened, without decoding a
+block:
 
-A table read from a v2 or v3 list must be exactly the one the writer
-built from the decoded `doc_ids`. The decoder compares the two in place
-and rejects any other table as a corrupt segment. `skip_to` no longer
-reads the table, so a wrong one could not make it skip a matching
-document; the check stays because a table that disagrees with its doc
-ids shows the posting list is damaged. A v4 list has no table to check:
-its doc ids are checked to ascend and to end each 128-posting block at
-the block's last doc id in the dictionary, and the whole `.post` file's
-checksum is verified when a merge reads it. What `skip_to` relies on is
-that the doc ids strictly ascend.
+- its term is the one its dictionary entry is for;
+- its posting count is the entry's document frequency, and at most the
+  segment's document count;
+- its directory and areas fill exactly the bytes the entry gives it;
+- the directory's last doc ids strictly ascend within the segment's range,
+  and its ends never decrease;
+- the dictionary's block-max entries end where its blocks do.
+
+When a block is first decoded: its bit widths are at most 32, it spans
+exactly the bytes the directory gives it, its doc ids strictly ascend from
+the previous block's last doc id to its own, and its positions fill exactly
+their range. A corrupt block fails the move into it with an error naming
+the segment and the term; a search that never reaches it is not affected.
+No block is served unchecked, and a merge decodes every block, after
+verifying the whole `.post` file's checksum.
 
 ### Term Dictionary Storage Layers
 
@@ -188,8 +186,8 @@ The dictionary is made of two layers:
 
 - **Disk layer** — the `.dict` file uses a Lucene
   `BlockTreeTermsWriter`-style block-tree layout (magic `LTDD`, and a
-  version that names the posting format of the sibling `.post`: 4 for
-  new segments). This produces a compact file: at 100k unique 5-10 byte
+  version that names the posting format of the sibling `.post`: 5, the
+  only one this build reads). This produces a compact file: at 100k unique 5-10 byte
   terms a `.dict` is ~12.5 bytes / term, roughly **70 % smaller** than
   the prior parallel-array on-disk format.
 - **Block index** — built when the dictionary is built or loaded.

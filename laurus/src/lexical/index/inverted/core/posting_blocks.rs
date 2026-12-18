@@ -366,6 +366,14 @@ pub struct PostingBlocks {
     /// Where the positions area starts, which is where the doc/freq area
     /// ends.
     pos_start: usize,
+    /// The lowest doc id the list may hold: its segment's (see
+    /// [`Self::check_against`]).
+    min_doc: u32,
+    /// The highest doc id the list may hold.
+    max_doc: u32,
+    /// The last doc id of a one-block list's block, as its dictionary
+    /// entry records it, which no directory holds to check it against.
+    single_last: Option<u32>,
 }
 
 impl PostingBlocks {
@@ -447,6 +455,9 @@ impl PostingBlocks {
             width,
             df_start: cursor,
             pos_start: cursor,
+            min_doc: 0,
+            max_doc: u32::MAX,
+            single_last: None,
         };
         match block_count {
             0 => {
@@ -568,6 +579,71 @@ impl PostingBlocks {
             )));
         }
         Ok(last)
+    }
+
+    /// Check the list against what its segment and its dictionary entry say
+    /// of it, as far as the directory allows without decoding a block, and
+    /// keep the rest to check as blocks are decoded.
+    ///
+    /// A list that decodes cleanly can still hold ids outside its segment,
+    /// or end its blocks where the dictionary's per-block score bounds do
+    /// not, which would apply one block's bound to another's documents.
+    ///
+    /// # Arguments
+    ///
+    /// * `min_doc` - The segment's lowest doc id.
+    /// * `max_doc` - The segment's highest doc id.
+    /// * `block_last` - The last doc id of each of the term's block-max
+    ///   entries in the dictionary; empty when it stores none, which the
+    ///   scorer then does without.
+    ///
+    /// # Errors
+    ///
+    /// Returns a corruption error when the block-max entries are not one per
+    /// block, or end other than where the directory's blocks do, or when the
+    /// directory's last doc ids fall outside the segment.
+    pub fn check_against(mut self, min_doc: u64, max_doc: u64, block_last: &[u64]) -> Result<Self> {
+        let blocks = self.block_count;
+        if !block_last.is_empty() && block_last.len() != blocks {
+            return Err(corrupted(format_args!(
+                "the dictionary has {} block-max entries for {} postings, not {blocks}",
+                block_last.len(),
+                self.len
+            )));
+        }
+        if blocks >= 2 {
+            for (b, &expected) in block_last.iter().enumerate() {
+                let last = self.last_doc(b).unwrap_or_default();
+                if u64::from(last) != expected {
+                    return Err(corrupted(format_args!(
+                        "block-max entry {b} ends at doc id {expected}, but block {b} of the list \
+                         ends at {last}"
+                    )));
+                }
+            }
+            let first_last = self.last_doc(0).unwrap_or_default();
+            if u64::from(first_last) < min_doc {
+                return Err(corrupted(format_args!(
+                    "doc id {first_last} is below the segment's min_doc_id {min_doc}"
+                )));
+            }
+            let last = self.last_doc(blocks - 1).unwrap_or_default();
+            if u64::from(last) > max_doc {
+                return Err(corrupted(format_args!(
+                    "doc id {last} is above the segment's max_doc_id {max_doc}"
+                )));
+            }
+        } else if let Some(&expected) = block_last.first() {
+            self.single_last = Some(u32::try_from(expected).map_err(|_| {
+                corrupted(format_args!(
+                    "block-max entry 0 ends at doc id {expected}, past u32::MAX"
+                ))
+            })?);
+        }
+        // Ids are u32, so bounds past it hold every id.
+        self.min_doc = u32::try_from(min_doc).unwrap_or(u32::MAX);
+        self.max_doc = u32::try_from(max_doc).unwrap_or(u32::MAX);
+        Ok(self)
     }
 
     /// The term's bytes: the `"field:term"` key the list was written for.
@@ -823,6 +899,28 @@ impl PostingBlocks {
         {
             return Err(corrupted(format_args!(
                 "block {b} ends at doc id {last}, but the directory says {expected}"
+            )));
+        }
+        if let Some(expected) = self.single_last
+            && last != expected
+        {
+            return Err(corrupted(format_args!(
+                "block-max entry 0 ends at doc id {expected}, but block 0 of the list ends at \
+                 {last}"
+            )));
+        }
+        // Strictly ascending, so the first block's first id and the last
+        // block's last id bound the rest.
+        if b == 0 && first < self.min_doc {
+            return Err(corrupted(format_args!(
+                "doc id {first} is below the segment's min_doc_id {}",
+                self.min_doc
+            )));
+        }
+        if last > self.max_doc {
+            return Err(corrupted(format_args!(
+                "doc id {last} is above the segment's max_doc_id {}",
+                self.max_doc
             )));
         }
         Ok(())
@@ -1655,5 +1753,103 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The last doc id of each 128-posting block of `list`.
+    fn block_lasts(list: &PostingList) -> Vec<u64> {
+        list.postings
+            .chunks(BLOCK_LEN)
+            .map(|block| block[block.len() - 1].doc_id)
+            .collect()
+    }
+
+    /// Decode every block of `blocks`.
+    fn decode_every_block(blocks: &PostingBlocks) -> Result<()> {
+        let mut ids = [0u32; BLOCK_LEN];
+        let mut freqs = [0u32; BLOCK_LEN];
+        for b in 0..blocks.block_count() {
+            blocks.decode_block(b, &mut ids, &mut freqs)?;
+        }
+        Ok(())
+    }
+
+    /// `check_against` refuses, at once from the directory, a list whose
+    /// blocks end other than where the dictionary's block-max entries do or
+    /// whose last doc ids fall outside the segment; and keeps what the
+    /// directory cannot tell to check as blocks are decoded: a one-block
+    /// list's last doc id, and the first block's first doc id.
+    #[test]
+    fn check_against_refuses_a_list_its_entry_and_segment_do_not_describe() {
+        let mut rng = Rng(77);
+        let list = random_list(300, Positions::None, &mut rng);
+        let lasts = block_lasts(&list);
+        let first = list.postings[0].doc_id;
+        let last = *lasts.last().unwrap();
+        let open = || PostingBlocks::open(encode(&list), 300).unwrap();
+
+        // As written: passes, and every block decodes.
+        let checked = open().check_against(first, last, &lasts).unwrap();
+        decode_every_block(&checked).unwrap();
+        // No entries: the scorer does without, and nothing is compared.
+        open().check_against(first, last, &[]).unwrap();
+
+        assert_corrupted(
+            open().check_against(first, last, &lasts[..2]),
+            "2 block-max entries for 300 postings, not 3",
+        );
+        let mut early = lasts.clone();
+        early[1] -= 1;
+        assert_corrupted(
+            open().check_against(first, last, &early),
+            "block-max entry 1 ends at doc id",
+        );
+        assert_corrupted(
+            open().check_against(first, last - 1, &lasts),
+            "is above the segment's max_doc_id",
+        );
+        assert_corrupted(
+            open().check_against(lasts[0] + 1, last, &lasts),
+            "is below the segment's min_doc_id",
+        );
+        // A min between the first doc id and block 0's last: only decoding
+        // block 0 tells.
+        let checked = open().check_against(first + 1, last, &lasts).unwrap();
+        assert_corrupted(
+            decode_every_block(&checked),
+            &format!(
+                "doc id {first} is below the segment's min_doc_id {}",
+                first + 1
+            ),
+        );
+
+        // One block: no directory, so its last doc id is checked when it is
+        // decoded, against the entry and the segment.
+        let short = random_list(5, Positions::None, &mut rng);
+        let short_last = short.postings[4].doc_id;
+        let short_first = short.postings[0].doc_id;
+        let open = || PostingBlocks::open(encode(&short), 5).unwrap();
+        decode_every_block(
+            &open()
+                .check_against(short_first, short_last, &[short_last])
+                .unwrap(),
+        )
+        .unwrap();
+        let checked = open()
+            .check_against(short_first, short_last, &[short_last - 1])
+            .unwrap();
+        assert_corrupted(
+            decode_every_block(&checked),
+            &format!(
+                "block-max entry 0 ends at doc id {}, but block 0 of the list ends at {short_last}",
+                short_last - 1
+            ),
+        );
+        let checked = open()
+            .check_against(short_first, short_last - 1, &[])
+            .unwrap();
+        assert_corrupted(
+            decode_every_block(&checked),
+            &format!("doc id {short_last} is above the segment's max_doc_id"),
+        );
     }
 }
