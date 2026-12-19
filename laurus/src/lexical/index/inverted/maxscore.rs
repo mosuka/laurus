@@ -1,11 +1,13 @@
-//! Block-max MaxScore for a top-level disjunction (Issue #2024).
+//! Block-max MaxScore for a top-level disjunction, alone or with required
+//! clauses (Issues #2024 and #2034).
 //!
 //! A top-k search of a Boolean query of two or more `Should` clauses alone,
-//! with no `minimum_should_match`, each a term, a synonym, a phrase or a
-//! graph phrase, runs on [`MaxScoreExecutor`] instead of the Boolean's
-//! scorer, as Lucene's `BooleanScorerSupplier` runs such a query on its
-//! `MaxScoreBulkScorer`. The design follows Lucene's; the code is laurus's
-//! own.
+//! or of one `Must` clause with one or more `Should` clauses, with no
+//! `minimum_should_match`, each a term, a synonym, a phrase or a graph
+//! phrase, runs on [`MaxScoreExecutor`] instead of the Boolean's scorer.
+//! Lucene's `BooleanScorerSupplier` runs the first on its
+//! `MaxScoreBulkScorer` and the second on its `ReqOptSumScorer`. The design
+//! follows Lucene's; the code is laurus's own.
 //!
 //! The documents are cut into *outer windows* at the block boundaries of
 //! the clauses. In a window, each clause's bound is the largest bound of its
@@ -16,9 +18,18 @@
 //! *inner window* of documents, and scored with the BM25 SIMD kernel. Each
 //! document found is then given the non-essential clauses' scores, from the
 //! last of that order back, until its score with the bounds still to add
-//! cannot pass the floor. A clause's matcher is moved only to the documents that get
-//! that far. Without a floor (the top k is not full, or the collector counts
-//! an exact total), every clause is essential.
+//! cannot pass the floor. A clause's matcher is moved only to the documents
+//! that get that far. Without a floor (the top k is not full, or the
+//! collector counts an exact total), every clause is essential.
+//!
+//! With `Must` clauses (one, from [`is_maxscore_eligible`]; the executor
+//! takes any number), the one of the lowest cost leads: it is the only
+//! essential clause, so that its documents are the candidates, with or
+//! without a floor. The other `Must` clauses are non-essential and
+//! required, added first, so that a candidate that one does not match is
+//! dropped; the `Should` clauses are non-essential as above. A window
+//! starts no earlier than the documents the `Must` clauses' matchers are
+//! on, and the search ends once one runs out.
 //!
 //! A document's score is the one [`BooleanScorer`] gives it: the clauses'
 //! scores added in the clauses' order, in `f32`, times the query's boost.
@@ -84,13 +95,22 @@ fn is_maxscore_leaf(query: &dyn Query) -> bool {
         || any.is::<GraphPhraseQuery>()
 }
 
-/// The Boolean query when `query` runs on [`MaxScoreExecutor`]: two or more
-/// `Should` clauses alone, with no `minimum_should_match`, each a leaf of
+/// The Boolean query when `query` runs on [`MaxScoreExecutor`]: `Must` and
+/// `Should` clauses only, with no `minimum_should_match`, each a leaf of
 /// [`is_maxscore_leaf`], and a boost that is not negative (or NaN), under
-/// which the clauses' bounds bound the query's scores. Lucene runs the same
-/// queries on its `MaxScoreBulkScorer`; with a `minimum_should_match` above
-/// 1, or in another query, it runs a disjunction on its `WANDScorer`, which
-/// laurus does not have: the Boolean's scorer scores every match there.
+/// which the clauses' bounds bound the query's scores. Either two or more
+/// `Should` clauses alone, which Lucene runs on its `MaxScoreBulkScorer`, or
+/// one `Must` clause with one or more `Should` clauses (Issue #2034), which
+/// Lucene runs on its `ReqOptSumScorer`.
+///
+/// The others run on the Boolean's scorer, which scores every match: a
+/// conjunction alone, which Lucene runs on its
+/// `BlockMaxConjunctionBulkScorer`, and a disjunction with a
+/// `minimum_should_match` above 1, which it runs on its `WANDScorer`. The
+/// executor takes two or more `Must` clauses too, but the Boolean's scorer
+/// runs such a query faster on MS MARCO passages: it matches the `Must`
+/// clauses' conjunction before it scores, where the executor scores every
+/// document of the lead.
 ///
 /// A leaf without a block-max table, such as a `SynonymQuery` (#1257), a
 /// `PhraseQuery` or a `GraphPhraseQuery` (#1936), still qualifies: its
@@ -100,20 +120,29 @@ pub(crate) fn is_maxscore_eligible(query: &dyn Query) -> Option<&BooleanQuery> {
     // A negative boost turns the clauses' bounds into floors, and a NaN one
     // compares with nothing.
     let boost_is_not_negative = bq.boost() >= 0.0;
-    if bq.minimum_should_match() > 0 || bq.clauses().len() < 2 || !boost_is_not_negative {
+    if bq.minimum_should_match() > 0 || !boost_is_not_negative {
         return None;
     }
-    if bq
-        .clauses()
-        .iter()
-        .any(|c| !matches!(c.occur, Occur::Should) || !is_maxscore_leaf(c.query.as_ref()))
-    {
-        return None;
+    let (mut musts, mut shoulds) = (0, 0);
+    for clause in bq.clauses() {
+        if !is_maxscore_leaf(clause.query.as_ref()) {
+            return None;
+        }
+        match clause.occur {
+            Occur::Must => musts += 1,
+            Occur::Should => shoulds += 1,
+            Occur::Filter | Occur::MustNot => return None,
+        }
     }
-    Some(bq)
+    let takes = match musts {
+        0 => shoulds >= 2,
+        1 => shoulds >= 1,
+        _ => false,
+    };
+    takes.then_some(bq)
 }
 
-/// A clause of the disjunction, with the document its matcher is on and its
+/// A clause of the query, with the document its matcher is on and its
 /// bound in the current outer window.
 struct Clause {
     /// The clause's scorer. One without a block-max table bounds every
@@ -127,6 +156,9 @@ struct Clause {
     cost: f64,
     /// The clause's bound in the current outer window.
     bound: f32,
+    /// Whether the clause is a `Must` clause, which every document collected
+    /// matches.
+    must: bool,
 }
 
 impl Clause {
@@ -145,7 +177,8 @@ impl Clause {
     }
 }
 
-/// The block-max MaxScore executor of a top-level disjunction (Issue #2024).
+/// The block-max MaxScore executor of a top-level disjunction, alone or
+/// with `Must` clauses (Issues #2024 and #2034).
 /// See the [module documentation](self).
 pub(crate) struct MaxScoreExecutor {
     clauses: Vec<Clause>,
@@ -168,7 +201,8 @@ impl MaxScoreExecutor {
         for clause in boolean_query.clauses() {
             let scorer = LeafScorer::from_box(clause.query.scorer(reader)?);
             let matcher = LeafMatcher::from_box(clause.query.matcher(reader)?);
-            clauses.push(Clause::new(scorer, matcher));
+            let must = clause.occur == Occur::Must;
+            clauses.push(Clause::new(scorer, matcher, must));
         }
         Ok(Self {
             clauses,
@@ -176,7 +210,7 @@ impl MaxScoreExecutor {
         })
     }
 
-    /// Collect the disjunction's competitive documents into `collector`, and
+    /// Collect the query's competitive documents into `collector`, and
     /// return it once no document is left that can enter its top k, or once
     /// it needs no more.
     ///
@@ -190,9 +224,13 @@ impl MaxScoreExecutor {
     /// (Issue #1918), and the deadline's, unless the search keeps partial
     /// results.
     pub fn run<C: Collector>(self, mut collector: C, deadline: Option<&Interrupt>) -> Result<C> {
-        // A clause that matches nothing adds nothing to any score: leaving it
-        // out changes no sum, since the sums start at +0.0 and adding +0.0 to
-        // one changes none of its bits.
+        // A `Must` clause that matches nothing leaves no document to collect.
+        if self.clauses.iter().any(|c| c.must && c.doc == u64::MAX) {
+            return Ok(collector);
+        }
+        // Another clause that matches nothing adds nothing to any score:
+        // leaving it out changes no sum, since the sums start at +0.0 and
+        // adding +0.0 to one changes none of its bits.
         let clauses: Vec<Clause> = self
             .clauses
             .into_iter()
@@ -212,7 +250,7 @@ impl MaxScoreExecutor {
 }
 
 impl Clause {
-    fn new(scorer: LeafScorer, matcher: LeafMatcher) -> Self {
+    fn new(scorer: LeafScorer, matcher: LeafMatcher, must: bool) -> Self {
         let cost = matcher.cost().max(1) as f64;
         let mut clause = Clause {
             scorer,
@@ -220,6 +258,7 @@ impl Clause {
             doc: 0,
             cost,
             bound: 0.0,
+            must,
         };
         clause.read_doc();
         clause
@@ -345,6 +384,11 @@ struct MaxScore {
     window: usize,
     /// The clause the candidates without a row were read from.
     lone: usize,
+    /// The `Must` clauses.
+    musts: Vec<usize>,
+    /// The `Must` clause of the lowest cost, when there is one: the only
+    /// essential clause, whose documents are the candidates.
+    lead: Option<usize>,
     /// The postings read, for the deadline.
     read: u64,
     /// The count of postings read at which to check the deadline next.
@@ -361,6 +405,11 @@ impl MaxScore {
             .filter(|s| s.parts.len() <= KEPT_SCRATCH_SCORES)
             .unwrap_or_else(Scratch::new);
         scratch.reserve(window, n);
+        let musts: Vec<usize> = (0..n).filter(|&i| clauses[i].must).collect();
+        let lead = musts
+            .iter()
+            .copied()
+            .min_by(|&a, &b| clauses[a].cost.total_cmp(&clauses[b].cost).then(a.cmp(&b)));
         MaxScore {
             margin: 1.0 + (2 * n + 2) as f64 * f64::from(f32::EPSILON),
             boost: f64::from(boost),
@@ -372,6 +421,8 @@ impl MaxScore {
             next_floor: f64::NEG_INFINITY,
             window,
             lone: 0,
+            musts,
+            lead,
             read: 0,
             next_check: 0,
             clauses,
@@ -445,6 +496,9 @@ impl MaxScore {
     /// bounds and the floor. Returns whether a document of the window can
     /// pass the floor: whether a clause is essential.
     fn partition(&mut self, floor: f64) -> bool {
+        if let Some(lead) = self.lead {
+            return self.partition_required(lead, floor);
+        }
         let n = self.clauses.len();
         self.scratch_order.clear();
         self.scratch_order.extend_from_slice(&self.order);
@@ -499,6 +553,84 @@ impl MaxScore {
             self.required = required;
         }
         true
+    }
+
+    /// The partition of a query with `Must` clauses (Issue #2034), as
+    /// Lucene's `ReqOptSumScorer` splits one: the lead is the only essential
+    /// clause, so that a candidate matches it. The other `Must` clauses are
+    /// non-essential and required, added first, the cheapest first, as it
+    /// drops the most candidates. The `Should` clauses are non-essential,
+    /// ordered by bound over cost as in [`Self::partition`], and the best of
+    /// them required as long as a document cannot pass the floor without
+    /// them. Returns whether a document of the window can pass the floor.
+    fn partition_required(&mut self, lead: usize, floor: f64) -> bool {
+        let n = self.clauses.len();
+        let clauses = &self.clauses;
+        self.scratch_order.clear();
+        self.scratch_order
+            .extend((0..n).filter(|&i| !clauses[i].must));
+        let shoulds = self.scratch_order.len();
+        self.scratch_order.sort_unstable_by(|&a, &b| {
+            let key = |i: usize| f64::from(clauses[i].bound) / clauses[i].cost;
+            key(a).total_cmp(&key(b)).then(a.cmp(&b))
+        });
+        // `finish` adds the non-essential clauses from the last back: the
+        // cheapest `Must` clause goes last.
+        self.scratch_order
+            .extend(self.musts.iter().copied().filter(|&i| i != lead));
+        self.scratch_order[shoulds..]
+            .sort_unstable_by(|&a, &b| clauses[b].cost.total_cmp(&clauses[a].cost).then(a.cmp(&b)));
+        self.scratch_order.push(lead);
+        let mut sum = 0.0;
+        for at in 0..n - 1 {
+            let i = self.scratch_order[at];
+            sum += f64::from(self.clauses[i].bound);
+            self.order[at] = i;
+            self.prefix[at] = sum;
+        }
+        self.order[n - 1] = lead;
+        self.split = n - 1;
+        self.required = shoulds;
+        self.next_floor = f64::INFINITY;
+        let lead_bound = f64::from(self.clauses[lead].bound);
+        if self.upper(sum + lead_bound) <= floor {
+            return false;
+        }
+        // The `Must` clauses' bounds, then the best `Should` clauses' as
+        // long as a document cannot pass the floor without them.
+        let mut with = lead_bound;
+        for &i in &self.order[shoulds..n - 1] {
+            with += f64::from(self.clauses[i].bound);
+        }
+        let mut required = shoulds;
+        while required > 0 {
+            let others = if required > 1 {
+                self.prefix[required - 2]
+            } else {
+                0.0
+            };
+            if self.upper(with + others) > floor {
+                // The floor at which the next one is required too.
+                self.next_floor = self.upper(with + others);
+                break;
+            }
+            required -= 1;
+            with += f64::from(self.clauses[self.order[required]].bound);
+        }
+        self.required = required;
+        true
+    }
+
+    /// The first document from `min` on that every `Must` clause can still
+    /// match, `u64::MAX` once one ran out: a clause's matcher is moved only
+    /// past documents the search is done with, so a `Must` clause matches
+    /// none before the one its matcher is on. `min` when there is no `Must`
+    /// clause.
+    fn past_musts(&self, min: u64) -> u64 {
+        self.musts
+            .iter()
+            .map(|&i| self.clauses[i].doc)
+            .fold(min, u64::max)
     }
 
     /// Make every clause essential: the collector has no floor.
@@ -602,7 +734,9 @@ impl MaxScore {
             }
             n = kept;
             let clause = self.order[at];
-            if self.clauses[clause].bound == 0.0 {
+            // A `Must` clause bounded at zero, as under a zero boost, still
+            // drops the candidates it does not match.
+            if self.clauses[clause].bound == 0.0 && !self.clauses[clause].must {
                 continue;
             }
             let below = if at > 0 { self.prefix[at - 1] } else { 0.0 };
@@ -711,7 +845,11 @@ impl MaxScore {
         let mut candidates = 0u64;
 
         let mut min = self.clauses.iter().map(|c| c.doc).min().unwrap_or(u64::MAX);
-        while min != u64::MAX {
+        loop {
+            min = self.past_musts(min);
+            if min == u64::MAX {
+                break;
+            }
             if self.interrupted(deadline)? {
                 return Ok(());
             }
@@ -722,7 +860,19 @@ impl MaxScore {
             let no_floor = floor == f32::NEG_INFINITY;
             let floor = f64::from(floor);
             let mut end = u64::MAX;
-            if no_floor {
+            if let (true, Some(lead)) = (no_floor, self.lead) {
+                // The lead's documents are the candidates, given every other
+                // clause's score. A floor may appear within the window: the
+                // bounds over the rest of the documents then prune.
+                let c = &mut self.clauses[lead];
+                if c.doc < min {
+                    c.advance(min)?;
+                }
+                self.read_bounds(min, u64::MAX);
+                self.partition(f64::NEG_INFINITY);
+                // Split again as soon as the collector has a floor.
+                self.next_floor = f64::NEG_INFINITY;
+            } else if no_floor {
                 self.all_essential();
             } else {
                 inner = window;
@@ -785,6 +935,10 @@ impl MaxScore {
                 if top >= end {
                     break;
                 }
+                if self.past_musts(top) == u64::MAX {
+                    // A `Must` clause ran out: no candidate is left.
+                    return Ok(());
+                }
                 if self.interrupted(deadline)? {
                     return Ok(());
                 }
@@ -829,11 +983,12 @@ mod tests {
     use crate::lexical::query::matcher::PreComputedMatcher;
     use crate::lexical::query::scorer::{BoundProbe, FailingScorer, Scorer};
 
-    /// Eligibility: two or more `Should` leaves, no `minimum_should_match`,
-    /// and a boost that is not negative. The searcher's tests check the
-    /// results on a real index.
+    /// Eligibility: two or more `Should` leaves, or one `Must` leaf with
+    /// one or more `Should` leaves (Issue #2034), no
+    /// `minimum_should_match`, and a boost that is not negative. The
+    /// searcher's tests check the results on a real index.
     #[test]
-    fn eligibility_takes_should_only_disjunctions_of_leaves() {
+    fn eligibility_takes_should_leaves_alone_or_with_must_leaves() {
         let either = |boost: f32| {
             BooleanQueryBuilder::new()
                 .should(Box::new(TermQuery::new("text", "x")))
@@ -853,11 +1008,52 @@ mod tests {
             .build();
         assert!(is_maxscore_eligible(&single).is_none());
 
+        let term = |t: &str| Box::new(TermQuery::new("text", t));
         let mixed = BooleanQueryBuilder::new()
-            .must(Box::new(TermQuery::new("text", "x")))
-            .should(Box::new(TermQuery::new("text", "y")))
+            .must(term("x"))
+            .should(term("y"))
             .build();
-        assert!(is_maxscore_eligible(&mixed).is_none());
+        assert!(is_maxscore_eligible(&mixed).is_some());
+        let zero_boost = BooleanQueryBuilder::new()
+            .should(term("x"))
+            .must(term("y"))
+            .boost(0.0)
+            .build();
+        assert!(is_maxscore_eligible(&zero_boost).is_some());
+        // Two `Must` clauses are left to the Boolean's scorer, which runs
+        // them faster.
+        let two_musts = BooleanQueryBuilder::new()
+            .should(term("x"))
+            .must(term("y"))
+            .must(term("z"))
+            .build();
+        assert!(is_maxscore_eligible(&two_musts).is_none());
+        // A conjunction alone is left to the Boolean's scorer.
+        let conjunction = BooleanQueryBuilder::new()
+            .must(term("x"))
+            .must(term("y"))
+            .build();
+        assert!(is_maxscore_eligible(&conjunction).is_none());
+        let with = |extra: BooleanQueryBuilder| extra.must(term("x")).should(term("y")).build();
+        assert!(
+            is_maxscore_eligible(&with(BooleanQueryBuilder::new().filter(term("z")))).is_none()
+        );
+        assert!(
+            is_maxscore_eligible(&with(BooleanQueryBuilder::new().must_not(term("z")))).is_none()
+        );
+        assert!(is_maxscore_eligible(&with(BooleanQueryBuilder::new().boost(-1.0))).is_none());
+        let must_msm = BooleanQueryBuilder::new()
+            .must(term("x"))
+            .should(term("y"))
+            .should(term("z"))
+            .minimum_should_match(1)
+            .build();
+        assert!(is_maxscore_eligible(&must_msm).is_none());
+        let nested_must = BooleanQueryBuilder::new()
+            .must(Box::new(either(1.0)))
+            .should(term("z"))
+            .build();
+        assert!(is_maxscore_eligible(&nested_must).is_none());
 
         let msm = BooleanQueryBuilder::new()
             .should(Box::new(TermQuery::new("text", "x")))
@@ -900,15 +1096,29 @@ mod tests {
         assert!(MaxScoreExecutor::new(&query, &reader).is_ok());
     }
 
-    /// An executor over clauses of the given scorers and lists of doc ids.
+    /// An executor over `Should` clauses of the given scorers and lists of
+    /// doc ids.
     fn executor(clauses: Vec<(Box<dyn Scorer>, Vec<u64>)>, boost: f32) -> MaxScoreExecutor {
+        let musts = vec![false; clauses.len()];
+        executor_with_musts(clauses, &musts, boost)
+    }
+
+    /// An executor over clauses of the given scorers and lists of doc ids,
+    /// the ones `musts` marks `Must` clauses, the others `Should` clauses.
+    fn executor_with_musts(
+        clauses: Vec<(Box<dyn Scorer>, Vec<u64>)>,
+        musts: &[bool],
+        boost: f32,
+    ) -> MaxScoreExecutor {
         MaxScoreExecutor {
             clauses: clauses
                 .into_iter()
-                .map(|(scorer, docs)| {
+                .zip(musts)
+                .map(|((scorer, docs), &must)| {
                     Clause::new(
                         LeafScorer::Other(scorer),
                         LeafMatcher::from_box(Box::new(PreComputedMatcher::new(docs))),
+                        must,
                     )
                 })
                 .collect(),
@@ -998,6 +1208,57 @@ mod tests {
                 Ok(hits) => panic!("{hits} hits, not an error"),
                 Err(error) => assert!(error.to_string().contains("scoring doc 8 fails"), "{error}"),
             }
+        }
+    }
+
+    /// Issue #2034: with a `Must` clause, a clause whose scorer fails makes
+    /// the search fail too: the lead, read alone, and a clause added to its
+    /// candidates. And an expired deadline stops the search.
+    #[test]
+    fn with_must_clauses_a_clause_scorer_error_or_a_deadline_stops_the_search() {
+        use std::time::Duration;
+
+        let failing = |musts: &[bool], fail_at: u64, k: usize| {
+            let run = executor_with_musts(
+                vec![
+                    (Box::new(FailingScorer::new(u64::MAX)), vec![1, 3, 5, 7, 9]),
+                    (Box::new(FailingScorer::new(fail_at)), vec![3, 4, 5, 8, 9]),
+                ],
+                musts,
+                1.0,
+            )
+            .run(TopDocsCollector::new(k), None);
+            run.map(|top| top.results().len())
+        };
+        // The `Must` clause 0 leads, the failing clause 1 is added to its
+        // candidates; then the failing clause 1 leads.
+        for musts in [[true, false], [false, true]] {
+            assert_eq!(failing(&musts, u64::MAX, 10).unwrap(), 5, "{musts:?}");
+            for k in [1, 10] {
+                match failing(&musts, 9, k) {
+                    Ok(hits) => panic!("{musts:?}: {hits} hits, not an error"),
+                    Err(error) => {
+                        assert!(error.to_string().contains("scoring doc 9 fails"), "{error}")
+                    }
+                }
+            }
+        }
+
+        let lists = two_lists();
+        let probe = BoundProbe::default();
+        let expired = Interrupt::after(Duration::ZERO, "a limit");
+        let clauses = lists
+            .iter()
+            .map(|docs| (Box::new(probe.clone()) as Box<dyn Scorer>, docs.clone()))
+            .collect();
+        match executor_with_musts(clauses, &[true, false], 1.0)
+            .run(TopDocsCollector::new(3), Some(&expired))
+        {
+            Ok(top) => panic!("{} hits, not an error", top.results().len()),
+            Err(error) => assert!(
+                matches!(error, crate::error::LaurusError::DeadlineExceeded(_)),
+                "{error:?}"
+            ),
         }
     }
 
@@ -1198,9 +1459,19 @@ mod tests {
         }
     }
 
-    /// An executor over the clauses of a case.
+    /// An executor over the clauses of a case, all `Should` clauses.
     fn table_executor(case: &[TableScorer], boost: f32) -> MaxScoreExecutor {
-        executor(
+        table_executor_with_musts(case, &vec![false; case.len()], boost)
+    }
+
+    /// An executor over the clauses of a case, the ones `musts` marks
+    /// `Must` clauses.
+    fn table_executor_with_musts(
+        case: &[TableScorer],
+        musts: &[bool],
+        boost: f32,
+    ) -> MaxScoreExecutor {
+        executor_with_musts(
             case.iter()
                 .map(|clause| {
                     (
@@ -1209,18 +1480,40 @@ mod tests {
                     )
                 })
                 .collect(),
+            musts,
             boost,
         )
     }
 
-    /// An exhaustive search of a case, as `BooleanScorer` scores it: each
-    /// document its clauses' scores added in their order from +0.0, times
-    /// the boost, collected in doc id order.
-    fn exhaustive<C: Collector>(case: &[TableScorer], boost: f32, mut collector: C) -> C {
+    /// An exhaustive search of a case, all `Should` clauses.
+    fn exhaustive<C: Collector>(case: &[TableScorer], boost: f32, collector: C) -> C {
+        exhaustive_with_musts(case, &vec![false; case.len()], boost, collector)
+    }
+
+    /// The documents of a case that every clause `musts` marks matches,
+    /// ascending.
+    fn matching_docs(case: &[TableScorer], musts: &[bool]) -> Vec<u64> {
         let mut docs: Vec<u64> = case.iter().flat_map(|c| c.docs.clone()).collect();
         docs.sort_unstable();
         docs.dedup();
-        for doc in docs {
+        docs.retain(|doc| {
+            case.iter()
+                .zip(musts)
+                .all(|(c, &must)| !must || c.docs.binary_search(doc).is_ok())
+        });
+        docs
+    }
+
+    /// An exhaustive search of a case, as `BooleanScorer` scores it: each
+    /// document that every `Must` clause matches, its clauses' scores added
+    /// in their order from +0.0, times the boost, collected in doc id order.
+    fn exhaustive_with_musts<C: Collector>(
+        case: &[TableScorer],
+        musts: &[bool],
+        boost: f32,
+        mut collector: C,
+    ) -> C {
+        for doc in matching_docs(case, musts) {
             let mut score = 0.0_f32;
             for clause in case {
                 if let Ok(i) = clause.docs.binary_search(&doc) {
@@ -1306,6 +1599,96 @@ mod tests {
         assert!(tied >= 200, "{tied} top k with ties");
     }
 
+    /// Issue #2034: with `Must` clauses, the executor returns what an
+    /// exhaustive search returns: the documents every `Must` clause
+    /// matches, in the same order, with the same scores to the bit. Each
+    /// case of [`Cases::case`] makes one to three of its clauses `Must`
+    /// clauses and keeps a `Should` one. One `Must` clause in eight scores
+    /// zero everywhere, as a leaf boosted by zero does, so that its bound is
+    /// zero; the cases' own clauses already include `Must` clauses that
+    /// match nothing, have no blocks or end before the others.
+    #[test]
+    fn with_must_clauses_the_top_k_and_scores_equal_an_exhaustive_search() {
+        let mut cases = Cases(2034);
+        let mut matched = 0;
+        let mut several = 0;
+        let mut zero = 0;
+        let mut empty = 0;
+        let mut ran_out = 0;
+        let mut pruned = 0;
+        let mut tied = 0;
+        for n in 0..300 {
+            let mut case = cases.case();
+            let clauses = case.len();
+            let wanted = 1 + cases.below(3.min(clauses as u64 - 1)) as usize;
+            let mut musts = vec![false; clauses];
+            while musts.iter().filter(|&&m| m).count() < wanted {
+                musts[cases.below(clauses as u64) as usize] = true;
+            }
+            for (clause, _) in case.iter_mut().zip(&musts).filter(|(_, m)| **m) {
+                if cases.below(8) == 0 {
+                    clause.scores.iter_mut().for_each(|s| *s = 0.0);
+                    zero += 1;
+                }
+            }
+            several += usize::from(wanted > 1);
+            let last = |c: &TableScorer| c.docs.last().copied();
+            let end = case.iter().filter_map(last).max();
+            for (clause, _) in case.iter().zip(&musts).filter(|(_, m)| **m) {
+                match last(clause) {
+                    None => empty += 1,
+                    Some(doc) if Some(doc) < end => ran_out += 1,
+                    Some(_) => {}
+                }
+            }
+            let matches = matching_docs(&case, &musts).len() as u64;
+            matched += matches;
+            let boost = [1.0, 0.7, 2.5][n % 3];
+            for k in [1, 5, 20, 1_000] {
+                for threshold in [None, Some(30), Some(u64::MAX)] {
+                    let collector =
+                        || TopDocsCollector::new(k).with_total_hits_threshold(threshold);
+                    let expected = exhaustive_with_musts(&case, &musts, boost, collector());
+                    let actual = table_executor_with_musts(&case, &musts, boost)
+                        .run(collector(), None)
+                        .unwrap();
+                    let hits = |c: &TopDocsCollector| -> Vec<(u64, u32)> {
+                        c.results()
+                            .iter()
+                            .map(|h| (h.doc_id, h.score.to_bits()))
+                            .collect()
+                    };
+                    let at = format!("case {n}, musts {musts:?}, top {k}, threshold {threshold:?}");
+                    let want = hits(&expected);
+                    assert_eq!(hits(&actual), want, "hits of {at}");
+                    let counted_first = (k as u64).max(threshold.unwrap_or(0)).min(matches);
+                    if threshold == Some(u64::MAX) {
+                        assert_eq!(actual.total_hits(), matches, "total of {at}");
+                    } else {
+                        assert!(actual.total_hits() >= counted_first, "total of {at}");
+                    }
+                    if actual.total_hits() < matches {
+                        pruned += 1;
+                    }
+                    if want.windows(2).any(|w| w[0].1 == w[1].1) {
+                        tied += 1;
+                    }
+                }
+            }
+        }
+        // The cases do what they are for: many documents that every `Must`
+        // clause matches, cases of several `Must` clauses, `Must` clauses
+        // that score zero, match nothing or end before the others, searches
+        // that skip matches, and ties in the top k.
+        assert!(matched > 10_000, "{matched} documents of every Must clause");
+        assert!(several >= 100, "{several} cases of several Must clauses");
+        assert!(zero >= 40, "{zero} Must clauses that score zero");
+        assert!(empty >= 15, "{empty} Must clauses that match nothing");
+        assert!(ran_out >= 250, "{ran_out} Must clauses that end first");
+        assert!(pruned > 700, "{pruned} pruned searches");
+        assert!(tied >= 400, "{tied} top k with ties");
+    }
+
     /// Issue #2024: the pruning raises sums of bounds by more than the
     /// rounding of an `f32` sum can add ([`MaxScore::margin`]). Document
     /// 10,000 scores 2^24 and 1.5 four times: each `f32` addition rounds up
@@ -1338,6 +1721,48 @@ mod tests {
             c.results().iter().map(|h| (h.doc_id, h.score)).collect()
         };
         assert_eq!(hits(&expected), vec![(far, 16_777_224.0)]);
+        assert_eq!(hits(&actual), hits(&expected));
+    }
+
+    /// Issue #2034: a `Should` clause is required only while a candidate
+    /// cannot pass the floor without it, counting every `Must` clause's
+    /// bound, not only the lead's. `a` leads (it ties `b` on cost and comes
+    /// first) and scores 1 on documents 0 to 127 and 200 to 203; `b` scores
+    /// 10 on document 0, 12 on document 200 and 0.1 on the others; `c`
+    /// scores 1 on documents 0 and 201 only. The first batch of `a` fills
+    /// the top 1 with document 0 (12); from document 200 on, the floor is
+    /// 12, and document 200 scores 13 without `c`: with `a`'s bound alone,
+    /// `c` would be required and document 200 lost.
+    #[test]
+    fn a_should_clause_is_required_by_every_must_clause_bound() {
+        let docs: Vec<u64> = (0..128).chain(200..204).collect();
+        let scored = |f: &dyn Fn(u64) -> f32| docs.iter().map(|&d| f(d)).collect();
+        let blocked = |docs: Vec<u64>, scores: Vec<f32>| TableScorer {
+            docs,
+            scores,
+            blocked: true,
+        };
+        let a = blocked(docs.clone(), scored(&|_| 1.0));
+        let b = blocked(
+            docs.clone(),
+            scored(&|d| match d {
+                0 => 10.0,
+                200 => 12.0,
+                _ => 0.1,
+            }),
+        );
+        let c = blocked(vec![0, 201], vec![1.0, 1.0]);
+        let case = [a, b, c];
+        let musts = [true, true, false];
+        let collector = || TopDocsCollector::new(1);
+        let expected = exhaustive_with_musts(&case, &musts, 1.0, collector());
+        let actual = table_executor_with_musts(&case, &musts, 1.0)
+            .run(collector(), None)
+            .unwrap();
+        let hits = |c: &TopDocsCollector| -> Vec<(u64, f32)> {
+            c.results().iter().map(|h| (h.doc_id, h.score)).collect()
+        };
+        assert_eq!(hits(&expected), vec![(200, 13.0)]);
         assert_eq!(hits(&actual), hits(&expected));
     }
 
