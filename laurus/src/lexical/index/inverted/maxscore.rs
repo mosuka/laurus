@@ -255,9 +255,20 @@ struct Scratch {
     found: Vec<u64>,
     /// Their sums for the pruning.
     found_totals: Vec<f64>,
-    /// Their scores by clause, a row of as many as there are clauses each.
+    /// Where each one's row of scores starts in [`Self::found_parts`], or
+    /// [`LONE`] for a document that only the clause read alone scored so
+    /// far: its score is then its total, a single `f32` held exactly in
+    /// `f64`.
+    found_rows: Vec<usize>,
+    /// Rows of scores by clause, as many as there are clauses each: a
+    /// document's row is made when a second clause scores it, so that a
+    /// clause read alone, the most common read once the top k is full,
+    /// makes none, and moving a document moves the row's number only.
     found_parts: Vec<f32>,
 }
+
+/// The row of a document that has none (see [`Scratch::found_rows`]).
+const LONE: usize = usize::MAX;
 
 impl Scratch {
     fn new() -> Self {
@@ -273,6 +284,7 @@ impl Scratch {
             parts: Vec::new(),
             found: Vec::new(),
             found_totals: Vec::new(),
+            found_rows: Vec::new(),
             found_parts: Vec::new(),
         }
     }
@@ -331,6 +343,8 @@ struct MaxScore {
     next_floor: f64,
     /// The documents an inner window spans.
     window: usize,
+    /// The clause the candidates without a row were read from.
+    lone: usize,
     /// The postings read, for the deadline.
     read: u64,
     /// The count of postings read at which to check the deadline next.
@@ -357,6 +371,7 @@ impl MaxScore {
             required: n,
             next_floor: f64::NEG_INFINITY,
             window,
+            lone: 0,
             read: 0,
             next_check: 0,
             clauses,
@@ -517,16 +532,13 @@ impl MaxScore {
     /// Read the essential clause `clause` alone up to `upto`, its documents
     /// the candidates: no other essential clause has a document before it.
     fn read_alone(&mut self, clause: usize, upto: u64) -> Result<()> {
-        let n_clauses = self.clauses.len();
         let n = self.fill(clause, upto)?;
+        self.lone = clause;
         let s = &mut self.scratch;
         s.found.extend_from_slice(&s.batch.docs[..n]);
-        for &score in &s.batch.scores[..n] {
-            s.found_totals.push(f64::from(score));
-            let row = s.found_parts.len();
-            s.found_parts.resize(row + n_clauses, 0.0);
-            s.found_parts[row + clause] = score;
-        }
+        s.found_totals
+            .extend(s.batch.scores[..n].iter().map(|&score| f64::from(score)));
+        s.found_rows.resize(s.found_rows.len() + n, LONE);
         Ok(())
     }
 
@@ -557,9 +569,11 @@ impl MaxScore {
                 left &= left - 1;
                 s.found.push(top + i as u64);
                 s.found_totals.push(std::mem::take(&mut s.totals[i]));
+                s.found_rows.push(s.found_parts.len());
+                // Moved and cleared in one pass: a call to copy a few
+                // scores costs more than the loop.
                 let row = &mut s.parts[i * n_clauses..(i + 1) * n_clauses];
-                s.found_parts.extend_from_slice(row);
-                row.fill(0.0);
+                s.found_parts.extend(row.iter_mut().map(std::mem::take));
             }
         }
         Ok(())
@@ -611,7 +625,8 @@ impl MaxScore {
                     let tf = c.matcher.weighted_term_freq();
                     let score = c.scorer.score(doc, tf, None)?;
                     total += f64::from(score);
-                    self.scratch.found_parts[i * n_clauses + clause] = score;
+                    let row = self.row(i);
+                    self.scratch.found_parts[row + clause] = score;
                 } else if required {
                     continue;
                 }
@@ -628,10 +643,17 @@ impl MaxScore {
             // The sum of `BooleanScorer::score`: in the clauses' order, from
             // +0.0, then times the boost. The clauses a document does not
             // match add +0.0, which changes no bit of a sum begun at +0.0.
-            let mut score = 0.0_f32;
-            for &part in &s.found_parts[i * n_clauses..(i + 1) * n_clauses] {
-                score += part;
-            }
+            let mut score = match s.found_rows[i] {
+                // One clause's score, from +0.0: the score itself.
+                LONE => s.found_totals[i] as f32,
+                row => {
+                    let mut sum = 0.0_f32;
+                    for &part in &s.found_parts[row..row + n_clauses] {
+                        sum += part;
+                    }
+                    sum
+                }
+            };
             score *= boost;
             if floor == f32::NEG_INFINITY || score > floor {
                 collector.collect(s.found[i], score)?;
@@ -648,12 +670,26 @@ impl MaxScore {
     #[inline]
     fn keep(&mut self, from: usize, to: usize) {
         if from != to {
-            let n = self.clauses.len();
             let s = &mut self.scratch;
             s.found[to] = s.found[from];
             s.found_totals[to] = s.found_totals[from];
-            s.found_parts.copy_within(from * n..(from + 1) * n, to * n);
+            s.found_rows[to] = s.found_rows[from];
         }
+    }
+
+    /// Where the candidate `i`'s row of scores starts, the row made for it
+    /// now if it has none: then its total is the score of the clause read
+    /// alone.
+    #[inline]
+    fn row(&mut self, i: usize) -> usize {
+        let s = &mut self.scratch;
+        if s.found_rows[i] == LONE {
+            let start = s.found_parts.len();
+            s.found_parts.resize(start + self.clauses.len(), 0.0);
+            s.found_parts[start + self.lone] = s.found_totals[i] as f32;
+            s.found_rows[i] = start;
+        }
+        s.found_rows[i]
     }
 
     /// Clear the candidates.
@@ -661,6 +697,7 @@ impl MaxScore {
         let s = &mut self.scratch;
         s.found.clear();
         s.found_totals.clear();
+        s.found_rows.clear();
         s.found_parts.clear();
     }
 
