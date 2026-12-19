@@ -100,6 +100,8 @@ AND（`Must` 句と `Filter` 句、および `minimum_should_match` の下の `S
 
 `Should` 句だけを 2 つ以上持ち、`minimum_should_match` の無い Boolean クエリで、句がどれもターム・同義語・フレーズ・グラフのフレーズなら、`parallel` でない上位 k 件の検索は Boolean の scorer の代わりに block-max MaxScore で走ります（Issue #2024）。Lucene がこの形のクエリを `MaxScoreBulkScorer` で走らせるのと同じです。ドキュメントを、句の block の境目で終わる窓に分けて進み、窓ごとに、その窓での点数の上限を句が持つドキュメントの数で割った値で句を並べます。上位 k が埋まると、この順で先頭から、上限を足しても k 番目の点数を越えない句が non-essential になります。そうした句だけが持つドキュメントは上位 k に届かないので飛ばし、non-essential な句は、ほかの句が持つドキュメントでだけ 1 句ずつ読み、残りの句の上限を足してもそのドキュメントが上位 k に入らなくなったら止めます。上位 k が埋まるまでと、総数を正確に数える間は、すべての句を読みます。各ドキュメントの点数は、Boolean の scorer と同じく、句の点数を句の順に足し、その和にクエリの boost を掛けて出します。そのため、ヒットとその点数は、すべての一致を採点する検索とビット単位で同じです。フレーズの句は、位置を確かめながら一致から一致へ動かします。フレーズの上限は BM25 の上限 `boost × (位置ごとの IDF の和) × (k1 + 1)` で、どの block でも同じです（Issue #1936）。グラフのフレーズの上限も同じ式で、IDF は道に沿った和の最大です。boost には、道に沿ったブーストの積の最大が掛かります。
 
+`Must` 句を 1 つと `Should` 句を 1 つ以上持ち、`minimum_should_match` の無い Boolean クエリで、句がどれもターム・同義語・フレーズ・グラフのフレーズなら、`parallel` でない上位 k 件の検索は、これも block-max MaxScore で走ります（Issue #2034）。Lucene がこの形のクエリを `ReqOptSumScorer` で走らせるのと同じです。`Must` 句が先頭に立ち、上位 k が埋まる前も後も、その句のドキュメントだけが候補になります。`Should` 句は、上位 k が埋まると上と同じく non-essential になり、それが無いと候補が上位 k に届かない間は、上限の大きい `Should` 句を必須にします。窓は `Must` 句が今いるドキュメントより前からは始めず、窓の中の全部の句の上限を足してもドキュメントが上位 k に入らなければ、その窓を飛ばします。ヒットとその点数は、これも Boolean の scorer とビット単位で同じです。`Must` 句を 2 つ以上持つクエリ（`Should` 句の有無を問わない）と、`Filter` 句か `MustNot` 句のある Boolean クエリは、Boolean の scorer で走ります。Boolean の scorer は、`Must` 句がそろうドキュメントを先に求めてから採点します。
+
 ### ConstantScoreQuery
 
 包むクエリと同じ文書にマッチし、関連度によらず、各マッチをブースト（デフォルト `1.0`）で採点します。Lucene の `ConstantScoreQuery`、Elasticsearch の `constant_score` と同じです（Issue #580）。DSL では、句の後の `^=` が句を包みます。`title:rust^=2` のように書きます（[定数スコア](../query_dsl.md#定数スコア)を参照）。

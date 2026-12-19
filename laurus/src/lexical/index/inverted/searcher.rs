@@ -589,8 +589,9 @@ impl InvertedIndexSearcher {
         }
 
         // Block-max MaxScore (Issue #2024), which replaced the Block-Max
-        // WAND pivot loop of #475 PR-F: a top-level disjunction of
-        // Should-only leaves against a top-K-style collector. When a clause
+        // WAND pivot loop of #475 PR-F: a top-level disjunction of leaves,
+        // alone or with `Must` leaves (Issue #2034), against a top-K-style
+        // collector. When a clause
         // cannot be made for it, the query falls through to the
         // matcher-driven loop below, which makes it again.
         if collector.bmw_capable()
@@ -3710,7 +3711,7 @@ mod tests {
         }
     }
 
-    /// Issue #1936: one clause of a Should-only `BooleanQuery` on `body`.
+    /// Issue #1936: one clause of a `BooleanQuery` on `body`.
     #[derive(Clone, Copy, Debug)]
     enum PhraseOrClause {
         /// A `TermQuery`.
@@ -3801,12 +3802,19 @@ mod tests {
     /// Issue #1936: a Should-only `BooleanQuery` on `body` of `clauses`,
     /// boosted by `boost`.
     fn should_phrase_clauses(clauses: &[PhraseOrClause], boost: f32) -> Box<dyn Query> {
+        let clauses: Vec<(bool, PhraseOrClause)> = clauses.iter().map(|&c| (false, c)).collect();
+        phrase_clauses(&clauses, boost)
+    }
+
+    /// A `BooleanQuery` on `body` of `clauses`, each a `Must` clause when
+    /// marked `true` and a `Should` clause otherwise, boosted by `boost`.
+    fn phrase_clauses(clauses: &[(bool, PhraseOrClause)], boost: f32) -> Box<dyn Query> {
         use crate::lexical::query::phrase::PhraseQuery;
         use crate::lexical::query::synonym::SynonymQuery;
 
         let words = |terms: &[&str]| terms.iter().map(|t| t.to_string()).collect::<Vec<_>>();
         let mut builder = BooleanQueryBuilder::new();
-        for clause in clauses {
+        for &(must, ref clause) in clauses {
             let query: Box<dyn Query> = match *clause {
                 PhraseOrClause::Term(term) => Box::new(TermQuery::new("body", term)),
                 PhraseOrClause::Synonym(terms) => {
@@ -3823,7 +3831,11 @@ mod tests {
                     Box::new(graph_phrase(arcs, slop, boosts))
                 }
             };
-            builder = builder.should(query);
+            builder = if must {
+                builder.must(query)
+            } else {
+                builder.should(query)
+            };
         }
         let mut query = builder.build();
         query.set_boost(boost);
@@ -4403,6 +4415,163 @@ mod tests {
             assert!(
                 top.iter().all(|hit| !hit.doc_id.is_multiple_of(7)),
                 "{count} terms: a deleted document in the top 50"
+            );
+        }
+    }
+
+    // ---- `Must` clauses with `Should` clauses, Issue #2034 ---------------
+
+    /// Issue #2034: `Must` clauses with `Should` clauses (`true` marks a
+    /// `Must` clause): one `Must` term, first or not; two; a phrase, a graph
+    /// phrase or a synonym among them; a `Must` term the index lacks, which
+    /// leaves no match; and a `Should` term it lacks, which leaves the lead
+    /// alone.
+    fn required_ors() -> Vec<Vec<(bool, PhraseOrClause)>> {
+        use PhraseOrClause::*;
+        vec![
+            vec![
+                (true, Term("red")),
+                (false, Term("green")),
+                (false, Term("blue")),
+            ],
+            vec![
+                (false, Term("green")),
+                (true, Term("red")),
+                (false, Term("blue")),
+            ],
+            vec![
+                (true, Term("red")),
+                (true, Term("green")),
+                (false, Term("blue")),
+            ],
+            vec![
+                (false, Term("blue")),
+                (true, Term("green")),
+                (true, Term("red")),
+            ],
+            vec![(true, Phrase(&["red", "green"], 0)), (false, Term("blue"))],
+            vec![
+                (true, Term("blue")),
+                (false, Phrase(&["red", "green"], 0)),
+                (false, Synonym(&["blue", "green"])),
+            ],
+            vec![
+                (false, Term("red")),
+                (true, Graph(RED_BLUE_GREEN, 0, Some(RED_DOUBLED))),
+            ],
+            vec![(true, Synonym(&["red", "blue"])), (false, Term("green"))],
+            vec![(true, Term("absent")), (false, Term("red"))],
+            vec![(true, Term("red")), (false, Term("absent"))],
+        ]
+    }
+
+    /// Issue #2034: a query of one `Must` clause with `Should` clauses runs
+    /// on block-max MaxScore; one of two `Must` clauses, on the Boolean's
+    /// scorer.
+    #[test]
+    fn maxscore_takes_a_must_clause_with_should_clauses() {
+        let store = build_phrase_block_store(0, 1);
+        let reader = store.reader_for_tests().unwrap();
+        for clauses in required_ors() {
+            let query = phrase_clauses(&clauses, 1.0);
+            let query = query.rewrite(reader.as_ref()).unwrap().unwrap_or(query);
+            let musts = clauses.iter().filter(|(must, _)| *must).count();
+            let Some(boolean) = is_maxscore_eligible(query.as_ref()) else {
+                assert_eq!(musts, 2, "{clauses:?}: not eligible for block-max MaxScore");
+                continue;
+            };
+            assert_eq!(musts, 1, "{clauses:?}: eligible for block-max MaxScore");
+            assert!(
+                MaxScoreExecutor::new(boolean, reader.as_ref()).is_ok(),
+                "{clauses:?}: the query must run on block-max MaxScore"
+            );
+        }
+    }
+
+    /// Issue #2034: with `Must` clauses, block-max MaxScore returns the top
+    /// k exhaustive scoring does, across corpora, boosts and k, on one
+    /// segment and in the per-segment fanout. A top 1,000 holds every match,
+    /// so that a document a `Must` clause does not hold shows.
+    #[test]
+    fn maxscore_top_k_is_exact_with_must_clauses() {
+        for seed in [0u64, 1, 2, 3] {
+            let store = build_phrase_block_store(seed, 1);
+            let searcher = InvertedIndexSearcher::from_arc(store.reader_for_tests().unwrap());
+            for clauses in required_ors() {
+                for boost in [1.0f32, 2.5, 0.0] {
+                    let query = phrase_clauses(&clauses, boost);
+                    for k in [1usize, 3, 10, 1_000] {
+                        let label = format!("seed {seed}, {clauses:?}, boost {boost}, k {k}");
+                        assert_top_k_is_exact(&searcher, query.as_ref(), k, &label);
+                    }
+                }
+            }
+        }
+        for seed in [0u64, 1] {
+            let store = build_phrase_block_store(seed, 4);
+            for clauses in required_ors() {
+                let query = phrase_clauses(&clauses, 1.0);
+                for k in [1usize, 3, 10] {
+                    let label = format!("fanout, seed {seed}, {clauses:?}, k {k}");
+                    assert_fanout_top_k_is_exact(&store, query.as_ref(), k, &label);
+                }
+            }
+        }
+    }
+
+    /// Issue #2034: over several segments with deleted documents and many
+    /// ties, the top k of one `Must` term with `Should` terms, on block-max
+    /// MaxScore, or of two, on the Boolean's scorer, equals the unpruned
+    /// search's to the bit, and an exact total, which the executor counts
+    /// without a floor, counts every live match.
+    #[test]
+    fn maxscore_with_must_clauses_is_exact_over_segments_with_deletes() {
+        let store = build_tied_store_with_deletes();
+        let searcher = InvertedIndexSearcher::from_arc(store.reader_for_tests().unwrap());
+        let term = |t: u32| -> Box<dyn Query> { Box::new(TermQuery::new("body", format!("t{t}"))) };
+        let queries: [(&[u32], &[u32]); 3] = [
+            (&[0], &[13, 26, 39]),
+            (&[7], &(8..20).collect::<Vec<_>>()),
+            (&[7, 20], &[33, 6, 0]),
+        ];
+        for (musts, shoulds) in queries {
+            let query = || -> Box<dyn Query> {
+                let mut builder = BooleanQueryBuilder::new();
+                for &t in shoulds {
+                    builder = builder.should(term(t));
+                }
+                for &t in musts {
+                    builder = builder.must(term(t));
+                }
+                Box::new(builder.build())
+            };
+            assert_eq!(
+                is_maxscore_eligible(query().as_ref()).is_some(),
+                musts.len() == 1
+            );
+            for k in [1usize, 3, 10, 50] {
+                let label = format!("musts {musts:?}, shoulds {shoulds:?}, k {k}");
+                assert_fanout_top_k_is_exact(&store, query().as_ref(), k, &label);
+            }
+            let total = store
+                .search(
+                    LexicalSearchRequest::new(query())
+                        .limit(3)
+                        .track_total_hits(TrackTotalHits::Exact),
+                )
+                .unwrap()
+                .total_hits
+                .unwrap();
+            let live = searcher.count(LexicalSearchRequest::new(query())).unwrap();
+            assert_eq!(total.value, live, "musts {musts:?}: exact total");
+            assert!(live > 10, "musts {musts:?}: {live} live matches");
+            let top = store
+                .search(LexicalSearchRequest::new(query()).limit(50))
+                .unwrap()
+                .hits;
+            assert!(
+                top.iter().all(|hit| !hit.doc_id.is_multiple_of(7)),
+                "musts {musts:?}: a deleted document in the top 50"
             );
         }
     }
