@@ -16,7 +16,7 @@ use crate::analysis::analyzer::standard::StandardAnalyzer;
 use crate::error::{LaurusError, Result};
 use crate::lexical::index::inverted::bmw::{BlockMaxOrExecutor, is_bmw_eligible};
 use crate::lexical::index::inverted::parsed_query_cache::ParsedQueryCache;
-use crate::lexical::index::inverted::per_segment_view::{PerSegmentReaderView, SegmentViews};
+use crate::lexical::index::inverted::per_segment_view::SegmentViews;
 use crate::lexical::index::inverted::reader::InvertedIndexReader;
 use crate::lexical::query::Query;
 use crate::lexical::query::boolean::{BooleanQuery, Occur};
@@ -826,41 +826,15 @@ impl InvertedIndexSearcher {
             .downcast_ref::<InvertedIndexReader>()
             .expect("search_per_segment_fanout requires InvertedIndexReader");
 
-        let global_doc_count = inverted_reader.doc_count();
-        let global_max_doc = inverted_reader.max_doc();
-        // Build a global term-info closure that captures an Arc
-        // pointing back at the cross-segment reader so each
-        // PerSegmentReaderView can resolve IDF lookups.
-        let global_term_info_fn = {
-            let reader_arc = self.reader.clone();
-            std::sync::Arc::new(
-                move |field: &str,
-                      term: &str|
-                      -> Result<Option<crate::lexical::reader::ReaderTermInfo>> {
-                    reader_arc.term_info(field, term)
-                },
-            )
-        };
-
-        // Build a cross-segment matching-doc-ids closure (#764) so each
-        // PerSegmentReaderView can resolve a cacheable filter clause against the
-        // cross-segment snapshot cache rather than re-walking postings per
-        // segment. The set is the whole index's; each view keeps its segment's
-        // share (Issue #1743). Without a cache — or, defensively, without an
-        // InvertedIndexReader, which the dispatch gate rules out — each view
-        // matches the clause itself, as does a view that finds the set being
-        // computed by another segment (Issue #1884).
-        let global_matching_doc_ids_fn = {
-            let reader_arc = self.reader.clone();
-            std::sync::Arc::new(
-                move |query: &dyn Query| -> Result<Option<Arc<roaring::RoaringTreemap>>> {
-                    match reader_arc.as_any().downcast_ref::<InvertedIndexReader>() {
-                        Some(inverted) => inverted.cached_matching_doc_ids(query),
-                        None => Ok(None),
-                    }
-                },
-            )
-        };
+        // The views share the whole reader's `doc_count`, `max_doc` and
+        // term statistics, so that every segment scores a term with the
+        // index's IDF, and its filter cache, so that each view resolves a
+        // cacheable filter clause against the cross-segment snapshot cache
+        // (#764) and keeps its segment's share of the set (Issue #1743),
+        // rather than re-walking postings per segment. The statistics of the
+        // query's terms are looked up once, here, rather than by every
+        // segment against one cache behind one lock (Issue #2025).
+        let views = SegmentViews::for_query(&self.reader, query.as_ref())?;
 
         // Per-segment K. The collector wants `top_k` hits globally;
         // each segment returns up to `top_k` so the merge has the
@@ -901,14 +875,7 @@ impl InvertedIndexSearcher {
                 // Issue #1965: the job reads its own search's interrupt
                 // where it walks terms or a filter's documents.
                 let _entered = Interrupt::enter_or_never(deadline);
-                let view = PerSegmentReaderView::new(
-                    seg_arc.clone(),
-                    global_doc_count,
-                    global_max_doc,
-                    global_term_info_fn.clone(),
-                    global_matching_doc_ids_fn.clone(),
-                );
-                let view_reader: Arc<dyn LexicalIndexReader> = Arc::new(view);
+                let view_reader: Arc<dyn LexicalIndexReader> = Arc::new(views.view(seg_arc));
                 let temp_searcher = InvertedIndexSearcher::from_arc(view_reader);
                 let mut temp_collector =
                     TopDocsCollector::with_min_score(per_segment_k, segment_min_score)
@@ -1084,9 +1051,10 @@ impl InvertedIndexSearcher {
         // once against the top-level reader, every downstream use of
         // `query` in this function (and the pruning branch's
         // `count_matches_only` call) picks up the index's terms and
-        // statistics.
+        // statistics. The views look the statistics of its terms up once,
+        // here, rather than in every segment (Issue #2025).
 
-        let views = SegmentViews::new(&self.reader);
+        let views = SegmentViews::for_query(&self.reader, query.as_ref())?;
         let segments = inverted_reader.segment_readers().to_vec();
 
         // Pruning needs an exact match count from the pruned segments to
@@ -1763,7 +1731,9 @@ impl InvertedIndexSearcher {
                 self.reader.as_any().downcast_ref::<InvertedIndexReader>()
             && inverted_reader.segment_count() >= 2
         {
-            let views = SegmentViews::new(&self.reader);
+            // The statistics of the query's terms, looked up once for every
+            // segment's `is_empty` and `cost` (Issue #2025).
+            let views = SegmentViews::for_query(&self.reader, query.as_ref())?;
             let segments = inverted_reader.segment_readers();
             #[cfg(not(target_arch = "wasm32"))]
             let segment_iter = segments.par_iter();
@@ -1852,6 +1822,7 @@ impl crate::lexical::search::searcher::LexicalSearcher for InvertedIndexSearcher
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lexical::index::inverted::per_segment_view::PerSegmentReaderView;
     use crate::lexical::index::inverted::reader::{InvertedIndexReader, InvertedIndexReaderConfig};
     use crate::lexical::query::boolean::{BooleanQuery, BooleanQueryBuilder};
     use crate::lexical::query::term::TermQuery;
@@ -5133,6 +5104,136 @@ mod tests {
             .unwrap()
             .hits;
         assert!(!hits.is_empty(), "single-seg query should return hits");
+    }
+
+    /// Issue #2025: the views made for a query answer every term's
+    /// statistics, listed by the query or not, held by the segment or not,
+    /// as the views that look each term up in the reader do, so the scores
+    /// do not change.
+    #[test]
+    fn views_for_a_query_answer_term_statistics_as_the_reader_does() {
+        use crate::lexical::query::boolean::BooleanQueryBuilder;
+
+        let store = build_interleaved_store(4);
+        let reader = store.reader_for_tests().unwrap();
+        let inverted = reader
+            .as_any()
+            .downcast_ref::<InvertedIndexReader>()
+            .unwrap();
+        assert_eq!(inverted.segment_count(), 4);
+        let query = BooleanQueryBuilder::new()
+            .should(Box::new(TermQuery::new("body", "alpha")))
+            .should(Box::new(TermQuery::new("body", "beta")))
+            .must_not(Box::new(TermQuery::new("body", "absent")))
+            .build();
+        let looked_up = SegmentViews::new(&reader);
+        let listed = SegmentViews::for_query(&reader, &query).unwrap();
+        let mut compared = 0;
+        for segment in inverted.segment_readers() {
+            for term in ["alpha", "beta", "absent", "gamma", "filler"] {
+                let expected = looked_up.view(segment).term_info("body", term).unwrap();
+                let actual = listed.view(segment).term_info("body", term).unwrap();
+                assert_eq!(
+                    format!("{actual:?}"),
+                    format!("{expected:?}"),
+                    "body:{term}"
+                );
+                compared += usize::from(expected.is_some());
+            }
+        }
+        // Every segment holds alpha, beta, gamma and filler.
+        assert_eq!(compared, 16);
+    }
+
+    /// Issue #2025: a fanned-out search, in score order or field order, or
+    /// count, looks each of its query's terms up in the whole index's term
+    /// cache once, whatever the number of segments, instead of every
+    /// segment looking them up against the cache's one lock.
+    #[test]
+    fn a_fanned_out_search_looks_each_term_up_in_the_index_once() {
+        use crate::lexical::query::boolean::BooleanQueryBuilder;
+
+        let queries: Vec<(&str, usize, Box<dyn Query>)> = vec![
+            (
+                "and",
+                2,
+                Box::new(
+                    BooleanQueryBuilder::new()
+                        .must(Box::new(TermQuery::new("body", "alpha")))
+                        .must(Box::new(TermQuery::new("body", "beta")))
+                        .build(),
+                ),
+            ),
+            (
+                "or",
+                3,
+                Box::new(
+                    BooleanQueryBuilder::new()
+                        .should(Box::new(TermQuery::new("body", "alpha")))
+                        .should(Box::new(TermQuery::new("body", "beta")))
+                        .should(Box::new(TermQuery::new("body", "gamma")))
+                        .build(),
+                ),
+            ),
+            (
+                "nested, a term twice",
+                3,
+                Box::new(
+                    BooleanQueryBuilder::new()
+                        .must(Box::new(TermQuery::new("body", "alpha")))
+                        .should(Box::new(
+                            BooleanQueryBuilder::new()
+                                .should(Box::new(TermQuery::new("body", "beta")))
+                                .should(Box::new(TermQuery::new("body", "alpha")))
+                                .build(),
+                        ))
+                        .must_not(Box::new(TermQuery::new("body", "gamma")))
+                        .build(),
+                ),
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for segments in [2, 8] {
+            let store = build_interleaved_store(segments);
+            let reader = store.reader_for_tests().unwrap();
+            let inverted = reader
+                .as_any()
+                .downcast_ref::<InvertedIndexReader>()
+                .unwrap();
+            assert_eq!(inverted.segment_count(), segments as usize);
+            let searcher = InvertedIndexSearcher::from_arc(Arc::clone(&reader));
+            let lookups = || {
+                let stats = inverted.cache_stats();
+                stats.hits + stats.misses
+            };
+            for (name, distinct_terms, query) in &queries {
+                for entry in ["score order", "field order", "count"] {
+                    let before = lookups();
+                    let request = LexicalSearchRequest::new(query.clone_box()).limit(10);
+                    let found = match entry {
+                        "score order" => searcher.search(request).unwrap().hits.len() as u64,
+                        "field order" => searcher
+                            .search(request.sort_by_field_asc("body"))
+                            .unwrap()
+                            .hits
+                            .len() as u64,
+                        _ => searcher.count(request).unwrap(),
+                    };
+                    assert!(found > 0, "{name}, {entry}: nothing found");
+                    // The search's own `is_empty` check, on the whole reader
+                    // before the fanout, looks the first clause's term up
+                    // once more.
+                    let looked_up = lookups() - before;
+                    if looked_up != distinct_terms + 1 {
+                        wrong.push(format!(
+                            "{name}, {entry}, {segments} segments: {looked_up} lookups \
+                             for {distinct_terms} terms"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// #944 Phase B: the pruning predicate must keep a segment whenever

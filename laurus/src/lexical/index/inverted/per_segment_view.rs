@@ -44,6 +44,7 @@
 use std::any::Any;
 use std::sync::{Arc, RwLock};
 
+use ahash::AHashMap;
 use roaring::RoaringTreemap;
 
 use crate::error::Result;
@@ -115,6 +116,55 @@ impl SegmentViews {
                 },
             ),
         }
+    }
+
+    /// What the views of `reader`'s segments share to run `query`: as
+    /// [`Self::new`], with the index-wide statistics of the terms `query`
+    /// looks up on a segment ([`Query::collect_scored_terms`]) looked up
+    /// in `reader` once, here, instead of by every segment (Issue #2025).
+    ///
+    /// `reader`'s `term_info` keeps its statistics in one cache behind a
+    /// lock, and a segment looks a term up for its scorer and for each
+    /// conjunction's `is_empty` and `cost`, so the segments of a fanned-out
+    /// search, run at once, contend for it. Lucene builds each term's
+    /// statistics once per search in the same way, in `TermQuery`'s
+    /// `createWeight`. A term `query` does not list is looked up in
+    /// `reader` as [`Self::new`] does.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a term's statistics cannot be read.
+    pub(crate) fn for_query(
+        reader: &Arc<dyn LexicalIndexReader>,
+        query: &dyn Query,
+    ) -> Result<Self> {
+        let mut terms = Vec::new();
+        query.collect_scored_terms(&mut terms);
+        let mut table: AHashMap<String, AHashMap<String, Option<ReaderTermInfo>>> = AHashMap::new();
+        for (field, term) in terms {
+            if table
+                .get(&field)
+                .is_some_and(|known| known.contains_key(&term))
+            {
+                continue;
+            }
+            let info = reader.term_info(&field, &term)?;
+            table.entry(field).or_default().insert(term, info);
+        }
+        let mut views = Self::new(reader);
+        if table.is_empty() {
+            return Ok(views);
+        }
+        let term_reader = Arc::clone(reader);
+        views.term_info = Arc::new(
+            move |field: &str, term: &str| -> Result<Option<ReaderTermInfo>> {
+                if let Some(info) = table.get(field).and_then(|terms| terms.get(term)) {
+                    return Ok(info.clone());
+                }
+                term_reader.term_info(field, term)
+            },
+        );
+        Ok(views)
     }
 
     /// The view of `segment`, one of the reader's segments.

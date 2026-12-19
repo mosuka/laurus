@@ -175,6 +175,12 @@ impl Query for ConstantScoreQuery {
         self.query.collect_highlight_terms(field, out);
     }
 
+    /// The wrapped query's, whose matcher, `is_empty` and `cost` this
+    /// query runs (Issue #2025).
+    fn collect_scored_terms(&self, out: &mut Vec<(String, String)>) {
+        self.query.collect_scored_terms(out);
+    }
+
     /// Pass the field boosts to the wrapped query, as a `BooleanQuery` passes
     /// them to a clause that is not scored: they do not change the score.
     fn apply_field_boosts(&mut self, boosts: &HashMap<String, f32>) {

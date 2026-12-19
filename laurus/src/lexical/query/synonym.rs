@@ -381,6 +381,18 @@ impl Query for SynonymQuery {
         }
     }
 
+    /// Every alternative, until `rewrite` freezes the blended statistics
+    /// against the whole index: after that, a segment looks none of them
+    /// up (Issue #2025). A synonym query in a `MustNot` or `Filter` clause
+    /// is not rewritten, and a segment asks its `is_empty` and `cost`.
+    fn collect_scored_terms(&self, out: &mut Vec<(String, String)>) {
+        if self.stats.is_none() {
+            for term in &self.terms {
+                out.push((self.field.clone(), term.clone()));
+            }
+        }
+    }
+
     fn cache_key(&self) -> Option<String> {
         // Field + the alternative set fully determine the matched document
         // set; boost and the alternatives' weights only scale scores (an
@@ -876,5 +888,27 @@ mod tests {
         // indexed) and confirms `rewrite` is idempotent afterwards.
         let rewritten = query.rewrite(&reader).unwrap().expect("should rewrite");
         assert!(rewritten.rewrite(&reader).unwrap().is_none());
+    }
+
+    /// A segment looks the alternatives up only until `rewrite` freezes
+    /// their blended statistics (Issue #2025).
+    #[test]
+    fn scored_terms_are_the_alternatives_until_the_statistics_are_frozen() {
+        let reader = empty_reader();
+        let query = SynonymQuery::new("title", vec!["big", "large"]);
+        let mut terms = Vec::new();
+        query.collect_scored_terms(&mut terms);
+        assert_eq!(
+            terms,
+            [
+                ("title".to_string(), "big".to_string()),
+                ("title".to_string(), "large".to_string()),
+            ]
+        );
+
+        let rewritten = query.rewrite(&reader).unwrap().expect("should rewrite");
+        let mut terms = Vec::new();
+        rewritten.collect_scored_terms(&mut terms);
+        assert!(terms.is_empty(), "{terms:?}");
     }
 }
