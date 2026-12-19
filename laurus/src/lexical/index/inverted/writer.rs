@@ -2131,7 +2131,7 @@ impl InvertedIndexWriter {
                             norms,
                         );
                         // Compute per-block max-impact metadata for
-                        // Block-Max-WAND (#403 PR-C). A term with no
+                        // block-max pruning (#403 PR-C). A term with no
                         // postings naturally produces no blocks.
                         let blocks =
                             Self::compute_term_block_max(posting_list, field_name, avg_len, norms);
@@ -2216,7 +2216,7 @@ impl InvertedIndexWriter {
         max_factor
     }
 
-    /// Compute the per-block max-impact metadata used by Block-Max-WAND
+    /// Compute the per-block max-impact metadata used by block-max pruning
     /// (#403 PR-C). Walks the posting list in
     /// [`BLOCK_SIZE`](crate::lexical::index::structures::dictionary::BLOCK_SIZE)-wide
     /// chunks and records `(last_doc_id, max_factor)` for each block.
@@ -3597,7 +3597,7 @@ mod tests {
     /// *decoded* (quantised-then-decoded) length, not the exact one --
     /// otherwise the reader (which will only ever see the decoded length
     /// once Phase 4 lands) could score a document above the bound `.dict`
-    /// stored for it, letting Block-Max-WAND wrongly prune a real match.
+    /// stored for it, letting block-max pruning wrongly prune a real match.
     #[test]
     fn score_bound_uses_decoded_length_and_never_tightens_relative_to_exact() {
         let exact_len = 10_000u32; // above EXACT_LENGTH_BOUND, so quantisation is lossy
@@ -3639,7 +3639,7 @@ mod tests {
         // Soundness: a bound computed from a length that never overestimates
         // the true (quantised) length can only be looser (>=) than one
         // computed from the exact length -- never tighter, which is what
-        // would let Block-Max-WAND wrongly prune a matching document.
+        // would let block-max pruning wrongly prune a matching document.
         let factor_from_exact = bm25_tf_factor(exact_len as f32);
         assert!(
             factor_from_decoded >= factor_from_exact,

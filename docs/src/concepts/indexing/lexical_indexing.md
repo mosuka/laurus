@@ -225,7 +225,7 @@ writes again without re-encoding from scratch.
 [BlockSection          ]  concatenated 128-term blocks, each containing
                           front-coded term bytes, a bit-packed
                           fixed-size TermInfo block, and a
-                          variable-length per-term Block-Max-WAND
+                          variable-length per-term block-max
                           metadata array
 [Footer                ]  total term count + block count
 [Checksum footer       ]  CRC-32 of all of the above + magic "LCRC"

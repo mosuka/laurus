@@ -219,7 +219,7 @@ load 時にブロックと照合する FST とあわせて、
 [BlockSection          ]  128 ターム単位のブロックを連結。各ブロックは
                           front-coded タームバイト列、bit-packed の
                           固定長 TermInfo ブロック、可変長の per-term
-                          Block-Max-WAND メタデータ配列を含む
+                          block-max メタデータ配列を含む
 [Footer                ]  全タームカウント + ブロックカウント
 [Checksum footer       ]  上記すべての CRC-32 + マジック "LCRC"
 ```

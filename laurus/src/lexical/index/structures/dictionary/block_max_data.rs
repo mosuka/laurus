@@ -1,7 +1,7 @@
 //! Per-block storage of variable-length [`crate::lexical::index::structures::dictionary::BlockMax`] arrays.
 //!
 //! Each term in a dictionary block has its own `Vec<BlockMax>` (used by
-//! Block-Max-WAND, #403 PR-C). Lengths vary widely (proportional to
+//! block-max pruning, #403 PR-C). Lengths vary widely (proportional to
 //! `doc_frequency`), so this layer stores the data as:
 //!
 //! - `offsets`: `term_count + 1` little-endian `u32`s, where
@@ -421,7 +421,7 @@ mod tests {
         let _ = data.get(5);
     }
 
-    // Issue #1235: `get` rejects entries Block-Max-WAND would misuse.
+    // Issue #1235: `get` rejects entries block-max pruning would misuse.
 
     fn assert_corrupted<T>(result: Result<T>, label: &str) {
         match result {

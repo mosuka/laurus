@@ -476,11 +476,18 @@ impl PostingIterator for BlockPostingIterator {
     }
 
     /// Copies the postings at once from the decoded blocks, crossing into
-    /// later blocks as it goes (Issue #588). Before the first `next()` it
-    /// reads one posting at a time, as the trait's default does.
-    fn fill_block(&mut self, docs: &mut [u64], tfs: &mut [f32]) -> Result<(usize, bool)> {
+    /// later blocks as it goes (Issue #588), up to the first doc id at or
+    /// past `upto` (Issue #2024), which it finds by galloping over the
+    /// block's doc ids. Before the first `next()` it reads one posting at a
+    /// time, as the trait's default does.
+    fn fill_until(
+        &mut self,
+        upto: u64,
+        docs: &mut [u64],
+        tfs: &mut [f32],
+    ) -> Result<(usize, bool)> {
         if !self.started {
-            return fill_postings_one_at_a_time(self, docs, tfs);
+            return fill_postings_one_at_a_time(self, upto, docs, tfs);
         }
         let capacity = docs.len().min(tfs.len());
         let mut n = 0;
@@ -490,13 +497,21 @@ impl PostingIterator for BlockPostingIterator {
             if self.pos >= len {
                 return Ok((n, false));
             }
-            let take = (len - self.pos).min(capacity - n);
-            let ids = &cur.ids[self.pos..self.pos + take];
+            let room = (len - self.pos).min(capacity - n);
+            if room == 0 {
+                return Ok((n, true));
+            }
+            let ids = &cur.ids[self.pos..self.pos + room];
+            // Doc ids are `u32`, so a limit past them takes the whole room.
+            let take = match u32::try_from(upto) {
+                Ok(upto) if upto <= ids[room - 1] => first_at_or_after(ids, 0, upto),
+                _ => room,
+            };
             let freqs = &cur.freqs[self.pos..self.pos + take];
             for ((doc, tf), (&id, &freq)) in docs[n..n + take]
                 .iter_mut()
                 .zip(&mut tfs[n..n + take])
-                .zip(ids.iter().zip(freqs))
+                .zip(ids[..take].iter().zip(freqs))
             {
                 *doc = u64::from(id);
                 *tf = freq as f32;
@@ -506,7 +521,7 @@ impl PostingIterator for BlockPostingIterator {
             if self.pos == len && !self.advance_block()? {
                 return Ok((n, false));
             }
-            if n == capacity {
+            if take < room || n == capacity {
                 return Ok((n, true));
             }
         }
@@ -647,11 +662,25 @@ mod tests {
                 let size = 1 + rng.below(300) as usize;
                 let (mut d1, mut t1) = (vec![0u64; size], vec![0f32; size]);
                 let (mut d2, mut t2) = (vec![0u64; size], vec![0f32; size]);
-                let ra = ours.fill_block(&mut d1, &mut t1).unwrap();
-                let rb = theirs.fill_block(&mut d2, &mut t2).unwrap();
-                assert_eq!(ra, rb, "{label}: fill_block result");
-                assert_eq!(d1[..ra.0], d2[..rb.0], "{label}: fill_block docs");
-                assert_eq!(t1[..ra.0], t2[..rb.0], "{label}: fill_block freqs");
+                // Without a limit, or up to one near the cursor, inside a
+                // block or past it, or past every doc id (Issue #2024).
+                let current = if first {
+                    0
+                } else {
+                    theirs.doc_id().min(max_doc)
+                };
+                let upto = match rng.below(6) {
+                    0 | 1 => u64::MAX,
+                    2 => current + rng.below(4),
+                    3 => current + rng.below(600),
+                    4 => current + rng.below(max_doc + 2),
+                    _ => u64::from(u32::MAX) + rng.below(4),
+                };
+                let ra = ours.fill_until(upto, &mut d1, &mut t1).unwrap();
+                let rb = theirs.fill_until(upto, &mut d2, &mut t2).unwrap();
+                assert_eq!(ra, rb, "{label}: fill_until({upto}) result");
+                assert_eq!(d1[..ra.0], d2[..rb.0], "{label}: fill_until docs");
+                assert_eq!(t1[..ra.0], t2[..rb.0], "{label}: fill_until freqs");
                 (ra.1, rb.1)
             }
         };
@@ -674,9 +703,10 @@ mod tests {
         true
     }
 
-    /// Random sequences of `next`, `skip_to` and `fill_block` move the
-    /// block iterator exactly as they move the flat iterator over the same
-    /// live postings, shared or not, with and without deletions.
+    /// Random sequences of `next`, `skip_to` and `fill_until` (with no limit,
+    /// `fill_block`) move the block iterator exactly as they move the flat
+    /// iterator over the same live postings, shared or not, with and without
+    /// deletions.
     #[test]
     fn moves_as_the_flat_iterator_does() {
         let mut rng = Rng(589);

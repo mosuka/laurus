@@ -16,7 +16,7 @@ type BooleanScorerClauses =
     std::cell::RefCell<Vec<(LeafScorer, crate::lexical::query::matcher::LeafMatcher)>>;
 
 /// Concrete-type dispatch enum for the production scorer hot path
-/// (#466). The `BooleanScorer` and `BlockMaxOrExecutor` inner loops
+/// (#466). The `BooleanScorer` and block-max MaxScore (Issue #2024) inner loops
 /// match on this enum so the `BM25Scorer` / `ConstantScorer` arms
 /// inline their scoring math instead of paying a per-doc vtable
 /// lookup. `Other` keeps a trait-object escape hatch for nested
@@ -24,8 +24,8 @@ type BooleanScorerClauses =
 #[derive(Debug)]
 pub enum LeafScorer {
     /// `BM25Scorer` — production hot-path leaf scorer. Boxed so the
-    /// enum stays narrow (16 bytes), keeping `BooleanScorer` /
-    /// `BlockMaxOrExecutor` clause vectors cache-friendly.
+    /// enum stays narrow (16 bytes), keeping the `BooleanScorer` and
+    /// MaxScore clause vectors cache-friendly.
     BM25(Box<BM25Scorer>),
     /// `ConstantScorer` — filter / `MustNot` paths.
     Constant(Box<ConstantScorer>),
@@ -110,6 +110,52 @@ impl LeafScorer {
             LeafScorer::Other(s) => s.next_block_boundary(doc_id),
         }
     }
+
+    /// [`Scorer::max_score_between`].
+    #[inline(always)]
+    pub fn max_score_between(&self, from: u64, to: u64) -> f32 {
+        match self {
+            LeafScorer::BM25(s) => s.max_score_between(from, to),
+            LeafScorer::Constant(s) => s.max_score_between(from, to),
+            LeafScorer::Other(s) => s.max_score_between(from, to),
+        }
+    }
+
+    /// Score `docs` with their term frequencies `tfs` into `out`, each as
+    /// [`Self::score`] scores it without a field length (Issue #2024): the
+    /// BM25 scorer reads the documents' lengths into `lengths` and scores
+    /// them with its SIMD kernel ([`BM25Scorer::batch_score_into`]), which
+    /// gives the same bits; any other scorer scores one document at a time.
+    /// `lengths` and `out` hold at least as many slots as `docs`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the scorer's first error (see [`Scorer::score`]).
+    pub(crate) fn score_batch(
+        &self,
+        docs: &[u64],
+        tfs: &[f32],
+        lengths: &mut [f32],
+        out: &mut [f32],
+    ) -> Result<()> {
+        let n = docs.len();
+        match self {
+            LeafScorer::BM25(s) => {
+                let average = s.avg_field_length();
+                match s.field_lengths() {
+                    Some(field) => field.fill_lengths(docs, average, &mut lengths[..n]),
+                    None => lengths[..n].fill(average),
+                }
+                s.batch_score_into(&tfs[..n], &lengths[..n], &mut out[..n]);
+            }
+            _ => {
+                for ((&doc, &tf), score) in docs.iter().zip(tfs).zip(out.iter_mut()) {
+                    *score = self.score(doc, tf, None)?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Trait for document scorers.
@@ -166,7 +212,7 @@ pub trait Scorer: Send + Debug {
     }
 
     /// Tightened per-block upper bound on the score for the block
-    /// containing `doc_id` (#403 PR-C, Block-Max-WAND).
+    /// containing `doc_id` (#403 PR-C, block-max pruning).
     ///
     /// Scorers that carry per-block metadata override this to return
     /// `boost · idf · right_max_factor` for the block whose
@@ -225,13 +271,25 @@ pub trait Scorer: Send + Debug {
         None
     }
 
+    /// Upper bound on the score of any doc in `from..to` (Issue #2024),
+    /// for a block-max MaxScore search, which bounds each clause over a
+    /// window of documents. `to` of `u64::MAX` means up to the end of the
+    /// postings.
+    ///
+    /// Scorers with per-block metadata return the largest bound of the
+    /// blocks the range reaches into. The default forwards to
+    /// [`Self::max_score`]: correct but loose.
+    fn max_score_between(&self, _from: u64, _to: u64) -> f32 {
+        self.max_score()
+    }
+
     /// Get the name of this scorer.
     fn name(&self) -> &'static str;
 
     /// Erased self-reference for runtime downcasting (#466).
     /// Used by [`LeafScorer::from_box`] to specialise production
     /// hot-path scorer types out of a `Box<dyn Scorer>` so the
-    /// boolean / BMW inner loops can match-dispatch into a
+    /// boolean / MaxScore inner loops can match-dispatch into a
     /// concrete `BM25Scorer` / `ConstantScorer` without the
     /// per-doc vtable lookup.
     fn as_any(&self) -> &dyn std::any::Any;
@@ -382,7 +440,7 @@ pub struct BM25Scorer {
     /// since the precomputed factor is only valid for the defaults.
     max_score_factor: f32,
     /// Per-block (`BLOCK_SIZE = 128`) max-impact metadata used by
-    /// Block-Max-WAND (#403 PR-C). Each entry holds `(last_doc_id,
+    /// block-max pruning (#403 PR-C). Each entry holds `(last_doc_id,
     /// max_factor)`; entries are sorted by `last_doc_id`, strictly
     /// ascending. [`Self::block_max_score_at`] and the other block
     /// lookups find a doc's block here ([`Self::block_index`]) to
@@ -709,7 +767,7 @@ impl Scorer for BM25Scorer {
         // Standard BM25 formula: score = boost × IDF × TF
         let idf = self.idf();
 
-        // A composite caller (`BooleanScorer`, the BMW executor) passes no
+        // A composite caller (`BooleanScorer`, the MaxScore executor) passes no
         // length, as it cannot tell which field each clause scores; look the
         // document's own length up then, falling back to the average.
         let field_len = match field_length {
@@ -836,6 +894,36 @@ impl Scorer for BM25Scorer {
         // block could carry a higher factor and yield a higher-scoring
         // doc.
         let factor = self.right_max[idx];
+        self.boost * self.idf() * factor
+    }
+
+    /// The largest factor of the blocks from the one holding `from` to the
+    /// one holding `to - 1`, as [`Self::current_block_max_score`] bounds a
+    /// single block; the right-cumulative one, as
+    /// [`Self::block_max_score_at`] uses, when `to` is `u64::MAX`.
+    fn max_score_between(&self, from: u64, to: u64) -> f32 {
+        if self.block_max.is_empty() || self.k1 != Self::DEFAULT_K1 || self.b != Self::DEFAULT_B {
+            return self.max_score();
+        }
+        if self.doc_freq == 0 || self.total_docs == 0 || from >= to {
+            return 0.0;
+        }
+        let first = self.block_index(from);
+        if first >= self.block_max.len() {
+            return 0.0;
+        }
+        let factor = if to == u64::MAX {
+            self.right_max[first]
+        } else {
+            let mut factor = 0.0_f32;
+            for block in &self.block_max[first..] {
+                factor = factor.max(block.max_factor);
+                if block.last_doc_id.saturating_add(1) >= to {
+                    break;
+                }
+            }
+            factor
+        };
         self.boost * self.idf() * factor
     }
 
@@ -1488,8 +1576,9 @@ impl Scorer for CombinedFieldsScorer {
 /// A scorer for the tests that a search loop looks no bound up while its
 /// collector has no floor (Issue #1855). Every document scores 1, every
 /// bound is 1 with no block boundary, and each bound lookup
-/// (`block_max_score_at`, `current_block_max_score`, `next_block_boundary`)
-/// records its doc id, shared by the probe's clones.
+/// (`block_max_score_at`, `current_block_max_score`, `next_block_boundary`,
+/// and `max_score_between`, by its first doc id) records its doc id, shared
+/// by the probe's clones.
 #[cfg(test)]
 #[derive(Debug, Clone, Default)]
 pub(crate) struct BoundProbe {
@@ -1537,6 +1626,11 @@ impl Scorer for BoundProbe {
     fn next_block_boundary(&self, doc_id: u64) -> Option<u64> {
         self.read(doc_id);
         None
+    }
+
+    fn max_score_between(&self, from: u64, _to: u64) -> f32 {
+        self.read(from);
+        1.0
     }
 
     fn name(&self) -> &'static str {
@@ -1789,6 +1883,58 @@ mod tests {
         // Past last block: signal exhaustion via u64::MAX.
         assert_eq!(scorer.next_block_boundary(500), Some(u64::MAX));
         assert_eq!(scorer.current_block_max_score(500), 0.0);
+    }
+
+    /// Issue #2024: `max_score_between` bounds a range of documents by the
+    /// largest factor of the blocks it reaches into, the right-cumulative
+    /// one up to the end, 0 past the last block or for an empty range; and
+    /// the term-level bound without a table or with custom `(k1, b)`.
+    #[test]
+    fn bm25_max_score_between_takes_the_blocks_of_the_range() {
+        let blocks: Arc<[BlockMax]> = Arc::from(vec![
+            BlockMax {
+                last_doc_id: 99,
+                max_factor: 1.0,
+            },
+            BlockMax {
+                last_doc_id: 199,
+                max_factor: 3.0,
+            },
+            BlockMax {
+                last_doc_id: 299,
+                max_factor: 2.0,
+            },
+        ]);
+        let scorer = BM25Scorer::with_block_max(10, 100, 50, 10.0, 1000, 1.0, 0.0, blocks);
+        let of = |factor: f32| scorer.boost() * scorer.idf() * factor;
+
+        // Within block 0, up to its last document and no further.
+        assert_eq!(scorer.max_score_between(0, 1), of(1.0));
+        assert_eq!(scorer.max_score_between(0, 100), of(1.0));
+        // One document of block 1 is enough to take its factor.
+        assert_eq!(scorer.max_score_between(0, 101), of(3.0));
+        assert_eq!(scorer.max_score_between(50, 250), of(3.0));
+        assert_eq!(scorer.max_score_between(200, 300), of(2.0));
+        // To the end: the right-cumulative factor.
+        assert_eq!(scorer.max_score_between(0, u64::MAX), of(3.0));
+        assert_eq!(scorer.max_score_between(250, u64::MAX), of(2.0));
+        // Past the last block, and an empty range.
+        assert_eq!(scorer.max_score_between(300, u64::MAX), 0.0);
+        assert_eq!(scorer.max_score_between(150, 150), 0.0);
+        // In the order a search asks, from block to block, and back to the
+        // start, as the cursor of the block lookups allows.
+        assert_eq!(scorer.max_score_between(150, 160), of(3.0));
+        assert_eq!(scorer.max_score_between(0, 10), of(1.0));
+
+        let legacy = BM25Scorer::with_max_score_factor(10, 100, 50, 10.0, 1000, 1.0, 1.0);
+        assert_eq!(legacy.max_score_between(0, 10), legacy.max_score());
+        let blocks: Arc<[BlockMax]> = Arc::from(vec![BlockMax {
+            last_doc_id: 99,
+            max_factor: 1.0,
+        }]);
+        let mut custom = BM25Scorer::with_block_max(10, 100, 50, 10.0, 1000, 1.0, 0.0, blocks);
+        custom.set_k1(2.0);
+        assert_eq!(custom.max_score_between(0, 10), custom.max_score());
     }
 
     /// PR-E: legacy scorers without per-block metadata fall through to

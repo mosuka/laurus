@@ -794,7 +794,7 @@ impl Query for MultiFieldQuery {
     /// Only ever rewrites into another `MultiFieldQuery`: unlike
     /// `AdvancedQuery` (#1316), replacing this query with its
     /// `boolean_query()` would route it into the parallel path's
-    /// `downcast::<BooleanQuery>()` or the BMW path, both of which discard
+    /// `downcast::<BooleanQuery>()` or the block-max MaxScore path, both of which discard
     /// the `DisjunctionMaxScorer` / `CombinedFieldsScorer` and silently fall
     /// back to the summed `BooleanScorer` instead.
     fn rewrite(&self, reader: &dyn LexicalIndexReader) -> Result<Option<Box<dyn Query>>> {

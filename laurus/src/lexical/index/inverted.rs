@@ -36,12 +36,12 @@ use crate::storage::file::{FileStorage, FileStorageConfig};
 use crate::storage::manifest as manifest_io;
 
 pub mod block_postings;
-pub(crate) mod bmw;
 pub(crate) mod compound;
 pub mod core;
 pub(crate) mod deleted_docs;
 pub(crate) mod id_filter;
 pub(crate) mod liveness;
+pub(crate) mod maxscore;
 pub mod parsed_query_cache;
 pub(crate) mod per_segment_view;
 pub(crate) mod point_columns;

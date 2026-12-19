@@ -61,16 +61,18 @@ pub trait Collector: Send + Debug {
         f32::NEG_INFINITY
     }
 
-    /// Whether this collector benefits from the Block-Max-WAND fast
-    /// path (#475 PR-F) — i.e. whether [`Self::min_competitive`] will
-    /// eventually return a meaningful (finite) value that the BMW
-    /// pivot loop can use to skip non-competitive blocks.
+    /// Whether this collector benefits from the block-max fast path of a
+    /// top-level disjunction (#475 PR-F) — i.e. whether
+    /// [`Self::min_competitive`] will eventually return a meaningful
+    /// (finite) value that block-max MaxScore can use to skip
+    /// non-competitive blocks and clauses. The name is that of the
+    /// Block-Max WAND executor the path ran before Issue #2024.
     ///
     /// Top-K-style collectors override this to `true`. Collectors
     /// without a heap-based competitive floor (`CountCollector`,
     /// `AllDocsCollector`) keep the default `false` so the searcher
-    /// stays on the existing matcher-driven path, where BMW would add
-    /// overhead without delivering any pruning benefit.
+    /// stays on the existing matcher-driven path, where the fast path
+    /// would add overhead without delivering any pruning benefit.
     ///
     /// This is a performance hint only, not a correctness precondition
     /// for [`Self::min_competitive`] (#1120) — see its doc comment.
@@ -1495,7 +1497,7 @@ mod tests {
         // heap-worst. Early termination for field sorts is intentionally
         // left to the searcher's default `min_competitive = NEG_INFINITY`
         // (i.e. no early termination — see `TopFieldCollector::needs_more`
-        // doc comment for why enabling BMW here would be unsound).
+        // doc comment for why enabling block-max pruning here would be unsound).
         use crate::lexical::core::field::FieldValue;
 
         let values: Vec<(u64, FieldValue)> =

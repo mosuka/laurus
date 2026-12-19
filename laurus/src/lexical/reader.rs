@@ -179,7 +179,7 @@ pub struct ReaderTermInfo {
     pub max_score_factor: f32,
 
     /// Per-block (`BLOCK_SIZE = 128`-wide) max-impact metadata used by
-    /// Block-Max-WAND (#403 PR-C). Empty if not available (legacy v2
+    /// block-max pruning (#403 PR-C). Empty if not available (legacy v2
     /// dictionaries or aggregated cross-segment views) — scorers
     /// then fall back to the term-level [`Self::max_score_factor`].
     pub block_max: Vec<BlockMax>,
@@ -679,19 +679,38 @@ pub trait PostingIterator: Send + std::fmt::Debug {
     /// or at a doc id of `u64::MAX`. Call it where [`doc_id()`](Self::doc_id)
     /// is valid, as for reading one posting.
     ///
+    /// It is [`fill_until()`](Self::fill_until) without a limit.
+    fn fill_block(&mut self, docs: &mut [u64], tfs: &mut [f32]) -> Result<(usize, bool)> {
+        self.fill_until(u64::MAX, docs, tfs)
+    }
+
+    /// [`fill_block()`](Self::fill_block) that stops before the first posting
+    /// at or past the document `upto`, which stays the current one (Issue
+    /// #2024): a block-max MaxScore search reads a clause's postings up to
+    /// the end of a window this way.
+    ///
+    /// Returns how many it copied, and whether a posting is left where it
+    /// stopped, as `fill_block()` does.
+    ///
     /// The default reads one posting at a time through
     /// [`doc_id()`](Self::doc_id), [`term_freq()`](Self::term_freq) and
     /// [`next()`](Self::next). An iterator that holds its postings decoded can
     /// copy them at once.
-    fn fill_block(&mut self, docs: &mut [u64], tfs: &mut [f32]) -> Result<(usize, bool)> {
-        fill_postings_one_at_a_time(self, docs, tfs)
+    fn fill_until(
+        &mut self,
+        upto: u64,
+        docs: &mut [u64],
+        tfs: &mut [f32],
+    ) -> Result<(usize, bool)> {
+        fill_postings_one_at_a_time(self, upto, docs, tfs)
     }
 }
 
-/// [`PostingIterator::fill_block`]'s default: read one posting at a time
+/// [`PostingIterator::fill_until`]'s default: read one posting at a time
 /// (Issue #588), so that an iterator that overrides it can fall back on it.
 pub(crate) fn fill_postings_one_at_a_time<I: PostingIterator + ?Sized>(
     iter: &mut I,
+    upto: u64,
     docs: &mut [u64],
     tfs: &mut [f32],
 ) -> Result<(usize, bool)> {
@@ -702,7 +721,7 @@ pub(crate) fn fill_postings_one_at_a_time<I: PostingIterator + ?Sized>(
         if doc == u64::MAX {
             return Ok((n, false));
         }
-        if n == capacity {
+        if n == capacity || doc >= upto {
             return Ok((n, true));
         }
         docs[n] = doc;
