@@ -24,7 +24,7 @@
 //! segment, then merge.
 //!
 //! This view exists for *tightness* (keeping `block_max` usable for
-//! Block-Max-WAND pruning), not *soundness*: `InvertedIndexReader::term_info`
+//! block-max pruning), not *soundness*: `InvertedIndexReader::term_info`
 //! (the cross-segment aggregate this view deliberately avoids for
 //! `max_score_factor`/`block_max`) already drops those fields to a safe
 //! `0.0`/empty whenever it cannot prove they are a valid bound against the
@@ -39,7 +39,7 @@
 //! matches (PR-D's safety fallback against under-bounded
 //! `block_max_score_at`). With this view the per-segment block_max
 //! flows through unchanged because the BM25 scorer is built with
-//! per-segment avg, restoring PR-F's BMW pivot loop on each segment.
+//! per-segment avg, restoring block-max pruning (PR-F) on each segment.
 
 use std::any::Any;
 use std::sync::{Arc, RwLock};
@@ -373,7 +373,7 @@ impl LexicalIndexReader for PerSegmentReaderView {
     fn term_info(&self, field: &str, term: &str) -> Result<Option<ReaderTermInfo>> {
         // Combine: global doc_freq / total_freq + per-segment posting
         // offset, max_score_factor, and (critically) the per-segment
-        // `block_max` slice so PR-F's BMW pivot loop fires on the
+        // `block_max` slice so block-max pruning (PR-F) works on the
         // per-segment view.
         let local_opt = {
             let seg = self.segment.read().unwrap();

@@ -3,7 +3,7 @@
 //! This module provides [`BlockTermDictionary`] — a Lucene
 //! `BlockTreeTermsWriter`-style dictionary that maps each term to its
 //! [`TermInfo`] (posting list offset, length, document frequency, total
-//! frequency, and Block-Max-WAND metadata). The dictionary is built
+//! frequency, and block-max metadata). The dictionary is built
 //! through [`TermDictionaryBuilder`] from an in-memory `BTreeMap`.
 //!
 //! See Issue [#487](https://github.com/mosuka/laurus/issues/487) for
@@ -52,7 +52,7 @@ const LEGACY_MAGIC_HTDC: u32 = 0x48544443;
 /// (Issue #589). It is the only one this build reads.
 pub(crate) const POSTING_FORMAT_VERSION: u32 = 5;
 
-/// One block's max-impact metadata for Block-Max-WAND (#403 PR-C).
+/// One block's max-impact metadata for block-max pruning (#403 PR-C).
 ///
 /// Each block covers up to [`BLOCK_SIZE`] consecutive postings of a
 /// term. The pair records:
@@ -94,7 +94,7 @@ pub struct TermInfo {
     /// fall back to the loose `k1 + 1` synthetic ceiling.
     pub max_score_factor: f32,
     /// Per-block (`BLOCK_SIZE`-wide) max-impact metadata used by
-    /// Block-Max-WAND (#403 PR-C). Empty if not available
+    /// block-max pruning (#403 PR-C). Empty if not available
     /// (legacy v2 dictionaries or aggregated cross-segment views) —
     /// scorers then fall back to [`Self::max_score_factor`].
     pub block_max: Vec<BlockMax>,
@@ -144,7 +144,7 @@ impl TermInfo {
     }
 
     /// Create new term info with both the term-level factor and the
-    /// per-block max-impact metadata used by Block-Max-WAND (#403 PR-C).
+    /// per-block max-impact metadata used by block-max pruning (#403 PR-C).
     pub fn with_block_max(
         posting_offset: u64,
         posting_length: u64,

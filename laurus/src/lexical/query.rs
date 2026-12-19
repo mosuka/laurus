@@ -347,7 +347,7 @@ pub trait Query: Send + Sync + Debug {
     ///
     /// Called once by the searcher at the top of query execution, and by
     /// its `count` (Issue #1856), against the top-level reader — before
-    /// the per-segment fanout and BMW gates. A multi-term query (prefix / wildcard / fuzzy /
+    /// the per-segment fanout and block-max MaxScore gates. A multi-term query (prefix / wildcard / fuzzy /
     /// regexp) whose rewrite method scores its terms overrides this to
     /// lower itself into a `BooleanQuery` of `TermQuery` clauses, whose
     /// document frequencies are the index's, so the subsequent `matcher` +

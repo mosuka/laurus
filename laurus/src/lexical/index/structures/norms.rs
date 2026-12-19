@@ -1656,7 +1656,7 @@ mod tests {
 
     #[test]
     fn decode_never_overestimates() {
-        // BMW soundness lemma: the length substituted back in at search
+        // Block-max pruning's soundness lemma: the length substituted back in at search
         // time must never exceed the true length used when the score bound
         // was computed at flush time.
         for len in 0..200_000u32 {

@@ -144,12 +144,29 @@ pub trait Matcher: Send + Debug {
     /// stops: at an exhausted matcher, at a doc id of `u64::MAX`, or after a
     /// [`next`](Self::next) that returned `false`.
     ///
-    /// The default reads one document at a time through those methods. As a
-    /// provided method it is compiled for each matcher type, so a caller
-    /// holding a `Box<dyn Matcher>` makes one dynamic call for a whole batch
-    /// instead of several for each document. [`PostingMatcher`] copies from
-    /// its posting iterator's [`PostingIterator::fill_block`].
+    /// It is [`fill_until`](Self::fill_until) without a limit.
     fn fill_block(&mut self, docs: &mut [u64], tfs: &mut [f32]) -> Result<(usize, bool)> {
+        self.fill_until(u64::MAX, docs, tfs)
+    }
+
+    /// [`fill_block`](Self::fill_block) that stops before the first document
+    /// at or past `upto`, which stays the current one (Issue #2024): a
+    /// block-max MaxScore search reads a clause up to the end of a window
+    /// this way. Returns what `fill_block` returns.
+    ///
+    /// The default reads one document at a time through
+    /// [`doc_id`](Self::doc_id), [`weighted_term_freq`](Self::weighted_term_freq)
+    /// and [`next`](Self::next). As a provided method it is compiled for each
+    /// matcher type, so a caller holding a `Box<dyn Matcher>` makes one
+    /// dynamic call for a whole batch instead of several for each document.
+    /// [`PostingMatcher`] copies from its posting iterator's
+    /// [`PostingIterator::fill_until`].
+    fn fill_until(
+        &mut self,
+        upto: u64,
+        docs: &mut [u64],
+        tfs: &mut [f32],
+    ) -> Result<(usize, bool)> {
         let capacity = docs.len().min(tfs.len());
         let mut n = 0;
         loop {
@@ -160,7 +177,7 @@ pub trait Matcher: Send + Debug {
             if doc == u64::MAX {
                 return Ok((n, false));
             }
-            if n == capacity {
+            if n == capacity || doc >= upto {
                 return Ok((n, true));
             }
             docs[n] = doc;
@@ -176,7 +193,7 @@ pub trait Matcher: Send + Debug {
     /// Used by [`super::scorer::LeafScorer::from_box`] / `LeafMatcher`
     /// dispatch helpers to specialise production hot-path matcher
     /// types (`PostingMatcher`, `AllMatcher`, `EmptyMatcher`) so
-    /// `BooleanScorer` / `BlockMaxOrExecutor` inner loops can match-
+    /// `BooleanScorer` / `MaxScoreExecutor` inner loops can match-
     /// dispatch into the concrete matcher without the per-doc vtable
     /// lookup.
     fn as_any(&self) -> &dyn std::any::Any;
@@ -385,14 +402,19 @@ impl Matcher for PostingMatcher {
     }
 
     /// Copies from the posting iterator's
-    /// [`fill_block`](PostingIterator::fill_block) (Issue #588): the term
-    /// frequency is the frequency to score with, as
+    /// [`fill_until`](PostingIterator::fill_until) (Issues #588, #2024): the
+    /// term frequency is the frequency to score with, as
     /// [`weighted_term_freq`](Matcher::weighted_term_freq) reads it.
-    fn fill_block(&mut self, docs: &mut [u64], tfs: &mut [f32]) -> Result<(usize, bool)> {
+    fn fill_until(
+        &mut self,
+        upto: u64,
+        docs: &mut [u64],
+        tfs: &mut [f32],
+    ) -> Result<(usize, bool)> {
         if self.exhausted {
             return Ok((0, false));
         }
-        let (n, more) = self.posting_iter.fill_block(docs, tfs)?;
+        let (n, more) = self.posting_iter.fill_until(upto, docs, tfs)?;
         if !more {
             self.exhausted = true;
         }
@@ -2729,6 +2751,7 @@ mod tests {
     /// default search loop read them before Issue #588.
     fn read_one_at_a_time(
         matcher: &mut dyn Matcher,
+        upto: u64,
         capacity: usize,
     ) -> (Vec<u64>, Vec<u32>, bool) {
         let (mut docs, mut tfs) = (Vec::new(), Vec::new());
@@ -2736,7 +2759,7 @@ mod tests {
             if matcher.is_exhausted() || matcher.doc_id() == u64::MAX {
                 return (docs, tfs, false);
             }
-            if docs.len() == capacity {
+            if docs.len() == capacity || matcher.doc_id() >= upto {
                 return (docs, tfs, true);
             }
             docs.push(matcher.doc_id());
@@ -2747,20 +2770,21 @@ mod tests {
         }
     }
 
-    /// Issue #588: `fill_block` copies what reading one document at a time
-    /// reads, says whether a document is left where that reading stops, and
-    /// leaves the matcher where that reading leaves it. The matchers are a
-    /// posting matcher, which copies from its posting iterator, and matchers
-    /// that take the trait's default: a disjunction, a conjunction, and a
-    /// weighted synonym's, whose frequencies are not whole numbers. Buffers of
-    /// 0 to 9 are mixed with `next` and `skip_to`.
+    /// Issues #588, #2024: `fill_block` and `fill_until` copy what reading one
+    /// document at a time reads, up to the limit, say whether a document is
+    /// left where that reading stops, and leave the matcher where that
+    /// reading leaves it. The matchers are a posting matcher, which copies
+    /// from its posting iterator, and matchers that take the trait's default:
+    /// a disjunction, a conjunction, and a weighted synonym's, whose
+    /// frequencies are not whole numbers. Buffers of 0 to 9 are mixed with
+    /// `next` and `skip_to`.
     #[test]
-    fn fill_block_reads_what_reading_one_document_at_a_time_reads() {
+    fn fill_until_reads_what_reading_one_document_at_a_time_reads() {
         use crate::lexical::query::synonym::WeightedSynonymMatcher;
 
         let mut seeded = Seeded(588);
         let kinds = ["posting", "disjunction", "conjunction", "weighted synonym"];
-        let (mut full, mut ends, mut weighted, mut empty) = (0, 0, 0, 0);
+        let (mut full, mut ends, mut weighted, mut empty, mut limited) = (0, 0, 0, 0, 0);
         for n in 0..400 {
             let kind = kinds[n % kinds.len()];
             let shared: Vec<u64> = (0..200).filter(|_| seeded.below(4) == 0).collect();
@@ -2801,21 +2825,30 @@ mod tests {
                 match seeded.below(4) {
                     0 | 1 => {
                         let capacity = seeded.below(10) as usize;
+                        let upto = match seeded.below(3) {
+                            0 => u64::MAX,
+                            _ => doc.saturating_add(seeded.below(30)),
+                        };
                         let (mut docs, mut tfs) = (vec![0u64; capacity], vec![0f32; capacity]);
-                        let (got, more) = actual.fill_block(&mut docs, &mut tfs).unwrap();
+                        let (got, more) = if upto == u64::MAX {
+                            actual.fill_block(&mut docs, &mut tfs).unwrap()
+                        } else {
+                            actual.fill_until(upto, &mut docs, &mut tfs).unwrap()
+                        };
                         let (want_docs, want_tfs, want_more) =
-                            read_one_at_a_time(expected.as_mut(), capacity);
+                            read_one_at_a_time(expected.as_mut(), upto, capacity);
                         assert_eq!(
                             docs[..got],
                             want_docs[..],
-                            "documents of fill_block({capacity}) at {at}"
+                            "documents of fill_until({upto}, {capacity}) at {at}"
                         );
                         let got_tfs: Vec<u32> = tfs[..got].iter().map(|tf| tf.to_bits()).collect();
                         assert_eq!(
                             got_tfs, want_tfs,
-                            "frequencies of fill_block({capacity}) at {at}"
+                            "frequencies of fill_until({upto}, {capacity}) at {at}"
                         );
                         assert_eq!(more, want_more, "whether a document is left at {at}");
+                        limited += usize::from(got < capacity && more);
                         full += usize::from(capacity > 0 && got == capacity && more);
                         ends += usize::from(got > 0 && !more);
                         weighted += tfs[..got].iter().filter(|tf| tf.fract() != 0.0).count();
@@ -2842,9 +2875,11 @@ mod tests {
             }
         }
         // The cases do what they are for: full buffers with documents left,
-        // reads that reach the end, frequencies a weight made fractional, and
-        // matchers with no document at all.
+        // reads that stop at their limit, reads that reach the end,
+        // frequencies a weight made fractional, and matchers with no document
+        // at all.
         assert!(full > 1_000, "{full} full buffers");
+        assert!(limited > 500, "{limited} reads stopped at their limit");
         assert!(ends > 100, "{ends} reads that reach the end");
         assert!(weighted > 100, "{weighted} fractional frequencies");
         assert!(empty > 10, "{empty} empty matchers");
@@ -3602,15 +3637,15 @@ impl Matcher for FailingMoves {
 }
 
 /// Concrete-type dispatch enum for the production matcher hot path
-/// (#466). Used by `BooleanScorer` and `BlockMaxOrExecutor` so that
-/// the per-doc `skip_to` / `next` / `term_freq` calls in the inner
-/// loop dispatch by `match` (BM25-friendly inlining) instead of
-/// through a vtable.
+/// (#466). Used by `BooleanScorer` and the block-max MaxScore executor
+/// (Issue #2024) so that the per-doc `skip_to` / `next` / `term_freq`
+/// calls in the inner loop dispatch by `match` (BM25-friendly inlining)
+/// instead of through a vtable.
 #[derive(Debug)]
 pub enum LeafMatcher {
     /// `PostingMatcher` — production hot-path leaf matcher. Boxed
     /// so the enum stays narrow and `Vec<(LeafScorer, LeafMatcher)>`
-    /// remains cache-friendly inside the BMW pivot loop.
+    /// remains cache-friendly in the scorers' clause vectors.
     Posting(Box<PostingMatcher>),
     /// `EmptyMatcher` — empty-result clause.
     Empty(Box<EmptyMatcher>),
@@ -3729,6 +3764,31 @@ impl LeafMatcher {
             LeafMatcher::Empty(m) => m.weighted_term_freq(),
             LeafMatcher::All(m) => m.weighted_term_freq(),
             LeafMatcher::Other(m) => m.weighted_term_freq(),
+        }
+    }
+
+    /// [`Matcher::fill_until`].
+    pub fn fill_until(
+        &mut self,
+        upto: u64,
+        docs: &mut [u64],
+        tfs: &mut [f32],
+    ) -> Result<(usize, bool)> {
+        match self {
+            LeafMatcher::Posting(m) => m.fill_until(upto, docs, tfs),
+            LeafMatcher::Empty(m) => m.fill_until(upto, docs, tfs),
+            LeafMatcher::All(m) => m.fill_until(upto, docs, tfs),
+            LeafMatcher::Other(m) => m.fill_until(upto, docs, tfs),
+        }
+    }
+
+    /// [`Matcher::cost`].
+    pub fn cost(&self) -> u64 {
+        match self {
+            LeafMatcher::Posting(m) => m.cost(),
+            LeafMatcher::Empty(m) => m.cost(),
+            LeafMatcher::All(m) => m.cost(),
+            LeafMatcher::Other(m) => m.cost(),
         }
     }
 }

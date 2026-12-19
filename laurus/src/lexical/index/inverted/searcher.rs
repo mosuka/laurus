@@ -14,7 +14,7 @@ use rayon::prelude::*;
 
 use crate::analysis::analyzer::standard::StandardAnalyzer;
 use crate::error::{LaurusError, Result};
-use crate::lexical::index::inverted::bmw::{BlockMaxOrExecutor, is_bmw_eligible};
+use crate::lexical::index::inverted::maxscore::{MaxScoreExecutor, is_maxscore_eligible};
 use crate::lexical::index::inverted::parsed_query_cache::ParsedQueryCache;
 use crate::lexical::index::inverted::per_segment_view::SegmentViews;
 use crate::lexical::index::inverted::reader::InvertedIndexReader;
@@ -570,7 +570,7 @@ impl InvertedIndexSearcher {
         // segment top-K queries, each segment's `block_max` table is
         // valid as a per-segment scoring bound; running the query
         // independently on each segment via [`PerSegmentReaderView`]
-        // re-activates PR-F's BMW pivot loop on each one. Cross-
+        // lets block-max MaxScore prune on each one. Cross-
         // segment merge collects the per-segment top-K into the
         // caller's collector.
         //
@@ -588,13 +588,14 @@ impl InvertedIndexSearcher {
             return self.search_per_segment_fanout(query, collector, deadline);
         }
 
-        // Block-Max-WAND fast path (#475 PR-F). Eligible for Should-only
-        // BooleanQuery against a top-K-style collector. Construction
-        // re-checks each clause's per-block metadata at runtime; on
-        // any miss we fall through to the existing matcher-driven loop.
+        // Block-max MaxScore (Issue #2024), which replaced the Block-Max
+        // WAND pivot loop of #475 PR-F: a top-level disjunction of
+        // Should-only leaves against a top-K-style collector. When a clause
+        // cannot be made for it, the query falls through to the
+        // matcher-driven loop below, which makes it again.
         if collector.bmw_capable()
-            && let Some(boolean_query) = is_bmw_eligible(query.as_ref())
-            && let Ok(executor) = BlockMaxOrExecutor::new(boolean_query, self.reader.as_ref())
+            && let Some(boolean_query) = is_maxscore_eligible(query.as_ref())
+            && let Ok(executor) = MaxScoreExecutor::new(boolean_query, self.reader.as_ref())
         {
             return executor.run(collector, deadline);
         }
@@ -798,7 +799,7 @@ impl InvertedIndexSearcher {
     /// Execute a top-K query against a multi-segment reader by
     /// fanning out to per-segment searches (#476 Phase 1). Each
     /// segment runs the query through a [`PerSegmentReaderView`],
-    /// which lets PR-F's BMW pivot loop fire on the segment's local
+    /// which lets block-max MaxScore prune on the segment's local
     /// `block_max` table. Results are merged into the caller's
     /// collector.
     ///
@@ -2471,11 +2472,11 @@ mod tests {
         assert_eq!(partial.cut().and_then(|cut| cut.site), Some(Site::Count));
     }
 
-    /// Issue #1980: the Block-Max-WAND loop keeps what it collected at its
+    /// Issue #1980: block-max MaxScore keeps what it collected at its
     /// time limit under the interrupt of a search that allows partial
     /// results; any other search fails there.
     #[test]
-    fn a_block_max_wand_cut_keeps_what_it_collected_only_for_partial_results() {
+    fn a_block_max_maxscore_cut_keeps_what_it_collected_only_for_partial_results() {
         use crate::engine::interrupt::{CancelFlag, test_hooks};
 
         let searcher = populated_searcher(1);
@@ -2487,7 +2488,7 @@ mod tests {
                     .build(),
             ) as Box<dyn Query>
         };
-        assert!(is_bmw_eligible(either().as_ref()).is_some());
+        assert!(is_maxscore_eligible(either().as_ref()).is_some());
         let limited = |flag: &CancelFlag| {
             Interrupt::after(Duration::from_secs(3600), "the test's limit").cancelled_by(flag)
         };
@@ -2664,7 +2665,7 @@ mod tests {
         assert_eq!(request.params.timeout_ms, Some(5000));
     }
 
-    /// Wrapper that suppresses BMW dispatch by returning
+    /// Wrapper that suppresses the block-max MaxScore dispatch by returning
     /// `bmw_capable() = false`, so we can run the same query against
     /// the existing matcher-driven path for equivalence comparison.
     #[derive(Debug)]
@@ -2898,12 +2899,12 @@ mod tests {
         );
     }
 
-    /// PR-F: BMW fast path must produce the same top-K (same docs,
-    /// same scores) as the existing matcher-driven path on a real
-    /// committed index. Skewed-TF distribution drives the heap to
-    /// fill quickly and exercises the pivot loop's skip path.
+    /// PR-F, Issue #2024: the top-k of a Should-only OR equals the regular
+    /// path's on a real committed index. A skewed frequency distribution
+    /// fills the heap quickly, so that clauses become non-essential and
+    /// windows are skipped.
     #[test]
-    fn bmw_topk_equivalence_should_or() {
+    fn a_should_only_or_returns_the_regular_paths_top_k() {
         use crate::Document;
         use crate::lexical::query::boolean::BooleanQueryBuilder;
         use crate::lexical::store::LexicalStore;
@@ -2947,63 +2948,44 @@ mod tests {
             )
         };
 
-        // BMW path: bmw_capable() is true on TopDocsCollector, so the
-        // entrypoint dispatches to the executor.
-        let bmw = store
+        // Through the store, whose search takes block-max MaxScore, against a
+        // search of every match.
+        let top = store
             .search(LexicalSearchRequest::new(make_query()).limit(10))
             .unwrap();
+        let mut every = store
+            .search(LexicalSearchRequest::new(make_query()).limit(usize::MAX))
+            .unwrap()
+            .hits
+            .into_iter()
+            .map(|h| (h.doc_id, h.score.to_bits()))
+            .collect::<Vec<_>>();
+        every.sort_by(|x, y| {
+            f32::from_bits(y.1)
+                .total_cmp(&f32::from_bits(x.1))
+                .then(x.0.cmp(&y.0))
+        });
+        every.truncate(10);
+        let top: Vec<_> = top
+            .hits
+            .iter()
+            .map(|h| (h.doc_id, h.score.to_bits()))
+            .collect();
+        assert_eq!(top, every, "the store's top 10");
 
-        // Reference path: same query, same store, but the wrapper
-        // collector reports `bmw_capable = false` so the searcher
-        // falls through to the existing matcher-driven loop.
-        let reference = {
-            let request = LexicalSearchRequest::new(make_query()).limit(10);
-            // Build a searcher manually so we can pass our wrapper
-            // collector through `search_with_collector`. The store's
-            // public `search()` always uses TopDocsCollector directly,
-            // which bmw_capable's true → BMW.
-            let _ = request;
-            // Instead: round-trip through the store with a *much*
-            // larger K so the heap never fills (min_competitive stays
-            // NEG_INFINITY → BMW pivot loop reduces to a doc-by-doc
-            // walk identical to the legacy path), then sort + slice.
-            let big = store
-                .search(LexicalSearchRequest::new(make_query()).limit(usize::MAX))
-                .unwrap();
-            let mut hits: Vec<_> = big.hits.into_iter().map(|h| (h.doc_id, h.score)).collect();
-            hits.sort_by(|x, y| y.1.total_cmp(&x.1).then(x.0.cmp(&y.0)));
-            hits.truncate(10);
-            hits
-        };
-
-        let mut bmw_hits: Vec<_> = bmw.hits.iter().map(|h| (h.doc_id, h.score)).collect();
-        bmw_hits.sort_by(|x, y| y.1.total_cmp(&x.1).then(x.0.cmp(&y.0)));
-        assert_eq!(bmw_hits.len(), reference.len(), "result count differs");
-        for (idx, (x, y)) in bmw_hits.iter().zip(reference.iter()).enumerate() {
-            assert_eq!(x.0, y.0, "rank {idx}: doc_id mismatch");
-            assert!(
-                (x.1 - y.1).abs() < 1e-4,
-                "rank {idx} doc {}: score mismatch bmw={} ref={}",
-                x.0,
-                x.1,
-                y.1,
-            );
-        }
-
-        // Against the regular path too, now that it scores each clause with
-        // its own document's length as BMW does (#1287).
+        // And against the regular path's `BooleanScorer` (#1287).
         let searcher = InvertedIndexSearcher::from_arc(store.reader_for_tests().unwrap());
-        assert_bmw_top_k_is_exact(&searcher, make_query().as_ref(), 10, "skewed TF");
+        for k in [1, 10, 100] {
+            assert_top_k_is_exact(&searcher, make_query().as_ref(), k, "skewed TF");
+        }
     }
 
-    /// #1256: the outer `BooleanQuery`'s own boost must reach the BMW
-    /// fast path, not just the legacy matcher-driven path (`BooleanScorer`
-    /// applies it via `set_boost` in `BooleanQuery::scorer`, but
-    /// `BlockMaxOrExecutor::new` used to build its per-clause scorers
-    /// straight from each clause's query, never reading
-    /// `boolean_query.boost()`).
+    /// #1256, Issue #2024: the outer `BooleanQuery`'s own boost reaches
+    /// block-max MaxScore, which multiplies the clauses' sum by it as
+    /// `BooleanScorer` does (`set_boost` in `BooleanQuery::scorer`), so that
+    /// a boosted query scores to the bit what the regular path scores.
     #[test]
-    fn bmw_applies_should_only_boolean_query_boost() {
+    fn maxscore_applies_the_boolean_query_boost() {
         use crate::Document;
         use crate::lexical::query::boolean::BooleanQueryBuilder;
         use crate::lexical::store::LexicalStore;
@@ -3046,12 +3028,12 @@ mod tests {
         let reader = store.reader_for_tests().unwrap();
         let searcher = InvertedIndexSearcher::from_arc(reader);
 
-        // BMW path: `TopDocsCollector::bmw_capable()` is true, so the
-        // searcher entrypoint dispatches to `BlockMaxOrExecutor`.
-        let bmw_unboosted = searcher
+        // `TopDocsCollector::bmw_capable()` is true, so the searcher
+        // dispatches to `MaxScoreExecutor`.
+        let maxscore_unboosted = searcher
             .search_with_collector(make_query(1.0), TopDocsCollector::new(64))
             .unwrap();
-        let bmw_boosted = searcher
+        let maxscore_boosted = searcher
             .search_with_collector(make_query(2.0), TopDocsCollector::new(64))
             .unwrap();
 
@@ -3060,42 +3042,49 @@ mod tests {
             v.sort_by_key(|h| h.0);
             v
         };
-        let bmw_unboosted_hits = sort_hits(bmw_unboosted.results());
-        let bmw_boosted_hits = sort_hits(bmw_boosted.results());
+        let maxscore_unboosted_hits = sort_hits(maxscore_unboosted.results());
+        let maxscore_boosted_hits = sort_hits(maxscore_boosted.results());
 
-        assert!(!bmw_unboosted_hits.is_empty(), "expected matches");
-        assert_eq!(bmw_unboosted_hits.len(), bmw_boosted_hits.len());
+        assert!(!maxscore_unboosted_hits.is_empty(), "expected matches");
+        assert_eq!(maxscore_unboosted_hits.len(), maxscore_boosted_hits.len());
 
-        // Acceptance criterion: a boosted Should-only BooleanQuery of
-        // TermQuery scores twice as high with boost=2 as with boost=1.
-        for ((doc, unboosted), (doc2, boosted)) in
-            bmw_unboosted_hits.iter().zip(bmw_boosted_hits.iter())
+        // A boosted Should-only BooleanQuery of TermQuery scores twice as
+        // high with boost=2 as with boost=1, to the bit, since the boost
+        // multiplies the sum.
+        for ((doc, unboosted), (doc2, boosted)) in maxscore_unboosted_hits
+            .iter()
+            .zip(maxscore_boosted_hits.iter())
         {
             assert_eq!(
                 doc, doc2,
                 "doc_id mismatch between boost=1 and boost=2 runs"
             );
-            assert!(
-                (boosted - unboosted * 2.0).abs() < 1e-4,
+            assert_eq!(
+                boosted.to_bits(),
+                (unboosted * 2.0).to_bits(),
                 "doc {doc}: boosted score {boosted} is not double the unboosted score {unboosted}"
             );
         }
 
-        // Acceptance criterion: the BMW path scores a boosted query the
-        // same as the "regular path" the issue names — `BooleanQuery::
-        // scorer`'s `BooleanScorer`, which sums each clause's score and
-        // then multiplies by `self.boost` (`boolean_scorer.set_boost`).
-        // Every doc's "body" is `BODY_LEN` tokens, so that constant is
-        // this reference scorer's field length too.
+        // It scores a boosted query as the regular path's `BooleanScorer`
+        // does, which sums each clause's score and then multiplies by
+        // `self.boost` (`boolean_scorer.set_boost`). Every doc's "body" is
+        // `BODY_LEN` tokens, so that constant is this reference scorer's
+        // field length too.
         let reference_scorer = make_query(2.0).scorer(searcher.reader().as_ref()).unwrap();
-        for (doc, bmw_score) in bmw_boosted_hits.iter() {
+        for (doc, score) in maxscore_boosted_hits.iter() {
             let reference_score = reference_scorer
                 .score(*doc, 0.0, Some(BODY_LEN as f32))
                 .unwrap();
-            assert!(
-                (bmw_score - reference_score).abs() < 1e-4,
-                "doc {doc}: BMW score {bmw_score} != BooleanQuery::scorer score {reference_score}"
+            assert_eq!(
+                score.to_bits(),
+                reference_score.to_bits(),
+                "doc {doc}: score {score} != BooleanQuery::scorer score {reference_score}"
             );
+        }
+        // A boost other than 1 and 2, whose product rounds.
+        for k in [1, 5, 64] {
+            assert_top_k_is_exact(&searcher, make_query(0.7).as_ref(), k, "boost 0.7");
         }
     }
 
@@ -3157,8 +3146,9 @@ mod tests {
         let alpha = search(Box::new(TermQuery::new("body", "alpha")));
         let beta = search(Box::new(TermQuery::new("body", "beta")));
 
-        // Single-segment BMW: `TopDocsCollector` is BMW-capable.
-        let bmw = search(should_terms(&["alpha", "beta"]));
+        // Single-segment block-max MaxScore: `TopDocsCollector` is
+        // `bmw_capable`.
+        let maxscore = search(should_terms(&["alpha", "beta"]));
         let regular = scores_by_doc(
             searcher
                 .search_with_collector(
@@ -3169,7 +3159,7 @@ mod tests {
                 .0
                 .results(),
         );
-        // A Must clause keeps the query off BMW.
+        // A Must clause keeps the query off block-max MaxScore.
         let must_should = search(Box::new(
             BooleanQueryBuilder::new()
                 .must(Box::new(TermQuery::new("body", "alpha")))
@@ -3180,7 +3170,7 @@ mod tests {
         for doc in 0..30u64 {
             let want = alpha[&doc] + beta.get(&doc).copied().unwrap_or(0.0);
             for (path, scores) in [
-                ("BMW", &bmw),
+                ("MaxScore", &maxscore),
                 ("regular", &regular),
                 ("must+should", &must_should),
             ] {
@@ -3193,10 +3183,11 @@ mod tests {
         }
     }
 
-    /// #1287: inside the per-segment fanout, BMW scored every clause at the
-    /// average length, because it could only read field lengths through an
-    /// `InvertedIndexReader`, not a `PerSegmentReaderView`. Every segment
-    /// here holds both terms, so each one runs BMW.
+    /// #1287: inside the per-segment fanout, Block-Max WAND scored every
+    /// clause at the average length, because it could only read field
+    /// lengths through an `InvertedIndexReader`, not a `PerSegmentReaderView`.
+    /// Every segment here holds both terms, so each one runs block-max
+    /// MaxScore, which took its place (Issue #2024).
     #[test]
     fn fanout_boolean_clauses_score_with_each_documents_own_length() {
         use crate::Document;
@@ -3473,7 +3464,7 @@ mod tests {
         store.commit().unwrap();
 
         let searcher = InvertedIndexSearcher::from_arc(store.reader_for_tests().unwrap());
-        // A lone Must clause keeps the query off BMW, and its block bounds are
+        // A lone Must clause keeps the query off block-max MaxScore, and its block bounds are
         // the only ones the regular loop's skip consults.
         let query = || -> Box<dyn Query> {
             Box::new(
@@ -3498,62 +3489,58 @@ mod tests {
         assert!((pruned.1 - exhaustive.1).abs() < 1e-5);
     }
 
-    /// Asserts that BMW's top-`k` for `query` is a correct top-`k`: at every
-    /// rank it holds the score exhaustive regular-path scoring holds there,
-    /// and it scores each document it returns as the regular path does. (Tied
-    /// documents may differ.)
-    fn assert_bmw_top_k_is_exact(
+    /// The hits of a search as doc ids and the bits of their scores, best
+    /// first and, among equal scores, by doc id.
+    fn ranked_bits(mut hits: Vec<SearchHit>) -> Vec<(u64, u32)> {
+        hits.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.doc_id.cmp(&b.doc_id)));
+        hits.into_iter()
+            .map(|hit| (hit.doc_id, hit.score.to_bits()))
+            .collect()
+    }
+
+    /// Asserts that block-max MaxScore's top-`k` for `query` is the top-`k`
+    /// of the regular path, which scores every match with `BooleanScorer`
+    /// (Issue #2024): the same documents, ties included, with the same
+    /// scores to the bit. Each hit also scores to the bit what the regular
+    /// path scores that document in a search that keeps every match.
+    fn assert_top_k_is_exact(
         searcher: &InvertedIndexSearcher,
         query: &dyn Query,
         k: usize,
         label: &str,
     ) {
-        let exhaustive = scores_by_doc(
+        let regular = |k: usize| {
             searcher
-                .search_with_collector(
-                    query.clone_box(),
-                    NonBmwTopDocs(TopDocsCollector::new(1_000_000)),
-                )
+                .search_with_collector(query.clone_box(), NonBmwTopDocs(TopDocsCollector::new(k)))
                 .unwrap()
                 .0
+                .results()
+        };
+        let exhaustive = scores_by_doc(regular(1_000_000));
+        let maxscore = ranked_bits(
+            searcher
+                .search_with_collector(query.clone_box(), TopDocsCollector::new(k))
+                .unwrap()
                 .results(),
         );
-        let mut ranked: Vec<f32> = exhaustive.values().copied().collect();
-        ranked.sort_by(|a, b| b.total_cmp(a));
-        ranked.truncate(k);
-
-        let mut bmw = searcher
-            .search_with_collector(query.clone_box(), TopDocsCollector::new(k))
-            .unwrap()
-            .results();
-        bmw.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.doc_id.cmp(&b.doc_id)));
-
-        assert_eq!(bmw.len(), ranked.len(), "{label}: hit count");
-        for (rank, (hit, want)) in bmw.iter().zip(&ranked).enumerate() {
-            let tol = 1e-5_f32.max(1e-5 * want.abs());
-            assert!(
-                (hit.score - want).abs() < tol,
-                "{label}: rank {rank} holds doc {} at {}, exhaustive scoring has {want}",
-                hit.doc_id,
-                hit.score
-            );
-            let reference = exhaustive[&hit.doc_id];
-            assert!(
-                (hit.score - reference).abs() < tol,
-                "{label}: doc {} scored {} by BMW, {reference} by the regular path",
-                hit.doc_id,
-                hit.score
+        assert_eq!(maxscore, ranked_bits(regular(k)), "{label}: top {k}");
+        for (doc_id, bits) in &maxscore {
+            assert_eq!(
+                *bits,
+                exhaustive[doc_id].to_bits(),
+                "{label}: doc {doc_id} scored apart from a search of every match"
             );
         }
     }
 
-    /// #1286: the pivot loop picked the pivot from each clause's current-block
+    /// #1286: Block-Max WAND's pivot loop, which block-max MaxScore replaced
+    /// (Issue #2024), picked the pivot from each clause's current-block
     /// bound, then skipped the lagging clauses to the pivot -- straight over a
     /// later block with a higher bound. Here `bravo`'s second block (docs
     /// 128..=255, tf 30) was skipped once doc 0 set the threshold, and K = 1
     /// returned doc 0 (1.79) instead of doc 128 (2.93).
     #[test]
-    fn bmw_does_not_skip_a_later_higher_block() {
+    fn maxscore_does_not_skip_a_later_higher_block() {
         use crate::Document;
         use crate::lexical::store::LexicalStore;
         use crate::lexical::store::config::LexicalIndexConfig;
@@ -3590,7 +3577,7 @@ mod tests {
             .unwrap()
             .results();
         assert_eq!(top[0].doc_id, 128, "top hit {top:?}");
-        assert_bmw_top_k_is_exact(&searcher, query.as_ref(), 1, "repro");
+        assert_top_k_is_exact(&searcher, query.as_ref(), 1, "repro");
     }
 
     /// A deterministic single-segment corpus over `red`, `green` and `blue`.
@@ -3599,7 +3586,7 @@ mod tests {
     ///
     /// - a term's posting blocks carry low and high bounds in turn, and
     /// - a term common across the index can be absent from whole stretches,
-    ///   which puts it -- as a low-idf pivot -- far ahead of the other terms.
+    ///   which puts it -- as a low-idf term -- far ahead of the other terms.
     fn build_varied_block_store(seed: u64) -> crate::lexical::store::LexicalStore {
         use crate::Document;
         use crate::lexical::store::LexicalStore;
@@ -3654,12 +3641,12 @@ mod tests {
         store
     }
 
-    /// #1286: across varied corpora and K, BMW returns exactly the top-K that
+    /// #1286: across varied corpora and K, block-max MaxScore returns exactly the top-K that
     /// exhaustive scoring does. The miss is rare in these corpora (2 of 2400
     /// seed/query/K combinations over seeds 0..400 before the fix); seeds 127
     /// and 321 are the two that hit it.
     #[test]
-    fn bmw_top_k_is_exact_on_varied_blocks() {
+    fn maxscore_top_k_is_exact_on_varied_blocks() {
         for seed in [0u64, 1, 2, 3, 127, 321] {
             let store = build_varied_block_store(seed);
             let searcher = InvertedIndexSearcher::from_arc(store.reader_for_tests().unwrap());
@@ -3671,7 +3658,7 @@ mod tests {
             ] {
                 for k in [1usize, 3, 10] {
                     let label = format!("seed {seed}, {terms:?}, k {k}");
-                    assert_bmw_top_k_is_exact(&searcher, should_terms(terms).as_ref(), k, &label);
+                    assert_top_k_is_exact(&searcher, should_terms(terms).as_ref(), k, &label);
                 }
             }
         }
@@ -3694,11 +3681,11 @@ mod tests {
     }
 
     /// #1283: a clause without a block-max table -- a `SynonymQuery`, or a
-    /// `TermQuery` whose term the index lacks -- joins the BMW pivot loop with
+    /// `TermQuery` whose term the index lacks -- joins block-max MaxScore with
     /// its scorer's `max_score()` as a constant bound instead of sending the
-    /// whole query to the regular path, and BMW still returns the exact top-K.
+    /// whole query to the regular path, which still returns the exact top-K.
     #[test]
-    fn bmw_runs_clauses_without_block_max_metadata() {
+    fn maxscore_runs_clauses_without_block_max_metadata() {
         let queries: [&[&[&str]]; 3] = [
             &[&["red"], &["green", "blue"]],
             &[&["red", "green"], &["blue"]],
@@ -3710,14 +3697,14 @@ mod tests {
             let searcher = InvertedIndexSearcher::from_arc(reader.clone());
             for clauses in queries {
                 let query = should_clauses(clauses);
-                let boolean = is_bmw_eligible(query.as_ref()).expect("Should-only leaves");
+                let boolean = is_maxscore_eligible(query.as_ref()).expect("Should-only leaves");
                 assert!(
-                    BlockMaxOrExecutor::new(boolean, reader.as_ref()).is_ok(),
-                    "{clauses:?}: the query must run on BMW"
+                    MaxScoreExecutor::new(boolean, reader.as_ref()).is_ok(),
+                    "{clauses:?}: the query must run on block-max MaxScore"
                 );
                 for k in [1usize, 3, 10] {
                     let label = format!("seed {seed}, {clauses:?}, k {k}");
-                    assert_bmw_top_k_is_exact(&searcher, query.as_ref(), k, &label);
+                    assert_top_k_is_exact(&searcher, query.as_ref(), k, &label);
                 }
             }
         }
@@ -3908,32 +3895,32 @@ mod tests {
 
     /// Issue #1936: a Should-only `BooleanQuery` with `PhraseQuery` clauses --
     /// exact and sloppy phrases, alternatives at a position, a phrase of one
-    /// term -- or `GraphPhraseQuery` clauses runs on Block-Max WAND: a
+    /// term -- or `GraphPhraseQuery` clauses runs on block-max MaxScore: a
     /// phrase's or a graph phrase's scorer bounds its scores, as a
     /// `SynonymQuery`'s does, and its matcher reports the frequency the
     /// scorer scores.
     #[test]
-    fn bmw_takes_phrase_clauses() {
+    fn maxscore_takes_phrase_clauses() {
         let store = build_phrase_block_store(0, 1);
         let reader = store.reader_for_tests().unwrap();
         for clauses in phrase_ors() {
             let query = should_phrase_clauses(&clauses, 1.0);
             // The searcher builds the executor from the rewritten query.
             let query = query.rewrite(reader.as_ref()).unwrap().unwrap_or(query);
-            let boolean = is_bmw_eligible(query.as_ref())
-                .unwrap_or_else(|| panic!("{clauses:?}: not eligible for BMW"));
+            let boolean = is_maxscore_eligible(query.as_ref())
+                .unwrap_or_else(|| panic!("{clauses:?}: not eligible for block-max MaxScore"));
             assert!(
-                BlockMaxOrExecutor::new(boolean, reader.as_ref()).is_ok(),
-                "{clauses:?}: the query must run on BMW"
+                MaxScoreExecutor::new(boolean, reader.as_ref()).is_ok(),
+                "{clauses:?}: the query must run on block-max MaxScore"
             );
         }
     }
 
-    /// Issue #1936: with phrase and graph phrase clauses, Block-Max WAND
+    /// Issue #1936: with phrase and graph phrase clauses, block-max MaxScore
     /// returns the top k exhaustive scoring does, across corpora, boosts
     /// and k.
     #[test]
-    fn bmw_top_k_is_exact_with_phrase_clauses() {
+    fn maxscore_top_k_is_exact_with_phrase_clauses() {
         for seed in [0u64, 1, 2, 3] {
             let store = build_phrase_block_store(seed, 1);
             let searcher = InvertedIndexSearcher::from_arc(store.reader_for_tests().unwrap());
@@ -3942,7 +3929,7 @@ mod tests {
                     let query = should_phrase_clauses(&clauses, boost);
                     for k in [1usize, 3, 10] {
                         let label = format!("seed {seed}, {clauses:?}, boost {boost}, k {k}");
-                        assert_bmw_top_k_is_exact(&searcher, query.as_ref(), k, &label);
+                        assert_top_k_is_exact(&searcher, query.as_ref(), k, &label);
                     }
                 }
             }
@@ -3965,7 +3952,7 @@ mod tests {
     }
 
     /// Issue #1936: once the top k holds documents that score above the
-    /// bound of `first`, a phrase or a graph phrase clause, Block-Max WAND
+    /// bound of `first`, a phrase or a graph phrase clause, block-max MaxScore
     /// skips, unchecked, its candidates that no other clause holds. `first`
     /// matches "red green", which is in most of 1,000 documents, so its IDFs
     /// and its bound are low; "gold", the other clause, many times, is in
@@ -3973,7 +3960,7 @@ mod tests {
     /// candidates than one whose k no heap fills, and that one fewer than
     /// the matcher-driven path, which checks a match twice (its matcher's
     /// and its scorer's own).
-    fn assert_bmw_skips_candidates_beside_gold(first: PhraseOrClause) {
+    fn assert_maxscore_skips_candidates_beside_gold(first: PhraseOrClause) {
         use crate::Document;
         use crate::lexical::query::phrase::test_hooks::candidates_checked;
         use crate::lexical::store::LexicalStore;
@@ -3993,9 +3980,9 @@ mod tests {
         store.commit().unwrap();
         let searcher = InvertedIndexSearcher::from_arc(store.reader_for_tests().unwrap());
         let query = || should_phrase_clauses(&[first, PhraseOrClause::Term("gold")], 1.0);
-        let checked = |k: usize, bmw: bool| {
+        let checked = |k: usize, maxscore: bool| {
             let before = candidates_checked();
-            if bmw {
+            if maxscore {
                 searcher
                     .search_with_collector(query(), TopDocsCollector::new(k))
                     .unwrap();
@@ -4011,29 +3998,33 @@ mod tests {
         let regular = checked(3, false);
         assert!(
             pruned < unpruned,
-            "{first:?}: BMW checked {pruned} candidates for the top 3, {unpruned} unpruned"
+            "{first:?}: MaxScore checked {pruned} candidates for the top 3, {unpruned} unpruned"
         );
         assert!(
             unpruned < regular,
-            "{first:?}: BMW checked {unpruned} candidates unpruned, the matcher-driven path \
+            "{first:?}: MaxScore checked {unpruned} candidates unpruned, the matcher-driven path \
              {regular}"
         );
     }
 
-    /// Issue #1936: Block-Max WAND skips a phrase's candidates that cannot
-    /// reach the top k (see `assert_bmw_skips_candidates_beside_gold`).
+    /// Issue #1936: block-max MaxScore skips a phrase's candidates that cannot
+    /// reach the top k (see `assert_maxscore_skips_candidates_beside_gold`).
     #[test]
-    fn bmw_skips_phrase_candidates_that_cannot_reach_the_top_k() {
-        assert_bmw_skips_candidates_beside_gold(PhraseOrClause::Phrase(&["red", "green"], 0));
+    fn maxscore_skips_phrase_candidates_that_cannot_reach_the_top_k() {
+        assert_maxscore_skips_candidates_beside_gold(PhraseOrClause::Phrase(&["red", "green"], 0));
     }
 
-    /// Issue #1936: as a phrase's, Block-Max WAND skips a graph phrase's
+    /// Issue #1936: as a phrase's, block-max MaxScore skips a graph phrase's
     /// candidates that cannot reach the top k (see
-    /// `assert_bmw_skips_candidates_beside_gold`): the graph of "red green"
+    /// `assert_maxscore_skips_candidates_beside_gold`): the graph of "red green"
     /// and "blue green".
     #[test]
-    fn bmw_skips_graph_phrase_candidates_that_cannot_reach_the_top_k() {
-        assert_bmw_skips_candidates_beside_gold(PhraseOrClause::Graph(RED_BLUE_GREEN, 0, None));
+    fn maxscore_skips_graph_phrase_candidates_that_cannot_reach_the_top_k() {
+        assert_maxscore_skips_candidates_beside_gold(PhraseOrClause::Graph(
+            RED_BLUE_GREEN,
+            0,
+            None,
+        ));
     }
 
     /// Issue #1936: a store of 200 long documents of "filler" and a short
@@ -4061,9 +4052,9 @@ mod tests {
 
     /// Issue #1936: `query`, rewritten as a search rewrites it, scores the
     /// best document of `red_green_repeated_store` at most its scorer's
-    /// `max_score()`, the bound Block-Max WAND prunes with, and above 95% of
+    /// `max_score()`, the bound block-max MaxScore prunes with, and above 95% of
     /// it, so that a bound even 5% too low fails.
-    fn assert_scores_up_to_its_bmw_bound(query: Box<dyn Query>, label: &str) {
+    fn assert_scores_up_to_its_bound(query: Box<dyn Query>, label: &str) {
         let store = red_green_repeated_store();
         let reader = store.reader_for_tests().unwrap();
         let query = query.rewrite(reader.as_ref()).unwrap().unwrap_or(query);
@@ -4084,15 +4075,15 @@ mod tests {
         );
     }
 
-    /// Issue #1936: a phrase's BM25 bound, which Block-Max WAND prunes with,
+    /// Issue #1936: a phrase's BM25 bound, which block-max MaxScore prunes with,
     /// holds and is nearly reached by a short document repeating the phrase
-    /// (see `assert_scores_up_to_its_bmw_bound`).
+    /// (see `assert_scores_up_to_its_bound`).
     #[test]
-    fn a_phrase_scores_up_to_its_bmw_bound() {
+    fn a_phrase_scores_up_to_its_bound() {
         use crate::lexical::query::phrase::PhraseQuery;
 
         let phrase = PhraseQuery::new("body", vec!["red".to_string(), "green".to_string()]);
-        assert_scores_up_to_its_bmw_bound(Box::new(phrase), "the phrase");
+        assert_scores_up_to_its_bound(Box::new(phrase), "the phrase");
     }
 
     /// Issue #1936: a graph phrase on `body` of `arcs` (from, to, terms),
@@ -4116,16 +4107,16 @@ mod tests {
         }
     }
 
-    /// Issue #1936: a graph phrase's BM25 bound, which Block-Max WAND prunes
+    /// Issue #1936: a graph phrase's BM25 bound, which block-max MaxScore prunes
     /// with, holds and is nearly reached by a short document repeating its
-    /// heaviest path (see `assert_scores_up_to_its_bmw_bound`): without arc
+    /// heaviest path (see `assert_scores_up_to_its_bound`): without arc
     /// boosts, with boosts whose heaviest path product is 1, and with
     /// boosts whose heaviest path product, 2, multiplies the boost.
     #[test]
-    fn a_graph_phrase_scores_up_to_its_bmw_bound() {
+    fn a_graph_phrase_scores_up_to_its_bound() {
         for boosts in [None, Some(RED_OVER_BLUE), Some(RED_DOUBLED)] {
             let graph = graph_phrase(RED_BLUE_GREEN, 0, boosts);
-            assert_scores_up_to_its_bmw_bound(
+            assert_scores_up_to_its_bound(
                 Box::new(graph),
                 &format!("the graph phrase with boosts {boosts:?}"),
             );
@@ -4245,7 +4236,7 @@ mod tests {
 
     /// A 512-document store split into `segment_count` segments, in which
     /// every segment holds every one of `alpha`, `beta` and `gamma` (so a
-    /// Should query over them runs BMW in each segment of the fanout), with
+    /// Should query over them runs block-max MaxScore in each segment of the fanout), with
     /// term frequencies and lengths varying from document to document.
     fn build_interleaved_store(segment_count: u64) -> crate::lexical::store::LexicalStore {
         use crate::Document;
@@ -4304,32 +4295,19 @@ mod tests {
             hits.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.doc_id.cmp(&b.doc_id)));
             hits
         };
-        let unpruned = search(1_000_000);
-        let unpruned_by_doc: std::collections::HashMap<u64, f32> =
-            unpruned.iter().map(|h| (h.doc_id, h.score)).collect();
-        let pruned = search(k);
-
-        assert_eq!(pruned.len(), k.min(unpruned.len()), "{label}: hit count");
-        for (rank, (hit, want)) in pruned.iter().zip(&unpruned).enumerate() {
-            let tol = 1e-5_f32.max(1e-5 * want.score.abs());
-            assert!(
-                (hit.score - want.score).abs() < tol,
-                "{label}: rank {rank} holds doc {} at {}, the unpruned fanout has {}",
-                hit.doc_id,
-                hit.score,
-                want.score
-            );
-            let reference = unpruned_by_doc[&hit.doc_id];
-            assert!(
-                (hit.score - reference).abs() < tol,
-                "{label}: doc {} scored {} pruned, {reference} unpruned",
-                hit.doc_id,
-                hit.score
-            );
-        }
+        let bits = |hits: Vec<SearchHit>| -> Vec<(u64, u32)> {
+            hits.iter()
+                .map(|hit| (hit.doc_id, hit.score.to_bits()))
+                .collect()
+        };
+        let mut unpruned = bits(search(1_000_000));
+        unpruned.truncate(k);
+        // The same documents, ties included, with the same scores to the bit
+        // (Issue #2024).
+        assert_eq!(bits(search(k)), unpruned, "{label}: top {k}");
     }
 
-    /// PR-F follow-up #476 Phase 1: the per-segment fanout, with BMW running
+    /// PR-F follow-up #476 Phase 1: the per-segment fanout, with block-max MaxScore running
     /// in every segment, returns the top-K an unpruned fanout does.
     ///
     /// The reference is the unpruned fanout rather than the regular
@@ -4343,6 +4321,89 @@ mod tests {
         let query = should_terms(&["alpha", "beta", "gamma"]);
         for k in [1usize, 3, 10] {
             assert_fanout_top_k_is_exact(&store, query.as_ref(), k, &format!("k {k}"));
+        }
+    }
+
+    /// Issue #2024: a store of three segments whose documents hold one to
+    /// four of 40 terms, once each, in bodies of the same length, so that
+    /// many documents tie, with every seventh document deleted.
+    fn build_tied_store_with_deletes() -> crate::lexical::store::LexicalStore {
+        use crate::Document;
+        use crate::lexical::store::LexicalStore;
+        use crate::lexical::store::config::LexicalIndexConfig;
+
+        let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let store = LexicalStore::new(storage, LexicalIndexConfig::default()).unwrap();
+        const DOCS: u64 = 1_500;
+        for id in 0..DOCS {
+            let terms = 1 + id % 4;
+            let mut words: Vec<String> = (0..terms)
+                .map(|i| format!("t{}", (id * 7 + i * 13) % 40))
+                .collect();
+            words.extend(std::iter::repeat_n(
+                "filler".to_string(),
+                (6 - terms) as usize,
+            ));
+            let doc = Document::builder()
+                .add_text("body", words.join(" "))
+                .build();
+            store.upsert_document(id, doc).unwrap();
+            if (id + 1).is_multiple_of(DOCS / 3) {
+                store.commit().unwrap();
+            }
+        }
+        store.commit().unwrap();
+        for id in (0..DOCS).step_by(7) {
+            store.delete_document_by_internal_id(id).unwrap();
+        }
+        store.commit().unwrap();
+        store
+    }
+
+    /// Issue #2024: over several segments with deleted documents and many
+    /// ties, the top k of an OR of 3, 12 and 40 terms (more than 32, which
+    /// shortens the inner window) equals the unpruned search's to the bit,
+    /// and an exact total counts every live match.
+    #[test]
+    fn maxscore_is_exact_over_segments_with_deletes_and_ties() {
+        let store = build_tied_store_with_deletes();
+        let terms: Vec<String> = (0..40).map(|t| format!("t{t}")).collect();
+        let terms: Vec<&str> = terms.iter().map(String::as_str).collect();
+        let searcher = InvertedIndexSearcher::from_arc(store.reader_for_tests().unwrap());
+        for count in [3, 12, 40] {
+            let query = || should_terms(&terms[..count]);
+            for k in [1usize, 3, 10, 50] {
+                let label = format!("{count} terms, k {k}");
+                assert_fanout_top_k_is_exact(&store, query().as_ref(), k, &label);
+            }
+            let total = store
+                .search(
+                    LexicalSearchRequest::new(query())
+                        .limit(3)
+                        .track_total_hits(TrackTotalHits::Exact),
+                )
+                .unwrap()
+                .total_hits
+                .unwrap();
+            let live = searcher.count(LexicalSearchRequest::new(query())).unwrap();
+            assert_eq!(total.value, live, "{count} terms: exact total");
+            assert!(
+                live < 1_500 && live > 100,
+                "{count} terms: {live} live matches"
+            );
+            // Ties: the top 50 holds equal scores.
+            let top = store
+                .search(LexicalSearchRequest::new(query()).limit(50))
+                .unwrap()
+                .hits;
+            assert!(
+                top.windows(2).any(|w| w[0].score == w[1].score),
+                "{count} terms: no tie in the top 50"
+            );
+            assert!(
+                top.iter().all(|hit| !hit.doc_id.is_multiple_of(7)),
+                "{count} terms: a deleted document in the top 50"
+            );
         }
     }
 
@@ -4575,12 +4636,12 @@ mod tests {
     }
 
     /// Issue #1704: under a `BooleanQuery`, a weighted synonym scores the
-    /// same through Block-Max-WAND (`TopDocsCollector`) as through the
+    /// same through block-max MaxScore (`TopDocsCollector`) as through the
     /// regular loop's `BooleanScorer` (`NonBmwTopDocs`), and in both a
     /// document holding the lighter alternative scores below one holding
     /// the original.
     #[test]
-    fn a_weighted_synonym_in_a_boolean_query_scores_the_same_with_and_without_bmw() {
+    fn a_weighted_synonym_in_a_boolean_query_scores_the_same_with_and_without_maxscore() {
         let store = weighted_synonym_store();
         let searcher = InvertedIndexSearcher::from_arc(store.reader_for_tests().unwrap());
         let query = || -> Box<dyn Query> {
@@ -4595,7 +4656,7 @@ mod tests {
                 .map(|hit| (hit.doc_id, hit.score))
                 .collect::<Vec<_>>()
         };
-        let bmw = sorted(
+        let maxscore = sorted(
             searcher
                 .search_with_collector(query(), TopDocsCollector::new(100))
                 .unwrap()
@@ -4607,7 +4668,7 @@ mod tests {
                 .unwrap()
                 .results(),
         );
-        for (label, scores) in [("bmw", &bmw), ("regular", &regular)] {
+        for (label, scores) in [("maxscore", &maxscore), ("regular", &regular)] {
             let score_of = |doc_id: u64| {
                 scores
                     .iter()
@@ -4624,14 +4685,14 @@ mod tests {
                 "{label}: large cat < big cat: {scores:?}"
             );
         }
-        assert_eq!(bmw.len(), regular.len(), "{bmw:?} {regular:?}");
-        for ((bmw_doc, bmw_score), (doc, score)) in bmw.iter().zip(&regular) {
-            assert_eq!(bmw_doc, doc);
-            assert!(
-                (bmw_score - score).abs() < 1e-5,
-                "doc {doc}: bmw {bmw_score}, regular {score}"
-            );
-        }
+        // To the bit (Issue #2024).
+        let bits = |scores: &[(u64, f32)]| -> Vec<(u64, u32)> {
+            scores
+                .iter()
+                .map(|&(doc, score)| (doc, score.to_bits()))
+                .collect()
+        };
+        assert_eq!(bits(&maxscore), bits(&regular));
     }
 
     /// Issue #1257: a `SynonymQuery`'s blended `doc_freq` must come from
@@ -5042,7 +5103,7 @@ mod tests {
 
         // Ground truth: a heap large enough that it never fills, so
         // `min_competitive` stays `NEG_INFINITY` and no pruning occurs
-        // (same technique as `bmw_topk_equivalence_should_or`).
+        // (same technique as `a_should_only_or_returns_the_regular_paths_top_k`).
         let ground_truth: Vec<SearchHit> = {
             let searcher = InvertedIndexSearcher::from_arc(reader.clone());
             let collector = NonBmwTopDocs(TopDocsCollector::new(usize::MAX));
@@ -5083,7 +5144,7 @@ mod tests {
 
     /// PR-F follow-up #476 Phase 1: the per-segment fanout must
     /// fall through to the legacy path when the store has only one
-    /// segment (the existing PR-F BMW path is already optimal).
+    /// segment (block-max MaxScore on the whole reader is already optimal).
     #[test]
     fn per_segment_fanout_falls_back_when_single_segment() {
         use crate::lexical::query::boolean::BooleanQueryBuilder;
@@ -5629,7 +5690,7 @@ mod tests {
     }
 
     /// PR-F follow-up #476 Phase 1: a non-`bmw_capable` collector
-    /// (here: `CountCollector`) must skip both the BMW fast path and
+    /// (here: `CountCollector`) must skip both block-max MaxScore and
     /// the per-segment fanout, so a multi-segment search with it still
     /// hits the legacy aggregation path. (`count` itself no longer uses a
     /// collector without a threshold, Issue #1856.)

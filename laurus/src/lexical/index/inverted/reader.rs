@@ -409,20 +409,33 @@ impl crate::lexical::reader::PostingIterator for InvertedIndexPostingIterator {
     }
 
     /// Copies the postings at once from the decoded doc ids and frequencies,
-    /// and moves the cursor past them (Issue #588). Over a list whose
-    /// frequencies do not match its doc ids, it reads one posting at a time,
-    /// as the trait's default does. So it does before the first `next()`,
-    /// where the trait leaves `doc_id()` undefined and no caller reads.
-    fn fill_block(&mut self, docs: &mut [u64], tfs: &mut [f32]) -> Result<(usize, bool)> {
+    /// up to the first doc id at or past `upto`, and moves the cursor past
+    /// them (Issues #588, #2024). Over a list whose frequencies do not match
+    /// its doc ids, it reads one posting at a time, as the trait's default
+    /// does. So it does before the first `next()`, where the trait leaves
+    /// `doc_id()` undefined and no caller reads.
+    fn fill_until(
+        &mut self,
+        upto: u64,
+        docs: &mut [u64],
+        tfs: &mut [f32],
+    ) -> Result<(usize, bool)> {
         let len = self.data.doc_ids.len();
         if !self.started || self.data.frequencies.len() != len {
-            return crate::lexical::reader::fill_postings_one_at_a_time(self, docs, tfs);
+            return crate::lexical::reader::fill_postings_one_at_a_time(self, upto, docs, tfs);
         }
         let start = self.position;
         if start >= len {
             return Ok((0, false));
         }
-        let n = docs.len().min(tfs.len()).min(len - start);
+        let mut n = docs.len().min(tfs.len()).min(len - start);
+        // Doc ids are `u32`, so a limit past them takes them all.
+        if n > 0
+            && let Ok(upto) = u32::try_from(upto)
+            && upto <= self.data.doc_ids[start + n - 1]
+        {
+            n = first_at_or_after(&self.data.doc_ids, start, upto) - start;
+        }
         let ids = &self.data.doc_ids[start..start + n];
         let freqs = &self.data.frequencies[start..start + n];
         for ((doc, tf), (&id, &freq)) in docs
@@ -3108,8 +3121,8 @@ impl InvertedIndexReader {
 
     /// Borrow the per-segment readers (#476 Phase 1). Used by the
     /// inverted searcher's per-segment fanout path to run a query
-    /// against each segment independently so PR-F's BMW pivot loop
-    /// can fire on each segment's local `block_max` table.
+    /// against each segment independently so block-max MaxScore
+    /// can prune on each segment's local `block_max` table.
     pub fn segment_readers(&self) -> &[Arc<RwLock<SegmentReader>>] {
         &self.segment_readers
     }
@@ -7388,7 +7401,7 @@ mod tests {
     /// Repeated `skip_to` calls must advance monotonically without
     /// regressing. After `skip_to(x)` lands at index `i`, a subsequent
     /// `skip_to(y)` with `y > x` must land at index ≥ `i`. This is the
-    /// invariant the BMW pivot loop and conjunction matchers rely on.
+    /// invariant block-max MaxScore and conjunction matchers rely on.
     #[test]
     fn test_skip_to_is_monotonic() {
         use crate::lexical::index::inverted::core::posting::Posting;
@@ -7568,7 +7581,7 @@ mod tests {
     }
 
     /// A cursor already at or past the target stays put, and `next()` then
-    /// moves past it (Issue #1854): Block-Max-WAND calls `skip_to` without
+    /// moves past it (Issue #1854): Block-Max WAND called `skip_to` without
     /// checking the current doc id first.
     #[test]
     fn skip_to_stays_when_the_cursor_reaches_the_target() {
@@ -7716,7 +7729,10 @@ mod tests {
     /// and on a list with fewer frequencies than doc ids, where it reads one
     /// posting at a time itself.
     #[test]
-    fn fill_block_copies_what_reading_one_posting_at_a_time_copies() {
+    /// Issues #588, #2024: `fill_until` copies what reading one posting at
+    /// a time copies, from each cursor, into buffers of each size, up to
+    /// limits before, on, between and past the doc ids, and none.
+    fn fill_until_copies_what_reading_one_posting_at_a_time_copies() {
         use crate::lexical::reader::fill_postings_one_at_a_time;
 
         let postings: Vec<Posting> = (0..40u64)
@@ -7734,7 +7750,9 @@ mod tests {
             // `None`: before the first `next()`; `Some(c)`: after `c + 1`
             // calls of `next()`, the last of them past the end when `c == n`.
             for start in std::iter::once(None).chain((0..=n).map(Some)) {
-                for capacity in 0..10 {
+                for (capacity, upto) in (0..10).flat_map(|c| {
+                    [u64::MAX, 0, 1, 30, 31, 61, 119, 1 << 40].map(move |upto| (c, upto))
+                }) {
                     let at = || {
                         let mut iter =
                             InvertedIndexPostingIterator::from_decoded_soa_arc(Arc::clone(data));
@@ -7746,11 +7764,20 @@ mod tests {
                     let (mut actual, mut expected) = (at(), at());
                     let (mut docs, mut tfs) = (vec![0u64; capacity], vec![0f32; capacity]);
                     let (mut want_docs, mut want_tfs) = (docs.clone(), tfs.clone());
-                    let got = actual.fill_block(&mut docs, &mut tfs).unwrap();
-                    let want =
-                        fill_postings_one_at_a_time(&mut expected, &mut want_docs, &mut want_tfs)
-                            .unwrap();
-                    let case = format!("{label} list, start {start:?}, capacity {capacity}");
+                    let got = if upto == u64::MAX {
+                        actual.fill_block(&mut docs, &mut tfs).unwrap()
+                    } else {
+                        actual.fill_until(upto, &mut docs, &mut tfs).unwrap()
+                    };
+                    let want = fill_postings_one_at_a_time(
+                        &mut expected,
+                        upto,
+                        &mut want_docs,
+                        &mut want_tfs,
+                    )
+                    .unwrap();
+                    let case =
+                        format!("{label} list, start {start:?}, capacity {capacity}, upto {upto}");
                     assert_eq!(got, want, "{case}: count and whether a posting is left");
                     assert_eq!(docs[..got.0], want_docs[..want.0], "{case}: doc ids");
                     let bits = |tfs: &[f32]| tfs.iter().map(|tf| tf.to_bits()).collect::<Vec<_>>();
@@ -7768,8 +7795,9 @@ mod tests {
                 }
             }
         }
-        // Each list's postings, copied from each cursor in buffers of 1 to 9.
-        assert!(copied > 3_000, "{copied} postings copied");
+        // Each list's postings, copied from each cursor in buffers of 1 to 9,
+        // to each limit.
+        assert!(copied > 10_000, "{copied} postings copied");
     }
 
     // ---- `MergedPostingIterator::skip_to`, Issue #1859 ----------------
@@ -9075,7 +9103,7 @@ mod tests {
     /// #555 Phase 3/4 end-to-end: the BM25 score-bound precomputed at
     /// flush time (`TermInfo::max_score_factor`/`block_max`) must remain a
     /// true upper bound once the reader substitutes back the *quantised*
-    /// length via `.norms`. This is the invariant Block-Max-WAND's pruning
+    /// length via `.norms`. This is the invariant block-max pruning's
     /// correctness depends on; if it is violated a real match can be
     /// silently skipped.
     ///

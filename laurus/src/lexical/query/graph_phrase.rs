@@ -2687,9 +2687,9 @@ pub(crate) mod tests {
     /// clauses and `minimum_should_match`, searched over six segments with
     /// deleted documents, find the documents and the score bits the same
     /// queries find with the walk over every posting in place of each graph
-    /// phrase's matcher. A query that runs on Block-Max WAND, which the
-    /// oracle does not join, finds the same documents and scores within
-    /// 1e-5, as the Block-Max WAND tests compare.
+    /// phrase's matcher. A Should-only query of graph phrases and terms runs
+    /// on block-max MaxScore and its oracle, no leaf of it, on the Boolean's
+    /// scorer; they agree to the bit too (Issue #2024).
     #[test]
     fn graph_phrases_score_as_before_over_segments() {
         use crate::lexical::search::searcher::LexicalSearchRequest;
@@ -2697,7 +2697,7 @@ pub(crate) mod tests {
         use crate::lexical::store::config::LexicalIndexConfig;
 
         let mut rng = Lcg(19368);
-        let mut queries = 0;
+        let (mut queries, mut on_maxscore) = (0, 0);
         for case in 0..20 {
             let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
             let config = LexicalIndexConfig::builder()
@@ -2761,36 +2761,26 @@ pub(crate) mod tests {
                     hits
                 };
                 let (got, want) = (hits(build(false)), hits(build(true)));
-                // A Should-only query of graph phrases and terms runs on
-                // Block-Max WAND, which adds a document's clauses in its own
-                // order, and the oracle, no leaf of it, on the Boolean's
-                // scorer: their sums may differ in the last bits.
-                let bmw =
-                    crate::lexical::index::inverted::bmw::is_bmw_eligible(build(false).as_ref())
-                        .is_some();
-                let agree = if bmw {
-                    got.len() == want.len()
-                        && got
-                            .iter()
-                            .zip(&want)
-                            .all(|(&(got_doc, got_bits), &(doc, bits))| {
-                                let (score, reference) =
-                                    (f32::from_bits(got_bits), f32::from_bits(bits));
-                                got_doc == doc
-                                    && (score - reference).abs()
-                                        < 1e-5_f32.max(1e-5 * reference.abs())
-                            })
-                } else {
-                    got == want
-                };
-                assert!(
-                    agree,
-                    "case {case}, Block-Max WAND {bmw}: {}: {got:?} against {want:?}",
+                let maxscore = crate::lexical::index::inverted::maxscore::is_maxscore_eligible(
+                    build(false).as_ref(),
+                )
+                .is_some();
+                assert_eq!(
+                    got,
+                    want,
+                    "case {case}, block-max MaxScore {maxscore}: {}",
                     build(false).description()
                 );
                 queries += 1;
+                on_maxscore += usize::from(maxscore);
             }
         }
         assert_eq!(queries, 120);
+        // One of the random queries is Should-only; the searcher's tests of
+        // phrase clauses search many more on block-max MaxScore.
+        assert!(
+            on_maxscore >= 1,
+            "{on_maxscore} queries on block-max MaxScore"
+        );
     }
 }
