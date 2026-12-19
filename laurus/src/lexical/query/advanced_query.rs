@@ -427,6 +427,22 @@ impl Query for AdvancedQuery {
         }
     }
 
+    /// The core query's and every filter's, the negative and post filters
+    /// included (Issue #2025). The searcher asks the lowered query, but an
+    /// `AdvancedQuery` inside a `Filter` or `MustNot` clause is not
+    /// rewritten, so it answers for itself.
+    fn collect_scored_terms(&self, out: &mut Vec<(String, String)>) {
+        self.core_query.collect_scored_terms(out);
+        for filter in self
+            .filters
+            .iter()
+            .chain(&self.negative_filters)
+            .chain(&self.post_filters)
+        {
+            filter.collect_scored_terms(out);
+        }
+    }
+
     fn apply_field_boosts(&mut self, boosts: &HashMap<String, f32>) {
         // The query's own field boosts are applied by `lowered`.
         self.core_query.apply_field_boosts(boosts);
@@ -884,6 +900,15 @@ impl Query for MultiFieldQuery {
         // field, so the raw text is the exact term.
         if !self.query_text.is_empty() && field.is_none_or(|f| self.fields.contains_key(f)) {
             out.push(HighlightTerm::Exact(self.query_text.clone()));
+        }
+    }
+
+    /// The text in every configured field: a segment scores each field's
+    /// `TermQuery`, and a `CombinedFields` query not yet rewritten blends
+    /// their document frequencies there (Issue #2025).
+    fn collect_scored_terms(&self, out: &mut Vec<(String, String)>) {
+        for (field, _) in self.sorted_fields() {
+            out.push((field.to_string(), self.query_text.clone()));
         }
     }
 

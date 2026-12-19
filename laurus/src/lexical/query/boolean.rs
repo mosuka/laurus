@@ -850,6 +850,14 @@ impl Query for BooleanQuery {
         }
     }
 
+    /// Every clause's, the `MustNot` and `Filter` clauses included: a
+    /// segment asks their `is_empty` and `cost` too (Issue #2025).
+    fn collect_scored_terms(&self, out: &mut Vec<(String, String)>) {
+        for clause in &self.clauses {
+            clause.query.collect_scored_terms(out);
+        }
+    }
+
     fn apply_field_boosts(&mut self, boosts: &std::collections::HashMap<String, f32>) {
         // Apply overall boost if targeted (BooleanQuery doesn't target a field usually, but we check anyway)
         if let Some(f) = self.field()

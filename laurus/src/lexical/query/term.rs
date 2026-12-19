@@ -176,6 +176,12 @@ impl Query for TermQuery {
         }
     }
 
+    /// Its term: a segment looks it up for the scorer, `is_empty` and
+    /// `cost` (Issue #2025).
+    fn collect_scored_terms(&self, out: &mut Vec<(String, String)>) {
+        out.push((self.field.clone(), self.term.clone()));
+    }
+
     fn cache_key(&self) -> Option<String> {
         // Field + term fully determine the matched document set; boost only
         // scales scores, so it is excluded. `{:?}` escapes each string so the

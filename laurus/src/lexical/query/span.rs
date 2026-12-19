@@ -1728,6 +1728,17 @@ impl Query for SpanQueryWrapper {
             self.span_query.collect_highlight_terms(out);
         }
     }
+
+    /// The terms of the span's plan, which a segment looks up for the
+    /// matcher's match cost (Issue #2025). A span query without a plan is
+    /// matched through `get_spans`, which looks no statistics up.
+    fn collect_scored_terms(&self, out: &mut Vec<(String, String)>) {
+        if let Some(plan) = self.span_query.span_plan() {
+            let mut terms = Vec::new();
+            let _ = plan.0.indexed(&mut terms);
+            out.extend(terms);
+        }
+    }
 }
 
 /// Builder for creating complex span queries.

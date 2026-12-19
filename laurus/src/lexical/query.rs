@@ -469,6 +469,30 @@ pub trait Query: Send + Sync + Debug {
         let _ = (field, out);
     }
 
+    /// Collect the `(field, term)` pairs this query and its sub-queries
+    /// look up with [`LexicalIndexReader::term_info`] while they match and
+    /// score one segment of a search run segment by segment (Issue #2025).
+    ///
+    /// Such a search looks these terms' statistics up in the whole index
+    /// once, before the segments run, instead of each segment looking them
+    /// up for itself, as Lucene builds a term's statistics once per search
+    /// in `TermQuery`'s `createWeight`. A term left out is looked up by
+    /// each segment as before: the results are the same, only slower.
+    ///
+    /// The default collects nothing. Leaf queries that look terms up add
+    /// them, and composite queries recurse into every child, including
+    /// `MustNot` clauses and filters, whose `is_empty` and `cost` a
+    /// segment may still ask. A query that froze its statistics when it was
+    /// rewritten against the whole index adds nothing.
+    ///
+    /// # Arguments
+    ///
+    /// * `out` - The pairs are appended in query-tree order; a pair may
+    ///   appear more than once.
+    fn collect_scored_terms(&self, out: &mut Vec<(String, String)>) {
+        let _ = out;
+    }
+
     /// Apply field-level boosts to this query and its sub-queries.
     fn apply_field_boosts(&mut self, boosts: &HashMap<String, f32>) {
         if let Some(f) = self.field()
@@ -1197,5 +1221,125 @@ mod positional_field_ref_tests {
             .with_negative_filter(phrase("tags", &["a", "b"]))
             .with_post_filter(phrase("summary", &["a", "b"]));
         assert_eq!(refs(&query), ["body", "summary", "tags", "title"]);
+    }
+}
+
+#[cfg(test)]
+mod scored_term_tests {
+    use super::*;
+    use crate::lexical::query::advanced_query::MultiFieldQuery;
+    use crate::lexical::query::range::RangeQuery;
+    use crate::lexical::query::span::{
+        SpanNearQuery, SpanQueryWrapper, SpanTermQuery, SpanWithinQuery,
+    };
+
+    fn terms(query: &dyn Query) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        query.collect_scored_terms(&mut out);
+        out
+    }
+
+    fn pairs(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+        expected
+            .iter()
+            .map(|(field, term)| (field.to_string(), term.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn a_term_query_lists_its_term() {
+        assert_eq!(
+            terms(&TermQuery::new("body", "rust")),
+            pairs(&[("body", "rust")])
+        );
+    }
+
+    /// A segment asks every clause's `is_empty` and `cost`, the `MustNot`
+    /// and `Filter` clauses included.
+    #[test]
+    fn a_boolean_query_lists_every_clause_in_order() {
+        let mut nested = BooleanQuery::new();
+        nested.add_should(Box::new(TermQuery::new("body", "engine")));
+        nested.add_should(Box::new(TermQuery::new("title", "engine")));
+        let mut query = BooleanQuery::new();
+        query.add_must(Box::new(TermQuery::new("body", "rust")));
+        query.add_must_not(Box::new(TermQuery::new("body", "java")));
+        query.add_filter(Box::new(TermQuery::new("body", "search")));
+        query.add_should(Box::new(nested));
+        query.add_should(Box::new(TermQuery::new("body", "rust")));
+        assert_eq!(
+            terms(&query),
+            pairs(&[
+                ("body", "rust"),
+                ("body", "java"),
+                ("body", "search"),
+                ("body", "engine"),
+                ("title", "engine"),
+                ("body", "rust"),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_constant_score_query_lists_the_query_it_wraps() {
+        let query = ConstantScoreQuery::new(Box::new(TermQuery::new("body", "rust")));
+        assert_eq!(terms(&query), pairs(&[("body", "rust")]));
+    }
+
+    #[test]
+    fn an_advanced_query_lists_its_core_and_every_filter() {
+        let query = AdvancedQuery::new(Box::new(TermQuery::new("body", "rust")))
+            .with_filter(Box::new(TermQuery::new("body", "fast")))
+            .with_negative_filter(Box::new(TermQuery::new("body", "slow")))
+            .with_post_filter(Box::new(TermQuery::new("body", "safe")));
+        assert_eq!(
+            terms(&query),
+            pairs(&[
+                ("body", "rust"),
+                ("body", "fast"),
+                ("body", "slow"),
+                ("body", "safe"),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_multi_field_query_lists_its_text_in_every_field() {
+        let query = MultiFieldQuery::new("rust".to_string())
+            .add_field("title".to_string(), 2.0)
+            .add_field("body".to_string(), 1.0);
+        assert_eq!(terms(&query), pairs(&[("body", "rust"), ("title", "rust")]));
+    }
+
+    #[test]
+    fn a_span_query_lists_every_term_of_its_plan_once() {
+        let clauses: Vec<Box<dyn SpanQuery>> = vec![
+            Box::new(SpanTermQuery::new("body", "rust")),
+            Box::new(SpanTermQuery::new("body", "safety")),
+            Box::new(SpanTermQuery::new("body", "rust")),
+        ];
+        let near = SpanNearQuery::new("body", clauses, 3, true);
+        let within = SpanWithinQuery::new(
+            "body",
+            Box::new(near),
+            Box::new(SpanTermQuery::new("body", "memory")),
+            5,
+        );
+        let query = SpanQueryWrapper::new(Box::new(within));
+        assert_eq!(
+            terms(&query),
+            pairs(&[("body", "rust"), ("body", "safety"), ("body", "memory")])
+        );
+    }
+
+    /// Queries that freeze their statistics when rewritten, or look no
+    /// term up, list nothing.
+    #[test]
+    fn queries_that_look_no_term_up_on_a_segment_list_nothing() {
+        let phrase = PhraseQuery::new("body", vec!["rust".to_string(), "safety".to_string()]);
+        assert!(terms(&phrase).is_empty());
+        assert!(terms(&PrefixQuery::new("body", "ru")).is_empty());
+        let range = RangeQuery::new("body", Some("a".to_string()), Some("z".to_string()));
+        assert!(terms(&range).is_empty());
     }
 }
