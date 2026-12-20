@@ -1184,7 +1184,9 @@ impl InvertedIndexSearcher {
     ///
     /// Each clause is executed in parallel, then boolean logic is applied:
     /// - Must/Filter: intersection (all must match)
-    /// - Should: union (adds score if matching; at least minimum_should_match required)
+    /// - Should: counted (adds score if matching; at least
+    ///   minimum_should_match of them required, Issue #2035, or one of them
+    ///   with a value of 0 and no Must or Filter clause)
     /// - MustNot: exclusion (removes matching documents)
     fn search_boolean_query_parallel<C: Collector>(
         &self,
@@ -1195,6 +1197,18 @@ impl InvertedIndexSearcher {
         let clauses = boolean_query.clauses();
 
         if clauses.is_empty() {
+            return Ok(collector);
+        }
+
+        // More `Should` clauses required than there are matches nothing
+        // (Issue #2035), as the sequential matcher does: before the
+        // single-clause shortcut, which would run a lone `Must` clause.
+        let minimum_should_match = boolean_query.minimum_should_match();
+        let should_count = clauses
+            .iter()
+            .filter(|clause| clause.occur == Occur::Should)
+            .count();
+        if minimum_should_match > should_count {
             return Ok(collector);
         }
 
@@ -1277,7 +1291,11 @@ impl InvertedIndexSearcher {
         // Filter clauses contribute to membership only (score 0), so their docs
         // go into `must_bitmaps` but never into `scored_hits`.
         let mut must_bitmaps: Vec<RoaringTreemap> = Vec::new();
-        let mut should_bitmap = RoaringTreemap::new();
+        // `should_levels[j]` holds the documents in more than `j` Should
+        // clauses, up to the number a document must be in (Issue #2035):
+        // each clause's documents lift those of the level below into the
+        // level above. With one level, it is the clauses' union.
+        let mut should_levels = vec![RoaringTreemap::new(); minimum_should_match.max(1)];
         let mut must_not_bitmap = RoaringTreemap::new();
         let mut scored_hits: Vec<(u64, f32)> = Vec::new();
         let mut first_error: Option<LaurusError> = None;
@@ -1294,7 +1312,13 @@ impl InvertedIndexSearcher {
                     };
                     match occur {
                         Occur::Must | Occur::Filter => must_bitmaps.push(bitmap),
-                        Occur::Should => should_bitmap |= bitmap,
+                        Occur::Should => {
+                            for level in (1..should_levels.len()).rev() {
+                                let lifted = &should_levels[level - 1] & &bitmap;
+                                should_levels[level] |= lifted;
+                            }
+                            should_levels[0] |= bitmap;
+                        }
                         Occur::MustNot => must_not_bitmap |= bitmap,
                     }
                 }
@@ -1311,7 +1335,9 @@ impl InvertedIndexSearcher {
             return Err(e);
         }
 
-        let minimum_should_match = boolean_query.minimum_should_match();
+        // The documents in enough Should clauses: `minimum_should_match` of
+        // them, or one with a value of 0.
+        let should_bitmap = should_levels.pop().unwrap_or_default();
         let has_must = !must_bitmaps.is_empty();
 
         // Build the survivor membership set via Roaring set operations.
@@ -1325,12 +1351,13 @@ impl InvertedIndexSearcher {
             }
             acc
         } else {
-            // No Must/Filter clauses: the Should union is the candidate set.
+            // No Must/Filter clauses: the documents in enough Should clauses
+            // are the candidate set.
             should_bitmap.clone()
         };
 
-        // With minimum_should_match > 0 a Must candidate must also appear in at
-        // least one Should clause (preserves the existing parallel semantics).
+        // With minimum_should_match > 0 a Must candidate must also appear in
+        // that many Should clauses.
         if has_must && minimum_should_match > 0 {
             survivor &= &should_bitmap;
         }
@@ -6489,6 +6516,331 @@ mod tests {
                 .build(),
         );
         assert_eq!(parallel_doc_ids(&build_boolean_corpus(), q), vec![1, 3]);
+    }
+
+    /// The three documents of Issue #2035, ids 0 to 2, in one segment, or
+    /// with `segments` set, one segment each.
+    fn min_should_match_corpus(segments: bool) -> crate::lexical::store::LexicalStore {
+        use crate::Document;
+        use crate::lexical::store::LexicalStore;
+        use crate::lexical::store::config::LexicalIndexConfig;
+
+        let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let store = LexicalStore::new(storage, LexicalIndexConfig::default()).unwrap();
+        for (id, body) in [(0u64, "xray"), (1, "xray yak"), (2, "xray yak zebra")] {
+            store
+                .upsert_document(id, Document::builder().add_text("body", body).build())
+                .unwrap();
+            if segments {
+                store.commit().unwrap();
+            }
+        }
+        store.commit().unwrap();
+        store
+    }
+
+    /// Issue #2035: Boolean queries under `minimum_should_match`, with the
+    /// documents counted by hand, and those main matched before the fix.
+    fn min_should_match_cases() -> Vec<(&'static str, Box<dyn Query>, Vec<u64>)> {
+        use crate::lexical::query::boolean::BooleanQueryBuilder;
+        use crate::lexical::query::phrase::PhraseQuery;
+
+        let term = |t: &str| -> Box<dyn Query> { Box::new(TermQuery::new("body", t)) };
+        let shoulds = |minimum: usize| {
+            BooleanQueryBuilder::new()
+                .should(term("xray"))
+                .should(term("yak"))
+                .should(term("zebra"))
+                .minimum_should_match(minimum)
+        };
+        vec![
+            // The three queries of the issue: main matched 0, 1, 2; 0, 1,
+            // 2; and 1, 2.
+            ("should_2_of_3", Box::new(shoulds(2).build()), vec![1, 2]),
+            ("should_3_of_3", Box::new(shoulds(3).build()), vec![2]),
+            (
+                "must_should_2_of_2",
+                Box::new(
+                    BooleanQueryBuilder::new()
+                        .must(term("xray"))
+                        .should(term("yak"))
+                        .should(term("zebra"))
+                        .minimum_should_match(2)
+                        .build(),
+                ),
+                vec![2],
+            ),
+            // Above the `Should` clauses: main matched 0, 1, 2.
+            ("should_4_of_3", Box::new(shoulds(4).build()), vec![]),
+            // 0 and 1 are as on main.
+            ("should_0_of_3", Box::new(shoulds(0).build()), vec![0, 1, 2]),
+            ("should_1_of_3", Box::new(shoulds(1).build()), vec![0, 1, 2]),
+            // A required clause, with the clauses counted: main matched 0,
+            // 1, 2.
+            (
+                "must_should_2_of_3",
+                Box::new(
+                    BooleanQueryBuilder::new()
+                        .must(term("xray"))
+                        .should(term("xray"))
+                        .should(term("yak"))
+                        .should(term("zebra"))
+                        .minimum_should_match(2)
+                        .build(),
+                ),
+                vec![1, 2],
+            ),
+            (
+                "filter_should_2_of_3",
+                Box::new(
+                    BooleanQueryBuilder::new()
+                        .filter(term("yak"))
+                        .should(term("xray"))
+                        .should(term("yak"))
+                        .should(term("zebra"))
+                        .minimum_should_match(2)
+                        .build(),
+                ),
+                vec![1, 2],
+            ),
+            // No `Should` clause under a value of 1, as in Lucene: main
+            // matched 0, 1, 2; and 0, 1.
+            (
+                "must_no_should_1",
+                Box::new(
+                    BooleanQueryBuilder::new()
+                        .must(term("xray"))
+                        .minimum_should_match(1)
+                        .build(),
+                ),
+                vec![],
+            ),
+            (
+                "must_not_no_should_1",
+                Box::new(
+                    BooleanQueryBuilder::new()
+                        .must_not(term("zebra"))
+                        .minimum_should_match(1)
+                        .build(),
+                ),
+                vec![],
+            ),
+            // Excluded documents: main matched 0, 1.
+            (
+                "should_2_of_3_must_not",
+                Box::new(
+                    BooleanQueryBuilder::new()
+                        .should(term("xray"))
+                        .should(term("yak"))
+                        .should(term("zebra"))
+                        .must_not(term("zebra"))
+                        .minimum_should_match(2)
+                        .build(),
+                ),
+                vec![1],
+            ),
+            // A clause no document holds counts for nothing: 2 of the 2
+            // left, main matched 1, 2; 2 of the 1 left, main matched 0, 1, 2.
+            (
+                "should_2_of_absent",
+                Box::new(
+                    BooleanQueryBuilder::new()
+                        .should(term("yak"))
+                        .should(term("zebra"))
+                        .should(term("absent"))
+                        .minimum_should_match(2)
+                        .build(),
+                ),
+                vec![2],
+            ),
+            (
+                "should_2_of_one_left",
+                Box::new(
+                    BooleanQueryBuilder::new()
+                        .should(term("xray"))
+                        .should(term("absent"))
+                        .minimum_should_match(2)
+                        .build(),
+                ),
+                vec![],
+            ),
+            // A nested Boolean of 2 of 2 counts once: main matched 0, 1, 2.
+            (
+                "should_nested_2",
+                Box::new(
+                    BooleanQueryBuilder::new()
+                        .should(term("xray"))
+                        .should(Box::new(
+                            BooleanQueryBuilder::new()
+                                .should(term("yak"))
+                                .should(term("zebra"))
+                                .minimum_should_match(2)
+                                .build(),
+                        ))
+                        .minimum_should_match(2)
+                        .build(),
+                ),
+                vec![2],
+            ),
+            // A phrase whose terms are on document 1 but not in its order
+            // is a candidate there that does not match: main matched 1, 2.
+            (
+                "should_2_of_3_phrase",
+                Box::new(
+                    BooleanQueryBuilder::new()
+                        .should(Box::new(PhraseQuery::new(
+                            "body",
+                            vec!["yak".to_string(), "xray".to_string()],
+                        )))
+                        .should(term("yak"))
+                        .should(term("zebra"))
+                        .minimum_should_match(2)
+                        .build(),
+                ),
+                vec![2],
+            ),
+        ]
+    }
+
+    /// Issue #2035: a Boolean query matches the documents that match
+    /// `minimum_should_match` of its `Should` clauses, counted by hand, on
+    /// one segment and on three: searched on the sequential path, on the
+    /// parallel path, through the store (each way) and counted.
+    #[test]
+    fn boolean_minimum_should_match_counts_the_should_clauses() {
+        let mut wrong = Vec::new();
+        for segments in [false, true] {
+            let store = min_should_match_corpus(segments);
+            let searcher = InvertedIndexSearcher::from_arc(store.reader_for_tests().unwrap());
+            for (name, query, want) in min_should_match_cases() {
+                let sorted = |mut ids: Vec<u64>| {
+                    ids.sort_unstable();
+                    ids
+                };
+                let ids = |hits: Vec<SearchHit>| sorted(hits.iter().map(|h| h.doc_id).collect());
+                let sequential = ids(searcher
+                    .search_with_collector(query.clone_box(), TopDocsCollector::new(100))
+                    .unwrap()
+                    .results());
+                let parallel = ids(searcher
+                    .search_with_collector_parallel(
+                        query.clone_box(),
+                        TopDocsCollector::new(100),
+                        true,
+                    )
+                    .unwrap()
+                    .results());
+                let stored = ids(store
+                    .search(LexicalSearchRequest::new(query.clone_box()).limit(100))
+                    .unwrap()
+                    .hits);
+                let stored_parallel = ids(store
+                    .search(
+                        LexicalSearchRequest::new(query.clone_box())
+                            .limit(100)
+                            .parallel(true),
+                    )
+                    .unwrap()
+                    .hits);
+                let counted = searcher
+                    .count(LexicalSearchRequest::new(query.clone_box()))
+                    .unwrap();
+                for (path, found) in [
+                    ("sequential", &sequential),
+                    ("parallel", &parallel),
+                    ("store", &stored),
+                    ("store parallel", &stored_parallel),
+                ] {
+                    if *found != want {
+                        wrong.push(format!(
+                            "{name}, {path}, segments {segments}: {found:?} != {want:?}"
+                        ));
+                    }
+                }
+                if counted != want.len() as u64 {
+                    wrong.push(format!(
+                        "{name}, count, segments {segments}: {counted} != {}",
+                        want.len()
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
+    }
+
+    /// Issue #2035: a Boolean query that requires more `Should` clauses
+    /// than it has is empty, though its clauses match documents; one that
+    /// requires no more is not.
+    #[test]
+    fn boolean_minimum_should_match_above_the_should_clauses_is_empty() {
+        let store = min_should_match_corpus(false);
+        let reader = store.reader_for_tests().unwrap();
+        let mut seen = 0;
+        for (name, query, want) in min_should_match_cases() {
+            let above = matches!(
+                name,
+                "should_4_of_3" | "must_no_should_1" | "must_not_no_should_1"
+            );
+            if above || name == "should_2_of_3" || name == "should_3_of_3" {
+                seen += 1;
+                assert_eq!(query.is_empty(reader.as_ref()).unwrap(), above, "{name}");
+                assert_eq!(want.is_empty(), above, "{name}");
+            }
+        }
+        assert_eq!(seen, 5);
+    }
+
+    /// Issue #2035: a document `minimum_should_match` 2 matches scores, to
+    /// the bit, as it does under a value of 0, on the sequential and the
+    /// parallel paths: counting changes which documents match, not how
+    /// they score.
+    #[test]
+    fn boolean_minimum_should_match_keeps_the_scores() {
+        use crate::lexical::query::boolean::BooleanQueryBuilder;
+
+        let store = min_should_match_corpus(false);
+        let searcher = InvertedIndexSearcher::from_arc(store.reader_for_tests().unwrap());
+        let query = |minimum: usize| -> Box<dyn Query> {
+            Box::new(
+                BooleanQueryBuilder::new()
+                    .should(Box::new(TermQuery::new("body", "xray")))
+                    .should(Box::new(TermQuery::new("body", "yak")))
+                    .should(Box::new(TermQuery::new("body", "zebra")))
+                    .minimum_should_match(minimum)
+                    .build(),
+            )
+        };
+        for parallel in [false, true] {
+            let search = |minimum: usize| -> Vec<(u64, u32)> {
+                let collector = TopDocsCollector::new(100);
+                let hits = if parallel {
+                    searcher.search_with_collector_parallel(query(minimum), collector, true)
+                } else {
+                    searcher.search_with_collector(query(minimum), collector)
+                };
+                let mut bits: Vec<(u64, u32)> = hits
+                    .unwrap()
+                    .results()
+                    .iter()
+                    .map(|hit| (hit.doc_id, hit.score.to_bits()))
+                    .collect();
+                bits.sort_unstable();
+                bits
+            };
+            let counted = search(2);
+            let all = search(0);
+            assert_eq!(
+                counted.iter().map(|hit| hit.0).collect::<Vec<_>>(),
+                vec![1, 2],
+                "parallel {parallel}"
+            );
+            for hit in &counted {
+                assert!(
+                    all.contains(hit),
+                    "parallel {parallel}: {hit:?} not in {all:?}"
+                );
+            }
+        }
     }
 
     /// Should scores accumulate onto Must candidates: a Must doc that also

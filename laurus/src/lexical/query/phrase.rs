@@ -2757,7 +2757,14 @@ pub(crate) mod tests {
             if clauses.iter().all(|(occur, _)| *occur == MustNot) {
                 clauses[0].0 = Should;
             }
-            let minimum = usize::from(rng.next().is_multiple_of(3));
+            // Up to one more than the `Should` clauses, which matches
+            // nothing (Issue #2035).
+            let shoulds = clauses.iter().filter(|(occur, _)| *occur == Should).count();
+            let minimum = match rng.next() % 6 {
+                0 | 1 => 1,
+                2 => (rng.next() % (shoulds as u64 + 2)) as usize,
+                _ => 0,
+            };
             Recipe::Bool(clauses, minimum)
         }
 
@@ -2832,11 +2839,15 @@ pub(crate) mod tests {
                     if !required.iter().all(|r| r.matches(tokens)) {
                         return false;
                     }
-                    let any_should = should.iter().any(|r| r.matches(tokens));
-                    if required.is_empty() {
-                        should.is_empty() || any_should
+                    // At least `minimum` of the `Should` clauses (Issue
+                    // #2035); with 0, one of them without a required clause.
+                    let matched = should.iter().filter(|r| r.matches(tokens)).count();
+                    if *minimum > 0 {
+                        matched >= *minimum
+                    } else if required.is_empty() {
+                        should.is_empty() || matched > 0
                     } else {
-                        *minimum == 0 || should.is_empty() || any_should
+                        true
                     }
                 }
             }
@@ -2939,7 +2950,8 @@ pub(crate) mod tests {
     /// Issue #579 C: the random queries of
     /// `two_phase_queries_match_the_oracle_and_score_as_before`, searched
     /// through the searcher over six segments, one commit each, with
-    /// deleted documents, find the documents a brute-force reading gives.
+    /// deleted documents, find the documents a brute-force reading gives,
+    /// on the sequential and the parallel paths.
     #[test]
     fn two_phase_queries_match_the_oracle_over_segments() {
         use crate::lexical::index::inverted::searcher::InvertedIndexSearcher;
@@ -2979,7 +2991,7 @@ pub(crate) mod tests {
 
         let mut wrong = Vec::new();
         let mut matched = 0;
-        for case in 0..200 {
+        for case in 0..800 {
             let recipe = Recipe::random(&mut rng, 2);
             let want: Vec<u64> = docs
                 .iter()
@@ -2999,6 +3011,25 @@ pub(crate) mod tests {
             if found != want {
                 wrong.push(format!("case {case} {recipe:?}: {found:?} != {want:?}"));
             }
+            // And on the parallel path, which sets a top-level Boolean's
+            // clauses' documents together (Issue #2035).
+            let mut parallel: Vec<u64> = searcher
+                .search_with_collector_parallel(
+                    recipe.build(false),
+                    TopDocsCollector::new(1_000),
+                    true,
+                )
+                .unwrap()
+                .results()
+                .iter()
+                .map(|hit| hit.doc_id)
+                .collect();
+            parallel.sort_unstable();
+            if parallel != want {
+                wrong.push(format!(
+                    "case {case} {recipe:?}, parallel: {parallel:?} != {want:?}"
+                ));
+            }
             matched += usize::from(!want.is_empty());
         }
         assert!(
@@ -3007,6 +3038,6 @@ pub(crate) mod tests {
             wrong.len(),
             &wrong[..wrong.len().min(3)]
         );
-        assert!(matched >= 80, "{matched} of 200 queries match a document");
+        assert!(matched >= 320, "{matched} of 800 queries match a document");
     }
 }

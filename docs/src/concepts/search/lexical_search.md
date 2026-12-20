@@ -75,6 +75,8 @@ let query = BooleanQueryBuilder::new()
 | `MustNot` | Document MUST NOT match | `-term` or `NOT term` |
 | `Filter` | MUST match, but does not affect score | `+term^=0` (see [ConstantScoreQuery](#constantscorequery)) |
 
+`minimum_should_match` (`BooleanQuery::with_minimum_should_match`, `BooleanQueryBuilder::minimum_should_match`) is the number of `Should` clauses a document must match, as Lucene's `minimumNumberShouldMatch` (Issue #2035). A value above the number of `Should` clauses matches nothing, a value of 1 with no `Should` clause too, and a value equal to it requires every `Should` clause. The default, 0, makes the `Should` clauses optional next to a `Must` or `Filter` clause, and requires one of them without one, as 1 does. The value decides which documents match, not how they score: a match scores as it does under a value of 0. The query DSL does not set it.
+
 A `BooleanQuery` without a `Must` or `Should` clause — filters alone, negations alone, or both — gives every match the score 0, whatever its boost, as Lucene and Elasticsearch score filters and Elasticsearch a negation alone. Inside another query it adds nothing, and with a `min_score` above 0 it finds nothing. Until Issue #1744 it scored each match as a term that one document has once, except for filters alone in a parallel search, which scored 0.
 
 `Engine::search` refuses a query of more than 1024 leaf clauses, with its filter's, or of Boolean queries nested more than 30 levels deep, before anything is searched, as Lucene's `IndexSearcher.maxClauseCount` and Elasticsearch's `indices.query.bool.max_nested_depth` do (Issue #1965). Both are the defaults of the engine's [`QueryLimits`](../../laurus/engine.md#query-limits).
@@ -86,7 +88,7 @@ A clause whose matches cost more to confirm than to find, such as a phrase, is m
 - **The approximation** is the cheap part: for a phrase, the documents that hold a term of each of its positions.
 - **The check** is the costly part: the phrase's positions in one of those documents.
 
-A conjunction (the `Must` and `Filter` clauses, and the `Should` clauses under `minimum_should_match`), an exclusion (the `MustNot` clauses) and the Boolean's scorer move such a clause by its approximation. They check it only on a document where every clause's approximation agrees, and a conjunction checks its two-phase clauses cheapest first. A phrase `AND` a term thus reads the positions of the documents that hold the term and all of the phrase's terms, and of no others, but for these exceptions:
+A conjunction (the `Must` and `Filter` clauses, and the `Should` clauses under `minimum_should_match`, which it counts), an exclusion (the `MustNot` clauses) and the Boolean's scorer move such a clause by its approximation. They check it only on a document where every clause's approximation agrees, and a conjunction checks its two-phase clauses cheapest first. A phrase `AND` a term thus reads the positions of the documents that hold the term and all of the phrase's terms, and of no others, but for these exceptions:
 
 - A `parallel` search of a Boolean query searches each clause on its own, so a phrase there reads all its candidates.
 - A cacheable `Filter` clause that is not in the [filter result cache](#filter-result-cache) yet is read in full.
@@ -363,8 +365,8 @@ fewer than an eighth of those ids (19 MiB for a segment of 1,000,000 2-D
 points with consecutive ids, against 114 MiB for the map). A `MustNot`
 geo clause is led by the clauses it excludes from, as it is asked only about
 their documents: the rarest of the required clauses (or the `Should`
-clauses' disjunction under `minimum_should_match`, if rarer), the `Should`
-clauses' disjunction when there is no required clause, or every live
+clauses under `minimum_should_match`, if rarer), the `Should` clauses
+when there is no required clause, or every live
 document when there is no clause either. A geo query in a
 `ConstantScoreQuery` checks as the query it wraps, and its matches score the
 `ConstantScoreQuery`'s boost either way. A cacheable `Filter` clause, which

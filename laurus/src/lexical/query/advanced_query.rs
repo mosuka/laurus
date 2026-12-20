@@ -515,7 +515,8 @@ impl BooleanQueryBuilder {
         self
     }
 
-    /// Set minimum should match.
+    /// Set the minimum number of should clauses that must match (see
+    /// [`BooleanQuery::with_minimum_should_match`]).
     pub fn minimum_should_match(mut self, count: usize) -> Self {
         self.minimum_should_match = count;
         self

@@ -10,7 +10,7 @@ use crate::lexical::index::inverted::reader::InvertedIndexReader;
 use crate::lexical::query::constant_score::ConstantScoreQuery;
 use crate::lexical::query::matcher::{
     ConjunctionMatcher, ConjunctionNotMatcher, DisjunctionMatcher, EmptyMatcher, Matcher,
-    PreComputedMatcher,
+    MinShouldMatchMatcher, PreComputedMatcher,
 };
 use crate::lexical::query::scorer::Scorer;
 use crate::lexical::query::{HighlightTerm, Query, QueryShape, check_query_boost};
@@ -83,7 +83,8 @@ pub struct BooleanQuery {
     clauses: Vec<BooleanClause>,
     /// The boost factor for this query.
     boost: f32,
-    /// Minimum number of should clauses that must match.
+    /// Minimum number of should clauses that must match (see
+    /// [`with_minimum_should_match`](Self::with_minimum_should_match)).
     minimum_should_match: usize,
 }
 
@@ -129,6 +130,15 @@ impl BooleanQuery {
     }
 
     /// Set the minimum number of should clauses that must match.
+    ///
+    /// A document matches when it matches every `Must` and `Filter` clause,
+    /// no `MustNot` clause, and at least `minimum` of the `Should` clauses,
+    /// as Lucene's `minimumNumberShouldMatch`. A value above the number of
+    /// `Should` clauses matches nothing, a value of 1 with no `Should`
+    /// clause too, and a value equal to it requires every `Should` clause.
+    /// The default, 0, makes the `Should` clauses optional when there is a
+    /// `Must` or `Filter` clause, and requires one of them otherwise, as a
+    /// value of 1 does.
     pub fn with_minimum_should_match(mut self, minimum: usize) -> Self {
         self.minimum_should_match = minimum;
         self
@@ -341,6 +351,34 @@ fn exclusion(
     }))
 }
 
+/// The matchers a document must match for `minimum` (2 or more) of the
+/// `Should` clauses whose `matchers`, not moved to a match, are not
+/// exhausted (Issue #2035), or `None` when fewer clauses are left than
+/// `minimum`, so that nothing matches: each of them when exactly as many are
+/// left, as Lucene then requires every `SHOULD` clause, and otherwise one
+/// [`MinShouldMatchMatcher`], on its first match with `confirmed`, else on
+/// its first candidate. The clauses are counted in each reader, so a clause
+/// a segment does not hold does not count there.
+fn counted_should_matchers(
+    matchers: Vec<Box<dyn Matcher>>,
+    minimum: usize,
+    confirmed: bool,
+) -> Result<Option<Vec<Box<dyn Matcher>>>> {
+    debug_assert!(minimum >= 2);
+    if matchers.len() < minimum {
+        return Ok(None);
+    }
+    if matchers.len() == minimum {
+        return Ok(Some(matchers));
+    }
+    let matcher = if confirmed {
+        MinShouldMatchMatcher::new(matchers, minimum)?
+    } else {
+        MinShouldMatchMatcher::approximate(matchers, minimum)?
+    };
+    Ok(Some(vec![Box::new(matcher)]))
+}
+
 /// The query's two-phase matcher, not moved to a match, for a consumer that
 /// moves it in two phases (Issue #579), or else its matcher.
 fn two_phase_or_matcher(
@@ -381,8 +419,14 @@ impl BooleanQuery {
     ///
     /// Either way, a conjunction's clauses, the excluded clauses and the
     /// `Should` clauses under `minimum_should_match` are their two-phase
-    /// matchers, which the conjunction, the exclusion and the disjunction
-    /// move in two phases.
+    /// matchers, which the conjunction, the exclusion, the disjunction and
+    /// the [`MinShouldMatchMatcher`] that counts them move in two phases.
+    ///
+    /// A document matches `minimum_should_match` of the `Should` clauses
+    /// (Issue #2035): with a value above their number, nothing matches; in
+    /// a reader where exactly that many are not exhausted, each of them is
+    /// required; with a value of 2 or more, below that number, a
+    /// [`MinShouldMatchMatcher`] counts them.
     fn build_matcher(
         &self,
         reader: &dyn LexicalIndexReader,
@@ -396,6 +440,14 @@ impl BooleanQuery {
         let filter_clauses = self.clauses_by_occur(Occur::Filter);
         let should_clauses = self.clauses_by_occur(Occur::Should);
         let must_not_clauses = self.clauses_by_occur(Occur::MustNot);
+
+        // A document must match `minimum_should_match` of the `Should`
+        // clauses (Issue #2035): more than there are matches nothing, as in
+        // Lucene, a value of 1 with no `Should` clause too.
+        let minimum = self.minimum_should_match;
+        if minimum > should_clauses.len() {
+            return Ok(Box::new(EmptyMatcher::new()));
+        }
 
         // Combine Must and Filter clauses for matching (Filter behaves like Must)
         let mut required_clauses: Vec<&BooleanClause> = Vec::new();
@@ -445,8 +497,10 @@ impl BooleanQuery {
                 (matcher, lead)
             };
 
-            // If minimum_should_match is set and we have SHOULD clauses, combine them with MUST
-            if self.minimum_should_match > 0 && !should_clauses.is_empty() {
+            // With a `minimum_should_match`, which is no more than the
+            // `Should` clauses (checked above), a document must also match
+            // that many of them.
+            if minimum > 0 {
                 let mut should_matchers = Vec::new();
                 for clause in &should_clauses {
                     let matcher = two_phase_or_matcher(clause.query.as_ref(), reader)?;
@@ -455,7 +509,21 @@ impl BooleanQuery {
                     }
                 }
 
-                if !should_matchers.is_empty() {
+                if minimum >= 2 {
+                    // Counted (Issue #2035): each of them when exactly
+                    // as many are left in this reader.
+                    let Some(counted) = counted_should_matchers(should_matchers, minimum, false)?
+                    else {
+                        return Ok(Box::new(EmptyMatcher::new()));
+                    };
+                    for matcher in &counted {
+                        positive_lead = positive_lead.min(matcher.cost());
+                    }
+                    let mut matchers = Vec::with_capacity(counted.len() + 1);
+                    matchers.push(positive_matcher);
+                    matchers.extend(counted);
+                    positive_matcher = conjunction(matchers, two_phase)?;
+                } else if !should_matchers.is_empty() {
                     let should_matcher = if should_matchers.len() == 1 {
                         should_matchers.into_iter().next().unwrap()
                     } else {
@@ -502,10 +570,13 @@ impl BooleanQuery {
                 Ok(positive_matcher)
             }
         } else if !should_clauses.is_empty() {
-            // SHOULD clauses (possibly with MUST_NOT)
+            // SHOULD clauses (possibly with MUST_NOT). Counted ones, under a
+            // `minimum_should_match` of 2 or more, are their two-phase
+            // matchers, which the counting matcher confirms (Issue #2035).
+            let counted = minimum >= 2;
             let mut should_matchers = Vec::new();
             for clause in &should_clauses {
-                let matcher = if two_phase {
+                let matcher = if two_phase || counted {
                     two_phase_or_matcher(clause.query.as_ref(), reader)?
                 } else {
                     clause.query.matcher(reader)?
@@ -519,7 +590,18 @@ impl BooleanQuery {
                 return Ok(Box::new(EmptyMatcher::new()));
             }
 
-            let positive_matcher = if should_matchers.len() == 1 {
+            let positive_matcher = if counted {
+                let Some(mut matchers) =
+                    counted_should_matchers(should_matchers, minimum, !two_phase)?
+                else {
+                    return Ok(Box::new(EmptyMatcher::new()));
+                };
+                if matchers.len() == 1 {
+                    matchers.pop().unwrap()
+                } else {
+                    conjunction(matchers, two_phase)?
+                }
+            } else if should_matchers.len() == 1 {
                 should_matchers.into_iter().next().unwrap()
             } else if two_phase {
                 Box::new(DisjunctionMatcher::approximate(should_matchers))
@@ -527,10 +609,14 @@ impl BooleanQuery {
                 Box::new(DisjunctionMatcher::new(should_matchers))
             };
 
-            // Handle MUST_NOT clauses with SHOULD. The positive matcher
-            // holds a clause that is not exhausted (none returned an empty
-            // matcher above), so it is never exhausted itself; its cost, the
-            // clauses' sum, bounds the documents of their disjunction.
+            // Counted clauses may have no document in common.
+            if positive_matcher.is_exhausted() {
+                return Ok(positive_matcher);
+            }
+
+            // Handle MUST_NOT clauses with SHOULD. The positive matcher is
+            // not exhausted; its cost bounds the documents it gives: the
+            // clauses' sum for their disjunction.
             if !must_not_clauses.is_empty() {
                 let lead_cost = positive_matcher.cost();
                 let mut negative_matchers = Vec::new();
@@ -708,6 +794,16 @@ impl Query for BooleanQuery {
 
     fn is_empty(&self, reader: &dyn LexicalIndexReader) -> Result<bool> {
         if self.clauses.is_empty() {
+            return Ok(true);
+        }
+
+        // More `Should` clauses required than there are (Issue #2035).
+        let should_count = self
+            .clauses
+            .iter()
+            .filter(|clause| clause.occur == Occur::Should)
+            .count();
+        if self.minimum_should_match > should_count {
             return Ok(true);
         }
 
@@ -969,7 +1065,8 @@ impl BooleanQueryBuilder {
         self
     }
 
-    /// Set the minimum should match.
+    /// Set the minimum number of should clauses that must match (see
+    /// [`BooleanQuery::with_minimum_should_match`]).
     pub fn minimum_should_match(mut self, minimum: usize) -> Self {
         self.query = self.query.with_minimum_should_match(minimum);
         self

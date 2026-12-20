@@ -75,6 +75,8 @@ let query = BooleanQueryBuilder::new()
 | `MustNot` | ドキュメントがマッチしてはならない | `-term` または `NOT term` |
 | `Filter` | 必ずマッチする必要があるが、スコアには影響しない | `+term^=0`（[ConstantScoreQuery](#constantscorequery) を参照） |
 
+`minimum_should_match`（`BooleanQuery::with_minimum_should_match`、`BooleanQueryBuilder::minimum_should_match`）は、ドキュメントがマッチしなければならない `Should` 句の数です。Lucene の `minimumNumberShouldMatch` と同じです（Issue #2035）。`Should` 句の数を超える値では何もマッチせず、`Should` 句が無いときの 1 も同じです。`Should` 句の数と等しい値では、すべての `Should` 句が必須になります。既定の 0 では、`Must` 句か `Filter` 句があれば `Should` 句は任意になり、無ければ 1 と同じく `Should` 句のどれか 1 つが必要です。この値はどのドキュメントがマッチするかを決めるだけで、スコアは変えません。マッチのスコアは、値が 0 のときと同じです。クエリ DSL はこの値を設定しません。
+
 `Must` 句も `Should` 句も無い `BooleanQuery`（filter だけ、除外だけ、またはその両方）は、boost にかかわらず、どのマッチにもスコア 0 を付けます。Lucene と Elasticsearch の filter、Elasticsearch の除外だけのクエリと同じです。別のクエリの中では何も足さず、`min_score` が 0 より大きいと何も返しません。Issue #1744 までは、1 つのドキュメントに 1 回だけ現れる語のスコアを付けていました（並列検索の filter だけのクエリは 0 でした）。
 
 `Engine::search` は、filter と合わせて葉の節が 1024 個を超えるクエリや、Boolean のクエリが 30 段を超えて入れ子になったクエリを、検索の前に断ります。Lucene の `IndexSearcher.maxClauseCount` と Elasticsearch の `indices.query.bool.max_nested_depth` と同じです（Issue #1965）。どちらも engine の [`QueryLimits`](../../laurus/engine.md#クエリの上限) の既定値です。
@@ -86,7 +88,7 @@ let query = BooleanQueryBuilder::new()
 - **近似**は安い部分です。フレーズなら、各位置のタームのどれかを含むドキュメントです。
 - **確かめ**は高くつく部分です。そうしたドキュメントの中の、フレーズの位置です。
 
-AND（`Must` 句と `Filter` 句、および `minimum_should_match` の下の `Should` 句）、除外（`MustNot` 句）、Boolean の scorer は、このような句を近似で動かします。そして、すべての句の近似がそろうドキュメントでだけ確かめます。AND は、二相の句を安い確かめから順に確かめます。そのため、フレーズ `AND` タームは、そのタームとフレーズのすべてのタームを含むドキュメントの位置だけを読み、ほかは読みません。ただし、次の例外があります。
+AND（`Must` 句と `Filter` 句、および `minimum_should_match` の下で数える `Should` 句）、除外（`MustNot` 句）、Boolean の scorer は、このような句を近似で動かします。そして、すべての句の近似がそろうドキュメントでだけ確かめます。AND は、二相の句を安い確かめから順に確かめます。そのため、フレーズ `AND` タームは、そのタームとフレーズのすべてのタームを含むドキュメントの位置だけを読み、ほかは読みません。ただし、次の例外があります。
 
 - Boolean クエリの `parallel` の検索は、句を 1 つずつ単独で検索するので、そこのフレーズは候補を全部読みます。
 - キャッシュできる `Filter` 句は、まだ[フィルタ結果キャッシュ](#フィルタ結果キャッシュfilter-result-cache)に無いときに、全部を読みます。
@@ -359,8 +361,8 @@ doc id の索引だけの詰めた列として持ち続けます。並べ替え�
 20〜40 バイトの hash の索引になります（id が連続する 2 次元の 100 万点の 1 セグメントで
 19 MiB。表なら 114 MiB）。`MustNot` の geo の句は、除外される側のドキュメントについてだけ
 問われるので、その側が先頭になります。必須の句があれば、そのうち最も
-ドキュメントの少ない句（`minimum_should_match` の下の `Should` 句の OR の方が
-少なければ、その OR）、必須の句が無ければ `Should` 句の OR、どちらも無ければ
+ドキュメントの少ない句（`minimum_should_match` の下の `Should` 句の方が
+少なければ、その句）、必須の句が無ければ `Should` 句、どちらも無ければ
 生きているすべてのドキュメントです。`ConstantScoreQuery` で
 包んだ geo のクエリは、包まれたクエリと同じく確かめ、どちらの道でもマッチは
 `ConstantScoreQuery` の boost で採点されます。キャッシュできる `Filter` 句
