@@ -1,13 +1,14 @@
 //! Block-max MaxScore for a top-level disjunction, alone or with required
-//! clauses (Issues #2024 and #2034).
+//! clauses (Issues #2024, #2034 and #2036).
 //!
 //! A top-k search of a Boolean query of two or more `Should` clauses alone,
-//! or of one `Must` clause with one or more `Should` clauses, with no
-//! `minimum_should_match`, each a term, a synonym, a phrase or a graph
-//! phrase, runs on [`MaxScoreExecutor`] instead of the Boolean's scorer.
-//! Lucene's `BooleanScorerSupplier` runs the first on its
-//! `MaxScoreBulkScorer` and the second on its `ReqOptSumScorer`. The design
-//! follows Lucene's; the code is laurus's own.
+//! with any `minimum_should_match`, or of one `Must` clause with one or
+//! more `Should` clauses and no `minimum_should_match`, each a term, a
+//! synonym, a phrase or a graph phrase, runs on [`MaxScoreExecutor`]
+//! instead of the Boolean's scorer. Lucene's `BooleanScorerSupplier` runs
+//! the first on its `MaxScoreBulkScorer`, or with a `minimumNumberShouldMatch`
+//! above 1 on its `WANDScorer`, and the second on its `ReqOptSumScorer`.
+//! The design follows Lucene's; the code is laurus's own.
 //!
 //! The documents are cut into *outer windows* at the block boundaries of
 //! the clauses. In a window, each clause's bound is the largest bound of its
@@ -21,6 +22,21 @@
 //! cannot pass the floor. A clause's matcher is moved only to the documents
 //! that get that far. Without a floor (the top k is not full, or the
 //! collector counts an exact total), every clause is essential.
+//!
+//! With a `minimum_should_match` `m` above 1 (Issue #2036), a document must
+//! match `m` clauses, and any `m - 1` clauses may also be non-essential: a
+//! document that only they match cannot match enough, as Lucene's
+//! `WANDScorer` keeps clauses in its tail. A clause is thus non-essential
+//! when the non-essential clauses' bounds sum to no more than the floor, or
+//! when they are `m - 1` clauses at most. Without a floor, the `m - 1`
+//! clauses of the highest cost are non-essential, so that the `n - m + 1`
+//! cheapest are read, as Lucene counts the cost of such a disjunction. Each
+//! candidate counts the clauses it matches: one that cannot reach `m` with
+//! the non-essential clauses still to add is dropped, and one that matches
+//! fewer than `m` is not collected. The counting runs in its own instance
+//! of the search's loops, so that a disjunction that counts nothing runs
+//! the code it ran before. In a segment where fewer than `m` clauses match
+//! anything, no document matches, as `BooleanQuery::build_matcher` decides.
 //!
 //! With `Must` clauses (one, from [`is_maxscore_eligible`]; the executor
 //! takes any number), the one of the lowest cost leads: it is the only
@@ -96,21 +112,23 @@ fn is_maxscore_leaf(query: &dyn Query) -> bool {
 }
 
 /// The Boolean query when `query` runs on [`MaxScoreExecutor`]: `Must` and
-/// `Should` clauses only, with no `minimum_should_match`, each a leaf of
-/// [`is_maxscore_leaf`], and a boost that is not negative (or NaN), under
-/// which the clauses' bounds bound the query's scores. Either two or more
-/// `Should` clauses alone, which Lucene runs on its `MaxScoreBulkScorer`, or
-/// one `Must` clause with one or more `Should` clauses (Issue #2034), which
-/// Lucene runs on its `ReqOptSumScorer`.
+/// `Should` clauses only, each a leaf of [`is_maxscore_leaf`], and a boost
+/// that is not negative (or NaN), under which the clauses' bounds bound the
+/// query's scores. Either two or more `Should` clauses alone, with any
+/// `minimum_should_match`, which Lucene runs on its `MaxScoreBulkScorer` or,
+/// above 1, on its `WANDScorer` (Issue #2036), or one `Must` clause with one
+/// or more `Should` clauses and no `minimum_should_match` (Issue #2034),
+/// which Lucene runs on its `ReqOptSumScorer`. A `minimum_should_match` of
+/// 1 makes a `Should`-only query the disjunction it is without one.
 ///
 /// The others run on the Boolean's scorer, which scores every match: a
 /// conjunction alone, which Lucene runs on its
-/// `BlockMaxConjunctionBulkScorer`, and a disjunction with a
-/// `minimum_should_match` above 1, which it runs on its `WANDScorer`. The
-/// executor takes two or more `Must` clauses too, but the Boolean's scorer
-/// runs such a query faster on MS MARCO passages: it matches the `Must`
-/// clauses' conjunction before it scores, where the executor scores every
-/// document of the lead.
+/// `BlockMaxConjunctionBulkScorer`, and a `Must` clause with `Should`
+/// clauses under a `minimum_should_match`, whose `Should` clauses Lucene
+/// requires as a `WANDScorer`. The executor takes two or more `Must`
+/// clauses too, but the Boolean's scorer runs such a query faster on MS
+/// MARCO passages: it matches the `Must` clauses' conjunction before it
+/// scores, where the executor scores every document of the lead.
 ///
 /// A leaf without a block-max table, such as a `SynonymQuery` (#1257), a
 /// `PhraseQuery` or a `GraphPhraseQuery` (#1936), still qualifies: its
@@ -120,9 +138,10 @@ pub(crate) fn is_maxscore_eligible(query: &dyn Query) -> Option<&BooleanQuery> {
     // A negative boost turns the clauses' bounds into floors, and a NaN one
     // compares with nothing.
     let boost_is_not_negative = bq.boost() >= 0.0;
-    if bq.minimum_should_match() > 0 || !boost_is_not_negative {
+    if !boost_is_not_negative {
         return None;
     }
+    let minimum = bq.minimum_should_match();
     let (mut musts, mut shoulds) = (0, 0);
     for clause in bq.clauses() {
         if !is_maxscore_leaf(clause.query.as_ref()) {
@@ -136,7 +155,7 @@ pub(crate) fn is_maxscore_eligible(query: &dyn Query) -> Option<&BooleanQuery> {
     }
     let takes = match musts {
         0 => shoulds >= 2,
-        1 => shoulds >= 1,
+        1 => shoulds >= 1 && minimum == 0,
         _ => false,
     };
     takes.then_some(bq)
@@ -187,6 +206,9 @@ pub(crate) struct MaxScoreExecutor {
     ///
     /// [`BooleanScorer`]: crate::lexical::query::scorer::BooleanScorer
     boost: f32,
+    /// The `Should` clauses a document must match (Issue #2036); 0 or 1
+    /// counts none.
+    minimum: usize,
 }
 
 impl MaxScoreExecutor {
@@ -207,6 +229,7 @@ impl MaxScoreExecutor {
         Ok(Self {
             clauses,
             boost: boolean_query.boost(),
+            minimum: boolean_query.minimum_should_match(),
         })
     }
 
@@ -236,11 +259,20 @@ impl MaxScoreExecutor {
             .into_iter()
             .filter(|c| c.doc != u64::MAX)
             .collect();
-        if clauses.is_empty() {
+        // Fewer clauses left than a document must match: none matches.
+        if clauses.is_empty() || clauses.len() < self.minimum {
             return Ok(collector);
         }
-        let mut search = MaxScore::new(clauses, self.boost);
-        search.run(&mut collector, deadline)?;
+        let mut search = MaxScore::new(clauses, self.boost, self.minimum);
+        // The counting runs in its own instance of the loops, so that a
+        // disjunction that counts nothing runs the code it ran before. That
+        // instance is called out of line, so that it does not change how
+        // the other is inlined.
+        if self.minimum > 1 {
+            search.run_counting(&mut collector, deadline)?;
+        } else {
+            search.run::<C, false>(&mut collector, deadline)?;
+        }
         // The scratch goes back for the next search on this thread only
         // after a search that ended between windows, as each does unless an
         // error stopped it, so that it is all zeros.
@@ -290,10 +322,16 @@ struct Scratch {
     /// Each essential clause's score of each document of the inner window,
     /// at `offset * clauses + clause`; zero where the clause does not match.
     parts: Vec<f32>,
+    /// The essential clauses each document of the inner window matches, by
+    /// its offset, kept only under a `minimum_should_match` above 1.
+    counts: Vec<u32>,
     /// The documents found in an inner window, ascending.
     found: Vec<u64>,
     /// Their sums for the pruning.
     found_totals: Vec<f64>,
+    /// The clauses each one matches so far, kept only under a
+    /// `minimum_should_match` above 1.
+    found_counts: Vec<u32>,
     /// Where each one's row of scores starts in [`Self::found_parts`], or
     /// [`LONE`] for a document that only the clause read alone scored so
     /// far: its score is then its total, a single `f32` held exactly in
@@ -321,8 +359,10 @@ impl Scratch {
             totals: Vec::new(),
             bits: Vec::new(),
             parts: Vec::new(),
+            counts: Vec::new(),
             found: Vec::new(),
             found_totals: Vec::new(),
+            found_counts: Vec::new(),
             found_rows: Vec::new(),
             found_parts: Vec::new(),
         }
@@ -333,6 +373,7 @@ impl Scratch {
     fn reserve(&mut self, window: usize, clauses: usize) {
         if self.totals.len() < window {
             self.totals.resize(window, 0.0);
+            self.counts.resize(window, 0);
             self.bits.resize(window / 64, 0);
         }
         if self.parts.len() < window * clauses {
@@ -389,6 +430,11 @@ struct MaxScore {
     /// The `Must` clause of the lowest cost, when there is one: the only
     /// essential clause, whose documents are the candidates.
     lead: Option<usize>,
+    /// The `Should` clauses a document must match: above 1, any
+    /// `minimum - 1` clauses may be non-essential, since a document that
+    /// only they match cannot match enough (Issue #2036), as Lucene's
+    /// `WANDScorer` puts clauses in its tail.
+    minimum: usize,
     /// The postings read, for the deadline.
     read: u64,
     /// The count of postings read at which to check the deadline next.
@@ -397,7 +443,19 @@ struct MaxScore {
 }
 
 impl MaxScore {
-    fn new(clauses: Vec<Clause>, boost: f32) -> Self {
+    /// [`Self::run`] with the clauses a document matches counted (Issue
+    /// #2036), out of line: inlined, it would change how the instance that
+    /// counts nothing is inlined, which then runs slower.
+    #[inline(never)]
+    fn run_counting<C: Collector>(
+        &mut self,
+        collector: &mut C,
+        deadline: Option<&Interrupt>,
+    ) -> Result<()> {
+        self.run::<C, true>(collector, deadline)
+    }
+
+    fn new(clauses: Vec<Clause>, boost: f32, minimum: usize) -> Self {
         let n = clauses.len();
         let window = (WINDOW_SCORES / n).clamp(MIN_WINDOW, MAX_WINDOW) / 64 * 64;
         let mut scratch = SCRATCH
@@ -423,6 +481,7 @@ impl MaxScore {
             lone: 0,
             musts,
             lead,
+            minimum,
             read: 0,
             next_check: 0,
             clauses,
@@ -493,9 +552,12 @@ impl MaxScore {
     }
 
     /// Split the clauses into non-essential and essential ones by their
-    /// bounds and the floor. Returns whether a document of the window can
-    /// pass the floor: whether a clause is essential.
-    fn partition(&mut self, floor: f64) -> bool {
+    /// bounds and the floor, and with `COUNT`, under a
+    /// `minimum_should_match` above 1, by their number too: up to
+    /// `minimum - 1` clauses are non-essential whatever their bounds.
+    /// Returns whether a document of the window can pass the floor: whether
+    /// a clause is essential.
+    fn partition<const COUNT: bool>(&mut self, floor: f64) -> bool {
         if let Some(lead) = self.lead {
             return self.partition_required(lead, floor);
         }
@@ -517,7 +579,7 @@ impl MaxScore {
         for at in 0..n {
             let i = self.scratch_order[at];
             let with = sum + f64::from(self.clauses[i].bound);
-            if self.upper(with) <= floor {
+            if self.upper(with) <= floor || (COUNT && self.split + 1 < self.minimum) {
                 sum = with;
                 self.order[self.split] = i;
                 self.prefix[self.split] = with;
@@ -640,6 +702,33 @@ impl MaxScore {
         self.next_floor = f64::NEG_INFINITY;
     }
 
+    /// Without a floor, under a `minimum_should_match` above 1: the
+    /// `minimum - 1` clauses of the highest cost are non-essential, so that
+    /// the `n - minimum + 1` cheapest are read, as Lucene's cost of such a
+    /// disjunction counts them. Their bounds over the rest of the documents
+    /// must be read first: a floor may appear within a window.
+    fn count_partition(&mut self) {
+        let n = self.clauses.len();
+        let clauses = &self.clauses;
+        self.scratch_order.clear();
+        self.scratch_order.extend(0..n);
+        self.scratch_order
+            .sort_unstable_by(|&a, &b| clauses[b].cost.total_cmp(&clauses[a].cost).then(a.cmp(&b)));
+        let split = self.minimum - 1;
+        let mut sum = 0.0;
+        for at in 0..n {
+            let i = self.scratch_order[at];
+            self.order[at] = i;
+            if at < split {
+                sum += f64::from(self.clauses[i].bound);
+                self.prefix[at] = sum;
+            }
+        }
+        self.split = split;
+        self.required = n;
+        self.next_floor = f64::NEG_INFINITY;
+    }
+
     /// Read `clause`'s postings before `upto`, at most a batch of them, and
     /// score them into the batch. Returns how many.
     fn fill(&mut self, clause: usize, upto: u64) -> Result<usize> {
@@ -663,7 +752,7 @@ impl MaxScore {
 
     /// Read the essential clause `clause` alone up to `upto`, its documents
     /// the candidates: no other essential clause has a document before it.
-    fn read_alone(&mut self, clause: usize, upto: u64) -> Result<()> {
+    fn read_alone<const COUNT: bool>(&mut self, clause: usize, upto: u64) -> Result<()> {
         let n = self.fill(clause, upto)?;
         self.lone = clause;
         let s = &mut self.scratch;
@@ -671,12 +760,15 @@ impl MaxScore {
         s.found_totals
             .extend(s.batch.scores[..n].iter().map(|&score| f64::from(score)));
         s.found_rows.resize(s.found_rows.len() + n, LONE);
+        if COUNT {
+            s.found_counts.resize(s.found_counts.len() + n, 1);
+        }
         Ok(())
     }
 
     /// Read the essential clauses' postings from `top` up to `to` into the
     /// inner window, and hand its documents on as candidates, ascending.
-    fn read_window(&mut self, top: u64, to: u64) -> Result<()> {
+    fn read_window<const COUNT: bool>(&mut self, top: u64, to: u64) -> Result<()> {
         let n_clauses = self.clauses.len();
         debug_assert!(to - top <= self.window as u64, "a window too long");
         for at in self.split..self.order.len() {
@@ -690,6 +782,11 @@ impl MaxScore {
                     s.totals[i] += f64::from(score);
                     s.parts[i * n_clauses + clause] = score;
                 }
+                if COUNT {
+                    for &doc in &s.batch.docs[..n] {
+                        s.counts[(doc - top) as usize] += 1;
+                    }
+                }
             }
         }
         let s = &mut self.scratch;
@@ -701,6 +798,9 @@ impl MaxScore {
                 left &= left - 1;
                 s.found.push(top + i as u64);
                 s.found_totals.push(std::mem::take(&mut s.totals[i]));
+                if COUNT {
+                    s.found_counts.push(std::mem::take(&mut s.counts[i]));
+                }
                 s.found_rows.push(s.found_parts.len());
                 // Moved and cleared in one pass: a call to copy a few
                 // scores costs more than the loop.
@@ -712,9 +812,11 @@ impl MaxScore {
     }
 
     /// Add the non-essential clauses' scores to the candidates that can
-    /// still pass the floor, and collect the ones that do. Returns whether
-    /// the collector needs more.
-    fn finish<C: Collector>(&mut self, collector: &mut C) -> Result<bool> {
+    /// still pass the floor, and collect the ones that do. With `COUNT`,
+    /// under a `minimum_should_match` above 1, a candidate must also still
+    /// be able to match, and in the end match, that many clauses. Returns
+    /// whether the collector needs more.
+    fn finish<C: Collector, const COUNT: bool>(&mut self, collector: &mut C) -> Result<bool> {
         let n_clauses = self.clauses.len();
         let mut n = self.scratch.found.len();
         for at in (0..self.split).rev() {
@@ -725,18 +827,24 @@ impl MaxScore {
             // Drop the candidates that cannot pass the floor even with all
             // the non-essential clauses still to add.
             let rest = self.prefix[at];
+            // Under a `minimum_should_match` above 1, the clauses a
+            // candidate must still match among the `at + 1` left.
+            let needed = self.minimum.saturating_sub(at + 1) as u32;
             let mut kept = 0;
             for i in 0..n {
-                if self.upper(self.scratch.found_totals[i] + rest) > floor {
-                    self.keep(i, kept);
+                if self.upper(self.scratch.found_totals[i] + rest) > floor
+                    && (!COUNT || self.scratch.found_counts[i] >= needed)
+                {
+                    self.keep::<COUNT>(i, kept);
                     kept += 1;
                 }
             }
             n = kept;
             let clause = self.order[at];
             // A `Must` clause bounded at zero, as under a zero boost, still
-            // drops the candidates it does not match.
-            if self.clauses[clause].bound == 0.0 && !self.clauses[clause].must {
+            // drops the candidates it does not match, and a counted clause
+            // still counts.
+            if self.clauses[clause].bound == 0.0 && !self.clauses[clause].must && !COUNT {
                 continue;
             }
             let below = if at > 0 { self.prefix[at - 1] } else { 0.0 };
@@ -761,11 +869,14 @@ impl MaxScore {
                     total += f64::from(score);
                     let row = self.row(i);
                     self.scratch.found_parts[row + clause] = score;
+                    if COUNT {
+                        self.scratch.found_counts[i] += 1;
+                    }
                 } else if required {
                     continue;
                 }
                 self.scratch.found_totals[i] = total;
-                self.keep(i, kept);
+                self.keep::<COUNT>(i, kept);
                 kept += 1;
             }
             n = kept;
@@ -773,7 +884,11 @@ impl MaxScore {
         let s = &mut self.scratch;
         let boost = self.boost as f32;
         let mut floor = collector.min_competitive();
+        let minimum = self.minimum as u32;
         for i in 0..n {
+            if COUNT && s.found_counts[i] < minimum {
+                continue;
+            }
             // The sum of `BooleanScorer::score`: in the clauses' order, from
             // +0.0, then times the boost. The clauses a document does not
             // match add +0.0, which changes no bit of a sum begun at +0.0.
@@ -802,12 +917,15 @@ impl MaxScore {
 
     /// Move the candidate `from` to the slot `to`, at or before it.
     #[inline]
-    fn keep(&mut self, from: usize, to: usize) {
+    fn keep<const COUNT: bool>(&mut self, from: usize, to: usize) {
         if from != to {
             let s = &mut self.scratch;
             s.found[to] = s.found[from];
             s.found_totals[to] = s.found_totals[from];
             s.found_rows[to] = s.found_rows[from];
+            if COUNT {
+                s.found_counts[to] = s.found_counts[from];
+            }
         }
     }
 
@@ -833,11 +951,16 @@ impl MaxScore {
         s.found_totals.clear();
         s.found_rows.clear();
         s.found_parts.clear();
+        s.found_counts.clear();
     }
 
     /// The search: outer windows, each split into essential and
     /// non-essential clauses, read in inner windows.
-    fn run<C: Collector>(&mut self, collector: &mut C, deadline: Option<&Interrupt>) -> Result<()> {
+    fn run<C: Collector, const COUNT: bool>(
+        &mut self,
+        collector: &mut C,
+        deadline: Option<&Interrupt>,
+    ) -> Result<()> {
         let window = self.window as u64;
         let mut inner = FIRST_WINDOW.min(window);
         let mut min_size = 1u64;
@@ -869,9 +992,12 @@ impl MaxScore {
                     c.advance(min)?;
                 }
                 self.read_bounds(min, u64::MAX);
-                self.partition(f64::NEG_INFINITY);
+                self.partition::<false>(f64::NEG_INFINITY);
                 // Split again as soon as the collector has a floor.
                 self.next_floor = f64::NEG_INFINITY;
+            } else if no_floor && COUNT {
+                self.read_bounds(min, u64::MAX);
+                self.count_partition();
             } else if no_floor {
                 self.all_essential();
             } else {
@@ -885,7 +1011,7 @@ impl MaxScore {
                 end = self.window_end(min, min_size);
                 let competes = loop {
                     self.read_bounds(min, end);
-                    if !self.partition(floor) {
+                    if !self.partition::<COUNT>(floor) {
                         break false;
                     }
                     // Fewer clauses may be essential than the window was cut
@@ -946,15 +1072,15 @@ impl MaxScore {
                 if second - top >= window / 2 {
                     // The other essential clauses are far: read this one
                     // alone up to them.
-                    self.read_alone(first, end.min(second))?;
+                    self.read_alone::<COUNT>(first, end.min(second))?;
                 } else {
-                    self.read_window(top, end.min(top.saturating_add(inner)))?;
+                    self.read_window::<COUNT>(top, end.min(top.saturating_add(inner)))?;
                     if no_floor {
                         inner = (inner * 2).min(window);
                     }
                 }
                 candidates += self.scratch.found.len() as u64;
-                if !self.finish(collector)? {
+                if !self.finish::<C, COUNT>(collector)? {
                     return Ok(());
                 }
                 let floor = collector.min_competitive();
@@ -982,10 +1108,13 @@ mod tests {
     use crate::lexical::query::collector::{CountCollector, TopDocsCollector};
     use crate::lexical::query::matcher::PreComputedMatcher;
     use crate::lexical::query::scorer::{BoundProbe, FailingScorer, Scorer};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
-    /// Eligibility: two or more `Should` leaves, or one `Must` leaf with
-    /// one or more `Should` leaves (Issue #2034), no
-    /// `minimum_should_match`, and a boost that is not negative. The
+    /// Eligibility: two or more `Should` leaves, with any
+    /// `minimum_should_match` (Issue #2036), or one `Must` leaf with one or
+    /// more `Should` leaves and no `minimum_should_match` (Issue #2034), and
+    /// a boost that is not negative. The
     /// searcher's tests check the results on a real index.
     #[test]
     fn eligibility_takes_should_leaves_alone_or_with_must_leaves() {
@@ -1055,12 +1184,17 @@ mod tests {
             .build();
         assert!(is_maxscore_eligible(&nested_must).is_none());
 
-        let msm = BooleanQueryBuilder::new()
-            .should(Box::new(TermQuery::new("text", "x")))
-            .should(Box::new(TermQuery::new("text", "y")))
-            .minimum_should_match(2)
-            .build();
-        assert!(is_maxscore_eligible(&msm).is_none());
+        // Issue #2036: `Should` leaves alone, with any
+        // `minimum_should_match`, even one above their number, which
+        // matches nothing.
+        for minimum in [1, 2, 3] {
+            let msm = BooleanQueryBuilder::new()
+                .should(Box::new(TermQuery::new("text", "x")))
+                .should(Box::new(TermQuery::new("text", "y")))
+                .minimum_should_match(minimum)
+                .build();
+            assert!(is_maxscore_eligible(&msm).is_some(), "minimum {minimum}");
+        }
 
         let nested = BooleanQueryBuilder::new()
             .should(Box::new(TermQuery::new("text", "x")))
@@ -1123,6 +1257,7 @@ mod tests {
                 })
                 .collect(),
             boost,
+            minimum: 0,
         }
     }
 
@@ -1687,6 +1822,332 @@ mod tests {
         assert!(ran_out >= 250, "{ran_out} Must clauses that end first");
         assert!(pruned > 700, "{pruned} pruned searches");
         assert!(tied >= 400, "{tied} top k with ties");
+    }
+
+    /// An executor over the clauses of a case, all `Should` clauses, of
+    /// which a document must match `minimum` (Issue #2036).
+    fn counted_executor(case: &[TableScorer], minimum: usize, boost: f32) -> MaxScoreExecutor {
+        let mut executor = table_executor(case, boost);
+        executor.minimum = minimum;
+        executor
+    }
+
+    /// An exhaustive search of a case, all `Should` clauses, of which a
+    /// document must match `minimum`, as `BooleanScorer` scores the
+    /// documents `MinShouldMatchMatcher` matches: its clauses' scores added
+    /// in their order from +0.0, times the boost, in doc id order.
+    fn counted_exhaustive<C: Collector>(
+        case: &[TableScorer],
+        minimum: usize,
+        boost: f32,
+        mut collector: C,
+    ) -> C {
+        for doc in matching_docs(case, &vec![false; case.len()]) {
+            let mut score = 0.0_f32;
+            let mut matched = 0;
+            for clause in case {
+                if let Ok(i) = clause.docs.binary_search(&doc) {
+                    score += clause.scores[i];
+                    matched += 1;
+                }
+            }
+            if matched >= minimum {
+                collector.collect(doc, score * boost).unwrap();
+            }
+        }
+        collector
+    }
+
+    /// Issue #2036: with a `minimum_should_match` of 2 up to one above the
+    /// number of clauses, the executor returns what an exhaustive search
+    /// returns: the documents that match that many clauses, in the same
+    /// order, with the same scores to the bit. One clause in eight scores
+    /// zero everywhere, as a leaf boosted by zero does, so that its bound is
+    /// zero and it is non-essential first; it still counts. The cases' own
+    /// clauses already include clauses that match nothing, have no blocks or
+    /// end before the others.
+    #[test]
+    fn with_a_minimum_should_match_the_top_k_and_scores_equal_an_exhaustive_search() {
+        let mut cases = Cases(2036);
+        let mut matched = 0;
+        let mut zero = 0;
+        let mut all = 0;
+        let mut above = 0;
+        let mut pruned = 0;
+        let mut tied = 0;
+        for n in 0..300 {
+            let mut case = cases.case();
+            let clauses = case.len();
+            for clause in case.iter_mut() {
+                if cases.below(8) == 0 {
+                    clause.scores.iter_mut().for_each(|s| *s = 0.0);
+                    zero += 1;
+                }
+            }
+            // From 2 up to one above the number of clauses, a few values per
+            // case.
+            let mut minimums = vec![2, clauses, clauses + 1];
+            minimums.push(2 + cases.below(clauses as u64) as usize);
+            minimums.sort_unstable();
+            minimums.dedup();
+            let boost = [1.0, 0.7, 2.5][n % 3];
+            for minimum in minimums {
+                all += usize::from(minimum == clauses);
+                above += usize::from(minimum > clauses);
+                let matches = counted_exhaustive(
+                    &case,
+                    minimum,
+                    boost,
+                    TopDocsCollector::new(1).with_total_hits_threshold(Some(u64::MAX)),
+                )
+                .total_hits();
+                matched += matches;
+                for k in [1, 5, 20, 1_000] {
+                    for threshold in [None, Some(30), Some(u64::MAX)] {
+                        let collector =
+                            || TopDocsCollector::new(k).with_total_hits_threshold(threshold);
+                        let expected = counted_exhaustive(&case, minimum, boost, collector());
+                        let actual = counted_executor(&case, minimum, boost)
+                            .run(collector(), None)
+                            .unwrap();
+                        let hits = |c: &TopDocsCollector| -> Vec<(u64, u32)> {
+                            c.results()
+                                .iter()
+                                .map(|h| (h.doc_id, h.score.to_bits()))
+                                .collect()
+                        };
+                        let at = format!(
+                            "case {n}, {clauses} clauses, minimum {minimum}, top {k}, \
+                             threshold {threshold:?}"
+                        );
+                        let want = hits(&expected);
+                        assert_eq!(hits(&actual), want, "hits of {at}");
+                        let counted_first = (k as u64).max(threshold.unwrap_or(0)).min(matches);
+                        if threshold == Some(u64::MAX) {
+                            assert_eq!(actual.total_hits(), matches, "total of {at}");
+                        } else {
+                            assert!(actual.total_hits() >= counted_first, "total of {at}");
+                        }
+                        if actual.total_hits() < matches {
+                            pruned += 1;
+                        }
+                        if want.windows(2).any(|w| w[0].1 == w[1].1) {
+                            tied += 1;
+                        }
+                    }
+                }
+            }
+        }
+        // The cases do what they are for: many documents of enough clauses,
+        // clauses that score zero, a minimum of every clause and one above
+        // it, searches that skip matches, and ties in the top k.
+        assert!(matched > 10_000, "{matched} documents of enough clauses");
+        assert!(zero >= 100, "{zero} clauses that score zero");
+        assert!(all >= 250, "{all} minimums of every clause");
+        assert!(above >= 250, "{above} minimums above the clauses");
+        assert!(pruned > 1_000, "{pruned} pruned searches");
+        assert!(tied >= 300, "{tied} top k with ties");
+    }
+
+    /// A [`TableScorer`] that counts the documents it scores.
+    #[derive(Debug)]
+    struct CountingScorer {
+        inner: TableScorer,
+        scored: Arc<AtomicUsize>,
+    }
+
+    impl Scorer for CountingScorer {
+        fn score(&self, doc_id: u64, term_freq: f32, field_length: Option<f32>) -> Result<f32> {
+            self.scored.fetch_add(1, AtomicOrdering::Relaxed);
+            self.inner.score(doc_id, term_freq, field_length)
+        }
+
+        fn boost(&self) -> f32 {
+            self.inner.boost()
+        }
+
+        fn set_boost(&mut self, boost: f32) {
+            self.inner.set_boost(boost);
+        }
+
+        fn max_score(&self) -> f32 {
+            self.inner.max_score()
+        }
+
+        fn block_max_score_at(&self, doc_id: u64) -> f32 {
+            self.inner.block_max_score_at(doc_id)
+        }
+
+        fn current_block_max_score(&self, doc_id: u64) -> f32 {
+            self.inner.current_block_max_score(doc_id)
+        }
+
+        fn next_block_boundary(&self, doc_id: u64) -> Option<u64> {
+            self.inner.next_block_boundary(doc_id)
+        }
+
+        fn max_score_between(&self, from: u64, to: u64) -> f32 {
+            self.inner.max_score_between(from, to)
+        }
+
+        fn name(&self) -> &'static str {
+            "CountingScorer"
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// Issue #2036: under a `minimum_should_match` of 3 over 3 clauses, the
+    /// first clause, on 40,000 documents, is read only on the 400 that the
+    /// other two hold, with or without a floor: `minimum - 1` clauses are
+    /// non-essential whatever their bounds. Its bound, 10, is above any
+    /// score of a match (1.2), so that the bounds alone would make it the
+    /// only essential clause once the top 1 has a floor, and every clause
+    /// is essential without one. The 400 candidates are more than one read
+    /// of a clause takes, so that the floor comes while they are read.
+    #[test]
+    fn a_minimum_should_match_leaves_its_costliest_clauses_non_essential() {
+        let rare: Vec<u64> = (0..40_000).step_by(100).collect();
+        let first = TableScorer {
+            scores: (0..40_000u64)
+                .map(|d| if d.is_multiple_of(100) { 1.0 } else { 10.0 })
+                .collect(),
+            docs: (0..40_000).collect(),
+            blocked: false,
+        };
+        let low = TableScorer {
+            scores: vec![0.1; rare.len()],
+            docs: rare.clone(),
+            blocked: false,
+        };
+        let case = [first, low.clone(), low];
+        for threshold in [None, Some(u64::MAX)] {
+            let scored = Arc::new(AtomicUsize::new(0));
+            let clauses = case
+                .iter()
+                .enumerate()
+                .map(|(i, clause)| {
+                    let scorer: Box<dyn Scorer> = if i == 0 {
+                        Box::new(CountingScorer {
+                            inner: clause.clone(),
+                            scored: Arc::clone(&scored),
+                        })
+                    } else {
+                        Box::new(clause.clone())
+                    };
+                    (scorer, clause.docs.clone())
+                })
+                .collect();
+            let mut executor = executor(clauses, 1.0);
+            executor.minimum = 3;
+            let collector = || TopDocsCollector::new(1).with_total_hits_threshold(threshold);
+            let actual = executor.run(collector(), None).unwrap();
+            let expected = counted_exhaustive(&case, 3, 1.0, collector());
+            let hits = |c: &TopDocsCollector| -> Vec<(u64, u32)> {
+                c.results()
+                    .iter()
+                    .map(|h| (h.doc_id, h.score.to_bits()))
+                    .collect()
+            };
+            assert_eq!(hits(&actual), hits(&expected), "threshold {threshold:?}");
+            let scored = scored.load(AtomicOrdering::Relaxed);
+            assert!(
+                scored <= rare.len(),
+                "threshold {threshold:?}: the first clause scored {scored} documents"
+            );
+        }
+    }
+
+    /// Issue #2036: without a floor, under a `minimum_should_match` of 3
+    /// over 3 clauses, a candidate that the second costliest clause does
+    /// not hold is dropped before the costliest is read: it can no longer
+    /// match 3. The rare clause holds every 200th of 4,000 documents, the
+    /// second every 400th and two more in every 200, so that the costliest
+    /// clause is read on the 10 documents they share only, not on the 20 the
+    /// rare one holds.
+    #[test]
+    fn a_candidate_that_cannot_match_the_minimum_is_dropped_before_the_rest_is_read() {
+        let every = |step: usize| -> Vec<u64> { (0..4_000).step_by(step).collect() };
+        let table = |docs: Vec<u64>| TableScorer {
+            scores: vec![0.5; docs.len()],
+            docs,
+            blocked: true,
+        };
+        // The second clause holds more documents than the rare one, so that
+        // it is non-essential with the first.
+        let second: Vec<u64> = (0..4_000u64)
+            .filter(|d| d.is_multiple_of(400) || d % 200 == 7 || d % 200 == 9)
+            .collect();
+        let case = [table(every(1)), table(second), table(every(200))];
+        let shared = 10;
+        for (k, threshold) in [(1, Some(u64::MAX)), (1_000_000, None)] {
+            let scored = Arc::new(AtomicUsize::new(0));
+            let clauses = case
+                .iter()
+                .enumerate()
+                .map(|(i, clause)| {
+                    let scorer: Box<dyn Scorer> = if i == 0 {
+                        Box::new(CountingScorer {
+                            inner: clause.clone(),
+                            scored: Arc::clone(&scored),
+                        })
+                    } else {
+                        Box::new(clause.clone())
+                    };
+                    (scorer, clause.docs.clone())
+                })
+                .collect();
+            let mut executor = executor(clauses, 1.0);
+            executor.minimum = 3;
+            let collector = || TopDocsCollector::new(k).with_total_hits_threshold(threshold);
+            let actual = executor.run(collector(), None).unwrap();
+            let expected = counted_exhaustive(&case, 3, 1.0, collector());
+            assert_eq!(actual.total_hits(), shared as u64, "top {k}");
+            assert_eq!(expected.total_hits(), shared as u64, "top {k}");
+            let scored = scored.load(AtomicOrdering::Relaxed);
+            assert!(
+                scored <= shared,
+                "top {k}: the costliest clause scored {scored} documents"
+            );
+        }
+    }
+
+    /// Issue #2036: in a segment where fewer clauses match anything than a
+    /// document must match, the executor collects nothing, though a document
+    /// matches every clause that does, as `BooleanQuery::build_matcher`
+    /// gives such a segment no matcher. It does not split such clauses at
+    /// all: a minimum far above them would leave more non-essential clauses
+    /// than there are.
+    #[test]
+    fn too_few_clauses_with_matches_collect_nothing() {
+        let some = TableScorer {
+            docs: vec![1, 2, 3],
+            scores: vec![1.0; 3],
+            blocked: true,
+        };
+        let none = TableScorer {
+            docs: Vec::new(),
+            scores: Vec::new(),
+            blocked: true,
+        };
+        let case = [some.clone(), some, none];
+        let threshold = Some(u64::MAX);
+        let collector = || TopDocsCollector::new(10).with_total_hits_threshold(threshold);
+        let two = counted_executor(&case, 2, 1.0)
+            .run(collector(), None)
+            .unwrap();
+        assert_eq!(two.total_hits(), 3, "two of the three clauses");
+        let three = counted_executor(&case, 3, 1.0)
+            .run(collector(), None)
+            .unwrap();
+        assert_eq!(three.total_hits(), 0, "three of the three clauses");
+        assert!(three.results().is_empty());
+        let ten = counted_executor(&case, 10, 1.0)
+            .run(collector(), None)
+            .unwrap();
+        assert_eq!(ten.total_hits(), 0, "ten of the three clauses");
     }
 
     /// Issue #2024: the pruning raises sums of bounds by more than the

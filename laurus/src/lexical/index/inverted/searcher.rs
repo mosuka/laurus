@@ -3836,6 +3836,16 @@ mod tests {
     /// A `BooleanQuery` on `body` of `clauses`, each a `Must` clause when
     /// marked `true` and a `Should` clause otherwise, boosted by `boost`.
     fn phrase_clauses(clauses: &[(bool, PhraseOrClause)], boost: f32) -> Box<dyn Query> {
+        counted_phrase_clauses(clauses, 0, boost)
+    }
+
+    /// [`phrase_clauses`], with a `minimum_should_match` of `minimum`
+    /// (Issue #2036).
+    fn counted_phrase_clauses(
+        clauses: &[(bool, PhraseOrClause)],
+        minimum: usize,
+        boost: f32,
+    ) -> Box<dyn Query> {
         use crate::lexical::query::phrase::PhraseQuery;
         use crate::lexical::query::synonym::SynonymQuery;
 
@@ -3864,7 +3874,7 @@ mod tests {
                 builder.should(query)
             };
         }
-        let mut query = builder.build();
+        let mut query = builder.build().with_minimum_should_match(minimum);
         query.set_boost(boost);
         Box::new(query)
     }
@@ -4601,6 +4611,228 @@ mod tests {
                 "musts {musts:?}: a deleted document in the top 50"
             );
         }
+    }
+
+    // ---- A `minimum_should_match` above 1, Issue #2036 -------------------
+
+    /// Issue #2036: `Should` clauses for a `minimum_should_match`: three
+    /// terms; a phrase, a synonym and a term; a graph phrase and two terms;
+    /// and three terms of which the index lacks one.
+    fn counted_ors() -> Vec<Vec<(bool, PhraseOrClause)>> {
+        use PhraseOrClause::*;
+        let should = |clauses: &[PhraseOrClause]| clauses.iter().map(|&c| (false, c)).collect();
+        vec![
+            should(&[Term("red"), Term("green"), Term("blue")]),
+            should(&[
+                Phrase(&["red", "green"], 0),
+                Synonym(&["blue", "green"]),
+                Term("red"),
+            ]),
+            should(&[
+                Graph(RED_BLUE_GREEN, 0, Some(RED_DOUBLED)),
+                Term("blue"),
+                Term("green"),
+            ]),
+            should(&[Term("red"), Term("absent"), Term("blue")]),
+        ]
+    }
+
+    /// Issue #2036: a `Should`-only query, with a `minimum_should_match`
+    /// from 1 to one above its clauses, runs on block-max MaxScore and
+    /// returns the top k that exhaustive scoring does, where the Boolean's
+    /// scorer counts the clauses with `MinShouldMatchMatcher`, across
+    /// corpora, boosts and k, on one segment. In the per-segment fanout, its
+    /// top k equals the unpruned one, and an exact total equals the count of
+    /// the Boolean's matcher.
+    #[test]
+    fn maxscore_top_k_is_exact_with_a_minimum_should_match() {
+        for seed in [0u64, 1, 2, 3] {
+            let store = build_phrase_block_store(seed, 1);
+            let reader = store.reader_for_tests().unwrap();
+            let searcher = InvertedIndexSearcher::from_arc(Arc::clone(&reader));
+            for clauses in counted_ors() {
+                for minimum in 1..=clauses.len() + 1 {
+                    let query = counted_phrase_clauses(&clauses, minimum, 1.0);
+                    let query = query.rewrite(reader.as_ref()).unwrap().unwrap_or(query);
+                    let boolean = is_maxscore_eligible(query.as_ref())
+                        .unwrap_or_else(|| panic!("{clauses:?}, minimum {minimum}: not eligible"));
+                    assert!(
+                        MaxScoreExecutor::new(boolean, reader.as_ref()).is_ok(),
+                        "{clauses:?}, minimum {minimum}: the query must run on block-max MaxScore"
+                    );
+                    for boost in [1.0f32, 2.5, 0.0] {
+                        let query = counted_phrase_clauses(&clauses, minimum, boost);
+                        for k in [1usize, 3, 10, 1_000] {
+                            let label = format!(
+                                "seed {seed}, {clauses:?}, minimum {minimum}, boost {boost}, k {k}"
+                            );
+                            assert_top_k_is_exact(&searcher, query.as_ref(), k, &label);
+                        }
+                    }
+                }
+            }
+        }
+        for seed in [0u64, 1] {
+            let store = build_phrase_block_store(seed, 4);
+            let searcher = InvertedIndexSearcher::from_arc(store.reader_for_tests().unwrap());
+            for clauses in counted_ors() {
+                for minimum in 2..=clauses.len() + 1 {
+                    let query = || counted_phrase_clauses(&clauses, minimum, 1.0);
+                    for k in [1usize, 3, 10] {
+                        let label =
+                            format!("fanout, seed {seed}, {clauses:?}, minimum {minimum}, k {k}");
+                        assert_fanout_top_k_is_exact(&store, query().as_ref(), k, &label);
+                    }
+                    let total = store
+                        .search(
+                            LexicalSearchRequest::new(query())
+                                .limit(3)
+                                .track_total_hits(TrackTotalHits::Exact),
+                        )
+                        .unwrap()
+                        .total_hits
+                        .unwrap();
+                    let count = searcher.count(LexicalSearchRequest::new(query())).unwrap();
+                    assert_eq!(
+                        total.value, count,
+                        "fanout, seed {seed}, {clauses:?}, minimum {minimum}: exact total"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Issue #2036: over several segments with deleted documents and many
+    /// ties, the top k of 3, 12 and 40 terms under a `minimum_should_match`
+    /// of 2, 3, their number and one more equals the unpruned search's to
+    /// the bit, and an exact total, which the executor counts without a
+    /// floor, equals the count of the Boolean's matcher.
+    #[test]
+    fn maxscore_with_a_minimum_should_match_is_exact_over_segments_with_deletes() {
+        let store = build_tied_store_with_deletes();
+        let searcher = InvertedIndexSearcher::from_arc(store.reader_for_tests().unwrap());
+        let terms: Vec<String> = (0..40).map(|t| format!("t{t}")).collect();
+        let terms: Vec<&str> = terms.iter().map(String::as_str).collect();
+        let sets: [&[&str]; 3] = [&terms[..3], &terms[8..20], &terms[..]];
+        for set in sets {
+            for minimum in [2, 3, set.len(), set.len() + 1] {
+                let query = || -> Box<dyn Query> {
+                    let mut builder = BooleanQueryBuilder::new();
+                    for term in set {
+                        builder = builder.should(Box::new(TermQuery::new("body", *term)));
+                    }
+                    Box::new(builder.minimum_should_match(minimum).build())
+                };
+                let at = format!("{} terms, minimum {minimum}", set.len());
+                assert!(is_maxscore_eligible(query().as_ref()).is_some(), "{at}");
+                for k in [1usize, 3, 10, 50] {
+                    assert_fanout_top_k_is_exact(
+                        &store,
+                        query().as_ref(),
+                        k,
+                        &format!("{at}, k {k}"),
+                    );
+                }
+                let total = store
+                    .search(
+                        LexicalSearchRequest::new(query())
+                            .limit(3)
+                            .track_total_hits(TrackTotalHits::Exact),
+                    )
+                    .unwrap()
+                    .total_hits
+                    .unwrap();
+                let live = searcher.count(LexicalSearchRequest::new(query())).unwrap();
+                assert_eq!(total.value, live, "{at}: exact total");
+                if minimum == 2 {
+                    assert!(live > 10, "{at}: {live} live matches");
+                }
+                let top = store
+                    .search(LexicalSearchRequest::new(query()).limit(50))
+                    .unwrap()
+                    .hits;
+                assert!(
+                    top.iter().all(|hit| !hit.doc_id.is_multiple_of(7)),
+                    "{at}: a deleted document in the top 50"
+                );
+                if minimum == 2 && set.len() > 3 {
+                    assert!(
+                        top.windows(2).any(|w| w[0].score == w[1].score),
+                        "{at}: no tie in the top 50"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Issue #2036: under a `minimum_should_match` of 2, block-max MaxScore
+    /// checks a phrase's positions on fewer candidates once the top k holds
+    /// documents above the other clauses' bounds, and the searcher's top-k
+    /// entry takes this path. "red green" is in all of 1,000 documents,
+    /// "gold", many times, in every 50th, and "silver" in every 10th of the
+    /// others, so that 100 documents match two clauses, the 20 of "gold"
+    /// above the rest. A search for the top 3 checks fewer candidates than
+    /// one whose k no heap fills, which reads the two cheaper clauses'
+    /// documents, as a `minimum_should_match` allows without a floor, and
+    /// that one fewer than the matcher-driven path, which checks a match
+    /// twice (its matcher's and its scorer's own).
+    #[test]
+    fn maxscore_checks_fewer_phrase_candidates_under_a_minimum_should_match() {
+        use crate::Document;
+        use crate::lexical::query::phrase::test_hooks::candidates_checked;
+        use crate::lexical::store::LexicalStore;
+        use crate::lexical::store::config::LexicalIndexConfig;
+        use PhraseOrClause::*;
+
+        let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let store = LexicalStore::new(storage, LexicalIndexConfig::default()).unwrap();
+        for id in 0..1000u64 {
+            let text = if id.is_multiple_of(50) {
+                "red green gold gold gold gold gold filler"
+            } else if id.is_multiple_of(10) {
+                "red green silver filler filler filler"
+            } else {
+                "red green filler filler filler filler"
+            };
+            let doc = Document::builder().add_text("body", text).build();
+            store.upsert_document(id, doc).unwrap();
+        }
+        store.commit().unwrap();
+        let searcher = InvertedIndexSearcher::from_arc(store.reader_for_tests().unwrap());
+        let clauses = [
+            (false, Phrase(&["red", "green"], 0)),
+            (false, Term("gold")),
+            (false, Term("silver")),
+        ];
+        let query = || counted_phrase_clauses(&clauses, 2, 1.0);
+        let checked = |k: usize, maxscore: bool| {
+            let before = candidates_checked();
+            if maxscore {
+                let found = searcher
+                    .search_with_collector(query(), TopDocsCollector::new(k))
+                    .unwrap();
+                assert_eq!(found.results().len(), k.min(100), "top {k}");
+            } else {
+                searcher
+                    .search_with_collector(query(), NonBmwTopDocs(TopDocsCollector::new(k)))
+                    .unwrap();
+            }
+            candidates_checked() - before
+        };
+        for k in [3usize, 1_000_000] {
+            assert_top_k_is_exact(&searcher, query().as_ref(), k, "red green, gold, silver");
+        }
+        let pruned = checked(3, true);
+        let unpruned = checked(1_000_000, true);
+        let regular = checked(3, false);
+        assert!(
+            pruned < unpruned,
+            "MaxScore checked {pruned} candidates for the top 3, {unpruned} unpruned"
+        );
+        assert!(
+            unpruned < regular,
+            "MaxScore checked {unpruned} candidates unpruned, the matcher-driven path {regular}"
+        );
     }
 
     // ---- A floor shared by the segments of the fanout, Issue #1866 -------
