@@ -836,6 +836,335 @@ impl Matcher for DisjunctionMatcher {
     }
 }
 
+/// A matcher of the documents that match at least `minimum` of its
+/// sub-matchers (Issue #2035): a Boolean query's `Should` clauses under a
+/// `minimum_should_match` of 2 or more, fewer than the clauses, as Lucene's
+/// `WANDScorer` counts them.
+///
+/// Its approximation is the documents where `minimum` sub-matchers'
+/// approximations are. To find the next one, it takes the `minimum`
+/// sub-matchers on the smallest documents: if they are all on one, that is
+/// the candidate; otherwise no document before the largest of theirs has
+/// `minimum` sub-matchers on it, as the others are on or past that one, so
+/// the sub-matchers before it move there, and it looks again. A candidate
+/// matches when `minimum` of the sub-matchers on it match, the ones that are
+/// not two-phase counted first and the two-phase ones asked cheapest
+/// [`Matcher::match_cost`] first.
+///
+/// Made by [`approximate`](Self::approximate), it is on its first candidate,
+/// not confirmed; made by [`new`](Self::new), on its first match. Its `next`
+/// and `skip_to` land on confirmed matches.
+#[derive(Debug)]
+pub struct MinShouldMatchMatcher {
+    /// The sub-matchers past the current document, ordered by document.
+    heap: BinaryHeap<MatcherEntry>,
+    /// The sub-matchers on the current document: at least `minimum` of
+    /// them while the matcher is not exhausted.
+    lead: Vec<MatcherEntry>,
+    /// How many sub-matchers a document must match: 2 or more.
+    minimum: usize,
+    /// Current document ID.
+    current_doc: u64,
+    /// Whether this matcher is exhausted.
+    exhausted: bool,
+    /// Whether `current_doc` is a confirmed match.
+    confirmed: bool,
+    /// Cost estimate: the sum of the costs of the sub-matchers but the
+    /// `minimum - 1` most costly ones, as Lucene estimates a
+    /// `minimumNumberShouldMatch`: a match is a document of one of them.
+    cost: u64,
+    /// Whether a sub-matcher is two-phase, which makes this one two-phase.
+    two_phase: bool,
+}
+
+impl MinShouldMatchMatcher {
+    /// Create a matcher of `minimum` (2 or more) of `matchers`, which are
+    /// not moved to a match, as
+    /// [`Query::two_phase_matcher`](crate::lexical::query::Query::two_phase_matcher)
+    /// gives them, for a consumer that moves it in two phases: on its first
+    /// candidate, not confirmed. With fewer `matchers` that are not
+    /// exhausted than `minimum`, it is exhausted.
+    pub fn approximate(matchers: Vec<Box<dyn Matcher>>, minimum: usize) -> Result<Self> {
+        let minimum = minimum.max(2);
+        let mut heap = BinaryHeap::with_capacity(matchers.len());
+        let mut costs = Vec::with_capacity(matchers.len());
+        let mut two_phase = false;
+        for matcher in matchers {
+            if matcher.is_exhausted() || matcher.doc_id() == u64::MAX {
+                continue;
+            }
+            costs.push(matcher.cost());
+            two_phase |= matcher.is_two_phase();
+            heap.push(MatcherEntry::new(matcher));
+        }
+        costs.sort_unstable();
+        let cost = costs
+            .iter()
+            .take((costs.len() + 1).saturating_sub(minimum))
+            .fold(0u64, |sum, &cost| sum.saturating_add(cost));
+        let lead = Vec::with_capacity(heap.len());
+        let mut matcher = MinShouldMatchMatcher {
+            heap,
+            lead,
+            minimum,
+            current_doc: u64::MAX,
+            exhausted: false,
+            confirmed: false,
+            cost,
+            two_phase,
+        };
+        matcher.find_candidate()?;
+        Ok(matcher)
+    }
+
+    /// Create a matcher of `minimum` (2 or more) of `matchers`, which are
+    /// not moved to a match, on its first match.
+    pub fn new(matchers: Vec<Box<dyn Matcher>>, minimum: usize) -> Result<Self> {
+        let mut matcher = Self::approximate(matchers, minimum)?;
+        matcher.confirm_from_current()?;
+        Ok(matcher)
+    }
+
+    /// From an empty `lead`, move to the first candidate at or past the
+    /// sub-matchers' documents, and take the sub-matchers on it into
+    /// `lead`; or exhaust the matcher when fewer than `minimum` are left.
+    fn find_candidate(&mut self) -> Result<()> {
+        debug_assert!(self.lead.is_empty());
+        self.confirmed = false;
+        let minimum = self.minimum;
+        loop {
+            if self.heap.len() < minimum {
+                self.heap.clear();
+                self.current_doc = u64::MAX;
+                self.exhausted = true;
+                return Ok(());
+            }
+            for _ in 0..minimum {
+                if let Some(entry) = self.heap.pop() {
+                    self.lead.push(entry);
+                }
+            }
+            let first = self.lead[0].doc;
+            let last = self.lead[minimum - 1].doc;
+            if first == last {
+                while let Some(top) = self.heap.peek_mut()
+                    && top.doc == first
+                {
+                    self.lead.push(PeekMut::pop(top));
+                }
+                self.current_doc = first;
+                return Ok(());
+            }
+            // No document before `last` has `minimum` sub-matchers on it:
+            // the sub-matchers left in the heap are on or past `last`.
+            for mut entry in self.lead.drain(..) {
+                if entry.doc < last {
+                    let doc = entry.matcher.approximate_advance(last)?;
+                    if doc == u64::MAX {
+                        continue;
+                    }
+                    debug_assert!(doc >= last, "a sub-matcher did not move");
+                    entry.doc = doc;
+                }
+                self.heap.push(entry);
+            }
+        }
+    }
+
+    /// Move the sub-matchers on the current document with `step`, which
+    /// returns the document a sub-matcher moved to, back into the heap,
+    /// leaving those that ran out.
+    fn release_lead(
+        &mut self,
+        mut step: impl FnMut(&mut dyn Matcher) -> Result<u64>,
+    ) -> Result<()> {
+        for mut entry in self.lead.drain(..) {
+            let doc = step(entry.matcher.as_mut())?;
+            if doc != u64::MAX {
+                entry.doc = doc;
+                self.heap.push(entry);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `minimum` of the sub-matchers on the current document pass
+    /// `check` (`approximation_on_doc` or `matches`): those that are not
+    /// two-phase pass at once, and the two-phase ones are asked cheapest
+    /// first, until enough passed or too few are left to. Asking moves no
+    /// document.
+    fn count_on_current(
+        &mut self,
+        mut check: impl FnMut(&mut dyn Matcher) -> Result<bool>,
+    ) -> Result<bool> {
+        let minimum = self.minimum;
+        let mut passed = self
+            .lead
+            .iter()
+            .filter(|entry| !entry.matcher.is_two_phase())
+            .count();
+        if passed >= minimum {
+            return Ok(true);
+        }
+        let mut left = self.lead.len() - passed;
+        if passed + left < minimum {
+            return Ok(false);
+        }
+        self.lead.sort_unstable_by(|a, b| {
+            let key = |entry: &MatcherEntry| {
+                if entry.matcher.is_two_phase() {
+                    entry.matcher.match_cost()
+                } else {
+                    f32::NEG_INFINITY
+                }
+            };
+            key(a).total_cmp(&key(b))
+        });
+        for entry in self
+            .lead
+            .iter_mut()
+            .filter(|entry| entry.matcher.is_two_phase())
+        {
+            left -= 1;
+            if check(entry.matcher.as_mut())? {
+                passed += 1;
+                if passed >= minimum {
+                    return Ok(true);
+                }
+            } else if passed + left < minimum {
+                return Ok(false);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The first match from the current document on.
+    fn confirm_from_current(&mut self) -> Result<bool> {
+        loop {
+            if self.exhausted {
+                return Ok(false);
+            }
+            if self.matches()? {
+                return Ok(true);
+            }
+            self.approximate_next()?;
+        }
+    }
+}
+
+impl Matcher for MinShouldMatchMatcher {
+    fn doc_id(&self) -> u64 {
+        self.current_doc
+    }
+
+    fn next(&mut self) -> Result<bool> {
+        if self.exhausted {
+            return Ok(false);
+        }
+        self.approximate_next()?;
+        self.confirm_from_current()
+    }
+
+    fn skip_to(&mut self, target: u64) -> Result<bool> {
+        if self.exhausted {
+            return Ok(false);
+        }
+        if target > self.current_doc {
+            self.approximate_advance(target)?;
+        }
+        self.confirm_from_current()
+    }
+
+    fn is_two_phase(&self) -> bool {
+        self.two_phase
+    }
+
+    fn approximate_next(&mut self) -> Result<u64> {
+        if self.exhausted {
+            return Ok(u64::MAX);
+        }
+        self.release_lead(|matcher| matcher.approximate_next())?;
+        self.find_candidate()?;
+        Ok(self.current_doc)
+    }
+
+    fn approximate_advance(&mut self, target: u64) -> Result<u64> {
+        if self.exhausted {
+            return Ok(u64::MAX);
+        }
+        if target <= self.current_doc {
+            return Ok(self.current_doc);
+        }
+        self.release_lead(|matcher| matcher.approximate_advance(target))?;
+        while let Some(mut top) = self.heap.peek_mut()
+            && top.doc < target
+        {
+            let doc = top.matcher.approximate_advance(target)?;
+            if doc == u64::MAX {
+                PeekMut::pop(top);
+            } else {
+                debug_assert!(doc >= target, "a sub-matcher did not move");
+                top.doc = doc;
+                // Dropping `top` sifts it down.
+            }
+        }
+        self.find_candidate()?;
+        Ok(self.current_doc)
+    }
+
+    fn approximation_on_doc(&mut self) -> Result<bool> {
+        if self.exhausted {
+            return Ok(false);
+        }
+        if self.confirmed {
+            return Ok(true);
+        }
+        self.count_on_current(|matcher| matcher.approximation_on_doc())
+    }
+
+    fn matches(&mut self) -> Result<bool> {
+        if self.exhausted {
+            return Ok(false);
+        }
+        if self.confirmed {
+            return Ok(true);
+        }
+        let found = self.count_on_current(|matcher| matcher.matches())?;
+        self.confirmed = found;
+        Ok(found)
+    }
+
+    fn match_cost(&self) -> f32 {
+        self.lead
+            .iter()
+            .chain(self.heap.iter())
+            .map(|entry| entry.matcher.match_cost())
+            .sum()
+    }
+
+    fn cost(&self) -> u64 {
+        self.cost
+    }
+
+    /// The sum of the term frequencies of the sub-matchers on the current
+    /// document, as each reports its own: a phrase not confirmed there
+    /// reports none.
+    fn term_freq(&self) -> u64 {
+        self.lead
+            .iter()
+            .map(|entry| entry.matcher.term_freq())
+            .sum()
+    }
+
+    fn is_exhausted(&self) -> bool {
+        self.exhausted
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
 /// A matcher that implements conjunction (AND) of multiple matchers.
 ///
 /// It leads with its cheapest matcher that is not two-phase, or with its
@@ -3153,11 +3482,14 @@ mod tests {
     /// sub-matchers are made, at random, on their first match or not. A
     /// third of the fake two-phase matchers fail once, on the first call of
     /// a random method at or past a random document, which the tree's
-    /// construction may reach: the error is then returned.
+    /// construction may reach: the error is then returned. With `kinds` of
+    /// 4, a compound may also be a [`MinShouldMatchMatcher`] of 2 or more
+    /// of its sub-matchers (Issue #2035).
     fn random_compound(
         rng: &mut Seeded,
         depth: u32,
         approximate: bool,
+        kinds: u64,
     ) -> Result<(Box<dyn Matcher>, Vec<u64>, bool)> {
         const UNIVERSE: u64 = 200;
         const METHODS: [&str; 4] = [
@@ -3190,15 +3522,19 @@ mod tests {
         if depth == 0 || rng.below(3) == 0 {
             return Ok(leaf(rng));
         }
-        let kind = rng.below(3);
+        let kind = rng.below(kinds);
         // A disjunction for confirmed moves made from sub-matchers on their
         // matches, half of the time.
         let settled_disjunction = kind == 1 && !approximate && rng.below(2) == 0;
-        let n = 2 + rng.below(2) as usize;
+        let n = if kind == 3 {
+            2 + rng.below(3) as usize
+        } else {
+            2 + rng.below(2) as usize
+        };
         let mut children = Vec::with_capacity(n);
         for _ in 0..n {
             let child_approximate = !settled_disjunction && rng.below(3) != 0;
-            children.push(random_compound(rng, depth - 1, child_approximate)?);
+            children.push(random_compound(rng, depth - 1, child_approximate, kinds)?);
         }
         if settled_disjunction {
             // A disjunction built for confirmed moves may still be made
@@ -3238,6 +3574,20 @@ mod tests {
                     DisjunctionMatcher::approximate(matchers)
                 };
                 let positioned = settled_disjunction || !matcher.is_two_phase();
+                Ok((Box::new(matcher), docs, positioned))
+            }
+            3 => {
+                let minimum = 2 + rng.below(n as u64 - 1) as usize;
+                let docs: Vec<u64> = (0..UNIVERSE)
+                    .filter(|&d| children.iter().filter(|(_, c, _)| has(c, d)).count() >= minimum)
+                    .collect();
+                let matchers = children.into_iter().map(|(m, _, _)| m).collect();
+                let matcher = if approximate {
+                    MinShouldMatchMatcher::approximate(matchers, minimum)?
+                } else {
+                    MinShouldMatchMatcher::new(matchers, minimum)?
+                };
+                let positioned = !approximate || !matcher.is_two_phase();
                 Ok((Box::new(matcher), docs, positioned))
             }
             _ => {
@@ -3337,15 +3687,32 @@ mod tests {
     /// a search.
     #[test]
     fn compound_matchers_follow_the_two_phase_contract() {
-        let mut rng = Seeded(579);
+        // Set from a run: about half of the count it saw.
+        check_the_two_phase_contract(579, 3, 32);
+    }
+
+    /// Issue #2035: the compound matchers of
+    /// `compound_matchers_follow_the_two_phase_contract`, and matchers of 2
+    /// or more of their sub-matchers, which count them, nested in them and
+    /// over them, follow the two-phase contract the same way.
+    #[test]
+    fn min_should_match_matchers_follow_the_two_phase_contract() {
+        // Set from a run: about half of the count it saw.
+        check_the_two_phase_contract(2035, 4, 42);
+    }
+
+    /// 300 random compounds of `kinds` from `seed`, each under 60 random
+    /// moves and checks, against the documents they match; at least
+    /// `min_errors` of them meet an error.
+    fn check_the_two_phase_contract(seed: u64, kinds: u64, min_errors: u32) {
+        let mut rng = Seeded(seed);
         let mut wrong = Vec::new();
         let mut moves = 0;
-        // Set from a run: about half of the count it saw.
-        const MIN_ERRORS: u32 = 32;
         let mut errors = 0;
         for case in 0..300 {
             let approximate = case % 2 == 1;
-            let Ok((mut matcher, docs, positioned)) = random_compound(&mut rng, 2, approximate)
+            let Ok((mut matcher, docs, positioned)) =
+                random_compound(&mut rng, 2, approximate, kinds)
             else {
                 errors += 1;
                 continue;
@@ -3389,7 +3756,7 @@ mod tests {
             &wrong[..wrong.len().min(5)]
         );
         assert!(moves >= 5_000, "{moves} moves");
-        assert!(errors >= MIN_ERRORS, "{errors} errors");
+        assert!(errors >= min_errors, "{errors} errors");
     }
 
     /// Issue #579: an error from a two-phase matcher's approximate move or
@@ -3437,6 +3804,64 @@ mod tests {
             disjunction.approximate_next().is_err(),
             "a disjunction made from sub-matchers on their matches"
         );
+    }
+
+    /// Issue #2035: a matcher of 2 or 3 of three posting matchers steps
+    /// through the documents in that many of them, `next` and `skip_to`
+    /// alike, and costs the sum of the costs of all but the most costly
+    /// `minimum - 1` of them; one of fewer sub-matchers than it needs is
+    /// exhausted; and an error from a two-phase sub-matcher's `matches`
+    /// reaches the caller.
+    #[test]
+    fn a_min_should_match_matcher_counts_its_sub_matchers() {
+        let sets: [&[u64]; 3] = [&[1, 2, 3, 5, 8], &[2, 3, 8, 9], &[3, 5, 9, 10, 11, 12]];
+        let clauses = || {
+            sets.iter()
+                .map(|docs| conjunction_test_clause(docs))
+                .collect()
+        };
+        let drain = |matcher: &mut MinShouldMatchMatcher| {
+            let mut docs = vec![matcher.doc_id()];
+            while matcher.next().unwrap() {
+                docs.push(matcher.doc_id());
+            }
+            docs
+        };
+
+        let mut two = MinShouldMatchMatcher::new(clauses(), 2).unwrap();
+        assert_eq!(two.cost(), 4 + 5);
+        assert_eq!(drain(&mut two), vec![2, 3, 5, 8, 9]);
+        let mut three = MinShouldMatchMatcher::new(clauses(), 3).unwrap();
+        assert_eq!(three.cost(), 4);
+        assert_eq!(drain(&mut three), vec![3]);
+
+        let mut skipping = MinShouldMatchMatcher::new(clauses(), 2).unwrap();
+        assert!(skipping.skip_to(4).unwrap());
+        assert_eq!(skipping.doc_id(), 5);
+        assert!(skipping.skip_to(9).unwrap());
+        assert_eq!(skipping.doc_id(), 9);
+        assert!(!skipping.skip_to(10).unwrap());
+        assert!(skipping.is_exhausted());
+
+        let fewer = MinShouldMatchMatcher::new(vec![conjunction_test_clause(&[1, 2])], 2).unwrap();
+        assert!(fewer.is_exhausted());
+        assert_eq!(fewer.doc_id(), u64::MAX);
+
+        // The failing sub-matcher is asked `matches` on 3, the first
+        // document where two sub-matchers are.
+        let candidates: Vec<u64> = (0..20).collect();
+        let failing = FakeTwoPhase::new(candidates.clone(), candidates, 1).failing("matches", 3);
+        let mut counting = MinShouldMatchMatcher::approximate(
+            vec![
+                Box::new(failing),
+                conjunction_test_clause(&[3, 7]),
+                conjunction_test_clause(&[7]),
+            ],
+            2,
+        )
+        .unwrap();
+        assert_eq!(counting.doc_id(), 3);
+        assert!(counting.matches().is_err(), "an error from `matches`");
     }
 
     /// Issue #579: a conjunction leads with a matcher that is not
