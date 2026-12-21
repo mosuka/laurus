@@ -13,7 +13,7 @@ use ahash::AHashMap;
 use bytes::Bytes;
 use lru::LruCache;
 use parking_lot::Mutex;
-use roaring::{RoaringBitmap, RoaringTreemap};
+use roaring::RoaringTreemap;
 
 use crate::analysis::analyzer::analyzer::Analyzer;
 use crate::analysis::analyzer::standard::StandardAnalyzer;
@@ -40,6 +40,7 @@ use crate::lexical::index::structures::bkd_tree::{BKDReader, BKDTree};
 use crate::lexical::index::structures::dictionary::BlockTermDictionary;
 use crate::lexical::index::structures::dictionary::TermCursor;
 use crate::lexical::index::structures::dictionary::TermInfo;
+use crate::lexical::index::structures::doc_bit_set::MatchingDocsBuilder;
 use crate::lexical::index::structures::doc_values::{DocValuesReader, verify_doc_values};
 use crate::lexical::index::structures::highlight_offsets::{
     HIGHLIGHT_OFFSETS_SUFFIX, HighlightOffsetsReader, decode_record,
@@ -48,6 +49,7 @@ use crate::lexical::index::structures::norms::{NormsColumn, NormsReader};
 use crate::lexical::index::structures::readings::ReadingsReader;
 use crate::lexical::query::Query;
 use crate::lexical::reader::FieldStats;
+use crate::lexical::reader::MatchingDocs;
 use crate::lexical::reader::PostingIterator;
 use crate::lexical::search::searcher::{DocValueLookup, HighlightTokensLookup};
 use crate::maintenance::deletion::DeletionBitmap;
@@ -1135,14 +1137,6 @@ impl SegmentCore {
     }
 }
 
-/// The set of `ids`, which ascend strictly.
-fn ascending_bitmap(ids: &[u32]) -> RoaringBitmap {
-    RoaringBitmap::from_sorted_iter(ids.iter().copied()).unwrap_or_else(|_| {
-        debug_assert!(false, "the ids must ascend strictly");
-        ids.iter().copied().collect()
-    })
-}
-
 impl SegmentReader {
     /// Return a reference to the segment metadata.
     ///
@@ -2150,7 +2144,20 @@ impl SegmentReader {
     }
 
     /// The live documents of this segment that hold a term of `field` that
-    /// `automaton` matches (Issue #1740).
+    /// `automaton` matches (Issue #1740), as a set: [`Self::matching_docs`]
+    /// in one form.
+    pub(crate) fn docs_of_matching_terms(
+        &self,
+        field: &str,
+        automaton: &dyn Automaton,
+    ) -> Result<RoaringTreemap> {
+        Ok(self.matching_docs(field, automaton)?.into_treemap())
+    }
+
+    /// The live documents of this segment that hold a term of `field` that
+    /// `automaton` matches (Issue #1740), as a set while they are few and as
+    /// a bit set over the segment's doc ids once the matching terms' doc ids
+    /// reach 1/128 of them (Issue #2041; [`MatchingDocsBuilder`]).
     ///
     /// The posting lists are read as far as their doc ids, past the posting
     /// cache: the lists of a broad expansion would push those of other queries
@@ -2163,17 +2170,13 @@ impl SegmentReader {
     /// check hold [`CHECK_INTERVAL`](crate::engine::interrupt::CHECK_INTERVAL)
     /// documents or more, besides the walk's own checks. A segment without a
     /// postings part builds each term's list from all its stored documents, so
-    /// there the check comes before every term (Issue #1965).
-    pub(crate) fn docs_of_matching_terms(
+    /// there the check comes before every term (Issue #1965), and its
+    /// documents are always a set.
+    pub(crate) fn matching_docs(
         &self,
         field: &str,
         automaton: &dyn Automaton,
-    ) -> Result<RoaringTreemap> {
-        /// Doc ids of short lists gathered before they are sorted into the set.
-        const BATCH: usize = 1 << 16;
-        /// A list of this many doc ids or more goes into the set on its own.
-        const LONG: usize = 1 << 10;
-
+    ) -> Result<MatchingDocs> {
         let part = self.core.postings_part()?;
         if matches!(part, PostingsPart::Missing) {
             // No postings part: `postings` answers from the stored documents
@@ -2192,17 +2195,10 @@ impl SegmentReader {
                 }
                 Ok(())
             })?;
-            return Ok(docs);
+            return Ok(MatchingDocs::Sparse(docs));
         }
 
-        let mut docs = RoaringBitmap::new();
-        let mut batch: Vec<u32> = Vec::new();
-        let flush = |batch: &mut Vec<u32>, docs: &mut RoaringBitmap| {
-            batch.sort_unstable();
-            batch.dedup();
-            *docs |= ascending_bitmap(batch);
-            batch.clear();
-        };
+        let mut docs = MatchingDocsBuilder::new(self.info.min_doc_id, self.info.max_doc_id);
         let mut unchecked: u64 = 0;
         let mut ids = [0u32; BLOCK_LEN];
         let mut list_ids: Vec<u32> = Vec::new();
@@ -2215,7 +2211,9 @@ impl SegmentReader {
             // entries too.
             let info = &cursor.term_info()?;
             // Each block's doc ids only; its frequencies and positions are
-            // passed over by their byte ends (Issue #589).
+            // passed over by their byte ends (Issue #589). The checks refuse a
+            // list with an id outside the segment's span before the builder
+            // gets it.
             list_ids.clear();
             self.core
                 .posting_bytes(part, info)
@@ -2230,23 +2228,11 @@ impl SegmentReader {
                 })
                 .map_err(|e| self.name_corruption(field, term, e))?;
             unchecked += list_ids.len() as u64;
-            if list_ids.len() >= LONG {
-                docs |= ascending_bitmap(&list_ids);
-            } else {
-                batch.extend_from_slice(&list_ids);
-                if batch.len() >= BATCH {
-                    flush(&mut batch, &mut docs);
-                }
-            }
+            docs.add_ascending(&list_ids);
             Ok(())
         })?;
-        flush(&mut batch, &mut docs);
-
-        let docs = RoaringTreemap::from_bitmaps([(0, docs)]);
-        Ok(match self.deletions() {
-            Some(deleted) => docs - deleted.ids(),
-            None => docs,
-        })
+        let deletions = self.deletions();
+        Ok(docs.build(deletions.as_deref().map(DeletedDocs::ids)))
     }
 
     /// Check the posting list opened for `field:term` against the dictionary
@@ -3874,6 +3860,25 @@ impl crate::lexical::reader::LexicalIndexReader for InvertedIndexReader {
                 .docs_of_matching_terms(field, automaton)?;
         }
         Ok(Some(docs))
+    }
+
+    fn matching_docs(
+        &self,
+        field: &str,
+        automaton: &dyn Automaton,
+    ) -> Result<Option<MatchingDocs>> {
+        self.check_closed()?;
+        // A bit set spans one segment's doc ids, so the documents of several
+        // segments are united as a set. A search fans out to the segments,
+        // each with a reader of its own (Issue #2041).
+        if let [segment] = self.segment_readers.as_slice() {
+            return Ok(Some(
+                segment.read().unwrap().matching_docs(field, automaton)?,
+            ));
+        }
+        Ok(self
+            .docs_of_matching_terms(field, automaton)?
+            .map(MatchingDocs::Sparse))
     }
 
     fn matching_terms(
@@ -6834,6 +6839,88 @@ mod tests {
 
         let docs = segment.docs_of_matching_terms("body", &PrefixAutomaton::new(prefix))?;
         Ok(docs.iter().collect())
+    }
+
+    /// Issue #2041: a segment gives the live documents of a multi-term
+    /// query as a bit set once the matching terms' doc ids reach 1/128 of
+    /// its span, and as a set below it; either way they are the documents
+    /// that hold a matching term, without the segment's deletions. Its
+    /// documents start above doc id 0, and the deletions include both ends
+    /// of its span. A reader over two segments gives their union as a set.
+    #[test]
+    fn matching_docs_are_a_bit_set_once_dense() {
+        use crate::lexical::index::LexicalIndex;
+        use crate::lexical::index::inverted::core::automaton::PrefixAutomaton;
+        use crate::lexical::index::inverted::{InvertedIndex, InvertedIndexConfig};
+        use crate::lexical::reader::MatchingDocs;
+        use crate::storage::memory::{MemoryStorage, MemoryStorageConfig};
+
+        // `t<doc % 97>` spreads every document over 97 short lists, `common`
+        // is in every one, and `rare` in 7 of the second segment's 3,000,
+        // under the 23 ids at which it turns dense.
+        let body = |doc: u64| {
+            let mut words = format!("common t{}", doc % 97);
+            if doc.is_multiple_of(500) {
+                words.push_str(" rare");
+            }
+            words
+        };
+        let deleted = |doc: u64| doc.is_multiple_of(11) || doc == 300 || doc == 3_299;
+        let storage: Arc<dyn crate::storage::Storage> =
+            Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let index = InvertedIndex::create(storage, InvertedIndexConfig::default()).unwrap();
+        for docs in [0..300u64, 300..3_300] {
+            let mut writer = index.writer().unwrap();
+            for doc in docs {
+                let document = crate::Document::builder()
+                    .add_text("body", body(doc))
+                    .build();
+                writer.upsert_document(doc, document).unwrap();
+            }
+            writer.commit().unwrap();
+        }
+        let mut writer = index.writer().unwrap();
+        for doc in (0..3_300).filter(|&doc| deleted(doc)) {
+            writer.delete_document(doc).unwrap();
+        }
+        writer.commit().unwrap();
+
+        let reader = index.reader().unwrap();
+        let inverted = reader
+            .as_any()
+            .downcast_ref::<InvertedIndexReader>()
+            .unwrap();
+        assert_eq!(inverted.segment_count(), 2);
+        let segment = inverted.segment_readers()[1].read().unwrap();
+        assert_eq!(
+            (segment.info.min_doc_id, segment.info.max_doc_id),
+            (300, 3_299)
+        );
+
+        let expected = |docs: std::ops::Range<u64>, prefix: &str| -> RoaringTreemap {
+            docs.filter(|&doc| {
+                !deleted(doc) && body(doc).split(' ').any(|word| word.starts_with(prefix))
+            })
+            .collect()
+        };
+        for (prefix, dense) in [("t", true), ("co", true), ("ra", false), ("x", false)] {
+            let automaton = PrefixAutomaton::new(prefix);
+            let docs = segment.matching_docs("body", &automaton).unwrap();
+            assert_eq!(matches!(docs, MatchingDocs::Dense(_)), dense, "{prefix}");
+            assert_eq!(
+                docs.into_treemap(),
+                expected(300..3_300, prefix),
+                "{prefix}"
+            );
+            assert_eq!(
+                segment.docs_of_matching_terms("body", &automaton).unwrap(),
+                expected(300..3_300, prefix),
+                "{prefix}"
+            );
+            let all = reader.matching_docs("body", &automaton).unwrap().unwrap();
+            assert!(matches!(all, MatchingDocs::Sparse(_)), "{prefix}");
+            assert_eq!(all.into_treemap(), expected(0..3_300, prefix), "{prefix}");
+        }
     }
 
     /// Asserts that `body:alpha`'s postings are refused as corruption with a
