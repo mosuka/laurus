@@ -4380,6 +4380,20 @@ mod tests {
         build_tied_store(3)
     }
 
+    /// The words of document `id` of `build_tied_store`: one to four of the
+    /// terms `t0` to `t39`, then `filler` up to six words.
+    fn tied_words(id: u64) -> Vec<String> {
+        let terms = 1 + id % 4;
+        let mut words: Vec<String> = (0..terms)
+            .map(|i| format!("t{}", (id * 7 + i * 13) % 40))
+            .collect();
+        words.extend(std::iter::repeat_n(
+            "filler".to_string(),
+            (6 - terms) as usize,
+        ));
+        words
+    }
+
     /// The store of `build_tied_store_with_deletes`, of `segments` segments
     /// (Issue #2042).
     fn build_tied_store(segments: u64) -> crate::lexical::store::LexicalStore {
@@ -4391,16 +4405,8 @@ mod tests {
         let store = LexicalStore::new(storage, LexicalIndexConfig::default()).unwrap();
         const DOCS: u64 = 1_500;
         for id in 0..DOCS {
-            let terms = 1 + id % 4;
-            let mut words: Vec<String> = (0..terms)
-                .map(|i| format!("t{}", (id * 7 + i * 13) % 40))
-                .collect();
-            words.extend(std::iter::repeat_n(
-                "filler".to_string(),
-                (6 - terms) as usize,
-            ));
             let doc = Document::builder()
-                .add_text("body", words.join(" "))
+                .add_text("body", tied_words(id).join(" "))
                 .build();
             store.upsert_document(id, doc).unwrap();
             if (id + 1).is_multiple_of(DOCS / segments) {
@@ -5012,6 +5018,133 @@ mod tests {
                 top.iter().all(|hit| !hit.doc_id.is_multiple_of(7)),
                 "{label}: a deleted document in the top 50"
             );
+        }
+    }
+
+    /// Issue #2041: on the stores of `build_tied_store`, whose segments
+    /// hold the documents of a prefix in a bit set, a prefix, a wildcard and
+    /// a regexp that score by a constant match every live document that
+    /// holds one of their terms, alone, beside a term and in a conjunction.
+    /// The expected documents come from the words the store was built from,
+    /// not from the index. An exact total counts them, and each top k equals
+    /// the unpruned search's.
+    #[test]
+    fn dense_multi_term_queries_match_every_live_document_of_their_terms() {
+        use crate::lexical::index::inverted::core::automaton::PrefixAutomaton;
+        use crate::lexical::index::inverted::reader::InvertedIndexReader;
+        use crate::lexical::query::prefix::PrefixQuery;
+        use crate::lexical::query::regexp::RegexpQuery;
+        use crate::lexical::query::wildcard::WildcardQuery;
+        use crate::lexical::reader::MatchingDocs;
+
+        let term = |t: &str| -> Box<dyn Query> { Box::new(TermQuery::new("body", t)) };
+        let prefix = |p: &str| -> Box<dyn Query> { Box::new(PrefixQuery::new("body", p)) };
+        type Holds = fn(&str) -> bool;
+        let cases: Vec<(&str, Box<dyn Query>, Holds, Holds)> = vec![
+            ("a prefix", prefix("t1"), |w| w.starts_with("t1"), |_| true),
+            (
+                "a wildcard",
+                Box::new(WildcardQuery::new("body", "t2?").unwrap()),
+                |w| w.len() == 3 && w.starts_with("t2"),
+                |_| true,
+            ),
+            (
+                "a regexp",
+                Box::new(RegexpQuery::new("body", "t3[0-4]").unwrap()),
+                |w| ["t30", "t31", "t32", "t33", "t34"].contains(&w),
+                |_| true,
+            ),
+            (
+                "a term or a prefix",
+                Box::new(
+                    BooleanQueryBuilder::new()
+                        .should(term("t5"))
+                        .should(prefix("t1"))
+                        .build(),
+                ),
+                |w| w == "t5" || w.starts_with("t1"),
+                |_| true,
+            ),
+            (
+                "a Must prefix with a Should term",
+                Box::new(
+                    BooleanQueryBuilder::new()
+                        .must(prefix("t1"))
+                        .should(term("t3"))
+                        .build(),
+                ),
+                |w| w.starts_with("t1"),
+                |_| true,
+            ),
+            (
+                "a Must term and a Must prefix",
+                Box::new(
+                    BooleanQueryBuilder::new()
+                        .must(term("t7"))
+                        .must(prefix("t2"))
+                        .build(),
+                ),
+                |w| w.starts_with("t2"),
+                |w| w == "t7",
+            ),
+        ];
+        for segments in [1u64, 3] {
+            let store = build_tied_store(segments);
+            let reader = store.reader_for_tests().unwrap();
+            let inverted = reader
+                .as_any()
+                .downcast_ref::<InvertedIndexReader>()
+                .unwrap();
+            assert_eq!(inverted.segment_count() as u64, segments);
+            for segment in inverted.segment_readers() {
+                let docs = segment
+                    .read()
+                    .unwrap()
+                    .matching_docs("body", &PrefixAutomaton::new("t1"))
+                    .unwrap();
+                assert!(
+                    matches!(docs, MatchingDocs::Dense(_)),
+                    "a bit set on {segments} segments"
+                );
+            }
+            let searcher = InvertedIndexSearcher::from_arc(reader.clone());
+            for (label, query, holds, also) in &cases {
+                let at = format!("{label}, {segments} segments");
+                let expected: Vec<u64> = (0..1_500u64)
+                    .filter(|id| !id.is_multiple_of(7))
+                    .filter(|&id| {
+                        let words = tied_words(id);
+                        words.iter().any(|w| holds(w)) && words.iter().any(|w| also(w))
+                    })
+                    .collect();
+                assert!(expected.len() > 50, "{at}: {} documents", expected.len());
+                let result = store
+                    .search(
+                        LexicalSearchRequest::new(query.clone_box())
+                            .limit(1_000_000)
+                            .track_total_hits(TrackTotalHits::Exact),
+                    )
+                    .unwrap();
+                let mut hits: Vec<u64> = result.hits.iter().map(|hit| hit.doc_id).collect();
+                hits.sort_unstable();
+                assert_eq!(hits, expected, "{at}: the documents");
+                let total = store
+                    .search(
+                        LexicalSearchRequest::new(query.clone_box())
+                            .limit(3)
+                            .track_total_hits(TrackTotalHits::Exact),
+                    )
+                    .unwrap()
+                    .total_hits
+                    .unwrap();
+                assert_eq!(total.value, expected.len() as u64, "{at}: exact total");
+                for k in [1usize, 10] {
+                    if segments == 1 {
+                        assert_top_k_is_exact(&searcher, query.as_ref(), k, &at);
+                    }
+                    assert_fanout_top_k_is_exact(&store, query.as_ref(), k, &at);
+                }
+            }
         }
     }
 

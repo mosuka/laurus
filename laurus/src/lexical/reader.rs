@@ -7,9 +7,34 @@ use crate::lexical::index::inverted::core::automaton::Automaton;
 use crate::lexical::index::inverted::deleted_docs::DeletedDocs;
 use crate::lexical::index::structures::bkd_tree::BKDTree;
 use crate::lexical::index::structures::dictionary::BlockMax;
+use crate::lexical::index::structures::doc_bit_set::DocBitSet;
 use crate::lexical::index::structures::doc_values::GeoColumn;
 use roaring::RoaringTreemap;
 use std::sync::Arc;
+
+/// The live documents a multi-term query matches, from
+/// [`LexicalIndexReader::matching_docs`] (Issue #2041).
+#[derive(Debug, Clone, PartialEq)]
+pub enum MatchingDocs {
+    /// A set of doc ids, while they are few next to the doc ids the reader
+    /// spans.
+    Sparse(RoaringTreemap),
+    /// A bit for each doc id of one segment, once the documents reach 1/128
+    /// of them.
+    Dense(DocBitSet),
+}
+
+impl MatchingDocs {
+    /// The documents as a set of doc ids.
+    pub fn into_treemap(self) -> RoaringTreemap {
+        match self {
+            MatchingDocs::Sparse(docs) => docs,
+            // The ids ascend, so the set is built by appending.
+            MatchingDocs::Dense(docs) => RoaringTreemap::from_sorted_iter(docs.iter())
+                .unwrap_or_else(|_| unreachable!("a bit set's ids ascend")),
+        }
+    }
+}
 
 /// The least share of a term's tokens read one way for
 /// [`LexicalIndexReader::terms_read_as`] to give the term under that
@@ -399,6 +424,37 @@ pub trait LexicalIndexReader: Send + Sync + std::fmt::Debug {
     ) -> Result<Option<RoaringTreemap>> {
         let _ = (field, automaton);
         Ok(None)
+    }
+
+    /// [`Self::docs_of_matching_terms`] in the form that is cheapest to
+    /// gather and walk (Issue #2041).
+    ///
+    /// A reader over one segment gathers the documents as a set while they
+    /// are few, and in a bit set over the segment's doc ids once the doc ids
+    /// of the matching terms reach 1/128 of them. A reader over several
+    /// segments gives their union as a set. The default gives
+    /// [`Self::docs_of_matching_terms`] as a set.
+    ///
+    /// # Arguments
+    ///
+    /// * `field` - The field whose terms are matched.
+    /// * `automaton` - Decides which terms match.
+    ///
+    /// # Returns
+    ///
+    /// The documents, or `None` if this reader cannot enumerate terms.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a dictionary or a posting list cannot be read.
+    fn matching_docs(
+        &self,
+        field: &str,
+        automaton: &dyn Automaton,
+    ) -> Result<Option<MatchingDocs>> {
+        Ok(self
+            .docs_of_matching_terms(field, automaton)?
+            .map(MatchingDocs::Sparse))
     }
 
     /// The terms of `field` that `automaton` matches, in ascending order, each

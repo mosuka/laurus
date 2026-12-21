@@ -6,6 +6,7 @@ use std::collections::binary_heap::PeekMut;
 use std::fmt::Debug;
 
 use crate::error::Result;
+use crate::lexical::index::structures::doc_bit_set::DocBitSet;
 use crate::lexical::reader::PostingIterator;
 
 /// Trait for document matchers.
@@ -3886,6 +3887,124 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(conjunction.matchers[0].cost(), 10);
+    }
+    /// Issue #2041: a matcher over a bit set moves as one over the same
+    /// documents in a sorted list does, through `next` and `skip_to` alike:
+    /// across word boundaries, from a base above 0, to a target at or before
+    /// its document, past its last document, and on an empty set.
+    #[test]
+    fn a_bit_set_matcher_moves_as_a_list_of_its_documents() {
+        use rand::rngs::StdRng;
+        use rand::{RngExt, SeedableRng};
+
+        use crate::lexical::index::structures::doc_bit_set::DocBitSet;
+
+        let mut rng = StdRng::seed_from_u64(2041);
+        let mut sets: Vec<(u64, u64, Vec<u64>)> = vec![
+            (0, 0, vec![]),
+            (5_000, 640, vec![]),
+            (0, 1, vec![0]),
+            (64, 192, vec![64, 126, 127, 128, 129, 191, 255]),
+            (1_000, 130, vec![1_063, 1_064, 1_129]),
+        ];
+        for density in [1u32, 5, 50, 95] {
+            let base = rng.random_range(0..10_000u64);
+            let span = rng.random_range(1..3_000u64);
+            let ids = (base..base + span)
+                .filter(|_| rng.random_range(0..100u32) < density)
+                .collect();
+            sets.push((base, span, ids));
+        }
+        for (base, span, ids) in sets {
+            let label = format!("base {base}, span {span}, {} ids", ids.len());
+            let mut bits = BitSetMatcher::new(DocBitSet::from_ids(base, span, ids.iter().copied()));
+            let mut list = PreComputedMatcher::new(ids.clone());
+            assert_eq!(bits.cost(), ids.len() as u64, "{label}");
+            assert_eq!(bits.doc_id(), list.doc_id(), "{label}");
+            for step in 0..400 {
+                let (moved, expected) = if rng.random_range(0..3u32) == 0 {
+                    (bits.next().unwrap(), list.next().unwrap())
+                } else {
+                    let doc = list.doc_id().min(base + span);
+                    let target = match rng.random_range(0..10u32) {
+                        0 => doc.saturating_sub(rng.random_range(0..100u64)),
+                        1 => base + span + rng.random_range(0..100u64),
+                        _ => doc + rng.random_range(0..200u64),
+                    };
+                    (bits.skip_to(target).unwrap(), list.skip_to(target).unwrap())
+                };
+                assert_eq!(moved, expected, "{label}, step {step}");
+                assert_eq!(bits.doc_id(), list.doc_id(), "{label}, step {step}");
+                assert_eq!(
+                    bits.is_exhausted(),
+                    list.is_exhausted(),
+                    "{label}, step {step}"
+                );
+            }
+        }
+    }
+}
+
+/// A matcher over the documents of a [`DocBitSet`] (Issue #2041): the
+/// documents a multi-term query matches on a segment where they are dense.
+///
+/// Moving to the next document scans the words from the current bit on, so
+/// it needs neither a sorted list of the documents nor a search in one.
+#[derive(Debug)]
+pub struct BitSetMatcher {
+    /// The documents.
+    docs: DocBitSet,
+    /// The current doc id, `u64::MAX` once exhausted.
+    doc: u64,
+    /// The number of documents.
+    cost: u64,
+}
+
+impl BitSetMatcher {
+    /// A matcher on the first document of `docs`.
+    pub fn new(docs: DocBitSet) -> Self {
+        let cost = docs.len();
+        let doc = docs.first_at_or_after(0).unwrap_or(u64::MAX);
+        BitSetMatcher { docs, doc, cost }
+    }
+}
+
+impl Matcher for BitSetMatcher {
+    fn doc_id(&self) -> u64 {
+        self.doc
+    }
+
+    fn next(&mut self) -> Result<bool> {
+        if self.doc == u64::MAX {
+            return Ok(false);
+        }
+        self.doc = self
+            .docs
+            .first_at_or_after(self.doc + 1)
+            .unwrap_or(u64::MAX);
+        Ok(self.doc != u64::MAX)
+    }
+
+    fn skip_to(&mut self, target: u64) -> Result<bool> {
+        if self.doc == u64::MAX {
+            return Ok(false);
+        }
+        if target > self.doc {
+            self.doc = self.docs.first_at_or_after(target).unwrap_or(u64::MAX);
+        }
+        Ok(self.doc != u64::MAX)
+    }
+
+    fn cost(&self) -> u64 {
+        self.cost
+    }
+
+    fn is_exhausted(&self) -> bool {
+        self.doc == u64::MAX
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
     }
 }
 

@@ -1,6 +1,7 @@
 pub mod aabb;
 pub mod bkd_tree;
 pub mod dictionary;
+pub mod doc_bit_set;
 pub mod doc_id_set;
 pub mod doc_values;
 pub(crate) mod highlight_offsets;

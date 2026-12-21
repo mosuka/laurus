@@ -213,6 +213,8 @@ A filter and a `MustNot` clause use the matches without their scores, so they co
 
 The cost of a search grows with the number of terms that match and of the documents that have them. A wildcard that starts with `?` or `*`, and a regexp with no literal text after a leading `^`, are compared with every term of the field.
 
+With the default `ConstantScore`, the documents of every matching term are gathered before the search collects a hit. Once they reach 1/128 of a segment's document IDs, as in Lucene's `DocIdSetBuilder`, the segment holds them in a plain bitset over its ID range, one bit per ID, and the search walks its bits, without sorting or copying them (Issue #2041).
+
 ### NumericRangeQuery
 
 Matches documents with numeric field values within a range.

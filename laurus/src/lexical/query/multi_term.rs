@@ -17,11 +17,11 @@ use crate::error::{LaurusError, Result};
 use crate::lexical::index::inverted::core::automaton::Automaton;
 use crate::lexical::index::inverted::reader::InvertedIndexReader;
 use crate::lexical::query::boolean::{BooleanClause, BooleanQuery, Occur};
-use crate::lexical::query::matcher::{EmptyMatcher, Matcher, PreComputedMatcher};
+use crate::lexical::query::matcher::{BitSetMatcher, EmptyMatcher, Matcher, PreComputedMatcher};
 use crate::lexical::query::scorer::{ConstantScorer, Scorer};
 use crate::lexical::query::term::TermQuery;
 use crate::lexical::query::{Query, check_query_boost};
-use crate::lexical::reader::LexicalIndexReader;
+use crate::lexical::reader::{LexicalIndexReader, MatchingDocs};
 
 /// A query that matches multiple terms based on some pattern or criteria.
 ///
@@ -173,6 +173,10 @@ fn keep_top_terms(terms: &mut Vec<(String, u64, f32)>, limit: usize) {
 /// The matcher of a multi-term query: every document that holds a term its
 /// automaton matches.
 ///
+/// The reader gathers the documents before the search walks them. Where
+/// they are dense it holds them in a bit set, which the matcher walks as it
+/// is; otherwise the matcher walks a sorted list of them (Issue #2041).
+///
 /// # Arguments
 ///
 /// * `query` - The multi-term query.
@@ -188,12 +192,13 @@ pub(crate) fn multi_term_matcher<Q: MultiTermQuery>(
 ) -> Result<Box<dyn Matcher>> {
     let automaton = query.automaton()?;
     let field = MultiTermQuery::field(query);
-    Ok(
-        match reader.docs_of_matching_terms(field, automaton.as_ref())? {
-            Some(docs) => Box::new(PreComputedMatcher::new(docs.iter().collect())),
-            None => Box::new(EmptyMatcher::new()),
-        },
-    )
+    Ok(match reader.matching_docs(field, automaton.as_ref())? {
+        Some(MatchingDocs::Dense(docs)) => Box::new(BitSetMatcher::new(docs)),
+        Some(MatchingDocs::Sparse(docs)) => {
+            Box::new(PreComputedMatcher::new(docs.iter().collect()))
+        }
+        None => Box::new(EmptyMatcher::new()),
+    })
 }
 
 /// The scorer of a multi-term query.
