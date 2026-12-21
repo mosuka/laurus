@@ -4377,6 +4377,12 @@ mod tests {
     /// four of 40 terms, once each, in bodies of the same length, so that
     /// many documents tie, with every seventh document deleted.
     fn build_tied_store_with_deletes() -> crate::lexical::store::LexicalStore {
+        build_tied_store(3)
+    }
+
+    /// The store of `build_tied_store_with_deletes`, of `segments` segments
+    /// (Issue #2042).
+    fn build_tied_store(segments: u64) -> crate::lexical::store::LexicalStore {
         use crate::Document;
         use crate::lexical::store::LexicalStore;
         use crate::lexical::store::config::LexicalIndexConfig;
@@ -4397,7 +4403,7 @@ mod tests {
                 .add_text("body", words.join(" "))
                 .build();
             store.upsert_document(id, doc).unwrap();
-            if (id + 1).is_multiple_of(DOCS / 3) {
+            if (id + 1).is_multiple_of(DOCS / segments) {
                 store.commit().unwrap();
             }
         }
@@ -4833,6 +4839,180 @@ mod tests {
             unpruned < regular,
             "MaxScore checked {unpruned} candidates unpruned, the matcher-driven path {regular}"
         );
+    }
+
+    // ---- Multi-term clauses that score by a constant, Issue #2042 ------
+
+    /// Issue #2042: Boolean queries on the stores of `build_tied_store`,
+    /// whose terms are `t0` to `t39`, with prefix, wildcard, regexp and
+    /// fuzzy clauses that score by a constant, each with whether block-max
+    /// MaxScore takes it: `Should` clauses alone, boosted or under a
+    /// `minimum_should_match` of 2; two prefixes, whose documents tie; a
+    /// `Must` prefix with `Should` terms; a `Must` term with a `Should`
+    /// prefix; and a prefix under a scoring rewrite, which it does not take.
+    fn constant_ors() -> Vec<(&'static str, bool, Box<dyn Query>)> {
+        use crate::lexical::query::fuzzy::FuzzyQuery;
+        use crate::lexical::query::multi_term::RewriteMethod;
+        use crate::lexical::query::prefix::PrefixQuery;
+        use crate::lexical::query::regexp::RegexpQuery;
+        use crate::lexical::query::wildcard::WildcardQuery;
+
+        let term = |t: &str| -> Box<dyn Query> { Box::new(TermQuery::new("body", t)) };
+        let prefix = |p: &str| -> Box<dyn Query> { Box::new(PrefixQuery::new("body", p)) };
+        let shoulds = |clauses: Vec<Box<dyn Query>>| -> Box<dyn Query> {
+            let mut builder = BooleanQueryBuilder::new();
+            for clause in clauses {
+                builder = builder.should(clause);
+            }
+            Box::new(builder.build())
+        };
+        let wildcard = Box::new(WildcardQuery::new("body", "t2?").unwrap());
+        let regexp = Box::new(RegexpQuery::new("body", "t3[0-4]").unwrap());
+        let fuzzy = Box::new(
+            FuzzyQuery::new("body", "t13")
+                .max_edits(1)
+                .with_rewrite_method(RewriteMethod::ConstantScore),
+        );
+        let boosted = Box::new(PrefixQuery::new("body", "t1").with_boost(2.5));
+        let scoring = Box::new(
+            PrefixQuery::new("body", "t1")
+                .with_rewrite_method(RewriteMethod::TopTermsScoring { max_expansions: 50 }),
+        );
+        vec![
+            (
+                "a term or a prefix",
+                true,
+                shoulds(vec![term("t5"), prefix("t1")]),
+            ),
+            (
+                "terms or a wildcard",
+                true,
+                shoulds(vec![term("t3"), term("t22"), wildcard]),
+            ),
+            (
+                "a term or a regexp",
+                true,
+                shoulds(vec![term("t7"), regexp]),
+            ),
+            (
+                "a term or a fuzzy term",
+                true,
+                shoulds(vec![term("t2"), fuzzy]),
+            ),
+            (
+                "a term or a boosted prefix, the query boosted",
+                true,
+                Box::new(
+                    BooleanQueryBuilder::new()
+                        .should(term("t5"))
+                        .should(boosted)
+                        .boost(0.5)
+                        .build(),
+                ),
+            ),
+            (
+                "two prefixes",
+                true,
+                shoulds(vec![prefix("t1"), prefix("t2")]),
+            ),
+            (
+                "two terms or a prefix, two to match",
+                true,
+                Box::new(
+                    BooleanQueryBuilder::new()
+                        .should(term("t17"))
+                        .should(term("t5"))
+                        .should(prefix("t3"))
+                        .minimum_should_match(2)
+                        .build(),
+                ),
+            ),
+            (
+                "a Must prefix with Should terms",
+                true,
+                Box::new(
+                    BooleanQueryBuilder::new()
+                        .must(prefix("t1"))
+                        .should(term("t3"))
+                        .should(term("t25"))
+                        .build(),
+                ),
+            ),
+            (
+                "a Must term with a Should prefix",
+                true,
+                Box::new(
+                    BooleanQueryBuilder::new()
+                        .must(term("t7"))
+                        .should(prefix("t2"))
+                        .should(term("t30"))
+                        .build(),
+                ),
+            ),
+            (
+                "a term or a scoring prefix",
+                false,
+                shoulds(vec![term("t5"), scoring]),
+            ),
+        ]
+    }
+
+    /// Issue #2042: block-max MaxScore takes the queries of `constant_ors`
+    /// it should, as the store rewrites them, and each one's top k equals
+    /// the Boolean's scorer's to the bit on one segment with deleted
+    /// documents and many ties. On three segments, the fanout's top k equals
+    /// its unpruned one, an exact total counts every live match, and no
+    /// deleted document is a hit.
+    #[test]
+    fn maxscore_takes_multi_term_clauses_that_score_by_a_constant() {
+        let one = build_tied_store(1);
+        let three = build_tied_store(3);
+        let one_reader = one.reader_for_tests().unwrap();
+        let one_searcher = InvertedIndexSearcher::from_arc(one_reader.clone());
+        let three_searcher = InvertedIndexSearcher::from_arc(three.reader_for_tests().unwrap());
+        for (label, takes, query) in constant_ors() {
+            let rewritten = query
+                .rewrite(one_reader.as_ref())
+                .unwrap()
+                .unwrap_or_else(|| query.clone_box());
+            match is_maxscore_eligible(rewritten.as_ref()) {
+                Some(boolean) => {
+                    assert!(takes, "{label}: taken by block-max MaxScore");
+                    assert!(
+                        MaxScoreExecutor::new(boolean, one_reader.as_ref()).is_ok(),
+                        "{label}: the query must run on block-max MaxScore"
+                    );
+                }
+                None => assert!(!takes, "{label}: not taken by block-max MaxScore"),
+            }
+            for k in [1usize, 3, 10, 50] {
+                let at = format!("{label}, k {k}");
+                assert_top_k_is_exact(&one_searcher, query.as_ref(), k, &at);
+                assert_fanout_top_k_is_exact(&three, query.as_ref(), k, &at);
+            }
+            let total = three
+                .search(
+                    LexicalSearchRequest::new(query.clone_box())
+                        .limit(3)
+                        .track_total_hits(TrackTotalHits::Exact),
+                )
+                .unwrap()
+                .total_hits
+                .unwrap();
+            let live = three_searcher
+                .count(LexicalSearchRequest::new(query.clone_box()))
+                .unwrap();
+            assert_eq!(total.value, live, "{label}: exact total");
+            assert!(live > 10, "{label}: {live} live matches");
+            let top = three
+                .search(LexicalSearchRequest::new(query.clone_box()).limit(50))
+                .unwrap()
+                .hits;
+            assert!(
+                top.iter().all(|hit| !hit.doc_id.is_multiple_of(7)),
+                "{label}: a deleted document in the top 50"
+            );
+        }
     }
 
     // ---- A floor shared by the segments of the fanout, Issue #1866 -------

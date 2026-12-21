@@ -4,8 +4,9 @@
 //! A top-k search of a Boolean query of two or more `Should` clauses alone,
 //! with any `minimum_should_match`, or of one `Must` clause with one or
 //! more `Should` clauses and no `minimum_should_match`, each a term, a
-//! synonym, a phrase or a graph phrase, runs on [`MaxScoreExecutor`]
-//! instead of the Boolean's scorer. Lucene's `BooleanScorerSupplier` runs
+//! synonym, a phrase, a graph phrase, or a prefix, wildcard, regexp or
+//! fuzzy query that scores by a constant (Issue #2042), runs on
+//! [`MaxScoreExecutor`] instead of the Boolean's scorer. Lucene's `BooleanScorerSupplier` runs
 //! the first on its `MaxScoreBulkScorer`, or with a `minimumNumberShouldMatch`
 //! above 1 on its `WANDScorer`, and the second on its `ReqOptSumScorer`.
 //! The design follows Lucene's; the code is laurus's own.
@@ -66,12 +67,17 @@ use crate::error::Result;
 use crate::lexical::query::Query;
 use crate::lexical::query::boolean::{BooleanQuery, Occur};
 use crate::lexical::query::collector::Collector;
+use crate::lexical::query::fuzzy::FuzzyQuery;
 use crate::lexical::query::graph_phrase::GraphPhraseQuery;
 use crate::lexical::query::matcher::LeafMatcher;
+use crate::lexical::query::multi_term::MultiTermQuery;
 use crate::lexical::query::phrase::PhraseQuery;
+use crate::lexical::query::prefix::PrefixQuery;
+use crate::lexical::query::regexp::RegexpQuery;
 use crate::lexical::query::scorer::LeafScorer;
 use crate::lexical::query::synonym::SynonymQuery;
 use crate::lexical::query::term::TermQuery;
+use crate::lexical::query::wildcard::WildcardQuery;
 use crate::lexical::reader::LexicalIndexReader;
 
 /// The most documents an inner window spans.
@@ -103,12 +109,42 @@ const CANDIDATES_PER_CLAUSE: u64 = 32;
 /// times the largest product of a path's arc boosts, and BM25's bound
 /// holds for any frequency. A phrase's matcher moves from match to match,
 /// checking positions as it goes, as Lucene's does under its WAND.
+///
+/// A multi-term query that scores by a constant is a leaf too (see
+/// [`is_constant_multi_term`]).
 fn is_maxscore_leaf(query: &dyn Query) -> bool {
     let any = query.as_any();
     any.is::<TermQuery>()
         || any.is::<SynonymQuery>()
         || any.is::<PhraseQuery>()
         || any.is::<GraphPhraseQuery>()
+        || is_constant_multi_term(any)
+}
+
+/// Whether `any` is a [`PrefixQuery`], a [`WildcardQuery`], a
+/// [`RegexpQuery`] or a [`FuzzyQuery`] under
+/// [`RewriteMethod::ConstantScore`], the default of the first three (Issue
+/// #2042). Its scorer scores every match its boost, which is its bound in
+/// every window, and the executor scores it through
+/// `Scorer::score`, as the Boolean's scorer does. Its matcher holds the
+/// documents of every matching term, gathered when it is built, and skips
+/// among them by binary search.
+///
+/// A query under a scoring rewrite is not one: it scores as a Boolean query
+/// of its terms, into which it is rewritten before the search or, on a
+/// segment's reader, when its scorer is built.
+///
+/// [`RewriteMethod::ConstantScore`]: crate::lexical::query::multi_term::RewriteMethod::ConstantScore
+fn is_constant_multi_term(any: &dyn std::any::Any) -> bool {
+    fn constant<Q: MultiTermQuery + 'static>(any: &dyn std::any::Any) -> Option<bool> {
+        any.downcast_ref::<Q>()
+            .map(|query| MultiTermQuery::rewrite_method(query).is_constant_score())
+    }
+    constant::<PrefixQuery>(any)
+        .or_else(|| constant::<WildcardQuery>(any))
+        .or_else(|| constant::<RegexpQuery>(any))
+        .or_else(|| constant::<FuzzyQuery>(any))
+        .unwrap_or(false)
 }
 
 /// The Boolean query when `query` runs on [`MaxScoreExecutor`]: `Must` and
@@ -131,8 +167,9 @@ fn is_maxscore_leaf(query: &dyn Query) -> bool {
 /// scores, where the executor scores every document of the lead.
 ///
 /// A leaf without a block-max table, such as a `SynonymQuery` (#1257), a
-/// `PhraseQuery` or a `GraphPhraseQuery` (#1936), still qualifies: its
-/// bound is its `max_score()` over every window.
+/// `PhraseQuery`, a `GraphPhraseQuery` (#1936) or a multi-term query that
+/// scores by a constant (Issue #2042), still qualifies: its bound is its
+/// `max_score()` over every window.
 pub(crate) fn is_maxscore_eligible(query: &dyn Query) -> Option<&BooleanQuery> {
     let bq = query.as_any().downcast_ref::<BooleanQuery>()?;
     // A negative boost turns the clauses' bounds into floors, and a NaN one
@@ -1107,7 +1144,7 @@ mod tests {
     use crate::lexical::query::boolean::BooleanQueryBuilder;
     use crate::lexical::query::collector::{CountCollector, TopDocsCollector};
     use crate::lexical::query::matcher::PreComputedMatcher;
-    use crate::lexical::query::scorer::{BoundProbe, FailingScorer, Scorer};
+    use crate::lexical::query::scorer::{BoundProbe, ConstantScorer, FailingScorer, Scorer};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
@@ -1230,6 +1267,84 @@ mod tests {
         assert!(MaxScoreExecutor::new(&query, &reader).is_ok());
     }
 
+    /// Issue #2042: a prefix, wildcard, regexp or fuzzy query under
+    /// `RewriteMethod::ConstantScore` is a leaf, as a `Should` clause, under
+    /// a `minimum_should_match` or not, and as the `Must` clause. Under a
+    /// scoring rewrite, the default of a fuzzy query, it is not.
+    #[test]
+    fn eligibility_takes_multi_term_leaves_that_score_by_a_constant() {
+        use crate::lexical::query::multi_term::RewriteMethod;
+
+        let multi_term = |kind: &str, method: RewriteMethod| -> Box<dyn Query> {
+            match kind {
+                "prefix" => Box::new(PrefixQuery::new("text", "x").with_rewrite_method(method)),
+                "wildcard" => Box::new(
+                    WildcardQuery::new("text", "x*y")
+                        .unwrap()
+                        .with_rewrite_method(method),
+                ),
+                "regexp" => Box::new(
+                    RegexpQuery::new("text", "x.")
+                        .unwrap()
+                        .with_rewrite_method(method),
+                ),
+                _ => Box::new(FuzzyQuery::new("text", "xyz").with_rewrite_method(method)),
+            }
+        };
+        let term = || Box::new(TermQuery::new("text", "t"));
+        let shapes = |leaf: &dyn Fn() -> Box<dyn Query>| {
+            [
+                BooleanQueryBuilder::new()
+                    .should(term())
+                    .should(leaf())
+                    .build(),
+                BooleanQueryBuilder::new()
+                    .should(leaf())
+                    .should(leaf())
+                    .should(term())
+                    .minimum_should_match(2)
+                    .build(),
+                BooleanQueryBuilder::new()
+                    .must(leaf())
+                    .should(term())
+                    .build(),
+                BooleanQueryBuilder::new()
+                    .must(term())
+                    .should(leaf())
+                    .build(),
+            ]
+        };
+        for kind in ["prefix", "wildcard", "regexp", "fuzzy"] {
+            for (i, query) in shapes(&|| multi_term(kind, RewriteMethod::ConstantScore))
+                .iter()
+                .enumerate()
+            {
+                assert!(
+                    is_maxscore_eligible(query).is_some(),
+                    "{kind}, constant score, shape {i}"
+                );
+            }
+            for method in [
+                RewriteMethod::TopTermsScoring { max_expansions: 50 },
+                RewriteMethod::TopTermsBlended { max_expansions: 50 },
+                RewriteMethod::BooleanQuery,
+            ] {
+                for (i, query) in shapes(&|| multi_term(kind, method)).iter().enumerate() {
+                    assert!(
+                        is_maxscore_eligible(query).is_none(),
+                        "{kind}, {method:?}, shape {i}"
+                    );
+                }
+            }
+        }
+        // A fuzzy query scores its terms by default.
+        let fuzzy = BooleanQueryBuilder::new()
+            .should(term())
+            .should(Box::new(FuzzyQuery::new("text", "xyz")))
+            .build();
+        assert!(is_maxscore_eligible(&fuzzy).is_none());
+    }
+
     /// An executor over `Should` clauses of the given scorers and lists of
     /// doc ids.
     fn executor(clauses: Vec<(Box<dyn Scorer>, Vec<u64>)>, boost: f32) -> MaxScoreExecutor {
@@ -1250,7 +1365,7 @@ mod tests {
                 .zip(musts)
                 .map(|((scorer, docs), &must)| {
                     Clause::new(
-                        LeafScorer::Other(scorer),
+                        LeafScorer::from_box(scorer),
                         LeafMatcher::from_box(Box::new(PreComputedMatcher::new(docs))),
                         must,
                     )
@@ -2252,5 +2367,197 @@ mod tests {
             .run(TopDocsCollector::new(3), Some(&partial))
             .unwrap();
         assert!(top.results().is_empty(), "cut at its first check");
+    }
+
+    /// An executor over the clauses of a case, the ones `musts` marks `Must`
+    /// clauses, of which a document must match `minimum` `Should` clauses,
+    /// the ones `constant` marks scored by a [`ConstantScorer`] of their
+    /// score, as a multi-term query that scores by a constant is (Issue
+    /// #2042), and the others by their [`TableScorer`].
+    fn constant_executor(
+        case: &[TableScorer],
+        constant: &[bool],
+        musts: &[bool],
+        minimum: usize,
+        boost: f32,
+    ) -> MaxScoreExecutor {
+        let clauses = case
+            .iter()
+            .zip(constant)
+            .map(|(clause, &constant)| {
+                let scorer: Box<dyn Scorer> = if constant {
+                    let score = clause.scores.first().copied().unwrap_or(1.0);
+                    Box::new(ConstantScorer::with_boost(1.0, score))
+                } else {
+                    Box::new(clause.clone())
+                };
+                (scorer, clause.docs.clone())
+            })
+            .collect();
+        let mut executor = executor_with_musts(clauses, musts, boost);
+        executor.minimum = minimum;
+        executor
+    }
+
+    /// Issue #2042: with clauses that score by a constant, scored by a real
+    /// [`ConstantScorer`], which the executor keeps as
+    /// [`LeafScorer::Constant`], the executor returns what an exhaustive
+    /// search returns, to the bit: `Should` clauses alone, under a
+    /// `minimum_should_match` of 2 or not, and one `Must` clause with them,
+    /// which is a constant clause in about half the cases. In each case a
+    /// third of the clauses, and at least one, score a constant of 0, 0.3,
+    /// 0.5, 1 or 2.5 on every document they hold, as a prefix boosted by it
+    /// does; 0.5 and 1 tie with the scores of the cases of ties.
+    #[test]
+    fn with_constant_clauses_the_top_k_and_scores_equal_an_exhaustive_search() {
+        let mut cases = Cases(2042);
+        let mut constants = 0;
+        let mut constant_musts = 0;
+        let mut pruned = 0;
+        let mut tied = 0;
+        for n in 0..200 {
+            let mut case = cases.case();
+            let clauses = case.len();
+            let mut constant: Vec<bool> = (0..clauses).map(|_| cases.below(3) == 0).collect();
+            constant[cases.below(clauses as u64) as usize] = true;
+            for (clause, _) in case.iter_mut().zip(&constant).filter(|(_, c)| **c) {
+                let score = [0.0, 0.3, 0.5, 1.0, 2.5][cases.below(5) as usize];
+                clause.scores.iter_mut().for_each(|s| *s = score);
+                clause.blocked = false;
+                constants += 1;
+            }
+            let must = if cases.below(2) == 0 {
+                constant.iter().position(|&c| c).unwrap()
+            } else {
+                cases.below(clauses as u64) as usize
+            };
+            constant_musts += usize::from(constant[must]);
+            let mut one_must = vec![false; clauses];
+            one_must[must] = true;
+            let shoulds = vec![false; clauses];
+            let boost = [1.0, 0.0, 2.5][n % 3];
+            for (musts, minimum) in [(&shoulds, 0), (&shoulds, 2), (&one_must, 0)] {
+                let matches = if minimum > 0 {
+                    counted_exhaustive(
+                        &case,
+                        minimum,
+                        boost,
+                        TopDocsCollector::new(1).with_total_hits_threshold(Some(u64::MAX)),
+                    )
+                    .total_hits()
+                } else {
+                    matching_docs(&case, musts).len() as u64
+                };
+                for k in [1, 5, 20, 1_000] {
+                    for threshold in [None, Some(30), Some(u64::MAX)] {
+                        let collector =
+                            || TopDocsCollector::new(k).with_total_hits_threshold(threshold);
+                        let expected = if minimum > 0 {
+                            counted_exhaustive(&case, minimum, boost, collector())
+                        } else {
+                            exhaustive_with_musts(&case, musts, boost, collector())
+                        };
+                        let executor = constant_executor(&case, &constant, musts, minimum, boost);
+                        for (clause, &constant) in executor.clauses.iter().zip(&constant) {
+                            assert_eq!(
+                                matches!(clause.scorer, LeafScorer::Constant(_)),
+                                constant,
+                                "case {n}: the scorer of a clause"
+                            );
+                        }
+                        let actual = executor.run(collector(), None).unwrap();
+                        let hits = |c: &TopDocsCollector| -> Vec<(u64, u32)> {
+                            c.results()
+                                .iter()
+                                .map(|h| (h.doc_id, h.score.to_bits()))
+                                .collect()
+                        };
+                        let at = format!(
+                            "case {n}, constant {constant:?}, musts {musts:?}, minimum \
+                             {minimum}, top {k}, threshold {threshold:?}"
+                        );
+                        let want = hits(&expected);
+                        assert_eq!(hits(&actual), want, "hits of {at}");
+                        if threshold == Some(u64::MAX) {
+                            assert_eq!(actual.total_hits(), matches, "total of {at}");
+                        }
+                        if actual.total_hits() < matches {
+                            pruned += 1;
+                        }
+                        if want.windows(2).any(|w| w[0].1 == w[1].1) {
+                            tied += 1;
+                        }
+                    }
+                }
+            }
+        }
+        // The cases do what they are for: many constant clauses, constant
+        // `Must` clauses, searches that skip matches, and ties in the top k.
+        assert!(constants >= 300, "{constants} constant clauses");
+        assert!(
+            constant_musts >= 80,
+            "{constant_musts} constant Must clauses"
+        );
+        assert!(pruned > 1_000, "{pruned} pruned searches");
+        assert!(tied >= 1_000, "{tied} top k with ties");
+    }
+
+    /// Issue #2042: once the top 3 has a floor above the bound of a clause
+    /// that scores 0.1 on each of 40,000 documents, as a prefix boosted by
+    /// 0.1 does, that clause is read only on the documents of the other, a
+    /// rare one that scores 1 on 400. The 400 candidates are more than one
+    /// read of a clause takes, so that the floor comes while they are read;
+    /// without a floor, the constant clause is read on every document.
+    #[test]
+    fn a_constant_clause_under_the_floor_is_read_only_on_the_other_candidates() {
+        let rare: Vec<u64> = (0..40_000).step_by(100).collect();
+        let constant = TableScorer {
+            scores: vec![0.1; 40_000],
+            docs: (0..40_000).collect(),
+            blocked: false,
+        };
+        let term = TableScorer {
+            scores: vec![1.0; rare.len()],
+            docs: rare.clone(),
+            blocked: false,
+        };
+        let case = [constant, term];
+        for threshold in [None, Some(u64::MAX)] {
+            let scored = Arc::new(AtomicUsize::new(0));
+            let clauses = case
+                .iter()
+                .enumerate()
+                .map(|(i, clause)| {
+                    let scorer: Box<dyn Scorer> = if i == 0 {
+                        Box::new(CountingScorer {
+                            inner: clause.clone(),
+                            scored: Arc::clone(&scored),
+                        })
+                    } else {
+                        Box::new(clause.clone())
+                    };
+                    (scorer, clause.docs.clone())
+                })
+                .collect();
+            let collector = || TopDocsCollector::new(3).with_total_hits_threshold(threshold);
+            let actual = executor(clauses, 1.0).run(collector(), None).unwrap();
+            let expected = exhaustive(&case, 1.0, collector());
+            let hits = |c: &TopDocsCollector| -> Vec<(u64, u32)> {
+                c.results()
+                    .iter()
+                    .map(|h| (h.doc_id, h.score.to_bits()))
+                    .collect()
+            };
+            assert_eq!(hits(&actual), hits(&expected), "threshold {threshold:?}");
+            let scored = scored.load(AtomicOrdering::Relaxed);
+            if threshold.is_none() {
+                assert!(
+                    scored <= rare.len() + FIRST_WINDOW as usize,
+                    "the constant clause scored {scored} documents under a floor"
+                );
+            } else {
+                assert_eq!(scored, 40_000, "an exact total reads every document");
+            }
+        }
     }
 }
