@@ -6143,6 +6143,10 @@ impl Engine {
         // `self.vector` plus the moved requests, so they are `Send`. On wasm32
         // (no rayon) they run sequentially. Fusion below is order-independent,
         // so the result set is identical either way.
+        //
+        // A search with no vector side has nothing to overlap, and runs on
+        // this thread: `rayon::join` would send it to a worker, which has to
+        // wake, and wake this thread again at the end (Issue #2043).
         // Issue #1965: each side reads the search's interrupt, on whichever
         // thread rayon runs it.
         let run_lexical = || {
@@ -6154,7 +6158,11 @@ impl Engine {
             vec_req.map(|r| self.vector.search(r)).transpose()
         };
         #[cfg(feature = "native")]
-        let (lex_res, vec_res) = rayon::join(run_lexical, run_vector);
+        let (lex_res, vec_res) = if stage.vector.is_some() {
+            rayon::join(run_lexical, run_vector)
+        } else {
+            (run_lexical(), run_vector())
+        };
         #[cfg(not(feature = "native"))]
         let (lex_res, vec_res) = (run_lexical(), run_vector());
         // Issue #1980: a side whose partial result would be wrong (a term
@@ -11048,6 +11056,28 @@ mod tests {
         }
         engine.commit().await.unwrap();
         engine
+    }
+
+    /// Issue #2043: a search with no vector side runs its lexical search on
+    /// the thread that called it, not on a rayon worker that has to wake.
+    /// The hook is the thread's own.
+    #[tokio::test]
+    async fn a_lexical_search_runs_on_the_calling_thread() {
+        use crate::lexical::search::searcher::LexicalSearchQuery;
+
+        let engine = options_test_engine().await;
+        let ran = std::rc::Rc::new(std::cell::Cell::new(false));
+        crate::lexical::store::test_hooks::set_in_search({
+            let ran = ran.clone();
+            move || ran.set(true)
+        });
+        let request = crate::engine::search::SearchRequestBuilder::new()
+            .lexical_query(LexicalSearchQuery::from("body:alpha"))
+            .limit(4)
+            .build();
+        let hits = engine.search(request).await.unwrap().results;
+        assert_eq!(hits.len(), 4);
+        assert!(ran.get(), "the lexical search ran on another thread");
     }
 
     /// #942 regression: `SearchRequestBuilder::sort_by` must take effect

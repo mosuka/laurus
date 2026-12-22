@@ -704,6 +704,16 @@ segment, such as one holding a `Geo3dNearestQuery`, is searched over the
 whole index instead
 ([#1869](https://github.com/mosuka/laurus/issues/1869)).
 
+The thread that calls such a search searches segments itself, and threads of
+[rayon](https://docs.rs/rayon)'s global pool help it
+([#2043](https://github.com/mosuka/laurus/issues/2043)). Searches that run at
+the same time share the pool: each asks for at most the pool's threads, less
+one, divided by the number of these searches running. So a search on its own
+uses as many threads as the pool has, its own included, and with more
+searches than threads each runs on its own thread alone.
+`RAYON_NUM_THREADS` sets the size of the pool; at `1`, a search uses only
+the thread that calls it.
+
 When `timeout_ms` is set, the time budget is enforced **cooperatively during**
 the search: the scan loops (including each segment of a multi-segment fanout)
 check the deadline periodically and abort as soon as the budget is used up,
