@@ -48,6 +48,7 @@ use crate::lexical::index::structures::highlight_offsets::{
 use crate::lexical::index::structures::norms::{NormsColumn, NormsReader};
 use crate::lexical::index::structures::readings::ReadingsReader;
 use crate::lexical::query::Query;
+use crate::lexical::reader::BlendedDocs;
 use crate::lexical::reader::FieldStats;
 use crate::lexical::reader::MatchingDocs;
 use crate::lexical::reader::PostingIterator;
@@ -63,6 +64,19 @@ use crate::storage::{LoadingMode, Storage};
 /// with `InvertedIndexConfig` so the index-level default cannot drift from
 /// the reader's (Issue #1200).
 pub(crate) const DEFAULT_MAX_CACHE_MEMORY: usize = 128 * 1024 * 1024;
+
+/// The most matching terms of a segment whose posting lists a top-k search
+/// of a constant-score multi-term query keeps unread (Issue #2045): those
+/// with the most documents. The number of Lucene's blended rewrite, which
+/// also bounds the lists a search walks together with the gathered set.
+const KEEP_UNREAD: usize = 16;
+
+/// The most documents a matching term may hold for a top-k search of a
+/// constant-score multi-term query to gather its list, not keep it unread
+/// (Issue #2045). A shorter list costs little to gather, and walking it
+/// beside the others would cost more. The number of Lucene's blended
+/// rewrite.
+const READ_AT_MOST: u64 = 512;
 
 /// Advanced index reader configuration.
 #[derive(Clone)]
@@ -2177,6 +2191,53 @@ impl SegmentReader {
         field: &str,
         automaton: &dyn Automaton,
     ) -> Result<MatchingDocs> {
+        Ok(self.matching_docs_keeping(field, automaton, 0)?.0)
+    }
+
+    /// [`Self::matching_docs`] for a search that only ranks its top hits
+    /// (Issue #2045): the posting lists of the [`KEEP_UNREAD`] terms with the
+    /// most documents among those with more than [`READ_AT_MOST`] are kept
+    /// unread, opened with this segment's deletions, and the other terms'
+    /// documents gathered.
+    ///
+    /// The kept lists are opened through the posting cache, as a term
+    /// query's are: a top-k search reads them only as far as its floor lets
+    /// it.
+    pub(crate) fn blended_matching_docs(
+        &self,
+        field: &str,
+        automaton: &dyn Automaton,
+    ) -> Result<BlendedDocs> {
+        let (docs, kept) = self.matching_docs_keeping(field, automaton, KEEP_UNREAD)?;
+        let mut postings = Vec::with_capacity(kept.len());
+        for (term, info) in kept {
+            if let Some(list) = self.postings_with_term_info(field, &term, info)? {
+                postings.push(list);
+            }
+        }
+        Ok(BlendedDocs {
+            docs,
+            postings,
+            doc_ids: self.info.min_doc_id..=self.info.max_doc_id,
+        })
+    }
+
+    /// The body of [`Self::matching_docs`] and
+    /// [`Self::blended_matching_docs`]: the documents of the matching terms,
+    /// gathered, except those of up to `keep` terms with more than
+    /// [`READ_AT_MOST`] documents, the most of them, which are given back
+    /// unread with their dictionary entries. A term with as many documents as
+    /// the fewest kept goes unkept: the terms are compared as the walk meets
+    /// them.
+    ///
+    /// The document frequency is the entry's, which the walk reads to locate
+    /// the list in any case.
+    fn matching_docs_keeping(
+        &self,
+        field: &str,
+        automaton: &dyn Automaton,
+        keep: usize,
+    ) -> Result<(MatchingDocs, Vec<(String, TermInfo)>)> {
         let part = self.core.postings_part()?;
         if matches!(part, PostingsPart::Missing) {
             // No postings part: `postings` answers from the stored documents
@@ -2195,21 +2256,20 @@ impl SegmentReader {
                 }
                 Ok(())
             })?;
-            return Ok(MatchingDocs::Sparse(docs));
+            return Ok((MatchingDocs::Sparse(docs), Vec::new()));
         }
 
         let mut docs = MatchingDocsBuilder::new(self.info.min_doc_id, self.info.max_doc_id);
         let mut unchecked: u64 = 0;
         let mut ids = [0u32; BLOCK_LEN];
         let mut list_ids: Vec<u32> = Vec::new();
-        self.for_each_matching_term(field, automaton, |term, cursor, _| {
+        let mut kept: Vec<(String, TermInfo)> = Vec::with_capacity(keep);
+        // Gather one term's documents into the builder.
+        let mut gather = |term: &str, info: &TermInfo, docs: &mut MatchingDocsBuilder| {
             crate::engine::interrupt::Interrupt::check_current_after(
                 crate::engine::interrupt::Site::Postings,
                 &mut unchecked,
             )?;
-            // The whole entry: the list is checked against its block-max
-            // entries too.
-            let info = &cursor.term_info()?;
             // Each block's doc ids only; its frequencies and positions are
             // passed over by their byte ends (Issue #589). The checks refuse a
             // list with an id outside the segment's span before the builder
@@ -2230,9 +2290,35 @@ impl SegmentReader {
             unchecked += list_ids.len() as u64;
             docs.add_ascending(&list_ids);
             Ok(())
+        };
+        self.for_each_matching_term(field, automaton, |term, cursor, _| {
+            // The whole entry: the list is checked against its block-max
+            // entries too.
+            let info = cursor.term_info()?;
+            if keep == 0 || info.doc_frequency <= READ_AT_MOST {
+                return gather(term, &info, &mut docs);
+            }
+            if kept.len() < keep {
+                kept.push((term.to_string(), info));
+                return Ok(());
+            }
+            // Full: the term with the fewest documents of the kept ones and
+            // this one is gathered.
+            let fewest = kept
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (_, kept_info))| kept_info.doc_frequency)
+                .map_or(0, |(i, _)| i);
+            if info.doc_frequency > kept[fewest].1.doc_frequency {
+                let (evicted, evicted_info) =
+                    std::mem::replace(&mut kept[fewest], (term.to_string(), info));
+                gather(&evicted, &evicted_info, &mut docs)
+            } else {
+                gather(term, &info, &mut docs)
+            }
         })?;
         let deletions = self.deletions();
-        Ok(docs.build(deletions.as_deref().map(DeletedDocs::ids)))
+        Ok((docs.build(deletions.as_deref().map(DeletedDocs::ids)), kept))
     }
 
     /// Check the posting list opened for `field:term` against the dictionary
@@ -3879,6 +3965,33 @@ impl crate::lexical::reader::LexicalIndexReader for InvertedIndexReader {
         Ok(self
             .docs_of_matching_terms(field, automaton)?
             .map(MatchingDocs::Sparse))
+    }
+
+    fn blended_matching_docs(
+        &self,
+        field: &str,
+        automaton: &dyn Automaton,
+    ) -> Result<Option<BlendedDocs>> {
+        self.check_closed()?;
+        // A reader of one segment keeps that segment's most frequent terms
+        // unread (Issue #2045). Over two or more, the terms' documents are
+        // gathered and united, as for `matching_docs`: a top-k search fans
+        // out to the segments, each with a reader of its own.
+        if let [segment] = self.segment_readers.as_slice() {
+            return Ok(Some(
+                segment
+                    .read()
+                    .unwrap()
+                    .blended_matching_docs(field, automaton)?,
+            ));
+        }
+        Ok(self
+            .matching_docs(field, automaton)?
+            .map(|docs| BlendedDocs {
+                docs,
+                postings: Vec::new(),
+                doc_ids: 0..=self.max_doc(),
+            }))
     }
 
     fn matching_terms(
@@ -6921,6 +7034,122 @@ mod tests {
             assert!(matches!(all, MatchingDocs::Sparse(_)), "{prefix}");
             assert_eq!(all.into_treemap(), expected(0..3_300, prefix), "{prefix}");
         }
+    }
+
+    /// For a top-k search, a segment keeps unread the lists of the 16 terms
+    /// with the most documents among those with more than 512, whatever the
+    /// order the walk meets them in, opened without its deleted documents,
+    /// and gathers the others (Issue #2045). The kept lists and the gathered
+    /// documents together are the documents of every matching term.
+    #[test]
+    fn a_segment_keeps_its_most_frequent_terms_unread() {
+        use crate::lexical::index::LexicalIndex;
+        use crate::lexical::index::inverted::core::automaton::PrefixAutomaton;
+        use crate::lexical::index::inverted::{InvertedIndex, InvertedIndexConfig};
+        use crate::storage::memory::{MemoryStorage, MemoryStorageConfig};
+
+        // Rank `k` is in every `(k + 2)`th document: 6,000 down to 521
+        // documents for ranks 0 to 21, over 512, then 500 and 480. The
+        // names scatter the ranks over the order of the terms, so the walk
+        // meets them out of order and evicts terms it kept. `other` is in
+        // every document, outside the prefix.
+        const DOCS: u64 = 12_000;
+        const RANKS: u64 = 24;
+        let name = |rank: u64| format!("w{:02}", (rank * 7) % RANKS);
+        let body = |doc: u64| {
+            let mut words = String::from("other");
+            for rank in (0..RANKS).filter(|rank| doc.is_multiple_of(rank + 2)) {
+                words.push(' ');
+                words.push_str(&name(rank));
+            }
+            words
+        };
+        let deleted = |doc: u64| doc.is_multiple_of(13) || doc == 1;
+        let storage: Arc<dyn crate::storage::Storage> =
+            Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let config = InvertedIndexConfig {
+            max_buffered_docs: 20_000,
+            ..Default::default()
+        };
+        let index = InvertedIndex::create(storage, config).unwrap();
+        let mut writer = index.writer().unwrap();
+        for doc in 1..=DOCS {
+            let document = crate::Document::builder()
+                .add_text("body", body(doc))
+                .build();
+            writer.upsert_document(doc, document).unwrap();
+        }
+        writer.commit().unwrap();
+        let mut writer = index.writer().unwrap();
+        for doc in (1..=DOCS).filter(|&doc| deleted(doc)) {
+            writer.delete_document(doc).unwrap();
+        }
+        writer.commit().unwrap();
+
+        let reader = index.reader().unwrap();
+        let inverted = reader
+            .as_any()
+            .downcast_ref::<InvertedIndexReader>()
+            .unwrap();
+        assert_eq!(inverted.segment_count(), 1);
+        let segment = inverted.segment_readers()[0].read().unwrap();
+        let automaton = PrefixAutomaton::new("w");
+        let expected: RoaringTreemap = (1..=DOCS)
+            .filter(|&doc| !deleted(doc) && body(doc).contains(" w"))
+            .collect();
+
+        let (docs, kept) = segment
+            .matching_docs_keeping("body", &automaton, KEEP_UNREAD)
+            .unwrap();
+        let kept_names: std::collections::BTreeSet<String> =
+            kept.iter().map(|(term, _)| term.clone()).collect();
+        let most: std::collections::BTreeSet<String> = (0..16).map(name).collect();
+        assert_eq!(kept_names, most);
+        assert!(
+            kept.iter()
+                .all(|(_, info)| info.doc_frequency > READ_AT_MOST)
+        );
+        let mut gathered = docs.into_treemap();
+        let gathered_only: RoaringTreemap = (1..=DOCS)
+            .filter(|&doc| !deleted(doc) && (16..RANKS).any(|rank| doc.is_multiple_of(rank + 2)))
+            .collect();
+        assert_eq!(gathered, gathered_only);
+
+        let blended = segment.blended_matching_docs("body", &automaton).unwrap();
+        assert_eq!(blended.postings.len(), 16);
+        // The kept lists' costs, which the matcher's budget of moves comes
+        // from, count their documents, deleted ones included.
+        let kept_docs: u64 = (0..16).map(|rank| DOCS / (rank + 2)).sum();
+        let costs: u64 = blended
+            .postings
+            .iter()
+            .map(|postings| postings.cost())
+            .sum();
+        assert_eq!(costs, kept_docs);
+        assert!(expected.iter().all(|doc| blended.doc_ids.contains(&doc)));
+        for mut postings in blended.postings {
+            while postings.next().unwrap() {
+                let doc = postings.doc_id();
+                assert!(!deleted(doc), "{doc}");
+                gathered.insert(doc);
+            }
+        }
+        assert_eq!(gathered, expected);
+        assert_eq!(blended.docs.into_treemap(), gathered_only);
+
+        // Keeping none is `matching_docs`.
+        let (docs, kept) = segment
+            .matching_docs_keeping("body", &automaton, 0)
+            .unwrap();
+        assert!(kept.is_empty());
+        assert_eq!(docs.into_treemap(), expected);
+        assert_eq!(
+            segment
+                .matching_docs("body", &automaton)
+                .unwrap()
+                .into_treemap(),
+            expected
+        );
     }
 
     /// Asserts that `body:alpha`'s postings are refused as corruption with a

@@ -439,6 +439,15 @@ impl LexicalIndexReader for PerSegmentReaderView {
         Ok(Some(seg.matching_docs(field, automaton)?))
     }
 
+    fn blended_matching_docs(
+        &self,
+        field: &str,
+        automaton: &dyn Automaton,
+    ) -> Result<Option<crate::lexical::reader::BlendedDocs>> {
+        let seg = self.segment.read().unwrap();
+        Ok(Some(seg.blended_matching_docs(field, automaton)?))
+    }
+
     fn matching_terms(
         &self,
         field: &str,

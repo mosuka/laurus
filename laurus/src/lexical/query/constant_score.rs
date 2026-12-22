@@ -98,6 +98,17 @@ impl Query for ConstantScoreQuery {
         self.query.matcher(reader)
     }
 
+    /// This query around the wrapped query's copy for a search that only
+    /// ranks its top hits (Issue #2045), or `None` when it has none.
+    fn for_top_scores(&self) -> Option<Box<dyn Query>> {
+        self.query.for_top_scores().map(|query| {
+            Box::new(ConstantScoreQuery {
+                query: Arc::from(query),
+                boost: self.boost,
+            }) as Box<dyn Query>
+        })
+    }
+
     /// The wrapped query's two-phase matcher (Issue #579).
     fn two_phase_matcher(
         &self,

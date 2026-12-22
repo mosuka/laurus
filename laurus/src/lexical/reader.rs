@@ -10,6 +10,7 @@ use crate::lexical::index::structures::dictionary::BlockMax;
 use crate::lexical::index::structures::doc_bit_set::DocBitSet;
 use crate::lexical::index::structures::doc_values::GeoColumn;
 use roaring::RoaringTreemap;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 /// The live documents a multi-term query matches, from
@@ -34,6 +35,24 @@ impl MatchingDocs {
                 .unwrap_or_else(|_| unreachable!("a bit set's ids ascend")),
         }
     }
+}
+
+/// The live documents a multi-term query matches, for a search that only
+/// ranks its top hits, from [`LexicalIndexReader::blended_matching_docs`]
+/// (Issue #2045): those of the matching terms gathered into a set, and the
+/// posting lists of the terms with the most documents, kept unread.
+///
+/// The documents are those of the set and of the lists together; a document
+/// may be in both. The lists hold no deleted document.
+#[derive(Debug)]
+pub struct BlendedDocs {
+    /// The documents of the terms gathered.
+    pub docs: MatchingDocs,
+    /// The posting lists of the terms kept unread.
+    pub postings: Vec<Box<dyn PostingIterator>>,
+    /// The doc ids the documents and the lists lie in: a matcher that
+    /// gathers what remains of the lists builds its set over them.
+    pub doc_ids: RangeInclusive<u64>,
 }
 
 /// The least share of a term's tokens read one way for
@@ -455,6 +474,43 @@ pub trait LexicalIndexReader: Send + Sync + std::fmt::Debug {
         Ok(self
             .docs_of_matching_terms(field, automaton)?
             .map(MatchingDocs::Sparse))
+    }
+
+    /// The live documents of the terms of `field` that `automaton` matches,
+    /// for a search that only ranks its top hits (Issue #2045), or `None`
+    /// as for [`Self::matching_docs`].
+    ///
+    /// A reader may keep the posting lists of the terms with the most
+    /// documents unread, as Lucene's blended rewrite of a constant-score
+    /// multi-term query does: a top-k search stops reading them once its
+    /// floor passes the query's constant score, where gathering them would
+    /// have read them whole. A search that walks every match, such as one
+    /// that counts an exact total, gathers them instead
+    /// ([`Self::matching_docs`]), as walking a set costs less than walking
+    /// the lists.
+    ///
+    /// The default keeps none: [`Self::matching_docs`] with no lists.
+    ///
+    /// # Arguments
+    ///
+    /// * `field` - The field whose terms are matched.
+    /// * `automaton` - The automaton that matches them.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::matching_docs`], and when a kept list cannot be opened.
+    fn blended_matching_docs(
+        &self,
+        field: &str,
+        automaton: &dyn Automaton,
+    ) -> Result<Option<BlendedDocs>> {
+        Ok(self
+            .matching_docs(field, automaton)?
+            .map(|docs| BlendedDocs {
+                docs,
+                postings: Vec::new(),
+                doc_ids: 0..=self.max_doc(),
+            }))
     }
 
     /// The terms of `field` that `automaton` matches, in ascending order, each

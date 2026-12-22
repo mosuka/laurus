@@ -249,6 +249,27 @@ pub trait Query: Send + Sync + Debug {
         Ok((self.matcher(reader)?, self.scorer(reader)?))
     }
 
+    /// This query for a search that only ranks its top hits, counting no
+    /// total or counting one up to a bound (Issue #2045), or `None` when it
+    /// would be the same.
+    ///
+    /// A search makes the copy once, after rewriting its query, when its
+    /// collector can stop before the last match: a top-k search whose total,
+    /// if it counts one, is not exact. Lucene asks the same of a query when
+    /// it creates its weight for top scores. The copy matches and scores the
+    /// same documents the same way; only the work of finding them differs. A
+    /// multi-term query that scores by a constant keeps the posting lists of
+    /// its most frequent terms unread, which such a search reads only as far
+    /// as its floor lets it, where a search of every match gathers them
+    /// whole.
+    ///
+    /// The default is `None`. A query that holds other queries gives the
+    /// copy with theirs, and `None` when none of them has one. A copy gives
+    /// `None`.
+    fn for_top_scores(&self) -> Option<Box<dyn Query>> {
+        None
+    }
+
     /// About how many points this query's index would match on `reader`,
     /// for a query that can instead check the documents a conjunction's
     /// lead gives it one at a time, from DocValues (Issue #1951), as

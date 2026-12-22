@@ -10,8 +10,8 @@ use crate::error::{LaurusError, Result};
 use crate::lexical::index::inverted::core::automaton::{Automaton, LevenshteinAutomaton};
 use crate::lexical::query::matcher::Matcher;
 use crate::lexical::query::multi_term::{
-    MultiTermQuery, RewriteMethod, multi_term_matcher, multi_term_scorer, rewrite_multi_term,
-    validate_multi_term,
+    MultiTermQuery, RewriteMethod, multi_term_for_top_scores, multi_term_matcher,
+    multi_term_scorer, rewrite_multi_term, validate_multi_term,
 };
 use crate::lexical::query::scorer::Scorer;
 use crate::lexical::query::{HighlightTerm, Query};
@@ -45,6 +45,12 @@ pub struct FuzzyQuery {
     boost: f32,
     /// Rewrite method for multi-term expansion, with the limit on the terms
     rewrite_method: RewriteMethod,
+    /// Whether this is the copy of [`Query::for_top_scores`] (Issue #2045),
+    /// whose matcher keeps the most frequent terms' posting lists unread.
+    /// Not part of what the query matches: its key and its serialized form
+    /// leave it out.
+    #[serde(skip)]
+    top_scores: bool,
     /// The edit-distance automaton, built once and cloned for the
     /// enumeration and the highlighter (Issue #1946). Its clones and the
     /// term boosts share its deterministic automaton, which costs a
@@ -71,6 +77,7 @@ impl FuzzyQuery {
                 max_expansions: Self::DEFAULT_MAX_EXPANSIONS,
             },
             automaton: OnceLock::new(),
+            top_scores: false,
         }
     }
 
@@ -188,6 +195,10 @@ impl MultiTermQuery for FuzzyQuery {
         self.rewrite_method
     }
 
+    fn blends(&self) -> bool {
+        self.top_scores
+    }
+
     fn automaton(&self) -> Result<Box<dyn Automaton>> {
         Ok(Box::new(self.levenshtein().clone()))
     }
@@ -209,6 +220,10 @@ impl MultiTermQuery for FuzzyQuery {
 impl Query for FuzzyQuery {
     fn matcher(&self, reader: &dyn LexicalIndexReader) -> Result<Box<dyn Matcher>> {
         multi_term_matcher(self, reader)
+    }
+
+    fn for_top_scores(&self) -> Option<Box<dyn Query>> {
+        multi_term_for_top_scores(self, |query| query.top_scores = true)
     }
 
     fn scorer(&self, reader: &dyn LexicalIndexReader) -> Result<Box<dyn Scorer>> {
