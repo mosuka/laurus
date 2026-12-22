@@ -54,8 +54,15 @@
 //! so that the order of the reads does not change the rounding. The score
 //! does not depend on the segments or the windows, and the top k and the
 //! order of ties are those of an exhaustive search. The pruning compares
-//! sums of bounds raised by more than any rounding of such a sum can add
+//! with the floor the highest `f32` score a sum of bounds allows, which no
+//! rounding of a sum of scores within them can exceed
+//! ([`MaxScore::ceiling`]), or, for a candidate's own scores and the
+//! bounds left, the sum raised by more than any rounding can add
 //! ([`MaxScore::upper`]), so rounding cannot drop a competitive document.
+//! A document that scores the floor cannot enter the top k, which ranks
+//! ties by the lower doc id: the executor collects in doc id order, and a
+//! per-segment fanout shares a floor just below the k-th score (Issue
+//! #2047), so a clause whose bounds can only tie the floor is not read.
 //!
 //! [`Scorer::max_score_between`]: crate::lexical::query::scorer::Scorer::max_score_between
 //! [`BooleanScorer`]: crate::lexical::query::scorer::BooleanScorer
@@ -428,18 +435,58 @@ thread_local! {
     static SCRATCH: Cell<Option<Scratch>> = const { Cell::new(None) };
 }
 
+/// The highest score a document can get from clauses whose bounds sum
+/// to `sum`, `terms` of those bounds above 0 (Issue #2047): no `f32`
+/// sum of scores within the bounds, in any order, times the boost, can
+/// exceed it, so a document cannot pass a floor at or above it.
+///
+/// Every score is at least 0 (a search checks that boosts are, and
+/// BM25's IDF is positive), so a clause bounded by 0 adds `+0.0`, which
+/// changes no bit of a sum. Rounding is monotone, so a sum of scores is
+/// at most the same sum of their bounds:
+///
+/// - Up to two values, one addition rounds them the same in either
+///   order: the bounds' sum rounded to `f32`. Their `f64` sum rounds to
+///   the same `f32`: when it is not exact, the exponents differ by more
+///   than 29 and the smaller value is below a 64th of the larger's
+///   `f32` unit in the last place.
+/// - From three on, each addition of non-negative values rounds up by
+///   at most a relative `2^-24` (one whose result is subnormal is
+///   exact), so the sum times `margin`, at least [`margin_for`] the
+///   number of values, rounded to the nearest `f32`, is at least the
+///   largest `f32` at or below that product, and so at least any `f32`
+///   sum.
+///
+/// The boost multiplies the result in `f32`, as it multiplies a score.
+/// Lucene's `MaxScoreBulkScorer` rounds the bound of its partition to a
+/// `float` too, with no margin up to two values.
+#[inline]
+fn ceiling(sum: f64, terms: usize, margin: f64, boost: f32) -> f32 {
+    let total = if terms <= 2 {
+        sum as f32
+    } else {
+        (sum * margin) as f32
+    };
+    total * boost
+}
+
+/// The factor that raises a sum of up to `n` scores or bounds above what
+/// the same values summed in `f32` in any order, then times a boost, can
+/// come to: `1 + (2n + 2) · ε`, with `ε` the `f32` epsilon, twice the
+/// rounding unit. Each of the `n - 1` additions, the product with the
+/// boost and a bound's own rounding are within a rounding unit of their
+/// value; doubling covers them with room to spare.
+fn margin_for(n: usize) -> f64 {
+    1.0 + (2 * n + 2) as f64 * f64::from(f32::EPSILON)
+}
+
 /// The state of one search.
 struct MaxScore {
     clauses: Vec<Clause>,
     /// The boost, which multiplies every sum of scores and of bounds.
     boost: f64,
-    /// The factor that raises a sum of up to [`Self::clauses`] scores or
-    /// bounds above what the same values summed in `f32` in any order, then
-    /// times the boost, can come to: `1 + (2n + 2) · ε` for `n` clauses, with
-    /// `ε` the `f32` epsilon, twice the rounding unit. Each of the `n - 1`
-    /// additions, the product with the boost and a bound's own rounding are
-    /// within a rounding unit of their value; doubling covers them with room
-    /// to spare.
+    /// [`margin_for`] the number of clauses: it raises a sum of up to
+    /// [`Self::clauses`] scores or bounds above any rounding of it.
     margin: f64,
     /// The clauses' indices: the first [`Self::split`] are non-essential,
     /// the rest essential.
@@ -506,7 +553,7 @@ impl MaxScore {
             .copied()
             .min_by(|&a, &b| clauses[a].cost.total_cmp(&clauses[b].cost).then(a.cmp(&b)));
         MaxScore {
-            margin: 1.0 + (2 * n + 2) as f64 * f64::from(f32::EPSILON),
+            margin: margin_for(n),
             boost: f64::from(boost),
             order: (0..n).collect(),
             scratch_order: Vec::with_capacity(n),
@@ -527,10 +574,20 @@ impl MaxScore {
     }
 
     /// An upper bound on any `f32` score whose clause scores sum to `sum`
-    /// (see [`Self::margin`]).
+    /// (see [`Self::margin`]). [`Self::finish`] compares a candidate's own
+    /// scores with the bounds of the clauses left through it; sums of
+    /// bounds alone go through [`Self::ceiling`].
     #[inline]
     fn upper(&self, sum: f64) -> f64 {
         sum * self.margin * self.boost
+    }
+
+    /// [`ceiling`] of a sum of bounds, under the query's boost. From three
+    /// bounds above 0 on, the sum is raised by [`Self::margin`], made for
+    /// every clause, which covers fewer too.
+    #[inline]
+    fn ceiling(&self, sum: f64, terms: usize) -> f32 {
+        ceiling(sum, terms, self.margin, self.boost as f32)
     }
 
     /// Whether the deadline passed, checked about every [`CHECK_INTERVAL`]
@@ -612,19 +669,25 @@ impl MaxScore {
         self.split = 0;
         self.next_floor = f64::INFINITY;
         let mut sum = 0.0;
+        // The non-essential clauses' bounds above 0.
+        let mut terms = 0;
         let mut last = n;
         for at in 0..n {
             let i = self.scratch_order[at];
-            let with = sum + f64::from(self.clauses[i].bound);
-            if self.upper(with) <= floor || (COUNT && self.split + 1 < self.minimum) {
+            let bound = self.clauses[i].bound;
+            let with = sum + f64::from(bound);
+            let with_terms = terms + usize::from(bound > 0.0);
+            let ceiling = f64::from(self.ceiling(with, with_terms));
+            if ceiling <= floor || (COUNT && self.split + 1 < self.minimum) {
                 sum = with;
+                terms = with_terms;
                 self.order[self.split] = i;
                 self.prefix[self.split] = with;
                 self.split += 1;
             } else {
                 last -= 1;
                 self.order[last] = i;
-                self.next_floor = self.next_floor.min(self.upper(with));
+                self.next_floor = self.next_floor.min(ceiling);
             }
         }
         self.required = n;
@@ -635,6 +698,8 @@ impl MaxScore {
             // A document matches the one essential clause. The best of the
             // others are required as long as one without them cannot pass
             // the floor.
+            // A document without `order[required - 1]` matches at most the
+            // `n - 1` others.
             let mut with = f64::from(self.clauses[self.order[self.split]].bound);
             let mut required = n - 1;
             while required > 0 {
@@ -643,7 +708,7 @@ impl MaxScore {
                 } else {
                     0.0
                 };
-                if self.upper(with + others) > floor {
+                if f64::from(self.ceiling(with + others, n - 1)) > floor {
                     break;
                 }
                 required -= 1;
@@ -692,7 +757,7 @@ impl MaxScore {
         self.required = shoulds;
         self.next_floor = f64::INFINITY;
         let lead_bound = f64::from(self.clauses[lead].bound);
-        if self.upper(sum + lead_bound) <= floor {
+        if f64::from(self.ceiling(sum + lead_bound, n)) <= floor {
             return false;
         }
         // The `Must` clauses' bounds, then the best `Should` clauses' as
@@ -708,9 +773,12 @@ impl MaxScore {
             } else {
                 0.0
             };
-            if self.upper(with + others) > floor {
+            // A document without `order[required - 1]` matches at most the
+            // `n - 1` others.
+            let ceiling = f64::from(self.ceiling(with + others, n - 1));
+            if ceiling > floor {
                 // The floor at which the next one is required too.
-                self.next_floor = self.upper(with + others);
+                self.next_floor = ceiling;
                 break;
             }
             required -= 1;
@@ -1062,13 +1130,15 @@ impl MaxScore {
                 if !competes {
                     // Nothing of this window passes the floor. When nothing
                     // after it can either, the search is over.
-                    let rest: f64 = self
+                    let (rest, terms) = self
                         .clauses
                         .iter()
                         .filter(|c| c.doc != u64::MAX)
-                        .map(|c| f64::from(c.scorer.block_max_score_at(c.doc.max(min))))
-                        .sum();
-                    if self.upper(rest) <= floor {
+                        .map(|c| c.scorer.block_max_score_at(c.doc.max(min)))
+                        .fold((0.0, 0), |(sum, terms), bound| {
+                            (sum + f64::from(bound), terms + usize::from(bound > 0.0))
+                        });
+                    if f64::from(self.ceiling(rest, terms)) <= floor {
                         return Ok(());
                     }
                     min = end.max(self.clauses.iter().map(|c| c.doc).min().unwrap_or(u64::MAX));
@@ -1146,7 +1216,7 @@ mod tests {
     use crate::lexical::query::matcher::PreComputedMatcher;
     use crate::lexical::query::scorer::{BoundProbe, ConstantScorer, FailingScorer, Scorer};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 
     /// Eligibility: two or more `Should` leaves, with any
     /// `minimum_should_match` (Issue #2036), or one `Must` leaf with one or
@@ -2064,11 +2134,13 @@ mod tests {
         assert!(tied >= 300, "{tied} top k with ties");
     }
 
-    /// A [`TableScorer`] that counts the documents it scores.
+    /// A [`TableScorer`] that counts the documents it scores, and keeps the
+    /// furthest document a window it was bounded over starts at.
     #[derive(Debug)]
     struct CountingScorer {
         inner: TableScorer,
         scored: Arc<AtomicUsize>,
+        furthest: Arc<AtomicU64>,
     }
 
     impl Scorer for CountingScorer {
@@ -2102,6 +2174,7 @@ mod tests {
         }
 
         fn max_score_between(&self, from: u64, to: u64) -> f32 {
+            self.furthest.fetch_max(from, AtomicOrdering::Relaxed);
             self.inner.max_score_between(from, to)
         }
 
@@ -2148,6 +2221,7 @@ mod tests {
                         Box::new(CountingScorer {
                             inner: clause.clone(),
                             scored: Arc::clone(&scored),
+                            furthest: Arc::default(),
                         })
                     } else {
                         Box::new(clause.clone())
@@ -2207,6 +2281,7 @@ mod tests {
                         Box::new(CountingScorer {
                             inner: clause.clone(),
                             scored: Arc::clone(&scored),
+                            furthest: Arc::default(),
                         })
                     } else {
                         Box::new(clause.clone())
@@ -2532,6 +2607,7 @@ mod tests {
                         Box::new(CountingScorer {
                             inner: clause.clone(),
                             scored: Arc::clone(&scored),
+                            furthest: Arc::default(),
                         })
                     } else {
                         Box::new(clause.clone())
@@ -2558,6 +2634,203 @@ mod tests {
             } else {
                 assert_eq!(scored, 40_000, "an exact total reads every document");
             }
+        }
+    }
+
+    /// Issue #2047: no `f32` sum of scores, added in any order and times
+    /// the boost, exceeds [`ceiling`] of their `f64` sum and the
+    /// number of them above 0, which is the score itself for up to two:
+    /// sets of 1 to 40 values over 40 binary orders of magnitude, an eighth
+    /// of them 0, each added in 8 orders, and `2^24` with four times `1.5`,
+    /// whose `f32` sum rounds up to `2^24 + 8` from `2^24` on, though the
+    /// exact one, `2^24 + 6`, is a `f32`, and pairs over 30 octaves apart,
+    /// whose `f64` sum is not exact.
+    #[test]
+    fn the_ceiling_bounds_every_f32_sum_of_scores_within_the_bounds() {
+        let mut cases = Cases(2047);
+        let mut sets = vec![
+            vec![16_777_216.0_f32, 1.5, 1.5, 1.5, 1.5],
+            vec![1.0, 3.0e-10],
+            vec![7.0e-11, 5.0],
+        ];
+        for _ in 0..2_000 {
+            let len = 1 + cases.below(40) as usize;
+            let set = (0..len)
+                .map(|_| {
+                    if cases.below(8) == 0 {
+                        return 0.0;
+                    }
+                    let exponent = (cases.below(40) + 107) as u32;
+                    let mantissa = cases.below(1 << 23) as u32;
+                    f32::from_bits((exponent << 23) | mantissa)
+                })
+                .collect();
+            sets.push(set);
+        }
+        let (mut lifted, mut wide_pairs) = (0, 0);
+        for boost in [1.0_f32, 0.7, 2.5, 0.0] {
+            for set in &sets {
+                let sum: f64 = set.iter().map(|&v| f64::from(v)).sum();
+                let terms = set.iter().filter(|&&v| v > 0.0).count();
+                let ceiling = ceiling(sum, terms, margin_for(terms), boost);
+                let mut order = set.clone();
+                for round in 0..8 {
+                    if round > 0 {
+                        for i in (1..order.len()).rev() {
+                            order.swap(i, cases.below(i as u64 + 1) as usize);
+                        }
+                    }
+                    let score = order.iter().fold(0.0_f32, |s, &v| s + v) * boost;
+                    assert!(
+                        score <= ceiling,
+                        "{order:?} times {boost} scores {score}, above {ceiling}"
+                    );
+                    if terms <= 2 {
+                        assert_eq!(score, ceiling, "{order:?} times {boost}");
+                    }
+                    if boost == 1.0 && score > sum as f32 {
+                        lifted += 1;
+                    }
+                }
+                if let [a, b] = set[..]
+                    && a > 0.0
+                    && b > 0.0
+                    && (a.log2() - b.log2()).abs() > 30.0
+                {
+                    wide_pairs += 1;
+                }
+            }
+        }
+        // The sets do what they are for: sums that round above their exact
+        // value, and pairs whose `f64` sum is not exact.
+        assert!(lifted >= 100, "{lifted} sums rounded above the exact one");
+        assert!(wide_pairs >= 8, "{wide_pairs} pairs 30 octaves apart");
+    }
+
+    /// Issue #2047: a clause whose bound can only tie the floor is not read.
+    /// A constant clause scores 1 on 40,000 documents, as a prefix does, and
+    /// a rare one 1 on three of them: the top 10 holds the rare documents
+    /// and seven that only the constant clause matches, so the floor is
+    /// the constant clause's bound, which lifts no document past it. The
+    /// constant clause is then read only on the rare documents, and the
+    /// search ends once the rare clause ran out, before the documents after
+    /// it are bounded; with an exact total, every document is read. Both
+    /// clauses bound blocks of documents too, as terms do, or neither does,
+    /// as a prefix does not.
+    #[test]
+    fn a_clause_that_can_only_tie_the_floor_is_not_read() {
+        let rare = vec![5_000, 12_000, 20_000];
+        for blocked in [false, true] {
+            let constant = TableScorer {
+                scores: vec![1.0; 40_000],
+                docs: (0..40_000).collect(),
+                blocked,
+            };
+            let term = TableScorer {
+                scores: vec![1.0; rare.len()],
+                docs: rare.clone(),
+                blocked,
+            };
+            let case = [constant, term];
+            for (boost, threshold) in [1.0, 2.5]
+                .into_iter()
+                .flat_map(|boost| [None, Some(u64::MAX)].map(|t| (boost, t)))
+            {
+                let scored = Arc::new(AtomicUsize::new(0));
+                let furthest = Arc::new(AtomicU64::new(0));
+                let clauses = case
+                    .iter()
+                    .enumerate()
+                    .map(|(i, clause)| {
+                        let scorer: Box<dyn Scorer> = if i == 0 {
+                            Box::new(CountingScorer {
+                                inner: clause.clone(),
+                                scored: Arc::clone(&scored),
+                                furthest: Arc::clone(&furthest),
+                            })
+                        } else {
+                            Box::new(clause.clone())
+                        };
+                        (scorer, clause.docs.clone())
+                    })
+                    .collect();
+                let collector = || TopDocsCollector::new(10).with_total_hits_threshold(threshold);
+                let actual = executor(clauses, boost).run(collector(), None).unwrap();
+                let expected = exhaustive(&case, boost, collector());
+                let hits = |c: &TopDocsCollector| -> Vec<(u64, u32)> {
+                    c.results()
+                        .iter()
+                        .map(|h| (h.doc_id, h.score.to_bits()))
+                        .collect()
+                };
+                let at = format!("blocked {blocked}, boost {boost}, threshold {threshold:?}");
+                assert_eq!(hits(&actual), hits(&expected), "{at}");
+                let scored = scored.load(AtomicOrdering::Relaxed);
+                let furthest = furthest.load(AtomicOrdering::Relaxed);
+                if threshold.is_none() {
+                    assert!(
+                        scored <= rare.len() + FIRST_WINDOW as usize,
+                        "{at}: the constant clause scored {scored} documents at the floor"
+                    );
+                    assert!(
+                        furthest < 20_000 + MAX_WINDOW as u64,
+                        "{at}: a window from document {furthest} was bounded"
+                    );
+                } else {
+                    assert_eq!(scored, 40_000, "{at}: an exact total reads every document");
+                }
+            }
+        }
+    }
+
+    /// Issue #2047: the search ends once no clause left can lift a document
+    /// past the floor, though they have documents left. Two clauses score 1
+    /// on the same 40,000 documents and bound blocks of them, as terms do:
+    /// the top 10 holds documents that score 2, which no document after
+    /// them can pass, so the search ends after the first window rather than
+    /// bounding the clauses window by window to their end.
+    #[test]
+    fn the_search_ends_once_no_clause_left_can_pass_the_floor() {
+        let both = TableScorer {
+            scores: vec![1.0; 40_000],
+            docs: (0..40_000).collect(),
+            blocked: true,
+        };
+        let case = [both.clone(), both];
+        for boost in [1.0, 2.5] {
+            let scored = Arc::new(AtomicUsize::new(0));
+            let furthest = Arc::new(AtomicU64::new(0));
+            let clauses = case
+                .iter()
+                .map(|clause| {
+                    let scorer: Box<dyn Scorer> = Box::new(CountingScorer {
+                        inner: clause.clone(),
+                        scored: Arc::clone(&scored),
+                        furthest: Arc::clone(&furthest),
+                    });
+                    (scorer, clause.docs.clone())
+                })
+                .collect();
+            let collector = || TopDocsCollector::new(10);
+            let actual = executor(clauses, boost).run(collector(), None).unwrap();
+            let expected = exhaustive(&case, boost, collector());
+            let hits = |c: &TopDocsCollector| -> Vec<(u64, u32)> {
+                c.results()
+                    .iter()
+                    .map(|h| (h.doc_id, h.score.to_bits()))
+                    .collect()
+            };
+            assert_eq!(hits(&actual), hits(&expected), "boost {boost}");
+            let scored = scored.load(AtomicOrdering::Relaxed);
+            let furthest = furthest.load(AtomicOrdering::Relaxed);
+            assert!(
+                scored <= 2 * FIRST_WINDOW as usize,
+                "boost {boost}: {scored} documents scored"
+            );
+            assert!(
+                furthest <= FIRST_WINDOW + MAX_WINDOW as u64,
+                "boost {boost}: a window from document {furthest} was bounded"
+            );
         }
     }
 }

@@ -5601,6 +5601,8 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn the_fanout_top_k_stays_exact_with_a_shared_floor() {
+        use crate::lexical::query::prefix::PrefixQuery;
+
         let interleaved = build_interleaved_store(4);
         let should = should_terms(&["alpha", "beta", "gamma"]);
         let alpha: Box<dyn Query> = Box::new(TermQuery::new("body", "alpha"));
@@ -5609,10 +5611,22 @@ mod tests {
             (0..5).map(|id| (id, "beta gamma".to_string())).collect(),
         ]);
         let beta: Box<dyn Query> = Box::new(TermQuery::new("body", "beta"));
-        let cases: [(&str, &crate::lexical::store::LexicalStore, &dyn Query); 3] = [
+        // Issue #2047: on block-max MaxScore, a constant-score prefix and a
+        // term both bound every document's score, which ties the floor once
+        // a segment's top k is full: the other segment's ties still rank
+        // first by their lower ids.
+        let prefix_or_term: Box<dyn Query> = Box::new(
+            BooleanQueryBuilder::new()
+                .should(Box::new(PrefixQuery::new("body", "be")))
+                .should(Box::new(TermQuery::new("body", "gamma")))
+                .build(),
+        );
+        assert!(is_maxscore_eligible(prefix_or_term.as_ref()).is_some());
+        let cases: [(&str, &crate::lexical::store::LexicalStore, &dyn Query); 4] = [
             ("interleaved should", &interleaved, should.as_ref()),
             ("interleaved term", &interleaved, alpha.as_ref()),
             ("ties", &ties, beta.as_ref()),
+            ("ties, prefix or term", &ties, prefix_or_term.as_ref()),
         ];
         for (label, store, query) in cases {
             for k in [1usize, 3, 10] {
