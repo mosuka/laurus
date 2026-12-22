@@ -14,10 +14,11 @@ use rayon::prelude::*;
 
 use crate::analysis::analyzer::standard::StandardAnalyzer;
 use crate::error::{LaurusError, Result};
+use crate::lexical::index::inverted::fanout;
 use crate::lexical::index::inverted::maxscore::{MaxScoreExecutor, is_maxscore_eligible};
 use crate::lexical::index::inverted::parsed_query_cache::ParsedQueryCache;
 use crate::lexical::index::inverted::per_segment_view::SegmentViews;
-use crate::lexical::index::inverted::reader::InvertedIndexReader;
+use crate::lexical::index::inverted::reader::{InvertedIndexReader, SegmentReader};
 use crate::lexical::query::Query;
 use crate::lexical::query::boolean::{BooleanQuery, Occur};
 use crate::lexical::query::collector::{
@@ -443,6 +444,84 @@ fn read_blocks_until_floor<C: Collector>(
         }
     }
     Ok(false)
+}
+
+/// A top-K search of every segment, for [`fanout::run`]: what
+/// [`InvertedIndexSearcher::search_per_segment_fanout`] sets up once for all
+/// of them.
+struct TopKJobs {
+    /// The query, rewritten against the whole reader.
+    query: Box<dyn Query>,
+    views: SegmentViews,
+    segments: Vec<Arc<std::sync::RwLock<SegmentReader>>>,
+    /// The hits each segment returns at most.
+    k: usize,
+    min_score: f32,
+    total_hits_threshold: Option<u64>,
+    /// The count the segments share, when a total is asked for (Issue #1472).
+    shared_total: Option<Arc<AtomicU64>>,
+    /// The floor the segments share (Issue #1866).
+    shared_floor: Arc<SharedFloor>,
+    interrupt: Option<Interrupt>,
+}
+
+/// What one thread of a top-K fan-out found in the segments it searched.
+struct TopKPart {
+    /// The hits of its segments, at most `k` of each, as `(doc id, score)`,
+    /// one segment after the other.
+    hits: Vec<(u64, f32)>,
+    /// Each segment's position, and where its hits end in `hits`.
+    ends: Vec<(usize, usize)>,
+    /// The matches its segments counted.
+    counted: u64,
+}
+
+impl fanout::SegmentJobs for TopKJobs {
+    type Part = TopKPart;
+
+    fn len(&self) -> usize {
+        self.segments.len()
+    }
+
+    fn new_part(&self) -> TopKPart {
+        TopKPart {
+            hits: Vec::new(),
+            ends: Vec::new(),
+            counted: 0,
+        }
+    }
+
+    fn search(&self, segment: usize, part: &mut TopKPart) -> Result<()> {
+        let interrupt = self.interrupt.as_ref();
+        // Issue #1965: the job reads its own search's interrupt where it
+        // walks terms or a filter's documents.
+        let _entered = Interrupt::enter_or_never(interrupt);
+        let view: Arc<dyn LexicalIndexReader> = Arc::new(self.views.view(&self.segments[segment]));
+        let searcher = InvertedIndexSearcher::from_arc(view);
+        let mut collector = TopDocsCollector::with_min_score(self.k, self.min_score)
+            .with_total_hits_threshold(self.total_hits_threshold)
+            .with_shared_floor(Arc::clone(&self.shared_floor));
+        if let Some(total) = &self.shared_total {
+            collector = collector.with_shared_total_hits(total.clone());
+        }
+        // Propagate the deadline so each per-segment search aborts mid-flight
+        // too — segments run in parallel, so a single slow segment would
+        // otherwise leave the whole fanout unbounded (Issue #600).
+        let mut collected = searcher.search_with_collector_deadline(
+            self.query.clone_box(),
+            collector,
+            false,
+            interrupt,
+        )?;
+        // The segments searched after this one see all it counted.
+        collected.flush_shared_count();
+        part.counted += collected.total_hits();
+        let hits = collected.results();
+        part.hits
+            .extend(hits.iter().map(|hit| (hit.doc_id, hit.score)));
+        part.ends.push((segment, part.hits.len()));
+        Ok(())
+    }
 }
 
 /// A searcher that executes queries against an index reader.
@@ -880,56 +959,39 @@ impl InvertedIndexSearcher {
             0.0
         };
 
-        let segments = inverted_reader.segment_readers().to_vec();
+        // The calling thread searches segments too, helped by the threads the
+        // pool can spare (Issue #2043). Errors from any one segment
+        // short-circuit the whole search.
+        let parts = fanout::run(TopKJobs {
+            query,
+            views,
+            segments: inverted_reader.segment_readers().to_vec(),
+            k: per_segment_k,
+            min_score: segment_min_score,
+            total_hits_threshold,
+            shared_total,
+            shared_floor,
+            interrupt: deadline.cloned(),
+        })?;
 
-        #[cfg(not(target_arch = "wasm32"))]
-        let segment_iter = segments.par_iter();
-        #[cfg(target_arch = "wasm32")]
-        let segment_iter = segments.iter();
-
-        let per_segment_results: Vec<Result<(Vec<SearchHit>, u64)>> = segment_iter
-            .map(|seg_arc| -> Result<(Vec<SearchHit>, u64)> {
-                // Issue #1965: the job reads its own search's interrupt
-                // where it walks terms or a filter's documents.
-                let _entered = Interrupt::enter_or_never(deadline);
-                let view_reader: Arc<dyn LexicalIndexReader> = Arc::new(views.view(seg_arc));
-                let temp_searcher = InvertedIndexSearcher::from_arc(view_reader);
-                let mut temp_collector =
-                    TopDocsCollector::with_min_score(per_segment_k, segment_min_score)
-                        .with_total_hits_threshold(total_hits_threshold)
-                        .with_shared_floor(Arc::clone(&shared_floor));
-                if let Some(total) = &shared_total {
-                    temp_collector = temp_collector.with_shared_total_hits(total.clone());
-                }
-                // Propagate the deadline so each per-segment search aborts
-                // mid-flight too — segments run in parallel, so a single slow
-                // segment would otherwise leave the whole fanout unbounded
-                // (Issue #600).
-                let mut collected = temp_searcher.search_with_collector_deadline(
-                    query.clone_box(),
-                    temp_collector,
-                    false,
-                    deadline,
-                )?;
-                // The segments searched after this one see all it counted.
-                collected.flush_shared_count();
-                Ok((collected.results(), collected.total_hits()))
+        // Merge every segment's top-K into the caller's collector, in the
+        // order of the segments, so that what a collector sees does not depend
+        // on which thread searched which.
+        let counted: u64 = parts.iter().map(|part| part.counted).sum();
+        let mut by_segment: Vec<(usize, &[(u64, f32)])> = parts
+            .iter()
+            .flat_map(|part| {
+                let mut start = 0;
+                part.ends.iter().map(move |&(segment, end)| {
+                    let hits = &part.hits[start..end];
+                    start = end;
+                    (segment, hits)
+                })
             })
             .collect();
-
-        // Merge per-segment top-K into the caller's collector. Errors
-        // from any one segment short-circuit the whole search.
-        let per_segment_results = per_segment_results
-            .into_iter()
-            .collect::<Result<Vec<_>>>()?;
-        let counted: u64 = per_segment_results.iter().map(|(_, n)| n).sum();
-        for (hits, _) in per_segment_results {
-            for hit in hits {
-                collector.collect(hit.doc_id, hit.score)?;
-                if !collector.needs_more() {
-                    break;
-                }
-            }
+        by_segment.sort_unstable_by_key(|&(segment, _)| segment);
+        for &(doc_id, score) in by_segment.into_iter().flat_map(|(_, hits)| hits) {
+            collector.collect(doc_id, score)?;
             if !collector.needs_more() {
                 break;
             }
@@ -5593,6 +5655,122 @@ mod tests {
             let ids: Vec<u64> = results.hits.iter().map(|hit| hit.doc_id).collect();
             let expected: Vec<u64> = (0..k as u64).collect();
             assert_eq!(ids, expected, "k {k}");
+        }
+    }
+
+    /// Issue #2043: the top k does not depend on which thread searched which
+    /// segment. Twenty segments share out the ids in turn, so the documents
+    /// that tie at any rank are spread over all of them. A constant score
+    /// ties every match, and its top k are the lowest ids. A term scores a
+    /// document by its length, one of three in every segment, and its top k
+    /// are those of a search that keeps every match. Both hold whatever the
+    /// number of threads, and when many searches share them.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_fanout_top_k_does_not_depend_on_the_threads() {
+        use crate::lexical::query::constant_score::ConstantScoreQuery;
+
+        const SEGMENTS: u64 = 20;
+        let batches: Vec<Vec<(u64, String)>> = (0..SEGMENTS)
+            .map(|segment| {
+                (0..30)
+                    // The higher ids first: a segment's age says nothing of
+                    // its ids.
+                    .map(|i| i * SEGMENTS + (SEGMENTS - 1 - segment))
+                    .map(|id| {
+                        let filler = "filler ".repeat((id / SEGMENTS % 3) as usize);
+                        (id, format!("beta {filler}"))
+                    })
+                    .collect()
+            })
+            .collect();
+        let store = store_of_batches(&batches);
+        assert_eq!(store.stats().unwrap().segment_count, SEGMENTS as u32);
+        let term = TermQuery::new("body", "beta");
+        let constant = ConstantScoreQuery::new(Box::new(term.clone()));
+
+        for threads in [1, 2, 8] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            for k in [1usize, 7, 45] {
+                let label = format!("{threads} threads");
+                // Many at a time, from the pool's own threads.
+                pool.install(|| {
+                    (0..40).into_par_iter().for_each(|_| {
+                        let hits = store
+                            .search(
+                                LexicalSearchRequest::new(constant.clone_box())
+                                    .limit(k)
+                                    .track_total_hits(TrackTotalHits::Exact),
+                            )
+                            .unwrap();
+                        let ids: Vec<u64> = hits.hits.iter().map(|hit| hit.doc_id).collect();
+                        assert_eq!(ids, (0..k as u64).collect::<Vec<_>>(), "{label}, k {k}");
+                        assert_eq!(
+                            hits.total_hits,
+                            Some(TotalHits::exact(600)),
+                            "{label}, k {k}"
+                        );
+                        assert_fanout_top_k_is_exact(&store, &term, k, &label);
+                    })
+                });
+            }
+        }
+    }
+
+    /// Issue #2043: the hits of the segments reach the caller's collector in
+    /// the order of the segments, however the threads shared them, so that a
+    /// collector that breaks ties by arrival, or stops early, is not at their
+    /// mercy.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_fanout_forwards_the_segments_hits_in_order() {
+        /// Keeps the ids in the order they came.
+        #[derive(Debug, Default)]
+        struct Arrivals(Vec<u64>);
+
+        impl Collector for Arrivals {
+            fn collect(&mut self, doc_id: u64, _score: f32) -> Result<()> {
+                self.0.push(doc_id);
+                Ok(())
+            }
+            fn results(&self) -> Vec<SearchHit> {
+                Vec::new()
+            }
+            fn total_hits(&self) -> u64 {
+                self.0.len() as u64
+            }
+            fn needs_more(&self) -> bool {
+                self.0.len() < 35
+            }
+            fn min_score(&self) -> f32 {
+                0.0
+            }
+            fn reset(&mut self) {
+                self.0.clear();
+            }
+            fn bmw_capable(&self) -> bool {
+                true
+            }
+        }
+
+        // Twenty segments of two documents, fewer than a segment's top 10.
+        let batches: Vec<Vec<(u64, String)>> = (0..20)
+            .map(|i| vec![(2 * i, "beta".to_string()), (2 * i + 1, "beta".to_string())])
+            .collect();
+        let store = store_of_batches(&batches);
+        let reader = store.reader_for_tests().unwrap();
+        let searcher = InvertedIndexSearcher::from_arc(reader);
+        for round in 0..200 {
+            let arrived = searcher
+                .search_with_collector(
+                    Box::new(TermQuery::new("body", "beta")),
+                    Arrivals::default(),
+                )
+                .unwrap();
+            assert_eq!(arrived.0, (0..35).collect::<Vec<_>>(), "round {round}");
         }
     }
 

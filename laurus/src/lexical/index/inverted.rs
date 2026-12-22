@@ -39,6 +39,7 @@ pub mod block_postings;
 pub(crate) mod compound;
 pub mod core;
 pub(crate) mod deleted_docs;
+pub(crate) mod fanout;
 pub(crate) mod id_filter;
 pub(crate) mod liveness;
 pub(crate) mod maxscore;

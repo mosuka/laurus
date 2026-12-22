@@ -959,11 +959,12 @@ impl LexicalStore {
     /// The cache's lock is held only to clone the searcher's `Arc`, or to
     /// build and install one, and the caller searches without it (Issue
     /// #1842). A search that held the read lock while it ran could
-    /// deadlock: a rayon worker waiting inside its per-segment fanout can
-    /// steal another search on the same thread, whose read lock then waits
-    /// behind a queued writer (`parking_lot`'s lock is task-fair), which
-    /// waits for the first search. Lucene's `SearcherManager` and
-    /// Tantivy's `Searcher` hand out a snapshot the same way.
+    /// deadlock: a rayon worker waiting inside a search, as in the
+    /// field-sorted fanout, can steal another search on the same thread,
+    /// whose read lock then waits behind a queued writer (`parking_lot`'s
+    /// lock is task-fair), which waits for the first search. Lucene's
+    /// `SearcherManager` and Tantivy's `Searcher` hand out a snapshot the
+    /// same way.
     ///
     /// A searcher dropped from the cache while searches run on it stays
     /// valid: a reader's deletions are fixed for its life (Issue #1301),
@@ -2569,8 +2570,8 @@ mod tests {
 
     /// Issue #1842: a search started on a thread that is already inside a
     /// search of the store returns while a commit waits for the searcher
-    /// cache. A rayon worker starts one when, waiting inside a search's
-    /// per-segment fanout, it steals another search. A search that held
+    /// cache. A rayon worker starts one when, waiting inside a search, as in
+    /// the field-sorted fanout, it steals another search. A search that held
     /// the cache's read lock while it ran made the nested search's read
     /// lock wait behind the commit's write lock, which waited for the
     /// outer search: a deadlock.
