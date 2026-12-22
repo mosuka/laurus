@@ -9,8 +9,8 @@ use crate::error::Result;
 use crate::lexical::index::inverted::core::automaton::{Automaton, RegexAutomaton};
 use crate::lexical::query::matcher::Matcher;
 use crate::lexical::query::multi_term::{
-    MultiTermQuery, RewriteMethod, multi_term_matcher, multi_term_scorer, rewrite_multi_term,
-    validate_multi_term,
+    MultiTermQuery, RewriteMethod, multi_term_for_top_scores, multi_term_matcher,
+    multi_term_scorer, rewrite_multi_term, validate_multi_term,
 };
 use crate::lexical::query::scorer::Scorer;
 use crate::lexical::query::{HighlightTerm, Query};
@@ -46,6 +46,10 @@ pub struct WildcardQuery {
     boost: f32,
     /// Rewrite method for multi-term expansion
     rewrite_method: RewriteMethod,
+    /// Whether this is the copy of [`Query::for_top_scores`] (Issue #2045),
+    /// whose matcher keeps the most frequent terms' posting lists unread.
+    /// Not part of what the query matches: its key leaves it out.
+    top_scores: bool,
 }
 
 impl WildcardQuery {
@@ -69,6 +73,7 @@ impl WildcardQuery {
             regex: Arc::new(regex),
             boost: 1.0,
             rewrite_method: RewriteMethod::default(),
+            top_scores: false,
         })
     }
 
@@ -140,6 +145,10 @@ impl MultiTermQuery for WildcardQuery {
         self.rewrite_method
     }
 
+    fn blends(&self) -> bool {
+        self.top_scores
+    }
+
     fn automaton(&self) -> Result<Box<dyn Automaton>> {
         let pattern = Self::compile_pattern(&self.pattern);
         Ok(Box::new(RegexAutomaton::from_regex(
@@ -156,6 +165,10 @@ impl Query for WildcardQuery {
 
     fn matcher(&self, reader: &dyn LexicalIndexReader) -> Result<Box<dyn Matcher>> {
         multi_term_matcher(self, reader)
+    }
+
+    fn for_top_scores(&self) -> Option<Box<dyn Query>> {
+        multi_term_for_top_scores(self, |query| query.top_scores = true)
     }
 
     fn scorer(&self, reader: &dyn LexicalIndexReader) -> Result<Box<dyn Scorer>> {

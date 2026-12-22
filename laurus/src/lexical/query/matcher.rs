@@ -1,5 +1,6 @@
 //! Matcher implementations for query execution.
 
+use std::borrow::Borrow;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::collections::binary_heap::PeekMut;
@@ -545,6 +546,17 @@ impl DisjunctionMatcher {
             settled: true,
             confirmed: true,
         }
+    }
+
+    /// The sub-matchers not exhausted, each where the disjunction's moves
+    /// left it (Issue #2045): on the current document or past it, or, after
+    /// a skip that did not need to move it, before it.
+    pub(crate) fn into_matchers(self) -> Vec<Box<dyn Matcher>> {
+        self.heap
+            .into_vec()
+            .into_iter()
+            .map(|entry| entry.matcher)
+            .collect()
     }
 
     /// Create an empty disjunction matcher.
@@ -3950,10 +3962,14 @@ mod tests {
 ///
 /// Moving to the next document scans the words from the current bit on, so
 /// it needs neither a sorted list of the documents nor a search in one.
+///
+/// `D` holds the set: the matcher owns it by default, and shares it in an
+/// `Arc` only where its owner takes it back (Issue #2045), since each move
+/// through the `Arc` reads one more pointer.
 #[derive(Debug)]
-pub struct BitSetMatcher {
+pub struct BitSetMatcher<D = DocBitSet> {
     /// The documents.
-    docs: DocBitSet,
+    docs: D,
     /// The current doc id, `u64::MAX` once exhausted.
     doc: u64,
     /// The number of documents.
@@ -3964,12 +3980,22 @@ impl BitSetMatcher {
     /// A matcher on the first document of `docs`.
     pub fn new(docs: DocBitSet) -> Self {
         let cost = docs.len();
-        let doc = docs.first_at_or_after(0).unwrap_or(u64::MAX);
+        Self::with_cost(docs, cost)
+    }
+}
+
+impl<D: Borrow<DocBitSet>> BitSetMatcher<D> {
+    /// A matcher on the first document of `docs`, which hold `cost`
+    /// documents. An `Arc<DocBitSet>` shares the set with its owner (Issue
+    /// #2045): a matcher that walks the set beside posting lists adds the
+    /// lists' documents to it once the walk is dropped, without copying it.
+    pub(crate) fn with_cost(docs: D, cost: u64) -> Self {
+        let doc = docs.borrow().first_at_or_after(0).unwrap_or(u64::MAX);
         BitSetMatcher { docs, doc, cost }
     }
 }
 
-impl Matcher for BitSetMatcher {
+impl<D: Borrow<DocBitSet> + Send + Debug + 'static> Matcher for BitSetMatcher<D> {
     fn doc_id(&self) -> u64 {
         self.doc
     }
@@ -3980,6 +4006,7 @@ impl Matcher for BitSetMatcher {
         }
         self.doc = self
             .docs
+            .borrow()
             .first_at_or_after(self.doc + 1)
             .unwrap_or(u64::MAX);
         Ok(self.doc != u64::MAX)
@@ -3990,7 +4017,11 @@ impl Matcher for BitSetMatcher {
             return Ok(false);
         }
         if target > self.doc {
-            self.doc = self.docs.first_at_or_after(target).unwrap_or(u64::MAX);
+            self.doc = self
+                .docs
+                .borrow()
+                .first_at_or_after(target)
+                .unwrap_or(u64::MAX);
         }
         Ok(self.doc != u64::MAX)
     }

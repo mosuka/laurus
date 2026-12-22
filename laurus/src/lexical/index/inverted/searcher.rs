@@ -566,6 +566,21 @@ impl InvertedIndexSearcher {
             return self.search_boolean_query_parallel(boolean_query, collector, deadline);
         }
 
+        // A search that only ranks its top hits, counting no total or one up
+        // to a bound, runs the query's copy for top scores (Issue #2045): a
+        // constant-score multi-term query keeps its most frequent terms'
+        // lists unread, which the search reads only as far as its floor lets
+        // it. A search of every match, an exact total's included, gathers
+        // them. The parallel Boolean path above gathers each clause's
+        // documents, so it runs the query as it is. The per-segment fanout
+        // below comes back here with the copy, which has no copy of its own.
+        let query = if collector.bmw_capable() && collector.total_hits_threshold() != Some(u64::MAX)
+        {
+            query.for_top_scores().unwrap_or(query)
+        } else {
+            query
+        };
+
         // Per-segment fanout fast path (#476 Phase 1). For multi-
         // segment top-K queries, each segment's `block_max` table is
         // valid as a per-segment scoring bound; running the query
@@ -5143,6 +5158,299 @@ mod tests {
                         assert_top_k_is_exact(&searcher, query.as_ref(), k, &at);
                     }
                     assert_fanout_top_k_is_exact(&store, query.as_ref(), k, &at);
+                }
+            }
+        }
+    }
+
+    /// The words of document `id` of `build_blended_store`: `q<id % 5>`,
+    /// then `p<NN>` for each rank `r` below 30 that divides `id` by `r + 2`,
+    /// named out of the order of the ranks.
+    fn blended_words(id: u64) -> Vec<String> {
+        let mut words = vec![format!("q{}", id % 5)];
+        for rank in (0..30u64).filter(|rank| id.is_multiple_of(rank + 2)) {
+            words.push(format!("p{:02}", (rank * 7) % 30));
+        }
+        words
+    }
+
+    /// A store of 9,000 documents of `blended_words` in `segments` segments,
+    /// with every 11th deleted (Issue #2045). On one segment the 16 `p`
+    /// terms of ranks 0 to 15 hold more than 512 documents each, which a
+    /// top-k search of a prefix keeps unread; on three, those of ranks 0 to
+    /// 3 do in each segment.
+    fn build_blended_store(segments: u64) -> crate::lexical::store::LexicalStore {
+        use crate::Document;
+        use crate::lexical::store::LexicalStore;
+        use crate::lexical::store::config::LexicalIndexConfig;
+
+        let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let store = LexicalStore::new(storage, LexicalIndexConfig::default()).unwrap();
+        const DOCS: u64 = 9_000;
+        for id in 0..DOCS {
+            let doc = Document::builder()
+                .add_text("body", blended_words(id).join(" "))
+                .build();
+            store.upsert_document(id, doc).unwrap();
+            if (id + 1).is_multiple_of(DOCS / segments) {
+                store.commit().unwrap();
+            }
+        }
+        store.commit().unwrap();
+        for id in (0..DOCS).step_by(11) {
+            store.delete_document_by_internal_id(id).unwrap();
+        }
+        store.commit().unwrap();
+        store
+    }
+
+    /// Issue #2045: a top-k search of a constant-score multi-term query that
+    /// keeps its most frequent terms unread, alone, beside a term, in a
+    /// conjunction and excluded, finds what a search of every match does: an
+    /// exact total, which gathers the terms, counts the live documents its
+    /// words give; the top k without a total and with a total up to a bound
+    /// are the exact total's top k; a total up to a bound counts up to it.
+    /// On one segment, and through the fanout of three.
+    #[test]
+    fn a_top_k_search_that_keeps_terms_unread_finds_what_a_search_of_every_match_does() {
+        use crate::lexical::query::prefix::PrefixQuery;
+        use crate::lexical::query::wildcard::WildcardQuery;
+
+        let term = |t: &str| -> Box<dyn Query> { Box::new(TermQuery::new("body", t)) };
+        let prefix = |p: &str| -> Box<dyn Query> { Box::new(PrefixQuery::new("body", p)) };
+        type Holds = fn(&[String]) -> bool;
+        let has_p: Holds = |words| words.iter().any(|w| w.starts_with('p'));
+        let cases: Vec<(&str, Box<dyn Query>, Holds)> = vec![
+            ("a prefix", prefix("p"), has_p),
+            (
+                "a wildcard",
+                Box::new(WildcardQuery::new("body", "p?1").unwrap()),
+                |words| words.iter().any(|w| w.starts_with('p') && w.ends_with('1')),
+            ),
+            (
+                "a term or a prefix",
+                Box::new(
+                    BooleanQueryBuilder::new()
+                        .should(term("q1"))
+                        .should(prefix("p"))
+                        .build(),
+                ),
+                |words| words.iter().any(|w| w == "q1" || w.starts_with('p')),
+            ),
+            (
+                "a Must term and a Must prefix",
+                Box::new(
+                    BooleanQueryBuilder::new()
+                        .must(term("q2"))
+                        .must(prefix("p"))
+                        .build(),
+                ),
+                |words| words.iter().any(|w| w == "q2") && words.iter().any(|w| w.starts_with('p')),
+            ),
+            (
+                "a Must term without a prefix",
+                Box::new(
+                    BooleanQueryBuilder::new()
+                        .must(term("q3"))
+                        .must_not(prefix("p0"))
+                        .build(),
+                ),
+                |words| {
+                    words.iter().any(|w| w == "q3") && !words.iter().any(|w| w.starts_with("p0"))
+                },
+            ),
+        ];
+        for segments in [1u64, 3] {
+            let store = build_blended_store(segments);
+            let reader = store.reader_for_tests().unwrap();
+            let searcher = InvertedIndexSearcher::from_arc(reader.clone());
+            for (label, query, holds) in &cases {
+                let at = format!("{label}, {segments} segments");
+                let expected: Vec<u64> = (0..9_000u64)
+                    .filter(|id| !id.is_multiple_of(11))
+                    .filter(|&id| holds(&blended_words(id)))
+                    .collect();
+                assert!(expected.len() > 300, "{at}: {} documents", expected.len());
+                let search = |limit: usize, total: TrackTotalHits| {
+                    store
+                        .search(
+                            LexicalSearchRequest::new(query.clone_box())
+                                .limit(limit)
+                                .track_total_hits(total),
+                        )
+                        .unwrap()
+                };
+                let every = search(1_000_000, TrackTotalHits::Exact);
+                let mut docs: Vec<u64> = every.hits.iter().map(|hit| hit.doc_id).collect();
+                docs.sort_unstable();
+                assert_eq!(docs, expected, "{at}: the documents");
+                assert_eq!(
+                    every.total_hits.unwrap(),
+                    TotalHits::exact(expected.len() as u64),
+                    "{at}: exact total"
+                );
+                let bits = |hits: &[SearchHit]| -> Vec<(u64, u32)> {
+                    hits.iter()
+                        .map(|hit| (hit.doc_id, hit.score.to_bits()))
+                        .collect()
+                };
+                for k in [1usize, 10, 100] {
+                    let exact = search(k, TrackTotalHits::Exact);
+                    let top = search(k, TrackTotalHits::Disabled);
+                    assert_eq!(bits(&top.hits), bits(&exact.hits), "{at}: top {k}");
+                    assert!(top.total_hits.is_none(), "{at}: top {k}");
+                    let bounded = search(k, TrackTotalHits::UpTo(200));
+                    assert_eq!(
+                        bits(&bounded.hits),
+                        bits(&exact.hits),
+                        "{at}: top {k}, up to 200"
+                    );
+                    assert_eq!(
+                        bounded.total_hits.unwrap(),
+                        TotalHits::from_count(expected.len() as u64, 200),
+                        "{at}: top {k}, total up to 200"
+                    );
+                    if segments == 1 {
+                        assert_top_k_is_exact(&searcher, query.as_ref(), k, &at);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Issue #2045: a top-k search keeps a multi-term query's most frequent
+    /// terms unread when it counts no total or one up to a bound, alone, in
+    /// a disjunction and in a conjunction, and gathers them when it counts
+    /// an exact total or its collector cannot prune.
+    #[test]
+    fn only_a_top_k_search_without_an_exact_total_keeps_terms_unread() {
+        use crate::lexical::query::multi_term::BLENDED;
+        use crate::lexical::query::prefix::PrefixQuery;
+
+        let store = build_blended_store(1);
+        let searcher = InvertedIndexSearcher::from_arc(store.reader_for_tests().unwrap());
+        let prefix = || -> Box<dyn Query> { Box::new(PrefixQuery::new("body", "p")) };
+        let queries: Vec<(&str, Box<dyn Query>)> = vec![
+            ("alone", prefix()),
+            (
+                "in a disjunction",
+                Box::new(
+                    BooleanQueryBuilder::new()
+                        .should(Box::new(TermQuery::new("body", "q1")))
+                        .should(prefix())
+                        .build(),
+                ),
+            ),
+            (
+                "in a conjunction",
+                Box::new(
+                    BooleanQueryBuilder::new()
+                        .must(Box::new(TermQuery::new("body", "q2")))
+                        .must(prefix())
+                        .build(),
+                ),
+            ),
+        ];
+        let blended = |run: &dyn Fn()| {
+            BLENDED.with(|count| count.set(0));
+            run();
+            BLENDED.with(|count| count.get())
+        };
+        let mut missed = Vec::new();
+        for (label, query) in &queries {
+            for (total, keeps) in [
+                (TrackTotalHits::Disabled, true),
+                (TrackTotalHits::UpTo(200), true),
+                (TrackTotalHits::Exact, false),
+            ] {
+                let count = blended(&|| {
+                    searcher
+                        .search(
+                            LexicalSearchRequest::new(query.clone_box())
+                                .limit(10)
+                                .track_total_hits(total),
+                        )
+                        .unwrap();
+                });
+                if (count > 0) != keeps {
+                    missed.push(format!("{label}, {total:?}: {count}"));
+                }
+            }
+            let count = blended(&|| {
+                searcher
+                    .search_with_collector(
+                        query.clone_box(),
+                        NonBmwTopDocs(TopDocsCollector::new(10)),
+                    )
+                    .unwrap();
+            });
+            if count > 0 {
+                missed.push(format!("{label}, a collector that cannot prune: {count}"));
+            }
+        }
+        assert!(missed.is_empty(), "{missed:?}");
+    }
+
+    /// Issue #2045: the matcher of a prefix's copy for top scores, which
+    /// walks the lists it keeps unread beside the gathered documents, moves
+    /// through the same documents as the gathered matcher, by `next` and by
+    /// `skip_to` targets drawn from a fixed seed, over a segment with
+    /// deleted documents.
+    #[test]
+    fn a_matcher_that_keeps_terms_unread_moves_as_the_gathered_one() {
+        use crate::lexical::query::multi_term::BLENDED;
+        use crate::lexical::query::prefix::PrefixQuery;
+
+        let store = build_blended_store(1);
+        let reader = store.reader_for_tests().unwrap();
+        let gathered = PrefixQuery::new("body", "p");
+        let copy = gathered.for_top_scores().unwrap();
+        let walk = |query: &dyn Query| -> Vec<u64> {
+            let mut matcher = query.matcher(reader.as_ref()).unwrap();
+            let mut docs = Vec::new();
+            while !matcher.is_exhausted() {
+                docs.push(matcher.doc_id());
+                if !matcher.next().unwrap() {
+                    break;
+                }
+            }
+            docs
+        };
+        BLENDED.with(|count| count.set(0));
+        assert_eq!(walk(copy.as_ref()), walk(&gathered));
+        assert!(BLENDED.with(|count| count.get()) > 0);
+
+        let mut state = 2045u64;
+        let mut draw = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..20 {
+            let mut blended = copy.matcher(reader.as_ref()).unwrap();
+            let mut plain = gathered.matcher(reader.as_ref()).unwrap();
+            let mut target = 0u64;
+            for _ in 0..50 {
+                // Targets mostly ahead, now and then behind or at the
+                // current document, and past the last one.
+                target = match draw() % 10 {
+                    0 => target.saturating_sub(draw() % 20),
+                    9 => 9_000 + draw() % 10,
+                    _ => target + draw() % 400,
+                };
+                let found = (
+                    blended.skip_to(target).unwrap(),
+                    plain.skip_to(target).unwrap(),
+                );
+                assert_eq!(found.0, found.1, "skip to {target}");
+                assert_eq!(
+                    (blended.doc_id(), blended.is_exhausted()),
+                    (plain.doc_id(), plain.is_exhausted()),
+                    "skip to {target}"
+                );
+                if plain.is_exhausted() {
+                    break;
                 }
             }
         }

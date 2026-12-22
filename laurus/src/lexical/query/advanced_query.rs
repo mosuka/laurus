@@ -296,6 +296,13 @@ impl Query for AdvancedQuery {
         self.lowered().matcher(reader)
     }
 
+    /// The copy of the query this one means (Issue #2045), for a search
+    /// that only ranks its top hits. A search rewrites this query into that
+    /// one first; this serves one held by another query.
+    fn for_top_scores(&self) -> Option<Box<dyn Query>> {
+        self.lowered().for_top_scores()
+    }
+
     /// The lowered query's two-phase matcher (Issue #579).
     fn two_phase_matcher(
         &self,

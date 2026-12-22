@@ -19,7 +19,7 @@ use super::interrupt::test_hooks;
 use super::interrupt::{CancelFlag, Interrupt, Site};
 use super::schema::{FieldOption, Schema};
 use super::search::{
-    GroupBy, RescoreOptions, SearchRequest, SearchRequestBuilder, VectorSearchQuery,
+    GroupBy, RescoreOptions, SearchRequest, SearchRequestBuilder, TrackTotalHits, VectorSearchQuery,
 };
 use super::suggest::SuggestRequest;
 use crate::data::{DataValue, Document};
@@ -333,10 +333,44 @@ async fn a_search_stops_while_it_walks_the_blocks_of_a_large_dictionary() {
 
 /// A constant-scored wildcard reads each matching term's posting list
 /// whole; the search checks before a list once those read since the last
-/// check hold 2,048 documents: before `pb`'s, after `pa`'s 2,500.
+/// check hold 2,048 documents: before `pb`'s, after `pa`'s 2,500. The search
+/// counts an exact total, so it reads `pa`'s list, which a top-k search
+/// without one keeps unread (Issue #2045).
 #[tokio::test]
 async fn a_search_stops_before_it_reads_a_terms_postings() {
     let engine = engine_with_many_terms().await;
+    let request = SearchRequestBuilder::new()
+        .query_dsl("title:p*")
+        .limit(5)
+        .track_total_hits(TrackTotalHits::Exact)
+        .build();
+    assert_stops_at(&engine, request, Site::Postings).await;
+}
+
+/// A top-k search without a total reads the lists of the terms with at
+/// most 512 documents, which it does not keep unread (Issue #2045), and
+/// checks before a list as a search of every match does: before `pf`'s,
+/// after the 2,500 of `pa` to `pe`.
+#[tokio::test]
+async fn a_top_k_search_stops_before_it_reads_a_terms_postings() {
+    let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new(Default::default()));
+    let schema = Schema::builder()
+        .add_text_field("title", TextOption::default())
+        .build();
+    let engine = Engine::new(storage, schema).await.unwrap();
+    for n in 0..2_500 {
+        let term = ["pa", "pb", "pc", "pd", "pe"][n / 500];
+        let document = Document::builder()
+            .add_text("title", format!("{term} t{n:05}"))
+            .build();
+        engine
+            .put_document(&format!("d{n}"), document)
+            .await
+            .unwrap();
+    }
+    let document = Document::builder().add_text("title", "pf").build();
+    engine.put_document("pf", document).await.unwrap();
+    engine.commit().await.unwrap();
     let request = SearchRequestBuilder::new()
         .query_dsl("title:p*")
         .limit(5)

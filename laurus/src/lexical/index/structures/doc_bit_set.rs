@@ -56,7 +56,7 @@ impl DocBitSet {
 
     /// Add `doc_id`, which must be within the set's span.
     #[inline]
-    fn insert(&mut self, doc_id: u64) {
+    pub(crate) fn insert(&mut self, doc_id: u64) {
         match self.position(doc_id) {
             Some((word, bit)) => self.words[word] |= 1 << bit,
             None => debug_assert!(false, "doc id {doc_id} is outside the set's span"),

@@ -657,6 +657,45 @@ impl Query for BooleanQuery {
         Ok(Some(self.build_matcher(reader, true)?))
     }
 
+    /// The query with its `Must`, `Should` and `MustNot` clauses' copies
+    /// for a search that only ranks its top hits (Issue #2045), or `None`
+    /// when none of them has one.
+    ///
+    /// A `Filter` clause keeps its query: the filter cache (#764) gathers a
+    /// cacheable one's documents by walking every match, which costs less
+    /// on the gathered documents.
+    fn for_top_scores(&self) -> Option<Box<dyn Query>> {
+        // The clauses are copied only from the first one that changes: each
+        // segment of the fanout asks the copy again, which changes nothing,
+        // and copying its clauses there would touch every clause's shared
+        // count from every thread.
+        let mut clauses: Option<Vec<BooleanClause>> = None;
+        for (at, clause) in self.clauses.iter().enumerate() {
+            let copy = (clause.occur != Occur::Filter)
+                .then(|| clause.query.for_top_scores())
+                .flatten();
+            match (copy, clauses.as_mut()) {
+                (Some(query), Some(copied)) => {
+                    copied.push(BooleanClause::new(query, clause.occur));
+                }
+                (Some(query), None) => {
+                    let mut copied = self.clauses[..at].to_vec();
+                    copied.push(BooleanClause::new(query, clause.occur));
+                    clauses = Some(copied);
+                }
+                (None, Some(copied)) => copied.push(clause.clone()),
+                (None, None) => {}
+            }
+        }
+        clauses.map(|clauses| {
+            Box::new(BooleanQuery {
+                clauses,
+                boost: self.boost,
+                minimum_should_match: self.minimum_should_match,
+            }) as Box<dyn Query>
+        })
+    }
+
     /// The scorer of the `Must` and `Should` clauses, which sums their scores.
     ///
     /// Without such a clause every match scores 0, whatever the boost (Issue
@@ -1093,6 +1132,117 @@ mod tests {
     use crate::storage::memory::MemoryStorage;
     use crate::storage::memory::MemoryStorageConfig;
     use std::sync::Arc;
+
+    /// Whether `query` is a multi-term query marked for top scores (Issue
+    /// #2045), or `None` for another query.
+    fn marked(query: &dyn Query) -> Option<bool> {
+        use crate::lexical::query::fuzzy::FuzzyQuery;
+        use crate::lexical::query::multi_term::MultiTermQuery;
+        use crate::lexical::query::prefix::PrefixQuery;
+        use crate::lexical::query::regexp::RegexpQuery;
+        use crate::lexical::query::wildcard::WildcardQuery;
+        let any = query.as_any();
+        any.downcast_ref::<PrefixQuery>()
+            .map(MultiTermQuery::blends)
+            .or_else(|| {
+                any.downcast_ref::<WildcardQuery>()
+                    .map(MultiTermQuery::blends)
+            })
+            .or_else(|| {
+                any.downcast_ref::<RegexpQuery>()
+                    .map(MultiTermQuery::blends)
+            })
+            .or_else(|| any.downcast_ref::<FuzzyQuery>().map(MultiTermQuery::blends))
+    }
+
+    /// The copy for top scores (Issue #2045) marks the constant-score
+    /// multi-term queries of `Must`, `Should` and `MustNot` clauses, through
+    /// nested Boolean queries and wrappers, and leaves `Filter` clauses, a
+    /// multi-term query that scores its terms and other queries as they
+    /// are. A query with nothing to mark, and a copy, have no copy.
+    #[test]
+    fn the_copy_for_top_scores_marks_the_scored_and_excluded_multi_term_clauses() {
+        use crate::lexical::query::advanced_query::AdvancedQuery;
+        use crate::lexical::query::constant_score::ConstantScoreQuery;
+        use crate::lexical::query::fuzzy::FuzzyQuery;
+        use crate::lexical::query::multi_term::RewriteMethod;
+        use crate::lexical::query::prefix::PrefixQuery;
+        use crate::lexical::query::regexp::RegexpQuery;
+        use crate::lexical::query::wildcard::WildcardQuery;
+
+        let mut nested = BooleanQuery::new();
+        nested.add_clause(BooleanClause::should(Box::new(ConstantScoreQuery::new(
+            Box::new(WildcardQuery::new("f", "n*").unwrap()),
+        ))));
+        nested.add_clause(BooleanClause::should(Box::new(AdvancedQuery::new(
+            Box::new(RegexpQuery::new("f", "a.*").unwrap()),
+        ))));
+        let mut query = BooleanQuery::new().with_minimum_should_match(1);
+        query.add_clause(BooleanClause::must(Box::new(PrefixQuery::new("f", "m"))));
+        query.add_clause(BooleanClause::should(Box::new(
+            FuzzyQuery::new("f", "s").with_rewrite_method(RewriteMethod::ConstantScore),
+        )));
+        query.add_clause(BooleanClause::should(Box::new(nested)));
+        query.add_clause(BooleanClause::must_not(Box::new(
+            RegexpQuery::new("f", "x.*").unwrap(),
+        )));
+        query.add_clause(BooleanClause::filter(Box::new(PrefixQuery::new("f", "f"))));
+        query.add_clause(BooleanClause::should(Box::new(
+            PrefixQuery::new("f", "t").with_rewrite_method(RewriteMethod::BooleanQuery),
+        )));
+        query.add_clause(BooleanClause::should(Box::new(FuzzyQuery::new("f", "z"))));
+        query.add_clause(BooleanClause::should(Box::new(TermQuery::new("f", "term"))));
+
+        let copy = query.for_top_scores().expect("a copy");
+        let copy = copy.as_any().downcast_ref::<BooleanQuery>().unwrap();
+        assert_eq!(copy.minimum_should_match(), 1);
+        let clauses = copy.clauses();
+        let marks: Vec<Option<bool>> = clauses.iter().map(|c| marked(c.query.as_ref())).collect();
+        assert_eq!(
+            marks,
+            [
+                Some(true),
+                Some(true),
+                None,
+                Some(true),
+                Some(false),
+                Some(false),
+                Some(false),
+                None,
+            ]
+        );
+        let occurs: Vec<Occur> = clauses.iter().map(|c| c.occur).collect();
+        let original: Vec<Occur> = query.clauses().iter().map(|c| c.occur).collect();
+        assert_eq!(occurs, original);
+
+        let nested = clauses[2]
+            .query
+            .as_any()
+            .downcast_ref::<BooleanQuery>()
+            .unwrap();
+        let wrapped = nested.clauses()[0]
+            .query
+            .as_any()
+            .downcast_ref::<ConstantScoreQuery>()
+            .unwrap();
+        assert_eq!(marked(wrapped.query()), Some(true));
+        // The advanced query's copy is the query it means.
+        assert_eq!(marked(nested.clauses()[1].query.as_ref()), Some(true));
+
+        // The original is unchanged, and the copy has no copy.
+        assert!(
+            query
+                .clauses()
+                .iter()
+                .all(|c| marked(c.query.as_ref()) != Some(true))
+        );
+        assert!(copy.for_top_scores().is_none());
+
+        let mut nothing = BooleanQuery::new();
+        nothing.add_clause(BooleanClause::must(Box::new(TermQuery::new("f", "a"))));
+        nothing.add_clause(BooleanClause::filter(Box::new(PrefixQuery::new("f", "b"))));
+        assert!(nothing.for_top_scores().is_none());
+    }
 
     #[allow(dead_code)]
     #[test]
