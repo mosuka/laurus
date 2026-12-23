@@ -22,7 +22,7 @@ use crate::lexical::query::Query;
 use crate::lexical::reader::LexicalIndexReader;
 use crate::lexical::search::searcher::{LexicalSearchRequest, LexicalSearcher};
 use crate::lexical::store::config::LexicalIndexConfig;
-use crate::lexical::writer::LexicalIndexWriter;
+use crate::lexical::writer::{FieldAnalyzer, LexicalIndexWriter};
 use crate::storage::Storage;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
@@ -184,7 +184,8 @@ impl LexicalStore {
     /// flushes the writer's buffer if it is already full, so that neither the
     /// analyzer nor the flush can fail once the engine has written the
     /// document's WAL record. Analysis runs first: a document the analyzer
-    /// rejects causes no flush. Buffers nothing; pass the result to
+    /// rejects causes no flush. It runs without the writer's lock (Issue
+    /// #2053). Buffers nothing; pass the result to
     /// [`Self::apply_prepared_upsert`].
     ///
     /// # Errors
@@ -196,11 +197,35 @@ impl LexicalStore {
         &self,
         fields: &mut dyn Iterator<Item = (&'a str, &'a DataValue)>,
     ) -> Result<PreparedLexicalDocument> {
+        let analyzed = self.field_analyzer()?.analyze_fields(fields)?;
+        self.prepare_analyzed(analyzed)
+    }
+
+    /// [`Self::prepare_upsert`] for a document analyzed already, by the
+    /// [`Self::field_analyzer`] of the fields the store has now (Issue #2053).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if creating the writer or flushing the buffer fails.
+    /// A failed flush keeps the documents buffered.
+    pub(crate) fn prepare_analyzed(
+        &self,
+        analyzed: AnalyzedDocument,
+    ) -> Result<PreparedLexicalDocument> {
         let mut guard = self.writer_cache.lock();
-        let writer = self.cached_writer(&mut guard)?;
-        let analyzed = writer.analyze_fields(fields)?;
-        writer.flush_if_full()?;
+        self.cached_writer(&mut guard)?.flush_if_full()?;
         Ok(PreparedLexicalDocument(analyzed))
+    }
+
+    /// What analyzes a document the way the writer would, without its lock
+    /// (Issue #2053). It holds for as long as the store's fields do.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the writer cannot be created.
+    pub(crate) fn field_analyzer(&self) -> Result<Arc<dyn FieldAnalyzer>> {
+        let mut guard = self.writer_cache.lock();
+        Ok(self.cached_writer(&mut guard)?.field_analyzer())
     }
 
     /// The second half of [`Self::upsert_document`]: buffer a document
@@ -2566,6 +2591,32 @@ mod tests {
             left.is_disjoint(&sources),
             "{left:?} still holds a source of {sources:?}"
         );
+    }
+
+    /// Issues #1492 and #2053: a document that cannot be analyzed does not
+    /// flush the writer's full buffer, and the next one that can does.
+    #[test]
+    fn a_rejected_document_flushes_nothing() {
+        use crate::lexical::core::field::{FieldOption, IntegerOption};
+
+        let storage: Arc<dyn Storage> =
+            Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let config = LexicalIndexConfig::builder()
+            .add_field("n", FieldOption::Integer(IntegerOption::default()))
+            .max_buffered_docs(2)
+            .build();
+        let store = LexicalStore::new(storage.clone(), config).unwrap();
+        let prepare = |value: DataValue| store.prepare_upsert(&mut [("n", &value)].into_iter());
+        for id in 0..2 {
+            let prepared = prepare(DataValue::Int64(id as i64)).unwrap();
+            store.apply_prepared_upsert(id, prepared).unwrap();
+        }
+        let files = || storage.list_files().unwrap().len();
+        let before = files();
+        assert!(prepare(DataValue::Text("seven".into())).is_err());
+        assert_eq!(files(), before, "the buffer was flushed");
+        prepare(DataValue::Int64(7)).unwrap();
+        assert!(files() > before, "the buffer is full");
     }
 
     /// Issue #1842: a search started on a thread that is already inside a
