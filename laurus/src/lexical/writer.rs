@@ -127,12 +127,13 @@ pub trait LexicalIndexWriter: Send + Sync + std::fmt::Debug {
 
     /// Flush the in-memory buffer to an unpublished segment if it has reached
     /// the writer's size or memory threshold, as an upsert does after
-    /// buffering a document (Issue #1492). A failed flush keeps the documents
-    /// buffered.
+    /// buffering a document (Issue #1492). The segment may be written in the
+    /// background, and is then waited for by the next flush or commit (Issue
+    /// #2057). A failed flush keeps the documents buffered.
     ///
     /// # Errors
     ///
-    /// Returns an error if writing the segment fails.
+    /// Returns an error if writing this segment or the previous one fails.
     fn flush_if_full(&mut self) -> Result<()>;
 
     /// Buffer an already analyzed document under `doc_id`, replacing any
@@ -149,11 +150,11 @@ pub trait LexicalIndexWriter: Send + Sync + std::fmt::Debug {
     /// any threshold of [`flush_if_full()`](Self::flush_if_full).
     fn buffer_analyzed_document(&mut self, doc_id: u64, doc: AnalyzedDocument) -> Result<()>;
 
-    /// Close the writer without committing and without touching storage
-    /// (Issue #1492).
+    /// Close the writer without committing (Issue #1492).
     ///
     /// Every change since the last commit is discarded, and dropping the
-    /// writer afterwards commits nothing. There is no default: a writer that
+    /// writer afterwards commits nothing. Nothing is written to the storage
+    /// once this returns, so a write in the background is waited for. There is no default: a writer that
     /// commits on drop must not silently keep doing so.
     fn abandon(&mut self);
 

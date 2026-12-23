@@ -50,15 +50,20 @@ async fn engine_past_auto_flush() -> laurus::Result<(Engine, Arc<dyn Storage>)> 
     // The flush must really have happened, or these tests prove nothing.
     // The evidence is a data file (#1024: `.meta` files no longer exist —
     // and `.post` was always the more durable signal anyway).
-    let flushed: Vec<String> = storage
-        .list_files()?
-        .into_iter()
-        .filter(|f| f.contains("segment_") && (f.ends_with(".post") || f.ends_with(".cfs")))
-        .collect();
-    assert!(
-        !flushed.is_empty(),
-        "automatic flush_segment must fire at max_buffered_docs"
-    );
+    // A flush writes its segment in the background (#2057).
+    let started = std::time::Instant::now();
+    let flushed = loop {
+        let mut files = storage.list_files()?;
+        files.retain(|f| f.contains("segment_") && (f.ends_with(".post") || f.ends_with(".cfs")));
+        if !files.is_empty() {
+            break files;
+        }
+        assert!(
+            started.elapsed().as_secs() < 30,
+            "an automatic flush must fire at max_buffered_docs"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
 
     // And it must be unpublished (#1017): the segment's files exist on
     // storage, but the manifest — the sole publication record since #1024 —

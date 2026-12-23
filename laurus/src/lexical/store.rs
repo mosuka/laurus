@@ -2616,7 +2616,12 @@ mod tests {
         assert!(prepare(DataValue::Text("seven".into())).is_err());
         assert_eq!(files(), before, "the buffer was flushed");
         prepare(DataValue::Int64(7)).unwrap();
-        assert!(files() > before, "the buffer is full");
+        // The buffer is full, and written on a thread of its own.
+        let started = std::time::Instant::now();
+        while files() == before {
+            assert!(started.elapsed().as_secs() < 30, "no flush");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 
     /// Issue #1842: a search started on a thread that is already inside a
@@ -2714,7 +2719,7 @@ mod tests {
     }
 
     /// #1016 — a document written before the writer's automatic
-    /// `flush_segment` must still resolve by `_id` before commit.
+    /// flush must still resolve by `_id` before commit.
     ///
     /// The flush empties the in-memory buffer, which used to be the only
     /// thing the NRT lookup searched, so the document silently stopped
@@ -4283,11 +4288,15 @@ mod tests {
         for (id, external) in [(1, "a"), (2, "b"), (3, "c")] {
             store.upsert_document(id, id_doc(external)).unwrap();
         }
-        let files = store.index.storage().list_files().unwrap();
-        assert!(
-            files.iter().any(|file| file.starts_with("segment_")),
-            "the writer flushed a segment: {files:?}"
-        );
+        let started = std::time::Instant::now();
+        loop {
+            let files = store.index.storage().list_files().unwrap();
+            if files.iter().any(|file| file.starts_with("segment_")) {
+                break;
+            }
+            assert!(started.elapsed().as_secs() < 30, "no flush: {files:?}");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         assert_eq!(
             published_segments(&store).count,
             0,

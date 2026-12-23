@@ -606,7 +606,7 @@ impl StoredFieldsWriter {
         // Ascending doc-id order (see module docs): deterministic output,
         // better LZ4 matches, and keeps a future chunk directory retrofit
         // simple. Does NOT reorder `docs` itself — only this local index —
-        // since the caller's `buffered_docs` is shared with norms/DocValues/
+        // since the caller's documents are shared with norms/DocValues/
         // posting construction.
         let mut order: Vec<usize> = (0..docs.len()).collect();
         order.sort_unstable_by_key(|&i| docs[i].0);

@@ -752,7 +752,8 @@ impl FileStorage {
     /// - Truncating a mapped file in place fails on Windows, so no code
     ///   path truncates a file a reader can map: such a file is written
     ///   under a staging name and renamed into place, and the names of
-    ///   segment files are not reused.
+    ///   segment files are not reused, except to write again a segment whose
+    ///   write failed, which no reader holds.
     fn evict_mmap(&self, name: &str) {
         self.mmap_cache.write().unwrap().remove(name);
         self.mmap_metadata_cache.write().unwrap().remove(name);

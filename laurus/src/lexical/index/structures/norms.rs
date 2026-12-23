@@ -133,7 +133,7 @@ pub const MAX_NORM_LENGTH: u32 = NORM_TABLE[255];
 ///
 /// Rounds down: `norm_to_length(length_to_norm(len)) <= len` always holds.
 /// This direction (never overestimating) is what keeps the BM25 score bound
-/// precomputed at flush time (`InvertedIndexWriter::compute_term_max_score_factor`)
+/// precomputed at flush time (`DocumentBuffer::score_bounds`)
 /// a true upper bound once the reader substitutes the quantised length back
 /// in — see the writer's `NormsBuilder` for why the two must agree.
 pub fn length_to_norm(len: u32) -> u8 {
@@ -181,10 +181,9 @@ fn exact_avg_length(lengths: &AHashMap<u64, u32>) -> f32 {
 /// into the `.norms` part.
 ///
 /// A single instance must feed both the BM25 score-bound precomputation
-/// (`InvertedIndexWriter::compute_term_max_score_factor`/
-/// `compute_term_block_max`, via [`Self::decoded_length`]) and the on-disk
+/// (`DocumentBuffer::score_bounds`, via [`Self::decoded_length`]) and the on-disk
 /// `.norms` write ([`Self::write_to`]). Splitting these into two independent
-/// traversals of `buffered_docs` (as `.lens`/`.fstats` did) is what let the
+/// traversals of the documents (as `.lens`/`.fstats` did) is what let the
 /// score bound and the on-disk length silently diverge once quantisation is
 /// introduced -- see the module docs.
 pub(crate) struct NormsBuilder {
@@ -276,7 +275,7 @@ impl NormsBuilder {
     /// field.
     ///
     /// This -- not the exact length -- is what
-    /// `compute_term_max_score_factor`/`compute_term_block_max` must use:
+    /// `DocumentBuffer::score_bounds` must use:
     /// the reader will substitute this same decoded value back in at search
     /// time, so anchoring the score bound to it keeps the bound valid (see
     /// [`length_to_norm`]'s round-down guarantee).
