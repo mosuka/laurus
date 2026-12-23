@@ -1739,7 +1739,7 @@ impl LexicalIndex for InvertedIndex {
         let target_doc_values = option.doc_values().unwrap_or(self.config.store_doc_values);
 
         // Issue #1868: the rebuild indexes the field only when `option` does,
-        // as the writer does (`InvertedIndexWriter::analyze_fields`). An
+        // as the writer does (`InvertedIndexWriterConfig::analyze_fields`). An
         // analyzer passed with an option that is not indexed would give the
         // rewritten segments the field's terms and points, and the segments
         // written afterwards none: a numeric field would then have a BKD tree

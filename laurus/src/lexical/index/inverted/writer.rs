@@ -39,7 +39,7 @@ use crate::lexical::index::structures::norms::{NormsBuilder, TermTotals};
 use crate::lexical::index::structures::readings::{
     READINGS_SUFFIX, ReadingCounts, ReadingsReader, term_readings,
 };
-use crate::lexical::writer::LexicalIndexWriter;
+use crate::lexical::writer::{FieldAnalyzer, LexicalIndexWriter};
 
 use crate::storage::Storage;
 use crate::storage::structured::StructWriter;
@@ -179,6 +179,126 @@ impl Default for InvertedIndexWriterConfig {
 }
 
 impl InvertedIndexWriterConfig {
+    /// Analyze a document given as its `(field name, value)` pairs into
+    /// terms, exactly as [`InvertedIndexWriter::upsert_document`] does under
+    /// this configuration, buffering nothing (Issue #1492).
+    ///
+    /// Reads nothing but this configuration, so the engine runs it before
+    /// it writes a document's WAL record, where a document the analyzer
+    /// rejects never reaches the WAL, and without the writer's lock, for
+    /// several documents at once (Issue #2053). Field names and stored
+    /// values are copied into the result, so borrowing the fields costs no
+    /// extra allocation.
+    ///
+    /// A field the schema has is indexed and stored with its value converted
+    /// to the field's type, by the rules `Engine` converts with (Issue
+    /// #1874). A value `Engine` converted is used as it is. A field the
+    /// schema does not have is skipped, unless the schema is empty or the
+    /// field is reserved (its name starts with `_`); such a field is
+    /// analyzed by its value's own type.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a value of a field the schema has cannot be
+    /// converted to the field's type, naming the field, or if the analyzer
+    /// fails on a field's value.
+    pub fn analyze_fields<'a>(
+        &self,
+        fields: impl IntoIterator<Item = (&'a str, &'a DataValue)>,
+    ) -> Result<AnalyzedDocument> {
+        let mut field_terms = AHashMap::new();
+        let mut stored_fields = AHashMap::new();
+        let mut point_values = AHashMap::new();
+        let mut highlight_tokens = AHashMap::new();
+        let mut term_readings = AHashMap::new();
+
+        // Process each field in the document
+        for (field_name, val) in fields {
+            // 1. Get field option (Schema-aware)
+            // If the field is not in schema, we check if it starts with "_" (internal)
+            // Internal fields are indexed/stored by default unless explicitly disabled?
+            // For now, let's say if NOT in schema, we follow a "relaxed" schema-less mode:
+            // - If config.fields is empty, we index/store everything (backward compat)
+            // - If config.fields is NOT empty, we ONLY index/store what's in schema,
+            //   plus reserved fields like "_id".
+            let option = if let Some(opt) = self.fields.get(field_name) {
+                Some(opt)
+            } else if field_name.starts_with('_') || self.fields.is_empty() {
+                // If it's an internal field or we are in schema-less mode (empty config)
+                None // Uses default behavior below
+            } else {
+                continue; // Skip fields not in schema
+            };
+
+            // `FieldOption::indexed`/`stored` centralize this 8-arm match
+            // (Issue #1114) -- `DocumentParser::parse` and
+            // `Engine::update_field`'s rebuild path need the same
+            // decision and must agree on it.
+            let (should_index, should_store) = match option {
+                Some(opt) => (opt.indexed(), opt.stored()),
+                None => (true, true), // Internal or schema-less default
+            };
+
+            // A field the schema has takes the value converted to its type,
+            // by the rules `Engine` converts with, or refuses it (Issue
+            // #1874). Without this, a value would be indexed by its own type:
+            // the text of a number in an Integer field gave terms and no BKD
+            // point. A value `Engine` converted is borrowed as it is.
+            let converted = match option {
+                Some(opt) => crate::engine::type_coercion::coerce_for_option(field_name, opt, val)?,
+                None => std::borrow::Cow::Borrowed(val),
+            };
+            let val = converted.as_ref();
+
+            // Index the field if enabled
+            if should_index {
+                let (terms, points, record, readings) = analyze_field_value_for(
+                    field_name,
+                    val,
+                    &self.analyzer,
+                    position_increment_gap_for(option),
+                    self.stores_highlight_offsets(field_name),
+                    self.records_readings(field_name),
+                )?;
+                if !terms.is_empty() {
+                    field_terms.insert(field_name.to_string(), terms);
+                }
+                if !points.is_empty() {
+                    point_values.insert(field_name.to_string(), points);
+                }
+                if let Some(record) = record {
+                    highlight_tokens.insert(field_name.to_string(), record);
+                }
+                if !readings.is_empty() {
+                    term_readings.insert(field_name.to_string(), readings);
+                }
+            }
+
+            // Store the field if enabled: a converted value is moved, a
+            // borrowed one copied.
+            if should_store {
+                stored_fields.insert(field_name.to_string(), converted.into_owned());
+            }
+        }
+
+        // Calculate field lengths (number of positions per field; a
+        // stacked synonym shares its anchor's position and does not add to
+        // the length, Issue #1257).
+        let mut field_lengths = AHashMap::new();
+        for (field_name, terms) in &field_terms {
+            field_lengths.insert(field_name.clone(), field_length_from_terms(terms));
+        }
+
+        Ok(AnalyzedDocument {
+            field_terms,
+            stored_fields,
+            field_lengths,
+            point_values,
+            highlight_tokens,
+            term_readings,
+        })
+    }
+
     /// Resolves whether term positions should be stored for `field_name`.
     ///
     /// Resolution order (most specific wins):
@@ -342,8 +462,10 @@ pub struct InvertedIndexWriter {
     /// The storage backend.
     storage: Arc<dyn Storage>,
 
-    /// Writer configuration.
-    config: InvertedIndexWriterConfig,
+    /// Writer configuration, shared with the analyses that run without the
+    /// writer (Issue #2053). Only the pins of a merge or a field rebuild
+    /// change it, which nothing analyzes by.
+    config: Arc<InvertedIndexWriterConfig>,
 
     /// In-memory inverted index being built.
     inverted_index: TermPostingIndex,
@@ -1066,7 +1188,7 @@ impl InvertedIndexWriter {
     ) {
         if !self.config.field_term_positions.contains_key(field_name) {
             let value = detect();
-            self.config
+            Arc::make_mut(&mut self.config)
                 .field_term_positions
                 .insert(field_name.to_string(), value);
         }
@@ -1095,7 +1217,7 @@ impl InvertedIndexWriter {
     ) -> Result<()> {
         if !self.config.field_doc_values.contains_key(field_name) {
             let value = detect()?;
-            self.config
+            Arc::make_mut(&mut self.config)
                 .field_doc_values
                 .insert(field_name.to_string(), value);
         }
@@ -1148,7 +1270,7 @@ impl InvertedIndexWriter {
 
         Ok(InvertedIndexWriter {
             storage,
-            config,
+            config: Arc::new(config),
             inverted_index: TermPostingIndex::new(),
             buffered_docs: Vec::new(),
             buffered_bytes: 0,
@@ -1214,7 +1336,8 @@ impl InvertedIndexWriter {
     /// [`Self::upsert_document`] is this plus the analysis before it and the
     /// automatic flush after it. Split out so that a caller can analyze and
     /// flush before it writes the document's WAL record
-    /// ([`Self::analyze_fields`], [`Self::flush_if_full`]) and buffer it
+    /// ([`InvertedIndexWriterConfig::analyze_fields`],
+    /// [`Self::flush_if_full`]) and buffer it
     /// afterwards, when no rejection may happen any more.
     ///
     /// # Errors
@@ -1523,130 +1646,11 @@ impl InvertedIndexWriter {
 
     /// Analyze a document into terms.
     fn analyze_document(&self, doc: Document) -> Result<AnalyzedDocument> {
-        self.analyze_fields(
+        self.config.analyze_fields(
             doc.fields
                 .iter()
                 .map(|(name, value)| (name.as_str(), value)),
         )
-    }
-
-    /// Analyze a document given as its `(field name, value)` pairs into
-    /// terms, exactly as [`Self::upsert_document`] does, buffering nothing
-    /// (Issue #1492).
-    ///
-    /// Reads only the writer's configuration, so the engine runs it before
-    /// it writes a document's WAL record, and a document the analyzer
-    /// rejects never reaches the WAL. Field names and stored values are
-    /// copied into the result as [`Self::upsert_document`] always did, so
-    /// borrowing the fields costs no extra allocation.
-    ///
-    /// A field the schema has is indexed and stored with its value converted
-    /// to the field's type, by the rules `Engine` converts with (Issue
-    /// #1874). A value `Engine` converted is used as it is. A field the
-    /// schema does not have is skipped, unless the schema is empty or the
-    /// field is reserved (its name starts with `_`); such a field is
-    /// analyzed by its value's own type.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a value of a field the schema has cannot be
-    /// converted to the field's type, naming the field, or if the analyzer
-    /// fails on a field's value.
-    pub fn analyze_fields<'a>(
-        &self,
-        fields: impl IntoIterator<Item = (&'a str, &'a DataValue)>,
-    ) -> Result<AnalyzedDocument> {
-        let mut field_terms = AHashMap::new();
-        let mut stored_fields = AHashMap::new();
-        let mut point_values = AHashMap::new();
-        let mut highlight_tokens = AHashMap::new();
-        let mut term_readings = AHashMap::new();
-
-        // Process each field in the document
-        for (field_name, val) in fields {
-            // 1. Get field option (Schema-aware)
-            // If the field is not in schema, we check if it starts with "_" (internal)
-            // Internal fields are indexed/stored by default unless explicitly disabled?
-            // For now, let's say if NOT in schema, we follow a "relaxed" schema-less mode:
-            // - If config.fields is empty, we index/store everything (backward compat)
-            // - If config.fields is NOT empty, we ONLY index/store what's in schema,
-            //   plus reserved fields like "_id".
-            let option = if let Some(opt) = self.config.fields.get(field_name) {
-                Some(opt)
-            } else if field_name.starts_with('_') || self.config.fields.is_empty() {
-                // If it's an internal field or we are in schema-less mode (empty config)
-                None // Uses default behavior below
-            } else {
-                continue; // Skip fields not in schema
-            };
-
-            // `FieldOption::indexed`/`stored` centralize this 8-arm match
-            // (Issue #1114) -- `DocumentParser::parse` and
-            // `Engine::update_field`'s rebuild path need the same
-            // decision and must agree on it.
-            let (should_index, should_store) = match option {
-                Some(opt) => (opt.indexed(), opt.stored()),
-                None => (true, true), // Internal or schema-less default
-            };
-
-            // A field the schema has takes the value converted to its type,
-            // by the rules `Engine` converts with, or refuses it (Issue
-            // #1874). Without this, a value would be indexed by its own type:
-            // the text of a number in an Integer field gave terms and no BKD
-            // point. A value `Engine` converted is borrowed as it is.
-            let converted = match option {
-                Some(opt) => crate::engine::type_coercion::coerce_for_option(field_name, opt, val)?,
-                None => std::borrow::Cow::Borrowed(val),
-            };
-            let val = converted.as_ref();
-
-            // Index the field if enabled
-            if should_index {
-                let (terms, points, record, readings) = analyze_field_value_for(
-                    field_name,
-                    val,
-                    &self.config.analyzer,
-                    position_increment_gap_for(option),
-                    self.config.stores_highlight_offsets(field_name),
-                    self.config.records_readings(field_name),
-                )?;
-                if !terms.is_empty() {
-                    field_terms.insert(field_name.to_string(), terms);
-                }
-                if !points.is_empty() {
-                    point_values.insert(field_name.to_string(), points);
-                }
-                if let Some(record) = record {
-                    highlight_tokens.insert(field_name.to_string(), record);
-                }
-                if !readings.is_empty() {
-                    term_readings.insert(field_name.to_string(), readings);
-                }
-            }
-
-            // Store the field if enabled: a converted value is moved, a
-            // borrowed one copied.
-            if should_store {
-                stored_fields.insert(field_name.to_string(), converted.into_owned());
-            }
-        }
-
-        // Calculate field lengths (number of positions per field; a
-        // stacked synonym shares its anchor's position and does not add to
-        // the length, Issue #1257).
-        let mut field_lengths = AHashMap::new();
-        for (field_name, terms) in &field_terms {
-            field_lengths.insert(field_name.clone(), field_length_from_terms(terms));
-        }
-
-        Ok(AnalyzedDocument {
-            field_terms,
-            stored_fields,
-            field_lengths,
-            point_values,
-            highlight_tokens,
-            term_readings,
-        })
     }
 
     /// Add a document's analyzed terms to the inverted index.
@@ -3432,6 +3436,15 @@ impl Drop for InvertedIndexWriter {
 }
 
 // Implement LexicalIndexWriter trait for compatibility with existing code
+impl FieldAnalyzer for InvertedIndexWriterConfig {
+    fn analyze_fields<'a>(
+        &self,
+        fields: &mut dyn Iterator<Item = (&'a str, &'a DataValue)>,
+    ) -> Result<AnalyzedDocument> {
+        InvertedIndexWriterConfig::analyze_fields(self, fields)
+    }
+}
+
 impl LexicalIndexWriter for InvertedIndexWriter {
     fn add_document(&mut self, doc: Document) -> Result<u64> {
         InvertedIndexWriter::add_document(self, doc)
@@ -3453,11 +3466,8 @@ impl LexicalIndexWriter for InvertedIndexWriter {
         InvertedIndexWriter::add_analyzed_document(self, doc)
     }
 
-    fn analyze_fields<'a>(
-        &self,
-        fields: &mut dyn Iterator<Item = (&'a str, &'a DataValue)>,
-    ) -> Result<AnalyzedDocument> {
-        InvertedIndexWriter::analyze_fields(self, fields)
+    fn field_analyzer(&self) -> Arc<dyn FieldAnalyzer> {
+        self.config.clone()
     }
 
     fn flush_if_full(&mut self) -> Result<()> {

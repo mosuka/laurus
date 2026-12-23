@@ -24,6 +24,12 @@
 //!
 //! Lucene's `TaskExecutor` has the caller claim tasks along with its workers
 //! too.
+//!
+//! A batch of documents is analyzed by the same rules (Issue #2053), with a
+//! document in the place of a segment, and at most half of the pool
+//! ([`SegmentJobs::helper_limit`]). The caller never runs another task
+//! while it waits, which matters there: rayon's own calls may start one on a
+//! worker that is inside a runtime's `block_on`, and it cannot enter a second.
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -52,6 +58,13 @@ pub(crate) trait SegmentJobs: Send + Sync + 'static {
 
     /// A part with nothing gathered yet.
     fn new_part(&self) -> Self::Part;
+
+    /// The most helpers to ask for, whatever the pool can spare: every one of
+    /// them, unless the work is one that others should not wait behind.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn helper_limit(&self) -> usize {
+        usize::MAX
+    }
 
     /// Search one segment, adding what it finds to the thread's part.
     ///
@@ -112,6 +125,7 @@ fn run_among<J: SegmentJobs>(jobs: J, running: &'static AtomicUsize) -> Result<V
     let shared = Arc::new(Shared {
         jobs: Arc::downgrade(&jobs),
         segments: jobs.len(),
+        helper_limit: jobs.helper_limit(),
         next: AtomicUsize::new(0),
         asked: AtomicUsize::new(0),
         running,
@@ -206,6 +220,8 @@ struct Shared<J: SegmentJobs> {
     jobs: Weak<J>,
     /// The number of segments.
     segments: usize,
+    /// See [`SegmentJobs::helper_limit`].
+    helper_limit: usize,
     /// The next segment to claim; at or past `segments`, none is left.
     next: AtomicUsize,
     /// The helpers asked of the pool so far.
@@ -250,7 +266,8 @@ impl<J: SegmentJobs> Shared<J> {
             rayon::current_num_threads(),
             shared.running.load(Ordering::Relaxed),
             shared.segments,
-        );
+        )
+        .min(shared.helper_limit);
         let mut asked = shared.asked.load(Ordering::Relaxed);
         loop {
             if asked >= most {
@@ -382,6 +399,7 @@ mod tests {
     /// segments a thread searched.
     struct Fake<F> {
         segments: usize,
+        helper_limit: usize,
         search: F,
         /// Dropped with the jobs.
         _alive: Arc<()>,
@@ -398,6 +416,10 @@ mod tests {
             Vec::new()
         }
 
+        fn helper_limit(&self) -> usize {
+            self.helper_limit
+        }
+
         fn search(&self, segment: usize, part: &mut Vec<usize>) -> Result<()> {
             (self.search)(segment)?;
             part.push(segment);
@@ -411,6 +433,7 @@ mod tests {
         let held = Arc::downgrade(&alive);
         let jobs = Fake {
             segments,
+            helper_limit: usize::MAX,
             search,
             _alive: alive,
         };
@@ -768,10 +791,10 @@ mod tests {
         // among half as many, one. Alone, more do: each thread waits in its first segment until as
         // many as expected have come.
         let pool = pool(8);
-        let threads_among = |others: usize, expected: usize| {
+        let threads_among = |others: usize, helper_limit: usize, expected: usize| {
             let running = own_count();
             running.store(others, Ordering::Relaxed);
-            let (jobs, _) = fake(200, {
+            let (mut jobs, _) = fake(200, {
                 let seen = Mutex::new(HashSet::new());
                 move |_| {
                     if seen.lock().insert(std::thread::current().id()) {
@@ -780,12 +803,15 @@ mod tests {
                     Ok(())
                 }
             });
+            jobs.helper_limit = helper_limit;
             let parts = pool.install(|| run_among(jobs, running)).unwrap();
             assert_eq!(running.load(Ordering::Relaxed), others);
             parts.len()
         };
-        assert_eq!(threads_among(7, 1), 1);
-        assert_eq!(threads_among(3, 2), 2);
-        assert!(threads_among(0, 4) >= 4);
+        assert_eq!(threads_among(7, usize::MAX, 1), 1);
+        assert_eq!(threads_among(3, usize::MAX, 2), 2);
+        assert!(threads_among(0, usize::MAX, 4) >= 4);
+        // Alone, but limited by the jobs themselves.
+        assert_eq!(threads_among(0, 2, 3), 3);
     }
 }

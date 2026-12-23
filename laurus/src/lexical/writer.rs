@@ -3,10 +3,29 @@
 //! This module defines the `LexicalIndexWriter` trait which all lexical index writer
 //! implementations must follow. The primary implementation is `InvertedIndexWriter`.
 
+use std::sync::Arc;
+
 use crate::data::DataValue;
 use crate::error::Result;
 use crate::lexical::core::analyzed::AnalyzedDocument;
 use crate::lexical::core::document::Document;
+
+/// Analyzes documents as a [`LexicalIndexWriter`] would, by the writer's
+/// configuration alone: it can run on any thread, without the writer, and for
+/// several documents at once (Issue #2053).
+pub trait FieldAnalyzer: Send + Sync {
+    /// Analyze a document given as its `(field name, value)` pairs, buffering
+    /// nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a value cannot be converted to its field's type, or
+    /// if analyzing it fails.
+    fn analyze_fields<'a>(
+        &self,
+        fields: &mut dyn Iterator<Item = (&'a str, &'a DataValue)>,
+    ) -> Result<AnalyzedDocument>;
+}
 
 /// Trait for lexical index writers.
 ///
@@ -95,23 +114,16 @@ pub trait LexicalIndexWriter: Send + Sync + std::fmt::Debug {
     /// Returns an error if the writer is closed.
     fn upsert_analyzed_document(&mut self, doc_id: u64, doc: AnalyzedDocument) -> Result<()>;
 
-    /// Analyze a document given as its `(field name, value)` pairs the way
-    /// [`upsert_document()`](Self::upsert_document) would, without buffering
-    /// it (Issue #1492).
+    /// What analyzes documents the way
+    /// [`upsert_document()`](Self::upsert_document) would, without this
+    /// writer (Issues #1492 and #2053).
     ///
     /// Together with [`flush_if_full()`](Self::flush_if_full) and
     /// [`buffer_analyzed_document()`](Self::buffer_analyzed_document) this
     /// splits an upsert so that everything that can reject the document runs
     /// before the caller makes the write durable elsewhere (the engine's
     /// WAL), and only buffering runs after.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if analyzing a field's value fails.
-    fn analyze_fields<'a>(
-        &self,
-        fields: &mut dyn Iterator<Item = (&'a str, &'a DataValue)>,
-    ) -> Result<AnalyzedDocument>;
+    fn field_analyzer(&self) -> Arc<dyn FieldAnalyzer>;
 
     /// Flush the in-memory buffer to an unpublished segment if it has reached
     /// the writer's size or memory threshold, as an upsert does after
@@ -127,7 +139,7 @@ pub trait LexicalIndexWriter: Send + Sync + std::fmt::Debug {
     /// version of `doc_id`, without ever flushing (Issue #1492).
     ///
     /// [`upsert_document()`](Self::upsert_document) is
-    /// [`analyze_fields()`](Self::analyze_fields), this method, and
+    /// [`analyze_fields()`](FieldAnalyzer::analyze_fields), this method, and
     /// [`flush_if_full()`](Self::flush_if_full), in that order.
     ///
     /// # Errors

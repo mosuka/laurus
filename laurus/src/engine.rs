@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod analyze_ahead_tests;
 mod applied_seqs;
 #[cfg(test)]
 mod dsl_vector_patterns_tests;
@@ -45,8 +47,11 @@ use crate::data::{DataValue, Document};
 use crate::embedding::cache::{EmbeddingCache, embed_batch_with_cache};
 use crate::embedding::embedder::Embedder;
 use crate::error::{LaurusError, Result};
+use crate::lexical::core::analyzed::AnalyzedDocument;
+use crate::lexical::index::inverted::fanout::{self, SegmentJobs};
 use crate::lexical::store::LexicalStore;
 use crate::lexical::store::config::LexicalIndexConfig;
+use crate::lexical::writer::FieldAnalyzer;
 use crate::storage::Storage;
 use crate::storage::prefixed::PrefixedStorage;
 use crate::store::document::DocumentPin;
@@ -435,6 +440,29 @@ pub(crate) mod test_hooks {
         static AFTER_VECTOR_COMMIT: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static AFTER_IDS: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static FROM_STORED_TOKENS: Cell<usize> = const { Cell::new(0) };
+        static ANALYZED_AHEAD: Cell<usize> = const { Cell::new(0) };
+        static WINDOWS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Record the documents of a window analyzed ahead (Issue #2053).
+    pub(super) fn record_window(len: usize) {
+        WINDOWS.with(|windows| windows.borrow_mut().push(len));
+    }
+
+    /// The windows analyzed ahead on this thread since the last call.
+    pub(crate) fn take_windows() -> Vec<usize> {
+        WINDOWS.with(RefCell::take)
+    }
+
+    /// Count one document of a batch indexed with the analysis made ahead of
+    /// its turn (Issue #2053): the index is the same either way.
+    pub(super) fn record_analyzed_ahead() {
+        ANALYZED_AHEAD.with(|count| count.set(count.get() + 1));
+    }
+
+    /// Documents indexed on this thread with an analysis made ahead so far.
+    pub(crate) fn analyzed_ahead() -> usize {
+        ANALYZED_AHEAD.with(Cell::get)
     }
 
     /// Count one text value highlighted from its stored tokens (Issue
@@ -895,6 +923,98 @@ impl Drop for Applying<'_> {
     }
 }
 
+/// A document of a batch analyzed ahead of its turn (Issue #2053).
+struct AnalyzedAhead {
+    /// The generation of the fields it was analyzed for (see
+    /// [`Engine::schema_change_lock`]).
+    generation: u64,
+    analyzed: AnalyzedDocument,
+}
+
+/// The analyses of a window of a batch, for [`fanout::run`], one document
+/// each (Issue #2053).
+struct AnalyzeJobs {
+    docs: Arc<Vec<(String, Document)>>,
+    /// The position in `docs` of the window's first document, and how many it
+    /// holds.
+    first: usize,
+    len: usize,
+    /// The fields to analyze, besides `_id`.
+    lexical_fields: ahash::AHashSet<String>,
+    analyzer: Arc<dyn FieldAnalyzer>,
+}
+
+impl SegmentJobs for AnalyzeJobs {
+    /// Positions in the window, with the analyses of their documents. A
+    /// document that could not be analyzed is left out.
+    type Part = Vec<(usize, AnalyzedDocument)>;
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn new_part(&self) -> Self::Part {
+        Vec::new()
+    }
+
+    /// Half of the pool. The analysis is about a third of an ingestion, the
+    /// rest of which runs on the calling thread, so that more threads hardly
+    /// speed it up, while the searches meanwhile wait for them.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn helper_limit(&self) -> usize {
+        rayon::current_num_threads() / 2
+    }
+
+    fn search(&self, position: usize, part: &mut Self::Part) -> Result<()> {
+        let (id, doc) = &self.docs[self.first + position];
+        let id = DataValue::Text(id.clone());
+        let mut fields = doc
+            .fields
+            .iter()
+            .filter(|(name, _)| self.lexical_fields.contains(*name))
+            .map(|(name, value)| (name.as_str(), value))
+            .chain([(schema::RESERVED_ID_FIELD, &id)]);
+        // An analyzer that panics does so again at the document's turn, once
+        // those before it were applied (unless the panic broke the analyzer
+        // for them too, as a lock it poisoned would).
+        let analyzed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.analyzer.analyze_fields(&mut fields)
+        }));
+        if let Ok(Ok(analyzed)) = analyzed {
+            part.push((position, analyzed));
+        }
+        Ok(())
+    }
+}
+
+/// About how much memory the analysis of `value` takes, in units of a byte of
+/// text: an element of an array, which gives a term and a point, counts as a
+/// few words.
+fn analysis_weight(value: &DataValue) -> usize {
+    const ELEMENT: usize = 16;
+    match value {
+        DataValue::Text(text) => text.len(),
+        DataValue::TextArray(texts) => texts.iter().map(|text| text.len() + ELEMENT).sum(),
+        DataValue::Bytes(bytes, _) => bytes.len(),
+        DataValue::BytesArray(values) => values.iter().map(|(bytes, _)| bytes.len()).sum(),
+        DataValue::Int64Array(values) => values.len() * ELEMENT,
+        DataValue::Float64Array(values) => values.len() * ELEMENT,
+        DataValue::BoolArray(values) => values.len() * ELEMENT,
+        DataValue::DateTimeArray(values) => values.len() * ELEMENT,
+        DataValue::GeoArray(values) => values.len() * ELEMENT,
+        DataValue::GeoEcefArray(values) => values.len() * ELEMENT,
+        DataValue::Null
+        | DataValue::Bool(_)
+        | DataValue::Int64(_)
+        | DataValue::Float64(_)
+        | DataValue::DateTime(_)
+        | DataValue::Geo(_)
+        | DataValue::GeoEcef(_) => ELEMENT,
+        // No lexical field holds these.
+        DataValue::Vector(_) | DataValue::VectorArray(_) => 0,
+    }
+}
+
 /// What a put works out before its WAL append and applies after it
 /// (Issues #1326, #1492, #1517).
 ///
@@ -1021,7 +1141,12 @@ pub struct Engine {
     /// `await` points (a `parking_lot::RwLock` guard is not `Send` across
     /// one). Taken *after* an [`Self::id_lock`] guard wherever both are
     /// held, since `id_locks` is documented as the outermost lock.
-    schema_change_lock: tokio::sync::RwLock<()>,
+    ///
+    /// It holds the generation of the fields, which every schema change
+    /// raises as soon as it has the lock (Issue #2053): what was worked out
+    /// from the fields under a read lock still holds under a later one if
+    /// the generation is the same.
+    schema_change_lock: tokio::sync::RwLock<u64>,
     /// Set once a mutation fails at or after its WAL append (Issue #1492);
     /// see [`WriteStop`]. `Arc` so the [`CommitTimer`] shares it.
     write_stop: Arc<WriteStop>,
@@ -1750,7 +1875,7 @@ impl Engine {
     /// or vector store fails, or [`LaurusError::WritesStopped`] once writes
     /// stopped.
     pub async fn put_document(&self, id: &str, doc: Document) -> Result<()> {
-        let _ = self.index_internal(id, doc, false).await?;
+        let _ = self.index_internal(id, doc, false, None).await?;
         // Re-assert per-record durability: a concurrent batch may hold a WAL
         // sync-deferral scope, which would otherwise leave this acknowledged
         // write unsynced. A no-op when the append already self-synced.
@@ -1789,7 +1914,7 @@ impl Engine {
     /// into either the lexical or vector store fails, or
     /// [`LaurusError::WritesStopped`] once writes stopped.
     pub async fn add_document(&self, id: &str, doc: Document) -> Result<()> {
-        let _ = self.index_internal(id, doc, true).await?;
+        let _ = self.index_internal(id, doc, true, None).await?;
         // Re-assert per-record durability: a concurrent batch may hold a WAL
         // sync-deferral scope, which would otherwise leave this acknowledged
         // write unsynced. A no-op when the append already self-synced.
@@ -1806,9 +1931,9 @@ impl Engine {
     /// doc_id/seq allocation order is the crash-recovery replay order, and
     /// duplicate external IDs within one batch must dedup exactly like the
     /// equivalent sequence of [`Self::put_document`] calls (the last
-    /// occurrence wins). Both underlying stores serialize writes behind
-    /// mutexes, so unlike [`Self::search_batch`] there is nothing to gain
-    /// from processing batch entries concurrently.
+    /// occurrence wins). Only their lexical analysis runs ahead of that, for
+    /// up to 256 documents at a time, on the calling thread and on up to half
+    /// of the threads of rayon's pool (Issue #2053).
     ///
     /// Under the default [`WalSyncPolicy::PerRecord`](crate::store::log::WalSyncPolicy)
     /// the whole batch is made durable with a **single WAL fsync** at batch
@@ -1898,8 +2023,17 @@ impl Engine {
             return Ok(());
         }
         let deferral = self.log.defer_sync();
-        for (index, (id, doc)) in docs.into_iter().enumerate() {
-            if let Err(e) = self.index_internal(&id, doc, as_chunk).await {
+        let total = docs.len();
+        let mut docs = Arc::new(docs);
+        let mut ahead = std::collections::VecDeque::new();
+        for index in 0..total {
+            if ahead.is_empty() {
+                ahead = self.analyze_ahead(&docs, index).await;
+            }
+            let analyzed = ahead.pop_front().flatten();
+            let taken = Arc::get_mut(&mut docs).expect("the analysis gave the batch back");
+            let (id, doc) = std::mem::take(&mut taken[index]);
+            if let Err(e) = self.index_internal(&id, doc, as_chunk, analyzed).await {
                 drop(deferral);
                 // Make the applied prefix durable before reporting the
                 // failure, keeping the per-record durability contract at
@@ -1930,7 +2064,133 @@ impl Engine {
         self.log.flush_wal()
     }
 
-    async fn index_internal(&self, id: &str, mut doc: Document, as_chunk: bool) -> Result<u64> {
+    /// Analyze the next of a batch's documents ahead of their turn, on this
+    /// thread and up to half of those of the rayon pool, without the lexical
+    /// writer's lock (Issue #2053).
+    ///
+    /// Only saves work: [`Self::index_internal`] checks, converts and applies
+    /// each document at its turn as it does any other, and analyzes it there
+    /// unless its analysis from here still holds. A document whose analysis
+    /// fails here is analyzed again at its turn, after the documents before
+    /// it were applied, and fails there if the engine does not drop the value
+    /// it fails for (`DynamicFieldPolicy::Ignore`).
+    ///
+    /// Analyzing a value before the engine has converted it to its field's
+    /// type gives the analysis of the converted value: the analysis converts
+    /// it by the same rules
+    /// ([`coerce_for_option`](type_coercion::coerce_for_option)).
+    ///
+    /// # Arguments
+    ///
+    /// * `docs` - The documents of the batch. No other reference to them is
+    ///   left once this returns.
+    /// * `first` - The position of the next one, which is in `docs`.
+    ///
+    /// # Returns
+    ///
+    /// An entry for each of the next documents, at least one: its analysis,
+    /// or `None` for a document to analyze at its turn.
+    async fn analyze_ahead(
+        &self,
+        docs: &Arc<Vec<(String, Document)>>,
+        first: usize,
+    ) -> std::collections::VecDeque<Option<AnalyzedAhead>> {
+        /// The documents of a window, and their weight (see
+        /// [`analysis_weight`]), which bound the memory the analyses take:
+        /// that of a text takes about a hundred times the text.
+        const MAX_DOCS: usize = 256;
+        const MAX_WEIGHT: usize = 1 << 20;
+        /// Below both, asking other threads for help costs about what it
+        /// saves.
+        const MIN_DOCS: usize = 8;
+        const MIN_WEIGHT: usize = 16 << 10;
+
+        let at_their_turn = |n: usize| std::iter::repeat_with(|| None).take(n).collect();
+        let left = &docs[first..];
+        if cfg!(target_arch = "wasm32") || left.len() < 2 || self.write_stop.check().is_err() {
+            return at_their_turn(1);
+        }
+        let schema_guard = self.schema_change_lock.read().await;
+        // A writer that cannot be created fails the document at its turn.
+        let Ok(analyzer) = self.lexical.field_analyzer() else {
+            return at_their_turn(1);
+        };
+        // The names of the fields to analyze are copied, so that the schema's
+        // lock is not held during the analysis: a commit may wait for it, and
+        // the searches behind that commit.
+        let mut lexical_fields = ahash::AHashSet::new();
+        let (mut len, mut weight) = (0, 0);
+        {
+            let schema = self.schema.read();
+            let dynamic = schema.dynamic_field_policy == schema::DynamicFieldPolicy::Dynamic;
+            for (_, doc) in &left[..left.len().min(MAX_DOCS)] {
+                // This document changes the fields, and with them the
+                // analyses of those after it.
+                let adds_fields = dynamic
+                    && doc
+                        .fields
+                        .iter()
+                        .any(|(name, value)| Self::needs_field(&schema, name, value));
+                if adds_fields || weight >= MAX_WEIGHT {
+                    break;
+                }
+                len += 1;
+                for (name, value) in Self::lexical_fields(&schema, doc) {
+                    weight += analysis_weight(value);
+                    if name != schema::RESERVED_ID_FIELD && !lexical_fields.contains(name) {
+                        lexical_fields.insert(name.to_string());
+                    }
+                }
+            }
+        }
+        let generation = *schema_guard;
+        drop(schema_guard);
+        if len < 2 || (len < MIN_DOCS && weight < MIN_WEIGHT) {
+            return at_their_turn(len.max(1));
+        }
+
+        #[cfg(test)]
+        test_hooks::record_window(len);
+        let mut analyses: Vec<Option<AnalyzedAhead>> =
+            std::iter::repeat_with(|| None).take(len).collect();
+        // The jobs return no error of their own.
+        let parts = fanout::run(AnalyzeJobs {
+            docs: Arc::clone(docs),
+            first,
+            len,
+            lexical_fields,
+            analyzer,
+        })
+        .unwrap_or_default();
+        for (position, analyzed) in parts.into_iter().flatten() {
+            analyses[position] = Some(AnalyzedAhead {
+                generation,
+                analyzed,
+            });
+        }
+        analyses.into()
+    }
+
+    /// Index one document: the body of the single and the batched puts.
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - The document's external id.
+    /// * `doc` - The document.
+    /// * `as_chunk` - `false` to replace the id's versions, `true` to add one.
+    /// * `ahead` - The document's analysis, when [`Self::analyze_ahead`] made
+    ///   one. It is used if the fields have not changed since.
+    ///
+    /// # Returns
+    ///
+    /// The internal id the document got.
+    async fn index_internal(
+        &self,
+        id: &str,
+        mut doc: Document,
+        as_chunk: bool,
+        ahead: Option<AnalyzedAhead>,
+    ) -> Result<u64> {
         // 1. Inject _id field
         use crate::data::DataValue;
         doc.fields
@@ -1946,7 +2206,7 @@ impl Engine {
         let dynamic =
             self.schema.read().dynamic_field_policy == schema::DynamicFieldPolicy::Dynamic;
 
-        let (_id_guard, _schema_guard) = loop {
+        let (_id_guard, schema_guard) = loop {
             // 1c. Under `DynamicFieldPolicy::Dynamic`, add the document's
             // undeclared fields to the schema. `add_field` takes
             // `schema_change_lock` for writing, so this runs before the put
@@ -2002,12 +2262,21 @@ impl Engine {
         // a failed flush after the WAL append likewise deleted the previous
         // version, and the record replayed into the same analyzer error on
         // every later open. Only buffering is left for after the append.
-        let lexical = {
-            // The schema cannot change under `_schema_guard`, so holding its
-            // read lock through the analysis blocks nothing.
-            let schema = self.schema.read();
-            self.lexical
-                .prepare_upsert(&mut Self::lexical_fields(&schema, &doc))?
+        let lexical = match ahead {
+            // The fields the document was analyzed for are those it is
+            // indexed under (Issue #2053).
+            Some(ahead) if ahead.generation == *schema_guard => {
+                #[cfg(test)]
+                test_hooks::record_analyzed_ahead();
+                self.lexical.prepare_analyzed(ahead.analyzed)?
+            }
+            _ => {
+                // The fields cannot change under `schema_guard`, but a commit
+                // may still wait to write to the schema, and the searches
+                // behind it: its lock is not held during the analysis.
+                let fields: Vec<_> = Self::lexical_fields(&self.schema.read(), &doc).collect();
+                self.lexical.prepare_upsert(&mut fields.into_iter())?
+            }
         };
         // The stored fields and the previous versions do not depend on the
         // internal id the append assigns, so they are worked out before the
@@ -3195,7 +3464,8 @@ impl Engine {
         // prepared against. Taken before the duplicate check, so two
         // `DynamicFieldPolicy::Dynamic` puts adding the same field cannot
         // both pass it.
-        let _schema_guard = self.schema_change_lock.write().await;
+        let mut schema_guard = self.schema_change_lock.write().await;
+        *schema_guard += 1;
         // Registering a field commits the stores' cached writers.
         self.write_stop.check()?;
 
@@ -3334,7 +3604,8 @@ impl Engine {
         // field is removed (Issue #1492), as `update_field` does: a put
         // between its embedding and its vector write used to find the field
         // unregistered, and failed after its WAL append.
-        let _schema_guard = self.schema_change_lock.write().await;
+        let mut schema_guard = self.schema_change_lock.write().await;
+        *schema_guard += 1;
         // Removing a field commits the stores' cached writers.
         self.write_stop.check()?;
 
@@ -3602,7 +3873,8 @@ impl Engine {
         // Block ingestion for the duration of the classification + apply so
         // a document is never coerced against a field option this call is
         // in the middle of replacing.
-        let _schema_guard = self.schema_change_lock.write().await;
+        let mut schema_guard = self.schema_change_lock.write().await;
+        *schema_guard += 1;
         // A rebuild, and a metadata-only change of a lexical field, commit
         // the stores' cached writers; a dry run reports what the real call
         // would do (Issue #1492).
@@ -4730,9 +5002,9 @@ impl Engine {
     /// nothing reads it (Issue #1634), and token vectors likewise (Issue
     /// #1177).
     fn lexical_fields<'a>(
-        schema: &'a Schema,
+        schema: &Schema,
         doc: &'a Document,
-    ) -> impl Iterator<Item = (&'a str, &'a DataValue)> + 'a {
+    ) -> impl Iterator<Item = (&'a str, &'a DataValue)> {
         doc.fields
             .iter()
             .filter(|(name, _)| Self::is_lexical_store_field(schema, name))
@@ -7266,7 +7538,7 @@ impl EngineBuilder {
                     .map(|_| tokio::sync::Mutex::new(()))
                     .collect(),
             ),
-            schema_change_lock: tokio::sync::RwLock::new(()),
+            schema_change_lock: tokio::sync::RwLock::new(0),
             write_stop,
             #[cfg(not(target_arch = "wasm32"))]
             _wal_flush_timer: wal_flush_timer,
