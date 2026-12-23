@@ -677,7 +677,8 @@ Lexical 検索の動作パラメータは `SearchRequestBuilder` のメソッド
 セグメントごとではなくインデックス全体に対して検索します
 （[#1869](https://github.com/mosuka/laurus/issues/1869)）。
 
-この検索では、呼び出したスレッド自身もセグメントを検索し、[rayon](https://docs.rs/rayon) の
+この検索では、フィールドソートの検索（[#2051](https://github.com/mosuka/laurus/issues/2051)）も含めて、
+呼び出したスレッド自身もセグメントを検索し、[rayon](https://docs.rs/rayon) の
 グローバルスレッドプールのスレッドがそれを手伝います
 （[#2043](https://github.com/mosuka/laurus/issues/2043)）。同時に走る検索はプールを分け合います。
 それぞれが頼むスレッドの数は、プールのスレッド数から 1 を引き、走っているこの種の検索の数で割った値までです。
