@@ -79,8 +79,9 @@ pub struct InvertedIndexConfig {
     /// Estimated memory, in bytes, the writer buffers before flushing to a
     /// new segment (Issue #1200). Defaults to 64 MiB.
     ///
-    /// The estimate is the buffered documents' analyzed size plus 256 bytes
-    /// per distinct term in the in-memory posting index. Otherwise this
+    /// The estimate is the stored values and field lengths of the buffered
+    /// documents, plus the memory that their postings and points take, those
+    /// of documents removed since the last flush included. Otherwise this
     /// behaves like [`Self::max_buffered_docs`]: whichever threshold is
     /// reached first triggers the flush.
     #[serde(default = "default_max_buffer_memory")]

@@ -2845,6 +2845,7 @@ dependencies = [
  "futures",
  "getrandom 0.4.4",
  "half",
+ "hashbrown 0.17.2",
  "hf-hub",
  "image",
  "lazy_static",

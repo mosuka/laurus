@@ -13,8 +13,8 @@
 //!
 //! A point is tagged with its entry's sequence number rather than its doc
 //! id, so removing or replacing a buffered document never touches the
-//! columns: its entry leaves the writer's buffer, and the flush skips every
-//! point whose entry is gone. Rewriting the columns on each removal instead
+//! columns: its entry loses its doc id in the writer's table, and the flush
+//! skips every point whose entry has none. Rewriting the columns on each removal instead
 //! cost O(points) per re-upsert. The flush also resolves the sequence
 //! numbers to doc ids, which a column never stores.
 

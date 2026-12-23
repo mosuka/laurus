@@ -152,9 +152,9 @@ pub(crate) struct BufferedDocument {
     /// [`AnalyzedDocument::highlight_tokens`] (Issue #596).
     pub(crate) highlight_tokens: AHashMap<String, Vec<u8>>,
     /// This entry's sequence number since the writer's buffer was last
-    /// emptied: the tag its points carry in the point columns, so a flush
-    /// can tell the points of entries still buffered from those of entries
-    /// since removed (Issue #1165).
+    /// emptied: the tag its postings and points carry in the writer's
+    /// buffers, so a flush can tell those of entries still buffered from
+    /// those of entries since removed (Issues #1165, #2055).
     pub(crate) seq: u32,
 }
 

@@ -144,8 +144,9 @@ pub trait LexicalIndexWriter: Send + Sync + std::fmt::Debug {
     ///
     /// # Errors
     ///
-    /// Returns an error if the writer is closed, or if marking a flushed copy
-    /// of `doc_id` deleted fails.
+    /// Returns an error if the writer is closed, if marking a flushed copy of
+    /// `doc_id` deleted fails, or if the buffer cannot hold more, far above
+    /// any threshold of [`flush_if_full()`](Self::flush_if_full).
     fn buffer_analyzed_document(&mut self, doc_id: u64, doc: AnalyzedDocument) -> Result<()>;
 
     /// Close the writer without committing and without touching storage
