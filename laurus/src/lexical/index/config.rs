@@ -73,6 +73,10 @@ pub struct InvertedIndexConfig {
     /// so the count can stay above [`Self::max_segments`] for several
     /// commits. `0` flushes after every document. Merges are unaffected:
     /// their writers are unbounded.
+    ///
+    /// The segment is written in the background while the writer fills the
+    /// next buffer, so that puts do not wait for it, at most one at a time
+    /// (Issue #2057).
     #[serde(default = "default_max_buffered_docs")]
     pub max_buffered_docs: usize,
 
@@ -83,7 +87,8 @@ pub struct InvertedIndexConfig {
     /// documents, plus the memory that their postings and points take, those
     /// of documents removed since the last flush included. Otherwise this
     /// behaves like [`Self::max_buffered_docs`]: whichever threshold is
-    /// reached first triggers the flush.
+    /// reached first triggers the flush. It limits one buffer: one more is in
+    /// memory while it is written.
     #[serde(default = "default_max_buffer_memory")]
     pub max_buffer_memory: usize,
 

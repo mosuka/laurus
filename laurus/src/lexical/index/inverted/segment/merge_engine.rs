@@ -14,6 +14,7 @@ use crate::analysis::analyzer::standard::StandardAnalyzer;
 use crate::error::{LaurusError, Result};
 use crate::lexical::core::analyzed::{AnalyzedDocument, AnalyzedTerm, field_length_from_terms};
 use crate::lexical::core::field::FieldOption;
+use crate::lexical::index::inverted::document_buffer::DocumentBuffer;
 use crate::lexical::index::inverted::reader::SegmentReader;
 use crate::lexical::index::inverted::segment::SegmentInfo;
 use crate::lexical::index::inverted::segment::{ManagedSegmentInfo, MergeCandidate, MergeStrategy};
@@ -1295,7 +1296,7 @@ impl MergeEngine {
             // that cannot be read fails the merge rather than reading as no
             // column (Issue #1905).
             for (field_name, value) in &stored.fields {
-                if InvertedIndexWriter::is_doc_values_candidate(value) {
+                if DocumentBuffer::is_doc_values_candidate(value) {
                     writer.pin_field_doc_values(field_name, || {
                         reader.doc_values_has_field(field_name)
                     })?;
@@ -1558,7 +1559,7 @@ impl MergeEngine {
             analyzed.point_values = points.remove(&doc_id).unwrap_or_default();
 
             for (field_name, value) in &stored.fields {
-                if InvertedIndexWriter::is_doc_values_candidate(value) {
+                if DocumentBuffer::is_doc_values_candidate(value) {
                     // `target_field` is pre-seeded by
                     // `rebuild_field_across_segments` with the field's NEW
                     // `doc_values` setting, so this never overrides it

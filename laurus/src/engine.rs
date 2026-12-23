@@ -14181,11 +14181,13 @@ mod tests {
 
     /// Issue #1492: the lexical writer flushes a full buffer before a
     /// document's WAL record is written, not after the document entered
-    /// the buffer. A failed flush then fails the put before anything
-    /// durable or destructive happens, and keeps the documents buffered, so
-    /// the next put flushes them. The flush used to run
-    /// after the append and after the document was buffered: the put
-    /// failed with its previous version deleted, and the document stayed
+    /// the buffer. The segment is written in the background (Issue #2057), so
+    /// a flush that fails, twice, fails the first put after the next buffer
+    /// is full.
+    /// It does so before anything durable or destructive happens, and both
+    /// buffers keep their documents, so a later put flushes them. The flush
+    /// used to run after the append and after the document was buffered: the
+    /// put failed with its previous version deleted, and the document stayed
     /// buffered, without its vectors, and in the WAL.
     #[tokio::test]
     async fn put_failing_to_flush_the_lexical_buffer_leaves_no_trace() {
@@ -14201,30 +14203,27 @@ mod tests {
             .await
             .unwrap();
         engine.commit().await.unwrap();
-        engine
-            .put_documents(
-                (0..FILL)
-                    .map(|i| (format!("fill-{i}"), title_doc("fill")))
-                    .collect(),
-            )
-            .await
-            .unwrap();
+        let fill = async |prefix: &str| {
+            let docs = (0..FILL).map(|i| (format!("{prefix}-{i}"), title_doc("fill")));
+            engine.put_documents(docs.collect()).await.unwrap();
+        };
+        fill("first").await;
 
         storage.fail_create(|name| name.starts_with("lexical/segment_"));
-        let mut kept = "alpha";
-        let mut failed = None;
-        for title in ["bravo", "charlie", "delta"] {
-            let wal_before = wal_bytes(&dyn_storage);
-            match engine.put_document("keep", title_doc(title)).await {
-                Ok(()) => kept = title,
-                Err(err) => {
-                    failed = Some((title, err, wal_before));
-                    break;
-                }
-            }
+        // The first put fills the buffer, and the second one hands it over
+        // to a write that fails.
+        for title in ["bravo", "charlie"] {
+            engine.put_document("keep", title_doc(title)).await.unwrap();
         }
-        let (failed, err, wal_before) = failed.expect("a put must hit the failing flush");
-        assert!(storage.fired() > 0, "the injected failure must fire");
+        fill("second").await;
+        assert_eq!(titles(&engine, "keep").await, ["charlie"]);
+
+        let wal_before = wal_bytes(&dyn_storage);
+        let err = engine
+            .put_document("keep", title_doc("delta"))
+            .await
+            .expect_err("the put must hit the failing flush");
+        assert!(storage.fired() > 1, "the write must be made again");
         assert!(
             err.to_string().contains("injected failure"),
             "unexpected error: {err}"
@@ -14232,13 +14231,17 @@ mod tests {
         assert_eq!(
             wal_bytes(&dyn_storage),
             wal_before,
-            "the put of '{failed}' must not reach the WAL"
+            "the failed put must not reach the WAL"
         );
         assert_eq!(
             titles(&engine, "keep").await,
-            [kept],
-            "the version before '{failed}' must stay"
+            ["charlie"],
+            "the version before the failed put must stay"
         );
+        engine
+            .commit()
+            .await
+            .expect_err("nor can the segment be committed");
 
         storage.disarm();
         engine
@@ -14247,12 +14250,15 @@ mod tests {
             .expect("the writer must still accept documents and flush them");
         assert_eq!(titles(&engine, "keep").await, ["echo"]);
 
+        // A crash, but for the segment being written, whose thread would
+        // outlive it.
+        engine.lexical.abandon_writer();
         std::mem::forget(engine);
         let reopened = boom_engine(storage.clone()).await.unwrap();
         assert_eq!(titles(&reopened, "keep").await, ["echo"]);
         assert_eq!(
             reopened.stats().unwrap().document_count,
-            FILL as u64 + 1,
+            2 * FILL as u64 + 1,
             "every buffered document must survive the failed flush"
         );
     }

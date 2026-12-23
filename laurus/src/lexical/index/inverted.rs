@@ -39,6 +39,7 @@ pub mod block_postings;
 pub(crate) mod compound;
 pub mod core;
 pub(crate) mod deleted_docs;
+pub(crate) mod document_buffer;
 pub(crate) mod fanout;
 pub(crate) mod id_filter;
 pub(crate) mod liveness;
@@ -58,6 +59,9 @@ pub mod searcher;
 pub mod segment;
 pub(crate) mod segment_manifest;
 pub(crate) mod segment_reader_cache;
+pub(crate) mod segment_write;
+#[cfg(test)]
+mod segment_write_tests;
 pub mod writer;
 
 use self::reader::{InvertedIndexReader, InvertedIndexReaderConfig};
@@ -2181,6 +2185,8 @@ mod tests {
         // Flushed to a segment, but not committed: both documents are still
         // pending (Issue #1204).
         assert_eq!(writer.pending_docs(), 2);
+        writer.finish_write().unwrap();
+        assert_eq!(writer.pending_docs(), 2);
         assert_eq!(writer.stats().segments_created, 1);
 
         // Check that files were created
@@ -2333,10 +2339,9 @@ mod tests {
         writer
             .add_document(create_test_document("Doc 2", "Content 2"))
             .unwrap();
-        assert!(
-            has_flushed_segment(&storage),
-            "the second document reaches max_buffered_docs and flushes a segment before commit"
-        );
+        // The second document reaches max_buffered_docs and flushes a segment
+        // before commit.
+        wait_for_segments(&storage, 1);
     }
 
     /// Likewise for the memory threshold (Issue #1200): any document exceeds
@@ -2355,10 +2360,8 @@ mod tests {
         writer
             .add_document(create_test_document("Doc 1", "Content 1"))
             .unwrap();
-        assert!(
-            has_flushed_segment(&storage),
-            "a document over max_buffer_memory flushes a segment before commit"
-        );
+        // A document over max_buffer_memory flushes a segment before commit.
+        wait_for_segments(&storage, 1);
     }
 
     /// The index-level flush thresholds default to the writer's own values
@@ -2479,10 +2482,7 @@ mod tests {
                 .add_document(create_test_document(&format!("Doc {i}"), "Content"))
                 .unwrap();
         }
-        assert!(
-            has_flushed_segment(&storage),
-            "the first two documents flushed"
-        );
+        wait_for_segments(&storage, 1);
         assert_eq!(
             writer.pending_docs(),
             3,
@@ -2495,6 +2495,16 @@ mod tests {
             0,
             "a commit publishes every pending document"
         );
+    }
+
+    /// Wait until `n` segments are on `storage`: a flush writes one on a
+    /// thread of its own (Issue #2057).
+    fn wait_for_segments(storage: &Arc<MemoryStorage>, n: usize) {
+        let started = std::time::Instant::now();
+        while flushed_segment_ids(storage).len() < n {
+            assert!(started.elapsed().as_secs() < 30, "no {n} segments");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 
     /// Stems (`segment_NNNNNN`) of every flushed segment on `storage`.
@@ -2535,10 +2545,7 @@ mod tests {
                 .add_document(create_test_document(&format!("Doc {i}"), "Content"))
                 .unwrap();
         }
-        assert!(
-            has_flushed_segment(&storage),
-            "the first two documents flushed"
-        );
+        wait_for_segments(&storage, 1);
 
         writer.rollback().unwrap();
         assert!(
@@ -2598,6 +2605,7 @@ mod tests {
                 .add_document(create_test_document(&format!("Doc {i}"), "Content"))
                 .unwrap();
         }
+        wait_for_segments(&storage, 1);
         let flushed = flushed_segment_ids(&storage);
         assert_eq!(flushed.len(), 1, "both documents flushed into one segment");
 
@@ -2629,6 +2637,7 @@ mod tests {
                 .add_document(create_test_document(&format!("Doc {i}"), "Content"))
                 .unwrap();
         }
+        wait_for_segments(&storage, 1);
         let flushed = flushed_segment_ids(&storage);
         assert_eq!(flushed.len(), 1);
 
@@ -3191,11 +3200,8 @@ mod tests {
                 .add_document(doc_with_body(&format!("doc {i}")))
                 .unwrap();
         }
-        assert_eq!(
-            flushed_segment_ids(&memory).len(),
-            2,
-            "docs 2 and 3 flushed, not yet published"
-        );
+        // Docs 2 and 3 flushed, not yet published.
+        wait_for_segments(&memory, 2);
 
         failing.fail_rename.store(true, Ordering::SeqCst);
         failing.armed.store(true, Ordering::SeqCst);

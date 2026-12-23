@@ -267,11 +267,9 @@ fn mid_life_flush_extends_cache() {
     let mut writer = InvertedIndexWriter::new(storage.clone(), config).unwrap();
 
     writer.upsert_document(1, doc("alpha")).unwrap();
-    writer.upsert_document(2, doc("bravo")).unwrap(); // buffer full -> flush_segment
+    writer.upsert_document(2, doc("bravo")).unwrap(); // buffer full -> flush
 
     // Everything below must be answered from the in-place extended cache.
-    // (write_segment_files itself lists once to enumerate the files it wrote;
-    // snapshot after the flush.)
     let after_flush = counting.list_files_count();
 
     // Overwrite a doc that lives in the segment flushed above. The segment

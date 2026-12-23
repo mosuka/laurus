@@ -2,7 +2,7 @@
 //!
 //! This module provides the writer for building inverted indexes in schema-less mode.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use ahash::{AHashMap, AHashSet};
@@ -21,30 +21,16 @@ use crate::lexical::core::document::Document;
 
 use crate::lexical::core::field::FieldOption;
 use crate::lexical::index::inverted::IndexMetadata;
-use crate::lexical::index::inverted::core::posting_blocks::{EncodeScratch, PostingColumns};
-use crate::lexical::index::inverted::point_columns::{PointColumn, PointColumns};
-use crate::lexical::index::inverted::posting_buffer::{MAX_ENTRIES, PostingBuffer};
+use crate::lexical::index::inverted::document_buffer::{DocumentBuffer, WrittenPostings};
 use crate::lexical::index::inverted::reader::SegmentReader;
 use crate::lexical::index::inverted::segment::{Membership, SegmentInfo};
-use crate::lexical::index::structures::bkd_tree::BKDWriter;
-use crate::lexical::index::structures::dictionary::{
-    BLOCK_SIZE, BlockMax, TermDictionaryBuilder, TermInfo,
-};
-use crate::lexical::index::structures::doc_id_set::{
-    DOC_ID_SET_SUFFIX, load_segment_doc_ids, write_doc_id_set,
-};
-use crate::lexical::index::structures::doc_values;
-use crate::lexical::index::structures::highlight_offsets::{
-    HIGHLIGHT_OFFSETS_SUFFIX, HighlightOffsetsBuilder, RecordEncoder,
-};
-use crate::lexical::index::structures::norms::{NormsBuilder, TermTotals};
-use crate::lexical::index::structures::readings::{
-    READINGS_SUFFIX, ReadingCounts, ReadingsReader, term_readings,
-};
+use crate::lexical::index::inverted::segment_write::{SegmentWrite, doc_ids_in};
+use crate::lexical::index::structures::doc_id_set::load_segment_doc_ids;
+use crate::lexical::index::structures::highlight_offsets::RecordEncoder;
+use crate::lexical::index::structures::readings::{ReadingsReader, term_readings};
 use crate::lexical::writer::{FieldAnalyzer, LexicalIndexWriter};
 
 use crate::storage::Storage;
-use crate::storage::structured::StructWriter;
 
 // ============================================================================
 // Inverted index writer implementation
@@ -81,7 +67,8 @@ pub struct InvertedIndexWriterConfig {
     pub max_buffered_docs: usize,
 
     /// Maximum memory usage for buffering (in bytes).
-    /// Default: 64 MiB.
+    /// Default: 64 MiB. One more buffer may be in memory while it is written
+    /// as a segment.
     pub max_buffer_memory: usize,
 
     /// Segment name prefix.
@@ -338,7 +325,7 @@ impl InvertedIndexWriterConfig {
     ///    regardless of this result, via `is_doc_values_candidate`).
     ///
     /// Note this only decides *whether* a candidate value is written --
-    /// [`InvertedIndexWriter::is_doc_values_candidate`] separately
+    /// [`DocumentBuffer::is_doc_values_candidate`] separately
     /// excludes `Bytes`/`Vector` values by type unconditionally.
     pub(crate) fn stores_doc_values(&self, field_name: &str) -> bool {
         if let Some(&override_value) = self.field_doc_values.get(field_name) {
@@ -433,17 +420,6 @@ pub struct WriterStats {
     pub deleted_count: u64,
 }
 
-/// What [`InvertedIndexWriter::write_inverted_index`] wrote.
-#[derive(Debug, Default)]
-struct WrittenPostings {
-    /// Each field's term totals (Issue #2004), for the segment's `.norms`.
-    term_totals: BTreeMap<String, TermTotals>,
-    /// Terms with a posting.
-    terms: u64,
-    /// Postings left out, as their entries were removed.
-    removed_postings: u64,
-}
-
 /// One entry of the writer's segment-range cache: a segment's doc-id range
 /// and how many documents it holds (Issue #1210).
 #[derive(Debug, Clone)]
@@ -480,52 +456,16 @@ pub struct InvertedIndexWriter {
     /// change it, which nothing analyzes by.
     config: Arc<InvertedIndexWriterConfig>,
 
-    /// The buffered documents' postings, each tagged with its entry's
-    /// [`BufferedDocument::seq`] (Issue #2055). Like [`Self::point_columns`],
-    /// also holds those of entries removed since the buffer was last emptied,
-    /// which the `_id` lookups and the flush skip.
-    postings: PostingBuffer,
+    /// The documents added since the last flush, which the next one writes.
+    buffer: DocumentBuffer,
 
-    /// Buffered documents with their assigned doc IDs. Their analyzed terms
-    /// are already in [`Self::postings`] and are not kept here (Issue
-    /// #1168). Sorted by [`BufferedDocument::seq`]: an entry is only ever
-    /// appended, and removing one keeps the others' order.
-    buffered_docs: Vec<(u64, BufferedDocument)>,
-    /// Running estimate of the heap `buffered_docs` occupies (#557).
-    ///
-    /// Maintained incrementally because `should_flush` consults it on every
-    /// document; walking the buffer instead would make ingestion quadratic.
-    buffered_bytes: usize,
-
-    /// Membership index of the doc IDs currently in [`Self::buffered_docs`].
-    ///
-    /// Kept perfectly in sync with `buffered_docs` (every push inserts, every
-    /// clear empties it) so [`Self::remove_pending_document`] can answer
-    /// "is this id buffered?" in O(1). Without it the upsert path scanned the
-    /// whole buffer on every call — `O(N)` per upsert, `O(N²)` over an
-    /// `add × N` ingest, since newly assigned doc IDs are never already
-    /// buffered yet still paid the full scan (Issue #570).
-    buffered_doc_ids: AHashSet<u64>,
-
-    /// The buffered documents' BKD points, as per-field columns (Issue
-    /// #1165), each tagged with its entry's [`BufferedDocument::seq`]. Also
-    /// holds the points of entries removed since the buffer was last
-    /// emptied: removing an entry leaves its points in place, and the flush
-    /// skips them because the entry is no longer in [`Self::buffered_docs`].
-    point_columns: PointColumns,
-
-    /// The reading counts of the segment being buffered (Issue #2019), of
-    /// every field that records readings, added up as documents arrive and
-    /// as a merge adds its sources' counts. Kept for the whole segment
-    /// rather than per document, so the buffer grows with the fields'
-    /// vocabulary, not with the documents.
-    reading_counts: ReadingCounts,
-
-    /// The doc id of each entry buffered since the buffer was last emptied,
-    /// by its [`BufferedDocument::seq`], and `None` for one removed since, or
-    /// refused part way. The postings and points of an entry are those of the
-    /// document it gives here (Issue #2055).
-    entry_doc_ids: Vec<Option<u64>>,
+    /// The buffer of the last automatic flush, if it may still be being
+    /// written as a segment (Issue #2057). Its segment counts as flushed: it
+    /// is in [`Self::segment_ranges`], and its documents are found, and
+    /// deleted through the deletion manager. It is in neither
+    /// [`Self::flushed_segments`] nor [`Self::pending_publish`] before
+    /// [`Self::finish_write`] has seen it written.
+    writing: Option<SegmentWrite>,
 
     /// Document ID counter.
     next_doc_id: u64,
@@ -585,7 +525,7 @@ pub struct InvertedIndexWriter {
     /// Readers for the segments this writer has flushed but not yet
     /// committed (#1016).
     ///
-    /// `flush_segment` empties the in-memory buffer, which is the only
+    /// A flush empties the in-memory buffer, which is the only
     /// thing [`Self::find_doc_ids_by_term`] used to search — so a
     /// document written before an automatic flush stopped resolving by
     /// `_id` until the next commit, silently breaking `get` and `delete`
@@ -605,7 +545,7 @@ pub struct InvertedIndexWriter {
 
     /// Segments flushed but not yet published to readers (#1017).
     ///
-    /// `flush_segment` writes a segment as soon as the buffer fills, and
+    /// A flush writes a segment as soon as the buffer fills, and
     /// discovery skips it until the manifest lists it. `commit` publishes
     /// this list — one manifest write adds every entry (#1021), together
     /// with the commit's deletion flags (#1809) — which is the moment those
@@ -694,7 +634,7 @@ impl std::fmt::Debug for InvertedIndexWriter {
             .field("next_doc_id", &self.next_doc_id)
             .field("current_segment", &self.current_segment)
             .field("closed", &self.closed)
-            .field("buffered_docs_count", &self.buffered_docs.len())
+            .field("buffered_docs_count", &self.buffer.docs.len())
             .field("stats", &self.stats)
             .finish()
     }
@@ -1274,13 +1214,8 @@ impl InvertedIndexWriter {
         Ok(InvertedIndexWriter {
             storage,
             config: Arc::new(config),
-            postings: PostingBuffer::default(),
-            buffered_docs: Vec::new(),
-            buffered_bytes: 0,
-            buffered_doc_ids: AHashSet::new(),
-            point_columns: PointColumns::default(),
-            reading_counts: ReadingCounts::default(),
-            entry_doc_ids: Vec::new(),
+            buffer: DocumentBuffer::default(),
+            writing: None,
             next_doc_id,
             current_segment,
             closed: false,
@@ -1356,7 +1291,7 @@ impl InvertedIndexWriter {
 
         // Upsert: remove any pending document with the same ID before adding.
         // The removed version's postings stay, for the flush to skip.
-        self.remove_pending_document(doc_id)?;
+        self.remove_pending_document(doc_id);
         // Upsert: mark persisted occurrences as deleted (flushed segments)
         self.mark_persisted_doc_deleted(doc_id)?;
 
@@ -1366,22 +1301,24 @@ impl InvertedIndexWriter {
     /// Flush the buffer to an unpublished segment if it has reached
     /// `max_buffered_docs` or `max_buffer_memory`.
     ///
-    /// A failed flush keeps the documents buffered (see `flush_segment`), so
-    /// a later call or the commit flushes them.
+    /// The segment is written on another thread while the writer goes on
+    /// with a new buffer, at most one at a time (Issue #2057): this waits for
+    /// the previous one.
     ///
     /// # Errors
     ///
-    /// Returns an error if writing the segment or opening a reader over it
-    /// fails.
+    /// Returns an error if the previous segment could not be written, twice,
+    /// or if the buffered documents cannot form a segment. They stay
+    /// buffered, and so do those of the previous segment, so a later call or
+    /// the commit flushes them.
     pub fn flush_if_full(&mut self) -> Result<()> {
         if self.should_flush() {
-            self.flush_segment()?;
+            self.flush_in_background()?;
         }
         Ok(())
     }
 
-    /// Close the writer without committing it and without any I/O (Issue
-    /// #1492).
+    /// Close the writer without committing it (Issue #1492).
     ///
     /// Everything since the last commit is discarded: the buffer, the
     /// deletions, and the segments an automatic flush wrote, whose files no
@@ -1389,8 +1326,12 @@ impl InvertedIndexWriter {
     /// commits nothing. The engine abandons its writer when it is dropped
     /// after it stopped accepting writes, so that the replay of the WAL,
     /// not this writer's state, decides what the index holds.
+    ///
+    /// Starts no I/O. A segment being written is waited for (Issue #2057), so
+    /// that nothing changes the storage after this.
     pub fn abandon(&mut self) {
         self.closed = true;
+        self.writing = None;
     }
 
     /// Add an already analyzed document to the index with a specific document ID.
@@ -1410,72 +1351,29 @@ impl InvertedIndexWriter {
     fn buffer_analyzed(&mut self, doc_id: u64, analyzed_doc: AnalyzedDocument) -> Result<()> {
         self.check_closed()?;
 
-        // Checked before anything changes, so a writer that has buffered
-        // `MAX_ENTRIES` entries since its last flush rejects the document
-        // whole. Unreachable in practice: that many entries would need tens
-        // of gigabytes of buffer, even with every document removed again.
-        let seq = self.entry_doc_ids.len() as u32;
-        if seq >= MAX_ENTRIES {
-            return Err(LaurusError::index(format!(
-                "Writer buffered {MAX_ENTRIES} entries since its last flush; \
-                 flush before adding more"
-            )));
-        }
-
         // Update next_doc_id if necessary to avoid ID collisions
         if doc_id >= self.next_doc_id {
             self.next_doc_id = doc_id + 1;
         }
 
-        // Destructured in full so a new `AnalyzedDocument` field cannot be
-        // silently dropped here: it must be either indexed or buffered.
-        let AnalyzedDocument {
-            field_terms,
-            stored_fields,
-            field_lengths,
-            point_values,
-            highlight_tokens,
-            term_readings,
-        } = analyzed_doc;
-
-        // Without a doc id until it is buffered: the postings may fail part
-        // way, and the lookups and the flush then skip what they left.
-        self.entry_doc_ids.push(None);
-
-        // The postings are the only consumer of the analyzed terms, so they
-        // are dropped once indexed rather than buffered too (Issue #1168).
-        self.buffer_postings(seq, &field_terms)?;
-        drop(field_terms);
-
-        // Points go to the per-field columns, tagged with this entry's
-        // sequence number (Issue #1165). Nothing fallible runs between here
-        // and the push below, so the columns never hold points of an entry
-        // that was not buffered.
-        for (field, points) in point_values {
-            self.point_columns.append(field, seq, points);
-        }
-
-        // The readings go to the segment's counts (Issue #2019). A version
-        // of the document removed before the flush keeps its counts, as a
-        // deleted document does in a merge, if the flush writes a segment.
-        for (field, readings) in &term_readings {
-            self.reading_counts.add_document(field, readings);
-        }
-
-        // Buffer the rest with the assigned ID
-        let buffered = BufferedDocument {
-            stored_fields,
-            field_lengths,
-            highlight_tokens,
-            seq,
-        };
-        self.track_buffered(&buffered);
-        self.buffered_docs.push((doc_id, buffered));
-        self.buffered_doc_ids.insert(doc_id);
-        self.entry_doc_ids[seq as usize] = Some(doc_id);
+        let before = self.buffer.postings.posting_count();
+        let pushed = self.buffer.push(doc_id, analyzed_doc, &self.config);
+        // Those of a document that was refused count too: the flush takes
+        // them out, like a removed one's. The buffer may have dropped more
+        // postings of removed documents than it took.
+        self.stats.total_postings += self.buffer.postings.posting_count();
+        self.stats.total_postings -= before;
+        self.stats.unique_terms = self.buffer.postings.term_count() as u64;
+        pushed?;
         self.stats.docs_added += 1;
-
         Ok(())
+    }
+
+    /// Remove the document with the given ID from the buffer, if it is there.
+    fn remove_pending_document(&mut self, doc_id: u64) {
+        if self.buffer.remove(doc_id) {
+            self.stats.docs_added = self.stats.docs_added.saturating_sub(1);
+        }
     }
 
     /// Add an already analyzed document to the index with automatic ID assignment.
@@ -1546,7 +1444,7 @@ impl InvertedIndexWriter {
     /// Currently only searches the in-memory buffer for NRT (Near Real-Time) lookups.
     pub fn find_doc_id_by_term(&self, field: &str, term: &str) -> Result<Option<u64>> {
         // 1. Check the buffer, and return the highest (latest) id.
-        let buffered = self.postings.doc_ids(field, term, &self.entry_doc_ids);
+        let buffered = self.buffer.doc_ids_by_term(field, term);
         if let Some(&doc_id) = buffered.last() {
             return Ok(Some(doc_id));
         }
@@ -1566,7 +1464,7 @@ impl InvertedIndexWriter {
     /// searcher cannot yet see: the in-memory buffer, and the segments
     /// flushed since the last commit.
     ///
-    /// The second half matters because `flush_segment` fires automatically
+    /// The second half matters because a flush fires automatically
     /// at `max_buffered_docs` and empties the buffer. Without it a document
     /// written earlier in an uncommitted batch stopped resolving by `_id`,
     /// which silently broke `get` and `delete` for it and let a later
@@ -1582,24 +1480,27 @@ impl InvertedIndexWriter {
     /// The matching document ids, or `None` when there are none.
     fn find_doc_ids_by_term(&self, field: &str, term: &str) -> Result<Option<Vec<u64>>> {
         // 1. In-memory buffer.
-        let mut ids = self.postings.doc_ids(field, term, &self.entry_doc_ids);
+        let mut ids = self.buffer.doc_ids_by_term(field, term);
         let mut seen: AHashSet<u64> = ids.iter().copied().collect();
 
-        // 2. Segments flushed but not yet committed. Usually empty, in
-        // which case this loop costs nothing. A copy superseded since its
-        // flush is skipped by asking this segment's own deletion bitmap
-        // (Issue #1207). The flat `pending_deletions` set used here named
-        // the id rather than the copy, so it also hid a newer version of the
-        // id that a later flush had written. No deletion manager means
-        // nothing was superseded: it is created before the first bit is
-        // set, and never on this lookup path.
-        for segment in &self.flushed_segments {
-            let Some(mut postings) = segment.postings(field, term)? else {
-                continue;
-            };
+        // 2. Segments flushed but not yet committed, the one being written
+        // included. Usually none, in which case this loop costs nothing. A
+        // copy superseded since its flush is skipped by asking this segment's
+        // own deletion bitmap (Issue #1207). The flat `pending_deletions` set
+        // used here named the id rather than the copy, so it also hid a newer
+        // version of the id that a later flush had written. No deletion
+        // manager means nothing was superseded: it is created before the
+        // first bit is set, and never on this lookup path.
+        let flushed = self.flushed_segments.iter().map(|segment| {
             let segment_id = &segment.segment_info().segment_id;
-            while postings.next()? {
-                let doc_id = postings.doc_id();
+            (segment_id, doc_ids_in(segment, field, term))
+        });
+        let writing = self.writing.iter().map(|write| {
+            let segment_id = &write.info().segment_id;
+            (segment_id, write.doc_ids_by_term(field, term))
+        });
+        for (segment_id, found) in flushed.chain(writing) {
+            for doc_id in found? {
                 let superseded = self
                     .deletion_manager
                     .as_ref()
@@ -1626,205 +1527,17 @@ impl InvertedIndexWriter {
         )
     }
 
-    /// Add the analyzed terms of the entry numbered `seq` to the buffered
-    /// postings.
-    ///
-    /// `field_terms` holds one [`AnalyzedTerm`] per occurrence, which
-    /// [`PostingBuffer::add`] counts: an occurrence's own frequency is a
-    /// running count, except that of a term with a single occurrence and no
-    /// position, which a segment merge's replay uses to pass a whole posting's
-    /// frequency (Issue #1234).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the buffer cannot address more postings.
-    fn buffer_postings(
-        &mut self,
-        seq: u32,
-        field_terms: &AHashMap<String, Vec<AnalyzedTerm>>,
-    ) -> Result<()> {
-        let before = self.postings.posting_count();
-        let config = &self.config;
-        let postings = &mut self.postings;
-        let docs = &self.entry_doc_ids;
-        let added = field_terms.iter().try_for_each(|(field, terms)| {
-            let store_positions = config.stores_term_positions(field);
-            terms.iter().try_for_each(|term| {
-                let position = store_positions.then_some(term.position);
-                postings.add(field, &term.term, seq, position, term.frequency, docs)
-            })
-        });
-        // Those of an entry that failed count too: the flush takes them out,
-        // like a removed entry's. The buffer may have dropped more postings of
-        // removed entries than it took.
-        self.stats.total_postings += self.postings.posting_count();
-        self.stats.total_postings -= before;
-        self.stats.unique_terms = self.postings.term_count() as u64;
-        added
-    }
-
-    /// Check if we should flush the current segment.
-    /// Whether a stored value is worth a DocValues column (#1047).
-    ///
-    /// DocValues serves sorting and faceting only, and both fall back to
-    /// reading the stored document when a column is absent
-    /// ([`TopFieldCollector::get_field_value`], `FacetCollector::collect_doc`)
-    /// — so excluding a value from DocValues costs a stored-document decode
-    /// per hit, not correctness (#1053). `Vector` values genuinely have no
-    /// ordering ([`sort_type_rank`] gives every `Vector` the same rank, so
-    /// they always compare as ties regardless of where the value comes
-    /// from); `Bytes` *does* order lexicographically (`compare_sort_key`'s
-    /// explicit `Bytes` arm) but is excluded anyway, purely because copying
-    /// it into a second on-disk structure doubles what the segment writes
-    /// for no benefit — a thumbnail or a small blob is often the largest
-    /// value in the document, and the stored-document fallback already
-    /// recovers correct ordering when one is needed.
-    ///
-    /// [`sort_type_rank`]: crate::lexical::query::collector
-    /// [`TopFieldCollector::get_field_value`]: crate::lexical::query::collector::TopFieldCollector
-    pub(crate) fn is_doc_values_candidate(value: &crate::data::DataValue) -> bool {
-        !matches!(
-            value,
-            crate::data::DataValue::Bytes(_, _)
-                | crate::data::DataValue::Vector(_)
-                | crate::data::DataValue::VectorArray(_)
-        )
-    }
-
-    /// Estimate the heap a [`BufferedDocument`] occupies while buffered.
-    ///
-    /// Deliberately an estimate, not an exact accounting: it exists to keep
-    /// `max_buffer_memory` proportional to what a document actually costs, so
-    /// stored-payload-heavy documents cannot slip past the flush budget
-    /// (#557). Stored values scale with document content; field lengths and
-    /// the buffer entry itself are a fixed cost per field and per document.
-    /// Analyzed terms and BKD points are not buffered per document (Issues
-    /// #1168, #1165): the posting buffer and the point columns count their
-    /// own heap instead (see [`Self::estimate_memory_usage`]).
-    fn estimate_buffered_size(doc: &BufferedDocument) -> usize {
-        /// Per-field overhead: the name plus its slot in each of the maps.
-        const FIELD_OVERHEAD: usize = 64;
-
-        let mut bytes = std::mem::size_of::<(u64, BufferedDocument)>();
-
-        for name in doc.field_lengths.keys() {
-            bytes += FIELD_OVERHEAD + name.len();
-        }
-
-        for (name, value) in &doc.stored_fields {
-            bytes += FIELD_OVERHEAD + name.len() + Self::estimate_value_size(value);
-        }
-
-        // The `.hlo` records (Issue #596) stay buffered until the flush too.
-        for (name, record) in &doc.highlight_tokens {
-            bytes += FIELD_OVERHEAD + name.len() + record.capacity();
-        }
-
-        bytes
-    }
-
-    /// Estimate the heap a stored [`DataValue`] occupies.
-    fn estimate_value_size(value: &crate::data::DataValue) -> usize {
-        use crate::data::DataValue;
-
-        let inline = std::mem::size_of::<DataValue>();
-        let heap = match value {
-            DataValue::Text(s) => s.len(),
-            DataValue::Bytes(b, mime) => b.len() + mime.as_ref().map_or(0, String::len),
-            DataValue::Vector(v) => v.len() * std::mem::size_of::<f32>(),
-            DataValue::Int64Array(v) => v.len() * std::mem::size_of::<i64>(),
-            DataValue::Float64Array(v) => v.len() * std::mem::size_of::<f64>(),
-            DataValue::GeoArray(v) => v.len() * std::mem::size_of::<crate::data::GeoPoint>(),
-            DataValue::GeoEcefArray(v) => {
-                v.len() * std::mem::size_of::<crate::data::GeoEcefPoint>()
-            }
-            DataValue::DateTimeArray(v) => {
-                v.len() * std::mem::size_of::<chrono::DateTime<chrono::Utc>>()
-            }
-            DataValue::BoolArray(v) => v.len(),
-            DataValue::TextArray(v) => {
-                v.iter().map(String::len).sum::<usize>() + v.len() * std::mem::size_of::<String>()
-            }
-            DataValue::BytesArray(v) => {
-                v.iter()
-                    .map(|(data, mime)| data.len() + mime.as_ref().map_or(0, String::len))
-                    .sum::<usize>()
-                    + v.len() * std::mem::size_of::<(Vec<u8>, Option<String>)>()
-            }
-            DataValue::VectorArray(v) => {
-                v.iter()
-                    .map(|vector| vector.len() * std::mem::size_of::<f32>())
-                    .sum::<usize>()
-                    + v.len() * std::mem::size_of::<Vec<f32>>()
-            }
-            // The remaining variants are fixed-size and already covered by
-            // `size_of::<DataValue>()`.
-            _ => 0,
-        };
-        inline + heap
-    }
-
     fn should_flush(&self) -> bool {
-        self.buffered_docs.len() >= self.config.max_buffered_docs
-            || self.estimate_memory_usage() >= self.config.max_buffer_memory
+        self.buffer.docs.len() >= self.config.max_buffered_docs
+            || self.buffer.heap_bytes() >= self.config.max_buffer_memory
     }
 
-    /// Estimate current memory usage.
-    ///
-    /// None of the parts walks the buffered documents or postings: this runs
-    /// from [`Self::should_flush`] on every document, so doing so would make
-    /// ingestion quadratic. The buffered-document part is a running total
-    /// maintained by [`Self::track_buffered`] and the removal path. The
-    /// posting buffer counts its own heap (Issue #1168): postings grow with
-    /// every term occurrence, not with the vocabulary, so a per-distinct-term
-    /// constant undercounts long text by a wide margin. The point columns
-    /// are summed from their capacities, one step per point field (Issue
-    /// #1165). Postings and points of removed documents stay counted until
-    /// the flush, because their memory is not returned before then.
-    fn estimate_memory_usage(&self) -> usize {
-        self.buffered_bytes
-            + self.entry_doc_ids.capacity() * std::mem::size_of::<Option<u64>>()
-            + self.postings.heap_bytes()
-            + self.point_columns.heap_bytes()
-    }
-
-    /// Public wrapper over [`Self::estimate_memory_usage`] for callers
+    /// The estimated memory of the buffered documents, for callers
     /// outside this module (Issue #1164: a bounded merge checks this after
     /// replaying each source segment to decide whether to roll over to a
     /// new output segment).
     pub(crate) fn buffered_memory_usage(&self) -> usize {
-        self.estimate_memory_usage()
-    }
-
-    /// Add `doc`'s estimated footprint to the buffered total.
-    fn track_buffered(&mut self, doc: &BufferedDocument) {
-        self.buffered_bytes = self
-            .buffered_bytes
-            .saturating_add(Self::estimate_buffered_size(doc));
-    }
-
-    /// Empty everything that holds buffered documents: the entries, their
-    /// postings, their points, and the bookkeeping over them. Shared by a
-    /// successful flush, a merge flush, and a rollback, so none of them can
-    /// leave one of these behind. The postings and the point columns are
-    /// dropped rather than cleared so their capacity is returned and counted
-    /// out of [`Self::estimate_memory_usage`].
-    fn reset_buffer(&mut self) {
-        self.buffered_docs.clear();
-        self.buffered_bytes = 0;
-        self.buffered_doc_ids.clear();
-        self.postings = PostingBuffer::default();
-        self.point_columns = PointColumns::default();
-        self.reading_counts = ReadingCounts::default();
-        self.entry_doc_ids = Vec::new();
-    }
-
-    /// [`Self::reset_buffer`] once the buffer is written as a segment, whose
-    /// postings the statistics then count without those of removed documents.
-    fn reset_flushed_buffer(&mut self, written: &WrittenPostings) {
-        self.stats.unique_terms = written.terms;
-        self.stats.total_postings -= written.removed_postings;
-        self.reset_buffer();
+        self.buffer.heap_bytes()
     }
 
     /// Add a source segment's reading counts (Issue #2019) to the segment
@@ -1835,30 +1548,111 @@ impl InvertedIndexWriter {
         part: &ReadingsReader,
         keep: impl Fn(&str) -> bool,
     ) {
-        self.reading_counts.add_part(part, keep);
+        self.buffer.reading_counts.add_part(part, keep);
     }
 
-    /// Flush the current segment to disk.
+    /// Hand the buffer to a thread that writes it as an unpublished segment
+    /// (Issue #2057), once the previous one is written.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, with the buffer as it was, if the previous segment
+    /// cannot be written ([`Self::finish_write`]), or if the documents cannot
+    /// form a segment. The latter is found out now, while the document at
+    /// fault can still be removed from the buffer.
+    fn flush_in_background(&mut self) -> Result<()> {
+        self.finish_write()?;
+        if self.buffer.is_empty() {
+            self.drop_removed_documents();
+            return Ok(());
+        }
+        self.buffer.check_writable()?;
+        let info = self.next_segment_info();
+        // As for a written segment (Issue #559 / #864), so that deleting or
+        // replacing its documents works from now on.
+        self.extend_segment_cache(&info.segment_id);
+        self.writing = Some(SegmentWrite::start(
+            std::mem::take(&mut self.buffer),
+            info,
+            self.storage.clone(),
+            self.config.clone(),
+        ));
+        // Without threads, there is nothing to gain by holding it back.
+        #[cfg(target_arch = "wasm32")]
+        self.finish_write()?;
+        Ok(())
+    }
+
+    /// Wait for the segment being written, if any, and take it among the
+    /// flushed ones.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if it cannot be written, not on the second try
+    /// either, which this thread makes. Its documents are kept, and the next
+    /// call tries again.
+    pub(crate) fn finish_write(&mut self) -> Result<()> {
+        if let Some(write) = &mut self.writing {
+            write.finish()?;
+        }
+        if let Some(write) = self.writing.take() {
+            let (reader, info, written) = write.into_written();
+            self.take_flushed(reader, info, &written);
+        }
+        Ok(())
+    }
+
+    /// The segment being written, if any.
+    #[cfg(test)]
+    pub(crate) fn writing(&self) -> Option<&SegmentWrite> {
+        self.writing.as_ref()
+    }
+
+    /// Write the buffer as an unpublished segment on this thread.
     ///
     /// On failure the documents stay buffered (Issue #1492): the buffer is
     /// reset only once the segment is written and a reader over it opened,
     /// so a later flush or the commit writes the same documents again under
     /// a new segment name. The failed attempt's files, which nothing
     /// publishes, are swept by the next open.
-    ///
-    /// With every buffered document removed again there is nothing to write,
-    /// and what their postings and points took is given back.
     fn flush_segment(&mut self) -> Result<()> {
-        if self.buffered_docs.is_empty() {
-            if !self.entry_doc_ids.is_empty() {
-                self.reset_flushed_buffer(&WrittenPostings {
-                    removed_postings: self.postings.posting_count(),
-                    ..Default::default()
-                });
-            }
+        if self.buffer.is_empty() {
+            self.drop_removed_documents();
             return Ok(());
         }
+        let info = self.next_segment_info();
+        // A buffer flush is not a publication: these documents are not
+        // committed yet, so discovery must skip the segment until `commit`
+        // publishes it (#1017).
+        let (_, written) =
+            self.buffer
+                .write_segment(self.storage.as_ref(), &self.config, &info.segment_id)?;
+        let reader = SegmentReader::open(info.clone(), self.storage.clone())?
+            // `_id` lookups against this segment take the `.post`-less
+            // scan only if the part is lost, but keep the analyzer
+            // invariant uniform (Issue #1196).
+            .with_analyzer(self.config.analyzer.clone());
+        // Mirror the segment into the segment-range cache (Issue #559 /
+        // #864) so an overwrite of one of these docs later in this writer's
+        // life resolves without rescanning storage.
+        self.extend_segment_cache(&info.segment_id);
+        self.buffer = DocumentBuffer::default();
+        self.take_flushed(reader, info, &written);
+        Ok(())
+    }
 
+    /// With every buffered document removed again there is nothing to write:
+    /// give back what their postings and points took.
+    fn drop_removed_documents(&mut self) {
+        if !self.buffer.entry_doc_ids.is_empty() {
+            self.stats.unique_terms = 0;
+            self.stats.total_postings -= self.buffer.postings.posting_count();
+            self.buffer = DocumentBuffer::default();
+        }
+    }
+
+    /// Name and describe the segment the buffer is written as.
+    fn next_segment_info(&mut self) -> SegmentInfo {
         // Reserve the generation ordinal from the shared counter (#1024) —
         // at flush time, not at construction, so a merge that ran since
         // this writer was built cannot end up tied with (or above) this
@@ -1867,141 +1661,36 @@ impl InvertedIndexWriter {
         if let Some(manifest) = &self.segment_manifest {
             self.current_segment = super::segment_manifest::reserve_generation(manifest);
         }
-        let segment_name = format!("{}_{:06}", self.config.segment_prefix, self.current_segment);
+        let name = format!("{}_{:06}", self.config.segment_prefix, self.current_segment);
+        let info = self.segment_info_for(&name);
+        self.current_segment += 1;
+        info
+    }
 
-        // A buffer flush is not a publication: these documents are not
-        // committed yet, so discovery must skip the segment until `commit`
-        // publishes it (#1017).
-        let (_, written) = self.write_segment_files(&segment_name)?;
-
-        // Mirror the freshly written `.meta` into the segment-range cache
-        // (Issue #559 / #864) so an overwrite of one of these docs later in
-        // this writer's life resolves without rescanning storage.
-        self.extend_segment_cache(&segment_name);
-
-        // Keep a reader over the segment just written so `_id` lookups
-        // survive the buffer being emptied below (#1016). Built from the
-        // same `SegmentInfo` the `.meta` was serialised from, and before
-        // the buffers that description is computed from are cleared.
-        self.flushed_segments.push(
-            SegmentReader::open(self.segment_info_for(&segment_name), self.storage.clone())?
-                // `_id` lookups against this segment take the `.post`-less
-                // scan only if the part is lost, but keep the analyzer
-                // invariant uniform (Issue #1196).
-                .with_analyzer(self.config.analyzer.clone()),
-        );
-
+    /// Take a segment just written among those the next commit publishes.
+    fn take_flushed(
+        &mut self,
+        reader: SegmentReader,
+        info: SegmentInfo,
+        written: &WrittenPostings,
+    ) {
+        // Keep a reader over the segment so `_id` lookups survive the
+        // buffer being gone (#1016).
+        self.flushed_segments.push(reader);
         // Remember to publish it at the next commit (#1017). The full
         // description is retained so publication needs no re-read (#1021);
         // the commit's manifest save sets its `has_deletions` flag if it is
         // deleted from before then (#1809).
-        self.pending_publish
-            .push(self.segment_info_for(&segment_name));
+        self.pending_publish.push(info);
+        self.count_written(written);
+    }
 
-        self.reset_flushed_buffer(&written);
-
-        self.current_segment += 1;
+    /// Count a written segment, and its postings without those of the
+    /// documents removed from the buffer.
+    fn count_written(&mut self, written: &WrittenPostings) {
+        self.stats.unique_terms = written.terms;
+        self.stats.total_postings -= written.removed_postings;
         self.stats.segments_created += 1;
-
-        Ok(())
-    }
-
-    /// Write all per-segment files for the currently buffered documents under
-    /// `segment_name`, returning the written file paths and what
-    /// [`Self::reset_flushed_buffer`] takes.
-    ///
-    /// Shared by the normal flush path ([`Self::flush_segment`]) and the merge
-    /// path ([`Self::flush_buffered_to_segment`], Issue #753) so both produce an
-    /// identical, complete, typed segment. Does not touch buffers or the
-    /// auto-naming counter — callers manage those.
-    ///
-    /// # Arguments
-    ///
-    /// * `segment_name` - Name the segment's files are written under.
-    fn write_segment_files(&self, segment_name: &str) -> Result<(Vec<String>, WrittenPostings)> {
-        // Which entries' points to write: those still buffered. Worked out
-        // before anything is created, together with the column list, which
-        // fails on a field whose live points have two dimensionalities and
-        // so must not leave a partial segment behind.
-        let point_columns = self
-            .point_columns
-            .flush_columns(|seq| self.entry_doc_ids[seq as usize].is_some())?;
-        // Data files only (#1024): a segment becomes discoverable through
-        // the manifest at publication, never through its files — which is
-        // also what makes a crash mid-write harmless (the sweep reclaims
-        // unreferenced files at the next open).
-        //
-        // The same orchestration serves both layouts (#554): loose files
-        // (one create per part) or one compound container (`.cfs` — one
-        // create, one fsync). The parts themselves cannot tell the
-        // difference: the sink hands them a `StorageOutput` either way.
-        let mut sink = if self.config.use_compound {
-            PartSink::Compound(super::compound::CompoundSegmentWriter::create(
-                self.storage.as_ref(),
-                segment_name,
-            )?)
-        } else {
-            PartSink::Loose {
-                storage: self.storage.as_ref(),
-                segment_name: segment_name.to_string(),
-                paths: Vec::new(),
-            }
-        };
-        // Built once and shared by `write_inverted_index` (BM25 score-bound
-        // precomputation) and `write_norms` (the `.norms` part itself) —
-        // #555 Phase 3. A single instance is what guarantees the two agree
-        // on the same decoded (quantised-then-decoded) length; two
-        // independent traversals of `buffered_docs` (as `.lens`/`.fstats`
-        // did) is how the score bound and the on-disk length could
-        // silently diverge once quantisation was introduced.
-        let mut norms = NormsBuilder::from_buffered(&self.buffered_docs);
-        let mut written = self.write_inverted_index(&mut sink, &norms)?;
-        // Each field's term totals, counted as the dictionary was written,
-        // go in `.norms` (Issue #2004).
-        norms.set_term_totals(std::mem::take(&mut written.term_totals));
-        self.write_stored_documents(&mut sink)?;
-        // `.lens`/`.fstats` are no longer written (#555 Phase 5); `.norms`
-        // is the sole field-length/statistics source. A segment that still
-        // carries `.lens`/`.fstats` instead is refused with a rebuild error
-        // (#1121).
-        self.write_norms(&mut sink, &norms)?;
-        // The same sorted, deduplicated ids the `.norms` slot map records.
-        self.write_doc_ids(&mut sink, norms.doc_ids())?;
-        self.write_doc_values(&mut sink)?;
-        self.write_bkd_trees(&mut sink, &point_columns)?;
-        self.write_highlight_offsets(&mut sink, norms.doc_ids())?;
-        self.write_readings(&mut sink)?;
-        Ok((sink.finish()?, written))
-    }
-
-    /// Write the `.rdg` part (Issue #2019): the reading counts of every
-    /// field that records them. A segment with none gets no part.
-    fn write_readings(&self, sink: &mut PartSink<'_>) -> Result<()> {
-        if self.reading_counts.is_empty() {
-            return Ok(());
-        }
-        let output = sink.part(READINGS_SUFFIX)?;
-        let mut writer = StructWriter::new(output);
-        self.reading_counts.write_to(&mut writer)?;
-        writer.close()?;
-        sink.seal()?;
-        Ok(())
-    }
-
-    /// Write the `.hlo` part (Issue #596): the tokens of every field that
-    /// stores them, over the segment's doc ids. A segment none of whose
-    /// documents stores any gets no part.
-    fn write_highlight_offsets(&self, sink: &mut PartSink<'_>, doc_ids: &[u64]) -> Result<()> {
-        let Some(builder) = HighlightOffsetsBuilder::from_buffered(doc_ids, &self.buffered_docs)
-        else {
-            return Ok(());
-        };
-        let output = sink.part(HIGHLIGHT_OFFSETS_SUFFIX)?;
-        let mut writer = StructWriter::new(output);
-        builder.write_to(&mut writer)?;
-        writer.close()?;
-        sink.seal()?;
-        Ok(())
     }
 
     /// Flush the currently buffered documents to a caller-named segment,
@@ -2016,316 +1705,20 @@ impl InvertedIndexWriter {
     ///
     /// * `segment_name` - Name the merged segment's files are written under.
     pub fn flush_buffered_to_segment(&mut self, segment_name: &str) -> Result<Vec<String>> {
-        if self.buffered_docs.is_empty() {
+        if self.buffer.is_empty() {
             return Ok(Vec::new());
         }
         // Published immediately, unlike a buffer flush. The merge's inputs
         // were already visible, and the merge engine deletes them once this
         // returns — hiding the output until some later commit would make an
         // `optimize()` lose everything it just consolidated (#1017).
-        let (paths, written) = self.write_segment_files(segment_name)?;
+        let (paths, written) =
+            self.buffer
+                .write_segment(self.storage.as_ref(), &self.config, segment_name)?;
         self.extend_segment_cache(segment_name);
-        self.reset_flushed_buffer(&written);
-        self.stats.segments_created += 1;
+        self.buffer = DocumentBuffer::default();
+        self.count_written(&written);
         Ok(paths)
-    }
-
-    /// Write the `.post` and `.dict` parts, the terms by their keys and each
-    /// term's postings by doc id, leaving out those of removed entries.
-    ///
-    /// # Arguments
-    ///
-    /// * `sink` - The segment being written.
-    /// * `norms` - The field lengths the score bounds are computed from.
-    fn write_inverted_index(
-        &self,
-        sink: &mut PartSink<'_>,
-        norms: &NormsBuilder,
-    ) -> Result<WrittenPostings> {
-        // Write posting lists
-        let posting_output = sink.part("post")?;
-        let mut posting_writer = StructWriter::new(posting_output);
-
-        let mut term_dict_builder = TermDictionaryBuilder::new();
-        let mut written = WrittenPostings::default();
-
-        // Reused from term to term.
-        let mut words = Vec::new();
-        let mut postings = PostingColumns::default();
-        let mut scratch = EncodeScratch::default();
-        let mut encoded = Vec::new();
-        for term in self.postings.sorted_terms() {
-            written.removed_postings +=
-                self.postings
-                    .gather(&term, &self.entry_doc_ids, &mut words, &mut postings)?;
-            if postings.doc_ids().is_empty() {
-                // Only removed entries held the term.
-                continue;
-            }
-            written.terms += 1;
-            let start_offset = posting_writer.position();
-
-            // Write posting list in format v5, whose blocks a reader
-            // decodes one at a time (Issue #589). Every posting here has
-            // the default weight, which v5 does not store (#553). The
-            // `.dict` records version 5.
-            encoded.clear();
-            postings.encode_v5(term.key, &mut encoded, &mut scratch);
-            posting_writer.write_raw(&encoded)?;
-
-            let length = posting_writer.position() - start_offset;
-            let total_frequency = postings.total_frequency();
-
-            // The term's field for its totals (Issue #2004): the longest
-            // field name with lengths that the key starts with, since a
-            // field name may hold `:`. A field with no lengths has no
-            // `.norms` column to keep totals in.
-            if let Some(field_name) = norms.field_of_term_key(term.key) {
-                match written.term_totals.get_mut(field_name) {
-                    Some(totals) => totals.add_term(total_frequency),
-                    None => {
-                        let mut totals = TermTotals::default();
-                        totals.add_term(total_frequency);
-                        written.term_totals.insert(field_name.to_string(), totals);
-                    }
-                }
-            }
-            // The internal term key is `"<field>:<term>"`; split on
-            // the first `:` to recover the field name. Terms that
-            // somehow lack a field prefix get a `0.0` factor and
-            // the BM25 scorer will fall back to the loose bound.
-            let (max_score_factor, block_max) = match term.key.split_once(':') {
-                Some((field_name, _)) => Self::score_bounds(&postings, field_name, norms),
-                None => (0.0_f32, Vec::new()),
-            };
-
-            // Add to term dictionary
-            let term_info = TermInfo::with_block_max(
-                start_offset,
-                length,
-                postings.doc_ids().len() as u64,
-                total_frequency,
-                max_score_factor,
-                block_max,
-            );
-            term_dict_builder.add_term(term.key.to_string(), term_info);
-        }
-
-        posting_writer.close()?;
-        sink.seal()?;
-
-        // Write term dictionary
-        let dict_output = sink.part("dict")?;
-        let mut dict_writer = StructWriter::new(dict_output);
-
-        let term_dict = term_dict_builder.build()?;
-        term_dict.write_to_storage(&mut dict_writer)?;
-        dict_writer.close()?;
-        sink.seal()?;
-
-        Ok(written)
-    }
-
-    /// The tightest upper bounds of the BM25 TF component over a term's
-    /// postings, with the default parameters `k1 = 1.2` and `b = 0.75` and
-    /// the segment's average length of the field: one for the whole term
-    /// (#403 PR-B2), and one for each block of [`BLOCK_SIZE`] postings, for
-    /// block-max pruning (#403 PR-C).
-    ///
-    /// A bound is the maximum of
-    /// `(tf · (k1 + 1)) / (tf + k1 · (1 - b + b · (L / avg_L)))`
-    /// over the postings. `L` is the decoded length
-    /// ([`NormsBuilder::decoded_length`]), the same quantised-then-decoded
-    /// value the reader will substitute back in at search time (#555), not
-    /// the exact length, so this stays a true upper bound once `.norms` is
-    /// what the reader consults.
-    fn score_bounds(
-        postings: &PostingColumns,
-        field_name: &str,
-        norms: &NormsBuilder,
-    ) -> (f32, Vec<BlockMax>) {
-        const K1: f32 = 1.2;
-        const B: f32 = 0.75;
-
-        let avg_field_length = norms.avg_length_f32(field_name);
-        let factor = |doc_id: u32, frequency: u32| {
-            let tf = frequency as f32;
-            if tf == 0.0 {
-                return 0.0;
-            }
-            let field_len = norms
-                .decoded_length(u64::from(doc_id), field_name)
-                .unwrap_or(0) as f32;
-            let len_ratio = if avg_field_length > 0.0 {
-                field_len / avg_field_length
-            } else {
-                1.0
-            };
-            let denom = tf + K1 * (1.0 - B + B * len_ratio);
-            if denom == 0.0 {
-                return 0.0;
-            }
-            (tf * (K1 + 1.0)) / denom
-        };
-
-        let blocks: Vec<BlockMax> = postings
-            .doc_ids()
-            .chunks(BLOCK_SIZE)
-            .zip(postings.frequencies().chunks(BLOCK_SIZE))
-            .map(|(doc_ids, frequencies)| BlockMax {
-                last_doc_id: u64::from(doc_ids[doc_ids.len() - 1]),
-                max_factor: doc_ids
-                    .iter()
-                    .zip(frequencies)
-                    .map(|(&doc_id, &frequency)| factor(doc_id, frequency))
-                    .fold(0.0, f32::max),
-            })
-            .collect();
-        let term = blocks.iter().map(|b| b.max_factor).fold(0.0, f32::max);
-        (term, blocks)
-    }
-
-    /// Write stored documents to storage, chunked and LZ4-compressed
-    /// (Issue #548). See
-    /// [`crate::lexical::index::structures::stored_fields`] for the format.
-    fn write_stored_documents(&self, sink: &mut PartSink<'_>) -> Result<()> {
-        let stored_output = sink.part("docs")?;
-        let mut stored_writer = StructWriter::new(stored_output);
-        crate::lexical::index::structures::stored_fields::StoredFieldsWriter::write_to(
-            &mut stored_writer,
-            &self.buffered_docs,
-        )?;
-        stored_writer.close()?;
-        sink.seal()?;
-        Ok(())
-    }
-
-    /// Write the `.norms` segment part (Issue #555): a columnar,
-    /// 1-byte-quantised field-length column that replaces the old
-    /// `.lens`/`.fstats` files.
-    fn write_norms(&self, sink: &mut PartSink<'_>, norms: &NormsBuilder) -> Result<()> {
-        let norms_output = sink.part("norms")?;
-        let mut norms_writer = StructWriter::new(norms_output);
-        norms.write_to(&mut norms_writer)?;
-        norms_writer.close()?;
-        sink.seal()?;
-        Ok(())
-    }
-
-    /// Write the `.ids` part: exactly the doc ids this segment holds, which
-    /// a deletion consults before marking a document in it (Issue #1210).
-    fn write_doc_ids(&self, sink: &mut PartSink<'_>, doc_ids: &[u64]) -> Result<()> {
-        let output = sink.part(DOC_ID_SET_SUFFIX)?;
-        write_doc_id_set(output, doc_ids)?;
-        sink.seal()?;
-        Ok(())
-    }
-
-    /// Write the `.dv` part.
-    ///
-    /// Each column is built from the buffer here, at flush time, and one
-    /// column is collected, serialized and dropped before the next (Issue
-    /// #1168). Building every column at upsert time instead, as a
-    /// writer-wide DocValues buffer used to, kept a second copy of every
-    /// eligible value alive until the flush — and the flush is the peak.
-    /// The filter is the one the upsert path used to apply
-    /// (`is_doc_values_candidate` and `stores_doc_values`); see
-    /// [`Self::pin_field_doc_values`] for why applying it at flush time
-    /// gives the same columns.
-    fn write_doc_values(&self, sink: &mut PartSink<'_>) -> Result<()> {
-        // Pass 1: which columns exist, and how many values each holds.
-        let mut column_sizes: BTreeMap<&str, usize> = BTreeMap::new();
-        for (_, doc) in &self.buffered_docs {
-            for (field_name, value) in &doc.stored_fields {
-                if Self::is_doc_values_candidate(value) && self.config.stores_doc_values(field_name)
-                {
-                    *column_sizes.entry(field_name.as_str()).or_default() += 1;
-                }
-            }
-        }
-
-        // Pass 2, lazily: one column at a time, in field-name order.
-        let columns = column_sizes.into_iter().map(|(field_name, size)| {
-            let mut values = Vec::with_capacity(size);
-            // Newest first, so that after the stable sort `dedup_by_key`
-            // keeps the value buffered last for a doc_id — the
-            // last-write-wins a doc_id-keyed map used to give.
-            for (doc_id, doc) in self.buffered_docs.iter().rev() {
-                if let Some(value) = doc.stored_fields.get(field_name)
-                    && Self::is_doc_values_candidate(value)
-                {
-                    values.push((*doc_id, value.clone()));
-                }
-            }
-            values.sort_by_key(|(doc_id, _)| *doc_id);
-            values.dedup_by_key(|(doc_id, _)| *doc_id);
-            (field_name, values)
-        });
-
-        let mut output = sink.part("dv")?;
-        doc_values::write_columns(&mut output, columns)?;
-        output.flush()?;
-        sink.seal()?;
-        Ok(())
-    }
-
-    /// Write one BKD tree per point-bearing field, in field-name order, from
-    /// `columns` (see [`PointColumns::flush_columns`]), skipping every point
-    /// whose entry has no doc id in [`Self::entry_doc_ids`].
-    ///
-    /// Each column holds a field's points in arrival order, which is the
-    /// order entries were pushed onto [`Self::buffered_docs`], with each
-    /// entry's points in document order (Issue #1165). Points carry their
-    /// entry's sequence number, resolved to a doc id here, at the only
-    /// stage that needs one. [`BKDWriter::write_sorted_by_doc_id`] then
-    /// feeds the live points to the builder stably sorted by doc id, the
-    /// order the writer used to copy them into a flat buffer in, so the
-    /// trees are byte-identical to that copy's without making it. A doc id
-    /// buffered twice (Issue #1210) contributes both entries' points, in
-    /// push order.
-    fn write_bkd_trees(
-        &self,
-        sink: &mut PartSink<'_>,
-        columns: &[(&str, &PointColumn)],
-    ) -> Result<()> {
-        for (field, column) in columns {
-            let seqs = column.seqs();
-            // Removed entries take 0: their points are skipped, so it is
-            // never read.
-            let doc_ids: Vec<u64> = seqs
-                .iter()
-                .map(|&seq| self.entry_doc_ids[seq as usize].unwrap_or(0))
-                .collect();
-            let output = sink.part(&format!("{field}.bkd"))?;
-            let mut writer = BKDWriter::new(output, column.dims() as u32);
-            writer.write_sorted_by_doc_id(column.values(), &doc_ids, |i| {
-                self.entry_doc_ids[seqs[i] as usize].is_some()
-            })?;
-            writer.finish()?;
-            sink.seal()?;
-        }
-        Ok(())
-    }
-
-    /// Doc-ID range `(min, max)` of the currently buffered documents,
-    /// `(0, 0)` when the buffer is empty. Shared by
-    /// [`Self::write_segment_metadata`] and [`Self::extend_segment_cache`] so
-    /// the on-storage `.meta` and the in-memory segment-range cache can never
-    /// disagree.
-    fn buffered_doc_id_range(&self) -> (u64, u64) {
-        let min_id = self
-            .buffered_docs
-            .iter()
-            .map(|(id, _)| *id)
-            .min()
-            .unwrap_or(0);
-        let max_id = self
-            .buffered_docs
-            .iter()
-            .map(|(id, _)| *id)
-            .max()
-            .unwrap_or(0);
-        (min_id, max_id)
     }
 
     /// `(min_doc_id, max_doc_id, doc_count)` of the currently buffered
@@ -2334,66 +1727,48 @@ impl InvertedIndexWriter {
     /// [`Self::extend_segment_cache`] computes from the same buffer for its
     /// own `SegmentRange`.
     pub(crate) fn buffered_doc_stats(&self) -> (u64, u64, u64) {
-        let (min_id, max_id) = self.buffered_doc_id_range();
-        (min_id, max_id, self.buffered_docs.len() as u64)
+        let (min_id, max_id) = self.buffer.doc_id_range();
+        (min_id, max_id, self.buffer.docs.len() as u64)
     }
 
-    /// Append the segment just written from the current buffer to
+    /// Append the segment that the current buffer is written as to
     /// [`Self::segment_ranges`] and raise [`Self::max_committed_doc_id`]
-    /// (Issue #559 / #864). Callers must invoke this after
-    /// [`Self::write_segment_files`] and **before** clearing the buffers the
-    /// range is computed from.
+    /// (Issue #559 / #864). Callers must invoke this **before** clearing or
+    /// handing over the buffer the range is computed from.
     ///
     /// # Parameters
     ///
-    /// - `segment_name` - Name the segment's files were written under.
+    /// - `segment_name` - Name the segment's files are written under.
     fn extend_segment_cache(&mut self, segment_name: &str) {
-        let (min_id, max_id) = self.buffered_doc_id_range();
+        let (min_id, max_id) = self.buffer.doc_id_range();
         self.max_committed_doc_id = self.max_committed_doc_id.max(max_id);
         self.segment_ranges.push(SegmentRange {
             segment_id: segment_name.to_string(),
             min_doc_id: min_id,
             max_doc_id: max_id,
             // What `segment_info_for` records for the same buffer.
-            doc_count: self.buffered_docs.len() as u64,
+            doc_count: self.buffer.docs.len() as u64,
         });
         // The exact ids are in hand: no later deletion needs to read the
         // `.ids` part back (Issue #1210).
-        let ids: RoaringTreemap = self.buffered_docs.iter().map(|(id, _)| *id).collect();
+        let ids: RoaringTreemap = self.buffer.docs.iter().map(|(id, _)| *id).collect();
         self.segment_members
             .insert(segment_name.to_string(), Membership::Set(Arc::new(ids)));
     }
 
-    /// Describe the segment about to be written from the current buffer.
-    ///
-    /// Shared by [`Self::write_segment_metadata`], which serialises it to
-    /// `<segment>.meta`, and [`Self::flush_segment`], which opens a
-    /// [`SegmentReader`] over the same description so NRT `_id` lookups
-    /// keep working after the buffer is cleared (#1016). Building it in
-    /// one place keeps the on-storage `.meta` and the in-memory reader
-    /// from describing the same segment differently — the same reason
-    /// [`Self::buffered_doc_id_range`] exists.
-    ///
-    /// Must be called **before** the buffers it summarises are cleared.
+    /// Describe the segment that the current buffer is written as. The next
+    /// commit publishes the description, and a reader is opened over it
+    /// before that, so that `_id` lookups find the documents once the buffer
+    /// is gone (#1016).
     ///
     /// # Arguments
     ///
     /// * `segment_name` - Name the segment's files are written under.
-    /// * `committed` - Whether the segment is already published. A buffer
-    ///   flush passes `false` — the documents are not committed yet, so
-    ///   discovery must skip the segment until [`Self::commit`] publishes it
-    ///   (#1017). The merge path passes `true`: its inputs were already
-    ///   published, and hiding the merged output would make an `optimize()`
-    ///   lose everything it just consolidated.
-    ///
-    /// # Returns
-    ///
-    /// The segment's metadata.
     fn segment_info_for(&self, segment_name: &str) -> SegmentInfo {
-        let (min_id, max_id) = self.buffered_doc_id_range();
+        let (min_id, max_id) = self.buffer.doc_id_range();
         SegmentInfo {
             segment_id: segment_name.to_string(),
-            doc_count: self.buffered_docs.len() as u64,
+            doc_count: self.buffer.docs.len() as u64,
             min_doc_id: min_id,
             max_doc_id: max_id,
             generation: self.current_segment,
@@ -2412,7 +1787,10 @@ impl InvertedIndexWriter {
     pub fn commit(&mut self) -> Result<()> {
         self.check_closed()?;
 
-        // Flush any remaining documents
+        // Every segment must be written before any is published, the one
+        // being written on its thread first. Then flush the remaining
+        // documents.
+        self.finish_write()?;
         self.flush_segment()?;
 
         // Group-commit buffered deletion state (Issue #875), starting with
@@ -2587,10 +1965,14 @@ impl InvertedIndexWriter {
 
         // Forget the flushed-but-unpublished segments first, so from here on
         // no commit (including the implicit one `Drop` runs) can publish them.
-        let dropped: Vec<String> = std::mem::take(&mut self.pending_publish)
+        // The one being written is dropped with them, once its thread is done.
+        let mut dropped: Vec<String> = std::mem::take(&mut self.pending_publish)
             .into_iter()
             .map(|info| info.segment_id)
             .collect();
+        if let Some(write) = self.writing.take() {
+            dropped.push(write.info().segment_id.clone());
+        }
         self.flushed_segments.clear();
         let dropped_ids: AHashSet<&str> = dropped.iter().map(String::as_str).collect();
         // `max_committed_doc_id` keeps its value: an over-estimate only
@@ -2611,10 +1993,10 @@ impl InvertedIndexWriter {
         // segments (Issue #1212).
         self.stats.docs_added = self.stats.docs_added.saturating_sub(rolled_back);
 
-        // Clear all buffers. DocValues are built from `buffered_docs` at
-        // flush time (Issue #1168), so clearing the buffer discards the
-        // rolled-back documents' DocValues too.
-        self.reset_buffer();
+        // Start a new buffer. DocValues are built from its documents at
+        // flush time (Issue #1168), so this discards the rolled-back
+        // documents' DocValues too.
+        self.buffer = DocumentBuffer::default();
 
         if dropped.is_empty() {
             return Ok(());
@@ -2711,52 +2093,14 @@ impl InvertedIndexWriter {
     /// newer version was upserted before the commit — the superseding
     /// deletion is only applied to the index's counts at commit time.
     pub fn pending_docs(&self) -> usize {
-        let flushed: u64 = self.pending_publish.iter().map(|s| s.doc_count).sum();
-        self.buffered_docs.len() + flushed as usize
+        let writing = self.writing.iter().map(SegmentWrite::info);
+        let flushed = self.pending_publish.iter().chain(writing);
+        self.buffer.docs.len() + flushed.map(|s| s.doc_count).sum::<u64>() as usize
     }
 
     /// Check if the writer is closed.
     pub fn is_closed(&self) -> bool {
         self.closed
-    }
-
-    /// Remove a pending document with the given ID from the buffer.
-    ///
-    /// Its postings and points stay where they are, tagged with an entry
-    /// that is gone: the lookups and the flush skip them.
-    fn remove_pending_document(&mut self, doc_id: u64) -> Result<()> {
-        // Fast path: nothing buffered.
-        if self.buffered_docs.is_empty() {
-            return Ok(());
-        }
-
-        // O(1) membership probe. Newly assigned doc IDs (the common `add`
-        // case) are never already buffered, so this returns early and skips
-        // the full-buffer scan below — turning the per-upsert
-        // cost from O(N) into O(1) and the `add × N` ingest from O(N²) into
-        // O(N) (Issue #570). `remove` also drops the id, keeping the set in
-        // sync with the `retain` that follows.
-        if !self.buffered_doc_ids.remove(&doc_id) {
-            return Ok(());
-        }
-
-        // Drop the removed documents' footprint from the running total
-        // before they go (#557). Summed over every match, because `retain`
-        // below removes all of them, and computed first so the immutable
-        // borrow ends before `buffered_bytes` is written.
-        let mut removed_bytes = 0;
-        for (_, doc) in self.buffered_docs.iter().filter(|(id, _)| *id == doc_id) {
-            removed_bytes += Self::estimate_buffered_size(doc);
-            self.entry_doc_ids[doc.seq as usize] = None;
-        }
-        self.buffered_bytes = self.buffered_bytes.saturating_sub(removed_bytes);
-        self.buffered_docs.retain(|(id, _)| *id != doc_id);
-
-        // Decrement docs_added for the removed (un-done) document.
-        if self.stats.docs_added > 0 {
-            self.stats.docs_added -= 1;
-        }
-        Ok(())
     }
 
     /// Mark a persisted document as deleted.
@@ -2867,9 +2211,10 @@ impl InvertedIndexWriter {
         if !FieldOption::rebuild_may_discard(self.config.fields.get(name), option) {
             return Ok(false);
         }
-        if self.buffered_docs.iter().any(|(_, doc)| {
+        let (in_buffers, segments) = self.uncommitted(|doc| {
             doc.field_lengths.contains_key(name) && !doc.stored_fields.contains_key(name)
-        }) {
+        });
+        if in_buffers {
             return Ok(true);
         }
         // A deleted document is skipped by its id, which names one copy:
@@ -2877,9 +2222,31 @@ impl InvertedIndexWriter {
         // never holds a second copy of an id another one holds.
         use crate::lexical::index::inverted::segment::merge_engine::{MergeConfig, MergeEngine};
         MergeEngine::new(MergeConfig::default(), self.storage.clone())
-            .any_document_without_stored_value(&self.pending_publish, name, &|doc_id| {
+            .any_document_without_stored_value(&segments, name, &|doc_id| {
                 self.is_updated_deleted(doc_id)
             })
+    }
+
+    /// Whether `test` holds for a live document that is in memory only, and
+    /// the segments that hold the other documents since the last commit.
+    ///
+    /// A document in the buffer is live, as a delete removes it. One in the
+    /// buffer being written is not once it was deleted since the last commit.
+    fn uncommitted(&self, test: impl Fn(&BufferedDocument) -> bool) -> (bool, Vec<SegmentInfo>) {
+        let mut segments = self.pending_publish.clone();
+        let mut found = self.buffer.docs.iter().any(|(_, doc)| test(doc));
+        if let Some(write) = &self.writing {
+            match write.buffer() {
+                Some(buffer) => {
+                    found |= buffer
+                        .docs
+                        .iter()
+                        .any(|(doc_id, doc)| !self.is_updated_deleted(*doc_id) && test(doc));
+                }
+                None => segments.push(write.info().clone()),
+            }
+        }
+        (found, segments)
     }
 
     /// Whether a live document this writer holds since its last commit
@@ -2895,14 +2262,15 @@ impl InvertedIndexWriter {
     ///
     /// Returns an error if reading a flushed segment fails.
     pub(crate) fn field_holds_live_data_uncommitted(&self, name: &str) -> Result<bool> {
-        if self.buffered_docs.iter().any(|(_, doc)| {
+        let (in_buffers, segments) = self.uncommitted(|doc| {
             doc.field_lengths.contains_key(name) || doc.stored_fields.contains_key(name)
-        }) {
+        });
+        if in_buffers {
             return Ok(true);
         }
         use crate::lexical::index::inverted::segment::merge_engine::{MergeConfig, MergeEngine};
         MergeEngine::new(MergeConfig::default(), self.storage.clone()).any_document_with_field_data(
-            &self.pending_publish,
+            &segments,
             name,
             &|doc_id| self.is_updated_deleted(doc_id),
         )
@@ -3052,6 +2420,7 @@ impl InvertedIndexWriter {
     /// only); malformed `.meta` files are skipped, matching the
     /// constructor's recovery scan.
     pub fn invalidate_segment_cache(&mut self) -> Result<()> {
+        self.finish_write()?;
         if let Some(manifest) = &self.segment_manifest {
             // The merge published its transition to the shared manifest
             // before this call, so memory is already the post-merge truth.
@@ -3203,6 +2572,8 @@ impl InvertedIndexWriter {
     /// unpersisted state stays buffered so a later flush or commit retries
     /// it.
     pub fn flush_deletions(&mut self) -> Result<()> {
+        // So that the description of every segment deleted from is at hand.
+        self.finish_write()?;
         let deletions = self.flush_deletion_bitmaps()?;
         if deletions.is_empty() {
             return Ok(());
@@ -3246,7 +2617,7 @@ impl InvertedIndexWriter {
     /// runs `remove_pending_document` + `mark_persisted_doc_deleted` before
     /// indexing the new version.
     pub fn delete_document(&mut self, doc_id: u64) -> Result<()> {
-        self.remove_pending_document(doc_id)?;
+        self.remove_pending_document(doc_id);
         self.mark_persisted_doc_deleted(doc_id)?;
         Ok(())
     }
@@ -3384,76 +2755,28 @@ impl LexicalIndexWriter for InvertedIndexWriter {
     }
 }
 
-/// Where a flushing segment's parts are written (#554).
-///
-/// The part-writing functions receive a `StorageOutput` per part and
-/// cannot tell the layouts apart: `Loose` hands out one real file per
-/// part (each closed by its `StructWriter`), `Compound` hands out
-/// [`super::compound::PartOutput`] views over one shared container
-/// (whose `close` is a no-op; the container fsyncs once in `finish`).
-enum PartSink<'a> {
-    /// One file per part: `{segment_name}.{suffix}`.
-    Loose {
-        storage: &'a dyn crate::storage::Storage,
-        segment_name: String,
-        paths: Vec<String>,
-    },
-    /// One `.cfs` container for every part.
-    Compound(super::compound::CompoundSegmentWriter),
-}
-
-impl PartSink<'_> {
-    /// Open the output for the next part.
-    fn part(&mut self, suffix: &str) -> crate::Result<Box<dyn crate::storage::StorageOutput>> {
-        match self {
-            PartSink::Loose {
-                storage,
-                segment_name,
-                paths,
-            } => {
-                let name = format!("{segment_name}.{suffix}");
-                paths.push(name.clone());
-                storage.create_output(&name)
-            }
-            PartSink::Compound(writer) => Ok(Box::new(writer.begin_part(suffix)?)),
-        }
-    }
-
-    /// Seal the part opened by the last [`Self::part`]. Must be called
-    /// after the part's writer has finished (its `close` included).
-    fn seal(&mut self) -> crate::Result<()> {
-        match self {
-            PartSink::Loose { .. } => Ok(()),
-            PartSink::Compound(writer) => writer.end_part(),
-        }
-    }
-
-    /// Finish the layout and return the written file paths.
-    fn finish(self) -> crate::Result<Vec<String>> {
-        match self {
-            PartSink::Loose { paths, .. } => Ok(paths),
-            PartSink::Compound(writer) => {
-                let container = writer.container_name_owned();
-                writer.finish()?;
-                Ok(vec![container])
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::data::DataValue;
+    use crate::lexical::index::inverted::core::posting_blocks::PostingColumns;
+    use crate::lexical::index::structures::dictionary::{BLOCK_SIZE, BlockMax};
+    use crate::lexical::index::structures::norms::NormsBuilder;
 
     /// The buffered postings of a term, as doc id, frequency and positions.
     fn buffered(writer: &InvertedIndexWriter, key: &str) -> Vec<(u32, u32, Option<Vec<u32>>)> {
-        let terms = writer.postings.sorted_terms();
+        let terms = writer.buffer.postings.sorted_terms();
         let term = terms.iter().find(|term| term.key == key).unwrap();
         let (mut words, mut postings) = (Vec::new(), PostingColumns::default());
         writer
+            .buffer
             .postings
-            .gather(term, &writer.entry_doc_ids, &mut words, &mut postings)
+            .gather(
+                term,
+                &writer.buffer.entry_doc_ids,
+                &mut words,
+                &mut postings,
+            )
             .unwrap();
         postings.to_postings()
     }
@@ -3483,8 +2806,7 @@ mod tests {
         let avg_len = norms.avg_length_f32("body");
         assert_eq!(avg_len, exact_len as f32); // single doc: avg == exact
 
-        let (factor_from_decoded, blocks) =
-            InvertedIndexWriter::score_bounds(&postings, "body", &norms);
+        let (factor_from_decoded, blocks) = DocumentBuffer::score_bounds(&postings, "body", &norms);
         assert_eq!(
             blocks,
             [BlockMax {
@@ -3822,8 +3144,8 @@ mod tests {
             DataValue::Bytes(vec![0u8; 64 * 1024], None),
         );
 
-        let small_estimate = InvertedIndexWriter::estimate_buffered_size(&small);
-        let large_estimate = InvertedIndexWriter::estimate_buffered_size(&large);
+        let small_estimate = DocumentBuffer::estimate_document_size(&small);
+        let large_estimate = DocumentBuffer::estimate_document_size(&large);
         assert!(
             large_estimate > small_estimate + 60_000,
             "a 64 KiB payload must dominate the estimate, got {large_estimate} vs {small_estimate}"
@@ -4838,7 +4160,7 @@ mod tests {
         for refused in [true, false] {
             let storage = memory_storage();
             let mut writer = manual_flush_writer(storage.clone());
-            writer.postings.limit_words(8 << 15);
+            writer.buffer.postings.limit_words(8 << 15);
             writer.upsert_document(1, doc(1, 100)).unwrap();
             if refused {
                 let error = writer.upsert_document(2, doc(2, 60_000)).unwrap_err();
@@ -4856,7 +4178,7 @@ mod tests {
         // With nothing else buffered, a flush has no segment to write, and
         // still makes room.
         let mut writer = manual_flush_writer(memory_storage());
-        writer.postings.limit_words(8 << 15);
+        writer.buffer.postings.limit_words(8 << 15);
         for refused in [doc(2, 60_000), doc(3, 1)] {
             assert!(writer.upsert_document(2, refused).is_err());
         }
@@ -4896,7 +4218,7 @@ mod tests {
             .collect();
         let highest = |factors: &[f32]| factors.iter().copied().fold(0.0, f32::max);
 
-        let (term, blocks) = InvertedIndexWriter::score_bounds(&postings, "body", &norms);
+        let (term, blocks) = DocumentBuffer::score_bounds(&postings, "body", &norms);
         assert_eq!(term.to_bits(), highest(&factors).to_bits());
         assert_eq!(blocks.len(), 6);
         for (n, (block, factors)) in blocks.iter().zip(factors.chunks(BLOCK_SIZE)).enumerate() {
@@ -4906,7 +4228,7 @@ mod tests {
         }
         let nothing = PostingColumns::default();
         assert_eq!(
-            InvertedIndexWriter::score_bounds(&nothing, "body", &norms),
+            DocumentBuffer::score_bounds(&nothing, "body", &norms),
             (0.0, Vec::new())
         );
     }
@@ -5209,9 +4531,9 @@ mod tests {
 
         writer.upsert_document(1, doc()).unwrap();
         writer.upsert_document(2, doc()).unwrap();
-        writer.flush_if_full().unwrap();
+        writer.finish_write().unwrap();
         assert_eq!(
-            (writer.pending_publish.len(), writer.buffered_docs.len()),
+            (writer.pending_publish.len(), writer.buffer.docs.len()),
             (1, 0),
             "the two documents are in a flushed, unpublished segment"
         );
@@ -5232,7 +4554,7 @@ mod tests {
         check("unpublished segment, deleted", &writer, &discards, false);
 
         writer.upsert_document(3, doc()).unwrap();
-        assert_eq!(writer.buffered_docs.len(), 1, "the document is buffered");
+        assert_eq!(writer.buffer.docs.len(), 1, "the document is buffered");
         check("buffer", &writer, &discards, true);
         check("buffer, kept", &writer, &keeps, false);
         assert!(wrong.is_empty(), "{wrong:#?}");

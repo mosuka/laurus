@@ -71,14 +71,22 @@ async fn engine_past_auto_flush() -> laurus::Result<(Engine, Arc<dyn Storage>)> 
     // Without this the tests could pass by failing to set up their own
     // premise: no flush, no flushed segment, nothing to be visible.
     // The evidence is a data file (#1024: `.meta` files no longer exist).
-    let flushed = storage
-        .list_files()?
-        .iter()
-        .any(|f| f.contains("segment_") && (f.ends_with(".post") || f.ends_with(".cfs")));
-    assert!(
-        flushed,
-        "automatic flush_segment must fire at max_buffered_docs"
-    );
+    // A flush writes its segment in the background (#2057).
+    let started = std::time::Instant::now();
+    loop {
+        let files = storage.list_files()?;
+        if files
+            .iter()
+            .any(|f| f.contains("segment_") && (f.ends_with(".post") || f.ends_with(".cfs")))
+        {
+            break;
+        }
+        assert!(
+            started.elapsed().as_secs() < 30,
+            "an automatic flush must fire at max_buffered_docs"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 
     Ok((engine, storage))
 }
