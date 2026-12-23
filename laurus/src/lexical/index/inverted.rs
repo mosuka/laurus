@@ -46,6 +46,7 @@ pub(crate) mod maxscore;
 pub mod parsed_query_cache;
 pub(crate) mod per_segment_view;
 pub(crate) mod point_columns;
+pub(crate) mod posting_buffer;
 pub mod posting_cache;
 pub mod query_cache;
 pub mod reader;

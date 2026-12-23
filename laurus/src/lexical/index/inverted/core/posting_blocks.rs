@@ -115,6 +115,8 @@ fn checked_num_bits(num_bits: u8) -> Result<u8> {
 /// Buffers the encoder reuses from one list to the next.
 #[derive(Debug, Default)]
 pub struct EncodeScratch {
+    /// The columns of a [`PostingList`] being encoded.
+    columns: PostingColumns,
     doc_freq: Vec<u8>,
     positions: Vec<u8>,
     last_doc: Vec<u32>,
@@ -123,93 +125,178 @@ pub struct EncodeScratch {
     packed: Vec<u8>,
 }
 
-impl PostingList {
-    /// Append this list to `out` in posting format v5 (see the
-    /// [module docs](crate::lexical::index::inverted::core::posting_blocks)).
+/// An error refusing to encode the posting list of `term`.
+fn refuse(term: &str, what: impl std::fmt::Display) -> LaurusError {
+    LaurusError::index(format!(
+        "posting list {term:?}: {what}; refusing to encode it"
+    ))
+}
+
+/// The error for a posting whose doc id a segment cannot hold.
+pub(crate) fn doc_id_too_large(term: &str, doc_id: u64) -> LaurusError {
+    refuse(
+        term,
+        format_args!("doc id {doc_id} exceeds u32::MAX, too large for the bit-packed format"),
+    )
+}
+
+/// One term's postings as flat columns, the form the encoder reads
+/// (Issue #2055).
+#[derive(Debug, Default)]
+pub(crate) struct PostingColumns {
+    doc_ids: Vec<u32>,
+    /// Parallel to `doc_ids`.
+    frequencies: Vec<u32>,
+    /// Whether each posting has positions. Parallel to `doc_ids`.
+    has_positions: Vec<bool>,
+    /// The positions of every posting that has some, one posting's after the
+    /// other's: as many as its frequency.
+    positions: Vec<u32>,
+}
+
+impl PostingColumns {
+    /// Drop every posting.
+    pub(crate) fn clear(&mut self) {
+        self.doc_ids.clear();
+        self.frequencies.clear();
+        self.has_positions.clear();
+        self.positions.clear();
+    }
+
+    /// Append a posting.
     ///
     /// # Arguments
     ///
-    /// * `out` - The buffer to append the encoded list to.
-    /// * `scratch` - Buffers reused across calls.
+    /// * `doc_id` - Above that of every posting before it.
+    /// * `frequency` - How often the term occurs in the document.
+    /// * `positions` - `None`, or as many as `frequency`, in any order.
+    pub(crate) fn push(&mut self, doc_id: u32, frequency: u32, positions: Option<&[u32]>) {
+        debug_assert!(self.doc_ids.last().is_none_or(|&last| last < doc_id));
+        debug_assert!(positions.is_none_or(|p| p.len() == frequency as usize));
+        self.doc_ids.push(doc_id);
+        self.frequencies.push(frequency);
+        self.has_positions.push(positions.is_some());
+        self.positions.extend_from_slice(positions.unwrap_or(&[]));
+    }
+
+    /// Hold `list`'s postings instead of the present ones.
     ///
     /// # Errors
     ///
-    /// Returns an error, writing nothing, when the list is not one a
-    /// segment holds: its doc ids do not strictly ascend or exceed
-    /// `u32::MAX`, a posting's weight is not 1.0, a posting's positions are
-    /// not as many as its frequency, or `doc_frequency` or
-    /// `total_frequency` disagree with the postings.
-    pub fn encode_v5(&self, out: &mut Vec<u8>, scratch: &mut EncodeScratch) -> Result<()> {
-        self.encode_v5_with(out, scratch, false)
+    /// Returns an error when the list is not one a segment holds: see
+    /// [`PostingList::encode_v5`].
+    pub(crate) fn copy_from_list(&mut self, list: &PostingList) -> Result<()> {
+        self.clear();
+        let term = &list.term;
+        let n = list.postings.len();
+        if list.doc_frequency != n as u64 {
+            return Err(refuse(
+                term,
+                format_args!(
+                    "its doc frequency is {} but it has {n} postings",
+                    list.doc_frequency
+                ),
+            ));
+        }
+        for posting in &list.postings {
+            let did = posting.doc_id;
+            let doc_id = u32::try_from(did).map_err(|_| doc_id_too_large(term, did))?;
+            if self.doc_ids.last().is_some_and(|&last| last >= doc_id) {
+                return Err(refuse(
+                    term,
+                    format_args!("its doc ids do not strictly ascend at doc id {did}"),
+                ));
+            }
+            if posting.weight != 1.0 {
+                return Err(refuse(
+                    term,
+                    format_args!(
+                        "doc {did} has weight {}, and format v5 stores only the default 1.0",
+                        posting.weight
+                    ),
+                ));
+            }
+            if let Some(positions) = &posting.positions
+                && positions.len() as u64 != u64::from(posting.frequency)
+            {
+                return Err(refuse(
+                    term,
+                    format_args!(
+                        "doc {did} has {} positions but a frequency of {}",
+                        positions.len(),
+                        posting.frequency
+                    ),
+                ));
+            }
+            self.push(doc_id, posting.frequency, posting.positions.as_deref());
+        }
+        let total_frequency = self.total_frequency();
+        if total_frequency != list.total_frequency {
+            return Err(refuse(
+                term,
+                format_args!(
+                    "its total frequency is {} but its postings' frequencies sum to \
+                     {total_frequency}",
+                    list.total_frequency
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Doc ids, in ascending order.
+    pub(crate) fn doc_ids(&self) -> &[u32] {
+        &self.doc_ids
+    }
+
+    /// Frequencies, parallel to [`Self::doc_ids`].
+    pub(crate) fn frequencies(&self) -> &[u32] {
+        &self.frequencies
+    }
+
+    /// The sum of the frequencies.
+    pub(crate) fn total_frequency(&self) -> u64 {
+        self.frequencies.iter().map(|&f| u64::from(f)).sum()
+    }
+
+    /// Each posting's doc id, frequency and positions.
+    #[cfg(test)]
+    pub(crate) fn to_postings(&self) -> Vec<(u32, u32, Option<Vec<u32>>)> {
+        let mut positions = self.positions.iter().copied();
+        let has_positions = self.has_positions.iter();
+        let mut postings = Vec::new();
+        for ((&doc_id, &freq), &has) in self
+            .doc_ids
+            .iter()
+            .zip(&self.frequencies)
+            .zip(has_positions)
+        {
+            let positions = has.then(|| positions.by_ref().take(freq as usize).collect());
+            postings.push((doc_id, freq, positions));
+        }
+        postings
+    }
+
+    /// Append these postings of `term` to `out` in posting format v5 (see
+    /// the [module docs](crate::lexical::index::inverted::core::posting_blocks)).
+    pub(crate) fn encode_v5(&self, term: &str, out: &mut Vec<u8>, scratch: &mut EncodeScratch) {
+        self.encode_v5_with(term, out, scratch, false);
     }
 
     /// [`Self::encode_v5`], with `force_wide` writing `u64` ends even when
     /// `u32` ones would do, so that tests can reach the wide form.
     fn encode_v5_with(
         &self,
+        term: &str,
         out: &mut Vec<u8>,
         scratch: &mut EncodeScratch,
         force_wide: bool,
-    ) -> Result<()> {
-        let term = &self.term;
-        let refuse = |what: String| {
-            LaurusError::index(format!(
-                "posting list {term:?}: {what}; refusing to encode it"
-            ))
-        };
-        let n = self.postings.len();
-        if self.doc_frequency != n as u64 {
-            return Err(refuse(format!(
-                "its doc frequency is {} but it has {n} postings",
-                self.doc_frequency
-            )));
-        }
-        let mut total_frequency = 0u64;
-        let mut previous: Option<u64> = None;
-        let mut any_positions = false;
-        let mut all_positions = true;
-        for posting in &self.postings {
-            let did = posting.doc_id;
-            if did > u64::from(u32::MAX) {
-                return Err(refuse(format!(
-                    "doc id {did} exceeds u32::MAX, too large for the bit-packed format"
-                )));
-            }
-            if previous.is_some_and(|prev| prev >= did) {
-                return Err(refuse(format!(
-                    "its doc ids do not strictly ascend at doc id {did}"
-                )));
-            }
-            previous = Some(did);
-            if posting.weight != 1.0 {
-                return Err(refuse(format!(
-                    "doc {did} has weight {}, and format v5 stores only the default 1.0",
-                    posting.weight
-                )));
-            }
-            if let Some(positions) = &posting.positions
-                && positions.len() as u64 != u64::from(posting.frequency)
-            {
-                return Err(refuse(format!(
-                    "doc {did} has {} positions but a frequency of {}",
-                    positions.len(),
-                    posting.frequency
-                )));
-            }
-            any_positions |= posting.positions.is_some();
-            all_positions &= posting.positions.is_some();
-            total_frequency += u64::from(posting.frequency);
-        }
-        if total_frequency != self.total_frequency {
-            return Err(refuse(format!(
-                "its total frequency is {} but its postings' frequencies sum to \
-                 {total_frequency}",
-                self.total_frequency
-            )));
-        }
-        let mixed = any_positions && !all_positions;
+    ) {
+        let any_positions = self.has_positions.contains(&true);
+        let mixed = any_positions && self.has_positions.contains(&false);
 
         let EncodeScratch {
+            columns: _,
             doc_freq,
             positions: pos_area,
             last_doc,
@@ -225,34 +312,34 @@ impl PostingList {
         packed.resize(32 * PACKED_BYTES_PER_BIT, 0);
 
         let bitpacker = BitPacker4x::new();
-        let mut ids = [0u32; BLOCK_LEN];
-        let mut freqs = [0u32; BLOCK_LEN];
         let mut base = 0u32;
-        for block in self.postings.chunks(BLOCK_LEN) {
-            for (i, posting) in block.iter().enumerate() {
-                // Checked above.
-                ids[i] = posting.doc_id as u32;
-                freqs[i] = posting.frequency;
-            }
-            let len = block.len();
+        // The positions of the postings not encoded yet.
+        let mut positions_left = self.positions.as_slice();
+        let blocks = self
+            .doc_ids
+            .chunks(BLOCK_LEN)
+            .zip(self.frequencies.chunks(BLOCK_LEN))
+            .zip(self.has_positions.chunks(BLOCK_LEN));
+        for ((ids, freqs), has_positions) in blocks {
+            let len = ids.len();
             if len == BLOCK_LEN {
-                let nb = bitpacker.num_bits_sorted(base, &ids);
+                let nb = bitpacker.num_bits_sorted(base, ids);
                 let bytes = usize::from(nb) * PACKED_BYTES_PER_BIT;
-                bitpacker.compress_sorted(base, &ids, &mut packed[..bytes], nb);
+                bitpacker.compress_sorted(base, ids, &mut packed[..bytes], nb);
                 doc_freq.push(nb);
                 doc_freq.extend_from_slice(&packed[..bytes]);
-                let nb = bitpacker.num_bits(&freqs);
+                let nb = bitpacker.num_bits(freqs);
                 let bytes = usize::from(nb) * PACKED_BYTES_PER_BIT;
-                bitpacker.compress(&freqs, &mut packed[..bytes], nb);
+                bitpacker.compress(freqs, &mut packed[..bytes], nb);
                 doc_freq.push(nb);
                 doc_freq.extend_from_slice(&packed[..bytes]);
             } else {
                 let mut prev = base;
-                for &id in &ids[..len] {
+                for &id in ids {
                     write_varint(doc_freq, u64::from(id - prev));
                     prev = id;
                 }
-                for &freq in &freqs[..len] {
+                for &freq in freqs {
                     write_varint(doc_freq, u64::from(freq));
                 }
             }
@@ -264,16 +351,18 @@ impl PostingList {
                 if mixed {
                     let start = pos_area.len();
                     pos_area.resize(start + len.div_ceil(8), 0);
-                    for (i, posting) in block.iter().enumerate() {
-                        if posting.positions.is_some() {
+                    for (i, &has_positions) in has_positions.iter().enumerate() {
+                        if has_positions {
                             pos_area[start + i / 8] |= 1 << (i % 8);
                         }
                     }
                 }
-                for posting in block {
-                    let Some(positions) = &posting.positions else {
+                for (&freq, &has_positions) in freqs.iter().zip(has_positions) {
+                    if !has_positions {
                         continue;
-                    };
+                    }
+                    let (positions, rest) = positions_left.split_at(freq as usize);
+                    positions_left = rest;
                     // Stored as unsigned deltas, so in ascending order,
                     // sorting a copy when needed (Issue #1235). Repeats
                     // stay: positions saturated at `u32::MAX` repeat in a
@@ -281,7 +370,7 @@ impl PostingList {
                     let positions: Cow<'_, [u32]> = if positions.is_sorted() {
                         Cow::Borrowed(positions)
                     } else {
-                        let mut sorted = positions.clone();
+                        let mut sorted = positions.to_vec();
                         sorted.sort_unstable();
                         Cow::Owned(sorted)
                     };
@@ -311,8 +400,8 @@ impl PostingList {
 
         write_varint(out, term.len() as u64);
         out.extend_from_slice(term.as_bytes());
-        write_varint(out, self.total_frequency);
-        write_varint(out, n as u64);
+        write_varint(out, self.total_frequency());
+        write_varint(out, self.doc_ids.len() as u64);
         out.push(flags);
         if last_doc.len() >= 2 {
             for &id in last_doc.iter() {
@@ -334,7 +423,44 @@ impl PostingList {
         }
         out.extend_from_slice(doc_freq);
         out.extend_from_slice(pos_area);
-        Ok(())
+    }
+}
+
+impl PostingList {
+    /// Append this list to `out` in posting format v5 (see the
+    /// [module docs](crate::lexical::index::inverted::core::posting_blocks)).
+    ///
+    /// # Arguments
+    ///
+    /// * `out` - The buffer to append the encoded list to.
+    /// * `scratch` - Buffers reused across calls.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, writing nothing, when the list is not one a
+    /// segment holds: its doc ids do not strictly ascend or exceed
+    /// `u32::MAX`, a posting's weight is not 1.0, a posting's positions are
+    /// not as many as its frequency, or `doc_frequency` or
+    /// `total_frequency` disagree with the postings.
+    pub fn encode_v5(&self, out: &mut Vec<u8>, scratch: &mut EncodeScratch) -> Result<()> {
+        self.encode_v5_with(out, scratch, false)
+    }
+
+    /// [`Self::encode_v5`], with `force_wide` as in
+    /// [`PostingColumns::encode_v5_with`].
+    fn encode_v5_with(
+        &self,
+        out: &mut Vec<u8>,
+        scratch: &mut EncodeScratch,
+        force_wide: bool,
+    ) -> Result<()> {
+        let mut columns = std::mem::take(&mut scratch.columns);
+        let copied = columns.copy_from_list(self);
+        if copied.is_ok() {
+            columns.encode_v5_with(&self.term, out, scratch, force_wide);
+        }
+        scratch.columns = columns;
+        copied
     }
 }
 

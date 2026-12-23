@@ -10407,8 +10407,7 @@ mod tests {
     /// and `get_documents(id)` / `engine.search(`_id:id`)` returned both.
     ///
     /// Fix lives in `lexical/index/inverted/writer.rs::delete_document`:
-    /// it now calls `remove_pending_document` (which rebuilds the
-    /// in-memory inverted index and DocValues) instead of doing a bare
+    /// it calls `remove_pending_document` instead of doing a bare
     /// `buffered_docs.retain`.
     #[tokio::test]
     async fn test_put_document_replaces_within_uncommitted_batch() {
@@ -10787,9 +10786,10 @@ mod tests {
     }
 
     /// #828: updating many docs that are still in the uncommitted buffer must
-    /// stay correct under the deferred in-memory-index rebuild. Each update goes
-    /// through `delete_documents` → `delete_document(old_buffered_id)` →
-    /// `remove_pending_document`, which now defers the rebuild to flush. After
+    /// stay correct while the replaced versions' postings stay in the buffer.
+    /// Each update goes through `delete_documents` →
+    /// `delete_document(old_buffered_id)` → `remove_pending_document`, which
+    /// leaves them for the flush to skip (Issue #2055). After
     /// commit, every external id must resolve to exactly its latest version and
     /// the live doc count must equal the number of unique ids (no ghosts from
     /// the superseded buffered versions).

@@ -520,8 +520,7 @@ impl MergeEngine {
                 if !is_last_source && writer.buffered_memory_usage() >= budget {
                     let new_segment_id = &new_segment_ids[next_id];
                     next_id += 1;
-                    // Sampled before the flush below resets `inverted_index`
-                    // (and with it `WriterStats::unique_terms`).
+                    // Sampled before the flush below empties the buffer.
                     let terms_merged = writer.stats().unique_terms;
                     let (min_doc_id, max_doc_id, doc_count) = writer.buffered_doc_stats();
                     let file_paths = writer.flush_buffered_to_segment(new_segment_id)?;

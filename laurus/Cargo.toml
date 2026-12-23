@@ -36,6 +36,11 @@ csv = "1.4.0"
 fst = "0.4.7"
 futures = "0.3.33"
 half = { version = "2", default-features = false, features = ["std"] }
+# A hash table of term numbers over keys held elsewhere, for the writer's
+# posting buffer (Issue #2055), which `std`'s maps have no stable API for.
+hashbrown = { version = "0.17.2", default-features = false, features = [
+    "inline-more",
+] }
 lazy_static = "1.5.0"
 lindera = { version = "7.1.0" }
 log = "0.4.33"
