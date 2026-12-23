@@ -524,6 +524,125 @@ impl fanout::SegmentJobs for TopKJobs {
     }
 }
 
+/// A field-sorted search of the segments, for [`fanout::run`]: what
+/// [`InvertedIndexSearcher::search_field_sorted_fanout`] sets up once for all
+/// of them.
+struct FieldSortJobs {
+    /// The query, rewritten against the whole reader.
+    query: Box<dyn Query>,
+    views: SegmentViews,
+    segments: Vec<Arc<std::sync::RwLock<SegmentReader>>>,
+    field_name: String,
+    ascending: bool,
+    /// The hits each segment returns at most.
+    limit: usize,
+    min_score: f32,
+    interrupt: Option<Interrupt>,
+    /// Each segment's range of sort keys and the floor of the lead segment
+    /// (#944), when a segment may be ruled out by them.
+    prune: Option<(Vec<Option<SegmentSortRange>>, Option<f64>)>,
+    /// The positions in `segments` of those left to search.
+    to_search: Vec<usize>,
+}
+
+/// What one thread of a field-sorted fan-out found in the segments it searched.
+#[derive(Default)]
+struct FieldSortPart {
+    hits: Vec<FieldHit>,
+    /// The matches of its segments.
+    counted: u64,
+}
+
+impl FieldSortJobs {
+    /// The top hits and the matches of the segment at `position`.
+    fn collect(&self, position: usize) -> Result<FieldSortPart> {
+        let interrupt = self.interrupt.as_ref();
+        // Issue #1965: as in the per-segment fanout.
+        let _entered = Interrupt::enter_or_never(interrupt);
+        let view: Arc<dyn LexicalIndexReader> = Arc::new(self.views.view(&self.segments[position]));
+        let searcher = InvertedIndexSearcher::from_arc(view);
+        let collector = TopFieldCollector::with_min_score(
+            self.limit,
+            self.min_score,
+            self.field_name.clone(),
+            self.ascending,
+            searcher.reader.as_ref(),
+        );
+        let collected = searcher.search_with_collector_deadline(
+            self.query.clone_box(),
+            collector,
+            false,
+            interrupt,
+        )?;
+        let counted = collected.total_hits();
+        Ok(FieldSortPart {
+            hits: collected.into_field_hits(),
+            counted,
+        })
+    }
+}
+
+impl fanout::SegmentJobs for FieldSortJobs {
+    type Part = FieldSortPart;
+
+    fn len(&self) -> usize {
+        self.to_search.len()
+    }
+
+    fn new_part(&self) -> FieldSortPart {
+        FieldSortPart::default()
+    }
+
+    fn search(&self, segment: usize, part: &mut FieldSortPart) -> Result<()> {
+        let position = self.to_search[segment];
+        if let Some((ranges, floor)) = &self.prune
+            && !segment_can_contribute(ranges[position], *floor, self.ascending)
+        {
+            // Cannot reach the top-K: count the matches so `total_hits` stays
+            // exact, and skip the rest.
+            let interrupt = self.interrupt.as_ref();
+            let _entered = Interrupt::enter_or_never(interrupt);
+            let view = self.views.view(&self.segments[position]);
+            part.counted += count_matches_only(self.query.as_ref(), &view, interrupt)?;
+            return Ok(());
+        }
+        let found = self.collect(position)?;
+        part.counted += found.counted;
+        part.hits.extend(found.hits);
+        Ok(())
+    }
+}
+
+/// A count of a query's matches in every segment, for [`fanout::run`].
+struct CountJobs {
+    /// The query, rewritten against the whole reader.
+    query: Box<dyn Query>,
+    views: SegmentViews,
+    segments: Vec<Arc<std::sync::RwLock<SegmentReader>>>,
+    interrupt: Option<Interrupt>,
+}
+
+impl fanout::SegmentJobs for CountJobs {
+    /// The matches of the segments a thread counted.
+    type Part = u64;
+
+    fn len(&self) -> usize {
+        self.segments.len()
+    }
+
+    fn new_part(&self) -> u64 {
+        0
+    }
+
+    fn search(&self, segment: usize, counted: &mut u64) -> Result<()> {
+        let interrupt = self.interrupt.as_ref();
+        let _entered = Interrupt::enter_or_never(interrupt);
+        let view = self.views.view(&self.segments[segment]);
+        *counted += count_matches_only(self.query.as_ref(), &view, interrupt)?;
+        Ok(())
+    }
+}
+
 /// A searcher that executes queries against an index reader.
 #[derive(Debug)]
 pub struct InvertedIndexSearcher {
@@ -1073,7 +1192,8 @@ impl InvertedIndexSearcher {
     /// chooses (Issue #1869).
     ///
     /// Runs the query independently on every segment with a per-segment
-    /// [`TopFieldCollector`] (in parallel off-wasm), then merges the
+    /// [`TopFieldCollector`], on this thread and those the pool can spare
+    /// (Issue #2051; one after the other on wasm), then merges the
     /// per-segment top-K through a reader-free `FieldTopK` on the sort
     /// values each collector already ranked by (#1127), so the merge
     /// performs no DocValues or stored-document reads. Ordering —
@@ -1169,76 +1289,38 @@ impl InvertedIndexSearcher {
         } else {
             None
         };
-        let prunable = lead.is_some();
-
-        let collect_segment = |seg_arc: &Arc<
-            std::sync::RwLock<crate::lexical::index::inverted::reader::SegmentReader>,
-        >|
-         -> Result<(Vec<FieldHit>, u64)> {
-            // Issue #1965: as in the per-segment fanout.
-            let _entered = Interrupt::enter_or_never(deadline);
-            let view_reader: Arc<dyn LexicalIndexReader> = Arc::new(views.view(seg_arc));
-            let temp_searcher = InvertedIndexSearcher::from_arc(view_reader);
-            let temp_collector = TopFieldCollector::with_min_score(
-                limit,
-                min_score,
-                field_name.to_string(),
-                ascending,
-                temp_searcher.reader.as_ref(),
-            );
-            let collected = temp_searcher.search_with_collector_deadline(
-                query.clone_box(),
-                temp_collector,
-                false,
-                deadline,
-            )?;
-            let total_hits = collected.total_hits();
-            Ok((collected.into_field_hits(), total_hits))
+        let mut jobs = FieldSortJobs {
+            query,
+            views,
+            segments,
+            field_name: field_name.to_string(),
+            ascending,
+            limit,
+            min_score,
+            interrupt: deadline.cloned(),
+            prune: None,
+            to_search: Vec::new(),
         };
 
         // Wave 1: the lead segment, establishing the floor.
-        let mut lead_result: Option<Result<(Vec<FieldHit>, u64)>> = None;
-        let mut floor: Option<f64> = None;
-        if let Some(idx) = lead {
-            let result = collect_segment(&segments[idx]);
-            if let Ok((hits, _)) = &result {
+        let lead_part = match lead {
+            Some(idx) => {
+                let part = jobs.collect(idx)?;
                 // The K-th best of a full per-segment top-K: nothing
                 // ranked below it can enter the global top-K either.
-                floor = lead_floor(hits, limit);
+                let floor = lead_floor(&part.hits, limit);
+                jobs.prune = Some((ranges, floor));
+                Some(part)
             }
-            lead_result = Some(result);
-        }
+            None => None,
+        };
 
-        // Wave 2: everything else, in parallel, pruned against the floor.
-        let rest: Vec<(usize, &Arc<std::sync::RwLock<_>>)> = segments
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| Some(*i) != lead)
+        // Wave 2: everything else, on this thread and the pool's (Issue
+        // #2051), pruned against the floor.
+        jobs.to_search = (0..jobs.segments.len())
+            .filter(|&i| Some(i) != lead)
             .collect();
-
-        #[cfg(not(target_arch = "wasm32"))]
-        let rest_iter = rest.par_iter();
-        #[cfg(target_arch = "wasm32")]
-        let rest_iter = rest.iter();
-
-        let mut per_segment_results: Vec<Result<(Vec<FieldHit>, u64)>> = rest_iter
-            .map(|(i, seg_arc)| -> Result<(Vec<FieldHit>, u64)> {
-                if prunable
-                    && !segment_can_contribute(ranges.get(*i).copied().flatten(), floor, ascending)
-                {
-                    // Cannot reach the top-K: count the matches so
-                    // `total_hits` stays exact, and skip the rest.
-                    let _entered = Interrupt::enter_or_never(deadline);
-                    let count = count_matches_only(query.as_ref(), &views.view(seg_arc), deadline)?;
-                    return Ok((Vec::new(), count));
-                }
-                collect_segment(seg_arc)
-            })
-            .collect();
-
-        if let Some(result) = lead_result {
-            per_segment_results.push(result);
-        }
+        let parts = fanout::run(jobs)?;
 
         // Merge on the values the per-segment collectors already ranked
         // by: `FieldTopK` has no reader, so this step performs no
@@ -1247,10 +1329,9 @@ impl InvertedIndexSearcher {
         // already applied per segment.
         let mut merged = FieldTopK::new(limit, ascending);
         let mut total_hits = 0u64;
-        for seg_result in per_segment_results {
-            let (seg_hits, seg_total) = seg_result?;
-            total_hits += seg_total;
-            for hit in seg_hits {
+        for part in parts.into_iter().chain(lead_part) {
+            total_hits += part.counted;
+            for hit in part.hits {
                 merged.push(hit);
             }
         }
@@ -1811,7 +1892,8 @@ impl InvertedIndexSearcher {
     /// query counts the terms a search would score. On an
     /// [`InvertedIndexReader`] of two or more segments, a query whose
     /// [`Query::matches_by_segment`] holds is counted on each segment's
-    /// view, in parallel off wasm32, and the counts are summed: the segments
+    /// view, on this thread and those the pool can spare (Issue #2051; one
+    /// after the other on wasm32), and the counts are summed: the segments
     /// hold disjoint live documents. Any other is counted on the whole
     /// reader.
     ///
@@ -1840,18 +1922,13 @@ impl InvertedIndexSearcher {
             // The statistics of the query's terms, looked up once for every
             // segment's `is_empty` and `cost` (Issue #2025).
             let views = SegmentViews::for_query(&self.reader, query.as_ref())?;
-            let segments = inverted_reader.segment_readers();
-            #[cfg(not(target_arch = "wasm32"))]
-            let segment_iter = segments.par_iter();
-            #[cfg(target_arch = "wasm32")]
-            let segment_iter = segments.iter();
-            let counts: Vec<Result<u64>> = segment_iter
-                .map(|segment| {
-                    let _entered = Interrupt::enter_or_never(interrupt);
-                    count_matches_only(query.as_ref(), &views.view(segment), interrupt)
-                })
-                .collect();
-            return counts.into_iter().sum();
+            let counts = fanout::run(CountJobs {
+                query,
+                views,
+                segments: inverted_reader.segment_readers().to_vec(),
+                interrupt: interrupt.cloned(),
+            })?;
+            return Ok(counts.into_iter().sum());
         }
         count_matches_only(query.as_ref(), self.reader.as_ref(), interrupt)
     }
@@ -2621,12 +2698,13 @@ mod tests {
         assert_eq!(partial.cut().and_then(|cut| cut.site), Some(Site::Scan));
     }
 
-    /// Issue #1965: each job of a count over several segments reads the
-    /// caller's interrupt. The count runs from a thread that is not one of
-    /// rayon's, so every job runs on a worker, where no interrupt is set but
-    /// the one the job sets, and each stops in the walk over the terms.
+    /// Issue #1965: a count over several segments stops at the caller's
+    /// interrupt, in the walk over the terms. The calling thread, where it is
+    /// set, does some of the jobs or all of them (Issue #2051), so that this
+    /// does not show that a job sets it:
+    /// `a_counts_job_reads_its_own_interrupt` does.
     #[test]
-    fn the_jobs_of_a_count_read_its_interrupt() {
+    fn a_count_over_several_segments_stops_at_its_interrupt() {
         use crate::engine::interrupt::{CancelFlag, test_hooks};
 
         let searcher = populated_searcher(3);
@@ -5718,6 +5796,184 @@ mod tests {
                 });
             }
         }
+    }
+
+    /// Issue #2051: neither a field-sorted search nor a count depends on
+    /// which thread searched which segment. In twenty segments, `n` rises
+    /// from segment to segment, so that a sort by it rules segments out, and
+    /// `tie` holds one of three values in every segment, so that the
+    /// documents that tie at any rank are spread over all of them. The hits
+    /// are those of the sort itself, whatever the number of threads, and when
+    /// many searches share them, and the totals and counts are exact.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_field_sort_and_a_count_do_not_depend_on_the_threads() {
+        use crate::lexical::index::LexicalIndex;
+        use crate::lexical::index::inverted::{InvertedIndex, InvertedIndexConfig};
+        use crate::lexical::query::prefix::PrefixQuery;
+
+        const SEGMENTS: u64 = 20;
+        const EACH: u64 = 30;
+        let storage: Arc<dyn crate::storage::Storage> =
+            Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let index = InvertedIndex::create(storage, InvertedIndexConfig::default()).unwrap();
+        let mut writer = index.writer().unwrap();
+        for id in 0..SEGMENTS * EACH {
+            // Two documents of three match.
+            let body = if id % 3 == 0 { "gamma" } else { "beta" };
+            writer
+                .add_document(
+                    crate::Document::builder()
+                        .add_text("body", body)
+                        .add_integer("n", id as i64)
+                        .add_integer("tie", (id % 5 % 3) as i64)
+                        .build(),
+                )
+                .unwrap();
+            if (id + 1) % EACH == 0 {
+                writer.commit().unwrap();
+            }
+        }
+        let reader = index.reader().unwrap();
+        let segments = reader
+            .as_any()
+            .downcast_ref::<InvertedIndexReader>()
+            .unwrap()
+            .segment_count();
+        assert_eq!(segments, SEGMENTS as usize);
+        let searcher = InvertedIndexSearcher::from_arc(reader);
+        let query = || Box::new(TermQuery::new("body", "beta")) as Box<dyn Query>;
+        let matching: Vec<u64> = (0..SEGMENTS * EACH).filter(|id| id % 3 != 0).collect();
+        // The ids of a sort by `field`, ties by the lower id.
+        let sorted = |field: &str, ascending: bool, limit: usize| {
+            let key = |id: u64| if field == "n" { id } else { id % 5 % 3 };
+            let mut ids = matching.clone();
+            ids.sort_by(|&a, &b| {
+                let by_key = key(a).cmp(&key(b));
+                let by_key = if ascending { by_key } else { by_key.reverse() };
+                by_key.then(a.cmp(&b))
+            });
+            ids.truncate(limit);
+            ids
+        };
+
+        for threads in [1, 2, 8] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            // Many at a time, from the pool's own threads.
+            pool.install(|| {
+                (0..60_usize).into_par_iter().for_each(|round| {
+                    let field = ["n", "tie"][round % 2];
+                    let ascending = round / 2 % 2 == 0;
+                    let limit = [1, 7, 45][round / 4 % 3];
+                    let label = format!("{threads} threads, {field} {ascending}, top {limit}");
+                    let params = LexicalSearchRequest::new(query()).limit(limit).params;
+                    let (hits, counted) = searcher
+                        .search_field_sorted(query(), field, ascending, &params, None)
+                        .unwrap();
+                    let ids: Vec<u64> = hits.iter().map(|hit| hit.doc_id).collect();
+                    assert_eq!(ids, sorted(field, ascending, limit), "{label}");
+                    assert_eq!(counted, matching.len() as u64, "{label}");
+                    // The count of one term is its document frequency, which
+                    // no segment is searched for; a prefix's is not.
+                    let prefix = Box::new(PrefixQuery::new("body", "be")) as Box<dyn Query>;
+                    let count = searcher.count(LexicalSearchRequest::new(prefix)).unwrap();
+                    assert_eq!(count, matching.len() as u64, "{label}");
+                })
+            });
+        }
+    }
+
+    /// Issue #2051: a field-sorted search only counts the matches of the
+    /// segments whose own range of keys cannot reach the top k, and collects
+    /// the others (#944). Sorted upwards, the first segment leads, with a
+    /// floor of 30. The second's keys are all past it, and the third's are
+    /// not: judged by its neighbour's range, it would be left out.
+    #[test]
+    fn a_field_sort_rules_a_segment_out_by_its_own_range() {
+        use crate::engine::interrupt::{CancelFlag, test_hooks};
+        use crate::lexical::index::LexicalIndex;
+        use crate::lexical::index::inverted::{InvertedIndex, InvertedIndexConfig};
+
+        let storage: Arc<dyn crate::storage::Storage> =
+            Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let index = InvertedIndex::create(storage, InvertedIndexConfig::default()).unwrap();
+        let mut writer = index.writer().unwrap();
+        for segment in [[0, 10, 20, 30], [1000, 1010, 1020, 1030], [5, 15, 25, 35]] {
+            for n in segment {
+                writer
+                    .add_document(
+                        crate::Document::builder()
+                            .add_text("body", "beta")
+                            .add_integer("n", n)
+                            // The same range in every segment.
+                            .add_integer("even", n % 1000 / 10)
+                            .build(),
+                    )
+                    .unwrap();
+            }
+            writer.commit().unwrap();
+        }
+        let searcher = InvertedIndexSearcher::from_arc(index.reader().unwrap());
+        let query = || Box::new(TermQuery::new("body", "beta")) as Box<dyn Query>;
+        let params = LexicalSearchRequest::new(query()).limit(4).params;
+        let (hits, counted) = searcher
+            .search_field_sorted(query(), "n", true, &params, None)
+            .unwrap();
+        let ids: Vec<u64> = hits.iter().map(|hit| hit.doc_id).collect();
+        assert_eq!(ids, [0, 8, 1, 9], "the keys 0, 5, 10 and 15");
+        assert_eq!(counted, 12);
+
+        // Only a segment that is ruled out is counted without collecting it:
+        // the first check of that count stops the search.
+        for (field, ruled_out) in [("n", true), ("even", false)] {
+            let flag = CancelFlag::new();
+            let armed = test_hooks::arm(&flag, Some(Site::Count));
+            let interrupt = Interrupt::never().cancelled_by(&flag);
+            let found =
+                searcher.search_field_sorted(query(), field, true, &params, Some(&interrupt));
+            assert_eq!(found.is_err(), ruled_out, "{field}");
+            assert_eq!(armed.stops().contains(&Site::Count), ruled_out, "{field}");
+        }
+    }
+
+    /// Issues #1965 and #2051: a count's job reads the interrupt of its own
+    /// count, not the one current on the thread that runs it, another
+    /// request's cancelled one here.
+    #[test]
+    fn a_counts_job_reads_its_own_interrupt() {
+        use super::fanout::SegmentJobs;
+        use crate::engine::interrupt::CancelFlag;
+
+        let searcher = populated_searcher(3);
+        let segments = searcher
+            .reader
+            .as_any()
+            .downcast_ref::<InvertedIndexReader>()
+            .unwrap()
+            .segment_readers()
+            .to_vec();
+        let jobs = CountJobs {
+            query: wildcard(),
+            views: SegmentViews::for_query(&searcher.reader, wildcard().as_ref()).unwrap(),
+            segments,
+            interrupt: Some(Interrupt::never().cancelled_by(&CancelFlag::new())),
+        };
+        let expected = searcher
+            .count(LexicalSearchRequest::new(wildcard()))
+            .unwrap();
+        assert!(expected > 0);
+
+        let other = CancelFlag::new();
+        other.raise();
+        let _other = Interrupt::never().cancelled_by(&other).enter();
+        let mut counted = jobs.new_part();
+        for segment in 0..jobs.len() {
+            jobs.search(segment, &mut counted).unwrap();
+        }
+        assert_eq!(counted, expected);
     }
 
     /// Issue #2043: the hits of the segments reach the caller's collector in

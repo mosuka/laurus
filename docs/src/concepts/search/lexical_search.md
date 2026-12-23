@@ -704,9 +704,10 @@ segment, such as one holding a `Geo3dNearestQuery`, is searched over the
 whole index instead
 ([#1869](https://github.com/mosuka/laurus/issues/1869)).
 
-The thread that calls such a search searches segments itself, and threads of
-[rayon](https://docs.rs/rayon)'s global pool help it
-([#2043](https://github.com/mosuka/laurus/issues/2043)). Searches that run at
+The thread that calls such a search, a field-sorted one
+([#2051](https://github.com/mosuka/laurus/issues/2051)) included, searches
+segments itself, and threads of [rayon](https://docs.rs/rayon)'s global pool
+help it ([#2043](https://github.com/mosuka/laurus/issues/2043)). Searches that run at
 the same time share the pool: each asks for at most the pool's threads, less
 one, divided by the number of these searches running. So a search on its own
 uses as many threads as the pool has, its own included, and with more
