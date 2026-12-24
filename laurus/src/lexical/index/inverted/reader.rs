@@ -530,8 +530,9 @@ pub(crate) struct SegmentCore {
     membership_warned: AtomicBool,
 
     /// A Bloom filter over the segment's `_id` keys, built from its term
-    /// dictionary on the first `_id` lookup that reaches it (Issue #550) —
-    /// see [`Self::id_filter`].
+    /// dictionary on the first `_id` lookup that reaches it (Issue #550), or
+    /// by the thread that writes the segment (Issue #2059) — see
+    /// [`Self::id_filter`].
     id_filter: OnceLock<Arc<SegmentIdFilter>>,
 
     /// How the segment's `.post` part is read, found on first use (Issue
@@ -885,7 +886,8 @@ impl SegmentCore {
         // next call tries again. Two first calls made at once would both
         // build it, and one would be kept; the engine's upserts make theirs
         // under the lexical writer's lock (`LexicalStore::find_doc_ids_by_term`),
-        // one at a time.
+        // one at a time, and the thread that writes a segment makes its own
+        // before anything else has a reader over the segment.
         let built = Arc::new(SegmentIdFilter::from_dictionary(&dictionary)?);
         let filter = self.id_filter.get_or_init(|| built);
         Ok(Some(Arc::clone(filter)))
@@ -1876,6 +1878,17 @@ impl SegmentReader {
     /// (Issue #1905).
     fn loaded_term_dictionary(&self) -> Result<Option<Arc<BlockTermDictionary>>> {
         self.core.loaded_term_dictionary()
+    }
+
+    /// The filter over this segment's `_id` keys, built the first time it is
+    /// asked for (Issue #550). `None` when the segment has no term
+    /// dictionary: it may then hold any key.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `.dict` exists but cannot be opened or parsed.
+    pub(crate) fn id_filter(&self) -> Result<Option<Arc<SegmentIdFilter>>> {
+        self.core.id_filter()
     }
 
     /// Get term information for a field and term.

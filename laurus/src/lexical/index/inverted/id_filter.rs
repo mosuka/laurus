@@ -1,5 +1,7 @@
 //! Bloom filters over the committed `_id` keys of an index: one over all of
-//! them (Issue #1420), and one per segment over its own (Issue #550).
+//! them (Issue #1420), and one per segment over its own (Issue #550). A writer
+//! has another over those it has flushed and not committed yet
+//! ([`GrowingIdFilter`], Issue #2059).
 //!
 //! Every put resolves its `_id` against the committed segments to find the
 //! versions it replaces. For an id no segment holds, probing each segment's
@@ -185,9 +187,9 @@ fn id_key_count(dictionary: &BlockTermDictionary) -> Result<u64> {
 }
 
 /// The hash of a full `_id` dictionary key, `"_id:<id>"`, that every filter
-/// inserts and probes with: the index-wide [`CommittedIdFilter`] and each
-/// segment's [`SegmentIdFilter`]. Seeded randomly once per process, so one
-/// hash of a key serves all of them.
+/// inserts and probes with: the index-wide [`CommittedIdFilter`], a writer's
+/// [`GrowingIdFilter`] and each segment's [`SegmentIdFilter`]. Seeded randomly
+/// once per process, so one hash of a key serves all of them.
 ///
 /// Hash the full key in one call: hashing the prefix and the id separately
 /// gives a different value, which a filter would never have seen.
@@ -199,7 +201,8 @@ pub(crate) fn id_key_hash(key: &str) -> u64 {
 /// A Bloom filter over the `_id` keys of one segment (Issue #550).
 ///
 /// Built from the segment's term dictionary on the first `_id` lookup that
-/// reaches the segment, and kept with the segment's core. A segment's keys
+/// reaches the segment, or by the thread that writes the segment in the
+/// background (Issue #2059), and kept with the segment's core. A segment's keys
 /// never change, so the filter is never grown or rebuilt, and it never
 /// misses a key of its segment.
 pub(crate) struct SegmentIdFilter {
@@ -207,7 +210,7 @@ pub(crate) struct SegmentIdFilter {
     bloom: Option<BlockedBloom>,
 }
 
-/// Mixed into a key's hash before a [`SegmentIdFilter`] uses it. Both kinds
+/// Mixed into a key's hash before a [`SegmentIdFilter`] uses it. All kinds
 /// of filter place a key by the same function of its hash, so without it a
 /// segment's filter would set the same bits as the index-wide one: with a
 /// single segment the two are identical, and an absent id the index-wide
@@ -243,6 +246,53 @@ impl SegmentIdFilter {
         self.bloom
             .as_ref()
             .is_some_and(|bloom| bloom.may_contain(segment_hash(key_hash)))
+    }
+}
+
+/// A Bloom filter over the `_id` keys of segments that only grow in number,
+/// those a writer flushed since its last commit (Issue #2059).
+///
+/// It is never rebuilt, unlike a [`CommittedIdFilter`], which merges leave
+/// with keys of segments that are gone: a rebuild would hold up the put that
+/// asks. When it is full it goes on in another filter, for twice as many
+/// keys, and an id is looked up in all of them. Their number grows with the
+/// logarithm of that of the keys.
+#[derive(Default)]
+pub(crate) struct GrowingIdFilter {
+    blooms: Vec<BlockedBloom>,
+}
+
+impl GrowingIdFilter {
+    /// Take the `_id` keys of a segment whose term dictionary is `dictionary`.
+    ///
+    /// # Errors
+    ///
+    /// As [`for_each_id_key`]: the filter holds some of the keys then, and
+    /// may be given them again.
+    pub(crate) fn add_keys_of(&mut self, dictionary: &BlockTermDictionary) -> Result<()> {
+        let count = id_key_count(dictionary)?;
+        let bloom = match self.blooms.last_mut() {
+            Some(last) if last.fits(count) => last,
+            last => {
+                let keys = last.map_or(0, |last| 2 * last.max_keys);
+                self.blooms
+                    .push(BlockedBloom::with_capacity(keys.max(count)));
+                self.blooms.last_mut().expect("one was just added")
+            }
+        };
+        for_each_id_key(dictionary, |key| bloom.insert(id_key_hash(key)))
+    }
+
+    /// Whether a segment may hold the key whose [`id_key_hash`] is
+    /// `key_hash`. `false` means that none does.
+    pub(crate) fn may_contain(&self, key_hash: u64) -> bool {
+        self.blooms.iter().any(|bloom| bloom.may_contain(key_hash))
+    }
+}
+
+impl std::fmt::Debug for GrowingIdFilter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GrowingIdFilter").finish_non_exhaustive()
     }
 }
 
@@ -561,6 +611,58 @@ mod tests {
             both_false <= 5,
             "{both_false} of the {index_wide_false} the index-wide filter passed"
         );
+    }
+
+    /// A term dictionary with the `_id` keys `ids`, and another field's.
+    fn dictionary_of(ids: std::ops::Range<u64>) -> BlockTermDictionary {
+        use crate::lexical::index::structures::dictionary::{TermDictionaryBuilder, TermInfo};
+
+        let mut builder = TermDictionaryBuilder::new();
+        for i in ids {
+            builder.add_term(format!("_id:doc-{i}"), TermInfo::new(i * 16, 8, 1, 1));
+            builder.add_term(format!("body:word-{i}"), TermInfo::new(i * 16, 8, 1, 1));
+        }
+        builder.build().unwrap()
+    }
+
+    /// Issue #2059: a filter that grows by segments of any size misses none
+    /// of their keys, keeps answering "no" for nearly every other, and needs
+    /// few filters for it.
+    #[test]
+    fn a_growing_filter_never_misses_a_key() {
+        let mut filter = GrowingIdFilter::default();
+        assert!(!filter.may_contain(id_key_hash("_id:doc-0")), "empty");
+        let mut held = 0;
+        for size in [10, 0, 1_500, 3, 9_000, 200].into_iter().chain([1_000; 60]) {
+            filter
+                .add_keys_of(&dictionary_of(held..held + size))
+                .unwrap();
+            held += size;
+        }
+        assert!((3..=6).contains(&filter.blooms.len()), "{:?}", held);
+        for bloom in &filter.blooms {
+            assert!(bloom.inserted <= bloom.max_keys);
+        }
+        let missed = (0..held)
+            .filter(|i| !filter.may_contain(id_key_hash(&format!("_id:doc-{i}"))))
+            .count();
+        assert_eq!(missed, 0);
+
+        let probes = 20_000;
+        let false_positives = (0..probes)
+            .filter(|j| {
+                let field = if j % 2 == 0 {
+                    "_id:absent"
+                } else {
+                    "body:word"
+                };
+                filter.may_contain(id_key_hash(&format!("{field}-{j}")))
+            })
+            .count();
+        // About 0.8% for each of the three filters that are full, and hardly
+        // any for the last.
+        let rate = false_positives as f64 / f64::from(probes);
+        assert!(rate < 0.05, "false-positive rate {rate}");
     }
 
     /// Issue #550: a cursor walks and counts exactly the `_id` keys, from

@@ -41,6 +41,9 @@ pub mod core;
 pub(crate) mod deleted_docs;
 pub(crate) mod document_buffer;
 pub(crate) mod fanout;
+pub(crate) mod flushed_segments;
+#[cfg(test)]
+mod flushed_segments_tests;
 pub(crate) mod id_filter;
 pub(crate) mod liveness;
 pub(crate) mod maxscore;
