@@ -18,6 +18,7 @@ use parking_lot::Mutex;
 
 use crate::error::{LaurusError, Result};
 use crate::lexical::index::inverted::document_buffer::{DocumentBuffer, WrittenPostings};
+use crate::lexical::index::inverted::flushed_segments::TermLookup;
 use crate::lexical::index::inverted::reader::SegmentReader;
 use crate::lexical::index::inverted::segment::SegmentInfo;
 use crate::lexical::index::inverted::writer::InvertedIndexWriterConfig;
@@ -106,16 +107,16 @@ impl SegmentWrite {
         }
     }
 
-    /// The ids of the documents that hold the term `field:term`, deleted ones
-    /// included, in ascending order.
+    /// The ids of the documents that hold a term, deleted ones included, in
+    /// ascending order.
     ///
     /// # Errors
     ///
     /// Returns an error if reading the written segment fails.
-    pub(crate) fn doc_ids_by_term(&self, field: &str, term: &str) -> Result<Vec<u64>> {
+    pub(crate) fn doc_ids_by_term(&self, lookup: &TermLookup<'_>) -> Result<Vec<u64>> {
         match &*self.job.state.lock() {
-            State::Buffered(buffer, _) => Ok(buffer.doc_ids_by_term(field, term)),
-            State::Written(reader, _) => doc_ids_in(reader, field, term),
+            State::Buffered(buffer, _) => Ok(buffer.doc_ids_by_term(lookup.field, lookup.term)),
+            State::Written(reader, _) => lookup.doc_ids_in(reader),
         }
     }
 
@@ -182,22 +183,6 @@ impl Drop for SegmentWrite {
     }
 }
 
-/// The ids of the documents of a flushed segment that hold the term
-/// `field:term`, in ascending order.
-///
-/// # Errors
-///
-/// Returns an error if reading the segment fails.
-pub(crate) fn doc_ids_in(reader: &SegmentReader, field: &str, term: &str) -> Result<Vec<u64>> {
-    let mut doc_ids = Vec::new();
-    if let Some(mut postings) = reader.postings(field, term)? {
-        while postings.next()? {
-            doc_ids.push(postings.doc_id());
-        }
-    }
-    Ok(doc_ids)
-}
-
 impl Job {
     /// Write the segment and leave the outcome in `state`.
     #[cfg(not(target_arch = "wasm32"))]
@@ -223,6 +208,15 @@ impl Job {
             // scan only if the part is lost, but keep the analyzer
             // invariant uniform (Issue #1196).
             .with_analyzer(self.config.analyzer.clone());
+        // Built here so that the puts to come do not wait for it (Issue
+        // #2059). It only saves work, so the segment counts as written without
+        // it: the next lookup builds it, or reports why it cannot.
+        if let Err(error) = reader.id_filter() {
+            log::warn!(
+                "no filter over the ids of segment {} yet: {error}",
+                self.info.segment_id
+            );
+        }
         Ok((Box::new(reader), written))
     }
 }

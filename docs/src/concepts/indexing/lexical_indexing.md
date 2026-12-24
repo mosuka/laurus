@@ -331,6 +331,8 @@ Every `put_document` first looks up the earlier versions of its `_id` so it can 
 - The index's filter is built on the first lookup after the index is opened, and each lookup after a commit adds only the new segments' keys. When it fills up, it is rebuilt from the current segments, which also drops the IDs that merges removed.
 - The index's filter takes 2 bytes per committed document right after a rebuild, down to about 1.3 bytes just before the next one. The segments' filters take 2 more bytes per document, and at least 2 KiB for each segment that holds an `_id`.
 
+The versions put since the last commit are looked up in the writer's buffer and in the segments it has flushed. Those segments grow in number until the commit, by one for every 10,000 documents of a bulk load, and are checked in the same two steps: a filter over all their `_id` keys answers for a new ID without looking into any of them, however many documents wait for the commit, and any other `_id` is looked up only in the segments whose own filter may hold it. The commit drops the filter over all of them, which is never rebuilt and takes up to about 4 bytes per document, besides the segments' own.
+
 ### Reading After a Commit
 
 A commit's documents become visible through a new reader, built by the next search or put. Building it does not read again the segments the commit left alone. The index keeps the per-segment readers of the last reader it built, and the next reader takes them over:

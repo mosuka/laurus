@@ -22,9 +22,10 @@ use crate::lexical::core::document::Document;
 use crate::lexical::core::field::FieldOption;
 use crate::lexical::index::inverted::IndexMetadata;
 use crate::lexical::index::inverted::document_buffer::{DocumentBuffer, WrittenPostings};
+use crate::lexical::index::inverted::flushed_segments::{FlushedSegments, TermLookup};
 use crate::lexical::index::inverted::reader::SegmentReader;
 use crate::lexical::index::inverted::segment::{Membership, SegmentInfo};
-use crate::lexical::index::inverted::segment_write::{SegmentWrite, doc_ids_in};
+use crate::lexical::index::inverted::segment_write::SegmentWrite;
 use crate::lexical::index::structures::doc_id_set::load_segment_doc_ids;
 use crate::lexical::index::structures::highlight_offsets::RecordEncoder;
 use crate::lexical::index::structures::readings::{ReadingsReader, term_readings};
@@ -533,15 +534,15 @@ pub struct InvertedIndexWriter {
     /// follow the documents out of the buffer.
     ///
     /// This is deliberately **not** every persisted segment, only the
-    /// ones this writer produced since its last commit — normally none.
-    /// That is what makes probing them affordable on a path that runs
-    /// once per written document.
+    /// ones this writer produced since its last commit. A bulk load makes
+    /// many of them, so they come with filters that keep an `_id` lookup,
+    /// which runs once per put, from reading each (Issue #2059).
     ///
     /// [`SegmentReader::open`] reads a segment's parts lazily, except
     /// `.delmap` for a segment with `has_deletions` — which these never
-    /// have. So registering one opens at most the compound container; each
-    /// part is read only if a lookup actually reaches it.
-    flushed_segments: Vec<SegmentReader>,
+    /// have. Of the others, the thread that writes a segment in the
+    /// background loads the term dictionary, for the segment's filter.
+    flushed_segments: FlushedSegments,
 
     /// Segments flushed but not yet published to readers (#1017).
     ///
@@ -1231,7 +1232,7 @@ impl InvertedIndexWriter {
             metadata,
             segment_manifest,
             pending_deletions: std::collections::HashSet::new(),
-            flushed_segments: Vec::new(),
+            flushed_segments: FlushedSegments::default(),
             pending_publish: Vec::new(),
             segment_ranges,
             segment_members: AHashMap::new(),
@@ -1484,30 +1485,27 @@ impl InvertedIndexWriter {
         let mut seen: AHashSet<u64> = ids.iter().copied().collect();
 
         // 2. Segments flushed but not yet committed, the one being written
-        // included. Usually none, in which case this loop costs nothing. A
-        // copy superseded since its flush is skipped by asking this segment's
-        // own deletion bitmap (Issue #1207). The flat `pending_deletions` set
-        // used here named the id rather than the copy, so it also hid a newer
-        // version of the id that a later flush had written. No deletion
-        // manager means nothing was superseded: it is created before the
-        // first bit is set, and never on this lookup path.
-        let flushed = self.flushed_segments.iter().map(|segment| {
-            let segment_id = &segment.segment_info().segment_id;
-            (segment_id, doc_ids_in(segment, field, term))
-        });
-        let writing = self.writing.iter().map(|write| {
-            let segment_id = &write.info().segment_id;
-            (segment_id, write.doc_ids_by_term(field, term))
-        });
-        for (segment_id, found) in flushed.chain(writing) {
-            for doc_id in found? {
-                let superseded = self
-                    .deletion_manager
-                    .as_ref()
-                    .is_some_and(|manager| manager.is_deleted(segment_id, doc_id));
-                if !superseded && seen.insert(doc_id) {
-                    ids.push(doc_id);
-                }
+        // included. A copy superseded since its flush is skipped by asking
+        // this segment's own deletion bitmap (Issue #1207). The flat
+        // `pending_deletions` set used here named the id rather than the
+        // copy, so it also hid a newer version of the id that a later flush
+        // had written. No deletion manager means nothing was superseded: it
+        // is created before the first bit is set, and never on this lookup
+        // path.
+        let lookup = TermLookup::new(field, term);
+        let mut flushed = self.flushed_segments.doc_ids_by_term(&lookup)?;
+        if let Some(write) = &self.writing {
+            let segment_id = write.info().segment_id.as_str();
+            let doc_ids = write.doc_ids_by_term(&lookup)?;
+            flushed.extend(doc_ids.into_iter().map(|doc_id| (segment_id, doc_id)));
+        }
+        for (segment_id, doc_id) in flushed {
+            let superseded = self
+                .deletion_manager
+                .as_ref()
+                .is_some_and(|manager| manager.is_deleted(segment_id, doc_id));
+            if !superseded && seen.insert(doc_id) {
+                ids.push(doc_id);
             }
         }
 
