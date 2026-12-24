@@ -13446,7 +13446,7 @@ mod tests {
             let seq_before = engine.log.last_seq();
 
             let held = engine.vector.lock_writer_for_tests().await;
-            let mut put = Box::pin(engine.put_document("a", doc("bravo", [0.0, 1.0, 0.0])));
+            let mut put = std::pin::pin!(engine.put_document("a", doc("bravo", [0.0, 1.0, 0.0])));
             assert!(futures::poll!(put.as_mut()).is_pending());
             assert_eq!(
                 engine.log.last_seq(),
@@ -13654,7 +13654,7 @@ mod tests {
         let seq_before = engine.log.last_seq();
 
         let held = engine.vector.lock_writer_for_tests().await;
-        let mut delete = Box::pin(engine.delete_documents("a"));
+        let mut delete = std::pin::pin!(engine.delete_documents("a"));
         assert!(matches!(
             futures::poll!(delete.as_mut()),
             std::task::Poll::Ready(Ok(()))
