@@ -409,7 +409,7 @@ impl LexicalStore {
     /// engine.commit().unwrap();
     /// ```
     pub fn commit(&self) -> Result<()> {
-        self.commit_with_checkpoint(None)
+        self.commit_with_checkpoint(None, || Ok(()))
     }
 
     /// [`Self::commit`], persisting `wal_seq` as the WAL checkpoint (Issue
@@ -428,12 +428,20 @@ impl LexicalStore {
     ///
     /// * `wal_seq` - The WAL sequence number at or below which every record
     ///   is in this store.
+    /// * `flush_wal` - Makes every WAL record appended so far durable. Called
+    ///   under the writer lock, so that what this commit persists is durable
+    ///   in the WAL first, also of the writes that were applied since the
+    ///   caller flushed the WAL (Issue #2063).
     ///
     /// # Errors
     ///
     /// The same as [`Self::commit`]'s.
-    pub(crate) fn commit_through(&self, wal_seq: u64) -> Result<()> {
-        self.commit_with_checkpoint(Some(wal_seq))
+    pub(crate) fn commit_through(
+        &self,
+        wal_seq: u64,
+        flush_wal: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        self.commit_with_checkpoint(Some(wal_seq), flush_wal)
     }
 
     /// Which doc ids the committed index holds live, for the document
@@ -488,7 +496,11 @@ impl LexicalStore {
     }
 
     /// The body of [`Self::commit`] and [`Self::commit_through`].
-    fn commit_with_checkpoint(&self, wal_seq: Option<u64>) -> Result<()> {
+    fn commit_with_checkpoint(
+        &self,
+        wal_seq: Option<u64>,
+        flush_wal: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         // Hold the writer-cache lock across the whole ladder (Issue #864): a
         // writer constructed concurrently while `maybe_merge` replaces
         // segments would seed its segment-range cache from a racing,
@@ -505,6 +517,7 @@ impl LexicalStore {
         // any crash. Keeping the writer cached preserves everything for the
         // retry the WAL contract assumes.
         if let Some(writer) = writer_guard.as_mut() {
+            flush_wal()?;
             if let Some(wal_seq) = wal_seq {
                 writer.set_last_wal_seq(wal_seq)?;
             }

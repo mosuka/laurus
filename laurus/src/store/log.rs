@@ -43,7 +43,15 @@
 //! build does not know, written by a newer build, is not read, appended to or
 //! rewritten: opening it fails (Issue #1507).
 //!
-//! Each entry is followed by `flush_and_sync()` for durability.
+//! ## Durability
+//!
+//! Appending a record and making it durable are two steps (Issue #2062). An
+//! append writes the record under the WAL's lock and returns its sequence
+//! number; [`DocumentLog::ensure_durable`] then waits until the WAL is durable
+//! up to that number. The sync runs without the lock, so that others append
+//! meanwhile, and one sync serves every record written before it began. No
+//! write may be acknowledged before a sync that began after its append has
+//! succeeded.
 //!
 //! ## Recovery
 //!
@@ -60,20 +68,21 @@
 //! left as it is (Issue #1507).
 
 use std::io::{Read, Write};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Mutex, MutexGuard, RwLock};
 use rkyv::api::high::HighSerializer;
 use rkyv::ser::allocator::ArenaHandle;
 use rkyv::util::AlignedVec;
 use rkyv::with::{AsVec, Inline};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
+use tokio::sync::Notify;
 
 use crate::data::Document;
 use crate::error::Result;
-use crate::storage::Storage;
+use crate::storage::{PendingSync, Storage};
 use crate::store::document::{DocLiveness, DocumentPin, DropRule, UnifiedDocumentStore};
 use crate::util::rkyv_buffer::read_aligned;
 
@@ -238,8 +247,10 @@ mod v3 {
 /// policies (it always forces the WAL durable before materializing any store).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WalSyncPolicy {
-    /// Fsync after every record (the default). An `append` returns only once its
-    /// record is durable, so a successful add/put can never be lost to a crash.
+    /// Every write waits for an fsync that covers its record (the default). An
+    /// `append` returns only once its record is durable, so a successful add/put
+    /// can never be lost to a crash. Writes that wait at the same time share one
+    /// fsync (Issue #2062).
     PerRecord,
     /// Defer the fsync and amortize it over a batch: flush when **either**
     /// `max_records` records **or** `max_bytes` bytes have accumulated since the
@@ -388,21 +399,18 @@ impl WalFormat {
 #[derive(Debug)]
 struct WalWriterState {
     out: Box<dyn crate::storage::StorageOutput>,
-    /// Whether bytes have been appended since the last successful
-    /// `flush_and_sync()`. Set by [`DocumentLog::append_record_bytes`] and
-    /// cleared by [`DocumentLog::flush_writer`]; it lets [`DocumentLog::flush_wal`]
-    /// skip a redundant fsync at commit time when nothing is pending (true under
-    /// the default per-record contract, where every append already synced).
+    /// Whether bytes have been appended since the last sync began. Set by
+    /// [`DocumentLog::append_record_bytes`] and cleared by
+    /// [`DocumentLog::sync_locked`]; it lets a sync with nothing to write skip
+    /// the fsync, as at a commit after writes that were each made durable.
     dirty: bool,
-    /// Number of records appended since the last successful `flush_and_sync()`.
-    /// Drives the [`WalSyncPolicy::Group`] record-count threshold; reset to 0
-    /// on flush.
+    /// Number of records appended since the last sync began. Drives the
+    /// [`WalSyncPolicy::Group`] record-count threshold.
     unsynced_records: usize,
-    /// Number of bytes appended since the last successful `flush_and_sync()`
-    /// (framed length, including the CRC). Drives the
-    /// [`WalSyncPolicy::Group`] byte threshold; reset to 0 on flush.
+    /// Number of bytes appended since the last sync began (framed length,
+    /// including the CRC). Drives the [`WalSyncPolicy::Group`] byte threshold.
     unsynced_bytes: usize,
-    /// Test-only: number of `flush_and_sync()` calls performed on this writer.
+    /// Test-only: number of syncs begun on this writer.
     /// Lets tests assert fsync amortization exactly (e.g. the batch-ingest
     /// path syncing once per batch instead of once per record).
     #[cfg(test)]
@@ -420,6 +428,33 @@ impl WalWriterState {
             #[cfg(test)]
             sync_count: 0,
         }
+    }
+
+    /// Note that a sync covers everything appended so far.
+    fn begin_sync(&mut self) {
+        self.dirty = false;
+        self.unsynced_records = 0;
+        self.unsynced_bytes = 0;
+        #[cfg(test)]
+        {
+            self.sync_count += 1;
+        }
+    }
+}
+
+/// Holds [`DocumentLog::sync_lock`], and wakes the writes that wait for it
+/// once it is released (Issue #2062).
+struct SyncGuard<'a> {
+    /// `Some` until the drop.
+    lock: Option<MutexGuard<'a, ()>>,
+    released: &'a Notify,
+}
+
+impl Drop for SyncGuard<'_> {
+    fn drop(&mut self) {
+        // Released first: a write that is woken tries to take it.
+        drop(self.lock.take());
+        self.released.notify_waiters();
     }
 }
 
@@ -449,7 +484,8 @@ fn is_wal_temp_file(wal_path: &str, name: &str) -> bool {
 ///
 /// # Thread safety
 ///
-/// WAL writes are serialized through an internal [`Mutex`].
+/// WAL writes are serialized through an internal [`Mutex`], and its syncs
+/// through another, so that a sync does not keep others from writing.
 /// Document store access uses [`parking_lot::RwLock`] for concurrent reads.
 /// The `next_doc_id` and `next_seq` counters use [`AtomicU64`] for lock-free reads.
 #[derive(Debug)]
@@ -464,12 +500,27 @@ pub struct DocumentLog {
     /// [`WalSyncPolicy::PerRecord`]; [`WalSyncPolicy::Group`] defers the fsync to
     /// amortize it over a batch.
     sync_policy: WalSyncPolicy,
-    /// Number of active [`WalSyncDeferral`] scopes (see [`Self::defer_sync`]).
-    /// While non-zero, the per-append fsync of [`WalSyncPolicy::PerRecord`] is
-    /// suppressed so a batch-ingest caller can amortize one fsync over the
-    /// whole batch via [`Self::flush_wal`]. [`WalSyncPolicy::Group`] thresholds
-    /// are unaffected (its loss-window contract is preserved mid-batch).
-    sync_deferral_depth: AtomicUsize,
+    /// Held while the WAL is synced, and while a commit replaces its file, so
+    /// that syncs run one after the other (Issue #2062). Two syncs at once
+    /// would not do: Linux reports that a file could not be written to only
+    /// one of them, and the other would take the records for durable. Taken
+    /// before [`Self::wal_writer`], never while holding it, through
+    /// [`Self::lock_syncs`] or [`Self::wait_durable`].
+    sync_lock: Mutex<()>,
+    /// Notified each time [`Self::sync_lock`] is released, for the writes that
+    /// wait in [`Self::wait_durable`].
+    sync_released: Notify,
+    /// The sequence number up to which every record is durable, in the WAL or,
+    /// once a commit truncated them, in the stores (Issue #2062). Raised only
+    /// under [`Self::sync_lock`].
+    durable_seq: AtomicU64,
+    /// Why a sync of the WAL failed, once one did (Issue #2062). What the file
+    /// holds after its last durable record is unknown then, and stays so even
+    /// if a later sync succeeds: Linux can drop what it could not write and
+    /// report that only once. So nothing after [`Self::durable_seq`] is taken
+    /// for durable any more, and nothing more is appended, until the log is
+    /// opened again. Set under [`Self::sync_lock`].
+    sync_failed: OnceLock<String>,
     /// Set when writing an appended record to the WAL file failed partway
     /// (Issue #1492). The file may then end in a partial frame, and
     /// [`Self::read_all`] stops at the first bad record, so a record
@@ -602,7 +653,10 @@ impl DocumentLog {
             next_seq: AtomicU64::new(1),
             doc_store: RwLock::new(doc_store),
             sync_policy,
-            sync_deferral_depth: AtomicUsize::new(0),
+            sync_lock: Mutex::new(()),
+            sync_released: Notify::new(),
+            durable_seq: AtomicU64::new(0),
+            sync_failed: OnceLock::new(),
             torn: AtomicBool::new(false),
             wal_name_synced: AtomicBool::new(false),
             liveness: Mutex::new(Vec::new()),
@@ -660,16 +714,17 @@ impl DocumentLog {
     ///
     /// Only the append paths call this, before they assign an id and a
     /// sequence number, so it is also where an append is refused once an
-    /// earlier one left a partial frame (see [`Self::torn`]), and where it
-    /// waits for the WAL file's name to be durable: while
-    /// [`Self::wal_name_synced`] is unset, as on the first append of this
-    /// log and after a sync of a rename failed, it syncs the storage before
-    /// the handle opens.
+    /// earlier one left a partial frame (see [`Self::torn`]) or a sync failed
+    /// (see [`Self::sync_failed`]), and where it waits for the WAL file's
+    /// name to be durable: while [`Self::wal_name_synced`] is unset, as on
+    /// the first append of this log and after a sync of a rename failed, it
+    /// syncs the storage before the handle opens.
     ///
     /// # Errors
     ///
-    /// Returns an error if the WAL may end in a partial frame, has an
-    /// unknown version, or cannot be read, rewritten, opened or synced.
+    /// Returns an error if the WAL may end in a partial frame, if a sync of
+    /// it failed, or if it has an unknown version or cannot be read,
+    /// rewritten, opened or synced.
     fn ensure_writer(&self, writer_guard: &mut Option<WalWriterState>) -> Result<()> {
         if self.torn.load(Ordering::Acquire) {
             return Err(crate::error::LaurusError::storage(format!(
@@ -678,6 +733,7 @@ impl DocumentLog {
                 self.wal_path
             )));
         }
+        self.check_syncs()?;
         if writer_guard.is_some() {
             return Ok(());
         }
@@ -735,8 +791,8 @@ impl DocumentLog {
     /// put's previous versions, in one record (Issue #1522).
     ///
     /// Atomically assigns a new doc_id and sequence number, then writes the
-    /// entry to the log file. Whether the write is fsync'd before returning
-    /// depends on the configured [`WalSyncPolicy`]: always under
+    /// entry to the log file. Whether it is durable when this returns depends
+    /// on the configured [`WalSyncPolicy`]: always under
     /// [`WalSyncPolicy::PerRecord`], or only when the batch threshold is reached
     /// under [`WalSyncPolicy::Group`].
     ///
@@ -768,6 +824,22 @@ impl DocumentLog {
         doc: &Document,
         replaces: &[u64],
     ) -> Result<(u64, SeqNumber)> {
+        let (doc_id, seq) = self.record_put(external_id, doc, replaces)?;
+        self.ensure_durable(seq)?;
+        Ok((doc_id, seq))
+    }
+
+    /// [`Self::append_put`] that leaves a record of
+    /// [`WalSyncPolicy::PerRecord`] for the caller to make durable, with
+    /// [`Self::ensure_durable`], before it acknowledges the write (Issue
+    /// #2062): the engine does so once it has applied the write and released
+    /// its locks. [`WalSyncPolicy::Group`]'s thresholds apply here.
+    pub(crate) fn record_put(
+        &self,
+        external_id: &str,
+        doc: &Document,
+        replaces: &[u64],
+    ) -> Result<(u64, SeqNumber)> {
         // Single critical section: ensure the writer, allocate ids, and write
         // under one lock so the on-disk record order matches id/seq allocation.
         let mut writer_guard = self.wal_writer.lock();
@@ -786,7 +858,8 @@ impl DocumentLog {
             },
         };
 
-        self.write_record(&mut writer_guard, &record, Some(&self.torn))?;
+        Self::append_record_bytes(&mut writer_guard, &record, Some(&self.torn))?;
+        self.sync_group_if_due(writer_guard, seq)?;
 
         Ok((doc_id, seq))
     }
@@ -794,7 +867,7 @@ impl DocumentLog {
     /// Append a delete entry for the documents `doc_ids` of `external_id`,
     /// in one record (Issue #1522).
     ///
-    /// As with [`Self::append_put`], the fsync timing follows the
+    /// As with [`Self::append_put`], when it becomes durable follows the
     /// configured [`WalSyncPolicy`].
     ///
     /// # Arguments
@@ -810,6 +883,14 @@ impl DocumentLog {
     ///
     /// As for [`Self::append_put`].
     pub fn append_delete(&self, doc_ids: &[u64], external_id: &str) -> Result<SeqNumber> {
+        let seq = self.record_delete(doc_ids, external_id)?;
+        self.ensure_durable(seq)?;
+        Ok(seq)
+    }
+
+    /// [`Self::append_delete`] that leaves it to the caller to make the
+    /// record durable, as [`Self::record_put`] does.
+    pub(crate) fn record_delete(&self, doc_ids: &[u64], external_id: &str) -> Result<SeqNumber> {
         let mut writer_guard = self.wal_writer.lock();
         self.ensure_writer(&mut writer_guard)?;
 
@@ -823,7 +904,8 @@ impl DocumentLog {
             },
         };
 
-        self.write_record(&mut writer_guard, &record, Some(&self.torn))?;
+        Self::append_record_bytes(&mut writer_guard, &record, Some(&self.torn))?;
+        self.sync_group_if_due(writer_guard, seq)?;
 
         Ok(seq)
     }
@@ -893,8 +975,8 @@ impl DocumentLog {
     ///
     /// Emits a v4 frame, `[u32 len][u32 crc32][payload]` (CRC over `len ||
     /// payload`). Durability is the caller's responsibility via
-    /// [`Self::flush_writer`] — this split lets the group-commit path amortize
-    /// one fsync over many appended records (#542). A no-op if no writer is open.
+    /// [`Self::ensure_durable`] — this split lets one fsync serve many appended
+    /// records (#542, #2062). A no-op if no writer is open.
     ///
     /// `torn`, when given, is set if writing the frame fails after it may
     /// have written part of it (see [`Self::torn`]); a failure to encode the
@@ -945,73 +1027,165 @@ impl DocumentLog {
         Ok(())
     }
 
-    /// Flush and fsync the open WAL writer, making every appended-but-unsynced
-    /// record durable, then mark it clean.
+    /// The error of every sync and append once a sync of the WAL failed (see
+    /// [`Self::sync_failed`]).
+    fn check_syncs(&self) -> Result<()> {
+        match self.sync_failed.get() {
+            None => Ok(()),
+            Some(reason) => Err(crate::error::LaurusError::storage(format!(
+                "a sync of WAL '{}' failed, so what it holds is unknown and nothing more can be \
+                 written to it until it is opened again: {reason}",
+                self.wal_path
+            ))),
+        }
+    }
+
+    /// Take [`Self::sync_lock`], waiting for the sync that is running.
+    fn lock_syncs(&self) -> SyncGuard<'_> {
+        self.sync_guard(self.sync_lock.lock())
+    }
+
+    fn sync_guard<'a>(&'a self, lock: MutexGuard<'a, ()>) -> SyncGuard<'a> {
+        SyncGuard {
+            lock: Some(lock),
+            released: &self.sync_released,
+        }
+    }
+
+    fn is_durable(&self, seq: SeqNumber) -> bool {
+        self.durable_seq.load(Ordering::Acquire) >= seq
+    }
+
+    /// Make every record up to `seq` durable, or do nothing if they are.
     ///
-    /// Honors the [`WalWriterState::dirty`] guard: if nothing has been appended
-    /// since the last sync (the steady state under the per-record contract,
-    /// where every append already synced), the fsync is skipped so a commit-time
-    /// [`Self::flush_wal`] is a true no-op. A no-op if no writer is open.
-    fn flush_writer(state: &mut Option<WalWriterState>) -> Result<()> {
+    /// Waits for the sync that is running, if any: one that began before the
+    /// record `seq` was appended does not cover it. Then either another call
+    /// that waited as well has synced it, or this one syncs everything
+    /// appended so far, for itself and all that wait with it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the sync that was to cover `seq` failed, whichever
+    /// call ran it, or an earlier one (see [`Self::sync_failed`]).
+    fn sync_through(&self, seq: SeqNumber) -> Result<()> {
+        if self.is_durable(seq) {
+            return Ok(());
+        }
+        self.sync_through_locked(seq, self.lock_syncs())
+    }
+
+    /// [`Self::sync_through`] once no other sync is running.
+    fn sync_through_locked(&self, seq: SeqNumber, _syncs: SyncGuard<'_>) -> Result<()> {
+        if self.is_durable(seq) {
+            return Ok(());
+        }
+        let mut writer_guard = self.wal_writer.lock();
+        if let Some((pending, through)) = self.sync_locked(&mut writer_guard)? {
+            drop(writer_guard);
+            self.finish_sync(pending, through)?;
+        }
+        Ok(())
+    }
+
+    /// Sync everything appended so far: in place, or, for an output that can
+    /// sync on its own, by returning the rest of the sync, for
+    /// [`Self::finish_sync`], and the sequence number it covers.
+    ///
+    /// The caller holds [`Self::sync_lock`] until the sync has finished, so
+    /// that no other sync is running, and a writer that is not `dirty` holds
+    /// only durable records.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a sync failed before, or if flushing or syncing
+    /// the writer fails. The writer keeps what it could not flush, and the
+    /// next call retries it.
+    fn sync_locked(
+        &self,
+        state: &mut Option<WalWriterState>,
+    ) -> Result<Option<(PendingSync, SeqNumber)>> {
+        self.check_syncs()?;
+        // Read under the writer's lock, before the sync begins: every number
+        // assigned so far belongs to a record already written, or to one that
+        // could not be encoded.
+        let through = self.last_seq();
         if let Some(state) = state.as_mut()
             && state.dirty
         {
-            state.out.flush_and_sync()?;
-            state.dirty = false;
-            state.unsynced_records = 0;
-            state.unsynced_bytes = 0;
-            #[cfg(test)]
-            {
-                state.sync_count += 1;
+            if let Some(pending) = state.out.start_sync()? {
+                state.begin_sync();
+                return Ok(Some((pending, through)));
+            }
+            // Apart, to tell a flush that failed from a sync that did.
+            state.out.flush()?;
+            state.begin_sync();
+            self.run_sync(|| state.out.flush_and_sync())?;
+        }
+        self.durable_seq.fetch_max(through, Ordering::Release);
+        Ok(None)
+    }
+
+    /// Run the sync [`Self::sync_locked`] returned, and record that the WAL is
+    /// durable up to `through`, or that it failed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the sync fails.
+    fn finish_sync(&self, pending: PendingSync, through: SeqNumber) -> Result<()> {
+        self.run_sync(|| pending.run())?;
+        self.durable_seq.fetch_max(through, Ordering::Release);
+        Ok(())
+    }
+
+    /// Run `sync`, and record in [`Self::sync_failed`] if it fails or panics.
+    fn run_sync(&self, sync: impl FnOnce() -> Result<()>) -> Result<()> {
+        /// Dropped by a panic of the sync only.
+        struct Panicked<'a>(&'a OnceLock<String>);
+        impl Drop for Panicked<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.set("it panicked".to_string());
             }
         }
-        Ok(())
+        let panicked = Panicked(&self.sync_failed);
+        let synced = sync();
+        std::mem::forget(panicked);
+        synced.inspect_err(|error| {
+            let _ = self.sync_failed.set(error.to_string());
+        })
     }
 
-    /// Append a record and fsync according to the effective sync policy.
+    /// Whether a sync of the WAL failed, so that it takes no more records
+    /// until the log is opened again (see [`Self::sync_failed`]).
+    pub(crate) fn is_closed_by_a_failed_sync(&self) -> bool {
+        self.sync_failed.get().is_some()
+    }
+
+    /// After an append of the record `seq`, release the writer, and sync if a
+    /// threshold of [`WalSyncPolicy::Group`] is reached.
     ///
-    /// Under [`WalSyncPolicy::PerRecord`] the record is always fsync'd before
-    /// returning (per-record durability — the default contract), unless a
-    /// [`WalSyncDeferral`] scope is active (see [`Self::defer_sync`]), in which
-    /// case the fsync is left to the scope owner's batch-end
-    /// [`Self::flush_wal`]. Under [`WalSyncPolicy::Group`] the fsync is
-    /// deferred and only happens once the batch reaches `max_records` records
-    /// or `max_bytes` bytes since the last sync (on every append under a zero
-    /// `max_interval`), amortizing one fsync over the batch — deferral scopes
-    /// do not suppress these threshold flushes, so the Group policy's bounded
-    /// loss window holds even mid-batch;
-    /// [`Self::flush_wal`] (called at commit) forces any trailing partial
-    /// batch durable.
+    /// # Errors
     ///
-    /// `torn` is passed to [`Self::append_record_bytes`]: the append paths
-    /// pass [`Self::torn`], so a partial frame in the live WAL stops further
-    /// appends.
-    fn write_record<T: WalEncodable>(
+    /// Returns an error if the sync fails.
+    fn sync_group_if_due(
         &self,
-        state: &mut Option<WalWriterState>,
-        record: &T,
-        torn: Option<&AtomicBool>,
+        writer_guard: MutexGuard<'_, Option<WalWriterState>>,
+        seq: SeqNumber,
     ) -> Result<()> {
-        Self::append_record_bytes(state, record, torn)?;
-        let flush_now = match self.sync_policy {
-            WalSyncPolicy::PerRecord => self.sync_deferral_depth.load(Ordering::Acquire) == 0,
-            group @ WalSyncPolicy::Group { .. } => Self::batch_ready(state, group),
-        };
-        if flush_now {
-            Self::flush_writer(state)?;
-        }
-        Ok(())
+        let due = Self::batch_ready(&writer_guard, self.sync_policy);
+        drop(writer_guard);
+        if due { self.sync_through(seq) } else { Ok(()) }
     }
 
-    /// Whether the pending (unsynced) batch should be flushed now under `policy`.
+    /// Whether [`WalSyncPolicy::Group`]'s pending (unsynced) batch should be
+    /// synced now.
     ///
-    /// Always `true` for [`WalSyncPolicy::PerRecord`]; for
-    /// [`WalSyncPolicy::Group`] it is `true` once either batch threshold is
-    /// met, or always under a zero `max_interval`, which allows no unsynced
-    /// time (Issue #1504). `false` when no writer is open.
+    /// `true` once either batch threshold is met, or always under a zero
+    /// `max_interval`, which allows no unsynced time (Issue #1504). `false`
+    /// when no writer is open, and for [`WalSyncPolicy::PerRecord`], whose
+    /// writes wait for their own record in [`Self::ensure_durable`].
     fn batch_ready(state: &Option<WalWriterState>, policy: WalSyncPolicy) -> bool {
         match policy {
-            WalSyncPolicy::PerRecord => true,
+            WalSyncPolicy::PerRecord => false,
             WalSyncPolicy::Group {
                 max_records,
                 max_bytes,
@@ -1026,70 +1200,91 @@ impl DocumentLog {
         }
     }
 
-    /// Force every appended-but-unsynced WAL record durable.
+    /// Force every record appended so far durable, under either policy.
     ///
-    /// Under the default per-record contract this is a near-no-op: each append
-    /// already self-syncs, so the `WalWriterState::dirty` guard skips the
-    /// fsync. It is the load-bearing commit-time barrier once a future
-    /// group-commit path (#542 Phase 4) defers per-append fsync —
-    /// [`Engine::commit`](crate::engine::Engine::commit)
-    /// calls it before any store materializes its state, so the WAL is never
-    /// less durable than the committed lexical/vector indexes. A no-op if no
-    /// writer is currently open (e.g. right after a [`Self::truncate`]).
+    /// [`Engine::commit`](crate::engine::Engine::commit) calls it before any
+    /// store materializes its state, so the WAL is never less durable than the
+    /// committed lexical/vector indexes, and a batch of writes once at its
+    /// end. Without an fsync if they all are durable already, as when each
+    /// write made its own record durable or no writer is open (e.g. right
+    /// after a [`Self::truncate`]).
     ///
     /// # Errors
     ///
-    /// Returns an error if flushing or fsyncing the open WAL writer fails.
+    /// Returns an error if flushing or fsyncing the open WAL writer fails, or
+    /// an earlier fsync did.
     pub fn flush_wal(&self) -> Result<()> {
-        let mut writer_guard = self.wal_writer.lock();
-        Self::flush_writer(&mut writer_guard)
+        self.sync_through(self.last_seq())
     }
 
-    /// Re-assert the per-record durability contract after a singular append.
+    /// Wait until the record `seq`, and all before it, are as durable as the
+    /// [`WalSyncPolicy`] promises an acknowledged write to be.
     ///
-    /// Under [`WalSyncPolicy::PerRecord`] this forces any appended-but-unsynced
-    /// WAL bytes durable. It is a no-op when the append already self-synced
-    /// (the common case — the dirty guard skips the fsync), but it is the
-    /// load-bearing fsync when a **concurrent batch** holds a
-    /// [`Self::defer_sync`] scope: the scope suppresses the per-record fsync
-    /// globally, so a singular write acknowledged during a batch would
-    /// otherwise silently lose its durability guarantee. Singular write entry
-    /// points call this before returning. Under [`WalSyncPolicy::Group`] it is
-    /// a no-op by design — that policy's bounded loss window applies to
-    /// singular writes too.
+    /// Under [`WalSyncPolicy::PerRecord`] that is after a sync that began once
+    /// the record was written: this call runs it, or another one that covers
+    /// the record as well did (Issue #2062). Under [`WalSyncPolicy::Group`]
+    /// it is a no-op by design — that policy's bounded loss window applies to
+    /// every write.
+    ///
+    /// # Arguments
+    ///
+    /// * `seq` - The sequence number an append returned.
     ///
     /// # Errors
     ///
-    /// Returns an error if flushing or fsyncing the open WAL writer fails.
-    pub fn ensure_per_record_durability(&self) -> Result<()> {
+    /// Returns an error if the sync fails, whichever call ran it. The record
+    /// may then be lost, and the log takes no more of them until it is opened
+    /// again.
+    pub fn ensure_durable(&self, seq: SeqNumber) -> Result<()> {
         match self.sync_policy {
-            WalSyncPolicy::PerRecord => self.flush_wal(),
+            WalSyncPolicy::PerRecord => self.sync_through(seq),
             WalSyncPolicy::Group { .. } => Ok(()),
         }
     }
 
-    /// Open a WAL sync-deferral scope for a batch of appends.
+    /// [`Self::flush_wal`] for the records up to `seq` alone, without blocking
+    /// the thread while another call's sync runs: of all the writes that wait
+    /// at the same time, only the one that syncs for them blocks its thread,
+    /// so that the other tasks of an async runtime go on.
     ///
-    /// While the returned [`WalSyncDeferral`] guard is alive, appends under
-    /// [`WalSyncPolicy::PerRecord`] skip their per-record fsync; the scope
-    /// owner is responsible for calling [`Self::flush_wal`] once at batch end
-    /// (on both success and error paths) so the whole batch becomes durable
-    /// with a single fsync. Under [`WalSyncPolicy::Group`] the scope changes
-    /// nothing: the group thresholds keep firing, preserving that policy's
-    /// bounded loss window.
+    /// Dropping the future leaves the records to the WAL's next sync.
     ///
-    /// Scopes may nest (e.g. concurrent batches on different tasks); the
-    /// per-record fsync resumes once every guard has been dropped. Dropping
-    /// the guard does **not** flush — records appended inside an abandoned
-    /// scope stay buffered until the next append, [`Self::flush_wal`], or
-    /// commit makes them durable.
+    /// # Arguments
     ///
-    /// # Returns
+    /// * `seq` - The sequence number an append returned.
     ///
-    /// An RAII guard that re-enables per-record fsync when dropped.
-    pub fn defer_sync(&self) -> WalSyncDeferral<'_> {
-        self.sync_deferral_depth.fetch_add(1, Ordering::AcqRel);
-        WalSyncDeferral { log: self }
+    /// # Errors
+    ///
+    /// As for [`Self::ensure_durable`].
+    pub(crate) async fn wait_durable(&self, seq: SeqNumber) -> Result<()> {
+        loop {
+            if self.is_durable(seq) {
+                return Ok(());
+            }
+            // Listens before it tries the lock: whoever holds it then has yet
+            // to release it, and to notify.
+            let released = self.sync_released.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            if let Some(lock) = self.sync_lock.try_lock() {
+                return self.sync_through_locked(seq, self.sync_guard(lock));
+            }
+            released.await;
+        }
+    }
+
+    /// Whether a write may be acknowledged before its record is durable.
+    pub(crate) fn acknowledges_before_durable(&self) -> bool {
+        matches!(self.sync_policy, WalSyncPolicy::Group { .. })
+    }
+
+    /// [`Self::wait_durable`] for a single write about to be acknowledged: a
+    /// no-op under [`WalSyncPolicy::Group`], as [`Self::ensure_durable`] is.
+    pub(crate) async fn wait_acknowledgeable(&self, seq: SeqNumber) -> Result<()> {
+        match self.sync_policy {
+            WalSyncPolicy::PerRecord => self.wait_durable(seq).await,
+            WalSyncPolicy::Group { .. } => Ok(()),
+        }
     }
 
     /// Test-only: whether the open writer has appended-but-unsynced bytes.
@@ -1158,7 +1353,7 @@ impl DocumentLog {
     /// # Errors
     ///
     /// Returns an error if the WAL has a version this build does not know,
-    /// or if reading the WAL, or cutting it back, fails. A cut whose only
+    /// or if reading the WAL, syncing it, or cutting it back, fails. A cut whose only
     /// failure is the storage sync after its rename leaves the cut file in
     /// place (see `Self::cut_wal`).
     pub fn read_all(&self) -> Result<Vec<LogRecord>> {
@@ -1186,6 +1381,14 @@ impl DocumentLog {
                 self.wal_path
             );
             self.cut_wal(valid_len)?;
+        } else if !records.is_empty() && writer_guard.is_none() {
+            // The records may be with the operating system only: the process
+            // that wrote them ended, and this one read them, before a sync
+            // (Issue #2063). They are about to be applied and committed, and
+            // what a commit persists must be durable in the WAL first.
+            let mut wal = self.wal_storage.create_output_append(&self.wal_path)?;
+            wal.flush_and_sync()?;
+            wal.close()?;
         }
         Ok(records)
     }
@@ -1414,20 +1617,25 @@ impl DocumentLog {
     /// path fails only at the sync after its rename, the WAL is the new file
     /// already (see `Self::rewrite_wal`).
     pub fn truncate_retaining_after(&self, retain_after_seq: SeqNumber) -> Result<()> {
+        // Wait for the sync that is running: it holds a handle on the file
+        // this replaces (Issue #2062).
+        let _syncs = self.lock_syncs();
         // Hold the writer lock across the whole operation so a concurrent
         // append cannot interleave with the read-back and rewrite; it blocks
         // and lands cleanly on the file this call produces.
         let mut writer_guard = self.wal_writer.lock();
         // Flush + close the open handle before reading/discarding it. The flush
         // is guarded by `dirty`, so it's skipped when every record is already
-        // self-synced (the per-record default) but still runs once fsync is
-        // deferred — dropping the handle with unsynced bytes would lose them
+        // synced but still runs for records no write waited for yet —
+        // dropping the handle with unsynced bytes would lose them
         // (#542 Phase 2/3). It flushes the handle in place (Issue #1804): one
         // taken out first and then failing to flush was dropped with the
         // records it still buffered, so the WAL lost them while the stores
         // held them only in memory. A failed flush leaves the handle open and
         // dirty, and the next flush retries it.
-        Self::flush_writer(&mut writer_guard)?;
+        if let Some((pending, through)) = self.sync_locked(&mut writer_guard)? {
+            self.finish_sync(pending, through)?;
+        }
         if let Some(mut state) = writer_guard.take() {
             state.out.close()?;
         }
@@ -1501,16 +1709,9 @@ impl DocumentLog {
             tmp_out.write_all(WAL_MAGIC)?;
             tmp_out.write_all(&[WAL_VERSION])?;
             let mut tmp_state = Some(WalWriterState::new(tmp_out));
-            // Defer the per-record fsync `write_record` would otherwise do
-            // under `WalSyncPolicy::PerRecord` (one syscall per record) and
-            // sync once after the whole file is written instead.
-            {
-                let _deferral = self.defer_sync();
-                // No `torn` flag: a failure here leaves the live WAL
-                // untouched.
-                for record in records {
-                    self.write_record(&mut tmp_state, record, None)?;
-                }
+            // No `torn` flag: a failure here leaves the live WAL untouched.
+            for record in records {
+                Self::append_record_bytes(&mut tmp_state, record, None)?;
             }
             if let Some(state) = tmp_state.as_mut() {
                 state.out.flush_and_sync()?;
@@ -1975,22 +2176,10 @@ impl DocumentLog {
     }
 }
 
-/// RAII guard for a WAL sync-deferral scope (see [`DocumentLog::defer_sync`]).
-///
-/// While alive, appends under [`WalSyncPolicy::PerRecord`] skip their
-/// per-record fsync so a batch caller can amortize one fsync over the whole
-/// batch. Dropping the guard only re-enables per-record fsync; it does not
-/// flush — the scope owner must call [`DocumentLog::flush_wal`] at batch end.
-#[derive(Debug)]
-pub struct WalSyncDeferral<'a> {
-    log: &'a DocumentLog,
-}
-
-impl Drop for WalSyncDeferral<'_> {
-    fn drop(&mut self) {
-        self.log.sync_deferral_depth.fetch_sub(1, Ordering::AcqRel);
-    }
-}
+#[cfg(test)]
+pub(crate) mod crash_storage;
+#[cfg(test)]
+mod sync_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2330,7 +2519,7 @@ mod tests {
         );
     }
 
-    /// Under the per-record default every append self-syncs, leaving the writer
+    /// Under the per-record default `append` syncs its record, leaving the writer
     /// clean, so a commit-time `flush_wal` skips the fsync (a true no-op) while
     /// the records stay intact (Issue #542, Phase 3).
     #[test]
@@ -2354,71 +2543,20 @@ mod tests {
         assert_eq!(log.read_all().unwrap().len(), 1);
     }
 
-    /// When bytes are appended without an immediate sync — the deferred path a
-    /// future group-commit mode uses — the writer is dirty and `flush_wal` makes
-    /// the record durable, clears the flag, and the record round-trips (Issue
-    /// #542, Phase 3).
+    /// Issues #551 and #2062: `record_put` leaves its record unsynced, and one
+    /// `flush_wal` makes all of them durable with a single sync, after which
+    /// the records round-trip.
     #[test]
-    fn flush_wal_syncs_a_dirty_writer() {
-        let log = make_log();
-        let record = LogRecord {
-            seq: 1,
-            entry: LogEntry::Upsert {
-                doc_id: 1,
-                external_id: "ext_1".to_string(),
-                document: Document::builder()
-                    .add_field("body", DataValue::Text("deferred".to_string()))
-                    .build(),
-                replaces: Vec::new(),
-            },
-        };
-
-        // Simulate a deferred (group-commit) append: open the writer and write
-        // the framed bytes without syncing.
-        {
-            let mut guard = log.wal_writer.lock();
-            log.ensure_writer(&mut guard).unwrap();
-            DocumentLog::append_record_bytes(&mut guard, &record, None).unwrap();
-            assert!(
-                guard.as_ref().unwrap().dirty,
-                "appended-but-unsynced bytes mark the writer dirty"
-            );
-        }
-
-        // flush_wal makes the deferred record durable and clears the flag.
-        log.flush_wal().unwrap();
-        assert!(
-            !log.wal_writer.lock().as_ref().unwrap().dirty,
-            "flush_wal clears the dirty flag after syncing"
-        );
-
-        let records = log.read_all().unwrap();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].seq, 1);
-    }
-
-    /// #551: while a `defer_sync` scope is alive, per-record appends skip
-    /// their fsync; the batch-end `flush_wal` makes everything durable with a
-    /// single sync, and the records round-trip.
-    #[test]
-    fn defer_sync_suppresses_per_record_fsync_until_flush() {
+    fn records_stay_unsynced_until_one_flush_syncs_them_all() {
         let log = make_log();
 
-        let deferral = log.defer_sync();
         for i in 0..5 {
-            log.append(&format!("ext_{i}"), &small_doc()).unwrap();
+            log.record_put(&format!("ext_{i}"), &small_doc(), &[])
+                .unwrap();
         }
-        assert!(
-            log.wal_is_dirty(),
-            "deferred appends must stay unsynced until the batch-end flush"
-        );
-        assert_eq!(
-            log.wal_sync_count(),
-            0,
-            "no per-record fsync may run inside the deferral scope"
-        );
+        assert!(log.wal_is_dirty(), "nothing synced the records yet");
+        assert_eq!(log.wal_sync_count(), 0, "record_put must not sync");
 
-        drop(deferral);
         log.flush_wal().unwrap();
         assert!(!log.wal_is_dirty());
         assert_eq!(
@@ -2426,48 +2564,42 @@ mod tests {
             1,
             "the whole batch must amortize to exactly one fsync"
         );
+        log.flush_wal().unwrap();
+        assert_eq!(log.wal_sync_count(), 1, "nothing is left to sync");
         assert_eq!(log.read_all().unwrap().len(), 5);
     }
 
-    /// #551: dropping the deferral guard restores the per-record contract —
-    /// the next append self-syncs (including any bytes left over from an
-    /// abandoned scope).
+    /// Issues #551 and #2062: an `append` syncs the records before its own as
+    /// well, such as those of a batch that was cancelled before its flush.
     #[test]
-    fn defer_sync_drop_restores_per_record_fsync() {
+    fn an_append_syncs_the_records_before_it() {
         let log = make_log();
 
-        {
-            let _deferral = log.defer_sync();
-            log.append("ext_0", &small_doc()).unwrap();
-            assert!(log.wal_is_dirty());
-            // Abandoned scope: no flush_wal before drop.
-        }
+        log.record_put("ext_0", &small_doc(), &[]).unwrap();
+        assert!(log.wal_is_dirty());
 
         log.append("ext_1", &small_doc()).unwrap();
         assert!(
             !log.wal_is_dirty(),
-            "the first append after the scope must sync itself and the leftover bytes"
+            "the append must sync itself and the leftover record"
         );
+        assert_eq!(log.wal_sync_count(), 1);
         assert_eq!(log.read_all().unwrap().len(), 2);
     }
 
-    /// #551: a deferral scope does not suppress the `Group` policy's batch
+    /// Issues #551 and #2062: `record_put` syncs at the `Group` policy's batch
     /// thresholds — its bounded loss window holds even mid-batch.
     #[test]
-    fn defer_sync_keeps_group_thresholds_firing() {
+    fn record_put_syncs_at_the_group_thresholds() {
         let log = make_group_log(2, usize::MAX);
 
-        let _deferral = log.defer_sync();
-        log.append("ext_0", &small_doc()).unwrap();
+        log.record_put("ext_0", &small_doc(), &[]).unwrap();
         assert!(
             log.wal_is_dirty(),
             "below the record threshold the group batch stays unsynced"
         );
-        log.append("ext_1", &small_doc()).unwrap();
-        assert!(
-            !log.wal_is_dirty(),
-            "the group record threshold must fire despite the deferral scope"
-        );
+        log.record_put("ext_1", &small_doc(), &[]).unwrap();
+        assert!(!log.wal_is_dirty(), "the group record threshold must fire");
         assert_eq!(log.wal_sync_count(), 1);
     }
 
@@ -2550,8 +2682,8 @@ mod tests {
     }
 
     /// Under `Group`, a zero `max_interval` allows no unsynced time: every
-    /// append syncs, inside a deferral scope too, although neither threshold
-    /// is reached (Issue #1504).
+    /// append syncs, one that leaves the sync to its caller too, although
+    /// neither threshold is reached (Issue #1504).
     #[test]
     fn group_zero_max_interval_syncs_every_append() {
         let log = DocumentLog::with_sync_policy(
@@ -2571,14 +2703,8 @@ mod tests {
             !log.wal_is_dirty(),
             "a zero max_interval syncs the append at once"
         );
-        {
-            let _deferral = log.defer_sync();
-            log.append("e2", &small_doc()).unwrap();
-            assert!(
-                !log.wal_is_dirty(),
-                "a deferral scope does not hold back the sync"
-            );
-        }
+        log.record_put("e2", &small_doc(), &[]).unwrap();
+        assert!(!log.wal_is_dirty(), "record_put syncs under it as well");
         assert_eq!(log.wal_sync_count(), 2, "one fsync per append");
         assert_eq!(log.read_all().unwrap().len(), 2);
     }

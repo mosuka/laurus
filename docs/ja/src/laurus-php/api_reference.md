@@ -279,7 +279,7 @@ $index->search("body:ownrship", spellCorrection: ["num_sug" => 0]);
 値オブジェクトです。`Index` コンストラクタの `$walSyncPolicy` 引数に渡します。
 
 ```php
-// デフォルト: 書き込みごとに耐久（各レコードを個別に fsync）。
+// デフォルト: 書き込みは、返る前に永続化される。
 \Laurus\WalSyncPolicy::perRecord(): WalSyncPolicy
 
 // Group commit: fsync をまとめてコストを償却。

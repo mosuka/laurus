@@ -274,7 +274,7 @@ into **group commit**, which batches `fsync` calls.
 is flushed. Pass it to `Index.new(wal_sync_policy:)`.
 
 ```ruby
-# Default: durable per write (each record is fsynced individually).
+# Default: every write is durable before it returns.
 Laurus::WalSyncPolicy.per_record
 
 # Group commit: batch fsyncs to amortise their cost.

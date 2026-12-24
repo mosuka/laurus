@@ -60,6 +60,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, Cursor, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::SystemTime;
 
@@ -67,7 +68,8 @@ use memmap2::{Mmap, MmapOptions};
 
 use crate::error::{LaurusError, Result};
 use crate::storage::{
-    LockManager, Storage, StorageError, StorageInput, StorageLock, StorageOutput, durable,
+    LockManager, PendingSync, Storage, StorageError, StorageInput, StorageLock, StorageOutput,
+    durable,
 };
 
 /// Configuration specific to file-based storage.
@@ -1356,19 +1358,18 @@ pub struct FileOutput {
     writer: Option<BufWriter<File>>,
     sync_writes: bool,
     position: u64,
-    /// Whether bytes have been written since the last successful
-    /// `sync_all()` (via [`Self::flush_and_sync`] or [`Self::close`]).
-    ///
-    /// Starts `true` so a handle that is closed without ever calling
-    /// `flush_and_sync` still syncs on close, matching the historical
-    /// behavior. Set by [`StorageOutput::flush_and_sync`]'s write path;
-    /// cleared once that sync succeeds — lets [`StorageOutput::close`] skip a
-    /// redundant `sync_all()` when `flush_and_sync` already made everything
-    /// durable and nothing was written afterward (Issue #877).
-    dirty: bool,
+    /// How many writes this handle took, counted from 1, so that a handle
+    /// without any still syncs on close, matching the historical behavior.
+    writes: u64,
+    /// What [`Self::writes`] was at the last successful `sync_all()`, or 0
+    /// before the first. Lets [`StorageOutput::close`] skip a redundant
+    /// `sync_all()` when a sync already made everything durable and nothing
+    /// was written afterward (Issue #877). Shared with the [`PendingSync`]s
+    /// of this handle, which run without it (Issue #2062).
+    synced: Arc<AtomicU64>,
     /// Test-only: number of real `sync_all()` (fsync) calls issued by this
-    /// handle. Lets tests assert the exact fsync count instead of inferring it
-    /// from timing or `strace`.
+    /// handle itself, not by its [`PendingSync`]s. Lets tests assert the exact
+    /// fsync count instead of inferring it from timing or `strace`.
     #[cfg(test)]
     sync_count: usize,
 }
@@ -1381,7 +1382,8 @@ impl FileOutput {
             writer: Some(writer),
             sync_writes,
             position: 0,
-            dirty: true,
+            writes: 1,
+            synced: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             sync_count: 0,
         })
@@ -1398,7 +1400,7 @@ impl Write for FileOutput {
         self.position += bytes_written as u64;
         // Any successful write, buffered or not, means the file is no longer
         // fully represented by the last `sync_all()` (Issue #877).
-        self.dirty = true;
+        self.writes += 1;
 
         if self.sync_writes {
             // Re-borrow since position assignment ended the previous borrow.
@@ -1443,13 +1445,35 @@ impl StorageOutput for FileOutput {
             .get_ref()
             .sync_all()
             .map_err(|e| LaurusError::storage(format!("Failed to sync: {e}")))?;
-        self.dirty = false;
+        self.synced.store(self.writes, Ordering::Release);
         #[cfg(test)]
         {
             self.sync_count += 1;
         }
 
         Ok(())
+    }
+
+    /// The sync runs on a duplicate of the file handle; without one, as when
+    /// the process has too many files open, the caller syncs in place.
+    fn start_sync(&mut self) -> Result<Option<PendingSync>> {
+        let writer = self
+            .writer
+            .as_mut()
+            .ok_or_else(|| LaurusError::storage("FileOutput already closed".to_string()))?;
+        writer
+            .flush()
+            .map_err(|e| LaurusError::storage(format!("Failed to flush: {e}")))?;
+        let Ok(file) = writer.get_ref().try_clone() else {
+            return Ok(None);
+        };
+        let (writes, synced) = (self.writes, Arc::clone(&self.synced));
+        Ok(Some(PendingSync::new(move || {
+            file.sync_all()
+                .map_err(|e| LaurusError::storage(format!("Failed to sync: {e}")))?;
+            synced.fetch_max(writes, Ordering::Release);
+            Ok(())
+        })))
     }
 
     fn position(&self) -> Result<u64> {
@@ -1459,18 +1483,18 @@ impl StorageOutput for FileOutput {
     fn close(&mut self) -> Result<()> {
         if let Some(writer) = self.writer.take() {
             // Flush buffered data and get the underlying File handle. Needed
-            // regardless of `dirty`: if nothing was written since the last
-            // `flush_and_sync`, the buffer is already empty and this is a
-            // no-op, but the handle must still be extracted to sync/drop it.
+            // even if nothing was written since the last sync: the buffer is
+            // already empty then and this is a no-op, but the handle must
+            // still be extracted to sync/drop it.
             let file = writer
                 .into_inner()
                 .map_err(|e| LaurusError::storage(format!("Failed to flush on close: {e}")))?;
 
-            // Sync all data and metadata to disk — unless `flush_and_sync`
-            // already made everything durable and nothing was written since
+            // Sync all data and metadata to disk — unless a sync already
+            // made everything durable and nothing was written since
             // (Issue #877: avoids a second redundant `fsync` per file for
             // every caller that flushes before closing, e.g. `StructWriter`).
-            if self.dirty {
+            if self.synced.load(Ordering::Acquire) != self.writes {
                 file.sync_all()
                     .map_err(|e| LaurusError::storage(format!("Failed to sync on close: {e}")))?;
                 #[cfg(test)]
@@ -2212,6 +2236,57 @@ mod tests {
             output.sync_count, 2,
             "a write after flush_and_sync must still be synced on close"
         );
+    }
+
+    /// Issue #2062: `start_sync` hands what was written to the file, and the
+    /// sync it returns runs while the handle is written to again. It covers
+    /// only what was written before, so `close()` skips its own fsync only if
+    /// nothing was written since.
+    #[test]
+    fn a_started_sync_covers_what_was_written_before_it() {
+        for written_meanwhile in [false, true] {
+            let temp_dir = TempDir::new().unwrap();
+            let mut output = open_file_output(&temp_dir, "d.bin");
+
+            output.write_all(b"first").unwrap();
+            let pending = output.start_sync().unwrap().expect("a file syncs apart");
+            let read = || std::fs::read(temp_dir.path().join("d.bin")).unwrap();
+            assert_eq!(read(), b"first", "the bytes are with the file system");
+
+            if written_meanwhile {
+                output.write_all(b"second").unwrap();
+            }
+            pending.run().unwrap();
+            output.close().unwrap();
+            assert_eq!(output.sync_count, usize::from(written_meanwhile));
+            let expected: &[u8] = if written_meanwhile {
+                b"firstsecond"
+            } else {
+                b"first"
+            };
+            assert_eq!(read(), expected);
+        }
+    }
+
+    /// Issue #2062: a boxed output starts the sync of the one in the box,
+    /// rather than the default's, which leaves it to the caller.
+    #[test]
+    fn a_boxed_output_starts_the_sync_of_its_content() {
+        let temp_dir = TempDir::new().unwrap();
+        let mut boxed: Box<dyn StorageOutput> = Box::new(open_file_output(&temp_dir, "f.bin"));
+        assert!(StorageOutput::start_sync(&mut boxed).unwrap().is_some());
+    }
+
+    /// Issue #2062: a started sync that never ran makes nothing durable, so
+    /// `close()` syncs.
+    #[test]
+    fn a_started_sync_that_never_ran_leaves_the_sync_to_close() {
+        let temp_dir = TempDir::new().unwrap();
+        let mut output = open_file_output(&temp_dir, "e.bin");
+        output.write_all(b"hello").unwrap();
+        drop(output.start_sync().unwrap());
+        output.close().unwrap();
+        assert_eq!(output.sync_count, 1);
     }
 
     /// #877: an empty handle (never written to) closed with no prior

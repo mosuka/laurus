@@ -275,7 +275,7 @@ index.search("body:ownrship", spell_correction: { num_sug: 0 })
 値オブジェクトです。`Index.new(wal_sync_policy:)` に渡します。
 
 ```ruby
-# デフォルト: 書き込みごとに耐久（各レコードを個別に fsync）。
+# デフォルト: 書き込みは、返る前に永続化される。
 Laurus::WalSyncPolicy.per_record
 
 # Group commit: fsync をまとめてコストを償却。

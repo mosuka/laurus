@@ -265,7 +265,7 @@ The query of `search` is a DSL string, which the correction reads; `SearchReques
 ### WAL sync policy / durability
 
 For a persistent index, every write is appended to a write-ahead log (WAL).
-By default the WAL is `fsync`-ed on **every** record, so each write is fully
+By default **every** write waits for an `fsync` of its record, so it is fully
 durable as soon as its Promise resolves. `Index.create` accepts an optional
 `walSyncPolicy` to trade some durability for higher write throughput, and
 `flushWal()` forces a durable barrier on demand.
@@ -283,7 +283,7 @@ class WalSyncPolicy {
 
 | Constructor | Description |
 | :--- | :--- |
-| `WalSyncPolicy.perRecord()` | Default. `fsync` after every WAL record; fully durable per write. |
+| `WalSyncPolicy.perRecord()` | Default. Every write is `fsync`ed before it returns; writes that wait at the same time share one `fsync`. |
 | `WalSyncPolicy.group(...)` | Group commit. Batches `fsync` across writes. |
 
 `group(...)` parameters (omit any argument to keep its default):

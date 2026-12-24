@@ -271,7 +271,7 @@ index.search("body:ownrship", spell_correction={"num_sug": 0})
 ### WAL sync policy / durability
 
 For a persistent index, every write is appended to a write-ahead log (WAL).
-By default the WAL is `fsync`-ed on **every** record, so each write is fully
+By default **every** write waits for an `fsync` of its record, so it is fully
 durable as soon as the call returns. The constructor accepts an optional
 `wal_sync_policy` to trade some durability for higher write throughput, and
 `flush_wal()` forces a durable barrier on demand.
@@ -290,7 +290,7 @@ class WalSyncPolicy:
 
 | Constructor | Description |
 | :--- | :--- |
-| `WalSyncPolicy.per_record()` | Default. `fsync` after every WAL record; fully durable per write. |
+| `WalSyncPolicy.per_record()` | Default. Every write is `fsync`ed before it returns; writes that wait at the same time share one `fsync`. |
 | `WalSyncPolicy.group(...)` | Group commit. Batches `fsync` across writes. |
 
 `group()` parameters (all keyword-friendly, `None` keeps the default):

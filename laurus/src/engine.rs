@@ -3,6 +3,8 @@ mod analyze_ahead_tests;
 mod applied_seqs;
 #[cfg(test)]
 mod dsl_vector_patterns_tests;
+#[cfg(test)]
+mod durable_writes_tests;
 mod grouping;
 #[cfg(test)]
 mod highlight_offsets_tests;
@@ -55,7 +57,7 @@ use crate::lexical::writer::FieldAnalyzer;
 use crate::storage::Storage;
 use crate::storage::prefixed::PrefixedStorage;
 use crate::store::document::DocumentPin;
-use crate::store::log::{DocumentLog, LogEntry, WalSyncPolicy};
+use crate::store::log::{DocumentLog, LogEntry, SeqNumber, WalSyncPolicy};
 use crate::vector::core::field::{VectorIndexKind, quantizer_support_error};
 use crate::vector::core::vector::Vector;
 use crate::vector::store::config::VectorIndexConfig;
@@ -274,6 +276,10 @@ impl WalFlushTimer {
                 while let Err(RecvTimeoutError::Timeout) = rx.recv_timeout(interval) {
                     if let Err(e) = doc_log.flush_wal() {
                         log::warn!("WAL flush timer: failed to flush WAL: {e}");
+                        // Every later flush would fail as well.
+                        if doc_log.is_closed_by_a_failed_sync() {
+                            break;
+                        }
                     }
                 }
             })?;
@@ -363,12 +369,24 @@ async fn run_commit_ladder(
     }
     // Hard durability barrier: force the WAL durable before any store
     // materializes its state, so the WAL is never less durable than the
-    // committed lexical/vector indexes. A near-no-op under the per-record
-    // default (each append already synced, so the dirty guard skips the
-    // fsync); the load-bearing step once group commit defers per-append
-    // fsync (#542 Phase 3).
-    log.flush_wal()?;
-    lexical.commit_through(applied_before)?;
+    // committed lexical/vector indexes. It syncs the records of writes that
+    // have not made them durable themselves: those applied but not yet
+    // acknowledged, those of a batch in flight, and those the group policy
+    // defers (#542 Phase 3, #2062). Others append meanwhile, so each store
+    // flushes the WAL again once it holds its writer's lock, under which
+    // nothing more is applied to it: a commit that persisted the deletion of
+    // a put's previous version, but not yet its new one, would otherwise lose
+    // both in a crash (Issue #2063). Here most of it is synced while nobody waits.
+    let flush_wal = || {
+        log.flush_wal()
+            .map_err(|e| write_stop.record_if_closed(log, e))
+    };
+    flush_wal()?;
+    #[cfg(test)]
+    test_hooks::run_after_wal_flush();
+    lexical.commit_through(applied_before, flush_wal)?;
+    #[cfg(test)]
+    test_hooks::run_after_lexical_commit();
     // Which doc ids lexical holds live, for the document store's merges
     // (Issue #1798). The last sequence number is read after it, so every
     // mutation whose deletions it shows is at or below that number. A
@@ -388,7 +406,7 @@ async fn run_commit_ladder(
     // built before any mutation at or below it finished: a snapshot no newer
     // than this lets the document store drop what it shows dead.
     let settled = applied.watermark();
-    vector.commit_through(applied_before).await?;
+    vector.commit_through(applied_before, flush_wal).await?;
     #[cfg(test)]
     test_hooks::run_after_vector_commit();
     log.commit_documents_settled(settled)?;
@@ -439,6 +457,9 @@ pub(crate) mod test_hooks {
     thread_local! {
         static AFTER_VECTOR_COMMIT: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static AFTER_IDS: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static AFTER_WAL_FLUSH: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static AFTER_LEXICAL_COMMIT: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static AFTER_PREVIOUS_DELETED: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static FROM_STORED_TOKENS: Cell<usize> = const { Cell::new(0) };
         static ANALYZED_AHEAD: Cell<usize> = const { Cell::new(0) };
         static WINDOWS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
@@ -492,6 +513,36 @@ pub(crate) mod test_hooks {
 
     pub(super) fn run_after_vector_commit() {
         run(&AFTER_VECTOR_COMMIT);
+    }
+
+    /// Run `hook` in the next commit on this thread, right after it has
+    /// flushed the WAL and before it commits the lexical store.
+    pub(crate) fn set_after_wal_flush(hook: impl FnOnce() + 'static) {
+        AFTER_WAL_FLUSH.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn run_after_wal_flush() {
+        run(&AFTER_WAL_FLUSH);
+    }
+
+    /// Run `hook` in the next commit on this thread, right after it has
+    /// committed the lexical store and before it commits the vector store.
+    pub(crate) fn set_after_lexical_commit(hook: impl FnOnce() + 'static) {
+        AFTER_LEXICAL_COMMIT.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn run_after_lexical_commit() {
+        run(&AFTER_LEXICAL_COMMIT);
+    }
+
+    /// Run `hook` in the next put on this thread, right after it has deleted
+    /// the previous versions and before it applies the document.
+    pub(crate) fn set_after_previous_deleted(hook: impl FnOnce() + 'static) {
+        AFTER_PREVIOUS_DELETED.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn run_after_previous_deleted() {
+        run(&AFTER_PREVIOUS_DELETED);
     }
 
     /// Run `hook` in the next read on this thread that takes doc ids from
@@ -852,6 +903,17 @@ impl WriteStop {
         err
     }
 
+    /// Stop writes with `err`, of a flush of `log`, as the reason if the log
+    /// takes no more records because of it (Issue #2062). A flush can also
+    /// fail in a way that the next one mends, as on a full disk.
+    fn record_if_closed(&self, log: &DocumentLog, err: LaurusError) -> LaurusError {
+        if log.is_closed_by_a_failed_sync() {
+            self.record(err)
+        } else {
+            err
+        }
+    }
+
     /// Fail with [`LaurusError::WritesStopped`] once a reason is recorded.
     fn check(&self) -> Result<()> {
         match self.reason.get() {
@@ -875,12 +937,15 @@ impl WriteStop {
 /// and the [watermark](AppliedSeqs::watermark) can never pass its record, so
 /// only reopening the index, which replays it, settles it. [`Self::fail`]
 /// records the error that ended the mutation; dropping the guard with
-/// neither records that it panicked. A mutation runs from its WAL append
-/// to its finish without an await (Issue #1517), so its future cannot be
-/// dropped in between, for example by laurus-server when a client
+/// neither records that it panicked. Both make the record durable first, as
+/// far as the [`WalSyncPolicy`] promises, so that the reopen finds it and
+/// applies the mutation whole (Issue #2062). A mutation runs from its WAL
+/// append to its finish without an await (Issue #1517), so its future cannot
+/// be dropped in between, for example by laurus-server when a client
 /// disconnects; the guard would still record that as a cancellation.
 #[must_use = "a record dropped without `finish` or `fail` stops writes"]
 struct Applying<'a> {
+    log: &'a DocumentLog,
     applied: &'a AppliedSeqs,
     write_stop: &'a WriteStop,
     /// The record's sequence number.
@@ -902,7 +967,14 @@ impl Applying<'_> {
     /// and return it unchanged for the failing call to report.
     fn fail(mut self, err: LaurusError) -> LaurusError {
         self.settled = true;
+        self.keep_record();
         self.write_stop.record(err)
+    }
+
+    /// Make the record durable if possible: the write has failed already, and
+    /// without its record the reopen finds that it changed nothing.
+    fn keep_record(&self) {
+        let _ = self.log.ensure_durable(self.seq);
     }
 }
 
@@ -916,6 +988,7 @@ impl Drop for Applying<'_> {
         } else {
             "was cancelled"
         };
+        self.keep_record();
         self.write_stop.record(LaurusError::cancelled(format!(
             "the write of WAL record {} {how} before it finished applying",
             self.seq
@@ -1850,7 +1923,8 @@ impl Engine {
     /// process (Issue #1492). The call returns that error, and the engine
     /// stops accepting writes: every later write, commit and schema change
     /// fails with [`LaurusError::WritesStopped`] until the index is
-    /// reopened (see [`Self::write_stop_reason`]). Reopening replays the
+    /// reopened (see [`Self::write_stop_reason`]). Until then a lookup by
+    /// `_id` may show the failed put. Reopening replays the
     /// WAL, which applies this put, replacing the previous version, if its
     /// record reached the WAL in full; otherwise the previous version stays.
     /// Writes stop the same way when the call panics after the append but
@@ -1860,7 +1934,9 @@ impl Engine {
     /// writes: the put waits for everything it needs, such as the vector
     /// writer a commit holds, before its WAL record, and runs from there to
     /// its finish without an await (Issue #1517), so a cancelled put has
-    /// either written nothing or finished.
+    /// either written nothing or finished. It then waits for its record to
+    /// be durable (Issue #2062): cancelled there, it stays applied, and its
+    /// record becomes durable at the WAL's next fsync.
     ///
     /// # Parameters
     ///
@@ -1875,11 +1951,8 @@ impl Engine {
     /// or vector store fails, or [`LaurusError::WritesStopped`] once writes
     /// stopped.
     pub async fn put_document(&self, id: &str, doc: Document) -> Result<()> {
-        let _ = self.index_internal(id, doc, false, None).await?;
-        // Re-assert per-record durability: a concurrent batch may hold a WAL
-        // sync-deferral scope, which would otherwise leave this acknowledged
-        // write unsynced. A no-op when the append already self-synced.
-        self.log.ensure_per_record_durability()?;
+        let seq = self.index_internal(id, doc, false, None).await?;
+        self.make_durable(seq).await?;
         // Auto-commit if the CommitPolicy threshold was reached (#890).
         self.maybe_auto_commit().await?;
         Ok(())
@@ -1914,11 +1987,8 @@ impl Engine {
     /// into either the lexical or vector store fails, or
     /// [`LaurusError::WritesStopped`] once writes stopped.
     pub async fn add_document(&self, id: &str, doc: Document) -> Result<()> {
-        let _ = self.index_internal(id, doc, true, None).await?;
-        // Re-assert per-record durability: a concurrent batch may hold a WAL
-        // sync-deferral scope, which would otherwise leave this acknowledged
-        // write unsynced. A no-op when the append already self-synced.
-        self.log.ensure_per_record_durability()?;
+        let seq = self.index_internal(id, doc, true, None).await?;
+        self.make_durable(seq).await?;
         // Auto-commit if the CommitPolicy threshold was reached (#890).
         self.maybe_auto_commit().await?;
         Ok(())
@@ -1937,11 +2007,9 @@ impl Engine {
     ///
     /// Under the default [`WalSyncPolicy::PerRecord`](crate::store::log::WalSyncPolicy)
     /// the whole batch is made durable with a **single WAL fsync** at batch
-    /// end instead of one per record: per-record fsync is suppressed for the
-    /// duration of the call (via [`DocumentLog::defer_sync`](crate::store::log::DocumentLog::defer_sync))
-    /// and [`Self::flush_wal`] runs once before returning, on both the
-    /// success and the error path. When the call returns `Ok`, every
-    /// document in the batch is as durable as a singular put.
+    /// end instead of one per record, on both the success and the error path.
+    /// When the call returns `Ok`, every document in the batch is as durable
+    /// as a singular put.
     ///
     /// # Parameters
     ///
@@ -1966,6 +2034,10 @@ impl Engine {
     /// exactly as for a singular put. Once writes stopped, the first
     /// document fails the batch, with [`LaurusError::WritesStopped`] in the
     /// error's `source` field.
+    ///
+    /// If the fsync at the end fails, returns its error, with every document
+    /// applied but perhaps lost in a crash, and writes stop until the index is
+    /// reopened, unless a later flush can still mend it (Issue #2062).
     pub async fn put_documents(&self, docs: Vec<(String, Document)>) -> Result<()> {
         self.index_batch_internal(docs, false).await
     }
@@ -1998,9 +2070,10 @@ impl Engine {
     /// Shared sequential loop behind [`Self::put_documents`] /
     /// [`Self::add_documents`].
     ///
-    /// Wraps per-document [`Self::index_internal`] calls in a WAL
-    /// sync-deferral scope and flushes the WAL exactly once at batch end on
-    /// both exit paths, converting the first per-document failure into
+    /// Calls [`Self::index_internal`] per document, which leaves the
+    /// document's WAL record unsynced, and flushes the WAL exactly once at
+    /// batch end on both exit paths, converting the first per-document
+    /// failure into
     /// [`LaurusError::BatchIngest`](crate::error::LaurusError::BatchIngest).
     ///
     /// # Parameters
@@ -2013,7 +2086,8 @@ impl Engine {
     ///
     /// Returns [`LaurusError::BatchIngest`](crate::error::LaurusError::BatchIngest) on the first failing document,
     /// or the WAL flush error if the batch applied fully but the final
-    /// fsync failed (retrying the whole batch is idempotent).
+    /// fsync failed, after which writes stop until the index is reopened
+    /// (Issue #2062); retrying the whole batch then is idempotent.
     async fn index_batch_internal(
         &self,
         docs: Vec<(String, Document)>,
@@ -2022,9 +2096,9 @@ impl Engine {
         if docs.is_empty() {
             return Ok(());
         }
-        let deferral = self.log.defer_sync();
         let total = docs.len();
         let mut docs = Arc::new(docs);
+        let mut last_seq = 0;
         let mut ahead = std::collections::VecDeque::new();
         for index in 0..total {
             if ahead.is_empty() {
@@ -2033,35 +2107,35 @@ impl Engine {
             let analyzed = ahead.pop_front().flatten();
             let taken = Arc::get_mut(&mut docs).expect("the analysis gave the batch back");
             let (id, doc) = std::mem::take(&mut taken[index]);
-            if let Err(e) = self.index_internal(&id, doc, as_chunk, analyzed).await {
-                drop(deferral);
-                // Make the applied prefix durable before reporting the
-                // failure, keeping the per-record durability contract at
-                // batch granularity. If the fsync itself fails the records
-                // stay marked dirty and are retried by the next flush_wal /
-                // commit, so the per-document error remains the primary one.
-                let _ = self.log.flush_wal();
-                return Err(crate::error::LaurusError::BatchIngest {
-                    failed_index: index,
-                    failed_id: id,
-                    applied: index,
-                    source: Box::new(e),
-                });
+            match self.index_internal(&id, doc, as_chunk, analyzed).await {
+                Ok(seq) => last_seq = seq,
+                Err(e) => {
+                    // Make the applied prefix durable before reporting the
+                    // failure, keeping the per-record durability contract at
+                    // batch granularity. If the fsync itself fails, the next
+                    // write and the next commit report that, so the
+                    // per-document error remains the primary one.
+                    let _ = self.log.wait_durable(last_seq).await;
+                    return Err(crate::error::LaurusError::BatchIngest {
+                        failed_index: index,
+                        failed_id: id,
+                        applied: index,
+                        source: Box::new(e),
+                    });
+                }
             }
             // Auto-commit every `n` documents *within* the batch (#890). The
-            // commit's own `flush_wal` is deferral-independent, so each chunk
-            // becomes durable in one fsync + one ladder (group-commit per
-            // chunk), leaving the sync-deferral scope intact for the rest of
-            // the loop. A commit failure is distinct from a per-document
-            // failure: surface it directly (the applied prefix stays in the
-            // WAL and replays on recovery) rather than as a `BatchIngest`.
-            if let Err(e) = self.maybe_auto_commit().await {
-                drop(deferral);
-                return Err(e);
-            }
+            // commit flushes the WAL itself, so each chunk becomes durable in
+            // one fsync + one ladder (group-commit per chunk). A commit
+            // failure is distinct from a per-document failure: surface it
+            // directly (the applied prefix stays in the WAL and replays on
+            // recovery) rather than as a `BatchIngest`.
+            self.maybe_auto_commit().await?;
         }
-        drop(deferral);
-        self.log.flush_wal()
+        self.log
+            .wait_durable(last_seq)
+            .await
+            .map_err(|e| self.write_stop.record_if_closed(&self.log, e))
     }
 
     /// Analyze the next of a batch's documents ahead of their turn, on this
@@ -2183,14 +2257,15 @@ impl Engine {
     ///
     /// # Returns
     ///
-    /// The internal id the document got.
+    /// The sequence number of the document's WAL record, for the caller to
+    /// make durable before it acknowledges the write (Issue #2062).
     async fn index_internal(
         &self,
         id: &str,
         mut doc: Document,
         as_chunk: bool,
         ahead: Option<AnalyzedAhead>,
-    ) -> Result<u64> {
+    ) -> Result<SeqNumber> {
         // 1. Inject _id field
         use crate::data::DataValue;
         doc.fields
@@ -2311,7 +2386,7 @@ impl Engine {
         // document or waited for the vector writer; nothing durable has
         // happened yet (Issue #1492).
         self.write_stop.check()?;
-        let doc_id = self.write_put(id, &doc, previous, prepared, &mut vector)?;
+        let seq = self.write_put(id, &doc, previous, prepared, &mut vector)?;
         drop(vector);
 
         // 7. Count the applied document toward the auto-commit threshold. The
@@ -2320,7 +2395,28 @@ impl Engine {
         // a commit failure never masquerades as a per-document index failure.
         self.docs_since_commit.fetch_add(1, Ordering::AcqRel);
 
-        Ok(doc_id)
+        Ok(seq)
+    }
+
+    /// Wait until a single write's WAL record, and all before it, are durable
+    /// as the [`WalSyncPolicy`] requires, before the write is acknowledged
+    /// (Issue #2062). The write has released its locks by now, so that others
+    /// go on, and those that wait as well share one fsync. Cancelled here, the
+    /// write stays applied, and is durable after the WAL's next fsync.
+    ///
+    /// # Arguments
+    ///
+    /// * `seq` - The record's sequence number.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the fsync fails, and stops writes (Issue #1492):
+    /// the stores hold the write, the WAL may not.
+    async fn make_durable(&self, seq: SeqNumber) -> Result<()> {
+        self.log
+            .wait_acknowledgeable(seq)
+            .await
+            .map_err(|e| self.write_stop.record(e))
     }
 
     /// Everything of a put from its WAL append to its finish: append one
@@ -2352,7 +2448,8 @@ impl Engine {
     ///
     /// # Returns
     ///
-    /// The internal id the WAL append assigned to the document.
+    /// The sequence number of the WAL record, which is not durable yet (see
+    /// [`Self::make_durable`]).
     ///
     /// # Errors
     ///
@@ -2365,14 +2462,14 @@ impl Engine {
         previous: Vec<u64>,
         prepared: PreparedPut,
         vector: &mut VectorWriteLock<'_>,
-    ) -> Result<u64> {
+    ) -> Result<SeqNumber> {
         // 3. Write-Ahead Log: assign doc_id + persist (before any index
         // updates). From here on a failure stops writes (Issue #1492): the
         // WAL then holds a mutation the stores may not, and the replay on
         // the next open, not this process, decides its outcome.
         let (doc_id, seq) = self
             .log
-            .append_put(id, doc, &previous)
+            .record_put(id, doc, &previous)
             .map_err(|e| self.write_stop.record(e))?;
         // Until both stores hold the whole put, the guard keeps commits from
         // truncating or checkpointing past its record (Issue #1499).
@@ -2380,12 +2477,16 @@ impl Engine {
         let applied = previous
             .iter()
             .try_for_each(|&previous| self.apply_delete(previous, vector))
-            .and_then(|()| self.apply_upsert(doc_id, prepared, vector));
+            .and_then(|()| {
+                #[cfg(test)]
+                test_hooks::run_after_previous_deleted();
+                self.apply_upsert(doc_id, prepared, vector)
+            });
         match applied {
             Ok(()) => applying.finish(),
             Err(e) => return Err(applying.fail(e)),
         }
-        Ok(doc_id)
+        Ok(seq)
     }
 
     /// Steps 4 and 5 of [`Self::index_internal`]: everything after the
@@ -2679,6 +2780,21 @@ impl Engine {
     /// deletion fails for any matched document, or
     /// [`LaurusError::WritesStopped`] once writes stopped.
     pub async fn delete_documents(&self, id: &str) -> Result<()> {
+        let seq = self.delete_internal(id).await?;
+        self.make_durable(seq).await
+    }
+
+    /// Delete the documents of an id: [`Self::delete_documents`] up to its
+    /// finish, with every lock released when it returns.
+    ///
+    /// # Returns
+    ///
+    /// The sequence number of the delete's WAL record, for the caller to make
+    /// durable. Without a document to delete it is that of the last record
+    /// appended: a delete of the same id at the same time may be why there is
+    /// none, and until its record is durable, a crash brings the documents
+    /// back (Issue #2062).
+    async fn delete_internal(&self, id: &str) -> Result<SeqNumber> {
         // Same-id serialization as the upsert path (#1049): without it a
         // delete can interleave between a concurrent upsert's own delete and
         // its add, so the upsert's new version outlives the delete that was
@@ -2691,21 +2807,24 @@ impl Engine {
         // A failure looking up the documents does not stop writes, since
         // nothing is durable yet.
         let doc_ids = self.lexical.find_doc_ids_by_term("_id", id)?;
-        if !doc_ids.is_empty() {
-            // Lock what the vector deletes need before the WAL append, as a
-            // put locks the vector writer (Issue #1517): this is the
-            // delete's last await, so from the append on it runs to its
-            // finish without waiting. Soft deletion needs no lock, so it
-            // does not wait for a commit either.
-            let mut vector = self.vector.lock_writer_for_delete().await?;
-            self.write_stop.check()?;
-            self.write_delete(id, &doc_ids, &mut vector)?;
+        if doc_ids.is_empty() {
+            return Ok(self.log.last_seq());
         }
-        // Re-assert per-record durability: a concurrent batch may hold a WAL
-        // sync-deferral scope, which would otherwise leave these acknowledged
-        // deletes unsynced. A no-op when the appends already self-synced.
-        self.log.ensure_per_record_durability()?;
-        Ok(())
+        // Lock what the vector deletes need before the WAL append, as a
+        // put locks the vector writer (Issue #1517): this is the
+        // delete's last await, so from the append on it runs to its
+        // finish without waiting. Soft deletion needs no lock, so it
+        // does not wait for a commit either. The delete is then applied
+        // only once its record is durable (see `write_delete`), which a
+        // policy that defers the fsync would have to do for each delete:
+        // there it takes the writer as a put does (Issue #2063).
+        let mut vector = if self.log.acknowledges_before_durable() {
+            self.vector.lock_writer().await?
+        } else {
+            self.vector.lock_writer_for_delete().await?
+        };
+        self.write_stop.check()?;
+        self.write_delete(id, &doc_ids, &mut vector)
     }
 
     /// The shard serializing mutations of `id` (#1049).
@@ -2744,6 +2863,11 @@ impl Engine {
     /// * `vector` - What the vector store needs to delete them, locked
     ///   before the WAL append.
     ///
+    /// # Returns
+    ///
+    /// The sequence number of the WAL record, which may not be durable yet
+    /// (see [`Self::make_durable`]).
+    ///
     /// # Errors
     ///
     /// Returns an error if the WAL append, or a lexical or vector deletion,
@@ -2753,12 +2877,22 @@ impl Engine {
         id: &str,
         doc_ids: &[u64],
         vector: &mut VectorWriteLock<'_>,
-    ) -> Result<()> {
+    ) -> Result<SeqNumber> {
         // 1. Write to log
         let seq = self
             .log
-            .append_delete(doc_ids, id)
+            .record_delete(doc_ids, id)
             .map_err(|e| self.write_stop.record(e))?;
+        // Without the vector writer's lock (Issue #624), a commit may persist
+        // the marks of the deleted vectors at any moment once they are made,
+        // so the record is made durable first. Under that lock, a commit
+        // flushes the WAL before it persists anything, and the caller waits
+        // for the record after the lock is released (Issue #2063).
+        if !vector.holds_writer() {
+            self.log
+                .ensure_durable(seq)
+                .map_err(|e| self.write_stop.record(e))?;
+        }
         // Until both stores hold the whole delete, the guard keeps commits
         // from truncating or checkpointing past its record (Issue #1499).
         let applying = self.applying(seq, None);
@@ -2768,7 +2902,7 @@ impl Engine {
         match deleted {
             Ok(()) => {
                 applying.finish();
-                Ok(())
+                Ok(seq)
             }
             Err(e) => Err(applying.fail(e)),
         }
@@ -2799,6 +2933,7 @@ impl Engine {
     /// #1798).
     fn applying(&self, seq: u64, doc_id: Option<u64>) -> Applying<'_> {
         Applying {
+            log: &self.log,
             applied: &self.applied,
             write_stop: &self.write_stop,
             seq,
@@ -2812,7 +2947,9 @@ impl Engine {
     /// Persists state in a fixed order — the **commit durability ladder** — that
     /// makes a crash at any step recoverable (Issue #821):
     ///
-    /// 1. `flush_wal()` — force the WAL durable (the hard barrier).
+    /// 1. `flush_wal()` — force the WAL durable (the hard barrier). Steps 2
+    ///    and 3 do so again once they hold their writer's lock, for the writes
+    ///    applied since (Issue #2063).
     /// 2. `lexical.commit_through(watermark)` — materialize + fsync the
     ///    lexical store, persisting the watermark as its `last_wal_seq`
     ///    checkpoint.
@@ -2921,7 +3058,8 @@ impl Engine {
     /// [`commit`](Self::commit) (Issue #542).
     ///
     /// Under the default [`WalSyncPolicy::PerRecord`] this is a near-no-op: each
-    /// `add`/`delete` already fsyncs, so there is nothing pending. Under
+    /// `add`/`delete` that returned is durable already, so that only those
+    /// still running, such as a batch, have anything pending. Under
     /// [`WalSyncPolicy::Group`] appends defer their fsync, so this is the way to
     /// bound the crash-loss window at an application-chosen point — analogous to
     /// SQLite's manual WAL checkpoint — without paying the cost of materializing
@@ -2929,9 +3067,12 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// Returns an error if flushing or fsyncing the open WAL writer fails.
+    /// Returns an error if flushing or fsyncing the open WAL writer fails, or
+    /// if an fsync failed before (Issue #2062).
     pub fn flush_wal(&self) -> Result<()> {
-        self.log.flush_wal()
+        self.log
+            .flush_wal()
+            .map_err(|e| self.write_stop.record_if_closed(&self.log, e))
     }
 
     /// Get combined index statistics from both the lexical and vector stores.
@@ -7296,8 +7437,8 @@ impl EngineBuilder {
     /// Set the WAL durability policy (Issue #542).
     ///
     /// Defaults to [`WalSyncPolicy::PerRecord`], where every `add`/`delete`
-    /// fsyncs the WAL before returning, so a successful write can never be lost
-    /// to a crash. Switch to [`WalSyncPolicy::Group`] to defer and batch the
+    /// waits for an fsync of the WAL before returning, so a successful write can
+    /// never be lost to a crash; writes that wait at the same time share one. Switch to [`WalSyncPolicy::Group`] to defer and batch the
     /// fsync — much higher ingest throughput at the cost of losing up to the
     /// last unsynced batch on a crash. [`Engine::commit`] is a hard durability
     /// barrier under both policies, and [`Engine::flush_wal`] forces a flush on
@@ -10744,44 +10885,46 @@ mod tests {
         );
     }
 
-    /// #551: singular writes acknowledged while a **concurrent batch** holds
-    /// the WAL sync-deferral scope must keep their per-record durability —
-    /// the deferral flag is global, so without the explicit re-assertion in
-    /// `put_document` / `add_document` / `delete_documents` their records
-    /// would be left unsynced until the batch ends.
+    /// Issues #551 and #2062: a singular write is durable when it is
+    /// acknowledged, and with it the records other writes left unsynced, such
+    /// as those of a batch in flight. A delete that finds nothing is no
+    /// exception: another delete of the id may be why, whose record a crash
+    /// would lose otherwise.
     #[tokio::test]
-    async fn test_singular_writes_stay_durable_during_concurrent_batch_deferral() {
+    async fn a_singular_write_is_durable_when_it_is_acknowledged() {
         let engine = title_only_engine().await;
-        engine
-            .put_document("seed", batch_entry("seed", "seed").1)
-            .await
-            .unwrap();
+        let foreign = |i: usize| {
+            let doc = batch_entry("foreign", "foreign").1;
+            engine
+                .log
+                .record_put(&format!("foreign{i}"), &doc, &[])
+                .unwrap();
+            assert!(engine.log.wal_is_dirty(), "the batch's record is unsynced");
+        };
 
-        // Simulate an in-flight put_documents batch on another task.
-        let _foreign_batch = engine.log.defer_sync();
-
+        foreign(0);
         engine
             .put_document("a", batch_entry("a", "a").1)
             .await
             .unwrap();
-        assert!(
-            !engine.log.wal_is_dirty(),
-            "a singular put must be fsync'd before ack even during a batch"
-        );
+        assert!(!engine.log.wal_is_dirty(), "a put must be synced");
 
+        foreign(1);
         engine
             .add_document("b", batch_entry("b", "b").1)
             .await
             .unwrap();
-        assert!(
-            !engine.log.wal_is_dirty(),
-            "a singular add must be fsync'd before ack even during a batch"
-        );
+        assert!(!engine.log.wal_is_dirty(), "an add must be synced");
 
-        engine.delete_documents("seed").await.unwrap();
+        foreign(2);
+        engine.delete_documents("a").await.unwrap();
+        assert!(!engine.log.wal_is_dirty(), "a delete must be synced");
+
+        foreign(3);
+        engine.delete_documents("a").await.unwrap();
         assert!(
             !engine.log.wal_is_dirty(),
-            "a singular delete must be fsync'd before ack even during a batch"
+            "a delete that finds nothing must sync what it saw"
         );
     }
 
@@ -12837,8 +12980,12 @@ mod tests {
         let delete_seq = engine.log.last_seq();
         // The store commits of a commit that crashes before its truncate.
         let watermark = engine.applied.watermark();
-        engine.lexical.commit_through(watermark).unwrap();
-        engine.vector.commit_through(watermark).await.unwrap();
+        engine.lexical.commit_through(watermark, || Ok(())).unwrap();
+        engine
+            .vector
+            .commit_through(watermark, || Ok(()))
+            .await
+            .unwrap();
         assert!(engine.lexical.last_wal_seq() >= delete_seq);
         assert!(engine.vector.last_wal_seq() >= delete_seq);
         engine
@@ -12891,8 +13038,12 @@ mod tests {
         engine.delete_documents("a").await.unwrap();
         // The store commits of a commit that crashes before its truncate.
         let watermark = engine.applied.watermark();
-        engine.lexical.commit_through(watermark).unwrap();
-        engine.vector.commit_through(watermark).await.unwrap();
+        engine.lexical.commit_through(watermark, || Ok(())).unwrap();
+        engine
+            .vector
+            .commit_through(watermark, || Ok(()))
+            .await
+            .unwrap();
         std::mem::forget(engine);
 
         let reopened = Engine::new(storage.clone(), schema).await.unwrap();
