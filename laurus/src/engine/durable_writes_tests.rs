@@ -358,7 +358,7 @@ fn a_put_between_the_commits_of_the_stores_loses_no_vector() {
     let put = Arc::clone(&engine);
     test_hooks::set_after_lexical_commit(move || {
         // Applied, and not durable yet.
-        let put = put.index_internal("a", with_vector("new"), false, None);
+        let put = put.index_internal("a", with_vector("new"), false, None, None);
         futures::executor::block_on(put).unwrap();
     });
     let (left, at) = (Arc::clone(&crashed), storage.clone());

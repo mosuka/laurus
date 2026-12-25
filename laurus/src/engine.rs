@@ -2,6 +2,8 @@
 mod analyze_ahead_tests;
 mod applied_seqs;
 #[cfg(test)]
+mod batch_turn_tests;
+#[cfg(test)]
 mod dsl_vector_patterns_tests;
 #[cfg(test)]
 mod durable_writes_tests;
@@ -451,6 +453,7 @@ async fn run_commit_ladder(
 #[cfg(test)]
 pub(crate) mod test_hooks {
     use std::cell::{Cell, RefCell};
+    use std::time::Duration;
 
     type Hook = Box<dyn FnOnce()>;
 
@@ -463,6 +466,18 @@ pub(crate) mod test_hooks {
         static FROM_STORED_TOKENS: Cell<usize> = const { Cell::new(0) };
         static ANALYZED_AHEAD: Cell<usize> = const { Cell::new(0) };
         static WINDOWS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+        static LONGEST_TURN: Cell<Duration> = const { Cell::new(Duration::MAX) };
+    }
+
+    /// Have the turns of the batches on this thread last for `longest`
+    /// (Issue #2060), and not, as in the other tests, up to 256 documents
+    /// however long they take.
+    pub(crate) fn set_longest_turn(longest: Duration) {
+        LONGEST_TURN.set(longest);
+    }
+
+    pub(super) fn longest_turn() -> Duration {
+        LONGEST_TURN.get()
     }
 
     /// Record the documents of a window analyzed ahead (Issue #2053).
@@ -1004,6 +1019,124 @@ struct AnalyzedAhead {
     analyzed: AnalyzedDocument,
 }
 
+/// The next documents of a batch, from [`Engine::analyze_ahead`].
+struct Window {
+    /// An entry for each document that is not applied yet: its analysis, or
+    /// `None` for one to analyze when it is applied.
+    ahead: std::collections::VecDeque<Option<AnalyzedAhead>>,
+    /// Whether to apply them in turns (see [`BatchTurns`]).
+    in_turns: bool,
+}
+
+impl Window {
+    /// `len` documents to analyze when they are applied, as single puts are.
+    fn not_analyzed(len: usize) -> Self {
+        Self {
+            ahead: std::iter::repeat_with(|| None).take(len).collect(),
+            in_turns: false,
+        }
+    }
+}
+
+/// The turns a batch takes, one after another, at one of
+/// [`Engine::batch_turns`].
+struct BatchTurns<'a> {
+    lock: &'a tokio::sync::Mutex<()>,
+    held: Option<BatchTurn<'a>>,
+    /// Whether to apply the documents left of the window in turns.
+    wanted: bool,
+}
+
+struct BatchTurn<'a> {
+    _guard: tokio::sync::MutexGuard<'a, ()>,
+    started: crate::util::time::Timer,
+}
+
+impl<'a> BatchTurns<'a> {
+    /// The largest batch that uses each lock of [`Engine::batch_turns`] but
+    /// the last, which all longer ones use.
+    ///
+    /// A batch of 8 documents or more waits for turns of at most four times as
+    /// many this way. Behind turns of 256, a short one would wait much longer
+    /// than it does when the batches alternate by documents.
+    const SIZES: [usize; 2] = [32, 128];
+
+    /// How long a turn may last, which is looked at before each document:
+    /// other tasks of its thread wait for it as well. 256 passages of 60 words
+    /// take about 3 ms.
+    #[cfg_attr(test, allow(dead_code))]
+    const LONGEST: Duration = Duration::from_millis(5);
+
+    /// The turns of a batch of `docs` documents.
+    fn new(engine: &'a Engine, docs: usize) -> Self {
+        let size = Self::SIZES.partition_point(|&most| most < docs);
+        Self {
+            lock: &engine.batch_turns[size],
+            held: None,
+            wanted: false,
+        }
+    }
+
+    /// Before each document: wait for a turn if it is to be applied in one,
+    /// unless the current turn goes on.
+    async fn next_document(&mut self) {
+        if !self.wanted {
+            return;
+        }
+        #[cfg(not(test))]
+        let longest = Self::LONGEST;
+        #[cfg(test)]
+        let longest = test_hooks::longest_turn();
+        if let Some(turn) = &self.held
+            && turn.started.elapsed() >= longest
+        {
+            self.end().await;
+        }
+        if self.held.is_none() {
+            self.held = Some(BatchTurn {
+                _guard: self.lock.lock().await,
+                started: crate::util::time::Timer::now(),
+            });
+        }
+    }
+
+    /// End this turn, and yield to the other tasks of the thread.
+    ///
+    /// The documents applied in a turn do not yield themselves. The next batch
+    /// has the turn from here on, and it may be a task that only this thread
+    /// can run: it must not wait until a commit or a sync of this call is over.
+    async fn end(&mut self) {
+        self.held = None;
+        #[cfg(feature = "native")]
+        if self.wanted {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Run `apply`, which applies a document during a turn, without yielding.
+    ///
+    /// Tokio makes a task yield after a number of lock operations, even if the
+    /// locks are free. During a turn, that would keep other batches waiting as
+    /// well.
+    async fn without_yielding<T>(apply: impl Future<Output = T>) -> T {
+        #[cfg(feature = "native")]
+        let apply = tokio::task::unconstrained(apply);
+        apply.await
+    }
+
+    /// End this turn before the call waits for something else. The next
+    /// document waits for another turn.
+    fn give_back(&mut self) {
+        self.held = None;
+    }
+
+    /// End this turn, and apply the rest of the window without one.
+    fn give_up(&mut self) {
+        self.held = None;
+        self.wanted = false;
+    }
+}
+
 /// The analyses of a window of a batch, for [`fanout::run`], one document
 /// each (Issue #2053).
 struct AnalyzeJobs {
@@ -1194,10 +1327,28 @@ pub struct Engine {
     /// time, under the vector writer lock (Issue #1517; see [`Self::vector`]).
     ///
     /// A `tokio::sync::Mutex` because the guard is held across `await`
-    /// points. It is the OUTERMOST lock wherever it is taken, so it cannot
-    /// invert against the lexical writer → searcher order that
+    /// points. Only one of [`Self::batch_turns`] is ever held when it is taken,
+    /// so it cannot invert against the lexical writer → searcher order that
     /// [`LexicalStore::find_doc_ids_by_term`] maintains.
     id_locks: Arc<Vec<tokio::sync::Mutex<()>>>,
+    /// One of them is held by a batch while it applies the documents it
+    /// analyzed ahead (Issue #2060); see [`BatchTurns`].
+    ///
+    /// They make batches at the same time faster, and the index does not
+    /// depend on them: without them, batches hand each other the locks of the
+    /// stores and of the WAL for every document, which takes longer than
+    /// applying it. [`Self::id_locks`], [`Self::schema_change_lock`] and the
+    /// vector writer protect the documents of a batch as they do any other.
+    /// Single writes, commits, schema changes, and batches of another size,
+    /// go in between them.
+    ///
+    /// The outermost locks: a batch takes one of them while it holds no other
+    /// lock, and nothing that a batch waits for during its turn waits for a
+    /// turn itself. What keeps only some batches waiting must not keep all of
+    /// them, so a batch gives the turn back before it waits for an id's lock,
+    /// which a put may hold while it embeds, and before it embeds or analyzes
+    /// a document, commits, or waits for its last fsync.
+    batch_turns: [tokio::sync::Mutex<()>; BatchTurns::SIZES.len() + 1],
     /// Guards ingestion against a concurrent [`Self::update_field`] (Issue
     /// #1079), [`Self::add_field`] or [`Self::delete_field`] (Issue #1492).
     /// Ingestion (`index_internal`, `delete_documents`) takes a read lock —
@@ -1213,7 +1364,7 @@ pub struct Engine {
     /// A `tokio::sync::RwLock` because the guard must be held across
     /// `await` points (a `parking_lot::RwLock` guard is not `Send` across
     /// one). Taken *after* an [`Self::id_lock`] guard wherever both are
-    /// held, since `id_locks` is documented as the outermost lock.
+    /// held.
     ///
     /// It holds the generation of the fields, which every schema change
     /// raises as soon as it has the lock (Issue #2053): what was worked out
@@ -1951,7 +2102,7 @@ impl Engine {
     /// or vector store fails, or [`LaurusError::WritesStopped`] once writes
     /// stopped.
     pub async fn put_document(&self, id: &str, doc: Document) -> Result<()> {
-        let seq = self.index_internal(id, doc, false, None).await?;
+        let seq = self.index_internal(id, doc, false, None, None).await?;
         self.make_durable(seq).await?;
         // Auto-commit if the CommitPolicy threshold was reached (#890).
         self.maybe_auto_commit().await?;
@@ -1987,7 +2138,7 @@ impl Engine {
     /// into either the lexical or vector store fails, or
     /// [`LaurusError::WritesStopped`] once writes stopped.
     pub async fn add_document(&self, id: &str, doc: Document) -> Result<()> {
-        let seq = self.index_internal(id, doc, true, None).await?;
+        let seq = self.index_internal(id, doc, true, None, None).await?;
         self.make_durable(seq).await?;
         // Auto-commit if the CommitPolicy threshold was reached (#890).
         self.maybe_auto_commit().await?;
@@ -2004,6 +2155,15 @@ impl Engine {
     /// occurrence wins). Only their lexical analysis runs ahead of that, for
     /// up to 256 documents at a time, on the calling thread and on up to half
     /// of the threads of rayon's pool (Issue #2053).
+    ///
+    /// Batches put at the same time take turns with the documents they
+    /// analyzed ahead (Issue #2060), up to 256 of them or for a few
+    /// milliseconds, which is faster than one document each. Those of at most
+    /// 32 documents, those of at most 128, and longer ones do not wait for each
+    /// other. Single writes, commits and searches do not wait for a turn,
+    /// except on the call's own thread, which it yields at the end of each
+    /// turn. A batch that is no longer polled may keep others waiting, as any
+    /// call that holds a lock may: drop it instead.
     ///
     /// Under the default [`WalSyncPolicy::PerRecord`](crate::store::log::WalSyncPolicy)
     /// the whole batch is made durable with a **single WAL fsync** at batch
@@ -2075,6 +2235,8 @@ impl Engine {
     /// batch end on both exit paths, converting the first per-document
     /// failure into
     /// [`LaurusError::BatchIngest`](crate::error::LaurusError::BatchIngest).
+    /// The documents of a [`Window`] are applied in turns if it says so (see
+    /// [`BatchTurns`]). Dropping the call gives the turn back.
     ///
     /// # Parameters
     ///
@@ -2099,17 +2261,29 @@ impl Engine {
         let total = docs.len();
         let mut docs = Arc::new(docs);
         let mut last_seq = 0;
-        let mut ahead = std::collections::VecDeque::new();
+        let mut window = Window::not_analyzed(0);
+        let mut turns = BatchTurns::new(self, total);
         for index in 0..total {
-            if ahead.is_empty() {
-                ahead = self.analyze_ahead(&docs, index).await;
+            if window.ahead.is_empty() {
+                turns.end().await;
+                window = self.analyze_ahead(&docs, index).await;
+                turns.wanted = window.in_turns;
             }
-            let analyzed = ahead.pop_front().flatten();
+            turns.next_document().await;
+            let analyzed = window.ahead.pop_front().flatten();
             let taken = Arc::get_mut(&mut docs).expect("the analysis gave the batch back");
             let (id, doc) = std::mem::take(&mut taken[index]);
-            match self.index_internal(&id, doc, as_chunk, analyzed).await {
+            let in_a_turn = turns.held.is_some();
+            let apply = self.index_internal(&id, doc, as_chunk, analyzed, Some(&mut turns));
+            let applied = if in_a_turn {
+                BatchTurns::without_yielding(apply).await
+            } else {
+                apply.await
+            };
+            match applied {
                 Ok(seq) => last_seq = seq,
                 Err(e) => {
+                    turns.end().await;
                     // Make the applied prefix durable before reporting the
                     // failure, keeping the per-record durability contract at
                     // batch granularity. If the fsync itself fails, the next
@@ -2130,8 +2304,13 @@ impl Engine {
             // failure is distinct from a per-document failure: surface it
             // directly (the applied prefix stays in the WAL and replays on
             // recovery) rather than as a `BatchIngest`.
-            self.maybe_auto_commit().await?;
+            if self.auto_commit_is_due() {
+                turns.end().await;
+                // Another call may have committed meanwhile.
+                self.maybe_auto_commit().await?;
+            }
         }
+        turns.end().await;
         self.log
             .wait_durable(last_seq)
             .await
@@ -2162,13 +2341,10 @@ impl Engine {
     ///
     /// # Returns
     ///
-    /// An entry for each of the next documents, at least one: its analysis,
-    /// or `None` for a document to analyze at its turn.
-    async fn analyze_ahead(
-        &self,
-        docs: &Arc<Vec<(String, Document)>>,
-        first: usize,
-    ) -> std::collections::VecDeque<Option<AnalyzedAhead>> {
+    /// The next documents, at least one, with their analyses. They are to be
+    /// applied in turns if all of them were analyzed here, and none has
+    /// vectors that take long to prepare.
+    async fn analyze_ahead(&self, docs: &Arc<Vec<(String, Document)>>, first: usize) -> Window {
         /// The documents of a window, and their weight (see
         /// [`analysis_weight`]), which bound the memory the analyses take:
         /// that of a text takes about a hundred times the text.
@@ -2179,21 +2355,21 @@ impl Engine {
         const MIN_DOCS: usize = 8;
         const MIN_WEIGHT: usize = 16 << 10;
 
-        let at_their_turn = |n: usize| std::iter::repeat_with(|| None).take(n).collect();
         let left = &docs[first..];
         if cfg!(target_arch = "wasm32") || left.len() < 2 || self.write_stop.check().is_err() {
-            return at_their_turn(1);
+            return Window::not_analyzed(1);
         }
         let schema_guard = self.schema_change_lock.read().await;
         // A writer that cannot be created fails the document at its turn.
         let Ok(analyzer) = self.lexical.field_analyzer() else {
-            return at_their_turn(1);
+            return Window::not_analyzed(1);
         };
         // The names of the fields to analyze are copied, so that the schema's
         // lock is not held during the analysis: a commit may wait for it, and
         // the searches behind that commit.
         let mut lexical_fields = ahash::AHashSet::new();
         let (mut len, mut weight) = (0, 0);
+        let mut in_turns = true;
         {
             let schema = self.schema.read();
             let dynamic = schema.dynamic_field_policy == schema::DynamicFieldPolicy::Dynamic;
@@ -2209,6 +2385,7 @@ impl Engine {
                     break;
                 }
                 len += 1;
+                in_turns &= !Self::prepares_vectors_at_length(&schema, doc);
                 for (name, value) in Self::lexical_fields(&schema, doc) {
                     weight += analysis_weight(value);
                     if name != schema::RESERVED_ID_FIELD && !lexical_fields.contains(name) {
@@ -2220,7 +2397,7 @@ impl Engine {
         let generation = *schema_guard;
         drop(schema_guard);
         if len < 2 || (len < MIN_DOCS && weight < MIN_WEIGHT) {
-            return at_their_turn(len.max(1));
+            return Window::not_analyzed(len.max(1));
         }
 
         #[cfg(test)]
@@ -2242,7 +2419,26 @@ impl Engine {
                 analyzed,
             });
         }
-        analyses.into()
+        Window {
+            // One that is missing would be analyzed during the turn.
+            in_turns: in_turns && analyses.iter().all(Option::is_some),
+            ahead: analyses.into(),
+        }
+    }
+
+    /// Whether `doc` holds a value for a vector field that takes more than a
+    /// copy to prepare: text or bytes, which are embedded, or an array of
+    /// token vectors, which may be pooled.
+    fn prepares_vectors_at_length(schema: &Schema, doc: &Document) -> bool {
+        doc.fields.iter().any(|(name, value)| {
+            matches!(
+                value,
+                DataValue::Text(_) | DataValue::Bytes(..) | DataValue::VectorArray(_)
+            ) && schema
+                .fields
+                .get(name)
+                .is_some_and(|option| option.is_vector())
+        })
     }
 
     /// Index one document: the body of the single and the batched puts.
@@ -2254,6 +2450,10 @@ impl Engine {
     /// * `as_chunk` - `false` to replace the id's versions, `true` to add one.
     /// * `ahead` - The document's analysis, when [`Self::analyze_ahead`] made
     ///   one. It is used if the fields have not changed since.
+    /// * `turns` - Those of the batch it belongs to. The current one, if any,
+    ///   ends early if the document has to wait for its id's lock, and with it
+    ///   all of the window's if the fields have changed, so that the documents
+    ///   are analyzed again.
     ///
     /// # Returns
     ///
@@ -2265,6 +2465,7 @@ impl Engine {
         mut doc: Document,
         as_chunk: bool,
         ahead: Option<AnalyzedAhead>,
+        mut turns: Option<&mut BatchTurns<'_>>,
     ) -> Result<SeqNumber> {
         // 1. Inject _id field
         use crate::data::DataValue;
@@ -2286,7 +2487,15 @@ impl Engine {
             // undeclared fields to the schema. `add_field` takes
             // `schema_change_lock` for writing, so this runs before the put
             // takes it below (Issue #1498).
-            if dynamic {
+            let undeclared = dynamic && {
+                let schema = self.schema.read();
+                let mut fields = doc.fields.iter();
+                fields.any(|(name, value)| Self::needs_field(&schema, name, value))
+            };
+            if undeclared {
+                if let Some(turns) = &mut turns {
+                    turns.give_up();
+                }
                 self.add_undeclared_fields(&doc).await?;
             }
             // Serialize everything that follows against other mutations of
@@ -2296,14 +2505,22 @@ impl Engine {
             // versions. Held across the whole sequence, including the WAL
             // append, so the log's record order for an id matches the order
             // the stores applied them in.
-            let id_guard = self.id_lock(id).lock().await;
+            let id_lock = self.id_lock(id);
+            let id_guard = match id_lock.try_lock() {
+                Ok(guard) => guard,
+                Err(_) => {
+                    if let Some(turns) = &mut turns {
+                        turns.give_back();
+                    }
+                    id_lock.lock().await
+                }
+            };
             // Keep `update_field`, `add_field` and `delete_field` from
             // changing the fields from here to the end of this mutation,
             // including the internal delete below (Issues #1079, #1492):
             // the document is checked against the schema, coerced to its
             // fields' options, embedded, analyzed and written under the same
-            // fields (Issue #1498). Taken after `id_guard`, the outermost
-            // lock.
+            // fields (Issue #1498). Taken after `id_guard`, as everywhere.
             let schema_guard = self.schema_change_lock.read().await;
             // Refuse before any work once writes stopped (Issue #1492).
             self.write_stop.check()?;
@@ -2322,6 +2539,14 @@ impl Engine {
             // after the delete does.
         };
 
+        // The fields the document was analyzed for are those it is indexed
+        // under, or it is analyzed below (Issue #2053), and perhaps embedded:
+        // the rest of its window no longer is what it was analyzed as.
+        let ahead = ahead.filter(|ahead| ahead.generation == *schema_guard);
+        if let (None, Some(turns)) = (&ahead, turns) {
+            turns.give_up();
+        }
+
         // 2. Prepare the vector document (extract vector fields only) and embed
         // it BEFORE anything durable or destructive happens (Issue #1326): a
         // document whose embedding is rejected (unsupported input type, wrong
@@ -2338,14 +2563,12 @@ impl Engine {
         // version, and the record replayed into the same analyzer error on
         // every later open. Only buffering is left for after the append.
         let lexical = match ahead {
-            // The fields the document was analyzed for are those it is
-            // indexed under (Issue #2053).
-            Some(ahead) if ahead.generation == *schema_guard => {
+            Some(ahead) => {
                 #[cfg(test)]
                 test_hooks::record_analyzed_ahead();
                 self.lexical.prepare_analyzed(ahead.analyzed)?
             }
-            _ => {
+            None => {
                 // The fields cannot change under `schema_guard`, but a commit
                 // may still wait to write to the schema, and the searches
                 // behind it: its lock is not held during the analysis.
@@ -2532,34 +2755,39 @@ impl Engine {
         Ok(())
     }
 
-    /// Run the commit ladder if the [`CommitPolicy`] threshold has been reached.
-    ///
-    /// A no-op under [`CommitPolicy::Manual`] and [`CommitPolicy::EveryDocs`]
-    /// with a zero count. Under `EveryDocs(n)` with `n > 0` it commits once the
-    /// documents applied since the last commit reach `n`; [`Self::commit`]
-    /// resets the counter. Called at ingestion API boundaries (after each
-    /// singular put/add, and after each document inside a batch), never inside
-    /// [`Self::index_internal`], so its error is reported as a commit error
-    /// rather than a document-index failure.
-    ///
-    /// Also a no-op once writes stopped (Issue #1492): the document that
-    /// triggered it was applied and is in the WAL, so its caller is told
-    /// `Ok`, and the next write reports the stop.
+    /// Run the commit ladder if the [`CommitPolicy`] threshold has been reached
+    /// (see [`Self::auto_commit_is_due`]).
     ///
     /// # Errors
     ///
     /// Propagates any error from [`Self::commit`].
     async fn maybe_auto_commit(&self) -> Result<()> {
-        let CommitPolicy::EveryDocs(n) = self.commit_policy else {
-            return Ok(());
-        };
-        if self.write_stop.reason().is_some() {
-            return Ok(());
-        }
-        if n > 0 && self.docs_since_commit.load(Ordering::Acquire) >= n as u64 {
+        if self.auto_commit_is_due() {
             self.commit().await?;
         }
         Ok(())
+    }
+
+    /// Whether the [`CommitPolicy`] asks for a commit now.
+    ///
+    /// Never under [`CommitPolicy::Manual`] and [`CommitPolicy::EveryDocs`]
+    /// with a zero count. Under `EveryDocs(n)` with `n > 0`, once the
+    /// documents applied since the last commit reach `n`; [`Self::commit`]
+    /// resets the counter. Asked at ingestion API boundaries (after each
+    /// singular put/add, and after each document inside a batch), never inside
+    /// [`Self::index_internal`], so the commit's error is reported as a commit
+    /// error rather than a document-index failure.
+    ///
+    /// Not once writes stopped either (Issue #1492): the document that
+    /// reached the threshold was applied and is in the WAL, so its caller is
+    /// told `Ok`, and the next write reports the stop.
+    fn auto_commit_is_due(&self) -> bool {
+        let CommitPolicy::EveryDocs(n) = self.commit_policy else {
+            return false;
+        };
+        self.write_stop.reason().is_none()
+            && n > 0
+            && self.docs_since_commit.load(Ordering::Acquire) >= n as u64
     }
 
     /// Whether [`DynamicFieldPolicy::Dynamic`](schema::DynamicFieldPolicy::Dynamic)
@@ -7679,6 +7907,7 @@ impl EngineBuilder {
                     .map(|_| tokio::sync::Mutex::new(()))
                     .collect(),
             ),
+            batch_turns: Default::default(),
             schema_change_lock: tokio::sync::RwLock::new(0),
             write_stop,
             #[cfg(not(target_arch = "wasm32"))]
