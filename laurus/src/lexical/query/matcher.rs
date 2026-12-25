@@ -1931,6 +1931,417 @@ impl Matcher for NotMatcher {
     }
 }
 
+/// A matcher over the documents of a [`DocBitSet`] (Issue #2041): the
+/// documents a multi-term query matches on a segment where they are dense.
+///
+/// Moving to the next document scans the words from the current bit on, so
+/// it needs neither a sorted list of the documents nor a search in one.
+///
+/// `D` holds the set: the matcher owns it by default, and shares it in an
+/// `Arc` only where its owner takes it back (Issue #2045), since each move
+/// through the `Arc` reads one more pointer.
+#[derive(Debug)]
+pub struct BitSetMatcher<D = DocBitSet> {
+    /// The documents.
+    docs: D,
+    /// The current doc id, `u64::MAX` once exhausted.
+    doc: u64,
+    /// The number of documents.
+    cost: u64,
+}
+
+impl BitSetMatcher {
+    /// A matcher on the first document of `docs`.
+    pub fn new(docs: DocBitSet) -> Self {
+        let cost = docs.len();
+        Self::with_cost(docs, cost)
+    }
+}
+
+impl<D: Borrow<DocBitSet>> BitSetMatcher<D> {
+    /// A matcher on the first document of `docs`, which hold `cost`
+    /// documents. An `Arc<DocBitSet>` shares the set with its owner (Issue
+    /// #2045): a matcher that walks the set beside posting lists adds the
+    /// lists' documents to it once the walk is dropped, without copying it.
+    pub(crate) fn with_cost(docs: D, cost: u64) -> Self {
+        let doc = docs.borrow().first_at_or_after(0).unwrap_or(u64::MAX);
+        BitSetMatcher { docs, doc, cost }
+    }
+}
+
+impl<D: Borrow<DocBitSet> + Send + Debug + 'static> Matcher for BitSetMatcher<D> {
+    fn doc_id(&self) -> u64 {
+        self.doc
+    }
+
+    fn next(&mut self) -> Result<bool> {
+        if self.doc == u64::MAX {
+            return Ok(false);
+        }
+        self.doc = self
+            .docs
+            .borrow()
+            .first_at_or_after(self.doc + 1)
+            .unwrap_or(u64::MAX);
+        Ok(self.doc != u64::MAX)
+    }
+
+    fn skip_to(&mut self, target: u64) -> Result<bool> {
+        if self.doc == u64::MAX {
+            return Ok(false);
+        }
+        if target > self.doc {
+            self.doc = self
+                .docs
+                .borrow()
+                .first_at_or_after(target)
+                .unwrap_or(u64::MAX);
+        }
+        Ok(self.doc != u64::MAX)
+    }
+
+    fn cost(&self) -> u64 {
+        self.cost
+    }
+
+    fn is_exhausted(&self) -> bool {
+        self.doc == u64::MAX
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// A matcher that works with pre-computed document IDs.
+/// This is used for BKD Tree results where document IDs are already filtered.
+#[derive(Debug)]
+pub struct PreComputedMatcher {
+    /// Pre-sorted document IDs that match the query.
+    doc_ids: Vec<u64>,
+    /// Current position in the doc_ids vector.
+    current_index: usize,
+    /// Whether this matcher is exhausted.
+    exhausted: bool,
+}
+
+impl PreComputedMatcher {
+    /// Create a new pre-computed matcher with sorted document IDs.
+    pub fn new(mut doc_ids: Vec<u64>) -> Self {
+        doc_ids.sort_unstable();
+        doc_ids.dedup();
+
+        let exhausted = doc_ids.is_empty();
+
+        PreComputedMatcher {
+            doc_ids,
+            current_index: 0,
+            exhausted,
+        }
+    }
+
+    /// Create an empty pre-computed matcher.
+    pub fn empty() -> Self {
+        PreComputedMatcher {
+            doc_ids: Vec::new(),
+            current_index: 0,
+            exhausted: true,
+        }
+    }
+}
+
+impl Matcher for PreComputedMatcher {
+    fn doc_id(&self) -> u64 {
+        if self.exhausted || self.current_index >= self.doc_ids.len() {
+            u64::MAX
+        } else {
+            self.doc_ids[self.current_index]
+        }
+    }
+
+    fn next(&mut self) -> Result<bool> {
+        if self.exhausted {
+            return Ok(false);
+        }
+
+        self.current_index += 1;
+        if self.current_index >= self.doc_ids.len() {
+            self.exhausted = true;
+            Ok(false)
+        } else {
+            Ok(true)
+        }
+    }
+
+    fn skip_to(&mut self, target: u64) -> Result<bool> {
+        if self.exhausted {
+            return Ok(false);
+        }
+
+        // Binary search for the first doc_id >= target
+        let mut left = self.current_index;
+        let mut right = self.doc_ids.len();
+
+        while left < right {
+            let mid = left + (right - left) / 2;
+            if self.doc_ids[mid] >= target {
+                right = mid;
+            } else {
+                left = mid + 1;
+            }
+        }
+
+        self.current_index = left;
+        if self.current_index >= self.doc_ids.len() {
+            self.exhausted = true;
+            Ok(false)
+        } else {
+            Ok(true)
+        }
+    }
+
+    fn cost(&self) -> u64 {
+        self.doc_ids.len() as u64
+    }
+
+    fn is_exhausted(&self) -> bool {
+        self.exhausted
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// A matcher over fixed documents whose moves fail once they would land on a
+/// document at or after `fail_at`, for the tests that a child's move error
+/// reaches the search (Issue #1918). It is positioned on its first document
+/// when built, as every matcher is, without a move.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct FailingMoves {
+    /// The documents, ascending.
+    docs: Vec<u64>,
+    /// The index of the current document in `docs`.
+    position: usize,
+    /// A move that would land on this document or a later one fails.
+    fail_at: u64,
+}
+
+#[cfg(test)]
+impl FailingMoves {
+    /// A matcher over `docs` (ascending), on its first one.
+    pub(crate) fn new(docs: Vec<u64>, fail_at: u64) -> Self {
+        FailingMoves {
+            docs,
+            position: 0,
+            fail_at,
+        }
+    }
+
+    /// Land on `docs[position]`, unless that document is at or after
+    /// `fail_at`.
+    fn land(&mut self, position: usize) -> Result<bool> {
+        if self
+            .docs
+            .get(position)
+            .is_some_and(|&doc| doc >= self.fail_at)
+        {
+            return Err(crate::error::LaurusError::index(format!(
+                "a move to doc {} fails",
+                self.docs[position]
+            )));
+        }
+        self.position = position;
+        Ok(position < self.docs.len())
+    }
+}
+
+#[cfg(test)]
+impl Matcher for FailingMoves {
+    fn doc_id(&self) -> u64 {
+        self.docs.get(self.position).copied().unwrap_or(u64::MAX)
+    }
+
+    fn next(&mut self) -> Result<bool> {
+        self.land((self.position + 1).min(self.docs.len()))
+    }
+
+    fn skip_to(&mut self, target: u64) -> Result<bool> {
+        let from = self.position.min(self.docs.len());
+        let position = from + self.docs[from..].partition_point(|&doc| doc < target);
+        self.land(position)
+    }
+
+    fn cost(&self) -> u64 {
+        self.docs.len() as u64
+    }
+
+    fn is_exhausted(&self) -> bool {
+        self.position >= self.docs.len()
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// Concrete-type dispatch enum for the production matcher hot path
+/// (#466). Used by `BooleanScorer` and the block-max MaxScore executor
+/// (Issue #2024) so that the per-doc `skip_to` / `next` / `term_freq`
+/// calls in the inner loop dispatch by `match` (BM25-friendly inlining)
+/// instead of through a vtable.
+#[derive(Debug)]
+pub enum LeafMatcher {
+    /// `PostingMatcher` — production hot-path leaf matcher. Boxed
+    /// so the enum stays narrow and `Vec<(LeafScorer, LeafMatcher)>`
+    /// remains cache-friendly in the scorers' clause vectors.
+    Posting(Box<PostingMatcher>),
+    /// `EmptyMatcher` — empty-result clause.
+    Empty(Box<EmptyMatcher>),
+    /// `AllMatcher` — match-all (filter) clause.
+    All(Box<AllMatcher>),
+    /// Trait-object fallback for compound matchers (`DisjunctionMatcher`,
+    /// `ConjunctionMatcher`, etc.) and any custom `Matcher` impl.
+    Other(Box<dyn Matcher>),
+}
+
+impl LeafMatcher {
+    /// Specialise a `Box<dyn Matcher>` into a concrete enum variant
+    /// when the matcher is one of the production hot-path types.
+    /// Falls back to [`LeafMatcher::Other`] otherwise.
+    pub fn from_box(b: Box<dyn Matcher>) -> Self {
+        use std::any::TypeId;
+        let tid = b.as_any().type_id();
+        if tid == TypeId::of::<PostingMatcher>() {
+            // SAFETY: TypeId equality guarantees the trait object's
+            // concrete type. Convert via raw pointer cast.
+            let raw: *mut dyn Matcher = Box::into_raw(b);
+            let m: Box<PostingMatcher> = unsafe { Box::from_raw(raw as *mut PostingMatcher) };
+            LeafMatcher::Posting(m)
+        } else if tid == TypeId::of::<EmptyMatcher>() {
+            let raw: *mut dyn Matcher = Box::into_raw(b);
+            let m: Box<EmptyMatcher> = unsafe { Box::from_raw(raw as *mut EmptyMatcher) };
+            LeafMatcher::Empty(m)
+        } else if tid == TypeId::of::<AllMatcher>() {
+            let raw: *mut dyn Matcher = Box::into_raw(b);
+            let m: Box<AllMatcher> = unsafe { Box::from_raw(raw as *mut AllMatcher) };
+            LeafMatcher::All(m)
+        } else {
+            LeafMatcher::Other(b)
+        }
+    }
+
+    #[inline(always)]
+    pub fn doc_id(&self) -> u64 {
+        match self {
+            LeafMatcher::Posting(m) => m.doc_id(),
+            LeafMatcher::Empty(m) => m.doc_id(),
+            LeafMatcher::All(m) => m.doc_id(),
+            LeafMatcher::Other(m) => m.doc_id(),
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> Result<bool> {
+        match self {
+            LeafMatcher::Posting(m) => m.next(),
+            LeafMatcher::Empty(m) => m.next(),
+            LeafMatcher::All(m) => m.next(),
+            LeafMatcher::Other(m) => m.next(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn skip_to(&mut self, target: u64) -> Result<bool> {
+        match self {
+            LeafMatcher::Posting(m) => m.skip_to(target),
+            LeafMatcher::Empty(m) => m.skip_to(target),
+            LeafMatcher::All(m) => m.skip_to(target),
+            LeafMatcher::Other(m) => m.skip_to(target),
+        }
+    }
+
+    /// [`Matcher::approximate_advance`].
+    #[inline(always)]
+    pub fn approximate_advance(&mut self, target: u64) -> Result<u64> {
+        match self {
+            LeafMatcher::Posting(m) => m.approximate_advance(target),
+            LeafMatcher::Empty(m) => m.approximate_advance(target),
+            LeafMatcher::All(m) => m.approximate_advance(target),
+            LeafMatcher::Other(m) => m.approximate_advance(target),
+        }
+    }
+
+    /// [`Matcher::matches`].
+    #[inline(always)]
+    pub fn matches(&mut self) -> Result<bool> {
+        match self {
+            LeafMatcher::Posting(m) => m.matches(),
+            LeafMatcher::Empty(m) => m.matches(),
+            LeafMatcher::All(m) => m.matches(),
+            LeafMatcher::Other(m) => m.matches(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_exhausted(&self) -> bool {
+        match self {
+            LeafMatcher::Posting(m) => m.is_exhausted(),
+            LeafMatcher::Empty(m) => m.is_exhausted(),
+            LeafMatcher::All(m) => m.is_exhausted(),
+            LeafMatcher::Other(m) => m.is_exhausted(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn term_freq(&self) -> u64 {
+        match self {
+            LeafMatcher::Posting(m) => m.term_freq(),
+            LeafMatcher::Empty(m) => m.term_freq(),
+            LeafMatcher::All(m) => m.term_freq(),
+            LeafMatcher::Other(m) => m.term_freq(),
+        }
+    }
+
+    /// The frequency to score the current document with
+    /// ([`Matcher::weighted_term_freq`]).
+    #[inline(always)]
+    pub fn weighted_term_freq(&self) -> f32 {
+        match self {
+            LeafMatcher::Posting(m) => m.weighted_term_freq(),
+            LeafMatcher::Empty(m) => m.weighted_term_freq(),
+            LeafMatcher::All(m) => m.weighted_term_freq(),
+            LeafMatcher::Other(m) => m.weighted_term_freq(),
+        }
+    }
+
+    /// [`Matcher::fill_until`].
+    pub fn fill_until(
+        &mut self,
+        upto: u64,
+        docs: &mut [u64],
+        tfs: &mut [f32],
+    ) -> Result<(usize, bool)> {
+        match self {
+            LeafMatcher::Posting(m) => m.fill_until(upto, docs, tfs),
+            LeafMatcher::Empty(m) => m.fill_until(upto, docs, tfs),
+            LeafMatcher::All(m) => m.fill_until(upto, docs, tfs),
+            LeafMatcher::Other(m) => m.fill_until(upto, docs, tfs),
+        }
+    }
+
+    /// [`Matcher::cost`].
+    pub fn cost(&self) -> u64 {
+        match self {
+            LeafMatcher::Posting(m) => m.cost(),
+            LeafMatcher::Empty(m) => m.cost(),
+            LeafMatcher::All(m) => m.cost(),
+            LeafMatcher::Other(m) => m.cost(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3953,417 +4364,6 @@ mod tests {
                     "{label}, step {step}"
                 );
             }
-        }
-    }
-}
-
-/// A matcher over the documents of a [`DocBitSet`] (Issue #2041): the
-/// documents a multi-term query matches on a segment where they are dense.
-///
-/// Moving to the next document scans the words from the current bit on, so
-/// it needs neither a sorted list of the documents nor a search in one.
-///
-/// `D` holds the set: the matcher owns it by default, and shares it in an
-/// `Arc` only where its owner takes it back (Issue #2045), since each move
-/// through the `Arc` reads one more pointer.
-#[derive(Debug)]
-pub struct BitSetMatcher<D = DocBitSet> {
-    /// The documents.
-    docs: D,
-    /// The current doc id, `u64::MAX` once exhausted.
-    doc: u64,
-    /// The number of documents.
-    cost: u64,
-}
-
-impl BitSetMatcher {
-    /// A matcher on the first document of `docs`.
-    pub fn new(docs: DocBitSet) -> Self {
-        let cost = docs.len();
-        Self::with_cost(docs, cost)
-    }
-}
-
-impl<D: Borrow<DocBitSet>> BitSetMatcher<D> {
-    /// A matcher on the first document of `docs`, which hold `cost`
-    /// documents. An `Arc<DocBitSet>` shares the set with its owner (Issue
-    /// #2045): a matcher that walks the set beside posting lists adds the
-    /// lists' documents to it once the walk is dropped, without copying it.
-    pub(crate) fn with_cost(docs: D, cost: u64) -> Self {
-        let doc = docs.borrow().first_at_or_after(0).unwrap_or(u64::MAX);
-        BitSetMatcher { docs, doc, cost }
-    }
-}
-
-impl<D: Borrow<DocBitSet> + Send + Debug + 'static> Matcher for BitSetMatcher<D> {
-    fn doc_id(&self) -> u64 {
-        self.doc
-    }
-
-    fn next(&mut self) -> Result<bool> {
-        if self.doc == u64::MAX {
-            return Ok(false);
-        }
-        self.doc = self
-            .docs
-            .borrow()
-            .first_at_or_after(self.doc + 1)
-            .unwrap_or(u64::MAX);
-        Ok(self.doc != u64::MAX)
-    }
-
-    fn skip_to(&mut self, target: u64) -> Result<bool> {
-        if self.doc == u64::MAX {
-            return Ok(false);
-        }
-        if target > self.doc {
-            self.doc = self
-                .docs
-                .borrow()
-                .first_at_or_after(target)
-                .unwrap_or(u64::MAX);
-        }
-        Ok(self.doc != u64::MAX)
-    }
-
-    fn cost(&self) -> u64 {
-        self.cost
-    }
-
-    fn is_exhausted(&self) -> bool {
-        self.doc == u64::MAX
-    }
-
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-}
-
-/// A matcher that works with pre-computed document IDs.
-/// This is used for BKD Tree results where document IDs are already filtered.
-#[derive(Debug)]
-pub struct PreComputedMatcher {
-    /// Pre-sorted document IDs that match the query.
-    doc_ids: Vec<u64>,
-    /// Current position in the doc_ids vector.
-    current_index: usize,
-    /// Whether this matcher is exhausted.
-    exhausted: bool,
-}
-
-impl PreComputedMatcher {
-    /// Create a new pre-computed matcher with sorted document IDs.
-    pub fn new(mut doc_ids: Vec<u64>) -> Self {
-        doc_ids.sort_unstable();
-        doc_ids.dedup();
-
-        let exhausted = doc_ids.is_empty();
-
-        PreComputedMatcher {
-            doc_ids,
-            current_index: 0,
-            exhausted,
-        }
-    }
-
-    /// Create an empty pre-computed matcher.
-    pub fn empty() -> Self {
-        PreComputedMatcher {
-            doc_ids: Vec::new(),
-            current_index: 0,
-            exhausted: true,
-        }
-    }
-}
-
-impl Matcher for PreComputedMatcher {
-    fn doc_id(&self) -> u64 {
-        if self.exhausted || self.current_index >= self.doc_ids.len() {
-            u64::MAX
-        } else {
-            self.doc_ids[self.current_index]
-        }
-    }
-
-    fn next(&mut self) -> Result<bool> {
-        if self.exhausted {
-            return Ok(false);
-        }
-
-        self.current_index += 1;
-        if self.current_index >= self.doc_ids.len() {
-            self.exhausted = true;
-            Ok(false)
-        } else {
-            Ok(true)
-        }
-    }
-
-    fn skip_to(&mut self, target: u64) -> Result<bool> {
-        if self.exhausted {
-            return Ok(false);
-        }
-
-        // Binary search for the first doc_id >= target
-        let mut left = self.current_index;
-        let mut right = self.doc_ids.len();
-
-        while left < right {
-            let mid = left + (right - left) / 2;
-            if self.doc_ids[mid] >= target {
-                right = mid;
-            } else {
-                left = mid + 1;
-            }
-        }
-
-        self.current_index = left;
-        if self.current_index >= self.doc_ids.len() {
-            self.exhausted = true;
-            Ok(false)
-        } else {
-            Ok(true)
-        }
-    }
-
-    fn cost(&self) -> u64 {
-        self.doc_ids.len() as u64
-    }
-
-    fn is_exhausted(&self) -> bool {
-        self.exhausted
-    }
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-}
-
-/// A matcher over fixed documents whose moves fail once they would land on a
-/// document at or after `fail_at`, for the tests that a child's move error
-/// reaches the search (Issue #1918). It is positioned on its first document
-/// when built, as every matcher is, without a move.
-#[cfg(test)]
-#[derive(Debug)]
-pub(crate) struct FailingMoves {
-    /// The documents, ascending.
-    docs: Vec<u64>,
-    /// The index of the current document in `docs`.
-    position: usize,
-    /// A move that would land on this document or a later one fails.
-    fail_at: u64,
-}
-
-#[cfg(test)]
-impl FailingMoves {
-    /// A matcher over `docs` (ascending), on its first one.
-    pub(crate) fn new(docs: Vec<u64>, fail_at: u64) -> Self {
-        FailingMoves {
-            docs,
-            position: 0,
-            fail_at,
-        }
-    }
-
-    /// Land on `docs[position]`, unless that document is at or after
-    /// `fail_at`.
-    fn land(&mut self, position: usize) -> Result<bool> {
-        if self
-            .docs
-            .get(position)
-            .is_some_and(|&doc| doc >= self.fail_at)
-        {
-            return Err(crate::error::LaurusError::index(format!(
-                "a move to doc {} fails",
-                self.docs[position]
-            )));
-        }
-        self.position = position;
-        Ok(position < self.docs.len())
-    }
-}
-
-#[cfg(test)]
-impl Matcher for FailingMoves {
-    fn doc_id(&self) -> u64 {
-        self.docs.get(self.position).copied().unwrap_or(u64::MAX)
-    }
-
-    fn next(&mut self) -> Result<bool> {
-        self.land((self.position + 1).min(self.docs.len()))
-    }
-
-    fn skip_to(&mut self, target: u64) -> Result<bool> {
-        let from = self.position.min(self.docs.len());
-        let position = from + self.docs[from..].partition_point(|&doc| doc < target);
-        self.land(position)
-    }
-
-    fn cost(&self) -> u64 {
-        self.docs.len() as u64
-    }
-
-    fn is_exhausted(&self) -> bool {
-        self.position >= self.docs.len()
-    }
-
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-}
-
-/// Concrete-type dispatch enum for the production matcher hot path
-/// (#466). Used by `BooleanScorer` and the block-max MaxScore executor
-/// (Issue #2024) so that the per-doc `skip_to` / `next` / `term_freq`
-/// calls in the inner loop dispatch by `match` (BM25-friendly inlining)
-/// instead of through a vtable.
-#[derive(Debug)]
-pub enum LeafMatcher {
-    /// `PostingMatcher` — production hot-path leaf matcher. Boxed
-    /// so the enum stays narrow and `Vec<(LeafScorer, LeafMatcher)>`
-    /// remains cache-friendly in the scorers' clause vectors.
-    Posting(Box<PostingMatcher>),
-    /// `EmptyMatcher` — empty-result clause.
-    Empty(Box<EmptyMatcher>),
-    /// `AllMatcher` — match-all (filter) clause.
-    All(Box<AllMatcher>),
-    /// Trait-object fallback for compound matchers (`DisjunctionMatcher`,
-    /// `ConjunctionMatcher`, etc.) and any custom `Matcher` impl.
-    Other(Box<dyn Matcher>),
-}
-
-impl LeafMatcher {
-    /// Specialise a `Box<dyn Matcher>` into a concrete enum variant
-    /// when the matcher is one of the production hot-path types.
-    /// Falls back to [`LeafMatcher::Other`] otherwise.
-    pub fn from_box(b: Box<dyn Matcher>) -> Self {
-        use std::any::TypeId;
-        let tid = b.as_any().type_id();
-        if tid == TypeId::of::<PostingMatcher>() {
-            // SAFETY: TypeId equality guarantees the trait object's
-            // concrete type. Convert via raw pointer cast.
-            let raw: *mut dyn Matcher = Box::into_raw(b);
-            let m: Box<PostingMatcher> = unsafe { Box::from_raw(raw as *mut PostingMatcher) };
-            LeafMatcher::Posting(m)
-        } else if tid == TypeId::of::<EmptyMatcher>() {
-            let raw: *mut dyn Matcher = Box::into_raw(b);
-            let m: Box<EmptyMatcher> = unsafe { Box::from_raw(raw as *mut EmptyMatcher) };
-            LeafMatcher::Empty(m)
-        } else if tid == TypeId::of::<AllMatcher>() {
-            let raw: *mut dyn Matcher = Box::into_raw(b);
-            let m: Box<AllMatcher> = unsafe { Box::from_raw(raw as *mut AllMatcher) };
-            LeafMatcher::All(m)
-        } else {
-            LeafMatcher::Other(b)
-        }
-    }
-
-    #[inline(always)]
-    pub fn doc_id(&self) -> u64 {
-        match self {
-            LeafMatcher::Posting(m) => m.doc_id(),
-            LeafMatcher::Empty(m) => m.doc_id(),
-            LeafMatcher::All(m) => m.doc_id(),
-            LeafMatcher::Other(m) => m.doc_id(),
-        }
-    }
-
-    #[inline(always)]
-    #[allow(clippy::should_implement_trait)]
-    pub fn next(&mut self) -> Result<bool> {
-        match self {
-            LeafMatcher::Posting(m) => m.next(),
-            LeafMatcher::Empty(m) => m.next(),
-            LeafMatcher::All(m) => m.next(),
-            LeafMatcher::Other(m) => m.next(),
-        }
-    }
-
-    #[inline(always)]
-    pub fn skip_to(&mut self, target: u64) -> Result<bool> {
-        match self {
-            LeafMatcher::Posting(m) => m.skip_to(target),
-            LeafMatcher::Empty(m) => m.skip_to(target),
-            LeafMatcher::All(m) => m.skip_to(target),
-            LeafMatcher::Other(m) => m.skip_to(target),
-        }
-    }
-
-    /// [`Matcher::approximate_advance`].
-    #[inline(always)]
-    pub fn approximate_advance(&mut self, target: u64) -> Result<u64> {
-        match self {
-            LeafMatcher::Posting(m) => m.approximate_advance(target),
-            LeafMatcher::Empty(m) => m.approximate_advance(target),
-            LeafMatcher::All(m) => m.approximate_advance(target),
-            LeafMatcher::Other(m) => m.approximate_advance(target),
-        }
-    }
-
-    /// [`Matcher::matches`].
-    #[inline(always)]
-    pub fn matches(&mut self) -> Result<bool> {
-        match self {
-            LeafMatcher::Posting(m) => m.matches(),
-            LeafMatcher::Empty(m) => m.matches(),
-            LeafMatcher::All(m) => m.matches(),
-            LeafMatcher::Other(m) => m.matches(),
-        }
-    }
-
-    #[inline(always)]
-    pub fn is_exhausted(&self) -> bool {
-        match self {
-            LeafMatcher::Posting(m) => m.is_exhausted(),
-            LeafMatcher::Empty(m) => m.is_exhausted(),
-            LeafMatcher::All(m) => m.is_exhausted(),
-            LeafMatcher::Other(m) => m.is_exhausted(),
-        }
-    }
-
-    #[inline(always)]
-    pub fn term_freq(&self) -> u64 {
-        match self {
-            LeafMatcher::Posting(m) => m.term_freq(),
-            LeafMatcher::Empty(m) => m.term_freq(),
-            LeafMatcher::All(m) => m.term_freq(),
-            LeafMatcher::Other(m) => m.term_freq(),
-        }
-    }
-
-    /// The frequency to score the current document with
-    /// ([`Matcher::weighted_term_freq`]).
-    #[inline(always)]
-    pub fn weighted_term_freq(&self) -> f32 {
-        match self {
-            LeafMatcher::Posting(m) => m.weighted_term_freq(),
-            LeafMatcher::Empty(m) => m.weighted_term_freq(),
-            LeafMatcher::All(m) => m.weighted_term_freq(),
-            LeafMatcher::Other(m) => m.weighted_term_freq(),
-        }
-    }
-
-    /// [`Matcher::fill_until`].
-    pub fn fill_until(
-        &mut self,
-        upto: u64,
-        docs: &mut [u64],
-        tfs: &mut [f32],
-    ) -> Result<(usize, bool)> {
-        match self {
-            LeafMatcher::Posting(m) => m.fill_until(upto, docs, tfs),
-            LeafMatcher::Empty(m) => m.fill_until(upto, docs, tfs),
-            LeafMatcher::All(m) => m.fill_until(upto, docs, tfs),
-            LeafMatcher::Other(m) => m.fill_until(upto, docs, tfs),
-        }
-    }
-
-    /// [`Matcher::cost`].
-    pub fn cost(&self) -> u64 {
-        match self {
-            LeafMatcher::Posting(m) => m.cost(),
-            LeafMatcher::Empty(m) => m.cost(),
-            LeafMatcher::All(m) => m.cost(),
-            LeafMatcher::Other(m) => m.cost(),
         }
     }
 }

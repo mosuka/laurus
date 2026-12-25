@@ -278,7 +278,7 @@ into **group commit**, which batches `fsync` calls.
 flushed. Pass it to the `Index` constructor's `$walSyncPolicy` argument.
 
 ```php
-// Default: durable per write (each record is fsynced individually).
+// Default: every write is durable before it returns.
 \Laurus\WalSyncPolicy::perRecord(): WalSyncPolicy
 
 // Group commit: batch fsyncs to amortise their cost.

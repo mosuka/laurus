@@ -749,7 +749,7 @@ impl VectorStore {
     /// return, so the next search sees whatever a failed commit had already
     /// published (Issue #1435).
     pub async fn commit(&self) -> Result<()> {
-        self.commit_with_checkpoint(None).await
+        self.commit_with_checkpoint(None, || Ok(())).await
     }
 
     /// [`Self::commit`], publishing `wal_seq` as the WAL checkpoint (Issue
@@ -770,17 +770,30 @@ impl VectorStore {
     ///
     /// * `wal_seq` - The WAL sequence number at or below which every record
     ///   is in this store.
+    /// * `flush_wal` - Makes every WAL record appended so far durable. Called
+    ///   under the writer lock, so that what this commit persists is durable
+    ///   in the WAL first, also of the writes that were applied since the
+    ///   caller flushed the WAL (Issue #2063).
     ///
     /// # Errors
     ///
     /// The same as [`Self::commit`]'s, and an error recording the checkpoint.
-    pub(crate) async fn commit_through(&self, wal_seq: u64) -> Result<()> {
-        self.commit_with_checkpoint(Some(wal_seq)).await
+    pub(crate) async fn commit_through(
+        &self,
+        wal_seq: u64,
+        flush_wal: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        self.commit_with_checkpoint(Some(wal_seq), flush_wal).await
     }
 
     /// The body of [`Self::commit`] and [`Self::commit_through`].
-    async fn commit_with_checkpoint(&self, wal_seq: Option<u64>) -> Result<()> {
+    async fn commit_with_checkpoint(
+        &self,
+        wal_seq: Option<u64>,
+        flush_wal: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         let mut writer_guard = self.writer_cache.lock().await;
+        flush_wal()?;
         if let Some(wal_seq) = wal_seq {
             self.index.set_last_wal_seq(wal_seq)?;
         }
@@ -2253,6 +2266,11 @@ pub(crate) struct VectorWriteLock<'a> {
 }
 
 impl VectorWriteLock<'_> {
+    /// Whether this holds the writer, so that no commit runs meanwhile.
+    pub(crate) fn holds_writer(&self) -> bool {
+        self.writer.is_some()
+    }
+
     /// Delete any existing vectors for `doc_id` and add `fields`, which
     /// [`VectorStore::embed_fields`] has already embedded, validated and
     /// pooled (Issue #1326).
@@ -2752,12 +2770,12 @@ mod tests {
     #[tokio::test]
     async fn commit_through_records_its_checkpoint_inside_the_writer_lock() {
         let store = store_with_committed_vectors("embedding", &[1, 2]).await;
-        store.commit_through(1).await.unwrap();
+        store.commit_through(1, || Ok(())).await.unwrap();
         assert_eq!(store.last_wal_seq(), 1);
 
         // Hold the writer lock as a running commit does.
         let writer_guard = store.writer_cache.lock().await;
-        let waiting = store.commit_through(5);
+        let waiting = store.commit_through(5, || Ok(()));
         tokio::pin!(waiting);
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), &mut waiting)
@@ -4172,7 +4190,7 @@ mod tests {
                 // The field's first manifest, so that the failure below hits
                 // the save that registers the segment: a field saves its
                 // manifest before its first segment file (Issue #1816).
-                store.commit_through(1).await.unwrap();
+                store.commit_through(1, || Ok(())).await.unwrap();
                 for doc_id in 1..=3u64 {
                     store
                         .upsert_document_by_internal_id(doc_id, field_doc(&[field], doc_id))
@@ -4249,7 +4267,7 @@ mod tests {
         // segment file (Issue #1816), so that each round counts its commit's
         // own saves. The order of a field's first commit is checked by
         // `a_fields_first_commit_saves_its_manifest_before_its_first_segment_file`.
-        store.commit_through(5).await.unwrap();
+        store.commit_through(5, || Ok(())).await.unwrap();
 
         let mut wrong = Vec::new();
         for (round, seq) in [("adding", 10), ("replacing", 20), ("deleting", 30)] {
@@ -4272,7 +4290,7 @@ mod tests {
                 _ => store.delete_document_by_internal_id(2).await.unwrap(),
             }
             hooked.take_created();
-            store.commit_through(seq).await.unwrap();
+            store.commit_through(seq, || Ok(())).await.unwrap();
             let created = hooked.take_created();
 
             for field in fields {
@@ -4362,7 +4380,7 @@ mod tests {
                     .await
                     .unwrap();
             }
-            store.commit_through(10).await.unwrap();
+            store.commit_through(10, || Ok(())).await.unwrap();
             store.delete_document_by_internal_id(1).await.unwrap();
             store
                 .upsert_document_by_internal_id(6, field_doc(&[field], 6))
@@ -4377,7 +4395,7 @@ mod tests {
                 }
                 Ok(())
             });
-            let first = store.commit_through(20).await;
+            let first = store.commit_through(20, || Ok(())).await;
             hooked.clear_hook();
             if first.is_ok() || armed.load(Ordering::SeqCst) {
                 wrong.push(format!(
@@ -4391,7 +4409,7 @@ mod tests {
                     store.last_wal_seq()
                 ));
             }
-            if let Err(e) = store.commit_through(20).await {
+            if let Err(e) = store.commit_through(20, || Ok(())).await {
                 wrong.push(format!("{field}: the retried commit failed: {e}"));
                 continue;
             }
@@ -4451,7 +4469,7 @@ mod tests {
                     .await
                     .unwrap();
             }
-            store.commit_through(10).await.unwrap();
+            store.commit_through(10, || Ok(())).await.unwrap();
             drop(store);
 
             let manifest = format!("{field}/segments.json");
@@ -4544,7 +4562,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        store.commit_through(10).await.unwrap();
+        store.commit_through(10, || Ok(())).await.unwrap();
         let created = hooked.take_created();
 
         let mut wrong = Vec::new();

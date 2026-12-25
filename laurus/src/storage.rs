@@ -748,6 +748,25 @@ pub trait StorageOutput: Write + Seek + Send + std::fmt::Debug {
     /// Flush and sync the output to storage.
     fn flush_and_sync(&mut self) -> Result<()>;
 
+    /// Hand everything written so far to the storage, and return what is
+    /// left to make it durable, which runs without this output, so that
+    /// others can go on writing to it meanwhile (Issue #2062).
+    ///
+    /// # Returns
+    ///
+    /// The sync to run, or `None`, the default, for an output that can only
+    /// sync in place, with [`Self::flush_and_sync`]; nothing more is durable
+    /// then.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if handing the bytes to the storage fails. The
+    /// output keeps the bytes it could not hand over, and a later flush
+    /// retries them.
+    fn start_sync(&mut self) -> Result<Option<PendingSync>> {
+        Ok(None)
+    }
+
     /// Get the current position in the output stream.
     fn position(&self) -> Result<u64>;
 
@@ -755,10 +774,45 @@ pub trait StorageOutput: Write + Seek + Send + std::fmt::Debug {
     fn close(&mut self) -> Result<()>;
 }
 
+/// The rest of a sync that [`StorageOutput::start_sync`] began (Issue #2062).
+///
+/// Dropping it leaves the bytes with the storage, not durable.
+#[must_use = "nothing is durable until the sync runs"]
+pub struct PendingSync(Box<dyn FnOnce() -> Result<()> + Send>);
+
+impl PendingSync {
+    /// A sync that `run` completes.
+    pub fn new(run: impl FnOnce() -> Result<()> + Send + 'static) -> Self {
+        Self(Box::new(run))
+    }
+
+    /// Make everything durable that was written to the output before the
+    /// [`StorageOutput::start_sync`] that returned this.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the sync fails. The bytes may then be lost even if
+    /// a later sync of the same output succeeds: a file system can drop what
+    /// it could not write, and report that only once.
+    pub fn run(self) -> Result<()> {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for PendingSync {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PendingSync")
+    }
+}
+
 // Implement StorageOutput for Box<dyn StorageOutput> to allow trait objects
 impl StorageOutput for Box<dyn StorageOutput> {
     fn flush_and_sync(&mut self) -> Result<()> {
         self.as_mut().flush_and_sync()
+    }
+
+    fn start_sync(&mut self) -> Result<Option<PendingSync>> {
+        self.as_mut().start_sync()
     }
 
     fn position(&self) -> Result<u64> {

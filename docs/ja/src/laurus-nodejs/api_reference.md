@@ -265,7 +265,7 @@ Error: Invalid argument: spell_correction: num_sug must be 1 or more, got 0
 ### WAL 同期ポリシー / 永続性
 
 永続インデックスでは、すべての書き込みが先行書き込みログ（WAL）に追記されます。
-デフォルトでは WAL は**すべての**レコードごとに `fsync` されるため、Promise が
+デフォルトでは**すべての**書き込みが自分のレコードの `fsync` を待つため、Promise が
 解決した時点で各書き込みは完全に永続化されます。`Index.create` はオプションの
 `walSyncPolicy` を受け付け、永続性を一部犠牲にして書き込みスループットを
 向上させることができます。また `flushWal()` で必要なときに永続性バリアを
@@ -284,7 +284,7 @@ class WalSyncPolicy {
 
 | コンストラクタ | 説明 |
 | :--- | :--- |
-| `WalSyncPolicy.perRecord()` | デフォルト。WAL レコードごとに `fsync` し、書き込みごとに完全に永続化します。 |
+| `WalSyncPolicy.perRecord()` | デフォルト。書き込みは、返る前に `fsync` されます。同時に待つ書き込みは 1 回の `fsync` を分け合います。 |
 | `WalSyncPolicy.group(...)` | グループコミット。複数の書き込みにまたがって `fsync` をまとめます。 |
 
 `group(...)` のパラメータ（引数を省略するとそのデフォルトを維持）:

@@ -1,6 +1,6 @@
 # Persistence & WAL
 
-Laurus uses a **Write-Ahead Log (WAL)** to ensure data durability. Every write operation is persisted to the WAL before modifying in-memory structures, guaranteeing that no data is lost even if the process crashes.
+Laurus uses a **Write-Ahead Log (WAL)** to ensure data durability. Every write operation is appended to the WAL before it modifies in-memory structures, and is durable there before it returns, guaranteeing that no write that returned is lost even if the process crashes.
 
 ## Write Path
 
@@ -99,9 +99,9 @@ A write that fails returns its error, and what it changed depends on where it fa
 | Where it fails | For example | Outcome |
 | :--- | :--- | :--- |
 | Before its WAL append | A rejected embedding, an analyzer error, a writer that cannot be created, a failed flush of a full lexical buffer; the call cancelled (its future dropped, as when a `laurus serve` client's request is cancelled, its deadline expires or the client disconnects), for example while it waits for the vector writer that a commit holds | Nothing changed: no WAL record is written, and a `put` keeps the previous version. The engine keeps accepting writes. |
-| At or after its WAL append | An I/O error writing the WAL record or loading a deletion bitmap; a panic before the write finished applying | The engine **stops accepting writes**. Reopening the index applies the whole write if its record reached the WAL in full; otherwise the write changed nothing, and a `put` keeps its previous versions. |
+| At or after its WAL append | An I/O error writing or fsyncing the WAL record or loading a deletion bitmap; a panic before the write finished applying | The engine **stops accepting writes**. Reopening the index applies the whole write if its record reached the WAL in full; otherwise the write changed nothing, and a `put` keeps its previous versions. |
 
-A write takes everything it waits for, such as the vector writer, before its WAL append, and from that append to its finish it runs without an `.await` ([#1517](https://github.com/mosuka/laurus/issues/1517)). Cancelling its call therefore takes effect either before that append, which leaves nothing behind, or after the write finished, which leaves it applied even though the caller never sees the result. Retrying a cancelled `put` of the same id is safe either way, while retrying a cancelled `add` can add the chunk twice. A cancelled `put_documents` or `add_documents` keeps the documents it applied before the cancellation; they become durable at the WAL's next fsync rather than at the one the batch runs when it ends.
+A write takes everything it waits for, such as the vector writer, before its WAL append, and from that append to its finish it runs without an `.await` ([#1517](https://github.com/mosuka/laurus/issues/1517)). Cancelling its call therefore takes effect either before that append, which leaves nothing behind, or after the write finished, which leaves it applied even though the caller never sees the result, and durable at the WAL's next fsync. Retrying a cancelled `put` of the same id is safe either way, while retrying a cancelled `add` can add the chunk twice. A cancelled `put_documents` or `add_documents` keeps the documents it applied before the cancellation; they become durable at the WAL's next fsync rather than at the one the batch runs when it ends.
 
 `add_field` and `delete_field` likewise take everything they wait for, such as the vector writer, before they change either store, so a cancelled call has added or removed nothing ([#1530](https://github.com/mosuka/laurus/issues/1530)).
 
@@ -113,6 +113,8 @@ A write appends one WAL record ([#1522](https://github.com/mosuka/laurus/issues/
 - Reopening the index (for `laurus serve`, restarting it) replays the WAL, with every write acknowledged since the last commit. The failed write is applied whole if its record reached the WAL in full: a failed `put` replaces its previous versions, and a failed delete removes every chunk. Otherwise it changed nothing. It is never applied in part. Fix the cause first (e.g. free disk space): if the replay fails again, the open fails and can be retried.
 
 An append that failed partway through writing its record also makes every later append fail, because recovery stops at the first incomplete record and would lose any record written after it. Reopening the index cuts the incomplete record off (see [Recovery](#recovery)), and appends work again.
+
+So does an fsync of the WAL that failed ([#2062](https://github.com/mosuka/laurus/issues/2062)). The operating system may have dropped what it could not write, and may report that only once, so a later fsync that succeeds would prove nothing. Every write that waited for the failed fsync returns its error, and every later write, batch, `flush_wal()` and `commit()` fails until the index is reopened, which recovers what reached the WAL. Such a write is already applied in memory, so a lookup by `_id` can still find its documents until then.
 
 A write is acknowledged only once the name of the WAL file it went to survives a crash ([#1566](https://github.com/mosuka/laurus/issues/1566)). Creating the WAL, or replacing it with a new file renamed over it (a commit's truncation that a write raced, the upgrade of a WAL an older build wrote, the cut of an incomplete record on open), changes only its directory, which the fsync of each append does not make durable. The first write after the index opens therefore syncs the storage before its record is appended, unless the open synced it after cutting an incomplete record; on Unix this fsyncs every directory of the index. A commit or an open whose sync after replacing the WAL fails returns that error, and the next write syncs the storage again before its record is appended. If that sync fails too, the write fails before its record is written, and writes stop as for any failed append, until the index is reopened.
 
@@ -195,18 +197,20 @@ Semantics to be aware of:
 - **Durability**: when the call returns `Ok`, every document in the batch is exactly as durable as a successful singular put. A crash mid-call loses at most the un-fsync'd tail; recovery replays the fsync'd prefix per document, and a torn trailing record is dropped by the CRC framing as usual.
 - **Sizing**: the engine clones each document into the WAL as it goes, so batch memory is dominated by the caller's `Vec`. Batches of 1,000-10,000 documents per call are a good default; chunk larger corpora into multiple calls (and commit periodically to bound segment sizes).
 - **Under `Group` policy**: the group thresholds keep firing mid-batch, so that policy's bounded loss window is preserved; the batch-end flush still runs.
-- **Concurrent singular writes**: a `put_document` / `add_document` / `delete_documents` call that completes while another task's batch is in flight keeps its full per-record durability — singular writes re-assert the fsync before acknowledging, so a batch never weakens anyone else's guarantee.
+- **Concurrent singular writes**: a `put_document` / `add_document` / `delete_documents` call that completes while another task's batch is in flight keeps its full per-record durability — it returns only after an fsync that covers its own record, so a batch never weakens anyone else's guarantee, and the batch goes on appending meanwhile.
 
 ## WAL Durability Policy
 
-By default, each `add`/`delete` fsyncs the WAL before returning, so a successful write can never be lost to a crash. When ingesting at high volume, that per-write fsync becomes the throughput bottleneck. The `WalSyncPolicy` lets you trade per-write durability for throughput:
+By default, each `add`/`delete` fsyncs the WAL before returning, so a successful write can never be lost to a crash. When ingesting at high volume, that per-write fsync becomes the throughput bottleneck, above all with a single caller. The `WalSyncPolicy` lets you trade per-write durability for throughput:
 
 | Policy | Durability | Throughput | Analogue |
 | :--- | :--- | :--- | :--- |
-| `PerRecord` (default) | Every successful write is durable | Bounded by one fsync per write | SQLite `synchronous = FULL` |
+| `PerRecord` (default) | Every successful write is durable | One fsync per write of a caller; writes that wait at the same time share one | SQLite `synchronous = FULL` |
 | `Group { max_records, max_bytes }` | A crash may lose up to the last unsynced batch | fsync amortized over a batch | SQLite `synchronous = NORMAL` |
 
-Under `Group`, the fsync is deferred and issued once **either** `max_records` records **or** `max_bytes` bytes have accumulated since the last sync (whichever comes first). A record is one write: a `put`, `add` or delete, however many versions or chunks it replaces or removes. Configure it on the builder:
+Under `PerRecord`, a write appends its record, is applied, and then waits for an fsync that began after its append ([#2062](https://github.com/mosuka/laurus/issues/2062)). On an index with a vector field, a delete waits before it is applied. The fsync runs while other writes append, and one fsync serves all the writes that wait for it, so callers that write at the same time ingest several times as much as one caller. On an async runtime, of the puts and adds that wait, only the one that runs the fsync blocks its thread. A lookup by `_id` can find a document before the write that put it has returned.
+
+Under `Group`, the fsync is deferred and issued once **either** `max_records` records **or** `max_bytes` bytes have accumulated since the last sync (whichever comes first). A record is one write: a `put`, `add` or delete, however many versions or chunks it replaces or removes. As a `put` does, a delete then waits for a running commit, so that the commit persists it in full or not at all. Configure it on the builder:
 
 ```rust
 use laurus::WalSyncPolicy;
@@ -392,7 +396,12 @@ still holds those documents, and removing the segment files lets it open.
 The commit ladder is:
 
 1. **`flush_wal()`** — force the WAL durable (the hard barrier). Under `Group`
-   this fsyncs any deferred batch; under `PerRecord` it is a no-op.
+   this fsyncs any deferred batch; under `PerRecord` it covers the writes that
+   have not returned yet, such as a batch in flight, and is a no-op without any.
+   Writes go on meanwhile, so steps 2 and 3 flush the WAL again once they hold
+   their store's writer: a crash cannot leave the committed index with a change
+   whose record is lost, such as the deletion of a `put`'s previous version
+   without the new one ([#2063](https://github.com/mosuka/laurus/issues/2063)).
 2. **`lexical.commit()`** — record the watermark as `last_wal_seq`, write the
    lexical segment and metadata, then `sync()`.
 3. **`vector.commit()`** — record the watermark as each field's checkpoint,
