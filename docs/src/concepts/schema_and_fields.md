@@ -481,7 +481,12 @@ against the fields that call leaves
 - Under `Dynamic`, a put first adds its undeclared fields, then coerces their
   values as it does a declared field's. When another put or an `add_field`
   call adds the same field first with another type, the value is coerced to
-  that type, and the put fails if it cannot be.
+  that type, and the put fails if it cannot be. The put also fails, before it
+  writes the document, when a [schema-persist hook](#adding-a-field) cannot
+  save the schema with a new field
+  ([#2065](https://github.com/mosuka/laurus/issues/2065)). The field stays in
+  the schema in memory, so later puts go on with it, but the schema is not
+  saved until its next change.
 - When a `delete_field` call removes one of the document's fields while the
   put waits, the put handles the field as undeclared: `Strict` rejects the
   document, `Dynamic` adds the field again, and `Ignore` drops the value.
@@ -828,9 +833,10 @@ field.
 
 If a schema-persist hook was configured via
 `Engine::builder().persist_schema_with(hook)`, `add_field`/`delete_field`/
-`update_field` call it themselves before returning, persisting the schema
-on the caller's behalf (both `laurus-cli` and `laurus-server` configure
-this hook to replace `schema.toml` atomically and durably; see
+`update_field`, and a put that adds a field under `Dynamic`, call it
+themselves before returning, persisting the schema on the caller's behalf
+(both `laurus-cli` and `laurus-server` configure this hook to replace
+`schema.toml` atomically and durably; see
 [Durability of the index directory](../laurus/persistence.md#durability-of-the-index-directory)).
 Otherwise, as before, the returned
 `Schema` should be persisted (e.g., to `schema.toml`) by the caller.

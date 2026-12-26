@@ -76,8 +76,11 @@ use self::schema::Schema;
 /// `schema.toml` conventionally lives one level up, alongside it, and where
 /// (or whether) to write it is a decision that belongs to the caller, not the
 /// engine. Set via [`EngineBuilder::persist_schema_with`]; when set,
-/// [`Engine::add_field`] and [`Engine::delete_field`] invoke it with the
-/// updated schema instead of leaving persistence to the caller.
+/// [`Engine::add_field`], [`Engine::delete_field`], [`Engine::update_field`]
+/// and a put that adds a field under
+/// [`DynamicFieldPolicy::Dynamic`](schema::DynamicFieldPolicy::Dynamic)
+/// invoke it with the updated schema instead of leaving persistence to the
+/// caller.
 pub type SchemaPersistHook = Arc<dyn Fn(&Schema) -> Result<()> + Send + Sync>;
 
 /// Options for [`Engine::update_field`] (Issue #1079).
@@ -2838,8 +2841,9 @@ impl Engine {
     ///
     /// Returns an error when an undeclared field's value holds a `NaN` or
     /// infinite number, or has a type that cannot be inferred (raw vectors
-    /// or bytes), or when [`Self::add_field`] fails and the schema still
-    /// lacks the field. A field another call added first is not an error.
+    /// or bytes), or when adding a field fails, as [`Self::add_field`]
+    /// does, also when only saving the schema fails. A field another call
+    /// added first is not an error.
     async fn add_undeclared_fields(&self, doc: &Document) -> Result<()> {
         for (name, value) in &doc.fields {
             let needed = Self::needs_field(&self.schema.read(), name, value);
@@ -2853,18 +2857,13 @@ impl Engine {
             let Some(option) = type_inference::infer_option_from_data_value(value)? else {
                 continue;
             };
-            if let Err(e) = self.add_field(name, option).await {
-                // Another put, or an `add_field` call, may have added the
-                // field since the check above: then the field is there, as
-                // this put needs. Any other failure is returned, also the
-                // lexical index's "already exists" when the field is in the
-                // index but not in the schema, which the put would otherwise
-                // retry forever (Issue #1498).
-                let added_by_another = self.schema.read().fields.contains_key(name);
-                if !added_by_another {
-                    return Err(e);
-                }
-            }
+            // `None` when another put, or an `add_field` call, added the
+            // field since the check above, as this put needs. Every failure
+            // is returned, also the lexical index's "already exists" when
+            // the field is in the index but not in the schema, which the put
+            // would otherwise retry forever (Issue #1498). The schema is not
+            // looked at here: it may have changed again (Issue #2065).
+            self.add_field_unless_declared(name, option).await?;
         }
         Ok(())
     }
@@ -3822,6 +3821,42 @@ impl Engine {
     ///   already been updated at that point; this is not rolled back).
     /// - Writes stopped ([`LaurusError::WritesStopped`], Issue #1492).
     pub async fn add_field(&self, name: &str, option: schema::FieldOption) -> Result<Schema> {
+        let added = self.add_field_unless_declared(name, option).await?;
+        added.ok_or_else(|| {
+            crate::error::LaurusError::invalid_argument(format!(
+                "Field '{name}' already exists in the schema"
+            ))
+        })
+    }
+
+    /// Add a field as [`Self::add_field`] does, unless the schema declares
+    /// one of that name.
+    ///
+    /// Which of the two it is, is decided under `schema_change_lock` and
+    /// returned. A caller that looks at the schema after a failed
+    /// `add_field` cannot tell: a `delete_field` may have removed the field
+    /// in between, and a field whose schema could not be saved is there too
+    /// (Issue #2065).
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The field name.
+    /// * `option` - The field configuration.
+    ///
+    /// # Returns
+    ///
+    /// The updated [`Schema`], or `None` when the field was declared
+    /// already, with whatever option, and nothing changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error as [`Self::add_field`] does, but for a field that
+    /// the schema declares.
+    async fn add_field_unless_declared(
+        &self,
+        name: &str,
+        option: schema::FieldOption,
+    ) -> Result<Option<Schema>> {
         // 1a. Reject reserved field names (e.g. `_`-prefixed except `_id`)
         // and options the field's index would reject.
         schema::validate_field_name(name)?;
@@ -3840,13 +3875,8 @@ impl Engine {
         self.write_stop.check()?;
 
         // 1. Check for duplicates.
-        {
-            let schema = self.schema.read();
-            if schema.fields.contains_key(name) {
-                return Err(crate::error::LaurusError::invalid_argument(format!(
-                    "Field '{name}' already exists in the schema"
-                )));
-            }
+        if self.schema.read().fields.contains_key(name) {
+            return Ok(None);
         }
 
         // The stores commit their cached writers below, outside the commit
@@ -3898,8 +3928,7 @@ impl Engine {
             schema.fields.insert(name.to_string(), option);
         }
 
-        let updated = self.persist_current_schema()?;
-        Ok(updated)
+        self.persist_current_schema().map(Some)
     }
 
     /// Dynamically remove a field from the engine schema at runtime.
@@ -7573,8 +7602,10 @@ impl EngineBuilder {
     }
 
     /// Register a callback that persists the schema whenever
-    /// [`Engine::add_field`] or [`Engine::delete_field`] changes it
-    /// (Issue #1078).
+    /// [`Engine::add_field`], [`Engine::delete_field`],
+    /// [`Engine::update_field`] or a put that adds a field under
+    /// [`DynamicFieldPolicy::Dynamic`](schema::DynamicFieldPolicy::Dynamic)
+    /// changes it (Issue #1078).
     ///
     /// Without this, callers are responsible for persisting the `Schema`
     /// those methods return (e.g. writing `schema.toml`) themselves, and
@@ -7584,10 +7615,11 @@ impl EngineBuilder {
     ///
     /// # Arguments
     ///
-    /// * `hook` - Called with the updated schema after each successful
-    ///   `add_field`/`delete_field`. An error from the hook is propagated to
-    ///   the caller of `add_field`/`delete_field`; the in-memory schema has
-    ///   already been updated by that point (this does not roll back).
+    /// * `hook` - Called with the updated schema after each such change. An
+    ///   error from the hook is propagated to the caller, and a put then
+    ///   fails before it writes its document (Issue #2065); the in-memory
+    ///   schema has already been updated by that point (this does not roll
+    ///   back).
     pub fn persist_schema_with(mut self, hook: SchemaPersistHook) -> Self {
         self.schema_persist_hook = Some(hook);
         self
@@ -9593,7 +9625,13 @@ mod tests {
                 schema::FieldOption::Text(crate::lexical::core::field::TextOption::default()),
             )
             .await;
-        assert!(result.is_err(), "Duplicate field should be rejected");
+        let error = result.expect_err("Duplicate field should be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("'title' already exists in the schema"),
+            "{error}"
+        );
     }
 
     #[tokio::test]
@@ -15608,6 +15646,113 @@ mod tests {
             logged.fields.get("x"),
             Some(&crate::data::DataValue::Int64(1))
         );
+    }
+
+    /// Runs a call to its end where it is first woken.
+    struct RunOnWake(parking_lot::Mutex<Option<futures::future::BoxFuture<'static, ()>>>);
+
+    impl std::task::Wake for RunOnWake {
+        fn wake(self: Arc<Self>) {
+            let call = self.0.lock().take();
+            if let Some(call) = call {
+                futures::executor::block_on(call);
+            }
+        }
+    }
+
+    /// Issue #2065: a Dynamic put adds again a field that another call added
+    /// first and a third deleted right after the put found it added. The put
+    /// used to look at the schema only then, and failed because the field
+    /// "already exists", while it did not. The delete runs as soon as the
+    /// put's `add_field` gives the lock back, before the put goes on.
+    #[tokio::test]
+    async fn a_dynamic_put_adds_again_a_field_deleted_after_another_call_added_it() {
+        let schema = coercion_schema(None, schema::DynamicFieldPolicy::Dynamic);
+        let engine = Engine::new(unlocked_memory_storage(), schema)
+            .await
+            .unwrap();
+        let engine = Arc::new(engine);
+        let held = engine.schema_change_lock.read().await;
+        let mut add = Box::pin(engine.add_field("x", integer_option()));
+        assert!(futures::poll!(add.as_mut()).is_pending());
+        let doc = Document::builder().add_integer("x", 1).build();
+        let mut put = Box::pin(engine.put_document("a", doc));
+        assert!(futures::poll!(put.as_mut()).is_pending(), "waits to add x");
+        let deleted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut delete: futures::future::BoxFuture<'static, ()> = Box::pin({
+            let (engine, deleted) = (engine.clone(), deleted.clone());
+            async move {
+                engine.delete_field("x").await.unwrap();
+                deleted.store(true, Ordering::SeqCst);
+            }
+        });
+        let run_delete = Arc::new(RunOnWake(parking_lot::Mutex::new(None)));
+        let waker = std::task::Waker::from(run_delete.clone());
+        let mut context = std::task::Context::from_waker(&waker);
+        assert!(delete.as_mut().poll(&mut context).is_pending());
+        *run_delete.0.lock() = Some(delete);
+        drop(held);
+        add.await.unwrap();
+        assert!(engine.schema().fields.contains_key("x"));
+        assert!(!deleted.load(Ordering::SeqCst), "the put is before it");
+
+        within_a_while(put).await.unwrap();
+        assert!(deleted.load(Ordering::SeqCst));
+        assert!(matches!(
+            engine.schema().fields.get("x"),
+            Some(schema::FieldOption::Integer(_))
+        ));
+        assert_eq!(
+            stored_value(&engine, "a", "x").await,
+            Some(crate::data::DataValue::Int64(1))
+        );
+    }
+
+    /// Issue #2065: a Dynamic put whose new field cannot be saved with the
+    /// schema fails, as `add_field` does, and writes nothing. It used to
+    /// take the field for one another call had added, and to succeed.
+    #[tokio::test]
+    async fn a_dynamic_put_fails_when_the_schema_with_its_field_cannot_be_saved() {
+        let schema = coercion_schema(None, schema::DynamicFieldPolicy::Dynamic);
+        let engine = Engine::builder(unlocked_memory_storage(), schema)
+            .persist_schema_with(Arc::new(|_: &Schema| {
+                Err(crate::error::LaurusError::invalid_argument("disk full"))
+            }))
+            .build()
+            .await
+            .unwrap();
+        let seq_before = engine.log.last_seq();
+        let put = engine.put_document("a", Document::builder().add_integer("x", 1).build());
+        let error = within_a_while(put).await.expect_err("x is not saved");
+        assert!(error.to_string().contains("disk full"), "{error}");
+        assert_eq!(engine.log.last_seq(), seq_before);
+        assert!(engine.get_documents("a").await.unwrap().is_empty());
+
+        // As after a failed `add_field`, the schema in memory has `x`, and a
+        // batch stops at the document that adds another field.
+        let batch = ["a", "b", "c"].map(|id| {
+            let field = if id == "b" { "y" } else { "x" };
+            let doc = Document::builder().add_integer(field, 1).build();
+            (id.to_string(), doc)
+        });
+        let error = within_a_while(engine.put_documents(batch.to_vec()))
+            .await
+            .expect_err("y is not saved");
+        assert!(
+            matches!(
+                &error,
+                crate::error::LaurusError::BatchIngest { failed_index: 1, source, .. }
+                    if source.to_string().contains("disk full")
+            ),
+            "{error:?}"
+        );
+        assert_eq!(
+            stored_value(&engine, "a", "x").await,
+            Some(crate::data::DataValue::Int64(1))
+        );
+        for id in ["b", "c"] {
+            assert!(engine.get_documents(id).await.unwrap().is_empty(), "{id}");
+        }
     }
 
     /// Issue #1498: a Strict put rejects a field that a `delete_field`

@@ -687,13 +687,7 @@ fn every_kind_of_write_at_once_comes_to_an_end() {
                 doc.fields
                     .insert("extra".into(), DataValue::Text("e".into()));
             }
-            while let Err(error) = runtime.block_on(engine.put_documents(docs.clone())) {
-                // The field was deleted between the put's failure to add it a
-                // second time and its look at whether it is there (Issue
-                // #2065).
-                let error = error.to_string();
-                assert!(error.contains("already exists in the schema"), "{error}");
-            }
+            runtime.block_on(engine.put_documents(docs)).unwrap();
         }));
     }
     spawn(Box::new(|engine, runtime, round| {
