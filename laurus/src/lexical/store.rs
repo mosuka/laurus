@@ -1224,8 +1224,12 @@ impl LexicalStore {
     /// registers the field-specific analyzer if the index's analyzer is a
     /// [`PerFieldAnalyzer`](crate::analysis::analyzer::per_field::PerFieldAnalyzer).
     ///
-    /// After adding a field, the writer and searcher caches are invalidated
-    /// so the next operation uses updated configurations.
+    /// The cached writer was created without the field, so it is committed
+    /// and dropped first, as in [`Self::update_field_option`] (Issue #875),
+    /// and the field and its analyzer are registered only after that
+    /// commit succeeded (Issue #2071). The writer lock is held throughout,
+    /// so no writer is created between the commit and the registration,
+    /// and the next writer and searcher use the new field.
     ///
     /// # Arguments
     ///
@@ -1235,20 +1239,44 @@ impl LexicalStore {
     ///
     /// # Errors
     ///
-    /// Returns an error if the field already exists or the underlying index
-    /// does not support dynamic field addition.
+    /// Returns an error if committing the cached writer fails, which keeps
+    /// the writer cached with its buffered state, as [`Self::commit`] does,
+    /// and registers neither the field nor its analyzer, so the same call
+    /// can succeed once the cause is gone. Returns an error if the field
+    /// already exists or the underlying index does not support dynamic
+    /// field addition, after the cached writer was committed.
     pub fn add_field(
         &self,
         name: &str,
         option: crate::lexical::core::field::FieldOption,
         analyzer: Option<Arc<dyn Analyzer>>,
     ) -> Result<()> {
-        // Register the field in the underlying index.
-        self.index.add_field(name, option)?;
+        // Commit the cached writer through a borrow and drop it only on
+        // SUCCESS (Issue #875): a bare `= None` relies on the writer's silent
+        // Drop-close commit, whose failure would destroy the buffered state —
+        // including deferred deletion bitmaps — while this method still
+        // returns `Ok`; a later successful commit would then truncate the WAL
+        // past the acknowledged delete records, resurrecting old document
+        // versions permanently. Reachable during normal ingest: the Dynamic
+        // field policy calls `add_field` automatically for unseen fields.
+        //
+        // The commit comes before the field is registered (Issue #2071): a
+        // field registered before a failed commit would stay in the index
+        // while the engine's schema does not have it, and every later
+        // `add_field` of it, and so every put with it, would fail until the
+        // index is reopened.
+        let mut writer_guard = self.writer_cache.lock();
+        if let Some(writer) = writer_guard.as_mut() {
+            writer.commit()?;
+        }
+        *writer_guard = None;
+
+        let added = self.index.add_field(name, option);
 
         // If a field-specific analyzer is provided, register it in the
         // PerFieldAnalyzer (if the index's analyzer supports it).
-        if let Some(field_analyzer) = analyzer
+        if added.is_ok()
+            && let Some(field_analyzer) = analyzer
             && let Ok(index_analyzer) = self.analyzer()
             && let Some(pfa) = index_analyzer
                 .as_any()
@@ -1258,26 +1286,13 @@ impl LexicalStore {
             pfa.add_analyzer(name, field_analyzer);
         }
 
-        // Invalidate caches so the next writer/searcher uses updated config.
-        // Commit the cached writer through a borrow and drop it only on
-        // SUCCESS (Issue #875): a bare `= None` relies on the writer's silent
-        // Drop-close commit, whose failure would destroy the buffered state —
-        // including deferred deletion bitmaps — while this method still
-        // returns `Ok`; a later successful commit would then truncate the WAL
-        // past the acknowledged delete records, resurrecting old document
-        // versions permanently. Reachable during normal ingest: the Dynamic
-        // field policy calls `add_field` automatically for unseen fields.
-        {
-            let mut writer_guard = self.writer_cache.lock();
-            if let Some(writer) = writer_guard.as_mut() {
-                writer.commit()?;
-            }
-            *writer_guard = None;
-            // Before the writer lock is released, as in `commit` (Issue #1207).
-            self.drop_cached_searcher_and_delete_unused(&writer_guard);
-        }
-
-        Ok(())
+        // Before the writer lock is released, as in `commit` (Issue #1207),
+        // and on the error path too, as in `delete_field`: the commit above
+        // emptied the writer, so a searcher built before it would hide the
+        // documents that commit published from the `_id` lookup.
+        self.drop_cached_searcher_and_delete_unused(&writer_guard);
+        drop(writer_guard);
+        added
     }
 
     /// Rebuild an existing lexical field's on-disk data under a new
@@ -3903,6 +3918,80 @@ mod tests {
             "the field must still be there: {error}"
         );
         assert!(registered(), "the field must keep its analyzer");
+    }
+
+    /// Issue #2071 — an `add_field` whose commit of the cached writer fails
+    /// registers neither the field nor its analyzer, so the same call
+    /// succeeds once the cause is gone. The field used to stay registered,
+    /// and every later `add_field` of it failed with "already exists". The
+    /// writer stays cached with its buffered document (Issue #875).
+    #[test]
+    fn add_field_failure_registers_neither_the_field_nor_its_analyzer() {
+        use crate::analysis::analyzer::per_field::PerFieldAnalyzer;
+        use crate::analysis::analyzer::standard::StandardAnalyzer;
+
+        let storage = Arc::new(FailOnceStorage::new());
+        let config = LexicalIndexConfig::builder()
+            .analyzer(Arc::new(PerFieldAnalyzer::new(Arc::new(
+                StandardAnalyzer::new().unwrap(),
+            ))))
+            .add_field("title", title_option())
+            .build();
+        let store = LexicalStore::new(storage.clone(), config).unwrap();
+        store.upsert_document(1, titled_doc("ida")).unwrap();
+        let body_analyzer: Arc<dyn Analyzer> = Arc::new(StandardAnalyzer::new().unwrap());
+        let registered = || {
+            let analyzer = store.analyzer().unwrap();
+            let per_field = analyzer
+                .as_any()
+                .downcast_ref::<PerFieldAnalyzer>()
+                .unwrap()
+                .get_analyzer("body");
+            Arc::ptr_eq(&per_field, &body_analyzer)
+        };
+
+        *storage.fail_create.lock() = Some("segment_");
+        assert!(
+            store
+                .add_field("body", title_option(), Some(body_analyzer.clone()))
+                .is_err()
+        );
+        assert!(
+            storage.fail_create.lock().is_none(),
+            "the commit must hit the injected failure"
+        );
+        assert!(
+            !registered(),
+            "a failed add_field must not register the analyzer"
+        );
+
+        store
+            .add_field("body", title_option(), Some(body_analyzer.clone()))
+            .expect("the field must not be registered after the failure");
+        assert!(registered());
+
+        store.commit().unwrap();
+        let hits = |field: &str, term: &str| {
+            let request =
+                LexicalSearchRequest::new(Box::new(TermQuery::new(field, term)) as Box<dyn Query>);
+            store.search(request).unwrap().hits.len()
+        };
+        assert_eq!(
+            hits("title", "rust"),
+            1,
+            "the buffered document must not be lost"
+        );
+        let doc = Document::builder()
+            .add_text("_id", "idb")
+            .add_text("body", "hello")
+            .build();
+        store.upsert_document(2, doc).unwrap();
+        store.commit().unwrap();
+        assert_eq!(
+            hits("body", "hello"),
+            1,
+            "the next writer must index the field"
+        );
     }
 
     /// Issue #1542 — a `delete_field` whose `segments.json` sync fails after

@@ -15872,6 +15872,47 @@ mod tests {
         }
     }
 
+    /// Issue #2071: a Dynamic put whose new field cannot be added, because
+    /// the lexical store fails to commit the documents it buffers, adds
+    /// nothing, so the same put succeeds once the cause is gone, without a
+    /// reopen. The field used to stay in the lexical index while the schema
+    /// did not have it, and every later put with it failed with "already
+    /// exists". The buffered replacement of `a`, with its deletion of the
+    /// committed version, is not lost (Issue #875).
+    #[tokio::test]
+    async fn a_dynamic_put_succeeds_again_after_its_field_could_not_be_added() {
+        let storage = FaultStorage::new();
+        let schema = coercion_schema(None, schema::DynamicFieldPolicy::Dynamic);
+        let engine = Engine::new(storage.clone(), schema).await.unwrap();
+        engine.put_document("a", title_doc("alpha")).await.unwrap();
+        engine.commit().await.unwrap();
+        engine.put_document("a", title_doc("beta")).await.unwrap();
+        let doc = || Document::builder().add_integer("x", 7).build();
+
+        storage.fail_create(|name| name.starts_with("lexical/segment_"));
+        let error = engine
+            .put_document("b", doc())
+            .await
+            .expect_err("the lexical commit before adding x fails");
+        assert!(error.to_string().contains("injected failure"), "{error}");
+        assert!(storage.fired() > 0);
+        storage.disarm();
+        assert!(!engine.schema().fields.contains_key("x"));
+        assert!(engine.write_stop_reason().is_none());
+
+        engine.put_document("b", doc()).await.unwrap();
+        assert!(engine.schema().fields.contains_key("x"));
+        engine.commit().await.unwrap();
+        let hits = async |dsl: &str| {
+            let request = crate::SearchRequestBuilder::new().query_dsl(dsl).build();
+            let results = engine.search(request).await.unwrap().results;
+            results.into_iter().map(|r| r.id).collect::<Vec<_>>()
+        };
+        assert_eq!(hits("x:[7 TO 7]").await, vec!["b".to_string()]);
+        assert_eq!(hits("title:beta").await, vec!["a".to_string()]);
+        assert!(hits("title:alpha").await.is_empty());
+    }
+
     /// Issue #1498: a Strict put rejects a field that a `delete_field`
     /// removed while the put waited for it, as a put after the delete
     /// would, and writes nothing. It used to drop the value and succeed.
