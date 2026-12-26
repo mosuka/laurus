@@ -829,6 +829,12 @@ let updated_schema = engine.add_field(
 Existing documents are unaffected—they simply have no value for the new
 field.
 
+Before `add_field`, or a put that adds a field under `Dynamic`, adds the field,
+it commits the documents written since the last `commit()` to the store of the
+field. When that commit fails, for example on an I/O error, the call returns
+its error and adds nothing: send it again once the cause is fixed, without
+reopening the index ([#2071](https://github.com/mosuka/laurus/issues/2071)).
+
 If a schema-persist hook was configured via
 `Engine::builder().persist_schema_with(hook)`, `add_field`/`delete_field`/
 `update_field`, and a put that adds a field under `Dynamic`, call it

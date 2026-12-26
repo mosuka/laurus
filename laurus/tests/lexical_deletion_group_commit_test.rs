@@ -422,7 +422,8 @@ fn failed_commit_preserves_buffered_deletions_for_retry() {
 /// copy of an acknowledged deletion was destroyed — the next successful
 /// commit truncated the WAL past the delete records and the old version
 /// resurfaced permanently. Reachable during normal ingest via the Dynamic
-/// field policy.)
+/// field policy.) The failed call adds nothing, so the same call succeeds
+/// afterwards (Issue #2071).
 #[test]
 fn add_field_propagates_writer_commit_failure_and_preserves_deletions() {
     let inner: Arc<dyn Storage> = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
@@ -442,12 +443,16 @@ fn add_field_propagates_writer_commit_failure_and_preserves_deletions() {
     recording.set_fail_contains(Some(".delmap"));
     let text_option = laurus::lexical::core::field::FieldOption::Text(Default::default());
     store
-        .add_field("extra", text_option, None)
+        .add_field("extra", text_option.clone(), None)
         .expect_err("add_field must propagate the writer-commit failure");
     recording.set_fail_contains(None);
 
-    // The field registration itself preceded the failure; the buffered state
-    // survived in the still-cached writer and persists on the next commit.
+    // The failed commit came before the field's registration, so the field
+    // can be added now (Issue #2071). The buffered state survived in the
+    // still-cached writer, and this call commits it.
+    store
+        .add_field("extra", text_option, None)
+        .expect("a failed add_field must not register the field");
     store.commit().unwrap();
     assert_eq!(hits(&store, "beta"), 1, "the new version must be live");
     assert_eq!(
