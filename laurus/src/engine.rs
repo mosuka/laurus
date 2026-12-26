@@ -14437,7 +14437,7 @@ mod tests {
 
     /// A [`Storage`] over `inner` that, while armed, fails `open_input` or
     /// file creation (`create_output`, `create_temp_output`) for the file
-    /// names a rule accepts, and counts the failures (Issue #1492). It can
+    /// names a rule accepts, and records the failures (Issue #1492). It can
     /// also fail `flush_and_sync` on the outputs it opened for appending,
     /// which only the WAL opens (Issue #1537).
     ///
@@ -14452,6 +14452,9 @@ mod tests {
         /// Shared with every [`FaultOutput`] this storage opened.
         fail_sync: Arc<std::sync::atomic::AtomicBool>,
         fired: Arc<AtomicU64>,
+        /// The name of each `open_input` or file creation that was failed,
+        /// in order.
+        failed_names: parking_lot::Mutex<Vec<String>>,
     }
 
     impl FaultStorage {
@@ -14462,6 +14465,7 @@ mod tests {
                 fail_create: parking_lot::Mutex::new(None),
                 fail_sync: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 fired: Arc::new(AtomicU64::new(0)),
+                failed_names: parking_lot::Mutex::new(Vec::new()),
             })
         }
 
@@ -14492,9 +14496,18 @@ mod tests {
             self.fired.load(Ordering::SeqCst)
         }
 
+        /// How many calls were failed so far on the file that `error`, an
+        /// injected failure, names.
+        fn fired_on_the_file_of(&self, error: &LaurusError) -> usize {
+            let error = error.to_string();
+            let names = self.failed_names.lock();
+            names.iter().filter(|name| error.contains(*name)).count()
+        }
+
         fn check(&self, rule: &parking_lot::Mutex<Option<FaultRule>>, name: &str) -> Result<()> {
             if rule.lock().is_some_and(|rule| rule(name)) {
                 self.fired.fetch_add(1, Ordering::SeqCst);
+                self.failed_names.lock().push(name.to_string());
                 return Err(LaurusError::storage(format!("injected failure on {name}")));
             }
             Ok(())
@@ -14765,8 +14778,14 @@ mod tests {
             .put_document("keep", title_doc("delta"))
             .await
             .expect_err("the put must hit the failing flush");
-        // Once on the thread of each of the two writes, and once more here.
-        assert!(storage.fired() > 2, "the write must be made again");
+        // Once on the thread of the older of the two writes, and once more
+        // here. The put does not wait for the newer one, whose thread may not
+        // have come to its first file yet (Issue #2073).
+        assert_eq!(
+            storage.fired_on_the_file_of(&err),
+            2,
+            "the write must be made again: {err}"
+        );
         assert!(
             err.to_string().contains("injected failure"),
             "unexpected error: {err}"
