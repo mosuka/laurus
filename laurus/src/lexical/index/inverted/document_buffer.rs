@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 
 use ahash::AHashSet;
 
+use crate::data::FIELD_OVERHEAD;
 use crate::error::{LaurusError, Result};
 use crate::lexical::core::analyzed::BufferedDocument;
 use crate::lexical::index::inverted::core::posting_blocks::{EncodeScratch, PostingColumns};
@@ -257,9 +258,6 @@ impl DocumentBuffer {
     /// #1168, #1165): the posting buffer and the point columns count their
     /// own heap instead (see [`Self::heap_bytes`]).
     pub(crate) fn estimate_document_size(doc: &BufferedDocument) -> usize {
-        /// Per-field overhead: the name plus its slot in each of the maps.
-        const FIELD_OVERHEAD: usize = 64;
-
         let mut bytes = std::mem::size_of::<(u64, BufferedDocument)>();
 
         for name in doc.field_lengths.keys() {
@@ -267,7 +265,7 @@ impl DocumentBuffer {
         }
 
         for (name, value) in &doc.stored_fields {
-            bytes += FIELD_OVERHEAD + name.len() + Self::estimate_value_size(value);
+            bytes += FIELD_OVERHEAD + name.len() + value.estimated_size();
         }
 
         // The `.hlo` records (Issue #596) stay buffered until the flush too.
@@ -276,48 +274,6 @@ impl DocumentBuffer {
         }
 
         bytes
-    }
-
-    /// Estimate the heap a stored [`DataValue`](crate::data::DataValue)
-    /// occupies.
-    fn estimate_value_size(value: &crate::data::DataValue) -> usize {
-        use crate::data::DataValue;
-
-        let inline = std::mem::size_of::<DataValue>();
-        let heap = match value {
-            DataValue::Text(s) => s.len(),
-            DataValue::Bytes(b, mime) => b.len() + mime.as_ref().map_or(0, String::len),
-            DataValue::Vector(v) => v.len() * std::mem::size_of::<f32>(),
-            DataValue::Int64Array(v) => v.len() * std::mem::size_of::<i64>(),
-            DataValue::Float64Array(v) => v.len() * std::mem::size_of::<f64>(),
-            DataValue::GeoArray(v) => v.len() * std::mem::size_of::<crate::data::GeoPoint>(),
-            DataValue::GeoEcefArray(v) => {
-                v.len() * std::mem::size_of::<crate::data::GeoEcefPoint>()
-            }
-            DataValue::DateTimeArray(v) => {
-                v.len() * std::mem::size_of::<chrono::DateTime<chrono::Utc>>()
-            }
-            DataValue::BoolArray(v) => v.len(),
-            DataValue::TextArray(v) => {
-                v.iter().map(String::len).sum::<usize>() + v.len() * std::mem::size_of::<String>()
-            }
-            DataValue::BytesArray(v) => {
-                v.iter()
-                    .map(|(data, mime)| data.len() + mime.as_ref().map_or(0, String::len))
-                    .sum::<usize>()
-                    + v.len() * std::mem::size_of::<(Vec<u8>, Option<String>)>()
-            }
-            DataValue::VectorArray(v) => {
-                v.iter()
-                    .map(|vector| vector.len() * std::mem::size_of::<f32>())
-                    .sum::<usize>()
-                    + v.len() * std::mem::size_of::<Vec<f32>>()
-            }
-            // The remaining variants are fixed-size and already covered by
-            // `size_of::<DataValue>()`.
-            _ => 0,
-        };
-        inline + heap
     }
 
     /// Whether a stored value is worth a DocValues column (#1047).

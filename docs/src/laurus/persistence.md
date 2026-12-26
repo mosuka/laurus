@@ -26,10 +26,10 @@ sequenceDiagram
 
 ### Key Principles
 
-1. **WAL-first**: Every write (add or delete) is appended to the WAL before updating in-memory structures. Everything that can reject a write runs before that append (embedding and validating its vector fields, creating the writers, analyzing its lexical fields, flushing a full lexical buffer), and a failure after it stops writes until the index is reopened. From that append to its finish a write runs without an `.await`, so cancelling its call cannot leave it half applied (see [Failed Writes](#failed-writes))
-2. **Buffered writes**: In-memory buffers accumulate changes until `commit()` is called
+1. **WAL-first**: Every write (add or delete) is appended to the WAL before updating in-memory structures. Everything that can reject a write runs before that append (embedding and validating its vector fields, creating the writers, analyzing its lexical fields, flushing a full lexical or document buffer), and a failure after it stops writes until the index is reopened. From that append to its finish a write runs without an `.await`, so cancelling its call cannot leave it half applied (see [Failed Writes](#failed-writes))
+2. **Buffered writes**: In-memory buffers accumulate changes until `commit()` is called. The lexical buffer and the stored documents are also written to segment files whenever they are full, at an estimated 64 MiB each, so that they do not grow with the number of documents between two commits. The vectors stay in memory until the commit ([#630](https://github.com/mosuka/laurus/issues/630))
 3. **Atomic commit**: `commit()` flushes all buffered changes to segment files and truncates the WAL
-4. **Commit-scoped visibility**: a lexical segment is written as soon as the writer's buffer fills, which can happen long before `commit()`, so the segment files existing on storage is not what makes its documents searchable. Publication is a manifest entry that only `commit()` adds, and segment discovery reads only the manifest — so "documents become searchable only after `commit()`" holds regardless of when a searcher happens to be built. Deletions are published in the same step, after their bitmaps are durable, so a reader that can see a segment can always filter it
+4. **Commit-scoped visibility**: a lexical segment is written as soon as the writer's buffer fills, which can happen long before `commit()`, so the segment files existing on storage is not what makes its documents searchable. Publication is a manifest entry that only `commit()` adds, and segment discovery reads only the manifest — so "documents become searchable only after `commit()`" holds regardless of when a searcher happens to be built. Deletions are published in the same step, after their bitmaps are durable, so a reader that can see a segment can always filter it. The document store's segments are published by the commit in the same way
 5. **Crash safety**: If the process crashes between writes and commit, the WAL is replayed on the next startup
 6. **Atomic file writes**: Segment files (e.g. the HNSW `.hnsw` graph, its metadata, and the deletion bitmap) are written to a temporary file and atomically renamed into place, so a crash mid-write leaves the previously committed file intact rather than a truncated one. A vector segment's temporary file that a failed or crashed write leaves, a rerank sidecar's (e.g. `.hnsw.f32.tmp`) included, is removed the next time the index opens, with the other files the manifest does not name ([#1532](https://github.com/mosuka/laurus/issues/1532)). When the storage sync after a segment manifest's rename fails, the new manifest is already the one the next open reads, so a vector merge, a field rebuild or a lexical field's deletion counts as published. In case a crash brings back the previous manifest, it keeps the replaced segments' files until the next open, and a vector merge also keeps the deletion marks of the documents it dropped until the next full merge ([#1542](https://github.com/mosuka/laurus/issues/1542)). The next open deletes those files only after a sync of the storage succeeds, and keeps them when the sync fails ([#1812](https://github.com/mosuka/laurus/issues/1812))
 7. **Checksum verification**: Those files carry a CRC-32 (a footer on `.hnsw` and the `.hnsw.f32` rerank sidecar, framing on `metadata.json`) that is verified on load, so silent on-disk corruption is detected instead of being read as valid data. Files written before checksums were added still load (the checksum is optional per file). Lexical segment parts (`.dict`, `.post`, `.docs`, `.norms`, `.ids`, `.bkd`), deletion bitmaps (`.delmap`) and the checksummed manifests end in an 8-byte footer: a CRC-32 of every byte before it, then the magic `LCRC`. Parts read front to back are verified as they load, when a segment opens. `.post` and `.bkd` are read by random access, so they are verified when a merge reads a segment, which keeps corruption from being copied into the merged segment under a fresh checksum. The merged segment is then verified in full. Document store segments (`doc_segment_NNNNNN.docs`) carry the same footer and are verified in full when a segment is first read after it is written or the store is reopened, as its offset index is built; a corrupted one fails every read of it. Files written before this footer existed end in a 4-byte trailer that covered only their last write. They still load, unverified; manifests and `.ids` are the exception, because their last write is their whole payload, so their trailer is still checked. Loaders also bound buffer allocations against the real file size before trusting a header, so a corrupt size field is rejected as corruption rather than triggering a huge out-of-memory allocation. The lexical term dictionary and posting-list decoders likewise check each block, the FST header and each posting list's block directory against what the writer produces, so a corrupt one fails with a corruption error instead of a panic. They also reject data that decodes but is inconsistent, rather than serving wrong results: keys that are out of order or not valid UTF-8, block-max entries that do not ascend or carry a NaN or negative factor, doc ids that repeat, descend or fall outside the segment, and a posting list whose term, length, document count or block boundaries differ from its dictionary entry
@@ -90,7 +90,7 @@ Recovery is transparent — you do not need to handle it manually. Note that a p
 
 A crash in the middle of an append can leave the WAL ending in an incomplete record. Recovery replays the records before it and, before anything new is appended, cuts the file back to the end of the last complete record: a write made after the reopen is then not stored behind the incomplete record, where the next recovery would stop before reaching it. Recovery stops at the first record it cannot read in full or whose CRC does not match, and never skips a bad record to replay the ones after it, so the cut drops everything from that record on.
 
-A `put`/`add` call rejected for a caller-input reason — an unsupported input type for a field's embedder, a vector of the wrong dimension, an unconfigured field — never reaches the WAL (the document's vector fields are embedded and validated before anything is written or deleted), so it leaves no replayable record for a later recovery to retry. The same holds for a document the lexical analyzer rejects and for a flush of a full lexical buffer that fails: both fail before the append too. A full buffer is written in the background ([#2057](https://github.com/mosuka/laurus/issues/2057)), so the failure does not reach the write that caused the flush. Up to two buffers are written at a time, so it reaches the first write after two more buffers are full, or the next commit, and only if writing the segment again fails too. The documents of all these buffers are kept until a flush or a commit succeeds. An index that an older build already left with a caller-input record still in its WAL replays it once more: recovery logs a warning and discards the record instead of failing to open, since the call that originally wrote it already returned that same error to its caller. A record rejected for any other reason (e.g. a remote embedder temporarily unreachable, or an analyzer error, which can also be transient) still fails recovery and is retried on the next open, as before.
+A `put`/`add` call rejected for a caller-input reason — an unsupported input type for a field's embedder, a vector of the wrong dimension, an unconfigured field — never reaches the WAL (the document's vector fields are embedded and validated before anything is written or deleted), so it leaves no replayable record for a later recovery to retry. The same holds for a document the lexical analyzer rejects and for a flush of a full buffer that fails: both fail before the append too. The stored documents are written by the first `put` or `add` that finds their buffer full, so a failure fails that call, and the next one tries again. A full lexical buffer is written in the background ([#2057](https://github.com/mosuka/laurus/issues/2057)), so the failure does not reach the write that caused the flush. Up to two buffers are written at a time, so it reaches the first write after two more buffers are full, or the next commit, and only if writing the segment again fails too. The documents of all these buffers are kept until a flush or a commit succeeds. An index that an older build already left with a caller-input record still in its WAL replays it once more: recovery logs a warning and discards the record instead of failing to open, since the call that originally wrote it already returned that same error to its caller. A record rejected for any other reason (e.g. a remote embedder temporarily unreachable, or an analyzer error, which can also be transient) still fails recovery and is retried on the next open, as before.
 
 ## Failed Writes
 
@@ -98,7 +98,7 @@ A write that fails returns its error, and what it changed depends on where it fa
 
 | Where it fails | For example | Outcome |
 | :--- | :--- | :--- |
-| Before its WAL append | A rejected embedding, an analyzer error, a writer that cannot be created, a failed flush of a full lexical buffer; the call cancelled (its future dropped, as when a `laurus serve` client's request is cancelled, its deadline expires or the client disconnects), for example while it waits for the vector writer that a commit holds | Nothing changed: no WAL record is written, and a `put` keeps the previous version. The engine keeps accepting writes. |
+| Before its WAL append | A rejected embedding, an analyzer error, a writer that cannot be created, a failed flush of a full lexical or document buffer; the call cancelled (its future dropped, as when a `laurus serve` client's request is cancelled, its deadline expires or the client disconnects), for example while it waits for the vector writer that a commit holds | Nothing changed: no WAL record is written, and a `put` keeps the previous version. The engine keeps accepting writes. |
 | At or after its WAL append | An I/O error writing or fsyncing the WAL record or loading a deletion bitmap; a panic before the write finished applying | The engine **stops accepting writes**. Reopening the index applies the whole write if its record reached the WAL in full; otherwise the write changed nothing, and a `put` keeps its previous versions. |
 
 A write takes everything it waits for, such as the vector writer, before its WAL append, and from that append to its finish it runs without an `.await` ([#1517](https://github.com/mosuka/laurus/issues/1517)). Cancelling its call therefore takes effect either before that append, which leaves nothing behind, or after the write finished, which leaves it applied even though the caller never sees the result, and durable at the WAL's next fsync. Retrying a cancelled `put` of the same id is safe either way, while retrying a cancelled `add` can add the chunk twice. A cancelled `put_documents` or `add_documents` keeps the documents it applied before the cancellation; they become durable at the WAL's next fsync rather than at the one the batch runs when it ends.
@@ -322,10 +322,19 @@ directory are reclaimed; and a pre-manifest binary opening a post-manifest
 index finds no `.meta` files and sees it as empty — a one-way format step
 worth a release note.
 
-The **document store** (`documents/`) writes one segment file
-(`doc_segment_<N>.docs`) per commit that stored documents, and lists its
-segments in its own checksummed `segments.json`. A commit also merges adjacent
-runs of these segments, each into one segment in the run's place
+The **document store** (`documents/`) keeps stored documents in memory until it
+writes them as a segment file (`doc_segment_<N>.docs`), and lists its segments
+in its own checksummed `segments.json`. A commit writes the documents in memory
+as one segment. A `put` or `add` that finds an estimated 64 MiB of them writes
+them first, so this memory does not grow with the number of documents between two
+commits ([#630](https://github.com/mosuka/laurus/issues/630)). Reads go on
+meanwhile, while other puts wait. Such a segment holds the documents for
+lookups at once, but only the next commit adds it to `segments.json`: after a
+crash before that commit, the next open deletes its file, and the WAL replay
+stores its documents again, writing them out at the same size.
+
+A commit also merges adjacent runs of these segments, each into one segment in
+the run's place
 ([#1798](https://github.com/mosuka/laurus/issues/1798)), so the number of
 segments stays bounded as commits add them. As in Lucene's
 `TieredMergePolicy`, a run of 10 segments merges when their file sizes are
@@ -357,8 +366,9 @@ size counts only the share of its documents estimated live, as Lucene's
 `LogMergePolicy` does by default, so a mostly dead segment merges with smaller
 ones, and a segment at least half of whose documents are dead is rewritten
 alone. A commit also leaves out of its own segment, under the same rule, the
-pending documents already deleted or replaced, such as the earlier versions of
-an id put several times between two commits, so they are never written. A merge
+documents in memory already deleted or replaced, such as the earlier versions of
+an id put several times between two commits, so they are never written; those in
+a segment written before the commit stay in it until a merge. A merge
 keeps the doc id range of its inputs, and a commit's segment that of all its
 pending documents, even when every document is left out; such an empty segment
 stays in the list while no other segment reaches its largest doc id, so a
@@ -410,8 +420,9 @@ The commit ladder is:
    `sync()`.
 4. **`commit_documents()`** — write the document store segment without the
    pending documents lexical holds dead, merge document store segments,
-   dropping the documents lexical holds dead (see above), and publish both in
-   the document store's manifest, then `sync()`. The liveness it drops with is
+   dropping the documents lexical holds dead (see above), and publish both,
+   with the segments written since the last commit, in the document store's
+   manifest, then `sync()`. The liveness it drops with is
    taken after step 2, and trusted only as of the watermark read before step 3.
 5. **`truncate_retaining_after(watermark)`** — discard every WAL record this
    commit covered; **retain** every record above the watermark, which includes
