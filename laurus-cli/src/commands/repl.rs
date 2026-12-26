@@ -45,7 +45,8 @@ const NO_INDEX_MSG: &str = "No index loaded. Use 'create index <schema_path>' fi
 ///
 /// # Errors
 ///
-/// Returns an error if the readline editor fails to initialise.
+/// Returns an error if the readline editor fails to initialise, or when the
+/// last `commit` failed, so that a script can tell.
 pub async fn run(index_dir: &Path, format: OutputFormat) -> Result<()> {
     // Try to open an existing index; if it fails, start without one.
     let (mut engine, mut schema) = match try_open_index(index_dir).await {
@@ -61,6 +62,9 @@ pub async fn run(index_dir: &Path, format: OutputFormat) -> Result<()> {
         println!("Laurus REPL — no index found at {}.", index_dir.display());
         println!("Use 'create index <schema_path>' to create one, or 'help' for commands.");
     }
+
+    // Why the last commit failed.
+    let mut uncommitted = None;
 
     loop {
         let line = match rl.readline("laurus> ") {
@@ -164,9 +168,19 @@ pub async fn run(index_dir: &Path, format: OutputFormat) -> Result<()> {
                     eprintln!("{NO_INDEX_MSG}");
                     continue;
                 };
-                eng.commit().await?;
-                println!("Changes committed.");
-                Ok(())
+                // It may succeed when it is tried again, as once
+                // `schema.toml` can be written (Issue #2070).
+                match eng.commit().await {
+                    Ok(()) => {
+                        uncommitted = None;
+                        println!("Changes committed.");
+                        Ok(())
+                    }
+                    Err(e) => {
+                        uncommitted = Some(e.to_string());
+                        Err(e.into())
+                    }
+                }
             }
             _ => {
                 eprintln!(
@@ -183,7 +197,10 @@ pub async fn run(index_dir: &Path, format: OutputFormat) -> Result<()> {
     }
 
     println!("Goodbye.");
-    Ok(())
+    match uncommitted {
+        Some(why) => anyhow::bail!("the last commit failed: {why}"),
+        None => Ok(()),
+    }
 }
 
 /// Try to open an existing index. Returns `None` if the index does not exist,

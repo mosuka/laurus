@@ -40,7 +40,7 @@ Commands follow the same `<operation> <resource>` ordering as the CLI.
 | `get docs <id>` | Get all documents (including chunks) by ID |
 | `delete field <name>` | Remove a field from the schema |
 | `delete docs <id>` | Delete all documents (including chunks) by ID |
-| `commit` | Commit pending changes |
+| `commit` | Commit pending changes. If it fails, the session goes on, so that it can be tried again; a session that ends after a failed commit exits with an error |
 | `help` | Show available commands |
 | `quit` / `exit` | Exit the REPL |
 

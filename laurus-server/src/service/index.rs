@@ -462,6 +462,46 @@ mod tests {
         assert_eq!(message.matches("os error").count(), 1, "{message}");
     }
 
+    /// Issue #2070: while `schema.toml` lacks a field, as it could not be
+    /// written, no document is taken. The next put after that writes it. The
+    /// put used to succeed, and the field was gone after a restart.
+    #[tokio::test]
+    async fn a_put_writes_the_schema_toml_that_add_field_could_not() {
+        let (dir, service) = service_with_index("[fields.body.Text]\n").await;
+        let data_dir = dir.path().join("data");
+        // The temporary file that replaces schema.toml cannot be created.
+        let blocked = data_dir.join(laurus::index_dir::SCHEMA_TMP_FILE);
+        std::fs::create_dir(&blocked).unwrap();
+        let guard = service.engine.read().await;
+        let engine = guard.as_ref().unwrap();
+        let put = || {
+            let doc = laurus::Document::builder().add_integer("n", 1).build();
+            engine.put_document("a", doc)
+        };
+        let integer = laurus::FieldOption::Integer(Default::default());
+        let unsaved = |result: laurus::Result<()>, what: &str| {
+            let error = result.expect_err(what).to_string();
+            assert!(error.contains("Failed to write schema file"), "{error}");
+        };
+        unsaved(
+            engine.add_field("n", integer).await.map(|_| ()),
+            "add_field",
+        );
+        unsaved(put().await, "put");
+        unsaved(engine.commit().await, "commit");
+        assert!(engine.get_documents("a").await.unwrap().is_empty());
+        let has_n = || {
+            let schema = context::read_schema(&data_dir).unwrap();
+            schema.fields.contains_key("n")
+        };
+        assert!(!has_n());
+
+        std::fs::remove_dir(&blocked).unwrap();
+        put().await.unwrap();
+        assert!(has_n());
+        engine.commit().await.unwrap();
+    }
+
     /// Issue #1730: a schema the engine cannot be built from is classified
     /// by its error, and `CreateIndex` classifies it as `AddField` does.
     /// `CreateIndex` used to answer `INTERNAL` to each of these, and

@@ -683,6 +683,13 @@ a rename:
 - If the sync of the index directory after the rename fails, the schema
   change returns an error, but the new `schema.toml` is already in place.
 
+When a changed field cannot be saved, the server and the CLI's interactive mode
+write `schema.toml` again before each later put and `commit`, which fail while
+that fails ([#2070](https://github.com/mosuka/laurus/issues/2070)). So a
+document that was acknowledged after the change is found by its fields after a
+crash or a restart. A command of the CLI that fails this way ends, and the
+next one opens the index under the `schema.toml` that is there.
+
 Every entry point that opens an index (`laurus-cli`, `laurus-server` and the
 bindings, including `create index` recovering a `schema.toml` without
 `store/`) syncs `schema.toml` through the handle it reads it from, and then

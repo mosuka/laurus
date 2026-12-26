@@ -484,9 +484,7 @@ against the fields that call leaves
   that type, and the put fails if it cannot be. The put also fails, before it
   writes the document, when a [schema-persist hook](#adding-a-field) cannot
   save the schema with a new field
-  ([#2065](https://github.com/mosuka/laurus/issues/2065)). The field stays in
-  the schema in memory, so later puts go on with it, but the schema is not
-  saved until its next change.
+  ([#2065](https://github.com/mosuka/laurus/issues/2065)).
 - When a `delete_field` call removes one of the document's fields while the
   put waits, the put handles the field as undeclared: `Strict` rejects the
   document, `Dynamic` adds the field again, and `Ignore` drops the value.
@@ -840,6 +838,21 @@ themselves before returning, persisting the schema on the caller's behalf
 [Durability of the index directory](../laurus/persistence.md#durability-of-the-index-directory)).
 Otherwise, as before, the returned
 `Schema` should be persisted (e.g., to `schema.toml`) by the caller.
+
+When the hook cannot save a changed field, the call returns its error, but the
+change stays in effect in memory. Opened under the schema saved before, the
+index would lose the field for documents written after the change, or not open
+at all. So each put, `add_field` and `commit()` of the same engine calls the
+hook again first. It goes on once the schema is saved, and otherwise returns
+the hook's error without writing anything
+([#2070](https://github.com/mosuka/laurus/issues/2070)). Deletes, searches and
+the commits of the `CommitPolicy` go on meanwhile. So do `delete_field` and
+`update_field`, which save the schema after their change: a field that the
+hook does not accept can be deleted. Only an `update_field` that may discard
+the field's data has to save the schema before it, too. An `add_field` sent again saves the
+schema, and then reports that the field exists; a `delete_field`, that it does
+not.
+
 An `update_field` that may discard a field's data calls the hook once more,
 before it discards anything, with the field recorded in `pending_reindex`
 (see [Changing a Field](#changing-a-field)).

@@ -68,7 +68,8 @@ pub(crate) fn parse_entry(line: &str, line_no: usize) -> Result<(String, Documen
 ///
 /// On a mid-batch failure the engine's fail-fast semantics apply: the error
 /// message names the offending **line** of the input file, the applied prefix
-/// is committed (so the work is not lost), and re-running with the remaining
+/// is committed (so the work is not lost; the message says so if that fails
+/// too, and the write-ahead log keeps it), and re-running with the remaining
 /// suffix of the file is idempotent under `put` mode.
 ///
 /// # Arguments
@@ -134,8 +135,19 @@ pub async fn run(
         };
         if let Err(e) = result {
             // Commit the applied prefix so completed work survives, then
-            // surface the failing input line.
-            engine.commit().await.ok();
+            // surface the failing input line. The commit fails too while
+            // the schema cannot be saved (Issue #2070).
+            let (kept, uncommitted) = match engine.commit().await {
+                Ok(()) => ("applied and committed before the failure", None),
+                Err(commit) => (
+                    "applied before the failure",
+                    Some(format!(
+                        "committing the documents applied before the failure failed too \
+                         ({commit}); the write-ahead log keeps those not committed yet, and the \
+                         next command that opens the index applies them"
+                    )),
+                ),
+            };
             if let laurus::LaurusError::BatchIngest {
                 failed_index,
                 failed_id,
@@ -145,12 +157,16 @@ pub async fn run(
             {
                 let line = lines.get(*failed_index).copied().unwrap_or(0);
                 bail!(
-                    "line {line} (id '{failed_id}'): {e} — {} documents were applied and \
-                     committed before the failure",
-                    already_applied + batch_applied
+                    "line {line} (id '{failed_id}'): {e} — {} documents were {kept}{}",
+                    already_applied + batch_applied,
+                    uncommitted.map_or(String::new(), |why| format!("; {why}"))
                 );
             }
-            return Err(e.into());
+            let error = anyhow::Error::from(e);
+            return Err(match uncommitted {
+                Some(why) => error.context(why),
+                None => error,
+            });
         }
         Ok(size)
     };
@@ -225,6 +241,44 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("line 3"), "must name the line: {msg}");
         assert!(msg.contains("hint"), "must include a migration hint: {msg}");
+    }
+
+    /// Issue #2070: when a line adds a field that `schema.toml` cannot take,
+    /// the commit of the lines before it is refused as well. The error says
+    /// so, and the next command has them. It used to say that they were
+    /// committed.
+    #[tokio::test]
+    async fn bulk_put_says_when_the_applied_prefix_is_not_committed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("schema.toml"),
+            "dynamic_field_policy = \"Dynamic\"\n[fields.title.Text]\n",
+        )
+        .unwrap();
+        let jsonl = dir.path().join("docs.jsonl");
+        std::fs::write(
+            &jsonl,
+            "{\"id\": \"a\", \"fields\": {\"title\": \"t\"}}\n\
+             {\"id\": \"b\", \"fields\": {\"n\": 1}}\n",
+        )
+        .unwrap();
+        // The temporary file that replaces schema.toml cannot be created.
+        let blocked = dir.path().join(laurus::index_dir::SCHEMA_TMP_FILE);
+        std::fs::create_dir(&blocked).unwrap();
+
+        let error = run(&jsonl, BulkMode::Put, 10, 0, dir.path())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("line 2 (id 'b')"), "{error}");
+        assert!(
+            error.contains("1 documents were applied before the failure; committing"),
+            "{error}"
+        );
+
+        let engine = context::open_index(dir.path()).await.unwrap();
+        assert_eq!(engine.get_documents("a").await.unwrap().len(), 1);
+        assert!(engine.get_documents("b").await.unwrap().is_empty());
     }
 
     /// End-to-end: `put docs` ingests a JSONL file (small batches + periodic

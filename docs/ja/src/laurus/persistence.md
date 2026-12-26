@@ -689,6 +689,12 @@ sync した `schema.toml.tmp` を `schema.toml` に rename し、インデック
 - rename の後のインデックスディレクトリの sync が失敗すると、スキーマ変更は
   エラーを返しますが、新しい `schema.toml` はすでに置き換わっています。
 
+変更したフィールドを保存できなかったとき、サーバーと CLI の対話モードは、その後の put と `commit` のたびに、
+先に `schema.toml` を書き直します。書けない間は、その呼び出しも失敗します
+（[#2070](https://github.com/mosuka/laurus/issues/2070)）。そのため、変更の後に成功を返したドキュメントは、
+クラッシュや再起動の後も、そのフィールドで検索できます。CLI の 1 回ごとのコマンドは、失敗するとそこで終わり、
+次のコマンドは、そのとき在る `schema.toml` でインデックスを開きます。
+
 インデックスを開くエントリポイントは、どれも（`laurus-cli`・`laurus-server`・
 各バインディング。`store/` のない `schema.toml` を `create index` で復旧する
 場合も含む）、エンジンを作る前に、`schema.toml` を読んだ handle で sync し、
