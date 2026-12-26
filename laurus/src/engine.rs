@@ -1819,7 +1819,9 @@ impl Engine {
     /// replaced. A WAL from before v4 holds a put's deletes as records of
     /// their own and replays as it always did. A WAL whose version this
     /// build does not know fails the open (Issue #1507; see
-    /// [`DocumentLog::read_all`]).
+    /// [`DocumentLog::replay`]). A replay that fails partway leaves the
+    /// lexical writer with the records before the failure: the caller
+    /// discards it, so that the next open replays them all.
     ///
     /// A record an older build left for a put whose lexical analysis failed
     /// (Issue #1492) still fails the open with that
@@ -1832,7 +1834,7 @@ impl Engine {
     /// its append stops writes instead, so that this replay applies it.
     async fn recover(&self) -> Result<()> {
         // Sequence numbers continue across opens (Issue #1502). A commit
-        // empties the WAL, so `read_all` alone would let the next append
+        // empties the WAL, so the replay alone would let the next append
         // restart at 1, at or below the checkpoints the stores persisted,
         // and the replay below would skip that write after a crash. Assign
         // every new sequence number above the HIGHEST checkpoint: the
@@ -1844,14 +1846,17 @@ impl Engine {
             .max(self.vector.highest_wal_seq());
         self.log.advance_seq_past(seq_floor);
 
-        // read_all() internally syncs next_doc_id with doc_store segments.
-        // It also cuts a partially written record off the end of the WAL
-        // (Issue #1503), so the next append follows the last complete
-        // record even when nothing below is applied and no commit rewrites
-        // the WAL.
-        let records = self.log.read_all()?;
+        // The replay syncs next_doc_id with the doc_store segments, and reads
+        // one record at a time (Issue #630): the WAL may hold more documents
+        // than fit in memory. Finishing it cuts a partially written record
+        // off the end of the WAL (Issue #1503), so the next append follows
+        // the last complete record even when nothing below is applied and no
+        // commit rewrites the WAL.
+        let mut replay = self.log.replay()?;
+        let mut next = replay.next_record()?;
 
-        if records.is_empty() {
+        if next.is_none() {
+            replay.finish()?;
             // Nothing to replay: every record at or below the floor was
             // truncated by a commit that completed in both stores. Start
             // the watermark there: the next append gets the number after
@@ -1886,7 +1891,8 @@ impl Engine {
         let lexical_last_seq = self.lexical.last_wal_seq();
 
         let mut applied = false;
-        for record in records {
+        while let Some(record) = next.take() {
+            next = replay.next_record()?;
             if record.seq <= vector_last_seq && record.seq <= lexical_last_seq {
                 // Covered by both INDEX checkpoints — their replay can be
                 // skipped. Before the lexical checkpoint became real this
@@ -2022,6 +2028,8 @@ impl Engine {
                 }
             }
         }
+
+        replay.finish()?;
 
         // Every record is now applied, discarded or covered by both
         // checkpoints, so everything at or below the log's last sequence
@@ -8074,14 +8082,20 @@ impl EngineBuilder {
             missing_document_warnings: std::sync::atomic::AtomicUsize::new(0),
         };
 
-        engine.recover().await?;
+        if let Err(e) = engine.recover().await {
+            // The replay may have applied part of the WAL already (Issue
+            // #630). Without this, dropping the engine would commit that
+            // part; the WAL still holds every record, for the next open.
+            engine.lexical.abandon_writer();
+            return Err(e);
+        }
         engine.settle_pending_reindex_on_open();
 
         // Start the auto-commit timer for `CommitPolicy::Interval` only now
         // that recovery is done (Issue #1502). A tick during recovery would
         // run the commit ladder against a WAL that is not replayed yet: on
         // an index no commit has checkpointed, `last_seq()` and the
-        // watermark are both still 0 before `read_all`, so
+        // watermark are both still 0 before the replay, so
         // `truncate_retaining_after` takes its fast path and empties the WAL
         // a crash left behind before it is read. `recover` also sets the
         // commit generation's baseline, which a tick must not see unset.
@@ -13401,6 +13415,49 @@ mod tests {
         assert_eq!(title_hits(&reopened, "beta").await, vec!["b"]);
     }
 
+    /// Issue #630: recovery applies the records before it cuts a partially
+    /// written one off the WAL. When the cut fails, the open fails without
+    /// committing what it applied, and the next one replays all of it.
+    #[tokio::test]
+    async fn an_open_that_cannot_cut_the_wal_leaves_the_index_as_it_was() {
+        let faults = FaultStorage::new();
+        let storage: Arc<dyn Storage> = faults.clone();
+        let schema = title_schema(&[]);
+
+        let engine = Engine::new(storage.clone(), schema.clone()).await.unwrap();
+        engine.put_document("a", title_doc("alpha")).await.unwrap();
+        engine.commit().await.unwrap();
+        for (id, title) in [("a", "beta"), ("b", "gamma"), ("c", "delta")] {
+            engine.put_document(id, title_doc(title)).await.unwrap();
+        }
+        std::mem::forget(engine);
+        tear_last_wal_record(&storage);
+        let files = || {
+            let mut names = storage.list_files().unwrap();
+            names.sort();
+            names
+                .into_iter()
+                .map(|name| (storage.file_size(&name).unwrap(), name))
+                .collect::<Vec<_>>()
+        };
+        let before = files();
+
+        faults.fail_create(|name| name.starts_with("engine.wal"));
+        let error = Engine::new(storage.clone(), schema.clone())
+            .await
+            .err()
+            .expect("the WAL cannot be cut");
+        assert!(error.to_string().contains("injected failure"), "{error}");
+        assert_eq!(files(), before);
+        faults.disarm();
+
+        let reopened = Engine::new(storage.clone(), schema).await.unwrap();
+        assert!(title_hits(&reopened, "alpha").await.is_empty());
+        assert_eq!(title_hits(&reopened, "beta").await, vec!["a"]);
+        assert_eq!(title_hits(&reopened, "gamma").await, vec!["b"]);
+        assert!(title_hits(&reopened, "delta").await.is_empty());
+    }
+
     /// Issue #1509: a commit after a reopen over a WAL that holds only
     /// `Delete`s both stores' checkpoints cover still runs. Recovery skipped
     /// them without committing, so their records are still in the WAL, and
@@ -14168,7 +14225,7 @@ mod tests {
 
     /// Issue #1502: the `CommitPolicy::Interval` timer starts only after
     /// recovery. It used to run alongside `recover`: on an index no commit
-    /// had checkpointed, a tick before `read_all` saw `last_seq()` and its
+    /// had checkpointed, a tick before the replay saw `last_seq()` and its
     /// retain point both at 0, took `truncate_retaining_after`'s fast path
     /// and emptied the WAL a crash had left before it was replayed.
     #[tokio::test]

@@ -82,7 +82,7 @@ use tokio::sync::Notify;
 
 use crate::data::Document;
 use crate::error::Result;
-use crate::storage::{PendingSync, Storage};
+use crate::storage::{PendingSync, Storage, StorageInput};
 use crate::store::document::{DocLiveness, DocumentPin, DropRule, UnifiedDocumentStore};
 use crate::util::rkyv_buffer::read_aligned;
 
@@ -393,6 +393,15 @@ impl WalFormat {
     fn has_crc(self) -> bool {
         !matches!(self, WalFormat::Legacy)
     }
+
+    /// The length of the file header in front of the records: 0 for the
+    /// pre-#542 legacy framing, which has none.
+    fn header_len(self) -> u64 {
+        match self {
+            WalFormat::Legacy => 0,
+            _ => WAL_HEADER_LEN,
+        }
+    }
 }
 
 /// The open WAL append handle, always on a [`WalFormat::V4`] file.
@@ -455,6 +464,188 @@ impl Drop for SyncGuard<'_> {
         // Released first: a write that is woken tries to take it.
         drop(self.lock.take());
         self.released.notify_waiters();
+    }
+}
+
+/// Reads the records of a WAL file one at a time, up to the first one that is
+/// incomplete or does not verify.
+///
+/// Only the record being read is in memory, so a WAL larger than memory can
+/// be read (Issue #630). Opened by [`DocumentLog::open_wal`] and read through
+/// [`DocumentLog::next_record`].
+#[derive(Debug)]
+struct WalReader {
+    input: Box<dyn StorageInput>,
+    format: WalFormat,
+    /// The size of the file.
+    size: u64,
+    /// How many bytes were read.
+    position: u64,
+    /// Where the last complete record ends, or the header without one, or 0
+    /// without a complete header.
+    valid_len: u64,
+    /// How many complete records were read.
+    records: usize,
+    /// Set at the end of the file, and at the first bad record: reading stops
+    /// there (never skip-and-continue), so a later intact-looking record can
+    /// never resurrect an op whose predecessors were dropped.
+    ended: bool,
+}
+
+impl WalReader {
+    /// A reader at the first record of `input`, a WAL file of `size` bytes in
+    /// `format`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading the file header fails.
+    fn new(mut input: Box<dyn StorageInput>, size: u64, format: WalFormat) -> Result<Self> {
+        let position = format.header_len();
+        if position > 0 {
+            let mut header = [0u8; WAL_HEADER_LEN as usize];
+            input.read_exact(&mut header)?;
+        }
+        Ok(Self {
+            input,
+            format,
+            size,
+            position,
+            valid_len: position,
+            records: 0,
+            ended: false,
+        })
+    }
+
+    /// The next record, or `None` at the end of the file and from the first
+    /// bad record on.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading the file fails.
+    fn next(&mut self) -> Result<Option<LogRecord>> {
+        if self.ended {
+            return Ok(None);
+        }
+        let record = self.read_frame()?;
+        match &record {
+            Some(_) => {
+                self.valid_len = self.position;
+                self.records += 1;
+            }
+            None => self.ended = true,
+        }
+        Ok(record)
+    }
+
+    /// Reads one frame, or returns `None` when none is left or it is bad.
+    fn read_frame(&mut self) -> Result<Option<LogRecord>> {
+        if self.position + 4 > self.size {
+            return Ok(None);
+        }
+        let mut len_bytes = [0u8; 4];
+        self.input.read_exact(&mut len_bytes)?;
+        let len = u32::from_le_bytes(len_bytes) as u64;
+        self.position += 4;
+
+        // v2 and later frames carry a CRC-32 (over `len || payload`) after
+        // the length; legacy frames do not.
+        let crc_expected = if self.format.has_crc() {
+            if self.position + 4 > self.size {
+                return Ok(None);
+            }
+            let mut crc_bytes = [0u8; 4];
+            self.input.read_exact(&mut crc_bytes)?;
+            self.position += 4;
+            Some(u32::from_le_bytes(crc_bytes))
+        } else {
+            None
+        };
+
+        if self.position + len > self.size {
+            return Ok(None);
+        }
+
+        // Aligned for rkyv, whatever the allocator aligns (Issue #1977).
+        let buffer = read_aligned(&mut self.input, len as usize)?;
+        self.position += len;
+
+        // Verify the CRC before trusting the body: a mismatch means a torn
+        // or bit-rotted record and is treated exactly like a short read —
+        // stop at the valid prefix (Issue #542, Phase 1).
+        if let Some(expected) = crc_expected {
+            let mut hasher = crc32fast::Hasher::new();
+            hasher.update(&len_bytes);
+            hasher.update(&buffer);
+            if hasher.finalize() != expected {
+                ::log::warn!(
+                    "WAL recovery: CRC mismatch at byte offset {} ({len} body bytes); \
+                     recovered {} valid record(s) before it",
+                    self.position - len,
+                    self.records
+                );
+                return Ok(None);
+            }
+        }
+
+        // A trailing record with an intact length prefix but a corrupt or
+        // partially written body indicates a torn write (e.g. a crash
+        // mid-append). Stop at the last valid record and recover the durable
+        // prefix instead of aborting recovery — this mirrors the short reads
+        // above and lets the engine open (Issue #542, Phase 0).
+        match DocumentLog::decode_payload(&buffer, self.format) {
+            Ok(record) => Ok(Some(record)),
+            Err(e) => {
+                ::log::warn!(
+                    "WAL recovery: dropping corrupt trailing record at byte offset {} \
+                     ({len} body bytes): {e}; recovered {} valid record(s) before it",
+                    self.position - len,
+                    self.records
+                );
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// The records of the WAL, for an open to apply one at a time (Issue #630):
+/// see [`DocumentLog::replay`].
+#[derive(Debug)]
+#[must_use = "`finish` cuts an incomplete record off the end of the WAL"]
+pub(crate) struct WalReplay<'a> {
+    log: &'a DocumentLog,
+    /// `None` when there is no WAL file.
+    reader: Option<WalReader>,
+}
+
+impl WalReplay<'_> {
+    /// The next record, or `None` after the last complete one.
+    ///
+    /// Raises the log's counters above the record's sequence number and
+    /// document id.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading the WAL fails.
+    pub(crate) fn next_record(&mut self) -> Result<Option<LogRecord>> {
+        match &mut self.reader {
+            Some(reader) => self.log.next_record(reader),
+            None => Ok(None),
+        }
+    }
+
+    /// Ends the replay: cuts the WAL back to the end of its last complete
+    /// record, as [`DocumentLog::read_all`] does.
+    ///
+    /// Called once [`Self::next_record`] returned `None`, and before the
+    /// first append and the commit that ends the recovery, which replace or
+    /// extend the file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if cutting the WAL back fails.
+    pub(crate) fn finish(self) -> Result<()> {
+        let writer_guard = self.log.wal_writer.lock();
+        self.log.end_read(&writer_guard, self.reader)
     }
 }
 
@@ -752,10 +943,7 @@ impl DocumentLog {
                 WalFormat::V4 => {}
                 WalFormat::Unknown(version) => return Err(self.unknown_version_error(version)),
                 WalFormat::Legacy | WalFormat::V2 | WalFormat::V3 => {
-                    // `read_wal` only ever raises the id and sequence
-                    // counters, so reading the records again is safe.
-                    let records = self.read_wal()?.0;
-                    self.rewrite_wal(&records)?;
+                    self.rewrite_wal(|_| true)?;
                 }
             }
         }
@@ -948,7 +1136,7 @@ impl DocumentLog {
     /// # Errors
     ///
     /// Returns an error if the bytes do not decode under `format`; the caller
-    /// ([`Self::read_all`]) treats this as a torn trailing record and stops at
+    /// ([`WalReader::next`]) treats this as a torn trailing record and stops at
     /// the last valid record. [`WalFormat::Unknown`] decodes nothing.
     fn decode_payload(buffer: &AlignedVec, format: WalFormat) -> Result<LogRecord> {
         let rkyv_error = |e: rkyv::rancor::Error| {
@@ -1361,6 +1549,57 @@ impl DocumentLog {
         // opens the file, and no replacement writes a temporary file, in
         // between.
         let writer_guard = self.wal_writer.lock();
+        let mut reader = self.begin_read(&writer_guard)?;
+        let mut records = Vec::new();
+        if let Some(reader) = &mut reader {
+            while let Some(record) = self.next_record(reader)? {
+                records.push(record);
+            }
+        }
+        self.end_read(&writer_guard, reader)?;
+        Ok(records)
+    }
+
+    /// Start reading the WAL one record at a time, for an open to replay it
+    /// (Issue #630).
+    ///
+    /// Does what [`Self::read_all`] does, without holding every record in
+    /// memory: once the writers' buffers are bounded, an index can hold more
+    /// uncommitted documents in its WAL than fit in memory, and must still
+    /// open. The records are durable in the WAL before the first one is
+    /// returned (Issue #2063). The caller reads them all, then calls
+    /// [`WalReplay::finish`].
+    ///
+    /// The writer lock is not held between the records, as the caller awaits
+    /// while it applies them: nothing may append to the WAL, or replace it,
+    /// before the replay is finished. The engine replays before it is handed
+    /// out, so nothing can.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the WAL has a version this build does not know,
+    /// or if reading or syncing it fails.
+    pub(crate) fn replay(&self) -> Result<WalReplay<'_>> {
+        let writer_guard = self.wal_writer.lock();
+        let reader = self.begin_read(&writer_guard)?;
+        Ok(WalReplay { log: self, reader })
+    }
+
+    /// The start of [`Self::read_all`] and [`Self::replay`]: delete leftover
+    /// temporary files, make the records durable, and open the WAL.
+    ///
+    /// # Arguments
+    ///
+    /// * `writer` - The append handle, under the writer lock the caller holds.
+    ///
+    /// # Returns
+    ///
+    /// A reader at the first record, or `None` when there is no WAL file.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`Self::replay`]'s.
+    fn begin_read(&self, writer: &Option<WalWriterState>) -> Result<Option<WalReader>> {
         // Best-effort, like the sweep of vector segment files (Issue
         // #1532): a leftover costs only disk space, so it does not keep the
         // index from opening.
@@ -1371,180 +1610,112 @@ impl DocumentLog {
                 self.wal_path
             );
         }
-        let (records, cut_at) = self.read_wal()?;
-        if let Some(valid_len) = cut_at
-            && writer_guard.is_none()
+        if let Some((size, format)) = self.existing_wal()?
+            && size > format.header_len()
+            && writer.is_none()
         {
-            ::log::warn!(
-                "WAL recovery: cutting '{}' back to {valid_len} bytes, the end of its last \
-                 complete record",
-                self.wal_path
-            );
-            self.cut_wal(valid_len)?;
-        } else if !records.is_empty() && writer_guard.is_none() {
             // The records may be with the operating system only: the process
-            // that wrote them ended, and this one read them, before a sync
+            // that wrote them ended, and this one reads them, before a sync
             // (Issue #2063). They are about to be applied and committed, and
             // what a commit persists must be durable in the WAL first.
             let mut wal = self.wal_storage.create_output_append(&self.wal_path)?;
             wal.flush_and_sync()?;
             wal.close()?;
         }
-        Ok(records)
+        self.open_wal()
     }
 
-    /// Read every record of the WAL up to the first one that is incomplete
-    /// or does not verify, and update the counters as [`Self::read_all`]
-    /// describes, without cutting the file.
+    /// The end of [`Self::read_all`] and [`WalReplay::finish`]: cut the WAL
+    /// back to the end of its last complete record when `reader` stopped
+    /// before the end of the file, unless an append handle is open.
     ///
-    /// # Returns
+    /// # Arguments
     ///
-    /// The records, and the length to cut the file back to: the end of the
-    /// last complete record (or of the header, or 0 without a complete
-    /// header) when bytes that do not form a complete record follow it,
-    /// else `None`.
+    /// * `writer` - The append handle, under the writer lock the caller holds.
+    /// * `reader` - The reader [`Self::begin_read`] returned, read to its end.
     ///
     /// # Errors
     ///
-    /// Returns an error if the WAL has a version this build does not know
-    /// (Issue #1507), or reading it fails.
-    fn read_wal(&self) -> Result<(Vec<LogRecord>, Option<u64>)> {
-        // A WAL that cannot be checked is an error, rather than an empty
-        // one whose records are never replayed (Issue #1907).
-        if !self.wal_storage.try_file_exists(&self.wal_path)? {
-            // Even with an empty WAL, sync next_doc_id with doc_store.
-            let store_next = self.doc_store.read().next_doc_id();
-            self.set_next_doc_id(store_next);
-            return Ok((Vec::new(), None));
-        }
-
-        let size = self.wal_storage.open_input(&self.wal_path)?.size()?;
-
-        // Detect the framing from the file header: v2 and later files start
-        // with the magic + version byte, a legacy file goes straight into
-        // `[u32 len]` records. The payload encoding (rkyv for v3 and v4, JSON
-        // for v2 and legacy) and CRC presence (all but legacy) follow from
-        // the format.
-        let format = self.detect_existing_format(size)?;
-        if let WalFormat::Unknown(version) = format {
-            return Err(self.unknown_version_error(version));
-        }
-        let has_header = format != WalFormat::Legacy;
-
-        let mut reader = self.wal_storage.open_input(&self.wal_path)?;
-        let mut records = Vec::new();
-        let mut max_seq: u64 = 0;
-        let mut max_doc_id: u64 = 0;
-
-        // Skip the file header (magic + version) so the loop starts at the first
-        // record; legacy files have no header.
-        let mut position = if has_header {
-            let mut header = [0u8; WAL_HEADER_LEN as usize];
-            reader.read_exact(&mut header)?;
-            WAL_HEADER_LEN
-        } else {
-            0
+    /// Returns an error if cutting the WAL fails.
+    fn end_read(&self, writer: &Option<WalWriterState>, reader: Option<WalReader>) -> Result<()> {
+        // Dropped before the cut: on Windows, a mapping of the file that is
+        // still open (an mmap `FileStorage` input) fails its rename.
+        let Some((valid_len, size)) = reader.map(|reader| (reader.valid_len, reader.size)) else {
+            return Ok(());
         };
-        // Where the last complete record (or the header) ends.
-        let mut valid_len = position;
-
-        while position < size {
-            if position + 4 > size {
-                break;
-            }
-            let mut len_bytes = [0u8; 4];
-            reader.read_exact(&mut len_bytes)?;
-            let len = u32::from_le_bytes(len_bytes) as u64;
-            position += 4;
-
-            // v2 and later frames carry a CRC-32 (over `len || payload`)
-            // after the length; legacy frames do not.
-            let crc_expected = if format.has_crc() {
-                if position + 4 > size {
-                    break;
-                }
-                let mut crc_bytes = [0u8; 4];
-                reader.read_exact(&mut crc_bytes)?;
-                position += 4;
-                Some(u32::from_le_bytes(crc_bytes))
-            } else {
-                None
-            };
-
-            if position + len > size {
-                break;
-            }
-
-            // Aligned for rkyv, whatever the allocator aligns (Issue #1977).
-            let buffer = read_aligned(&mut reader, len as usize)?;
-            position += len;
-
-            // Verify the CRC before trusting the body: a mismatch means a torn
-            // or bit-rotted record and is treated exactly like a short read —
-            // stop at the valid prefix (Issue #542, Phase 1).
-            if let Some(expected) = crc_expected {
-                let mut hasher = crc32fast::Hasher::new();
-                hasher.update(&len_bytes);
-                hasher.update(&buffer);
-                if hasher.finalize() != expected {
-                    ::log::warn!(
-                        "WAL recovery: CRC mismatch at byte offset {} ({len} body bytes); \
-                         recovered {} valid record(s) before it",
-                        position - len,
-                        records.len()
-                    );
-                    break;
-                }
-            }
-
-            // A trailing record with an intact length prefix but a corrupt or
-            // partially written body indicates a torn write (e.g. a crash
-            // mid-append). Stop at the last valid record and recover the durable
-            // prefix instead of aborting recovery — this mirrors the short-read
-            // breaks above and lets the engine open. Recovery stops at the FIRST
-            // bad record (never skip-and-continue), so a later intact-looking
-            // record can never resurrect an op whose predecessors were dropped.
-            // (Issue #542, Phase 0.)
-            let record: LogRecord = match Self::decode_payload(&buffer, format) {
-                Ok(record) => record,
-                Err(e) => {
-                    ::log::warn!(
-                        "WAL recovery: dropping corrupt trailing record at byte offset {} \
-                         ({len} body bytes): {e}; recovered {} valid record(s) before it",
-                        position - len,
-                        records.len()
-                    );
-                    break;
-                }
-            };
-            if record.seq > max_seq {
-                max_seq = record.seq;
-            }
-            if let LogEntry::Upsert { doc_id, .. } = &record.entry
-                && *doc_id > max_doc_id
-            {
-                max_doc_id = *doc_id;
-            }
-            records.push(record);
-            valid_len = position;
+        if valid_len < size && writer.is_none() {
+            ::log::warn!(
+                "WAL recovery: cutting '{}' back to {valid_len} bytes, the end of its last \
+                 complete record",
+                self.wal_path
+            );
+            self.cut_wal(valid_len)?;
         }
+        Ok(())
+    }
 
-        // Update counters to continue from the highest values found.
-        let current_next_seq = self.next_seq.load(Ordering::SeqCst);
-        if max_seq >= current_next_seq {
-            self.next_seq.store(max_seq + 1, Ordering::SeqCst);
+    /// The size and framing of the WAL file, or `None` when there is none.
+    ///
+    /// The framing is detected from the file header: v2 and later files start
+    /// with the magic + version byte, a legacy file goes straight into
+    /// `[u32 len]` records. The payload encoding (rkyv for v3 and v4, JSON for
+    /// v2 and legacy) and CRC presence (all but legacy) follow from it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the WAL has a version this build does not know, or
+    /// cannot be checked or read. A WAL that cannot be checked is an error,
+    /// rather than an empty one whose records are never replayed (Issue
+    /// #1907).
+    fn existing_wal(&self) -> Result<Option<(u64, WalFormat)>> {
+        if !self.wal_storage.try_file_exists(&self.wal_path)? {
+            return Ok(None);
         }
-        let current_next_doc = self.next_doc_id.load(Ordering::SeqCst);
-        if max_doc_id >= current_next_doc {
-            self.next_doc_id.store(max_doc_id + 1, Ordering::SeqCst);
+        let size = self.wal_storage.open_input(&self.wal_path)?.size()?;
+        match self.detect_existing_format(size)? {
+            WalFormat::Unknown(version) => Err(self.unknown_version_error(version)),
+            format => Ok(Some((size, format))),
         }
+    }
 
-        // Sync next_doc_id with committed doc_store segments.
+    /// Open the WAL at its first record, and sync `next_doc_id` with the
+    /// committed document store segments, whether or not there is a WAL file.
+    ///
+    /// # Returns
+    ///
+    /// A reader for [`Self::next_record`], or `None` when there is no file.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`Self::existing_wal`]'s.
+    fn open_wal(&self) -> Result<Option<WalReader>> {
+        let existing = self.existing_wal()?;
         let store_next = self.doc_store.read().next_doc_id();
         self.set_next_doc_id(store_next);
+        existing
+            .map(|(size, format)| {
+                let input = self.wal_storage.open_input(&self.wal_path)?;
+                WalReader::new(input, size, format)
+            })
+            .transpose()
+    }
 
-        let cut_at = (valid_len < size).then_some(valid_len);
-        Ok((records, cut_at))
+    /// The next record of `reader`, raising the counters to continue above
+    /// it. They are only ever raised, so reading a record again is safe.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading the WAL fails.
+    fn next_record(&self, reader: &mut WalReader) -> Result<Option<LogRecord>> {
+        let record = reader.next()?;
+        if let Some(record) = &record {
+            self.advance_seq_past(record.seq);
+            if let LogEntry::Upsert { doc_id, .. } = &record.entry {
+                self.next_doc_id
+                    .fetch_max(doc_id.saturating_add(1), Ordering::SeqCst);
+            }
+        }
+        Ok(record)
     }
 
     /// Cut the WAL back to its first `valid_len` bytes, the end of its last
@@ -1554,7 +1725,7 @@ impl DocumentLog {
     /// keeps its framing, and renames it over the WAL with
     /// [`Self::replace_wal`], as [`Self::truncate_retaining_after`] does: a
     /// crash leaves either the whole old file or the cut one. Only
-    /// [`Self::read_all`] calls this, holding the writer lock with no append
+    /// [`Self::end_read`] calls this, holding the writer lock with no append
     /// handle open, so the file cannot change during the copy.
     ///
     /// The storage is synced after the rename, which makes it durable before
@@ -1655,29 +1826,23 @@ impl DocumentLog {
         }
 
         // Slow path: a mutation raced this commit. The writer is closed, so the
-        // file is complete. `read_wal` only ever advances the id/seq counters
-        // (never regresses them), so replaying it here is safe. Not
-        // `read_all`, which takes the writer lock held here: there is
-        // nothing to cut first, since the rename below replaces the file.
-        let retained: Vec<LogRecord> = self
-            .read_wal()?
-            .0
-            .into_iter()
-            .filter(|record| record.seq > retain_after_seq)
-            .collect();
-        // `retained` holds exactly the records that are NOT yet durably
-        // represented anywhere else (that is why this path exists at all), so
-        // they must never be missing from the WAL, not even for a moment: see
-        // `rewrite_wal`.
-        self.rewrite_wal(&retained)
+        // file is complete. The records kept are exactly those that are NOT yet
+        // durably represented anywhere else (that is why this path exists at
+        // all), so they must never be missing from the WAL, not even for a
+        // moment: see `rewrite_wal`.
+        self.rewrite_wal(|record| record.seq > retain_after_seq)
     }
 
-    /// Replace the WAL with a v4 file holding `records`, atomically.
+    /// Replace the WAL with a v4 file holding those of its records that
+    /// `keep` keeps, atomically.
+    ///
+    /// Copies them one at a time, so a WAL larger than memory can be rewritten
+    /// (Issue #630).
     ///
     /// Builds the new file under a TEMP name and renames it over the WAL,
     /// rather than truncating the live file in place and rewriting it
     /// afterwards: an in-place wipe would make the WAL durably empty until
-    /// the rewrite completes, so a crash in that window would lose `records`
+    /// the rewrite completes, so a crash in that window would lose the records
     /// for good (#876). The rename is a single atomic filesystem operation,
     /// so the WAL is never observably missing a record, and the storage is
     /// synced after it, so that the rename survives a crash. Serves the slow
@@ -1686,7 +1851,7 @@ impl DocumentLog {
     ///
     /// When only that sync fails, the error is returned with the rename
     /// done: the WAL is the new file, but a crash can still bring back the
-    /// replaced one. That loses none of `records`, which the replaced file
+    /// replaced one. That loses none of the records, which the replaced file
     /// holds as well, but it would lose any record appended to the new file
     /// since, so [`Self::wal_name_synced`] stays unset, and the next append
     /// syncs the storage before it is acknowledged (Issue #1566).
@@ -1696,22 +1861,29 @@ impl DocumentLog {
     ///
     /// # Arguments
     ///
-    /// * `records` - The records the new WAL holds, in order.
+    /// * `keep` - Whether the new WAL holds a record of the current one.
     ///
     /// # Errors
     ///
-    /// Returns an error if writing the temporary file, renaming it or
-    /// syncing the storage fails. A failure before the rename leaves the
+    /// Returns an error if reading the WAL, writing the temporary file,
+    /// renaming it or syncing the storage fails. A failure before the rename leaves the
     /// live WAL untouched and deletes the temporary file (see
     /// [`Self::replace_wal`]).
-    fn rewrite_wal(&self, records: &[LogRecord]) -> Result<()> {
+    fn rewrite_wal(&self, keep: impl Fn(&LogRecord) -> bool) -> Result<()> {
         self.replace_wal(|mut tmp_out| {
             tmp_out.write_all(WAL_MAGIC)?;
             tmp_out.write_all(&[WAL_VERSION])?;
             let mut tmp_state = Some(WalWriterState::new(tmp_out));
-            // No `torn` flag: a failure here leaves the live WAL untouched.
-            for record in records {
-                Self::append_record_bytes(&mut tmp_state, record, None)?;
+            // Dropped before the rename: on Windows, a mapping of the file
+            // that is still open (an mmap `FileStorage` input) fails it.
+            if let Some(mut reader) = self.open_wal()? {
+                while let Some(record) = self.next_record(&mut reader)? {
+                    if keep(&record) {
+                        // No `torn` flag: a failure here leaves the live WAL
+                        // untouched.
+                        Self::append_record_bytes(&mut tmp_state, &record, None)?;
+                    }
+                }
             }
             if let Some(state) = tmp_state.as_mut() {
                 state.out.flush_and_sync()?;
@@ -3491,14 +3663,16 @@ mod tests {
 
     /// The `external_id`s still present in the WAL, in seq order.
     fn surviving_ids(log: &DocumentLog) -> Vec<String> {
-        log.read_all()
-            .unwrap()
-            .into_iter()
-            .map(|r| match r.entry {
-                LogEntry::Upsert { external_id, .. } => external_id,
-                LogEntry::Delete { external_id, .. } => external_id,
-            })
-            .collect()
+        log.read_all().unwrap().into_iter().map(id_of).collect()
+    }
+
+    /// The external id `record` is for.
+    fn id_of(record: LogRecord) -> String {
+        match record.entry {
+            LogEntry::Upsert { external_id, .. } | LogEntry::Delete { external_id, .. } => {
+                external_id
+            }
+        }
     }
 
     /// #876: `truncate_retaining_after` keeps only records with `seq` strictly
@@ -3924,6 +4098,90 @@ mod tests {
         drop(log);
 
         assert_eq!(surviving_ids(&reopen(&wal_storage)), vec!["a", "c"]);
+    }
+
+    /// The ids of the records `replay` has left.
+    fn replayed_ids(replay: &mut WalReplay<'_>) -> Vec<String> {
+        std::iter::from_fn(|| replay.next_record().unwrap())
+            .map(id_of)
+            .collect()
+    }
+
+    /// Issue #630: a replay reads a record only when it is asked for, so an
+    /// open needs no memory for the whole WAL. It returns the records
+    /// `read_all` does, and raises the counters as it does.
+    #[test]
+    fn a_replay_reads_one_record_at_a_time() {
+        let wal_storage = make_storage();
+        let log = reopen(&wal_storage);
+        for id in ["a", "b", "c"] {
+            append_named(&log, id);
+        }
+        let counters = (log.last_seq(), log.next_doc_id());
+        drop(log);
+
+        let log = reopen(&wal_storage);
+        let mut replay = log.replay().unwrap();
+        for read in 1..=2 {
+            assert!(replay.next_record().unwrap().is_some());
+            let reader = replay.reader.as_ref().unwrap();
+            assert_eq!(reader.records, read);
+            assert!(reader.position < reader.size, "read past record {read}");
+        }
+        assert_eq!(replayed_ids(&mut replay), vec!["c"]);
+        replay.finish().unwrap();
+        assert_eq!((log.last_seq(), log.next_doc_id()), counters);
+
+        // Nothing was cut: the records are still there.
+        assert_eq!(surviving_ids(&reopen(&wal_storage)), vec!["a", "b", "c"]);
+    }
+
+    /// Issue #630: a finished replay cuts a partially written record off the
+    /// end of the WAL, as `read_all` does, so an append after it survives.
+    #[test]
+    fn a_finished_replay_cuts_a_partial_frame() {
+        let wal_storage = make_storage();
+        let log = reopen(&wal_storage);
+        append_named(&log, "a");
+        let complete_len = wal_storage.file_size("test.log").unwrap();
+        append_named(&log, "b");
+        drop(log);
+        tear_last_record(&wal_storage);
+
+        let log = reopen(&wal_storage);
+        let mut replay = log.replay().unwrap();
+        assert_eq!(replayed_ids(&mut replay), vec!["a"]);
+        replay.finish().unwrap();
+        assert_eq!(wal_storage.file_size("test.log").unwrap(), complete_len);
+        append_named(&log, "c");
+        drop(log);
+
+        assert_eq!(surviving_ids(&reopen(&wal_storage)), vec!["a", "c"]);
+    }
+
+    /// Issue #630: a replay stops for good at the first bad record, however
+    /// often the next one is asked for: a record after it must not be applied
+    /// without the one that was lost.
+    #[test]
+    fn a_replay_returns_nothing_after_a_bad_record() {
+        let wal_storage = make_storage();
+        let log = reopen(&wal_storage);
+        append_named(&log, "a");
+        let second = wal_storage.file_size("test.log").unwrap() as usize;
+        append_named(&log, "b");
+        append_named(&log, "c");
+        drop(log);
+        let mut bytes = wal_file(&wal_storage);
+        // The first byte of the body of `b`, after its length and CRC.
+        bytes[second + 8] ^= 0xFF;
+        write_wal_file(&wal_storage, &bytes);
+
+        let log = reopen(&wal_storage);
+        let mut replay = log.replay().unwrap();
+        assert_eq!(replayed_ids(&mut replay), vec!["a"]);
+        assert!(replay.next_record().unwrap().is_none());
+        replay.finish().unwrap();
+        assert_eq!(wal_storage.file_size("test.log").unwrap(), second as u64);
     }
 
     /// Issue #1503: the same with no complete record before the partial
