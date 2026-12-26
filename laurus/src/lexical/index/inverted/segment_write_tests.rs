@@ -1,6 +1,7 @@
-//! A full buffer is written as a segment while the writer goes on (Issue
-//! #2057): its documents are found, deleted and replaced meanwhile, a write
-//! that fails loses none of them, and no write outlives its writer.
+//! Full buffers are written as segments, up to two at a time, while the writer
+//! goes on (Issues #2057 and #2067): their documents are found, deleted and
+//! replaced meanwhile, a write that fails loses none of them, and no write
+//! outlives its writer.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -16,6 +17,7 @@ use crate::lexical::core::field::{FieldOption, TextOption};
 use crate::lexical::index::LexicalIndex;
 use crate::lexical::index::config::InvertedIndexConfig;
 use crate::lexical::index::inverted::InvertedIndex;
+use crate::lexical::index::inverted::segment_manifest;
 use crate::lexical::index::inverted::writer::{InvertedIndexWriter, InvertedIndexWriterConfig};
 use crate::lexical::writer::LexicalIndexWriter;
 use crate::storage::memory::MemoryStorage;
@@ -52,7 +54,12 @@ impl Scripted {
     }
 
     fn wait_for_a_write(&self) {
-        wait_until("a write", || self.held.load(Ordering::SeqCst) > 0);
+        self.wait_for_writes(1);
+    }
+
+    /// Wait until this many writes are held.
+    fn wait_for_writes(&self, writes: usize) {
+        wait_until("writes", || self.held.load(Ordering::SeqCst) == writes);
     }
 
     fn release(&self) {
@@ -215,33 +222,83 @@ fn the_documents_of_a_segment_being_written_are_there() {
     assert_eq!((stats.doc_count, stats.deleted_count), (4, 2));
 }
 
-/// A commit publishes a segment being written once it is written, and a
-/// flush waits for the one before it.
+/// Puts go on while two segments are written, whose documents are found,
+/// deleted and replaced like those of one.
 #[test]
-fn a_commit_and_the_next_flush_wait_for_the_write() {
-    for by_commit in [true, false] {
-        let storage = Scripted::new(&[Act::Hold]);
+fn the_documents_of_two_segments_being_written_are_there() {
+    let storage = Scripted::new(&[Act::Hold, Act::Hold]);
+    let index = index_on(&storage);
+    let mut writer = index.writer().unwrap();
+    for (id, word) in (1..).zip(["one", "two", "three", "four", "five"]) {
+        writer.upsert_document(id, doc(word)).unwrap();
+    }
+    storage.wait_for_writes(2);
+    assert_eq!(ids(&*writer, "common"), [1, 2, 3, 4, 5]);
+    assert_eq!(writer.pending_docs(), 5);
+    writer.delete_document(1).unwrap();
+    writer.delete_document(4).unwrap();
+    assert_eq!(ids(&*writer, "common"), [2, 3, 5]);
+    assert!(ids(&*writer, "one").is_empty());
+    assert_eq!(ids(&*writer, "three"), [3]);
+    assert!(ids(&*writer, "four").is_empty());
+    assert!(storage.segment_files().is_empty(), "still being written");
+
+    storage.release();
+    writer.commit().unwrap();
+    assert_eq!(committed(&index, "common"), [2, 3, 5]);
+    let stats = index.stats().unwrap();
+    assert_eq!((stats.doc_count, stats.deleted_count), (5, 2));
+}
+
+/// A commit publishes the segments being written once they are written. A
+/// flush waits for a write only while two are going on.
+#[test]
+fn a_commit_and_the_third_flush_wait_for_a_write() {
+    for (docs, by_commit) in [(3, true), (5, true), (5, false)] {
+        let context = format!("docs: {docs}, by_commit: {by_commit}");
+        let storage = Scripted::new(&[Act::Hold, Act::Hold]);
         let index = index_on(&storage);
         let mut writer = index.writer().unwrap();
-        for id in 1..=3 {
+        for id in 1..=docs {
             writer.upsert_document(id, doc("x")).unwrap();
         }
-        storage.wait_for_a_write();
+        storage.wait_for_writes(docs as usize / 2);
+        assert!(!storage.is_released(), "{context}");
         storage.release_later();
         if by_commit {
             writer.commit().unwrap();
         } else {
-            writer.upsert_document(4, doc("x")).unwrap();
+            writer.upsert_document(6, doc("x")).unwrap();
         }
-        assert!(storage.is_released(), "by_commit: {by_commit}");
+        assert!(storage.is_released(), "{context}");
         writer.commit().unwrap();
-        let expected: Vec<u64> = if by_commit {
-            vec![1, 2, 3]
-        } else {
-            vec![1, 2, 3, 4]
-        };
-        assert_eq!(committed(&index, "common"), expected);
+        let expected: Vec<u64> = (1..=if by_commit { docs } else { 6 }).collect();
+        assert_eq!(committed(&index, "common"), expected, "{context}");
     }
+}
+
+/// The segments are published in the order of their documents, also where a
+/// later one is written before an earlier one.
+#[test]
+fn segments_written_out_of_order_are_published_in_order() {
+    let storage = Scripted::new(&[Act::Hold]);
+    let index = index_on(&storage);
+    let mut writer = index.writer().unwrap();
+    for id in 1..=2 {
+        writer.upsert_document(id, doc("x")).unwrap();
+    }
+    storage.wait_for_a_write();
+    for id in 3..=5 {
+        writer.upsert_document(id, doc("x")).unwrap();
+    }
+    wait_until("later segment", || storage.segment_files().len() == 1);
+    assert_eq!(ids(&*writer, "common"), [1, 2, 3, 4, 5]);
+    storage.release();
+    writer.commit().unwrap();
+    let manifest = segment_manifest::load(&*storage).unwrap().unwrap();
+    let firsts: Vec<u64> = manifest.segments.iter().map(|s| s.min_doc_id).collect();
+    assert_eq!(firsts, [1, 3, 5]);
+    assert_eq!(committed(&index, "common"), [1, 2, 3, 4, 5]);
 }
 
 /// A write that fails once, or panics, is made again, and nobody notices,
@@ -283,40 +340,81 @@ fn a_write_that_fails_once_is_made_again() {
 /// can be deleted, until a write succeeds.
 #[test]
 fn a_write_that_keeps_failing_loses_no_document() {
-    let storage = Scripted::new(&[Act::Fail; 4]);
+    let storage = Scripted::new(&[Act::Fail; 5]);
     let index = index_on(&storage);
     let mut writer = index.writer().unwrap();
-    for id in 1..=3 {
+    for id in 1..=5 {
         writer.upsert_document(id, doc("x")).unwrap();
     }
-    // The fourth document fills the next buffer, and is in it.
-    let mut failed = vec![writer.upsert_document(4, doc("x"))];
+    wait_until("two failures", || storage.script.lock().len() == 3);
+    // The sixth document fills the third buffer, and is in it.
+    let mut failed = vec![writer.upsert_document(6, doc("x"))];
     failed.push(writer.flush_if_full());
     failed.push(writer.commit());
     for result in failed {
         let error = result.unwrap_err().to_string();
         assert!(error.contains("injected failure"), "{error}");
     }
-    assert_eq!(ids(&*writer, "common"), [1, 2, 3, 4]);
-    assert_eq!(writer.pending_docs(), 4);
+    assert_eq!(ids(&*writer, "common"), [1, 2, 3, 4, 5, 6]);
+    assert_eq!(writer.pending_docs(), 6);
     assert!(committed(&index, "common").is_empty());
     writer.delete_document(2).unwrap();
     writer.commit().unwrap();
-    assert_eq!(committed(&index, "common"), [1, 3, 4]);
+    assert_eq!(committed(&index, "common"), [1, 3, 4, 5, 6]);
 }
 
-/// A rollback discards the segment being written with the rest: its files,
-/// its deletions and its place in the index.
+/// Where one of two writes keeps failing, a commit publishes neither, and
+/// the documents of both stay until it succeeds.
 #[test]
-fn a_rollback_discards_the_segment_being_written() {
-    let storage = Scripted::new(&[Act::Hold]);
+fn one_of_two_writes_that_fails_holds_back_the_commit() {
+    for older_fails in [true, false] {
+        let storage = Scripted::new(&[]);
+        let index = index_on(&storage);
+        let mut writer = index.writer().unwrap();
+        for (first, fails) in [(1, older_fails), (3, !older_fails)] {
+            let files = storage.segment_files().len();
+            if fails {
+                storage.script.lock().push_back(Act::Fail);
+            }
+            for id in first..first + 2 {
+                writer.upsert_document(id, doc("x")).unwrap();
+            }
+            wait_until("end of the write", || {
+                storage.script.lock().is_empty() && (fails || storage.segment_files().len() > files)
+            });
+        }
+        writer.upsert_document(5, doc("x")).unwrap();
+        writer.delete_document(1).unwrap();
+        writer.delete_document(4).unwrap();
+
+        storage.script.lock().push_back(Act::Fail);
+        let error = writer.commit().unwrap_err().to_string();
+        assert!(error.contains("injected failure"), "{error}");
+        assert_eq!(ids(&*writer, "common"), [2, 3, 5]);
+        assert_eq!(writer.pending_docs(), 5);
+        assert!(committed(&index, "common").is_empty());
+
+        writer.commit().unwrap();
+        assert_eq!(committed(&index, "common"), [2, 3, 5]);
+        let manifest = segment_manifest::load(&*storage).unwrap().unwrap();
+        let firsts: Vec<u64> = manifest.segments.iter().map(|s| s.min_doc_id).collect();
+        assert_eq!(firsts, [1, 3, 5], "older_fails: {older_fails}");
+    }
+}
+
+/// A rollback discards the segments being written with the rest: their
+/// files, their deletions and their place in the index.
+#[test]
+fn a_rollback_discards_the_segments_being_written() {
+    let storage = Scripted::new(&[Act::Hold, Act::Hold]);
     let index = index_on(&storage);
     let mut writer = index.writer().unwrap();
-    for id in 1..=3 {
+    for id in 1..=5 {
         writer.upsert_document(id, doc("x")).unwrap();
     }
-    storage.wait_for_a_write();
+    storage.wait_for_writes(2);
     writer.delete_document(1).unwrap();
+    writer.delete_document(3).unwrap();
     storage.release_later();
     writer.rollback().unwrap();
     assert!(storage.is_released());
@@ -324,37 +422,64 @@ fn a_rollback_discards_the_segment_being_written() {
     assert_eq!(writer.pending_docs(), 0);
     assert!(ids(&*writer, "common").is_empty());
 
-    writer.upsert_document(1, doc("x")).unwrap();
+    for id in [1, 3] {
+        writer.upsert_document(id, doc("x")).unwrap();
+    }
     writer.commit().unwrap();
-    assert_eq!(committed(&index, "common"), [1]);
+    assert_eq!(committed(&index, "common"), [1, 3]);
     let stats = index.stats().unwrap();
-    assert_eq!((stats.doc_count, stats.deleted_count), (1, 0));
+    assert_eq!((stats.doc_count, stats.deleted_count), (2, 0));
 }
 
-/// Nothing writes to the storage once its writer is abandoned or dropped,
-/// even where the drop fails to commit: an index opened again there is
-/// changed by its own writer only.
+/// Nothing writes to the storage once its writer is abandoned or dropped:
+/// an index opened again there is changed by its own writer only.
 #[test]
 fn no_write_outlives_its_writer() {
     for abandon in [true, false] {
-        let storage = Scripted::new(&[Act::Hold]);
+        let storage = Scripted::new(&[Act::Hold, Act::Hold]);
         let index = index_on(&storage);
         let mut writer = index.writer().unwrap();
-        for id in 1..=2 {
+        for id in 1..=4 {
             writer.upsert_document(id, doc("x")).unwrap();
         }
-        storage.wait_for_a_write();
+        storage.wait_for_writes(2);
         storage.release_later();
         if abandon {
             writer.abandon();
-            assert!(storage.is_released(), "abandoned before the write ended");
+            assert!(storage.is_released(), "abandoned before the writes ended");
+            assert_eq!(storage.segment_files().len(), 2, "the writes ended");
+            assert_eq!(writer.pending_docs(), 0);
         }
         drop(writer);
-        assert!(storage.is_released(), "dropped before the write ended");
-        assert_eq!(storage.segment_files().len(), 1, "the write ended");
-        let expected: &[u64] = if abandon { &[] } else { &[1, 2] };
+        assert!(storage.is_released(), "dropped before the writes ended");
+        assert_eq!(storage.segment_files().len(), 2, "the writes ended");
+        let expected: &[u64] = if abandon { &[] } else { &[1, 2, 3, 4] };
         assert_eq!(committed(&index, "common"), expected);
     }
+}
+
+/// Nor where the drop fails to commit the older of two segments: it waits
+/// for the other one all the same.
+#[test]
+fn no_write_outlives_a_writer_whose_drop_fails_to_commit() {
+    let storage = Scripted::new(&[Act::Fail]);
+    let index = index_on(&storage);
+    let mut writer = index.writer().unwrap();
+    for id in 1..=2 {
+        writer.upsert_document(id, doc("x")).unwrap();
+    }
+    wait_until("failure", || storage.script.lock().is_empty());
+    storage.script.lock().push_back(Act::Hold);
+    for id in 3..=4 {
+        writer.upsert_document(id, doc("x")).unwrap();
+    }
+    storage.wait_for_a_write();
+    storage.script.lock().push_back(Act::Fail);
+    storage.release_later();
+    drop(writer);
+    assert!(storage.is_released(), "dropped before the write ended");
+    assert_eq!(storage.segment_files().len(), 1, "the write ended");
+    assert!(committed(&index, "common").is_empty());
 }
 
 /// Documents that cannot form a segment fail the flush while they are still
@@ -417,11 +542,11 @@ fn a_written_buffer_is_dropped_by_its_thread() {
         writer.upsert_document(id, doc("x")).unwrap();
     }
     storage.wait_for_a_write();
-    let buffer = Arc::downgrade(&writer.writing().unwrap().buffer().unwrap());
+    let buffer = Arc::downgrade(&writer.writing()[0].buffer().unwrap());
     assert_eq!(writer.buffered_memory_usage(), 0, "of the next buffer only");
     storage.release();
     wait_until("free buffer", || buffer.upgrade().is_none());
-    assert!(writer.writing().unwrap().buffer().is_none());
+    assert!(writer.writing()[0].buffer().is_none());
     assert_eq!(ids(&writer, "common"), [1, 2], "from the segment");
 }
 
@@ -447,7 +572,7 @@ fn the_checks_before_a_rebuild_see_the_segment_being_written() {
     writer.delete_document(1).unwrap();
     assert_eq!(check(&writer), (true, true), "being written");
     storage.release();
-    wait_until("write", || writer.writing().unwrap().buffer().is_none());
+    wait_until("write", || writer.writing()[0].buffer().is_none());
     assert_eq!(check(&writer), (true, true), "written");
     writer.delete_document(2).unwrap();
     assert_eq!(check(&writer), (false, false), "written, all deleted");
@@ -462,5 +587,9 @@ fn the_checks_before_a_rebuild_see_the_segment_being_written() {
         writer.delete_document(id).unwrap();
     }
     assert_eq!(check(&writer), (false, false), "being written, all deleted");
+    for id in 3..=4 {
+        writer.upsert_document(id, doc("x")).unwrap();
+    }
+    assert_eq!(check(&writer), (true, true), "in the later of two");
     storage.release();
 }

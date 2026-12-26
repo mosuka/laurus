@@ -183,7 +183,7 @@ fn the_thread_that_writes_a_segment_makes_its_filter() {
         writer.upsert_document(doc_id, doc(id)).unwrap();
     }
     let started = Instant::now();
-    while writer.writing().unwrap().buffer().is_some() {
+    while writer.writing()[0].buffer().is_some() {
         assert!(started.elapsed().as_secs() < 30, "the segment is written");
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -196,7 +196,7 @@ fn the_thread_that_writes_a_segment_makes_its_filter() {
     let (asked, looked_into) = test_hooks::take_counts();
     assert_eq!(asked, 10);
     assert!(looked_into <= 1, "{looked_into} of 10 pass its filter");
-    writer.finish_write().unwrap();
+    writer.finish_writes().unwrap();
     assert_eq!(ids(&writer, "id1"), [1], "flushed");
     assert_eq!(failing.failures.load(Ordering::SeqCst), 0);
 }
@@ -215,7 +215,7 @@ fn a_segment_is_written_without_its_filter() {
     for (doc_id, id) in (0..).zip(["id0", "id1"]) {
         writer.upsert_document(doc_id, doc(id)).unwrap();
     }
-    writer.finish_write().unwrap();
+    writer.finish_writes().unwrap();
     assert_eq!(failing.failures.load(Ordering::SeqCst), 1);
     assert!(writer.find_doc_ids_by_term("_id", "id1").is_err());
     failing.armed.store(false, Ordering::SeqCst);

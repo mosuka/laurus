@@ -45,6 +45,7 @@ pub(crate) mod flushed_segments;
 #[cfg(test)]
 mod flushed_segments_tests;
 pub(crate) mod id_filter;
+pub mod inverted_document;
 pub(crate) mod liveness;
 pub(crate) mod maxscore;
 pub mod parsed_query_cache;
@@ -2188,7 +2189,7 @@ mod tests {
         // Flushed to a segment, but not committed: both documents are still
         // pending (Issue #1204).
         assert_eq!(writer.pending_docs(), 2);
-        writer.finish_write().unwrap();
+        writer.finish_writes().unwrap();
         assert_eq!(writer.pending_docs(), 2);
         assert_eq!(writer.stats().segments_created, 1);
 
@@ -2235,6 +2236,8 @@ mod tests {
 
         // 40 documents x ~64 KB is far past the 1 MB budget, so the writer
         // must have flushed at least once instead of buffering all of them.
+        // The segments count once the writer has taken them back.
+        writer.finish_writes().unwrap();
         assert!(
             writer.stats().segments_created >= 1,
             "the memory budget must fire on point-heavy documents: \

@@ -9,11 +9,11 @@ use std::sync::Arc;
 use crate::analysis::analyzer::analyzer::Analyzer;
 use crate::data::DataValue;
 use crate::error::Result;
-use crate::lexical::core::analyzed::AnalyzedDocument;
 use crate::lexical::core::document::Document;
 use crate::lexical::index::LexicalIndex;
 use crate::lexical::index::factory::LexicalIndexFactory;
 use crate::lexical::index::inverted::InvertedIndexStats;
+use crate::lexical::index::inverted::inverted_document::InvertedDocument;
 use crate::lexical::index::inverted::liveness::LexicalLiveness;
 use crate::lexical::index::inverted::reader::InvertedIndexReader;
 use crate::lexical::query::LexicalSearchResults;
@@ -86,7 +86,7 @@ pub struct LexicalStore {
 
 /// A document [`LexicalStore::prepare_upsert`] analyzed, to be buffered by
 /// [`LexicalStore::apply_prepared_upsert`] (Issue #1492).
-pub(crate) struct PreparedLexicalDocument(AnalyzedDocument);
+pub(crate) struct PreparedLexicalDocument(InvertedDocument);
 
 impl std::fmt::Debug for LexicalStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -210,7 +210,7 @@ impl LexicalStore {
     /// A failed flush keeps the documents buffered.
     pub(crate) fn prepare_analyzed(
         &self,
-        analyzed: AnalyzedDocument,
+        analyzed: InvertedDocument,
     ) -> Result<PreparedLexicalDocument> {
         let mut guard = self.writer_cache.lock();
         self.cached_writer(&mut guard)?.flush_if_full()?;

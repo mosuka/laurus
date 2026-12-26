@@ -9,6 +9,7 @@ use crate::data::DataValue;
 use crate::error::Result;
 use crate::lexical::core::analyzed::AnalyzedDocument;
 use crate::lexical::core::document::Document;
+use crate::lexical::index::inverted::inverted_document::InvertedDocument;
 
 /// Analyzes documents as a [`LexicalIndexWriter`] would, by the writer's
 /// configuration alone: it can run on any thread, without the writer, and for
@@ -17,6 +18,9 @@ pub trait FieldAnalyzer: Send + Sync {
     /// Analyze a document given as its `(field name, value)` pairs, buffering
     /// nothing.
     ///
+    /// The document comes with its terms grouped, which leaves less to do for
+    /// [`LexicalIndexWriter::buffer_analyzed_document`] (Issue #2067).
+    ///
     /// # Errors
     ///
     /// Returns an error if a value cannot be converted to its field's type, or
@@ -24,14 +28,16 @@ pub trait FieldAnalyzer: Send + Sync {
     fn analyze_fields<'a>(
         &self,
         fields: &mut dyn Iterator<Item = (&'a str, &'a DataValue)>,
-    ) -> Result<AnalyzedDocument>;
+    ) -> Result<InvertedDocument>;
 }
 
 /// Trait for lexical index writers.
 ///
 /// This trait defines the common interface that all lexical index writer implementations
-/// must follow. The primary implementation is
+/// must follow. The implementation is
 /// [`InvertedIndexWriter`](crate::lexical::index::inverted::writer::InvertedIndexWriter).
+/// One outside this crate can only wrap that, as the contents of an
+/// [`InvertedDocument`] are private to the crate.
 ///
 /// # Write Semantics
 ///
@@ -128,12 +134,12 @@ pub trait LexicalIndexWriter: Send + Sync + std::fmt::Debug {
     /// Flush the in-memory buffer to an unpublished segment if it has reached
     /// the writer's size or memory threshold, as an upsert does after
     /// buffering a document (Issue #1492). The segment may be written in the
-    /// background, and is then waited for by the next flush or commit (Issue
-    /// #2057). A failed flush keeps the documents buffered.
+    /// background, and is then waited for by a later flush or the commit
+    /// (Issue #2057). A failed flush keeps the documents buffered.
     ///
     /// # Errors
     ///
-    /// Returns an error if writing this segment or the previous one fails.
+    /// Returns an error if writing this segment or an earlier one fails.
     fn flush_if_full(&mut self) -> Result<()>;
 
     /// Buffer an already analyzed document under `doc_id`, replacing any
@@ -141,14 +147,16 @@ pub trait LexicalIndexWriter: Send + Sync + std::fmt::Debug {
     ///
     /// [`upsert_document()`](Self::upsert_document) is
     /// [`analyze_fields()`](FieldAnalyzer::analyze_fields), this method, and
-    /// [`flush_if_full()`](Self::flush_if_full), in that order.
+    /// [`flush_if_full()`](Self::flush_if_full), in that order. `doc` must come
+    /// from this writer's [`field_analyzer()`](Self::field_analyzer), or one
+    /// of the same configuration.
     ///
     /// # Errors
     ///
     /// Returns an error if the writer is closed, if marking a flushed copy of
     /// `doc_id` deleted fails, or if the buffer cannot hold more, far above
     /// any threshold of [`flush_if_full()`](Self::flush_if_full).
-    fn buffer_analyzed_document(&mut self, doc_id: u64, doc: AnalyzedDocument) -> Result<()>;
+    fn buffer_analyzed_document(&mut self, doc_id: u64, doc: InvertedDocument) -> Result<()>;
 
     /// Close the writer without committing (Issue #1492).
     ///

@@ -10,11 +10,12 @@
 
 use std::collections::BTreeMap;
 
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashSet;
 
 use crate::error::{LaurusError, Result};
-use crate::lexical::core::analyzed::{AnalyzedDocument, AnalyzedTerm, BufferedDocument};
+use crate::lexical::core::analyzed::BufferedDocument;
 use crate::lexical::index::inverted::core::posting_blocks::{EncodeScratch, PostingColumns};
+use crate::lexical::index::inverted::inverted_document::InvertedDocument;
 use crate::lexical::index::inverted::point_columns::{PointColumn, PointColumns};
 use crate::lexical::index::inverted::posting_buffer::{MAX_ENTRIES, PostingBuffer};
 use crate::lexical::index::inverted::writer::InvertedIndexWriterConfig;
@@ -100,19 +101,13 @@ impl DocumentBuffer {
     /// # Arguments
     ///
     /// * `doc_id` - The document's id.
-    /// * `analyzed_doc` - The analyzed document.
-    /// * `config` - Which fields store term positions.
+    /// * `document` - The document, with its terms grouped.
     ///
     /// # Errors
     ///
     /// Returns an error if the buffer cannot number or address more. The
     /// document is then not in the buffer.
-    pub(crate) fn push(
-        &mut self,
-        doc_id: u64,
-        analyzed_doc: AnalyzedDocument,
-        config: &InvertedIndexWriterConfig,
-    ) -> Result<()> {
+    pub(crate) fn push(&mut self, doc_id: u64, document: InvertedDocument) -> Result<()> {
         // Checked before anything changes, so a writer that has buffered
         // `MAX_ENTRIES` entries since its last flush rejects the document
         // whole. Unreachable in practice: that many entries would need tens
@@ -125,25 +120,26 @@ impl DocumentBuffer {
             )));
         }
 
-        // Destructured in full so a new `AnalyzedDocument` field cannot be
+        // Destructured in full so a new `InvertedDocument` field cannot be
         // silently dropped here: it must be either indexed or buffered.
-        let AnalyzedDocument {
-            field_terms,
+        let InvertedDocument {
+            terms,
             stored_fields,
             field_lengths,
             point_values,
             highlight_tokens,
             term_readings,
-        } = analyzed_doc;
+        } = document;
 
         // Without a doc id until it is buffered: the postings may fail part
         // way, and the lookups and the flush then skip what they left.
         self.entry_doc_ids.push(None);
 
-        // The postings are the only consumer of the analyzed terms, so they
-        // are dropped once indexed rather than buffered too (Issue #1168).
-        self.push_postings(seq, &field_terms, config)?;
-        drop(field_terms);
+        // The postings are the only consumer of the terms, so they are
+        // dropped once indexed rather than buffered too (Issue #1168).
+        self.postings
+            .add_document(&terms, seq, &self.entry_doc_ids)?;
+        drop(terms);
 
         // Points go to the per-field columns, tagged with this entry's
         // sequence number (Issue #1165). Nothing fallible runs between here
@@ -175,35 +171,6 @@ impl DocumentBuffer {
         self.entry_doc_ids[seq as usize] = Some(doc_id);
 
         Ok(())
-    }
-
-    /// Add the analyzed terms of the entry numbered `seq` to the buffered
-    /// postings.
-    ///
-    /// `field_terms` holds one [`AnalyzedTerm`] per occurrence, which
-    /// [`PostingBuffer::add`] counts: an occurrence's own frequency is a
-    /// running count, except that of a term with a single occurrence and no
-    /// position, which a segment merge's replay uses to pass a whole posting's
-    /// frequency (Issue #1234).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the buffer cannot address more postings.
-    fn push_postings(
-        &mut self,
-        seq: u32,
-        field_terms: &AHashMap<String, Vec<AnalyzedTerm>>,
-        config: &InvertedIndexWriterConfig,
-    ) -> Result<()> {
-        let postings = &mut self.postings;
-        let docs = &self.entry_doc_ids;
-        field_terms.iter().try_for_each(|(field, terms)| {
-            let store_positions = config.stores_term_positions(field);
-            terms.iter().try_for_each(|term| {
-                let position = store_positions.then_some(term.position);
-                postings.add(field, &term.term, seq, position, term.frequency, docs)
-            })
-        })
     }
 
     /// Remove the document with the given ID, if the buffer holds it.

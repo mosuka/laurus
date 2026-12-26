@@ -1,5 +1,6 @@
 //! The write of a full buffer as a segment, on a thread of its own while the
-//! writer fills the next buffer (Issue #2057).
+//! writer fills the next buffer (Issue #2057). At most two are written at a time
+//! (Issue #2067).
 //!
 //! Until the segment is written, what the writer needs to know of its
 //! documents comes from the buffer, which does not change any more. The
