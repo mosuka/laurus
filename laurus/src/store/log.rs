@@ -2057,6 +2057,30 @@ impl DocumentLog {
         self.doc_store.write().put_document_with_id(doc_id, doc);
     }
 
+    /// Write the documents stored since the last commit as a segment if they
+    /// reached their size limit (Issue #630): see
+    /// [`UnifiedDocumentStore::flush_if_full`].
+    ///
+    /// The engine calls this before a put's WAL append, so that a failure
+    /// fails that put alone and leaves nothing of it, and before it stores
+    /// each record of a replay. The puts of the engine take turns: another
+    /// one would block its thread on the document store's lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the segment cannot be written. The documents then
+    /// stay in memory, and the next call tries again.
+    pub(crate) fn flush_documents_if_full(&self) -> Result<()> {
+        UnifiedDocumentStore::flush_if_full(&self.doc_store)
+    }
+
+    /// Replaces the size limit of [`Self::flush_documents_if_full`], so that
+    /// a test can reach it with fewer documents.
+    #[cfg(test)]
+    pub(crate) fn set_max_pending_document_bytes(&self, bytes: usize) {
+        self.doc_store.write().set_max_pending_bytes(bytes);
+    }
+
     /// Get a document by its internal doc_id.
     pub fn get_document(&self, doc_id: u64) -> Result<Option<Document>> {
         self.doc_store.read().get_document(doc_id)
@@ -2240,14 +2264,14 @@ impl DocumentLog {
         self.doc_store.write().set_merge_policy(policy);
     }
 
-    /// The document store's committed segments, in list order.
+    /// The document store's segments, in list order.
     #[cfg(test)]
     pub(crate) fn document_segments(&self) -> Vec<crate::store::document::DocumentSegment> {
         self.doc_store.read().segments().to_vec()
     }
 
-    /// Whether the document store's committed segments hold `doc_id`, read
-    /// past its document cache.
+    /// Whether the document store's segments hold `doc_id`, read past its
+    /// document cache.
     #[cfg(test)]
     pub(crate) fn segments_hold(&self, doc_id: u64) -> bool {
         self.doc_store.read().segments_hold(doc_id)

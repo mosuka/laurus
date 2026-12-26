@@ -307,7 +307,52 @@ pub enum DataValue {
     VectorArray(Vec<Vec<f32>>),
 }
 
+/// What a field of a document in memory takes besides its name and value,
+/// for an estimate of a buffer's size: its slot in a map.
+pub(crate) const FIELD_OVERHEAD: usize = 64;
+
 impl DataValue {
+    /// Estimates how many bytes the value takes in memory, itself and on the
+    /// heap.
+    ///
+    /// An estimate, not an exact accounting: it keeps the limit of a buffer
+    /// that holds values proportional to what they cost. The unused capacity
+    /// of a string or an array is not counted.
+    pub(crate) fn estimated_size(&self) -> usize {
+        use std::mem::size_of;
+
+        let heap = match self {
+            DataValue::Text(s) => s.len(),
+            DataValue::Bytes(b, mime) => b.len() + mime.as_ref().map_or(0, String::len),
+            DataValue::Vector(v) => v.len() * size_of::<f32>(),
+            DataValue::Int64Array(v) => v.len() * size_of::<i64>(),
+            DataValue::Float64Array(v) => v.len() * size_of::<f64>(),
+            DataValue::GeoArray(v) => v.len() * size_of::<GeoPoint>(),
+            DataValue::GeoEcefArray(v) => v.len() * size_of::<GeoEcefPoint>(),
+            DataValue::DateTimeArray(v) => v.len() * size_of::<chrono::DateTime<chrono::Utc>>(),
+            DataValue::BoolArray(v) => v.len(),
+            DataValue::TextArray(v) => {
+                v.iter().map(String::len).sum::<usize>() + v.len() * size_of::<String>()
+            }
+            DataValue::BytesArray(v) => {
+                v.iter()
+                    .map(|(data, mime)| data.len() + mime.as_ref().map_or(0, String::len))
+                    .sum::<usize>()
+                    + v.len() * size_of::<(Vec<u8>, Option<String>)>()
+            }
+            DataValue::VectorArray(v) => {
+                v.iter()
+                    .map(|vector| vector.len() * size_of::<f32>())
+                    .sum::<usize>()
+                    + v.len() * size_of::<Vec<f32>>()
+            }
+            // The remaining variants are fixed-size and already covered by
+            // `size_of::<DataValue>()`.
+            _ => 0,
+        };
+        size_of::<DataValue>() + heap
+    }
+
     /// Returns the text value if this is a Text variant.
     pub fn as_text(&self) -> Option<&str> {
         match self {
@@ -623,6 +668,17 @@ impl Document {
     /// Check if the document is empty.
     pub fn is_empty(&self) -> bool {
         self.fields.is_empty()
+    }
+
+    /// Estimates how many bytes the document takes in memory, itself and on
+    /// the heap (see [`DataValue::estimated_size`]).
+    pub(crate) fn estimated_size(&self) -> usize {
+        let fields: usize = self
+            .fields
+            .iter()
+            .map(|(name, value)| FIELD_OVERHEAD + name.len() + value.estimated_size())
+            .sum();
+        std::mem::size_of::<Self>() + fields
     }
 
     pub fn builder() -> DocumentBuilder {

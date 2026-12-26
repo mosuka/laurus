@@ -3,7 +3,15 @@
 //! This module provides a way to store and retrieve documents in segments,
 //! avoiding the need to keep all documents in memory or a single massive JSON file.
 //!
-//! Each commit that has documents writes one segment, and a commit also
+//! Documents wait in memory until they are written as a segment: by the next
+//! commit, or by the engine before a put that finds more than 64 MiB of them
+//! (Issue #630), so that memory does not grow with the number of documents
+//! put between two commits. A segment the engine writes this way is read like
+//! any other, but the manifest names it only from the next commit on. After a
+//! crash before that, opening the store deletes its file, and the WAL still
+//! holds its documents.
+//!
+//! A commit writes the documents still in memory as one segment, and also
 //! merges adjacent runs of segments into one (Issue #1798), so the number of
 //! segments stays bounded as commits add them. A run of 10 segments merges
 //! when their file sizes are within a factor of 8, and a run of any sizes
@@ -47,6 +55,11 @@ use crate::util::alloc_bounds::checked_capacity_u64;
 
 /// Default capacity for the document LRU cache.
 const DEFAULT_DOC_CACHE_CAPACITY: usize = 1024;
+
+/// How large the pending documents may get, as estimated, before the engine
+/// writes them as a segment ahead of the next put (Issue #630): 64 MiB, as
+/// the lexical writer's buffer.
+const MAX_PENDING_BYTES: usize = 64 * 1024 * 1024;
 
 /// How many adjacent segments one merge takes (Issue #1798), as the lexical
 /// store's default `merge_factor`.
@@ -362,7 +375,7 @@ impl DocumentSegment {
     ///
     /// A `String` containing the segment file name.
     pub fn file_name(&self) -> String {
-        format!("doc_segment_{:06}.docs", self.id)
+        segment_file_name(self.id)
     }
 
     /// Checks whether the given document ID falls within this segment's range.
@@ -648,14 +661,25 @@ fn merge_run(
             reader,
         }),
         Err(failure) => {
-            // A file that cannot be checked is deleted too: the delete's
-            // result is ignored, and the merge's error is the one returned
-            // (Issue #1907).
-            if !matches!(storage.try_file_exists(&name), Ok(false)) {
-                let _ = storage.delete_file(&name);
-            }
+            delete_partial(storage.as_ref(), &name);
             Err(failure)
         }
+    }
+}
+
+/// The name of the file of the segment `id`.
+fn segment_file_name(id: u32) -> String {
+    format!("doc_segment_{id:06}.docs")
+}
+
+/// Deletes what a failed write left of the segment file `name`, so that it
+/// takes no space, which may be what the write ran out of.
+///
+/// A file that cannot be checked is deleted too: the delete's result is
+/// ignored, and the write's error is the one returned (Issue #1907).
+fn delete_partial(storage: &dyn Storage, name: &str) {
+    if !matches!(storage.try_file_exists(name), Ok(false)) {
+        let _ = storage.delete_file(name);
     }
 }
 
@@ -997,12 +1021,50 @@ struct StoreManifest {
     next_segment_id: u32,
 }
 
+/// The documents of a [`UnifiedDocumentStore`] that no segment holds yet, with
+/// an estimate of the memory they take (Issue #630).
+#[derive(Debug, Default)]
+struct PendingDocuments {
+    docs: HashMap<u64, Document>,
+    /// The sum of [`Self::size_of`] over `docs`.
+    bytes: usize,
+}
+
+impl PendingDocuments {
+    /// What `doc` adds to [`Self::bytes`].
+    fn size_of(doc: &Document) -> usize {
+        std::mem::size_of::<u64>() + doc.estimated_size()
+    }
+
+    /// Adds `doc` under `doc_id`, replacing the document it had.
+    fn insert(&mut self, doc_id: u64, doc: Document) {
+        self.bytes += Self::size_of(&doc);
+        if let Some(replaced) = self.docs.insert(doc_id, doc) {
+            self.bytes -= Self::size_of(&replaced);
+        }
+    }
+
+    /// Adds every document of `docs`.
+    fn extend(&mut self, docs: HashMap<u64, Document>) {
+        for (doc_id, doc) in docs {
+            self.insert(doc_id, doc);
+        }
+    }
+
+    /// The smallest and the largest doc id, unless there is none.
+    fn doc_id_range(&self) -> Option<(u64, u64)> {
+        Some((*self.docs.keys().min()?, *self.docs.keys().max()?))
+    }
+}
+
 /// Unified segmented document store.
 ///
 /// `UnifiedDocumentStore` manages document persistence across multiple binary segment
 /// files. Newly added documents are held in an in-memory pending buffer until
 /// [`commit`](Self::commit) is called, at which point they are flushed to a new segment
-/// file and the manifest is atomically updated.
+/// file and the manifest is atomically updated. The engine also writes the
+/// buffer as a segment once it is full, which the next commit publishes (see
+/// the [module docs](self)).
 ///
 /// A JSON manifest (`segments.json`) tracks all committed segments and the next
 /// segment ID so that the store can be re-opened across process restarts.
@@ -1020,9 +1082,13 @@ struct StoreManifest {
 #[derive(Debug)]
 pub struct UnifiedDocumentStore {
     storage: Arc<dyn Storage>,
+    /// The segments of the manifest, then those written since, which the
+    /// next publication adds to it.
     segments: Vec<DocumentSegment>,
     next_segment_id: u32,
-    pending_docs: HashMap<u64, Document>,
+    pending: PendingDocuments,
+    /// The size of `pending` from which [`Self::flush_if_full`] writes it.
+    max_pending_bytes: usize,
     next_doc_id: u64,
     /// One reader per entry of `segments`, in the same order. Each builds
     /// its offset index on its first read and keeps it for later lookups.
@@ -1391,7 +1457,8 @@ impl UnifiedDocumentStore {
             storage,
             segments: Vec::new(),
             next_segment_id: 0,
-            pending_docs: HashMap::new(),
+            pending: PendingDocuments::default(),
+            max_pending_bytes: MAX_PENDING_BYTES,
             next_doc_id: 1,
             readers: Vec::new(),
             doc_cache: parking_lot::Mutex::new(LruCache::new(cap)),
@@ -1411,7 +1478,7 @@ impl UnifiedDocumentStore {
     ///
     /// When the manifest was read, the segment files it does not name,
     /// which a crash or a failed deletion leaves behind (a merge's inputs
-    /// or result, a commit's segment it did not publish), are deleted, as is
+    /// or result, a segment no commit published), are deleted, as is
     /// a staging file of the manifest (Issue #1798), once a sync of the
     /// storage has made the manifest durable (Issue #1812): when the sync
     /// after its rename failed, a crash may still bring back the previous
@@ -1511,7 +1578,8 @@ impl UnifiedDocumentStore {
             storage,
             segments: manifest.segments,
             next_segment_id,
-            pending_docs: HashMap::new(),
+            pending: PendingDocuments::default(),
+            max_pending_bytes: MAX_PENDING_BYTES,
             next_doc_id,
             readers,
             doc_cache: parking_lot::Mutex::new(LruCache::new(cap)),
@@ -1582,8 +1650,8 @@ impl UnifiedDocumentStore {
         DocumentPin(Arc::clone(&self.current))
     }
 
-    /// Whether a committed segment holds `doc_id`, read past the document
-    /// cache, which can still hold a document a merge dropped.
+    /// Whether a segment holds `doc_id`, read past the document cache, which
+    /// can still hold a document a merge dropped.
     #[cfg(test)]
     pub(crate) fn segments_hold(&self, doc_id: u64) -> bool {
         self.readers
@@ -1662,11 +1730,8 @@ impl UnifiedDocumentStore {
         // stored fields for good. `&mut self` means none can have been added
         // in between.
         let mut left_out_pending = HashMap::new();
-        if let (Some(&start), Some(&end)) = (
-            self.pending_docs.keys().min(),
-            self.pending_docs.keys().max(),
-        ) {
-            let mut docs = std::mem::take(&mut self.pending_docs);
+        if let Some((start, end)) = self.pending.doc_id_range() {
+            let mut docs = std::mem::take(&mut self.pending).docs;
             if let Some(rule) = drop {
                 left_out_pending = docs.extract_if(|doc_id, _| rule.drops(*doc_id)).collect();
             }
@@ -1676,8 +1741,8 @@ impl UnifiedDocumentStore {
             // keeps it.
             let reached = docs.is_empty() && self.segments.iter().any(|s| s.end_doc_id >= end);
             if !reached && let Err(error) = self.add_segment_covering(&docs, start, end) {
-                docs.extend(left_out_pending);
-                self.pending_docs = docs;
+                self.pending.extend(docs);
+                self.pending.extend(left_out_pending);
                 return Published {
                     storage,
                     result: Err(error),
@@ -1778,7 +1843,7 @@ impl UnifiedDocumentStore {
                 );
                 // Nothing was published, so the left-out documents are pending
                 // again; the next commit leaves them out again.
-                self.pending_docs.extend(left_out_pending);
+                self.pending.extend(left_out_pending);
                 return Published {
                     storage,
                     result: Err(error),
@@ -1877,7 +1942,7 @@ impl UnifiedDocumentStore {
     pub fn add_document(&mut self, doc: Document) -> Result<u64> {
         let doc_id = self.next_doc_id;
         self.next_doc_id += 1;
-        self.pending_docs.insert(doc_id, doc);
+        self.pending.insert(doc_id, doc);
         // Flushing is intentionally left to the caller via `commit()` to give full
         // control over transaction boundaries and batch sizes.
         Ok(doc_id)
@@ -1896,12 +1961,57 @@ impl UnifiedDocumentStore {
     /// Updates `next_doc_id` if the given `doc_id` is >= current counter
     /// to avoid ID conflicts on subsequent `add_document()` calls.
     pub fn put_document_with_id(&mut self, doc_id: u64, doc: Document) {
-        self.pending_docs.insert(doc_id, doc);
+        self.pending.insert(doc_id, doc);
         // Invalidate stale cache entry
         self.doc_cache.get_mut().pop(&doc_id);
         if doc_id >= self.next_doc_id {
             self.next_doc_id = doc_id + 1;
         }
+    }
+
+    /// Writes the pending documents of `store` as a segment if they reached
+    /// their size limit, 64 MiB as estimated, so that they do not grow with
+    /// the number of documents put between two commits (Issue #630).
+    ///
+    /// The segment is read like any other from then on. The next publication
+    /// adds it to the manifest; until then, an opened store does not have it,
+    /// and deletes its file. It holds every pending document, also those
+    /// already deleted or replaced, which a later merge drops.
+    ///
+    /// Reads go on while the segment is written, and find its documents still
+    /// pending; whatever changes the store waits. The caller must not hold
+    /// the lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LaurusError`] if publishing the first manifest or writing the
+    /// segment fails. Every pending document then stays pending, and the next
+    /// call tries again.
+    pub(crate) fn flush_if_full(store: &parking_lot::RwLock<Self>) -> Result<()> {
+        // Nothing changes the store between the check and the upgrade: an
+        // upgradable read keeps every writer out, but no reader.
+        let full = store.upgradable_read();
+        if full.pending.bytes < full.max_pending_bytes {
+            return Ok(());
+        }
+        let Some((start, end)) = full.pending.doc_id_range() else {
+            return Ok(());
+        };
+        let segment = full.write_segment(&full.pending.docs, start, end)?;
+        let mut store = parking_lot::RwLockUpgradableReadGuard::upgrade(full);
+        store.list_segment(segment);
+        let written = std::mem::take(&mut store.pending);
+        // Freeing the documents takes a while, which no read has to wait for.
+        drop(store);
+        drop(written);
+        Ok(())
+    }
+
+    /// Replaces the size limit of the pending documents, so that a test can
+    /// reach it with fewer.
+    #[cfg(test)]
+    pub(crate) fn set_max_pending_bytes(&mut self, bytes: usize) {
+        self.max_pending_bytes = bytes;
     }
 
     /// Writes a set of documents into a new segment file and registers it in the store.
@@ -1941,6 +2051,25 @@ impl UnifiedDocumentStore {
         start: u64,
         end: u64,
     ) -> Result<DocumentSegment> {
+        let segment = self.write_segment(docs, start, end)?;
+        self.list_segment(segment.clone());
+        Ok(segment)
+    }
+
+    /// Writes `docs` to the file of the next segment, covering `start..=end`,
+    /// after a manifest if none is on storage yet, without adding the segment
+    /// to the list ([`Self::list_segment`] does).
+    ///
+    /// # Errors
+    ///
+    /// The same as [`Self::add_segment`]'s. The store is unchanged, and what
+    /// was written of the file is deleted.
+    fn write_segment(
+        &self,
+        docs: &HashMap<u64, Document>,
+        start: u64,
+        end: u64,
+    ) -> Result<DocumentSegment> {
         if !self.manifest_published {
             let manifest = StoreManifest {
                 version: 1,
@@ -1953,25 +2082,31 @@ impl UnifiedDocumentStore {
                 None,
                 &manifest,
             )?;
-            self.manifest_published = true;
         }
-        let writer = DocumentSegmentWriter::new(self.storage.clone());
-        let segment = writer.write_segment_covering(self.next_segment_id, docs, start, end)?;
-        self.segments.push(segment.clone());
+        let id = self.next_segment_id;
+        DocumentSegmentWriter::new(self.storage.clone())
+            .write_segment_covering(id, docs, start, end)
+            .inspect_err(|_| delete_partial(self.storage.as_ref(), &segment_file_name(id)))
+    }
+
+    /// Adds a segment [`Self::write_segment`] wrote to the end of the list,
+    /// for reads to find and for the next publication to name.
+    fn list_segment(&mut self, segment: DocumentSegment) {
+        self.manifest_published = true;
+        self.next_segment_id = segment.id + 1;
         self.readers
             .push(SegmentHandle::new(DocumentSegmentReader::new(
                 self.storage.clone(),
                 segment.clone(),
             )));
-        self.next_segment_id += 1;
-        Ok(segment)
+        self.segments.push(segment);
     }
 
     /// Retrieves a document by its internal document ID.
     ///
-    /// Pending (uncommitted) documents are checked first, followed by committed
-    /// segments from the last in the list to the first: the last segment
-    /// holding the doc id has the copy returned.
+    /// Pending documents are checked first, followed by the segments from the
+    /// last in the list to the first: the last segment holding the doc id has
+    /// the copy returned.
     ///
     /// # Arguments
     ///
@@ -1987,7 +2122,7 @@ impl UnifiedDocumentStore {
     /// if a segment holding `doc_id` is corrupted.
     pub fn get_document(&self, doc_id: u64) -> Result<Option<Document>> {
         // Check pending docs first
-        if let Some(doc) = self.pending_docs.get(&doc_id) {
+        if let Some(doc) = self.pending.docs.get(&doc_id) {
             return Ok(Some(doc.clone()));
         }
 
@@ -2038,7 +2173,7 @@ impl UnifiedDocumentStore {
 
         // Check pending docs first.
         for &doc_id in doc_ids {
-            if let Some(doc) = self.pending_docs.get(&doc_id) {
+            if let Some(doc) = self.pending.docs.get(&doc_id) {
                 results.insert(doc_id, doc.clone());
             }
         }
@@ -2141,7 +2276,8 @@ impl UnifiedDocumentStore {
             let cache = self.doc_cache.lock();
             for &doc_id in doc_ids {
                 match self
-                    .pending_docs
+                    .pending
+                    .docs
                     .get(&doc_id)
                     .or_else(|| cache.peek(&doc_id))
                 {
@@ -2178,10 +2314,10 @@ impl UnifiedDocumentStore {
     /// Finds the newest internal document ID whose `_id` field matches the
     /// given external ID.
     ///
-    /// Pending documents are searched first, then committed segments from
-    /// the last in the list to the first. Within the pending documents and
-    /// within a segment, the largest matching doc id is the newest: doc ids
-    /// are allocated in ascending order.
+    /// Pending documents are searched first, then the segments from the last
+    /// in the list to the first. Within the pending documents and within a
+    /// segment, the largest matching doc id is the newest: doc ids are
+    /// allocated in ascending order.
     ///
     /// # Arguments
     ///
@@ -2198,7 +2334,8 @@ impl UnifiedDocumentStore {
     pub fn find_by_external_id(&self, external_id: &str) -> Result<Option<u64>> {
         // Check pending docs first
         let pending = self
-            .pending_docs
+            .pending
+            .docs
             .iter()
             .filter(|(_, doc)| doc.fields.get("_id").and_then(|v| v.as_text()) == Some(external_id))
             .map(|(id, _)| *id)
@@ -2217,7 +2354,7 @@ impl UnifiedDocumentStore {
 
     /// Finds all internal document IDs whose `_id` field matches the given external ID.
     ///
-    /// Both pending documents and all committed segments are searched.
+    /// Both pending documents and all segments are searched.
     ///
     /// # Arguments
     ///
@@ -2235,7 +2372,7 @@ impl UnifiedDocumentStore {
         let mut results = Vec::new();
 
         // Check pending docs
-        for (id, doc) in &self.pending_docs {
+        for (id, doc) in &self.pending.docs {
             if doc.fields.get("_id").and_then(|v| v.as_text()) == Some(external_id) {
                 results.push(*id);
             }
@@ -2264,7 +2401,8 @@ impl UnifiedDocumentStore {
         Ok(())
     }
 
-    /// Returns a slice of all committed [`DocumentSegment`]s.
+    /// Returns a slice of all [`DocumentSegment`]s, those written since the
+    /// last commit included, which the next one publishes.
     ///
     /// # Returns
     ///
@@ -4233,5 +4371,237 @@ mod tests {
 
         let reopened = UnifiedDocumentStore::open(storage.clone()).unwrap();
         assert_eq!(reopened.next_doc_id(), 3);
+    }
+
+    // ── Writing the pending documents once they are full (Issue #630) ───
+
+    /// A store over `storage` that writes its pending documents once they
+    /// are as large as `full` documents titled `title 1`.
+    fn bounded_store(
+        storage: Arc<dyn Storage>,
+        full: usize,
+    ) -> parking_lot::RwLock<UnifiedDocumentStore> {
+        let mut store = UnifiedDocumentStore::new(storage);
+        store.set_max_pending_bytes(full * PendingDocuments::size_of(&doc("1", "title 1")));
+        parking_lot::RwLock::new(store)
+    }
+
+    /// Puts documents `title 1` to `title 9` of the ids in `doc_ids` as the
+    /// engine does.
+    fn put_all(
+        store: &parking_lot::RwLock<UnifiedDocumentStore>,
+        doc_ids: std::ops::RangeInclusive<u64>,
+    ) -> Result<()> {
+        for doc_id in doc_ids {
+            UnifiedDocumentStore::flush_if_full(store)?;
+            let document = doc(&doc_id.to_string(), &format!("title {doc_id}"));
+            store.write().put_document_with_id(doc_id, document);
+        }
+        Ok(())
+    }
+
+    fn numbered_titles(doc_ids: std::ops::RangeInclusive<u64>) -> BTreeMap<u64, String> {
+        doc_ids.map(|id| (id, format!("title {id}"))).collect()
+    }
+
+    /// The segment files in `storage`.
+    fn segment_files(storage: &dyn Storage) -> Vec<String> {
+        let mut files = storage.list_files().unwrap();
+        files.retain(|name| segment_id_of(name).is_some());
+        files.sort();
+        files
+    }
+
+    /// The pending documents are written as a segment before a document that
+    /// finds them full, and stay readable. The next commit publishes the
+    /// segments along with its own.
+    #[test]
+    fn full_pending_documents_are_written_before_the_next_one() {
+        let storage = memory_storage();
+        let store = bounded_store(storage.clone(), 2);
+        put_all(&store, 1..=2).unwrap();
+        assert!(store.read().segments().is_empty(), "full, but not written");
+        put_all(&store, 3..=5).unwrap();
+
+        let mut store = store.into_inner();
+        let ranges = |store: &UnifiedDocumentStore| -> Vec<(u64, u64)> {
+            let segments = store.segments().iter();
+            segments.map(|s| (s.start_doc_id, s.end_doc_id)).collect()
+        };
+        assert_eq!(ranges(&store), [(1, 2), (3, 4)]);
+        assert_eq!(store.pending.docs.len(), 1);
+        assert_eq!(read_titles(&store, 6), numbered_titles(1..=5));
+        assert_eq!(store.find_by_external_id("2").unwrap(), Some(2));
+
+        store.commit().unwrap();
+        assert_eq!(ranges(&store), [(1, 2), (3, 4), (5, 5)]);
+        let reopened = UnifiedDocumentStore::open(storage).unwrap();
+        assert_eq!(ranges(&reopened), [(1, 2), (3, 4), (5, 5)]);
+        assert_eq!(read_titles(&reopened, 6), numbered_titles(1..=5));
+        assert_eq!(reopened.next_doc_id(), 6);
+    }
+
+    /// Without a commit, an opened store holds none of the segments written
+    /// since the last one, and deletes their files: the WAL holds their
+    /// documents, which a replay stores again.
+    #[test]
+    fn an_open_deletes_the_segments_no_commit_published() {
+        let storage = memory_storage();
+        let store = bounded_store(storage.clone(), 2);
+        put_all(&store, 1..=1).unwrap();
+        store.write().commit().unwrap();
+        put_all(&store, 2..=6).unwrap();
+        assert_eq!(segment_files(&*storage).len(), 3);
+        drop(store);
+
+        let reopened = UnifiedDocumentStore::open(storage.clone()).unwrap();
+        assert_eq!(segment_files(&*storage).len(), 1);
+        assert_eq!(read_titles(&reopened, 6), numbered_titles(1..=1));
+        assert_eq!(reopened.next_doc_id(), 2);
+
+        let store = parking_lot::RwLock::new(reopened);
+        put_all(&store, 2..=6).unwrap();
+        store.write().commit().unwrap();
+        let reopened = UnifiedDocumentStore::open(storage).unwrap();
+        assert_eq!(read_titles(&reopened, 7), numbered_titles(1..=6));
+    }
+
+    /// When the segment cannot be written, the documents stay pending, no
+    /// partly written file stays, and the next call writes them.
+    #[test]
+    fn full_pending_documents_that_cannot_be_written_stay_pending() {
+        let storage = FaultyStorage::new();
+        let store = bounded_store(storage.clone(), 2);
+        put_all(&store, 1..=2).unwrap();
+        for output in [false, true] {
+            let rule = if output {
+                &storage.fail_output_sync
+            } else {
+                &storage.fail_create
+            };
+            FaultyStorage::set(rule, |name| name.starts_with("doc_segment_"));
+            assert!(put_all(&store, 3..=3).is_err());
+            assert!(store.read().segments().is_empty());
+            assert!(segment_files(&*storage).is_empty());
+            assert_eq!(read_titles(&store.read(), 4), numbered_titles(1..=2));
+            storage.disarm();
+        }
+
+        put_all(&store, 3..=3).unwrap();
+        assert_eq!(store.read().segments().len(), 1);
+        store.write().commit().unwrap();
+        let reopened = UnifiedDocumentStore::open(storage).unwrap();
+        assert_eq!(read_titles(&reopened, 4), numbered_titles(1..=3));
+    }
+
+    /// The segments written since the last commit stay in the store when a
+    /// commit cannot publish the manifest, and the next commit publishes
+    /// each of them once.
+    #[test]
+    fn a_commit_publishes_the_written_segments_after_a_failed_one() {
+        let storage = FaultyStorage::new();
+        let store = bounded_store(storage.clone(), 1);
+        put_all(&store, 1..=3).unwrap();
+        FaultyStorage::set(&storage.fail_create, |name| name == "segments.json.tmp");
+        assert!(store.write().commit().is_err());
+        storage.disarm();
+        put_all(&store, 4..=4).unwrap();
+        store.write().commit().unwrap();
+
+        let reopened = UnifiedDocumentStore::open(storage).unwrap();
+        assert_eq!(segment_ids(&reopened), [0, 1, 2, 3]);
+        assert_eq!(read_titles(&reopened, 5), numbered_titles(1..=4));
+    }
+
+    /// A commit merges the segments written since the last one, which the
+    /// manifest never named, and drops the dead documents they hold.
+    #[test]
+    fn a_commit_merges_the_segments_written_since_the_last_one() {
+        // Without a dead document, the three merge into one. A segment whose
+        // documents are all dead goes instead, as its own cheapest merge.
+        for (dead, segments) in [(&[][..], &[3, 4][..]), (&[2], &[0, 2, 4])] {
+            let storage = memory_storage();
+            let store = bounded_store(storage.clone(), 1);
+            store.write().set_merge_policy(policy_of_three());
+            put_all(&store, 1..=4).unwrap();
+            let mut store = store.into_inner();
+            assert_eq!(segment_ids(&store), [0, 1, 2]);
+
+            store.commit_with(Some(&dropping(dead, 4))).unwrap();
+            assert_eq!(segment_ids(&store), segments);
+            let mut left = numbered_titles(1..=4);
+            left.retain(|doc_id, _| !dead.contains(doc_id));
+            assert_eq!(read_titles(&store, 5), left);
+            assert_eq!(segment_files(&*storage).len(), segments.len());
+            let reopened = UnifiedDocumentStore::open(storage).unwrap();
+            assert_eq!(read_titles(&reopened, 5), left);
+        }
+    }
+
+    /// The size of the pending documents counts each document once, also
+    /// after one is replaced and after a failed commit put them back.
+    #[test]
+    fn the_size_of_the_pending_documents_follows_them() {
+        let storage = FaultyStorage::new();
+        let mut store = pending_store(storage.clone(), &[(1, "a", "alpha"), (2, "b", "beta")]);
+        let expected = |store: &UnifiedDocumentStore| -> usize {
+            let docs = store.pending.docs.values();
+            docs.map(PendingDocuments::size_of).sum()
+        };
+        let small = store.pending.bytes;
+        assert_eq!(small, expected(&store));
+
+        store.put_document_with_id(1, doc("a", &long("alpha")));
+        assert_eq!(store.pending.bytes, expected(&store));
+        assert!(store.pending.bytes >= small + long("alpha").len() - "alpha".len());
+        store.put_document_with_id(1, doc("a", "alpha"));
+        assert_eq!(store.pending.bytes, small);
+
+        for failing in ["doc_segment_000000.docs", "segments.json.tmp"] {
+            FaultyStorage::set(&storage.fail_create, move |name| name == failing);
+            assert!(store.commit_with(Some(&dropping(&[2], 2))).is_err());
+            assert!(!store.pending.docs.is_empty(), "{failing}");
+            assert_eq!(store.pending.bytes, expected(&store), "{failing}");
+        }
+        storage.disarm();
+        store.commit().unwrap();
+        assert_eq!(store.pending.bytes, 0);
+    }
+
+    /// A read does not wait for the segment being written, and finds its
+    /// documents; a write to the store waits.
+    #[test]
+    fn reads_go_on_while_full_pending_documents_are_written() {
+        const LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+        let storage = FaultyStorage::new();
+        let store = &bounded_store(storage.clone(), 2);
+        put_all(store, 1..=2).unwrap();
+        let (entered, writing) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        FaultyStorage::set(&storage.fail_create, move |name| {
+            if name.starts_with("doc_segment_") {
+                entered.send(()).unwrap();
+                // Dropping `release` lets the write go on as well.
+                let _ = released.recv_timeout(LIMIT);
+            }
+            false
+        });
+
+        std::thread::scope(|scope| {
+            let release = release;
+            let write = scope.spawn(|| UnifiedDocumentStore::flush_if_full(store));
+            writing.recv_timeout(LIMIT).expect("the write must begin");
+            let reading = store
+                .try_read_for(LIMIT / 10)
+                .expect("a read must not wait");
+            assert_eq!(read_titles(&reading, 3), numbered_titles(1..=2));
+            drop(reading);
+            assert!(store.try_write().is_none(), "the store must not change");
+
+            drop(release);
+            write.join().unwrap().unwrap();
+        });
+        assert_eq!(store.read().segments().len(), 1);
+        assert_eq!(read_titles(&store.read(), 3), numbered_titles(1..=2));
     }
 }

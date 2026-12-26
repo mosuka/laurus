@@ -1893,6 +1893,9 @@ impl Engine {
         let mut applied = false;
         while let Some(record) = next.take() {
             next = replay.next_record()?;
+            // As before a put, so that the replay takes no more memory than
+            // the puts did (Issue #630).
+            self.log.flush_documents_if_full()?;
             if record.seq <= vector_last_seq && record.seq <= lexical_last_seq {
                 // Covered by both INDEX checkpoints — their replay can be
                 // skipped. Before the lexical checkpoint became real this
@@ -2069,13 +2072,13 @@ impl Engine {
     ///
     /// Everything that can reject the document runs first: its vector
     /// fields are embedded and validated, its lexical fields are analyzed,
-    /// a full lexical buffer is flushed, and both stores' writers are
-    /// created (Issues #1326, #1479, #1492). Only once that succeeds are a document
-    /// with the same external ID's chunks deleted and the new document
-    /// indexed. A rejection (e.g. an unsupported input type, the wrong
-    /// dimension, a vector field the index cannot build with, an analyzer
-    /// error) thus leaves the previous version in place and never reaches
-    /// the WAL. A `_id` field is automatically inserted into the document
+    /// a full lexical or document buffer is flushed, and both stores'
+    /// writers are created (Issues #1326, #1479, #1492, #630). Only once that
+    /// succeeds are a document with the same external ID's chunks deleted and
+    /// the new document indexed. A rejection (e.g. an unsupported input
+    /// type, the wrong dimension, a vector field the index cannot build
+    /// with, an analyzer error) thus leaves the previous version in place
+    /// and never reaches the WAL. A `_id` field is automatically inserted into the document
     /// with the provided `id` value. A WAL entry is written before any
     /// index mutation, to ensure durability.
     ///
@@ -2636,6 +2639,12 @@ impl Engine {
         // document or waited for the vector writer; nothing durable has
         // happened yet (Issue #1492).
         self.write_stop.check()?;
+        // Write the stored documents out if they fill their buffer, still
+        // before the append, as the lexical buffer above (Issue #630). Under
+        // the vector writer's lock, for which the other puts wait without
+        // blocking their threads; on the document store's lock, they would
+        // block them until the segment is written.
+        self.log.flush_documents_if_full()?;
         let seq = self.write_put(id, &doc, previous, prepared, &mut vector)?;
         drop(vector);
 
@@ -7695,6 +7704,9 @@ pub struct EngineBuilder {
     commit_policy: CommitPolicy,
     query_limits: self::limits::QueryLimits,
     schema_persist_hook: Option<SchemaPersistHook>,
+    /// The size limit of the buffered stored documents, for a test to reach.
+    #[cfg(test)]
+    max_pending_document_bytes: Option<usize>,
 }
 
 impl EngineBuilder {
@@ -7711,7 +7723,16 @@ impl EngineBuilder {
             commit_policy: CommitPolicy::default(),
             query_limits: self::limits::QueryLimits::default(),
             schema_persist_hook: None,
+            #[cfg(test)]
+            max_pending_document_bytes: None,
         }
+    }
+
+    /// Flush the buffered stored documents at `bytes`, during recovery too.
+    #[cfg(test)]
+    fn max_pending_document_bytes(mut self, bytes: usize) -> Self {
+        self.max_pending_document_bytes = Some(bytes);
+        self
     }
 
     /// Register a callback that persists the schema whenever
@@ -8031,6 +8052,10 @@ impl EngineBuilder {
             document_storage,
             self.wal_sync_policy,
         )?);
+        #[cfg(test)]
+        if let Some(bytes) = self.max_pending_document_bytes {
+            log.set_max_pending_document_bytes(bytes);
+        }
 
         let embedding_cache = self
             .embedding_cache_capacity
@@ -14562,7 +14587,9 @@ mod tests {
         }
 
         fn check(&self, rule: &parking_lot::Mutex<Option<FaultRule>>, name: &str) -> Result<()> {
-            if rule.lock().is_some_and(|rule| rule(name)) {
+            // Not held while the rule runs, which may block.
+            let rule = *rule.lock();
+            if rule.is_some_and(|rule| rule(name)) {
                 self.fired.fetch_add(1, Ordering::SeqCst);
                 self.failed_names.lock().push(name.to_string());
                 return Err(LaurusError::storage(format!("injected failure on {name}")));
@@ -14880,6 +14907,182 @@ mod tests {
             3 * FILL as u64 + 1,
             "every buffered document must survive the failed flush"
         );
+    }
+
+    /// How many segment files the document store in `storage` has.
+    fn document_segment_files(storage: &dyn Storage) -> usize {
+        let names = storage.list_files().unwrap();
+        let segments = names
+            .iter()
+            .filter(|name| name.starts_with("documents/doc_segment_"));
+        segments.count()
+    }
+
+    /// Issue #630: a put writes the stored documents out before its WAL
+    /// append when they fill their buffer. When that fails, the put fails
+    /// alone: it leaves no record and keeps the previous version, and the
+    /// next put writes them.
+    #[tokio::test]
+    async fn put_failing_to_flush_the_stored_documents_leaves_no_trace() {
+        let faults = FaultStorage::new();
+        let storage: Arc<dyn Storage> = faults.clone();
+        let builder = || {
+            Engine::builder(storage.clone(), title_schema(&["vec"])).max_pending_document_bytes(1)
+        };
+        let engine = builder().build().await.unwrap();
+        engine
+            .put_document("keep", title_doc("alpha"))
+            .await
+            .unwrap();
+
+        faults.fail_create(|name| name.starts_with("documents/doc_segment_"));
+        let wal_before = wal_bytes(&storage);
+        let err = engine
+            .put_document("keep", title_doc("bravo"))
+            .await
+            .expect_err("the put must hit the failing flush");
+        assert!(err.to_string().contains("injected failure"), "{err}");
+        assert_eq!(wal_bytes(&storage), wal_before, "no record of the put");
+        assert_eq!(titles(&engine, "keep").await, ["alpha"]);
+        assert!(engine.write_stop_reason().is_none());
+
+        faults.disarm();
+        engine
+            .put_document("keep", title_doc("charlie"))
+            .await
+            .unwrap();
+        assert_eq!(document_segment_files(&*storage), 1);
+        assert_eq!(titles(&engine, "keep").await, ["charlie"]);
+        std::mem::forget(engine);
+        let reopened = builder().build().await.unwrap();
+        assert_eq!(titles(&reopened, "keep").await, ["charlie"]);
+    }
+
+    /// Issue #630: while a put writes the stored documents out, other puts
+    /// wait without blocking a thread of the runtime, so reads go on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn puts_waiting_for_a_flush_of_the_stored_documents_block_no_thread() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        const LIMIT: Duration = Duration::from_secs(10);
+        static WRITING: AtomicBool = AtomicBool::new(false);
+        static RELEASED: AtomicBool = AtomicBool::new(false);
+        // Whether the write went on without being released. A timeout on the
+        // read could not tell: with both threads blocked, no timer fires.
+        static GAVE_UP: AtomicBool = AtomicBool::new(false);
+        let storage = FaultStorage::new();
+        let engine = Engine::builder(storage.clone(), title_schema(&["vec"]))
+            .max_pending_document_bytes(1)
+            .build()
+            .await
+            .unwrap();
+        let engine = Arc::new(engine);
+        engine.put_document("a", title_doc("alpha")).await.unwrap();
+
+        storage.fail_create(|name| {
+            if name.starts_with("documents/doc_segment_") {
+                WRITING.store(true, Ordering::SeqCst);
+                let start = Instant::now();
+                while !RELEASED.load(Ordering::SeqCst) {
+                    if start.elapsed() > LIMIT {
+                        GAVE_UP.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            false
+        });
+        let put = |id: &'static str| {
+            let engine = engine.clone();
+            tokio::spawn(async move { engine.put_document(id, title_doc("beta")).await })
+        };
+        let mut puts = vec![put("b")];
+        let start = Instant::now();
+        while !WRITING.load(Ordering::SeqCst) {
+            assert!(start.elapsed() < LIMIT, "the write must begin");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // One of the two threads writes. The other runs these puts up to
+        // where they wait, and then the read.
+        puts.extend(["c", "d", "e"].map(put));
+        let reader = engine.clone();
+        let read = tokio::spawn(async move { titles(&reader, "a").await });
+        let read = read.await.unwrap();
+        assert!(!GAVE_UP.load(Ordering::SeqCst), "the read must not wait");
+
+        RELEASED.store(true, Ordering::SeqCst);
+        for put in puts {
+            put.await.unwrap().unwrap();
+        }
+        assert_eq!(read, ["alpha"]);
+    }
+
+    /// Issue #630: documents whose stored fields are written before a commit
+    /// can be replaced and deleted like others, and are found by no search
+    /// until the commit.
+    #[tokio::test]
+    async fn documents_stored_before_a_commit_follow_it() {
+        let storage = unlocked_memory_storage();
+        let builder =
+            || Engine::builder(storage.clone(), title_schema(&[])).max_pending_document_bytes(1);
+        let engine = builder().build().await.unwrap();
+        for (id, title) in [
+            ("a", "alpha"),
+            ("b", "beta"),
+            ("c", "gamma"),
+            ("a", "delta"),
+        ] {
+            engine.put_document(id, title_doc(title)).await.unwrap();
+        }
+        engine.delete_documents("b").await.unwrap();
+        assert_eq!(engine.log.document_segments().len(), 3);
+        assert_eq!(titles(&engine, "a").await, ["delta"]);
+        assert!(titles(&engine, "b").await.is_empty());
+        assert_eq!(titles(&engine, "c").await, ["gamma"]);
+        assert!(title_hits(&engine, "gamma").await.is_empty());
+
+        engine.commit().await.unwrap();
+        for engine in [engine, builder().build().await.unwrap()] {
+            assert_eq!(titles(&engine, "a").await, ["delta"]);
+            assert_eq!(title_hits(&engine, "delta").await, ["a"]);
+            assert_eq!(title_hits(&engine, "gamma").await, ["c"]);
+            assert!(title_hits(&engine, "alpha").await.is_empty());
+            assert!(title_hits(&engine, "beta").await.is_empty());
+        }
+    }
+
+    /// Issue #630: a recovery writes the stored documents out as puts do, so
+    /// that it does not hold every document of the WAL in memory. The files
+    /// the crashed engine wrote are deleted before.
+    #[tokio::test]
+    async fn a_recovery_writes_the_stored_documents_it_replays() {
+        let storage = unlocked_memory_storage();
+        let builder =
+            || Engine::builder(storage.clone(), title_schema(&[])).max_pending_document_bytes(1);
+        let engine = builder().build().await.unwrap();
+        let documents = [
+            ("a", "alpha"),
+            ("b", "beta"),
+            ("c", "gamma"),
+            ("d", "delta"),
+        ];
+        for (id, title) in documents {
+            engine.put_document(id, title_doc(title)).await.unwrap();
+        }
+        assert_eq!(engine.log.document_segments().len(), 3);
+        std::mem::forget(engine);
+
+        let reopened = builder().build().await.unwrap();
+        // One before each record but the first, and the one of the commit
+        // that ends the recovery.
+        assert_eq!(reopened.log.document_segments().len(), 4);
+        assert_eq!(document_segment_files(&*storage), 4);
+        for (id, title) in documents {
+            assert_eq!(titles(&reopened, id).await, [title]);
+            assert_eq!(title_hits(&reopened, title).await, [id]);
+        }
     }
 
     /// An embedder that signals `entered` and then waits for `release`
