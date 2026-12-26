@@ -43,6 +43,7 @@ use hashbrown::HashTable;
 use crate::error::{LaurusError, Result};
 use crate::lexical::index::inverted::core::posting::{Posting, PostingList};
 use crate::lexical::index::inverted::core::posting_blocks::{PostingColumns, doc_id_too_large};
+use crate::lexical::index::inverted::inverted_document::{DocumentTerms, hash_key};
 
 /// Words per chunk of the arena: 128 KiB.
 const CHUNK_WORDS: usize = 1 << 15;
@@ -77,15 +78,9 @@ struct Term {
     at: usize,
     /// The last word of the current slice, for the link to the next.
     link: usize,
-    /// Where the last posting's frequency is.
-    frequency_at: usize,
     key_len: u32,
     /// Words of the current slice.
     slice: u32,
-    /// The first word of the last posting.
-    last: u32,
-    /// How many times the term was added to the last posting.
-    occurrences: u32,
     /// The words to take before the next compaction.
     until_compaction: u32,
 }
@@ -100,9 +95,6 @@ pub(crate) struct PostingBuffer {
     terms: Vec<Term>,
     /// The numbers of the terms, by the hash of their key.
     table: HashTable<u32>,
-    hasher: ahash::RandomState,
-    /// The key being looked up, reused from one occurrence to the next.
-    key: Vec<u8>,
     /// The stream being compacted, reused from one to the next unless it is
     /// larger than a chunk.
     words: Vec<u32>,
@@ -121,8 +113,6 @@ impl Default for PostingBuffer {
             keys: Vec::new(),
             terms: Vec::new(),
             table: HashTable::new(),
-            hasher: ahash::RandomState::new(),
-            key: Vec::new(),
             words: Vec::new(),
             postings: 0,
             slice_words: 0,
@@ -132,96 +122,72 @@ impl Default for PostingBuffer {
 }
 
 impl PostingBuffer {
-    /// Add an occurrence of a term in the entry being buffered.
-    ///
-    /// Successive occurrences in one entry make one posting, whose frequency
-    /// is their number. The exception is a single occurrence without a
-    /// position, which has the frequency it comes with: a merge replays a
-    /// whole posting as one such occurrence (Issue #1234).
+    /// Add the postings of a document's terms, one each.
     ///
     /// # Arguments
     ///
-    /// * `field` - The field of the term.
-    /// * `term` - The term's text.
-    /// * `entry` - The entry's sequence number, below [`MAX_ENTRIES`] and no
-    ///   lower than those added before.
-    /// * `position` - The occurrence's position, if the field stores them.
-    /// * `frequency` - The occurrence's own frequency.
+    /// * `terms` - The terms.
+    /// * `entry` - The document's entry number, below [`MAX_ENTRIES`] and
+    ///   higher than those added before.
     /// * `docs` - As for [`Self::gather`]. `entry` itself may have no doc id
     ///   yet.
     ///
     /// # Errors
     ///
-    /// Returns an error when the arena is full, at 64 GiB, and then adds
-    /// nothing. The entry's other postings stay, for [`Self::gather`] to skip:
+    /// Returns an error when the arena is full, at 64 GiB. The postings added
+    /// before the one that does not fit stay, for [`Self::gather`] to skip:
     /// the writer does not buffer an entry that failed.
-    pub(crate) fn add(
+    pub(crate) fn add_document(
         &mut self,
-        field: &str,
-        term: &str,
+        terms: &DocumentTerms,
         entry: u32,
-        position: Option<u32>,
-        frequency: u32,
         docs: &[Option<u64>],
     ) -> Result<()> {
         debug_assert!(entry < MAX_ENTRIES);
-        self.key.clear();
-        self.key.extend_from_slice(field.as_bytes());
-        self.key.push(b':');
-        self.key.extend_from_slice(term.as_bytes());
-        // The three words below take two slices at most, each in a new chunk
-        // at worst, so nothing fails once this holds.
-        if (self.chunks.len() as u64 + 2) * CHUNK_WORDS as u64 > self.max_words {
-            return Err(LaurusError::index(
-                "Writer buffered as many postings as it can address since its last flush; \
-                 flush before adding more"
-                    .to_string(),
-            ));
-        }
-        let number = self.term_number();
-        let first = entry << 1 | u32::from(position.is_some());
-        let mut state = &mut self.terms[number];
-        if state.occurrences == 0 || state.last != first {
-            if state.until_compaction == 0 {
-                self.compact(number, entry, docs);
-                state = &mut self.terms[number];
+        for term in terms.iter() {
+            let positions = term.positions.unwrap_or_default();
+            // Nothing fails once this holds: a posting shorter than half a
+            // chunk takes one new chunk at most, and each further one holds
+            // more than another half.
+            let chunks = 2 + (2 + positions.len()) / (CHUNK_WORDS / 2);
+            if (self.chunks.len() + chunks) as u64 * CHUNK_WORDS as u64 > self.max_words {
+                return Err(LaurusError::index(
+                    "Writer buffered as many postings as it can address since its last flush; \
+                     flush before adding more"
+                        .to_string(),
+                ));
             }
-            state.until_compaction = state.until_compaction.saturating_sub(2);
-            state.last = first;
-            state.occurrences = 0;
-            push(&mut self.chunks, &mut self.slice_words, state, first);
-            state.frequency_at = push(&mut self.chunks, &mut self.slice_words, state, 0);
+            let number = self.term_number(term.hash, term.key);
+            if self.terms[number].until_compaction == 0 {
+                self.compact(number, entry, docs);
+            }
+            let state = &mut self.terms[number];
+            let words = u32::try_from(2 + positions.len()).unwrap_or(u32::MAX);
+            state.until_compaction = state.until_compaction.saturating_sub(words);
+            let first = entry << 1 | u32::from(term.positions.is_some());
+            for &word in [first, term.frequency].iter().chain(positions) {
+                push(&mut self.chunks, &mut self.slice_words, state, word);
+            }
             self.postings += 1;
         }
-        state.occurrences += 1;
-        if let Some(position) = position {
-            push(&mut self.chunks, &mut self.slice_words, state, position);
-            state.until_compaction = state.until_compaction.saturating_sub(1);
-        }
-        let frequency = match (position, state.occurrences) {
-            (None, 1) => frequency,
-            (_, occurrences) => occurrences,
-        };
-        *word(&mut self.chunks, state.frequency_at) = frequency;
         Ok(())
     }
 
-    /// The number of the term whose key is `self.key`, a new one if it has
-    /// none.
-    fn term_number(&mut self) -> usize {
-        let hash = self.hasher.hash_one(self.key.as_slice());
-        if let Some(number) = self.find(hash, &self.key) {
+    /// The number of the term `key`, whose [`hash_key`] is `hash`: a new one
+    /// if it has none.
+    fn term_number(&mut self, hash: u64, key: &[u8]) -> usize {
+        if let Some(number) = self.find(hash, key) {
             return number;
         }
         let key_start = self.keys.len();
-        let keys_len = key_start + self.key.len();
+        let keys_len = key_start + key.len();
         if keys_len > self.keys.capacity() {
             // Rather than what `Vec` would take, which depends on the order
             // of the keys: see `heap_bytes`.
             let capacity = keys_len.next_power_of_two().max(MIN_KEYS);
             self.keys.reserve_exact(capacity - key_start);
         }
-        self.keys.extend_from_slice(&self.key);
+        self.keys.extend_from_slice(key);
         let head = allocate(&mut self.chunks, FIRST_SLICE);
         self.slice_words += FIRST_SLICE;
         let number = self.terms.len();
@@ -231,11 +197,8 @@ impl PostingBuffer {
             head,
             at: head,
             link: head + FIRST_SLICE - 1,
-            frequency_at: 0,
-            key_len: self.key.len() as u32,
+            key_len: key.len() as u32,
             slice: FIRST_SLICE as u32,
-            last: 0,
-            occurrences: 0,
             until_compaction: MIN_COMPACTION as u32,
         });
         let terms = &self.terms;
@@ -306,7 +269,7 @@ impl PostingBuffer {
     /// * `docs` - As for [`Self::gather`].
     pub(crate) fn doc_ids(&self, field: &str, term: &str, docs: &[Option<u64>]) -> Vec<u64> {
         let key = [field.as_bytes(), b":", term.as_bytes()].concat();
-        let Some(number) = self.find(self.hasher.hash_one(key.as_slice()), &key) else {
+        let Some(number) = self.find(hash_key(&key), &key) else {
             return Vec::new();
         };
         let mut words = Vec::new();
@@ -541,16 +504,15 @@ fn allocate(chunks: &mut Vec<Vec<u32>>, len: usize) -> usize {
     number * CHUNK_WORDS + at
 }
 
-/// Append a word to a term's stream, and return its address. A slice it
-/// adds is counted in `slice_words`. One the term has from before a
-/// compaction is used again.
-fn push(chunks: &mut Vec<Vec<u32>>, slice_words: &mut usize, term: &mut Term, value: u32) -> usize {
+/// Append a word to a term's stream. A slice it adds is counted in
+/// `slice_words`. One the term has from before a compaction is used again.
+fn push(chunks: &mut Vec<Vec<u32>>, slice_words: &mut usize, term: &mut Term, value: u32) {
     if term.at == term.link {
         let slice = next_slice(term.slice as usize);
         // 0 for no link yet: the arena's first slice is a term's first.
         let mut next = *word(chunks, term.link);
         if next == 0 {
-            // Below 2^32, as `PostingBuffer::add` keeps to `MAX_WORDS`.
+            // Below 2^32, as `add_document` keeps to `MAX_WORDS`.
             next = (allocate(chunks, slice) / FIRST_SLICE) as u32;
             *word(chunks, term.link) = next;
             *slice_words += slice;
@@ -559,10 +521,8 @@ fn push(chunks: &mut Vec<Vec<u32>>, slice_words: &mut usize, term: &mut Term, va
         term.link = term.at + slice - 1;
         term.slice = slice as u32;
     }
-    let at = term.at;
-    *word(chunks, at) = value;
+    *word(chunks, term.at) = value;
     term.at += 1;
-    at
 }
 
 #[cfg(test)]
@@ -570,6 +530,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+    use crate::lexical::core::analyzed::AnalyzedTerm;
     use crate::lexical::index::inverted::core::posting_blocks::EncodeScratch;
 
     /// A deterministic xorshift generator.
@@ -651,6 +612,39 @@ mod tests {
             .collect()
     }
 
+    /// The terms of a document with these occurrences.
+    fn terms(occurrences: &[Occurrence]) -> DocumentTerms {
+        // By field, and by whether it stores positions, in the order in which
+        // they come.
+        let mut fields: Vec<(&str, Vec<AnalyzedTerm>, bool)> = Vec::new();
+        for (field, term, position, frequency) in occurrences {
+            let stores = position.is_some();
+            let position = position.unwrap_or_default();
+            let term = AnalyzedTerm::new(term.clone(), position, *frequency, (0, 0));
+            match fields.iter_mut().find(|f| (f.0, f.2) == (*field, stores)) {
+                Some((_, terms, _)) => terms.push(term),
+                None => fields.push((field, vec![term], stores)),
+            }
+        }
+        DocumentTerms::new(
+            fields
+                .iter()
+                .map(|(f, terms, stores)| (*f, &terms[..], *stores)),
+        )
+    }
+
+    /// Buffer an entry with one occurrence of one term.
+    fn add_one(
+        buffer: &mut PostingBuffer,
+        (field, term): (&'static str, &str),
+        entry: u32,
+        position: Option<u32>,
+        docs: &[Option<u64>],
+    ) -> Result<()> {
+        let terms = terms(&[(field, term.to_string(), position, 1)]);
+        buffer.add_document(&terms, entry, docs)
+    }
+
     /// Buffer an entry as the writer does, which gives it a doc id last.
     fn add_entry(
         buffer: &mut PostingBuffer,
@@ -660,9 +654,7 @@ mod tests {
     ) -> Result<()> {
         let entry = docs.len();
         docs.push(None);
-        for (field, term, position, frequency) in occurrences {
-            buffer.add(field, term, entry as u32, *position, *frequency, docs)?;
-        }
+        buffer.add_document(&terms(occurrences), entry as u32, docs)?;
         docs[entry] = Some(doc_id);
         Ok(())
     }
@@ -805,44 +797,66 @@ mod tests {
         let mut buffer = PostingBuffer::default();
         let mut docs = vec![None; 63];
         for entry in 0..63 {
-            buffer.add("a", "b:c", entry, Some(0), 1, &docs).unwrap();
+            add_one(&mut buffer, ("a", "b:c"), entry, Some(0), &docs).unwrap();
         }
         docs.push(None);
-        buffer.add("a", "b:c", 63, Some(5), 1, &docs).unwrap();
-        buffer.add("a:b", "c", 63, None, 1, &docs).unwrap();
+        let last = [
+            ("a", "b:c".to_string(), Some(5), 1),
+            ("a:b", "c".to_string(), None, 1),
+        ];
+        buffer.add_document(&terms(&last), 63, &docs).unwrap();
         assert_eq!(buffer.posting_count(), 2, "the others are gone");
         let mut words = Vec::new();
         buffer.read(&buffer.terms[0], &mut words);
         assert_eq!(words, [63 << 1 | 1, 1, 5, 63 << 1, 1]);
     }
 
-    /// A stream that ends anywhere in a slice reads back whole, for every
-    /// length up to a few of the longest slices.
+    /// A stream that ends anywhere in a slice reads back whole, up to a few
+    /// of the longest slices, whatever the length of its postings: a posting
+    /// starts and ends anywhere too.
     #[test]
     fn a_stream_of_any_length_reads_back() {
-        let mut buffer = PostingBuffer::default();
-        let mut words = Vec::new();
-        let mut expected = Vec::new();
-        for position in 0..5_000u32 {
-            buffer.add("body", "t", 7, Some(position), 1, &[]).unwrap();
-            // A neighbour, so that the slices are not next to each other.
-            buffer.add("body", "u", 7, Some(position), 1, &[]).unwrap();
-            expected.push(position);
-            words.clear();
-            buffer.read(&buffer.terms[0], &mut words);
-            assert_eq!(words[..2], [7 << 1 | 1, position + 1]);
-            assert_eq!(words[2..], expected);
+        for most in [1, 7, 3_000] {
+            let mut buffer = PostingBuffer::default();
+            let mut words = Vec::new();
+            let mut expected = Vec::new();
+            for entry in 0..1_500 {
+                if expected.len() > 5 * MAX_SLICE {
+                    break;
+                }
+                let positions: Vec<u32> = (0..1 + entry * 11 % most).collect();
+                // A neighbour, so that the slices are not next to each other.
+                let occurrences: Vec<Occurrence> = positions
+                    .iter()
+                    .flat_map(|&p| ["t", "u"].map(|t| ("body", t.to_string(), Some(p), 1)))
+                    .collect();
+                buffer
+                    .add_document(&terms(&occurrences), entry, &[Some(1); 1_500])
+                    .unwrap();
+                expected.extend([entry << 1 | 1, positions.len() as u32]);
+                expected.extend(positions);
+                for term in &buffer.terms {
+                    words.clear();
+                    buffer.read(term, &mut words);
+                    assert_eq!(words, expected, "at most {most}, entry {entry}");
+                }
+            }
+            assert!(expected.len() > 4 * MAX_SLICE);
+            assert_eq!(buffer.term_count(), 2);
         }
-        assert_eq!(buffer.posting_count(), 2);
     }
 
     #[test]
     fn doc_ids_come_in_order_without_those_removed() {
         let mut buffer = PostingBuffer::default();
-        for entry in [0, 1, 3, 3, 4, 5] {
-            buffer.add("_id", "x", entry, None, 1, &[]).unwrap();
+        for entry in [0, 1, 3, 4] {
+            add_one(&mut buffer, ("_id", "x"), entry, None, &[]).unwrap();
         }
-        buffer.add("_id", "y", 5, Some(4), 1, &[]).unwrap();
+        let last = [
+            ("_id", "x".to_string(), None, 1),
+            ("_id", "y".to_string(), Some(4), 1),
+        ];
+        buffer.add_document(&terms(&last), 5, &[]).unwrap();
         let docs = [Some(9), Some(4), None, Some(6), None, Some(4)];
         assert_eq!(buffer.doc_ids("_id", "x", &docs), [4, 6, 9]);
         assert_eq!(buffer.doc_ids("_id", "y", &docs), [4]);
@@ -859,8 +873,8 @@ mod tests {
     #[test]
     fn a_key_is_one_term_however_it_divides() {
         let mut buffer = PostingBuffer::default();
-        buffer.add("a", "b:c", 0, None, 1, &[]).unwrap();
-        buffer.add("a:b", "c", 1, None, 1, &[]).unwrap();
+        add_one(&mut buffer, ("a", "b:c"), 0, None, &[]).unwrap();
+        add_one(&mut buffer, ("a:b", "c"), 1, None, &[]).unwrap();
         assert_eq!(buffer.term_count(), 1);
         assert_eq!(buffer.doc_ids("a", "b:c", &[Some(3), Some(5)]), [3, 5]);
     }
@@ -871,16 +885,18 @@ mod tests {
     fn heap_bytes_cover_the_postings() {
         let mut buffer = PostingBuffer::default();
         assert_eq!(buffer.heap_bytes(), 0);
-        buffer.add("body", "word", 0, Some(0), 1, &[]).unwrap();
+        add_one(&mut buffer, ("body", "word"), 0, Some(0), &[]).unwrap();
         assert!(buffer.heap_bytes() < 3_000, "{}", buffer.heap_bytes());
         assert!(buffer.chunks[0].capacity() < 100);
 
         let docs = vec![Some(1); 20_000];
         let mut before = buffer.heap_bytes();
         for entry in 1..20_000u32 {
-            for term in ["word", &format!("rare{entry}")] {
-                buffer.add("body", term, entry, Some(0), 1, &docs).unwrap();
-            }
+            let occurrences =
+                ["word".to_string(), format!("rare{entry}")].map(|term| ("body", term, Some(0), 1));
+            buffer
+                .add_document(&terms(&occurrences), entry, &docs)
+                .unwrap();
             let now = buffer.heap_bytes();
             assert!(now >= before);
             before = now;
@@ -951,14 +967,39 @@ mod tests {
         assert_eq!(encoded(&buffer, &docs), expected(&entries, &docs));
     }
 
+    /// The arena never grows past its limit, whatever the length of the
+    /// posting that reaches it, and one that fits is not refused long before.
+    #[test]
+    fn a_posting_of_any_length_keeps_to_the_limit() {
+        const CHUNKS: usize = 12;
+        for positions in [1, 2, 500, 1_021, 5_000, 16_382, 40_000, 100_000] {
+            let mut buffer = PostingBuffer::default();
+            buffer.limit_words((CHUNKS * CHUNK_WORDS) as u64);
+            let word: Vec<Occurrence> = (0..positions)
+                .map(|position| ("body", "word".to_string(), Some(position), 1))
+                .collect();
+            let long = terms(&word);
+            let docs = vec![Some(1); 200_000];
+            let mut entry = 0;
+            while buffer.add_document(&long, entry, &docs).is_ok() {
+                assert!(buffer.chunks.len() <= CHUNKS, "{positions}");
+                entry += 1;
+            }
+            let words = (2 + positions as usize) * entry as usize;
+            assert_eq!(buffer.posting_count(), u64::from(entry));
+            assert!(
+                words + 3 * (2 + positions as usize) > (CHUNKS - 3) * CHUNK_WORDS,
+                "{positions}: refused after {words} words"
+            );
+        }
+    }
+
     #[test]
     fn postings_a_segment_cannot_hold_are_refused() {
         let gather = |docs: &[Option<u64>], positions: [Option<u32>; 2]| {
             let mut buffer = PostingBuffer::default();
             for (entry, position) in positions.into_iter().enumerate() {
-                buffer
-                    .add("body", "t", entry as u32, position, 1, docs)
-                    .unwrap();
+                add_one(&mut buffer, ("body", "t"), entry as u32, position, docs).unwrap();
             }
             let terms = buffer.sorted_terms();
             let mut columns = PostingColumns::default();

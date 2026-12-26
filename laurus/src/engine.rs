@@ -51,8 +51,8 @@ use crate::data::{DataValue, Document};
 use crate::embedding::cache::{EmbeddingCache, embed_batch_with_cache};
 use crate::embedding::embedder::Embedder;
 use crate::error::{LaurusError, Result};
-use crate::lexical::core::analyzed::AnalyzedDocument;
 use crate::lexical::index::inverted::fanout::{self, SegmentJobs};
+use crate::lexical::index::inverted::inverted_document::InvertedDocument;
 use crate::lexical::store::LexicalStore;
 use crate::lexical::store::config::LexicalIndexConfig;
 use crate::lexical::writer::FieldAnalyzer;
@@ -1016,7 +1016,7 @@ struct AnalyzedAhead {
     /// The generation of the fields it was analyzed for (see
     /// [`Engine::schema_change_lock`]).
     generation: u64,
-    analyzed: AnalyzedDocument,
+    analyzed: InvertedDocument,
 }
 
 /// The next documents of a batch, from [`Engine::analyze_ahead`].
@@ -1063,7 +1063,7 @@ impl<'a> BatchTurns<'a> {
 
     /// How long a turn may last, which is looked at before each document:
     /// other tasks of its thread wait for it as well. 256 passages of 60 words
-    /// take about 3 ms.
+    /// take less than 2 ms.
     #[cfg_attr(test, allow(dead_code))]
     const LONGEST: Duration = Duration::from_millis(5);
 
@@ -1153,7 +1153,7 @@ struct AnalyzeJobs {
 impl SegmentJobs for AnalyzeJobs {
     /// Positions in the window, with the analyses of their documents. A
     /// document that could not be analyzed is left out.
-    type Part = Vec<(usize, AnalyzedDocument)>;
+    type Part = Vec<(usize, InvertedDocument)>;
 
     fn len(&self) -> usize {
         self.len
@@ -1163,9 +1163,9 @@ impl SegmentJobs for AnalyzeJobs {
         Vec::new()
     }
 
-    /// Half of the pool. The analysis is about a third of an ingestion, the
-    /// rest of which runs on the calling thread, so that more threads hardly
-    /// speed it up, while the searches meanwhile wait for them.
+    /// Half of the pool. The rest of an ingestion runs on the calling thread,
+    /// so that more threads hardly speed it up, while the searches meanwhile
+    /// wait for them.
     #[cfg(not(target_arch = "wasm32"))]
     fn helper_limit(&self) -> usize {
         rayon::current_num_threads() / 2
@@ -2347,7 +2347,8 @@ impl Engine {
     async fn analyze_ahead(&self, docs: &Arc<Vec<(String, Document)>>, first: usize) -> Window {
         /// The documents of a window, and their weight (see
         /// [`analysis_weight`]), which bound the memory the analyses take:
-        /// that of a text takes about a hundred times the text.
+        /// that of a text takes about ten times the text, and some fifty
+        /// times while the text is split into tokens.
         const MAX_DOCS: usize = 256;
         const MAX_WEIGHT: usize = 1 << 20;
         /// Below both, asking other threads for help costs about what it
@@ -14561,14 +14562,14 @@ mod tests {
 
     /// Issue #1492: the lexical writer flushes a full buffer before a
     /// document's WAL record is written, not after the document entered
-    /// the buffer. The segment is written in the background (Issue #2057), so
-    /// a flush that fails, twice, fails the first put after the next buffer
-    /// is full.
-    /// It does so before anything durable or destructive happens, and both
-    /// buffers keep their documents, so a later put flushes them. The flush
-    /// used to run after the append and after the document was buffered: the
-    /// put failed with its previous version deleted, and the document stayed
-    /// buffered, without its vectors, and in the WAL.
+    /// the buffer. Segments are written in the background, two at a time
+    /// (Issues #2057 and #2067), so a flush that fails, twice, fails the first
+    /// put after two more buffers are full.
+    /// It does so before anything durable or destructive happens, and all
+    /// three buffers keep their documents, so a later put flushes them. The
+    /// flush used to run after the append and after the document was buffered:
+    /// the put failed with its previous version deleted, and the document
+    /// stayed buffered, without its vectors, and in the WAL.
     #[tokio::test]
     async fn put_failing_to_flush_the_lexical_buffer_leaves_no_trace() {
         // One below the writer's default `max_buffered_docs`, which the
@@ -14590,12 +14591,16 @@ mod tests {
         fill("first").await;
 
         storage.fail_create(|name| name.starts_with("lexical/segment_"));
-        // The first put fills the buffer, and the second one hands it over
-        // to a write that fails.
-        for title in ["bravo", "charlie"] {
+        // The first put fills the buffer. Each of the others hands a full one
+        // over to a write that fails, and the next buffer fills.
+        engine
+            .put_document("keep", title_doc("alpha two"))
+            .await
+            .unwrap();
+        for (title, prefix) in [("bravo", "second"), ("charlie", "third")] {
             engine.put_document("keep", title_doc(title)).await.unwrap();
+            fill(prefix).await;
         }
-        fill("second").await;
         assert_eq!(titles(&engine, "keep").await, ["charlie"]);
 
         let wal_before = wal_bytes(&dyn_storage);
@@ -14603,7 +14608,8 @@ mod tests {
             .put_document("keep", title_doc("delta"))
             .await
             .expect_err("the put must hit the failing flush");
-        assert!(storage.fired() > 1, "the write must be made again");
+        // Once on the thread of each of the two writes, and once more here.
+        assert!(storage.fired() > 2, "the write must be made again");
         assert!(
             err.to_string().contains("injected failure"),
             "unexpected error: {err}"
@@ -14638,7 +14644,7 @@ mod tests {
         assert_eq!(titles(&reopened, "keep").await, ["echo"]);
         assert_eq!(
             reopened.stats().unwrap().document_count,
-            2 * FILL as u64 + 1,
+            3 * FILL as u64 + 1,
             "every buffered document must survive the failed flush"
         );
     }

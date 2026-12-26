@@ -2,7 +2,7 @@
 //!
 //! This module provides the writer for building inverted indexes in schema-less mode.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use ahash::{AHashMap, AHashSet};
@@ -23,6 +23,7 @@ use crate::lexical::core::field::FieldOption;
 use crate::lexical::index::inverted::IndexMetadata;
 use crate::lexical::index::inverted::document_buffer::{DocumentBuffer, WrittenPostings};
 use crate::lexical::index::inverted::flushed_segments::{FlushedSegments, TermLookup};
+use crate::lexical::index::inverted::inverted_document::InvertedDocument;
 use crate::lexical::index::inverted::reader::SegmentReader;
 use crate::lexical::index::inverted::segment::{Membership, SegmentInfo};
 use crate::lexical::index::inverted::segment_write::SegmentWrite;
@@ -41,6 +42,15 @@ use crate::storage::Storage;
 /// `InvertedIndexConfig` so the index-level default cannot drift from the
 /// writer's (Issue #1200).
 pub(crate) const DEFAULT_MAX_BUFFERED_DOCS: usize = 10_000;
+
+/// How many full buffers are written as segments at a time, while the writer
+/// fills the next one (Issue #2067).
+///
+/// With one, a writer that fills a buffer faster than a segment is written
+/// waits for the write, holding the lock that every other put needs. Each more
+/// keeps one more buffer in memory. Without threads (wasm32), only a segment
+/// that could not be written is held, and one is enough.
+const MAX_SEGMENT_WRITES: usize = if cfg!(target_arch = "wasm32") { 1 } else { 2 };
 
 /// Default [`InvertedIndexWriterConfig::max_buffer_memory`] (64 MiB), shared
 /// with `InvertedIndexConfig` like [`DEFAULT_MAX_BUFFERED_DOCS`].
@@ -68,8 +78,8 @@ pub struct InvertedIndexWriterConfig {
     pub max_buffered_docs: usize,
 
     /// Maximum memory usage for buffering (in bytes).
-    /// Default: 64 MiB. One more buffer may be in memory while it is written
-    /// as a segment.
+    /// Default: 64 MiB. Up to two more buffers may be in memory while they are
+    /// written as segments.
     pub max_buffer_memory: usize,
 
     /// Segment name prefix.
@@ -173,7 +183,8 @@ impl InvertedIndexWriterConfig {
     /// terms, exactly as [`InvertedIndexWriter::upsert_document`] does under
     /// this configuration, buffering nothing (Issue #1492).
     ///
-    /// Reads nothing but this configuration, so the engine runs it before
+    /// Reads nothing but this configuration, so the engine runs it, as
+    /// [`FieldAnalyzer::analyze_fields`], which also groups the terms, before
     /// it writes a document's WAL record, where a document the analyzer
     /// rejects never reaches the WAL, and without the writer's lock, for
     /// several documents at once (Issue #2053). Field names and stored
@@ -410,7 +421,8 @@ pub struct WriterStats {
     pub total_postings: u64,
     /// Memory currently used.
     pub memory_used: usize,
-    /// Number of segments created.
+    /// Number of segments created. One written in the background counts once
+    /// the writer has taken it back, at a later flush or the commit.
     pub segments_created: u32,
     /// Deletion marks recorded against persisted segments — a diagnostic
     /// tally, counting a repeated mark of one copy each time.
@@ -460,13 +472,14 @@ pub struct InvertedIndexWriter {
     /// The documents added since the last flush, which the next one writes.
     buffer: DocumentBuffer,
 
-    /// The buffer of the last automatic flush, if it may still be being
-    /// written as a segment (Issue #2057). Its segment counts as flushed: it
-    /// is in [`Self::segment_ranges`], and its documents are found, and
-    /// deleted through the deletion manager. It is in neither
+    /// The buffers of the last automatic flushes that may still be being
+    /// written as segments (Issue #2057), the oldest first, at most
+    /// [`MAX_SEGMENT_WRITES`]. Their segments count as flushed: they are in
+    /// [`Self::segment_ranges`], and their documents are found, and deleted
+    /// through the deletion manager. A segment is in neither
     /// [`Self::flushed_segments`] nor [`Self::pending_publish`] before
-    /// [`Self::finish_write`] has seen it written.
-    writing: Option<SegmentWrite>,
+    /// [`Self::finish_oldest_write`] has seen it written.
+    writing: VecDeque<SegmentWrite>,
 
     /// Document ID counter.
     next_doc_id: u64,
@@ -1121,10 +1134,10 @@ impl InvertedIndexWriter {
     /// be written).
     ///
     /// Sound because [`InvertedIndexWriterConfig::stores_term_positions`] is
-    /// resolved per document at upsert time
-    /// ([`Self::add_analyzed_document_to_index`]), never cached at
-    /// construction — a value pinned here takes effect starting with the
-    /// very next document that carries this field.
+    /// resolved per document when its terms are grouped
+    /// ([`InvertedDocument::new`]), which [`Self::upsert_analyzed_document`]
+    /// does itself: a value pinned here takes effect starting with the very
+    /// next document upserted that way.
     pub(crate) fn pin_field_term_positions(
         &mut self,
         field_name: &str,
@@ -1216,7 +1229,7 @@ impl InvertedIndexWriter {
             storage,
             config: Arc::new(config),
             buffer: DocumentBuffer::default(),
-            writing: None,
+            writing: VecDeque::new(),
             next_doc_id,
             current_segment,
             closed: false,
@@ -1263,7 +1276,8 @@ impl InvertedIndexWriter {
         // Analyze the document
         let analyzed_doc = self.analyze_document(doc)?;
 
-        self.buffer_analyzed_document(doc_id, analyzed_doc)?;
+        let document = InvertedDocument::new(analyzed_doc, &self.config);
+        self.buffer_analyzed_document(doc_id, document)?;
         self.flush_if_full()
     }
 
@@ -1274,9 +1288,13 @@ impl InvertedIndexWriter {
     /// [`Self::upsert_document`] is this plus the analysis before it and the
     /// automatic flush after it. Split out so that a caller can analyze and
     /// flush before it writes the document's WAL record
-    /// ([`InvertedIndexWriterConfig::analyze_fields`],
-    /// [`Self::flush_if_full`]) and buffer it
-    /// afterwards, when no rejection may happen any more.
+    /// ([`FieldAnalyzer::analyze_fields`], [`Self::flush_if_full`]) and buffer
+    /// it afterwards, when no rejection may happen any more.
+    ///
+    /// `document` comes from [`FieldAnalyzer::analyze_fields`]. To replace a
+    /// version by an [`AnalyzedDocument`] made otherwise, delete the version
+    /// first ([`Self::delete_document`]) and then call
+    /// [`Self::upsert_analyzed_document`].
     ///
     /// # Errors
     ///
@@ -1286,7 +1304,7 @@ impl InvertedIndexWriter {
     pub fn buffer_analyzed_document(
         &mut self,
         doc_id: u64,
-        analyzed_doc: AnalyzedDocument,
+        document: InvertedDocument,
     ) -> Result<()> {
         self.check_closed()?;
 
@@ -1296,22 +1314,22 @@ impl InvertedIndexWriter {
         // Upsert: mark persisted occurrences as deleted (flushed segments)
         self.mark_persisted_doc_deleted(doc_id)?;
 
-        self.buffer_analyzed(doc_id, analyzed_doc)
+        self.buffer_inverted(doc_id, document)
     }
 
     /// Flush the buffer to an unpublished segment if it has reached
     /// `max_buffered_docs` or `max_buffer_memory`.
     ///
     /// The segment is written on another thread while the writer goes on
-    /// with a new buffer, at most one at a time (Issue #2057): this waits for
-    /// the previous one.
+    /// with a new buffer, at most two at a time (Issues #2057 and #2067):
+    /// with two handed over before this one, it waits for the older of them.
     ///
     /// # Errors
     ///
-    /// Returns an error if the previous segment could not be written, twice,
-    /// or if the buffered documents cannot form a segment. They stay
-    /// buffered, and so do those of the previous segment, so a later call or
-    /// the commit flushes them.
+    /// Returns an error if the segment waited for could not be written,
+    /// twice, or if the buffered documents cannot form a segment. They stay
+    /// buffered, and so do those of the segments not written, so a later call
+    /// or the commit flushes them.
     pub fn flush_if_full(&mut self) -> Result<()> {
         if self.should_flush() {
             self.flush_in_background()?;
@@ -1328,20 +1346,22 @@ impl InvertedIndexWriter {
     /// after it stopped accepting writes, so that the replay of the WAL,
     /// not this writer's state, decides what the index holds.
     ///
-    /// Starts no I/O. A segment being written is waited for (Issue #2057), so
-    /// that nothing changes the storage after this.
+    /// Starts no I/O. The segments being written are waited for (Issue
+    /// #2057), so that nothing changes the storage after this.
     pub fn abandon(&mut self) {
         self.closed = true;
-        self.writing = None;
+        self.writing.clear();
     }
 
-    /// Add an already analyzed document to the index with a specific document ID.
+    /// Add an already analyzed document to the index with a specific document
+    /// ID, without replacing another version of that ID.
     pub fn upsert_analyzed_document(
         &mut self,
         doc_id: u64,
         analyzed_doc: AnalyzedDocument,
     ) -> Result<()> {
-        self.buffer_analyzed(doc_id, analyzed_doc)?;
+        let document = InvertedDocument::new(analyzed_doc, &self.config);
+        self.buffer_inverted(doc_id, document)?;
         self.flush_if_full()
     }
 
@@ -1349,7 +1369,7 @@ impl InvertedIndexWriter {
     /// replacing anything and without flushing: the body of
     /// [`Self::upsert_analyzed_document`] and
     /// [`Self::buffer_analyzed_document`].
-    fn buffer_analyzed(&mut self, doc_id: u64, analyzed_doc: AnalyzedDocument) -> Result<()> {
+    fn buffer_inverted(&mut self, doc_id: u64, document: InvertedDocument) -> Result<()> {
         self.check_closed()?;
 
         // Update next_doc_id if necessary to avoid ID collisions
@@ -1358,7 +1378,7 @@ impl InvertedIndexWriter {
         }
 
         let before = self.buffer.postings.posting_count();
-        let pushed = self.buffer.push(doc_id, analyzed_doc, &self.config);
+        let pushed = self.buffer.push(doc_id, document);
         // Those of a document that was refused count too: the flush takes
         // them out, like a removed one's. The buffer may have dropped more
         // postings of removed documents than it took.
@@ -1484,7 +1504,7 @@ impl InvertedIndexWriter {
         let mut ids = self.buffer.doc_ids_by_term(field, term);
         let mut seen: AHashSet<u64> = ids.iter().copied().collect();
 
-        // 2. Segments flushed but not yet committed, the one being written
+        // 2. Segments flushed but not yet committed, those being written
         // included. A copy superseded since its flush is skipped by asking
         // this segment's own deletion bitmap (Issue #1207). The flat
         // `pending_deletions` set used here named the id rather than the
@@ -1494,7 +1514,7 @@ impl InvertedIndexWriter {
         // path.
         let lookup = TermLookup::new(field, term);
         let mut flushed = self.flushed_segments.doc_ids_by_term(&lookup)?;
-        if let Some(write) = &self.writing {
+        for write in &self.writing {
             let segment_id = write.info().segment_id.as_str();
             let doc_ids = write.doc_ids_by_term(&lookup)?;
             flushed.extend(doc_ids.into_iter().map(|doc_id| (segment_id, doc_id)));
@@ -1550,16 +1570,21 @@ impl InvertedIndexWriter {
     }
 
     /// Hand the buffer to a thread that writes it as an unpublished segment
-    /// (Issue #2057), once the previous one is written.
+    /// (Issue #2057). With [`MAX_SEGMENT_WRITES`] in [`Self::writing`], wait
+    /// for the oldest first, also where a later one is written already.
     ///
     /// # Errors
     ///
-    /// Returns an error, with the buffer as it was, if the previous segment
-    /// cannot be written ([`Self::finish_write`]), or if the documents cannot
-    /// form a segment. The latter is found out now, while the document at
-    /// fault can still be removed from the buffer.
+    /// Returns an error, with the buffer as it was, if the segment waited for
+    /// cannot be written ([`Self::finish_oldest_write`]), or if the documents
+    /// cannot form a segment. The latter is found out now, while the document
+    /// at fault can still be removed from the buffer. Without threads
+    /// (wasm32), also if this segment cannot be written: its documents are
+    /// then kept in [`Self::writing`].
     fn flush_in_background(&mut self) -> Result<()> {
-        self.finish_write()?;
+        while self.writing.len() >= MAX_SEGMENT_WRITES {
+            self.finish_oldest_write()?;
+        }
         if self.buffer.is_empty() {
             self.drop_removed_documents();
             return Ok(());
@@ -1569,7 +1594,7 @@ impl InvertedIndexWriter {
         // As for a written segment (Issue #559 / #864), so that deleting or
         // replacing its documents works from now on.
         self.extend_segment_cache(&info.segment_id);
-        self.writing = Some(SegmentWrite::start(
+        self.writing.push_back(SegmentWrite::start(
             std::mem::take(&mut self.buffer),
             info,
             self.storage.clone(),
@@ -1577,33 +1602,48 @@ impl InvertedIndexWriter {
         ));
         // Without threads, there is nothing to gain by holding it back.
         #[cfg(target_arch = "wasm32")]
-        self.finish_write()?;
+        self.finish_writes()?;
         Ok(())
     }
 
-    /// Wait for the segment being written, if any, and take it among the
+    /// Wait for the segments being written, if any, and take them among the
     /// flushed ones.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the first one that cannot be written
+    /// ([`Self::finish_oldest_write`]). It and those after it are kept.
+    pub(crate) fn finish_writes(&mut self) -> Result<()> {
+        while !self.writing.is_empty() {
+            self.finish_oldest_write()?;
+        }
+        Ok(())
+    }
+
+    /// Wait for the oldest segment being written, if any, and take it among
+    /// the flushed ones. Oldest first, so that the segments are published in
+    /// the order of their documents, whichever is written first.
     ///
     /// # Errors
     ///
     /// Returns an error if it cannot be written, not on the second try
     /// either, which this thread makes. Its documents are kept, and the next
     /// call tries again.
-    pub(crate) fn finish_write(&mut self) -> Result<()> {
-        if let Some(write) = &mut self.writing {
+    fn finish_oldest_write(&mut self) -> Result<()> {
+        if let Some(write) = self.writing.front_mut() {
             write.finish()?;
         }
-        if let Some(write) = self.writing.take() {
+        if let Some(write) = self.writing.pop_front() {
             let (reader, info, written) = write.into_written();
             self.take_flushed(reader, info, &written);
         }
         Ok(())
     }
 
-    /// The segment being written, if any.
+    /// The segments being written, the oldest first.
     #[cfg(test)]
-    pub(crate) fn writing(&self) -> Option<&SegmentWrite> {
-        self.writing.as_ref()
+    pub(crate) fn writing(&self) -> &VecDeque<SegmentWrite> {
+        &self.writing
     }
 
     /// Write the buffer as an unpublished segment on this thread.
@@ -1785,10 +1825,9 @@ impl InvertedIndexWriter {
     pub fn commit(&mut self) -> Result<()> {
         self.check_closed()?;
 
-        // Every segment must be written before any is published, the one
-        // being written on its thread first. Then flush the remaining
-        // documents.
-        self.finish_write()?;
+        // Every segment must be written before any is published, those being
+        // written on their threads first. Then flush the remaining documents.
+        self.finish_writes()?;
         self.flush_segment()?;
 
         // Group-commit buffered deletion state (Issue #875), starting with
@@ -1963,12 +2002,13 @@ impl InvertedIndexWriter {
 
         // Forget the flushed-but-unpublished segments first, so from here on
         // no commit (including the implicit one `Drop` runs) can publish them.
-        // The one being written is dropped with them, once its thread is done.
+        // Those being written are dropped with them, once their threads are
+        // done.
         let mut dropped: Vec<String> = std::mem::take(&mut self.pending_publish)
             .into_iter()
             .map(|info| info.segment_id)
             .collect();
-        if let Some(write) = self.writing.take() {
+        for write in self.writing.drain(..) {
             dropped.push(write.info().segment_id.clone());
         }
         self.flushed_segments.clear();
@@ -2233,7 +2273,7 @@ impl InvertedIndexWriter {
     fn uncommitted(&self, test: impl Fn(&BufferedDocument) -> bool) -> (bool, Vec<SegmentInfo>) {
         let mut segments = self.pending_publish.clone();
         let mut found = self.buffer.docs.iter().any(|(_, doc)| test(doc));
-        if let Some(write) = &self.writing {
+        for write in &self.writing {
             match write.buffer() {
                 Some(buffer) => {
                     found |= buffer
@@ -2418,7 +2458,7 @@ impl InvertedIndexWriter {
     /// only); malformed `.meta` files are skipped, matching the
     /// constructor's recovery scan.
     pub fn invalidate_segment_cache(&mut self) -> Result<()> {
-        self.finish_write()?;
+        self.finish_writes()?;
         if let Some(manifest) = &self.segment_manifest {
             // The merge published its transition to the shared manifest
             // before this call, so memory is already the post-merge truth.
@@ -2571,7 +2611,7 @@ impl InvertedIndexWriter {
     /// it.
     pub fn flush_deletions(&mut self) -> Result<()> {
         // So that the description of every segment deleted from is at hand.
-        self.finish_write()?;
+        self.finish_writes()?;
         let deletions = self.flush_deletion_bitmaps()?;
         if deletions.is_empty() {
             return Ok(());
@@ -2653,8 +2693,9 @@ impl FieldAnalyzer for InvertedIndexWriterConfig {
     fn analyze_fields<'a>(
         &self,
         fields: &mut dyn Iterator<Item = (&'a str, &'a DataValue)>,
-    ) -> Result<AnalyzedDocument> {
-        InvertedIndexWriterConfig::analyze_fields(self, fields)
+    ) -> Result<InvertedDocument> {
+        let analyzed = InvertedIndexWriterConfig::analyze_fields(self, fields)?;
+        Ok(InvertedDocument::new(analyzed, self))
     }
 }
 
@@ -2687,7 +2728,7 @@ impl LexicalIndexWriter for InvertedIndexWriter {
         InvertedIndexWriter::flush_if_full(self)
     }
 
-    fn buffer_analyzed_document(&mut self, doc_id: u64, doc: AnalyzedDocument) -> Result<()> {
+    fn buffer_analyzed_document(&mut self, doc_id: u64, doc: InvertedDocument) -> Result<()> {
         InvertedIndexWriter::buffer_analyzed_document(self, doc_id, doc)
     }
 
@@ -4267,7 +4308,8 @@ mod tests {
             let text = format!("word{id} and a few others");
             let doc = Document::builder().add_text("body", text).build();
             let analyzed = writer.analyze_document(doc).unwrap();
-            writer.buffer_analyzed_document(id, analyzed).unwrap();
+            let document = InvertedDocument::new(analyzed, &writer.config);
+            writer.buffer_analyzed_document(id, document).unwrap();
             writer.delete_document(id).unwrap();
         }
         assert!((100_000..250_000).contains(&highest), "{highest}");
@@ -4529,7 +4571,7 @@ mod tests {
 
         writer.upsert_document(1, doc()).unwrap();
         writer.upsert_document(2, doc()).unwrap();
-        writer.finish_write().unwrap();
+        writer.finish_writes().unwrap();
         assert_eq!(
             (writer.pending_publish.len(), writer.buffer.docs.len()),
             (1, 0),
