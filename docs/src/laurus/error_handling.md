@@ -186,6 +186,10 @@ match engine.put_document("doc-1", doc).await {
 }
 ```
 
+### Unsaved Schema
+
+When a schema change, also one that a `Dynamic` put makes, cannot save the changed field through the schema-persist hook, it returns the hook's error, in `laurus-server` and `laurus-cli` that of writing `schema.toml`. Until the schema is saved, every put, `add_field` and `commit()` of the same engine tries again first, and returns that error, without writing anything, if it fails (see [Adding a Field](../concepts/schema_and_fields.md#adding-a-field)). Writes are not stopped as above: fix the cause, and send the put or the commit again, without reopening the index. `Engine::write_stop_reason()` returns `None` meanwhile.
+
 ## Convenience Constructors
 
 `LaurusError` provides factory methods for creating errors in custom implementations:

@@ -34,6 +34,8 @@ pub mod spell_correction;
 pub mod suggest;
 pub mod type_coercion;
 pub mod type_inference;
+#[cfg(test)]
+mod unsaved_schema_tests;
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
@@ -1400,6 +1402,12 @@ pub struct Engine {
     /// [`Schema::pending_reindex`] and saves without the schema lock, which
     /// ingestion holds, alongside a schema change that saves too.
     schema_save_lock: parking_lot::Mutex<()>,
+    /// Whether the last save of a schema change failed, and none succeeded
+    /// since (Issue #2070). A document written then would lose the changed
+    /// field when the index is opened again, under the schema saved before:
+    /// [`Self::save_unsaved_schema`] saves it before the next put, `add_field`
+    /// or commit, which fails while that fails.
+    schema_unsaved: std::sync::atomic::AtomicBool,
     /// Exclusive lock on the root storage directory (Issue #1086), held for
     /// the engine's lifetime so a second `Engine` built over the same
     /// storage — another process, or another instance in this one — is
@@ -2044,7 +2052,7 @@ impl Engine {
         // truncated after every store has committed, and replay is
         // idempotent.
         if applied {
-            self.commit().await?;
+            self.commit_accepted().await?;
         }
         Ok(())
     }
@@ -2103,7 +2111,9 @@ impl Engine {
     /// fields or analyzing its lexical fields fails, if the WAL write,
     /// deletion of existing documents, or indexing into either the lexical
     /// or vector store fails, or [`LaurusError::WritesStopped`] once writes
-    /// stopped.
+    /// stopped. Writes nothing and returns the error of the schema-persist
+    /// hook while a changed schema cannot be saved (Issue #2070; see
+    /// [`EngineBuilder::persist_schema_with`]).
     pub async fn put_document(&self, id: &str, doc: Document) -> Result<()> {
         let seq = self.index_internal(id, doc, false, None, None).await?;
         self.make_durable(seq).await?;
@@ -2139,7 +2149,9 @@ impl Engine {
     /// Returns an error if embedding/validating the chunk's vector fields
     /// or analyzing its lexical fields fails, if the WAL write or indexing
     /// into either the lexical or vector store fails, or
-    /// [`LaurusError::WritesStopped`] once writes stopped.
+    /// [`LaurusError::WritesStopped`] once writes stopped. Also fails, as
+    /// [`Self::put_document`] does, while the schema cannot be saved (Issue
+    /// #2070).
     pub async fn add_document(&self, id: &str, doc: Document) -> Result<()> {
         let seq = self.index_internal(id, doc, true, None, None).await?;
         self.make_durable(seq).await?;
@@ -2196,7 +2208,8 @@ impl Engine {
     /// writes, and reopening the index applies it whole or not at all,
     /// exactly as for a singular put. Once writes stopped, the first
     /// document fails the batch, with [`LaurusError::WritesStopped`] in the
-    /// error's `source` field.
+    /// error's `source` field, and so it does with the error of the
+    /// schema-persist hook while the schema cannot be saved (Issue #2070).
     ///
     /// If the fsync at the end fails, returns its error, with every document
     /// applied but perhaps lost in a crash, and writes stop until the index is
@@ -2526,8 +2539,10 @@ impl Engine {
             // fields' options, embedded, analyzed and written under the same
             // fields (Issue #1498). Taken after `id_guard`, as everywhere.
             let schema_guard = self.schema_change_lock.read().await;
-            // Refuse before any work once writes stopped (Issue #1492).
+            // Refuse before any work once writes stopped (Issue #1492), and
+            // while the schema cannot be saved (Issue #2070).
             self.write_stop.check()?;
+            self.save_unsaved_schema()?;
             // 1d. Apply the schema's `DynamicFieldPolicy` and coerce the
             // values, under the lock.
             let fits = {
@@ -2764,10 +2779,10 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// Propagates any error from [`Self::commit`].
+    /// Propagates any error from [`Self::commit_accepted`].
     async fn maybe_auto_commit(&self) -> Result<()> {
         if self.auto_commit_is_due() {
-            self.commit().await?;
+            self.commit_accepted().await?;
         }
         Ok(())
     }
@@ -3245,7 +3260,24 @@ impl Engine {
     /// [`LaurusError::WritesStopped`], committing nothing, once writes
     /// stopped (Issue #1492): the commit would persist in-memory state that
     /// may disagree with the WAL, and truncate the record the replay needs.
+    /// Commits nothing either, and returns the error of the hook, while a
+    /// changed schema cannot be saved (Issue #2070; see
+    /// [`EngineBuilder::persist_schema_with`]).
     pub async fn commit(&self) -> Result<()> {
+        self.write_stop.check()?;
+        self.save_unsaved_schema()?;
+        self.commit_accepted().await
+    }
+
+    /// [`Self::commit`] without saving a schema that could not be saved
+    /// before (Issue #2070), for the commits that the engine makes itself:
+    /// [`CommitPolicy::EveryDocs`]'s, after a document that was applied and
+    /// whose call must not fail for a schema change made since, those of the
+    /// schema changes, which save the schema afterwards, and that of the
+    /// recovery, before which there is no schema change. As the
+    /// background commits of [`CommitPolicy::Interval`], they only write
+    /// deletes and puts that were accepted under a saved schema.
+    async fn commit_accepted(&self) -> Result<()> {
         run_commit_ladder(
             &self.lexical,
             &self.vector,
@@ -3482,21 +3514,86 @@ impl Engine {
     ///
     /// The hook is not called when [`EngineBuilder::persist_schema_with`]
     /// was not called (the caller remains responsible for persisting the
-    /// schema itself, as before). Called by the schema changes after they
-    /// update the in-memory schema, and when fields leave
-    /// [`Schema::pending_reindex`].
+    /// schema itself, as before). Called when fields enter or leave
+    /// [`Schema::pending_reindex`]: the schema saved before still fits the
+    /// index when that fails. A changed field is saved with
+    /// [`Self::save_changed_schema`].
     ///
     /// The copy is taken and saved under [`Self::schema_save_lock`] (Issue
     /// #1890): a commit saves the schema alongside a schema change, and a
     /// copy taken before the other's change but saved after it would undo
     /// that change on disk.
     fn persist_current_schema(&self) -> Result<Schema> {
-        let _save = self.schema_save_lock.lock();
+        self.persist_schema_under(&self.schema_save_lock.lock())
+    }
+
+    /// [`Self::persist_current_schema`] for a caller that holds
+    /// [`Self::schema_save_lock`]. A save that succeeds has every change made
+    /// so far, also one that could not be saved before (Issue #2070).
+    fn persist_schema_under(&self, _save: &parking_lot::MutexGuard<'_, ()>) -> Result<Schema> {
         let current = self.schema.read().clone();
         if let Some(hook) = &self.schema_persist_hook {
             hook(&current)?;
         }
+        self.schema_unsaved.store(false, Ordering::Release);
         Ok(current)
+    }
+
+    /// [`Self::persist_current_schema`] after a schema change updated the
+    /// in-memory schema. The stores have changed too by then, so a failure
+    /// undoes nothing: puts, [`Self::add_field`] and [`Self::commit`] save
+    /// the schema first from then on (Issue #2070; see
+    /// [`Self::save_unsaved_schema`]).
+    ///
+    /// The caller holds the schema-change lock for writing, so no put gets
+    /// between the change and the failure.
+    fn save_changed_schema(&self) -> Result<Schema> {
+        /// Marks the schema as unsaved when dropped, also by a hook that
+        /// panics. Not before the hook runs: a commit on another thread
+        /// would wait for it.
+        struct Unsaved<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for Unsaved<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let save = self.schema_save_lock.lock();
+        let unsaved = Unsaved(&self.schema_unsaved);
+        let saved = self.persist_schema_under(&save)?;
+        std::mem::forget(unsaved);
+        Ok(saved)
+    }
+
+    /// Save the schema if a schema change could not be saved and no save
+    /// succeeded since (Issue #2070).
+    ///
+    /// Called before a write is accepted, so that the schema it is written
+    /// under is saved once it is acknowledged. A put holds the schema-change
+    /// lock for reading by then, and until it is written, so that no schema
+    /// change comes in between. After a crash the replay of the WAL gives the
+    /// index only the fields that the saved schema has, so it is not enough
+    /// that a commit does this. [`Self::commit`] does it too, so that `Ok`
+    /// means that the index opens again as it is. Deletes need no field, and
+    /// the engine's own commits only write what was accepted (see
+    /// [`Self::commit_accepted`]).
+    ///
+    /// [`Self::delete_field`] and [`Self::update_field`] do not call it
+    /// first. They save the schema themselves once they changed it, and
+    /// `delete_field` can remove what the hook refuses to save.
+    ///
+    /// # Errors
+    ///
+    /// Returns the hook's error if saving fails again.
+    fn save_unsaved_schema(&self) -> Result<()> {
+        if !self.schema_unsaved.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let save = self.schema_save_lock.lock();
+        // Another call may have saved it while this one waited.
+        if self.schema_unsaved.load(Ordering::Acquire) {
+            self.persist_schema_under(&save)?;
+        }
+        Ok(())
     }
 
     /// Remove from [`Schema::pending_reindex`] each field that no live
@@ -3624,7 +3721,7 @@ impl Engine {
     /// saving the schema fails, as in [`Self::persist_current_schema`]. The
     /// field's entry is then as it was, and nothing has been discarded.
     async fn record_loss_ahead(&self, name: &str) -> Result<Option<u64>> {
-        self.commit().await?;
+        self.commit_accepted().await?;
         let previous = {
             let mut schema = self.schema.write();
             let previous = schema
@@ -3817,8 +3914,10 @@ impl Engine {
     /// - The field references an unknown analyzer or embedder.
     /// - The commit before a vector field is added fails.
     /// - The underlying store rejects the field.
-    /// - A configured schema-persist hook fails (the in-memory schema has
-    ///   already been updated at that point; this is not rolled back).
+    /// - A configured schema-persist hook fails. The in-memory schema has
+    ///   already been updated at that point, and this is not rolled back: the
+    ///   next put or commit saves it first, and fails while that fails
+    ///   (Issue #2070; see [`EngineBuilder::persist_schema_with`]).
     /// - Writes stopped ([`LaurusError::WritesStopped`], Issue #1492).
     pub async fn add_field(&self, name: &str, option: schema::FieldOption) -> Result<Schema> {
         let added = self.add_field_unless_declared(name, option).await?;
@@ -3873,6 +3972,7 @@ impl Engine {
         *schema_guard += 1;
         // Registering a field commits the stores' cached writers.
         self.write_stop.check()?;
+        self.save_unsaved_schema()?;
 
         // 1. Check for duplicates.
         if self.schema.read().fields.contains_key(name) {
@@ -3911,7 +4011,7 @@ impl Engine {
             // among them; under another dimension that replay fails, and the
             // index no longer opens. Puts and deletes wait on the schema
             // lock, so the commit leaves the WAL empty.
-            self.commit().await?;
+            self.commit_accepted().await?;
 
             let vector_opt = option
                 .to_vector()
@@ -3928,7 +4028,7 @@ impl Engine {
             schema.fields.insert(name.to_string(), option);
         }
 
-        self.persist_current_schema().map(Some)
+        self.save_changed_schema().map(Some)
     }
 
     /// Dynamically remove a field from the engine schema at runtime.
@@ -3995,8 +4095,10 @@ impl Engine {
     /// - No field with the given name exists in the schema.
     /// - Making the WAL durable fails, as in [`Self::flush_wal`].
     /// - The underlying store rejects the deletion.
-    /// - A configured schema-persist hook fails (the in-memory schema has
-    ///   already been updated at that point; this is not rolled back).
+    /// - A configured schema-persist hook fails. The in-memory schema has
+    ///   already been updated at that point, and this is not rolled back: the
+    ///   next put or commit saves it first, and fails while that fails
+    ///   (Issue #2070; see [`EngineBuilder::persist_schema_with`]).
     /// - Writes stopped ([`LaurusError::WritesStopped`], Issue #1492).
     pub async fn delete_field(&self, name: &str) -> Result<Schema> {
         // Wait for in-flight ingestion and block new ingestion while the
@@ -4009,13 +4111,14 @@ impl Engine {
         self.write_stop.check()?;
 
         // 1. Check that the field exists.
-        let option = {
-            let schema = self.schema.read();
-            schema.fields.get(name).cloned().ok_or_else(|| {
-                crate::error::LaurusError::invalid_argument(format!(
-                    "Field '{name}' does not exist in the schema"
-                ))
-            })?
+        let option = self.schema.read().fields.get(name).cloned();
+        let Some(option) = option else {
+            // An earlier call may have removed it without saving the schema
+            // (Issue #2070).
+            self.save_unsaved_schema()?;
+            return Err(crate::error::LaurusError::invalid_argument(format!(
+                "Field '{name}' does not exist in the schema"
+            )));
         };
 
         // The stores commit their cached writers below, outside the commit
@@ -4048,7 +4151,7 @@ impl Engine {
             schema.pending_reindex_below.remove(name);
         }
 
-        let updated = self.persist_current_schema()?;
+        let updated = self.save_changed_schema()?;
         Ok(updated)
     }
 
@@ -4254,14 +4357,16 @@ impl Engine {
     ///   A lexical rebuild fails with [`LaurusError::InvalidArgument`] on
     ///   a document whose stored value the new option cannot take, naming
     ///   the document and the value (Issue #1683).
-    /// - A configured schema-persist hook fails (the in-memory schema has
-    ///   already been updated at that point; this is not rolled back). A
+    /// - A configured schema-persist hook fails. The in-memory schema has
+    ///   already been updated at that point, and this is not rolled back: the
+    ///   next put or commit saves it first, and fails while that fails
+    ///   (Issue #2070; see [`EngineBuilder::persist_schema_with`]). A
     ///   lexical rebuild has then recorded the field's new option with the
-    ///   rebuilt segments, so the index does not open under the schema
-    ///   saved before when the change back would rewrite them (Issue #1873;
-    ///   see [`EngineBuilder::build`]). A change that may have discarded the
-    ///   field's data saved the schema with the field recorded before it did
-    ///   (Issue #1875).
+    ///   rebuilt segments, so until the schema is saved the index does not
+    ///   open under the one saved before, when the change back would rewrite
+    ///   them (Issue #1873; see [`EngineBuilder::build`]). A change that may
+    ///   have discarded the field's data saved the schema with the field
+    ///   recorded before it did (Issue #1875).
     /// - Writes stopped ([`LaurusError::WritesStopped`], Issue #1492).
     pub async fn update_field(
         &self,
@@ -4366,7 +4471,7 @@ impl Engine {
                     let mut schema = self.schema.write();
                     schema.fields.insert(name.to_string(), option);
                 }
-                let updated = self.persist_current_schema()?;
+                let updated = self.save_changed_schema()?;
                 Ok(UpdateFieldOutcome {
                     classification,
                     schema: updated,
@@ -4424,7 +4529,7 @@ impl Engine {
                 // the WAL still holds, under the old dimension too. A lexical
                 // rebuild that records the field first commits there.
                 if recreate {
-                    self.commit().await?;
+                    self.commit_accepted().await?;
                 } else if !lexical_may_discard {
                     self.log.flush_wal()?;
                 }
@@ -4616,7 +4721,7 @@ impl Engine {
                 // change discarded (Issue #1890): the field stays recorded
                 // until no document that lost it is live, as any other.
                 self.release_pending_reindex();
-                let updated = self.persist_current_schema()?;
+                let updated = self.save_changed_schema()?;
                 Ok(UpdateFieldOutcome {
                     classification,
                     schema: updated,
@@ -4692,7 +4797,7 @@ impl Engine {
 
         // 2. Puts and deletes wait on the schema lock, so the commit leaves
         // the WAL empty.
-        self.commit().await?;
+        self.commit_accepted().await?;
 
         // Issue #1902: the old kind's store now holds every document, and
         // nothing has been discarded yet.
@@ -4784,7 +4889,7 @@ impl Engine {
             }
         }
         self.release_pending_reindex();
-        let updated = self.persist_current_schema()?;
+        let updated = self.save_changed_schema()?;
         Ok(UpdateFieldOutcome {
             classification,
             schema: updated,
@@ -7617,9 +7722,22 @@ impl EngineBuilder {
     ///
     /// * `hook` - Called with the updated schema after each such change. An
     ///   error from the hook is propagated to the caller, and a put then
-    ///   fails before it writes its document (Issue #2065); the in-memory
-    ///   schema has already been updated by that point (this does not roll
-    ///   back).
+    ///   fails before it writes its document (Issue #2065). The in-memory
+    ///   schema has already been updated by that point, and this does not
+    ///   roll back. As long as this engine lives, each put,
+    ///   [`Engine::add_field`] and [`Engine::commit`] then calls the hook
+    ///   again first. It goes on once the hook succeeds, and returns its
+    ///   error without writing anything otherwise (Issue #2070): under the
+    ///   schema saved before, the index would lose the changed field when it
+    ///   is opened again, or not open. Deletes, searches and the commits of
+    ///   the [`CommitPolicy`] go on meanwhile. So do
+    ///   [`Engine::delete_field`] and [`Engine::update_field`], which save
+    ///   the schema after their change, so a field that the hook does not
+    ///   accept can be deleted. Only an `update_field` that may discard the
+    ///   field's data has to save the schema before it, too.
+    ///
+    ///   The hook runs on the thread of the call, one call at a time. It must
+    ///   not wait for a put, a commit or a schema change of this engine.
     pub fn persist_schema_with(mut self, hook: SchemaPersistHook) -> Self {
         self.schema_persist_hook = Some(hook);
         self
@@ -7949,6 +8067,7 @@ impl EngineBuilder {
             _commit_timer: None,
             schema_persist_hook: self.schema_persist_hook,
             schema_save_lock: parking_lot::Mutex::new(()),
+            schema_unsaved: std::sync::atomic::AtomicBool::new(false),
             _storage_lock: storage_lock,
             commit_generation,
             #[cfg(test)]
@@ -15715,26 +15834,19 @@ mod tests {
     async fn a_dynamic_put_fails_when_the_schema_with_its_field_cannot_be_saved() {
         let schema = coercion_schema(None, schema::DynamicFieldPolicy::Dynamic);
         let engine = Engine::builder(unlocked_memory_storage(), schema)
-            .persist_schema_with(Arc::new(|_: &Schema| {
-                Err(crate::error::LaurusError::invalid_argument("disk full"))
+            .persist_schema_with(Arc::new(|schema: &Schema| {
+                if schema.fields.contains_key("y") {
+                    return Err(crate::error::LaurusError::invalid_argument("disk full"));
+                }
+                Ok(())
             }))
             .build()
             .await
             .unwrap();
-        let seq_before = engine.log.last_seq();
-        let put = engine.put_document("a", Document::builder().add_integer("x", 1).build());
-        let error = within_a_while(put).await.expect_err("x is not saved");
-        assert!(error.to_string().contains("disk full"), "{error}");
-        assert_eq!(engine.log.last_seq(), seq_before);
-        assert!(engine.get_documents("a").await.unwrap().is_empty());
-
-        // As after a failed `add_field`, the schema in memory has `x`, and a
-        // batch stops at the document that adds another field.
-        let batch = ["a", "b", "c"].map(|id| {
-            let field = if id == "b" { "y" } else { "x" };
-            let doc = Document::builder().add_integer(field, 1).build();
-            (id.to_string(), doc)
-        });
+        let doc = |field: &str| Document::builder().add_integer(field, 1).build();
+        let batch = [("a", "x"), ("b", "y"), ("c", "x")];
+        let batch = batch.map(|(id, field)| (id.to_string(), doc(field)));
+        // A batch stops at the document whose field is not saved.
         let error = within_a_while(engine.put_documents(batch.to_vec()))
             .await
             .expect_err("y is not saved");
@@ -15750,7 +15862,12 @@ mod tests {
             stored_value(&engine, "a", "x").await,
             Some(crate::data::DataValue::Int64(1))
         );
-        for id in ["b", "c"] {
+        let seq_before = engine.log.last_seq();
+        let put = within_a_while(engine.put_document("d", doc("y")));
+        let error = put.await.expect_err("y is not saved");
+        assert!(error.to_string().contains("disk full"), "{error}");
+        assert_eq!(engine.log.last_seq(), seq_before);
+        for id in ["b", "c", "d"] {
             assert!(engine.get_documents(id).await.unwrap().is_empty(), "{id}");
         }
     }

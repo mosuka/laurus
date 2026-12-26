@@ -279,7 +279,9 @@ async fn shutdown_signal(
                 "Not committing on shutdown, writes are stopped: {reason}. The write-ahead log is replayed on the next start."
             );
         } else if let Err(e) = engine.commit().await {
-            tracing::error!("Failed to commit on shutdown: {e}");
+            tracing::error!(
+                "Failed to commit on shutdown: {e}. The write-ahead log keeps the pending writes and is replayed on the next start. If writing schema.toml failed, the schema change it was for is lost."
+            );
         } else {
             tracing::info!("Committed successfully");
         }

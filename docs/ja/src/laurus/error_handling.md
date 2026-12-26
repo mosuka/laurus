@@ -186,6 +186,10 @@ match engine.put_document("doc-1", doc).await {
 }
 ```
 
+### 保存できていないスキーマ
+
+スキーマ変更（`Dynamic` の put がフィールドを追加する場合を含む）が、変更したフィールドをスキーマ永続化フックで保存できないときは、フックのエラーを返します。`laurus-server` と `laurus-cli` では、`schema.toml` の書き込みのエラーです。スキーマを保存できるまで、同じエンジンの put・`add_field`・`commit()` は、毎回まず保存をやり直し、失敗すれば何も書き込まずにそのエラーを返します（[共通の注意事項](../concepts/schema_and_fields.md#共通の注意事項)を参照）。上の「書き込みの停止」とは違い、原因を取り除いて put や commit を送り直せば、索引を開き直さずに続けられます。その間、`Engine::write_stop_reason()` は `None` を返します。
+
 ## 便利なコンストラクタ
 
 `LaurusError` はカスタム実装でエラーを作成するためのファクトリメソッドを提供しています。

@@ -1010,9 +1010,9 @@ async fn a_published_change_of_kind_leaves_its_cleanup_to_the_next_open() {
 }
 
 /// A schema hook that fails leaves the engine on the new kind, with the
-/// old schema saved or the new one. The engine goes on taking writes and
-/// commits, the index opens under either schema, and the same change tried
-/// again saves the schema.
+/// old schema saved or the new one. The index opens under either schema. The
+/// engine takes deletes, but no puts and commits (Issue #2070), until the
+/// next of them saves the schema.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_schema_hook_that_fails_leaves_the_field_open_under_either_schema() {
     let mut failures = Vec::new();
@@ -1047,10 +1047,14 @@ async fn a_schema_hook_that_fails_leaves_the_field_open_under_either_schema() {
         {
             failures.push(format!("{pair}: the hook's failure was not returned"));
         }
-        put(&engine, &mut live, 30, 30).await;
-        put(&engine, &mut live, 7, 107).await;
+        let doc = Document::builder().add_vector("vec", values(30)).build();
+        if engine.put_document("d30", doc).await.is_ok() {
+            failures.push(format!("{pair}: a put went on with the schema unsaved"));
+        }
         delete(&engine, &mut live, 8).await;
-        engine.commit().await.unwrap();
+        if engine.commit().await.is_ok() {
+            failures.push(format!("{pair}: a commit went on with the schema unsaved"));
+        }
         report(&mut failures, &pair, wrong_documents(&engine, &live).await);
 
         for (first, second) in [(from, to), (to, from)] {
@@ -1072,17 +1076,21 @@ async fn a_schema_hook_that_fails_leaves_the_field_open_under_either_schema() {
 
         failing.store(false, Ordering::SeqCst);
         let before = calls.load(Ordering::SeqCst);
+        put(&engine, &mut live, 30, 30).await;
+        put(&engine, &mut live, 7, 107).await;
+        engine.commit().await.unwrap();
+        let saves = calls.load(Ordering::SeqCst) - before;
+        if saves != 1 {
+            failures.push(format!("{pair}: the writes ran the hook {saves} times"));
+        }
         let again = engine
             .update_field("vec", to.option(), REINDEX)
             .await
             .unwrap();
-        if again.classification != FieldChangeKind::MetadataOnly
-            || calls.load(Ordering::SeqCst) != before + 1
-        {
+        if again.classification != FieldChangeKind::MetadataOnly {
             failures.push(format!(
-                "{pair}: tried again, it was {:?} and the hook ran {} times",
-                again.classification,
-                calls.load(Ordering::SeqCst) - before
+                "{pair}: tried again, it was {:?}",
+                again.classification
             ));
         }
         report(&mut failures, &pair, wrong_documents(&engine, &live).await);

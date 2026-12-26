@@ -286,7 +286,7 @@ laurus add docs --file <JSONL> [--batch-size 1000] [--commit-every 0]
 | `--batch-size <N>` | No | Documents per engine batch call (default `1000`) |
 | `--commit-every <N>` | No | Commit every N applied documents; `0` = only the final commit (default) |
 
-Repeated IDs accumulate as chunks. On a mid-file failure the error names the offending line, the applied prefix is committed, and re-running the remaining lines continues the ingest.
+Repeated IDs accumulate as chunks. On a mid-file failure the error names the offending line, the applied prefix is committed (or, if that fails too, kept in the write-ahead log, as the error then says), and re-running the remaining lines continues the ingest.
 
 ### `add field`
 
@@ -339,7 +339,7 @@ Bulk-upsert documents from a JSONL file — one `{"id": "...", "fields": {...}}`
 laurus put docs --file <JSONL> [--batch-size 1000] [--commit-every 0]
 ```
 
-Arguments are the same as `add docs`. On a mid-file failure the error names the offending line and the applied prefix is committed; because puts are idempotent, re-running the whole file (or its remaining suffix) is safe.
+Arguments are the same as `add docs`. On a mid-file failure the error names the offending line and the applied prefix is committed, or kept in the write-ahead log as for `add docs`; because puts are idempotent, re-running the whole file (or its remaining suffix) is safe.
 
 **Example:**
 
