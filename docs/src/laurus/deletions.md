@@ -82,7 +82,7 @@ graph LR
 
 1. Reads all live (non-deleted) documents from existing segments
 2. Rebuilds the inverted index and/or vector index without deleted entries
-3. Writes new, clean segment files
+3. Writes new, clean segment files. Those of a `Flat`, `Hnsw` or `Ivf` field hold at most 1,000,000 vectors each, so that compaction never holds the vectors of a larger field in memory at once ([#630](https://github.com/mosuka/laurus/issues/630))
 4. Removes the old segment files
 5. Clears the deletion marks of the documents it removed. A document deleted while compaction runs stays deleted: its mark is kept. This holds for the monolithic (`segmented: false`) HNSW layout too, whose compaction used to drop such a mark ([#1526](https://github.com/mosuka/laurus/issues/1526))
 

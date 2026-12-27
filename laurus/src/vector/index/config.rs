@@ -322,10 +322,15 @@ pub struct FlatIndexConfig {
     /// Whether to normalize vectors.
     pub normalize_vectors: bool,
 
-    /// Maximum number of vectors per segment.
+    /// The most vectors a merge writes into one segment.
     ///
-    /// When a segment reaches this size, it will be considered for merging.
-    /// Larger values reduce merge overhead but increase memory usage.
+    /// A full merge (`optimize`, the compaction of deletions, or a rebuild
+    /// under another option) splits its output at it, and holds the vectors
+    /// of one such segment in memory at a time. The merges after a commit
+    /// pass over segments that hold more together, unless more than 100
+    /// segments hold fewer each. An index reads it when it opens, which
+    /// fails when it is 0, and one with `segmented: false`, which has no
+    /// segments, ignores it.
     pub max_vectors_per_segment: u64,
 
     /// Quantization method.
@@ -621,7 +626,15 @@ pub struct HnswIndexConfig {
     #[serde(default = "default_segmented")]
     pub segmented: bool,
 
-    /// Maximum number of vectors per segment.
+    /// The most vectors a merge writes into one segment.
+    ///
+    /// A full merge (`optimize`, the compaction of deletions, or a rebuild
+    /// under another option) splits its output at it, and holds the vectors
+    /// of one such segment in memory at a time. The merges after a commit
+    /// pass over segments that hold more together, unless more than 100
+    /// segments hold fewer each. An index reads it when it opens, which
+    /// fails when it is 0, and one with `segmented: false`, which has no
+    /// segments, ignores it.
     pub max_vectors_per_segment: u64,
 
     /// Quantization method.
@@ -895,7 +908,15 @@ pub struct IvfIndexConfig {
     /// Higher values improve recall but increase search time.
     pub n_probe: usize,
 
-    /// Maximum number of vectors per segment.
+    /// The most vectors a merge writes into one segment.
+    ///
+    /// A full merge (`optimize`, the compaction of deletions, or a rebuild
+    /// under another option) splits its output at it, and holds the vectors
+    /// of one such segment in memory at a time. The merges after a commit
+    /// pass over segments that hold more together, unless more than 100
+    /// segments hold fewer each. An index reads it when it opens, which
+    /// fails when it is 0, and one with `segmented: false`, which has no
+    /// segments, ignores it.
     pub max_vectors_per_segment: u64,
 
     /// Quantization method.

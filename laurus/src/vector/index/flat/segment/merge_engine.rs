@@ -12,7 +12,7 @@ use crate::storage::Storage;
 
 use crate::vector::index::segment::kind::SegmentKind;
 use crate::vector::index::segment::manager::ManagedSegmentInfo;
-use crate::vector::index::segment::merge::{self, MergeResult, MergeSources};
+use crate::vector::index::segment::merge::{self, MergeOutput, MergeResult, MergeSources};
 
 use crate::maintenance::deletion::DeletionBitmap;
 use crate::vector::index::config::FlatIndexConfig;
@@ -60,8 +60,22 @@ impl MergeEngine {
         segments: Vec<ManagedSegmentInfo>,
         new_segment_id: String,
     ) -> Result<MergeResult> {
+        self.merge_segments_up_to(segments, u64::MAX, || new_segment_id.clone())?
+            .into_single()
+    }
+
+    /// Merge multiple segments into segments of at most `max_vectors`
+    /// vectors, each named by `new_segment_id` (Issue #630); otherwise as
+    /// [`Self::merge_segments`].
+    pub(crate) fn merge_segments_up_to(
+        &self,
+        segments: Vec<ManagedSegmentInfo>,
+        max_vectors: u64,
+        new_segment_id: impl FnMut() -> String,
+    ) -> Result<MergeOutput> {
         merge::merge_segments(
             segments,
+            max_vectors,
             new_segment_id,
             self.deletion_bitmap.as_deref(),
             &MergeSources {

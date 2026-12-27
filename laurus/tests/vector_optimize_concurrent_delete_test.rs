@@ -228,49 +228,59 @@ fn searched_ids(searcher: &dyn VectorIndexSearcher, probe: u64, all: usize) -> V
     ids
 }
 
-fn open_flat(storage: Arc<dyn Storage>) -> Box<dyn VectorIndex> {
+fn open_flat(storage: Arc<dyn Storage>, limit: u64) -> Box<dyn VectorIndex> {
     let config = FlatIndexConfig {
         dimension: DIMENSION,
         normalize_vectors: false,
         distance_metric: DistanceMetric::Cosine,
+        max_vectors_per_segment: limit,
         ..Default::default()
     };
     Box::new(SegmentedFlatIndex::open_or_create(storage, "vector_index", config).unwrap())
 }
 
-fn open_hnsw(storage: Arc<dyn Storage>) -> Box<dyn VectorIndex> {
+fn open_hnsw(storage: Arc<dyn Storage>, limit: u64) -> Box<dyn VectorIndex> {
     let config = HnswIndexConfig {
         dimension: DIMENSION,
         m: 16,
         ef_construction: 100,
         normalize_vectors: false,
         distance_metric: DistanceMetric::Cosine,
+        max_vectors_per_segment: limit,
         ..Default::default()
     };
     Box::new(SegmentedHnswIndex::open_or_create(storage, "vector_index", config).unwrap())
 }
 
-fn open_ivf(storage: Arc<dyn Storage>) -> Box<dyn VectorIndex> {
+fn open_ivf(storage: Arc<dyn Storage>, limit: u64) -> Box<dyn VectorIndex> {
     let config = IvfIndexConfig {
         dimension: DIMENSION,
         normalize_vectors: false,
         distance_metric: DistanceMetric::Cosine,
         // Exhaustive per-segment search, as in `vector_segmented_ivf_test`.
         n_probe: 10_000,
+        max_vectors_per_segment: limit,
         ..Default::default()
     };
     Box::new(SegmentedIvfIndex::open_or_create(storage, "vector_index", config).unwrap())
 }
 
+/// Opens an index whose merged segments hold at most a number of vectors.
+type Open = fn(Arc<dyn Storage>, u64) -> Box<dyn VectorIndex>;
+
 /// Two sealed segments of ten documents each; doc 3 is deleted before the
 /// merge (and so reclaimed by it), doc 14 while it runs. Only membership is
 /// asserted, since HNSW's graph varies between runs.
-fn assert_delete_during_optimize_survives(
-    open: fn(Arc<dyn Storage>) -> Box<dyn VectorIndex>,
-    pause: Pause,
-) {
+fn assert_delete_during_optimize_survives(open: Open, pause: Pause) {
+    // Into one segment, and into three (Issue #630).
+    for limit in [1_000_000, 8] {
+        assert_delete_during_optimize_up_to_survives(open, limit, pause);
+    }
+}
+
+fn assert_delete_during_optimize_up_to_survives(open: Open, limit: u64, pause: Pause) {
     let storage = PausingStorage::new();
-    let index = open(storage.clone());
+    let index = open(storage.clone(), limit);
     commit_batch(index.as_ref(), 0..10);
     commit_batch(index.as_ref(), 10..20);
     index.soft_delete_document(3).unwrap();
@@ -300,7 +310,7 @@ fn assert_delete_during_optimize_survives(
 
     // The next commit persists the deletions; a reopen still hides doc 14.
     index.persist_deletions().unwrap();
-    let reopened = open(storage.clone());
+    let reopened = open(storage.clone(), limit);
     let reader = reopened.reader().unwrap();
     assert!(!reader.contains_vector(14, FIELD));
     assert!(reader.contains_vector(15, FIELD));
@@ -433,7 +443,7 @@ fn monolithic_hnsw_optimize_removes_the_delmap_when_it_reclaims_every_mark() {
 #[test]
 fn flat_searcher_built_before_optimize_keeps_hiding_reclaimed_docs() {
     let storage = PausingStorage::new();
-    let index = open_flat(storage);
+    let index = open_flat(storage, 1_000_000);
     commit_batch(index.as_ref(), 0..10);
     commit_batch(index.as_ref(), 10..20);
     index.soft_delete_document(3).unwrap();

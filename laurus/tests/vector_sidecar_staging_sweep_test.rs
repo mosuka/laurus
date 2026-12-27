@@ -1,12 +1,13 @@
-//! Issue #1532: the staging file of a rerank sidecar that a failed segment
-//! write leaves is reclaimed when the index opens again.
+//! Issue #1532: the staging file of a rerank sidecar that a segment write cut
+//! short by a crash leaves is reclaimed when the index opens again.
 //!
 //! The Flat, HNSW and IVF writers write a segment's rerank sidecar to
 //! `segment_N.{flat,hnsw,ivf}.f32.tmp` and rename it after the main segment
 //! file. The orphan sweep that runs on open recognized no such name, so a
 //! sidecar write that failed or crashed before its rename left the file for
-//! good. A merge takes a new segment id on every attempt, so a merge that
-//! fails there on every commit left one more each time.
+//! good. A merge that fails deletes its files itself (Issue #630), unless the
+//! process ends first or the storage refuses, which is what these tests
+//! inject.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,8 +28,8 @@ const DIM: usize = 4;
 const INDEX_NAME: &str = "vector_index";
 
 /// A [`Storage`] over `inner` that, once `fail` is set, fails every rename
-/// of a rerank sidecar's staging file, so a segment write fails after it
-/// wrote that file.
+/// of a rerank sidecar's staging file and every deletion, so a segment write
+/// fails after it wrote that file and leaves it, as a crash there would.
 #[derive(Debug)]
 struct FailSidecarRenames {
     inner: Arc<dyn Storage>,
@@ -53,6 +54,11 @@ impl Storage for FailSidecarRenames {
     }
 
     fn delete_file(&self, name: &str) -> LaurusResult<()> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(LaurusError::storage(format!(
+                "injected failure deleting {name}"
+            )));
+        }
         self.inner.delete_file(name)
     }
 
@@ -103,10 +109,11 @@ fn files_ending_with(storage: &dyn Storage, suffix: &str) -> Vec<String> {
 }
 
 /// Commit two one-vector segments of an index that `open` opens with an F32
-/// rerank sidecar, then fail the rename of every sidecar's staging file, so
-/// the merge `optimize` runs fails after it wrote
-/// `segment_N.{kind}.f32.tmp`. Opened again over the same files, the index
-/// has reclaimed that file and kept the two committed segments' sidecars.
+/// rerank sidecar, then fail the rename of every sidecar's staging file and
+/// every deletion, so the merge `optimize` runs fails after it wrote
+/// `segment_N.{kind}.f32.tmp` and leaves it. Opened again over the same
+/// files, the index has reclaimed that file and kept the two committed
+/// segments' sidecars.
 fn a_failed_sidecar_write_is_reclaimed_on_reopen(
     kind: &str,
     open: impl Fn(Arc<dyn Storage>) -> Box<dyn VectorIndex>,

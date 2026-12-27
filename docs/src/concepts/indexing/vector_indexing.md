@@ -858,7 +858,8 @@ searched, registered and recovered after a crash as **Full buffers**
 describes in
 [Segment-per-commit layout](#segment-per-commit-layout-default-for-all-three-index-types).
 Merges of a multi-vector field copy its rows from file to file, without
-reading them all into memory.
+reading them all into memory, so a full merge, such as `optimize()`, writes
+one segment whatever its size.
 
 Changing `storage` on an existing field is a
 [Reindex change](../schema_and_fields.md#multi-vector-fields):
@@ -1088,7 +1089,7 @@ segments:
   next open deletes them and brings their documents back from the WAL. A
   large load in one commit thus ends in several segments, unless there are
   enough of them to merge (see **Merging** below); `optimize()` merges them
-  into one.
+  into as few as it can (see **Full merges** below).
 - **Search** fans out over the sealed segments (newest generation first)
   and deduplicates same-document copies with newest-wins masking, so a
   re-indexed document always resolves to its latest embedding. An adaptive
@@ -1097,8 +1098,7 @@ segments:
   band of stale copies awaits a merge.
 - **Merging**: a tiered, generation-contiguous merge policy collapses
   size-similar segment runs as ingest proceeds (each vector is rewritten
-  O(log N) times over its lifetime), and `optimize()` force-merges
-  everything into one segment. IVF's merge does not try to reconcile
+  O(log N) times over its lifetime). IVF's merge does not try to reconcile
   per-segment cluster ids (they carry no cross-segment meaning): it
   flattens the deduplicated survivors and retrains centroids from scratch
   over the merged union, with the cluster count re-derived adaptively for
@@ -1108,7 +1108,8 @@ segments:
   merges, unlike HNSW's/IVF's lossless-ish requantization path. Merges run
   inside `commit()`, one after another until the policy finds nothing more
   to merge: ten segments of a similar size, up to 1,000,000 vectors in all,
-  or, past 100 segments, the ten neighbours with the fewest vectors.
+  or, past 100 segments of fewer vectors than that, the ten neighbours with
+  the fewest.
   A merge does read all of its vectors into memory, as f32, and builds their
   graph or centroids anew
   ([#2076](https://github.com/mosuka/laurus/issues/2076)).
@@ -1120,6 +1121,17 @@ segments:
   replaces or the merged one: the merge deletes the replaced segments'
   files only once every search that listed them has loaded them, so it
   may wait briefly for such searches (Issue #1678).
+- **Full merges**: `optimize()`, the compaction of deleted documents (see
+  [Deletions & Compaction](../../laurus/deletions.md)) and an `update_field`
+  that rebuilds the field rewrite every segment. They write segments of
+  1,000,000 vectors, the last one of what is left, and register them all in
+  one save of the manifest
+  ([#630](https://github.com/mosuka/laurus/issues/630)). A field of more
+  live vectors than that therefore keeps several segments, and a search
+  fans out over them. A full merge holds one new segment in memory at a
+  time, its vectors as f32 and its graph or lists, and 10 to 20 bytes for
+  each document of the field, to tell the copies of a document apart. When
+  it fails, for example on a full disk, the field keeps the segments it had.
 - **Per-segment training**: HNSW's graphs and IVF's centroids are both
   built independently per segment — IVF adapts its cluster count to each
   segment's own size (capped by the schema's `n_clusters`) rather than
