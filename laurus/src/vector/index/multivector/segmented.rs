@@ -988,7 +988,7 @@ impl MultiVectorWriter {
             let info =
                 ManagedSegmentInfo::new(self.segment_id.clone(), self.buffer.len() as u64, 0, 0);
             match checkpoint {
-                Some(checkpoint) => self.shared.core.publish_commit(Some(info), checkpoint)?,
+                Some(checkpoint) => self.shared.core.publish_commit(vec![info], checkpoint)?,
                 None => self.shared.core.manager().add_segment(info)?,
             }
             Shared::publish(&mut binary, &codec, trained);

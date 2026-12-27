@@ -57,10 +57,15 @@ impl FieldVectors {
 /// in the respective index configs: `FlatIndexConfig`, `HnswIndexConfig`, `IvfIndexConfig`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VectorIndexWriterConfig {
-    /// Maximum number of vectors to buffer before flushing to storage.
+    /// How many vectors a segmented index's writer buffers before
+    /// [`VectorIndexWriter::flush_if_full`] writes them out as a segment. A
+    /// writer of a single file does not read it.
     pub max_buffered_vectors: usize,
 
-    /// Maximum memory usage for buffering (in bytes).
+    /// How many bytes, as [`VectorIndexWriter::estimated_memory_usage`]
+    /// estimates them, a segmented index's writer buffers before
+    /// [`VectorIndexWriter::flush_if_full`] writes them out as a segment. A
+    /// writer of a single file does not read it.
     pub max_buffer_memory: usize,
 
     /// Segment name prefix.
@@ -72,20 +77,18 @@ pub struct VectorIndexWriterConfig {
     /// Memory limit for index construction (in bytes).
     /// If None, no explicit limit is enforced.
     pub memory_limit: Option<usize>,
-
-    /// Auto-flush threshold: flush when buffer reaches this percentage (0.0-1.0).
-    pub auto_flush_threshold: f32,
 }
 
 impl Default for VectorIndexWriterConfig {
     fn default() -> Self {
         Self {
-            max_buffered_vectors: 10000,
-            max_buffer_memory: 512 * 1024 * 1024, // 512 MB
+            // Ten full segments merge into one of the segment manager's
+            // `max_vectors_per_segment`.
+            max_buffered_vectors: 100_000,
+            max_buffer_memory: 256 * 1024 * 1024, // 256 MiB
             segment_prefix: "segment".to_string(),
             parallel_build: true,
             memory_limit: None,
-            auto_flush_threshold: 0.9,
         }
     }
 }
@@ -218,6 +221,26 @@ pub trait VectorIndexWriter: Send + Sync + std::fmt::Debug {
 
     /// Check if this writer has storage configured.
     fn has_storage(&self) -> bool;
+
+    /// Write the buffered vectors out to storage when they fill the buffer
+    /// (see [`VectorIndexWriterConfig`]), so that the writer's memory does
+    /// not grow with what it takes between two commits (Issue #630).
+    ///
+    /// What is written stays a part of the writer's uncommitted changes: no
+    /// reader sees it until a commit, and [`Self::rollback`] discards it. A
+    /// store calls this before it accepts a document, not while it adds one,
+    /// so that a failure rejects a document that has left no trace.
+    ///
+    /// The default does nothing, for a writer whose index is one file, which
+    /// only a commit can write.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if writing fails. The writer then still buffers the
+    /// vectors, for the next call or commit to write.
+    fn flush_if_full(&mut self) -> Result<()> {
+        Ok(())
+    }
 
     /// Delete a document by its ID.
     ///

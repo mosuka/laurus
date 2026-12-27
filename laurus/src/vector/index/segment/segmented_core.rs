@@ -328,16 +328,16 @@ impl SegmentedCore {
 
     /// Publish a commit of this index (Issue #1810): write the deletion
     /// bitmap, then save the manifest once, registering `sealed`, the
-    /// segment the commit sealed, if any, and publishing `checkpoint` as the
-    /// WAL checkpoint when it is above the published one. Nothing is saved
-    /// when there is neither.
+    /// segments the commit sealed, oldest first, and publishing `checkpoint`
+    /// as the WAL checkpoint when it is above the published one. Nothing is
+    /// saved when there is neither.
     ///
     /// The caller reads `checkpoint` from [`Self::pending_wal_seq`] before
-    /// it writes the sealed segment, so every record up to it is in that
-    /// segment, in the bitmap written here, or in a segment already
-    /// registered. The save's first sync makes the segment and the bitmap
-    /// durable before the manifest names the segment and publishes the
-    /// checkpoint. The published checkpoint changes only once the save
+    /// it writes the last sealed segment, so every record up to it is in one
+    /// of those segments, in the bitmap written here, or in a segment
+    /// already registered. The save's first sync makes the segments and the
+    /// bitmap durable before the manifest names the segments and publishes
+    /// the checkpoint. The published checkpoint changes only once the save
     /// succeeds in full.
     ///
     /// # Errors
@@ -347,12 +347,12 @@ impl SegmentedCore {
     /// unchanged.
     pub(crate) fn publish_commit(
         &self,
-        sealed: Option<ManagedSegmentInfo>,
+        sealed: Vec<ManagedSegmentInfo>,
         checkpoint: u64,
     ) -> Result<()> {
         self.write_deletions()?;
         let publish = checkpoint > self.manager.last_wal_seq();
-        if sealed.is_none() && !publish {
+        if sealed.is_empty() && !publish {
             return Ok(());
         }
         self.manager
@@ -369,7 +369,7 @@ impl SegmentedCore {
     /// the bitmap is written, is on storage once the bitmap is, so the
     /// checkpoint is published.
     pub(crate) fn persist_deletions(&self) -> Result<()> {
-        self.publish_commit(None, self.pending_wal_seq())
+        self.publish_commit(Vec::new(), self.pending_wal_seq())
     }
 
     /// The highest WAL sequence number applied to this index, published or

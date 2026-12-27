@@ -995,6 +995,11 @@ impl VectorIndexWriter for MultiFieldWriter {
         self.writers.values().all(|w| w.has_storage())
     }
 
+    /// Each field's writer has a buffer of its own, with its own limit.
+    fn flush_if_full(&mut self) -> Result<()> {
+        try_all_mut(self.writers.values_mut(), |w| w.flush_if_full())
+    }
+
     fn delete_document(&mut self, doc_id: u64) -> Result<()> {
         // A logical document spans every field it was indexed with; delete
         // it from ALL fields, not just whichever one the caller happens to

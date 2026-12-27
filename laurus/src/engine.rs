@@ -2072,7 +2072,7 @@ impl Engine {
     ///
     /// Everything that can reject the document runs first: its vector
     /// fields are embedded and validated, its lexical fields are analyzed,
-    /// a full lexical or document buffer is flushed, and both stores'
+    /// a full lexical, document or vector buffer is flushed, and both stores'
     /// writers are created (Issues #1326, #1479, #1492, #630). Only once that
     /// succeeds are a document with the same external ID's chunks deleted and
     /// the new document indexed. A rejection (e.g. an unsupported input
@@ -2639,12 +2639,13 @@ impl Engine {
         // document or waited for the vector writer; nothing durable has
         // happened yet (Issue #1492).
         self.write_stop.check()?;
-        // Write the stored documents out if they fill their buffer, still
-        // before the append, as the lexical buffer above (Issue #630). Under
-        // the vector writer's lock, for which the other puts wait without
-        // blocking their threads; on the document store's lock, they would
-        // block them until the segment is written.
+        // Write the stored documents and the vectors out if they fill their
+        // buffers, still before the append, as the lexical buffer above
+        // (Issue #630). Under the vector writer's lock, for which the other
+        // puts wait without blocking their threads; on the document store's
+        // lock, they would block them until the segment is written.
         self.log.flush_documents_if_full()?;
+        vector.flush_if_full()?;
         let seq = self.write_put(id, &doc, previous, prepared, &mut vector)?;
         drop(vector);
 
@@ -8156,6 +8157,8 @@ mod tests {
     use crate::embedding::per_field::PerFieldEmbedder;
     use crate::embedding::precomputed::PrecomputedEmbedder;
     use crate::storage::memory::MemoryStorage;
+    use crate::vector::index::segment::segmented_index::test_hooks::small_buffer;
+    use std::collections::BTreeSet;
 
     /// Issue #1456: ties (identical fused score) must be ordered by
     /// ascending doc id, like the vector store's multi-query path and the
@@ -15082,6 +15085,218 @@ mod tests {
         for (id, title) in documents {
             assert_eq!(titles(&reopened, id).await, [title]);
             assert_eq!(title_hits(&reopened, title).await, [id]);
+        }
+    }
+
+    /// The ids of the segments the vector field `field` has files of in
+    /// `storage`.
+    fn vector_segment_files(storage: &dyn Storage, field: &str) -> BTreeSet<String> {
+        let prefix = format!("vector/{field}/");
+        let names = storage.list_files().unwrap();
+        names
+            .iter()
+            .filter_map(|name| name.strip_prefix(&prefix))
+            .filter(|name| name.starts_with("segment_"))
+            .filter_map(|name| name.split('.').next())
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Documents of [`vector_doc`]s with an axis each, for `vector_fields`
+    /// of [`title_schema`].
+    const AXES: [(&str, [f32; 3]); 3] = [
+        ("a", [1.0, 0.0, 0.0]),
+        ("b", [0.0, 1.0, 0.0]),
+        ("c", [0.0, 0.0, 1.0]),
+    ];
+
+    /// Issue #630: a put writes the vectors out before its WAL append when
+    /// they fill their buffer. When that fails, the put fails alone: it
+    /// leaves no record and no file, and keeps the previous version, and the
+    /// next put writes them.
+    #[tokio::test]
+    async fn put_failing_to_flush_the_vectors_leaves_no_trace() {
+        use crate::engine::schema::FieldOption;
+        use crate::vector::core::field::FlatOption;
+        use crate::vector::core::quantization::QuantizationMethod;
+        use crate::vector::core::rerank::RerankStorageKind;
+
+        let _limits = small_buffer(1, usize::MAX);
+        // Fails while the segment's file, or, once that is in place, its
+        // rerank sidecar is written.
+        let faults: [(&str, FaultRule); 2] = [
+            ("primary", |name| name.ends_with(".flat.tmp")),
+            ("sidecar", |name| name.ends_with(".flat.f32.tmp")),
+        ];
+        for (case, rule) in faults {
+            let storage = FaultStorage::new();
+            let dyn_storage: Arc<dyn Storage> = storage.clone();
+            let option = FlatOption::default()
+                .dimension(3)
+                .quantizer(QuantizationMethod::Scalar8Bit)
+                .rerank_storage(RerankStorageKind::F32);
+            let schema = Schema::builder()
+                .add_field("title", FieldOption::Text(Default::default()))
+                .add_field("vec", FieldOption::Flat(option))
+                .build();
+            let engine = Engine::new(dyn_storage.clone(), schema.clone())
+                .await
+                .unwrap();
+            engine
+                .put_document("keep", vector_doc("alpha", "vec", AXES[0].1))
+                .await
+                .unwrap();
+
+            storage.fail_create(rule);
+            let wal_before = wal_bytes(&dyn_storage);
+            let err = engine
+                .put_document("keep", vector_doc("bravo", "vec", AXES[1].1))
+                .await
+                .expect_err("the put must hit the failing flush");
+            assert!(
+                err.to_string().contains("injected failure"),
+                "{case}: {err}"
+            );
+            assert_eq!(wal_bytes(&dyn_storage), wal_before, "{case}: no record");
+            assert_eq!(titles(&engine, "keep").await, ["alpha"], "{case}");
+            assert!(engine.write_stop_reason().is_none(), "{case}");
+            assert!(
+                vector_segment_files(&*dyn_storage, "vec").is_empty(),
+                "{case}: a file is left"
+            );
+
+            storage.disarm();
+            engine
+                .put_document("other", vector_doc("charlie", "vec", AXES[2].1))
+                .await
+                .unwrap();
+            assert_eq!(vector_segment_files(&*dyn_storage, "vec").len(), 1);
+            engine.commit().await.unwrap();
+            for engine in [engine, Engine::new(dyn_storage, schema).await.unwrap()] {
+                assert_eq!(nearest_id(&engine, AXES[0].1).await, ["keep"], "{case}");
+                assert_eq!(nearest_id(&engine, AXES[2].1).await, ["other"], "{case}");
+            }
+        }
+    }
+
+    /// Issue #630: vectors written out before a commit follow it: no search
+    /// finds them until then, and the ones replaced or deleted meanwhile are
+    /// not found after it.
+    #[tokio::test]
+    async fn vectors_written_before_a_commit_follow_it() {
+        let _limits = small_buffer(1, usize::MAX);
+        let storage = unlocked_memory_storage();
+        let schema = title_schema(&["vec"]);
+        let engine = Engine::new(storage.clone(), schema.clone()).await.unwrap();
+        for (id, vector) in [
+            ("a", AXES[0].1),
+            ("b", AXES[1].1),
+            ("c", AXES[2].1),
+            ("a", [1.0, 1.0, 0.0]),
+        ] {
+            let doc = vector_doc("alpha", "vec", vector);
+            engine.put_document(id, doc).await.unwrap();
+        }
+        // Without a vector, so the commit finds an empty buffer.
+        engine.put_document("d", title_doc("alpha")).await.unwrap();
+        engine.delete_documents("b").await.unwrap();
+        assert_eq!(vector_segment_files(&*storage, "vec").len(), 4);
+        assert!(nearest_id(&engine, AXES[0].1).await.is_empty());
+
+        engine.commit().await.unwrap();
+        for engine in [engine, Engine::new(storage, schema).await.unwrap()] {
+            assert_eq!(nearest_id(&engine, AXES[0].1).await, ["a"]);
+            assert_eq!(nearest_id(&engine, AXES[2].1).await, ["c"]);
+            let reader = engine.vector.field_holds_live_vector("vec").await.unwrap();
+            assert!(reader);
+            assert_eq!(engine.vector.stats().unwrap().document_count, 2);
+        }
+    }
+
+    /// Issue #630: after a crash the segments written out before the commit
+    /// are deleted, and the recovery, which writes full buffers out as puts
+    /// do, brings their vectors back from the WAL.
+    #[tokio::test]
+    async fn a_recovery_replaces_the_vectors_written_before_the_crash() {
+        let _limits = small_buffer(1, usize::MAX);
+        let storage = unlocked_memory_storage();
+        let schema = title_schema(&["vec"]);
+        let engine = Engine::new(storage.clone(), schema.clone()).await.unwrap();
+        for (id, vector) in AXES {
+            let doc = vector_doc("alpha", "vec", vector);
+            engine.put_document(id, doc).await.unwrap();
+        }
+        let before = vector_segment_files(&*storage, "vec");
+        assert_eq!(before.len(), 2);
+        std::mem::forget(engine);
+
+        let reopened = Engine::new(storage.clone(), schema).await.unwrap();
+        // One before each record but the first, and the one of the commit
+        // that ends the recovery.
+        let after = vector_segment_files(&*storage, "vec");
+        assert_eq!(after.len(), 3);
+        assert!(after.is_disjoint(&before), "{before:?} and {after:?}");
+        for (id, vector) in AXES {
+            assert_eq!(nearest_id(&reopened, vector).await, [id]);
+        }
+    }
+
+    /// Issue #630: when a commit cannot save one field's manifest, the
+    /// segments written out for the field stay for the next commit, which
+    /// registers each once, and so do the ones the puts in between write.
+    /// The other field's are registered by the first commit alone. Neither a
+    /// failure to write the last one again nor a rollback deletes a file:
+    /// the failed save may have published them.
+    #[tokio::test]
+    async fn a_failed_commit_keeps_the_vectors_written_before_it() {
+        let _limits = small_buffer(1, usize::MAX);
+        let doc = |vector: [f32; 3]| {
+            Document::builder()
+                .add_text("title", "alpha")
+                .add_vector("bad", vector.to_vec())
+                .add_vector("good", vector.to_vec())
+                .build()
+        };
+        for rollback in [false, true] {
+            let storage = FaultStorage::new();
+            let dyn_storage: Arc<dyn Storage> = storage.clone();
+            let schema = title_schema(&["bad", "good"]);
+            let engine = Engine::new(dyn_storage.clone(), schema.clone())
+                .await
+                .unwrap();
+            for (id, vector) in &AXES[..2] {
+                engine.put_document(id, doc(*vector)).await.unwrap();
+            }
+            storage.fail_create(|name| name.starts_with("vector/bad/segments.json"));
+            engine
+                .commit()
+                .await
+                .expect_err("the manifest cannot be saved");
+            storage.disarm();
+            let files = |field| vector_segment_files(&*dyn_storage, field);
+            assert_eq!((files("bad").len(), files("good").len()), (2, 2));
+
+            if rollback {
+                storage.fail_create(|name| name.starts_with("vector/bad/segment_"));
+                engine
+                    .commit()
+                    .await
+                    .expect_err("nor can the last segment be written again");
+                assert_eq!(files("bad").len(), 2);
+                let mut writer = engine.vector.lock_writer_for_tests().await;
+                writer.as_mut().unwrap().rollback().unwrap();
+                assert_eq!(files("bad").len(), 2);
+                continue;
+            }
+            engine.put_document("c", doc(AXES[2].1)).await.unwrap();
+            engine.commit().await.unwrap();
+            assert_eq!((files("bad").len(), files("good").len()), (3, 3));
+            for engine in [engine, Engine::new(dyn_storage, schema).await.unwrap()] {
+                assert_eq!(engine.vector.stats().unwrap().document_count, 6);
+                for (id, vector) in AXES {
+                    assert_eq!(nearest_id(&engine, vector).await, [id]);
+                }
+            }
         }
     }
 

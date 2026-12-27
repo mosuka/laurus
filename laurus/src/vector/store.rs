@@ -415,8 +415,10 @@ impl VectorStore {
         doc_id: u64,
         fields: Vec<FieldVectors>,
     ) -> Result<()> {
-        // Phase 2: Acquire lock and write pre-computed vectors (fast, sync-only).
-        self.lock_writer().await?.write_prepared(doc_id, fields)
+        // Phase 2: Acquire lock and write pre-computed vectors (sync-only).
+        let mut writer = self.lock_writer().await?;
+        writer.flush_if_full()?;
+        writer.write_prepared(doc_id, fields)
     }
 
     /// Request the writer lock, for crate-internal tests that hold it as a
@@ -2269,6 +2271,23 @@ impl VectorWriteLock<'_> {
     /// Whether this holds the writer, so that no commit runs meanwhile.
     pub(crate) fn holds_writer(&self) -> bool {
         self.writer.is_some()
+    }
+
+    /// Write the vectors buffered since the last commit out if they fill a
+    /// field's buffer (Issue #630), to make room for a document.
+    ///
+    /// This builds the index of a segment, an HNSW graph for example, and
+    /// takes as long as a commit of that many vectors does. The other puts
+    /// wait for the writer lock meanwhile; searches and soft deletes do not
+    /// take it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if writing a segment fails, which leaves the vectors
+    /// buffered, or on a lock taken for soft deletion, which holds no
+    /// writer.
+    pub(crate) fn flush_if_full(&mut self) -> Result<()> {
+        self.writer()?.flush_if_full()
     }
 
     /// Delete any existing vectors for `doc_id` and add `fields`, which

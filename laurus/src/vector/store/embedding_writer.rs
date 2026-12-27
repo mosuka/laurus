@@ -170,6 +170,10 @@ impl VectorIndexWriter for EmbeddingVectorIndexWriter {
         self.inner.has_storage()
     }
 
+    fn flush_if_full(&mut self) -> Result<()> {
+        self.inner.flush_if_full()
+    }
+
     fn delete_document(&mut self, doc_id: u64) -> Result<()> {
         self.inner.delete_document(doc_id)
     }
