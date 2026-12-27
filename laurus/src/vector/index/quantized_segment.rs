@@ -380,10 +380,10 @@ mod tests {
         // Pick query = vectors[0] (so cosine distance to vectors[0]
         // should be ~ 0, modulo quantization noise).
         let query_f32 = &vectors[0].data;
-        let prepared = QuantizedQuery::prepare(query_f32, &recovered.params);
+        let prepared =
+            QuantizedQuery::prepare(DistanceMetric::Cosine, query_f32, &recovered.params);
 
         let dist_self = distance_quantized(
-            DistanceMetric::Cosine,
             &prepared,
             recovered.vector_data(0),
             recovered.vector_meta(0),

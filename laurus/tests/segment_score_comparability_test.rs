@@ -1,11 +1,11 @@
 //! Regression test for Issue #927: cross-segment score comparability.
 //!
 //! Per-segment similarities come from quantized kernels running against
-//! per-segment affine params, with the query clamped into each segment's
-//! value range. Before #927 the fan-out compared those segment-local
-//! scores globally, so any segment whose value range excluded the query
-//! reported its boundary doc as an exact match (`similarity = 1.0`) and
-//! outranked truly closer docs from other segments — a single-doc
+//! per-segment affine params. Before #927 the fan-out compared those
+//! segment-local scores globally. Until #2085 the query was also clamped
+//! into each segment's value range, so any segment whose range excluded the
+//! query reported its boundary doc as an exact match (`similarity = 1.0`)
+//! and outranked truly closer docs from other segments — a single-doc
 //! segment (one upsert commit) topped every out-of-range query.
 //!
 //! The fixture places vectors on a coarse grid (steps of 10.0 per
@@ -27,13 +27,13 @@ use laurus::vector::{DistanceMetric, Vector};
 const DIM: usize = 8;
 const TOP_K: usize = 5;
 
-fn config() -> HnswIndexConfig {
+fn config(distance_metric: DistanceMetric) -> HnswIndexConfig {
     HnswIndexConfig {
         dimension: DIM,
         m: 8,
         ef_construction: 64,
         normalize_vectors: false,
-        distance_metric: DistanceMetric::Euclidean,
+        distance_metric,
         segmented: true,
         ..Default::default()
     }
@@ -64,8 +64,12 @@ fn query(vector: &Vector, ef: usize) -> VectorIndexQuery {
 /// doc excluded).
 fn build_fixture() -> (SegmentedHnswIndex, Vec<(u64, f32)>) {
     let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
-    let index =
-        SegmentedHnswIndex::open_or_create(storage as Arc<dyn Storage>, "vi", config()).unwrap();
+    let index = SegmentedHnswIndex::open_or_create(
+        storage as Arc<dyn Storage>,
+        "vi",
+        config(DistanceMetric::Euclidean),
+    )
+    .unwrap();
 
     // 4 commits = 4 sealed segments (no merge trigger in this test).
     // Segment 1: docs 0..10 at levels 0..10.
@@ -147,6 +151,92 @@ fn cross_segment_scores_match_bruteforce_on_disjoint_ranges() {
             got, want,
             "query at level {q_level}: cross-segment order must match brute force"
         );
+    }
+}
+
+/// The distances of the merged hits are those between the f32 query and the
+/// vectors the segments return, to the bit: not the segments' own, which
+/// round the query on the grid of each.
+#[test]
+fn hits_carry_the_distance_on_the_shared_basis() {
+    let (index, _) = build_fixture();
+    let searcher = index.searcher().unwrap();
+
+    // Numbers that are on the grid of no segment.
+    let vector = Vector::new((0..DIM).map(|i| 101.37 + 13.7 * i as f32).collect());
+    let mut q = query(&vector, 256);
+    let distances = |q: &VectorIndexQuery| -> Vec<(u64, f32)> {
+        let hits = searcher.search(q).unwrap().results;
+        hits.iter().map(|hit| (hit.doc_id, hit.distance)).collect()
+    };
+    let without_vectors = distances(&q);
+    assert_eq!(without_vectors.len(), TOP_K);
+    q.params.include_vectors = true;
+    assert_eq!(distances(&q), without_vectors);
+    for hit in searcher.search(&q).unwrap().results {
+        let stored = hit.vector.expect("asked for the vectors");
+        let exact = DistanceMetric::Euclidean
+            .distance(&vector.data, &stored.data)
+            .unwrap();
+        assert_eq!(hit.distance, exact, "doc {}", hit.doc_id);
+    }
+}
+
+/// Issue #2085: a hit whose final score passes `min_similarity` comes back.
+/// The segments used to drop hits by their own scores, which int8 rounds.
+#[test]
+fn min_similarity_keeps_every_hit_that_passes_it() {
+    let (index, _) = build_fixture();
+    let searcher = index.searcher().unwrap();
+    let mut dropped = Vec::new();
+    for tenth in 0..30 {
+        let vector = Vector::new(
+            (0..DIM)
+                .map(|i| tenth as f32 * 10.3 + 3.7 * i as f32)
+                .collect(),
+        );
+        let mut q = query(&vector, 256);
+        let all = searcher.search(&q).unwrap().results;
+        assert_eq!(all.len(), TOP_K);
+        for (rank, hit) in all.iter().enumerate() {
+            // The score of the hit itself: it and the nearer ones pass.
+            q.params.min_similarity = hit.similarity;
+            let kept = searcher.search(&q).unwrap().results;
+            if kept.len() <= rank {
+                dropped.push(format!(
+                    "query {tenth}: {} hits of {}",
+                    kept.len(),
+                    rank + 1
+                ));
+            }
+        }
+    }
+    assert!(dropped.is_empty(), "{}", dropped.join("\n"));
+}
+
+/// Issue #2085: the example of the issue. The product of a clamped query is
+/// below that of the query, so the threshold dropped the document.
+#[test]
+fn min_similarity_passes_a_product_with_a_query_outside_the_segment() {
+    let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+    let config = HnswIndexConfig {
+        dimension: 1,
+        ..config(DistanceMetric::DotProduct)
+    };
+    let index =
+        SegmentedHnswIndex::open_or_create(storage as Arc<dyn Storage>, "vi", config).unwrap();
+    let mut writer = index.writer().unwrap();
+    let vectors = (0..3u64).map(|i| (i, "v".to_string(), Vector::new(vec![i as f32])));
+    writer.add_vectors(vectors.collect()).unwrap();
+    writer.commit().unwrap();
+
+    let searcher = index.searcher().unwrap();
+    let mut q = query(&Vector::new(vec![10.0]), 256);
+    for (min_similarity, expected) in [(0.0, vec![2, 1, 0]), (5.0, vec![2, 1]), (15.0, vec![2])] {
+        q.params.min_similarity = min_similarity;
+        let hits = searcher.search(&q).unwrap().results;
+        let ids: Vec<u64> = hits.iter().map(|hit| hit.doc_id).collect();
+        assert_eq!(ids, expected, "min_similarity {min_similarity}");
     }
 }
 

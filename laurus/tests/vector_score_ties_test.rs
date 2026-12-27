@@ -28,10 +28,9 @@ fn line(i: usize) -> Point {
 }
 
 /// Documents whose product with the queries is negative, the last one's the
-/// least so. The second number keeps the queries within the values of the
-/// documents, which int8 clamps them to (Issue #2085).
+/// least so.
 fn against(i: usize) -> Point {
-    [i as f32 - 20.0, 1.0]
+    [i as f32 - 20.0, 0.0]
 }
 
 /// Documents at 91 to 167 degrees from the queries, the last one the nearest.
