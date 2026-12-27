@@ -353,6 +353,11 @@ impl SegmentManager {
         storage: Arc<dyn Storage>,
         layout: SegmentFileLayout,
     ) -> Result<Self> {
+        if config.max_vectors_per_segment == 0 {
+            return Err(LaurusError::invalid_config(
+                "a segment must be allowed to hold at least one vector or document",
+            ));
+        }
         let manager = Self {
             config,
             layouts: layouts_read_with(&layout),
@@ -1090,6 +1095,12 @@ impl SegmentManager {
         (self.config.max_vectors_per_segment / merge_factor).max(1)
     }
 
+    /// The most vectors a merge writes into one segment, unless the number
+    /// of segments has to go down.
+    pub(crate) fn max_vectors_per_segment(&self) -> u64 {
+        self.config.max_vectors_per_segment
+    }
+
     /// Check if any segments need merging.
     pub fn check_merge(&self, policy: &dyn MergePolicy) -> Option<MergeCandidate> {
         let segments_lock = self.segments.read();
@@ -1116,10 +1127,11 @@ impl SegmentManager {
         None
     }
 
-    /// Apply a merge result by replacing source segments with the merged segment.
+    /// Apply a merge result by replacing source segments with the merged
+    /// segments.
     ///
     /// [`Self::publish_merge`] publishes the manifest that lists the merged
-    /// segment instead of the sources. The sources' files are deleted only
+    /// segments instead of the sources. The sources' files are deleted only
     /// once that manifest is also synced: when the sync fails, a crash may
     /// bring back the previous manifest, which lists the sources, so their
     /// files stay for the next open's orphan sweep, which removes whichever
@@ -1130,25 +1142,29 @@ impl SegmentManager {
     /// # Returns
     ///
     /// `None` when the merge is published and synced, or the error of the
-    /// sync that failed after it was published. The merged segment replaces
+    /// sync that failed after it was published. The merged segments replace
     /// the sources in memory either way.
     ///
     /// # Errors
     ///
     /// Returns an error if the manifest was not published. The in-memory
     /// list and the manifest then still list the sources, and the merged
-    /// segment's files are left for the next open's orphan sweep.
+    /// segments' files are deleted (Issue #630): on a full disk each retry
+    /// would leave another copy of the index, and another manager over the
+    /// same storage, such as the one a failed rebuild of a field leaves in
+    /// use, can give one of their ids to a new segment, whose writer would
+    /// load the file it finds.
     pub fn apply_merge(
         &self,
         candidate: MergeCandidate,
-        merged_segment: ManagedSegmentInfo,
+        merged: Vec<ManagedSegmentInfo>,
     ) -> Result<Option<LaurusError>> {
         let source_ids: Vec<String> = candidate
             .segments
             .iter()
             .map(|s| s.segment_id.clone())
             .collect();
-        if let Some(sync_error) = self.publish_merge(candidate, merged_segment)? {
+        if let Some(sync_error) = self.publish_merge(candidate, merged)? {
             return Ok(Some(sync_error));
         }
         for segment_id in &source_ids {
@@ -1157,9 +1173,10 @@ impl SegmentManager {
         Ok(None)
     }
 
-    /// Publish a merge result: the manifest that lists the merged segment
-    /// instead of the sources is saved, and the in-memory list takes it only
-    /// once it is.
+    /// Publish a merge result: the manifest that lists the merged segments
+    /// instead of the sources is saved, once for all of them, and the
+    /// in-memory list takes them only once it is. There are several when a
+    /// full merge reached the limit on a segment's size (Issue #630).
     ///
     /// Unlike [`Self::apply_merge`], the sources' files stay on storage
     /// (Issue #1543): another manager opened over the same storage before
@@ -1171,34 +1188,46 @@ impl SegmentManager {
     /// # Returns
     ///
     /// `None` when the merge is published and synced, or the error of the
-    /// sync that failed after it was published. The merged segment replaces
+    /// sync that failed after it was published. The merged segments replace
     /// the sources in memory either way.
     ///
     /// # Errors
     ///
     /// Returns an error if the manifest was not published. The in-memory
     /// list and the manifest then still list the sources, and the merged
-    /// segment's files are left for the next open's orphan sweep.
+    /// segments' files are deleted (Issue #630): on a full disk each retry
+    /// would leave another copy of the index, and another manager over the
+    /// same storage, such as the one a failed rebuild of a field leaves in
+    /// use, can give one of their ids to a new segment, whose writer would
+    /// load the file it finds.
     pub fn publish_merge(
         &self,
         candidate: MergeCandidate,
-        mut merged_segment: ManagedSegmentInfo,
+        mut merged: Vec<ManagedSegmentInfo>,
     ) -> Result<Option<LaurusError>> {
         // Replace the engine's estimated size with the on-storage size of
-        // the merged segment file + sidecars (mirrors `add_segment`, #879).
-        self.stamp_kind(&mut merged_segment);
-        merged_segment.size_bytes = self.measure_segment_size(&merged_segment);
+        // each merged segment file + sidecars (mirrors `add_segment`, #879).
+        for segment in &mut merged {
+            self.stamp_kind(segment);
+            segment.size_bytes = self.measure_segment_size(segment);
+        }
         let mut segments_lock = self.segments.write();
 
-        // 1. Replace the sources with the merged segment, on a copy until
+        // 1. Replace the sources with the merged segments, on a copy until
         //    the manifest is published.
         let ids_to_remove: HashSet<_> = candidate.segments.iter().map(|s| &s.segment_id).collect();
         let mut merged_list = segments_lock.clone();
         merged_list.retain(|s| !ids_to_remove.contains(&s.segment_id));
-        merged_list.push(merged_segment);
+        merged_list.extend(merged.iter().cloned());
 
         // 2. Publish it (lock held — see `save_state_locked`).
-        let sync_error = self.save_state_until_published(&merged_list, self.last_wal_seq())?;
+        let sync_error = self
+            .save_state_until_published(&merged_list, self.last_wal_seq())
+            .inspect_err(|_| {
+                for segment in &merged {
+                    self.delete_unregistered_files(&segment.segment_id);
+                }
+            })?;
         *segments_lock = merged_list;
         Ok(sync_error)
     }
@@ -1835,7 +1864,7 @@ mod tests {
                 total_size: 0,
             };
             reopened
-                .publish_merge(candidate, create_info("segment_000002", 150))
+                .publish_merge(candidate, vec![create_info("segment_000002", 150)])
                 .unwrap();
             assert_eq!(
                 kinds(&reopened),
@@ -1937,7 +1966,7 @@ mod tests {
             };
             let mut merged = create_info("segment_000000", 1);
             merged.kind = kind.map(str::to_string);
-            manager.publish_merge(candidate, merged).unwrap();
+            manager.publish_merge(candidate, vec![merged]).unwrap();
             let listed = manager.get_segment("segment_000000").unwrap();
             assert_eq!(listed.size_bytes, size, "merged, {kind:?}");
             manager.remove_segment("segment_000000").unwrap();
@@ -2281,7 +2310,8 @@ mod tests {
             let previous_manifest = read_file(inner.as_ref(), MANIFEST_FILE);
 
             failing.armed.store(true, Ordering::SeqCst);
-            let merged = manager.apply_merge(merge_candidate(&manager), create_info(MERGED, 20));
+            let merged =
+                manager.apply_merge(merge_candidate(&manager), vec![create_info(MERGED, 20)]);
             failing.armed.store(false, Ordering::SeqCst);
             let sync_error = merged
                 .expect("the merge is published")
@@ -2344,7 +2374,7 @@ mod tests {
         failing.armed.store(true, Ordering::SeqCst);
         failing.fail_rename.store(true, Ordering::SeqCst);
         let error = manager
-            .apply_merge(merge_candidate(&manager), create_info(MERGED, 20))
+            .apply_merge(merge_candidate(&manager), vec![create_info(MERGED, 20)])
             .unwrap_err();
         assert!(error.to_string().contains("injected failure"), "{error}");
         assert_eq!(segment_ids(&manager), MERGE_SOURCES);

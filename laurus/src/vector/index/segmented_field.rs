@@ -246,7 +246,7 @@ impl SegmentedVectorField {
                 .map(|s| s.segment_id.clone())
                 .collect();
 
-            let sync_error = self.segment_manager.apply_merge(candidate, info)?;
+            let sync_error = self.segment_manager.apply_merge(candidate, vec![info])?;
 
             for id in &source_ids {
                 self.reader_cache.invalidate(id);

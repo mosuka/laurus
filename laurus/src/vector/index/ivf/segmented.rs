@@ -91,6 +91,10 @@ impl SegmentedBackend for IvfSegmentedBackend {
         Arc::clone(&config.embedder)
     }
 
+    fn max_vectors_per_segment(config: &Self::Config) -> u64 {
+        config.max_vectors_per_segment
+    }
+
     fn auto_compaction(config: &Self::Config) -> bool {
         config.auto_compaction
     }
@@ -145,8 +149,9 @@ impl SegmentedBackend for IvfSegmentedBackend {
         storage: &Arc<dyn Storage>,
         bitmap: Option<Arc<DeletionBitmap>>,
         segments: Vec<ManagedSegmentInfo>,
-        new_segment_id: String,
-    ) -> Result<ManagedSegmentInfo> {
+        max_vectors: u64,
+        new_segment_id: &mut dyn FnMut() -> String,
+    ) -> Result<Vec<ManagedSegmentInfo>> {
         let mut engine = MergeEngine::new(
             storage.clone(),
             config.clone(),
@@ -156,8 +161,8 @@ impl SegmentedBackend for IvfSegmentedBackend {
             engine.set_deletion_bitmap(bitmap);
         }
         Ok(engine
-            .merge_segments(segments, new_segment_id)?
-            .merged_segment)
+            .merge_segments_up_to(segments, max_vectors, new_segment_id)?
+            .merged)
     }
 }
 

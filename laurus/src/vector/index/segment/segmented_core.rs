@@ -441,13 +441,15 @@ impl SegmentedCore {
         Ok(deleted as f64 / total as f64 >= threshold)
     }
 
-    /// Merge `segments` into one new segment and publish it in the manifest.
+    /// Merge `segments` into new segments and publish them in the manifest,
+    /// in one save.
     ///
     /// `merge` receives `deletions` (the [`Self::deletion_snapshot`] the
-    /// merge filters with), the source segments and a freshly allocated
-    /// segment id, writes the merged segment, and returns its info. The
-    /// source segments are then replaced by it, and their files deleted or
-    /// kept as `source_files` says (see [`SegmentManager::apply_merge`] and
+    /// merge filters with), the source segments and a function that
+    /// allocates a segment id, writes the merged segments, and returns their
+    /// infos. The source segments are then replaced by them, and their files
+    /// deleted or kept as `source_files` says (see
+    /// [`SegmentManager::apply_merge`] and
     /// [`SegmentManager::publish_merge`]).
     ///
     /// # Returns
@@ -458,7 +460,9 @@ impl SegmentedCore {
     ///
     /// # Errors
     ///
-    /// Returns an error if the merge failed before it was published.
+    /// Returns an error if the merge failed before it was published. What
+    /// `merge` wrote is then deleted, so that a full disk gets the space back
+    /// before a commit tries the merge again.
     pub(crate) fn merge_segments(
         &self,
         segments: Vec<ManagedSegmentInfo>,
@@ -467,11 +471,20 @@ impl SegmentedCore {
         merge: impl FnOnce(
             Option<Arc<DeletionBitmap>>,
             Vec<ManagedSegmentInfo>,
-            String,
-        ) -> Result<ManagedSegmentInfo>,
+            &mut dyn FnMut() -> String,
+        ) -> Result<Vec<ManagedSegmentInfo>>,
     ) -> Result<(Vec<String>, Option<LaurusError>)> {
-        let new_segment_id = self.manager.generate_segment_id();
-        let merged = merge(deletions, segments.clone(), new_segment_id)?;
+        let mut new_ids = Vec::new();
+        let merged = merge(deletions, segments.clone(), &mut || {
+            let id = self.manager.generate_segment_id();
+            new_ids.push(id.clone());
+            id
+        })
+        .inspect_err(|_| {
+            for id in &new_ids {
+                self.manager.delete_unregistered_files(id);
+            }
+        })?;
 
         let source_ids = segments.iter().map(|s| s.segment_id.clone()).collect();
         let candidate = MergeCandidate {
@@ -899,6 +912,16 @@ mod tests {
         );
     }
 
+    /// Write the one file of segment `id` and return its info.
+    fn write_merged(storage: &Arc<dyn Storage>, id: String, count: u64) -> ManagedSegmentInfo {
+        let mut output = storage.create_output(&format!("{id}.test")).unwrap();
+        output.close().unwrap();
+        ManagedSegmentInfo::new(id, count, 0, 2)
+    }
+
+    /// Several merged segments (Issue #630) replace the sources in one save
+    /// of the manifest, or a crash between two would lose documents or bring
+    /// back the ones a source holds beside a merged segment.
     #[test]
     fn test_merge_segments_publishes_and_returns_the_sources() {
         let storage = memory_storage();
@@ -913,14 +936,12 @@ mod tests {
                 vec![first.clone(), second.clone()],
                 core.deletion_snapshot().unwrap(),
                 SourceFiles::Delete,
-                |bitmap, segments, id| {
-                    storage
-                        .create_output(&format!("{id}.test"))
-                        .unwrap()
-                        .close()
-                        .unwrap();
+                |bitmap, segments, new_id| {
                     seen = Some((bitmap.is_some_and(|b| b.is_deleted(9)), segments.len()));
-                    Ok(ManagedSegmentInfo::new(id, 7, 0, 0))
+                    Ok(vec![
+                        write_merged(&storage, new_id(), 5),
+                        write_merged(&storage, new_id(), 2),
+                    ])
                 },
             )
             .unwrap();
@@ -928,24 +949,44 @@ mod tests {
         assert_eq!(seen, Some((true, 2)), "the merge sees the bitmap");
         assert!(sync_error.is_none(), "{sync_error:?}");
         assert_eq!(replaced, vec![first.segment_id, second.segment_id]);
-        let segments = core.manager().list_segments();
-        assert_eq!(segments.len(), 1);
-        assert_eq!(segments[0].vector_count, 7);
-        assert!(!replaced.iter().any(|id| segments[0].segment_id == *id));
+        for segments in [
+            core.manager().list_segments(),
+            open(&storage).manager().list_segments(),
+        ] {
+            let counts: Vec<u64> = segments.iter().map(|s| s.vector_count).collect();
+            assert_eq!(counts, [5, 2]);
+            assert_ne!(segments[0].segment_id, segments[1].segment_id);
+            for segment in &segments {
+                assert!(!replaced.contains(&segment.segment_id));
+                assert_eq!(segment.kind.as_deref(), Some("test"));
+                assert!(storage.file_exists(&format!("{}.test", segment.segment_id)));
+            }
+        }
         assert!(!storage.file_exists(&format!("{}.test", replaced[0])));
     }
 
+    /// A merge that fails after it wrote a segment (Issue #630) leaves the
+    /// sources listed, and none of its own files.
     #[test]
     fn test_failed_merge_leaves_the_manifest_alone() {
         let storage = memory_storage();
         let core = open(&storage);
         let first = add_segment(&core, 3);
 
-        let result =
-            core.merge_segments(vec![first.clone()], None, SourceFiles::Delete, |_, _, _| {
+        let mut written = None;
+        let result = core.merge_segments(
+            vec![first.clone()],
+            None,
+            SourceFiles::Delete,
+            |_, _, new_id| {
+                written = Some(write_merged(&storage, new_id(), 2).segment_id);
                 Err(LaurusError::internal("merge failed"))
-            });
+            },
+        );
         assert!(result.is_err());
+        let written = written.unwrap();
+        assert_ne!(written, first.segment_id);
+        assert!(!storage.file_exists(&format!("{written}.test")));
         let segments = core.manager().list_segments();
         assert_eq!(segments.len(), 1);
         assert_eq!(segments[0].segment_id, first.segment_id);

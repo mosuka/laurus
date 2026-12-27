@@ -663,12 +663,12 @@ impl VectorIndex for MultiFieldVectorIndex {
             Arc::new(PrefixedStorage::new(name.to_string(), self.storage.clone()));
         let index = open_field_index(field_storage, name, new_config.clone())?;
 
-        // Force-merge every existing segment into one new segment under
-        // the new config. The merge writes the new segment fully before it
+        // Force-merge every existing segment into new ones under the new
+        // config. The merge writes the new segments fully before it
         // publishes the manifest, so an error here means nothing was
         // published, and the field keeps its existing index over untouched
         // data. Once the merge has published, the manifest lists only the
-        // merged segment and only the new index can read the field, so it
+        // merged segments and only the new index can read the field, so it
         // replaces the old one whatever a later step returns (Issue #1538).
         //
         // The merge stops once it has published (Issue #1543). Until the

@@ -144,6 +144,8 @@ enum Fault {
     CreateSegment(Kind),
     /// Renaming the field's manifest into place fails.
     RenameManifest,
+    /// That fails, and so does deleting a segment file.
+    RenameManifestAndDelete,
     /// The sync after the rename of the field's manifest fails.
     SyncManifest,
     /// Deleting a segment file fails, as on Windows while it is mapped.
@@ -289,7 +291,8 @@ impl Storage for TestStorage {
         self.inner.file_exists(name)
     }
     fn delete_file(&self, name: &str) -> Result<()> {
-        if self.armed(Fault::DeleteSegment) && is_segment_file(name) {
+        let fails = [Fault::DeleteSegment, Fault::RenameManifestAndDelete];
+        if fails.iter().any(|fault| self.armed(*fault)) && is_segment_file(name) {
             return Err(self.inject(&format!("delete {name}")));
         }
         self.inner.delete_file(name)?;
@@ -307,7 +310,8 @@ impl Storage for TestStorage {
     }
     fn rename_file(&self, old_name: &str, new_name: &str) -> Result<()> {
         if new_name == MANIFEST {
-            if self.armed(Fault::RenameManifest) {
+            let fails = [Fault::RenameManifest, Fault::RenameManifestAndDelete];
+            if fails.iter().any(|fault| self.armed(*fault)) {
                 return Err(self.inject(&format!("rename {old_name}")));
             }
             self.manifest_renamed.store(true, Ordering::SeqCst);
@@ -899,14 +903,19 @@ async fn a_crash_at_any_step_leaves_every_vector_readable_under_either_schema() 
 }
 
 /// A change of kind that fails before it publishes leaves the field as it
-/// was, also when the failed rebuild left a file under the number the next
-/// segment takes: a reopen reclaims it, and the change succeeds when tried
-/// again.
+/// was, without a file of the new kind (Issue #630), and the change succeeds
+/// when tried again. That holds too when the storage refuses to delete the
+/// file, which then stays under the number the next segment takes: a reopen
+/// reclaims it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_change_of_kind_leaves_the_field_as_it_was() {
     let mut failures = Vec::new();
     for (pair, from, to) in pairs() {
-        for fault in [Fault::CreateSegment(to), Fault::RenameManifest] {
+        for fault in [
+            Fault::CreateSegment(to),
+            Fault::RenameManifest,
+            Fault::RenameManifestAndDelete,
+        ] {
             let what = format!("{pair}, {fault:?}");
             let storage = TestStorage::new();
             let engine = open(&storage, from.option()).await.unwrap();
@@ -928,7 +937,7 @@ async fn a_failed_change_of_kind_leaves_the_field_as_it_was() {
             report(&mut failures, &what, wrong_documents(&engine, &live).await);
 
             // The next segment of the field has the number the failed one
-            // had; under both kinds, if the failure left its file.
+            // had; under both kinds, if the failed one's file is still there.
             put(&engine, &mut live, 30, 30).await;
             engine.commit().await.unwrap();
             report(&mut failures, &what, wrong_documents(&engine, &live).await);
@@ -937,7 +946,7 @@ async fn a_failed_change_of_kind_leaves_the_field_as_it_was() {
                 .into_iter()
                 .filter(|file| file.ends_with(&format!(".{}", to.suffix())))
                 .collect();
-            if fault == Fault::RenameManifest {
+            if fault == Fault::RenameManifestAndDelete {
                 let number = left.first().map(|file| file.split('.').next().unwrap());
                 let same_number = listed(&storage)
                     .iter()
@@ -947,6 +956,8 @@ async fn a_failed_change_of_kind_leaves_the_field_as_it_was() {
                         "{what}: the failure left {left:?}, none under a number listed since"
                     ));
                 }
+            } else if !left.is_empty() {
+                failures.push(format!("{what}: the failure left {left:?}"));
             }
             drop(engine);
 

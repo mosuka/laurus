@@ -409,8 +409,8 @@ impl Shared {
             .collect();
         let manager = self.core.manager();
         let sync_error = match source_files {
-            SourceFiles::Delete => manager.apply_merge(candidate, merged)?,
-            SourceFiles::Keep => manager.publish_merge(candidate, merged)?,
+            SourceFiles::Delete => manager.apply_merge(candidate, vec![merged])?,
+            SourceFiles::Keep => manager.publish_merge(candidate, vec![merged])?,
         };
         Self::publish(&mut binary, &target, trained);
         for id in &source_ids {

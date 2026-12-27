@@ -74,6 +74,9 @@ pub trait SegmentedBackend: fmt::Debug + Send + Sync + 'static {
     /// Embedder, from `config`.
     fn embedder(config: &Self::Config) -> Arc<dyn Embedder>;
 
+    /// The most vectors a merge writes into one segment, from `config`.
+    fn max_vectors_per_segment(config: &Self::Config) -> u64;
+
     /// Whether automatic deletion-reclamation compaction is enabled.
     fn auto_compaction(config: &Self::Config) -> bool;
 
@@ -113,16 +116,18 @@ pub trait SegmentedBackend: fmt::Debug + Send + Sync + 'static {
         reader: Arc<dyn VectorIndexReader>,
     ) -> Result<Box<dyn VectorIndexSearcher>>;
 
-    /// Merge `segments`, each read as the kind it was written as, into one
-    /// new segment of this backend's kind named `new_segment_id`, filtered
-    /// through `bitmap` when `Some`, and return its info.
+    /// Merge `segments`, each read as the kind it was written as, into new
+    /// segments of this backend's kind of at most `max_vectors` vectors,
+    /// each named by `new_segment_id`, filtered through `bitmap` when
+    /// `Some`, and return their infos: at least one.
     fn merge_segments(
         config: &Self::Config,
         storage: &Arc<dyn Storage>,
         bitmap: Option<Arc<DeletionBitmap>>,
         segments: Vec<ManagedSegmentInfo>,
-        new_segment_id: String,
-    ) -> Result<ManagedSegmentInfo>;
+        max_vectors: u64,
+        new_segment_id: &mut dyn FnMut() -> String,
+    ) -> Result<Vec<ManagedSegmentInfo>>;
 
     /// Read the vector count and the dimension from the header of the
     /// primary file `file`, which a sealed segment and a legacy monolithic
@@ -237,9 +242,10 @@ impl<B: SegmentedBackend> SegmentedShared<B> {
         Ok(Arc::from(loaded.reader))
     }
 
-    /// Merge `segments` into one new segment, dropping the documents
-    /// `deletions` (a [`SegmentedCore::deletion_snapshot`]) marks, and drop
-    /// their cached readers. The sources' files are deleted or kept as
+    /// Merge `segments` into new segments of at most `max_vectors` vectors,
+    /// dropping the documents `deletions` (a
+    /// [`SegmentedCore::deletion_snapshot`]) marks, and drop the cached
+    /// readers of the sources. The sources' files are deleted or kept as
     /// `source_files` says.
     ///
     /// # Returns
@@ -255,6 +261,7 @@ impl<B: SegmentedBackend> SegmentedShared<B> {
         &self,
         config: &B::Config,
         segments: Vec<ManagedSegmentInfo>,
+        max_vectors: u64,
         deletions: Option<Arc<DeletionBitmap>>,
         source_files: SourceFiles,
     ) -> Result<(Vec<String>, Option<LaurusError>)> {
@@ -268,6 +275,7 @@ impl<B: SegmentedBackend> SegmentedShared<B> {
                     self.core.storage(),
                     deletions,
                     segments,
+                    max_vectors,
                     new_segment_id,
                 )
             },
@@ -355,7 +363,10 @@ impl<B: SegmentedBackend> SegmentedIndex<B> {
         // The manager's orphan sweep only touches `segment_NNNNNN.*` names,
         // so an unmigrated legacy file is never swept.
         let manager = Arc::new(SegmentManager::new(
-            SegmentManagerConfig::default(),
+            SegmentManagerConfig {
+                max_vectors_per_segment: B::max_vectors_per_segment(&config),
+                ..SegmentManagerConfig::default()
+            },
             storage.clone(),
             B::LAYOUT,
         )?);
@@ -444,6 +455,9 @@ impl<B: SegmentedBackend> SegmentedIndex<B> {
         let (_, sync_error) = self.shared.merge(
             &self.config(),
             candidate.segments,
+            // Into one segment: the policy selected no more than fit in it,
+            // or needs the number of segments to go down.
+            u64::MAX,
             deletions,
             SourceFiles::Delete,
         )?;
@@ -565,13 +579,16 @@ impl<B: SegmentedBackend> VectorIndex for SegmentedIndex<B> {
         if segments.is_empty() {
             return Ok(MergeCleanup::done(None));
         }
-        // Force-merge everything into one segment, filtering with a frozen
-        // copy of the deletions: a soft delete takes no writer lock and can
-        // land while the merge runs (Issue #1518).
+        // Force-merge everything into as few segments as the limit on their
+        // size allows, or an index of any size would be read into memory at
+        // once (Issue #630). Filter with a frozen copy of the deletions: a
+        // soft delete takes no writer lock and can land while the merge runs
+        // (Issue #1518).
         let deletions = self.shared.core.deletion_snapshot()?;
         let (source_ids, sync_error) = self.shared.merge(
             &self.config(),
             segments,
+            self.shared.core.manager().max_vectors_per_segment(),
             deletions.clone(),
             SourceFiles::Keep,
         )?;
@@ -1269,38 +1286,68 @@ mod tests {
         ]
     }
 
+    /// [`kinds`], with segments of at most `limit` vectors out of a merge,
+    /// and the compaction of a commit at a third of the documents deleted.
+    fn kinds_limited_to(limit: u64) -> Vec<(&'static str, VectorIndexTypeConfig)> {
+        let mut kinds = kinds();
+        for (_, config) in &mut kinds {
+            macro_rules! limit {
+                ($config:expr) => {{
+                    $config.max_vectors_per_segment = limit;
+                    $config.auto_compaction = true;
+                    $config.compaction_threshold = 0.33;
+                }};
+            }
+            match config {
+                VectorIndexTypeConfig::Flat(config) => limit!(config),
+                VectorIndexTypeConfig::HNSW(config) => limit!(config),
+                VectorIndexTypeConfig::IVF(config) => limit!(config),
+                other => panic!("not a segmented kind: {other:?}"),
+            }
+        }
+        kinds
+    }
+
+    /// Open, or create, the index of the kind `config` is for over `storage`.
+    fn open_index(
+        storage: Arc<dyn Storage>,
+        config: VectorIndexTypeConfig,
+    ) -> Box<dyn IndexUnderTest> {
+        use crate::vector::index::flat::segmented::SegmentedFlatIndex;
+        use crate::vector::index::ivf::segmented::SegmentedIvfIndex;
+
+        macro_rules! open {
+            ($index:ty, $config:expr) => {
+                Box::new(Arc::new(
+                    <$index>::open_or_create(storage, "vec", $config).unwrap(),
+                ))
+            };
+        }
+        match config {
+            VectorIndexTypeConfig::Flat(config) => open!(SegmentedFlatIndex, config),
+            VectorIndexTypeConfig::HNSW(config) => open!(SegmentedHnswIndex, config),
+            VectorIndexTypeConfig::IVF(config) => open!(SegmentedIvfIndex, config),
+            other => panic!("not a segmented kind: {other:?}"),
+        }
+    }
+
     /// Run `check` on a new index of the kind `config` is for, over memory
     /// storage.
     fn with_index(
         config: VectorIndexTypeConfig,
         check: impl FnOnce(Arc<dyn Storage>, &dyn IndexUnderTest),
     ) {
-        use crate::vector::index::flat::segmented::SegmentedFlatIndex;
-        use crate::vector::index::ivf::segmented::SegmentedIvfIndex;
-
         let storage: Arc<dyn Storage> =
             Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
-        match config {
-            VectorIndexTypeConfig::Flat(config) => check(
-                storage.clone(),
-                &Arc::new(SegmentedFlatIndex::open_or_create(storage, "vec", config).unwrap()),
-            ),
-            VectorIndexTypeConfig::HNSW(config) => check(
-                storage.clone(),
-                &Arc::new(SegmentedHnswIndex::open_or_create(storage, "vec", config).unwrap()),
-            ),
-            VectorIndexTypeConfig::IVF(config) => check(
-                storage.clone(),
-                &Arc::new(SegmentedIvfIndex::open_or_create(storage, "vec", config).unwrap()),
-            ),
-            other => panic!("not a segmented kind: {other:?}"),
-        }
+        check(storage.clone(), &*open_index(storage, config));
     }
 
     /// The index a test drives, whatever its backend.
     trait IndexUnderTest {
         fn index(&self) -> Arc<dyn VectorIndex>;
         fn segment_ids(&self) -> Vec<String>;
+        /// How many vectors each segment holds, the most first.
+        fn segment_sizes(&self) -> Vec<u64>;
         fn caches_reader(&self, segment_id: &str) -> bool;
         fn deleted_count(&self) -> u64;
         /// How many vectors, and how many bytes, fill the buffer of a writer.
@@ -1320,6 +1367,13 @@ mod tests {
                 .into_iter()
                 .map(|s| s.segment_id)
                 .collect()
+        }
+
+        fn segment_sizes(&self) -> Vec<u64> {
+            let segments = self.shared.core.manager().list_segments();
+            let mut sizes: Vec<u64> = segments.iter().map(|s| s.vector_count).collect();
+            sizes.sort_unstable_by(|a, b| b.cmp(a));
+            sizes
         }
 
         fn caches_reader(&self, segment_id: &str) -> bool {
@@ -1543,6 +1597,206 @@ mod tests {
             with_index(config, |_, under_test| {
                 assert_eq!(under_test.buffer_limits(), (100_000, 256 << 20), "{kind}");
             });
+        }
+    }
+
+    /// Commit documents `ids`, each in a segment of its own and at as many
+    /// degrees as its id.
+    fn commit_degrees(index: &dyn VectorIndex, ids: impl IntoIterator<Item = u64>) {
+        for id in ids {
+            let mut writer = index.writer().unwrap();
+            put(&mut *writer, id, id);
+            writer.commit().unwrap();
+        }
+    }
+
+    /// Issue #630: a full merge, whether asked for or run by a commit that
+    /// finds enough documents deleted, writes no segment over the limit. It
+    /// brings no deleted or replaced document back, and a later change of a
+    /// document in any of its segments wins over it.
+    #[test]
+    fn a_full_merge_writes_no_segment_over_the_limit() {
+        for by_commit in [false, true] {
+            for (kind, config) in kinds_limited_to(3) {
+                let case = format!("{kind}, by a commit: {by_commit}");
+                with_index(config.clone(), |storage, under_test| {
+                    let index = under_test.index();
+                    commit_degrees(&*index, 1..=9);
+                    let mut writer = index.writer().unwrap();
+                    put(&mut *writer, 4, 80);
+                    writer.commit().unwrap();
+                    drop(writer);
+                    index.soft_delete_document(2).unwrap();
+                    if by_commit {
+                        assert!(!index.maybe_auto_compact().unwrap(), "{case}");
+                        for id in [7, 9, 1] {
+                            index.soft_delete_document(id).unwrap();
+                        }
+                        assert!(index.maybe_auto_compact().unwrap(), "{case}");
+                    } else {
+                        index.optimize().unwrap();
+                    }
+
+                    let mut expected = vec![(3, 3), (4, 80), (5, 5), (6, 6), (8, 8)];
+                    let mut sizes = vec![3, 2];
+                    if !by_commit {
+                        expected.extend([(1, 1), (7, 7), (9, 9)]);
+                        expected.sort_unstable();
+                        sizes = vec![3, 3, 2];
+                    }
+                    assert_eq!(under_test.segment_sizes(), sizes, "{case}");
+                    let ids = under_test.segment_ids();
+                    assert_eq!(segment_files(&storage), ids.into_iter().collect(), "{case}");
+                    assert_eq!(under_test.deleted_count(), 0, "{case}");
+                    assert_eq!(documents(&*index), expected, "{case}");
+
+                    let mut writer = index.writer().unwrap();
+                    for change in &mut expected {
+                        change.1 += 90;
+                        put(&mut *writer, change.0, change.1);
+                    }
+                    writer.commit().unwrap();
+                    index.persist_deletions().unwrap();
+                    assert_eq!(documents(&*index), expected, "{case}, replaced");
+                    let reopened = open_index(storage, config);
+                    assert_eq!(documents(&*reopened.index()), expected, "{case}, reopened");
+                });
+            }
+        }
+    }
+
+    /// Issue #630: a merge the number of segments calls for writes one
+    /// segment, over the limit or not, or the number would not go down.
+    #[test]
+    fn a_merge_past_the_most_segments_is_not_split() {
+        for (kind, config) in kinds_limited_to(3) {
+            with_index(config, |_, under_test| {
+                let index = under_test.index();
+                commit_degrees(&*index, 1..=101);
+                assert!(index.maybe_auto_compact().unwrap(), "{kind}");
+                let sizes = under_test.segment_sizes();
+                assert_eq!((sizes.len(), sizes[0], sizes[1]), (92, 10, 1), "{kind}");
+            });
+        }
+    }
+
+    /// Issue #630: when a full merge cannot write one of its segments, or
+    /// cannot publish them, the index stays as it was, and the segments it
+    /// wrote are deleted. Otherwise a full disk would not get the space back,
+    /// and the index a failed rebuild leaves in use, which gives the same ids
+    /// to its next segments, would load them.
+    #[test]
+    fn a_full_merge_that_fails_leaves_the_index_as_it_was() {
+        use crate::storage::manifest::test_support::FailSyncAfterRename;
+
+        for (kind, config) in kinds_limited_to(2) {
+            // The merge writes segments 5, 6 and 7, after the five sources.
+            let second: &'static str = Box::leak(format!("segment_000006.{kind}").into_boxed_str());
+            for target in [second, "segments.json"] {
+                let case = format!("{kind}, {target}");
+                let faults = Arc::new(FailSyncAfterRename::new(
+                    Arc::new(MemoryStorage::new(MemoryStorageConfig::default())),
+                    target,
+                ));
+                let storage: Arc<dyn Storage> = faults.clone();
+                let under_test = open_index(storage.clone(), config.clone());
+                let index = under_test.index();
+                commit_degrees(&*index, 0..5);
+                index.soft_delete_document(1).unwrap();
+                let sources = under_test.segment_ids();
+                let expected = [(0, 0), (2, 2), (3, 3), (4, 4)];
+
+                faults.fail_rename.store(true, Ordering::SeqCst);
+                faults.armed.store(true, Ordering::SeqCst);
+                index.optimize().unwrap_err();
+                assert_eq!(faults.failures.load(Ordering::SeqCst), 1, "{case}");
+                faults.armed.store(false, Ordering::SeqCst);
+
+                assert_eq!(under_test.segment_ids(), sources, "{case}");
+                assert_eq!(under_test.deleted_count(), 1, "{case}");
+                assert_eq!(documents(&*index), expected, "{case}");
+                let files = segment_files(&storage);
+                assert_eq!(files, sources.into_iter().collect(), "{case}");
+
+                index.optimize().unwrap();
+                assert_eq!(under_test.segment_sizes(), [2, 2], "{case}");
+                assert_eq!(under_test.deleted_count(), 0, "{case}");
+                assert_eq!(documents(&*index), expected, "{case}");
+            }
+        }
+    }
+
+    /// Issue #630: rebuilding a field under another kind, which merges its
+    /// segments through an index of that kind, splits its output too, and
+    /// replaces every segment of the old kind.
+    #[test]
+    fn a_rebuild_under_another_kind_is_split_at_the_limit() {
+        for (old, old_config) in kinds() {
+            for (new, config) in kinds_limited_to(2) {
+                let case = format!("{old} to {new}");
+                with_index(old_config.clone(), |storage, under_test| {
+                    let index = under_test.index();
+                    commit_degrees(&*index, 1..=6);
+                    index.soft_delete_document(5).unwrap();
+                    index.persist_deletions().unwrap();
+
+                    let rebuilt = open_index(storage.clone(), config);
+                    let cleanup = rebuilt.index().publish_full_merge().unwrap();
+                    assert!(cleanup.run().is_none(), "{case}");
+                    assert_eq!(rebuilt.segment_sizes(), [2, 2, 1], "{case}");
+                    assert_eq!(rebuilt.index().segments_of_other_kinds(), 0, "{case}");
+                    assert_eq!(
+                        documents(&*rebuilt.index()),
+                        [(1, 1), (2, 2), (3, 3), (4, 4), (6, 6)],
+                        "{case}"
+                    );
+                    assert_eq!(segment_files(&storage).len(), 3, "{case}");
+                });
+            }
+        }
+    }
+
+    /// Issue #630: a field whose rebuild failed goes on with its old index,
+    /// whose next segment has the id of the first one the rebuild wrote. It
+    /// holds only what the old index writes into it.
+    #[test]
+    fn a_failed_rebuild_leaves_no_segment_the_old_index_would_load() {
+        use crate::storage::manifest::test_support::FailSyncAfterRename;
+
+        for (kind, config) in kinds_limited_to(2) {
+            let faults = Arc::new(FailSyncAfterRename::new(
+                Arc::new(MemoryStorage::new(MemoryStorageConfig::default())),
+                "segments.json",
+            ));
+            let storage: Arc<dyn Storage> = faults.clone();
+            let old = open_index(storage.clone(), config.clone());
+            let index = old.index();
+            commit_degrees(&*index, 1..=3);
+
+            let rebuilt = open_index(storage, config).index();
+            faults.fail_rename.store(true, Ordering::SeqCst);
+            faults.armed.store(true, Ordering::SeqCst);
+            assert!(rebuilt.publish_full_merge().is_err(), "{kind}");
+            faults.armed.store(false, Ordering::SeqCst);
+
+            commit_degrees(&*index, [4]);
+            assert_eq!(old.segment_sizes(), [1, 1, 1, 1], "{kind}");
+            let expected = [(1, 1), (2, 2), (3, 3), (4, 4)];
+            assert_eq!(documents(&*index), expected, "{kind}");
+        }
+    }
+
+    /// Issue #630: segments of at most no vector are refused.
+    #[test]
+    fn an_index_refuses_a_limit_of_no_vector_a_segment() {
+        let storage = || Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        for (limit, opens) in [(0, false), (1, true)] {
+            let config = HnswIndexConfig {
+                max_vectors_per_segment: limit,
+                ..hnsw(2, None)
+            };
+            let opened = SegmentedHnswIndex::open_or_create(storage(), "vec", config);
+            assert_eq!(opened.is_ok(), opens, "limit {limit}");
         }
     }
 

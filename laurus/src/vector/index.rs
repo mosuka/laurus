@@ -137,9 +137,10 @@ pub trait VectorIndex: Send + Sync + std::fmt::Debug {
         self.optimize().map(|()| None)
     }
 
-    /// Merge every segment into one and publish it, as
-    /// [`Self::optimize_until_published`] does, but leave what follows the
-    /// publish to the returned [`MergeCleanup`] (Issue #1543).
+    /// Merge every segment into as few as the limit on their size allows
+    /// (Issue #630) and publish them, as [`Self::optimize_until_published`]
+    /// does, but leave what follows the publish to the returned
+    /// [`MergeCleanup`] (Issue #1543).
     ///
     /// [`Self::rebuild_field`] merges a second index opened over a field's
     /// files and then swaps it in. Until the swap, the field's current

@@ -86,10 +86,13 @@ impl MergePolicy for SimpleMergePolicy {
 /// - **Tier full** — some window of `merge_factor` generation-adjacent,
 ///   size-similar segments exists (steady-state ingest: the newest tier
 ///   fills up every `merge_factor` commits and collapses upward).
-/// - **Hard bound** — the segment count exceeds
-///   [`SegmentManagerConfig::max_segments`]; falls back to the cheapest
-///   contiguous window regardless of similarity, so growth stays bounded
-///   even under adversarial size distributions.
+/// - **Hard bound** — more than [`SegmentManagerConfig::max_segments`]
+///   segments hold fewer than
+///   [`SegmentManagerConfig::max_vectors_per_segment`]; falls back to the
+///   cheapest contiguous window regardless of similarity, so growth stays
+///   bounded even under adversarial size distributions. Full segments are
+///   not counted: a full merge writes as many of them as the index takes
+///   (Issue #630), and merging those again would undo its split.
 ///
 /// Windows whose merged size would exceed
 /// [`SegmentManagerConfig::max_vectors_per_segment`] are skipped (except
@@ -145,10 +148,14 @@ impl MergePolicy for TieredMergePolicy {
         }
 
         // Hard bound: over the segment cap, merge the cheapest contiguous
-        // window regardless of similarity so the count stays bounded.
-        if segments.len() > config.max_segments as usize {
+        // window regardless of similarity so the count stays bounded. The
+        // window holds a segment that is not full, so that each merge leaves
+        // fewer of the ones the bound counts.
+        let not_full = |s: &ManagedSegmentInfo| s.vector_count < config.max_vectors_per_segment;
+        if segments.iter().filter(|s| not_full(s)).count() > config.max_segments as usize {
             let best = by_generation
                 .windows(merge_factor)
+                .filter(|w| w.iter().any(|s| not_full(s)))
                 .min_by_key(|w| w.iter().map(|s| s.vector_count).sum::<u64>())?;
             return Some(best.iter().map(|s| s.segment_id.clone()).collect());
         }
@@ -227,5 +234,43 @@ mod tests {
         assert!(candidates.contains(&"2".to_string()));
         assert!(candidates.contains(&"3".to_string()));
         assert!(candidates.contains(&"4".to_string()));
+    }
+
+    /// Issue #630: the bound on the number of segments counts the ones that
+    /// are not full. A full merge of a large index writes more full segments
+    /// than the bound, which the next commit must not merge again.
+    #[test]
+    fn the_bound_on_the_segments_leaves_full_ones_alone() {
+        let policy = TieredMergePolicy::new();
+        let config = SegmentManagerConfig {
+            max_vectors_per_segment: 1000,
+            max_segments: 5,
+            merge_factor: 3,
+            ..Default::default()
+        };
+        // 20 full segments, then the ones of `sizes`, the later the newer.
+        let candidates = |sizes: &[u64]| {
+            let segments: Vec<_> = std::iter::repeat_n(&1000, 20)
+                .chain(sizes)
+                .enumerate()
+                .map(|(i, &count)| ManagedSegmentInfo {
+                    generation: i as u64,
+                    ..create_info(&i.to_string(), count)
+                })
+                .collect();
+            policy.candidates(&segments, &config)
+        };
+        let ids = |ids: [&str; 3]| Some(ids.map(str::to_string).to_vec());
+
+        // No tier holds three of these.
+        let small = [900, 100, 1, 900, 100, 1];
+        assert_eq!(candidates(&[]), None);
+        assert_eq!(candidates(&small[..5]), None);
+        assert_eq!(candidates(&small), ids(["20", "21", "22"]));
+
+        // Beside segments far over the limit, three full ones hold the
+        // fewest vectors, but merging them would leave as many small ones.
+        let apart = [9000, 1, 9000, 1, 9000, 1, 9000, 1, 9000, 1, 9000, 1];
+        assert_eq!(candidates(&apart), ids(["21", "22", "23"]));
     }
 }
