@@ -8157,7 +8157,7 @@ mod tests {
     use crate::embedding::per_field::PerFieldEmbedder;
     use crate::embedding::precomputed::PrecomputedEmbedder;
     use crate::storage::memory::MemoryStorage;
-    use crate::vector::index::segment::segmented_index::test_hooks::small_buffer;
+    use crate::vector::index::segment::segmented_core::test_hooks::small_buffer;
     use std::collections::BTreeSet;
 
     /// Issue #1456: ties (identical fused score) must be ordered by
@@ -15296,6 +15296,84 @@ mod tests {
                 for (id, vector) in AXES {
                     assert_eq!(nearest_id(&engine, vector).await, [id]);
                 }
+            }
+        }
+    }
+
+    /// Issue #630: a multi-vector field writes its full buffer out before
+    /// the WAL append too. When that fails, the put fails alone and leaves
+    /// no record and no file. When the commit cannot save the field's
+    /// manifest, the segments written out stay for the next commit, which
+    /// registers each once, whether or not it must write the last one again.
+    #[tokio::test]
+    async fn failures_around_the_token_vectors_written_before_a_commit() {
+        use crate::engine::schema::FieldOption;
+        use crate::vector::core::distance::DistanceMetric;
+        use crate::vector::core::field::MultiVectorOption;
+
+        let _limits = small_buffer(1, usize::MAX);
+        let storage = FaultStorage::new();
+        let dyn_storage: Arc<dyn Storage> = storage.clone();
+        let option = MultiVectorOption::new(2).distance(DistanceMetric::DotProduct);
+        let schema = Schema::builder()
+            .add_field("title", FieldOption::Text(Default::default()))
+            .add_field("tokens", FieldOption::MultiVector(option))
+            .build();
+        let doc = |title: &str, x: f32| {
+            Document::builder()
+                .add_text("title", title)
+                .add_vector_array("tokens", vec![vec![x, 0.0], vec![0.0, x]])
+                .build()
+        };
+        let stored = |engine: &Engine, id: &str| {
+            let ids = engine.lexical.find_doc_ids_by_term("_id", id).unwrap();
+            let snapshot = engine.vector.multi_vector_snapshot("tokens").unwrap();
+            let rows = |doc_id: &u64| snapshot.vectors(*doc_id).unwrap().unwrap().into_owned();
+            ids.iter().map(rows).collect::<Vec<_>>()
+        };
+        let files = || vector_segment_files(&*dyn_storage, "tokens").len();
+        let engine = Engine::new(dyn_storage.clone(), schema.clone())
+            .await
+            .unwrap();
+
+        engine.put_document("a", doc("alpha", 1.0)).await.unwrap();
+        storage.fail_create(|name| name.ends_with(".mv.tmp"));
+        let wal_before = wal_bytes(&dyn_storage);
+        let err = engine
+            .put_document("a", doc("bravo", 2.0))
+            .await
+            .expect_err("the put must hit the failing flush");
+        assert!(err.to_string().contains("injected failure"), "{err}");
+        assert_eq!(wal_bytes(&dyn_storage), wal_before, "no record");
+        assert_eq!(titles(&engine, "a").await, ["alpha"]);
+        assert!(engine.write_stop_reason().is_none());
+        assert_eq!(files(), 0);
+
+        storage.disarm();
+        engine.put_document("b", doc("bravo", 2.0)).await.unwrap();
+        assert_eq!(files(), 1);
+        storage.fail_create(|name| name.starts_with("vector/tokens/segments.json"));
+        engine
+            .commit()
+            .await
+            .expect_err("the manifest cannot be saved");
+        assert_eq!(files(), 2);
+        storage.fail_create(|name| name.ends_with(".mv.tmp"));
+        engine
+            .commit()
+            .await
+            .expect_err("nor can the last segment be written again");
+        // The failed save may have published them.
+        assert_eq!(files(), 2);
+
+        storage.disarm();
+        engine.put_document("c", doc("charlie", 3.0)).await.unwrap();
+        engine.commit().await.unwrap();
+        assert_eq!(files(), 3);
+        for engine in [engine, Engine::new(dyn_storage, schema).await.unwrap()] {
+            assert_eq!(engine.vector.stats().unwrap().document_count, 3);
+            for (id, x) in [("a", 1.0), ("b", 2.0), ("c", 3.0)] {
+                assert_eq!(stored(&engine, id), [[x, 0.0, 0.0, x]], "{id}");
             }
         }
     }

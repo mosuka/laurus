@@ -1082,6 +1082,14 @@ impl SegmentManager {
         }
     }
 
+    /// The most vectors each segment of a full tier can hold for the tier to
+    /// fit in one merged segment.
+    pub(crate) fn tier_share(&self) -> u64 {
+        // `TieredMergePolicy` merges at least two segments.
+        let merge_factor = u64::from(self.config.merge_factor.max(2));
+        (self.config.max_vectors_per_segment / merge_factor).max(1)
+    }
+
     /// Check if any segments need merging.
     pub fn check_merge(&self, policy: &dyn MergePolicy) -> Option<MergeCandidate> {
         let segments_lock = self.segments.read();

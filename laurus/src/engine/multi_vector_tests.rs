@@ -21,11 +21,13 @@ use crate::lexical::query::term::TermQuery;
 use crate::lexical::search::searcher::LexicalSearchRequest;
 use crate::storage::Storage;
 use crate::storage::memory::{MemoryStorage, MemoryStorageConfig};
+use crate::storage::prefixed::PrefixedStorage;
 use crate::vector::core::distance::DistanceMetric;
 use crate::vector::core::field::{FlatOption, HnswOption, MultiVectorOption};
 use crate::vector::core::late_interaction::{dispatch_calls, max_sim, max_sim_dyn};
 use crate::vector::core::multi_vector::{MultiVectorStorage, binary_max_sim_tolerance};
 use crate::vector::core::vector::Vector;
+use crate::vector::index::segment::segmented_core::test_hooks::small_buffer;
 use crate::vector::search::searcher::{VectorSearchParams, VectorSearchQuery, VectorSearchRequest};
 use crate::vector::store::request::{FieldSelector, QueryVector};
 
@@ -1180,15 +1182,18 @@ fn pooled_schema(pool_factor: u32) -> Schema {
         .build()
 }
 
+/// A document of the 9 tokens [`binary_token`] gives `n`.
+fn pooled_doc(n: u64) -> Document {
+    Document::builder()
+        .add_text("title", format!("doc {n}"))
+        .add_vector_array(TOKENS, (0..9).map(|i| binary_token(n, i)).collect())
+        .build()
+}
+
 /// Put 8 documents of 9 tokens each (`d0` .. `d7`).
 async fn put_pooled_corpus(engine: &Engine) -> Result<()> {
     for n in 0..8 {
-        let tokens = (0..9).map(|i| binary_token(n, i)).collect();
-        let doc = Document::builder()
-            .add_text("title", format!("doc {n}"))
-            .add_vector_array(TOKENS, tokens)
-            .build();
-        engine.put_document(&format!("d{n}"), doc).await?;
+        engine.put_document(&format!("d{n}"), pooled_doc(n)).await?;
     }
     Ok(())
 }
@@ -1246,6 +1251,63 @@ async fn test_update_field_changing_a_pool_factor_discards_the_field() -> Result
     );
     assert!(outcome.schema.pending_reindex.contains(TOKENS));
     assert_eq!(stored_tokens(&engine, "d0"), None);
+    Ok(())
+}
+
+/// Issue #630: token vectors written out before a commit follow it: none is
+/// read until then, and the ones replaced or deleted meanwhile are gone after
+/// it. A crash before the commit instead leaves their files for the next open
+/// to delete, and the recovery, which writes full buffers out as puts do,
+/// brings the same rows back from the WAL, pooled once.
+#[tokio::test]
+async fn token_vectors_written_before_a_commit_follow_it_or_the_wal() -> Result<()> {
+    let _limits = small_buffer(1, usize::MAX);
+    for crash in [false, true] {
+        // Without a lock, so that the index opens again after the crash.
+        let storage: Arc<dyn Storage> = Arc::new(PrefixedStorage::new("index", self::storage()));
+        let files = || -> Vec<String> {
+            let names = storage.list_files().unwrap();
+            let mut names: Vec<_> = names.into_iter().filter(|n| n.ends_with(".mv")).collect();
+            names.sort();
+            names
+        };
+        let mut engine = Engine::new(storage.clone(), pooled_schema(2)).await?;
+        put_pooled_corpus(&engine).await?;
+        engine.put_document("d1", pooled_doc(101)).await?;
+        engine.delete_documents("d2").await?;
+        let before = files();
+        // One before each of the nine puts but the first.
+        assert_eq!(before.len(), 8, "crash: {crash}");
+        let written = internal_ids(&engine, "d0")[0];
+        let snapshot = engine.vector.multi_vector_snapshot(TOKENS)?;
+        assert_eq!(snapshot.vectors(written)?, None, "crash: {crash}");
+
+        if crash {
+            std::mem::forget(engine);
+            engine = Engine::new(storage.clone(), pooled_schema(2)).await?;
+            assert!(files().iter().all(|name| !before.contains(name)));
+        }
+        engine.commit().await?;
+        assert_eq!(files().len(), 9, "crash: {crash}");
+
+        let direct = Engine::new(self::storage(), pooled_schema(2)).await?;
+        put_pooled_corpus(&direct).await?;
+        direct.put_document("d1", pooled_doc(101)).await?;
+        direct.commit().await?;
+        for n in 0..8 {
+            let id = format!("d{n}");
+            let expected = if n == 2 {
+                None
+            } else {
+                stored_tokens(&direct, &id)
+            };
+            assert_eq!(
+                stored_tokens(&engine, &id),
+                expected,
+                "{id}, crash: {crash}"
+            );
+        }
+    }
     Ok(())
 }
 

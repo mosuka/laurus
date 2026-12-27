@@ -844,6 +844,22 @@ for each token vector, with no corpus- or segment-trained state — which is
 what lets a segment merge copy rows byte-for-byte instead of
 re-quantizing on every merge.
 
+As for the ANN index types, a field's writer writes its token vectors out
+as a segment before the commit once they fill its buffer: at an estimated
+256 MiB, or at 1,638 documents, whichever comes first
+([#630](https://github.com/mosuka/laurus/issues/630)). A merge combines
+ten segments into one of at most 16,384 documents, and a tenth of that is
+1,638. The buffer holds the vectors as f32 whatever the `storage`, so
+documents of 300 × 128 tokens reach 256 MiB first, at about 1,550 of them.
+There is no graph to build, so the `put` or `add` that finds the buffer
+full waits for little more than the write of the file: 0.2 to 0.4 seconds
+for 256 MiB on an AMD Ryzen AI Max+ 395 with an NVMe SSD. The segment is
+searched, registered and recovered after a crash as **Full buffers**
+describes in
+[Segment-per-commit layout](#segment-per-commit-layout-default-for-all-three-index-types).
+Merges of a multi-vector field copy its rows from file to file, without
+reading them all into memory.
+
 Changing `storage` on an existing field is a
 [Reindex change](../schema_and_fields.md#multi-vector-fields):
 `Engine::update_field` with `reindex: true` rebuilds the field's existing
@@ -874,13 +890,13 @@ the float query vectors are scored against the stored bits directly,
 without decoding the rows (see
 [Cost](../search/vector_search.md#cost)).
 
-- **The field learns `c` and `w` once**, from the first commit or merge
-  that holds at least 2,048 token vectors (a sample of at most 16,384 of
-  them, spread over the documents). Every later segment is encoded with
-  them, and every `Binary` segment stores its own copy (4 bytes per
-  dimension), so each segment decodes on its own and merges copy rows
-  verbatim. They are never re-learned, so they do not follow a corpus that
-  drifts afterwards.
+- **The field learns `c` and `w` once**, from the first segment, written
+  or merged, that holds at least 2,048 token vectors (a sample of at most
+  16,384 of them, spread over the documents). Every later segment is
+  encoded with them, and every `Binary` segment stores its own copy (4
+  bytes per dimension), so each segment decodes on its own and merges copy
+  rows verbatim. They are never re-learned, so they do not follow a corpus
+  that drifts afterwards.
 - **Until then, the field writes its segments as `F16`.** A merge that
   brings at least 2,048 token vectors together learns the parameters and
   converts them; converting an existing field to `Binary` with
