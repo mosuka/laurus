@@ -5,6 +5,7 @@ use std::sync::Arc;
 use crate::error::{LaurusError, Result};
 use crate::storage::Storage;
 use crate::util::alloc_bounds::{checked_capacity, checked_capacity_u64, checked_usize};
+use crate::vector::core::distance::DistanceMetric;
 use crate::vector::core::rerank::RerankStorageKind;
 use crate::vector::core::vector::Vector;
 use crate::vector::index::HnswIndexConfig;
@@ -66,6 +67,15 @@ fn level_rng_seed_for(doc_id: u64) -> u64 {
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
 }
+
+/// How much longer than the shortest vector the longest one may be for the
+/// vectors to count as equally long (Issue #2088).
+///
+/// Vectors that were normalized are not exactly equally long any more once a
+/// merge has read them back from int8: up to 0.8% apart for 20,000 text
+/// embeddings. A graph built by the inner product alone is still sound at 2%,
+/// even for clusters of nearly equal vectors.
+const EQUAL_LENGTH_TOLERANCE: f32 = 0.02;
 
 /// Number of consecutive new nodes a parallel-build worker claims, and
 /// inserts sequentially, at a time (Issue #1238).
@@ -366,6 +376,9 @@ pub struct HnswIndexWriter {
     levels: Vec<Vec<u64>>,
     entry_point: Option<u64>,
     graph: Option<HnswGraph>,
+    /// What [`Self::pick_neighbors`] fills free places by, set for the
+    /// vectors of each build ([`Self::metric_to_fill_by`]).
+    fill_metric: Option<DistanceMetric>,
     is_finalized: bool,
     total_vectors_to_add: Option<usize>,
     next_vec_id: u64,
@@ -569,6 +582,7 @@ impl HnswIndexWriter {
             vectors: Vec::new(),
             doc_id_map: HashMap::new(),
             graph: None,
+            fill_metric: None,
             is_finalized: false,
             total_vectors_to_add: None,
             next_vec_id: 0,
@@ -613,6 +627,7 @@ impl HnswIndexWriter {
             vectors: Vec::new(),
             doc_id_map: HashMap::new(),
             graph: None,
+            fill_metric: None,
             is_finalized: false,
             total_vectors_to_add: None,
             next_vec_id: 0,
@@ -1044,6 +1059,7 @@ impl HnswIndexWriter {
             next_vec_id,
             doc_id_map,
             graph,
+            fill_metric: None,
         })
     }
 
@@ -1201,7 +1217,9 @@ impl HnswIndexWriter {
 
         // Ensure doc_id_map is up to date
         self.rebuild_doc_id_map();
+        self.fill_metric = self.metric_to_fill_by();
 
+        let metric = self.index_config.distance_metric;
         let m = self.index_config.m;
         let m_max = m;
         let m_max_0 = m * 2;
@@ -1392,8 +1410,14 @@ impl HnswIndexWriter {
             // Phase B: Search & connect from min(max_level, level) down to 0
             let top_level = usize::min(max_level, level);
             for lc in (0..=top_level).rev() {
-                let candidates =
-                    writer_ref.search_layer(&graph, curr_obj, vector, ef_construction, lc)?;
+                let candidates = writer_ref.search_layer(
+                    metric,
+                    &graph,
+                    curr_obj,
+                    vector,
+                    ef_construction,
+                    lc,
+                )?;
 
                 if let Some(min_cand) = candidates
                     .iter()
@@ -1402,7 +1426,9 @@ impl HnswIndexWriter {
                     curr_obj = min_cand.id;
                 }
 
-                let neighbors = writer_ref.select_neighbors(&candidates, m)?;
+                let neighbors = writer_ref.pick_neighbors(&candidates, m, |metric| {
+                    writer_ref.search_layer(metric, &graph, curr_obj, vector, ef_construction, lc)
+                })?;
 
                 graph.set_neighbors(doc_id, lc, neighbors.clone());
 
@@ -1529,33 +1555,58 @@ impl HnswIndexWriter {
         Ok(())
     }
 
-    /// Calculate distance between a query vector and a document already
-    /// resolved to its dense `vectors`/`doc_id_map` index. Split out of
-    /// [`Self::calc_dist`] (Issue #632) so hot loops that already have the
-    /// index (e.g. `search_layer`'s neighbor traversal) don't pay for a
-    /// second `doc_id_map` lookup.
-    fn calc_dist_by_idx(&self, query: &Vector, idx: usize) -> Result<f32> {
-        let target = &self.vectors[idx].2;
-        self.index_config
-            .distance_metric
-            .distance(&query.data, &target.data)
+    /// The metric to fill the places of a node by that the index metric
+    /// leaves free (Issue #2088), or `None` to leave them free.
+    ///
+    /// By the inner product, a long vector is near to every other one. Once
+    /// it is a neighbor of a node, nearly every other candidate is nearer to
+    /// it than to the node, and [`Self::select_neighbors`] drops them all:
+    /// for vectors of very different lengths, most nodes end up with one or
+    /// two neighbors, and a search cannot get through the graph. The
+    /// Euclidean distance picks more, but alone it loses the links to the
+    /// long vectors, which are the best answers to most queries.
+    ///
+    /// Among equally long vectors both metrics give the same order, so a
+    /// second search would find what the first one did.
+    fn metric_to_fill_by(&self) -> Option<DistanceMetric> {
+        if self.index_config.distance_metric != DistanceMetric::DotProduct {
+            return None;
+        }
+        let (mut shortest, mut longest) = (f32::INFINITY, 0.0_f32);
+        for (_, _, vector) in &self.vectors {
+            let length = vector.norm();
+            shortest = shortest.min(length);
+            longest = longest.max(length);
+        }
+        (longest > shortest * (1.0 + EQUAL_LENGTH_TOLERANCE)).then_some(DistanceMetric::Euclidean)
     }
 
-    // Calculates distance between a query vector and a document in the index
+    /// Calculate the distance by `metric` between a query vector and a
+    /// document already resolved to its dense `vectors`/`doc_id_map` index.
+    /// Split out of [`Self::calc_dist`] (Issue #632) so hot loops that
+    /// already have the index (e.g. `search_layer`'s neighbor traversal)
+    /// don't pay for a second `doc_id_map` lookup.
+    fn calc_dist_by_idx(&self, metric: DistanceMetric, query: &Vector, idx: usize) -> Result<f32> {
+        metric.distance(&query.data, &self.vectors[idx].2.data)
+    }
+
+    /// Calculate the distance by the index metric between a query vector and
+    /// a document in the index.
     fn calc_dist(&self, query: &Vector, doc_id: u64) -> Result<f32> {
         let idx = *self
             .doc_id_map
             .get(&doc_id)
             .ok_or_else(|| LaurusError::internal(format!("Doc ID {} not found in map", doc_id)))?;
-        self.calc_dist_by_idx(query, idx)
+        self.calc_dist_by_idx(self.index_config.distance_metric, query, idx)
     }
 
-    /// Search for nearest neighbors in a specific layer.
+    /// Search for the nearest neighbors by `metric` in a specific layer.
     ///
     /// Uses the thread-local [`SearchLayerArena`] (Issue #632) instead of
     /// allocating a fresh visited-set and two heaps on every call.
     fn search_layer<G: GraphView>(
         &self,
+        metric: DistanceMetric,
         graph: &G,
         entry_point: u64,
         query: &Vector,
@@ -1573,7 +1624,7 @@ impl HnswIndexWriter {
             let entry_idx = *self.doc_id_map.get(&entry_point).ok_or_else(|| {
                 LaurusError::internal(format!("Doc ID {} not found in map", entry_point))
             })?;
-            let dist = self.calc_dist_by_idx(query, entry_idx)?;
+            let dist = self.calc_dist_by_idx(metric, query, entry_idx)?;
 
             arena.to_visit.push(VisitorCandidate {
                 id: entry_point,
@@ -1634,7 +1685,7 @@ impl HnswIndexWriter {
                         continue;
                     }
 
-                    let neighbor_dist = self.calc_dist_by_idx(query, idx)?;
+                    let neighbor_dist = self.calc_dist_by_idx(metric, query, idx)?;
                     let furthest_dist = arena.found.peek().map(|c| c.distance).unwrap_or(f32::MAX);
 
                     if neighbor_dist < furthest_dist || arena.found.len() < ef {
@@ -1674,8 +1725,8 @@ impl HnswIndexWriter {
     /// is kept even if farther from the reference point than a nearer,
     /// occluded one, because it reaches nodes the nearer ones already cover.
     ///
-    /// `candidates[i].distance` MUST already be the distance to the same
-    /// reference point (both call sites compute it that way: from the query
+    /// `candidates[i].distance` MUST already be the distance by `metric` to
+    /// the same reference point (the callers compute it that way: from the query
     /// vector during insertion, or from `doc_id`'s own vector during
     /// back-edge pruning) — the reference point's own vector is otherwise
     /// unneeded, since diversity only compares candidates against each other
@@ -1692,7 +1743,12 @@ impl HnswIndexWriter {
     /// early return) — during the serial bootstrap the graph is smaller than
     /// `m`, and applying diversity there would starve the core the rest of
     /// the build routes through.
-    fn select_neighbors(&self, candidates: &[Candidate], cap: usize) -> Result<Vec<u64>> {
+    fn select_neighbors(
+        &self,
+        metric: DistanceMetric,
+        candidates: &[Candidate],
+        cap: usize,
+    ) -> Result<Vec<u64>> {
         let mut ordered: Vec<&Candidate> = candidates.iter().collect();
         ordered.sort_unstable_by(|a, b| a.distance.total_cmp(&b.distance).then(a.id.cmp(&b.id)));
 
@@ -1717,7 +1773,7 @@ impl HnswIndexWriter {
                 // Strict `<`: an exact tie between "distance to base" and
                 // "distance to an already-kept neighbor" keeps the
                 // candidate, matching hnswlib.
-                if self.calc_dist_by_idx(cand_vec, sel)? < cand.distance {
+                if self.calc_dist_by_idx(metric, cand_vec, sel)? < cand.distance {
                     diverse = false;
                     break;
                 }
@@ -1730,6 +1786,50 @@ impl HnswIndexWriter {
         Ok(kept)
     }
 
+    /// Pick up to `cap` neighbors of a node: out of `candidates` by the index
+    /// metric and, where that leaves places free, by the fill metric
+    /// (Issue #2088, see [`Self::metric_to_fill_by`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `candidates` - Candidates with their distances to the node by the
+    ///   index metric.
+    /// * `cap` - The most neighbors to return.
+    /// * `candidates_by` - Returns candidates with their distances to the
+    ///   node by the given metric. Only called when there are places to fill.
+    ///
+    /// # Returns
+    ///
+    /// The doc ids of the neighbors: those by the index metric first, then
+    /// those by the fill metric, no doc id twice.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a candidate is missing from `doc_id_map`, or the
+    /// error of `candidates_by`.
+    fn pick_neighbors(
+        &self,
+        candidates: &[Candidate],
+        cap: usize,
+        candidates_by: impl FnOnce(DistanceMetric) -> Result<Vec<Candidate>>,
+    ) -> Result<Vec<u64>> {
+        let mut picked =
+            self.select_neighbors(self.index_config.distance_metric, candidates, cap)?;
+        if let Some(metric) = self.fill_metric
+            && picked.len() < cap
+        {
+            for id in self.select_neighbors(metric, &candidates_by(metric)?, cap)? {
+                if picked.len() == cap {
+                    break;
+                }
+                if !picked.contains(&id) {
+                    picked.push(id);
+                }
+            }
+        }
+        Ok(picked)
+    }
+
     fn prune_neighbors(
         &self,
         doc_id: u64,
@@ -1740,7 +1840,7 @@ impl HnswIndexWriter {
             return Ok(neighbors);
         }
 
-        // Distance from doc_id, the node whose back-edge list overflowed —
+        // Distances from doc_id, the node whose back-edge list overflowed —
         // select_neighbors judges diversity relative to whatever reference
         // point these distances were computed against.
         let idx = *self.doc_id_map.get(&doc_id).ok_or_else(|| {
@@ -1751,17 +1851,22 @@ impl HnswIndexWriter {
         })?;
         let doc_vec = &self.vectors[idx].2;
 
-        let mut candidates = Vec::new();
-        for nid in neighbors {
-            let dist = self.calc_dist(doc_vec, nid)?;
-            candidates.push(Candidate {
-                id: nid,
-                distance: dist,
-                similarity: 0.0,
-            });
-        }
-
-        self.select_neighbors(&candidates, max_conn)
+        let candidates_by = |metric| -> Result<Vec<Candidate>> {
+            let mut candidates = Vec::with_capacity(neighbors.len());
+            for &id in &neighbors {
+                let idx = *self.doc_id_map.get(&id).ok_or_else(|| {
+                    LaurusError::internal(format!("Doc ID {} not found in map", id))
+                })?;
+                candidates.push(Candidate {
+                    id,
+                    distance: self.calc_dist_by_idx(metric, doc_vec, idx)?,
+                    similarity: 0.0,
+                });
+            }
+            Ok(candidates)
+        };
+        let candidates = candidates_by(self.index_config.distance_metric)?;
+        self.pick_neighbors(&candidates, max_conn, candidates_by)
     }
 
     /// Guarantee that every node is reachable from `entry` over the layer-0
@@ -2642,7 +2747,8 @@ mod search_layer_arena_tests {
         let graph = line_graph(&[1, 2, 3, 4]);
 
         let query_near_1 = Vector::new(vec![0.1, 0.0]);
-        let result1 = writer.search_layer(&graph, 1, &query_near_1, 10, 0)?;
+        let result1 =
+            writer.search_layer(DistanceMetric::Euclidean, &graph, 1, &query_near_1, 10, 0)?;
         assert_eq!(
             result1.len(),
             4,
@@ -2653,12 +2759,48 @@ mod search_layer_arena_tests {
         // first call were not undone, this call would incorrectly treat
         // every node as already visited and find only the entry point.
         let query_near_4 = Vector::new(vec![2.9, 0.0]);
-        let result2 = writer.search_layer(&graph, 1, &query_near_4, 10, 0)?;
+        let result2 =
+            writer.search_layer(DistanceMetric::Euclidean, &graph, 1, &query_near_4, 10, 0)?;
         assert_eq!(
             result2.len(),
             4,
             "second call must not be polluted by the first call's visited state"
         );
+        Ok(())
+    }
+
+    /// The graph is searched by the metric given, not by that of the index
+    /// (Issue #2088).
+    #[test]
+    fn search_layer_measures_by_the_given_metric() -> Result<()> {
+        let vectors = vec![
+            (1, "t".to_string(), Vector::new(vec![1.0, 0.0])),
+            (2, "t".to_string(), Vector::new(vec![2.0, 0.0])),
+            (3, "t".to_string(), Vector::new(vec![9.0, 0.0])),
+        ];
+        let writer = make_writer(vectors);
+        let graph = line_graph(&[1, 2, 3]);
+        let query = Vector::new(vec![2.0, 0.0]);
+        for (metric, expected) in [
+            (
+                DistanceMetric::Euclidean,
+                vec![(2, 0.0), (1, 1.0), (3, 7.0)],
+            ),
+            (
+                DistanceMetric::DotProduct,
+                vec![(3, -18.0), (2, -4.0), (1, -2.0)],
+            ),
+        ] {
+            // From the entry point (1), too, whose distance is a call of its
+            // own.
+            let mut found: Vec<(u64, f32)> = writer
+                .search_layer(metric, &graph, 1, &query, 10, 0)?
+                .iter()
+                .map(|c| (c.id, c.distance))
+                .collect();
+            found.sort_by(|a, b| a.1.total_cmp(&b.1));
+            assert_eq!(found, expected, "{metric:?}");
+        }
         Ok(())
     }
 
@@ -2671,7 +2813,8 @@ mod search_layer_arena_tests {
         let mut writer = make_writer(vectors);
         let small_graph = line_graph(&[1, 2]);
         let query = Vector::new(vec![0.5, 0.0]);
-        let result = writer.search_layer(&small_graph, 1, &query, 10, 0)?;
+        let result =
+            writer.search_layer(DistanceMetric::Euclidean, &small_graph, 1, &query, 10, 0)?;
         assert_eq!(result.len(), 2);
 
         // Grow the vector set as a real incremental build would, adding a
@@ -2682,7 +2825,8 @@ mod search_layer_arena_tests {
             .push((3, "t".to_string(), Vector::new(vec![2.0, 0.0])));
         writer.rebuild_doc_id_map();
         let bigger_graph = line_graph(&[1, 2, 3]);
-        let result2 = writer.search_layer(&bigger_graph, 1, &query, 10, 0)?;
+        let result2 =
+            writer.search_layer(DistanceMetric::Euclidean, &bigger_graph, 1, &query, 10, 0)?;
         assert_eq!(
             result2.len(),
             3,
@@ -2703,7 +2847,7 @@ mod search_layer_arena_tests {
         let graph = HnswGraph::new(Some(1), 0, nodes, 4, 4, 8, 8, 1.0);
         let query = Vector::new(vec![0.0, 0.0]);
         let err = writer
-            .search_layer(&graph, 1, &query, 10, 0)
+            .search_layer(DistanceMetric::Euclidean, &graph, 1, &query, 10, 0)
             .expect_err("a neighbor missing from doc_id_map must error");
         assert!(err.to_string().contains("999"), "{err}");
     }
@@ -2727,7 +2871,14 @@ mod search_layer_arena_tests {
                     let writer = make_writer(vectors);
                     let graph = line_graph(&[base + 1, base + 2, base + 3]);
                     let query = Vector::new(vec![1.0, 0.0]);
-                    let result = writer.search_layer(&graph, base + 1, &query, 10, 0)?;
+                    let result = writer.search_layer(
+                        DistanceMetric::Euclidean,
+                        &graph,
+                        base + 1,
+                        &query,
+                        10,
+                        0,
+                    )?;
                     Ok(result.len())
                 })
             })
@@ -2848,7 +2999,7 @@ mod neighbor_selection_tests {
             .into_iter()
             .map(|id| candidate_from(&writer, &base, id))
             .collect::<Result<Vec<_>>>()?;
-        let kept = writer.select_neighbors(&candidates, 3)?;
+        let kept = writer.select_neighbors(DistanceMetric::Euclidean, &candidates, 3)?;
         assert_eq!(
             kept,
             vec![1, 4],
@@ -2870,7 +3021,7 @@ mod neighbor_selection_tests {
             .into_iter()
             .map(|id| candidate_from(&writer, &base, id))
             .collect::<Result<Vec<_>>>()?;
-        let kept = writer.select_neighbors(&candidates, 4)?;
+        let kept = writer.select_neighbors(DistanceMetric::Euclidean, &candidates, 4)?;
         assert_eq!(
             kept,
             vec![1, 2],
@@ -2898,7 +3049,7 @@ mod neighbor_selection_tests {
             .into_iter()
             .map(|id| candidate_from(&writer, &base, id))
             .collect::<Result<Vec<_>>>()?;
-        let kept = writer.select_neighbors(&candidates, 2)?;
+        let kept = writer.select_neighbors(DistanceMetric::Euclidean, &candidates, 2)?;
         assert_eq!(
             kept,
             vec![1, 2],
@@ -2921,7 +3072,7 @@ mod neighbor_selection_tests {
             .into_iter()
             .map(|id| candidate_from(&writer, &base, id))
             .collect::<Result<Vec<_>>>()?;
-        let kept = writer.select_neighbors(&candidates, 2)?;
+        let kept = writer.select_neighbors(DistanceMetric::Euclidean, &candidates, 2)?;
         assert_eq!(
             kept,
             vec![3, 7],
@@ -2961,9 +3112,184 @@ mod neighbor_selection_tests {
         // by the cap.
         let candidates = vec![candidate(999, 0.1), candidate(2, 5.0)];
         let err = writer
-            .select_neighbors(&candidates, 1)
+            .select_neighbors(DistanceMetric::Euclidean, &candidates, 1)
             .expect_err("a candidate missing from doc_id_map must error");
         assert!(err.to_string().contains("999"), "{err}");
+    }
+}
+
+/// Unit tests for the places that the inner product leaves free and the
+/// Euclidean distance fills (Issue #2088): which nodes are picked and in what
+/// order, and for which vectors places are filled at all. The recall that
+/// this gives is covered by `laurus/tests/vector_dot_product_graph_test.rs`.
+#[cfg(test)]
+mod neighbor_fill_tests {
+    use super::*;
+    use crate::vector::index::HnswIndexConfig;
+
+    /// The node whose neighbors are picked.
+    const NODE: u64 = 0;
+    /// Much longer than the others, which are all nearer to it than to the
+    /// node by the inner product.
+    const LONG: u64 = 1;
+
+    /// A writer over `vectors`, with doc ids from 0, that fills places as a
+    /// build of these vectors does.
+    fn make_writer(metric: DistanceMetric, vectors: &[Vec<f32>]) -> HnswIndexWriter {
+        let config = HnswIndexConfig {
+            dimension: vectors.first().map_or(2, Vec::len),
+            distance_metric: metric,
+            ..Default::default()
+        };
+        let mut writer = HnswIndexWriter::new(config, VectorIndexWriterConfig::default(), "test")
+            .expect("writer construction must succeed");
+        writer.vectors = (0..)
+            .zip(vectors)
+            .map(|(id, vector)| (id, "t".to_string(), Vector::new(vector.clone())))
+            .collect();
+        writer.rebuild_doc_id_map();
+        writer.fill_metric = writer.metric_to_fill_by();
+        writer
+    }
+
+    /// [`NODE`], [`LONG`], and short vectors around the node: 4 is the
+    /// nearest by the Euclidean distance, then 2 and 3, and 5 is hidden
+    /// behind 4.
+    fn one_long_vector() -> Vec<Vec<f32>> {
+        vec![
+            vec![1.0, 0.0],
+            vec![10.0, 0.0],
+            vec![0.9, 0.5],
+            vec![0.9, -0.5],
+            vec![1.4, 0.0],
+            vec![1.5, 0.0],
+        ]
+    }
+
+    fn candidates(
+        writer: &HnswIndexWriter,
+        metric: DistanceMetric,
+        ids: &[u64],
+    ) -> Result<Vec<Candidate>> {
+        let node = &writer.vectors[NODE as usize].2;
+        ids.iter()
+            .map(|&id| {
+                Ok(Candidate {
+                    id,
+                    distance: writer.calc_dist_by_idx(metric, node, id as usize)?,
+                    similarity: 0.0,
+                })
+            })
+            .collect()
+    }
+
+    /// The neighbors of [`NODE`] out of `ids`, as when it is inserted.
+    fn pick(writer: &HnswIndexWriter, ids: &[u64], cap: usize) -> Result<Vec<u64>> {
+        let by_index = candidates(writer, writer.index_config.distance_metric, ids)?;
+        writer.pick_neighbors(&by_index, cap, |metric| candidates(writer, metric, ids))
+    }
+
+    #[test]
+    fn free_places_are_filled_by_the_euclidean_distance() -> Result<()> {
+        let mut writer = make_writer(DistanceMetric::DotProduct, &one_long_vector());
+        let ids = [1, 2, 3, 4, 5];
+        assert_eq!(pick(&writer, &ids, 4)?, vec![LONG, 4, 2, 3]);
+        assert_eq!(
+            pick(&writer, &ids, 3)?,
+            vec![LONG, 4, 2],
+            "filling must stop at the cap, and not take the place of the long vector"
+        );
+
+        writer.fill_metric = None;
+        assert_eq!(
+            pick(&writer, &ids, 4)?,
+            vec![LONG],
+            "the inner product alone must leave places free here"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_neighbor_by_both_metrics_is_picked_once() -> Result<()> {
+        // By the inner product, 1 hides all the others. By the Euclidean
+        // distance, it is the nearest one, and 4 is hidden behind 2.
+        let vectors = [[1.0, 0.0], [2.0, 0.0], [0.5, 1.5], [0.5, -1.5], [0.4, 1.6]];
+        let writer = make_writer(DistanceMetric::DotProduct, &vectors.map(Vec::from));
+        assert_eq!(pick(&writer, &[1, 2, 3, 4], 3)?, vec![1, 2, 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn pruning_fills_free_places_in_the_same_way() -> Result<()> {
+        let writer = make_writer(DistanceMetric::DotProduct, &one_long_vector());
+        let kept = writer.prune_neighbors(NODE, vec![5, 4, 3, 2, 1], 4)?;
+        assert_eq!(kept, vec![LONG, 4, 2, 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn nothing_is_searched_for_when_no_place_is_free() -> Result<()> {
+        let writer = make_writer(DistanceMetric::DotProduct, &one_long_vector());
+        assert_eq!(writer.fill_metric, Some(DistanceMetric::Euclidean));
+        // As many candidates as places are all kept.
+        let by_index = candidates(&writer, DistanceMetric::DotProduct, &[1, 2])?;
+        let picked = writer.pick_neighbors(&by_index, 2, |_| {
+            panic!("a search for places that are not free")
+        })?;
+        assert_eq!(picked, vec![LONG, 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn an_error_of_the_second_search_is_returned() -> Result<()> {
+        let writer = make_writer(DistanceMetric::DotProduct, &one_long_vector());
+        let by_index = candidates(&writer, DistanceMetric::DotProduct, &[1, 2, 3])?;
+        let error = writer
+            .pick_neighbors(&by_index, 2, |_| Err(LaurusError::internal("no search")))
+            .expect_err("the error must not be dropped");
+        assert!(error.to_string().contains("no search"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_inner_product_of_uneven_lengths_leaves_places_to_fill() {
+        let uneven = one_long_vector();
+        let equal = vec![vec![1.0, 0.0], vec![0.0, 1.0], vec![0.6, -0.8]];
+        for metric in [
+            DistanceMetric::Cosine,
+            DistanceMetric::Angular,
+            DistanceMetric::DotProduct,
+            DistanceMetric::Euclidean,
+            DistanceMetric::Manhattan,
+        ] {
+            let expected =
+                (metric == DistanceMetric::DotProduct).then_some(DistanceMetric::Euclidean);
+            assert_eq!(
+                make_writer(metric, &uneven).fill_metric,
+                expected,
+                "{metric:?}"
+            );
+            assert_eq!(make_writer(metric, &equal).fill_metric, None, "{metric:?}");
+        }
+    }
+
+    #[test]
+    fn nearly_equal_lengths_count_as_equal() {
+        for (name, lengths, uneven) in [
+            ("no vector", vec![], false),
+            ("one vector", vec![3.0], false),
+            ("all zero", vec![0.0, 0.0], false),
+            ("one zero", vec![0.0, 1.0], true),
+            // What int8 leaves of normalized vectors.
+            ("rounded", vec![0.996, 1.004, 1.0], false),
+            ("within the tolerance", vec![100.0, 101.9], false),
+            ("beyond the tolerance", vec![100.0, 102.1], true),
+            ("beyond it, longest first", vec![102.1, 100.0], true),
+        ] {
+            let vectors: Vec<Vec<f32>> = lengths.iter().map(|&x| vec![0.0, x]).collect();
+            let writer = make_writer(DistanceMetric::DotProduct, &vectors);
+            assert_eq!(writer.fill_metric.is_some(), uneven, "{name}");
+        }
     }
 }
 

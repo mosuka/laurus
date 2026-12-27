@@ -424,7 +424,7 @@ The `distance` option for vector fields accepts the following values:
 | `"Cosine"` | Cosine distance (1 - cosine similarity). Default. | Normalized text/image embeddings |
 | `"Euclidean"` | L2 (Euclidean) distance | Spatial data, non-normalized vectors |
 | `"Manhattan"` | L1 (Manhattan) distance | Sparse feature vectors |
-| `"DotProduct"` | Dot product (higher = more similar) | Pre-normalized vectors where magnitude matters |
+| `"DotProduct"` | Dot product (higher = more similar) | Embeddings trained for the dot product, normalized or not |
 | `"Angular"` | Angular distance | Similar to cosine, but based on angle |
 
 For most embedding models (BERT, Sentence Transformers, OpenAI, etc.), `"Cosine"` is the correct choice.

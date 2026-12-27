@@ -124,6 +124,15 @@ let opt = HnswOption {
 - Increase `ef_construction` (e.g., 400) for better index quality at the cost of build time
 - At search time, the `ef_search` parameter (set in the search request) controls the search width
 
+#### Vectors of Different Lengths with `DotProduct`
+
+By the inner product, a long vector is near to every other one. A graph linked by it alone leads from most vectors to one or two long ones and nowhere else, and a search ends before it finds the best documents. Where the inner product gives a vector fewer than `m` neighbors, Laurus therefore links it to the nearest ones by the Euclidean distance, too (Issue #2088).
+
+- Such vectors need a second search when the graph is built. This took 25% to 50% longer for text embeddings that were not normalized, and 2.6 times as long for the vectors of a music recommender, a few of which are far longer than the others.
+- Vectors whose lengths are within 2% of each other, such as normalized ones, and fields with another metric are linked by their own metric alone, at no extra cost.
+- For a query that points away from most of the documents, the best documents are the shortest ones, and a search can still miss some of them. A higher `ef_search` finds more.
+- A segment written before this change keeps its graph until it is merged or the index is rebuilt.
+
 ### IVF Index
 
 **Inverted File Index**. Partitions vectors into clusters, then only searches relevant clusters.
@@ -181,7 +190,7 @@ let opt = IvfOption {
 | `Cosine` | 1 - cosine similarity | [0, 2] | Text embeddings (most common) |
 | `Euclidean` | L2 distance | [0, +inf) | Spatial data |
 | `Manhattan` | L1 distance | [0, +inf) | Feature vectors |
-| `DotProduct` | Negative inner product | (-inf, +inf) | Pre-normalized vectors |
+| `DotProduct` | Negative inner product | (-inf, +inf) | Embeddings trained for the inner product, normalized or not |
 | `Angular` | Angular distance | [0, pi] | Directional similarity |
 
 ```rust
@@ -190,7 +199,7 @@ use laurus::vector::core::distance::DistanceMetric;
 let metric = DistanceMetric::Cosine;      // Default for text
 let metric = DistanceMetric::Euclidean;    // For spatial data
 let metric = DistanceMetric::Manhattan;    // L1 distance
-let metric = DistanceMetric::DotProduct;   // For pre-normalized vectors
+let metric = DistanceMetric::DotProduct;   // For embeddings trained for it
 let metric = DistanceMetric::Angular;      // Angular distance
 ```
 

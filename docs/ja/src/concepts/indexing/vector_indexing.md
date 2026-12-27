@@ -124,6 +124,15 @@ let opt = HnswOption {
 - インデックス品質を向上させるには `ef_construction` を増やす（例: 400）。ただし構築時間が増加する
 - 検索時には、検索リクエストで設定する `ef_search` パラメータが探索幅を制御する
 
+#### 長さの違うベクトルと `DotProduct`
+
+内積では、長いベクトルはほかのどのベクトルにとっても近くなります。内積だけでリンクを選ぶと、ほとんどのベクトルが長いベクトル 1〜2 件にしかつながらず、検索は最良の文書を見つける前に終わります。そのため Laurus は、内積で選んだ近傍が `m` 件に満たないベクトルを、ユークリッド距離で近いベクトルにもつなぎます（Issue #2088）。
+
+- このようなベクトルは、グラフの構築時に 2 回目の探索が要ります。構築時間は、正規化していないテキスト埋め込みで 25〜50% 増え、一部だけが極端に長い音楽推薦のベクトルでは 2.6 倍になりました。
+- 長さの差が 2% 以内のベクトル（正規化済みのベクトルなど）と、ほかのメトリックのフィールドは、そのメトリックだけでリンクを選び、余分なコストはかかりません。
+- 大半の文書と逆を向いたクエリでは、最も短い文書が最良の文書になり、検索がその一部を見落とすことがあります。`ef_search` を大きくすると、見つかる文書が増えます。
+- この変更の前に書かれたセグメントのグラフは、マージされるかインデックスを再構築するまで変わりません。
+
 ### IVF インデックス
 
 **Inverted File Index**。ベクトルをクラスタに分割し、関連するクラスタのみを検索します。
@@ -181,7 +190,7 @@ let opt = IvfOption {
 | `Cosine` | 1 - コサイン類似度 | [0, 2] | テキストエンベディング（最も一般的） |
 | `Euclidean` | L2 距離 | [0, +inf) | 空間データ |
 | `Manhattan` | L1 距離 | [0, +inf) | 特徴ベクトル |
-| `DotProduct` | 負の内積 | (-inf, +inf) | 事前正規化済みベクトル |
+| `DotProduct` | 負の内積 | (-inf, +inf) | 内積で学習した埋め込み（正規化の有無を問わない） |
 | `Angular` | 角度距離 | [0, pi] | 方向の類似性 |
 
 ```rust
@@ -190,7 +199,7 @@ use laurus::vector::core::distance::DistanceMetric;
 let metric = DistanceMetric::Cosine;      // Default for text
 let metric = DistanceMetric::Euclidean;    // For spatial data
 let metric = DistanceMetric::Manhattan;    // L1 distance
-let metric = DistanceMetric::DotProduct;   // For pre-normalized vectors
+let metric = DistanceMetric::DotProduct;   // For embeddings trained for it
 let metric = DistanceMetric::Angular;      // Angular distance
 ```
 

@@ -94,7 +94,7 @@ Vector search ranks results by distance-based similarity. The distance metric is
 | `Cosine` | 1 − cosine similarity (default) | the cosine similarity, `0` if negative | 0 to 1 | Normalised text embeddings |
 | `Euclidean` | L2 distance | `1 / (1 + d)` | 0 to 1 | Spatial / pre-normalised data |
 | `Manhattan` | L1 distance | `1 / (1 + d)` | 0 to 1 | Sparse feature vectors |
-| `DotProduct` | Negated dot product | the dot product, `0` if negative | 0 and above | Pre-normalised vectors where higher = better |
+| `DotProduct` | Negated dot product | the dot product, `0` if negative | 0 and above | Embeddings trained for the inner product, normalised or not |
 | `Angular` | Angular distance in radians | `1 − d / π` | 0 to 1 | Directional similarity |
 
 Distances are converted to similarity scores so that "higher is better" holds across both lexical and vector results, which is what the fusion algorithms below assume. The vector `min_score` is compared with this score: `0.5` keeps the documents within a distance of 1 on a `Euclidean` field, and those with a dot product of at least 0.5 on a `DotProduct` field.
