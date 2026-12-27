@@ -182,6 +182,16 @@ let opt = IvfOption {
 - Set `n_clusters` to roughly `sqrt(n)` where `n` is the number of vectors
 - Set `n_probe` to 5-20% of `n_clusters` for a good recall/speed trade-off
 - IVF requires a training phase — initial indexing may be slower
+- A segment has no more clusters than vectors. With the default options, a segment of 100 vectors or fewer has about one vector in each cluster, and a search gets only one hit from it. For small collections, set a higher `n_probe` or a lower `n_clusters`
+
+#### Clusters with `DotProduct`
+
+By the inner product, a long centroid is near to nearly every vector, and a few clusters would take most of the vectors. Laurus therefore clusters the vectors of a `DotProduct` field by their direction, as for `Cosine`, whatever their lengths (Issue #2090). The centroids are still the means of the vectors as they are, and a search probes those with the highest inner product with the query.
+
+- With `n_probe` at 10% of `n_clusters`, a search scanned 9% to 11% of the vectors and found 81% to 96% of the 10 best ones, for text embeddings that were not normalized and for the vectors of a music recommender (20,000 vectors, 141 clusters).
+- The direction says less about the best vectors when the numbers are random, or when most vectors point about the same way and a few are tens of times as long as the others. With the same `n_probe`, a search found as few as 32% of them in tests. Raise `n_probe` for such vectors, or use an HNSW field.
+- Making the clusters takes about as long as for `Cosine`. It used to end too early, so a commit takes longer than before: 1.5 s instead of 0.3 s for 20,000 vectors of 768 dimensions in 141 clusters, and 2.8 s instead of 0.7 s for 100,000 vectors of 64 dimensions in 316 clusters (32 threads).
+- A segment written before this change keeps its clusters until it is merged or the index is rebuilt.
 
 ## Distance Metrics
 

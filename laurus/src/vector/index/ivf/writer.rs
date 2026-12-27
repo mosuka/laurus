@@ -9,6 +9,7 @@ use rayon::prelude::*;
 use crate::error::{LaurusError, Result};
 use crate::storage::Storage;
 use crate::util::alloc_bounds::checked_capacity;
+use crate::vector::core::distance::DistanceMetric;
 use crate::vector::core::field::{VectorIndexKind, quantizer_support_error};
 use crate::vector::core::quantization::QuantizationMethod;
 use crate::vector::core::vector::Vector;
@@ -429,6 +430,39 @@ impl IvfIndexWriter {
         }
     }
 
+    /// The distance that vectors are put into clusters by.
+    ///
+    /// That is the metric of the index, but the cosine distance for
+    /// [`DistanceMetric::DotProduct`]: vectors with about the same direction
+    /// belong together, however long they are (Issue #2090). The inner product
+    /// itself does not work as a distance here. The longest centroids are the
+    /// nearest to nearly every vector, so that a few clusters take most of the
+    /// vectors. And it is below zero for vectors that are alike, so that
+    /// k-means takes the first round for the last one, and k-means++ prefers
+    /// the vectors next to a centroid it has.
+    ///
+    /// Vectors without a length have no direction, and belong together: the
+    /// inner product of each with any query is zero. The cosine distance of
+    /// two of them is 1, though, as from any other vector, so that k-means++
+    /// would take one after the other for a centroid, and k-means would never
+    /// see such a centroid at rest.
+    ///
+    /// The centroids are the means of the vectors as they are, not of unit
+    /// vectors, and a search still compares them with the query by the inner
+    /// product: that of a mean is the average of those of its vectors.
+    fn clustering_distance(&self, a: &Vector, b: &Vector) -> Result<f32> {
+        let metric = self.index_config.distance_metric;
+        if metric != DistanceMetric::DotProduct {
+            return metric.distance(&a.data, &b.data);
+        }
+        let distance = DistanceMetric::Cosine.distance(&a.data, &b.data)?;
+        // Hardly any other two vectors are at 1, so few lengths are taken.
+        if distance == 1.0 && a.norm() == 0.0 && b.norm() == 0.0 {
+            return Ok(0.0);
+        }
+        Ok(distance)
+    }
+
     /// Train centroids using k-means clustering.
     fn train_centroids(&mut self) -> Result<()> {
         if self.vectors.is_empty() {
@@ -568,13 +602,12 @@ impl IvfIndexWriter {
     /// * `centroid` - The newest chosen centroid.
     /// * `min_dists` - Per-vector running minima, updated in place.
     fn fold_min_dists(&self, centroid: &Vector, min_dists: &mut [f32]) {
-        let metric = self.index_config.distance_metric;
         // Distance errors contribute `INFINITY`, which leaves the
         // running minimum unchanged — the same effect the previous
         // implementation's `unwrap_or(f32::INFINITY)` had.
         let fold = |(min_dist, (_, _, vector)): (&mut f32, &(u64, String, Vector))| {
-            let dist = metric
-                .distance(&vector.data, &centroid.data)
+            let dist = self
+                .clustering_distance(vector, centroid)
                 .unwrap_or(f32::INFINITY);
             *min_dist = min_dist.min(dist);
         };
@@ -614,10 +647,7 @@ impl IvfIndexWriter {
         let mut best_distance = f32::INFINITY;
 
         for (i, centroid) in self.centroids.iter().enumerate() {
-            if let Ok(distance) = self
-                .index_config
-                .distance_metric
-                .distance(&vector.data, &centroid.data)
+            if let Ok(distance) = self.clustering_distance(vector, centroid)
                 && distance < best_distance
             {
                 best_distance = distance;
@@ -734,11 +764,7 @@ impl IvfIndexWriter {
         let mut total_movement = 0.0;
 
         for (old, new) in old_centroids.iter().zip(self.centroids.iter()) {
-            if let Ok(distance) = self
-                .index_config
-                .distance_metric
-                .distance(&old.data, &new.data)
-            {
+            if let Ok(distance) = self.clustering_distance(old, new) {
                 total_movement += distance;
             }
         }
@@ -938,10 +964,8 @@ impl IvfIndexWriter {
             let mut best_dist = f32::INFINITY;
 
             for &target_idx in &non_sparse_indices {
-                if let Ok(dist) = self
-                    .index_config
-                    .distance_metric
-                    .distance(&sparse_centroid.data, &self.centroids[target_idx].data)
+                if let Ok(dist) =
+                    self.clustering_distance(sparse_centroid, &self.centroids[target_idx])
                     && dist < best_dist
                 {
                     best_dist = dist;
@@ -1126,16 +1150,8 @@ impl IvfIndexWriter {
             .iter()
             .map(|&idx| {
                 let vec = &self.vectors[idx as usize].2;
-                let d1 = self
-                    .index_config
-                    .distance_metric
-                    .distance(&vec.data, &c1.data)
-                    .unwrap_or(f32::INFINITY);
-                let d2 = self
-                    .index_config
-                    .distance_metric
-                    .distance(&vec.data, &c2.data)
-                    .unwrap_or(f32::INFINITY);
+                let d1 = self.clustering_distance(vec, c1).unwrap_or(f32::INFINITY);
+                let d2 = self.clustering_distance(vec, c2).unwrap_or(f32::INFINITY);
                 !(d1 < d2)
             })
             .collect()
@@ -1663,6 +1679,158 @@ mod tests {
             assignments_a, assignments_b,
             "cluster assignments must be identical across runs"
         );
+    }
+
+    /// A writer of `metric` over `vectors`, with its clusters made.
+    fn clustered(
+        metric: DistanceMetric,
+        n_clusters: usize,
+        vectors: Vec<(u64, String, Vector)>,
+    ) -> IvfIndexWriter {
+        let config = IvfIndexConfig {
+            dimension: vectors[0].2.dimension(),
+            distance_metric: metric,
+            n_clusters,
+            normalize_vectors: false,
+            ..Default::default()
+        };
+        let mut writer =
+            IvfIndexWriter::new(config, VectorIndexWriterConfig::default(), "clusters").unwrap();
+        writer.add_vectors(vectors).unwrap();
+        writer.finalize().unwrap();
+        writer
+    }
+
+    /// The centroids of the clusters, and the ids of the vectors in each.
+    fn clusters(writer: &IvfIndexWriter) -> Vec<(Vec<f32>, Vec<u64>)> {
+        let ids = |cluster| {
+            let window = writer.inverted_lists.cluster(cluster).iter();
+            window.map(|&i| writer.vectors[i as usize].0).collect()
+        };
+        let centroids = writer.centroids.iter().enumerate();
+        centroids.map(|(i, c)| (c.data.to_vec(), ids(i))).collect()
+    }
+
+    /// Issue #2090: only the inner product is no measure to cluster by.
+    #[test]
+    fn dot_product_clusters_by_direction_and_the_other_metrics_by_themselves() {
+        let (a, b) = (Vector::new(vec![1.0, 2.0]), Vector::new(vec![30.0, 10.0]));
+        let zero = Vector::new(vec![0.0, 0.0]);
+        for (metric, expected) in [
+            (DistanceMetric::Cosine, DistanceMetric::Cosine),
+            (DistanceMetric::Euclidean, DistanceMetric::Euclidean),
+            (DistanceMetric::Manhattan, DistanceMetric::Manhattan),
+            (DistanceMetric::DotProduct, DistanceMetric::Cosine),
+            (DistanceMetric::Angular, DistanceMetric::Angular),
+        ] {
+            let config = IvfIndexConfig {
+                distance_metric: metric,
+                ..Default::default()
+            };
+            let writer =
+                IvfIndexWriter::new(config, VectorIndexWriterConfig::default(), "metric").unwrap();
+            for (a, b) in [(&a, &b), (&a, &zero), (&zero, &a)] {
+                assert_eq!(
+                    writer.clustering_distance(a, b).unwrap(),
+                    expected.distance(&a.data, &b.data).unwrap(),
+                    "{metric:?}"
+                );
+            }
+            // Two vectors without a length: the same as all others by Cosine
+            // and Angular, but alike for the clusters of a DotProduct index.
+            let of_two_zeros = match metric {
+                DistanceMetric::DotProduct => 0.0,
+                metric => metric.distance(&zero.data, &zero.data).unwrap(),
+            };
+            let distance = writer.clustering_distance(&zero, &zero).unwrap();
+            assert_eq!(distance, of_two_zeros, "{metric:?}");
+        }
+    }
+
+    /// `count` vectors around each of three axes, all on the same side of the
+    /// origin, with lengths up to a hundred times apart. The group of a vector
+    /// is its id modulo 3.
+    fn three_directions(count: usize) -> Vec<(u64, String, Vector)> {
+        let vectors = lcg_vectors(3 * count, 6).into_iter().enumerate();
+        vectors
+            .map(|(i, (id, field, noise))| {
+                let (group, step) = (i % 3, i / 3);
+                let length = 100.0_f32.powf(step as f32 / (count - 1) as f32);
+                let mut data: Vec<f32> = noise.data.iter().map(|x| 0.3 + 0.1 * x).collect();
+                data[group] += 1.0;
+                data.iter_mut().for_each(|x| *x *= length);
+                (id, field, Vector::new(data))
+            })
+            .collect()
+    }
+
+    /// The ids in the clusters of `writer`, in the order of their first ids.
+    fn sorted_ids(writer: &IvfIndexWriter) -> Vec<Vec<u64>> {
+        let mut ids: Vec<Vec<u64>> = clusters(writer).into_iter().map(|c| c.1).collect();
+        ids.sort();
+        ids
+    }
+
+    /// Issue #2090: vectors with about the same direction share a cluster,
+    /// whether they are short or a hundred times as long. The long ones do
+    /// not draw the others to them, and no cluster is left empty.
+    #[test]
+    fn dot_product_keeps_vectors_of_all_lengths_with_their_direction() {
+        let writer = clustered(DistanceMetric::DotProduct, 3, three_directions(20));
+        let group = |group: u64| -> Vec<u64> { (0..20).map(|step| 3 * step + group).collect() };
+        assert_eq!(sorted_ids(&writer), [group(0), group(1), group(2)]);
+    }
+
+    /// Issue #2090: vectors without a length get one cluster, however many
+    /// there are. They neither take the place of other clusters, nor pull a
+    /// centroid to the origin, nor keep k-means from its end.
+    #[test]
+    fn dot_product_keeps_vectors_without_a_length_in_one_cluster() {
+        let mut vectors = three_directions(20);
+        vectors.extend((60..100).map(|id| (id, "f".to_string(), Vector::new(vec![0.0; 6]))));
+        let writer = clustered(DistanceMetric::DotProduct, 4, vectors);
+        let group = |group: u64| -> Vec<u64> { (0..20).map(|step| 3 * step + group).collect() };
+        let without_length = (60..100).collect();
+        assert_eq!(
+            sorted_ids(&writer),
+            [group(0), group(1), group(2), without_length]
+        );
+        let centroids = writer.centroids.clone();
+        assert!(centroids.iter().any(|c| c.data.iter().all(|x| *x == 0.0)));
+        // The threshold of k-means.
+        assert!(writer.compute_convergence(&centroids) < 1e-6);
+    }
+
+    /// Issue #2090: the clusters of a `DotProduct` index are those that
+    /// `Cosine` makes of the same vectors, in every step that makes them: the
+    /// first centroids, the rounds of k-means and their end, and the merges
+    /// and the splits of clusters.
+    #[test]
+    fn dot_product_and_cosine_make_the_same_clusters() {
+        let vectors: Vec<(u64, String, Vector)> = lcg_vectors(400, 8)
+            .into_iter()
+            .map(|(id, field, vector)| {
+                let length = 100.0_f32.powf((id * 7 % 400) as f32 / 400.0);
+                let data = vector.data.iter().map(|x| (x + 0.3) * length).collect();
+                (id, field, Vector::new(data))
+            })
+            .collect();
+        let mut dot = clustered(DistanceMetric::DotProduct, 24, vectors.clone());
+        let mut cosine = clustered(DistanceMetric::Cosine, 24, vectors);
+        assert_eq!(clusters(&dot), clusters(&cosine), "trained");
+
+        // Thresholds between the sizes of the clusters, so that some of them
+        // are merged, and some split.
+        let mut sizes: Vec<usize> = clusters(&dot).iter().map(|(_, ids)| ids.len()).collect();
+        sizes.sort_unstable();
+        for writer in [&mut dot, &mut cosine] {
+            assert!(writer.merge_sparse_clusters(sizes[8]).unwrap() > 0);
+        }
+        assert_eq!(clusters(&dot), clusters(&cosine), "merged");
+        for writer in [&mut dot, &mut cosine] {
+            assert!(writer.split_dense_clusters(sizes[16]).unwrap() > 0);
+        }
+        assert_eq!(clusters(&dot), clusters(&cosine), "split");
     }
 
     /// Issue #889 PR-6: finalizing a writer with zero buffered vectors must

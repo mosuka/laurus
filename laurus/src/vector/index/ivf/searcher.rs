@@ -82,7 +82,8 @@ impl IvfSearcher {
     }
 
     /// Find the `n_probe` nearest centroids to the query vector and return
-    /// the vector IDs belonging to those clusters.
+    /// the vector IDs belonging to those clusters. Clusters without vectors
+    /// do not count.
     ///
     /// # Arguments
     ///
@@ -121,6 +122,10 @@ impl IvfSearcher {
             let mut centroid_distances: Vec<(usize, f32)> = centroids
                 .iter()
                 .enumerate()
+                // A cluster without vectors would only take the place of
+                // another one (Issue #2090). k-means leaves some empty where
+                // several vectors are equal, or have the same direction.
+                .filter(|&(i, _)| !ivf_reader.cluster_vectors(i).is_empty())
                 .map(|(i, centroid)| {
                     let dist = distance_metric
                         .distance(&query.data, &centroid.data)
@@ -576,6 +581,64 @@ mod tests {
         let all: BTreeSet<u64> = (0..12).collect();
         assert_eq!(probed_doc_ids(&searcher, &query, 12), all);
         assert_eq!(probed_doc_ids(&searcher, &query, 20), all);
+    }
+
+    /// Issue #2090: a cluster without vectors does not take the place of one
+    /// that has some. Vectors that are equal, or have the same direction, all
+    /// go to one cluster. Where k-means started from several of them, the
+    /// other clusters are left empty, with centroids as near to the query.
+    #[test]
+    fn probe_clusters_skips_empty_clusters() {
+        let directions = [[1.0, 0.0], [0.0, 1.0], [-1.0, -1.0]];
+        for metric in [
+            DistanceMetric::Cosine,
+            DistanceMetric::DotProduct,
+            DistanceMetric::Euclidean,
+        ] {
+            // Three of each direction: equal ones for Euclidean, which knows
+            // the lengths apart.
+            let length = |copy: usize| match metric {
+                DistanceMetric::Euclidean => 1.0,
+                _ => [1.0, 4.0, 16.0][copy],
+            };
+            let vectors: Vec<(u64, String, Vector)> = (0..9)
+                .map(|i| {
+                    let data = directions[i % 3].map(|x| x * length(i / 3));
+                    (i as u64, "f".to_string(), Vector::new(data.to_vec()))
+                })
+                .collect();
+            let storage = Arc::new(MemoryStorage::default());
+            let config = IvfIndexConfig {
+                dimension: 2,
+                distance_metric: metric,
+                n_clusters: 9,
+                normalize_vectors: false,
+                ..IvfIndexConfig::default()
+            };
+            let mut writer = IvfIndexWriter::with_storage(
+                config,
+                VectorIndexWriterConfig::default(),
+                "empty",
+                storage.clone(),
+            )
+            .unwrap();
+            writer.build(vectors).unwrap();
+            writer.finalize().unwrap();
+            writer.write().unwrap();
+
+            let reader = IvfIndexReader::load(storage, "empty", metric).unwrap();
+            let filled = (0..9).filter(|&i| !reader.cluster_vectors(i).is_empty());
+            let filled = filled.count();
+            assert!(filled < 9, "{metric:?}: no cluster is empty");
+            let searcher = IvfSearcher::with_n_probe(Arc::new(reader), 1).unwrap();
+            for direction in directions {
+                let query = Vector::new(direction.to_vec());
+                let probed = probed_doc_ids(&searcher, &query, 1);
+                assert!(!probed.is_empty(), "{metric:?}, {direction:?}");
+                let all = probed_doc_ids(&searcher, &query, filled);
+                assert_eq!(all.len(), 9, "{metric:?}, {direction:?}");
+            }
+        }
     }
 
     /// `n_probe == 0` probes nothing (the early-return guard).

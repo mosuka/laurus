@@ -206,6 +206,7 @@ indexes or a wide IVF `n_probe`; scans below the threshold are unaffected.
 
 Before the distance scan, an IVF query first chooses *which* clusters to scan:
 it scores the query against every centroid and keeps the `n_probe` nearest.
+Clusters without vectors are left out, and do not count towards `n_probe`.
 Because the probed clusters are then merged and re-ranked by similarity, the
 centroids' relative order does not matter, so the nearest `n_probe` are taken
 with an `O(K)` partial selection (`select_nth_unstable_by`) over the `K`
