@@ -568,12 +568,10 @@ impl VectorIndexSearcher for SegmentFanoutSearcher {
         }
 
         // Sort by ascending distance rather than descending similarity
-        // (#927): every metric's `distance` is lower-is-more-similar and
-        // stays precise at long range, while `distance_to_similarity`'s
-        // `exp(-d)` (Euclidean/Manhattan) underflows to 0.0 far from the
-        // query — collapsing distant hits into ties whose unstable-sort
-        // order would leak segment order into the results. Doc id breaks
-        // exact-tie ordering deterministically.
+        // (#927): every metric's `distance` is lower-is-more-similar, while
+        // different distances can share a `distance_to_similarity` — ties
+        // whose unstable-sort order would leak segment order into the
+        // results. Doc id breaks exact-tie ordering deterministically.
         merged.results.sort_unstable_by(|a, b| {
             a.distance
                 .total_cmp(&b.distance)

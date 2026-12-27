@@ -427,7 +427,7 @@ impl VectorFieldReader for InMemoryFieldReader {
         }
 
         let mut hits: Vec<FieldHit> = merged.into_values().collect();
-        hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+        hits.sort_by(FieldHit::best_first);
         if hits.len() > limit {
             hits.truncate(limit);
         }
@@ -491,4 +491,43 @@ impl FieldStore {
 #[derive(Debug, Clone)]
 pub(crate) struct FieldStoreEntry {
     pub(crate) vectors: Vec<Vector>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vector::core::distance::DistanceMetric;
+    use crate::vector::core::field::{FieldOption, FlatOption};
+    use crate::vector::store::request::QueryVector;
+
+    /// Issue #2081: hits whose scores tie are ranked by distance. Every
+    /// distance here is so small that its score rounds to 1.
+    #[tokio::test]
+    async fn equal_scores_are_ranked_by_distance() {
+        let option = FlatOption::new(2).distance(DistanceMetric::Euclidean);
+        let config = VectorFieldConfig {
+            vector: Some(FieldOption::Flat(option)),
+            lexical: None,
+        };
+        let field = InMemoryVectorField::new("v".to_string(), config, None, None).unwrap();
+        for i in 0..20u64 {
+            let vector = StoredVector::new(vec![i as f32 * 1e-9, 0.0]);
+            let writer = field.writer();
+            writer.add_stored_vector(i, &vector, 0).await.unwrap();
+        }
+        let request = FieldSearchInput {
+            field: "v".to_string(),
+            query_vectors: vec![QueryVector {
+                vector: Vector::new(vec![19.4e-9, 0.0]),
+                weight: 1.0,
+                fields: None,
+            }],
+            limit: 3,
+            allowed_ids: None,
+        };
+        let hits = field.reader().search(request).unwrap().hits;
+        assert!(hits.iter().all(|hit| hit.score == 1.0), "{hits:?}");
+        let ids: Vec<u64> = hits.iter().map(|hit| hit.doc_id).collect();
+        assert_eq!(ids, [19, 18, 17]);
+    }
 }

@@ -219,7 +219,7 @@ pub(crate) fn check_query_vector_components(
 }
 
 /// Check a vector `min_score` (Issue #1552): finite, as the lexical one
-/// (Issue #1540). Similarity is in `[0, 1]`, so `+inf` would drop every hit,
+/// (Issue #1540). Similarity is finite and at least `0`, so `+inf` would drop every hit,
 /// `-inf` would keep them all like any value of `0` or less, and `NaN` would
 /// drop or keep every hit depending on the search path.
 ///

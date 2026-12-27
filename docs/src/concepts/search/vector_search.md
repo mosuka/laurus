@@ -171,8 +171,9 @@ Behaviour:
 - On `wasm32` targets the serial path is always used because rayon is
   unavailable.
 - Aggregation (the score-mode merge) and the final sort run serially after
-  the per-query phase. Score ties are broken by ascending `doc_id` so the
-  results are deterministic regardless of rayon's work-stealing schedule.
+  the per-query phase. Score ties are broken by distance, then by ascending
+  `doc_id`, so the results are deterministic regardless of rayon's
+  work-stealing schedule.
 
 The external API surface (`VectorStore::search`, gRPC `Search`, REST
 `POST /v1/search`, all language bindings) is unchanged; parallel execution
@@ -236,13 +237,13 @@ their order. In the DSL, a `^` too large for a 32-bit float is rejected
 before any clause is embedded. Over gRPC and HTTP a weight of `0` or `-0`
 means unset, so it searches with `1.0`; proto3 cannot tell them apart, and
 the HTTP gateway turns a negative number too small for a 32-bit float into
-`-0`. A very large finite weight, multiplied by a field's `base_weight` or
-summed over several query vectors, can still overflow a score to `null`;
-there is no upper bound.
+`-0`. There is no upper bound: a score that a very large weight takes past
+the largest 32-bit float, about 3.4e38, stays at that value.
 
 The vector `min_score` is compared with the similarity before any weight
-is applied. Similarity is in `[0, 1]`, so a negative `min_score` is the same
-as `0`; a `min_score` that is not finite is rejected with `InvalidArgument`.
+is applied. [Distance Metrics](#distance-metrics) lists the similarity of
+each metric. It is never negative, so a negative `min_score` is the same as
+`0`; a `min_score` that is not finite is rejected with `InvalidArgument`.
 
 A vector field's schema-level `base_weight` (Issue #1084) works the same
 way but is a per-field default rather than a per-query override: it is
@@ -570,13 +571,15 @@ dimensions, Apple M4), a pair retires about 50 instructions, against about
 
 The distance metric is configured per field in the schema (see [Vector Indexing](../indexing/vector_indexing.md)):
 
-| Metric | Description | Lower = More Similar |
+| Metric | Distance `d` (lower = more similar) | Similarity score (higher = more similar) |
 | :--- | :--- | :--- |
-| **Cosine** | 1 - cosine similarity | Yes |
-| **Euclidean** | L2 distance | Yes |
-| **Manhattan** | L1 distance | Yes |
-| **DotProduct** | Negative inner product | Yes |
-| **Angular** | Angular distance | Yes |
+| **Cosine** | 1 - cosine similarity | the cosine similarity, `0` if negative |
+| **Euclidean** | L2 distance | `1 / (1 + d)` |
+| **Manhattan** | L1 distance | `1 / (1 + d)` |
+| **DotProduct** | Negative inner product | the inner product, `0` if negative; no upper bound |
+| **Angular** | Angular distance | `1 - d / pi` |
+
+Results with equal scores are ordered by distance, nearest first. See [Vector Scoring](../../laurus/scoring.md#vector-scoring).
 
 ## Code Example: Complete Vector Search
 

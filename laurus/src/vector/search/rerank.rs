@@ -59,8 +59,8 @@ impl RerankCandidates {
     }
 
     /// Sort both columns ascending by distance with a doc-id tiebreak —
-    /// the crate-wide ordering convention (#927/#933: similarity's
-    /// `exp(-d)` underflows at long range; distance stays precise).
+    /// the crate-wide ordering convention (#927/#933: different distances
+    /// can share a similarity).
     pub fn sort_by_distance(&mut self) {
         let mut order: Vec<u32> = (0..self.len() as u32).collect();
         order.sort_unstable_by(|&a, &b| {

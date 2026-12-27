@@ -162,7 +162,7 @@ async fn check_deleted(engine: &Engine, what: &str, failures: &mut Vec<String>) 
 /// Record in `failures` when `UPDATED` has more than one hit, or still
 /// matches its old values.
 async fn check_updated(engine: &Engine, what: &str, failures: &mut Vec<String>) {
-    // Euclidean scores are `exp(-distance)`: the old version scores about
+    // Euclidean scores are `1 / (1 + distance)`: the old version scores about
     // 1, the new one is far from the old values.
     let hits = search(engine, values(UPDATED), DOCS as usize).await;
     let updated: Vec<f32> = hits

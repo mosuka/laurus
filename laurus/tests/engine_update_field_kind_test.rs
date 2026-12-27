@@ -72,7 +72,7 @@ impl Kind {
     }
 
     /// The option of the kind with Euclidean distance, whose score is
-    /// `exp(-distance)`.
+    /// `1 / (1 + distance)`.
     fn option_with(
         self,
         quantizer: QuantizationMethod,

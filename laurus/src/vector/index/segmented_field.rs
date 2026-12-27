@@ -439,8 +439,8 @@ impl SegmentedVectorField {
     ///
     /// # Returns
     ///
-    /// Up to `limit` hits ranked by similarity descending; empty when
-    /// there is no active segment (or `limit == 0`).
+    /// Up to `limit` hits, nearest first; empty when there is no active
+    /// segment (or `limit == 0`).
     /// The caller passes the active writer borrowed from an already-held
     /// `active_segment` guard, so this helper takes no lock of its own —
     /// `search` holds one read guard across the whole request, both for
@@ -475,12 +475,15 @@ impl SegmentedVectorField {
             })?;
 
         // Partial top-`limit` selection, then sort only the survivors
-        // (same pattern as the store-level search).
+        // (same pattern as the store-level search). By distance, which tells
+        // apart hits whose similarity ties (Issue #2081).
+        let nearest_first =
+            |a: &(u64, f32, f32), b: &(u64, f32, f32)| a.2.total_cmp(&b.2).then(a.0.cmp(&b.0));
         if candidates.len() > limit {
-            candidates.select_nth_unstable_by(limit - 1, |a, b| b.1.total_cmp(&a.1));
+            candidates.select_nth_unstable_by(limit - 1, nearest_first);
             candidates.truncate(limit);
         }
-        candidates.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        candidates.sort_unstable_by(nearest_first);
 
         let hits = candidates
             .into_iter()
@@ -704,7 +707,7 @@ impl VectorFieldReader for SegmentedVectorField {
         }
 
         let mut hits: Vec<FieldHit> = merged.into_values().collect();
-        hits.sort_unstable_by(|a, b| b.score.total_cmp(&a.score));
+        hits.sort_unstable_by(FieldHit::best_first);
         if hits.len() > request.limit {
             hits.truncate(request.limit);
         }
@@ -1075,5 +1078,26 @@ mod tests {
             ));
         }
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// Issue #2081: hits whose scores tie are ranked by distance, from the
+    /// active buffer and from a sealed segment. Every distance here is so
+    /// small that its score rounds to 1.
+    #[tokio::test]
+    async fn equal_scores_are_ranked_by_distance() {
+        let (field, _bitmap, _manager) = field_with_bitmap();
+        let vector = |i: f32| vec![i * 1e-9, 0.0, 0.0, 0.0];
+        // The even documents are sealed, the odd ones are not.
+        for start in [0, 1] {
+            field.flush().await.unwrap();
+            for i in (start..20u64).step_by(2) {
+                let vector = StoredVector::new(vector(i as f32));
+                field.add_stored_vector(i, &vector, 0).await.unwrap();
+            }
+        }
+        let hits = field.search(query(vector(17.6), 3)).unwrap().hits;
+        assert!(hits.iter().all(|hit| hit.score == 1.0), "{hits:?}");
+        let ids: Vec<u64> = hits.iter().map(|hit| hit.doc_id).collect();
+        assert_eq!(ids, [18, 17, 19], "{hits:?}");
     }
 }

@@ -552,9 +552,8 @@ impl VectorIndexSearcher for HnswSearcher {
             }
 
             // Sort ascending by distance with a doc-id tiebreak (#933):
-            // similarity's `exp(-d)` underflows to 0.0 at long range,
-            // collapsing distant candidates into ties whose unstable order
-            // would make top-k membership arbitrary; distance stays precise.
+            // different distances can share a similarity, and the order of
+            // those ties would make top-k membership arbitrary.
             candidates.sort_by(|a, b| a.2.total_cmp(&b.2).then(a.0.cmp(&b.0)));
 
             let top_k = request.params.top_k.min(candidates.len());
@@ -1437,9 +1436,8 @@ impl HnswSearcher {
         }
 
         // Sort ascending by distance with a doc-id tiebreak (#933):
-        // similarity's `exp(-d)` underflows to 0.0 at long range, collapsing
-        // distant candidates into ties whose unstable order would make top-k
-        // membership arbitrary; distance stays precise at any range.
+        // different distances can share a similarity, and the order of those
+        // ties would make top-k membership arbitrary.
         final_results.sort_by(|a, b| {
             a.distance
                 .total_cmp(&b.distance)

@@ -159,8 +159,8 @@ fn min_similarity_applies_to_the_shared_basis_score() {
     let searcher = index.searcher().unwrap();
 
     // Query far outside segment 4's point range: doc 7's local score
-    // used to saturate at 1.0. With Euclidean similarity = exp(-d), any
-    // positive threshold excludes every far-away doc once rescored.
+    // used to saturate at 1.0. Euclidean similarity is 1 / (1 + d), so 0.5
+    // excludes every doc farther than a distance of 1 once rescored.
     let mut q = query(&grid(0.2), 256);
     q.params.min_similarity = 0.5;
     let res = searcher.search(&q).unwrap();

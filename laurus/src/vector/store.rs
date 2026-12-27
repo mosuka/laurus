@@ -31,7 +31,9 @@ pub mod memory;
 pub mod request;
 pub mod response;
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use tokio::sync::{Mutex, MutexGuard};
@@ -114,6 +116,47 @@ impl std::fmt::Debug for VectorStore {
         f.debug_struct("VectorStore")
             .field("index", &self.index)
             .finish()
+    }
+}
+
+/// Where a document stands in the ranking of a search.
+///
+/// The score is what a caller sees, filters by and combines, but many
+/// distances can share one (see
+/// [`DistanceMetric::distance_to_similarity`](crate::vector::core::distance::DistanceMetric::distance_to_similarity)),
+/// so the distance decides between equal scores (Issue #2081).
+#[derive(Debug, Clone, Copy)]
+struct Rank {
+    /// The score, higher is better.
+    score: f32,
+    /// The distance to the nearest query vector, lower is better. Only
+    /// distances of the same metric compare: between fields with different
+    /// ones, the order of a tie is stable but says nothing.
+    distance: f32,
+}
+
+impl Rank {
+    /// The order of a ranking: the higher score, then the lower distance.
+    fn best_first(&self, other: &Self) -> Ordering {
+        other
+            .score
+            .total_cmp(&self.score)
+            .then_with(|| self.distance.total_cmp(&other.distance))
+    }
+}
+
+/// Record `rank` as the rank of `doc_id` in `best`, unless it already has
+/// one that is as good.
+fn keep_best(best: &mut HashMap<u64, Rank>, doc_id: u64, rank: Rank) {
+    match best.entry(doc_id) {
+        Entry::Occupied(mut entry) => {
+            if rank.best_first(entry.get()).is_lt() {
+                entry.insert(rank);
+            }
+        }
+        Entry::Vacant(entry) => {
+            entry.insert(rank);
+        }
     }
 }
 
@@ -1264,25 +1307,36 @@ impl VectorStore {
         Vec::new()
     }
 
-    /// Select the top `limit` hits by descending score, breaking ties by
-    /// ascending doc id so that identical requests return the same order on
-    /// every run (Issue #1456) -- matching the multi-query path and the
-    /// late-interaction rescore, which already tiebreak this way.
-    fn select_top_k_by_score(mut hits: Vec<VectorHit>, limit: usize) -> Vec<VectorHit> {
-        let cmp = |a: &VectorHit, b: &VectorHit| {
-            b.score
-                .total_cmp(&a.score)
-                .then_with(|| a.doc_id.cmp(&b.doc_id))
-        };
-        let limit = limit.min(hits.len());
-        if limit > 0 && limit < hits.len() {
-            hits.select_nth_unstable_by(limit - 1, cmp);
-            hits.truncate(limit);
-            hits.sort_unstable_by(cmp);
-        } else if !hits.is_empty() {
-            hits.sort_unstable_by(cmp);
+    /// Select the top `limit` documents, best [`Rank`] first, breaking its
+    /// ties by ascending doc id so that identical requests return the same
+    /// order on every run (Issue #1456) -- as the late-interaction rescore
+    /// does.
+    ///
+    /// A score that a weight or a sum took past the largest `f32` becomes
+    /// that value, and ties there: an infinite score would turn into `NaN`
+    /// when a hybrid search normalizes the list.
+    fn select_top_k(mut ranked: Vec<(u64, Rank)>, limit: usize) -> Vec<VectorHit> {
+        for (_, rank) in &mut ranked {
+            rank.score = rank.score.clamp(0.0, f32::MAX);
         }
-        hits
+        let cmp =
+            |a: &(u64, Rank), b: &(u64, Rank)| a.1.best_first(&b.1).then_with(|| a.0.cmp(&b.0));
+        // A partial selection, when there is more than the limit asks for.
+        if limit < ranked.len() {
+            if limit > 0 {
+                ranked.select_nth_unstable_by(limit - 1, cmp);
+            }
+            ranked.truncate(limit);
+        }
+        ranked.sort_unstable_by(cmp);
+        ranked
+            .into_iter()
+            .map(|(doc_id, rank)| VectorHit {
+                doc_id,
+                score: rank.score,
+                field_hits: vec![],
+            })
+            .collect()
     }
 
     /// Common implementation for [`Self::search`] and
@@ -1409,7 +1463,10 @@ impl VectorStore {
             } else {
                 for field in &targets {
                     index_queries.push(make(Some(field)));
-                    query_weights.push(qv.weight * self.base_weight_of(field));
+                    // Kept finite: an overflow to infinity, times a
+                    // similarity of 0, would be `NaN`.
+                    let weight = qv.weight * self.base_weight_of(field);
+                    query_weights.push(weight.min(f32::MAX));
                 }
             }
         }
@@ -1421,7 +1478,7 @@ impl VectorStore {
             let results = searcher.search(&index_queries[0])?;
             let field_less = index_queries[0].field_name.is_none();
 
-            let mut hits: Vec<VectorHit> = results
+            let mut ranked: Vec<(u64, Rank)> = results
                 .results
                 .into_iter()
                 .filter(|r| {
@@ -1432,10 +1489,12 @@ impl VectorStore {
                     }
                     r.similarity >= request.params.min_score
                 })
-                .map(|r| VectorHit {
-                    doc_id: r.doc_id,
-                    score: r.similarity * weight,
-                    field_hits: vec![],
+                .map(|r| {
+                    let rank = Rank {
+                        score: r.similarity * weight,
+                        distance: r.distance,
+                    };
+                    (r.doc_id, rank)
                 })
                 .collect();
 
@@ -1444,32 +1503,19 @@ impl VectorStore {
             // `MultiFieldFanoutSearcher` (which already de-duplicates), so
             // the underlying searcher's unfiltered `field_name: None` scan
             // can still emit one hit per `(doc_id, field)` pair. Collapse to
-            // one hit per document (best score wins) before ranking, so
+            // one hit per document (best rank wins) before ranking, so
             // `limit` counts documents.
             if field_less {
-                use std::collections::hash_map::Entry;
-                let mut best: std::collections::HashMap<u64, VectorHit> =
-                    std::collections::HashMap::with_capacity(hits.len());
-                for hit in hits {
-                    match best.entry(hit.doc_id) {
-                        Entry::Occupied(mut e) => {
-                            if hit.score > e.get().score {
-                                e.insert(hit);
-                            }
-                        }
-                        Entry::Vacant(e) => {
-                            e.insert(hit);
-                        }
-                    }
+                let mut best = HashMap::with_capacity(ranked.len());
+                for (doc_id, rank) in ranked {
+                    keep_best(&mut best, doc_id, rank);
                 }
-                hits = best.into_values().collect();
+                ranked = best.into_iter().collect();
             }
 
-            // Use partial sort for top-K selection when the result set is larger
-            // than the requested limit.
-            let hits = Self::select_top_k_by_score(hits, request.params.limit);
-
-            return Ok(VectorSearchResults { hits });
+            return Ok(VectorSearchResults {
+                hits: Self::select_top_k(ranked, request.params.limit),
+            });
         }
 
         // Multi-query / multi-field path (Phase 2 of #648, issue #712):
@@ -1496,17 +1542,19 @@ impl VectorStore {
         // and the per-query weight that the trait method intentionally does
         // not know about). `query_weights[i]` is the weight for the query that
         // produced `per_query_results[i]`.
-        let mut all_hits: std::collections::HashMap<u64, f32> = std::collections::HashMap::new();
+        let mut all_hits: HashMap<u64, Rank> = HashMap::new();
         // Issue #1343: a single query vector must contribute at most one
         // term per document (that is what `score_mode`'s doc comment on
         // `VectorScoreMode` promises), but a field-less query — or one
         // routed to a single-index store — can still return the same
         // document through more than one field. Collapse each query's own
-        // results to its best-similarity hit per document first, then fold
+        // results to its best hit per document first, then fold
         // across queries by `score_mode`. Reused per query to avoid an
         // allocation per iteration.
-        let mut per_query_best: std::collections::HashMap<u64, f32> =
-            std::collections::HashMap::new();
+        let mut per_query_best: HashMap<u64, Rank> = HashMap::new();
+        // A query vector of weight 0 adds nothing to a score, so it does not
+        // order the ties either, unless there is no other.
+        let all_weightless = query_weights.iter().all(|&weight| weight == 0.0);
         for (weight, results) in query_weights.iter().zip(per_query_results) {
             per_query_best.clear();
             for result in results.results {
@@ -1518,18 +1566,25 @@ impl VectorStore {
                 if result.similarity < request.params.min_score {
                     continue;
                 }
-                per_query_best
-                    .entry(result.doc_id)
-                    .and_modify(|best| {
-                        if result.similarity > *best {
-                            *best = result.similarity;
-                        }
-                    })
-                    .or_insert(result.similarity);
+                let rank = Rank {
+                    score: result.similarity,
+                    distance: result.distance,
+                };
+                keep_best(&mut per_query_best, result.doc_id, rank);
             }
-            for (&doc_id, &similarity) in per_query_best.iter() {
-                let weighted_score = similarity * weight;
-                let entry = all_hits.entry(doc_id).or_insert(0.0);
+            for (&doc_id, best) in per_query_best.iter() {
+                let weighted_score = best.score * weight;
+                let entry = all_hits.entry(doc_id).or_insert(Rank {
+                    score: 0.0,
+                    distance: f32::INFINITY,
+                });
+                // Issue #2081: where the combined scores tie, the document
+                // nearest to any of the query vectors goes first. A sum of
+                // distances would favour the documents that are missing from
+                // the candidates of a query vector, which add nothing.
+                if *weight > 0.0 || all_weightless {
+                    entry.distance = entry.distance.min(best.distance);
+                }
                 match request.params.score_mode {
                     VectorScoreMode::WeightedSum | VectorScoreMode::LateInteraction => {
                         // WeightedSum: sum of similarity * weight across all query vectors.
@@ -1537,41 +1592,23 @@ impl VectorStore {
                         // across document vectors, then sum. Each query vector contributes
                         // a single best match per document (collapsed above), so this is
                         // equivalent to WeightedSum.
-                        *entry += weighted_score;
+                        entry.score += weighted_score;
                     }
                     VectorScoreMode::MaxSim => {
                         // MaxSim: take the maximum weighted similarity across query vectors.
-                        if weighted_score > *entry {
-                            *entry = weighted_score;
+                        if weighted_score > entry.score {
+                            entry.score = weighted_score;
                         }
                     }
                 }
             }
         }
 
-        // Convert to VectorHit and sort by score with doc_id tiebreak for
-        // parallel-deterministic ordering (issue #710 Phase 1 of #648).
-        let mut hits: Vec<VectorHit> = all_hits
-            .into_iter()
-            .map(|(doc_id, score)| VectorHit {
-                doc_id,
-                score,
-                field_hits: vec![],
-            })
-            .collect();
-
-        hits.sort_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
-                .then_with(|| a.doc_id.cmp(&b.doc_id))
-        });
-
-        // Apply limit
-        if hits.len() > request.params.limit {
-            hits.truncate(request.params.limit);
-        }
-
-        Ok(VectorSearchResults { hits })
+        // The doc id in the order makes it the same on every run, although
+        // the queries ran in parallel (issue #710 Phase 1 of #648).
+        Ok(VectorSearchResults {
+            hits: Self::select_top_k(all_hits.into_iter().collect(), request.params.limit),
+        })
     }
 
     /// Count the number of vectors matching the given search request.
@@ -2398,37 +2435,61 @@ mod tests {
     use super::*;
     use crate::storage::memory::{MemoryStorage, MemoryStorageConfig};
 
-    /// Issue #1456: ties (identical score) must be ordered by ascending
-    /// doc id on every call, matching the multi-query path and the
-    /// late-interaction rescore, which already tiebreak this way. Exercises
-    /// both the partial-sort branch (`limit < hits.len()`) and the full-sort
-    /// branch.
+    /// The hits of `ranked` as `(doc id, score)`.
+    fn top_k(ranked: &[(u64, Rank)], limit: usize) -> Vec<(u64, f32)> {
+        VectorStore::select_top_k(ranked.to_vec(), limit)
+            .into_iter()
+            .map(|hit| (hit.doc_id, hit.score))
+            .collect()
+    }
+
+    /// Ties (identical score) go to the nearer document (Issue #2081), and
+    /// ties of the distance as well to the lower doc id, on every call
+    /// (Issue #1456). Exercises both the partial-sort branch
+    /// (`limit < ranked.len()`) and the full-sort branch.
     #[test]
-    fn select_top_k_by_score_breaks_ties_by_ascending_doc_id() {
-        let doc_ids: Vec<u64> = vec![
-            17, 3, 42, 9, 25, 1, 38, 12, 30, 6, 44, 2, 19, 27, 33, 5, 21, 8, 36, 14,
+    fn select_top_k_orders_by_score_then_distance_then_doc_id() {
+        let rank = |score, distance| Rank { score, distance };
+        let ranked = [
+            (3, rank(0.0, 900.0)),
+            (9, rank(0.0, 800.0)),
+            (1, rank(0.0, 900.0)),
+            (8, rank(0.5, 1.0)),
+            (2, rank(0.0, 1000.0)),
+            (7, rank(0.0, 700.0)),
+            // The score goes first: over several query vectors, the nearest
+            // document need not have the best one.
+            (5, rank(0.75, 300.0)),
         ];
-        let hits: Vec<VectorHit> = doc_ids
-            .iter()
-            .map(|&doc_id| VectorHit {
-                doc_id,
-                score: 1.0,
-                field_hits: vec![],
-            })
-            .collect();
+        let expected = [
+            (5, 0.75),
+            (8, 0.5),
+            (7, 0.0),
+            (9, 0.0),
+            (1, 0.0),
+            (3, 0.0),
+            (2, 0.0),
+        ];
+        for limit in 0..=ranked.len() + 1 {
+            let expected = &expected[..limit.min(expected.len())];
+            assert_eq!(top_k(&ranked, limit), expected, "limit {limit}");
+        }
+    }
 
-        let top = VectorStore::select_top_k_by_score(hits.clone(), 7);
-        let mut expected: Vec<u64> = doc_ids.clone();
-        expected.sort_unstable();
-        expected.truncate(7);
-        let actual: Vec<u64> = top.iter().map(|h| h.doc_id).collect();
-        assert_eq!(actual, expected);
-
-        let all = VectorStore::select_top_k_by_score(hits, doc_ids.len());
-        let mut expected_all = doc_ids;
-        expected_all.sort_unstable();
-        let actual_all: Vec<u64> = all.iter().map(|h| h.doc_id).collect();
-        assert_eq!(actual_all, expected_all);
+    /// The best rank of a document wins, by distance where the scores tie.
+    #[test]
+    fn keep_best_keeps_the_nearest_of_equal_scores() {
+        let mut best = HashMap::new();
+        for (score, distance) in [(0.0, 5.0), (0.0, 4.0), (0.0, 6.0)] {
+            keep_best(&mut best, 1, Rank { score, distance });
+        }
+        assert_eq!((best[&1].score, best[&1].distance), (0.0, 4.0));
+        let farther = Rank {
+            score: 0.5,
+            distance: 9.0,
+        };
+        keep_best(&mut best, 1, farther);
+        assert_eq!((best[&1].score, best[&1].distance), (0.5, 9.0));
     }
 
     #[test]
