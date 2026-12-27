@@ -347,7 +347,7 @@ impl SegmentFanoutSearcher {
     /// shared dequantized-f32 basis (Issue #927, see
     /// [`Self::rescore_on_shared_basis`]) unless the segment's scores
     /// already sit on the exact f32 rerank basis, and `min_similarity`
-    /// is re-applied to the final scores.
+    /// is applied to the final scores.
     ///
     /// Entirely self-contained per segment (the concrete searcher is built
     /// here, masking reads only immutable newer readers), so `search` can
@@ -389,6 +389,10 @@ impl SegmentFanoutSearcher {
 
         let mut probe = request.clone();
         probe.params.top_k = limit.saturating_mul(2);
+        // Issue #2085: applied to the final scores below. The segment scores
+        // its rows in their stored form, whose rounding could put a hit that
+        // passes just below the threshold.
+        probe.params.min_similarity = f32::NEG_INFINITY;
         let mut candidates_examined = 0usize;
         // Whether this segment's scores are already on the exact f32
         // rerank basis (Issue #481 Stage 2) — comparable across
@@ -450,35 +454,29 @@ impl SegmentFanoutSearcher {
         };
 
         // Issue #927: overwrite the segment-local scores with the
-        // shared-basis ones, then re-apply `min_similarity` on the
-        // final scores — the per-segment filter ran on local scores,
-        // which clamping can only inflate (clamped distance ≤ true
-        // distance), so it never dropped a hit the shared basis would
-        // keep; the inverse (an inflated score sneaking past the
-        // threshold) is corrected here. Skipped when the segment's
-        // scores already sit on the exact f32 rerank basis — a MORE
-        // precise shared basis the dequantized rescore would degrade.
+        // shared-basis ones. Skipped when the segment's scores already sit
+        // on the exact f32 rerank basis — a MORE precise shared basis the
+        // dequantized rescore would degrade.
         if !exact_basis {
             self.rescore_on_shared_basis(&mut kept, idx, metric, prepared_query)?;
-            kept.retain(|hit| hit.similarity >= request.params.min_similarity);
         }
+        kept.retain(|hit| hit.similarity >= request.params.min_similarity);
         Ok((kept, candidates_examined))
     }
     /// Rescore `hits` against the raw query in the shared
     /// dequantized-f32 space (Issue #927).
     ///
     /// Per-segment similarities are computed by the quantized kernels
-    /// against **per-segment** affine params, with the query clamped into
-    /// each segment's value range — so they are comparable only within a
-    /// segment. A segment whose range excludes the query reports its
-    /// boundary doc as an exact match (`similarity = 1.0`), outranking
-    /// truly closer docs from other segments. Clamping shifts every
-    /// distance in a segment by the same offset (`|doc − clamp(q)| =
-    /// |doc − q| − |q − edge|` for out-of-range queries), so the
-    /// segment-internal candidate ordering the graph search produced is
-    /// correct — only the absolute scores must be recomputed on a shared
-    /// basis before the cross-segment sort (the Stage-2 rerank
-    /// precedent).
+    /// against **per-segment** affine params, which round the query as well
+    /// as the rows (see [`QuantizedQuery`]). For Euclidean and Manhattan the
+    /// step of the query is that of the segment, so the wider the values of
+    /// a segment, the coarser its scores. They pick the segment's
+    /// candidates, whatever the range of the query (Issue #2085), but a sort
+    /// across segments would order close docs by the rounding of their
+    /// segments. The f32 query against the dequantized vectors is the same
+    /// for all of them (the Stage-2 rerank precedent).
+    ///
+    /// [`QuantizedQuery`]: crate::vector::core::distance_quantized::QuantizedQuery
     ///
     /// # Arguments
     ///

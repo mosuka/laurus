@@ -100,7 +100,8 @@ impl VectorIndexSearcher for FlatVectorSearcher {
             // mapped, Issue #1463) is resolved before the scan.
             let quant_ctx = quant_pool.as_ref().and_then(|pool| {
                 pool.field_position_index(field_name).map(|idx| {
-                    let prepared = QuantizedQuery::prepare(&request.query.data, &pool.params);
+                    let prepared =
+                        QuantizedQuery::prepare(metric, &request.query.data, &pool.params);
                     (prepared, pool, pool.records(), idx)
                 })
             });
@@ -134,7 +135,7 @@ impl VectorIndexSearcher for FlatVectorSearcher {
                         && !flat_reader.is_some_and(|r| r.is_deleted(doc_id))
                     {
                         let (int8, meta) = rows.record_at(pos);
-                        let distance = distance_quantized(metric, prepared, int8, meta);
+                        let distance = distance_quantized(prepared, int8, meta);
                         let similarity = metric.distance_to_similarity(distance);
                         let vector = request
                             .params

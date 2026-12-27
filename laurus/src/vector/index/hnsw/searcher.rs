@@ -69,8 +69,8 @@ const MAX_VISIT_FACTOR: usize = 16;
 enum QuantizedSearchCtx<'a> {
     /// Stage 1: int8 rows on the heap (`Eager` loading).
     Scalar8BitHeap {
-        /// Quantized query (int8 + cached norm + offset/scale),
-        /// prepared once per search via [`QuantizedQuery::prepare`].
+        /// The query, prepared once per search for the reader's metric via
+        /// [`QuantizedQuery::prepare`].
         prepared: QuantizedQuery,
         /// The pool's padded rows and meta arrays.
         rows: HeapRecords<'a>,
@@ -78,9 +78,6 @@ enum QuantizedSearchCtx<'a> {
         /// so the hot loop is a HashMap probe, not a per-field-name
         /// indirection.
         field_idx: Arc<HashMap<u64, u32>>,
-        /// Distance metric, cached so the hot loop skips the
-        /// `reader.distance_metric()` indirection.
-        metric: DistanceMetric,
     },
     /// Stage 1: int8 rows read in place from the mapped segment (`Lazy`
     /// loading, Issue #1463).
@@ -91,8 +88,6 @@ enum QuantizedSearchCtx<'a> {
         rows: MappedRecords<'a>,
         /// See [`Self::Scalar8BitHeap`].
         field_idx: Arc<HashMap<u64, u32>>,
-        /// See [`Self::Scalar8BitHeap`].
-        metric: DistanceMetric,
     },
     /// Stage 3: PQ ADC hot path.
     Pq {
@@ -168,20 +163,17 @@ impl<'a> QuantizedSearchCtx<'a> {
         pool: &'a QuantizedVectorPool,
         prepared: QuantizedQuery,
         field_idx: Arc<HashMap<u64, u32>>,
-        metric: DistanceMetric,
     ) -> Self {
         match pool.records() {
             Records::Heap(rows) => Self::Scalar8BitHeap {
                 prepared,
                 rows,
                 field_idx,
-                metric,
             },
             Records::Mapped(rows) => Self::Scalar8BitMapped {
                 prepared,
                 rows,
                 field_idx,
-                metric,
             },
         }
     }
@@ -234,23 +226,13 @@ impl<'a> QuantizedSearchCtx<'a> {
     #[inline]
     fn distance_at(&self, pos: u32) -> f32 {
         match self {
-            Self::Scalar8BitHeap {
-                prepared,
-                rows,
-                metric,
-                ..
-            } => {
+            Self::Scalar8BitHeap { prepared, rows, .. } => {
                 let (int8, meta) = rows.record_at(pos);
-                distance_quantized(*metric, prepared, int8, meta)
+                distance_quantized(prepared, int8, meta)
             }
-            Self::Scalar8BitMapped {
-                prepared,
-                rows,
-                metric,
-                ..
-            } => {
+            Self::Scalar8BitMapped { prepared, rows, .. } => {
                 let (int8, meta) = rows.record_at(pos);
-                distance_quantized(*metric, prepared, int8, meta)
+                distance_quantized(prepared, int8, meta)
             }
             Self::Pq {
                 prepared,
@@ -756,8 +738,8 @@ impl HnswSearcher {
         let quant_ctx: Option<QuantizedSearchCtx> =
             if let Some(pool) = reader.vectors().quantized_pool() {
                 pool.field_position_index(field_name).map(|field_idx| {
-                    let prepared = QuantizedQuery::prepare(&query.data, &pool.params);
-                    QuantizedSearchCtx::scalar_8bit(pool, prepared, field_idx, metric)
+                    let prepared = QuantizedQuery::prepare(metric, &query.data, &pool.params);
+                    QuantizedSearchCtx::scalar_8bit(pool, prepared, field_idx)
                 })
             } else if let Some(pool) = reader.vectors().pq_pool() {
                 pool.field_position_index(field_name).map(|field_idx| {

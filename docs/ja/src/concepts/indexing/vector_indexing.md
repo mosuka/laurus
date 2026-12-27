@@ -258,6 +258,17 @@ let opt = HnswOption {
   （`offset = min`, `scale = (max - min) / 255`）。
 - 各 `f32` 要素は `u8 = clamp(round((v - offset) / scale), 0, 255)`
   でエンコード。
+- 値が segment の範囲に収まるクエリも、segment のペアでエンコードする。
+  範囲に収まっている必要はない（Issue #2085）。
+  - Cosine / Angular / DotProduct では、範囲の外の値を持つクエリと、値の
+    幅が範囲の 1/16 に満たないクエリに、クエリ自身の `min` と `max` から
+    求めた専用の `(offset, scale)` ペアを使い、丸めで失われる分を 2 組目の
+    符号で補う。
+  - Euclidean / Manhattan では、範囲の外にはみ出した分を距離に加える。
+    Euclidean では、その分を 2 組目の符号で持つ。範囲の幅より遠くまで
+    はみ出すときは、3 組目も使う。
+  - 符号が 1 組増えるごとに、候補ごとに int8 の内積が 1 回増える。範囲に
+    収まるクエリでは増えない。
 - 各ベクトル単位のメタデータ（`sum_q: u32`, `norm_q: f32`）を
   事前計算して int8 ペイロードと併置するため、cosine 検索の hot loop
   は int8 SIMD multiply-accumulate 1 回 + scalar 補正 3 回に縮約され、

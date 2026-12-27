@@ -256,6 +256,17 @@ let opt = HnswOption {
 - Each segment trains a single **global** `(offset, scale)` pair from
   its f32 vectors at flush time (`offset = min`, `scale = (max - min) / 255`).
 - Each `f32` element is encoded as `u8 = clamp(round((v - offset) / scale), 0, 255)`.
+- A query whose values fit the range of the segment is encoded with the pair
+  of the segment, too. Its values need not fit it (Issue #2085):
+  - For Cosine, Angular and DotProduct, a query with values outside the
+    range, or that span less than 1/16 of it, gets an `(offset, scale)` pair
+    of its own, from its own `min` and `max`, and a second set of codes that
+    keeps what the rounding would lose.
+  - For Euclidean and Manhattan, what lies outside the range is added to the
+    distance. For Euclidean, it is a second set of codes, or two more if it
+    lies further outside than the range is wide.
+  - Each further set of codes costs one more int8 dot product per candidate.
+    A query that fits the range has none.
 - Per-vector metadata (`sum_q: u32`, `norm_q: f32`) is precomputed and
   persisted alongside the int8 payload so the cosine search hot loop
   collapses to one int8 SIMD multiply-accumulate plus three scalar

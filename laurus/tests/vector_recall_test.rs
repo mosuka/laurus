@@ -445,10 +445,10 @@ fn brute_force_quantized_recall_with_rerank(
     let mut total = 0.0_f32;
     for query in queries {
         let exact = exact_top_k(corpus, query, TOP_K);
-        let prepared = QuantizedQuery::prepare(query, &params);
+        let prepared = QuantizedQuery::prepare(metric, query, &params);
         let mut int8_scored: Vec<(u64, f32)> = (0..corpus.len())
             .map(|idx| {
-                let d = distance_quantized(metric, &prepared, &q_data[idx], metas[idx]);
+                let d = distance_quantized(&prepared, &q_data[idx], metas[idx]);
                 (idx as u64, d)
             })
             .collect();
@@ -524,11 +524,10 @@ fn brute_force_quantized_recall(corpus: &[Vec<f32>], queries: &[Vec<f32>]) -> f3
     let mut total = 0.0_f32;
     for query in queries {
         let exact = exact_top_k(corpus, query, TOP_K);
-        let prepared = QuantizedQuery::prepare(query, &params);
+        let prepared = QuantizedQuery::prepare(DistanceMetric::Cosine, query, &params);
         let mut scored: Vec<(u64, f32)> = (0..corpus.len())
             .map(|idx| {
-                let d =
-                    distance_quantized(DistanceMetric::Cosine, &prepared, &q_data[idx], metas[idx]);
+                let d = distance_quantized(&prepared, &q_data[idx], metas[idx]);
                 (idx as u64, d)
             })
             .collect();

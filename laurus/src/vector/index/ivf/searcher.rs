@@ -239,6 +239,7 @@ impl VectorIndexSearcher for IvfSearcher {
         let quant_pool = ivf_reader.and_then(|r| r.vectors().quantized_pool().cloned());
         let quant_ctx = quant_pool.as_ref().map(|pool| {
             let prepared = crate::vector::core::distance_quantized::QuantizedQuery::prepare(
+                metric,
                 &request.query.data,
                 &pool.params,
             );
@@ -280,7 +281,7 @@ impl VectorIndexSearcher for IvfSearcher {
                 {
                     let (int8, meta) = rows.record_at(pos);
                     let distance = crate::vector::core::distance_quantized::distance_quantized(
-                        metric, prepared, int8, meta,
+                        prepared, int8, meta,
                     );
                     let similarity = metric.distance_to_similarity(distance);
                     let vector = request

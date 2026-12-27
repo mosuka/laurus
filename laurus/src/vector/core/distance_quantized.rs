@@ -7,23 +7,31 @@
 //!
 //! # Algorithm
 //!
-//! With per-segment global affine SQ, every f32 element is encoded
-//! as `q = clamp(round((v - offset) / scale), 0, 255)`, sharing one
-//! `(offset, scale)` pair across the whole segment. The dot product
-//! reconstructs from the quantized form via the affine identity:
+//! With per-segment global affine SQ, every f32 element of a row is
+//! encoded as `b = clamp(round((v - offset) / scale), 0, 255)`, sharing one
+//! `(offset, scale)` pair across the whole segment. The query is encoded in
+//! the same way if it fits the range of the segment, and otherwise as its
+//! metric needs it (see [`QuantizedQuery`]).
+//!
+//! For Cosine, Angular and DotProduct, with the query's codes `c` on the grid
+//! `(q_offset, q_scale)`, the dot product reconstructs via the affine
+//! identity:
 //!
 //! ```text
-//! a · b ≈ N·offset² + scale·offset·(Σaq + Σbq) + scale²·Σ(aq · bq)
+//! q · v ≈ N·q_offset·offset + q_scale·offset·Σc + q_offset·scale·Σb
+//!         + q_scale·scale·Σ(c · b)
 //! ```
 //!
-//! Of those four terms only `Σ(aq · bq)` is per-pair: it is computed
+//! Of those four terms only `Σ(c · b)` is per-pair: it is computed
 //! in i32 SIMD using [`dot_u8_to_i32`]. The other three collapse into
 //! constants once the candidate's `sum_q` is loaded — that constant
 //! is what makes the int8 kernel fast vs the f32 kernel.
 //!
-//! For Euclidean and Manhattan, the `offset` cancels in `(a - b)`, so
-//! distance computation reduces to a pure int8 difference accumulator
-//! plus a single `scale²` (Euclidean) or `scale` (Manhattan) post-multiply.
+//! For Euclidean and Manhattan the query is on the segment's grid. The
+//! `offset` cancels in `(q - v)`, so distance computation reduces to a pure
+//! int8 difference accumulator plus a single `scale²` (Euclidean) or `scale`
+//! (Manhattan) post-multiply, and a correction for a query with numbers
+//! outside the range of the segment.
 //!
 //! # SIMD strategy
 //!
@@ -59,104 +67,359 @@ pub const fn padded_dim(dim: usize) -> usize {
     (dim + SIMD_BLOCK - 1) & !(SIMD_BLOCK - 1)
 }
 
-/// Per-query state cached once per HNSW search invocation.
+/// A query prepared for one metric and one segment, to score the segment's
+/// int8 rows with [`distance_quantized`].
 ///
-/// Built by [`Self::prepare`] from the f32 query and the segment-level
-/// quantization params. Subsequent [`distance_quantized`] calls read
-/// only from this struct (no further f32 access required for
-/// Euclidean / Manhattan / DotProduct; Cosine / Angular still need
-/// `norm_query` precomputed here).
+/// A query is not one of the segment's vectors: its numbers can lie outside
+/// the range the segment's params were trained on, or all within a small part
+/// of it. One that fits the range gets the codes that a row of the same
+/// numbers has. For the others, the codes depend on the metric (Issue #2085):
+///
+/// - The metrics made of a dot product (Cosine, Angular, DotProduct) multiply
+///   the query by the row, so the query can have a grid of its own, from its
+///   own minimum to its own maximum. Further codes take up what the rounding
+///   leaves out, or else a single large number would blur the others.
+/// - Euclidean and Manhattan subtract the row from the query, so both must be
+///   on the segment's grid. What lies outside the range is kept apart from
+///   the codes, and added to the distance: for Euclidean as further codes, and
+///   as a third set if the grid of those is coarser than the segment's.
+///
+/// Each set of further codes costs one more dot product per row.
 #[derive(Debug, Clone)]
 pub struct QuantizedQuery {
-    /// Query elements quantized with the segment's `(offset, scale)`,
-    /// zero-padded to [`Self::pad_dim`]. The first [`Self::dim`] bytes
-    /// are the real quantized values; the rest are zero so the padded
-    /// lanes contribute 0 to every kernel (matching the candidate's
+    /// Codes of the query, zero-padded to [`padded_dim`]`(dim)` so that the
+    /// padded lanes contribute 0 to every kernel (matching the candidate's
     /// zero padding in the pool).
-    pub q_data: Vec<u8>,
-    /// `Σ q_data[i]`, used in the affine dot-product reconstruction.
-    pub sum_q: u32,
-    /// `||query||_f32 = sqrt(Σ query[i]²)` computed from the original
-    /// f32 query before quantization. Used as the cosine denominator
-    /// (paired with `cand_meta.norm_q`, which is the f32 norm of the
-    /// dequantized candidate).
-    pub norm_query: f32,
-    /// Cached `params.scale` so the distance kernel does not need to
-    /// dereference [`ScalarQuantParams`] for each candidate.
-    pub scale: f32,
-    /// Cached `params.offset`.
-    pub offset: f32,
-    /// True vector dimension (number of meaningful query elements). Used
-    /// for the `N·offset²` term of the affine dot-product reconstruction,
-    /// which must count real dimensions only, not the zero padding.
-    pub dim: usize,
-    /// Padded length of `q_data`, equal to [`padded_dim`]`(dim)`. This is
-    /// also the length of every candidate int8 slice the kernels receive,
-    /// so both operands are the same multiple-of-32 length.
-    pub pad_dim: usize,
+    codes: Vec<u8>,
+    /// True vector dimension (number of meaningful codes).
+    dim: usize,
+    /// The metric, with what its distance needs besides the codes.
+    terms: QueryTerms,
+}
+
+/// What a metric needs of a query besides its codes.
+#[derive(Debug, Clone)]
+enum QueryTerms {
+    Cosine(ProductTerms),
+    Angular(ProductTerms),
+    DotProduct(ProductTerms),
+    Euclidean {
+        /// Step of the segment's grid.
+        scale: f32,
+        /// The part of the query outside the segment's range, if any.
+        excess: Option<QueryExcess>,
+    },
+    Manhattan {
+        /// Step of the segment's grid.
+        scale: f32,
+        /// How far the query's numbers lie outside the segment's range, in
+        /// total. Every row is within it, so this much is in every distance.
+        excess: f32,
+    },
 }
 
 impl QuantizedQuery {
-    /// Quantize the f32 query under the segment's params and precompute
-    /// the constants used by [`distance_quantized`].
+    /// Quantize the f32 query for `metric` and precompute the constants used
+    /// by [`distance_quantized`].
     ///
     /// # Arguments
     ///
-    /// * `query` - f32 query vector. Saturated outside the segment's
-    ///   trained range (see [`ScalarQuantParams::quantize_value`]).
+    /// * `metric` - The metric of the distances to compute.
+    /// * `query` - f32 query vector, of finite numbers.
     /// * `params` - Segment-level quantization params recovered from
     ///   the segment header at search time.
-    pub fn prepare(query: &[f32], params: &ScalarQuantParams) -> Self {
-        let dim = query.len();
-        let mut q_data = params.quantize_slice(query);
-        // `sum_q` and `norm_query` are computed over the real `dim`
-        // elements only, before padding. (Zero padding would not change
-        // `sum_q`, but it *would* corrupt `norm_query` because
-        // `dequantize_value(0)` is `offset`, not 0.)
-        let sum_q: u32 = q_data.iter().map(|&x| x as u32).sum();
-        // Compute the norm of the *dequantized* query so it lives in
-        // the same basis as `cand_meta.norm_q` (which is the norm of
-        // the dequantized candidate). Using `||query_f32||` here
-        // would mix bases and bias the cosine ranking — verified via
-        // the AC-2 recall test (Issue #481 Stage 1).
-        let norm_query = q_data
-            .iter()
-            .map(|&q| {
-                let dq = params.dequantize_value(q);
-                dq * dq
-            })
-            .sum::<f32>()
-            .sqrt();
-        // Zero-pad the quantized query to a multiple of `SIMD_BLOCK` so
-        // the distance kernels run over whole 32-byte blocks with no
-        // scalar tail, matching the candidate padding in
-        // `QuantizedVectorPool`.
-        let pad_dim = padded_dim(dim);
-        q_data.resize(pad_dim, 0);
+    pub fn prepare(metric: DistanceMetric, query: &[f32], params: &ScalarQuantParams) -> Self {
+        let product = |terms: fn(ProductTerms) -> QueryTerms| {
+            let (codes, product) = ProductTerms::prepare(query, params);
+            (codes, terms(product))
+        };
+        let (mut codes, terms) = match metric {
+            DistanceMetric::Cosine => product(QueryTerms::Cosine),
+            DistanceMetric::Angular => product(QueryTerms::Angular),
+            DistanceMetric::DotProduct => product(QueryTerms::DotProduct),
+            DistanceMetric::Euclidean => {
+                let codes = params.quantize_slice(query);
+                let excess = QueryExcess::prepare(query, &codes, params);
+                let scale = params.scale;
+                (codes, QueryTerms::Euclidean { scale, excess })
+            }
+            DistanceMetric::Manhattan => {
+                let codes = params.quantize_slice(query);
+                let excess = excess(query, &codes, params).map(f64::abs).sum::<f64>();
+                let terms = QueryTerms::Manhattan {
+                    scale: params.scale,
+                    excess: (excess * f64::from(params.scale)) as f32,
+                };
+                (codes, terms)
+            }
+        };
+        codes.resize(padded_dim(query.len()), 0);
         Self {
-            q_data,
-            sum_q,
-            norm_query,
-            scale: params.scale,
-            offset: params.offset,
-            dim,
-            pad_dim,
+            codes,
+            dim: query.len(),
+            terms,
         }
     }
 }
 
-/// Compute distance from a [`QuantizedQuery`] to one quantized candidate.
+/// Further codes, for a part of a query that its first codes leave out. Each
+/// stands for the number `low + step·code`.
+#[derive(Debug, Clone)]
+struct FurtherCodes {
+    /// Padded like the query's codes.
+    codes: Vec<u8>,
+    low: f64,
+    step: f64,
+}
+
+impl FurtherCodes {
+    fn new(values: impl ExactSizeIterator<Item = f64>, low: f64, step: f64) -> Self {
+        Self {
+            codes: codes_on_grid(values, low, step),
+            low,
+            step,
+        }
+    }
+
+    /// The codes of what the rounding to a grid of `step` leaves out, at most
+    /// half a step to either side. 0 is on their grid, so that nothing is made
+    /// of a number that left nothing.
+    fn of_rounding(rest: impl ExactSizeIterator<Item = f64>, step: f64) -> Self {
+        let step = step / 255.0;
+        Self::new(rest, -128.0 * step, step)
+    }
+
+    /// The number that code `i` stands for.
+    fn value(&self, i: usize) -> f64 {
+        self.low + self.step * f64::from(self.codes[i])
+    }
+
+    /// `Σ v·b` of the numbers `v` and a row.
+    ///
+    /// Not inlined: a query that fits the segment's range, as nearly every
+    /// one does, keeps the code it had.
+    #[inline(never)]
+    fn dot(&self, cand: &[u8], cand_sum_q: u32) -> f64 {
+        // SAFETY: both slices have `cand.len()` bytes.
+        let dot = unsafe { dot_same_len(&self.codes[..cand.len()], cand) };
+        self.low * f64::from(cand_sum_q) + self.step * f64::from(dot)
+    }
+}
+
+/// The codes of `values` on the grid `low + step·code`, zero-padded.
+fn codes_on_grid(values: impl ExactSizeIterator<Item = f64>, low: f64, step: f64) -> Vec<u8> {
+    let mut codes = Vec::with_capacity(padded_dim(values.len()));
+    // A step of 0 is that of equal numbers. All their codes are 0, as the
+    // cast makes of NaN, and stand for `low`.
+    codes.extend(values.map(|value| ((value - low) / step).round() as u8));
+    codes.resize(padded_dim(codes.len()), 0);
+    codes
+}
+
+/// The constants of a dot product between a query and a row.
+///
+/// With the query `qo + qs·c` and the row `o + s·b`:
+///
+/// ```text
+/// Σ (qo + qs·c)(o + s·b) = (N·qo·o + qs·o·Σc) + (qo·s)·Σb + (qs·s)·Σ(c·b)
+/// ```
+///
+/// In f64, where the terms do not overflow, and lose nothing to speak of when
+/// they cancel out.
+#[derive(Debug, Clone)]
+struct ProductTerms {
+    /// `N·qo·o + qs·o·Σc`, and the same of the further codes.
+    constant: f64,
+    /// `qo·s`, the factor of the row's `Σb`.
+    per_sum: f64,
+    /// `qs·s`, the factor of `Σ(c·b)`.
+    per_dot: f64,
+    /// Norm of the query that the codes stand for: the same basis as the
+    /// row's `norm_q`. The norm of the f32 query would bias the cosine.
+    norm: f64,
+    /// What the rounding to a grid of the query's own leaves out, times `s`.
+    rounding: Option<FurtherCodes>,
+}
+
+impl ProductTerms {
+    /// How many steps of the segment's grid a query must span to be put on it.
+    /// Recall@10 was the same as on a grid of the query's own at 16 steps, and
+    /// up to 0.014 lower at 4.
+    const MIN_STEPS: f64 = 16.0;
+
+    /// The codes of `query`, and the constants.
+    fn prepare(query: &[f32], params: &ScalarQuantParams) -> (Vec<u8>, Self) {
+        let (offset, scale) = (f64::from(params.offset), f64::from(params.scale));
+        let (low, high) = query
+            .iter()
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(low, high), &value| {
+                (low.min(value), high.max(value))
+            });
+        let (low, high) = (f64::from(low), f64::from(high));
+        let fits = is_within_range((low - offset) / scale)
+            && is_within_range((high - offset) / scale)
+            && high - low >= Self::MIN_STEPS * scale;
+
+        let numbers = || query.iter().map(|&value| f64::from(value));
+        let (codes, low, step) = if fits {
+            (params.quantize_slice(query), offset, scale)
+        } else {
+            let step = (high - low) / 255.0;
+            (codes_on_grid(numbers(), low, step), low, step)
+        };
+        let first = |code: u8| low + step * f64::from(code);
+
+        // Whether the first codes alone would do depends on how the numbers
+        // are spread, not on how large they are, so all the others get them.
+        let rounding = (!fits).then(|| {
+            let rest = numbers()
+                .zip(&codes)
+                .map(|(value, &code)| value - first(code));
+            FurtherCodes::of_rounding(rest, step)
+        });
+
+        let (mut sum, mut sq_sum) = (0.0, 0.0);
+        for (i, &code) in codes[..query.len()].iter().enumerate() {
+            let value = first(code) + rounding.as_ref().map_or(0.0, |rest| rest.value(i));
+            sum += value;
+            sq_sum += value * value;
+        }
+        let terms = Self {
+            constant: offset * sum,
+            per_sum: low * scale,
+            per_dot: step * scale,
+            norm: sq_sum.sqrt(),
+            rounding: rounding.map(|rest| FurtherCodes {
+                low: rest.low * scale,
+                step: rest.step * scale,
+                ..rest
+            }),
+        };
+        (codes, terms)
+    }
+
+    /// The dot product with a row, from `Σ(c·b)` and the row's `Σb`.
+    #[inline]
+    fn dot(&self, dot_q: i32, cand: &[u8], cand_sum_q: u32) -> f64 {
+        let dot =
+            self.constant + self.per_sum * f64::from(cand_sum_q) + self.per_dot * f64::from(dot_q);
+        match &self.rounding {
+            None => dot,
+            Some(rounding) => dot + rounding.dot(cand, cand_sum_q),
+        }
+    }
+
+    /// The cosine similarity with a row, or `None` if either is all zeros.
+    #[inline]
+    fn cosine(&self, dot_q: i32, cand: &[u8], cand_meta: QuantizedVectorMeta) -> Option<f64> {
+        let denom = f64::from(cand_meta.norm_q) * self.norm;
+        (denom != 0.0).then(|| (self.dot(dot_q, cand, cand_meta.sum_q) / denom).clamp(-1.0, 1.0))
+    }
+}
+
+/// Whether a number that is `position` steps from the start of the segment's
+/// grid is in its range, or rounds to one of its ends.
+fn is_within_range(position: f64) -> bool {
+    (-0.5..=255.5).contains(&position)
+}
+
+/// How far each number of `query` lies from its code, in steps of the
+/// segment's grid, where it lies outside the segment's range. 0 for the
+/// others, including those that merely round to the range's ends.
+fn excess<'a>(
+    query: &'a [f32],
+    codes: &'a [u8],
+    params: &ScalarQuantParams,
+) -> impl ExactSizeIterator<Item = f64> + 'a {
+    let (offset, scale) = (f64::from(params.offset), f64::from(params.scale));
+    query.iter().zip(codes).map(move |(&value, &code)| {
+        let position = (f64::from(value) - offset) / scale;
+        if is_within_range(position) {
+            0.0
+        } else {
+            position - f64::from(code)
+        }
+    })
+}
+
+/// The part of a query outside a segment's range, for Euclidean.
+///
+/// With `c` the query's codes, `e` what the codes leave out and `b` a row,
+/// all in steps of the segment's grid:
+///
+/// ```text
+/// Σ (c + e - b)² = Σ (c - b)² + Σ e·(2c + e) - 2·Σ e·b
+/// ```
+///
+/// So a row takes one more dot product, or two if a single set of codes would
+/// make `e` coarser than the segment's grid.
+#[derive(Debug, Clone)]
+struct QueryExcess {
+    /// `e`, on a grid that has 0, which most numbers of a query have.
+    codes: FurtherCodes,
+    /// What the rounding to the grid of `codes` leaves out of `e`.
+    rounding: Option<FurtherCodes>,
+    /// `Σ e·(2c + e)`.
+    constant: f64,
+}
+
+impl QueryExcess {
+    /// What `codes` leave out of `query`, or `None` if it is within the range.
+    fn prepare(query: &[f32], codes: &[u8], params: &ScalarQuantParams) -> Option<Self> {
+        let numbers = || excess(query, codes, params);
+        let (low, high) = numbers().fold((0.0_f64, 0.0_f64), |(low, high), e| {
+            (low.min(e), high.max(e))
+        });
+        if low == high {
+            return None;
+        }
+        let step = (high - low) / 255.0;
+        // 0 must be on the grid: a multiple of the step from its start.
+        let first = FurtherCodes::new(numbers(), (low / step).round() * step, step);
+        let rounding = (step > 1.0).then(|| {
+            let rest = numbers().enumerate().map(|(i, e)| e - first.value(i));
+            FurtherCodes::of_rounding(rest, step)
+        });
+        let constant = codes
+            .iter()
+            .enumerate()
+            .map(|(i, &code)| {
+                let e = first.value(i) + rounding.as_ref().map_or(0.0, |rest| rest.value(i));
+                e * (2.0 * f64::from(code) + e)
+            })
+            .sum();
+        Some(Self {
+            codes: first,
+            rounding,
+            constant,
+        })
+    }
+
+    /// The Euclidean distance of the whole query to a row, in steps of the
+    /// segment's grid. `sq_diff` is `Σ (c - b)²`.
+    #[inline]
+    fn distance(&self, sq_diff: i32, cand: &[u8], cand_sum_q: u32) -> f64 {
+        let mut dot = self.codes.dot(cand, cand_sum_q);
+        if let Some(rounding) = &self.rounding {
+            dot += rounding.dot(cand, cand_sum_q);
+        }
+        // At least the square of the largest `e`, so never negative.
+        (f64::from(sq_diff) + self.constant - 2.0 * dot).sqrt()
+    }
+}
+
+/// Compute distance from a [`QuantizedQuery`] to one quantized candidate, in
+/// the metric the query was prepared for.
 ///
 /// `cand` and `cand_meta` together describe one candidate vector as
 /// stored in the segment: `cand` is the int8 payload, `cand_meta`
 /// carries the per-vector `sum_q` (cosine cross-term) and `norm_q`
 /// (cosine denominator).
 ///
-/// `cand` is either the zero-padded row of a heap pool (`pad_dim` bytes,
-/// so the kernels run whole 32-byte blocks) or the unpadded row of a
-/// mapped pool (`dim` bytes, Issue #1463). The query is scored over the
-/// same number of bytes; its padding is zero, so both lengths give the
-/// same integer sums and the same distance.
+/// `cand` is either the zero-padded row of a heap pool (so the kernels run
+/// whole 32-byte blocks) or the unpadded row of a mapped pool (Issue #1463).
+/// The query is scored over the same number of bytes; its padding is zero, so
+/// both lengths give the same integer sums and the same distance.
 ///
 /// # Returns
 ///
@@ -167,84 +430,62 @@ impl QuantizedQuery {
 ///
 /// # Panics
 ///
-/// If `cand` is longer than `query.pad_dim`; in debug builds, also if
-/// `cand.len()` is neither `query.dim` nor `query.pad_dim`.
+/// If `cand` is longer than the padded query; in debug builds, also if
+/// `cand.len()` is neither the dimension of the query nor its padded length.
 pub fn distance_quantized(
-    metric: DistanceMetric,
     query: &QuantizedQuery,
     cand: &[u8],
     cand_meta: QuantizedVectorMeta,
 ) -> f32 {
     debug_assert!(
-        cand.len() == query.pad_dim || cand.len() == query.dim,
+        cand.len() == query.codes.len() || cand.len() == query.dim,
         "candidate row of {} bytes for a {}-dimensional query",
         cand.len(),
         query.dim
     );
     // Slicing the query to the row's length is what makes the kernel calls
     // below sound: both operands then have `cand.len()` bytes.
-    let q = &query.q_data[..cand.len()];
-    match metric {
-        DistanceMetric::Cosine => {
+    let q = &query.codes[..cand.len()];
+    match &query.terms {
+        QueryTerms::Cosine(terms) => {
             // SAFETY: `q.len() == cand.len()` (sliced above).
             let dot_q = unsafe { dot_same_len(q, cand) };
-            let approx_dot = approx_dot_product(query, dot_q, cand_meta.sum_q);
-            let denom = cand_meta.norm_q * query.norm_query;
-            if denom == 0.0 {
-                1.0
-            } else {
-                let cosine = (approx_dot / denom).clamp(-1.0, 1.0);
-                1.0 - cosine
-            }
+            terms
+                .cosine(dot_q, cand, cand_meta)
+                .map_or(1.0, |cosine| (1.0 - cosine) as f32)
         }
-        DistanceMetric::Angular => {
+        QueryTerms::Angular(terms) => {
             // SAFETY: `q.len() == cand.len()` (sliced above).
             let dot_q = unsafe { dot_same_len(q, cand) };
-            let approx_dot = approx_dot_product(query, dot_q, cand_meta.sum_q);
-            let denom = cand_meta.norm_q * query.norm_query;
-            if denom == 0.0 {
-                std::f32::consts::PI
-            } else {
-                let cosine = (approx_dot / denom).clamp(-1.0, 1.0);
-                cosine.acos()
-            }
+            terms
+                .cosine(dot_q, cand, cand_meta)
+                .map_or(std::f32::consts::PI, |cosine| (cosine as f32).acos())
         }
-        DistanceMetric::Euclidean => {
+        QueryTerms::DotProduct(terms) => {
+            // SAFETY: `q.len() == cand.len()` (sliced above).
+            let dot_q = unsafe { dot_same_len(q, cand) };
+            -terms.dot(dot_q, cand, cand_meta.sum_q) as f32
+        }
+        QueryTerms::Euclidean { scale, excess } => {
             // (a - b)² with affine offset cancellation: the offset term
             // disappears, leaving scale² as the per-pair multiplier.
             // SAFETY: `q.len() == cand.len()` (sliced above).
             let sq_diff = unsafe { sq_diff_same_len(q, cand) };
-            (query.scale * query.scale * sq_diff as f32).sqrt()
+            match excess {
+                None => (scale * scale * sq_diff as f32).sqrt(),
+                Some(excess) => {
+                    (f64::from(*scale) * excess.distance(sq_diff, cand, cand_meta.sum_q)) as f32
+                }
+            }
         }
-        DistanceMetric::Manhattan => {
+        QueryTerms::Manhattan { scale, excess } => {
             // |a - b| with the same offset cancellation; the per-pair
             // multiplier is just scale (no square).
             // SAFETY: `q.len() == cand.len()` (sliced above).
             let abs_diff = unsafe { abs_diff_same_len(q, cand) };
-            query.scale * abs_diff as f32
-        }
-        DistanceMetric::DotProduct => {
-            // SAFETY: `q.len() == cand.len()` (sliced above).
-            let dot_q = unsafe { dot_same_len(q, cand) };
-            -approx_dot_product(query, dot_q, cand_meta.sum_q)
+            scale * abs_diff as f32 + excess
         }
     }
-}
-
-/// Reconstruct an approximate f32 dot product from quantized data.
-///
-/// Implements `a·b ≈ N·offset² + scale·offset·(sum_q_a + sum_q_b)
-/// + scale²·Σ(aq · bq)`. Only the last term is per-pair (`dot_q`, the
-/// int8 dot product); the other three collapse into a constant once
-/// `cand_sum_q` is loaded.
-#[inline]
-fn approx_dot_product(query: &QuantizedQuery, dot_q: i32, cand_sum_q: u32) -> f32 {
-    let n = query.dim as f32;
-    let off = query.offset;
-    let scale = query.scale;
-    n * off * off
-        + scale * off * (query.sum_q as f32 + cand_sum_q as f32)
-        + scale * scale * dot_q as f32
 }
 
 /// `Σ a[i] * b[i]` over u8 inputs, accumulating in i32.
@@ -811,9 +1052,8 @@ mod tests {
         let q_a = params.quantize_slice(&a_f32);
         let meta_a = QuantizedVectorMeta::from_quantized(&q_a, &params);
 
-        let prepared = QuantizedQuery::prepare(&b_f32, &params);
-        let approx_cosine_dist =
-            distance_quantized(DistanceMetric::Cosine, &prepared, &q_a, meta_a);
+        let prepared = QuantizedQuery::prepare(DistanceMetric::Cosine, &b_f32, &params);
+        let approx_cosine_dist = distance_quantized(&prepared, &q_a, meta_a);
 
         let exact_cosine_dist = DistanceMetric::Cosine.distance(&a_f32, &b_f32).unwrap();
         let delta = (approx_cosine_dist - exact_cosine_dist).abs();
@@ -827,7 +1067,7 @@ mod tests {
     /// of 32, the query is zero-padded by `prepare` and the candidate is
     /// zero-padded exactly as `QuantizedVectorPool` does. The result must
     /// still match the f32 cosine distance, proving the padded lanes
-    /// contribute 0 and `sum_q` / `norm_query` / `N` are unaffected.
+    /// contribute 0 and the constants of the query are unaffected.
     #[test]
     fn cosine_matches_f32_for_non_block_dim_with_padding() {
         let dim = 100; // padded_dim(100) == 128
@@ -844,11 +1084,11 @@ mod tests {
         let meta_a = QuantizedVectorMeta::from_quantized(&q_a, &params);
         q_a.resize(padded_dim(dim), 0);
 
-        let prepared = QuantizedQuery::prepare(&b_f32, &params);
-        assert_eq!(prepared.pad_dim, 128);
-        assert_eq!(q_a.len(), prepared.pad_dim);
+        let prepared = QuantizedQuery::prepare(DistanceMetric::Cosine, &b_f32, &params);
+        assert_eq!(prepared.codes.len(), 128);
+        assert_eq!(q_a.len(), prepared.codes.len());
 
-        let approx = distance_quantized(DistanceMetric::Cosine, &prepared, &q_a, meta_a);
+        let approx = distance_quantized(&prepared, &q_a, meta_a);
         let exact = DistanceMetric::Cosine.distance(&a_f32, &b_f32).unwrap();
         assert!(
             (approx - exact).abs() < 0.02,
@@ -867,9 +1107,9 @@ mod tests {
 
         let q_a = params.quantize_slice(&a_f32);
         let meta_a = QuantizedVectorMeta::from_quantized(&q_a, &params);
-        let prepared = QuantizedQuery::prepare(&b_f32, &params);
+        let prepared = QuantizedQuery::prepare(DistanceMetric::Euclidean, &b_f32, &params);
 
-        let approx_dist = distance_quantized(DistanceMetric::Euclidean, &prepared, &q_a, meta_a);
+        let approx_dist = distance_quantized(&prepared, &q_a, meta_a);
         let exact_dist = DistanceMetric::Euclidean.distance(&a_f32, &b_f32).unwrap();
         let rel_err = (approx_dist - exact_dist).abs() / exact_dist.max(1e-6);
         assert!(
@@ -889,9 +1129,9 @@ mod tests {
 
         let q_a = params.quantize_slice(&a_f32);
         let meta_a = QuantizedVectorMeta::from_quantized(&q_a, &params);
-        let prepared = QuantizedQuery::prepare(&b_f32, &params);
+        let prepared = QuantizedQuery::prepare(DistanceMetric::Manhattan, &b_f32, &params);
 
-        let approx_dist = distance_quantized(DistanceMetric::Manhattan, &prepared, &q_a, meta_a);
+        let approx_dist = distance_quantized(&prepared, &q_a, meta_a);
         let exact_dist = DistanceMetric::Manhattan.distance(&a_f32, &b_f32).unwrap();
         let rel_err = (approx_dist - exact_dist).abs() / exact_dist.max(1e-6);
         assert!(
@@ -911,9 +1151,9 @@ mod tests {
 
         let q_a = params.quantize_slice(&a_f32);
         let meta_a = QuantizedVectorMeta::from_quantized(&q_a, &params);
-        let prepared = QuantizedQuery::prepare(&b_f32, &params);
+        let prepared = QuantizedQuery::prepare(DistanceMetric::DotProduct, &b_f32, &params);
 
-        let approx_dist = distance_quantized(DistanceMetric::DotProduct, &prepared, &q_a, meta_a);
+        let approx_dist = distance_quantized(&prepared, &q_a, meta_a);
         let exact_dist = DistanceMetric::DotProduct.distance(&a_f32, &b_f32).unwrap();
         let abs_err = (approx_dist - exact_dist).abs();
         assert!(
@@ -933,9 +1173,9 @@ mod tests {
 
         let q_a = params.quantize_slice(&a_f32);
         let meta_a = QuantizedVectorMeta::from_quantized(&q_a, &params);
-        let prepared = QuantizedQuery::prepare(&b_f32, &params);
+        let prepared = QuantizedQuery::prepare(DistanceMetric::Angular, &b_f32, &params);
 
-        let approx_dist = distance_quantized(DistanceMetric::Angular, &prepared, &q_a, meta_a);
+        let approx_dist = distance_quantized(&prepared, &q_a, meta_a);
         let exact_dist = DistanceMetric::Angular.distance(&a_f32, &b_f32).unwrap();
         let abs_err = (approx_dist - exact_dist).abs();
         assert!(
@@ -962,38 +1202,222 @@ mod tests {
         // Pad the candidate to pad_dim as the in-memory pool does.
         a.resize(padded_dim(dim), 0);
         let zero_query = vec![0.0_f32; dim];
-        let prepared = QuantizedQuery::prepare(&zero_query, &params);
+        // No angle to speak of: the distances of a cosine of 0 and of the
+        // opposite direction, as the f32 metrics return.
+        for (metric, expected) in [
+            (DistanceMetric::Cosine, 1.0),
+            (DistanceMetric::Angular, std::f32::consts::PI),
+        ] {
+            let prepared = QuantizedQuery::prepare(metric, &zero_query, &params);
+            assert_eq!(distance_quantized(&prepared, &a, meta_a), expected);
+        }
+    }
 
-        // The zero query rounds to all-zero ints in this basis, so
-        // norm_query is exactly 0.0 and the early-return path fires.
-        assert_eq!(prepared.norm_query, 0.0);
+    const METRICS: [DistanceMetric; 5] = [
+        DistanceMetric::Cosine,
+        DistanceMetric::Euclidean,
+        DistanceMetric::Manhattan,
+        DistanceMetric::DotProduct,
+        DistanceMetric::Angular,
+    ];
 
-        let dist = distance_quantized(DistanceMetric::Cosine, &prepared, &a, meta_a);
-        assert_eq!(
-            dist, 1.0,
-            "zero-norm query should yield max cosine distance, got {dist}"
+    /// How far `distance_quantized` may be from the distance between the f32
+    /// query and the dequantized row: what the rounding of the query's codes
+    /// explains, by the triangle and Cauchy-Schwarz inequalities. Angles are
+    /// compared by their cosine.
+    fn rounding_bound(
+        metric: DistanceMetric,
+        query: &[f32],
+        row: &[f32],
+        params: &ScalarQuantParams,
+    ) -> f64 {
+        let norm = |v: &[f32]| v.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>().sqrt();
+        let largest = |v: &[f32]| v.iter().map(|x| x.abs()).fold(0.0, f32::max);
+        let spread = |values: &[f32]| {
+            let low = values.iter().copied().fold(f32::INFINITY, f32::min);
+            let high = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            f64::from(high) - f64::from(low)
+        };
+        let n = query.len() as f64;
+        // At most half a step for each number: of the query's own grid, or of
+        // the segment's.
+        let own = spread(query) / 510.0;
+        let segment = f64::from(params.scale) / 2.0;
+        // For a product, the grid that the query is on. Second codes make its
+        // own 255 times as fine.
+        let within = query
+            .iter()
+            .all(|&x| x >= params.offset && x <= params.offset + 255.0 * params.scale);
+        let product = if within && own * 510.0 >= 16.0 * f64::from(params.scale) {
+            segment
+        } else {
+            own / 255.0
+        };
+        let (bound, size) = match metric {
+            DistanceMetric::DotProduct => (product * n.sqrt() * norm(row), norm(query) * norm(row)),
+            DistanceMetric::Cosine | DistanceMetric::Angular => {
+                (2.0 * product * n.sqrt() / norm(query), 1.0)
+            }
+            // The excess is on a grid of its own, no wider than the query. A
+            // third set of codes makes one that is coarser than the segment's
+            // 255 times as fine.
+            DistanceMetric::Euclidean => (
+                (segment
+                    + if own > segment {
+                        own / 255.0 + segment
+                    } else {
+                        own
+                    })
+                    * n.sqrt(),
+                n * f64::from(largest(query).max(largest(row))),
+            ),
+            DistanceMetric::Manhattan => {
+                (segment * n, n * f64::from(largest(query).max(largest(row))))
+            }
+        };
+        // And the f32 arithmetic of both distances.
+        bound + size * 1e-5
+    }
+
+    /// Issue #2085: the distance to a row is that of the query itself,
+    /// whatever its range and its length.
+    #[test]
+    fn the_distance_does_not_depend_on_the_range_of_the_query() {
+        // Not a multiple of the SIMD block, for the padding to matter.
+        let dim = 100;
+        let mut spike = pseudo_random_f32(71, dim, 0.0, 1.0);
+        spike[7] = 1000.0;
+        let queries = [
+            ("within", pseudo_random_f32(72, dim, 0.1, 0.9)),
+            ("above", pseudo_random_f32(73, dim, 5.0, 6.0)),
+            ("below", pseudo_random_f32(74, dim, -6.0, -5.0)),
+            ("both sides", pseudo_random_f32(75, dim, -3.0, 4.0)),
+            ("one large number", spike),
+            ("long", pseudo_random_f32(76, dim, -1e6, 1e6)),
+            ("short", pseudo_random_f32(77, dim, -1e-4, 1e-4)),
+            ("constant within", vec![0.5; dim]),
+            ("constant above", vec![9.0; dim]),
+        ];
+        let segments = [
+            ("0 to 1", 0.0, 1.0),
+            ("-1 to 1", -1.0, 1.0),
+            ("-2 to -1", -2.0, -1.0),
+            ("constant", 0.25, 0.25),
+        ];
+        let mut failures = Vec::new();
+        let mut checked = 0;
+        for (segment, low, high) in segments {
+            let rows: Vec<Vector> = (0..8)
+                .map(|i| Vector::new(pseudo_random_f32(80 + i, dim, low, high)))
+                .collect();
+            let params = ScalarQuantParams::train(&rows).unwrap();
+            for (name, query) in &queries {
+                for metric in METRICS {
+                    let prepared = QuantizedQuery::prepare(metric, query, &params);
+                    for row in &rows {
+                        let codes = params.quantize_slice(&row.data);
+                        let meta = QuantizedVectorMeta::from_quantized(&codes, &params);
+                        let stored = params.dequantize(&codes);
+                        let mut got = f64::from(distance_quantized(&prepared, &codes, meta));
+                        let mut exact = f64::from(metric.distance(query, &stored).unwrap());
+                        if metric == DistanceMetric::Angular {
+                            (got, exact) = (got.cos(), exact.cos());
+                        }
+                        let bound = rounding_bound(metric, query, &stored, &params);
+                        checked += 1;
+                        let error = (got - exact).abs();
+                        if error.is_nan() || error > bound {
+                            failures.push(format!(
+                                "{metric:?}, segment {segment}, query {name}: \
+                                 {got} for {exact} (bound {bound})"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 4 * 9 * 5 * 8);
+        assert!(
+            failures.is_empty(),
+            "{}:\n{}",
+            failures.len(),
+            failures.join("\n")
         );
     }
 
+    /// A query that fits the range is encoded as a row is, for every metric,
+    /// so that a row is as near to itself as any other can be. On a grid of
+    /// its own, the query would be rounded otherwise than the row, and rows
+    /// about as near could come first. Nor does it cost a second dot product.
     #[test]
-    fn prepared_query_caches_segment_params() {
-        let dim = 8;
-        let query = vec![0.5_f32; dim];
+    fn a_query_within_the_range_has_the_codes_of_the_same_row() {
+        let dim = 100;
+        let rows: Vec<Vector> = (0..8)
+            .map(|i| Vector::new(pseudo_random_f32(90 + i, dim, -1.0, 1.0)))
+            .collect();
+        let params = ScalarQuantParams::train(&rows).unwrap();
+        for row in &rows {
+            let mut codes = params.quantize_slice(&row.data);
+            codes.resize(padded_dim(dim), 0);
+            for metric in METRICS {
+                let prepared = QuantizedQuery::prepare(metric, &row.data, &params);
+                assert_eq!(prepared.codes, codes, "{metric:?}");
+                assert!(!has_further_codes(&prepared), "{metric:?}");
+            }
+        }
+    }
+
+    fn has_further_codes(prepared: &QuantizedQuery) -> bool {
+        match &prepared.terms {
+            QueryTerms::Cosine(terms)
+            | QueryTerms::Angular(terms)
+            | QueryTerms::DotProduct(terms) => terms.rounding.is_some(),
+            QueryTerms::Euclidean { excess, .. } => excess.is_some(),
+            QueryTerms::Manhattan { .. } => false,
+        }
+    }
+
+    /// Issue #2085: a query within the range costs no second sum, nor does
+    /// one that rounds to the ends of the range, which are as near as the
+    /// grid gets.
+    #[test]
+    fn only_what_lies_outside_the_range_is_kept_apart() {
         let params = ScalarQuantParams {
-            offset: -1.0,
-            scale: 2.0 / 255.0,
+            offset: 0.0,
+            scale: 1.0,
         };
-        let prepared = QuantizedQuery::prepare(&query, &params);
-        assert_eq!(prepared.dim, dim);
-        assert_eq!(prepared.offset, params.offset);
-        assert_eq!(prepared.scale, params.scale);
-        // q_data is zero-padded to pad_dim (dim 8 -> 32).
-        assert_eq!(prepared.pad_dim, padded_dim(dim));
-        assert_eq!(prepared.q_data.len(), prepared.pad_dim);
-        // sum_q counts the real dim only; the zero padding adds nothing,
-        // so summing the whole padded buffer yields the same value.
-        let expected_sum: u32 = prepared.q_data.iter().map(|&x| x as u32).sum();
-        assert_eq!(prepared.sum_q, expected_sum);
+        let excess = |query: &[f32]| {
+            has_further_codes(&QuantizedQuery::prepare(
+                DistanceMetric::Euclidean,
+                query,
+                &params,
+            ))
+        };
+        assert!(!excess(&[0.0, 100.0, 255.0]));
+        assert!(!excess(&[-0.4, 100.0, 255.4]));
+        assert!(excess(&[-0.6, 100.0, 255.0]));
+        assert!(excess(&[0.0, 100.0, 255.6]));
+
+        // On both sides, and not evenly: the number within has nothing left.
+        for (query, third) in [
+            ([-10.3, 100.0, 300.7], false),
+            ([-10.3, 100.0, 9000.7], true),
+        ] {
+            let codes = params.quantize_slice(&query);
+            let kept = QueryExcess::prepare(&query, &codes, &params).unwrap();
+            assert_eq!(kept.rounding.is_some(), third);
+            let value = |i| {
+                let rounding = kept.rounding.as_ref();
+                kept.codes.value(i) + rounding.map_or(0.0, |rest| rest.value(i))
+            };
+            assert_eq!(value(1), 0.0);
+            for (i, expected) in [(0, -10.3), (2, f64::from(query[2]) - 255.0)] {
+                assert!(
+                    (value(i) - expected).abs() <= 0.5,
+                    "number {i} of {query:?}"
+                );
+            }
+        }
     }
 
     /// Issue #1463: a mapped pool hands the kernel the stored row as is
@@ -1002,16 +1426,10 @@ mod tests {
     /// dimensions where the SIMD kernels run a tail.
     #[test]
     fn unpadded_rows_score_exactly_like_padded_rows() {
-        let metrics = [
-            DistanceMetric::Cosine,
-            DistanceMetric::Euclidean,
-            DistanceMetric::Manhattan,
-            DistanceMetric::DotProduct,
-            DistanceMetric::Angular,
-        ];
         for &dim in &[1usize, 31, 32, 33, 100, 384] {
             let a = pseudo_random_f32(61 + dim as u32, dim, -1.0, 1.0);
             let b = pseudo_random_f32(62 + dim as u32, dim, -0.7, 1.3);
+            let outside = pseudo_random_f32(63 + dim as u32, dim, 2.0, 5.0);
             let params =
                 ScalarQuantParams::train(&[Vector::new(a.clone()), Vector::new(b.clone())])
                     .unwrap();
@@ -1019,15 +1437,17 @@ mod tests {
             let meta = QuantizedVectorMeta::from_quantized(&row, &params);
             let mut padded = row.clone();
             padded.resize(padded_dim(dim), 0);
-            let prepared = QuantizedQuery::prepare(&b, &params);
-            for metric in metrics {
-                let unpadded_d = distance_quantized(metric, &prepared, &row, meta);
-                let padded_d = distance_quantized(metric, &prepared, &padded, meta);
-                assert_eq!(
-                    unpadded_d.to_bits(),
-                    padded_d.to_bits(),
-                    "dim {dim} {metric:?}: {unpadded_d} vs {padded_d}"
-                );
+            for metric in METRICS {
+                for query in [&b, &outside] {
+                    let prepared = QuantizedQuery::prepare(metric, query, &params);
+                    let unpadded_d = distance_quantized(&prepared, &row, meta);
+                    let padded_d = distance_quantized(&prepared, &padded, meta);
+                    assert_eq!(
+                        unpadded_d.to_bits(),
+                        padded_d.to_bits(),
+                        "dim {dim} {metric:?}: {unpadded_d} vs {padded_d}"
+                    );
+                }
             }
         }
     }
@@ -1039,12 +1459,12 @@ mod tests {
             offset: 0.0,
             scale: 1.0,
         };
-        let prepared = QuantizedQuery::prepare(&[0.5; 30], &params);
+        let prepared = QuantizedQuery::prepare(DistanceMetric::Euclidean, &[0.5; 30], &params);
         let meta = QuantizedVectorMeta {
             sum_q: 0,
             norm_q: 0.0,
         };
-        distance_quantized(DistanceMetric::Euclidean, &prepared, &[0; 31], meta);
+        distance_quantized(&prepared, &[0; 31], meta);
     }
 
     #[test]

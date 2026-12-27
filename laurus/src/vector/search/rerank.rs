@@ -209,7 +209,7 @@ impl RerankStage for SqRerankStage {
         candidates: &mut RerankCandidates,
         take_n: usize,
     ) -> Result<bool> {
-        let prepared = QuantizedQuery::prepare(&query.data, &self.pool.params);
+        let prepared = QuantizedQuery::prepare(self.metric, &query.data, &self.pool.params);
         let take_n = take_n.min(candidates.len());
         let mut rescored = RerankCandidates::with_capacity(take_n);
         for &doc_id in candidates.doc_ids.iter().take(take_n) {
@@ -224,7 +224,7 @@ impl RerankStage for SqRerankStage {
                 continue;
             };
             let (cand, meta) = self.pool.record_at(pos);
-            let distance = distance_quantized(self.metric, &prepared, cand, meta);
+            let distance = distance_quantized(&prepared, cand, meta);
             rescored.push(doc_id, distance);
         }
         rescored.sort_by_distance();

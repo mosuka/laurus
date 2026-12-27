@@ -279,8 +279,9 @@ impl ScalarQuantParams {
     /// Quantize one f32 element to a `u8`.
     ///
     /// Saturates outside `[offset, offset + 255 * scale]` rather than
-    /// wrapping. This is the right behavior for query-side quantization
-    /// where a query may have values just outside the training range.
+    /// wrapping. The values the params were trained on are within it. Those
+    /// of a query may not be, so the codes alone do not stand for a query:
+    /// see [`QuantizedQuery`](crate::vector::core::distance_quantized::QuantizedQuery).
     #[inline]
     pub fn quantize_value(&self, v: f32) -> u8 {
         let normalized = (v - self.offset) / self.scale;

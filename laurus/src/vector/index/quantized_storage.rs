@@ -30,9 +30,9 @@
 //!   abs-diff and the result is identical to the unpadded computation —
 //!   which is why a mapped row of `dim` bytes, scored against the first
 //!   `dim` query bytes, yields the same distance. `sum_q` is a sum over
-//!   the same zero-padded bytes and is therefore unchanged, and the affine
-//!   dot-product reconstruction uses the *true* `dim` for its `N·offset²`
-//!   term (see [`crate::vector::core::distance_quantized::QuantizedQuery`]).
+//!   the same zero-padded bytes and is therefore unchanged, and the constants
+//!   of the query are computed over its *true* `dim` (see
+//!   [`crate::vector::core::distance_quantized::QuantizedQuery`]).
 //!
 //! Heap footprint: `pad_dim` bytes of int8 payload per vector plus 8 bytes
 //! of meta, plus `O(field_count + vector_count)` for the lookup tables.
