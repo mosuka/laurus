@@ -2,9 +2,11 @@
 //! vectors (Issue #1177).
 //!
 //! Each commit seals the buffered documents into one LMV1 segment and
-//! registers it in the shared segment manifest. Segment counts in the
-//! manifest are **document** counts, so the merge policy and the compaction
-//! ratio (deleted documents / documents) work in documents.
+//! registers it in the shared segment manifest. A buffer that fills up
+//! before the commit is written as a segment of its own, which the commit
+//! registers too (Issue #630). Segment counts in the manifest are
+//! **document** counts, so the merge policy and the compaction ratio
+//! (deleted documents / documents) work in documents.
 //!
 //! Deletions are logical: a document-level bitmap in `SegmentedCore`,
 //! consulted at lookup time. A newer segment's copy of a document shadows
@@ -22,8 +24,10 @@
 //! A field configured for [`MultiVectorStorage::Binary`] learns its
 //! `BinaryParams` once, from the first flush or merge that holds at least
 //! `BinaryParams::MIN_TRAINING_ROWS` token vectors, and encodes every
-//! later segment with them. Segments written before that are stored as
-//! `INTERIM_KIND` and converted by a later merge.
+//! later segment with them. The writer keeps what it learned from a full
+//! buffer until the commit registers that segment, and encodes the ones it
+//! writes meanwhile the same way. Segments written before the parameters are
+//! known are stored as `INTERIM_KIND` and converted by a later merge.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -54,11 +58,11 @@ use crate::vector::index::segment::manager::{
 };
 use crate::vector::index::segment::merge_policy::TieredMergePolicy;
 use crate::vector::index::segment::reader_cache::{ReadersWithBitmap, SegmentedReaderCache};
-use crate::vector::index::segment::segmented_core::{SegmentedCore, SourceFiles};
+use crate::vector::index::segment::segmented_core::{SegmentedCore, SourceFiles, WrittenSegments};
 use crate::vector::index::{MergeCleanup, VectorIndex, VectorIndexStats};
 use crate::vector::reader::VectorIndexReader;
 use crate::vector::search::searcher::VectorIndexSearcher;
-use crate::vector::writer::{FieldVectors, VectorIndexWriter};
+use crate::vector::writer::{FieldVectors, VectorIndexWriter, VectorIndexWriterConfig};
 
 /// Element kind of the segments a `Binary` field writes before it has
 /// learned its parameters.
@@ -83,9 +87,9 @@ struct Shared {
     core: SegmentedCore,
     readers: SegmentedReaderCache<SegmentReader>,
     config: MultiVectorIndexConfig,
-    /// The field's `Binary` parameters; unused for other kinds. Held from
-    /// choosing a segment's encoding until the segment is registered, so a
-    /// flush and a merge cannot learn two different parameter sets. Lock
+    /// The field's `Binary` parameters; unused for other kinds. A commit and
+    /// a merge hold it from choosing a segment's encoding until the segment
+    /// is registered, so the two cannot learn different parameter sets. Lock
     /// order: taken before the reader-cache, manifest and deletion locks,
     /// never inside a reader loader.
     binary: Mutex<BinaryState>,
@@ -117,23 +121,27 @@ impl Shared {
         segments
             .iter()
             .map(|info| {
-                self.readers.get_or_load(&info.segment_id, || {
-                    let file_name = Self::file_name(&info.segment_id);
-                    let reader = SegmentReader::open(self.core.storage().as_ref(), &file_name)?;
-                    // Reading a segment under another dimension would split
-                    // its payload into wrong-sized vectors.
-                    if reader.dimension() != self.config.dimension {
-                        return Err(LaurusError::index(format!(
-                            "multi-vector segment '{file_name}' has dimension {}, but the \
-                             index is configured for {}",
-                            reader.dimension(),
-                            self.config.dimension
-                        )));
-                    }
-                    Ok(reader)
-                })
+                self.readers
+                    .get_or_load(&info.segment_id, || self.open_segment(&info.segment_id))
             })
             .collect()
+    }
+
+    /// Open the segment `segment_id`, past the reader cache.
+    fn open_segment(&self, segment_id: &str) -> Result<SegmentReader> {
+        let file_name = Self::file_name(segment_id);
+        let reader = SegmentReader::open(self.core.storage().as_ref(), &file_name)?;
+        // Reading a segment under another dimension would split its payload
+        // into wrong-sized vectors.
+        if reader.dimension() != self.config.dimension {
+            return Err(LaurusError::index(format!(
+                "multi-vector segment '{file_name}' has dimension {}, but the index is \
+                 configured for {}",
+                reader.dimension(),
+                self.config.dimension
+            )));
+        }
+        Ok(reader)
     }
 
     /// How a new segment of `rows` token vectors is encoded, and whether
@@ -626,7 +634,11 @@ impl VectorIndex for MultiVectorIndex {
         Ok(Box::new(MultiVectorWriter {
             segment_id: self.shared.core.manager().generate_segment_id(),
             shared: self.shared.clone(),
+            limits: self.shared.core.buffer_limits(),
             buffer: BTreeMap::new(),
+            buffered_vectors: 0,
+            written: WrittenSegments::default(),
+            learned: None,
             changed_since_seal: None,
             closed: false,
         }))
@@ -773,7 +785,14 @@ impl VectorIndex for MultiVectorIndex {
     }
 
     fn maybe_auto_compact(&self) -> Result<bool> {
-        if self.merge_once()? {
+        // Until there is no candidate left: a commit that registers many
+        // segments (Issue #630) can fill several tiers at once. Each merge
+        // leaves fewer segments, so this ends.
+        let mut merged = false;
+        while self.merge_once()? {
+            merged = true;
+        }
+        if merged {
             return Ok(true);
         }
         let config = &self.shared.config;
@@ -800,10 +819,13 @@ impl VectorIndex for MultiVectorIndex {
 ///
 /// Buffers each document's token vectors under its doc id, so an upsert
 /// costs time proportional to the document's own tokens rather than to the
-/// whole buffer, and seals them as one new segment on commit. The store's
-/// commit, `commit_publishing_checkpoint`, also writes the deletion bitmap
-/// and publishes the pending WAL checkpoint in the manifest save that
-/// registers the segment (Issue #1810). A sealed
+/// whole buffer, and seals them as one new segment on commit.
+/// [`VectorIndexWriter::flush_if_full`] writes a full buffer out before
+/// that as a segment for the commit to register too (see
+/// [`WrittenSegments`]). The store's commit,
+/// `commit_publishing_checkpoint`, also writes the deletion bitmap and
+/// publishes the pending WAL checkpoint in the manifest save that registers
+/// the segment (Issue #1810). A sealed
 /// writer is done, even after a rollback: committing further changes is
 /// rejected, since re-writing a registered segment would keep its
 /// generation while newer segments may have been sealed meanwhile. The
@@ -813,10 +835,22 @@ impl VectorIndex for MultiVectorIndex {
 #[derive(Debug)]
 struct MultiVectorWriter {
     shared: Arc<Shared>,
+    /// When the buffer counts as full, in documents and bytes.
+    limits: VectorIndexWriterConfig,
+    /// The segment the buffer will be written as.
     segment_id: String,
     /// Each buffered document's token vectors in arrival order, keyed (and
     /// so written) by doc id.
     buffer: BTreeMap<u64, Vec<Vector>>,
+    /// The number of token vectors in `buffer`: every put asks for its size.
+    buffered_vectors: usize,
+    /// The segments written out since the last commit, for the next one to
+    /// register.
+    written: WrittenSegments,
+    /// The [`BinaryParams`] learned for a segment that is not registered
+    /// yet, which the next segments are encoded with too. The field's own
+    /// once it is registered.
+    learned: Option<Arc<BinaryParams>>,
     /// `None` until the segment is sealed, then whether the buffer has
     /// changed since the seal or the last rollback.
     changed_since_seal: Option<bool>,
@@ -898,15 +932,28 @@ impl MultiVectorWriter {
             self.mark_changed();
         }
         for (doc_id, vectors) in docs {
-            self.buffer.insert(doc_id, vectors);
+            self.buffered_vectors += vectors.len();
+            if let Some(replaced) = self.buffer.insert(doc_id, vectors) {
+                self.buffered_vectors -= replaced.len();
+            }
         }
         Ok(())
     }
 
+    /// Empty the buffer.
+    fn clear_buffer(&mut self) {
+        self.buffer.clear();
+        self.buffered_vectors = 0;
+    }
+
     /// The encoding of this writer's segment (see [`Shared::resolve_target`]),
-    /// learning `Binary` parameters from a sample of the buffer when needed.
+    /// learning `Binary` parameters from a sample of the buffer when neither
+    /// this writer nor the field has any.
     fn resolve_target(&self, state: &mut BinaryState) -> Result<(OwnedCodec, bool)> {
-        let rows = self.buffer.values().map(Vec::len).sum();
+        if let Some(params) = &self.learned {
+            return Ok((OwnedCodec::Binary(params.clone()), false));
+        }
+        let rows = self.buffered_vectors;
         self.shared.resolve_target(state, rows, || {
             let docs: Vec<&Vec<Vector>> = self.buffer.values().collect();
             training_sample(&docs, rows, self.shared.config.dimension, |doc, out| {
@@ -952,22 +999,52 @@ impl MultiVectorWriter {
         )
     }
 
+    /// Write the buffered documents as the segment `segment_id`, and return
+    /// its info, for the caller to register. `state` is the content of
+    /// [`Shared::binary`], locked by the caller; what the write learned goes
+    /// to `learned`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if writing fails. The documents stay buffered, and
+    /// what was written of the segment is deleted, so that a full disk gets
+    /// the space back.
+    fn write_segment(&mut self, state: &mut BinaryState) -> Result<ManagedSegmentInfo> {
+        let (codec, trained) = self.resolve_target(state)?;
+        if let Err(e) = self.write_with(&codec) {
+            self.written
+                .delete_failed_write(self.shared.core.manager(), &self.segment_id);
+            return Err(e);
+        }
+        if trained && let OwnedCodec::Binary(params) = codec {
+            self.learned = Some(params);
+        }
+        // Generation 0: the manager stamps max + 1 and measures the size.
+        Ok(ManagedSegmentInfo::new(
+            self.segment_id.clone(),
+            self.buffer.len() as u64,
+            0,
+            0,
+        ))
+    }
+
     /// Seal the buffered documents as this writer's segment and register it
-    /// in the manifest, the body of `commit` and of
-    /// `commit_publishing_checkpoint`.
+    /// in the manifest, after the ones written since the last commit: the
+    /// body of `commit` and of `commit_publishing_checkpoint`.
     ///
     /// With `publish`, the same save also publishes the pending WAL
     /// checkpoint, after the deletion bitmap is written (Issue #1810). The
     /// checkpoint is read first, before the segment and the bitmap are
-    /// written, so every record up to it is in one of them or in a segment
-    /// already registered. A newly trained codec is published in memory
-    /// only once the segment that holds it is registered.
+    /// written, so every record up to it is in one of them, in a segment
+    /// written earlier, or in one already registered. Newly learned
+    /// parameters become the field's only once the segments encoded with
+    /// them are registered.
     ///
     /// The writer counts as sealed only once the registration succeeds: a
     /// failed one leaves the manifest's list unchanged (Issue #1583), so a
-    /// retry writes the segment again and registers it once.
+    /// retry writes the last segment again and registers each once.
     fn seal(&mut self, publish: bool) -> Result<()> {
-        if self.buffer.is_empty() {
+        if self.written.is_empty() && self.buffer.is_empty() {
             return Ok(());
         }
         if let Some(changed) = self.changed_since_seal {
@@ -981,17 +1058,17 @@ impl MultiVectorWriter {
         }
         let checkpoint = publish.then(|| self.shared.core.pending_wal_seq());
         {
-            let mut binary = self.shared.binary.lock();
-            let (codec, trained) = self.resolve_target(&mut binary)?;
-            self.write_with(&codec)?;
-            // Generation 0: the manager stamps max + 1 and measures the size.
-            let info =
-                ManagedSegmentInfo::new(self.segment_id.clone(), self.buffer.len() as u64, 0, 0);
-            match checkpoint {
-                Some(checkpoint) => self.shared.core.publish_commit(vec![info], checkpoint)?,
-                None => self.shared.core.manager().add_segment(info)?,
+            let shared = Arc::clone(&self.shared);
+            let mut binary = shared.binary.lock();
+            let last = if self.buffer.is_empty() {
+                None
+            } else {
+                Some(self.write_segment(&mut binary)?)
+            };
+            self.written.register(&shared.core, last, checkpoint)?;
+            if let Some(params) = self.learned.take() {
+                *binary = BinaryState::Known(params);
             }
-            Shared::publish(&mut binary, &codec, trained);
         }
         self.changed_since_seal = Some(false);
         self.shared.readers.invalidate(&self.segment_id);
@@ -1004,6 +1081,7 @@ impl VectorIndexWriter for MultiVectorWriter {
         self.buffer
             .last_key_value()
             .map_or(0, |(doc_id, _)| doc_id + 1)
+            .max(self.written.next_vector_id())
     }
 
     fn build(&mut self, vectors: Vec<(u64, String, Vector)>) -> Result<()> {
@@ -1093,11 +1171,8 @@ impl VectorIndexWriter for MultiVectorWriter {
     }
 
     fn estimated_memory_usage(&self) -> usize {
-        self.buffer
-            .values()
-            .flatten()
-            .map(|vector| vector.dimension() * std::mem::size_of::<f32>() + 64)
-            .sum()
+        // Every vector has the index's dimension (`check_dimensions`).
+        self.buffered_vectors * (self.shared.config.dimension * std::mem::size_of::<f32>() + 64)
     }
 
     fn vectors(&self) -> &[(u64, String, Vector)] {
@@ -1121,10 +1196,27 @@ impl VectorIndexWriter for MultiVectorWriter {
         true
     }
 
+    /// Write a full buffer out as a segment for the next commit to register,
+    /// and go on in a fresh one (see the type's docs). A sealed writer takes
+    /// no more changes, so it does nothing.
+    fn flush_if_full(&mut self) -> Result<()> {
+        let (documents, bytes) = (self.buffer.len(), self.estimated_memory_usage());
+        if self.changed_since_seal.is_some() || !self.limits.buffer_is_full(documents, bytes) {
+            return Ok(());
+        }
+        let shared = Arc::clone(&self.shared);
+        let info = self.write_segment(&mut shared.binary.lock())?;
+        self.written.push(info, self.next_vector_id());
+        self.segment_id = shared.core.manager().generate_segment_id();
+        self.clear_buffer();
+        Ok(())
+    }
+
     /// Upsert delete-first: drop the buffered copy and hide the sealed ones.
     fn delete_document(&mut self, doc_id: u64) -> Result<()> {
         self.shared.core.mark_deleted(doc_id)?;
-        if self.buffer.remove(&doc_id).is_some() {
+        if let Some(removed) = self.buffer.remove(&doc_id) {
+            self.buffered_vectors -= removed.len();
             self.mark_changed();
         }
         Ok(())
@@ -1133,20 +1225,29 @@ impl VectorIndexWriter for MultiVectorWriter {
     fn has_pending_changes(&self) -> bool {
         match self.changed_since_seal {
             Some(changed) => changed,
-            None => !self.buffer.is_empty(),
+            None => !self.written.is_empty() || !self.buffer.is_empty(),
         }
     }
 
-    /// The buffered documents, without those the shared bitmap marks
-    /// deleted (Issue #1902): a soft delete marks the bitmap and leaves the
-    /// buffered copy. This writer serves a single field, so the name is
-    /// ignored, as in [`Self::add_prepared_document_vectors`].
+    /// The documents buffered or written out since the last commit, without
+    /// those the shared bitmap marks deleted (Issue #1902): a soft delete
+    /// marks the bitmap and leaves the copy. This writer serves a single
+    /// field, so the name is ignored, as in
+    /// [`Self::add_prepared_document_vectors`]. The written segments are
+    /// read from their files, past the cache of the sealed segments' readers.
     fn holds_live_buffered_vector(&self, _field: &str) -> Result<bool> {
         let bitmap = self.shared.core.bitmap()?;
-        Ok(self
-            .buffer
-            .keys()
-            .any(|doc_id| !bitmap.as_ref().is_some_and(|b| b.is_deleted(*doc_id))))
+        let live = |doc_id: &u64| !bitmap.as_ref().is_some_and(|b| b.is_deleted(*doc_id));
+        if self.buffer.keys().any(live) {
+            return Ok(true);
+        }
+        for segment in self.written.segments() {
+            let reader = self.shared.open_segment(&segment.segment_id)?;
+            if reader.doc_ids().iter().any(live) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn commit(&mut self) -> Result<()> {
@@ -1164,7 +1265,9 @@ impl VectorIndexWriter for MultiVectorWriter {
     fn rollback(&mut self) -> Result<()> {
         // The discarded mutations' WAL records must stay replayable.
         self.shared.core.rollback_pending_wal_seq();
-        self.buffer.clear();
+        self.written.discard(self.shared.core.manager());
+        self.learned = None;
+        self.clear_buffer();
         if let Some(changed) = &mut self.changed_since_seal {
             *changed = false;
         }
@@ -1175,7 +1278,7 @@ impl VectorIndexWriter for MultiVectorWriter {
         if self.changed_since_seal.is_some() {
             return 0;
         }
-        self.buffer.len() as u64
+        self.written.vector_count() + self.buffer.len() as u64
     }
 
     fn close(&mut self) -> Result<()> {
@@ -1201,7 +1304,8 @@ impl Drop for MultiVectorWriter {
     fn drop(&mut self) {
         // Dropping unsealed mutations loses them while the pending WAL
         // checkpoint may already cover them; roll it back so recovery
-        // replays them.
+        // replays them. The segments written since the last commit are left
+        // as a crash leaves them, for the next open to delete.
         if self.has_pending_changes() {
             self.shared.core.rollback_pending_wal_seq();
         }
@@ -1214,6 +1318,7 @@ mod tests {
 
     use super::*;
     use crate::storage::memory::{MemoryStorage, MemoryStorageConfig};
+    use crate::vector::index::segment::segmented_core::test_hooks::small_buffer;
 
     const FIELD: &str = "tokens";
 
@@ -1768,8 +1873,6 @@ mod tests {
     /// The `Binary` lifecycle: when a field learns its parameters, how it
     /// keeps them, and how merges treat rows encoded under them (#1346).
     mod binary {
-        use std::sync::atomic::AtomicBool;
-
         use super::*;
         use crate::storage::{FileMetadata, StorageInput, StorageOutput};
         use crate::vector::core::multi_vector::{RowCodec, test_binary_params};
@@ -1912,6 +2015,66 @@ mod tests {
                 [(Some(MultiVectorStorage::Binary), Some(expected.clone()))]
             );
             assert_eq!(known(&index), Some(expected));
+        }
+
+        /// [`docs`], put one at a time with a buffer that is full at 64
+        /// documents.
+        fn put_docs(writer: &mut dyn VectorIndexWriter, docs: &[(u64, usize)]) {
+            for doc in docs {
+                writer.flush_if_full().unwrap();
+                add(writer, std::slice::from_ref(doc));
+            }
+        }
+
+        /// Issue #630: the parameters learned from a full buffer encode the
+        /// segments the writer writes after it, and become the field's once
+        /// the commit registers them. The buffers before it are too small to
+        /// learn from.
+        #[test]
+        fn full_buffers_share_the_parameters_the_first_large_one_learned() {
+            let _limits = small_buffer(64, usize::MAX);
+            let storage = storage();
+            let index = open(&storage, MultiVectorStorage::Binary);
+            let mut writer = index.writer().unwrap();
+            let learned_from = docs(100, 64, 32);
+            put_docs(&mut *writer, &docs(0, 64, 1));
+            put_docs(&mut *writer, &learned_from);
+            // Large enough to learn other parameters from.
+            put_docs(&mut *writer, &docs(200, 64, 40));
+            put_docs(&mut *writer, &docs(300, 1, 1));
+            assert_eq!(known(&index), None);
+
+            writer.commit().unwrap();
+            let expected = BinaryParams::train(DIM, &normalized_rows(&learned_from)).unwrap();
+            let binary = (Some(MultiVectorStorage::Binary), Some(expected.clone()));
+            assert_eq!(
+                segments(&index),
+                [
+                    binary.clone(),
+                    binary.clone(),
+                    binary,
+                    (Some(INTERIM_KIND), None)
+                ]
+            );
+            assert_eq!(known(&index), Some(expected));
+        }
+
+        /// Issue #630: a rollback forgets the parameters learned from the
+        /// segments it discards.
+        #[test]
+        fn a_rollback_forgets_the_parameters_of_the_segments_written_out() {
+            let _limits = small_buffer(64, usize::MAX);
+            let storage = storage();
+            let index = open(&storage, MultiVectorStorage::Binary);
+            let mut writer = index.writer().unwrap();
+            put_docs(&mut *writer, &docs(0, 65, 32));
+            assert_eq!(segment_files(&storage).len(), 1);
+            writer.rollback().unwrap();
+
+            put_docs(&mut *writer, &docs(100, 1, 1));
+            writer.commit().unwrap();
+            assert_eq!(segments(&index), [(Some(INTERIM_KIND), None)]);
+            assert_eq!(known(&index), None);
         }
 
         #[test]
@@ -2155,15 +2318,24 @@ mod tests {
             assert_eq!(known(&index), Some(params));
         }
 
-        /// Fails every `rename_file` onto a segment file while armed, i.e.
-        /// the last step of writing a segment.
+        /// Fails every `rename_file` onto a name that ends with `onto`, the
+        /// last step of writing a segment or the manifest; none when `None`.
         #[derive(Debug)]
-        struct FailingSegmentRename {
+        struct FailingRename {
             inner: Arc<dyn Storage>,
-            armed: AtomicBool,
+            onto: Mutex<Option<&'static str>>,
         }
 
-        impl Storage for FailingSegmentRename {
+        impl FailingRename {
+            fn new(onto: Option<&'static str>) -> Arc<Self> {
+                Arc::new(Self {
+                    inner: storage(),
+                    onto: Mutex::new(onto),
+                })
+            }
+        }
+
+        impl Storage for FailingRename {
             fn open_input(&self, name: &str) -> Result<Box<dyn StorageInput>> {
                 self.inner.open_input(name)
             }
@@ -2180,7 +2352,11 @@ mod tests {
                 self.inner.delete_file(name)
             }
             fn rename_file(&self, old_name: &str, new_name: &str) -> Result<()> {
-                if self.armed.load(Ordering::SeqCst) && new_name.ends_with(LAYOUT.primary) {
+                if self
+                    .onto
+                    .lock()
+                    .is_some_and(|name| new_name.ends_with(name))
+                {
                     return Err(LaurusError::storage(format!(
                         "injected failure renaming {old_name}"
                     )));
@@ -2207,12 +2383,11 @@ mod tests {
             }
         }
 
+        /// A segment that cannot be written leaves no parameters, and no file
+        /// (Issue #630).
         #[test]
         fn test_parameters_learned_by_a_failed_flush_are_not_kept() {
-            let failing = Arc::new(FailingSegmentRename {
-                inner: storage(),
-                armed: AtomicBool::new(true),
-            });
+            let failing = FailingRename::new(Some(LAYOUT.primary));
             let storage: Arc<dyn Storage> = failing.clone();
             let index = open(&storage, MultiVectorStorage::Binary);
             let mut writer = index.writer().unwrap();
@@ -2220,6 +2395,32 @@ mod tests {
             assert!(writer.commit().is_err());
             assert_eq!(known(&index), None);
             assert!(segments(&index).is_empty());
+            assert!(segment_files(&storage).is_empty());
+        }
+
+        /// Issue #630: when the manifest cannot be saved, the parameters
+        /// learned from the segments written out are not the field's yet, but
+        /// stay the writer's for the commit that registers the segments.
+        #[test]
+        fn parameters_become_the_fields_once_their_segments_are_registered() {
+            let _limits = small_buffer(64, usize::MAX);
+            let failing = FailingRename::new(None);
+            let storage: Arc<dyn Storage> = failing.clone();
+            let index = open(&storage, MultiVectorStorage::Binary);
+            let mut writer = index.writer().unwrap();
+            put_docs(&mut *writer, &docs(0, 65, 32));
+            *failing.onto.lock() = Some("segments.json");
+            assert!(writer.commit().is_err());
+            assert_eq!(known(&index), None);
+            assert!(segments(&index).is_empty());
+
+            *failing.onto.lock() = None;
+            writer.commit().unwrap();
+            let learned_from = normalized_rows(&docs(0, 64, 32));
+            let expected = BinaryParams::train(DIM, &learned_from).unwrap();
+            let binary = (Some(MultiVectorStorage::Binary), Some(expected.clone()));
+            assert_eq!(segments(&index), [binary.clone(), binary]);
+            assert_eq!(known(&index), Some(expected));
         }
     }
 
@@ -2787,6 +2988,245 @@ mod tests {
             .filter(|file| file.starts_with("segment_"))
             .map(|file| file.split('.').next().unwrap_or_default().to_string())
             .collect()
+    }
+
+    /// Add document `id` as a put does: write a full buffer out, delete the
+    /// document, then add its token vectors.
+    fn put(writer: &mut dyn VectorIndexWriter, id: u64, vectors: &[[f32; 2]]) {
+        writer.flush_if_full().unwrap();
+        writer.delete_document(id).unwrap();
+        writer.add_vectors(tokens(id, vectors)).unwrap();
+    }
+
+    /// The documents a snapshot of `index` finds, in id order, each with its
+    /// token vectors.
+    fn documents(index: &MultiVectorIndex) -> Vec<(u64, Vec<f32>)> {
+        let reader = index.reader().unwrap();
+        let ids = reader.doc_ids_for_field(FIELD).to_vec();
+        ids.into_iter()
+            .map(|id| (id, vectors_of(index, id).unwrap()))
+            .collect()
+    }
+
+    fn registered(index: &MultiVectorIndex) -> Vec<ManagedSegmentInfo> {
+        index.shared.core.manager().list_segments()
+    }
+
+    /// Issue #630: a full buffer is written out as a segment, whether it
+    /// reached the limit of documents or the one of bytes, which no snapshot
+    /// sees until a commit registers it with the others.
+    #[test]
+    fn a_full_buffer_is_written_out_and_seen_after_the_commit() {
+        // Two documents of two token vectors either way: 72 bytes a vector.
+        for (limit, documents_limit, bytes) in [
+            ("documents", 2, usize::MAX),
+            ("bytes", usize::MAX, 4 * (2 * 4 + 64)),
+        ] {
+            let _limits = small_buffer(documents_limit, bytes);
+            let storage = storage();
+            let index = open(&storage);
+            let mut writer = index.writer().unwrap();
+            for id in 1..=5 {
+                let x = id as f32;
+                put(&mut *writer, id, &[[x, 0.0], [0.0, x]]);
+            }
+
+            assert_eq!(segment_files(&storage).len(), 2, "{limit}");
+            assert_eq!(writer.pending_docs(), 5, "{limit}");
+            assert_eq!(writer.next_vector_id(), 6, "{limit}");
+            assert_eq!(writer.estimated_memory_usage(), 2 * 72, "{limit}");
+            assert!(registered(&index).is_empty(), "{limit}");
+            assert!(documents(&index).is_empty(), "{limit}");
+
+            writer.commit().unwrap();
+            let expected: Vec<_> = (1..=5)
+                .map(|id| (id, vec![id as f32, 0.0, 0.0, id as f32]))
+                .collect();
+            assert_eq!(documents(&index), expected, "{limit}");
+            assert_eq!(registered(&index).len(), 3, "{limit}");
+            assert_eq!(index.stats().unwrap().vector_count, 5, "{limit}");
+            assert!(!writer.has_pending_changes(), "{limit}");
+            assert_eq!(writer.pending_docs(), 0, "{limit}");
+            assert_eq!(documents(&open(&storage)), expected, "{limit}");
+        }
+    }
+
+    /// Issue #630: a commit registers the segments written out before it
+    /// even when it finds the buffer empty, and the writer has changes to
+    /// commit until then.
+    #[test]
+    fn a_commit_with_an_empty_buffer_registers_the_segments_written_out() {
+        let _limits = small_buffer(1, usize::MAX);
+        let storage = storage();
+        let index = open(&storage);
+        let mut writer = index.writer().unwrap();
+        put(&mut *writer, 7, &[[1.0, 2.0]]);
+        writer.flush_if_full().unwrap();
+        assert_eq!(writer.estimated_memory_usage(), 0);
+        assert!(writer.has_pending_changes());
+        assert_eq!(writer.next_vector_id(), 8);
+
+        writer.commit().unwrap();
+        assert_eq!(documents(&index), [(7, vec![1.0, 2.0])]);
+        assert_eq!(registered(&index).len(), 1);
+        writer.commit().unwrap();
+        assert_eq!(registered(&index).len(), 1);
+
+        // A sealed writer does not write its buffer, full as it is, again:
+        // the file of its segment does not come back.
+        let mut writer = index.writer().unwrap();
+        put(&mut *writer, 8, &[[3.0, 4.0]]);
+        writer.commit().unwrap();
+        let sealed = &registered(&index)[1].segment_id;
+        storage.delete_file(&Shared::file_name(sealed)).unwrap();
+        writer.flush_if_full().unwrap();
+        assert!(!segment_files(&storage).contains(sealed));
+    }
+
+    /// Issue #630: the size of the buffer, which each put asks for, follows
+    /// every change of it.
+    #[test]
+    fn the_size_of_the_buffer_follows_its_changes() {
+        const VECTOR: usize = 2 * 4 + 64;
+        let storage = storage();
+        let index = open(&storage);
+        let mut writer = index.writer().unwrap();
+        let mut sizes = vec![writer.estimated_memory_usage()];
+        writer.add_vectors(tokens(1, &[[1.0, 0.0]; 5])).unwrap();
+        writer.add_vectors(tokens(2, &[[1.0, 0.0]; 3])).unwrap();
+        sizes.push(writer.estimated_memory_usage());
+        // Replaced without a delete, deleted, and deleted once more.
+        writer.add_vectors(tokens(1, &[[1.0, 0.0]; 2])).unwrap();
+        sizes.push(writer.estimated_memory_usage());
+        writer.delete_document(2).unwrap();
+        writer.delete_document(2).unwrap();
+        sizes.push(writer.estimated_memory_usage());
+        writer.rollback().unwrap();
+        sizes.push(writer.estimated_memory_usage());
+        assert_eq!(sizes, [0, 8 * VECTOR, 5 * VECTOR, 2 * VECTOR, 0]);
+    }
+
+    /// Issue #630: a document written out before the commit is deleted and
+    /// replaced like a buffered one, and `holds_live_buffered_vector` counts
+    /// it until then.
+    #[test]
+    fn a_document_written_out_before_the_commit_is_deleted_and_replaced() {
+        let _limits = small_buffer(1, usize::MAX);
+        let storage = storage();
+        let index = open(&storage);
+        let mut writer = index.writer().unwrap();
+        for id in 1..=3 {
+            put(&mut *writer, id, &[[id as f32, 0.0]]);
+        }
+        put(&mut *writer, 2, &[[9.0, 0.0], [8.0, 0.0]]);
+        writer.flush_if_full().unwrap();
+        // Once by the writer, as a put of the same id does, and once by the
+        // index, as a delete does.
+        writer.delete_document(1).unwrap();
+        index.soft_delete_document(3).unwrap();
+        assert!(writer.holds_live_buffered_vector(FIELD).unwrap());
+
+        writer.commit().unwrap();
+        assert_eq!(documents(&index), [(2, vec![9.0, 0.0, 8.0, 0.0])]);
+
+        let mut writer = index.writer().unwrap();
+        put(&mut *writer, 4, &[[4.0, 0.0]]);
+        writer.flush_if_full().unwrap();
+        index.soft_delete_document(4).unwrap();
+        assert!(!writer.holds_live_buffered_vector(FIELD).unwrap());
+    }
+
+    /// Issue #630: a rollback discards the segments written out since the
+    /// last commit, and their files.
+    #[test]
+    fn a_rollback_discards_the_segments_written_out() {
+        let _limits = small_buffer(1, usize::MAX);
+        let storage = storage();
+        let index = open(&storage);
+        commit(&index, &[(1, &[[1.0, 0.0]])]);
+        let committed = segment_files(&storage);
+
+        let mut writer = index.writer().unwrap();
+        for id in 2..=4 {
+            put(&mut *writer, id, &[[id as f32, 0.0]]);
+        }
+        assert_eq!(segment_files(&storage).len(), committed.len() + 2);
+        writer.rollback().unwrap();
+        assert_eq!(segment_files(&storage), committed);
+        assert!(!writer.has_pending_changes());
+        assert_eq!((writer.pending_docs(), writer.next_vector_id()), (0, 0));
+
+        put(&mut *writer, 5, &[[5.0, 0.0]]);
+        writer.commit().unwrap();
+        assert_eq!(
+            documents(&index),
+            [(1, vec![1.0, 0.0]), (5, vec![5.0, 0.0])]
+        );
+    }
+
+    /// Issue #630: the merges after a commit go on until no tier is full,
+    /// since one commit can register the segments of several.
+    #[test]
+    fn a_commit_of_many_segments_is_merged_until_no_tier_is_full() {
+        const DOCUMENTS: u64 = 35;
+
+        let _limits = small_buffer(1, usize::MAX);
+        let storage = storage();
+        let index = open(&storage);
+        let mut writer = index.writer().unwrap();
+        for id in 1..=DOCUMENTS {
+            put(&mut *writer, id, &[[id as f32, 0.0]]);
+        }
+        writer.commit().unwrap();
+        assert_eq!(registered(&index).len(), DOCUMENTS as usize);
+
+        assert!(index.maybe_auto_compact().unwrap());
+        // Three merges of ten segments, and the five left.
+        assert_eq!(registered(&index).len(), 8);
+        assert_eq!(segment_files(&storage).len(), 8);
+        assert!(!index.maybe_auto_compact().unwrap());
+        let expected: Vec<_> = (1..=DOCUMENTS)
+            .map(|id| (id, vec![id as f32, 0.0]))
+            .collect();
+        assert_eq!(documents(&index), expected);
+    }
+
+    /// Issue #630: a buffer is full at so many documents, however small, that
+    /// a tier of full buffers fits in one merged segment: the merge policy
+    /// would skip a larger one, and leave its segments.
+    #[test]
+    fn a_tier_of_full_buffers_can_be_merged() {
+        let open_with = |max_documents_per_segment, merge_factor| {
+            let config = MultiVectorIndexConfig {
+                max_documents_per_segment,
+                merge_factor,
+                ..config(DistanceMetric::DotProduct)
+            };
+            MultiVectorIndex::open_or_create(storage(), "index", config).unwrap()
+        };
+        let limits = |index: MultiVectorIndex| {
+            let limits = index.shared.core.buffer_limits();
+            (limits.max_buffered_vectors, limits.max_buffer_memory)
+        };
+        assert_eq!(limits(open(&storage())), (1_638, 256 << 20));
+        assert_eq!(limits(open_with(10_000_000, 10)), (100_000, 256 << 20));
+
+        let index = open_with(7, 3);
+        let mut writer = index.writer().unwrap();
+        for id in 1..=7 {
+            put(&mut *writer, id, &[[id as f32, 0.0]]);
+        }
+        writer.commit().unwrap();
+        let counts = || {
+            let segments = registered(&index);
+            segments.iter().map(|s| s.vector_count).collect::<Vec<_>>()
+        };
+        assert_eq!(counts(), [2, 2, 2, 1]);
+        assert!(index.maybe_auto_compact().unwrap());
+        let mut merged = counts();
+        merged.sort_unstable();
+        assert_eq!(merged, [2, 5]);
+        assert_eq!(documents(&index).len(), 7);
     }
 
     /// Three documents, one segment each, with document 2 deleted.

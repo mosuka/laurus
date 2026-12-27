@@ -58,7 +58,9 @@ impl FieldVectors {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VectorIndexWriterConfig {
     /// How many vectors a segmented index's writer buffers before
-    /// [`VectorIndexWriter::flush_if_full`] writes them out as a segment. A
+    /// [`VectorIndexWriter::flush_if_full`] writes them out as a segment. An
+    /// index whose merges stop at fewer vectors than ten such buffers hold
+    /// lowers it: a multi-vector index, which counts documents, to 1,638. A
     /// writer of a single file does not read it.
     pub max_buffered_vectors: usize,
 
@@ -77,6 +79,14 @@ pub struct VectorIndexWriterConfig {
     /// Memory limit for index construction (in bytes).
     /// If None, no explicit limit is enforced.
     pub memory_limit: Option<usize>,
+}
+
+impl VectorIndexWriterConfig {
+    /// Whether a buffer of `vectors` vectors that takes `bytes` bytes
+    /// reached a limit.
+    pub(crate) fn buffer_is_full(&self, vectors: usize, bytes: usize) -> bool {
+        vectors >= self.max_buffered_vectors || bytes >= self.max_buffer_memory
+    }
 }
 
 impl Default for VectorIndexWriterConfig {

@@ -26,6 +26,7 @@ use crate::maintenance::deletion::DeletionBitmap;
 use crate::storage::Storage;
 use crate::storage::structured::{StructReader, StructWriter};
 use crate::vector::index::segment::manager::{ManagedSegmentInfo, MergeCandidate, SegmentManager};
+use crate::vector::writer::VectorIndexWriterConfig;
 
 /// Deletion and WAL-checkpoint state of one segmented index.
 #[derive(Debug)]
@@ -84,6 +85,20 @@ impl SegmentedCore {
     /// The segment manager.
     pub(crate) fn manager(&self) -> &Arc<SegmentManager> {
         &self.manager
+    }
+
+    /// When the buffer of a writer of this index counts as full (Issue #630):
+    /// at the default limits, or at fewer vectors where a full tier of such
+    /// buffers would not fit in one merged segment. The merge policy would
+    /// skip that tier, and a commit would leave each buffer as a segment that
+    /// every search reads. Counted in the unit the manifest counts in.
+    pub(crate) fn buffer_limits(&self) -> VectorIndexWriterConfig {
+        let mut limits = VectorIndexWriterConfig::default();
+        let share = usize::try_from(self.manager.tier_share()).unwrap_or(usize::MAX);
+        limits.max_buffered_vectors = limits.max_buffered_vectors.min(share);
+        #[cfg(test)]
+        let limits = test_hooks::limits(limits);
+        limits
     }
 
     fn delmap_file_name(&self) -> String {
@@ -482,6 +497,137 @@ pub(crate) enum SourceFiles {
     /// Keep them, for the caller to delete once nothing that listed them
     /// can still load them ([`SegmentManager::publish_merge`]).
     Keep,
+}
+
+/// The segments a writer wrote out since the last commit, because its buffer
+/// was full, and which no manifest names yet (Issue #630).
+///
+/// No reader sees them, and a crash leaves their files as orphans that the
+/// next open deletes while the WAL brings their documents back. The next
+/// commit registers all of them in one manifest save, in the order they were
+/// written, so a later copy of a document wins over an earlier one.
+#[derive(Debug, Default)]
+pub(crate) struct WrittenSegments {
+    /// In the order they were written.
+    segments: Vec<ManagedSegmentInfo>,
+    /// Above every document id in `segments`.
+    next_vector_id: u64,
+    /// Whether a commit failed to register its segments. The save may have
+    /// published the manifest all the same, and only failed to sync it, so
+    /// the files it named must stay.
+    registration_failed: bool,
+}
+
+impl WrittenSegments {
+    /// Whether there is nothing to register.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.segments.is_empty()
+    }
+
+    /// The segments, in the order they were written.
+    pub(crate) fn segments(&self) -> &[ManagedSegmentInfo] {
+        &self.segments
+    }
+
+    /// The sum of the segments' counts, in the unit the manifest counts in.
+    pub(crate) fn vector_count(&self) -> u64 {
+        self.segments.iter().map(|s| s.vector_count).sum()
+    }
+
+    /// An id above every document in the segments; `0` when there are none.
+    pub(crate) fn next_vector_id(&self) -> u64 {
+        self.next_vector_id
+    }
+
+    /// Add `segment`, whose files are written, and whose documents' ids are
+    /// all below `next_vector_id`.
+    pub(crate) fn push(&mut self, segment: ManagedSegmentInfo, next_vector_id: u64) {
+        self.segments.push(segment);
+        self.next_vector_id = self.next_vector_id.max(next_vector_id);
+    }
+
+    /// Register the segments and then `last`, the segment the commit itself
+    /// wrote, in one manifest save. With `checkpoint`, the save also
+    /// publishes it, after the deletion bitmap is written (see
+    /// [`SegmentedCore::publish_commit`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the registration fails. The segments are then
+    /// kept, for the next commit to register.
+    pub(crate) fn register(
+        &mut self,
+        core: &SegmentedCore,
+        last: Option<ManagedSegmentInfo>,
+        checkpoint: Option<u64>,
+    ) -> Result<()> {
+        let mut sealed = self.segments.clone();
+        sealed.extend(last);
+        let registered = match checkpoint {
+            Some(checkpoint) => core.publish_commit(sealed, checkpoint),
+            None => core.manager().publish_commit(sealed, None),
+        };
+        self.registration_failed = registered.is_err();
+        registered?;
+        self.segments.clear();
+        Ok(())
+    }
+
+    /// Delete what a failed write left of the segment `segment_id`, so that a
+    /// full disk gets the space back.
+    pub(crate) fn delete_failed_write(&self, manager: &SegmentManager, segment_id: &str) {
+        if !self.registration_failed {
+            manager.delete_unregistered_files(segment_id);
+        }
+    }
+
+    /// Forget the segments and delete their files: the rollback of a writer.
+    pub(crate) fn discard(&mut self, manager: &SegmentManager) {
+        for segment in self.segments.drain(..) {
+            if !self.registration_failed {
+                manager.delete_unregistered_files(&segment.segment_id);
+            }
+        }
+        self.next_vector_id = 0;
+    }
+}
+
+/// A smaller buffer for the writers a test makes (Issue #630).
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::cell::Cell;
+
+    use crate::vector::writer::VectorIndexWriterConfig;
+
+    thread_local! {
+        /// `max_buffered_vectors` and `max_buffer_memory`.
+        static LIMITS: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+    }
+
+    /// Restores the default limits when dropped.
+    pub(crate) struct SmallBuffer(());
+
+    impl Drop for SmallBuffer {
+        fn drop(&mut self) {
+            LIMITS.set(None);
+        }
+    }
+
+    /// Make the writers created on this thread, until the returned guard is
+    /// dropped, count their buffer as full at `vectors` vectors or at
+    /// `bytes` bytes.
+    pub(crate) fn small_buffer(vectors: usize, bytes: usize) -> SmallBuffer {
+        LIMITS.set(Some((vectors, bytes)));
+        SmallBuffer(())
+    }
+
+    pub(super) fn limits(mut limits: VectorIndexWriterConfig) -> VectorIndexWriterConfig {
+        if let Some((vectors, bytes)) = LIMITS.get() {
+            limits.max_buffered_vectors = vectors;
+            limits.max_buffer_memory = bytes;
+        }
+        limits
+    }
 }
 
 #[cfg(test)]

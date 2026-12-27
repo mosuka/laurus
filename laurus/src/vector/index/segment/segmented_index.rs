@@ -39,7 +39,7 @@ use crate::vector::index::segment::manager::{
 };
 use crate::vector::index::segment::merge_policy::TieredMergePolicy;
 use crate::vector::index::segment::reader_cache::{ReadersWithBitmap, SegmentedReaderCache};
-use crate::vector::index::segment::segmented_core::{SegmentedCore, SourceFiles};
+use crate::vector::index::segment::segmented_core::{SegmentedCore, SourceFiles, WrittenSegments};
 use crate::vector::index::{MergeCleanup, VectorIndex, VectorIndexStats};
 use crate::vector::reader::VectorIndexReader;
 use crate::vector::search::searcher::VectorIndexSearcher;
@@ -492,18 +492,13 @@ impl<B: SegmentedBackend> VectorIndex for SegmentedIndex<B> {
         let config = self.config();
         let segment_id = self.shared.core.manager().generate_segment_id();
         let inner = B::new_segment_writer(&config, self.shared.core.storage(), &segment_id)?;
-        let limits = VectorIndexWriterConfig::default();
-        #[cfg(test)]
-        let limits = test_hooks::limits(limits);
         let writer = SegmentedWriter::<B> {
             shared: self.shared.clone(),
             config,
-            limits,
+            limits: self.shared.core.buffer_limits(),
             segment_id,
             inner,
-            written: Vec::new(),
-            next_vector_id: 0,
-            registration_failed: false,
+            written: WrittenSegments::default(),
             changed_since_seal: None,
         };
         let embedder = self.embedder();
@@ -801,15 +796,9 @@ struct SegmentedWriter<B: SegmentedBackend> {
     /// The segment `inner` writes.
     segment_id: String,
     inner: B::Writer,
-    /// The segments written out since the last commit, in the order they
-    /// were written, for the next one to register.
-    written: Vec<ManagedSegmentInfo>,
-    /// Above every id in `written`.
-    next_vector_id: u64,
-    /// Whether a commit failed to register the segments. The save may have
-    /// published the manifest all the same, and only failed to sync it, so
-    /// the files it named must stay.
-    registration_failed: bool,
+    /// The segments written out since the last commit, for the next one to
+    /// register.
+    written: WrittenSegments,
     /// `None` until this writer's segment is sealed and registered, then
     /// whether the buffer has changed since the seal or the last rollback.
     /// The inner buffer is retained after commit, so this keeps the
@@ -825,12 +814,6 @@ impl<B: SegmentedBackend> SegmentedWriter<B> {
         if let Some(changed) = &mut self.changed_since_seal {
             *changed = true;
         }
-    }
-
-    /// Whether the buffer reached one of its limits.
-    fn buffer_is_full(&self) -> bool {
-        self.inner.vectors().len() >= self.limits.max_buffered_vectors
-            || self.inner.estimated_memory_usage() >= self.limits.max_buffer_memory
     }
 
     /// Write the buffered vectors as the segment `segment_id`, and return
@@ -850,9 +833,7 @@ impl<B: SegmentedBackend> SegmentedWriter<B> {
         let manager = self.shared.core.manager();
         manager.publish_if_absent()?;
         if let Err(e) = self.inner.finalize().and_then(|()| self.inner.write()) {
-            if !self.registration_failed {
-                manager.delete_unregistered_files(&self.segment_id);
-            }
+            self.written.delete_failed_write(manager, &self.segment_id);
             return Err(e);
         }
         let vector_count = self.inner.vectors().len() as u64;
@@ -897,17 +878,12 @@ impl<B: SegmentedBackend> SegmentedWriter<B> {
             )));
         }
         let checkpoint = publish.then(|| self.shared.core.pending_wal_seq());
-        let mut sealed = self.written.clone();
-        if !self.inner.vectors().is_empty() {
-            sealed.push(self.write_segment()?);
-        }
-        let registered = match checkpoint {
-            Some(checkpoint) => self.shared.core.publish_commit(sealed, checkpoint),
-            None => self.shared.core.manager().publish_commit(sealed, None),
+        let last = if self.inner.vectors().is_empty() {
+            None
+        } else {
+            Some(self.write_segment()?)
         };
-        self.registration_failed = registered.is_err();
-        registered?;
-        self.written.clear();
+        self.written.register(&self.shared.core, last, checkpoint)?;
         self.changed_since_seal = Some(false);
         self.shared.reader_cache.invalidate(&self.segment_id);
         Ok(())
@@ -928,7 +904,9 @@ impl<B: SegmentedBackend> fmt::Debug for SegmentedWriter<B> {
 
 impl<B: SegmentedBackend> VectorIndexWriter for SegmentedWriter<B> {
     fn next_vector_id(&self) -> u64 {
-        self.inner.next_vector_id().max(self.next_vector_id)
+        self.inner
+            .next_vector_id()
+            .max(self.written.next_vector_id())
     }
 
     fn build(
@@ -995,15 +973,18 @@ impl<B: SegmentedBackend> VectorIndexWriter for SegmentedWriter<B> {
     /// and go on in a fresh one (see the type's docs). A sealed writer takes
     /// no more changes, so it does nothing.
     fn flush_if_full(&mut self) -> Result<()> {
-        if self.changed_since_seal.is_some() || !self.buffer_is_full() {
+        let (vectors, bytes) = (
+            self.inner.vectors().len(),
+            self.inner.estimated_memory_usage(),
+        );
+        if self.changed_since_seal.is_some() || !self.limits.buffer_is_full(vectors, bytes) {
             return Ok(());
         }
         // Made first, so that nothing can fail once the segment is written.
         let segment_id = self.shared.core.manager().generate_segment_id();
         let inner = B::new_segment_writer(&self.config, self.shared.core.storage(), &segment_id)?;
         let info = self.write_segment()?;
-        self.written.push(info);
-        self.next_vector_id = self.next_vector_id();
+        self.written.push(info, self.inner.next_vector_id());
         self.segment_id = segment_id;
         self.inner = inner;
         Ok(())
@@ -1049,7 +1030,7 @@ impl<B: SegmentedBackend> VectorIndexWriter for SegmentedWriter<B> {
         if buffered.any(|(doc_id, name, _)| name == field && live(*doc_id)) {
             return Ok(true);
         }
-        for segment in &self.written {
+        for segment in self.written.segments() {
             let reader = self
                 .shared
                 .load_segment_reader(&self.config, segment, None)?;
@@ -1082,13 +1063,7 @@ impl<B: SegmentedBackend> VectorIndexWriter for SegmentedWriter<B> {
         // it back to the published value; their WAL records then stay
         // replayable.
         self.shared.core.rollback_pending_wal_seq();
-        for segment in self.written.drain(..) {
-            if !self.registration_failed {
-                let manager = self.shared.core.manager();
-                manager.delete_unregistered_files(&segment.segment_id);
-            }
-        }
-        self.next_vector_id = 0;
+        self.written.discard(self.shared.core.manager());
         self.inner.rollback()?;
         if let Some(changed) = &mut self.changed_since_seal {
             *changed = false;
@@ -1097,8 +1072,7 @@ impl<B: SegmentedBackend> VectorIndexWriter for SegmentedWriter<B> {
     }
 
     fn pending_docs(&self) -> u64 {
-        let written: u64 = self.written.iter().map(|s| s.vector_count).sum();
-        written + self.inner.pending_docs()
+        self.written.vector_count() + self.inner.pending_docs()
     }
 
     fn close(&mut self) -> Result<()> {
@@ -1135,50 +1109,13 @@ impl<B: SegmentedBackend> Drop for SegmentedWriter<B> {
     }
 }
 
-/// A smaller buffer for the writers a test makes (Issue #630).
-#[cfg(test)]
-pub(crate) mod test_hooks {
-    use std::cell::Cell;
-
-    use crate::vector::writer::VectorIndexWriterConfig;
-
-    thread_local! {
-        /// `max_buffered_vectors` and `max_buffer_memory`.
-        static LIMITS: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
-    }
-
-    /// Restores the default limits when dropped.
-    pub(crate) struct SmallBuffer(());
-
-    impl Drop for SmallBuffer {
-        fn drop(&mut self) {
-            LIMITS.set(None);
-        }
-    }
-
-    /// Make the writers created on this thread, until the returned guard is
-    /// dropped, count their buffer as full at `vectors` vectors or at
-    /// `bytes` bytes.
-    pub(crate) fn small_buffer(vectors: usize, bytes: usize) -> SmallBuffer {
-        LIMITS.set(Some((vectors, bytes)));
-        SmallBuffer(())
-    }
-
-    pub(super) fn limits(mut limits: VectorIndexWriterConfig) -> VectorIndexWriterConfig {
-        if let Some((vectors, bytes)) = LIMITS.get() {
-            limits.max_buffered_vectors = vectors;
-            limits.max_buffer_memory = bytes;
-        }
-        limits
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::storage::memory::{MemoryStorage, MemoryStorageConfig};
     use crate::vector::index::config::{FlatIndexConfig, HnswIndexConfig};
     use crate::vector::index::hnsw::segmented::SegmentedHnswIndex;
+    use crate::vector::index::segment::segmented_core::test_hooks::small_buffer;
 
     fn hnsw(dimension: usize, default_ef_search: Option<usize>) -> HnswIndexConfig {
         HnswIndexConfig {
@@ -1366,6 +1303,8 @@ mod tests {
         fn segment_ids(&self) -> Vec<String>;
         fn caches_reader(&self, segment_id: &str) -> bool;
         fn deleted_count(&self) -> u64;
+        /// How many vectors, and how many bytes, fill the buffer of a writer.
+        fn buffer_limits(&self) -> (usize, usize);
     }
 
     impl<B: SegmentedBackend> IndexUnderTest for Arc<SegmentedIndex<B>> {
@@ -1389,6 +1328,11 @@ mod tests {
 
         fn deleted_count(&self) -> u64 {
             self.shared.core.deleted_count().unwrap()
+        }
+
+        fn buffer_limits(&self) -> (usize, usize) {
+            let limits = self.shared.core.buffer_limits();
+            (limits.max_buffered_vectors, limits.max_buffer_memory)
         }
     }
 
@@ -1455,7 +1399,7 @@ mod tests {
     #[test]
     fn a_full_buffer_is_written_out_and_seen_after_the_commit() {
         for (limit, vectors, bytes) in [("vectors", 2, usize::MAX), ("bytes", usize::MAX, 1)] {
-            let _limits = test_hooks::small_buffer(vectors, bytes);
+            let _limits = small_buffer(vectors, bytes);
             // How many of five documents the last buffer holds.
             let left = if limit == "vectors" { 1 } else { 0 };
             for (kind, config) in kinds() {
@@ -1499,7 +1443,7 @@ mod tests {
     /// it until then.
     #[test]
     fn a_document_written_out_before_the_commit_is_deleted_and_replaced() {
-        let _limits = test_hooks::small_buffer(1, usize::MAX);
+        let _limits = small_buffer(1, usize::MAX);
         for (kind, config) in kinds() {
             with_index(config, |_, under_test| {
                 let index = under_test.index();
@@ -1537,7 +1481,7 @@ mod tests {
     /// last commit, and their files.
     #[test]
     fn a_rollback_discards_the_segments_written_out() {
-        let _limits = test_hooks::small_buffer(1, usize::MAX);
+        let _limits = small_buffer(1, usize::MAX);
         for (kind, config) in kinds() {
             with_index(config, |storage, under_test| {
                 let index = under_test.index();
@@ -1569,7 +1513,7 @@ mod tests {
     fn a_commit_of_many_segments_is_merged_until_no_tier_is_full() {
         const DOCUMENTS: u64 = 35;
 
-        let _limits = test_hooks::small_buffer(1, usize::MAX);
+        let _limits = small_buffer(1, usize::MAX);
         for (kind, config) in kinds() {
             with_index(config, |storage, under_test| {
                 let index = under_test.index();
@@ -1591,16 +1535,15 @@ mod tests {
         }
     }
 
-    /// Issue #630: a tier of full buffers must fit in one merged segment, or
-    /// the merge policy would skip it and leave the segments.
+    /// Issue #630: the buffer of a writer is full at 100,000 vectors, of
+    /// which a tier of ten fits in one merged segment, or at 256 MiB.
     #[test]
-    fn a_tier_of_full_buffers_can_be_merged() {
-        let manager = SegmentManagerConfig::default();
-        let writer = VectorIndexWriterConfig::default();
-        assert!(
-            writer.max_buffered_vectors as u64 * u64::from(manager.merge_factor)
-                <= manager.max_vectors_per_segment
-        );
+    fn the_limits_of_a_buffer_are_the_documented_ones() {
+        for (kind, config) in kinds() {
+            with_index(config, |_, under_test| {
+                assert_eq!(under_test.buffer_limits(), (100_000, 256 << 20), "{kind}");
+            });
+        }
     }
 
     fn query() -> crate::vector::search::searcher::VectorIndexQuery {
