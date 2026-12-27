@@ -23,7 +23,7 @@ sequenceDiagram
 1. **Embed**: The text (or image) is converted to a vector by the configured embedder
 2. **Normalize**: The vector is L2-normalized **only for the Cosine metric** (a magnitude-invariant metric). Euclidean, DotProduct, and Manhattan fields keep their original vectors so their distances are preserved
 3. **Index**: The vector is inserted into the configured index structure (Flat, HNSW, or IVF)
-4. **Commit**: On `commit()`, the index is flushed to persistent storage
+4. **Flush and commit**: When the buffered vectors reach an estimated 256 MiB, or 100,000 vectors, they are written to persistent storage as a segment, and `commit()` writes what remains and makes all of it searchable
 
 ## Index Types
 
@@ -1057,6 +1057,22 @@ checksummed `segments.json` manifest — the per-commit cost drops from
 O(index) to O(new documents), with no full-corpus rework for the existing
 segments:
 
+- **Full buffers**: a field's writer buffers at most an estimated 256 MiB of
+  vectors, or 100,000 vectors, whichever comes first, so the writes of a load
+  that commits only at its end do not gather all of its vectors in memory
+  ([#630](https://github.com/mosuka/laurus/issues/630)). The `put` or `add`
+  that finds the buffer full first writes it as a segment. That builds the
+  segment's graph or centroids, as a commit of as many vectors would: on a
+  32-thread AMD Ryzen AI Max+ 395, about 12 seconds for the 77,000 vectors
+  of 768 dimensions that fill the buffer of an HNSW field, and between one
+  and two for an IVF field. The call and the `put`s and `add`s after it wait
+  meanwhile; searches and deletes do not. No search sees the segment until
+  the commit, which registers all the segments written since the last one,
+  and its own, in one save of the manifest. After a crash before that, the
+  next open deletes them and brings their documents back from the WAL. A
+  large load in one commit thus ends in several segments, unless there are
+  enough of them to merge (see **Merging** below); `optimize()` merges them
+  into one.
 - **Search** fans out over the sealed segments (newest generation first)
   and deduplicates same-document copies with newest-wins masking, so a
   re-indexed document always resolves to its latest embedding. An adaptive
@@ -1074,7 +1090,13 @@ segments:
   merge dequantizes, retrains scalar-quantization parameters, and
   requantizes — a small amount of quantization drift accumulates across
   merges, unlike HNSW's/IVF's lossless-ish requantization path. Merges run
-  inside `commit()` after the commit's segment and deletions are durable,
+  inside `commit()`, one after another until the policy finds nothing more
+  to merge: ten segments of a similar size, up to 1,000,000 vectors in all,
+  or, past 100 segments, the ten neighbours with the fewest vectors.
+  A merge does read all of its vectors into memory, as f32, and builds their
+  graph or centroids anew
+  ([#2076](https://github.com/mosuka/laurus/issues/2076)).
+  The commit's segments and deletions are durable by then,
   so a merge that fails does not fail the commit (Issue #1500): it is
   logged as a warning that names the field, and the next commit that has
   something to commit retries it (Issue #1509).

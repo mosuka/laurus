@@ -879,43 +879,43 @@ impl SegmentManager {
     /// list is then unchanged; see `Self::publish_locked` for a save that
     /// published the manifest but failed to sync it.
     pub fn add_segment(&self, info: ManagedSegmentInfo) -> Result<()> {
-        self.publish_commit(Some(info), None)
+        self.publish_commit(vec![info], None)
     }
 
     /// Publish a commit in one save of the manifest (Issue #1810): register
-    /// `info`, the segment the commit sealed, if any, as
-    /// [`Self::add_segment`] does, and publish `wal_seq`, if given, as the
-    /// WAL checkpoint. The caller passes a checkpoint only once every record
-    /// up to it is on storage, the sealed segment's files and the deletion
-    /// bitmap alike; the save's first sync makes them durable before the
-    /// manifest names them.
+    /// `sealed`, the segments the commit sealed, oldest first, as
+    /// [`Self::add_segment`] does each, and publish `wal_seq`, if given, as
+    /// the WAL checkpoint. There are several when the writer filled its
+    /// buffer before the commit (Issue #630). The caller passes a checkpoint
+    /// only once every record up to it is on storage, the sealed segments'
+    /// files and the deletion bitmap alike; the save's first sync makes them
+    /// durable before the manifest names them.
     ///
     /// The in-memory list and the published checkpoint change only once the
     /// manifest is saved in full, as the list alone does for
     /// [`Self::publish_locked`]'s callers: after a save that failed, even
     /// one that published the manifest but failed to sync it, both are
-    /// unchanged, and a retry registers the segment once.
+    /// unchanged, and a retry registers each segment once.
     ///
     /// # Errors
     ///
     /// Returns an error if persisting the manifest fails.
     pub(crate) fn publish_commit(
         &self,
-        info: Option<ManagedSegmentInfo>,
+        mut sealed: Vec<ManagedSegmentInfo>,
         wal_seq: Option<u64>,
     ) -> Result<()> {
-        let info = info.map(|mut info| {
-            self.stamp_kind(&mut info);
+        for info in &mut sealed {
+            self.stamp_kind(info);
             if info.size_bytes == 0 {
-                info.size_bytes = self.measure_segment_size(&info);
+                info.size_bytes = self.measure_segment_size(info);
             }
-            info
-        });
+        }
         let mut segments = self.segments.write();
         let mut next = segments.clone();
-        if let Some(mut info) = info {
+        for mut info in sealed {
             if info.generation == 0 {
-                info.generation = segments.iter().map(|s| s.generation).max().unwrap_or(0) + 1;
+                info.generation = next.iter().map(|s| s.generation).max().unwrap_or(0) + 1;
             }
             next.push(info);
         }
@@ -1008,6 +1008,20 @@ impl SegmentManager {
             let _ = self.storage.delete_file(&format!("{segment_id}{suffix}"));
         }
         Ok(())
+    }
+
+    /// Delete the files of a segment that no manifest on storage can list,
+    /// the staging files of a write that failed included: one whose write
+    /// failed, or that is discarded before a commit tried to register it
+    /// (Issue #630).
+    ///
+    /// Best effort: a file that stays is an orphan, which the next open
+    /// deletes. Unlike [`Self::delete_segment_files`] this waits for no
+    /// reader build, since none can have listed the segment.
+    pub(crate) fn delete_unregistered_files(&self, segment_id: &str) {
+        for suffix in self.layouts[0].own_suffixes() {
+            let _ = self.storage.delete_file(&format!("{segment_id}{suffix}"));
+        }
     }
 
     /// Update a segment info.
