@@ -121,6 +121,18 @@ pub struct FieldHit {
     pub distance: f32,
 }
 
+impl FieldHit {
+    /// The order of a ranking: the higher score, then, where scores tie, the
+    /// lower distance (Issue #2081), then the lower doc id.
+    pub(crate) fn best_first(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .score
+            .total_cmp(&self.score)
+            .then_with(|| self.distance.total_cmp(&other.distance))
+            .then_with(|| self.doc_id.cmp(&other.doc_id))
+    }
+}
+
 /// Basic statistics collected per field.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct VectorFieldStats {

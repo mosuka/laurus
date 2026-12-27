@@ -1,17 +1,17 @@
 //! Regression tests for Issue #933: per-searcher top-k must be selected by
-//! distance, not by the underflow-prone similarity.
+//! distance, not by similarity, which different distances can share.
 //!
-//! `distance_to_similarity`'s `exp(-d)` (Euclidean/Manhattan) underflows to
-//! `0.0f32` once raw distances get large, collapsing every distant candidate
-//! into a tie — and the former similarity-descending sorts then decided
-//! top-k **membership** by unstable-sort accident (the #931 oracle caught
+//! Similarity used to be `exp(-d)` for Euclidean, `0.0f32` for every distant
+//! candidate, and the former similarity-descending sorts then decided top-k
+//! **membership** among these ties by unstable-sort accident (the #931 oracle caught
 //! `[0, 1, 2, 3, 10]` instead of `[0, 1, 2, 3, 4]`). The fan-out layer was
 //! fixed by #927; these tests pin the same contract inside each per-segment
 //! searcher (HNSW graph path, Flat scan, IVF probe).
 //!
-//! Grid vectors (components `level * 10.0`, dim 8) make raw distances large
-//! enough to underflow while keeping every ordering decision far outside
-//! int8 quantization error.
+//! Since #2081 similarity is `1 / (1 + d)`, which stays apart at long range
+//! and ties at `1.0f32` for tiny distances. Grid vectors (components
+//! `level * 1e-9`, dim 8) make every similarity such a tie, while int8 scales
+//! with the values, so every ordering decision stays far outside its error.
 
 use std::sync::Arc;
 
@@ -30,7 +30,7 @@ const N_DOCS: u64 = 20;
 const TOP_K: usize = 5;
 
 fn grid(level: f32) -> Vector {
-    Vector::new(vec![level * 10.0; DIM])
+    Vector::new(vec![level * 1e-9; DIM])
 }
 
 fn corpus() -> Vec<(u64, String, Vector)> {
@@ -64,10 +64,13 @@ fn expected(q_level: f32) -> Vec<u64> {
 
 fn assert_exact_order(index: &dyn VectorIndex, label: &str) {
     let searcher = index.searcher().unwrap();
-    // Query levels at both ends and middle; 0.2 is the #931 discovery case
-    // (docs beyond ~level 4 underflow to similarity 0.0).
+    // Query levels at both ends and middle; 0.2 is the #931 discovery case.
     for q_level in [0.2, 9.4, 18.7] {
         let res = searcher.search(&query(q_level)).unwrap();
+        assert!(
+            res.results.iter().all(|r| r.similarity == 1.0),
+            "{label}: the similarities at q={q_level} must tie"
+        );
         let got: Vec<u64> = res.results.iter().map(|r| r.doc_id).collect();
         assert_eq!(
             got,

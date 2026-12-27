@@ -89,15 +89,19 @@ let query = MultiFieldQuery::new("smith".to_string())
 
 Vector search ranks results by distance-based similarity. The distance metric is configured per field on the vector index (HNSW / Flat / IVF):
 
-| Metric | Description | Best for |
-| :--- | :--- | :--- |
-| `Cosine` | 1 − cosine similarity (default) | Normalised text embeddings |
-| `Euclidean` | L2 distance | Spatial / pre-normalised data |
-| `Manhattan` | L1 distance | Sparse feature vectors |
-| `DotProduct` | Negated dot product | Pre-normalised vectors where higher = better |
-| `Angular` | Angular distance | Directional similarity |
+| Metric | Distance `d` | Score | Score range | Best for |
+| :--- | :--- | :--- | :--- | :--- |
+| `Cosine` | 1 − cosine similarity (default) | the cosine similarity, `0` if negative | 0 to 1 | Normalised text embeddings |
+| `Euclidean` | L2 distance | `1 / (1 + d)` | 0 to 1 | Spatial / pre-normalised data |
+| `Manhattan` | L1 distance | `1 / (1 + d)` | 0 to 1 | Sparse feature vectors |
+| `DotProduct` | Negated dot product | the dot product, `0` if negative | 0 and above | Pre-normalised vectors where higher = better |
+| `Angular` | Angular distance in radians | `1 − d / π` | 0 to 1 | Directional similarity |
 
-Distances are converted to similarity scores so that "higher is better" holds across both lexical and vector results, which is what the fusion algorithms below assume.
+Distances are converted to similarity scores so that "higher is better" holds across both lexical and vector results, which is what the fusion algorithms below assume. The vector `min_score` is compared with this score: `0.5` keeps the documents within a distance of 1 on a `Euclidean` field, and those with a dot product of at least 0.5 on a `DotProduct` field.
+
+Different distances can have the same score: all negative cosines and dot products score `0`. Results with equal scores are ordered by distance, nearest first, and then by document id, so the nearest documents come back whatever the scale of the vectors (Issue #2081). With several query vectors, this is the distance to the nearest of them.
+
+Scores of different metrics are on different scales, and so are their distances. A search over fields with different metrics needs weights that make up for it, and among documents with equal scores, those of different metrics are in a fixed order that does not say which is nearer. A query vector that names no field compares the scores of all its fields without their `base_weight`, so a `DotProduct` field with large products goes before the others: name the fields to weight them.
 
 ## Hybrid Search Fusion
 
@@ -144,7 +148,7 @@ let request = SearchRequestBuilder::new()
     .build();
 ```
 
-A list whose scores are all equal normalizes to `1.0`, and the weighted scores are added as they are, not divided by the sum of the weights. Each weight must be in `[0.0, 1.0]`, and at least one greater than `0`; `Engine::search` rejects any other weights with `InvalidArgument` (Issue #1540). They used to be clamped into `[0.0, 1.0]`. Only the ratio of the weights changes the ranking, so the range can express every ratio. Use RRF when you do not have a calibrated reason to pick specific weights — it is parameter-light and robust to scale differences between lists.
+A list whose scores are all equal normalizes to `1.0`. Documents with equal final scores are ordered by their rank in the vector results, those without one last, and then by document id. The weighted scores are added as they are, not divided by the sum of the weights. Each weight must be in `[0.0, 1.0]`, and at least one greater than `0`; `Engine::search` rejects any other weights with `InvalidArgument` (Issue #1540). They used to be clamped into `[0.0, 1.0]`. Only the ratio of the weights changes the ranking, so the range can express every ratio. Use RRF when you do not have a calibrated reason to pick specific weights — it is parameter-light and robust to scale differences between lists.
 
 ## See Also
 

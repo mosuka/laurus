@@ -118,7 +118,7 @@ async fn search(engine: &Engine, query: Vec<f32>, limit: usize) -> Vec<(String, 
         .collect()
 }
 
-/// The top `limit` ids and Euclidean similarities (`exp(-d)`) by brute
+/// The top `limit` ids and Euclidean similarities (`1 / (1 + d)`) by brute
 /// force over the stored values of `ids`.
 fn expected(ids: impl IntoIterator<Item = u64>, query: &[f32], limit: usize) -> Vec<(String, f32)> {
     let mut all: Vec<(u64, f32)> = ids
@@ -128,7 +128,7 @@ fn expected(ids: impl IntoIterator<Item = u64>, query: &[f32], limit: usize) -> 
     all.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
     all.into_iter()
         .take(limit)
-        .map(|(id, d)| (id.to_string(), (-d).exp()))
+        .map(|(id, d)| (id.to_string(), 1.0 / (1.0 + d)))
         .collect()
 }
 

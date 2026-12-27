@@ -397,11 +397,14 @@ impl VectorIndexQueryResults {
             .retain(|result| result.similarity >= min_similarity);
     }
 
-    /// Get the best (highest similarity) result.
+    /// Get the best result: the highest similarity, and the nearest of
+    /// those that share it (Issue #2081).
     pub fn best_result(&self) -> Option<&VectorIndexQueryResult> {
-        self.results
-            .iter()
-            .max_by(|a, b| a.similarity.total_cmp(&b.similarity))
+        self.results.iter().min_by(|a, b| {
+            b.similarity
+                .total_cmp(&a.similarity)
+                .then_with(|| a.distance.total_cmp(&b.distance))
+        })
     }
 }
 
@@ -603,7 +606,9 @@ pub struct VectorSearchParams {
     ///
     /// Must be finite: [`VectorStore::search`](crate::vector::store::VectorStore::search)
     /// rejects `NaN` and infinities with `InvalidArgument` (Issue #1552).
-    /// Similarity is in `[0, 1]`, so a negative value is the same as `0`.
+    /// Similarity is never negative, so a negative value is the same as `0`;
+    /// see [`DistanceMetric::distance_to_similarity`](crate::vector::core::distance::DistanceMetric::distance_to_similarity)
+    /// for the range of each metric.
     #[serde(default)]
     pub min_score: f32,
     /// List of allowed document IDs (for internal use by Engine filtering).
@@ -741,6 +746,26 @@ pub trait VectorSearcher: Send + Sync + std::fmt::Debug {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #2081: of the results that share the highest similarity, the
+    /// nearest is the best.
+    #[test]
+    fn best_result_is_the_nearest_of_equal_similarities() {
+        let mut results = VectorIndexQueryResults::new();
+        assert!(results.best_result().is_none());
+        for (doc_id, similarity, distance) in
+            [(1, 0.0, 800.0), (2, 0.5, 3.0), (3, 0.5, 1.0), (4, 0.5, 2.0)]
+        {
+            results.results.push(VectorIndexQueryResult {
+                doc_id,
+                field_name: "v".to_string(),
+                similarity,
+                distance,
+                vector: None,
+            });
+        }
+        assert_eq!(results.best_result().unwrap().doc_id, 3);
+    }
 
     /// Both the serial and rayon paths of [`parallel_scan`] must return the
     /// same multiset of results. The rayon path's output order is

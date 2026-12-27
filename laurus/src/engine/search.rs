@@ -233,8 +233,10 @@ pub struct VectorSearchOptions {
     ///
     /// Must be finite; [`Engine::search`](crate::Engine::search) rejects
     /// `NaN` and infinities with `InvalidArgument`, even when the request
-    /// has no vector part (Issue #1552). Similarity is in `[0, 1]`, so a
-    /// negative value is the same as `0`.
+    /// has no vector part (Issue #1552). Similarity is never negative, so a
+    /// negative value is the same as `0`; see
+    /// [`DistanceMetric::distance_to_similarity`](crate::vector::core::distance::DistanceMetric::distance_to_similarity)
+    /// for the range of each metric.
     pub min_score: f32,
 
     /// Optional Stage 2 rerank factor (Issue #481).
@@ -1120,7 +1122,9 @@ pub struct SearchResult {
     pub id: String,
     /// Relevance score. The meaning depends on the search mode:
     /// - Lexical only: BM25 score.
-    /// - Vector only: similarity score (e.g. cosine similarity).
+    /// - Vector only: similarity score (e.g. cosine similarity), as
+    ///   [`DistanceMetric::distance_to_similarity`](crate::vector::core::distance::DistanceMetric::distance_to_similarity)
+    ///   scores the distance of the field's metric.
     /// - Hybrid: fused score produced by the [`FusionAlgorithm`].
     /// - Rescored by [`Rescorer::LateInteraction`]: the late-interaction
     ///   score. A candidate the rescorer did not score (beyond the window,

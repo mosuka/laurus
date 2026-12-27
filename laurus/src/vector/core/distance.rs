@@ -317,28 +317,45 @@ impl DistanceMetric {
         Ok(result)
     }
 
-    /// Calculate similarity (0-1, higher is more similar) between two vectors.
+    /// Calculate the similarity of two vectors (higher is more similar), as
+    /// [`distance_to_similarity()`](Self::distance_to_similarity) scores
+    /// their distance.
+    ///
+    /// # Arguments
+    ///
+    /// * `a` - The first vector.
+    /// * `b` - The second vector.
+    ///
+    /// # Returns
+    ///
+    /// The similarity score.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the vectors differ in length.
     pub fn similarity(&self, a: &[f32], b: &[f32]) -> Result<f32> {
-        let distance = self.distance(a, b)?;
-
-        let similarity = match self {
-            DistanceMetric::Cosine => 1.0 - distance,
-            DistanceMetric::Euclidean => (-distance).exp(),
-            DistanceMetric::Manhattan => (-distance).exp(),
-            DistanceMetric::DotProduct => -distance,
-            DistanceMetric::Angular => 1.0 - (distance / std::f32::consts::PI),
-        };
-
-        Ok(similarity.clamp(0.0, 1.0))
+        Ok(self.distance_to_similarity(self.distance(a, b)?))
     }
 
     /// Convert a pre-computed distance value to a similarity score without
     /// re-reading the original vectors.
     ///
-    /// This is the pure-arithmetic inverse of the per-metric transform applied
-    /// in [`distance()`](Self::distance), so it is **much** cheaper than calling
-    /// [`similarity()`](Self::similarity) (which reloads both vectors and
-    /// recomputes dot products / norms).
+    /// This is pure arithmetic, so it is **much** cheaper than calling
+    /// [`similarity()`](Self::similarity), which reads both vectors and
+    /// recomputes dot products / norms.
+    ///
+    /// | Metric | Score | Range |
+    /// | --- | --- | --- |
+    /// | `Cosine` | the cosine, `0` if negative | `[0, 1]` |
+    /// | `Euclidean`, `Manhattan` | `1 / (1 + distance)` | `[0, 1]` |
+    /// | `DotProduct` | the inner product, `0` if negative | `[0, f32::MAX]` |
+    /// | `Angular` | `1 - distance / pi` | `[0, 1]` |
+    ///
+    /// The score never rises with the distance, but different distances can
+    /// share one: negative cosines and products all score `0`, and very
+    /// small or very large distances are not told apart in an `f32`. Code
+    /// that ranks by score must therefore break ties by distance (Issue
+    /// #2081).
     ///
     /// # Arguments
     ///
@@ -347,16 +364,18 @@ impl DistanceMetric {
     ///
     /// # Returns
     ///
-    /// A similarity score in [0, 1] (higher is more similar).
+    /// The similarity score (higher is more similar), in the range of the
+    /// metric above. It is finite for every `distance` that is not `NaN`.
     pub fn distance_to_similarity(&self, distance: f32) -> f32 {
-        let similarity = match self {
-            DistanceMetric::Cosine => 1.0 - distance,
-            DistanceMetric::Euclidean => (-distance).exp(),
-            DistanceMetric::Manhattan => (-distance).exp(),
-            DistanceMetric::DotProduct => -distance,
-            DistanceMetric::Angular => 1.0 - (distance / std::f32::consts::PI),
-        };
-        similarity.clamp(0.0, 1.0)
+        match self {
+            DistanceMetric::Cosine => (1.0 - distance).clamp(0.0, 1.0),
+            DistanceMetric::Euclidean | DistanceMetric::Manhattan => 1.0 / (1.0 + distance),
+            // Subtracted from zero rather than negated, so that a product of
+            // zero scores `0.0` and not `-0.0`, which would rank below it.
+            // The bound keeps the score of a product that overflows finite.
+            DistanceMetric::DotProduct => (0.0 - distance).clamp(0.0, f32::MAX),
+            DistanceMetric::Angular => (1.0 - distance / std::f32::consts::PI).clamp(0.0, 1.0),
+        }
     }
 
     /// Get the name of this distance metric.
@@ -525,5 +544,80 @@ mod tests {
                 "{metric:?}: norm_sq must be left at 0.0 (placeholder)"
             );
         }
+    }
+
+    /// Issue #2081: the score of every metric over the range of its
+    /// distance. It is finite, never negative (nor `-0.0`), and never rises
+    /// with the distance.
+    #[test]
+    fn distance_to_similarity_values() {
+        use DistanceMetric::*;
+        let pi = std::f32::consts::PI;
+        let cases: [(DistanceMetric, &[(f32, f32)]); 5] = [
+            (Cosine, &[(0.0, 1.0), (0.25, 0.75), (1.0, 0.0), (2.0, 0.0)]),
+            (Angular, &[(0.0, 1.0), (pi / 2.0, 0.5), (pi, 0.0)]),
+            (
+                Euclidean,
+                &[(0.0, 1.0), (1.0, 0.5), (3.0, 0.25), (f32::INFINITY, 0.0)],
+            ),
+            (
+                Manhattan,
+                &[(0.0, 1.0), (1.0, 0.5), (3.0, 0.25), (f32::INFINITY, 0.0)],
+            ),
+            (
+                DotProduct,
+                &[
+                    (f32::NEG_INFINITY, f32::MAX),
+                    (-200.0, 200.0),
+                    (-0.5, 0.5),
+                    (-0.0, 0.0),
+                    (0.0, 0.0),
+                    (3.0, 0.0),
+                    (f32::INFINITY, 0.0),
+                ],
+            ),
+        ];
+        for (metric, values) in cases {
+            let mut last = f32::INFINITY;
+            for &(distance, expected) in values {
+                let score = metric.distance_to_similarity(distance);
+                assert_eq!(
+                    score.to_bits(),
+                    expected.to_bits(),
+                    "{metric:?} at {distance}: {score}, expected {expected}"
+                );
+                assert!(score <= last, "{metric:?} rises at {distance}");
+                last = score;
+            }
+        }
+    }
+
+    /// Issue #2081: far documents keep scores of their own, which
+    /// `exp(-distance)` rounded to 0 from a distance of about 103.
+    #[test]
+    fn far_distances_have_different_scores() {
+        for metric in [DistanceMetric::Euclidean, DistanceMetric::Manhattan] {
+            for distance in [100.0f32, 1e4, 1e8, 1e30] {
+                let near = metric.distance_to_similarity(distance);
+                let far = metric.distance_to_similarity(distance * 1.01);
+                assert!(near > far && far > 0.0, "{metric:?} at {distance}");
+            }
+        }
+    }
+
+    /// `similarity` scores the distance of the two vectors.
+    #[test]
+    fn similarity_scores_the_distance() {
+        let (a, b) = ([3.0, 4.0], [0.0, 8.0]);
+        for (metric, expected) in [
+            (DistanceMetric::Cosine, 0.8),
+            (DistanceMetric::Euclidean, 1.0 / 6.0),
+            (DistanceMetric::Manhattan, 0.125),
+            (DistanceMetric::DotProduct, 32.0),
+        ] {
+            let score = metric.similarity(&a, &b).unwrap();
+            assert!((score - expected).abs() < 1e-6, "{metric:?}: {score}");
+        }
+        assert!(DistanceMetric::Cosine.similarity(&a, &[1.0]).is_err());
     }
 }

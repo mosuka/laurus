@@ -1661,6 +1661,9 @@ fn page_interrupt(interrupt: &Interrupt) -> std::borrow::Cow<'_, Interrupt> {
 
 /// Combine lexical and vector hits into one ranking, best first.
 ///
+/// `vector_hits` must be ranked best first: `WeightedSum` breaks its ties by
+/// that order.
+///
 /// Lexical hits are fetched with `load_documents(false)`, so documents are
 /// resolved after ranking (and pagination) instead of carried through here.
 fn fuse_scores(
@@ -1669,9 +1672,14 @@ fn fuse_scores(
     fusion: FusionAlgorithm,
     mode: self::search::HybridMode,
 ) -> Vec<(u64, f32)> {
-    // Collect doc_id sets upfront for intersection filtering.
+    // Collected upfront, for intersection filtering and for the ties.
     let lexical_ids: HashSet<u64> = lexical_hits.iter().map(|h| h.doc_id).collect();
-    let vector_ids: HashSet<u64> = vector_hits.iter().map(|h| h.doc_id).collect();
+    let vector_ranks: HashMap<u64, usize> = vector_hits
+        .iter()
+        .enumerate()
+        .map(|(rank, h)| (h.doc_id, rank))
+        .collect();
+    let sums_scores = matches!(fusion, FusionAlgorithm::WeightedSum { .. });
 
     let mut fused_scores: HashMap<u64, f32> = HashMap::new();
 
@@ -1730,14 +1738,27 @@ fn fuse_scores(
 
     // Intersection mode: keep only documents appearing in BOTH result sets.
     if mode == self::search::HybridMode::Intersection {
-        fused_scores.retain(|id, _| lexical_ids.contains(id) && vector_ids.contains(id));
+        fused_scores.retain(|id, _| lexical_ids.contains(id) && vector_ranks.contains_key(id));
     }
 
     let mut fused: Vec<(u64, f32)> = fused_scores.into_iter().collect();
-    // Sort by fused score descending, breaking ties by ascending doc id
-    // (Issue #1456) so identical requests return the same order on every
-    // run -- the `HashMap` above iterates in a per-process random order.
-    fused.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    // `WeightedSum` normalizes vector scores that are all equal to 1.0, which
+    // drops the order they were ranked in by distance, so a tie falls back to
+    // that order, hits without a vector rank last (Issue #2081). RRF is a sum
+    // of ranks already.
+    let tie_rank = |id: &u64| match sums_scores {
+        true => vector_ranks.get(id).copied().unwrap_or(usize::MAX),
+        false => 0,
+    };
+    // Sort by fused score descending, breaking the remaining ties by
+    // ascending doc id (Issue #1456) so identical requests return the same
+    // order on every run -- the `HashMap` above iterates in a per-process
+    // random order.
+    fused.sort_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| tie_rank(&a.0).cmp(&tie_rank(&b.0)))
+            .then_with(|| a.0.cmp(&b.0))
+    });
     fused
 }
 
@@ -8195,6 +8216,51 @@ mod tests {
         expected.sort_unstable();
         let actual: Vec<u64> = fused.iter().map(|&(doc_id, _)| doc_id).collect();
         assert_eq!(actual, expected);
+    }
+
+    /// Issue #2081: vector hits whose scores are all equal keep the order
+    /// the store ranked them in, by distance, in a `WeightedSum`, before the
+    /// documents that only the lexical search found. RRF gives them
+    /// different scores, and its own ties stay ordered by doc id.
+    #[test]
+    fn fuse_scores_breaks_weighted_ties_by_the_vector_order() {
+        use crate::lexical::query::SearchHit;
+        use crate::vector::store::response::VectorHit;
+
+        let fused = |lexical: &[u64], vector: &[u64], fusion| -> Vec<u64> {
+            let lexical = lexical
+                .iter()
+                .map(|&doc_id| SearchHit {
+                    doc_id,
+                    score: 2.0,
+                    document: None,
+                })
+                .collect();
+            let vector = vector
+                .iter()
+                .map(|&doc_id| VectorHit {
+                    doc_id,
+                    score: 0.0,
+                    field_hits: vec![],
+                })
+                .collect();
+            fuse_scores(lexical, vector, fusion, search::HybridMode::Union)
+                .into_iter()
+                .map(|(doc_id, _)| doc_id)
+                .collect()
+        };
+        let weighted = FusionAlgorithm::WeightedSum {
+            lexical_weight: 0.5,
+            vector_weight: 0.5,
+        };
+        // 7 is in both lists; the others tie at 0.5.
+        assert_eq!(
+            fused(&[2, 1, 7], &[9, 7, 8, 3], weighted),
+            [7, 9, 8, 3, 1, 2]
+        );
+        // The first of each list ties, and so does the second.
+        let rrf = FusionAlgorithm::RRF { k: 60.0 };
+        assert_eq!(fused(&[2, 1], &[9, 0], rrf), [2, 9, 0, 1]);
     }
 
     /// Issue #1342: every `VectorSearchOptions` field reaches the vector
