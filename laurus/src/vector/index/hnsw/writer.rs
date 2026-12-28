@@ -7,7 +7,7 @@ use crate::storage::Storage;
 use crate::util::alloc_bounds::{checked_capacity, checked_capacity_u64, checked_usize};
 use crate::vector::core::distance::DistanceMetric;
 use crate::vector::core::rerank::RerankStorageKind;
-use crate::vector::core::vector::Vector;
+use crate::vector::core::vector::{Vector, l2_norm};
 use crate::vector::index::HnswIndexConfig;
 use crate::vector::index::field::LegacyVectorFieldWriter;
 use crate::vector::index::format::{
@@ -20,6 +20,7 @@ use crate::vector::index::quantized_io::{
     train_quant_params_or_neutral, write_quantized_record,
 };
 use crate::vector::index::rerank_sidecar::{read_sidecar, write_sidecar_streaming};
+use crate::vector::index::row::{Row, check_vector, rows_of};
 use crate::vector::writer::{VectorIndexWriter, VectorIndexWriterConfig};
 use bit_vec::BitVec;
 use parking_lot::RwLock;
@@ -273,7 +274,7 @@ impl ConcurrentHnswGraph {
         level: usize,
         neighbor_id: u64,
         max_conn: usize,
-        writer: &HnswIndexWriter,
+        builder: &GraphBuilder<'_>,
     ) -> Result<()> {
         if let Some(entry) = self.nodes.get(&doc_id)
             && let Some(lock) = entry.layers.get(level)
@@ -284,7 +285,7 @@ impl ConcurrentHnswGraph {
             // back-edge push in that window was clobbered by the stale
             // overwrite — losing the only in-edge of some node made it
             // unreachable from the entry point (silent recall loss). Pruning
-            // needs only the immutable `self.vectors` / `self.doc_id_map`
+            // needs only the immutable rows and `doc_id_map` of the builder
             // (via `prune_neighbors`), and touches no other node's lock, so
             // holding the write lock across it is deadlock-free. Since the
             // diversity heuristic (#1241), the extra work is a bounded pass of
@@ -302,7 +303,7 @@ impl ConcurrentHnswGraph {
                 neighbors.push(neighbor_id);
             }
             if neighbors.len() > max_conn {
-                let pruned = writer.prune_neighbors(doc_id, neighbors.clone(), max_conn)?;
+                let pruned = builder.prune_neighbors(doc_id, neighbors.clone(), max_conn)?;
                 *neighbors = pruned;
             }
         }
@@ -366,22 +367,26 @@ pub struct HnswIndexWriter {
     writer_config: VectorIndexWriterConfig,
     storage: Option<Arc<dyn Storage>>,
     path: String,
-    _ml: f64, // Level normalization factor
     vectors: Vec<(u64, String, Vector)>,
     /// Map from doc_id to its index in `vectors`. Every method that changes
     /// `vectors` keeps it in step, so `add_vectors` and `delete_document`
     /// can trust it without a rebuild.
     doc_id_map: HashMap<u64, usize>,
-    #[allow(dead_code)] // Maintained during build but not yet read; reserved for future use
-    levels: Vec<Vec<u64>>,
-    entry_point: Option<u64>,
     graph: Option<HnswGraph>,
-    /// What [`Self::pick_neighbors`] fills free places by, set for the
-    /// vectors of each build ([`Self::metric_to_fill_by`]).
-    fill_metric: Option<DistanceMetric>,
     is_finalized: bool,
     total_vectors_to_add: Option<usize>,
     next_vec_id: u64,
+}
+
+/// Builds the graph of a segment over its rows, wherever they are kept.
+struct GraphBuilder<'a> {
+    index_config: &'a HnswIndexConfig,
+    rows: &'a [Row<'a>],
+    /// Map from doc_id to its index in `rows`.
+    doc_id_map: &'a HashMap<u64, usize>,
+    /// What [`Self::pick_neighbors`] fills free places by
+    /// ([`Self::metric_to_fill_by`]).
+    fill_metric: Option<DistanceMetric>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -542,16 +547,22 @@ impl HnswIndexWriter {
     ///
     /// Returns [`LaurusError::InvalidOperation`] naming the parameter.
     fn check_config(index_config: &HnswIndexConfig) -> Result<()> {
-        if index_config.m < 2 {
-            return Err(LaurusError::InvalidOperation(
-                "HNSW parameter m must be >= 2".to_string(),
-            ));
-        }
+        Self::check_m(index_config.m)?;
         if let Some(reason) = index_config
             .quantization_method
             .dimension_error(index_config.dimension)
         {
             return Err(LaurusError::InvalidOperation(format!("HNSW {reason}")));
+        }
+        Ok(())
+    }
+
+    /// Reject an `m` that no graph can be built with.
+    fn check_m(m: usize) -> Result<()> {
+        if m < 2 {
+            return Err(LaurusError::InvalidOperation(
+                "HNSW parameter m must be >= 2".to_string(),
+            ));
         }
         Ok(())
     }
@@ -568,21 +579,15 @@ impl HnswIndexWriter {
         path: impl Into<String>,
     ) -> Result<Self> {
         Self::check_config(&index_config)?;
-        let max_level = Self::calculate_max_level(index_config.m, index_config.ef_construction);
-        let _ml = 1.0 / (index_config.m as f64).ln();
 
         Ok(Self {
             index_config,
             writer_config,
             storage: None,
             path: path.into(),
-            _ml,
-            levels: vec![Vec::new(); max_level + 1],
-            entry_point: None,
             vectors: Vec::new(),
             doc_id_map: HashMap::new(),
             graph: None,
-            fill_metric: None,
             is_finalized: false,
             total_vectors_to_add: None,
             next_vec_id: 0,
@@ -613,21 +618,15 @@ impl HnswIndexWriter {
         }
 
         Self::check_config(&index_config)?;
-        let max_level = Self::calculate_max_level(index_config.m, index_config.ef_construction);
-        let _ml = 1.0 / (index_config.m as f64).ln();
 
         Ok(Self {
             index_config,
             writer_config,
             storage: Some(storage),
             path,
-            _ml,
-            levels: vec![Vec::new(); max_level + 1],
-            entry_point: None,
             vectors: Vec::new(),
             doc_id_map: HashMap::new(),
             graph: None,
-            fill_metric: None,
             is_finalized: false,
             total_vectors_to_add: None,
             next_vec_id: 0,
@@ -1007,8 +1006,6 @@ impl HnswIndexWriter {
         let next_vec_id = if num_vectors > 0 { max_id + 1 } else { 0 };
 
         Self::check_config(&index_config)?;
-        let max_level = Self::calculate_max_level(index_config.m, index_config.ef_construction);
-        let _ml = 1.0 / (index_config.m as f64).ln();
 
         // Read graph data if present. The writer keeps a doc_id-keyed
         // in-memory graph, so a v2 (ordinal-encoded, Issue #686) block is
@@ -1031,7 +1028,7 @@ impl HnswIndexWriter {
                     index_config.m,
                     index_config.m * 2,
                     index_config.ef_construction,
-                    _ml,
+                    1.0 / (index_config.m as f64).ln(),
                 ))
             } else {
                 None
@@ -1050,16 +1047,12 @@ impl HnswIndexWriter {
             writer_config,
             storage: Some(storage),
             path: path.to_string(),
-            _ml,
-            levels: vec![Vec::new(); max_level + 1], // Still re-init levels, but they are conceptually in the graph
-            entry_point: graph.as_ref().and_then(|g| g.entry_point),
             vectors,
             is_finalized: false, // Changed to false to allow appending
             total_vectors_to_add: Some(num_vectors),
             next_vec_id,
             doc_id_map,
             graph,
-            fill_metric: None,
         })
     }
 
@@ -1075,101 +1068,11 @@ impl HnswIndexWriter {
         self.total_vectors_to_add = Some(count);
     }
 
-    /// Calculate the layer for a new vector.
-    ///
-    /// # Arguments
-    ///
-    /// * `rng` - A caller-supplied RNG. Callers seed one independently per
-    ///   node via [`level_rng_seed_for`] so level assignment parallelizes
-    ///   across nodes (Issue #637) while staying deterministic for a given
-    ///   doc_id (Issue #841).
-    ///
-    /// # Returns
-    ///
-    /// The layer index, geometrically distributed with ratio `_ml` and
-    /// capped at 16.
-    fn select_layer(&self, rng: &mut impl RngExt) -> usize {
-        let mut layer = 0;
-
-        while rng.random_range(0.0..1.0) < self._ml && layer < 16 {
-            layer += 1;
-        }
-
-        layer
-    }
-
-    /// Assign a level to each doc_id in `doc_ids`, in parallel when not
-    /// targeting wasm32 (Issue #637). `rayon` has no thread pool on
-    /// `wasm32-unknown-unknown`, so that target falls back to a plain
-    /// sequential loop; both paths use the same per-doc-id-seeded scheme
-    /// (`level_rng_seed_for`), so the result is identical either way, just
-    /// computed with or without threads.
-    fn assign_levels(&self, doc_ids: &[u64]) -> Vec<(u64, usize)> {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            doc_ids
-                .par_iter()
-                .map(|&doc_id| {
-                    let mut rng = rand::rngs::StdRng::seed_from_u64(level_rng_seed_for(doc_id));
-                    (doc_id, self.select_layer(&mut rng))
-                })
-                .collect()
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            doc_ids
-                .iter()
-                .map(|&doc_id| {
-                    let mut rng = rand::rngs::StdRng::seed_from_u64(level_rng_seed_for(doc_id));
-                    (doc_id, self.select_layer(&mut rng))
-                })
-                .collect()
-        }
-    }
-
-    /// Calculate the maximum level based on M and ef_construction.
-    /// This is a heuristic, often 1/ln(M) or 1/ln(2) is used for probability.
-    /// For simplicity, we can cap it or use a fixed formula.
-    /// A common formula for max_level is based on the number of elements and M.
-    /// For now, let's use a simple heuristic or a fixed max.
-    fn calculate_max_level(_m: usize, _ef_construction: usize) -> usize {
-        // A common heuristic is to have max_level around log_M(N) or a fixed small number.
-        // For now, let's use a fixed small number or a simple formula.
-        // The original code used 1/ln(2) for probability, which implies levels grow with log_2(N).
-        // Let's set a reasonable cap, e.g., 16 or 32.
-        // Or, based on the probability p = 1/ln(M), the expected max level for N elements is log_p(N).
-        // For simplicity, let's use a fixed max level for now, or a simple calculation.
-        // The `select_layer` uses `1.0 / (self.index_config.m as f64).ln()` as probability.
-        // Let's assume a max level that allows for a reasonable number of layers.
-        // For example, if M=16, 1/ln(16) approx 0.36.
-        // A max level of 16-32 is common.
-        16 // A reasonable default max level
-    }
-
     /// Validate vectors before adding them.
-    fn validate_vectors(&self, vectors: &Vec<(u64, String, Vector)>) -> Result<()> {
-        if vectors.is_empty() {
-            return Ok(());
-        }
-
-        for (doc_id, _, vector) in vectors {
-            if vector.dimension() != self.index_config.dimension {
-                return Err(LaurusError::InvalidOperation(format!(
-                    "Vector {} has dimension {}, expected {}",
-                    doc_id,
-                    vector.dimension(),
-                    self.index_config.dimension
-                )));
-            }
-
-            if !vector.is_valid() {
-                return Err(LaurusError::InvalidOperation(format!(
-                    "Vector {doc_id} contains invalid values (NaN or infinity)"
-                )));
-            }
-        }
-
-        Ok(())
+    fn validate_vectors(&self, vectors: &[(u64, String, Vector)]) -> Result<()> {
+        vectors.iter().try_for_each(|(doc_id, _, vector)| {
+            check_vector(*doc_id, &vector.data, self.index_config.dimension)
+        })
     }
 
     /// Normalize vectors if configured to do so.
@@ -1207,17 +1110,120 @@ impl HnswIndexWriter {
 
     /// Build the HNSW graph structure.
     fn build_hnsw_graph(&mut self) -> Result<()> {
-        let count = self.vectors.len();
-        if count == 0 {
+        if self.vectors.is_empty() {
             return Ok(());
         }
 
-        // TODO: replace with tracing::info! when a logging crate is added
-        // "Building HNSW graph with {count} vectors (parallel), M={m}, efConstruction={ef}"
+        // `with_hnsw_params` takes any `m`.
+        Self::check_m(self.index_config.m)?;
 
         // Ensure doc_id_map is up to date
         self.rebuild_doc_id_map();
-        self.fill_metric = self.metric_to_fill_by();
+        let existing = self.graph.take();
+        let rows = rows_of(&self.vectors);
+        self.graph = Some(self.graph_builder(&rows).build(existing)?);
+        Ok(())
+    }
+
+    /// A builder of the graph over `rows`, those of the buffer.
+    fn graph_builder<'a>(&'a self, rows: &'a [Row<'a>]) -> GraphBuilder<'a> {
+        GraphBuilder::new(&self.index_config, rows, &self.doc_id_map)
+    }
+}
+
+impl<'a> GraphBuilder<'a> {
+    /// A builder of the graph over `rows`.
+    ///
+    /// # Arguments
+    ///
+    /// * `index_config` - The config of the field.
+    /// * `rows` - The vectors of the segment, at most one per document.
+    /// * `doc_id_map` - The index in `rows` of each document.
+    fn new(
+        index_config: &'a HnswIndexConfig,
+        rows: &'a [Row<'a>],
+        doc_id_map: &'a HashMap<u64, usize>,
+    ) -> Self {
+        Self {
+            index_config,
+            rows,
+            doc_id_map,
+            fill_metric: Self::metric_to_fill_by(index_config.distance_metric, rows),
+        }
+    }
+
+    /// The share of the nodes of a layer that the layer above it has, too.
+    fn level_ratio(&self) -> f64 {
+        1.0 / (self.index_config.m as f64).ln()
+    }
+
+    /// Calculate the layer for a new vector.
+    ///
+    /// # Arguments
+    ///
+    /// * `rng` - A caller-supplied RNG. Callers seed one independently per
+    ///   node via [`level_rng_seed_for`] so level assignment parallelizes
+    ///   across nodes (Issue #637) while staying deterministic for a given
+    ///   doc_id (Issue #841).
+    ///
+    /// # Returns
+    ///
+    /// The layer index, geometrically distributed with
+    /// [`Self::level_ratio`] and capped at 16.
+    fn select_layer(&self, rng: &mut impl RngExt) -> usize {
+        let ratio = self.level_ratio();
+        let mut layer = 0;
+
+        while rng.random_range(0.0..1.0) < ratio && layer < 16 {
+            layer += 1;
+        }
+
+        layer
+    }
+
+    /// Assign a level to each doc_id in `doc_ids`, in parallel when not
+    /// targeting wasm32 (Issue #637). `rayon` has no thread pool on
+    /// `wasm32-unknown-unknown`, so that target falls back to a plain
+    /// sequential loop; both paths use the same per-doc-id-seeded scheme
+    /// (`level_rng_seed_for`), so the result is identical either way, just
+    /// computed with or without threads.
+    fn assign_levels(&self, doc_ids: &[u64]) -> Vec<(u64, usize)> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            doc_ids
+                .par_iter()
+                .map(|&doc_id| {
+                    let mut rng = rand::rngs::StdRng::seed_from_u64(level_rng_seed_for(doc_id));
+                    (doc_id, self.select_layer(&mut rng))
+                })
+                .collect()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            doc_ids
+                .iter()
+                .map(|&doc_id| {
+                    let mut rng = rand::rngs::StdRng::seed_from_u64(level_rng_seed_for(doc_id));
+                    (doc_id, self.select_layer(&mut rng))
+                })
+                .collect()
+        }
+    }
+
+    /// Build the graph.
+    ///
+    /// # Arguments
+    ///
+    /// * `existing` - The graph over a part of the rows, if there is one, to
+    ///   insert the others into.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a row does not have the dimension of the field,
+    /// or a document is missing from `doc_id_map`.
+    fn build(&self, existing: Option<HnswGraph>) -> Result<HnswGraph> {
+        // TODO: replace with tracing::info! when a logging crate is added
+        // "Building HNSW graph with {count} vectors (parallel), M={m}, efConstruction={ef}"
 
         let metric = self.index_config.distance_metric;
         let m = self.index_config.m;
@@ -1233,23 +1239,20 @@ impl HnswIndexWriter {
         // #872). A base below `ef_construction` has a near-flat hierarchy (max
         // level ~0-1), so appending many higher-level nodes onto it can only
         // route through that low-level core and fragments the graph. Since
-        // `self.vectors` already holds the existing + new vectors and such a
+        // `self.rows` already holds the existing + new vectors and such a
         // base is by definition small, discarding it and doing a full build is
         // both correct and cheap — and yields fresh-build quality. A larger
         // base keeps the incremental path (its hierarchy is real and a rebuild
         // would be wasteful).
-        let existing = self
-            .graph
-            .take()
-            .filter(|g| g.node_count() >= ef_construction);
+        let existing = existing.filter(|g| g.node_count() >= ef_construction);
 
         // Check if we have an existing graph to append to
         let (graph, entry_point, max_level, search_entry_point, promoted_ep) =
             if let Some(existing_graph) = existing {
                 // Identify new vectors
-                for (doc_id, _, _) in &self.vectors {
-                    if !existing_graph.contains_node(doc_id) {
-                        new_doc_ids_in_order.push(*doc_id);
+                for row in self.rows {
+                    if !existing_graph.contains_node(&row.doc_id) {
+                        new_doc_ids_in_order.push(row.doc_id);
                     }
                 }
                 new_doc_ids_in_order.sort_unstable();
@@ -1302,7 +1305,7 @@ impl HnswIndexWriter {
             } else {
                 // Full build
                 let mut doc_ids_in_order: Vec<u64> =
-                    self.vectors.iter().map(|(id, _, _)| *id).collect();
+                    self.rows.iter().map(|row| row.doc_id).collect();
                 doc_ids_in_order.sort_unstable();
 
                 // Assign levels to all vectors (Issue #637).
@@ -1340,7 +1343,6 @@ impl HnswIndexWriter {
         // #1238), so the build grows from a single front as a serial build
         // does; and a connectivity-repair pass (below) is the hard backstop
         // that guarantees full reachability regardless of interleaving.
-        let writer_ref = &*self;
 
         // The initial search-start node must be visible before any worker runs
         // so traversals that reach it are not filtered out. For an incremental
@@ -1357,10 +1359,10 @@ impl HnswIndexWriter {
                 return Ok(());
             }
 
-            let doc_vector_idx = *writer_ref.doc_id_map.get(&doc_id).ok_or_else(|| {
+            let doc_vector_idx = *self.doc_id_map.get(&doc_id).ok_or_else(|| {
                 LaurusError::internal(format!("Doc ID {} not found in doc_id_map", doc_id))
             })?;
-            let vector = &writer_ref.vectors[doc_vector_idx].2;
+            let vector = self.rows[doc_vector_idx].values;
 
             // Determine the assigned level from the pre-populated graph
             let layers_len = graph
@@ -1375,7 +1377,7 @@ impl HnswIndexWriter {
 
             let max_level = graph.max_level;
             let mut curr_obj = start_node;
-            let mut dist = writer_ref.calc_dist(vector, curr_obj)?;
+            let mut dist = self.calc_dist(vector, curr_obj)?;
 
             // Scratch buffer for `copy_neighbors_into` (Issue #1137), reused
             // across every iteration of the descent loop below instead of
@@ -1397,7 +1399,7 @@ impl HnswIndexWriter {
                         if !graph.is_visible(neighbor_id) {
                             continue;
                         }
-                        let d = writer_ref.calc_dist(vector, neighbor_id)?;
+                        let d = self.calc_dist(vector, neighbor_id)?;
                         if d < dist {
                             dist = d;
                             curr_obj = neighbor_id;
@@ -1410,14 +1412,8 @@ impl HnswIndexWriter {
             // Phase B: Search & connect from min(max_level, level) down to 0
             let top_level = usize::min(max_level, level);
             for lc in (0..=top_level).rev() {
-                let candidates = writer_ref.search_layer(
-                    metric,
-                    &graph,
-                    curr_obj,
-                    vector,
-                    ef_construction,
-                    lc,
-                )?;
+                let candidates =
+                    self.search_layer(metric, &graph, curr_obj, vector, ef_construction, lc)?;
 
                 if let Some(min_cand) = candidates
                     .iter()
@@ -1426,8 +1422,8 @@ impl HnswIndexWriter {
                     curr_obj = min_cand.id;
                 }
 
-                let neighbors = writer_ref.pick_neighbors(&candidates, m, |metric| {
-                    writer_ref.search_layer(metric, &graph, curr_obj, vector, ef_construction, lc)
+                let neighbors = self.pick_neighbors(&candidates, m, |metric| {
+                    self.search_layer(metric, &graph, curr_obj, vector, ef_construction, lc)
                 })?;
 
                 graph.set_neighbors(doc_id, lc, neighbors.clone());
@@ -1439,7 +1435,7 @@ impl HnswIndexWriter {
                         lc,
                         doc_id,
                         current_m_max,
-                        writer_ref,
+                        self,
                     )?;
                 }
             }
@@ -1510,14 +1506,12 @@ impl HnswIndexWriter {
 
         // 4. Convert ConcurrentGraph to HnswGraph
         let mut final_nodes = HashMap::new();
-        let mut final_levels_map = HashMap::new();
 
         for (doc_id, entry) in graph.nodes {
             let mut vec_layers = Vec::with_capacity(entry.layers.len());
             for lock in entry.layers {
                 vec_layers.push(lock.into_inner()); // Consume RwLock
             }
-            final_levels_map.insert(doc_id, vec_layers.len() - 1);
             final_nodes.insert(doc_id, vec_layers);
         }
 
@@ -1531,7 +1525,7 @@ impl HnswIndexWriter {
             self.repair_layer0_connectivity(ep, &mut final_nodes)?;
         }
 
-        self.graph = Some(HnswGraph::new(
+        Ok(HnswGraph::new(
             entry_point,
             max_level,
             final_nodes,
@@ -1539,20 +1533,8 @@ impl HnswIndexWriter {
             m_max,
             m_max_0,
             ef_construction,
-            1.0 / (self.index_config.m as f64).ln(),
-        ));
-        self.entry_point = entry_point;
-
-        // Rebuild self.levels
-        let mut levels_vec = vec![Vec::new(); max_level + 1];
-        for (doc_id, level) in final_levels_map {
-            if level < levels_vec.len() {
-                levels_vec[level].push(doc_id);
-            }
-        }
-        self.levels = levels_vec;
-
-        Ok(())
+            self.level_ratio(),
+        ))
     }
 
     /// The metric to fill the places of a node by that the index metric
@@ -1568,13 +1550,13 @@ impl HnswIndexWriter {
     ///
     /// Among equally long vectors both metrics give the same order, so a
     /// second search would find what the first one did.
-    fn metric_to_fill_by(&self) -> Option<DistanceMetric> {
-        if self.index_config.distance_metric != DistanceMetric::DotProduct {
+    fn metric_to_fill_by(metric: DistanceMetric, rows: &[Row<'_>]) -> Option<DistanceMetric> {
+        if metric != DistanceMetric::DotProduct {
             return None;
         }
         let (mut shortest, mut longest) = (f32::INFINITY, 0.0_f32);
-        for (_, _, vector) in &self.vectors {
-            let length = vector.norm();
+        for row in rows {
+            let length = l2_norm(row.values);
             shortest = shortest.min(length);
             longest = longest.max(length);
         }
@@ -1582,17 +1564,17 @@ impl HnswIndexWriter {
     }
 
     /// Calculate the distance by `metric` between a query vector and a
-    /// document already resolved to its dense `vectors`/`doc_id_map` index.
+    /// document already resolved to its dense `rows`/`doc_id_map` index.
     /// Split out of [`Self::calc_dist`] (Issue #632) so hot loops that
     /// already have the index (e.g. `search_layer`'s neighbor traversal)
     /// don't pay for a second `doc_id_map` lookup.
-    fn calc_dist_by_idx(&self, metric: DistanceMetric, query: &Vector, idx: usize) -> Result<f32> {
-        metric.distance(&query.data, &self.vectors[idx].2.data)
+    fn calc_dist_by_idx(&self, metric: DistanceMetric, query: &[f32], idx: usize) -> Result<f32> {
+        metric.distance(query, self.rows[idx].values)
     }
 
     /// Calculate the distance by the index metric between a query vector and
     /// a document in the index.
-    fn calc_dist(&self, query: &Vector, doc_id: u64) -> Result<f32> {
+    fn calc_dist(&self, query: &[f32], doc_id: u64) -> Result<f32> {
         let idx = *self
             .doc_id_map
             .get(&doc_id)
@@ -1609,13 +1591,13 @@ impl HnswIndexWriter {
         metric: DistanceMetric,
         graph: &G,
         entry_point: u64,
-        query: &Vector,
+        query: &[f32],
         ef: usize,
         level: usize,
     ) -> Result<Vec<Candidate>> {
         SEARCH_LAYER_ARENA.with(|cell| {
             let mut arena = cell.borrow_mut();
-            arena.reset(self.vectors.len());
+            arena.reset(self.rows.len());
 
             // We use min-heap for "results" to keep track of nearest found?
             // No, HNSW "v" list (candidates to visit) is min-heap (nearest first).
@@ -1767,7 +1749,7 @@ impl HnswIndexWriter {
             let cand_idx = *self.doc_id_map.get(&cand.id).ok_or_else(|| {
                 LaurusError::internal(format!("Doc ID {} not found in doc_id_map", cand.id))
             })?;
-            let cand_vec = &self.vectors[cand_idx].2;
+            let cand_vec = self.rows[cand_idx].values;
             let mut diverse = true;
             for &sel in &kept_idx {
                 // Strict `<`: an exact tie between "distance to base" and
@@ -1849,7 +1831,7 @@ impl HnswIndexWriter {
                 doc_id
             ))
         })?;
-        let doc_vec = &self.vectors[idx].2;
+        let doc_vec = self.rows[idx].values;
 
         let candidates_by = |metric| -> Result<Vec<Candidate>> {
             let mut candidates = Vec::with_capacity(neighbors.len());
@@ -1961,7 +1943,7 @@ impl HnswIndexWriter {
                             "Doc ID {u} not found during connectivity repair"
                         ))
                     })?;
-                    &self.vectors[idx].2
+                    self.rows[idx].values
                 };
                 let mut best: Option<(f32, u64)> = None;
                 for &v in &reachable {
@@ -1997,9 +1979,11 @@ impl HnswIndexWriter {
 
         Ok(repairs)
     }
+}
 
-    /// The PQ codebook to write the segment of `sorted_vectors` with: the
-    /// shared one of the field, or one that is trained on them.
+impl HnswIndexWriter {
+    /// The PQ codebook to write the segment of `rows` with: the shared one
+    /// of the field, or one that is trained on them.
     ///
     /// A segment without vectors gets a codebook of zeros. Its header still
     /// tells a reader the quantizer and its geometry, which is checked like
@@ -2007,7 +1991,8 @@ impl HnswIndexWriter {
     ///
     /// # Arguments
     ///
-    /// * `sorted_vectors` - The vectors, in the order of the records.
+    /// * `config` - The config of the field.
+    /// * `rows` - The vectors, in the order of the records.
     /// * `subvector_count` - PQ `m`.
     /// * `k` - Centroids per sub-vector: 256, or 16 for FastScan.
     ///
@@ -2017,13 +2002,12 @@ impl HnswIndexWriter {
     /// codebook that is not trained yet or does not fit the field, or if
     /// `subvector_count` does not divide the dimension.
     fn pq_codebook_of(
-        &self,
-        sorted_vectors: &[&(u64, String, Vector)],
+        config: &HnswIndexConfig,
+        rows: &[Row<'_>],
         subvector_count: usize,
         k: u16,
     ) -> Result<(crate::vector::core::quantization::PqParams, Vec<f32>)> {
-        let config = &self.index_config;
-        if sorted_vectors.is_empty() {
+        if rows.is_empty() {
             let params = crate::vector::core::quantization::PqParams::from_dim_and_m_k(
                 config.dimension,
                 subvector_count,
@@ -2051,7 +2035,7 @@ impl HnswIndexWriter {
             )));
         }
         crate::vector::index::pq_io::segment_pq_codebook(
-            sorted_vectors.iter().map(|(_, _, v)| &v.data[..]),
+            rows.iter().map(|row| row.values),
             config.dimension,
             subvector_count,
             k,
@@ -2231,8 +2215,6 @@ impl VectorIndexWriter for HnswIndexWriter {
     }
 
     fn write(&self) -> Result<()> {
-        use std::io::Write;
-
         if !self.is_finalized {
             return Err(LaurusError::InvalidOperation(
                 "Index must be finalized before writing".to_string(),
@@ -2244,322 +2226,13 @@ impl VectorIndexWriter for HnswIndexWriter {
             .as_ref()
             .ok_or_else(|| LaurusError::InvalidOperation("No storage configured".to_string()))?;
 
-        // Write to a temp file and atomically rename into place (Issue #784)
-        // so a crash mid-write leaves the previously committed `.hnsw` intact
-        // instead of a truncated, unreadable segment.
-        let file_name = format!("{}.hnsw", self.path);
-        let tmp_name = format!("{}.hnsw.tmp", self.path);
-        // Wrap the output so a CRC-32 accumulates over the segment bytes as
-        // they are written; a checksum footer is appended below (Issue #786).
-        let mut output =
-            crate::storage::checksum::CrcWriter::new(storage.create_output(&tmp_name)?);
-
-        // Write metadata (vector count as u64 to avoid truncation)
-        output.write_all(&(self.vectors.len() as u64).to_le_bytes())?;
-        output.write_all(&(self.index_config.dimension as u32).to_le_bytes())?;
-        output.write_all(&(self.index_config.m as u32).to_le_bytes())?;
-        output.write_all(&(self.index_config.ef_construction as u32).to_le_bytes())?;
-
-        // Write vectors using the Issue #481 quantized format. The
-        // HNSW-specific 28-byte preamble above (count / dim / m / ef)
-        // stays unchanged so the graph parameters are still readable
-        // first; the vector payload is quantized to int8 (Stage 1) or
-        // PQ codes (Stage 3, #481) according to the field's
-        // `quantization_method`, prefixed by `VectorSegmentHeader`
-        // (LVS1).
-
-        // Sort by doc_id for deterministic serialization.
-        let mut sorted_vectors: Vec<_> = self.vectors.iter().collect();
-        sorted_vectors.sort_by_key(|(doc_id, _, _)| *doc_id);
-
-        // Per-segment field-name dictionary (Issue #633): ids assigned in
-        // first-appearance order over the exact emission order below.
-        let (field_dict, field_ids) =
-            build_field_dict(sorted_vectors.iter().map(|(_, f, _)| f.as_str()))?;
-
-        // PQ min-train guard (Issue #880): PQ k-means trains 256 centroids
-        // per sub-quantizer (16 for FastScan) — training on fewer vectors
-        // than centroids produces a degenerate codebook with meaningless
-        // recall (a 1-doc auto-commit segment would "train" k-means on one
-        // point). Segments below the threshold are written as Scalar8Bit
-        // instead; the LVS1 header is self-describing, so readers dispatch
-        // on the stored quant kind regardless of the configured method, and
-        // a merged (large) segment picks PQ back up automatically. Empty
-        // segments keep the configured method's header for uniform
-        // dispatch.
-        //
-        // This guard does not apply when a shared PQ codebook (Issue #631)
-        // is configured: nothing is trained in that case, so the
-        // degenerate-codebook rationale above does not hold, and small
-        // segment-per-commit flushes can stay PQ instead of degrading to
-        // Scalar8Bit. A configured-but-unresolved `pq_codebook_path` (set
-        // in the schema, but not trained yet) must ALSO skip the guard —
-        // otherwise a small flush would silently degrade to Scalar8Bit
-        // here instead of reaching the loud "train one first" error in
-        // the PQ arm below, hiding the missing-codebook misconfiguration
-        // exactly when it is cheapest to surface (#918's failure policy:
-        // no silent fallback).
-        let has_shared_pq_codebook =
-            self.index_config.pq_codebook.is_some() || self.index_config.pq_codebook_path.is_some();
-        let effective_quantization = {
-            use crate::vector::core::quantization::QuantizationMethod as Qm;
-            let n = sorted_vectors.len();
-            match self.index_config.quantization_method {
-                Qm::ProductQuantization { subvector_count }
-                    if n > 0 && n < PQ_MIN_TRAIN_VECTORS && !has_shared_pq_codebook =>
-                {
-                    // The fallback must not skip config validation: an
-                    // invalid PQ geometry (a subvector_count of 0 or one not
-                    // dividing the dimension, Issue #1491) is rejected here
-                    // exactly as the training path would, so acceptance
-                    // never depends on corpus size.
-                    crate::vector::core::quantization::PqParams::from_dim_and_m(
-                        self.index_config.dimension,
-                        subvector_count,
-                    )?;
-                    Qm::Scalar8Bit
-                }
-                #[cfg(feature = "pq-fastscan")]
-                Qm::ProductQuantizationFastScan { subvector_count }
-                    if n > 0 && n < PQ_FASTSCAN_MIN_TRAIN_VECTORS && !has_shared_pq_codebook =>
-                {
-                    // Same geometry validation as the PQ arm above; the
-                    // shared-codebook exemption also mirrors it (Issue
-                    // #920): with a shared codebook nothing is trained, so
-                    // small flushes stay FastScan, and a configured-but-
-                    // untrained path must reach the loud error in the
-                    // FastScan arm below instead of degrading silently.
-                    crate::vector::core::quantization::PqParams::from_dim_and_m_k(
-                        self.index_config.dimension,
-                        subvector_count,
-                        16,
-                    )?;
-                    Qm::Scalar8Bit
-                }
-                method => method,
-            }
-        };
-
-        match effective_quantization {
-            crate::vector::core::quantization::QuantizationMethod::Scalar8Bit => {
-                // Empty segments fall back to neutral params (0.0, 1.0)
-                // since there is nothing to train on; the LVS1 header
-                // is still emitted so readers can dispatch on
-                // quant_kind uniformly.
-                //
-                // Issue #1151: quantizes and writes each record
-                // immediately as `sorted_vectors` is walked, instead of
-                // collecting a `Vec<QuantizedRecord>` (one heap
-                // allocation per vector) up front just to zip it back
-                // with this same iteration order.
-                let params = train_quant_params_or_neutral(
-                    sorted_vectors.iter().map(|(_, _, v)| v.data.as_slice()),
-                )?;
-                VectorSegmentHeader::scalar_8bit(params)
-                    .with_version(VERSION_FIELD_DICT)
-                    .with_field_dict(field_dict.clone())
-                    .write_to(&mut output)?;
-                let mut scratch = Vec::with_capacity(self.index_config.dimension);
-                for (doc_id, field_name, v) in &sorted_vectors {
-                    output.write_all(&doc_id.to_le_bytes())?;
-                    output.write_all(&field_ids[field_name.as_str()].to_le_bytes())?;
-                    let meta =
-                        quantize_into(&params, self.index_config.dimension, &v.data, &mut scratch)?;
-                    write_quantized_record(&mut output, &scratch, meta)?;
-                }
-            }
-            crate::vector::core::quantization::QuantizationMethod::ProductQuantization {
-                subvector_count,
-            } => {
-                let (params, codebook) =
-                    self.pq_codebook_of(&sorted_vectors, subvector_count, 256)?;
-                VectorSegmentHeader::product_quantization(params, codebook.clone())
-                    .with_version(VERSION_FIELD_DICT)
-                    .with_field_dict(field_dict.clone())
-                    .write_to(&mut output)?;
-                for (doc_id, field_name, v) in &sorted_vectors {
-                    output.write_all(&doc_id.to_le_bytes())?;
-                    output.write_all(&field_ids[field_name.as_str()].to_le_bytes())?;
-                    crate::vector::index::pq_io::write_pq_row(
-                        &mut output,
-                        params,
-                        &codebook,
-                        &v.data,
-                    )?;
-                }
-            }
-            #[cfg(feature = "pq-fastscan")]
-            crate::vector::core::quantization::QuantizationMethod::ProductQuantizationFastScan {
-                subvector_count,
-            } => {
-                let (params, codebook) =
-                    self.pq_codebook_of(&sorted_vectors, subvector_count, 16)?;
-                VectorSegmentHeader::product_quantization_fastscan(params, codebook.clone())
-                    .with_version(VERSION_FIELD_DICT)
-                    .with_field_dict(field_dict.clone())
-                    .write_to(&mut output)?;
-                for (doc_id, field_name, v) in &sorted_vectors {
-                    output.write_all(&doc_id.to_le_bytes())?;
-                    output.write_all(&field_ids[field_name.as_str()].to_le_bytes())?;
-                    crate::vector::index::pq_fastscan_io::write_pq_fastscan_row(
-                        &mut output,
-                        params,
-                        &codebook,
-                        &v.data,
-                    )?;
-                }
-            }
-            crate::vector::core::quantization::QuantizationMethod::Float16 => {
-                // Issue #623: nothing to train; each record is the
-                // binary16 row, streamed as `sorted_vectors` is walked.
-                VectorSegmentHeader::float16()
-                    .with_field_dict(field_dict.clone())
-                    .write_to(&mut output)?;
-                let mut scratch = Vec::with_capacity(
-                    crate::vector::index::f16_storage::f16_row_size(self.index_config.dimension),
-                );
-                for (doc_id, field_name, v) in &sorted_vectors {
-                    output.write_all(&doc_id.to_le_bytes())?;
-                    output.write_all(&field_ids[field_name.as_str()].to_le_bytes())?;
-                    crate::vector::index::f16_storage::write_f16_row(
-                        &mut output,
-                        self.index_config.dimension,
-                        &v.data,
-                        &mut scratch,
-                    )?;
-                }
-            }
-        }
-
-        // Write Graph Data — v2 ordinal encoding (Issue #686). Neighbours
-        // and the entry point are stored as segment-local u32 ordinals
-        // (the rank of a doc id in the ascending unique record id
-        // sequence); the per-node doc id is dropped because node order is
-        // the same rank. The reader reconstructs doc ids from the record
-        // section, which is written doc_id-sorted above.
-        if let Some(graph) = &self.graph {
-            output.write_all(&[1u8])?;
-
-            // Ordinal table from the already-sorted record sequence.
-            let mut unique_ids: Vec<u64> = Vec::with_capacity(sorted_vectors.len());
-            for (doc_id, _, _) in &sorted_vectors {
-                if unique_ids.last() != Some(doc_id) {
-                    unique_ids.push(*doc_id);
-                }
-            }
-            if unique_ids.len() >= u32::MAX as usize {
-                return Err(LaurusError::InvalidOperation(format!(
-                    "HNSW segment has {} unique doc ids — the v2 ordinal graph \
-                     format supports at most u32::MAX - 1 nodes per segment",
-                    unique_ids.len()
-                )));
-            }
-            // Defensive: the graph's node set must be exactly the unique
-            // record id set, otherwise the ordinal encoding would be
-            // corrupt on disk. This never fires for writer-built graphs
-            // (the graph is derived from `self.vectors`).
-            if graph.node_count() != unique_ids.len() {
-                return Err(LaurusError::InvalidOperation(format!(
-                    "HNSW graph has {} nodes but the segment has {} unique \
-                     record doc ids; refusing to write a corrupt v2 graph block",
-                    graph.node_count(),
-                    unique_ids.len()
-                )));
-            }
-            let ord_of: ahash::AHashMap<u64, u32> = unique_ids
-                .iter()
-                .enumerate()
-                .map(|(ord, &id)| (id, ord as u32))
-                .collect();
-            let ord_of_doc = |doc_id: u64| -> Result<u32> {
-                ord_of.get(&doc_id).copied().ok_or_else(|| {
-                    LaurusError::InvalidOperation(format!(
-                        "HNSW graph references doc id {doc_id} that has no \
-                         record in the segment; refusing to write a corrupt \
-                         v2 graph block"
-                    ))
-                })
-            };
-
-            // Entry point as an ordinal; u32::MAX = None.
-            let entry_ord = match graph.entry_point {
-                Some(id) => ord_of_doc(id)?,
-                None => u32::MAX,
-            };
-            output.write_all(&entry_ord.to_le_bytes())?;
-            output.write_all(&(graph.max_level as u32).to_le_bytes())?;
-            output.write_all(&(unique_ids.len() as u32).to_le_bytes())?;
-
-            // Sort nodes by doc_id: node order == ordinal order.
-            let sorted_nodes = graph.sorted_nodes();
-
-            for (ord, (doc_id, layers)) in sorted_nodes.into_iter().enumerate() {
-                if unique_ids[ord] != doc_id {
-                    return Err(LaurusError::InvalidOperation(format!(
-                        "HNSW graph node order diverges from the record order \
-                         at ordinal {ord} (graph {doc_id}, records {}); \
-                         refusing to write a corrupt v2 graph block",
-                        unique_ids[ord]
-                    )));
-                }
-
-                let layer_count = layers.len() as u32;
-                output.write_all(&layer_count.to_le_bytes())?;
-
-                for neighbors in layers {
-                    let neighbor_count = neighbors.len() as u32;
-                    output.write_all(&neighbor_count.to_le_bytes())?;
-                    for &neighbor in neighbors {
-                        output.write_all(&ord_of_doc(neighbor)?.to_le_bytes())?;
-                    }
-                }
-            }
-        } else {
-            // No graph built
-            output.write_all(&[0u8])?;
-        }
-
-        // Append the CRC-32 footer (magic + checksum over all preceding bytes)
-        // so a corrupted segment is rejected on load (Issue #786).
-        let content_crc = output.checksum();
-        output.write_all(&crate::vector::index::hnsw::HNSW_FOOTER_MAGIC.to_le_bytes())?;
-        output.write_all(&content_crc.to_le_bytes())?;
-        // Close with an fsync BEFORE the rename (#882 review): the rename
-        // publishes the segment (and, in the segmented layout, a manifest
-        // whose WAL checkpoint covers it may follow) — a flush alone leaves
-        // the content in the page cache, so a power loss could surface a
-        // published-but-hollow segment file.
-        let mut inner = output.into_inner();
-        inner.close()?;
-        storage.rename_file(&tmp_name, &file_name)?;
-
-        // Stage 2 (Issue #481): emit the optional LRS1 rerank sidecar
-        // alongside the main int8 segment. The sidecar's payload order
-        // matches `sorted_vectors` (the same doc_id ordering used for
-        // the LVS1 records above), which keeps a (sidecar position) ->
-        // (LVS1 position) mapping at the identity. Sidecar is written
-        // only when explicitly enabled per field; absence keeps Stage 1
-        // (int8-only) behavior intact.
-        if let Some(rerank_kind) = self.index_config.rerank_storage {
-            // Same temp-then-rename atomicity for the rerank sidecar (#784).
-            let sidecar_name = format!("{}.f32", file_name);
-            let sidecar_tmp = format!("{}.f32.tmp", file_name);
-            let mut sidecar_out = storage.create_output(&sidecar_tmp)?;
-            write_sidecar_streaming(
-                &mut sidecar_out,
-                rerank_kind,
-                self.index_config.dimension as u32,
-                sorted_vectors.iter().map(|(_, _, v)| v.data.as_slice()),
-            )?;
-            // Close with an fsync BEFORE the rename, same as the main
-            // segment file above (Issue #1348): a flush alone leaves the
-            // content in the page cache, so a power loss could surface a
-            // published-but-hollow sidecar.
-            sidecar_out.close()?;
-            storage.rename_file(&sidecar_tmp, &sidecar_name)?;
-        }
-
-        Ok(())
+        Self::write_segment(
+            storage.as_ref(),
+            &self.path,
+            &self.index_config,
+            rows_of(&self.vectors),
+            self.graph.as_ref(),
+        )
     }
 
     fn has_storage(&self) -> bool {
@@ -2652,6 +2325,347 @@ impl VectorIndexWriter for HnswIndexWriter {
     }
 }
 
+impl HnswIndexWriter {
+    /// Write a segment, and its f32 sidecar if the field has one.
+    ///
+    /// # Arguments
+    ///
+    /// * `storage` - Where to write it.
+    /// * `path` - Its name, without an extension.
+    /// * `config` - The config of the field.
+    /// * `rows` - Its vectors, in any order.
+    /// * `graph` - The graph over `rows`, `None` when there are none.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `graph` does not have the documents of `rows`, no
+    /// PQ codebook can be made for them, or the storage fails.
+    fn write_segment(
+        storage: &dyn Storage,
+        path: &str,
+        config: &HnswIndexConfig,
+        mut rows: Vec<Row<'_>>,
+        graph: Option<&HnswGraph>,
+    ) -> Result<()> {
+        use std::io::Write;
+
+        // Write to a temp file and atomically rename into place (Issue #784)
+        // so a crash mid-write leaves the previously committed `.hnsw` intact
+        // instead of a truncated, unreadable segment.
+        let file_name = format!("{path}.hnsw");
+        let tmp_name = format!("{path}.hnsw.tmp");
+        // Wrap the output so a CRC-32 accumulates over the segment bytes as
+        // they are written; a checksum footer is appended below (Issue #786).
+        let mut output =
+            crate::storage::checksum::CrcWriter::new(storage.create_output(&tmp_name)?);
+
+        // Write metadata (vector count as u64 to avoid truncation)
+        output.write_all(&(rows.len() as u64).to_le_bytes())?;
+        output.write_all(&(config.dimension as u32).to_le_bytes())?;
+        output.write_all(&(config.m as u32).to_le_bytes())?;
+        output.write_all(&(config.ef_construction as u32).to_le_bytes())?;
+
+        // Write vectors using the Issue #481 quantized format. The
+        // HNSW-specific 28-byte preamble above (count / dim / m / ef)
+        // stays unchanged so the graph parameters are still readable
+        // first; the vector payload is quantized to int8 (Stage 1) or
+        // PQ codes (Stage 3, #481) according to the field's
+        // `quantization_method`, prefixed by `VectorSegmentHeader`
+        // (LVS1).
+
+        // Sort by doc_id for deterministic serialization.
+        rows.sort_by_key(|row| row.doc_id);
+
+        // Per-segment field-name dictionary (Issue #633): ids assigned in
+        // first-appearance order over the exact emission order below.
+        let (field_dict, field_ids) = build_field_dict(rows.iter().map(|row| row.field))?;
+
+        // PQ min-train guard (Issue #880): PQ k-means trains 256 centroids
+        // per sub-quantizer (16 for FastScan) — training on fewer vectors
+        // than centroids produces a degenerate codebook with meaningless
+        // recall (a 1-doc auto-commit segment would "train" k-means on one
+        // point). Segments below the threshold are written as Scalar8Bit
+        // instead; the LVS1 header is self-describing, so readers dispatch
+        // on the stored quant kind regardless of the configured method, and
+        // a merged (large) segment picks PQ back up automatically. Empty
+        // segments keep the configured method's header for uniform
+        // dispatch.
+        //
+        // This guard does not apply when a shared PQ codebook (Issue #631)
+        // is configured: nothing is trained in that case, so the
+        // degenerate-codebook rationale above does not hold, and small
+        // segment-per-commit flushes can stay PQ instead of degrading to
+        // Scalar8Bit. A configured-but-unresolved `pq_codebook_path` (set
+        // in the schema, but not trained yet) must ALSO skip the guard —
+        // otherwise a small flush would silently degrade to Scalar8Bit
+        // here instead of reaching the loud "train one first" error in
+        // the PQ arm below, hiding the missing-codebook misconfiguration
+        // exactly when it is cheapest to surface (#918's failure policy:
+        // no silent fallback).
+        let has_shared_pq_codebook =
+            config.pq_codebook.is_some() || config.pq_codebook_path.is_some();
+        let effective_quantization = {
+            use crate::vector::core::quantization::QuantizationMethod as Qm;
+            let n = rows.len();
+            match config.quantization_method {
+                Qm::ProductQuantization { subvector_count }
+                    if n > 0 && n < PQ_MIN_TRAIN_VECTORS && !has_shared_pq_codebook =>
+                {
+                    // The fallback must not skip config validation: an
+                    // invalid PQ geometry (a subvector_count of 0 or one not
+                    // dividing the dimension, Issue #1491) is rejected here
+                    // exactly as the training path would, so acceptance
+                    // never depends on corpus size.
+                    crate::vector::core::quantization::PqParams::from_dim_and_m(
+                        config.dimension,
+                        subvector_count,
+                    )?;
+                    Qm::Scalar8Bit
+                }
+                #[cfg(feature = "pq-fastscan")]
+                Qm::ProductQuantizationFastScan { subvector_count }
+                    if n > 0 && n < PQ_FASTSCAN_MIN_TRAIN_VECTORS && !has_shared_pq_codebook =>
+                {
+                    // Same geometry validation as the PQ arm above; the
+                    // shared-codebook exemption also mirrors it (Issue
+                    // #920): with a shared codebook nothing is trained, so
+                    // small flushes stay FastScan, and a configured-but-
+                    // untrained path must reach the loud error in the
+                    // FastScan arm below instead of degrading silently.
+                    crate::vector::core::quantization::PqParams::from_dim_and_m_k(
+                        config.dimension,
+                        subvector_count,
+                        16,
+                    )?;
+                    Qm::Scalar8Bit
+                }
+                method => method,
+            }
+        };
+
+        match effective_quantization {
+            crate::vector::core::quantization::QuantizationMethod::Scalar8Bit => {
+                // Empty segments fall back to neutral params (0.0, 1.0)
+                // since there is nothing to train on; the LVS1 header
+                // is still emitted so readers can dispatch on
+                // quant_kind uniformly.
+                //
+                // Issue #1151: quantizes and writes each record
+                // immediately as `rows` is walked, instead of
+                // collecting a `Vec<QuantizedRecord>` (one heap
+                // allocation per vector) up front just to zip it back
+                // with this same iteration order.
+                let params = train_quant_params_or_neutral(
+                    rows.iter().map(|row| row.values),
+                )?;
+                VectorSegmentHeader::scalar_8bit(params)
+                    .with_version(VERSION_FIELD_DICT)
+                    .with_field_dict(field_dict.clone())
+                    .write_to(&mut output)?;
+                let mut scratch = Vec::with_capacity(config.dimension);
+                for row in &rows {
+                    output.write_all(&row.doc_id.to_le_bytes())?;
+                    output.write_all(&field_ids[row.field].to_le_bytes())?;
+                    let meta =
+                        quantize_into(&params, config.dimension, row.values, &mut scratch)?;
+                    write_quantized_record(&mut output, &scratch, meta)?;
+                }
+            }
+            crate::vector::core::quantization::QuantizationMethod::ProductQuantization {
+                subvector_count,
+            } => {
+                let (params, codebook) =
+                    Self::pq_codebook_of(config, &rows, subvector_count, 256)?;
+                VectorSegmentHeader::product_quantization(params, codebook.clone())
+                    .with_version(VERSION_FIELD_DICT)
+                    .with_field_dict(field_dict.clone())
+                    .write_to(&mut output)?;
+                for row in &rows {
+                    output.write_all(&row.doc_id.to_le_bytes())?;
+                    output.write_all(&field_ids[row.field].to_le_bytes())?;
+                    crate::vector::index::pq_io::write_pq_row(
+                        &mut output,
+                        params,
+                        &codebook,
+                        row.values,
+                    )?;
+                }
+            }
+            #[cfg(feature = "pq-fastscan")]
+            crate::vector::core::quantization::QuantizationMethod::ProductQuantizationFastScan {
+                subvector_count,
+            } => {
+                let (params, codebook) =
+                    Self::pq_codebook_of(config, &rows, subvector_count, 16)?;
+                VectorSegmentHeader::product_quantization_fastscan(params, codebook.clone())
+                    .with_version(VERSION_FIELD_DICT)
+                    .with_field_dict(field_dict.clone())
+                    .write_to(&mut output)?;
+                for row in &rows {
+                    output.write_all(&row.doc_id.to_le_bytes())?;
+                    output.write_all(&field_ids[row.field].to_le_bytes())?;
+                    crate::vector::index::pq_fastscan_io::write_pq_fastscan_row(
+                        &mut output,
+                        params,
+                        &codebook,
+                        row.values,
+                    )?;
+                }
+            }
+            crate::vector::core::quantization::QuantizationMethod::Float16 => {
+                // Issue #623: nothing to train; each record is the
+                // binary16 row, streamed as `rows` is walked.
+                VectorSegmentHeader::float16()
+                    .with_field_dict(field_dict.clone())
+                    .write_to(&mut output)?;
+                let mut scratch = Vec::with_capacity(
+                    crate::vector::index::f16_storage::f16_row_size(config.dimension),
+                );
+                for row in &rows {
+                    output.write_all(&row.doc_id.to_le_bytes())?;
+                    output.write_all(&field_ids[row.field].to_le_bytes())?;
+                    crate::vector::index::f16_storage::write_f16_row(
+                        &mut output,
+                        config.dimension,
+                        row.values,
+                        &mut scratch,
+                    )?;
+                }
+            }
+        }
+
+        // Write Graph Data — v2 ordinal encoding (Issue #686). Neighbours
+        // and the entry point are stored as segment-local u32 ordinals
+        // (the rank of a doc id in the ascending unique record id
+        // sequence); the per-node doc id is dropped because node order is
+        // the same rank. The reader reconstructs doc ids from the record
+        // section, which is written doc_id-sorted above.
+        if let Some(graph) = graph {
+            output.write_all(&[1u8])?;
+
+            // Ordinal table from the already-sorted record sequence.
+            let mut unique_ids: Vec<u64> = Vec::with_capacity(rows.len());
+            for row in &rows {
+                if unique_ids.last() != Some(&row.doc_id) {
+                    unique_ids.push(row.doc_id);
+                }
+            }
+            if unique_ids.len() >= u32::MAX as usize {
+                return Err(LaurusError::InvalidOperation(format!(
+                    "HNSW segment has {} unique doc ids — the v2 ordinal graph \
+                     format supports at most u32::MAX - 1 nodes per segment",
+                    unique_ids.len()
+                )));
+            }
+            // Defensive: the graph's node set must be exactly the unique
+            // record id set, otherwise the ordinal encoding would be
+            // corrupt on disk. This never fires for writer-built graphs
+            // (the graph is derived from the same rows).
+            if graph.node_count() != unique_ids.len() {
+                return Err(LaurusError::InvalidOperation(format!(
+                    "HNSW graph has {} nodes but the segment has {} unique \
+                     record doc ids; refusing to write a corrupt v2 graph block",
+                    graph.node_count(),
+                    unique_ids.len()
+                )));
+            }
+            let ord_of: ahash::AHashMap<u64, u32> = unique_ids
+                .iter()
+                .enumerate()
+                .map(|(ord, &id)| (id, ord as u32))
+                .collect();
+            let ord_of_doc = |doc_id: u64| -> Result<u32> {
+                ord_of.get(&doc_id).copied().ok_or_else(|| {
+                    LaurusError::InvalidOperation(format!(
+                        "HNSW graph references doc id {doc_id} that has no \
+                         record in the segment; refusing to write a corrupt \
+                         v2 graph block"
+                    ))
+                })
+            };
+
+            // Entry point as an ordinal; u32::MAX = None.
+            let entry_ord = match graph.entry_point {
+                Some(id) => ord_of_doc(id)?,
+                None => u32::MAX,
+            };
+            output.write_all(&entry_ord.to_le_bytes())?;
+            output.write_all(&(graph.max_level as u32).to_le_bytes())?;
+            output.write_all(&(unique_ids.len() as u32).to_le_bytes())?;
+
+            // Sort nodes by doc_id: node order == ordinal order.
+            let sorted_nodes = graph.sorted_nodes();
+
+            for (ord, (doc_id, layers)) in sorted_nodes.into_iter().enumerate() {
+                if unique_ids[ord] != doc_id {
+                    return Err(LaurusError::InvalidOperation(format!(
+                        "HNSW graph node order diverges from the record order \
+                         at ordinal {ord} (graph {doc_id}, records {}); \
+                         refusing to write a corrupt v2 graph block",
+                        unique_ids[ord]
+                    )));
+                }
+
+                let layer_count = layers.len() as u32;
+                output.write_all(&layer_count.to_le_bytes())?;
+
+                for neighbors in layers {
+                    let neighbor_count = neighbors.len() as u32;
+                    output.write_all(&neighbor_count.to_le_bytes())?;
+                    for &neighbor in neighbors {
+                        output.write_all(&ord_of_doc(neighbor)?.to_le_bytes())?;
+                    }
+                }
+            }
+        } else {
+            // No graph built
+            output.write_all(&[0u8])?;
+        }
+
+        // Append the CRC-32 footer (magic + checksum over all preceding bytes)
+        // so a corrupted segment is rejected on load (Issue #786).
+        let content_crc = output.checksum();
+        output.write_all(&crate::vector::index::hnsw::HNSW_FOOTER_MAGIC.to_le_bytes())?;
+        output.write_all(&content_crc.to_le_bytes())?;
+        // Close with an fsync BEFORE the rename (#882 review): the rename
+        // publishes the segment (and, in the segmented layout, a manifest
+        // whose WAL checkpoint covers it may follow) — a flush alone leaves
+        // the content in the page cache, so a power loss could surface a
+        // published-but-hollow segment file.
+        let mut inner = output.into_inner();
+        inner.close()?;
+        storage.rename_file(&tmp_name, &file_name)?;
+
+        // Stage 2 (Issue #481): emit the optional LRS1 rerank sidecar
+        // alongside the main int8 segment. The sidecar's payload order
+        // matches `rows` (the same doc_id ordering used for
+        // the LVS1 records above), which keeps a (sidecar position) ->
+        // (LVS1 position) mapping at the identity. Sidecar is written
+        // only when explicitly enabled per field; absence keeps Stage 1
+        // (int8-only) behavior intact.
+        if let Some(rerank_kind) = config.rerank_storage {
+            // Same temp-then-rename atomicity for the rerank sidecar (#784).
+            let sidecar_name = format!("{}.f32", file_name);
+            let sidecar_tmp = format!("{}.f32.tmp", file_name);
+            let mut sidecar_out = storage.create_output(&sidecar_tmp)?;
+            write_sidecar_streaming(
+                &mut sidecar_out,
+                rerank_kind,
+                config.dimension as u32,
+                rows.iter().map(|row| row.values),
+            )?;
+            // Close with an fsync BEFORE the rename, same as the main
+            // segment file above (Issue #1348): a flush alone leaves the
+            // content in the page cache, so a power loss could surface a
+            // published-but-hollow sidecar.
+            sidecar_out.close()?;
+            storage.rename_file(&sidecar_tmp, &sidecar_name)?;
+        }
+
+        Ok(())
+    }
+}
+
 /// Unit tests for the `SearchLayerArena` thread-local reuse introduced by
 /// Issue #632. `search_layer`/`SearchLayerArena`/`Candidate` are all private
 /// to this module, so these tests live here rather than in the sibling
@@ -2704,6 +2718,32 @@ mod search_layer_arena_tests {
         HnswGraph::new(Some(node_ids[0]), 0, nodes, 4, 4, 8, 8, 1.0)
     }
 
+    /// The layers follow the `m` that `with_hnsw_params` sets, and an `m` of
+    /// 1, for which they have no end, is an error as in a constructor.
+    #[test]
+    fn a_graph_is_built_with_the_m_that_was_set() {
+        let vectors = || {
+            let vector = |doc: u64| Vector::new(vec![doc as f32, 1.0]);
+            (0..2000)
+                .map(|doc| (doc, "v".to_string(), vector(doc)))
+                .collect()
+        };
+        let nodes_above_layer_0 = |m: usize| {
+            let mut writer = make_writer(vectors()).with_hnsw_params(m, 16);
+            writer.finalize().unwrap();
+            let graph = writer.graph.unwrap();
+            let above = |doc: &u64| graph.get_neighbors(*doc, 1).is_some();
+            (0..2000).filter(above).count()
+        };
+        // 1 / ln(16) of the 2000 nodes are 721, and 1 / ln(64) are 481.
+        assert!((620..820).contains(&nodes_above_layer_0(16)));
+        assert!((380..580).contains(&nodes_above_layer_0(64)));
+
+        let mut writer = make_writer(vectors()).with_hnsw_params(1, 16);
+        let error = writer.finalize().unwrap_err().to_string();
+        assert!(error.contains("HNSW parameter m must be >= 2"), "{error}");
+    }
+
     #[test]
     fn search_layer_reuses_arena_without_leaking_visited_state() -> Result<()> {
         let vectors = vec![
@@ -2713,11 +2753,19 @@ mod search_layer_arena_tests {
             (4, "t".to_string(), Vector::new(vec![3.0, 0.0])),
         ];
         let writer = make_writer(vectors);
+        let rows = rows_of(&writer.vectors);
+        let builder = writer.graph_builder(&rows);
         let graph = line_graph(&[1, 2, 3, 4]);
 
         let query_near_1 = Vector::new(vec![0.1, 0.0]);
-        let result1 =
-            writer.search_layer(DistanceMetric::Euclidean, &graph, 1, &query_near_1, 10, 0)?;
+        let result1 = builder.search_layer(
+            DistanceMetric::Euclidean,
+            &graph,
+            1,
+            &query_near_1.data,
+            10,
+            0,
+        )?;
         assert_eq!(
             result1.len(),
             4,
@@ -2728,8 +2776,14 @@ mod search_layer_arena_tests {
         // first call were not undone, this call would incorrectly treat
         // every node as already visited and find only the entry point.
         let query_near_4 = Vector::new(vec![2.9, 0.0]);
-        let result2 =
-            writer.search_layer(DistanceMetric::Euclidean, &graph, 1, &query_near_4, 10, 0)?;
+        let result2 = builder.search_layer(
+            DistanceMetric::Euclidean,
+            &graph,
+            1,
+            &query_near_4.data,
+            10,
+            0,
+        )?;
         assert_eq!(
             result2.len(),
             4,
@@ -2748,6 +2802,8 @@ mod search_layer_arena_tests {
             (3, "t".to_string(), Vector::new(vec![9.0, 0.0])),
         ];
         let writer = make_writer(vectors);
+        let rows = rows_of(&writer.vectors);
+        let builder = writer.graph_builder(&rows);
         let graph = line_graph(&[1, 2, 3]);
         let query = Vector::new(vec![2.0, 0.0]);
         for (metric, expected) in [
@@ -2762,8 +2818,8 @@ mod search_layer_arena_tests {
         ] {
             // From the entry point (1), too, whose distance is a call of its
             // own.
-            let mut found: Vec<(u64, f32)> = writer
-                .search_layer(metric, &graph, 1, &query, 10, 0)?
+            let mut found: Vec<(u64, f32)> = builder
+                .search_layer(metric, &graph, 1, &query.data, 10, 0)?
                 .iter()
                 .map(|c| (c.id, c.distance))
                 .collect();
@@ -2780,10 +2836,18 @@ mod search_layer_arena_tests {
             (2, "t".to_string(), Vector::new(vec![1.0, 0.0])),
         ];
         let mut writer = make_writer(vectors);
+        let rows = rows_of(&writer.vectors);
+        let builder = writer.graph_builder(&rows);
         let small_graph = line_graph(&[1, 2]);
         let query = Vector::new(vec![0.5, 0.0]);
-        let result =
-            writer.search_layer(DistanceMetric::Euclidean, &small_graph, 1, &query, 10, 0)?;
+        let result = builder.search_layer(
+            DistanceMetric::Euclidean,
+            &small_graph,
+            1,
+            &query.data,
+            10,
+            0,
+        )?;
         assert_eq!(result.len(), 2);
 
         // Grow the vector set as a real incremental build would, adding a
@@ -2793,9 +2857,17 @@ mod search_layer_arena_tests {
             .vectors
             .push((3, "t".to_string(), Vector::new(vec![2.0, 0.0])));
         writer.rebuild_doc_id_map();
+        let rows = rows_of(&writer.vectors);
+        let builder = writer.graph_builder(&rows);
         let bigger_graph = line_graph(&[1, 2, 3]);
-        let result2 =
-            writer.search_layer(DistanceMetric::Euclidean, &bigger_graph, 1, &query, 10, 0)?;
+        let result2 = builder.search_layer(
+            DistanceMetric::Euclidean,
+            &bigger_graph,
+            1,
+            &query.data,
+            10,
+            0,
+        )?;
         assert_eq!(
             result2.len(),
             3,
@@ -2808,6 +2880,8 @@ mod search_layer_arena_tests {
     fn search_layer_errors_when_neighbor_missing_from_doc_id_map() {
         let vectors = vec![(1, "t".to_string(), Vector::new(vec![0.0, 0.0]))];
         let writer = make_writer(vectors);
+        let rows = rows_of(&writer.vectors);
+        let builder = writer.graph_builder(&rows);
         // Node 1's neighbor list references doc_id 999, which has no entry
         // in `vectors`/`doc_id_map` — this must error, not be silently
         // skipped, matching pre-refactor behaviour.
@@ -2815,8 +2889,8 @@ mod search_layer_arena_tests {
         nodes.insert(1u64, vec![vec![999u64]]);
         let graph = HnswGraph::new(Some(1), 0, nodes, 4, 4, 8, 8, 1.0);
         let query = Vector::new(vec![0.0, 0.0]);
-        let err = writer
-            .search_layer(DistanceMetric::Euclidean, &graph, 1, &query, 10, 0)
+        let err = builder
+            .search_layer(DistanceMetric::Euclidean, &graph, 1, &query.data, 10, 0)
             .expect_err("a neighbor missing from doc_id_map must error");
         assert!(err.to_string().contains("999"), "{err}");
     }
@@ -2838,13 +2912,15 @@ mod search_layer_arena_tests {
                         (base + 3, "t".to_string(), Vector::new(vec![2.0, 0.0])),
                     ];
                     let writer = make_writer(vectors);
+                    let rows = rows_of(&writer.vectors);
+                    let builder = writer.graph_builder(&rows);
                     let graph = line_graph(&[base + 1, base + 2, base + 3]);
                     let query = Vector::new(vec![1.0, 0.0]);
-                    let result = writer.search_layer(
+                    let result = builder.search_layer(
                         DistanceMetric::Euclidean,
                         &graph,
                         base + 1,
-                        &query,
+                        &query.data,
                         10,
                         0,
                     )?;
@@ -2946,8 +3022,8 @@ mod neighbor_selection_tests {
     /// `calc_dist`, so the test's expectations use the exact same arithmetic
     /// as the code under test rather than a hand-typed value that could
     /// drift from it (relevant for the exact-tie test below).
-    fn candidate_from(writer: &HnswIndexWriter, base: &Vector, id: u64) -> Result<Candidate> {
-        Ok(candidate(id, writer.calc_dist(base, id)?))
+    fn candidate_from(builder: &GraphBuilder<'_>, base: &Vector, id: u64) -> Result<Candidate> {
+        Ok(candidate(id, builder.calc_dist(&base.data, id)?))
     }
 
     #[test]
@@ -2963,12 +3039,14 @@ mod neighbor_selection_tests {
             (4, "t".to_string(), Vector::new(vec![0.0, 1.5])),
         ];
         let writer = make_writer(vectors);
+        let rows = rows_of(&writer.vectors);
+        let builder = writer.graph_builder(&rows);
         let base = Vector::new(vec![0.0, 0.0]);
         let candidates = [1, 2, 3, 4]
             .into_iter()
-            .map(|id| candidate_from(&writer, &base, id))
+            .map(|id| candidate_from(&builder, &base, id))
             .collect::<Result<Vec<_>>>()?;
-        let kept = writer.select_neighbors(DistanceMetric::Euclidean, &candidates, 3)?;
+        let kept = builder.select_neighbors(DistanceMetric::Euclidean, &candidates, 3)?;
         assert_eq!(
             kept,
             vec![1, 4],
@@ -2985,12 +3063,14 @@ mod neighbor_selection_tests {
             (2, "t".to_string(), Vector::new(vec![1.2, 0.0])),
         ];
         let writer = make_writer(vectors);
+        let rows = rows_of(&writer.vectors);
+        let builder = writer.graph_builder(&rows);
         let base = Vector::new(vec![0.0, 0.0]);
         let candidates = [1, 2]
             .into_iter()
-            .map(|id| candidate_from(&writer, &base, id))
+            .map(|id| candidate_from(&builder, &base, id))
             .collect::<Result<Vec<_>>>()?;
-        let kept = writer.select_neighbors(DistanceMetric::Euclidean, &candidates, 4)?;
+        let kept = builder.select_neighbors(DistanceMetric::Euclidean, &candidates, 4)?;
         assert_eq!(
             kept,
             vec![1, 2],
@@ -3013,12 +3093,14 @@ mod neighbor_selection_tests {
             (3, "t".to_string(), Vector::new(vec![0.6, 0.0])),
         ];
         let writer = make_writer(vectors);
+        let rows = rows_of(&writer.vectors);
+        let builder = writer.graph_builder(&rows);
         let base = Vector::new(vec![0.0, 0.0]);
         let candidates = [1, 2, 3]
             .into_iter()
-            .map(|id| candidate_from(&writer, &base, id))
+            .map(|id| candidate_from(&builder, &base, id))
             .collect::<Result<Vec<_>>>()?;
-        let kept = writer.select_neighbors(DistanceMetric::Euclidean, &candidates, 2)?;
+        let kept = builder.select_neighbors(DistanceMetric::Euclidean, &candidates, 2)?;
         assert_eq!(
             kept,
             vec![1, 2],
@@ -3036,12 +3118,14 @@ mod neighbor_selection_tests {
             (9, "t".to_string(), Vector::new(vec![2.0, 2.0])),
         ];
         let writer = make_writer(vectors);
+        let rows = rows_of(&writer.vectors);
+        let builder = writer.graph_builder(&rows);
         let base = Vector::new(vec![0.0, 0.0]);
         let candidates = [7, 3, 9]
             .into_iter()
-            .map(|id| candidate_from(&writer, &base, id))
+            .map(|id| candidate_from(&builder, &base, id))
             .collect::<Result<Vec<_>>>()?;
-        let kept = writer.select_neighbors(DistanceMetric::Euclidean, &candidates, 2)?;
+        let kept = builder.select_neighbors(DistanceMetric::Euclidean, &candidates, 2)?;
         assert_eq!(
             kept,
             vec![3, 7],
@@ -3063,7 +3147,9 @@ mod neighbor_selection_tests {
             (4, "t".to_string(), Vector::new(vec![0.0, 1.5])),
         ];
         let writer = make_writer(vectors);
-        let kept = writer.prune_neighbors(0, vec![1, 2, 3, 4], 3)?;
+        let rows = rows_of(&writer.vectors);
+        let builder = writer.graph_builder(&rows);
+        let kept = builder.prune_neighbors(0, vec![1, 2, 3, 4], 3)?;
         assert_eq!(
             kept,
             vec![1, 4],
@@ -3076,11 +3162,13 @@ mod neighbor_selection_tests {
     fn errors_when_a_candidate_is_missing_from_doc_id_map() {
         let vectors = vec![(2, "t".to_string(), Vector::new(vec![1.0, 0.0]))];
         let writer = make_writer(vectors);
+        let rows = rows_of(&writer.vectors);
+        let builder = writer.graph_builder(&rows);
         // id 999 sorts first (nearest), so the missing-id error surfaces on
         // the very first doc_id_map lookup rather than being short-circuited
         // by the cap.
         let candidates = vec![candidate(999, 0.1), candidate(2, 5.0)];
-        let err = writer
+        let err = builder
             .select_neighbors(DistanceMetric::Euclidean, &candidates, 1)
             .expect_err("a candidate missing from doc_id_map must error");
         assert!(err.to_string().contains("999"), "{err}");
@@ -3102,8 +3190,7 @@ mod neighbor_fill_tests {
     /// node by the inner product.
     const LONG: u64 = 1;
 
-    /// A writer over `vectors`, with doc ids from 0, that fills places as a
-    /// build of these vectors does.
+    /// A writer over `vectors`, with doc ids from 0.
     fn make_writer(metric: DistanceMetric, vectors: &[Vec<f32>]) -> HnswIndexWriter {
         let config = HnswIndexConfig {
             dimension: vectors.first().map_or(2, Vec::len),
@@ -3117,7 +3204,6 @@ mod neighbor_fill_tests {
             .map(|(id, vector)| (id, "t".to_string(), Vector::new(vector.clone())))
             .collect();
         writer.rebuild_doc_id_map();
-        writer.fill_metric = writer.metric_to_fill_by();
         writer
     }
 
@@ -3136,16 +3222,16 @@ mod neighbor_fill_tests {
     }
 
     fn candidates(
-        writer: &HnswIndexWriter,
+        builder: &GraphBuilder<'_>,
         metric: DistanceMetric,
         ids: &[u64],
     ) -> Result<Vec<Candidate>> {
-        let node = &writer.vectors[NODE as usize].2;
+        let node = builder.rows[NODE as usize].values;
         ids.iter()
             .map(|&id| {
                 Ok(Candidate {
                     id,
-                    distance: writer.calc_dist_by_idx(metric, node, id as usize)?,
+                    distance: builder.calc_dist_by_idx(metric, node, id as usize)?,
                     similarity: 0.0,
                 })
             })
@@ -3153,25 +3239,27 @@ mod neighbor_fill_tests {
     }
 
     /// The neighbors of [`NODE`] out of `ids`, as when it is inserted.
-    fn pick(writer: &HnswIndexWriter, ids: &[u64], cap: usize) -> Result<Vec<u64>> {
-        let by_index = candidates(writer, writer.index_config.distance_metric, ids)?;
-        writer.pick_neighbors(&by_index, cap, |metric| candidates(writer, metric, ids))
+    fn pick(builder: &GraphBuilder<'_>, ids: &[u64], cap: usize) -> Result<Vec<u64>> {
+        let by_index = candidates(builder, builder.index_config.distance_metric, ids)?;
+        builder.pick_neighbors(&by_index, cap, |metric| candidates(builder, metric, ids))
     }
 
     #[test]
     fn free_places_are_filled_by_the_euclidean_distance() -> Result<()> {
-        let mut writer = make_writer(DistanceMetric::DotProduct, &one_long_vector());
+        let writer = make_writer(DistanceMetric::DotProduct, &one_long_vector());
+        let rows = rows_of(&writer.vectors);
+        let mut builder = writer.graph_builder(&rows);
         let ids = [1, 2, 3, 4, 5];
-        assert_eq!(pick(&writer, &ids, 4)?, vec![LONG, 4, 2, 3]);
+        assert_eq!(pick(&builder, &ids, 4)?, vec![LONG, 4, 2, 3]);
         assert_eq!(
-            pick(&writer, &ids, 3)?,
+            pick(&builder, &ids, 3)?,
             vec![LONG, 4, 2],
             "filling must stop at the cap, and not take the place of the long vector"
         );
 
-        writer.fill_metric = None;
+        builder.fill_metric = None;
         assert_eq!(
-            pick(&writer, &ids, 4)?,
+            pick(&builder, &ids, 4)?,
             vec![LONG],
             "the inner product alone must leave places free here"
         );
@@ -3184,14 +3272,18 @@ mod neighbor_fill_tests {
         // distance, it is the nearest one, and 4 is hidden behind 2.
         let vectors = [[1.0, 0.0], [2.0, 0.0], [0.5, 1.5], [0.5, -1.5], [0.4, 1.6]];
         let writer = make_writer(DistanceMetric::DotProduct, &vectors.map(Vec::from));
-        assert_eq!(pick(&writer, &[1, 2, 3, 4], 3)?, vec![1, 2, 3]);
+        let rows = rows_of(&writer.vectors);
+        let builder = writer.graph_builder(&rows);
+        assert_eq!(pick(&builder, &[1, 2, 3, 4], 3)?, vec![1, 2, 3]);
         Ok(())
     }
 
     #[test]
     fn pruning_fills_free_places_in_the_same_way() -> Result<()> {
         let writer = make_writer(DistanceMetric::DotProduct, &one_long_vector());
-        let kept = writer.prune_neighbors(NODE, vec![5, 4, 3, 2, 1], 4)?;
+        let rows = rows_of(&writer.vectors);
+        let builder = writer.graph_builder(&rows);
+        let kept = builder.prune_neighbors(NODE, vec![5, 4, 3, 2, 1], 4)?;
         assert_eq!(kept, vec![LONG, 4, 2, 3]);
         Ok(())
     }
@@ -3199,10 +3291,12 @@ mod neighbor_fill_tests {
     #[test]
     fn nothing_is_searched_for_when_no_place_is_free() -> Result<()> {
         let writer = make_writer(DistanceMetric::DotProduct, &one_long_vector());
-        assert_eq!(writer.fill_metric, Some(DistanceMetric::Euclidean));
+        let rows = rows_of(&writer.vectors);
+        let builder = writer.graph_builder(&rows);
+        assert_eq!(builder.fill_metric, Some(DistanceMetric::Euclidean));
         // As many candidates as places are all kept.
-        let by_index = candidates(&writer, DistanceMetric::DotProduct, &[1, 2])?;
-        let picked = writer.pick_neighbors(&by_index, 2, |_| {
+        let by_index = candidates(&builder, DistanceMetric::DotProduct, &[1, 2])?;
+        let picked = builder.pick_neighbors(&by_index, 2, |_| {
             panic!("a search for places that are not free")
         })?;
         assert_eq!(picked, vec![LONG, 2]);
@@ -3212,8 +3306,10 @@ mod neighbor_fill_tests {
     #[test]
     fn an_error_of_the_second_search_is_returned() -> Result<()> {
         let writer = make_writer(DistanceMetric::DotProduct, &one_long_vector());
-        let by_index = candidates(&writer, DistanceMetric::DotProduct, &[1, 2, 3])?;
-        let error = writer
+        let rows = rows_of(&writer.vectors);
+        let builder = writer.graph_builder(&rows);
+        let by_index = candidates(&builder, DistanceMetric::DotProduct, &[1, 2, 3])?;
+        let error = builder
             .pick_neighbors(&by_index, 2, |_| Err(LaurusError::internal("no search")))
             .expect_err("the error must not be dropped");
         assert!(error.to_string().contains("no search"), "{error}");
@@ -3233,12 +3329,12 @@ mod neighbor_fill_tests {
         ] {
             let expected =
                 (metric == DistanceMetric::DotProduct).then_some(DistanceMetric::Euclidean);
-            assert_eq!(
-                make_writer(metric, &uneven).fill_metric,
-                expected,
-                "{metric:?}"
-            );
-            assert_eq!(make_writer(metric, &equal).fill_metric, None, "{metric:?}");
+            for (vectors, expected) in [(&uneven, expected), (&equal, None)] {
+                let writer = make_writer(metric, vectors);
+                let rows = rows_of(&writer.vectors);
+                let fill_metric = writer.graph_builder(&rows).fill_metric;
+                assert_eq!(fill_metric, expected, "{metric:?}");
+            }
         }
     }
 
@@ -3257,7 +3353,9 @@ mod neighbor_fill_tests {
         ] {
             let vectors: Vec<Vec<f32>> = lengths.iter().map(|&x| vec![0.0, x]).collect();
             let writer = make_writer(DistanceMetric::DotProduct, &vectors);
-            assert_eq!(writer.fill_metric.is_some(), uneven, "{name}");
+            let rows = rows_of(&writer.vectors);
+            let builder = writer.graph_builder(&rows);
+            assert_eq!(builder.fill_metric.is_some(), uneven, "{name}");
         }
     }
 }

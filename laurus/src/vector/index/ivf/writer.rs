@@ -12,7 +12,7 @@ use crate::util::alloc_bounds::checked_capacity;
 use crate::vector::core::distance::DistanceMetric;
 use crate::vector::core::field::{VectorIndexKind, quantizer_support_error};
 use crate::vector::core::quantization::QuantizationMethod;
-use crate::vector::core::vector::Vector;
+use crate::vector::core::vector::{Vector, l2_norm};
 use crate::vector::index::IvfIndexConfig;
 use crate::vector::index::f16_storage::{f16_row_size, write_f16_row};
 use crate::vector::index::field::LegacyVectorFieldWriter;
@@ -24,6 +24,7 @@ use crate::vector::index::quantized_io::{
     train_quant_params_or_neutral, write_quantized_record,
 };
 use crate::vector::index::rerank_sidecar::write_sidecar_streaming;
+use crate::vector::index::row::{Row, check_vector, rows_of};
 use crate::vector::writer::{VectorIndexWriter, VectorIndexWriterConfig};
 use serde::{Deserialize, Serialize};
 
@@ -38,7 +39,7 @@ use serde::{Deserialize, Serialize};
 /// builds reproducible and construction benchmarks stable.
 const KMEANS_RNG_SEED: u64 = 42;
 
-/// How many vectors [`IvfIndexWriter::mean_of`] adds up in one sum, before
+/// How many vectors [`Clustering::mean_of`] adds up in one sum, before
 /// it adds up the sums (Issue #2076).
 ///
 /// The parts are the same on any number of threads, and so is the mean. The
@@ -436,28 +437,9 @@ impl IvfIndexWriter {
 
     /// Validate vectors before adding them.
     fn validate_vectors(&self, vectors: &[(u64, String, Vector)]) -> Result<()> {
-        if vectors.is_empty() {
-            return Ok(());
-        }
-
-        for (doc_id, _field_name, vector) in vectors {
-            if vector.dimension() != self.index_config.dimension {
-                return Err(LaurusError::InvalidOperation(format!(
-                    "Vector {} has dimension {}, expected {}",
-                    doc_id,
-                    vector.dimension(),
-                    self.index_config.dimension
-                )));
-            }
-
-            if !vector.is_valid() {
-                return Err(LaurusError::InvalidOperation(format!(
-                    "Vector {doc_id} contains invalid values (NaN or infinity)"
-                )));
-            }
-        }
-
-        Ok(())
+        vectors.iter().try_for_each(|(doc_id, _, vector)| {
+            check_vector(*doc_id, &vector.data, self.index_config.dimension)
+        })
     }
 
     /// Normalize vectors if configured to do so.
@@ -479,384 +461,15 @@ impl IvfIndexWriter {
         }
     }
 
-    /// The distance that vectors are put into clusters by.
-    ///
-    /// That is the metric of the index, but the cosine distance for
-    /// [`DistanceMetric::DotProduct`]: vectors with about the same direction
-    /// belong together, however long they are (Issue #2090). The inner product
-    /// itself does not work as a distance here. The longest centroids are the
-    /// nearest to nearly every vector, so that a few clusters take most of the
-    /// vectors. And it is below zero for vectors that are alike, so that
-    /// k-means takes the first round for the last one, and k-means++ prefers
-    /// the vectors next to a centroid it has.
-    ///
-    /// Vectors without a length have no direction, and belong together: the
-    /// inner product of each with any query is zero. The cosine distance of
-    /// two of them is 1, though, as from any other vector, so that k-means++
-    /// would take one after the other for a centroid, and k-means would never
-    /// see such a centroid at rest.
-    ///
-    /// The centroids are the means of the vectors as they are, not of unit
-    /// vectors, and a search still compares them with the query by the inner
-    /// product: that of a mean is the average of those of its vectors.
-    fn clustering_distance(&self, a: &Vector, b: &Vector) -> Result<f32> {
-        let metric = self.index_config.distance_metric;
-        if metric != DistanceMetric::DotProduct {
-            return metric.distance(&a.data, &b.data);
+    /// A clustering, without centroids yet, of `rows`, those of the buffer.
+    fn clustering<'a>(&self, rows: &'a [Row<'a>]) -> Clustering<'a> {
+        Clustering {
+            metric: self.index_config.distance_metric,
+            dimension: self.index_config.dimension,
+            parallel_build: self.writer_config.parallel_build,
+            rows,
+            centroids: Vec::new(),
         }
-        let distance = DistanceMetric::Cosine.distance(&a.data, &b.data)?;
-        // Hardly any other two vectors are at 1, so few lengths are taken.
-        if distance == 1.0 && a.norm() == 0.0 && b.norm() == 0.0 {
-            return Ok(0.0);
-        }
-        Ok(distance)
-    }
-
-    /// Train centroids using k-means clustering.
-    fn train_centroids(&mut self) -> Result<()> {
-        if self.vectors.is_empty() {
-            // Issue #889 PR-6: a segmented force-merge can legitimately
-            // reduce a merge window to zero surviving vectors (every
-            // document in it was logically deleted). Represent that as
-            // zero clusters rather than erroring — `build_inverted_lists`,
-            // `write`, and every reader/searcher already handle
-            // `n_clusters == 0` gracefully (their loops just run zero
-            // times), so there is nothing downstream left to special-case.
-            self.index_config.n_clusters = 0;
-            self.centroids.clear();
-            return Ok(());
-        }
-
-        // Issue #889 PR-5: clamp to the available corpus instead of
-        // hard-erroring. `configured_n_clusters` is the ceiling the caller
-        // asked for and is never mutated by training, so the effective
-        // count recovers as the corpus grows across successive
-        // `add_vectors` calls rather than staying permanently shrunk once a
-        // small commit clamps it down.
-        self.index_config.n_clusters = self.configured_n_clusters.min(self.vectors.len()).max(1);
-
-        // Initialize centroids with k-means++
-        self.init_centroids_kmeans_plus_plus()?;
-
-        // Run k-means iterations
-        let max_iterations = 100;
-        let convergence_threshold = 1e-6;
-
-        for _iteration in 0..max_iterations {
-            let old_centroids = self.centroids.clone();
-
-            // Assign vectors to clusters
-            let assignments = self.assign_vectors_to_clusters();
-
-            // Update centroids
-            self.update_centroids(&assignments)?;
-
-            // Check for convergence
-            let convergence = self.compute_convergence(&old_centroids);
-            if convergence < convergence_threshold {
-                break;
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Initialize centroids using k-means++ algorithm.
-    fn init_centroids_kmeans_plus_plus(&mut self) -> Result<()> {
-        use rand::prelude::*;
-        // Deterministic training RNG (Issue #847); see KMEANS_RNG_SEED.
-        let mut rng = rand::rngs::StdRng::seed_from_u64(KMEANS_RNG_SEED);
-
-        self.centroids.clear();
-
-        // Choose first centroid randomly
-        let first_idx = rng.random_range(0..self.vectors.len());
-        self.centroids.push(self.vectors[first_idx].2.clone());
-
-        // Running minimum distance from each vector to its nearest
-        // chosen centroid (Issue #622). The textbook k-means++
-        // formulation folds only the NEWEST centroid into the running
-        // minimum on each pick — O(n·d) per pick, O(n·k·d) total —
-        // replacing the previous full recompute over all chosen
-        // centroids per pick, which was O(n·k²·d). `f32::min` over the
-        // same distance values is exact, so the per-pick weights (and
-        // therefore the RNG sampling sequence and the chosen centroids)
-        // are bit-identical to the previous implementation.
-        let mut min_dists: Vec<f32> = vec![f32::INFINITY; self.vectors.len()];
-
-        // Choose remaining centroids with probability proportional to squared distance
-        for _ in 1..self.index_config.n_clusters {
-            // Fold the most recently chosen centroid into the running
-            // minima (the only centroid the previous minima have not
-            // seen yet).
-            let newest = self
-                .centroids
-                .last()
-                .expect("k-means++ always has at least the first centroid")
-                .clone();
-            self.fold_min_dists(&newest, &mut min_dists);
-
-            // Weights are accumulated serially in vector order so the
-            // floating-point sums match the previous implementation.
-            let mut distances = Vec::with_capacity(self.vectors.len());
-            let mut total_weight = 0.0;
-            for &min_dist in &min_dists {
-                let weight = min_dist * min_dist;
-                distances.push(weight);
-                total_weight += weight;
-            }
-
-            if total_weight == 0.0 {
-                // Fallback to random selection
-                let idx = rng.random_range(0..self.vectors.len());
-                self.centroids.push(self.vectors[idx].2.clone());
-                continue;
-            }
-
-            // Select next centroid based on weighted probability
-            let target = rng.random::<f32>() * total_weight;
-            let mut cumsum = 0.0;
-            let mut selected = false;
-
-            for (i, &weight) in distances.iter().enumerate() {
-                cumsum += weight;
-                if cumsum >= target {
-                    self.centroids.push(self.vectors[i].2.clone());
-                    selected = true;
-                    break;
-                }
-            }
-
-            // Fallback: floating-point precision may prevent cumsum from reaching target
-            if !selected {
-                self.centroids
-                    .push(self.vectors[self.vectors.len() - 1].2.clone());
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Fold `centroid` into the per-vector running minimum distances
-    /// used by k-means++ initialization (Issue #622).
-    ///
-    /// Runs the per-vector scan in parallel under the same gate as
-    /// [`Self::assign_vectors_to_clusters`] (`parallel_build` and more
-    /// than 1000 buffered vectors; always serial on wasm32). Each
-    /// element update is independent, so the parallel result is
-    /// bit-identical to the serial one.
-    ///
-    /// # Arguments
-    ///
-    /// * `centroid` - The newest chosen centroid.
-    /// * `min_dists` - Per-vector running minima, updated in place.
-    fn fold_min_dists(&self, centroid: &Vector, min_dists: &mut [f32]) {
-        // Distance errors contribute `INFINITY`, which leaves the
-        // running minimum unchanged — the same effect the previous
-        // implementation's `unwrap_or(f32::INFINITY)` had.
-        let fold = |(min_dist, (_, _, vector)): (&mut f32, &(u64, String, Vector))| {
-            let dist = self
-                .clustering_distance(vector, centroid)
-                .unwrap_or(f32::INFINITY);
-            *min_dist = min_dist.min(dist);
-        };
-
-        #[cfg(not(target_arch = "wasm32"))]
-        if self.writer_config.parallel_build && self.vectors.len() as u64 > 1000 {
-            min_dists
-                .par_iter_mut()
-                .zip(self.vectors.par_iter())
-                .for_each(fold);
-            return;
-        }
-
-        min_dists.iter_mut().zip(self.vectors.iter()).for_each(fold);
-    }
-
-    /// Assign each vector to its nearest cluster.
-    fn assign_vectors_to_clusters(&self) -> Vec<usize> {
-        #[cfg(not(target_arch = "wasm32"))]
-        if self.writer_config.parallel_build && self.vectors.len() as u64 > 1000 {
-            return self
-                .vectors
-                .par_iter()
-                .map(|(_, _, vector)| self.find_nearest_centroid(vector))
-                .collect();
-        }
-
-        self.vectors
-            .iter()
-            .map(|(_, _, vector)| self.find_nearest_centroid(vector))
-            .collect()
-    }
-
-    /// Find the index of the nearest centroid for a vector.
-    fn find_nearest_centroid(&self, vector: &Vector) -> usize {
-        let mut best_cluster = 0;
-        let mut best_distance = f32::INFINITY;
-
-        for (i, centroid) in self.centroids.iter().enumerate() {
-            if let Ok(distance) = self.clustering_distance(vector, centroid)
-                && distance < best_distance
-            {
-                best_distance = distance;
-                best_cluster = i;
-            }
-        }
-
-        best_cluster
-    }
-
-    /// Move each centroid to the mean of the vectors assigned to it. One
-    /// without any stays where it is.
-    ///
-    /// The vectors are grouped by cluster first, so that a cluster has only
-    /// the sums of [`Self::mean_of`], rather than one for each part that all
-    /// the vectors are split into. Those took more memory than the vectors
-    /// (Issue #2076).
-    ///
-    /// Runs in parallel under the same gate as
-    /// [`Self::assign_vectors_to_clusters`], with the same result.
-    ///
-    /// # Arguments
-    ///
-    /// * `assignments` - The cluster of each buffered vector.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if there are more vectors than a `u32` can index.
-    fn update_centroids(&mut self, assignments: &[usize]) -> Result<()> {
-        let members = IvfInvertedLists::group(assignments, self.centroids.len())?;
-        let means = self.means_of(&members);
-        for (centroid, mean) in self.centroids.iter_mut().zip(means) {
-            if let Some(mean) = mean {
-                *centroid = mean;
-            }
-        }
-        Ok(())
-    }
-
-    /// The mean of each cluster of `members`, `None` for one without
-    /// vectors.
-    fn means_of(&self, members: &IvfInvertedLists) -> Vec<Option<Vector>> {
-        let mean = |cluster| self.mean_of(members.cluster(cluster));
-
-        #[cfg(not(target_arch = "wasm32"))]
-        if self.writer_config.parallel_build && self.vectors.len() as u64 > 1000 {
-            return (0..members.cluster_count())
-                .into_par_iter()
-                .map(mean)
-                .collect();
-        }
-
-        (0..members.cluster_count()).map(mean).collect()
-    }
-
-    /// The mean of the buffered vectors that `members` index, or `None` when
-    /// there are none.
-    fn mean_of(&self, members: &[u32]) -> Option<Vector> {
-        let mut sums = self.sums_of_parts(members).into_iter();
-        let mut mean = sums.next()?;
-        for sum in sums {
-            add_to(&mut mean, &sum);
-        }
-        for value in &mut mean {
-            *value /= members.len() as f32;
-        }
-        Some(Vector::new(mean))
-    }
-
-    /// The sum of every [`MEAN_PART`] of the buffered vectors that `members`
-    /// index, in their order.
-    fn sums_of_parts(&self, members: &[u32]) -> Vec<Vec<f32>> {
-        let sum = |part: &[u32]| {
-            let mut sum = vec![0.0_f32; self.index_config.dimension];
-            for &idx in part {
-                add_to(&mut sum, &self.vectors[idx as usize].2.data);
-            }
-            sum
-        };
-
-        #[cfg(not(target_arch = "wasm32"))]
-        if self.writer_config.parallel_build && members.len() > MEAN_PART {
-            return members.par_chunks(MEAN_PART).map(sum).collect();
-        }
-
-        members.chunks(MEAN_PART).map(sum).collect()
-    }
-
-    /// Compute convergence metric between old and new centroids.
-    fn compute_convergence(&self, old_centroids: &[Vector]) -> f32 {
-        if old_centroids.len() != self.centroids.len() {
-            return f32::INFINITY;
-        }
-
-        let mut total_movement = 0.0;
-
-        for (old, new) in old_centroids.iter().zip(self.centroids.iter()) {
-            if let Ok(distance) = self.clustering_distance(old, new) {
-                total_movement += distance;
-            }
-        }
-
-        total_movement / self.centroids.len() as f32
-    }
-
-    /// Build inverted lists by assigning vectors to clusters.
-    ///
-    /// Issue #629: represents the result as a CSR permutation
-    /// (`IvfInvertedLists`) instead of `n_clusters` owned
-    /// `Vec<(u64, String, Vector)>` copies.
-    fn build_inverted_lists(&mut self) -> Result<()> {
-        let n_clusters = self.index_config.n_clusters;
-        self.inverted_lists.clear();
-
-        if self.vectors.is_empty() || n_clusters == 0 {
-            self.inverted_lists.offsets = vec![0; n_clusters + 1];
-            return Ok(());
-        }
-
-        // Assignment pass: reuses the already-parallelized
-        // `assign_vectors_to_clusters` (previously only used by
-        // `train_centroids`'s Lloyd loop) instead of a serial
-        // `find_nearest_centroid` loop of its own.
-        let assignments = self.assign_vectors_to_clusters();
-
-        // Each cluster gets its vectors in their buffered order, before the
-        // doc_id sort below.
-        self.inverted_lists = IvfInvertedLists::group(&assignments, n_clusters)?;
-
-        // Sort each cluster window by document ID. Must be a *stable*
-        // sort: multiple fields of the same doc_id (or exact duplicate
-        // records prior to merge-time dedup) can land in the same
-        // cluster, and the previous per-list `sort_by_key` (also stable)
-        // resolved ties by original insertion order.
-        #[cfg(not(target_arch = "wasm32"))]
-        if self.writer_config.parallel_build && self.vectors.len() as u64 > 1000 {
-            let offsets = self.inverted_lists.offsets.clone();
-            let vectors = &self.vectors;
-            let mut rest = self.inverted_lists.order.as_mut_slice();
-            let mut windows: Vec<&mut [u32]> = Vec::with_capacity(n_clusters);
-            for i in 0..n_clusters {
-                let width = offsets[i + 1] - offsets[i];
-                let (window, remainder) = rest.split_at_mut(width);
-                windows.push(window);
-                rest = remainder;
-            }
-            windows.par_iter_mut().for_each(|window| {
-                window.sort_by_key(|&idx| vectors[idx as usize].0);
-            });
-            return Ok(());
-        }
-
-        for i in 0..n_clusters {
-            let start = self.inverted_lists.offsets[i];
-            let end = self.inverted_lists.offsets[i + 1];
-            let vectors = &self.vectors;
-            self.inverted_lists.order[start..end].sort_by_key(|&idx| vectors[idx as usize].0);
-        }
-
-        Ok(())
     }
 
     /// Check for memory limits.
@@ -886,6 +499,387 @@ impl IvfIndexWriter {
     pub fn centroids(&self) -> &[Vector] {
         &self.centroids
     }
+}
+
+/// Puts the rows of a segment into clusters with k-means.
+struct Clustering<'a> {
+    metric: DistanceMetric,
+    dimension: usize,
+    /// Whether to use all threads for more than 1000 rows.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    parallel_build: bool,
+    rows: &'a [Row<'a>],
+    centroids: Vec<Vector>,
+}
+
+impl Clustering<'_> {
+    /// Train centroids using k-means clustering.
+    ///
+    /// # Arguments
+    ///
+    /// * `most_clusters` - The cluster count the caller asks for. There are
+    ///   never more clusters than rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there are more rows than a `u32` can index.
+    fn train_centroids(&mut self, most_clusters: usize) -> Result<()> {
+        self.centroids.clear();
+        if self.rows.is_empty() {
+            // Issue #889 PR-6: a segmented force-merge can legitimately
+            // reduce a merge window to zero surviving vectors (every
+            // document in it was logically deleted). Represent that as
+            // zero clusters rather than erroring — `build_inverted_lists`,
+            // `write`, and every reader/searcher already handle
+            // `n_clusters == 0` gracefully (their loops just run zero
+            // times), so there is nothing downstream left to special-case.
+            return Ok(());
+        }
+
+        // Initialize centroids with k-means++. Issue #889 PR-5: clamp to the
+        // available corpus instead of hard-erroring.
+        self.init_centroids_kmeans_plus_plus(most_clusters.min(self.rows.len()).max(1));
+
+        // Run k-means iterations
+        let max_iterations = 100;
+        let convergence_threshold = 1e-6;
+
+        for _iteration in 0..max_iterations {
+            let old_centroids = self.centroids.clone();
+
+            // Assign vectors to clusters
+            let assignments = self.assign_vectors_to_clusters();
+
+            // Update centroids
+            self.update_centroids(&assignments)?;
+
+            // Check for convergence
+            let convergence = self.compute_convergence(&old_centroids);
+            if convergence < convergence_threshold {
+                break;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Initialize centroids using k-means++ algorithm.
+    fn init_centroids_kmeans_plus_plus(&mut self, n_clusters: usize) {
+        use rand::prelude::*;
+        // Deterministic training RNG (Issue #847); see KMEANS_RNG_SEED.
+        let mut rng = rand::rngs::StdRng::seed_from_u64(KMEANS_RNG_SEED);
+
+        let rows = self.rows;
+        let copy = |idx: usize| Vector::new(rows[idx].values.to_vec());
+
+        // Choose first centroid randomly
+        let first_idx = rng.random_range(0..self.rows.len());
+        self.centroids.push(copy(first_idx));
+
+        // Running minimum distance from each vector to its nearest
+        // chosen centroid (Issue #622). The textbook k-means++
+        // formulation folds only the NEWEST centroid into the running
+        // minimum on each pick — O(n·d) per pick, O(n·k·d) total —
+        // replacing the previous full recompute over all chosen
+        // centroids per pick, which was O(n·k²·d). `f32::min` over the
+        // same distance values is exact, so the per-pick weights (and
+        // therefore the RNG sampling sequence and the chosen centroids)
+        // are bit-identical to the previous implementation.
+        let mut min_dists: Vec<f32> = vec![f32::INFINITY; self.rows.len()];
+
+        // Choose remaining centroids with probability proportional to squared distance
+        for _ in 1..n_clusters {
+            // Fold the most recently chosen centroid into the running
+            // minima (the only centroid the previous minima have not
+            // seen yet).
+            let newest = self
+                .centroids
+                .last()
+                .expect("k-means++ always has at least the first centroid")
+                .clone();
+            self.fold_min_dists(&newest, &mut min_dists);
+
+            // Weights are accumulated serially in vector order so the
+            // floating-point sums match the previous implementation.
+            let mut distances = Vec::with_capacity(self.rows.len());
+            let mut total_weight = 0.0;
+            for &min_dist in &min_dists {
+                let weight = min_dist * min_dist;
+                distances.push(weight);
+                total_weight += weight;
+            }
+
+            if total_weight == 0.0 {
+                // Fallback to random selection
+                let idx = rng.random_range(0..self.rows.len());
+                self.centroids.push(copy(idx));
+                continue;
+            }
+
+            // Select next centroid based on weighted probability
+            let target = rng.random::<f32>() * total_weight;
+            let mut cumsum = 0.0;
+            let mut selected = false;
+
+            for (i, &weight) in distances.iter().enumerate() {
+                cumsum += weight;
+                if cumsum >= target {
+                    self.centroids.push(copy(i));
+                    selected = true;
+                    break;
+                }
+            }
+
+            // Fallback: floating-point precision may prevent cumsum from reaching target
+            if !selected {
+                self.centroids.push(copy(rows.len() - 1));
+            }
+        }
+    }
+
+    /// Fold `centroid` into the per-vector running minimum distances
+    /// used by k-means++ initialization (Issue #622).
+    ///
+    /// Runs the per-vector scan in parallel under the same gate as
+    /// [`Self::assign_vectors_to_clusters`] (`parallel_build` and more
+    /// than 1000 rows; always serial on wasm32). Each element update is
+    /// independent, so the parallel result is bit-identical to the serial
+    /// one.
+    ///
+    /// # Arguments
+    ///
+    /// * `centroid` - The newest chosen centroid.
+    /// * `min_dists` - Per-vector running minima, updated in place.
+    fn fold_min_dists(&self, centroid: &Vector, min_dists: &mut [f32]) {
+        // Distance errors contribute `INFINITY`, which leaves the
+        // running minimum unchanged — the same effect the previous
+        // implementation's `unwrap_or(f32::INFINITY)` had.
+        let fold = |(min_dist, row): (&mut f32, &Row<'_>)| {
+            let dist = clustering_distance(self.metric, row.values, &centroid.data)
+                .unwrap_or(f32::INFINITY);
+            *min_dist = min_dist.min(dist);
+        };
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.parallel_build && self.rows.len() as u64 > 1000 {
+            min_dists
+                .par_iter_mut()
+                .zip(self.rows.par_iter())
+                .for_each(fold);
+            return;
+        }
+
+        min_dists.iter_mut().zip(self.rows.iter()).for_each(fold);
+    }
+
+    /// Assign each vector to its nearest cluster.
+    fn assign_vectors_to_clusters(&self) -> Vec<usize> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.parallel_build && self.rows.len() as u64 > 1000 {
+            return self
+                .rows
+                .par_iter()
+                .map(|row| self.find_nearest_centroid(row.values))
+                .collect();
+        }
+
+        self.rows
+            .iter()
+            .map(|row| self.find_nearest_centroid(row.values))
+            .collect()
+    }
+
+    /// Find the index of the nearest centroid for a vector.
+    fn find_nearest_centroid(&self, vector: &[f32]) -> usize {
+        let mut best_cluster = 0;
+        let mut best_distance = f32::INFINITY;
+
+        for (i, centroid) in self.centroids.iter().enumerate() {
+            if let Ok(distance) = clustering_distance(self.metric, vector, &centroid.data)
+                && distance < best_distance
+            {
+                best_distance = distance;
+                best_cluster = i;
+            }
+        }
+
+        best_cluster
+    }
+
+    /// Move each centroid to the mean of the vectors assigned to it. One
+    /// without any stays where it is.
+    ///
+    /// The vectors are grouped by cluster first, so that a cluster has only
+    /// the sums of [`Self::mean_of`], rather than one for each part that all
+    /// the vectors are split into. Those took more memory than the vectors
+    /// (Issue #2076).
+    ///
+    /// Runs in parallel under the same gate as
+    /// [`Self::assign_vectors_to_clusters`], with the same result.
+    ///
+    /// # Arguments
+    ///
+    /// * `assignments` - The cluster of each row.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there are more vectors than a `u32` can index.
+    fn update_centroids(&mut self, assignments: &[usize]) -> Result<()> {
+        let members = IvfInvertedLists::group(assignments, self.centroids.len())?;
+        let means = self.means_of(&members);
+        for (centroid, mean) in self.centroids.iter_mut().zip(means) {
+            if let Some(mean) = mean {
+                *centroid = mean;
+            }
+        }
+        Ok(())
+    }
+
+    /// The mean of each cluster of `members`, `None` for one without
+    /// vectors.
+    fn means_of(&self, members: &IvfInvertedLists) -> Vec<Option<Vector>> {
+        let mean = |cluster| self.mean_of(members.cluster(cluster));
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.parallel_build && self.rows.len() as u64 > 1000 {
+            return (0..members.cluster_count())
+                .into_par_iter()
+                .map(mean)
+                .collect();
+        }
+
+        (0..members.cluster_count()).map(mean).collect()
+    }
+
+    /// The mean of the rows that `members` index, or `None` when there are
+    /// none.
+    fn mean_of(&self, members: &[u32]) -> Option<Vector> {
+        let mut sums = self.sums_of_parts(members).into_iter();
+        let mut mean = sums.next()?;
+        for sum in sums {
+            add_to(&mut mean, &sum);
+        }
+        for value in &mut mean {
+            *value /= members.len() as f32;
+        }
+        Some(Vector::new(mean))
+    }
+
+    /// The sum of every [`MEAN_PART`] of the rows that `members` index, in
+    /// their order.
+    fn sums_of_parts(&self, members: &[u32]) -> Vec<Vec<f32>> {
+        let sum = |part: &[u32]| {
+            let mut sum = vec![0.0_f32; self.dimension];
+            for &idx in part {
+                add_to(&mut sum, self.rows[idx as usize].values);
+            }
+            sum
+        };
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.parallel_build && members.len() > MEAN_PART {
+            return members.par_chunks(MEAN_PART).map(sum).collect();
+        }
+
+        members.chunks(MEAN_PART).map(sum).collect()
+    }
+
+    /// Compute convergence metric between old and new centroids.
+    fn compute_convergence(&self, old_centroids: &[Vector]) -> f32 {
+        if old_centroids.len() != self.centroids.len() {
+            return f32::INFINITY;
+        }
+
+        let mut total_movement = 0.0;
+
+        for (old, new) in old_centroids.iter().zip(self.centroids.iter()) {
+            if let Ok(distance) = clustering_distance(self.metric, &old.data, &new.data) {
+                total_movement += distance;
+            }
+        }
+
+        total_movement / self.centroids.len() as f32
+    }
+
+    /// Build inverted lists by assigning vectors to clusters.
+    ///
+    /// Issue #629: represents the result as a CSR permutation
+    /// (`IvfInvertedLists`) instead of `n_clusters` owned
+    /// `Vec<(u64, String, Vector)>` copies.
+    fn build_inverted_lists(&self) -> Result<IvfInvertedLists> {
+        let n_clusters = self.centroids.len();
+
+        // Assignment pass: reuses the already-parallelized
+        // `assign_vectors_to_clusters` (previously only used by
+        // `train_centroids`'s Lloyd loop) instead of a serial
+        // `find_nearest_centroid` loop of its own.
+        let assignments = self.assign_vectors_to_clusters();
+
+        // Each cluster gets its rows in their order, before the doc_id sort
+        // below.
+        let mut lists = IvfInvertedLists::group(&assignments, n_clusters)?;
+
+        // Sort each cluster window by document ID. Must be a *stable*
+        // sort: multiple fields of the same doc_id (or exact duplicate
+        // records prior to merge-time dedup) can land in the same
+        // cluster, and the previous per-list `sort_by_key` (also stable)
+        // resolved ties by original insertion order.
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.parallel_build && self.rows.len() as u64 > 1000 {
+            let offsets = &lists.offsets;
+            let mut rest = lists.order.as_mut_slice();
+            let mut windows: Vec<&mut [u32]> = Vec::with_capacity(n_clusters);
+            for i in 0..n_clusters {
+                let width = offsets[i + 1] - offsets[i];
+                let (window, remainder) = rest.split_at_mut(width);
+                windows.push(window);
+                rest = remainder;
+            }
+            windows.par_iter_mut().for_each(|window| {
+                window.sort_by_key(|&idx| self.rows[idx as usize].doc_id);
+            });
+            return Ok(lists);
+        }
+
+        for i in 0..n_clusters {
+            let (start, end) = (lists.offsets[i], lists.offsets[i + 1]);
+            lists.order[start..end].sort_by_key(|&idx| self.rows[idx as usize].doc_id);
+        }
+
+        Ok(lists)
+    }
+}
+
+/// The distance that vectors are put into clusters by.
+///
+/// That is `metric`, the one of the index, but the cosine distance for
+/// [`DistanceMetric::DotProduct`]: vectors with about the same direction
+/// belong together, however long they are (Issue #2090). The inner product
+/// itself does not work as a distance here. The longest centroids are the
+/// nearest to nearly every vector, so that a few clusters take most of the
+/// vectors. And it is below zero for vectors that are alike, so that
+/// k-means takes the first round for the last one, and k-means++ prefers
+/// the vectors next to a centroid it has.
+///
+/// Vectors without a length have no direction, and belong together: the
+/// inner product of each with any query is zero. The cosine distance of
+/// two of them is 1, though, as from any other vector, so that k-means++
+/// would take one after the other for a centroid, and k-means would never
+/// see such a centroid at rest.
+///
+/// The centroids are the means of the vectors as they are, not of unit
+/// vectors, and a search still compares them with the query by the inner
+/// product: that of a mean is the average of those of its vectors.
+fn clustering_distance(metric: DistanceMetric, a: &[f32], b: &[f32]) -> Result<f32> {
+    if metric != DistanceMetric::DotProduct {
+        return metric.distance(a, b);
+    }
+    let distance = DistanceMetric::Cosine.distance(a, b)?;
+    // Hardly any other two vectors are at 1, so few lengths are taken.
+    if distance == 1.0 && l2_norm(a) == 0.0 && l2_norm(b) == 0.0 {
+        return Ok(0.0);
+    }
+    Ok(distance)
 }
 
 /// Add `values` to `sum`, component by component.
@@ -963,6 +957,7 @@ impl IvfIndexWriter {
             .map(|s| s.cluster_id)
             .collect();
 
+        let metric = self.index_config.distance_metric;
         let merged_count = sparse_indices.len();
         let mut moves = Vec::new();
 
@@ -972,9 +967,11 @@ impl IvfIndexWriter {
             let mut best_dist = f32::INFINITY;
 
             for &target_idx in &non_sparse_indices {
-                if let Ok(dist) =
-                    self.clustering_distance(sparse_centroid, &self.centroids[target_idx])
-                    && dist < best_dist
+                if let Ok(dist) = clustering_distance(
+                    metric,
+                    &sparse_centroid.data,
+                    &self.centroids[target_idx].data,
+                ) && dist < best_dist
                 {
                     best_dist = dist;
                     best_target = target_idx;
@@ -1015,8 +1012,10 @@ impl IvfIndexWriter {
         self.index_config.n_clusters = self.centroids.len();
 
         // Update centroids for the merged clusters (re-average)
+        let rows = rows_of(&self.vectors);
+        let clustering = self.clustering(&rows);
         for i in 0..self.centroids.len() {
-            if let Some(mean) = self.mean_of(self.inverted_lists.cluster(i)) {
+            if let Some(mean) = clustering.mean_of(self.inverted_lists.cluster(i)) {
                 self.centroids[i] = mean;
             }
         }
@@ -1144,12 +1143,13 @@ impl IvfIndexWriter {
                   f32::INFINITY above) into the second partition"
     )]
     fn assign_to_two(&self, window: &[u32], c1: &Vector, c2: &Vector) -> Vec<bool> {
+        let metric = self.index_config.distance_metric;
         window
             .iter()
             .map(|&idx| {
-                let vec = &self.vectors[idx as usize].2;
-                let d1 = self.clustering_distance(vec, c1).unwrap_or(f32::INFINITY);
-                let d2 = self.clustering_distance(vec, c2).unwrap_or(f32::INFINITY);
+                let vec = &self.vectors[idx as usize].2.data;
+                let d1 = clustering_distance(metric, vec, &c1.data).unwrap_or(f32::INFINITY);
+                let d2 = clustering_distance(metric, vec, &c2.data).unwrap_or(f32::INFINITY);
                 !(d1 < d2)
             })
             .collect()
@@ -1247,10 +1247,20 @@ impl VectorIndexWriter for IvfIndexWriter {
         // `train_centroids` handles the empty-vectors case itself (Issue
         // #889 PR-6: zero clusters, not an error) — no separate guard
         // needed here.
-        self.train_centroids()?;
+        let rows = rows_of(&self.vectors);
+        let mut clustering = self.clustering(&rows);
+        clustering.train_centroids(self.configured_n_clusters)?;
 
         // Build inverted lists
-        self.build_inverted_lists()?;
+        self.inverted_lists = clustering.build_inverted_lists()?;
+        self.centroids = clustering.centroids;
+
+        // Issue #889 PR-5: `configured_n_clusters` is the ceiling the caller
+        // asked for and is never mutated by training, so the effective
+        // count recovers as the corpus grows across successive
+        // `add_vectors` calls rather than staying permanently shrunk once a
+        // small commit clamps it down.
+        self.index_config.n_clusters = self.centroids.len();
 
         self.is_finalized = true;
         Ok(())
@@ -1303,165 +1313,24 @@ impl VectorIndexWriter for IvfIndexWriter {
     }
 
     fn write(&self) -> Result<()> {
-        use std::io::Write;
-
         if !self.is_finalized {
             return Err(LaurusError::InvalidOperation(
                 "Index must be finalized before writing".to_string(),
             ));
         }
-        // Field definitions reject this (Issue #1457); refuse here as well so
-        // a config built directly cannot store int8 under a PQ quantizer.
-        if let Some(reason) =
-            quantizer_support_error(VectorIndexKind::Ivf, self.index_config.quantization_method)
-        {
-            return Err(LaurusError::InvalidOperation(reason));
-        }
-
         let storage = self
             .storage
             .as_ref()
             .ok_or_else(|| LaurusError::InvalidOperation("No storage configured".to_string()))?;
 
-        // Write to a temp file and atomically rename into place (Issue #889,
-        // matching HNSW's #784 pattern) so a crash mid-write leaves the
-        // previously committed `.ivf` intact instead of a truncated,
-        // unreadable segment.
-        let file_name = format!("{}.ivf", self.path);
-        let tmp_name = format!("{}.ivf.tmp", self.path);
-        let mut output = storage.create_output(&tmp_name)?;
-
-        // Write metadata
-        let vector_count: u32 = self.vectors.len().try_into().map_err(|_| {
-            LaurusError::InvalidOperation(format!(
-                "Vector count {} exceeds u32::MAX",
-                self.vectors.len()
-            ))
-        })?;
-        output.write_all(&vector_count.to_le_bytes())?;
-        output.write_all(&(self.index_config.dimension as u32).to_le_bytes())?;
-        output.write_all(&(self.index_config.n_clusters as u32).to_le_bytes())?;
-        output.write_all(&(self.index_config.n_probe as u32).to_le_bytes())?;
-
-        // Write centroids (kept as f32 - they're cluster centers used
-        // for partition assignment at search time, not part of the
-        // segment vector data the LVS1 header describes).
-        for centroid in &self.centroids {
-            for value in centroid.data.iter() {
-                output.write_all(&value.to_le_bytes())?;
-            }
-        }
-
-        debug_assert_eq!(
-            self.centroids.len(),
-            self.inverted_lists.cluster_count(),
-            "centroid count must match the CSR cluster count"
-        );
-        // The LVS1 header's `vector_count` (written above from
-        // `self.vectors.len()`) and every downstream count derived from
-        // `self.inverted_lists.order` (the record count below, and the
-        // rerank sidecar's vector count) must agree, or the segment or
-        // its sidecar becomes unreadable. Today they agree only via a
-        // non-local invariant in `build_inverted_lists` (`order` is
-        // always sized to `self.vectors.len()`); this documents and
-        // enforces it (Issue #1151).
-        debug_assert_eq!(
-            self.inverted_lists.order.len(),
-            self.vectors.len(),
-            "CSR order must cover every buffered vector exactly once"
-        );
-
-        // Per-segment field-name dictionary (Issue #633): ids assigned in
-        // first-appearance order over the cluster-grouped emission order
-        // below.
-        let (field_dict, field_ids) = build_field_dict(
-            self.inverted_lists
-                .order
-                .iter()
-                .map(|&idx| self.vectors[idx as usize].1.as_str()),
-        )?;
-        let dimension = self.index_config.dimension;
-        let float16 = self.index_config.quantization_method == QuantizationMethod::Float16;
-
-        // Issue #623: Float16 has nothing to train. Otherwise (Issue #481
-        // Stage 1, Step 7) train per-segment SQ params on ALL vectors
-        // across ALL inverted lists (segment-wide single (offset, scale)
-        // pair). PQ never gets here: it was refused above.
-        // `self.inverted_lists.order` is already in cluster-grouped
-        // emission order (Issue #629).
-        let params = if float16 {
-            VectorSegmentHeader::float16()
-                .with_field_dict(field_dict)
-                .write_to(&mut output)?;
-            None
-        } else {
-            let params = train_quant_params_or_neutral(
-                self.inverted_lists
-                    .order
-                    .iter()
-                    .map(|&idx| self.vectors[idx as usize].2.data.as_slice()),
-            )?;
-            VectorSegmentHeader::scalar_8bit(params)
-                .with_version(VERSION_FIELD_DICT)
-                .with_field_dict(field_dict)
-                .write_to(&mut output)?;
-            Some(params)
-        };
-
-        // Write the inverted lists, encoding each record in place as its
-        // cluster window is walked (Issue #1151: no per-record allocation).
-        let mut scratch = Vec::with_capacity(f16_row_size(dimension));
-        for i in 0..self.inverted_lists.cluster_count() {
-            let window = self.inverted_lists.cluster(i);
-            output.write_all(&(window.len() as u32).to_le_bytes())?;
-            for &idx in window {
-                let (doc_id, field_name, v) = &self.vectors[idx as usize];
-                output.write_all(&doc_id.to_le_bytes())?;
-                output.write_all(&field_ids[field_name.as_str()].to_le_bytes())?;
-                match &params {
-                    // Quantized payload (dim int8 + sum_q + norm_q).
-                    Some(params) => {
-                        let meta = quantize_into(params, dimension, &v.data, &mut scratch)?;
-                        write_quantized_record(&mut output, &scratch, meta)?;
-                    }
-                    None => write_f16_row(&mut output, dimension, &v.data, &mut scratch)?,
-                }
-            }
-        }
-
-        // Close with an fsync BEFORE the rename (mirrors HNSW's #882 review
-        // fix): a flush alone leaves the content in the page cache, so a
-        // power loss could surface a published-but-hollow segment file.
-        output.close()?;
-        storage.rename_file(&tmp_name, &file_name)?;
-
-        // Stage 2 (Issue #481, extended to IVF by #650 PR-2 / #932): emit
-        // the optional LRS1 rerank sidecar alongside the main int8 segment.
-        // The payload walks `self.inverted_lists.order` again — the same
-        // cluster-grouped order the records above were emitted in — so
-        // the reader's (sidecar position) -> (record position) mapping is
-        // the identity, mirroring HNSW.
-        if let Some(rerank_kind) = self.index_config.rerank_storage {
-            let sidecar_name = format!("{}.f32", file_name);
-            let sidecar_tmp = format!("{}.f32.tmp", file_name);
-            let mut sidecar_out = storage.create_output(&sidecar_tmp)?;
-            write_sidecar_streaming(
-                &mut sidecar_out,
-                rerank_kind,
-                self.index_config.dimension as u32,
-                self.inverted_lists
-                    .order
-                    .iter()
-                    .map(|&idx| self.vectors[idx as usize].2.data.as_slice()),
-            )?;
-            // Close with an fsync BEFORE the rename, same as the main
-            // segment file above (Issue #1348): a flush alone leaves the
-            // content in the page cache, so a power loss could surface a
-            // published-but-hollow sidecar.
-            sidecar_out.close()?;
-            storage.rename_file(&sidecar_tmp, &sidecar_name)?;
-        }
-        Ok(())
+        Self::write_segment(
+            storage.as_ref(),
+            &self.path,
+            &self.index_config,
+            &rows_of(&self.vectors),
+            &self.centroids,
+            &self.inverted_lists,
+        )
     }
 
     fn has_storage(&self) -> bool {
@@ -1561,6 +1430,170 @@ impl VectorIndexWriter for IvfIndexWriter {
         )?;
 
         Ok(Arc::new(reader))
+    }
+}
+
+impl IvfIndexWriter {
+    /// Write a segment, and its f32 sidecar if the field has one.
+    ///
+    /// # Arguments
+    ///
+    /// * `storage` - Where to write it.
+    /// * `path` - Its name, without an extension.
+    /// * `config` - The config of the field.
+    /// * `rows` - Its vectors.
+    /// * `centroids` - The centroids of its clusters.
+    /// * `lists` - The rows of each cluster, in the order to write them in.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an IVF index does not support the quantizer of
+    /// the field, there are more rows than a `u32` can count, or the storage
+    /// fails.
+    fn write_segment(
+        storage: &dyn Storage,
+        path: &str,
+        config: &IvfIndexConfig,
+        rows: &[Row<'_>],
+        centroids: &[Vector],
+        lists: &IvfInvertedLists,
+    ) -> Result<()> {
+        use std::io::Write;
+
+        // Field definitions reject this (Issue #1457); refuse here as well so
+        // a config built directly cannot store int8 under a PQ quantizer.
+        if let Some(reason) =
+            quantizer_support_error(VectorIndexKind::Ivf, config.quantization_method)
+        {
+            return Err(LaurusError::InvalidOperation(reason));
+        }
+
+        // Write to a temp file and atomically rename into place (Issue #889,
+        // matching HNSW's #784 pattern) so a crash mid-write leaves the
+        // previously committed `.ivf` intact instead of a truncated,
+        // unreadable segment.
+        let file_name = format!("{path}.ivf");
+        let tmp_name = format!("{path}.ivf.tmp");
+        let mut output = storage.create_output(&tmp_name)?;
+
+        // Write metadata
+        let vector_count: u32 = rows.len().try_into().map_err(|_| {
+            LaurusError::InvalidOperation(format!("Vector count {} exceeds u32::MAX", rows.len()))
+        })?;
+        output.write_all(&vector_count.to_le_bytes())?;
+        output.write_all(&(config.dimension as u32).to_le_bytes())?;
+        output.write_all(&(centroids.len() as u32).to_le_bytes())?;
+        output.write_all(&(config.n_probe as u32).to_le_bytes())?;
+
+        // Write centroids (kept as f32 - they're cluster centers used
+        // for partition assignment at search time, not part of the
+        // segment vector data the LVS1 header describes).
+        for centroid in centroids {
+            for value in centroid.data.iter() {
+                output.write_all(&value.to_le_bytes())?;
+            }
+        }
+
+        debug_assert_eq!(
+            centroids.len(),
+            lists.cluster_count(),
+            "centroid count must match the CSR cluster count"
+        );
+        // The LVS1 header's `vector_count` (written above from
+        // `rows.len()`) and every downstream count derived from
+        // `lists.order` (the record count below, and the
+        // rerank sidecar's vector count) must agree, or the segment or
+        // its sidecar becomes unreadable. Today they agree only via a
+        // non-local invariant in `build_inverted_lists` (`order` is
+        // always sized to `rows.len()`); this documents and
+        // enforces it (Issue #1151).
+        debug_assert_eq!(
+            lists.order.len(),
+            rows.len(),
+            "CSR order must cover every row exactly once"
+        );
+
+        // Per-segment field-name dictionary (Issue #633): ids assigned in
+        // first-appearance order over the cluster-grouped emission order
+        // below.
+        let (field_dict, field_ids) =
+            build_field_dict(lists.order.iter().map(|&idx| rows[idx as usize].field))?;
+        let dimension = config.dimension;
+        let float16 = config.quantization_method == QuantizationMethod::Float16;
+
+        // Issue #623: Float16 has nothing to train. Otherwise (Issue #481
+        // Stage 1, Step 7) train per-segment SQ params on ALL vectors
+        // across ALL inverted lists (segment-wide single (offset, scale)
+        // pair). PQ never gets here: it was refused above.
+        // `lists.order` is already in cluster-grouped
+        // emission order (Issue #629).
+        let params = if float16 {
+            VectorSegmentHeader::float16()
+                .with_field_dict(field_dict)
+                .write_to(&mut output)?;
+            None
+        } else {
+            let params = train_quant_params_or_neutral(
+                lists.order.iter().map(|&idx| rows[idx as usize].values),
+            )?;
+            VectorSegmentHeader::scalar_8bit(params)
+                .with_version(VERSION_FIELD_DICT)
+                .with_field_dict(field_dict)
+                .write_to(&mut output)?;
+            Some(params)
+        };
+
+        // Write the inverted lists, encoding each record in place as its
+        // cluster window is walked (Issue #1151: no per-record allocation).
+        let mut scratch = Vec::with_capacity(f16_row_size(dimension));
+        for i in 0..lists.cluster_count() {
+            let window = lists.cluster(i);
+            output.write_all(&(window.len() as u32).to_le_bytes())?;
+            for &idx in window {
+                let row = &rows[idx as usize];
+                output.write_all(&row.doc_id.to_le_bytes())?;
+                output.write_all(&field_ids[row.field].to_le_bytes())?;
+                match &params {
+                    // Quantized payload (dim int8 + sum_q + norm_q).
+                    Some(params) => {
+                        let meta = quantize_into(params, dimension, row.values, &mut scratch)?;
+                        write_quantized_record(&mut output, &scratch, meta)?;
+                    }
+                    None => write_f16_row(&mut output, dimension, row.values, &mut scratch)?,
+                }
+            }
+        }
+
+        // Close with an fsync BEFORE the rename (mirrors HNSW's #882 review
+        // fix): a flush alone leaves the content in the page cache, so a
+        // power loss could surface a published-but-hollow segment file.
+        output.close()?;
+        storage.rename_file(&tmp_name, &file_name)?;
+
+        // Stage 2 (Issue #481, extended to IVF by #650 PR-2 / #932): emit
+        // the optional LRS1 rerank sidecar alongside the main int8 segment.
+        // The payload walks `lists.order` again — the same
+        // cluster-grouped order the records above were emitted in — so
+        // the reader's (sidecar position) -> (record position) mapping is
+        // the identity, mirroring HNSW.
+        if let Some(rerank_kind) = config.rerank_storage {
+            let sidecar_name = format!("{}.f32", file_name);
+            let sidecar_tmp = format!("{}.f32.tmp", file_name);
+            let mut sidecar_out = storage.create_output(&sidecar_tmp)?;
+            write_sidecar_streaming(
+                &mut sidecar_out,
+                rerank_kind,
+                config.dimension as u32,
+                lists.order.iter().map(|&idx| rows[idx as usize].values),
+            )?;
+            // Close with an fsync BEFORE the rename, same as the main
+            // segment file above (Issue #1348): a flush alone leaves the
+            // content in the page cache, so a power loss could surface a
+            // published-but-hollow sidecar.
+            sidecar_out.close()?;
+            storage.rename_file(&sidecar_tmp, &sidecar_name)?;
+        }
+        Ok(())
     }
 }
 
@@ -1687,11 +1720,13 @@ mod tests {
             };
             let mut writer = IvfIndexWriter::new(config, writer_config, "mean").unwrap();
             writer.vectors = vec![(0, "f".to_string(), Vector::new(vec![0.1, -0.7]))];
-            let mean = writer.mean_of(&vec![0; 1_000_000]).unwrap();
+            let rows = rows_of(&writer.vectors);
+            let clustering = writer.clustering(&rows);
+            let mean = clustering.mean_of(&vec![0; 1_000_000]).unwrap();
             for (mean, value) in mean.data.iter().zip([0.1, -0.7]) {
                 assert!((mean / value - 1.0).abs() < 1e-4, "{mean} for {value}");
             }
-            assert!(writer.mean_of(&[]).is_none());
+            assert!(clustering.mean_of(&[]).is_none());
         }
     }
 
@@ -1711,9 +1746,11 @@ mod tests {
             .zip(0..)
             .map(|(vector, id)| (id, "f".to_string(), vector))
             .collect();
-        writer.centroids = vec![at(0.0, 0.0), at(9.0, 9.0), at(4.0, 4.0)];
-        writer.update_centroids(&[0, 2, 0]).unwrap();
-        let centroids: Vec<&[f32]> = writer.centroids.iter().map(|c| &c.data[..]).collect();
+        let rows = rows_of(&writer.vectors);
+        let mut clustering = writer.clustering(&rows);
+        clustering.centroids = vec![at(0.0, 0.0), at(9.0, 9.0), at(4.0, 4.0)];
+        clustering.update_centroids(&[0, 2, 0]).unwrap();
+        let centroids: Vec<&[f32]> = clustering.centroids.iter().map(|c| &c.data[..]).collect();
         assert_eq!(centroids, [[1.5, 4.0], [9.0, 9.0], [5.0, 5.0]]);
     }
 
@@ -1759,15 +1796,9 @@ mod tests {
             (DistanceMetric::DotProduct, DistanceMetric::Cosine),
             (DistanceMetric::Angular, DistanceMetric::Angular),
         ] {
-            let config = IvfIndexConfig {
-                distance_metric: metric,
-                ..Default::default()
-            };
-            let writer =
-                IvfIndexWriter::new(config, VectorIndexWriterConfig::default(), "metric").unwrap();
             for (a, b) in [(&a, &b), (&a, &zero), (&zero, &a)] {
                 assert_eq!(
-                    writer.clustering_distance(a, b).unwrap(),
+                    clustering_distance(metric, &a.data, &b.data).unwrap(),
                     expected.distance(&a.data, &b.data).unwrap(),
                     "{metric:?}"
                 );
@@ -1778,7 +1809,7 @@ mod tests {
                 DistanceMetric::DotProduct => 0.0,
                 metric => metric.distance(&zero.data, &zero.data).unwrap(),
             };
-            let distance = writer.clustering_distance(&zero, &zero).unwrap();
+            let distance = clustering_distance(metric, &zero.data, &zero.data).unwrap();
             assert_eq!(distance, of_two_zeros, "{metric:?}");
         }
     }
@@ -1834,7 +1865,9 @@ mod tests {
         let centroids = writer.centroids.clone();
         assert!(centroids.iter().any(|c| c.data.iter().all(|x| *x == 0.0)));
         // The threshold of k-means.
-        assert!(writer.compute_convergence(&centroids) < 1e-6);
+        let mut clustering = writer.clustering(&[]);
+        clustering.centroids = centroids.clone();
+        assert!(clustering.compute_convergence(&centroids) < 1e-6);
     }
 
     /// Issue #2090: the clusters of a `DotProduct` index are those that
@@ -2116,6 +2149,47 @@ mod tests {
         let ids: Vec<u64> = loaded.vectors.iter().map(|(id, _, _)| *id).collect();
         assert_eq!(ids, vec![2]);
         assert_ids_in_step(&loaded);
+    }
+
+    /// A segment with fewer clusters than the config asks for can be loaded
+    /// and written again: its header counts the clusters that it has.
+    #[test]
+    fn a_loaded_segment_can_be_written_again() {
+        use crate::storage::memory::{MemoryStorage, MemoryStorageConfig};
+
+        let storage: Arc<dyn Storage> =
+            Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let config = IvfIndexConfig {
+            n_clusters: 8,
+            ..buffer_config()
+        };
+        let writer_config = VectorIndexWriterConfig::default();
+        let new = IvfIndexWriter::with_storage;
+        let mut writer = new(
+            config.clone(),
+            writer_config.clone(),
+            "test",
+            storage.clone(),
+        )
+        .unwrap();
+        writer
+            .add_vectors(vec![vector(1, 1.0), vector(2, 2.0), vector(3, 9.0)])
+            .unwrap();
+        writer.commit().unwrap();
+        let written = clusters(&writer);
+        assert_eq!(written.len(), 3);
+
+        for _ in 0..2 {
+            let mut loaded = new(
+                config.clone(),
+                writer_config.clone(),
+                "test",
+                storage.clone(),
+            )
+            .unwrap();
+            assert_eq!(clusters(&loaded).len(), 3);
+            loaded.commit().unwrap();
+        }
     }
 
     /// `add_vectors` buffers the vectors before it checks the memory limit,

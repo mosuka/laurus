@@ -34,6 +34,7 @@ pub mod quantized_storage;
 mod read_error_tests;
 pub mod rerank_sidecar;
 pub mod rerank_storage;
+pub(crate) mod row;
 pub(crate) mod row_pool;
 pub mod segment;
 pub mod segmented_field;
