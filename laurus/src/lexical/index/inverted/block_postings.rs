@@ -12,8 +12,11 @@
 //! A list opened for the posting cache is *shared*: it keeps each decoded
 //! block in a slot, so that every iterator over it (the matcher's and the
 //! scorer's of one search, and the searches on other threads) decodes a
-//! block once. A list opened without the cache, as a merge reads one, keeps
-//! no slots: its iterator decodes each block into one buffer it reuses.
+//! block once. An iterator that has decoded blocks into a cached list tells
+//! the cache when it is dropped, so that the cache accounts what the list has
+//! grown by (Issue #2084). A list opened without the cache, as a merge reads
+//! one, keeps no slots: its iterator decodes each block into one buffer it
+//! reuses.
 //!
 //! The deletions of the reader the list belongs to are applied to a block
 //! when it is decoded, so no iterator yields a deleted document. They are
@@ -29,6 +32,7 @@ use crate::lexical::index::inverted::core::posting_blocks::{
     BLOCK_LEN, BlockPositions, PostingBlocks,
 };
 use crate::lexical::index::inverted::deleted_docs::DeletedDocs;
+use crate::lexical::index::inverted::posting_cache::CacheSlot;
 use crate::lexical::index::inverted::reader::first_at_or_after;
 use crate::lexical::reader::{PostingIterator, fill_postings_one_at_a_time};
 
@@ -97,6 +101,8 @@ pub struct BlockPostingList {
     /// What corruption errors name, such as `"segment seg_1: body:fox"`;
     /// empty to name nothing.
     context: String,
+    /// Where the posting cache keeps the list, once it does.
+    cache_slot: OnceLock<CacheSlot>,
 }
 
 impl BlockPostingList {
@@ -134,7 +140,14 @@ impl BlockPostingList {
             slots,
             decoded_bytes: AtomicUsize::new(0),
             context,
+            cache_slot: OnceLock::new(),
         }
+    }
+
+    /// Have the iterators over the list tell the cache at `slot` what they
+    /// decode. A list has one cache: a second slot is ignored.
+    pub(crate) fn set_cache_slot(&self, slot: CacheSlot) {
+        let _ = self.cache_slot.set(slot);
     }
 
     /// The opened list.
@@ -164,6 +177,7 @@ impl BlockPostingList {
             pos: 0,
             started: false,
             own: None,
+            decoded_before: self.decoded_bytes.load(Ordering::Relaxed),
         }
     }
 
@@ -300,6 +314,22 @@ pub struct BlockPostingIterator {
     /// The buffer the iterator of an unshared list decodes into, reused
     /// from block to block.
     own: Option<Box<DecodedBlock>>,
+    /// The list's `decoded_bytes` when the iterator was made.
+    decoded_before: usize,
+}
+
+/// Tells the list's cache when the list has grown since the iterator was
+/// made, by its own decoding or another iterator's (Issue #2084). Every block
+/// is decoded by some iterator, which sees at least that block, so once the
+/// last iterator is gone the cache has accounted the whole list.
+impl Drop for BlockPostingIterator {
+    fn drop(&mut self) {
+        if let Some(slot) = self.list.cache_slot.get()
+            && self.list.decoded_bytes.load(Ordering::Relaxed) > self.decoded_before
+        {
+            slot.account(&self.list);
+        }
+    }
 }
 
 // SAFETY: `cur` points into `EMPTY`, into a slot of the `BlockPostingList`

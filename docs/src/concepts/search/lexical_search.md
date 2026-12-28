@@ -881,12 +881,21 @@ them. A commit that leaves a segment unchanged keeps its reader, and the cache w
 whose deletions changed gets a new reader with an empty cache (see
 [Reading After a Commit](../indexing/lexical_indexing.md#reading-after-a-commit)). The cache is **byte-budget
 bounded** (posting lists vary widely in size) — least-recently-used lists are evicted once the
-budget is exceeded, and a single list larger than the whole budget is not cached. A cached list
-grows as searches decode more of its blocks; a lookup that finds it accounts what it has grown
-by, and evicts in the same way, the grown list included once it no longer fits. It is enabled
-by default, and each segment's cache gets its own `max_cache_memory` budget (default 128 MiB, which
-also bounds the reader's term-info cache), so the worst case grows with the segment count. Control
-it via the index config:
+budget is exceeded, and a single list larger than the whole budget is not kept. A cached list
+grows as searches decode more of its blocks. When a search is done with a list, the cache accounts
+what the search decoded and evicts in the same way, so it is back within its budget whenever no
+search is running (Issue #2084).
+
+Only searches use the cache. Getting, replacing and deleting documents by id read the posting
+lists of the ids past it: an id is seldom looked up twice, and a large batch would push out the
+lists that searches reuse.
+
+The cache is enabled by default, and each segment's cache gets its own `max_cache_memory` budget
+(default 128 MiB, which also bounds the reader's term-info cache), so the worst case grows with
+the segment count. A list of up to 128 documents, one block, takes about 1.6 KB once decoded, so
+the default holds about 80,000 of them per segment. If the terms your searches repeat do not fit,
+lists are evicted before they are used again and each search decodes them anew: raise the budget
+then. Control the cache via the index config:
 
 ```rust
 use laurus::lexical::store::config::LexicalIndexConfig;

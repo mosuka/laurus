@@ -223,7 +223,9 @@ pub struct InvertedIndexConfig {
     /// again (Issue #589). Each segment's cache is bounded by
     /// [`Self::max_cache_memory`]. A commit keeps the readers, and so the
     /// caches, of the segments it left unchanged; a segment whose deletions
-    /// changed gets a new reader with an empty cache (Issue #1423).
+    /// changed gets a new reader with an empty cache (Issue #1423). Looking
+    /// documents up by id, to get, replace or delete them, does not use the
+    /// caches (Issue #2084).
     #[serde(default = "default_true")]
     pub enable_posting_cache: bool,
 
@@ -233,10 +235,12 @@ pub struct InvertedIndexConfig {
     /// It bounds the reader's term-info cache and, while
     /// [`Self::enable_posting_cache`] is on, **each** segment reader's
     /// posting cache: the posting caches do not share one budget, so the
-    /// worst case is `(1 + segment count) × max_cache_memory`. The caches
-    /// grow as they fill; building a reader reserves none of the budget
-    /// (Issue #1431). `0` effectively disables the posting cache; the
-    /// term-info cache still keeps one entry.
+    /// worst case is `(1 + segment count) × max_cache_memory`. A posting
+    /// cache accounts what a search decoded when the search lets go of the
+    /// list, so a running search can take it over the budget for that long
+    /// (Issue #2084). The caches grow as they fill; building a reader
+    /// reserves none of the budget (Issue #1431). `0` effectively disables
+    /// the posting cache; the term-info cache still keeps one entry.
     #[serde(default = "default_max_cache_memory")]
     pub max_cache_memory: usize,
 }
