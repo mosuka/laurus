@@ -12,15 +12,11 @@
 //!   flaky — the LCG spreads ids pseudo-randomly across all 16 dimensions,
 //!   which is robust against that.
 //! - `config()` sets a large `n_probe` so per-segment search is effectively
-//!   exhaustive over that segment's own clusters. IVF search only examines
-//!   the `n_probe` nearest clusters — unlike Flat's brute-force scan, an
-//!   over-restrictive `n_probe` can starve the multi-segment fan-out's
-//!   masking/expanding-refill (Issue #883): if a query's nearest cluster in
-//!   an older segment is entirely shadowed by a newer segment, expanding
-//!   `top_k` within that SAME one probed cluster surfaces nothing new,
-//!   since the fan-out layer's refill loop does not also grow `n_probe`.
+//!   exhaustive over that segment's own clusters. IVF search stops at the
+//!   `n_probe` nearest clusters where those hold enough vectors — unlike
+//!   Flat's brute-force scan, it can miss a nearer one in another cluster.
 //!   Structural/functional gates below want that confound removed; the
-//!   dedicated `recall_improves_after_merge_for_small_k_segments` test
+//!   dedicated `small_k_segments_find_pairs_before_and_after_a_merge` test
 //!   deliberately overrides `n_probe` back down to exercise genuine
 //!   approximate search.
 
@@ -1084,18 +1080,17 @@ fn full_deletion_then_merge_produces_valid_empty_segment() {
     assert_eq!(results.results[0].doc_id, 100);
 }
 
-/// Small, independently-over-clustered segments have worse *approximate*
-/// (non-self-lookup) recall than the same corpus re-clustered as a whole:
-/// with `n_clusters` >= each tiny commit's size, k-means degenerates to
+/// With `n_clusters` >= each tiny commit's size, k-means degenerates to
 /// (near-)one-cluster-per-point, splitting near-identical pairs into
-/// different clusters; `n_probe = 1` then misses a pair's partner. Merging
+/// different clusters. With `n_probe = 1`, a search for two goes on to the
+/// next nearest cluster for a pair's partner (Issue #2092). Merging
 /// re-trains over the full union with the SAME `n_clusters` ceiling, which
 /// is now much coarser relative to corpus size, so k-means groups
-/// near-identical pairs together again. Asserted as an aggregate rate
-/// (not per-pair) to stay robust to individual seeded-k-means boundary
-/// cases.
+/// near-identical pairs together again, and one cluster holds both.
+/// Asserted as an aggregate rate (not per-pair) to stay robust to
+/// individual seeded-k-means boundary cases.
 #[test]
-fn recall_improves_after_merge_for_small_k_segments() {
+fn small_k_segments_find_pairs_before_and_after_a_merge() {
     let storage = storage();
     let cfg = IvfIndexConfig {
         n_clusters: 10,
@@ -1169,8 +1164,8 @@ fn recall_improves_after_merge_for_small_k_segments() {
     let after = pair_found_rate(&index);
 
     assert!(
-        after > before,
-        "merging must improve small-K segments' pair-recall, got before={before:.2} after={after:.2}"
+        before >= 0.9,
+        "a search of small-K segments must go on to a pair's partner, got {before:.2}"
     );
     assert!(
         after >= 0.9,

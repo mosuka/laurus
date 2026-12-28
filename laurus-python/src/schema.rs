@@ -746,7 +746,7 @@ impl PySchema {
     ///     dimension: Vector dimensionality.
     ///     distance: Distance metric — "cosine" (default), "euclidean", "dot_product".
     ///     n_clusters: Number of Voronoi clusters (default 100).
-    ///     n_probe: Number of clusters to probe at search time (default 1).
+    ///     n_probe: Least number of clusters to probe at search time (default 1).
     ///     quantizer: Vector quantizer — "scalar_8bit" (default) or
     ///         "float16" (IEEE half precision, 2 bytes per dimension).
     ///         "product_quantization" is HNSW-only and raises here.

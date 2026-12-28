@@ -920,7 +920,7 @@ impl RbSchema {
     ///   - `dimension` (usize): Vector dimensionality.
     ///   - `distance:` (String, default "cosine"): Distance metric.
     ///   - `n_clusters:` (usize, default 100): Number of Voronoi clusters.
-    ///   - `n_probe:` (usize, default 1): Number of clusters to probe at search time.
+    ///   - `n_probe:` (usize, default 1): Least number of clusters to probe at search time.
     ///   - `embedder:` (String, optional): Embedder name registered via `add_embedder`.
     ///   - `quantizer:` (String, optional): Vector quantizer — "scalar_8bit"
     ///     (default) or "float16" (IEEE half precision, 2 bytes per dimension).

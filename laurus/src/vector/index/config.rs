@@ -903,7 +903,9 @@ pub struct IvfIndexConfig {
     /// and construction time.
     pub n_clusters: usize,
 
-    /// Number of clusters to probe during search.
+    /// Least number of clusters to probe during search. A search goes on to
+    /// more of them where these hold fewer vectors to return than it asks
+    /// for (Issue #2092).
     ///
     /// Higher values improve recall but increase search time.
     pub n_probe: usize,

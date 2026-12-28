@@ -355,7 +355,7 @@ base_weight = 1.0
 | `dimension` | `integer` | *(required)* | Vector dimensionality. At least 1 |
 | `distance` | `string` | `"Cosine"` | Distance metric (see [Distance Metrics](#distance-metrics)) |
 | `n_clusters` | `integer` | `100` | Number of clusters. More clusters = finer partitioning. At least 1 |
-| `n_probe` | `integer` | `1` | Number of clusters to search at query time. Higher = better recall, slower. At least 1 |
+| `n_probe` | `integer` | `1` | Least number of clusters to search at query time. Higher = better recall, slower. At least 1 |
 | `base_weight` | `float` | `1.0` | Relative priority vs. other vector fields searched together; no effect on lexical-vs-vector fusion balance (see [Vector Search → Weights](../concepts/search/vector_search.md#weights)) |
 | `quantizer` | `object` | `"Scalar8Bit"` | Quantization method: `"Scalar8Bit"` or `"Float16"` (see [Quantization](#quantization)). Mandatory; default keeps the int8 format introduced in Issue #481 Stage 1. |
 | `rerank_storage` | `string` | *(omit)* | Optional Stage 2 rerank sidecar (see [Rerank Storage](#rerank-storage)); supported by all three vector index types since #932. `"F32"` enables the per-field f32 sidecar so search can rescore int8 candidates against the original vectors. |

@@ -2,21 +2,77 @@
 
 use std::sync::Arc;
 
+use ahash::AHashSet;
+
+use crate::engine::interrupt::{Interrupt, Site};
 use crate::error::{LaurusError, Result};
 use crate::vector::core::field::DEFAULT_IVF_N_PROBE;
 use crate::vector::core::vector::Vector;
+use crate::vector::index::format::resolve_field_id;
+use crate::vector::index::ivf::reader::IvfIndexReader;
 use crate::vector::reader::VectorIndexReader;
+use crate::vector::search::filter_set::FilterSet;
 use crate::vector::search::searcher::VectorIndexSearcher;
-use crate::vector::search::searcher::{VectorIndexQuery, VectorIndexQueryResults};
+use crate::vector::search::searcher::{VectorIndexQuery, VectorIndexQueryResults, parallel_scan};
 
 /// IVF (Inverted File) vector searcher that performs approximate search by
-/// restricting distance computations to vectors in the `n_probe` nearest
-/// clusters.
+/// restricting distance computations to vectors in the nearest clusters.
+///
+/// It probes the `n_probe` nearest clusters, and goes on to the next nearest
+/// ones where those hold fewer vectors to return than the search asks for
+/// (Issue #2092).
 #[derive(Debug)]
 pub struct IvfSearcher {
     index_reader: Arc<dyn VectorIndexReader>,
-    /// Number of clusters to probe during search.
+    /// The least number of clusters to probe during search.
     n_probe: usize,
+}
+
+/// A vector of a segment: its document and the id of its field.
+type VectorId = (u64, u16);
+
+/// The index of a cluster, and the distance of its centroid to the query.
+type RankedCluster = (usize, f32);
+
+/// A scored vector: its document, the id of its field, its similarity and
+/// distance, and the vector itself where scoring it decoded it.
+type Candidate = (u64, u16, f32, f32, Option<Vector>);
+
+/// What a search may return from a segment.
+struct Scope<'a> {
+    reader: &'a IvfIndexReader,
+    /// The field searched, as an id of the reader's field dictionary, or
+    /// `None` for all of them.
+    field: Option<u16>,
+    filter: Option<&'a FilterSet>,
+}
+
+impl<'a> Scope<'a> {
+    /// The vectors of `cluster` in the searched field, also those of
+    /// documents that the search may not return.
+    fn cluster(&self, cluster: usize) -> impl Iterator<Item = VectorId> + use<'a> {
+        let field = self.field;
+        self.reader
+            .cluster_vectors(cluster)
+            .iter()
+            .filter(move |&&(_, fid)| field.is_none_or(|field| field == fid))
+            .copied()
+    }
+
+    /// The documents that `filter` allows, in each searched field, also those
+    /// that are deleted or have no vector in this segment.
+    fn allowed(&self, filter: &FilterSet) -> impl Iterator<Item = VectorId> {
+        let fields = match self.field {
+            Some(field) => field..field + 1,
+            None => 0..self.reader.field_dict().len() as u16,
+        };
+        fields.flat_map(|field| filter.iter().map(move |doc_id| (doc_id, field)))
+    }
+
+    /// Whether the filter allows `doc_id` and it is not deleted.
+    fn returns(&self, doc_id: u64) -> bool {
+        self.filter.is_none_or(|filter| filter.contains(doc_id)) && !self.reader.is_deleted(doc_id)
+    }
 }
 
 impl IvfSearcher {
@@ -28,13 +84,13 @@ impl IvfSearcher {
     /// [`searcher()`](crate::vector::index::VectorIndex::searcher) factory,
     /// which threads the schema-level
     /// [`IvfIndexConfig::n_probe`](crate::vector::index::config::IvfIndexConfig::n_probe)
-    /// in via [`Self::with_n_probe`]. The number of probed clusters can still
-    /// be adjusted afterwards with [`Self::set_n_probe`].
+    /// in via [`Self::with_n_probe`]. It can still be adjusted afterwards
+    /// with [`Self::set_n_probe`].
     ///
     /// # Arguments
     ///
     /// * `index_reader` - The underlying vector index reader (must be an
-    ///   [`IvfIndexReader`](super::reader::IvfIndexReader)).
+    ///   [`IvfIndexReader`]).
     ///
     /// # Returns
     ///
@@ -43,8 +99,8 @@ impl IvfSearcher {
         Self::with_n_probe(index_reader, DEFAULT_IVF_N_PROBE)
     }
 
-    /// Create a new IVF searcher that probes the configured number of
-    /// nearest clusters.
+    /// Create a new IVF searcher that probes at least the configured number
+    /// of nearest clusters.
     ///
     /// This is the constructor used by the index
     /// [`searcher()`](crate::vector::index::VectorIndex::searcher) factory so
@@ -57,10 +113,12 @@ impl IvfSearcher {
     /// # Arguments
     ///
     /// * `index_reader` - The underlying vector index reader (must be an
-    ///   [`IvfIndexReader`](super::reader::IvfIndexReader)).
-    /// * `n_probe` - Number of nearest clusters to probe during search.
-    ///   Higher values improve recall at the cost of query latency. The
-    ///   effective count is capped at the number of available clusters.
+    ///   [`IvfIndexReader`]).
+    /// * `n_probe` - Least number of nearest clusters to probe during
+    ///   search. Higher values improve recall at the cost of query latency.
+    ///   The effective count is capped at the number of available clusters,
+    ///   and a search probes more of them where these hold fewer vectors to
+    ///   return than it asks for.
     ///
     /// # Returns
     ///
@@ -72,115 +130,167 @@ impl IvfSearcher {
         })
     }
 
-    /// Set the number of clusters to probe during search.
+    /// Set the least number of clusters to probe during search.
     ///
     /// # Arguments
     ///
-    /// * `n_probe` - Number of nearest clusters to search.
+    /// * `n_probe` - Least number of nearest clusters to search.
     pub fn set_n_probe(&mut self, n_probe: usize) {
         self.n_probe = n_probe;
     }
 
-    /// Find the `n_probe` nearest centroids to the query vector and return
-    /// the vector IDs belonging to those clusters. Clusters without vectors
-    /// do not count.
+    /// Rank the clusters by the distance of their centroids to the query.
+    /// Clusters without vectors are left out.
     ///
     /// # Arguments
     ///
+    /// * `reader` - The reader of the segment.
     /// * `query` - The query vector.
-    /// * `n_probe` - Number of nearest clusters to probe.
-    /// * `field_name` - Optional field name filter.
+    /// * `n_probe` - Number of nearest clusters to put first.
     ///
     /// # Returns
     ///
-    /// A `Vec` of `(doc_id, field_id)` pairs from the probed clusters
-    /// (ids index the reader's field dictionary, Issue #633 PR-B),
-    /// optionally filtered by `field_name` — resolved once to an id, so
-    /// the per-candidate filter is an integer compare.
-    fn probe_clusters(
-        &self,
+    /// The index of each cluster with its distance: the `n_probe` nearest
+    /// ones, then the others, neither in any order among themselves.
+    fn rank_clusters(
+        reader: &IvfIndexReader,
         query: &Vector,
         n_probe: usize,
-        field_name: Option<&str>,
-    ) -> Result<Vec<(u64, u16)>> {
-        use super::reader::IvfIndexReader;
+    ) -> Vec<RankedCluster> {
+        let metric = reader.distance_metric();
+        // Distance to every centroid. Kept serial: each item is a single
+        // distance computation, so the candidate-scan rayon path (#662)
+        // adds more per-job dispatch overhead than it saves here — at
+        // K = 2048 parallelising this scan measured ~+9% slower (Issue
+        // #668). The centroid count K is ~√N in practice, so the serial
+        // scan stays well below where parallelism would pay off.
+        let mut clusters: Vec<RankedCluster> = reader
+            .centroids()
+            .iter()
+            .enumerate()
+            // A cluster without vectors would only take the place of
+            // another one (Issue #2090). k-means leaves some empty where
+            // several vectors are equal, or have the same direction.
+            .filter(|&(i, _)| !reader.cluster_vectors(i).is_empty())
+            .map(|(i, centroid)| {
+                let distance = metric
+                    .distance(&query.data, &centroid.data)
+                    .unwrap_or(f32::MAX);
+                (i, distance)
+            })
+            .collect();
 
-        if let Some(ivf_reader) = self.index_reader.as_any().downcast_ref::<IvfIndexReader>() {
-            let centroids = ivf_reader.centroids();
-            let distance_metric = self.index_reader.distance_metric();
-
-            if centroids.is_empty() {
-                return Ok(Vec::new());
-            }
-
-            // Distance to every centroid. Kept serial: each item is a single
-            // distance computation, so the candidate-scan rayon path (#662)
-            // adds more per-job dispatch overhead than it saves here — at
-            // K = 2048 parallelising this scan measured ~+9% slower (Issue
-            // #668). The centroid count K is ~√N in practice, so the serial
-            // scan stays well below where parallelism would pay off.
-            let mut centroid_distances: Vec<(usize, f32)> = centroids
-                .iter()
-                .enumerate()
-                // A cluster without vectors would only take the place of
-                // another one (Issue #2090). k-means leaves some empty where
-                // several vectors are equal, or have the same direction.
-                .filter(|&(i, _)| !ivf_reader.cluster_vectors(i).is_empty())
-                .map(|(i, centroid)| {
-                    let dist = distance_metric
-                        .distance(&query.data, &centroid.data)
-                        .unwrap_or(f32::MAX);
-                    (i, dist)
-                })
-                .collect();
-
-            // Select the `n_probe` nearest centroids. Their relative order is
-            // irrelevant — `search()` re-sorts the collected candidates by
-            // similarity afterwards — so a full sort (O(K log K)) is wasteful.
-            // Partition around the `n`-th smallest distance in O(K) with
-            // `select_nth_unstable_by` instead (Issue #668, suggested fix (1)).
-            let n = n_probe.min(centroid_distances.len());
-            if n == 0 {
-                return Ok(Vec::new());
-            }
-            if n < centroid_distances.len() {
-                centroid_distances.select_nth_unstable_by(n - 1, |a, b| a.1.total_cmp(&b.1));
-            }
-
-            // Resolve the requested field once; per-candidate filtering
-            // below is then a u16 compare (Issue #633 PR-B).
-            let target = match field_name {
-                Some(field) => {
-                    match crate::vector::index::format::resolve_field_id(
-                        &ivf_reader.field_dict(),
-                        field,
-                    ) {
-                        Some(fid) => Some(fid),
-                        // Unknown field ⇒ no candidates.
-                        None => return Ok(Vec::new()),
-                    }
-                }
-                None => None,
-            };
-
-            // Collect vector IDs from the `n` nearest clusters.
-            let mut result = Vec::new();
-            for &(cluster_idx, _) in centroid_distances.iter().take(n) {
-                let cluster_vecs = ivf_reader.cluster_vectors(cluster_idx);
-                if let Some(target) = target {
-                    result.extend(cluster_vecs.iter().filter(|&&(_, f)| f == target).copied());
-                } else {
-                    result.extend_from_slice(cluster_vecs);
-                }
-            }
-
-            Ok(result)
-        } else {
-            Err(LaurusError::InvalidOperation(
-                "IVF searcher requires an IvfIndexReader, but a different reader type was provided"
-                    .to_string(),
-            ))
+        // Select the `n_probe` nearest centroids. Their relative order is
+        // irrelevant — `search()` re-sorts the collected candidates by
+        // similarity afterwards — so a full sort (O(K log K)) is wasteful.
+        // Partition around the `n_probe`-th smallest distance in O(K) with
+        // `select_nth_unstable_by` instead (Issue #668, suggested fix (1)).
+        if (1..clusters.len()).contains(&n_probe) {
+            clusters.select_nth_unstable_by(n_probe - 1, |a, b| a.1.total_cmp(&b.1));
         }
+        clusters
+    }
+
+    /// Choose the vectors that a search scores first: those of the
+    /// `n_probe` nearest clusters (Issue #741).
+    ///
+    /// Where the filter allows no more documents than are wanted, it is
+    /// those documents instead: none of them can be left out, as in HNSW
+    /// (Issue #738). A filter counts the documents of all segments, so this
+    /// is only for one that allows no more than this segment has vectors.
+    /// Going on through all the clusters costs less than a larger one.
+    ///
+    /// # Arguments
+    ///
+    /// * `scope` - What the search may return.
+    /// * `query` - The query vector.
+    /// * `wanted` - How many vectors the search asks for.
+    ///
+    /// # Returns
+    ///
+    /// The vectors as `(doc_id, field_id)`, also those that the search may
+    /// not return, and the clusters to [go on](Self::go_on) to if they are
+    /// too few, with their distances.
+    fn probe_clusters(
+        &self,
+        scope: &Scope<'_>,
+        query: &Vector,
+        wanted: usize,
+    ) -> (Vec<VectorId>, Vec<RankedCluster>) {
+        if let Some(filter) = scope.filter
+            && filter.len() <= wanted.min(scope.reader.vector_count()) as u64
+        {
+            return (scope.allowed(filter).collect(), Vec::new());
+        }
+        let mut nearest = Self::rank_clusters(scope.reader, query, self.n_probe);
+        let others = nearest.split_off(self.n_probe.min(nearest.len()));
+        let mut vectors = Vec::new();
+        for (cluster, _) in nearest {
+            vectors.extend(scope.cluster(cluster));
+        }
+        (vectors, others)
+    }
+
+    /// Go on to the next nearest clusters, where the `n_probe` nearest ones
+    /// hold fewer vectors to return than the search asks for (Issue #2092).
+    ///
+    /// The fewer documents a filter allows, the more vectors this goes
+    /// through to find enough of them, all of the segment where they are far
+    /// from the query. So it stops once it has gone through as many vectors
+    /// as the filter allows documents, and takes those documents instead,
+    /// which costs no more than in proportion to their number, and is exact.
+    ///
+    /// # Arguments
+    ///
+    /// * `scope` - What the search may return.
+    /// * `clusters` - The clusters not probed yet, with their distances.
+    /// * `missing` - How many more vectors the search asks for.
+    /// * `scored` - The vectors found so far.
+    ///
+    /// # Returns
+    ///
+    /// The vectors to score besides `scored`, as `(doc_id, field_id)`: at
+    /// least `missing` that the search may return, if the segment has as
+    /// many. A search that allows partial results may get fewer at its time
+    /// limit.
+    ///
+    /// # Errors
+    ///
+    /// The one of the thread's current interrupt.
+    fn go_on(
+        scope: &Scope<'_>,
+        mut clusters: Vec<RankedCluster>,
+        missing: usize,
+        scored: impl Iterator<Item = VectorId>,
+    ) -> Result<Vec<VectorId>> {
+        clusters.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+        let mut found = Vec::new();
+        let mut passed = 0;
+        let mut unchecked = 0;
+        for (cluster, _) in clusters {
+            if found.len() >= missing {
+                break;
+            }
+            if let Some(filter) = scope.filter
+                && passed >= filter.len()
+            {
+                let scored: AHashSet<VectorId> = scored.collect();
+                found = scope.allowed(filter).collect();
+                found.retain(|vector| !scored.contains(vector));
+                break;
+            }
+            if let Err(err) = Interrupt::check_current_after(Site::VectorScan, &mut unchecked) {
+                // A search that allows partial results keeps what the
+                // nearest clusters gave (Issue #1980).
+                Interrupt::keep_current_at_cut(err)?;
+                break;
+            }
+            found.extend(scope.cluster(cluster).filter(|v| scope.returns(v.0)));
+            let vectors = scope.reader.cluster_vectors(cluster).len() as u64;
+            passed += vectors;
+            unchecked += vectors;
+        }
+        Ok(found)
     }
 }
 
@@ -192,7 +302,7 @@ impl VectorIndexSearcher for IvfSearcher {
         // #740): candidates whose `doc_id` is not in the set are skipped before
         // the distance kernel, saving the distance computation for a selective
         // filter. The store's post-filter still runs but becomes a no-op for
-        // the already-filtered results, so recall is unchanged.
+        // the already-filtered results.
 
         // Issue #481 Stage 2 rerank (extended to IVF by #650 PR-2 /
         // #932): honored below when the query is routed to one field and
@@ -207,28 +317,44 @@ impl VectorIndexSearcher for IvfSearcher {
         let start = Timer::now();
         let mut results = VectorIndexQueryResults::new();
 
-        // Downcast once up front: the resolved reader supplies both the
-        // int8 quantized pool below and, for a field-less request, the
-        // sole field to route to (Issue #1388).
-        let ivf_reader = self
-            .index_reader
-            .as_any()
-            .downcast_ref::<crate::vector::index::ivf::reader::IvfIndexReader>();
+        // Downcast once up front: the resolved reader supplies the
+        // clusters, the int8 quantized pool below and, for a field-less
+        // request, the sole field to route to (Issue #1388).
+        let Some(ivf_reader) = self.index_reader.as_any().downcast_ref::<IvfIndexReader>() else {
+            return Err(LaurusError::InvalidOperation(
+                "IVF searcher requires an IvfIndexReader, but a different reader type was provided"
+                    .to_string(),
+            ));
+        };
         let field_name = request
             .field_name
             .as_deref()
-            .or_else(|| ivf_reader.and_then(|r| r.sole_field_name()));
+            .or_else(|| ivf_reader.sole_field_name());
 
-        // Probe the configured number of nearest clusters (Issue #741).
-        // `probe_clusters` already caps the effective count at the number of
-        // available centroids via `take`, so no artificial upper clamp is
-        // applied here.
-        let vector_ids = self.probe_clusters(&request.query, self.n_probe, field_name)?;
+        // The dictionary maps the candidates' u16 ids back to names at
+        // emission. The requested field is resolved once, so that the
+        // per-candidate check is a u16 compare (Issue #633 PR-B).
+        let field_dict = ivf_reader.field_dict();
+        let field = match field_name {
+            Some(name) => match resolve_field_id(&field_dict, name) {
+                Some(field) => Some(field),
+                // Unknown field ⇒ no candidates.
+                None => return Ok(results),
+            },
+            None => None,
+        };
+        let scope = Scope {
+            reader: ivf_reader,
+            field,
+            filter: request.filter.as_deref(),
+        };
 
-        // The probe above already rejected non-IVF readers, so `ivf_reader`
-        // is guaranteed to be `Some`; the dictionary maps the probe
-        // results' u16 ids back to names at emission.
-        let field_dict = ivf_reader.map(|r| r.field_dict()).unwrap_or_default();
+        // Issue #2092: as many candidates as `HnswSearcher::effective_ef`
+        // lifts its heap to (Issue #644).
+        let rerank_factor = request.params.rerank_factor.unwrap_or(1).max(1);
+        let wanted = request.params.top_k.saturating_mul(rerank_factor);
+
+        let (vector_ids, others) = self.probe_clusters(&scope, &request.query, wanted);
 
         // Calculate distances for vectors in the probed clusters.
         // Cache the query-side norm once per search (#414); for Cosine /
@@ -241,7 +367,7 @@ impl VectorIndexSearcher for IvfSearcher {
         // QuantizedQuery once before the candidate loop.
         // The pools' rows are borrowed once, so the storage kind (heap or
         // mapped, Issue #1463) is resolved before the scan.
-        let quant_pool = ivf_reader.and_then(|r| r.vectors().quantized_pool().cloned());
+        let quant_pool = ivf_reader.vectors().quantized_pool().cloned();
         let quant_ctx = quant_pool.as_ref().map(|pool| {
             let prepared = crate::vector::core::distance_quantized::QuantizedQuery::prepare(
                 metric,
@@ -252,7 +378,7 @@ impl VectorIndexSearcher for IvfSearcher {
         });
         // Issue #623: Float16 rows are scored in place against the f32
         // query (`prepared_query` above).
-        let f16_pool = ivf_reader.and_then(|r| r.vectors().f16_pool().cloned());
+        let f16_pool = ivf_reader.vectors().f16_pool().cloned();
         let f16_ctx = f16_pool.as_ref().map(|pool| (pool, pool.rows()));
         // Issue #1575: checked once here, so the rows are scored below
         // without checking the length of each.
@@ -260,72 +386,69 @@ impl VectorIndexSearcher for IvfSearcher {
             pool.check_query(&request.query.data)?;
         }
 
-        // Filter-aware allow-set honoured inline (Issue #740). Borrowed once
-        // before the scan; `&AHashSet` is `Send + Sync`, so it composes with
-        // the rayon-parallel candidate loop below.
-        let filter = request.filter.as_deref();
-
         // Distance scan over the probed clusters, parallelised across
         // candidates above PARALLEL_SCAN_THRESHOLD (#662). The quantized hot
         // path and the f32 fallback both run inside the per-candidate closure.
         // The pool paths decode a vector only when `include_vectors` asks
         // for it, so a plain search allocates nothing per candidate (Issue
         // #1463).
-        let mut candidates: Vec<(u64, u16, f32, f32, Option<Vector>)> =
-            crate::vector::search::searcher::parallel_scan(&vector_ids[..], |(doc_id, fid)| {
-                let field_name: &str = &field_dict[*fid as usize];
-                // Skip non-matching candidates before the distance kernel.
-                if let Some(allowed) = filter
-                    && !allowed.contains(*doc_id)
-                {
-                    return Ok(None);
-                }
-                if let Some((prepared, pool, rows)) = &quant_ctx
-                    && let Some(pos) = pool.position(*doc_id, field_name)
-                    && !ivf_reader.is_some_and(|r| r.is_deleted(*doc_id))
-                {
-                    let (int8, meta) = rows.record_at(pos);
-                    let distance = crate::vector::core::distance_quantized::distance_quantized(
-                        prepared, int8, meta,
-                    );
-                    let similarity = metric.distance_to_similarity(distance);
-                    let vector = request
-                        .params
-                        .include_vectors
-                        .then(|| pool.dequantize_to_vector(*doc_id, field_name))
-                        .flatten();
-                    return Ok(Some((*doc_id, *fid, similarity, distance, vector)));
-                }
-                if let Some((pool, rows)) = &f16_ctx
-                    && let Some(pos) = pool.position(*doc_id, field_name)
-                    && !ivf_reader.is_some_and(|r| r.is_deleted(*doc_id))
-                {
-                    let row = rows.row_at(pos);
-                    // SAFETY: the query has the pool's dimension
-                    // (`check_query` above), and the pool's rows are
-                    // `2 × dim` bytes.
-                    let distance = unsafe {
-                        crate::vector::core::distance_f16::distance_f16_unchecked(
-                            metric,
-                            &prepared_query,
-                            row,
-                        )
-                    };
-                    let similarity = metric.distance_to_similarity(distance);
-                    let vector = request
-                        .params
-                        .include_vectors
-                        .then(|| pool.decode_to_vector(*doc_id, field_name))
-                        .flatten();
-                    return Ok(Some((*doc_id, *fid, similarity, distance, vector)));
-                }
-                if let Ok(Some(vector)) = self.index_reader.get_vector(*doc_id, field_name) {
-                    let distance = metric.distance_with_prepared(&prepared_query, &vector.data)?;
-                    let similarity = metric.distance_to_similarity(distance);
-                    return Ok(Some((*doc_id, *fid, similarity, distance, Some(vector))));
-                }
-                Ok(None)
-            })?;
+        let score = |(doc_id, fid): &VectorId| -> Result<Option<Candidate>> {
+            let field_name: &str = &field_dict[*fid as usize];
+            // Skip non-matching candidates before the distance kernel.
+            if !scope.returns(*doc_id) {
+                return Ok(None);
+            }
+            if let Some((prepared, pool, rows)) = &quant_ctx
+                && let Some(pos) = pool.position(*doc_id, field_name)
+            {
+                let (int8, meta) = rows.record_at(pos);
+                let distance = crate::vector::core::distance_quantized::distance_quantized(
+                    prepared, int8, meta,
+                );
+                let similarity = metric.distance_to_similarity(distance);
+                let vector = request
+                    .params
+                    .include_vectors
+                    .then(|| pool.dequantize_to_vector(*doc_id, field_name))
+                    .flatten();
+                return Ok(Some((*doc_id, *fid, similarity, distance, vector)));
+            }
+            if let Some((pool, rows)) = &f16_ctx
+                && let Some(pos) = pool.position(*doc_id, field_name)
+            {
+                let row = rows.row_at(pos);
+                // SAFETY: the query has the pool's dimension
+                // (`check_query` above), and the pool's rows are
+                // `2 × dim` bytes.
+                let distance = unsafe {
+                    crate::vector::core::distance_f16::distance_f16_unchecked(
+                        metric,
+                        &prepared_query,
+                        row,
+                    )
+                };
+                let similarity = metric.distance_to_similarity(distance);
+                let vector = request
+                    .params
+                    .include_vectors
+                    .then(|| pool.decode_to_vector(*doc_id, field_name))
+                    .flatten();
+                return Ok(Some((*doc_id, *fid, similarity, distance, vector)));
+            }
+            if let Ok(Some(vector)) = self.index_reader.get_vector(*doc_id, field_name) {
+                let distance = metric.distance_with_prepared(&prepared_query, &vector.data)?;
+                let similarity = metric.distance_to_similarity(distance);
+                return Ok(Some((*doc_id, *fid, similarity, distance, Some(vector))));
+            }
+            Ok(None)
+        };
+        let mut candidates = parallel_scan(&vector_ids, score)?;
+        if candidates.len() < wanted && !others.is_empty() {
+            let missing = wanted - candidates.len();
+            let scored = candidates.iter().map(|c| (c.0, c.1));
+            let more = Self::go_on(&scope, others, missing, scored)?;
+            candidates.extend(parallel_scan(&more, score)?);
+        }
 
         // Sort ascending by distance with a doc-id tiebreak (#933):
         // different distances can share a similarity, and the order of those
@@ -342,7 +465,7 @@ impl VectorIndexSearcher for IvfSearcher {
         let mut rerank_applied = false;
         if let (Some(factor), Some(pool), Some(field_name)) = (
             request.params.rerank_factor,
-            ivf_reader.and_then(|r| r.rerank_storage()),
+            ivf_reader.rerank_storage(),
             field_name,
         ) {
             use crate::vector::search::rerank::{
@@ -460,7 +583,6 @@ impl VectorIndexSearcher for IvfSearcher {
     /// (`Eager` loading) are already resident, so this is a no-op for them.
     /// The centroids are always on the heap.
     fn warmup(&mut self) -> Result<()> {
-        use super::reader::IvfIndexReader;
         use crate::vector::index::storage::touch_mapped_segment;
 
         let Some(reader) = self.index_reader.as_any().downcast_ref::<IvfIndexReader>() else {
@@ -477,35 +599,39 @@ impl VectorIndexSearcher for IvfSearcher {
 
 #[cfg(test)]
 mod tests {
-    //! Unit tests for `probe_clusters` partial-selection correctness (Issue
-    //! #668). The child module can reach the private `probe_clusters`, so the
-    //! selected cluster *set* is asserted directly — independent of `top_k` /
-    //! `min_similarity` filtering in the public `search()` path.
+    //! Unit tests for which vectors a search scores: the partial selection of
+    //! the nearest clusters (Issue #668), and going on from there until there
+    //! are enough (Issue #2092).
 
     use std::collections::BTreeSet;
     use std::sync::Arc;
+    use std::time::Duration;
 
-    use super::IvfSearcher;
+    use super::{IvfSearcher, Scope};
+    use crate::engine::interrupt::{CancelFlag, Interrupt, Site, test_hooks};
+    use crate::error::LaurusError;
+    use crate::maintenance::deletion::DeletionBitmap;
     use crate::storage::memory::MemoryStorage;
     use crate::vector::core::distance::DistanceMetric;
     use crate::vector::core::vector::Vector;
     use crate::vector::index::config::IvfIndexConfig;
     use crate::vector::index::ivf::reader::IvfIndexReader;
     use crate::vector::index::ivf::writer::IvfIndexWriter;
-    use crate::vector::reader::VectorIndexReader;
+    use crate::vector::search::filter_set::FilterSet;
+    use crate::vector::search::searcher::{VectorIndexQuery, VectorIndexSearcher};
     use crate::vector::writer::{VectorIndexWriter, VectorIndexWriterConfig};
 
-    /// Build 12 well-separated singleton clusters (one vector per centroid,
-    /// spaced 1000 units apart) and return a loaded reader. Because each
-    /// cluster holds exactly one vector whose `doc_id == position / 1000 - 1`,
-    /// the set of vectors `probe_clusters` returns is a direct read-out of
-    /// which centroids were selected.
-    fn singleton_cluster_reader(name: &str) -> Arc<dyn VectorIndexReader> {
+    /// A reader of vectors on a line, each given as its document, its field
+    /// and its place, with one cluster for each of the `places`.
+    fn line_reader(
+        vectors: impl IntoIterator<Item = (u64, &'static str, f32)>,
+        places: usize,
+    ) -> IvfIndexReader {
         let storage = Arc::new(MemoryStorage::default());
         let config = IvfIndexConfig {
             dimension: 2,
             distance_metric: DistanceMetric::Euclidean,
-            n_clusters: 12,
+            n_clusters: places,
             n_probe: 1,
             normalize_vectors: false,
             ..IvfIndexConfig::default()
@@ -513,39 +639,74 @@ mod tests {
         let mut writer = IvfIndexWriter::with_storage(
             config,
             VectorIndexWriterConfig::default(),
-            name,
+            "line",
             storage.clone(),
         )
         .unwrap();
-
-        let vectors: Vec<(u64, String, Vector)> = (0..12)
-            .map(|i| {
-                (
-                    i as u64,
-                    "f".to_string(),
-                    Vector::new(vec![(i as f32 + 1.0) * 1000.0, 0.0]),
-                )
-            })
-            .collect();
-        writer.build(vectors).unwrap();
+        let vectors = vectors
+            .into_iter()
+            .map(|(doc_id, field, x)| (doc_id, field.to_string(), Vector::new(vec![x, 0.0])));
+        writer.build(vectors.collect()).unwrap();
         writer.finalize().unwrap();
         writer.write().unwrap();
 
-        let reader = IvfIndexReader::load(storage, name, DistanceMetric::Euclidean).unwrap();
+        let reader = IvfIndexReader::load(storage, "line", DistanceMetric::Euclidean).unwrap();
+        let filled = (0..places).filter(|&i| !reader.cluster_vectors(i).is_empty());
         assert_eq!(
-            reader.centroids().len(),
-            12,
-            "k-means should produce one centroid per well-separated input"
+            filled.count(),
+            places,
+            "k-means should produce one cluster per well-separated place"
         );
-        Arc::new(reader)
+        reader
     }
 
-    fn probed_doc_ids(searcher: &IvfSearcher, query: &Vector, n_probe: usize) -> BTreeSet<u64> {
-        searcher
-            .probe_clusters(query, n_probe, None)
-            .unwrap()
+    /// Build 12 well-separated singleton clusters: document `i` is at
+    /// `(i + 1) * 1000`. Because each cluster holds exactly one vector, the
+    /// documents of the clusters are a direct read-out of which centroids
+    /// were selected.
+    fn singleton_cluster_reader() -> IvfIndexReader {
+        line_reader((0..12).map(|i| (i, "f", (i as f32 + 1.0) * 1000.0)), 12)
+    }
+
+    /// The query that has documents 0, 1, 2, ... of
+    /// [`singleton_cluster_reader`] in this order, nearest first.
+    fn at_document_0() -> VectorIndexQuery {
+        VectorIndexQuery::new(Vector::new(vec![1000.0, 0.0]))
+    }
+
+    fn filter(doc_ids: impl IntoIterator<Item = u64>) -> Arc<FilterSet> {
+        let doc_ids: Vec<u64> = doc_ids.into_iter().collect();
+        Arc::new(FilterSet::from_doc_ids(&doc_ids))
+    }
+
+    fn delete(reader: &mut IvfIndexReader, doc_ids: &[u64]) {
+        let bitmap = DeletionBitmap::new("line".to_string(), 0, 11);
+        for &doc_id in doc_ids {
+            assert!(bitmap.delete_document(doc_id).unwrap());
+        }
+        reader.set_deletion_bitmap(Arc::new(bitmap));
+    }
+
+    /// Search with an `n_probe`, and return the documents of the hits,
+    /// nearest first, and how many vectors were scored for them.
+    fn search(
+        reader: IvfIndexReader,
+        n_probe: usize,
+        request: &VectorIndexQuery,
+    ) -> (Vec<u64>, usize) {
+        let searcher = IvfSearcher::with_n_probe(Arc::new(reader), n_probe).unwrap();
+        let results = searcher.search(request).unwrap();
+        let hits = results.results.iter().map(|hit| hit.doc_id).collect();
+        (hits, results.candidates_examined)
+    }
+
+    /// The documents of the clusters ranked as the `n` nearest.
+    fn nearest_doc_ids(reader: &IvfIndexReader, query: &Vector, n: usize) -> BTreeSet<u64> {
+        IvfSearcher::rank_clusters(reader, query, n)
             .into_iter()
-            .map(|(doc_id, _)| doc_id)
+            .take(n)
+            .flat_map(|(cluster, _)| reader.cluster_vectors(cluster))
+            .map(|&(doc_id, _)| doc_id)
             .collect()
     }
 
@@ -554,33 +715,225 @@ mod tests {
     /// a query at x = 1000 has them in strictly increasing distance order, so
     /// the nearest three are docs {0, 1, 2}.
     #[test]
-    fn probe_clusters_selects_nearest_set() {
-        let reader = singleton_cluster_reader("test_probe_nearest_set");
-        let searcher = IvfSearcher::with_n_probe(reader, 1).unwrap();
+    fn rank_clusters_puts_the_nearest_first() {
+        let reader = singleton_cluster_reader();
 
         let near = Vector::new(vec![1000.0, 0.0]);
         assert_eq!(
-            probed_doc_ids(&searcher, &near, 3),
+            nearest_doc_ids(&reader, &near, 3),
             BTreeSet::from([0, 1, 2])
         );
 
         // Querying from the far end selects the far centroids instead.
         let far = Vector::new(vec![12000.0, 0.0]);
-        assert_eq!(probed_doc_ids(&searcher, &far, 2), BTreeSet::from([10, 11]));
+        assert_eq!(nearest_doc_ids(&reader, &far, 2), BTreeSet::from([10, 11]));
     }
 
-    /// `n_probe >= number of centroids` probes every cluster (the
-    /// `select_nth_unstable_by` step is skipped). Covers both `n_probe == K`
-    /// and `n_probe > K`.
+    /// Every cluster is ranked, also where `n_probe` is zero or at least the
+    /// number of centroids (the `select_nth_unstable_by` step is skipped).
     #[test]
-    fn probe_clusters_n_probe_ge_k_probes_all() {
-        let reader = singleton_cluster_reader("test_probe_ge_k");
-        let searcher = IvfSearcher::with_n_probe(reader, 1).unwrap();
+    fn rank_clusters_ranks_every_cluster() {
+        let reader = singleton_cluster_reader();
         let query = Vector::new(vec![1000.0, 0.0]);
+        for n_probe in [0, 1, 11, 12, 20] {
+            let ranked = IvfSearcher::rank_clusters(&reader, &query, n_probe);
+            let clusters: BTreeSet<usize> = ranked.into_iter().map(|(i, _)| i).collect();
+            assert_eq!(clusters, (0..12).collect(), "n_probe {n_probe}");
+        }
+    }
 
-        let all: BTreeSet<u64> = (0..12).collect();
-        assert_eq!(probed_doc_ids(&searcher, &query, 12), all);
-        assert_eq!(probed_doc_ids(&searcher, &query, 20), all);
+    /// Issue #2092: a search probes `n_probe` clusters at least, and goes on
+    /// to the next nearest ones until it has as many vectors as it asks for.
+    #[test]
+    fn goes_on_until_there_are_enough_vectors() {
+        for (n_probe, top_k, scored) in [
+            (1, 1, 1),
+            (3, 1, 3),
+            (1, 5, 5),
+            (3, 5, 5),
+            (0, 2, 2),
+            (1, 12, 12),
+            (1, 20, 12),
+            (20, 1, 12),
+        ] {
+            let request = at_document_0().top_k(top_k);
+            let found = search(singleton_cluster_reader(), n_probe, &request);
+            let hits = (0..top_k.min(12) as u64).collect();
+            assert_eq!(found, (hits, scored), "n_probe {n_probe}, top_k {top_k}");
+        }
+    }
+
+    /// Issue #2092: a search that reranks asks for as many vectors as it
+    /// reranks, as in HNSW.
+    #[test]
+    fn goes_on_until_there_are_enough_vectors_to_rerank() {
+        let mut request = at_document_0().top_k(2);
+        request.params.rerank_factor = Some(3);
+        let found = search(singleton_cluster_reader(), 1, &request);
+        assert_eq!(found, (vec![0, 1], 6));
+    }
+
+    /// Issue #2092: deleted documents do not count.
+    #[test]
+    fn goes_on_past_deleted_documents() {
+        let mut reader = singleton_cluster_reader();
+        delete(&mut reader, &[0, 1, 3]);
+        let found = search(reader, 1, &at_document_0().top_k(3));
+        assert_eq!(found, (vec![2, 4, 5], 3));
+    }
+
+    /// Issue #2092: vectors of other fields do not count.
+    #[test]
+    fn goes_on_past_other_fields() {
+        let field = |i| if i < 6 { "a" } else { "b" };
+        let vectors = (0..12).map(|i| (i, field(i), (i as f32 + 1.0) * 1000.0));
+        let request = at_document_0().field_name("b".to_string()).top_k(2);
+        let found = search(line_reader(vectors, 12), 1, &request);
+        assert_eq!(found, (vec![6, 7], 2));
+    }
+
+    /// Issue #2092: documents that the filter excludes do not count. Once
+    /// the search has gone through as many vectors as the filter allows
+    /// documents, it scores all of those instead, without those it has
+    /// scored.
+    #[test]
+    fn goes_on_past_documents_that_the_filter_excludes() {
+        for (allowed, hits, scored) in [
+            // Goes through documents 1 to 6 to find two.
+            (vec![5, 6, 7, 8, 9, 10, 11], vec![5, 6], 2),
+            // Goes through 1 to 3, and scores the three allowed.
+            (vec![9, 10, 11], vec![9, 10], 3),
+            // The same, after document 0 is found in the nearest cluster.
+            (vec![0, 10, 11], vec![0, 10], 3),
+            // Not in this segment.
+            (vec![100, 101, 102], vec![], 0),
+        ] {
+            let request = at_document_0().top_k(2).filter(filter(allowed.clone()));
+            let found = search(singleton_cluster_reader(), 1, &request);
+            assert_eq!(found, (hits, scored), "allowed: {allowed:?}");
+        }
+
+        let mut reader = singleton_cluster_reader();
+        delete(&mut reader, &[9]);
+        let request = at_document_0().top_k(2).filter(filter([9, 10, 11]));
+        assert_eq!(search(reader, 1, &request), (vec![10, 11], 2));
+    }
+
+    /// Issue #2092: where the filter allows no more documents than are
+    /// wanted, a search takes those without ranking the clusters.
+    #[test]
+    fn takes_the_allowed_documents_where_none_can_be_left_out() {
+        let query = at_document_0().query;
+        let searcher = IvfSearcher::with_n_probe(Arc::new(singleton_cluster_reader()), 1).unwrap();
+        let reader = singleton_cluster_reader();
+        let two = filter([9, 11]);
+        let scope = Scope {
+            reader: &reader,
+            field: Some(0),
+            filter: Some(&two),
+        };
+        let (mut vectors, others) = searcher.probe_clusters(&scope, &query, 2);
+        vectors.sort_unstable();
+        assert_eq!((vectors, others.len()), (vec![(9, 0), (11, 0)], 0));
+        let (vectors, others) = searcher.probe_clusters(&scope, &query, 1);
+        assert_eq!((vectors, others.len()), (vec![(0, 0)], 11));
+
+        // Most of the allowed documents are in other segments.
+        let everywhere = filter(9..22);
+        let scope = Scope {
+            filter: Some(&everywhere),
+            ..scope
+        };
+        let (vectors, others) = searcher.probe_clusters(&scope, &query, 13);
+        assert_eq!((vectors, others.len()), (vec![(0, 0)], 11));
+        let request = at_document_0().top_k(13).filter(everywhere);
+        assert_eq!(search(reader, 1, &request).0, [9, 10, 11]);
+
+        let mut reader = singleton_cluster_reader();
+        delete(&mut reader, &[9]);
+        let request = at_document_0().top_k(2).filter(two);
+        assert_eq!(search(reader, 1, &request), (vec![11], 1));
+    }
+
+    /// Issue #2092: the allowed documents are taken in the searched field, or
+    /// in all of them where the search names none.
+    #[test]
+    fn takes_the_allowed_documents_in_each_searched_field() {
+        let vectors = [
+            (1, "a", 1000.0),
+            (1, "b", 2000.0),
+            (2, "a", 3000.0),
+            (2, "b", 4000.0),
+        ];
+        for (field, hits) in [
+            (None, vec!["a", "b"]),
+            (Some("a"), vec!["a"]),
+            (Some("b"), vec!["b"]),
+        ] {
+            let reader = line_reader(vectors, 4);
+            let searcher = IvfSearcher::with_n_probe(Arc::new(reader), 1).unwrap();
+            let mut request = at_document_0().top_k(4).filter(filter([1]));
+            request.field_name = field.map(str::to_string);
+            let results = searcher.search(&request).unwrap().results;
+            let found: Vec<(u64, &str)> = results
+                .iter()
+                .map(|hit| (hit.doc_id, hit.field_name.as_str()))
+                .collect();
+            let hits: Vec<(u64, &str)> = hits.into_iter().map(|field| (1, field)).collect();
+            assert_eq!(found, hits, "{field:?}");
+        }
+    }
+
+    /// Issue #2092: going on stops at the time limit, and a search that
+    /// allows partial results keeps what the nearest clusters gave.
+    #[test]
+    fn going_on_stops_at_the_time_limit() {
+        // One document near the query, as many as are gone through between
+        // two checks that the filter excludes, and then some that it allows.
+        // It allows more documents than that, so that they are not scored
+        // without the clusters.
+        let vectors = || {
+            let excluded = (1..=2048).map(|i| (i, "f", 2000.0));
+            let allowed = (2049..2059).map(|i| (i, "f", 3000.0));
+            [(0, "f", 1000.0)]
+                .into_iter()
+                .chain(excluded)
+                .chain(allowed)
+        };
+        let searcher = IvfSearcher::with_n_probe(Arc::new(line_reader(vectors(), 3)), 1).unwrap();
+        let allowed = filter([0].into_iter().chain(2049..6000));
+        let request = at_document_0().top_k(3).filter(allowed);
+        // Search with a time limit reached at the `nth` check.
+        let limited = |nth: usize, partial: bool| {
+            let flag = CancelFlag::new();
+            let _armed = test_hooks::expire(&flag, Site::VectorScan, nth);
+            let mut interrupt =
+                Interrupt::after(Duration::from_secs(3600), "a limit").cancelled_by(&flag);
+            if partial {
+                interrupt = interrupt.for_partial_results();
+            }
+            let results = {
+                let _entered = interrupt.enter();
+                searcher.search(&request)
+            };
+            let hits = results.map(|results| {
+                let hits = results.results.iter();
+                hits.map(|hit| hit.doc_id).collect::<Vec<u64>>()
+            });
+            (hits, interrupt.cut().and_then(|cut| cut.site))
+        };
+
+        // The checks are one of the first scan, one on the way, and one of
+        // the second scan.
+        let (hits, cut) = limited(4, true);
+        assert_eq!((hits.unwrap(), cut), (vec![0, 2049, 2050], None));
+        for nth in [2, 3] {
+            let (hits, cut) = limited(nth, true);
+            let expected = (vec![0], Some(Site::VectorScan));
+            assert_eq!((hits.unwrap(), cut), expected, "check {nth}");
+            let err = limited(nth, false).0.unwrap_err();
+            assert!(matches!(err, LaurusError::DeadlineExceeded(_)), "{err}");
+        }
     }
 
     /// Issue #2090: a cluster without vectors does not take the place of one
@@ -588,7 +941,7 @@ mod tests {
     /// go to one cluster. Where k-means started from several of them, the
     /// other clusters are left empty, with centroids as near to the query.
     #[test]
-    fn probe_clusters_skips_empty_clusters() {
+    fn rank_clusters_skips_empty_clusters() {
         let directions = [[1.0, 0.0], [0.0, 1.0], [-1.0, -1.0]];
         for metric in [
             DistanceMetric::Cosine,
@@ -630,24 +983,13 @@ mod tests {
             let filled = (0..9).filter(|&i| !reader.cluster_vectors(i).is_empty());
             let filled = filled.count();
             assert!(filled < 9, "{metric:?}: no cluster is empty");
-            let searcher = IvfSearcher::with_n_probe(Arc::new(reader), 1).unwrap();
             for direction in directions {
                 let query = Vector::new(direction.to_vec());
-                let probed = probed_doc_ids(&searcher, &query, 1);
+                let probed = nearest_doc_ids(&reader, &query, 1);
                 assert!(!probed.is_empty(), "{metric:?}, {direction:?}");
-                let all = probed_doc_ids(&searcher, &query, filled);
+                let all = nearest_doc_ids(&reader, &query, filled);
                 assert_eq!(all.len(), 9, "{metric:?}, {direction:?}");
             }
         }
-    }
-
-    /// `n_probe == 0` probes nothing (the early-return guard).
-    #[test]
-    fn probe_clusters_n_probe_zero_returns_empty() {
-        let reader = singleton_cluster_reader("test_probe_zero");
-        let searcher = IvfSearcher::with_n_probe(reader, 1).unwrap();
-        let query = Vector::new(vec![1000.0, 0.0]);
-
-        assert!(probed_doc_ids(&searcher, &query, 0).is_empty());
     }
 }

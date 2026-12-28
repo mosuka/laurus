@@ -384,7 +384,9 @@ pub struct IvfOption {
     /// More clusters speed up search but increase build time. Defaults to `100`.
     #[serde(default = "default_getting_n_clusters")]
     pub n_clusters: usize,
-    /// Number of clusters to probe during search.
+    /// Least number of clusters to probe during search. A search goes on to
+    /// more of them where these hold fewer vectors to return than it asks
+    /// for (Issue #2092).
     /// Higher values improve recall at the cost of query latency. Defaults to `1`.
     #[serde(default = "default_getting_n_probe")]
     pub n_probe: usize,
@@ -963,8 +965,8 @@ impl IvfOption {
     ///
     /// Returns [`LaurusError::invalid_argument`] when [`Self::dimension`] is
     /// `0`, which every non-empty vector would then fail, when
-    /// [`Self::n_clusters`] is `0`, when [`Self::n_probe`] is `0`, which
-    /// would make every search probe no cluster (Issue #1479), or when
+    /// [`Self::n_clusters`] or [`Self::n_probe`] is `0`, which is no number
+    /// of clusters to make or to probe (Issue #1479), or when
     /// [`Self::quantizer`] is a product quantizer, which IVF does not
     /// implement (see `quantizer_support_error`).
     pub fn validate(&self, field_name: &str) -> Result<()> {
