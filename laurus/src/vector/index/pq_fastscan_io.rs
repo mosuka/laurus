@@ -28,9 +28,8 @@
 use std::io::{Read, Write};
 
 use crate::error::{LaurusError, Result};
-use crate::vector::core::quantization::{PqParams, QuantizationMethod, VectorQuantizer, pq_decode};
-use crate::vector::core::vector::Vector;
-use crate::vector::index::pq_codebook::SharedPqCodebook;
+use crate::vector::core::quantization::{PqParams, pq_decode};
+use crate::vector::index::pq_io::encode_pq_row;
 
 /// Bytes consumed by the per-vector codes section (everything after
 /// the field_name string ends), i.e. `ceil(m / 2)`.
@@ -44,91 +43,10 @@ pub(super) const fn pq_fastscan_record_payload_size(m: u16) -> usize {
     (m as usize).div_ceil(2)
 }
 
-/// Encode each vector into 4-bit codes against a K=16 PQ codebook —
-/// either the `shared` one (Issue #920: trained once via
-/// `laurus train pq-codebook` and reused by every segment) or a fresh
-/// per-segment codebook trained here.
-///
-/// Returns `(params, codebook, codes)` where `codes[i]` is a `Vec<u8>`
-/// of length `params.m`, each entry in `[0, 15]`. The caller pairs
-/// each entry back with its `(doc_id, field_name)` triple before
-/// writing through [`write_pq_fastscan_record`].
-///
-/// # Arguments
-///
-/// * `vectors` - The segment's vectors to encode (and, without
-///   `shared`, to train on).
-/// * `dim` - Configured vector dimension.
-/// * `subvector_count` - PQ `m` (must divide `dim`).
-/// * `shared` - Optional shared codebook. Must have been trained with
-///   `k = 16` for this FastScan variant — a k-mismatched codebook
-///   (e.g. a standard-PQ k=256 file) is rejected loudly by
-///   `validate_for` before anything is encoded.
-///
-/// # Errors
-///
-/// Forwards any error from [`VectorQuantizer::train`] /
-/// [`VectorQuantizer::quantize`] (e.g. empty input, dimension
-/// mismatch, `dim % m != 0`) and
-/// [`SharedPqCodebook::validate_for`]'s geometry/k mismatches. Returns
-/// [`LaurusError::InvalidOperation`] if a sub-quantiser code ends up
-/// outside `[0, 15]` (should never happen with `K = 16` but we
-/// validate to fail loudly rather than silently truncating during
-/// packing).
-pub(super) fn quantize_segment_pq_fastscan(
-    vectors: &[Vector],
-    dim: usize,
-    subvector_count: usize,
-    shared: Option<&SharedPqCodebook>,
-) -> Result<(PqParams, Vec<f32>, Vec<Vec<u8>>)> {
-    let quantizer = match shared {
-        Some(cb) => {
-            cb.validate_for(dim, subvector_count, 16)?;
-            VectorQuantizer::from_pq_codebook(dim, cb.params, cb.codebook.clone())?
-        }
-        None => {
-            let mut quantizer = VectorQuantizer::new(
-                QuantizationMethod::ProductQuantizationFastScan { subvector_count },
-                dim,
-            );
-            quantizer.train(vectors)?;
-            quantizer
-        }
-    };
-    let (params, codebook_slice) = quantizer
-        .pq_state()
-        .expect("PQ FastScan quantizer trained successfully implies pq_state is set");
-    let params = *params;
-    if params.k != 16 {
-        return Err(LaurusError::InvalidOperation(format!(
-            "PQ FastScan must use k == 16, got k = {}",
-            params.k
-        )));
-    }
-    let codebook: Vec<f32> = codebook_slice.to_vec();
-    let codes: Vec<Vec<u8>> = vectors
-        .iter()
-        .map(|v| quantizer.quantize(v).map(|(c, _)| c))
-        .collect::<Result<_>>()?;
-    // Validate every code is a valid 4-bit value before we let the
-    // packer truncate.
-    for (i, c) in codes.iter().enumerate() {
-        for (j, &code) in c.iter().enumerate() {
-            if code >= 16 {
-                return Err(LaurusError::InvalidOperation(format!(
-                    "FastScan code {code} (vector {i}, sub {j}) exceeds 4-bit range"
-                )));
-            }
-        }
-    }
-    Ok((params, codebook, codes))
-}
-
 /// Pack `m` 4-bit codes into `ceil(m / 2)` bytes, low nibble first.
 ///
 /// Mirrors the FAISS `pq4_pack_codes_1` per-vector helper. Codes must
-/// already be validated to fit in 4 bits (see
-/// [`quantize_segment_pq_fastscan`]).
+/// fit in 4 bits, as those of [`write_pq_fastscan_row`] do.
 #[inline]
 fn pack_one_record(codes: &[u8]) -> Vec<u8> {
     let m = codes.len();
@@ -160,14 +78,29 @@ fn unpack_one_record(packed: &[u8], m: usize) -> Vec<u8> {
     codes
 }
 
-/// Write the 4-bit packed codes tail of one FastScan record.
+/// Encode `row` and write its codes, the 4-bit packed tail of one FastScan
+/// record. The caller writes the preceding `doc_id` and field id.
 ///
-/// The caller is responsible for writing the preceding `doc_id` /
-/// `field_name_len` / `field_name` fields and the per-segment
-/// [`crate::vector::index::format::VectorSegmentHeader`].
-pub(super) fn write_pq_fastscan_record<W: Write>(output: &mut W, codes: &[u8]) -> Result<()> {
-    let packed = pack_one_record(codes);
-    output.write_all(&packed)?;
+/// # Errors
+///
+/// * [`LaurusError::InvalidOperation`] if the codebook does not have 16
+///   centroids per sub-vector, whose codes fit in 4 bits, or if `row` does
+///   not have its dimension.
+/// * [`LaurusError::Io`] on a write failure.
+pub(super) fn write_pq_fastscan_row<W: Write>(
+    output: &mut W,
+    params: PqParams,
+    codebook: &[f32],
+    row: &[f32],
+) -> Result<()> {
+    if params.k != 16 {
+        return Err(LaurusError::InvalidOperation(format!(
+            "PQ FastScan must use k == 16, got k = {}",
+            params.k
+        )));
+    }
+    let codes = encode_pq_row(row, params, codebook)?;
+    output.write_all(&pack_one_record(&codes))?;
     Ok(())
 }
 
@@ -202,10 +135,6 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
-    fn vec_of(values: &[f32]) -> Vector {
-        Vector::new(values.to_vec())
-    }
-
     #[test]
     fn payload_size_is_ceil_m_over_two() {
         assert_eq!(pq_fastscan_record_payload_size(0), 0);
@@ -235,99 +164,32 @@ mod tests {
     }
 
     #[test]
-    fn quantize_segment_pq_fastscan_returns_k_16_codes() {
-        let vectors = vec![
-            vec_of(&[10.0, 10.0, 20.0, 20.0]),
-            vec_of(&[-10.0, -10.0, -20.0, -20.0]),
-            vec_of(&[10.1, 10.1, 20.1, 20.1]),
-        ];
-        let (params, codebook, codes) = quantize_segment_pq_fastscan(&vectors, 4, 2, None).unwrap();
-        assert_eq!(params.m, 2);
-        assert_eq!(params.k, 16);
-        assert_eq!(params.sub_dim, 2);
-        assert_eq!(codebook.len(), params.codebook_len());
-        assert_eq!(codes.len(), 3);
-        for c in &codes {
-            assert_eq!(c.len(), 2);
-            for &code in c {
-                assert!(code < 16, "code {code} exceeds 4-bit range");
-            }
-        }
-    }
-
-    /// Issue #920 (mirror of the standard-PQ test in `pq_io.rs`):
-    /// encoding against a pre-trained [`SharedPqCodebook`] must produce
-    /// byte-identical output to training a fresh codebook on the exact
-    /// same corpus — `pq_train_codebook` is deterministic (seeded
-    /// k-means), so any divergence means the shared path diverged.
-    #[test]
-    fn shared_codebook_produces_byte_identical_fastscan_codes_to_fresh_training() {
-        let mut state: u64 = 0x1234_5678_9ABC_DEF0;
-        let vectors: Vec<Vector> = (0..300)
-            .map(|_| {
-                let data: Vec<f32> = (0..32)
-                    .map(|_| {
-                        state = state
-                            .wrapping_mul(6_364_136_223_846_793_005)
-                            .wrapping_add(1_442_695_040_888_963_407);
-                        ((state >> 33) as f32 / u32::MAX as f32) * 2.0 - 1.0
-                    })
-                    .collect();
-                Vector::new(data)
-            })
-            .collect();
-
-        let (trained_params, trained_codebook, trained_codes) =
-            quantize_segment_pq_fastscan(&vectors, 32, 4, None).unwrap();
-        assert_eq!(trained_params.k, 16);
-
-        let shared = SharedPqCodebook {
-            params: trained_params,
-            codebook: trained_codebook.clone(),
-        };
-        let (shared_params, shared_codebook, shared_codes) =
-            quantize_segment_pq_fastscan(&vectors, 32, 4, Some(&shared)).unwrap();
-
-        assert_eq!(shared_params, trained_params);
-        assert_eq!(shared_codebook, trained_codebook);
-        assert_eq!(shared_codes, trained_codes);
-    }
-
-    /// Issue #920: a k=256 (standard PQ) codebook must be rejected
-    /// loudly when handed to the FastScan encode path.
-    #[test]
-    fn k256_codebook_is_rejected_by_the_fastscan_encode_path() {
-        let vectors = vec![
-            vec_of(&[10.0, 10.0, 20.0, 20.0]),
-            vec_of(&[-10.0, -10.0, -20.0, -20.0]),
-        ];
-        let params = PqParams::new(2, 256, 2).unwrap();
-        let shared = SharedPqCodebook {
-            codebook: vec![0.0; params.codebook_len()],
-            params,
-        };
-        let err = quantize_segment_pq_fastscan(&vectors, 4, 2, Some(&shared)).unwrap_err();
-        assert!(
-            err.to_string().contains("k = 256"),
-            "the k mismatch must be named: {err}"
-        );
-    }
-
-    #[test]
     fn write_then_read_pq_fastscan_round_trips_codes() {
+        // The centroids of each of the 4 sub-vectors are 0, 1, ... 15.
+        let params = PqParams::new(4, 16, 1).unwrap();
+        let codebook: Vec<f32> = (0..4 * 16).map(|i| (i % 16) as f32).collect();
         let codes: Vec<Vec<u8>> = vec![vec![0, 1, 2, 3], vec![15, 14, 13, 12], vec![7, 8, 9, 10]];
         let mut buf = Vec::new();
         for c in &codes {
-            write_pq_fastscan_record(&mut buf, c).unwrap();
+            let row: Vec<f32> = c.iter().map(|&code| code as f32 + 0.2).collect();
+            write_pq_fastscan_row(&mut buf, params, &codebook, &row).unwrap();
         }
         // 4 codes per record → 2 bytes per record.
         assert_eq!(buf.len(), codes.len() * pq_fastscan_record_payload_size(4));
 
-        let params = PqParams::new(4, 16, 1).unwrap();
         let mut cursor = Cursor::new(&buf);
         for original in &codes {
             let recovered = read_pq_fastscan_record(&mut cursor, params).unwrap();
             assert_eq!(&recovered, original);
         }
+    }
+
+    /// The codes of 256 centroids do not fit in 4 bits.
+    #[test]
+    fn a_codebook_of_256_centroids_is_an_error() {
+        let params = PqParams::new(2, 256, 2).unwrap();
+        let codebook = vec![0.0; params.codebook_len()];
+        let err = write_pq_fastscan_row(&mut Vec::new(), params, &codebook, &[0.0; 4]).unwrap_err();
+        assert!(err.to_string().contains("k = 256"), "{err}");
     }
 }

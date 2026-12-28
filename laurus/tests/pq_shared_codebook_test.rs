@@ -1,9 +1,9 @@
 //! End-to-end tests for the Issue #631 shared PQ codebook feature.
 //!
-//! Complements the internal determinism check in
-//! `pq_io::tests::shared_codebook_produces_byte_identical_codes_to_fresh_training`
+//! Complements the check in
+//! `pq_io::tests::segment_pq_codebook_takes_the_shared_one`
 //! by exercising the real `HnswIndex` / `SegmentedHnswIndex` write and search
-//! stack instead of calling `quantize_segment_pq` directly:
+//! stack instead of calling `segment_pq_codebook` directly:
 //!
 //! 1. A shared-codebook index must return the exact same search results as
 //!    one that trains PQ fresh on the identical corpus.

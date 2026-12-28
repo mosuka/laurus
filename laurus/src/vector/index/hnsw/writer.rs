@@ -1998,6 +1998,67 @@ impl HnswIndexWriter {
         Ok(repairs)
     }
 
+    /// The PQ codebook to write the segment of `sorted_vectors` with: the
+    /// shared one of the field, or one that is trained on them.
+    ///
+    /// A segment without vectors gets a codebook of zeros. Its header still
+    /// tells a reader the quantizer and its geometry, which is checked like
+    /// that of any other segment (Issue #1491).
+    ///
+    /// # Arguments
+    ///
+    /// * `sorted_vectors` - The vectors, in the order of the records.
+    /// * `subvector_count` - PQ `m`.
+    /// * `k` - Centroids per sub-vector: 256, or 16 for FastScan.
+    ///
+    /// # Errors
+    ///
+    /// [`LaurusError::InvalidOperation`] if the field names a shared
+    /// codebook that is not trained yet or does not fit the field, or if
+    /// `subvector_count` does not divide the dimension.
+    fn pq_codebook_of(
+        &self,
+        sorted_vectors: &[&(u64, String, Vector)],
+        subvector_count: usize,
+        k: u16,
+    ) -> Result<(crate::vector::core::quantization::PqParams, Vec<f32>)> {
+        let config = &self.index_config;
+        if sorted_vectors.is_empty() {
+            let params = crate::vector::core::quantization::PqParams::from_dim_and_m_k(
+                config.dimension,
+                subvector_count,
+                k,
+            )?;
+            return Ok((params, vec![0.0; params.codebook_len()]));
+        }
+        // Issue #631: a configured-but-unresolved shared codebook (the path
+        // was set, but no file existed there when the index was opened) must
+        // fail loudly here rather than silently falling through to
+        // per-segment training -- an invisible regression to the
+        // multi-second training cost would defeat the entire point of
+        // configuring a shared codebook. This is the ONLY place in the
+        // writer that can catch it: `resolve_pq_codebook` (index-open time)
+        // is deliberately lenient about a not-yet-trained codebook, since
+        // erroring there would make `create`/`open` fail for a schema whose
+        // codebook simply hasn't been trained yet.
+        if config.pq_codebook_path.is_some() && config.pq_codebook.is_none() {
+            return Err(LaurusError::InvalidOperation(format!(
+                "HNSW field configures pq_codebook_path = {:?} but no codebook \
+                 has been trained there yet; train one first (e.g. `laurus train \
+                 pq-codebook`) before committing, or clear pq_codebook_path to use \
+                 per-segment training",
+                config.pq_codebook_path.as_deref().unwrap_or_default()
+            )));
+        }
+        crate::vector::index::pq_io::segment_pq_codebook(
+            sorted_vectors.iter().map(|(_, _, v)| &v.data[..]),
+            config.dimension,
+            subvector_count,
+            k,
+            config.pq_codebook.as_deref(),
+        )
+    }
+
     /// Check for memory limits.
     fn check_memory_limit(&self) -> Result<()> {
         if let Some(limit) = self.writer_config.memory_limit {
@@ -2310,134 +2371,42 @@ impl VectorIndexWriter for HnswIndexWriter {
             crate::vector::core::quantization::QuantizationMethod::ProductQuantization {
                 subvector_count,
             } => {
-                // PQ genuinely needs the whole corpus at once for
-                // k-means training (unlike Scalar8Bit above), so
-                // `f32_vectors` is built here rather than unconditionally
-                // before the match (Issue #1151).
-                let f32_vectors: Vec<Vector> =
-                    sorted_vectors.iter().map(|(_, _, v)| (*v).clone()).collect();
-                if f32_vectors.is_empty() {
-                    // An empty segment still needs a well-formed LVS1
-                    // header so the reader can dispatch on quant_kind.
-                    // It carries the configured geometry, validated like
-                    // a trained segment's (Issue #1491), with an all-zero
-                    // codebook — readers will never index into it because
-                    // there are no codes after it.
-                    let params = crate::vector::core::quantization::PqParams::from_dim_and_m(
-                        self.index_config.dimension,
-                        subvector_count,
+                let (params, codebook) =
+                    self.pq_codebook_of(&sorted_vectors, subvector_count, 256)?;
+                VectorSegmentHeader::product_quantization(params, codebook.clone())
+                    .with_version(VERSION_FIELD_DICT)
+                    .with_field_dict(field_dict.clone())
+                    .write_to(&mut output)?;
+                for (doc_id, field_name, v) in &sorted_vectors {
+                    output.write_all(&doc_id.to_le_bytes())?;
+                    output.write_all(&field_ids[field_name.as_str()].to_le_bytes())?;
+                    crate::vector::index::pq_io::write_pq_row(
+                        &mut output,
+                        params,
+                        &codebook,
+                        &v.data,
                     )?;
-                    let codebook = vec![0.0_f32; params.codebook_len()];
-                    VectorSegmentHeader::product_quantization(params, codebook)
-                        .with_version(VERSION_FIELD_DICT)
-                        .with_field_dict(field_dict.clone())
-                        .write_to(&mut output)?;
-                } else {
-                    // Issue #631: a configured-but-unresolved shared
-                    // codebook (the path was set, but no file existed
-                    // there when the index was opened) must fail loudly
-                    // here rather than silently falling through to
-                    // per-segment training below -- an invisible
-                    // regression to the multi-second training cost would
-                    // defeat the entire point of configuring a shared
-                    // codebook. This is the ONLY place in the writer that
-                    // can catch it: `resolve_pq_codebook` (index-open
-                    // time) is deliberately lenient about a not-yet-
-                    // trained codebook, since erroring there would make
-                    // `create`/`open` fail for a schema whose codebook
-                    // simply hasn't been trained yet.
-                    if self.index_config.pq_codebook_path.is_some()
-                        && self.index_config.pq_codebook.is_none()
-                    {
-                        return Err(LaurusError::InvalidOperation(format!(
-                            "HNSW field configures pq_codebook_path = {:?} but no codebook \
-                             has been trained there yet; train one first (e.g. `laurus train \
-                             pq-codebook`) before committing, or clear pq_codebook_path to use \
-                             per-segment training",
-                            self.index_config.pq_codebook_path.as_deref().unwrap_or_default()
-                        )));
-                    }
-                    let (params, codebook, codes) =
-                        crate::vector::index::pq_io::quantize_segment_pq(
-                            &f32_vectors,
-                            self.index_config.dimension,
-                            subvector_count,
-                            self.index_config.pq_codebook.as_deref(),
-                        )?;
-                    VectorSegmentHeader::product_quantization(params, codebook)
-                        .with_version(VERSION_FIELD_DICT)
-                        .with_field_dict(field_dict.clone())
-                        .write_to(&mut output)?;
-                    for ((doc_id, field_name, _), codes_i) in
-                        sorted_vectors.iter().zip(codes.iter())
-                    {
-                        output.write_all(&doc_id.to_le_bytes())?;
-                        output.write_all(&field_ids[field_name.as_str()].to_le_bytes())?;
-                        crate::vector::index::pq_io::write_pq_record(&mut output, codes_i)?;
-                    }
                 }
             }
             #[cfg(feature = "pq-fastscan")]
             crate::vector::core::quantization::QuantizationMethod::ProductQuantizationFastScan {
                 subvector_count,
             } => {
-                // Same rationale as the PQ arm above: FastScan also
-                // needs the whole corpus at once for k-means training
-                // (Issue #1151).
-                let f32_vectors: Vec<Vector> =
-                    sorted_vectors.iter().map(|(_, _, v)| (*v).clone()).collect();
-                if f32_vectors.is_empty() {
-                    // Empty segment: emit a well-formed LVS1 header with an
-                    // all-zero K=16 codebook so the reader can dispatch on
-                    // quant_kind. Mirrors the PQ-256 empty path, including
-                    // its geometry validation (Issue #1491).
-                    let params = crate::vector::core::quantization::PqParams::from_dim_and_m_k(
-                        self.index_config.dimension,
-                        subvector_count,
-                        16,
+                let (params, codebook) =
+                    self.pq_codebook_of(&sorted_vectors, subvector_count, 16)?;
+                VectorSegmentHeader::product_quantization_fastscan(params, codebook.clone())
+                    .with_version(VERSION_FIELD_DICT)
+                    .with_field_dict(field_dict.clone())
+                    .write_to(&mut output)?;
+                for (doc_id, field_name, v) in &sorted_vectors {
+                    output.write_all(&doc_id.to_le_bytes())?;
+                    output.write_all(&field_ids[field_name.as_str()].to_le_bytes())?;
+                    crate::vector::index::pq_fastscan_io::write_pq_fastscan_row(
+                        &mut output,
+                        params,
+                        &codebook,
+                        &v.data,
                     )?;
-                    let codebook = vec![0.0_f32; params.codebook_len()];
-                    VectorSegmentHeader::product_quantization_fastscan(params, codebook)
-                        .with_version(VERSION_FIELD_DICT)
-                        .with_field_dict(field_dict.clone())
-                        .write_to(&mut output)?;
-                } else {
-                    // Issue #920: same failure policy as the standard PQ
-                    // arm above — a configured-but-unresolved shared
-                    // codebook must fail loudly here, not silently fall
-                    // through to per-segment training.
-                    if self.index_config.pq_codebook_path.is_some()
-                        && self.index_config.pq_codebook.is_none()
-                    {
-                        return Err(LaurusError::InvalidOperation(format!(
-                            "HNSW field configures pq_codebook_path = {:?} but no codebook \
-                             has been trained there yet; train one first (e.g. `laurus train \
-                             pq-codebook`) before committing, or clear pq_codebook_path to use \
-                             per-segment training",
-                            self.index_config.pq_codebook_path.as_deref().unwrap_or_default()
-                        )));
-                    }
-                    let (params, codebook, codes) =
-                        crate::vector::index::pq_fastscan_io::quantize_segment_pq_fastscan(
-                            &f32_vectors,
-                            self.index_config.dimension,
-                            subvector_count,
-                            self.index_config.pq_codebook.as_deref(),
-                        )?;
-                    VectorSegmentHeader::product_quantization_fastscan(params, codebook)
-                        .with_version(VERSION_FIELD_DICT)
-                        .with_field_dict(field_dict.clone())
-                        .write_to(&mut output)?;
-                    for ((doc_id, field_name, _), codes_i) in
-                        sorted_vectors.iter().zip(codes.iter())
-                    {
-                        output.write_all(&doc_id.to_le_bytes())?;
-                        output.write_all(&field_ids[field_name.as_str()].to_le_bytes())?;
-                        crate::vector::index::pq_fastscan_io::write_pq_fastscan_record(
-                            &mut output,
-                            codes_i,
-                        )?;
-                    }
                 }
             }
             crate::vector::core::quantization::QuantizationMethod::Float16 => {

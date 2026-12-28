@@ -333,7 +333,18 @@ pub fn pq_train_codebook(
     params: PqParams,
     vectors: &[Vector],
 ) -> Result<Vec<f32>> {
-    if vectors.is_empty() {
+    let rows: Vec<&[f32]> = vectors.iter().map(|v| &v.data[..]).collect();
+    pq_train_codebook_from_rows(dimension, params, &rows)
+}
+
+/// [`pq_train_codebook`] of borrowed rows, for a caller that does not have
+/// them as [`Vector`]s (Issue #2076).
+pub(crate) fn pq_train_codebook_from_rows(
+    dimension: usize,
+    params: PqParams,
+    rows: &[&[f32]],
+) -> Result<Vec<f32>> {
+    if rows.is_empty() {
         return Err(LaurusError::InvalidOperation(
             "Cannot train product quantization on an empty vector set".to_string(),
         ));
@@ -344,11 +355,11 @@ pub fn pq_train_codebook(
             params.original_dim()
         )));
     }
-    for v in vectors {
-        if v.dimension() != dimension {
+    for row in rows {
+        if row.len() != dimension {
             return Err(LaurusError::InvalidOperation(format!(
                 "PQ training input has mixed dimensions: expected {dimension}, got {}",
-                v.dimension()
+                row.len()
             )));
         }
     }
@@ -358,7 +369,7 @@ pub fn pq_train_codebook(
     // task per sub-vector.
     let k = params.k as usize;
     let sub_dim = params.sub_dim as usize;
-    let n = vectors.len();
+    let n = rows.len();
 
     // Sub-sample fallback: every cluster needs at least one input
     // point. If `n < k` we duplicate inputs to fill rather than fail.
@@ -379,8 +390,8 @@ pub fn pq_train_codebook(
     // sub-vector's arithmetic is untouched).
     let train_sub = |(sub, slot): (usize, &mut [f32])| {
         let mut sub_data: Vec<f32> = Vec::with_capacity(n * sub_dim);
-        for v in vectors {
-            sub_data.extend_from_slice(&v.data[sub * sub_dim..(sub + 1) * sub_dim]);
+        for row in rows {
+            sub_data.extend_from_slice(&row[sub * sub_dim..(sub + 1) * sub_dim]);
         }
 
         let seed: u64 =
