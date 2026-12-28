@@ -4,10 +4,11 @@
 //! A merge reads every live vector of its source segments, each through the
 //! reader of the kind it was written as, and writes the survivors into one
 //! new segment, or, for a merge of a whole index, into as many as a limit on
-//! their size takes (Issue #630). Only the writer of a new segment depends on
-//! the index type, so each type's own merge engine (e.g.
-//! `hnsw::segment::merge_engine::MergeEngine`) supplies it and leaves the
-//! rest to `merge_segments`. Merging every segment of a field as another
+//! their size takes (Issue #630). Until a new segment is written, its vectors
+//! are in a temporary file (`row_spool`, Issue #2076). Only how a segment is
+//! made of them depends on the index type, so each type's own merge engine
+//! (e.g. `hnsw::segment::merge_engine::MergeEngine`) supplies that and leaves
+//! the rest to `merge_segments`. Merging every segment of a field as another
 //! kind is how `update_field` changes the kind. [`MergeStats`] and
 //! [`MergeResult`] are what a merge returns.
 
@@ -20,10 +21,10 @@ use crate::error::{LaurusError, Result};
 use crate::maintenance::deletion::DeletionBitmap;
 use crate::storage::Storage;
 use crate::vector::core::distance::DistanceMetric;
-use crate::vector::core::vector::Vector;
+use crate::vector::index::row::Row;
 use crate::vector::index::segment::kind::{LoadedSegment, SegmentKind};
 use crate::vector::index::segment::manager::ManagedSegmentInfo;
-use crate::vector::writer::VectorIndexWriter;
+use crate::vector::index::segment::row_spool::RowSpool;
 
 /// Statistics about a merge operation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,19 +92,33 @@ pub struct MergeResult {
     pub merged_segment_ids: Vec<String>,
 }
 
-/// Where a merge reads its source segments, and as what.
-pub(crate) struct MergeSources<'a> {
+/// The field whose segments are merged.
+pub(crate) struct MergeField<'a> {
     /// The storage the segments are in.
     pub(crate) storage: &'a Arc<dyn Storage>,
 
-    /// The kind of a segment that does not say its own.
+    /// The kind of the merged segments, and of a source segment that does
+    /// not say its own.
     pub(crate) kind: SegmentKind,
 
     /// The distance metric the vectors are read under.
     pub(crate) distance: DistanceMetric,
+
+    /// The dimension of the vectors.
+    pub(crate) dimension: usize,
+
+    /// Whether the merged segments hold the vectors normalized.
+    pub(crate) normalize: bool,
+
+    /// The heap that building a segment takes per vector beside the rows,
+    /// in bytes, as its writer estimates it.
+    pub(crate) build_size: usize,
+
+    /// The most bytes of heap a merged segment may take.
+    pub(crate) memory_limit: Option<usize>,
 }
 
-impl MergeSources<'_> {
+impl MergeField<'_> {
     /// Load `segment` through the reader of its kind. The reader filters no
     /// deletions, or the merge could not count them.
     fn load(&self, segment: &ManagedSegmentInfo) -> Result<LoadedSegment> {
@@ -112,6 +127,16 @@ impl MergeSources<'_> {
             None => self.kind,
         };
         kind.load(self.storage, &segment.segment_id, self.distance, None)
+    }
+
+    /// An empty spool for the vectors of the merged segment `segment_id`.
+    fn spool(&self, segment_id: &str) -> Result<RowSpool<'_>> {
+        RowSpool::new(
+            self.storage.as_ref(),
+            format!("{segment_id}{}", self.kind.layout().spool_suffix()),
+            self.dimension,
+            self.normalize,
+        )
     }
 }
 
@@ -139,8 +164,8 @@ struct LeftOut {
 fn for_each_live_vector(
     segments: &[ManagedSegmentInfo],
     deletions: Option<&DeletionBitmap>,
-    sources: &MergeSources<'_>,
-    mut keep: impl FnMut((u64, String, Vector)) -> Result<()>,
+    field: &MergeField<'_>,
+    mut keep: impl FnMut(u64, &str, &[f32]) -> Result<()>,
 ) -> Result<LeftOut> {
     let mut left_out = LeftOut {
         deletions: 0,
@@ -157,31 +182,25 @@ fn for_each_live_vector(
     let mut seen: HashMap<String, HashSet<u64>> = HashMap::new();
 
     for segment in newest_first {
-        let source = sources.load(segment)?;
+        let source = field.load(segment)?;
         let mut iterator = source.reader.vector_iterator()?;
-        while let Some((doc_id, field, vector)) = iterator.next()? {
+        while let Some((doc_id, name, vector)) = iterator.next()? {
             if deletions.is_some_and(|bitmap| bitmap.is_deleted(doc_id)) {
                 left_out.deletions += 1;
                 continue;
             }
-            let is_newest = match seen.get_mut(&field) {
+            let is_newest = match seen.get_mut(&name) {
                 Some(docs) => docs.insert(doc_id),
-                None => seen.entry(field.clone()).or_default().insert(doc_id),
+                None => seen.entry(name.clone()).or_default().insert(doc_id),
             };
             if !is_newest {
                 // A newer segment already contributed this key.
                 left_out.duplicates += 1;
                 continue;
             }
-            let vector = match source
-                .rerank
-                .as_ref()
-                .and_then(|pool| pool.get_f32_slice(doc_id, &field))
-            {
-                Some(f32_vector) => Vector::new(f32_vector.to_vec()),
-                None => vector,
-            };
-            keep((doc_id, field, vector))?;
+            let rerank = source.rerank.as_ref();
+            let exact = rerank.and_then(|pool| pool.get_f32_slice(doc_id, &name));
+            keep(doc_id, &name, exact.unwrap_or(&vector.data))?;
         }
     }
     Ok(left_out)
@@ -222,9 +241,11 @@ impl MergeOutput {
 /// without the documents `deletions` marks.
 ///
 /// Every merged segment but the last holds `max_vectors`. A merge holds the
-/// vectors of one merged segment in memory at a time, so the limit also
-/// bounds what a merge of any size takes (Issue #630). There is one merged
-/// segment, an empty one, when nothing is live.
+/// vectors of one merged segment at a time, so the limit also bounds what a
+/// merge of any size takes (Issue #630): in a temporary file, 4 bytes per
+/// value, and on the heap what [`RowSpool`] and the segment's own structure
+/// take per vector, whatever the dimension (Issue #2076). There is one
+/// merged segment, an empty one, when nothing is live.
 ///
 /// # Arguments
 ///
@@ -233,21 +254,23 @@ impl MergeOutput {
 ///   merge into one segment.
 /// * `new_segment_id` - Names the next merged segment.
 /// * `deletions` - The documents to leave out, if any.
-/// * `sources` - Where and as what to read the source segments.
-/// * `new_writer` - Creates the empty writer of a merged segment, called
-///   once the vectors of that segment have been read.
+/// * `field` - The field whose segments they are.
+/// * `write_segment` - Makes the segment of the given name out of its
+///   vectors, in the order they were read, and writes it.
 ///
 /// # Errors
 ///
-/// Returns an error if a source cannot be read or a merged segment cannot
-/// be written. The merged segments written before are left on storage.
-pub(crate) fn merge_segments<W: VectorIndexWriter>(
+/// Returns an error if a source cannot be read, a merged segment cannot be
+/// written, it takes more heap than the limit of `field`, or the storage
+/// did not keep its vectors as they were. The merged segments written before
+/// are left on storage, and so is one written from such vectors.
+pub(crate) fn merge_segments(
     segments: Vec<ManagedSegmentInfo>,
     max_vectors: u64,
     mut new_segment_id: impl FnMut() -> String,
     deletions: Option<&DeletionBitmap>,
-    sources: &MergeSources<'_>,
-    new_writer: impl Fn(&str) -> Result<W>,
+    field: &MergeField<'_>,
+    write_segment: impl Fn(&str, Vec<Row<'_>>) -> Result<()>,
 ) -> Result<MergeOutput> {
     let start_time = crate::util::time::Timer::now();
 
@@ -263,18 +286,17 @@ pub(crate) fn merge_segments<W: VectorIndexWriter>(
     let generation = segments.iter().map(|s| s.generation).max().unwrap_or(0);
 
     let mut merged = Vec::new();
-    let mut write = |vectors: Vec<(u64, String, Vector)>| -> Result<()> {
-        let segment_id = new_segment_id();
-        let vector_count = vectors.len() as u64;
-        // Issue #636: move instead of clone -- the vectors are not read
-        // again after this call, and merges are routine under
-        // segment-per-commit's tiered policy rather than rare full rewrites,
-        // so the clone's peak-memory doubling recurs on every merge instead
-        // of occasionally.
-        let mut writer = new_writer(&segment_id)?;
-        writer.add_vectors(vectors)?;
-        writer.finalize()?;
-        writer.write()?;
+    let mut write = |segment_id: String, spool: RowSpool<'_>| -> Result<()> {
+        let vector_count = spool.len() as u64;
+        let heap_size = spool.heap_size() + spool.len() * field.build_size;
+        if let Some(limit) = field.memory_limit.filter(|&limit| heap_size > limit) {
+            return Err(LaurusError::ResourceExhausted(format!(
+                "Memory usage {heap_size} bytes exceeds limit {limit} bytes"
+            )));
+        }
+        let spooled = spool.finish()?;
+        write_segment(&segment_id, spooled.rows())?;
+        spooled.verify()?;
         merged.push(ManagedSegmentInfo {
             segment_id,
             vector_count,
@@ -289,17 +311,22 @@ pub(crate) fn merge_segments<W: VectorIndexWriter>(
         Ok(())
     };
 
-    let mut vectors = Vec::new();
-    let left_out = for_each_live_vector(&segments, deletions, sources, |vector| {
+    let mut segment_id = new_segment_id();
+    let mut spool = field.spool(&segment_id)?;
+    let left_out = for_each_live_vector(&segments, deletions, field, |doc_id, name, values| {
         // Written only once another vector follows, so the last segment is
         // never empty.
-        if vectors.len() as u64 >= max_vectors {
-            write(std::mem::take(&mut vectors))?;
+        if spool.len() as u64 >= max_vectors {
+            let next_id = new_segment_id();
+            let next = field.spool(&next_id)?;
+            write(
+                std::mem::replace(&mut segment_id, next_id),
+                std::mem::replace(&mut spool, next),
+            )?;
         }
-        vectors.push(vector);
-        Ok(())
+        spool.push(doc_id, name, values)
     })?;
-    write(vectors)?;
+    write(segment_id, spool)?;
 
     Ok(MergeOutput {
         stats: MergeStats {
@@ -318,13 +345,20 @@ pub(crate) fn merge_segments<W: VectorIndexWriter>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::LoadingMode;
+    use crate::storage::file::{FileStorage, FileStorageConfig};
     use crate::storage::memory::{MemoryStorage, MemoryStorageConfig};
     use crate::vector::core::rerank::RerankStorageKind;
-    use crate::vector::index::config::FlatIndexConfig;
+    use crate::vector::core::vector::Vector;
+    use crate::vector::index::config::{FlatIndexConfig, HnswIndexConfig, IvfIndexConfig};
     use crate::vector::index::flat::reader::FlatVectorIndexReader;
     use crate::vector::index::flat::segment::merge_engine::MergeEngine;
     use crate::vector::index::flat::writer::FlatIndexWriter;
-    use crate::vector::writer::VectorIndexWriterConfig;
+    use crate::vector::index::hnsw::segment::merge_engine::MergeEngine as HnswMergeEngine;
+    use crate::vector::index::hnsw::writer::HnswIndexWriter;
+    use crate::vector::index::ivf::segment::merge_engine::MergeEngine as IvfMergeEngine;
+    use crate::vector::index::ivf::writer::IvfIndexWriter;
+    use crate::vector::writer::{VectorIndexWriter, VectorIndexWriterConfig};
 
     #[test]
     fn test_merge_stats() {
@@ -338,6 +372,36 @@ mod tests {
         };
 
         assert_eq!(stats.compression_ratio(), 0.8);
+    }
+
+    /// A storage that maps its files, whose merges keep the vectors in one,
+    /// and two that do not, whose merges keep them on the heap (Issue #2076).
+    /// The files are in `dir`.
+    fn storages(dir: &std::path::Path) -> [(&'static str, Arc<dyn Storage>); 3] {
+        let files = |name: &str, use_mmap| -> Arc<dyn Storage> {
+            let path = dir.join(name);
+            let mut config = FileStorageConfig::new(&path);
+            config.use_mmap = use_mmap;
+            Arc::new(FileStorage::new(&path, config).unwrap())
+        };
+        let memory = MemoryStorage::new(MemoryStorageConfig::default());
+        let storages: [(_, Arc<dyn Storage>); 3] = [
+            ("mapped", files("mapped", true)),
+            ("read", files("read", false)),
+            ("memory", Arc::new(memory)),
+        ];
+        let lazy = storages
+            .each_ref()
+            .map(|(_, s)| s.loading_mode() == LoadingMode::Lazy);
+        assert_eq!(lazy, [true, false, false]);
+        storages
+    }
+
+    /// The files of `storage` that merges keep vectors in.
+    fn spools(storage: &Arc<dyn Storage>) -> Vec<String> {
+        let mut files = storage.list_files().unwrap();
+        files.retain(|file| file.contains(".rows."));
+        files
     }
 
     fn flat_config() -> FlatIndexConfig {
@@ -406,33 +470,157 @@ mod tests {
     /// left out.
     #[test]
     fn a_merge_takes_its_newest_generation_and_counts_what_it_left_out() {
-        let storage: Arc<dyn Storage> =
-            Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
-        // Listed the older first.
-        let segments = write_sources(
+        let dir = tempfile::tempdir().unwrap();
+        for (case, storage) in storages(dir.path()) {
+            // Listed the older first.
+            let segments = write_sources(
+                &storage,
+                &[
+                    ("segment_0", 2, &[(3, 30.0), (4, 40.0), (5, 50.0)]),
+                    ("segment_1", 5, &[(1, 1.0), (2, 2.0), (3, 3.0)]),
+                ],
+            );
+
+            let result = engine(&storage, &[2, 4])
+                .merge_segments(segments, "segment_2".to_string())
+                .unwrap();
+
+            assert_eq!(result.merged_segment.segment_id, "segment_2", "{case}");
+            assert_eq!(result.merged_segment.generation, 5, "{case}");
+            assert_eq!(result.merged_segment.vector_count, 3, "{case}");
+            assert_eq!(result.merged_segment_ids, ["segment_0", "segment_1"]);
+            assert_eq!(result.stats.segments_merged, 2, "{case}");
+            assert_eq!(result.stats.vectors_merged, 3, "{case}");
+            assert_eq!(result.stats.deletions_removed, 2, "{case}");
+            assert_eq!(result.stats.duplicates_removed, 1, "{case}");
+            assert_eq!(
+                documents(&storage, "segment_2"),
+                [(1, 1.0), (3, 3.0), (5, 50.0)],
+                "{case}"
+            );
+            assert!(spools(&storage).is_empty(), "{case}");
+        }
+    }
+
+    /// Issue #2076: a merge that fails leaves no file with vectors, neither
+    /// when it cannot read them all nor when it cannot write the segment.
+    #[test]
+    fn a_failed_merge_leaves_no_vectors_on_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        for (case, storage) in storages(dir.path()) {
+            let segments = write_sources(
+                &storage,
+                &[("segment_0", 1, &[(1, 1.0)]), ("segment_1", 2, &[(2, 2.0)])],
+            );
+            let merge = |config: FlatIndexConfig, limit: Option<usize>| {
+                let writer_config = VectorIndexWriterConfig {
+                    memory_limit: limit,
+                    ..Default::default()
+                };
+                MergeEngine::new(storage.clone(), config, writer_config)
+                    .merge_segments(segments.clone(), "segment_2".to_string())
+                    .map(|_| ())
+            };
+
+            let other_dimension = FlatIndexConfig {
+                dimension: 3,
+                ..flat_config()
+            };
+            let error = merge(other_dimension, None).unwrap_err().to_string();
+            assert!(
+                error.contains("has dimension 2, expected 3"),
+                "{case}: {error}"
+            );
+            assert!(spools(&storage).is_empty(), "{case}");
+
+            let unsupported = FlatIndexConfig {
+                quantization_method:
+                    crate::vector::core::quantization::QuantizationMethod::ProductQuantization {
+                        subvector_count: 1,
+                    },
+                ..flat_config()
+            };
+            merge(unsupported, None).unwrap_err();
+            assert!(spools(&storage).is_empty(), "{case}");
+
+            // On the heap, the values of the vectors count, too.
+            let ids_alone = 2 * (size_of::<(u64, u32)>() + size_of::<Row<'_>>());
+            let error = merge(flat_config(), Some(ids_alone - 1)).unwrap_err();
+            assert!(
+                matches!(error, LaurusError::ResourceExhausted(_)),
+                "{case}: {error}"
+            );
+            assert!(spools(&storage).is_empty(), "{case}");
+            let result = merge(flat_config(), Some(ids_alone));
+            assert_eq!(result.is_ok(), case == "mapped", "{case}: {result:?}");
+        }
+    }
+
+    /// Issue #2076: the limit on the heap counts the graph of an HNSW
+    /// segment, as that of a writer does.
+    #[test]
+    fn the_limit_on_the_heap_counts_the_graph() {
+        let dir = tempfile::tempdir().unwrap();
+        let [(_, storage), ..] = storages(dir.path());
+        write_segment(
+            SegmentKind::Hnsw,
             &storage,
-            &[
-                ("segment_0", 2, &[(3, 30.0), (4, 40.0), (5, 50.0)]),
-                ("segment_1", 5, &[(1, 1.0), (2, 2.0), (3, 3.0)]),
-            ],
+            "segment_0",
+            (0..100)
+                .map(|doc| (doc, "v".to_string(), Vector::new(vec![1.0; DIMENSION])))
+                .collect(),
         );
-
-        let result = engine(&storage, &[2, 4])
-            .merge_segments(segments, "segment_2".to_string())
-            .unwrap();
-
-        assert_eq!(result.merged_segment.segment_id, "segment_2");
-        assert_eq!(result.merged_segment.generation, 5);
-        assert_eq!(result.merged_segment.vector_count, 3);
-        assert_eq!(result.merged_segment_ids, ["segment_0", "segment_1"]);
-        assert_eq!(result.stats.segments_merged, 2);
-        assert_eq!(result.stats.vectors_merged, 3);
-        assert_eq!(result.stats.deletions_removed, 2);
-        assert_eq!(result.stats.duplicates_removed, 1);
-        assert_eq!(
-            documents(&storage, "segment_2"),
-            [(1, 1.0), (3, 3.0), (5, 50.0)]
+        let merge = |limit| {
+            let writer_config = VectorIndexWriterConfig {
+                memory_limit: Some(limit),
+                ..Default::default()
+            };
+            let segments = vec![ManagedSegmentInfo::new("segment_0".to_string(), 100, 0, 1)];
+            HnswMergeEngine::new(storage.clone(), hnsw(), writer_config)
+                .merge_segments(segments, "segment_1".to_string())
+        };
+        let rows = 100 * (size_of::<(u64, u32)>() + size_of::<Row<'_>>());
+        let graph = 100 * (hnsw().m * 2 * size_of::<u64>() + 128);
+        let error = merge(rows + graph - 1).unwrap_err();
+        assert!(
+            matches!(error, LaurusError::ResourceExhausted(_)),
+            "{error}"
         );
+        merge(rows + graph).unwrap();
+    }
+
+    /// Issue #2076: a merge fails when the file does not hold its vectors
+    /// any more once the segment is written.
+    #[test]
+    fn a_merge_fails_when_its_vectors_changed_in_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let [(_, storage), ..] = storages(dir.path());
+        let segments = write_sources(&storage, &[("segment_0", 1, &[(1, 1.0), (2, 2.0)])]);
+        let field = MergeField {
+            storage: &storage,
+            kind: SegmentKind::Flat,
+            distance: DistanceMetric::Euclidean,
+            dimension: 2,
+            normalize: false,
+            build_size: 0,
+            memory_limit: None,
+        };
+        let spool = dir.path().join("mapped/segment_1.flat.rows.tmp");
+        for damage in [false, true] {
+            let new_id = || "segment_1".to_string();
+            let result = merge_segments(segments.clone(), 9, new_id, None, &field, |_, rows| {
+                assert_eq!(rows.len(), 2);
+                if damage {
+                    let mut file = std::fs::OpenOptions::new().write(true).open(&spool)?;
+                    std::io::Write::write_all(&mut file, &[1])?;
+                }
+                Ok(())
+            });
+            let error = result.err().map(|e| e.to_string());
+            let mismatch = error.as_ref().map(|e| e.contains("checksum mismatch"));
+            assert_eq!(mismatch, damage.then_some(true), "{error:?}");
+            assert!(spools(&storage).is_empty());
+        }
     }
 
     /// Issue #630: a merge with a limit fills one segment after another, all
@@ -458,10 +646,13 @@ mod tests {
             (u64::MAX, &[6], &[6]),
             (2, &[1, 2, 3, 4, 5, 6, 7], &[0]),
         ];
-        for (limit, deleted, counts) in cases {
-            let case = format!("limit {limit}, {deleted:?} deleted");
-            let storage: Arc<dyn Storage> =
-                Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let dir = tempfile::tempdir().unwrap();
+        let cases = cases.into_iter().enumerate().flat_map(|(i, case)| {
+            let storages = storages(&dir.path().join(i.to_string()));
+            storages.map(|storage| (case, storage))
+        });
+        for ((limit, deleted, counts), (kept, storage)) in cases {
+            let case = format!("{kept}, limit {limit}, {deleted:?} deleted");
             let old = [(1, 10.0), (2, 20.0), (3, 30.0), (4, 40.0), (5, 50.0)];
             let new = [(2, 2.0), (3, 3.0), (6, 6.0), (7, 7.0)];
             let segments =
@@ -489,6 +680,131 @@ mod tests {
             let expected: &[(u64, f32)] = if counts == [0] { &[] } else { &live };
             assert_eq!(all, expected, "{case}");
             assert_eq!(output.stats.vectors_merged, all.len() as u64, "{case}");
+            assert!(spools(&storage).is_empty(), "{case}");
+        }
+    }
+
+    /// Write `vectors` as the segment `id` of `kind`, through a writer.
+    fn write_segment(
+        kind: SegmentKind,
+        storage: &Arc<dyn Storage>,
+        id: &str,
+        vectors: Vec<(u64, String, Vector)>,
+    ) {
+        fn write(mut writer: impl VectorIndexWriter, vectors: Vec<(u64, String, Vector)>) {
+            writer.add_vectors(vectors).unwrap();
+            writer.finalize().unwrap();
+            writer.write().unwrap();
+        }
+        let (writer_config, storage) = (VectorIndexWriterConfig::default(), storage.clone());
+        match kind {
+            SegmentKind::Flat => write(
+                FlatIndexWriter::with_storage(flat(), writer_config, id, storage).unwrap(),
+                vectors,
+            ),
+            SegmentKind::Hnsw => write(
+                HnswIndexWriter::with_storage(hnsw(), writer_config, id, storage).unwrap(),
+                vectors,
+            ),
+            SegmentKind::Ivf => write(
+                IvfIndexWriter::with_storage(ivf(), writer_config, id, storage).unwrap(),
+                vectors,
+            ),
+        }
+    }
+
+    const DIMENSION: usize = 8;
+
+    fn flat() -> FlatIndexConfig {
+        FlatIndexConfig {
+            dimension: DIMENSION,
+            rerank_storage: Some(RerankStorageKind::F32),
+            ..Default::default()
+        }
+    }
+
+    fn hnsw() -> HnswIndexConfig {
+        HnswIndexConfig {
+            dimension: DIMENSION,
+            rerank_storage: Some(RerankStorageKind::F32),
+            ..Default::default()
+        }
+    }
+
+    fn ivf() -> IvfIndexConfig {
+        IvfIndexConfig {
+            dimension: DIMENSION,
+            n_clusters: 10,
+            rerank_storage: Some(RerankStorageKind::F32),
+            ..Default::default()
+        }
+    }
+
+    /// Issue #2076: a merge writes, byte for byte, the segment that a writer
+    /// makes of the same vectors in the same order, whether it keeps them in
+    /// a file or on the heap. That holds for a document with two fields,
+    /// too, of which HNSW keeps the last one.
+    #[test]
+    fn a_merge_writes_what_a_writer_writes() {
+        assert!(flat().normalize_vectors && hnsw().normalize_vectors && ivf().normalize_vectors);
+        let vector = |doc: u64, field: &str| {
+            let value = |i: usize| ((doc * 31 + i as u64 * 17 + field.len() as u64) as f32).sin();
+            let vector = Vector::new((0..DIMENSION).map(value).collect());
+            (doc, field.to_string(), vector)
+        };
+        let old: Vec<_> = (0..700).map(|doc| vector(doc, "field")).collect();
+        let new: Vec<_> = (690..1500).map(|doc| vector(doc, "f")).collect();
+
+        // A graph depends on the threads that build it.
+        let one_thread = rayon::ThreadPoolBuilder::new().num_threads(1).build();
+        let one_thread = one_thread.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        for (case, storage) in storages(dir.path()) {
+            for kind in SegmentKind::ALL {
+                let case = format!("{case}, {kind:?}");
+                let [older, newer, merged, written] =
+                    ["older", "newer", "merged", "written"].map(|id| format!("{kind:?}_{id}"));
+                write_segment(kind, &storage, &older, old.clone());
+                write_segment(kind, &storage, &newer, new.clone());
+                let segments = vec![
+                    ManagedSegmentInfo::new(older, old.len() as u64, 0, 1),
+                    ManagedSegmentInfo::new(newer, new.len() as u64, 0, 2),
+                ];
+                let (storage_of, writer_config) =
+                    (storage.clone(), VectorIndexWriterConfig::default());
+                one_thread
+                    .install(|| match kind {
+                        SegmentKind::Flat => MergeEngine::new(storage_of, flat(), writer_config)
+                            .merge_segments(segments, merged.clone()),
+                        SegmentKind::Hnsw => {
+                            HnswMergeEngine::new(storage_of, hnsw(), writer_config)
+                                .merge_segments(segments, merged.clone())
+                        }
+                        SegmentKind::Ivf => IvfMergeEngine::new(storage_of, ivf(), writer_config)
+                            .merge_segments(segments, merged.clone()),
+                    })
+                    .unwrap();
+
+                // What the merge reads: the newest first, normalized once.
+                let mut read: Vec<_> = new.iter().chain(&old).cloned().collect();
+                read.iter_mut()
+                    .for_each(|(_, _, vector)| vector.normalize());
+                one_thread.install(|| write_segment(kind, &storage, &written, read));
+
+                let bytes = |id: &str, suffix: &str| {
+                    let mut bytes = Vec::new();
+                    let mut input = storage.open_input(&format!("{id}{suffix}")).unwrap();
+                    std::io::Read::read_to_end(&mut input, &mut bytes).unwrap();
+                    bytes
+                };
+                let layout = kind.layout();
+                for suffix in [layout.primary, layout.sidecars[0]] {
+                    assert!(
+                        bytes(&merged, suffix) == bytes(&written, suffix),
+                        "{case}: {suffix}"
+                    );
+                }
+            }
         }
     }
 }

@@ -463,13 +463,7 @@ impl IvfIndexWriter {
 
     /// A clustering, without centroids yet, of `rows`, those of the buffer.
     fn clustering<'a>(&self, rows: &'a [Row<'a>]) -> Clustering<'a> {
-        Clustering {
-            metric: self.index_config.distance_metric,
-            dimension: self.index_config.dimension,
-            parallel_build: self.writer_config.parallel_build,
-            rows,
-            centroids: Vec::new(),
-        }
+        Clustering::new(&self.index_config, self.writer_config.parallel_build, rows)
     }
 
     /// Check for memory limits.
@@ -512,7 +506,19 @@ struct Clustering<'a> {
     centroids: Vec<Vector>,
 }
 
-impl Clustering<'_> {
+impl<'a> Clustering<'a> {
+    /// A clustering of `rows`, without centroids yet, by the metric of the
+    /// field that `config` is of.
+    fn new(config: &IvfIndexConfig, parallel_build: bool, rows: &'a [Row<'a>]) -> Self {
+        Self {
+            metric: config.distance_metric,
+            dimension: config.dimension,
+            parallel_build,
+            rows,
+            centroids: Vec::new(),
+        }
+    }
+
     /// Train centroids using k-means clustering.
     ///
     /// # Arguments
@@ -1434,6 +1440,39 @@ impl VectorIndexWriter for IvfIndexWriter {
 }
 
 impl IvfIndexWriter {
+    /// Cluster the vectors of a segment and write it, without a writer's
+    /// buffer (Issue #2076).
+    ///
+    /// # Arguments
+    ///
+    /// * `storage` - Where to write the segment.
+    /// * `path` - Its name, without an extension.
+    /// * `config` - The config of the field. A segment of fewer vectors has
+    ///   fewer clusters than its `n_clusters`.
+    /// * `parallel_build` - Whether to use all threads for more than 1000
+    ///   vectors.
+    /// * `rows` - Its vectors, one per document and field, normalized if the
+    ///   config says so.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an IVF index does not support the quantizer of
+    /// the field, there are more rows than a `u32` can count, or the storage
+    /// fails.
+    pub(crate) fn write_rows(
+        storage: &dyn Storage,
+        path: &str,
+        config: &IvfIndexConfig,
+        parallel_build: bool,
+        rows: Vec<Row<'_>>,
+    ) -> Result<()> {
+        let mut clustering = Clustering::new(config, parallel_build, &rows);
+        clustering.train_centroids(config.n_clusters)?;
+        let lists = clustering.build_inverted_lists()?;
+        let centroids = clustering.centroids;
+        Self::write_segment(storage, path, config, &rows, &centroids, &lists)
+    }
+
     /// Write a segment, and its f32 sidecar if the field has one.
     ///
     /// # Arguments

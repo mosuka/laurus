@@ -1,26 +1,18 @@
 //! Merge engine for IVF vector index segments.
 //!
 //! The merge is the one Flat, HNSW and IVF share, in
-//! [`crate::vector::index::segment::merge`]; this engine supplies IVF's
-//! segment writer.
+//! [`crate::vector::index::segment::merge`]; this engine supplies
+//! `IvfIndexWriter::write_rows`.
 //!
 //! Unlike Flat/HNSW, an IVF segment's inverted-list structure is meaningless
 //! across a merge — cluster ids are assigned independently per segment (each
 //! trains its own centroids from adaptive K over its own buffer, Issue #889),
 //! so there is no way to reconcile cluster `i` in one source with cluster `i`
 //! in another. A merge therefore discards every source's inverted lists
-//! entirely, reduces to a flat, deduplicated, deletion-filtered
-//! `(doc_id, field, Vector)` list (same as Flat's merge), and re-clusters
-//! that union from scratch through the ordinary
-//! [`IvfIndexWriter`]/`add_vectors`/`finalize` pipeline. No special
-//! "expected count" setter is needed: `finalize` -> `train_centroids`
-//! already recomputes the effective cluster count as
-//! `configured_n_clusters.min(vectors.len()).max(1)` (Issue #889 PR-5) from
-//! whatever `index_config.n_clusters` the writer was constructed with, so
-//! constructing it with the same schema-level config the segmented index
-//! already uses is sufficient to re-derive the adaptive K for the merged
-//! union's size — including the zero-vectors case (Issue #889 PR-6), which
-//! trains zero clusters instead of erroring.
+//! entirely, takes the live vectors of all of them, as Flat's merge does, and
+//! clusters them from scratch, with the code that a flush uses. The number of
+//! clusters follows the number of merged vectors, up to the `n_clusters` of
+//! the schema (Issue #889), and is zero for a segment without a vector.
 
 use std::sync::Arc;
 
@@ -29,7 +21,7 @@ use crate::storage::Storage;
 
 use crate::vector::index::segment::kind::SegmentKind;
 use crate::vector::index::segment::manager::ManagedSegmentInfo;
-use crate::vector::index::segment::merge::{self, MergeOutput, MergeResult, MergeSources};
+use crate::vector::index::segment::merge::{self, MergeField, MergeOutput, MergeResult};
 
 use crate::maintenance::deletion::DeletionBitmap;
 use crate::vector::index::config::IvfIndexConfig;
@@ -96,17 +88,23 @@ impl MergeEngine {
             max_vectors,
             new_segment_id,
             self.deletion_bitmap.as_deref(),
-            &MergeSources {
+            &MergeField {
                 storage: &self.storage,
                 kind: SegmentKind::Ivf,
                 distance: self.index_config.distance_metric,
+                dimension: self.index_config.dimension,
+                normalize: self.index_config.normalize_vectors,
+                // Its rows are nearly all it takes.
+                build_size: 0,
+                memory_limit: self.writer_config.memory_limit,
             },
-            |segment_id| {
-                IvfIndexWriter::with_storage(
-                    self.index_config.clone(),
-                    self.writer_config.clone(),
+            |segment_id, rows| {
+                IvfIndexWriter::write_rows(
+                    self.storage.as_ref(),
                     segment_id,
-                    self.storage.clone(),
+                    &self.index_config,
+                    self.writer_config.parallel_build,
+                    rows,
                 )
             },
         )

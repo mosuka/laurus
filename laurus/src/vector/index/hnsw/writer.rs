@@ -2198,16 +2198,7 @@ impl VectorIndexWriter for HnswIndexWriter {
                 // f32 values
             );
 
-        // HNSW graph overhead (rough estimate)
-        // Each vector can have up to M connections per layer
-        // Average layers per vector is approximately 1/(1-p) where p=0.5
-        let avg_layers = 2.0;
-        let graph_memory =
-            self.vectors.len() * (self.index_config.m as f32 * avg_layers * 8.0) as usize;
-
-        let metadata_memory = self.vectors.len() * 128; // Increased for graph structure
-
-        vector_memory + graph_memory + metadata_memory
+        vector_memory + self.vectors.len() * Self::graph_memory_per_vector(self.index_config.m)
     }
 
     fn vectors(&self) -> &[(u64, String, Vector)] {
@@ -2326,6 +2317,56 @@ impl VectorIndexWriter for HnswIndexWriter {
 }
 
 impl HnswIndexWriter {
+    /// The heap that a graph takes per vector, in bytes (rough estimate).
+    pub(crate) fn graph_memory_per_vector(m: usize) -> usize {
+        // Each vector can have up to M connections per layer
+        // Average layers per vector is approximately 1/(1-p) where p=0.5
+        let avg_layers = 2;
+        let metadata = 128;
+        m * avg_layers * size_of::<u64>() + metadata
+    }
+
+    /// Build the graph of a segment and write it, without a writer's buffer
+    /// (Issue #2076).
+    ///
+    /// # Arguments
+    ///
+    /// * `storage` - Where to write the segment.
+    /// * `path` - Its name, without an extension.
+    /// * `config` - The config of the field.
+    /// * `rows` - Its vectors, normalized if the config says so. The last
+    ///   one of a document replaces the others, as in
+    ///   [`VectorIndexWriter::add_vectors`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the config is not valid, no PQ codebook can be
+    /// made for the vectors, or the storage fails.
+    pub(crate) fn write_rows(
+        storage: &dyn Storage,
+        path: &str,
+        config: &HnswIndexConfig,
+        mut rows: Vec<Row<'_>>,
+    ) -> Result<()> {
+        Self::check_config(config)?;
+        rows.sort_by_key(|row| row.doc_id);
+        rows.dedup_by(|next, kept| {
+            let same = next.doc_id == kept.doc_id;
+            if same {
+                *kept = *next;
+            }
+            same
+        });
+        let graph = if rows.is_empty() {
+            None
+        } else {
+            let doc_id_map = rows.iter().enumerate();
+            let doc_id_map = doc_id_map.map(|(i, row)| (row.doc_id, i)).collect();
+            Some(GraphBuilder::new(config, &rows, &doc_id_map).build(None)?)
+        };
+        Self::write_segment(storage, path, config, rows, graph.as_ref())
+    }
+
     /// Write a segment, and its f32 sidecar if the field has one.
     ///
     /// # Arguments

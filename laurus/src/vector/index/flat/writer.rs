@@ -511,6 +511,32 @@ impl VectorIndexWriter for FlatIndexWriter {
 }
 
 impl FlatIndexWriter {
+    /// Write a segment of vectors that are not in a writer's buffer (Issue
+    /// #2076).
+    ///
+    /// # Arguments
+    ///
+    /// * `storage` - Where to write the segment.
+    /// * `path` - Its name, without an extension.
+    /// * `config` - The config of the field.
+    /// * `rows` - Its vectors, one per document and field, normalized if the
+    ///   config says so.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a Flat index does not support the quantizer of
+    /// the field, there are more rows than a `u32` can count, or the storage
+    /// fails.
+    pub(crate) fn write_rows(
+        storage: &dyn Storage,
+        path: &str,
+        config: &FlatIndexConfig,
+        mut rows: Vec<Row<'_>>,
+    ) -> Result<()> {
+        rows.sort_by(|a, b| (a.doc_id, a.field).cmp(&(b.doc_id, b.field)));
+        Self::write_segment(storage, path, config, &rows)
+    }
+
     /// Write a segment, and its f32 sidecar if the field has one.
     ///
     /// # Arguments
