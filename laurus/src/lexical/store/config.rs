@@ -342,8 +342,8 @@ impl LexicalIndexConfigBuilder {
 
     /// Set the cache budget of query readers, in bytes (Issue #1200).
     ///
-    /// It bounds the term-info cache and each segment's posting cache
-    /// separately. See [`InvertedIndexConfig::max_cache_memory`].
+    /// It bounds the heap of the term-info cache and of each segment's posting
+    /// cache separately. See [`InvertedIndexConfig::max_cache_memory`].
     /// Default: 128 MiB (134,217,728 bytes)
     pub fn max_cache_memory(mut self, bytes: usize) -> Self {
         self.max_cache_memory = Some(bytes);

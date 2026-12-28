@@ -5,13 +5,11 @@
 
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
-use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use ahash::AHashMap;
 use bytes::Bytes;
-use lru::LruCache;
 use parking_lot::Mutex;
 use roaring::RoaringTreemap;
 
@@ -21,6 +19,7 @@ use crate::error::{LaurusError, Result};
 use crate::lexical::core::document::Document;
 use crate::lexical::core::field::FieldValue;
 use crate::lexical::index::inverted::block_postings::BlockPostingList;
+use crate::lexical::index::inverted::byte_lru::ByteLru;
 use crate::lexical::index::inverted::core::automaton::{Automaton, TermCheck};
 use crate::lexical::index::inverted::core::posting::{DecodedPostingList, Posting};
 use crate::lexical::index::inverted::core::posting_blocks::{BLOCK_LEN, PostingBlocks};
@@ -37,9 +36,11 @@ use crate::lexical::index::inverted::query_cache::QueryFilterCache;
 use crate::lexical::index::inverted::segment::{Membership, SegmentInfo, SegmentKey};
 use crate::lexical::index::inverted::segment_reader_cache::{SegmentLease, SegmentReaderCache};
 use crate::lexical::index::structures::bkd_tree::{BKDReader, BKDTree};
+use crate::lexical::index::structures::dictionary::BlockMax;
 use crate::lexical::index::structures::dictionary::BlockTermDictionary;
 use crate::lexical::index::structures::dictionary::TermCursor;
 use crate::lexical::index::structures::dictionary::TermInfo;
+use crate::lexical::index::structures::dictionary::term_key;
 use crate::lexical::index::structures::doc_bit_set::MatchingDocsBuilder;
 use crate::lexical::index::structures::doc_values::{DocValuesReader, verify_doc_values};
 use crate::lexical::index::structures::highlight_offsets::{
@@ -81,10 +82,10 @@ const READ_AT_MOST: u64 = 512;
 /// Advanced index reader configuration.
 #[derive(Clone)]
 pub struct InvertedIndexReaderConfig {
-    /// Maximum memory for caching (in bytes): the budget of the reader's
+    /// Maximum memory for caching (in heap bytes): the budget of the reader's
     /// term-info cache, and of each segment reader's posting cache. The
     /// caches grow as they fill; none of the budget is reserved up front.
-    /// Default: 128 MiB.
+    /// `0` disables them. Default: 128 MiB.
     pub max_cache_memory: usize,
 
     /// Enable posting cache.
@@ -1896,7 +1897,7 @@ impl SegmentReader {
         self.core.ensure_term_dictionary()?;
 
         if let Some(ref dict) = *self.core.term_dictionary.read().unwrap() {
-            let full_term = format!("{field}:{term}");
+            let full_term = term_key(field, term);
             Ok(dict.get(&full_term))
         } else {
             Ok(None)
@@ -2797,25 +2798,28 @@ impl crate::lexical::index::structures::visitor::IntersectVisitor for DeletionFi
     }
 }
 
-/// Rough per-entry footprint used to derive the term cache's entry capacity
-/// from the byte-based memory limit and to report `memory_usage` in
-/// [`CacheStats`]. The term cache is bounded by entry count (a proper LRU),
-/// not by exact bytes.
-const EST_TERM_ENTRY_BYTES: usize = 64;
+/// The heap bytes that caching `info`, shared, for `key` takes: the key, and
+/// the reference counts, the struct and the block-max data of the entry.
+fn term_heap_bytes(key: &str, info: &TermInfo) -> usize {
+    key.len()
+        + 2 * std::mem::size_of::<usize>()
+        + std::mem::size_of::<TermInfo>()
+        + info.block_max.capacity() * std::mem::size_of::<BlockMax>()
+}
 
 /// Cache manager for efficient data access.
 #[derive(Debug)]
 pub struct CacheManager {
-    /// Term information cache — a proper LRU (Issue #593).
+    /// Term information cache — a proper LRU (Issue #593), bounded by the heap
+    /// bytes of its entries (Issue #2095).
     ///
     /// Keyed by `"field:term"`, valued by `Arc<TermInfo>` so a hit is a
     /// refcount bump shared with the caller rather than a deep clone of the
     /// `block_max` vector. A `Mutex` (not `RwLock`) guards it because
-    /// [`LruCache::get`] takes `&mut self` to update recency.
-    term_cache: Mutex<LruCache<String, Arc<TermInfo>>>,
+    /// [`ByteLru::get`] takes `&mut self` to update recency.
+    term_cache: Mutex<ByteLru<Box<str>, Arc<TermInfo>>>,
 
-    /// Maximum memory limit in bytes (informational; also derives the term
-    /// cache's entry capacity).
+    /// The budget of `term_cache`, in bytes.
     memory_limit: usize,
 
     /// Cache statistics.
@@ -2832,14 +2836,11 @@ impl CacheManager {
     ///
     /// # Arguments
     ///
-    /// * `memory_limit` - Soft memory budget in bytes; the term cache's entry
-    ///   capacity is derived as `memory_limit / EST_TERM_ENTRY_BYTES` (at
-    ///   least one entry).
+    /// * `memory_limit` - The budget in heap bytes. With `0`, nothing is
+    ///   cached.
     pub fn new(memory_limit: usize) -> Self {
-        let capacity = NonZeroUsize::new((memory_limit / EST_TERM_ENTRY_BYTES).max(1))
-            .unwrap_or(NonZeroUsize::MIN);
         CacheManager {
-            term_cache: Mutex::new(LruCache::sparse(capacity)),
+            term_cache: Mutex::new(ByteLru::new(memory_limit)),
             memory_limit,
             cache_hits: AtomicUsize::new(0),
             cache_misses: AtomicUsize::new(0),
@@ -2860,20 +2861,22 @@ impl CacheManager {
         hit
     }
 
-    /// Cache term information. The LRU evicts the least-recently-used entry
-    /// when the capacity is reached (Issue #593 — replaced the previous
-    /// random ~25% eviction).
+    /// Cache term information. The least recently used entries are evicted
+    /// until the cache is back within its budget (Issue #593 — replaced the
+    /// previous random ~25% eviction). Information larger than the whole
+    /// budget is not cached.
     pub fn cache_term_info(&self, key: String, info: TermInfo) {
-        self.term_cache.lock().put(key, Arc::new(info));
+        let key = key.into_boxed_str();
+        let bytes = term_heap_bytes(&key, &info);
+        self.term_cache.lock().put(key, Arc::new(info), bytes);
     }
 
     /// Get cache statistics.
     pub fn stats(&self) -> CacheStats {
-        let entries = self.term_cache.lock().len();
         CacheStats {
             hits: self.cache_hits.load(Ordering::Relaxed),
             misses: self.cache_misses.load(Ordering::Relaxed),
-            memory_usage: entries * EST_TERM_ENTRY_BYTES,
+            memory_usage: self.term_cache.lock().bytes(),
             memory_limit: self.memory_limit,
         }
     }
@@ -2888,10 +2891,12 @@ pub struct CacheStats {
     /// Number of cache misses.
     pub misses: usize,
 
-    /// Current memory usage.
+    /// The heap bytes the cached entries are accounted at (Issue #2095): what
+    /// they take, or somewhat more, since the cache's index is counted at the
+    /// emptiest it gets.
     pub memory_usage: usize,
 
-    /// Memory limit.
+    /// The budget that `memory_usage` stays within, in bytes.
     pub memory_limit: usize,
 }
 
@@ -3380,7 +3385,7 @@ impl InvertedIndexReader {
     /// posting list cannot be read.
     pub fn live_doc_ids_for_term(&self, field: &str, term: &str) -> Result<Option<Vec<u64>>> {
         self.check_closed()?;
-        let key = format!("{field}:{term}");
+        let key = term_key(field, term);
         let id_hash = (field == ID_FIELD).then(|| id_key_hash(&key));
         if let Some(key_hash) = id_hash
             && let Some(filter) = &self.id_filter
@@ -3852,7 +3857,7 @@ impl crate::lexical::reader::LexicalIndexReader for InvertedIndexReader {
     ) -> Result<Option<crate::lexical::reader::ReaderTermInfo>> {
         self.check_closed()?;
 
-        let cache_key = format!("{field}:{term}");
+        let cache_key = term_key(field, term);
 
         // Check cache first
         if let Some(cached_info) = self.cache_manager.get_term_info(&cache_key) {
@@ -3903,8 +3908,7 @@ impl crate::lexical::reader::LexicalIndexReader for InvertedIndexReader {
         let mut total_term_freq = 0u64;
         let mut max_score_factor: f32 = 0.0;
         let mut matched_count = 0_usize;
-        let mut combined_block_max: Vec<crate::lexical::index::structures::dictionary::BlockMax> =
-            Vec::new();
+        let mut combined_block_max: Vec<BlockMax> = Vec::new();
         // Smallest local `avg_field_length` among segments that matched
         // this term -- the soundness guard below needs the *tightest*
         // (smallest) local average, since the bound was computed against
@@ -3920,6 +3924,10 @@ impl crate::lexical::reader::LexicalIndexReader for InvertedIndexReader {
                 total_term_freq = total_term_freq.saturating_add(term_info.total_frequency);
                 max_score_factor = max_score_factor.max(term_info.max_score_factor);
                 matched_count += 1;
+                // Copied, although the cache could keep the segment's own
+                // vector: glibc's `malloc` then came to serve most of the
+                // small requests of later searches on its slow path
+                // (Issue #2095).
                 combined_block_max.extend(term_info.block_max.iter().copied());
                 if let Some(stats) = reader.field_stats(field)? {
                     min_matched_avg =
@@ -7004,6 +7012,48 @@ mod tests {
         assert_eq!((info.doc_freq, info.total_freq), (u64::MAX, u64::MAX));
     }
 
+    /// A term's statistics have the upper bounds of its blocks when one
+    /// segment holds the term, wherever that segment is, and none when several
+    /// do: the blocks of one of them would bound the documents of that one
+    /// only. The answer from the cache is the same (Issue #2095).
+    #[test]
+    fn only_a_term_of_one_segment_has_the_bounds_of_its_blocks() {
+        use crate::lexical::index::LexicalIndex;
+        use crate::lexical::index::inverted::{InvertedIndex, InvertedIndexConfig};
+        use crate::lexical::reader::LexicalIndexReader;
+        use crate::storage::memory::{MemoryStorage, MemoryStorageConfig};
+
+        let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let index = InvertedIndex::create(storage, InvertedIndexConfig::default()).unwrap();
+        let mut writer = index.writer().unwrap();
+        // Documents of one length, so that no bound is dropped for the
+        // difference between the segments' average lengths.
+        for only_here in ["first", "second", "third"] {
+            for _ in 0..200 {
+                let doc = crate::Document::builder()
+                    .add_text("body", format!("everywhere {only_here}"))
+                    .build();
+                writer.add_document(doc).unwrap();
+            }
+            writer.commit().unwrap();
+        }
+        let reader = index.reader().unwrap();
+        let inverted = reader
+            .as_any()
+            .downcast_ref::<InvertedIndexReader>()
+            .unwrap();
+        assert_eq!(inverted.segment_count(), 3);
+
+        for (term, blocks) in [("everywhere", 0), ("first", 2), ("second", 2), ("third", 2)] {
+            for lookup in ["from the segments", "from the cache"] {
+                let info = inverted.term_info("body", term).unwrap().unwrap();
+                assert_eq!(info.block_max.len(), blocks, "{term}, {lookup}");
+                assert!(info.max_score_factor > 0.0, "{term}, {lookup}");
+            }
+        }
+        assert_eq!(inverted.cache_stats().hits, 4);
+    }
+
     // ---- A decoded posting list checked against its dictionary entry and
     // ---- its segment, Issue #1235 ---------------------------------------
 
@@ -8955,8 +9005,9 @@ mod tests {
     /// one — when it reaches capacity (Issue #593).
     #[test]
     fn test_cache_manager_lru_eviction() {
-        // `memory_limit / EST_TERM_ENTRY_BYTES` = 128 / 64 = 2 entries.
-        let cache = CacheManager::new(2 * EST_TERM_ENTRY_BYTES);
+        // Two entries fit, and not a third.
+        let one = cached_term_bytes("a", &TermInfo::new(1, 1, 1, 1));
+        let cache = CacheManager::new(2 * one + one / 2);
 
         cache.cache_term_info("a".to_string(), TermInfo::new(1, 1, 1, 1));
         cache.cache_term_info("b".to_string(), TermInfo::new(2, 2, 2, 2));
@@ -8990,7 +9041,60 @@ mod tests {
         cache.cache_term_info("a".to_string(), TermInfo::new(1, 1, 7, 1));
 
         assert_eq!(cache.get_term_info("a").unwrap().doc_frequency, 7);
-        assert_eq!(cache.stats().memory_usage, EST_TERM_ENTRY_BYTES);
+        assert_eq!(
+            cache.stats().memory_usage,
+            cached_term_bytes("a", &TermInfo::new(1, 1, 7, 1))
+        );
+    }
+
+    /// The bytes that `info` cached for `key` is accounted at.
+    fn cached_term_bytes(key: &str, info: &TermInfo) -> usize {
+        ByteLru::<Box<str>, Arc<TermInfo>>::OVERHEAD + term_heap_bytes(key, info)
+    }
+
+    /// An entry counts for its key and its block-max data too, so that long
+    /// terms and terms of many documents leave room for fewer (Issue #2095).
+    #[test]
+    fn test_cache_manager_accounts_the_bytes_of_its_entries() {
+        let blocks = |n: usize| {
+            let mut info = TermInfo::new(1, 1, 1, 1);
+            info.block_max = vec![
+                BlockMax {
+                    last_doc_id: 0,
+                    max_factor: 1.0
+                };
+                n
+            ];
+            info
+        };
+        let usage = |key: String, info: TermInfo| {
+            let cache = CacheManager::new(1 << 20);
+            cache.cache_term_info(key, info);
+            cache.stats().memory_usage
+        };
+        let short = usage("f:a".to_string(), blocks(0));
+        assert_eq!(
+            usage("f:a".to_string() + &"b".repeat(500), blocks(0)),
+            short + 500
+        );
+        assert_eq!(usage("f:a".to_string(), blocks(1000)), short + 16_000);
+
+        // 1,000 blocks are more than this budget, and are not cached.
+        let cache = CacheManager::new(16_000);
+        cache.cache_term_info("f:a".to_string(), blocks(0));
+        cache.cache_term_info("f:big".to_string(), blocks(1000));
+        assert!(cache.get_term_info("f:big").is_none());
+        assert!(cache.get_term_info("f:a").is_some(), "the others stay");
+    }
+
+    /// Without a budget, nothing is cached.
+    #[test]
+    fn test_cache_manager_without_a_budget() {
+        let cache = CacheManager::new(0);
+        cache.cache_term_info("a".to_string(), TermInfo::new(1, 1, 1, 1));
+        assert!(cache.get_term_info("a").is_none());
+        let stats = cache.stats();
+        assert_eq!((stats.memory_usage, stats.hits, stats.misses), (0, 0, 1));
     }
 
     /// The posting cache keeps a list opened, so a later search over it

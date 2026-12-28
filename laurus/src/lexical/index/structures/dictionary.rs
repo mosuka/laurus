@@ -76,6 +76,19 @@ pub struct BlockMax {
 /// Posting blocks are 128 entries wide, matching Lucene 9 / Tantivy.
 pub const BLOCK_SIZE: usize = 128;
 
+/// The key of `term` in `field` in a dictionary, `"field:term"`.
+///
+/// Allocated at its exact length. A reader's cache of term statistics keeps
+/// its keys (Issue #2095), and a search builds one for the reader and one for
+/// each segment, where `format!` would grow the string as it writes it.
+pub(crate) fn term_key(field: &str, term: &str) -> String {
+    let mut key = String::with_capacity(field.len() + 1 + term.len());
+    key.push_str(field);
+    key.push(':');
+    key.push_str(term);
+    key
+}
+
 /// Information about a term in the dictionary.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TermInfo {
