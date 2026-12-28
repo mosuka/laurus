@@ -246,7 +246,7 @@ impl From<Vector> for StoredVector {
 }
 
 /// L2 norm, accumulated in `f32` in element order.
-fn l2_norm(values: &[f32]) -> f32 {
+pub(crate) fn l2_norm(values: &[f32]) -> f32 {
     values.iter().map(|x| x * x).sum::<f32>().sqrt()
 }
 

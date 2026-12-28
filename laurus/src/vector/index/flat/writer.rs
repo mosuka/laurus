@@ -23,6 +23,7 @@ use crate::vector::index::quantized_io::{
     train_quant_params_or_neutral, write_quantized_record,
 };
 use crate::vector::index::rerank_sidecar::write_sidecar_streaming;
+use crate::vector::index::row::{Row, check_vector, rows_of};
 use crate::vector::writer::{VectorIndexWriter, VectorIndexWriterConfig};
 
 /// Builder for flat vector indexes (exact search).
@@ -230,29 +231,9 @@ impl FlatIndexWriter {
 
     /// Validate vectors before adding them.
     fn validate_vectors(&self, vectors: &[(u64, String, Vector)]) -> Result<()> {
-        if vectors.is_empty() {
-            return Ok(());
-        }
-
-        // Check dimensions
-        for (doc_id, _field_name, vector) in vectors {
-            if vector.dimension() != self.index_config.dimension {
-                return Err(LaurusError::InvalidOperation(format!(
-                    "Vector {} has dimension {}, expected {}",
-                    doc_id,
-                    vector.dimension(),
-                    self.index_config.dimension
-                )));
-            }
-
-            if !vector.is_valid() {
-                return Err(LaurusError::InvalidOperation(format!(
-                    "Vector {doc_id} contains invalid values (NaN or infinity)"
-                )));
-            }
-        }
-
-        Ok(())
+        vectors.iter().try_for_each(|(doc_id, _, vector)| {
+            check_vector(*doc_id, &vector.data, self.index_config.dimension)
+        })
     }
 
     /// Normalize vectors if configured to do so.
@@ -437,121 +418,22 @@ impl VectorIndexWriter for FlatIndexWriter {
     }
 
     fn write(&self) -> Result<()> {
-        use std::io::Write;
-
         if !self.is_finalized {
             return Err(LaurusError::InvalidOperation(
                 "Index must be finalized before writing".to_string(),
             ));
         }
-        // Field definitions reject this (Issue #1457); refuse here as well so
-        // a config built directly cannot store int8 under a PQ quantizer.
-        if let Some(reason) =
-            quantizer_support_error(VectorIndexKind::Flat, self.index_config.quantization_method)
-        {
-            return Err(LaurusError::InvalidOperation(reason));
-        }
-
         let storage = self
             .storage
             .as_ref()
             .ok_or_else(|| LaurusError::InvalidOperation("No storage configured".to_string()))?;
 
-        // Write to a temp file and atomically rename into place (Issue #889,
-        // matching HNSW's #784 pattern) so a crash mid-write leaves the
-        // previously committed `.flat` intact instead of a truncated,
-        // unreadable segment.
-        let file_name = format!("{}.flat", self.path);
-        let tmp_name = format!("{}.flat.tmp", self.path);
-        let mut output = storage.create_output(&tmp_name)?;
-
-        // Write metadata
-        let vector_count: u32 = self.vectors.len().try_into().map_err(|_| {
-            LaurusError::InvalidOperation(format!(
-                "Vector count {} exceeds u32::MAX",
-                self.vectors.len()
-            ))
-        })?;
-        output.write_all(&vector_count.to_le_bytes())?;
-        output.write_all(&(self.index_config.dimension as u32).to_le_bytes())?;
-
-        // Per-segment field-name dictionary (Issue #633): ids assigned in
-        // first-appearance order over the exact emission order below.
-        let (field_dict, field_ids) =
-            build_field_dict(self.vectors.iter().map(|(_, f, _)| f.as_str()))?;
-        let dimension = self.index_config.dimension;
-
-        if self.index_config.quantization_method == QuantizationMethod::Float16 {
-            // Issue #623: nothing to train; each record is the binary16 row.
-            VectorSegmentHeader::float16()
-                .with_field_dict(field_dict)
-                .write_to(&mut output)?;
-            let mut scratch = Vec::with_capacity(f16_row_size(dimension));
-            for (doc_id, field_name, v) in &self.vectors {
-                output.write_all(&doc_id.to_le_bytes())?;
-                output.write_all(&field_ids[field_name.as_str()].to_le_bytes())?;
-                write_f16_row(&mut output, dimension, &v.data, &mut scratch)?;
-            }
-        } else {
-            // Issue #481 Stage 1, Step 7: train per-segment SQ params on
-            // the f32 vectors and emit the LVS1 quantized format. Empty
-            // segments fall back to neutral (0.0, 1.0) params so the
-            // header is still emitted (test_put_document_* exercise this
-            // path). Only Scalar8Bit reaches here: PQ was refused above.
-            //
-            // Issue #1151: quantizes and writes each record immediately as
-            // the segment is walked, instead of collecting a
-            // `Vec<QuantizedRecord>` (one heap allocation per vector) up
-            // front just to zip it back with this same iteration order.
-            let params = train_quant_params_or_neutral(
-                self.vectors.iter().map(|(_, _, v)| v.data.as_slice()),
-            )?;
-            VectorSegmentHeader::scalar_8bit(params)
-                .with_version(VERSION_FIELD_DICT)
-                .with_field_dict(field_dict)
-                .write_to(&mut output)?;
-
-            // Write vectors with dictionary field ids and quantized records.
-            let mut scratch = Vec::with_capacity(dimension);
-            for (doc_id, field_name, v) in &self.vectors {
-                output.write_all(&doc_id.to_le_bytes())?;
-                output.write_all(&field_ids[field_name.as_str()].to_le_bytes())?;
-
-                // Write quantized payload (dim int8 + sum_q + norm_q).
-                let meta = quantize_into(&params, dimension, &v.data, &mut scratch)?;
-                write_quantized_record(&mut output, &scratch, meta)?;
-            }
-        }
-
-        // Close with an fsync BEFORE the rename (mirrors HNSW's #882 review
-        // fix): a flush alone leaves the content in the page cache, so a
-        // power loss could surface a published-but-hollow segment file.
-        output.close()?;
-        storage.rename_file(&tmp_name, &file_name)?;
-
-        // Stage 2 (Issue #481, extended to Flat by #650 PR-2 / #932): emit
-        // the optional LRS1 rerank sidecar alongside the main int8 segment.
-        // The payload follows `self.vectors` — the exact record emission
-        // order above — so the reader's (sidecar position) -> (record
-        // position) mapping is the identity, mirroring HNSW.
-        if let Some(rerank_kind) = self.index_config.rerank_storage {
-            let sidecar_name = format!("{}.f32", file_name);
-            let sidecar_tmp = format!("{}.f32.tmp", file_name);
-            let mut sidecar_out = storage.create_output(&sidecar_tmp)?;
-            write_sidecar_streaming(
-                &mut sidecar_out,
-                rerank_kind,
-                self.index_config.dimension as u32,
-                self.vectors.iter().map(|(_, _, v)| v.data.as_slice()),
-            )?;
-            // Close with an fsync BEFORE the rename, same as the main
-            // segment file above (Issue #1348): a flush alone leaves the
-            // content in the page cache, so a power loss could surface a
-            // published-but-hollow sidecar.
-            sidecar_out.close()?;
-            storage.rename_file(&sidecar_tmp, &sidecar_name)?;
-        }
-        Ok(())
+        Self::write_segment(
+            storage.as_ref(),
+            &self.path,
+            &self.index_config,
+            &rows_of(&self.vectors),
+        )
     }
 
     fn has_storage(&self) -> bool {
@@ -625,6 +507,129 @@ impl VectorIndexWriter for FlatIndexWriter {
         )?;
 
         Ok(Arc::new(reader))
+    }
+}
+
+impl FlatIndexWriter {
+    /// Write a segment, and its f32 sidecar if the field has one.
+    ///
+    /// # Arguments
+    ///
+    /// * `storage` - Where to write it.
+    /// * `path` - Its name, without an extension.
+    /// * `config` - The config of the field.
+    /// * `rows` - Its vectors, in the order to write them in.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a Flat index does not support the quantizer of
+    /// the field, there are more rows than a `u32` can count, or the storage
+    /// fails.
+    fn write_segment(
+        storage: &dyn Storage,
+        path: &str,
+        config: &FlatIndexConfig,
+        rows: &[Row<'_>],
+    ) -> Result<()> {
+        use std::io::Write;
+
+        // Field definitions reject this (Issue #1457); refuse here as well so
+        // a config built directly cannot store int8 under a PQ quantizer.
+        if let Some(reason) =
+            quantizer_support_error(VectorIndexKind::Flat, config.quantization_method)
+        {
+            return Err(LaurusError::InvalidOperation(reason));
+        }
+
+        // Write to a temp file and atomically rename into place (Issue #889,
+        // matching HNSW's #784 pattern) so a crash mid-write leaves the
+        // previously committed `.flat` intact instead of a truncated,
+        // unreadable segment.
+        let file_name = format!("{path}.flat");
+        let tmp_name = format!("{path}.flat.tmp");
+        let mut output = storage.create_output(&tmp_name)?;
+
+        // Write metadata
+        let vector_count: u32 = rows.len().try_into().map_err(|_| {
+            LaurusError::InvalidOperation(format!("Vector count {} exceeds u32::MAX", rows.len()))
+        })?;
+        output.write_all(&vector_count.to_le_bytes())?;
+        output.write_all(&(config.dimension as u32).to_le_bytes())?;
+
+        // Per-segment field-name dictionary (Issue #633): ids assigned in
+        // first-appearance order over the exact emission order below.
+        let (field_dict, field_ids) = build_field_dict(rows.iter().map(|row| row.field))?;
+        let dimension = config.dimension;
+
+        if config.quantization_method == QuantizationMethod::Float16 {
+            // Issue #623: nothing to train; each record is the binary16 row.
+            VectorSegmentHeader::float16()
+                .with_field_dict(field_dict)
+                .write_to(&mut output)?;
+            let mut scratch = Vec::with_capacity(f16_row_size(dimension));
+            for row in rows {
+                output.write_all(&row.doc_id.to_le_bytes())?;
+                output.write_all(&field_ids[row.field].to_le_bytes())?;
+                write_f16_row(&mut output, dimension, row.values, &mut scratch)?;
+            }
+        } else {
+            // Issue #481 Stage 1, Step 7: train per-segment SQ params on
+            // the f32 vectors and emit the LVS1 quantized format. Empty
+            // segments fall back to neutral (0.0, 1.0) params so the
+            // header is still emitted (test_put_document_* exercise this
+            // path). Only Scalar8Bit reaches here: PQ was refused above.
+            //
+            // Issue #1151: quantizes and writes each record immediately as
+            // the segment is walked, instead of collecting a
+            // `Vec<QuantizedRecord>` (one heap allocation per vector) up
+            // front just to zip it back with this same iteration order.
+            let params = train_quant_params_or_neutral(rows.iter().map(|row| row.values))?;
+            VectorSegmentHeader::scalar_8bit(params)
+                .with_version(VERSION_FIELD_DICT)
+                .with_field_dict(field_dict)
+                .write_to(&mut output)?;
+
+            // Write vectors with dictionary field ids and quantized records.
+            let mut scratch = Vec::with_capacity(dimension);
+            for row in rows {
+                output.write_all(&row.doc_id.to_le_bytes())?;
+                output.write_all(&field_ids[row.field].to_le_bytes())?;
+
+                // Write quantized payload (dim int8 + sum_q + norm_q).
+                let meta = quantize_into(&params, dimension, row.values, &mut scratch)?;
+                write_quantized_record(&mut output, &scratch, meta)?;
+            }
+        }
+
+        // Close with an fsync BEFORE the rename (mirrors HNSW's #882 review
+        // fix): a flush alone leaves the content in the page cache, so a
+        // power loss could surface a published-but-hollow segment file.
+        output.close()?;
+        storage.rename_file(&tmp_name, &file_name)?;
+
+        // Stage 2 (Issue #481, extended to Flat by #650 PR-2 / #932): emit
+        // the optional LRS1 rerank sidecar alongside the main int8 segment.
+        // The payload follows `rows` — the exact record emission
+        // order above — so the reader's (sidecar position) -> (record
+        // position) mapping is the identity, mirroring HNSW.
+        if let Some(rerank_kind) = config.rerank_storage {
+            let sidecar_name = format!("{}.f32", file_name);
+            let sidecar_tmp = format!("{}.f32.tmp", file_name);
+            let mut sidecar_out = storage.create_output(&sidecar_tmp)?;
+            write_sidecar_streaming(
+                &mut sidecar_out,
+                rerank_kind,
+                config.dimension as u32,
+                rows.iter().map(|row| row.values),
+            )?;
+            // Close with an fsync BEFORE the rename, same as the main
+            // segment file above (Issue #1348): a flush alone leaves the
+            // content in the page cache, so a power loss could surface a
+            // published-but-hollow sidecar.
+            sidecar_out.close()?;
+            storage.rename_file(&sidecar_tmp, &sidecar_name)?;
+        }
+        Ok(())
     }
 }
 
