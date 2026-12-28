@@ -3,7 +3,7 @@
 //! retraining.
 //!
 //! PQ is HNSW-only, and training runs inside the writer's `write()`
-//! (not `finalize()`): `quantize_segment_pq` → `pq_train_codebook`
+//! (not `finalize()`): `segment_pq_codebook` → `pq_train_codebook_from_rows`
 //! trains M per-sub-vector k-means codebooks (M = 16, K = 256,
 //! `PQ_KMEANS_ITERATIONS` = 25). The bench builds and finalizes one
 //! HNSW+PQ index per case in setup, then measures repeated `write()`

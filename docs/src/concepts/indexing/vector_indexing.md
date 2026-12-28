@@ -561,6 +561,13 @@ applies when a [shared codebook](#shared-pq-codebook-issue-631) is
 configured: nothing is trained per segment in that case, so even tiny
 per-commit segments stay on PQ.
 
+**Training sample**: a segment with more than 65,536 vectors trains
+its codebook on a sample of 65,536 of them, spread over the whole
+segment (Issue #2076). The time and the memory of the training
+therefore do not grow with a larger segment. A
+[shared codebook](#shared-pq-codebook-issue-631) is trained on all the
+vectors it is given.
+
 #### Shared PQ codebook (Issue #631)
 
 By default every segment write trains its own codebook from scratch —

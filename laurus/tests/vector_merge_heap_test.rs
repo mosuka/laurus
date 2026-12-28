@@ -6,11 +6,15 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use laurus::storage::file::{FileStorage, FileStorageConfig};
+use laurus::vector::core::quantization::{PqParams, QuantizationMethod};
 use laurus::vector::core::vector::Vector;
-use laurus::vector::index::config::IvfIndexConfig;
+use laurus::vector::index::config::{HnswIndexConfig, IvfIndexConfig};
+use laurus::vector::index::hnsw::writer::HnswIndexWriter;
 use laurus::vector::index::ivf::writer::IvfIndexWriter;
+use laurus::vector::index::pq_codebook::SharedPqCodebook;
 use laurus::vector::writer::{VectorIndexWriter, VectorIndexWriterConfig};
 
 /// Counts the bytes allocated and not yet freed, and the most there were.
@@ -83,6 +87,49 @@ fn vectors(count: u64, dimension: usize) -> Vec<(u64, String, Vector)> {
             (id, "v".to_string(), Vector::new(values))
         })
         .collect()
+}
+
+/// Writing a segment with product quantization makes the codes of one vector
+/// at a time.
+#[test]
+fn product_quantization_does_not_hold_the_codes() {
+    const DIMENSION: usize = 128;
+    const COUNT: u64 = 10_000;
+    const CODES: i64 = COUNT as i64 * DIMENSION as i64;
+
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let storage = FileStorage::new(dir.path(), FileStorageConfig::new(dir.path())).unwrap();
+    // A code for each component, of 256 values from -1 to 1. Nothing is
+    // trained.
+    let codebook = SharedPqCodebook {
+        params: PqParams::new(DIMENSION as u16, 256, 1).unwrap(),
+        codebook: (0..DIMENSION * 256)
+            .map(|i| (i % 256) as f32 / 128.0 - 1.0)
+            .collect(),
+    };
+    let config = HnswIndexConfig {
+        dimension: DIMENSION,
+        m: 4,
+        ef_construction: 16,
+        quantization_method: QuantizationMethod::ProductQuantization {
+            subvector_count: DIMENSION,
+        },
+        pq_codebook: Some(Arc::new(codebook)),
+        ..Default::default()
+    };
+    let writer_config = VectorIndexWriterConfig::default();
+    let mut writer =
+        HnswIndexWriter::with_storage(config, writer_config, "heap", Arc::new(storage)).unwrap();
+    writer.add_vectors(vectors(COUNT, DIMENSION)).unwrap();
+    writer.finalize().unwrap();
+
+    let rise = peak_rise(|| writer.write().unwrap());
+    println!("rise {rise}, codes {CODES}");
+    assert!(
+        rise < CODES,
+        "writing took {rise} bytes, with {CODES} in the codes"
+    );
 }
 
 /// Clustering holds the centroids of the last round and the new ones, not a
