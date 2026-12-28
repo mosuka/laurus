@@ -1977,6 +1977,81 @@ impl SegmentReader {
         self.postings_from(field, term, Some(term_info))
     }
 
+    /// Append to `out` the ids of the live documents that hold a term, whose
+    /// [`TermInfo`] the caller has just looked up in this segment's
+    /// dictionary, in ascending order.
+    ///
+    /// The list is read past the posting cache (Issue #2084): this is for
+    /// looking a document up by its id, which reads a list once and only its
+    /// doc ids. A cached list would hold a decoded block for each id looked
+    /// up, and push the lists of searches out of the cache.
+    ///
+    /// # Arguments
+    ///
+    /// * `field` - The term's field.
+    /// * `term` - The term.
+    /// * `term_info` - The term's entry in this segment's dictionary.
+    /// * `out` - Where the ids go, after those it holds.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the list cannot be read.
+    pub(crate) fn live_doc_ids_with_term_info(
+        &self,
+        field: &str,
+        term: &str,
+        term_info: &TermInfo,
+        out: &mut Vec<u64>,
+    ) -> Result<()> {
+        let part = self.core.postings_part()?;
+        if matches!(part, PostingsPart::Missing) {
+            // `postings` answers from the stored documents (Issue #1196).
+            if let Some(mut postings) = self.postings(field, term)? {
+                while postings.next()? {
+                    out.push(postings.doc_id());
+                }
+            }
+            return Ok(());
+        }
+        let deleted = self.deleted_docs.as_deref();
+        let mut ids = [0u32; BLOCK_LEN];
+        self.for_each_block_of_doc_ids(part, field, term, term_info, &mut ids, |ids| {
+            out.extend(
+                ids.iter()
+                    .map(|&id| u64::from(id))
+                    .filter(|&id| !deleted.is_some_and(|deleted| deleted.contains(id))),
+            );
+        })
+    }
+
+    /// Call `f` with the doc ids of each block of a term's posting list in
+    /// turn, those of deleted documents included. Only the doc ids are
+    /// decoded, into `ids`: the frequencies and positions are passed over by
+    /// their byte ends (Issue #589). The list is checked against its
+    /// dictionary entry and this segment before `f` gets any of it.
+    fn for_each_block_of_doc_ids(
+        &self,
+        part: &PostingsPart,
+        field: &str,
+        term: &str,
+        term_info: &TermInfo,
+        ids: &mut [u32; BLOCK_LEN],
+        mut f: impl FnMut(&[u32]),
+    ) -> Result<()> {
+        self.core
+            .posting_bytes(part, term_info)
+            .and_then(|bytes| PostingBlocks::open(bytes, self.info.doc_count))
+            .and_then(|blocks| self.check_posting_list(blocks, field, term, term_info))
+            .and_then(|blocks| {
+                for b in 0..blocks.block_count() {
+                    let len = blocks.decode_block_doc_ids(b, ids)?;
+                    f(&ids[..len]);
+                }
+                Ok(())
+            })
+            .map_err(|e| self.name_corruption(field, term, e))
+    }
+
     /// The body of [`Self::postings`] and [`Self::postings_with_term_info`]:
     /// `term_info` is looked up in the dictionary when not given.
     fn postings_from(
@@ -2283,23 +2358,12 @@ impl SegmentReader {
                 crate::engine::interrupt::Site::Postings,
                 &mut unchecked,
             )?;
-            // Each block's doc ids only; its frequencies and positions are
-            // passed over by their byte ends (Issue #589). The checks refuse a
-            // list with an id outside the segment's span before the builder
-            // gets it.
+            // The checks refuse a list with an id outside the segment's span
+            // before the builder gets it.
             list_ids.clear();
-            self.core
-                .posting_bytes(part, info)
-                .and_then(|bytes| PostingBlocks::open(bytes, self.info.doc_count))
-                .and_then(|blocks| self.check_posting_list(blocks, field, term, info))
-                .and_then(|blocks| {
-                    for b in 0..blocks.block_count() {
-                        let len = blocks.decode_block_doc_ids(b, &mut ids)?;
-                        list_ids.extend_from_slice(&ids[..len]);
-                    }
-                    Ok(())
-                })
-                .map_err(|e| self.name_corruption(field, term, e))?;
+            self.for_each_block_of_doc_ids(part, field, term, info, &mut ids, |ids| {
+                list_ids.extend_from_slice(ids);
+            })?;
             unchecked += list_ids.len() as u64;
             docs.add_ascending(&list_ids);
             Ok(())
@@ -3291,8 +3355,9 @@ impl InvertedIndexReader {
     /// Gives the same documents as a
     /// [`TermQuery`](crate::lexical::query::term::TermQuery) search for the
     /// term, without the query machinery: the key is built once, and only a
-    /// segment whose dictionary has it decodes a posting list, which comes
-    /// back without deleted documents. A term no segment holds costs one
+    /// segment whose dictionary has it decodes the doc ids of a posting list,
+    /// past its posting cache (Issue #2084), and gives those of the live
+    /// documents. A term no segment holds costs one
     /// dictionary probe per segment, except an `_id` the index's
     /// `CommittedIdFilter` has never seen, which costs one filter probe in
     /// all (see `Self::with_id_filter`). Any other `_id` is looked up only in
@@ -3356,17 +3421,14 @@ impl InvertedIndexReader {
             let Some(term_info) = dictionary.get(&key) else {
                 continue;
             };
-            // The entry just found, so that `postings` does not look the key
-            // up again (Issue #550).
-            if let Some(mut postings) = segment
-                .read()
-                .unwrap()
-                .postings_with_term_info(field, term, term_info)?
-            {
-                while postings.next()? {
-                    doc_ids.push(postings.doc_id());
-                }
-            }
+            // By the entry just found, so that the key is not looked up again
+            // (Issue #550).
+            segment.read().unwrap().live_doc_ids_with_term_info(
+                field,
+                term,
+                &term_info,
+                &mut doc_ids,
+            )?;
         }
         Ok(Some(doc_ids))
     }
@@ -5850,6 +5912,92 @@ mod tests {
         assert_eq!(looked_up_ids(&index, "_id", "ida"), Some(vec![1]));
     }
 
+    /// A lookup reads its lists past the posting caches (Issue #2084): it
+    /// leaves nothing in them, does not count as a hit or a miss, and does
+    /// not touch a list that a search has cached. It gives what a search
+    /// gives, for a list of several blocks with deletions too.
+    #[test]
+    fn live_doc_ids_for_term_leaves_the_posting_caches_alone() {
+        use crate::lexical::index::LexicalIndex;
+
+        let ids: Vec<(u64, String)> = (0..300u64).map(|i| (i, format!("id{i:03}"))).collect();
+        let refs: Vec<(u64, &str)> = ids.iter().map(|(doc, id)| (*doc, id.as_str())).collect();
+        // The first and the last document of the list, both sides of a
+        // block's edge, and one inside a block.
+        let deleted = [0u64, 60, 127, 128, 299];
+        let index = index_with_id_segments(&[refs.as_slice(), &[(300, "id300")]], &deleted);
+        let reader = index.reader().unwrap();
+        let inverted = reader
+            .as_any()
+            .downcast_ref::<InvertedIndexReader>()
+            .unwrap();
+        assert_eq!(inverted.segment_count(), 2);
+        let caches = || -> Vec<(usize, usize, u64, u64)> {
+            inverted
+                .segment_readers()
+                .iter()
+                .map(|segment| {
+                    let segment = segment.read().unwrap();
+                    assert!(segment.posting_cache.is_enabled());
+                    let stats = segment.posting_cache_stats();
+                    let cache = &segment.posting_cache;
+                    (cache.len(), cache.bytes(), stats.hits, stats.misses)
+                })
+                .collect()
+        };
+
+        let live: Vec<u64> = (0..=300).filter(|id| !deleted.contains(id)).collect();
+        let look_up_all = || {
+            for (doc, id) in &refs {
+                let expected = if deleted.contains(doc) {
+                    vec![]
+                } else {
+                    vec![*doc]
+                };
+                let found = inverted.live_doc_ids_for_term("_id", id).unwrap();
+                assert_eq!(found, Some(expected), "{id}");
+            }
+            let found = inverted.live_doc_ids_for_term("body", "alpha").unwrap();
+            assert_eq!(found, Some(live.clone()));
+        };
+        look_up_all();
+        assert_eq!(caches(), [(0, 0, 0, 0); 2]);
+
+        assert_eq!(searched_ids(&index, "body", "alpha"), live);
+        let searched = caches();
+        assert!(searched.iter().all(|cache| cache.0 == 1), "{searched:?}");
+        look_up_all();
+        assert_eq!(caches(), searched);
+    }
+
+    /// A segment that has lost its postings part, but not its dictionary,
+    /// answers a lookup from its stored documents (Issue #1196).
+    #[test]
+    fn live_doc_ids_of_a_segment_without_postings_come_from_its_documents() {
+        let (storage, info, _) = segment_with_alphas_and_betas(false);
+        let ids_of = |segment: &SegmentReader, term: &str| {
+            let term_info = segment.term_info("body", term).unwrap().unwrap();
+            let mut ids = vec![7];
+            segment
+                .live_doc_ids_with_term_info("body", term, &term_info, &mut ids)
+                .unwrap();
+            ids
+        };
+        let whole = SegmentReader::open(info.clone(), storage.clone()).unwrap();
+        let expected: Vec<Vec<u64>> = ["alpha", "beta"].map(|t| ids_of(&whole, t)).to_vec();
+        assert!(expected.iter().all(|ids| ids[0] == 7 && ids.len() > 1));
+        assert!(!whole.has_warned_missing_postings());
+
+        storage
+            .delete_file(&format!("{}.post", info.segment_id))
+            .unwrap();
+        let lost = SegmentReader::open(info, storage).unwrap();
+        for (term, expected) in ["alpha", "beta"].iter().zip(&expected) {
+            assert_eq!(&ids_of(&lost, term), expected, "{term}");
+        }
+        assert!(lost.has_warned_missing_postings());
+    }
+
     #[test]
     fn live_doc_ids_for_term_defers_to_a_search_without_every_dictionary() {
         let (storage, info) =
@@ -7173,6 +7321,11 @@ mod tests {
     fn assert_alpha_rejected(segment: &SegmentReader, what: &str) {
         assert_rejected(segment, what, read_alpha(segment));
         assert_rejected(segment, what, docs_with_prefix(segment, "al").map(|_| ()));
+        // As an id is looked up (Issue #2084).
+        let term_info = segment.term_info("body", "alpha").unwrap().unwrap();
+        let looked_up =
+            segment.live_doc_ids_with_term_info("body", "alpha", &term_info, &mut Vec::new());
+        assert_rejected(segment, what, looked_up);
     }
 
     /// Walk `body:alpha`'s postings to the end, reading every posting's
@@ -8842,8 +8995,8 @@ mod tests {
 
     /// The posting cache keeps a list opened, so a later search over it
     /// reuses the blocks an earlier one decoded, and a block no search
-    /// reaches is not decoded (Issue #589). The cache accounts what a list
-    /// has grown by when it is next looked up.
+    /// reaches is not decoded (Issue #589). The cache accounts what a search
+    /// decoded when the search lets go of the list (Issue #2084).
     #[test]
     fn a_cached_list_shares_the_blocks_searches_decode() {
         use crate::lexical::index::LexicalIndex;
@@ -8887,20 +9040,21 @@ mod tests {
         let opened = segment.posting_cache.bytes();
         assert!(first.skip_to(target).unwrap());
         assert_eq!(first.doc_id(), target);
-
-        // The next lookup accounts the block the first search decoded.
-        let mut second = postings();
+        drop(first);
         let one_block = segment.posting_cache.bytes();
         assert!(one_block > opened, "{one_block} after {opened}");
+
+        // The second search decodes nothing: it reuses the block.
+        let mut second = postings();
         assert!(second.skip_to(target).unwrap());
         assert_eq!(second.doc_id(), target);
-        // The second search decoded nothing: it reused the block.
-        let _third = postings();
+        drop(second);
         assert_eq!(segment.posting_cache.bytes(), one_block);
 
         // A block no search had reached grows the list.
-        assert!(second.skip_to(info.min_doc_id + 990).unwrap());
-        let _fourth = postings();
+        let mut third = postings();
+        assert!(third.skip_to(info.min_doc_id + 990).unwrap());
+        drop(third);
         assert!(segment.posting_cache.bytes() > one_block);
         assert_eq!(segment.posting_cache_stats().misses, 1);
     }

@@ -1,0 +1,241 @@
+//! Issue #2084: the heap that posting lists hold after they are read.
+//!
+//! Looking a document up by its id, to delete, replace or get it, reads a
+//! posting list once and keeps nothing of it. A search keeps the lists it
+//! read in the segment's posting cache, which stays within its budget also
+//! when each list is read only once. Before, every id looked up left about
+//! 1.5 KB in the cache, and the cache did not account a list's decoded
+//! blocks until the list was looked up again.
+//!
+//! The counter is a process-wide `#[global_allocator]`, so the tests of
+//! this binary run one at a time.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use laurus::lexical::TextOption;
+use laurus::lexical::index::LexicalIndex;
+use laurus::lexical::index::config::InvertedIndexConfig;
+use laurus::lexical::index::inverted::InvertedIndex;
+use laurus::lexical::index::inverted::reader::{InvertedIndexReader, SegmentReader};
+use laurus::storage::Storage;
+use laurus::storage::file::{FileStorage, FileStorageConfig};
+use laurus::{Document, Engine, Schema, WalSyncPolicy};
+
+/// Counts the bytes allocated and not yet freed.
+struct LiveBytes;
+
+static LIVE: AtomicI64 = AtomicI64::new(0);
+
+// SAFETY: forwards every call to the system allocator unchanged.
+unsafe impl GlobalAlloc for LiveBytes {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        LIVE.fetch_add(layout.size() as i64, Ordering::Relaxed);
+        // SAFETY: same contract as the caller's.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        LIVE.fetch_add(layout.size() as i64, Ordering::Relaxed);
+        // SAFETY: same contract as the caller's.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        LIVE.fetch_add(new_size as i64 - layout.size() as i64, Ordering::Relaxed);
+        // SAFETY: same contract as the caller's.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        LIVE.fetch_sub(layout.size() as i64, Ordering::Relaxed);
+        // SAFETY: same contract as the caller's.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: LiveBytes = LiveBytes;
+
+fn live() -> i64 {
+    LIVE.load(Ordering::SeqCst)
+}
+
+/// Runs this binary's tests one at a time, since they read one counter.
+fn serial() -> MutexGuard<'static, ()> {
+    static SERIAL: Mutex<()> = Mutex::new(());
+    SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn storage(dir: &tempfile::TempDir) -> Arc<dyn Storage> {
+    Arc::new(FileStorage::new(dir.path(), FileStorageConfig::new(dir.path())).unwrap())
+}
+
+fn document(i: usize) -> Document {
+    Document::builder()
+        .add_text("body", format!("word{i} common"))
+        .build()
+}
+
+/// Reading, replacing and deleting documents by id leaves no posting list on
+/// the heap.
+#[test]
+fn looking_documents_up_by_id_keeps_no_posting_list() {
+    let _serial = serial();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(look_documents_up_by_id());
+}
+
+async fn look_documents_up_by_id() {
+    /// Documents for each of the operations.
+    const EACH: usize = 2_000;
+    /// Room for what the operations hold themselves: the ids to delete, and
+    /// the buffers of the writer, which grow by doubling.
+    const PER_LOOKUP: i64 = 200;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let schema = Schema::builder()
+        .add_text_field("body", TextOption::default())
+        .build();
+    // The WAL is synced at the commits only: this is not about durability.
+    let engine = Engine::builder(storage(&dir), schema)
+        .wal_sync_policy(WalSyncPolicy::Group {
+            max_records: usize::MAX,
+            max_bytes: usize::MAX,
+            max_interval: None,
+        })
+        .build()
+        .await
+        .unwrap();
+    let batch = (0..4 * EACH).map(|i| (format!("d{i}"), document(i)));
+    engine.put_documents(batch.collect()).await.unwrap();
+    engine.commit().await.unwrap();
+    // Opens the segments' parts, which stay open, and fills the document
+    // store's cache, which holds a fixed number of documents.
+    for i in 3 * EACH..4 * EACH {
+        assert_eq!(
+            engine.get_documents(&format!("d{i}")).await.unwrap().len(),
+            1
+        );
+    }
+
+    let before = live();
+    for i in 0..EACH {
+        let found = engine.get_documents(&format!("d{i}")).await.unwrap();
+        assert_eq!(found.len(), 1, "d{i}");
+    }
+    let got = (live() - before) / EACH as i64;
+
+    // The same number of new documents and of replaced ones: the difference
+    // is what looking the old versions up holds.
+    let before = live();
+    for i in 4 * EACH..5 * EACH {
+        let id = format!("d{i}");
+        engine.put_document(&id, document(i)).await.unwrap();
+    }
+    let added = (live() - before) / EACH as i64;
+    engine.commit().await.unwrap();
+    assert_eq!(engine.get_documents("d0").await.unwrap().len(), 1);
+    let before = live();
+    for i in EACH..2 * EACH {
+        let id = format!("d{i}");
+        engine.put_document(&id, document(i)).await.unwrap();
+    }
+    let replaced = (live() - before) / EACH as i64;
+    engine.commit().await.unwrap();
+    assert_eq!(engine.get_documents("d0").await.unwrap().len(), 1);
+
+    let before = live();
+    for i in 2 * EACH..3 * EACH {
+        engine.delete_documents(&format!("d{i}")).await.unwrap();
+    }
+    let deleted = (live() - before) / EACH as i64;
+
+    let held = format!(
+        "bytes held per document: got {got}, added {added}, replaced {replaced}, \
+         deleted {deleted}"
+    );
+    assert!(got <= PER_LOOKUP, "{held}");
+    assert!(replaced <= added + PER_LOOKUP, "{held}");
+    assert!(deleted <= PER_LOOKUP, "{held}");
+    engine.commit().await.unwrap();
+    assert_eq!(engine.stats().unwrap().document_count, 4 * EACH as u64);
+}
+
+/// A posting cache filled with terms that are each looked up once holds as
+/// much as its budget, and no more.
+#[test]
+fn a_cache_of_lists_read_once_stays_within_its_budget() {
+    let _serial = serial();
+    const TERMS: usize = 6_000;
+    const BUDGET: i64 = 1_000_000;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let storage = storage(&dir);
+    let index = InvertedIndex::create(storage.clone(), InvertedIndexConfig::default()).unwrap();
+    let mut writer = index.writer().unwrap();
+    for i in 0..TERMS {
+        writer.add_document(document(i)).unwrap();
+    }
+    writer.commit().unwrap();
+    let reader = index.reader().unwrap();
+    let inverted = reader
+        .as_any()
+        .downcast_ref::<InvertedIndexReader>()
+        .unwrap();
+    assert_eq!(inverted.segment_readers().len(), 1);
+    let info = inverted.segment_readers()[0]
+        .read()
+        .unwrap()
+        .segment_info()
+        .clone();
+    let segment = SegmentReader::open(info, storage)
+        .unwrap()
+        .with_posting_cache_bytes(BUDGET as usize);
+    let read = |term: &str| {
+        let mut postings = segment.postings("body", term).unwrap().expect(term);
+        let mut read = 0;
+        while postings.next().unwrap() {
+            assert_eq!(postings.positions().unwrap().len(), 1);
+            read += 1;
+        }
+        read
+    };
+    // Opens the segment's parts, which stay open.
+    assert_eq!(read("word0"), 1);
+    segment.clear_posting_cache();
+
+    let before = live();
+    let mut most = 0;
+    for i in 0..TERMS {
+        assert_eq!(read(&format!("word{i}")), 1);
+        most = most.max(live() - before);
+    }
+    let held = live() - before;
+    assert!(
+        most <= BUDGET,
+        "{most} bytes held with a budget of {BUDGET}"
+    );
+    assert!(
+        held >= BUDGET * 8 / 10,
+        "only {held} bytes held with a budget of {BUDGET}: the cache accounts too much"
+    );
+
+    // The latest are still there, and the long list, which takes 47 blocks,
+    // joins them within the budget.
+    let hits = segment.posting_cache_stats().hits;
+    assert_eq!(read(&format!("word{}", TERMS - 1)), 1);
+    assert_eq!(segment.posting_cache_stats().hits, hits + 1);
+    assert_eq!(read("common"), TERMS);
+    assert_eq!(read("common"), TERMS);
+    assert_eq!(segment.posting_cache_stats().hits, hits + 2);
+    let held = live() - before;
+    assert!(
+        held <= BUDGET,
+        "{held} bytes held with a budget of {BUDGET}"
+    );
+}
