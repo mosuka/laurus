@@ -1,9 +1,9 @@
 //! Merge engine for HNSW vector index segments.
 //!
 //! The merge is the one Flat, HNSW and IVF share, in
-//! [`crate::vector::index::segment::merge`]; this engine supplies HNSW's
-//! segment writer, which builds a new graph over the live vectors of the
-//! sources.
+//! [`crate::vector::index::segment::merge`]; this engine supplies
+//! `HnswIndexWriter::write_rows`, which builds a new graph over the live
+//! vectors of the sources and writes the segment.
 
 use std::sync::Arc;
 
@@ -12,7 +12,7 @@ use crate::storage::Storage;
 
 use crate::vector::index::segment::kind::SegmentKind;
 use crate::vector::index::segment::manager::ManagedSegmentInfo;
-use crate::vector::index::segment::merge::{self, MergeOutput, MergeResult, MergeSources};
+use crate::vector::index::segment::merge::{self, MergeField, MergeOutput, MergeResult};
 
 use crate::maintenance::deletion::DeletionBitmap;
 use crate::vector::index::config::HnswIndexConfig;
@@ -79,17 +79,21 @@ impl MergeEngine {
             max_vectors,
             new_segment_id,
             self.deletion_bitmap.as_deref(),
-            &MergeSources {
+            &MergeField {
                 storage: &self.storage,
                 kind: SegmentKind::Hnsw,
                 distance: self.index_config.distance_metric,
+                dimension: self.index_config.dimension,
+                normalize: self.index_config.normalize_vectors,
+                build_size: HnswIndexWriter::graph_memory_per_vector(self.index_config.m),
+                memory_limit: self.writer_config.memory_limit,
             },
-            |segment_id| {
-                HnswIndexWriter::with_storage(
-                    self.index_config.clone(),
-                    self.writer_config.clone(),
+            |segment_id, rows| {
+                HnswIndexWriter::write_rows(
+                    self.storage.as_ref(),
                     segment_id,
-                    self.storage.clone(),
+                    &self.index_config,
+                    rows,
                 )
             },
         )

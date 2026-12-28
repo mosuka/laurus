@@ -20,5 +20,6 @@ pub mod manager;
 pub mod merge;
 pub mod merge_policy;
 pub mod reader_cache;
+pub(crate) mod row_spool;
 pub(crate) mod segmented_core;
 pub mod segmented_index;

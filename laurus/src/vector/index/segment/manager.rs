@@ -62,6 +62,10 @@ pub struct SegmentFileLayout {
     pub tmp: &'static str,
 }
 
+/// What follows a layout's primary suffix in the name of the file that a
+/// merge keeps its vectors in ([`SegmentFileLayout::spool_suffix`]).
+const SPOOL_SUFFIX: &str = ".rows.tmp";
+
 impl SegmentFileLayout {
     /// The suffixes of the files a segment of this layout consists of: its
     /// primary file and its sidecars.
@@ -69,16 +73,24 @@ impl SegmentFileLayout {
         std::iter::once(self.primary).chain(self.sidecars.iter().copied())
     }
 
+    /// The suffix of the file a merge keeps the vectors of a new segment in
+    /// until the segment is written, e.g. `.hnsw.rows.tmp` (Issue #2076).
+    pub(crate) fn spool_suffix(&self) -> String {
+        format!("{}{SPOOL_SUFFIX}", self.primary)
+    }
+
     /// All suffixes this layout recognizes for a segment's own files.
     ///
     /// They include each sidecar's staging file, the sidecar suffix plus
     /// `.tmp` (e.g. `.hnsw.f32.tmp`), which a write that fails or crashes
-    /// before its rename leaves (Issue #1532).
+    /// before its rename leaves (Issue #1532), and the file of a merge
+    /// ([`Self::spool_suffix`]), which a crash or a failed deletion leaves.
     fn own_suffixes(&self) -> impl Iterator<Item = String> {
         let sidecars = self.sidecars.iter();
         sidecars
             .flat_map(|sidecar| [sidecar.to_string(), format!("{sidecar}.tmp")])
             .chain([self.primary.to_string(), self.tmp.to_string()])
+            .chain([self.spool_suffix()])
     }
 }
 
@@ -823,7 +835,9 @@ impl SegmentManager {
     /// it is of the segment's kind (Issue #1579): a rebuild as another kind
     /// that failed leaves its file under the id that the next segment of the
     /// field takes. It stays when the kind of the segment is among the ones
-    /// `inferred` from the files.
+    /// `inferred` from the files. The file that a merge kept its vectors in
+    /// belongs to no segment, not even the merged one, whose id it has
+    /// (Issue #2076).
     ///
     /// The files are deleted only after a sync of the storage succeeds
     /// (Issue #1812): when the sync after the manifest's rename failed, the
@@ -849,13 +863,13 @@ impl SegmentManager {
             if segment_ordinal(stem).is_none() {
                 continue;
             }
-            let keep = segments
+            let of_segment = segments
                 .iter()
                 .find(|segment| segment.segment_id == stem)
                 .is_some_and(|segment| {
                     inferred.contains(stem) || kind.is_none_or(|kind| kind == self.kind_of(segment))
                 });
-            if !keep {
+            if !of_segment || file.ends_with(SPOOL_SUFFIX) {
                 orphans.push(file.as_str());
             }
         }
@@ -1762,7 +1776,8 @@ mod tests {
     /// Issue #1579: a manager of one of the three kinds sweeps the files of
     /// all three that its manifest does not list, under an id of no segment
     /// and under the id of a segment of another kind, with the sidecars and
-    /// the staging files. It spares MultiVector files, the deletion bitmap,
+    /// the staging files, and the files that merges kept their vectors in
+    /// under any id. It spares MultiVector files, the deletion bitmap,
     /// a codebook, the directory of a nested field and the single-file
     /// layout of every kind.
     #[test]
@@ -1806,6 +1821,11 @@ mod tests {
                     }
                     swept.push(format!("segment_000042{primary}{suffix}"));
                     swept.push(format!("segment_000042{primary}{suffix}.tmp"));
+                }
+                // Of a merge that a crash cut short, or that could not
+                // delete it (Issue #2076).
+                for id in ["segment_000000", "segment_000001", "segment_000042"] {
+                    swept.push(format!("{id}{primary}.rows.tmp"));
                 }
             }
             check_sweep(
@@ -2627,7 +2647,11 @@ mod tests {
     #[test]
     fn an_open_without_a_manifest_keeps_staging_files_and_numbers_past_them() {
         let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
-        let files = ["segment_000003.hnsw.tmp", "segment_000003.hnsw.f32.tmp"];
+        let files = [
+            "segment_000002.hnsw.tmp",
+            "segment_000002.hnsw.f32.tmp",
+            "segment_000003.hnsw.rows.tmp",
+        ];
         for name in files {
             write(&storage, name, b"x");
         }

@@ -1,5 +1,5 @@
-//! Issue #2076: the heap that building the index of a merged vector segment
-//! takes.
+//! Issue #2076: the heap that the merge of vector segments takes, and the
+//! building of the index of one.
 //!
 //! The counter is a process-wide `#[global_allocator]`, so the tests of
 //! this binary run one at a time.
@@ -8,11 +8,17 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use laurus::storage::Storage;
 use laurus::storage::file::{FileStorage, FileStorageConfig};
 use laurus::vector::core::quantization::{PqParams, QuantizationMethod};
+use laurus::vector::core::rerank::RerankStorageKind;
 use laurus::vector::core::vector::Vector;
-use laurus::vector::index::config::{HnswIndexConfig, IvfIndexConfig};
+use laurus::vector::index::VectorIndex;
+use laurus::vector::index::config::{FlatIndexConfig, HnswIndexConfig, IvfIndexConfig};
+use laurus::vector::index::flat::segmented::SegmentedFlatIndex;
+use laurus::vector::index::hnsw::segmented::SegmentedHnswIndex;
 use laurus::vector::index::hnsw::writer::HnswIndexWriter;
+use laurus::vector::index::ivf::segmented::SegmentedIvfIndex;
 use laurus::vector::index::ivf::writer::IvfIndexWriter;
 use laurus::vector::index::pq_codebook::SharedPqCodebook;
 use laurus::vector::writer::{VectorIndexWriter, VectorIndexWriterConfig};
@@ -162,4 +168,104 @@ fn clustering_holds_one_table_of_sums() {
         rise < 3 * TABLE,
         "clustering took {rise} bytes, with {TABLE} in the centroids"
     );
+}
+
+/// The most heap a merge of `segments` commits of `count` vectors of
+/// `dimension` values takes, in the index that `open` opens.
+fn heap_of_a_merge(
+    open: impl Fn(Arc<dyn Storage>) -> Box<dyn VectorIndex>,
+    segments: u64,
+    count: u64,
+    dimension: usize,
+) -> i64 {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = FileStorageConfig::new(dir.path());
+    config.use_mmap = true;
+    let storage: Arc<dyn Storage> = Arc::new(FileStorage::new(dir.path(), config).unwrap());
+    let index = open(storage.clone());
+    let mut vectors = vectors(segments * count, dimension);
+    while !vectors.is_empty() {
+        let rest = vectors.split_off(vectors.len().min(count as usize));
+        let mut writer = index.writer().unwrap();
+        writer
+            .add_vectors(std::mem::replace(&mut vectors, rest))
+            .unwrap();
+        writer.commit().unwrap();
+    }
+    let sealed = |storage: &dyn Storage| {
+        let files = storage.list_files().unwrap();
+        let sealed = files.iter().filter(|f| f.ends_with(".f32"));
+        sealed.count() as u64
+    };
+    assert_eq!(sealed(storage.as_ref()), segments);
+    let rise = peak_rise(|| index.optimize().unwrap());
+    assert_eq!(sealed(storage.as_ref()), 1);
+    rise
+}
+
+/// A merge does not hold the vectors on the heap: vectors of eight times the
+/// dimension take hardly more.
+#[test]
+fn a_merge_does_not_hold_the_vectors() {
+    const SEGMENTS: u64 = 4;
+    const COUNT: u64 = 500;
+    const FEW: usize = 64;
+    const MANY: usize = 512;
+    const MORE_VALUES: i64 = (SEGMENTS * COUNT) as i64 * ((MANY - FEW) * size_of::<f32>()) as i64;
+
+    let _serial = serial();
+    let rerank_storage = Some(RerankStorageKind::F32);
+    type Open = Box<dyn Fn(Arc<dyn Storage>, usize) -> Box<dyn VectorIndex>>;
+    let kinds: [(&str, Open); 3] = [
+        (
+            "flat",
+            Box::new(move |storage, dimension| {
+                let config = FlatIndexConfig {
+                    dimension,
+                    rerank_storage,
+                    ..Default::default()
+                };
+                Box::new(SegmentedFlatIndex::open_or_create(storage, "index", config).unwrap())
+            }),
+        ),
+        (
+            "hnsw",
+            Box::new(move |storage, dimension| {
+                let config = HnswIndexConfig {
+                    dimension,
+                    ef_construction: 32,
+                    rerank_storage,
+                    ..Default::default()
+                };
+                Box::new(SegmentedHnswIndex::open_or_create(storage, "index", config).unwrap())
+            }),
+        ),
+        (
+            "ivf",
+            Box::new(move |storage, dimension| {
+                let config = IvfIndexConfig {
+                    dimension,
+                    n_clusters: 8,
+                    rerank_storage,
+                    ..Default::default()
+                };
+                Box::new(SegmentedIvfIndex::open_or_create(storage, "index", config).unwrap())
+            }),
+        ),
+    ];
+    for (kind, open) in kinds {
+        let [few, many] = [FEW, MANY].map(|dimension| {
+            heap_of_a_merge(
+                |storage| open(storage, dimension),
+                SEGMENTS,
+                COUNT,
+                dimension,
+            )
+        });
+        println!("{kind}: {few}, {many}, {MORE_VALUES} more in the values");
+        assert!(
+            many - few < MORE_VALUES / 4,
+            "{kind}: {many} bytes for {MANY} dimensions, {few} for {FEW}"
+        );
+    }
 }

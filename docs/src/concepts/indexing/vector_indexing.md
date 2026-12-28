@@ -1147,9 +1147,18 @@ segments:
   to merge: ten segments of a similar size, up to 1,000,000 vectors in all,
   or, past 100 segments of fewer vectors than that, the ten neighbours with
   the fewest.
-  A merge does read all of its vectors into memory, as f32, and builds their
-  graph or centroids anew
-  ([#2076](https://github.com/mosuka/laurus/issues/2076)).
+  A merge copies the vectors it keeps, as f32, to a temporary file next to
+  the segments, maps that file, and builds their graph or centroids anew
+  from it ([#2076](https://github.com/mosuka/laurus/issues/2076)). The heap
+  it takes therefore does not depend on the dimension: for 40,000 vectors,
+  about 23 MB in an HNSW field, most of it for the graph, and 2 MB in a Flat
+  or an IVF field. The file takes 4 bytes per value, about 3.1 GB for
+  1,000,000 vectors of 768 dimensions, so a merge fails when the disk does
+  not have that much space free. It is deleted when the merge ends. The page
+  cache decides how much of it is resident; when it does not fit there, the
+  build of a graph reads it from the disk again and is slower. With `Eager`
+  loading (`MemoryStorage`, or `FileStorage` with `LAURUS_NO_MMAP=1`), there
+  is no such file, and a merge holds its vectors on the heap.
   The commit's segments and deletions are durable by then,
   so a merge that fails does not fail the commit (Issue #1500): it is
   logged as a warning that names the field, and the next commit that has
@@ -1165,10 +1174,11 @@ segments:
   one save of the manifest
   ([#630](https://github.com/mosuka/laurus/issues/630)). A field of more
   live vectors than that therefore keeps several segments, and a search
-  fans out over them. A full merge holds one new segment in memory at a
-  time, its vectors as f32 and its graph or lists, and 10 to 20 bytes for
-  each document of the field, to tell the copies of a document apart. When
-  it fails, for example on a full disk, the field keeps the segments it had.
+  fans out over them. A full merge builds one new segment at a time, with
+  the temporary file and the memory that a merge of as many vectors takes
+  (see **Merging** above), and holds 10 to 20 bytes for each document of the
+  field, to tell the copies of a document apart. When it fails, for example
+  on a full disk, the field keeps the segments it had.
 - **Per-segment training**: HNSW's graphs and IVF's centroids are both
   built independently per segment — IVF adapts its cluster count to each
   segment's own size (capped by the schema's `n_clusters`) rather than

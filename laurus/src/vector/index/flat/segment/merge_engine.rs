@@ -1,9 +1,9 @@
 //! Merge engine for Flat vector index segments.
 //!
 //! The merge is the one Flat, HNSW and IVF share, in
-//! [`crate::vector::index::segment::merge`]; this engine supplies Flat's
-//! segment writer. Flat has no graph, so the merged segment is the live
-//! vectors of the sources and nothing more.
+//! [`crate::vector::index::segment::merge`]; this engine supplies
+//! `FlatIndexWriter::write_rows`. Flat has no graph, so the merged segment is
+//! the live vectors of the sources and nothing more.
 
 use std::sync::Arc;
 
@@ -12,7 +12,7 @@ use crate::storage::Storage;
 
 use crate::vector::index::segment::kind::SegmentKind;
 use crate::vector::index::segment::manager::ManagedSegmentInfo;
-use crate::vector::index::segment::merge::{self, MergeOutput, MergeResult, MergeSources};
+use crate::vector::index::segment::merge::{self, MergeField, MergeOutput, MergeResult};
 
 use crate::maintenance::deletion::DeletionBitmap;
 use crate::vector::index::config::FlatIndexConfig;
@@ -78,17 +78,22 @@ impl MergeEngine {
             max_vectors,
             new_segment_id,
             self.deletion_bitmap.as_deref(),
-            &MergeSources {
+            &MergeField {
                 storage: &self.storage,
                 kind: SegmentKind::Flat,
                 distance: self.index_config.distance_metric,
+                dimension: self.index_config.dimension,
+                normalize: self.index_config.normalize_vectors,
+                // Its rows are nearly all it takes.
+                build_size: 0,
+                memory_limit: self.writer_config.memory_limit,
             },
-            |segment_id| {
-                FlatIndexWriter::with_storage(
-                    self.index_config.clone(),
-                    self.writer_config.clone(),
+            |segment_id, rows| {
+                FlatIndexWriter::write_rows(
+                    self.storage.as_ref(),
                     segment_id,
-                    self.storage.clone(),
+                    &self.index_config,
+                    rows,
                 )
             },
         )
