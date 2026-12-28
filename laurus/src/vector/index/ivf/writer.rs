@@ -34,10 +34,18 @@ use serde::{Deserialize, Serialize};
 /// uses a deterministic generator seeded with this constant — the same
 /// rationale as the HNSW level RNG (Issue #841 / #842, following
 /// Lucene's `DEFAULT_RAND_SEED = 42`). Same input → same centroids and
-/// assignments (bitwise on the serial path; parallel accumulation from
-/// Issue #843 may regroup f32 sums), making builds reproducible and
-/// construction benchmarks stable.
+/// assignments, bit for bit, on any number of threads (Issue #2076), making
+/// builds reproducible and construction benchmarks stable.
 const KMEANS_RNG_SEED: u64 = 42;
+
+/// How many vectors [`IvfIndexWriter::mean_of`] adds up in one sum, before
+/// it adds up the sums (Issue #2076).
+///
+/// The parts are the same on any number of threads, and so is the mean. The
+/// sums of a cluster's parts take a thousandth of the memory of its vectors.
+/// And no `f32` adds up many more values than this, which would round the
+/// last ones off: the mean of a million values of 0.1 would be 0.101.
+const MEAN_PART: usize = 1024;
 
 /// CSR (compressed-sparse-row) view over the buffered vectors' cluster
 /// assignment (Issue #629). `order` is a permutation of indices into
@@ -58,6 +66,47 @@ struct IvfInvertedLists {
 }
 
 impl IvfInvertedLists {
+    /// Group the indices of `assignments`, the cluster of each vector, by
+    /// cluster. Each cluster keeps them in ascending order.
+    ///
+    /// # Arguments
+    ///
+    /// * `assignments` - The cluster of each vector, below `n_clusters`.
+    /// * `n_clusters` - The number of clusters.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LaurusError::InvalidOperation`] if there are more vectors
+    /// than a `u32` can index.
+    fn group(assignments: &[usize], n_clusters: usize) -> Result<Self> {
+        if assignments.len() > u32::MAX as usize {
+            return Err(LaurusError::InvalidOperation(format!(
+                "Vector count {} exceeds u32::MAX",
+                assignments.len()
+            )));
+        }
+
+        // Counting sort: one O(n) pass to count per-cluster membership, a
+        // prefix sum to derive `offsets`, then a second O(n) pass to scatter
+        // into `order`.
+        let mut counts = vec![0usize; n_clusters];
+        for &cluster in assignments {
+            counts[cluster] += 1;
+        }
+        let mut offsets = Vec::with_capacity(n_clusters + 1);
+        offsets.push(0usize);
+        for &count in &counts {
+            offsets.push(offsets.last().expect("just pushed") + count);
+        }
+        let mut cursor = offsets.clone();
+        let mut order = vec![0u32; assignments.len()];
+        for (i, &cluster) in assignments.iter().enumerate() {
+            order[cursor[cluster]] = i as u32;
+            cursor[cluster] += 1;
+        }
+        Ok(Self { offsets, order })
+    }
+
     fn cluster_count(&self) -> usize {
         self.offsets.len().saturating_sub(1)
     }
@@ -658,101 +707,82 @@ impl IvfIndexWriter {
         best_cluster
     }
 
-    /// Update centroids based on cluster assignments.
-    fn update_centroids(&mut self, assignments: &[usize]) -> Result<()> {
-        let (cluster_sums, cluster_counts) = self.accumulate_cluster_sums(assignments);
-
-        // Compute new centroids as averages
-        for (i, (sum, count)) in cluster_sums.iter().zip(cluster_counts.iter()).enumerate() {
-            if *count == 0 {
-                // Keep the old centroid if no vectors assigned
-                continue;
-            }
-
-            let centroid_data: Vec<f32> = sum.iter().map(|&s| s / *count as f32).collect();
-
-            self.centroids[i] = Vector::new(centroid_data);
-        }
-
-        Ok(())
-    }
-
-    /// Accumulate per-cluster `(sums, counts)` over the buffered
-    /// vectors (Issue #622).
+    /// Move each centroid to the mean of the vectors assigned to it. One
+    /// without any stays where it is.
     ///
-    /// Runs a rayon `fold`/`reduce` with per-thread partial sums under
-    /// the same gate as [`Self::assign_vectors_to_clusters`]
-    /// (`parallel_build` and more than 1000 buffered vectors; always
-    /// serial on wasm32). The parallel path regroups f32 additions, so
-    /// centroid low-order bits may differ from the serial order —
-    /// acceptable because k-means++ initialization is already
-    /// RNG-nondeterministic across runs.
+    /// The vectors are grouped by cluster first, so that a cluster has only
+    /// the sums of [`Self::mean_of`], rather than one for each part that all
+    /// the vectors are split into. Those took more memory than the vectors
+    /// (Issue #2076).
+    ///
+    /// Runs in parallel under the same gate as
+    /// [`Self::assign_vectors_to_clusters`], with the same result.
     ///
     /// # Arguments
     ///
-    /// * `assignments` - Cluster index per buffered vector (parallel
-    ///   array to `self.vectors`).
+    /// * `assignments` - The cluster of each buffered vector.
     ///
-    /// # Returns
+    /// # Errors
     ///
-    /// `(cluster_sums, cluster_counts)`: per-cluster component sums
-    /// (`n_clusters × dimension`) and member counts.
-    fn accumulate_cluster_sums(&self, assignments: &[usize]) -> (Vec<Vec<f32>>, Vec<usize>) {
-        let dim = self.index_config.dimension;
-        let n_clusters = self.index_config.n_clusters;
+    /// Returns an error if there are more vectors than a `u32` can index.
+    fn update_centroids(&mut self, assignments: &[usize]) -> Result<()> {
+        let members = IvfInvertedLists::group(assignments, self.centroids.len())?;
+        let means = self.means_of(&members);
+        for (centroid, mean) in self.centroids.iter_mut().zip(means) {
+            if let Some(mean) = mean {
+                *centroid = mean;
+            }
+        }
+        Ok(())
+    }
+
+    /// The mean of each cluster of `members`, `None` for one without
+    /// vectors.
+    fn means_of(&self, members: &IvfInvertedLists) -> Vec<Option<Vector>> {
+        let mean = |cluster| self.mean_of(members.cluster(cluster));
 
         #[cfg(not(target_arch = "wasm32"))]
         if self.writer_config.parallel_build && self.vectors.len() as u64 > 1000 {
-            return self
-                .vectors
-                .par_iter()
-                .zip(assignments.par_iter())
-                .fold(
-                    || {
-                        (
-                            vec![vec![0.0_f32; dim]; n_clusters],
-                            vec![0_usize; n_clusters],
-                        )
-                    },
-                    |(mut sums, mut counts), ((_, _, vector), &cluster)| {
-                        counts[cluster] += 1;
-                        for (j, &value) in vector.data.iter().enumerate() {
-                            sums[cluster][j] += value;
-                        }
-                        (sums, counts)
-                    },
-                )
-                .reduce(
-                    || {
-                        (
-                            vec![vec![0.0_f32; dim]; n_clusters],
-                            vec![0_usize; n_clusters],
-                        )
-                    },
-                    |(mut sums_a, mut counts_a), (sums_b, counts_b)| {
-                        for (sum_a, sum_b) in sums_a.iter_mut().zip(sums_b) {
-                            for (a, b) in sum_a.iter_mut().zip(sum_b) {
-                                *a += b;
-                            }
-                        }
-                        for (a, b) in counts_a.iter_mut().zip(counts_b) {
-                            *a += b;
-                        }
-                        (sums_a, counts_a)
-                    },
-                );
+            return (0..members.cluster_count())
+                .into_par_iter()
+                .map(mean)
+                .collect();
         }
 
-        let mut cluster_sums = vec![vec![0.0_f32; dim]; n_clusters];
-        let mut cluster_counts = vec![0_usize; n_clusters];
-        for (i, (_, _, vector)) in self.vectors.iter().enumerate() {
-            let cluster = assignments[i];
-            cluster_counts[cluster] += 1;
-            for (j, &value) in vector.data.iter().enumerate() {
-                cluster_sums[cluster][j] += value;
-            }
+        (0..members.cluster_count()).map(mean).collect()
+    }
+
+    /// The mean of the buffered vectors that `members` index, or `None` when
+    /// there are none.
+    fn mean_of(&self, members: &[u32]) -> Option<Vector> {
+        let mut sums = self.sums_of_parts(members).into_iter();
+        let mut mean = sums.next()?;
+        for sum in sums {
+            add_to(&mut mean, &sum);
         }
-        (cluster_sums, cluster_counts)
+        for value in &mut mean {
+            *value /= members.len() as f32;
+        }
+        Some(Vector::new(mean))
+    }
+
+    /// The sum of every [`MEAN_PART`] of the buffered vectors that `members`
+    /// index, in their order.
+    fn sums_of_parts(&self, members: &[u32]) -> Vec<Vec<f32>> {
+        let sum = |part: &[u32]| {
+            let mut sum = vec![0.0_f32; self.index_config.dimension];
+            for &idx in part {
+                add_to(&mut sum, &self.vectors[idx as usize].2.data);
+            }
+            sum
+        };
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.writer_config.parallel_build && members.len() > MEAN_PART {
+            return members.par_chunks(MEAN_PART).map(sum).collect();
+        }
+
+        members.chunks(MEAN_PART).map(sum).collect()
     }
 
     /// Compute convergence metric between old and new centroids.
@@ -776,10 +806,7 @@ impl IvfIndexWriter {
     ///
     /// Issue #629: represents the result as a CSR permutation
     /// (`IvfInvertedLists`) instead of `n_clusters` owned
-    /// `Vec<(u64, String, Vector)>` copies. `self.vectors.len()` is
-    /// checked against `u32::MAX` here — before `IvfInvertedLists::order`
-    /// (a `Vec<u32>`) is built — because [`Self::write`]'s equivalent
-    /// guard runs too late to prevent a silent truncation at this point.
+    /// `Vec<(u64, String, Vector)>` copies.
     fn build_inverted_lists(&mut self) -> Result<()> {
         let n_clusters = self.index_config.n_clusters;
         self.inverted_lists.clear();
@@ -789,41 +816,15 @@ impl IvfIndexWriter {
             return Ok(());
         }
 
-        if self.vectors.len() > u32::MAX as usize {
-            return Err(LaurusError::InvalidOperation(format!(
-                "Vector count {} exceeds u32::MAX",
-                self.vectors.len()
-            )));
-        }
-
         // Assignment pass: reuses the already-parallelized
         // `assign_vectors_to_clusters` (previously only used by
         // `train_centroids`'s Lloyd loop) instead of a serial
         // `find_nearest_centroid` loop of its own.
         let assignments = self.assign_vectors_to_clusters();
 
-        // Counting sort: one O(n) pass to count per-cluster membership,
-        // a prefix sum to derive `offsets` for free, then a second O(n)
-        // pass to scatter into `order`. Scattering in ascending original
-        // index preserves each cluster's relative input order, matching
-        // the previous "push in original order, then sort" behavior
-        // before the doc_id sort below.
-        let mut counts = vec![0usize; n_clusters];
-        for &cluster in &assignments {
-            counts[cluster] += 1;
-        }
-        let mut offsets = Vec::with_capacity(n_clusters + 1);
-        offsets.push(0usize);
-        for &count in &counts {
-            offsets.push(offsets.last().expect("just pushed") + count);
-        }
-        let mut cursor = offsets.clone();
-        let mut order = vec![0u32; self.vectors.len()];
-        for (i, &cluster) in assignments.iter().enumerate() {
-            order[cursor[cluster]] = i as u32;
-            cursor[cluster] += 1;
-        }
-        self.inverted_lists = IvfInvertedLists { offsets, order };
+        // Each cluster gets its vectors in their buffered order, before the
+        // doc_id sort below.
+        self.inverted_lists = IvfInvertedLists::group(&assignments, n_clusters)?;
 
         // Sort each cluster window by document ID. Must be a *stable*
         // sort: multiple fields of the same doc_id (or exact duplicate
@@ -884,6 +885,13 @@ impl IvfIndexWriter {
     /// Get centroids.
     pub fn centroids(&self) -> &[Vector] {
         &self.centroids
+    }
+}
+
+/// Add `values` to `sum`, component by component.
+fn add_to(sum: &mut [f32], values: &[f32]) {
+    for (sum, &value) in sum.iter_mut().zip(values) {
+        *sum += value;
     }
 }
 
@@ -1008,18 +1016,8 @@ impl IvfIndexWriter {
 
         // Update centroids for the merged clusters (re-average)
         for i in 0..self.centroids.len() {
-            let window = self.inverted_lists.cluster(i);
-            if !window.is_empty() {
-                let dim = self.index_config.dimension;
-                let mut sum = vec![0.0; dim];
-                for &idx in window {
-                    let vec = &self.vectors[idx as usize].2;
-                    for (j, &val) in vec.data.iter().enumerate() {
-                        sum[j] += val;
-                    }
-                }
-                let new_data: Vec<f32> = sum.iter().map(|&s| s / window.len() as f32).collect();
-                self.centroids[i] = Vector::new(new_data);
+            if let Some(mean) = self.mean_of(self.inverted_lists.cluster(i)) {
+                self.centroids[i] = mean;
             }
         }
 
@@ -1623,62 +1621,100 @@ mod tests {
         assert!(!storage.file_exists("test.ivf.tmp"));
     }
 
-    /// Issue #847: with the seeded k-means RNG, two trainings over the
-    /// same input produce bitwise-identical centroids and identical
-    /// cluster assignments.
-    ///
-    /// Uses n = 500 (below the 1000-vector parallel gate) so the whole
-    /// Lloyd loop runs serially: at larger n the parallel accumulation
-    /// from Issue #843 may regroup f32 sums across threads, so parallel
-    /// builds are deterministic only up to summation order. This test
-    /// pins exactly what the seed guarantees — the same RNG picks, the
-    /// same k-means++ starts, the same convergence trajectory —
-    /// mirroring how #842's HNSW test pins level assignment only.
+    /// Issues #847, #2076: with the seeded k-means RNG, trainings over the
+    /// same input make the same centroids, bit for bit, and the same
+    /// clusters, one after the other or on any number of threads.
     #[test]
     fn kmeans_training_is_deterministic_with_seeded_rng() {
-        fn train_once() -> (Vec<Vec<u32>>, Vec<Vec<u64>>) {
+        type Clusters = (Vec<Vec<u32>>, Vec<Vec<u64>>);
+
+        fn train(count: usize, n_clusters: usize, parallel_build: bool) -> Clusters {
             let config = IvfIndexConfig {
                 dimension: 16,
-                n_clusters: 8,
+                n_clusters,
                 n_probe: 2,
                 ..Default::default()
             };
-            let mut writer =
-                IvfIndexWriter::new(config, VectorIndexWriterConfig::default(), "determinism")
-                    .unwrap();
-            writer.add_vectors(lcg_vectors(500, 16)).unwrap();
+            let writer_config = VectorIndexWriterConfig {
+                parallel_build,
+                ..Default::default()
+            };
+            let mut writer = IvfIndexWriter::new(config, writer_config, "determinism").unwrap();
+            writer.add_vectors(lcg_vectors(count, 16)).unwrap();
             writer.finalize().unwrap();
-
-            let centroids: Vec<Vec<u32>> = writer
-                .centroids
-                .iter()
-                .map(|c| c.data.iter().map(|f| f.to_bits()).collect())
-                .collect();
-            let assignments: Vec<Vec<u64>> = (0..writer.inverted_lists.cluster_count())
-                .map(|i| {
-                    let mut ids: Vec<u64> = writer
-                        .inverted_lists
-                        .cluster(i)
-                        .iter()
-                        .map(|&idx| writer.vectors[idx as usize].0)
-                        .collect();
-                    ids.sort_unstable();
-                    ids
-                })
-                .collect();
-            (centroids, assignments)
+            clusters(&writer)
+                .into_iter()
+                .map(|(centroid, ids)| (centroid.iter().map(|x| x.to_bits()).collect(), ids))
+                .unzip()
         }
 
-        let (centroids_a, assignments_a) = train_once();
-        let (centroids_b, assignments_b) = train_once();
-        assert_eq!(
-            centroids_a, centroids_b,
-            "two seeded trainings must produce bitwise-identical centroids"
-        );
-        assert_eq!(
-            assignments_a, assignments_b,
-            "cluster assignments must be identical across runs"
-        );
+        // Above 1000 vectors, the training runs in parallel. With two
+        // clusters of them, so do the parts of a cluster.
+        for (count, n_clusters) in [(500, 8), (3000, 8), (5000, 2)] {
+            let (centroids, ids) = train(count, n_clusters, false);
+            assert_eq!(centroids.len(), n_clusters);
+            assert!(count != 5000 || ids.iter().all(|ids| ids.len() > MEAN_PART));
+            for threads in [1, 2, 8] {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .unwrap();
+                let (other_centroids, other_ids) = pool.install(|| train(count, n_clusters, true));
+                assert_eq!(
+                    centroids, other_centroids,
+                    "the centroids of {count} vectors on {threads} threads"
+                );
+                assert_eq!(
+                    ids, other_ids,
+                    "the clusters of {count} vectors on {threads} threads"
+                );
+            }
+        }
+    }
+
+    /// The mean of a large cluster is as exact as that of a small one: a
+    /// single `f32` sum of a million values would be off by one percent.
+    #[test]
+    fn the_mean_of_many_vectors_is_exact() {
+        for parallel_build in [false, true] {
+            let config = IvfIndexConfig {
+                dimension: 2,
+                ..Default::default()
+            };
+            let writer_config = VectorIndexWriterConfig {
+                parallel_build,
+                ..Default::default()
+            };
+            let mut writer = IvfIndexWriter::new(config, writer_config, "mean").unwrap();
+            writer.vectors = vec![(0, "f".to_string(), Vector::new(vec![0.1, -0.7]))];
+            let mean = writer.mean_of(&vec![0; 1_000_000]).unwrap();
+            for (mean, value) in mean.data.iter().zip([0.1, -0.7]) {
+                assert!((mean / value - 1.0).abs() < 1e-4, "{mean} for {value}");
+            }
+            assert!(writer.mean_of(&[]).is_none());
+        }
+    }
+
+    /// A round of the training moves a centroid to the mean of its vectors,
+    /// and leaves one without any where it is.
+    #[test]
+    fn a_centroid_moves_to_the_mean_of_its_vectors() {
+        let config = IvfIndexConfig {
+            dimension: 2,
+            ..Default::default()
+        };
+        let mut writer =
+            IvfIndexWriter::new(config, VectorIndexWriterConfig::default(), "means").unwrap();
+        let at = |x: f32, y: f32| Vector::new(vec![x, y]);
+        writer.vectors = [at(1.0, 2.0), at(5.0, 5.0), at(2.0, 6.0)]
+            .into_iter()
+            .zip(0..)
+            .map(|(vector, id)| (id, "f".to_string(), vector))
+            .collect();
+        writer.centroids = vec![at(0.0, 0.0), at(9.0, 9.0), at(4.0, 4.0)];
+        writer.update_centroids(&[0, 2, 0]).unwrap();
+        let centroids: Vec<&[f32]> = writer.centroids.iter().map(|c| &c.data[..]).collect();
+        assert_eq!(centroids, [[1.5, 4.0], [9.0, 9.0], [5.0, 5.0]]);
     }
 
     /// A writer of `metric` over `vectors`, with its clusters made.
