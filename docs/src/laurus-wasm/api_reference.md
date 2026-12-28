@@ -1034,7 +1034,7 @@ Add a brute-force vector index field.
 Add an IVF vector index field.
 
 - `nClusters`: Number of partitioning clusters (default 100)
-- `nProbe`: Number of clusters to probe at query time (default 1)
+- `nProbe`: Least number of clusters to probe at query time (default 1)
 - `quantizer`: `"scalar_8bit"` (default) or `"float16"`;
   `"product_quantization"` is HNSW-only and throws
 

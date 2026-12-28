@@ -216,6 +216,13 @@ cluster count `K`; at `K = 2048` it cut the per-query coarse step by roughly
 single distance computation, so dispatching it to rayon costs more than it
 saves at realistic cluster counts (`K ≈ √N`).
 
+`n_probe` is the least number of clusters to scan. Where they hold fewer
+documents than the search asks for, it goes on to the next nearest clusters
+until it has enough (Issue #2092). A small segment, whose clusters may hold one
+vector each, gives a full page of hits that way.
+[Filter-Aware IVF Search](#filter-aware-ivf-search) describes how a filter and
+deletions count.
+
 ### Weights
 
 Use the `^` boost syntax in DSL or `weight` in `QueryVector` to adjust how much each field contributes:
@@ -346,7 +353,8 @@ The unfiltered path is unchanged: with no filter the traversal behaves exactly
 as before. Flat and IVF fields honour the allow-set *inline* — a candidate
 whose document ID is not in the set is skipped before the distance kernel runs,
 so a selective filter avoids the wasted distance computations a post-filter
-would incur. Their scan is exhaustive either way, so recall is unchanged; the
+would incur. A Flat scan is exhaustive either way, so its recall is unchanged;
+[Filter-Aware IVF Search](#filter-aware-ivf-search) describes the IVF one. The
 store's post-filter still runs afterwards as a redundant safety net.
 
 When the allow-set is smaller than `ef_search`, the HNSW field skips the graph
@@ -376,6 +384,24 @@ the Flat/IVF inline paths apply the same deletion check.
 The fast path is preserved: when a search has neither a filter nor any
 deletions, the traversal runs the original loop unchanged, paying nothing for
 the per-neighbour admission bookkeeping.
+
+#### Filter-Aware IVF Search
+
+An IVF search counts only the documents that it may return: those that match the
+filter and are not deleted. While the clusters it has scanned hold fewer of them
+than it asks for, it goes on to the next nearest cluster (Issue #2092).
+
+The fewer documents the filter allows, the more clusters that takes. In two cases
+the search therefore scores the allowed documents directly, without the clusters,
+which is **exact** as well:
+
+- The allow-set is no larger than the number of candidates the search asks for,
+  nor than the segment.
+- Beyond the `n_probe` nearest clusters, the search has gone through as many
+  vectors as the allow-set has documents.
+
+So the cost of going on depends on the size of the allow-set, not on that of the
+segment, even when all the allowed documents are far from the query.
 
 #### Allow-Set Representation
 

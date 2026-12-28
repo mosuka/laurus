@@ -163,7 +163,7 @@ let opt = IvfOption {
     dimension: 384,
     distance: DistanceMetric::Cosine,
     n_clusters: 100,   // number of clusters
-    n_probe: 10,       // clusters to search at query time
+    n_probe: 10,       // least number of clusters to search at query time
     ..Default::default()
 };
 ```
@@ -173,7 +173,7 @@ let opt = IvfOption {
 | Parameter | Default | Description | Impact |
 | :--- | :--- | :--- | :--- |
 | `n_clusters` | 100 | Number of Voronoi cells | More clusters = faster search, lower recall |
-| `n_probe` | 1 | Clusters to search at query time | Higher = better recall, slower search |
+| `n_probe` | 1 | Least number of clusters to search at query time | Higher = better recall, slower search |
 | `dimension` | (required) | Vector dimensions | Must match embedder output |
 | `distance` | Cosine | Distance metric | See Distance Metrics below |
 
@@ -182,7 +182,7 @@ let opt = IvfOption {
 - Set `n_clusters` to roughly `sqrt(n)` where `n` is the number of vectors
 - Set `n_probe` to 5-20% of `n_clusters` for a good recall/speed trade-off
 - IVF requires a training phase — initial indexing may be slower
-- A segment has no more clusters than vectors. With the default options, a segment of 100 vectors or fewer has about one vector in each cluster, and a search gets only one hit from it. For small collections, set a higher `n_probe` or a lower `n_clusters`
+- Where the `n_probe` nearest clusters hold fewer vectors than a search asks for, it goes on to the next nearest ones, so that a small segment, deletions or a filter do not leave it short of hits (Issue #2092). This makes up the number of hits, not the recall: with the default options, a search for 10 hits found 60% to 90% of the 10 best vectors in segments of 1,000. Raise `n_probe` to find more of them
 
 #### Clusters with `DotProduct`
 

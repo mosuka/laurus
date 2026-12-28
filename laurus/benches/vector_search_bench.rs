@@ -1268,11 +1268,11 @@ fn bench_flat_filtered_allowset(c: &mut Criterion) {
 /// IVF search with an inline allow-set filter (Issue #740 / follow-up #747).
 ///
 /// Probes 3 of the 10 clusters (matching the bench IVF `n_probe`) and skips
-/// non-matching candidates before the distance kernel. Unlike the flat scan,
-/// a selective filter combined with cluster probing can legitimately return
-/// no hits when the allowed docs fall outside the probed clusters, so the
-/// filtered probe only asserts the search succeeds (timing the scan + skip is
-/// still meaningful). The corpus reuses the cached set from `bench_ivf_search`.
+/// non-matching candidates before the distance kernel. Where those clusters
+/// hold too few allowed docs, the search goes on to the next nearest ones, or
+/// scores the allowed docs directly (Issue #2092), so the timings of the most
+/// selective filters include that. The filtered probe only asserts that the
+/// search succeeds. The corpus reuses the cached set from `bench_ivf_search`.
 fn bench_ivf_filtered_allowset(c: &mut Criterion) {
     let mut group = c.benchmark_group("IVF Filtered Allow-set");
     let dim = 128;
@@ -1310,8 +1310,7 @@ fn bench_ivf_filtered_allowset(c: &mut Criterion) {
         for &(label, stride) in ALLOWSET_SELECTIVITIES {
             let allow = make_allow_set(count, stride);
 
-            // Confirm the filtered path runs without error; an empty result is
-            // acceptable for a selective filter under cluster probing.
+            // Confirm the filtered path runs without error.
             searcher
                 .search(
                     &VectorIndexQuery::new(query.clone())

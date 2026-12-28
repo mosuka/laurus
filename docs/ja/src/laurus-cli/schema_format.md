@@ -353,7 +353,7 @@ base_weight = 1.0
 | `dimension` | `integer` | *（必須）* | ベクトルの次元数。1 以上 |
 | `distance` | `string` | `"Cosine"` | 距離メトリクス（[距離メトリクス](#距離メトリクス)を参照） |
 | `n_clusters` | `integer` | `100` | クラスタ数。多いほど細かい分割が可能。1 以上 |
-| `n_probe` | `integer` | `1` | クエリ時に検索するクラスタ数。大きいほど再現率が向上するが遅くなる。1 以上 |
+| `n_probe` | `integer` | `1` | クエリ時に検索するクラスタ数の下限。大きいほど再現率が向上するが遅くなる。1 以上 |
 | `base_weight` | `float` | `1.0` | 同時に検索する他の vector フィールドに対する相対的な優先度。ハイブリッド検索の lexical-vs-vector 融合のバランスには影響しない（[ウェイト](../concepts/search/vector_search.md#ウェイト)を参照） |
 | `quantizer` | `object` | `"Scalar8Bit"` | 量子化方式。`"Scalar8Bit"` または `"Float16"`（[量子化](#量子化)を参照）。必須。デフォルトは Issue #481 Stage 1 で導入された int8 形式を保つ。 |
 | `rerank_storage` | `string` | *（省略）* | Stage 2 rerank sidecar（[Rerank Storage](#rerank-storage)）。#932 以降、3 つのベクトルインデックスタイプすべてでサポート。`"F32"` でフィールド単位の f32 sidecar を有効化し、検索時に int8 候補を元のベクトルで再スコアできる。 |

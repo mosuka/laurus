@@ -166,12 +166,13 @@ fn test_ivf_searcher_honors_n_probe() {
 
     // Query coincides with the first vector, so the nearest cluster is its
     // singleton cluster. With singleton clusters, `candidates_examined` is a
-    // direct read-out of the effective `n_probe`. The `n_probe = 11` case also
+    // direct read-out of the effective `n_probe`, as long as the search asks
+    // for no more hits than that (Issue #2092). The `n_probe = 11` case also
     // proves the former `.min(10)` cap is gone.
     let query = Vector::new(vec![1000.0, 0.0]);
     for (n_probe, expected) in [(1usize, 1usize), (5, 5), (11, 11), (12, 12)] {
         let searcher = IvfSearcher::with_n_probe(reader.clone(), n_probe).unwrap();
-        let request = VectorIndexQuery::new(query.clone()).top_k(12);
+        let request = VectorIndexQuery::new(query.clone()).top_k(1);
         let results = searcher.search(&request).unwrap();
         assert_eq!(
             results.candidates_examined, expected,
@@ -265,7 +266,7 @@ fn test_ivf_index_searcher_uses_configured_n_probe() {
     // probed a single cluster (candidates_examined == 1).
     let searcher = index.searcher().unwrap();
     let query = Vector::new(vec![1000.0, 0.0]);
-    let request = VectorIndexQuery::new(query).top_k(12);
+    let request = VectorIndexQuery::new(query).top_k(1);
     let results = searcher.search(&request).unwrap();
     assert_eq!(
         results.candidates_examined, 5,

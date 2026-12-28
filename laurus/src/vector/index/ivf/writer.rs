@@ -118,7 +118,7 @@ impl IvfIndexWriter {
     ///
     /// * `config` - Vector index configuration
     /// * `n_clusters` - Number of clusters (cells) to create (typical: sqrt(n_vectors))
-    /// * `n_probe` - Number of clusters to search (typical: 1-10, higher = more accurate but slower)
+    /// * `n_probe` - Least number of clusters to search (typical: 1-10, higher = more accurate but slower)
     pub fn new(
         index_config: IvfIndexConfig,
         writer_config: VectorIndexWriterConfig,

@@ -647,7 +647,7 @@ impl JsSchema {
     /// * `dimension` - Vector dimensionality.
     /// * `distance` - Distance metric — "cosine" (default), "euclidean", "dot_product".
     /// * `n_clusters` - Number of Voronoi clusters (default 100).
-    /// * `n_probe` - Number of clusters to probe at search time (default 1).
+    /// * `n_probe` - Least number of clusters to probe at search time (default 1).
     /// * `embedder` - Optional embedder name registered via `addEmbedder`.
     /// * `baseWeight` - This field's relative scoring priority when
     ///   searched alongside other vector fields (Issue #1084). Defaults to

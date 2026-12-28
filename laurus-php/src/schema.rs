@@ -684,7 +684,7 @@ impl PhpSchema {
     /// * `dimension` - Vector dimensionality.
     /// * `distance` - Distance metric (default: "cosine").
     /// * `nClusters` - Number of Voronoi clusters (default: 100).
-    /// * `nProbe` - Number of clusters to probe at search time (default: 1).
+    /// * `nProbe` - Least number of clusters to probe at search time (default: 1).
     /// * `embedder` - Embedder name registered via `addEmbedder` (default: "" for none).
     /// * `baseWeight` - This field's relative scoring priority when
     ///   searched alongside other vector fields (Issue #1084). Defaults to

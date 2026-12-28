@@ -439,38 +439,72 @@ async fn pending_writes_survive_until_the_subvector_count_is_fixed() {
     assert_eq!(search_ids(&engine).await.len(), 4);
 }
 
-/// An index created with IVF `n_probe` 0 holds documents no search finds.
-/// It opens, and a metadata-only `update_field` of `n_probe` makes them
-/// searchable at once, without a reopen (Issue #1494), and after one.
+/// An index created with IVF `n_probe` 0 opens, and a search still finds
+/// documents, those of the nearest cluster (Issue #2092). A metadata-only
+/// `update_field` of `n_probe` applies at once, without a reopen (Issue
+/// #1494), and after one.
 #[tokio::test(flavor = "multi_thread")]
 async fn index_persisted_with_ivf_n_probe_0_opens_and_update_field_repairs_it() {
+    // Twenty documents around 0, and five around 4. The nearest one to the
+    // query is `edge`, in the cluster with the farther centroid.
+    let at = |x: f32| {
+        let mut vector = vec![0.0; DIM];
+        vector[0] = x;
+        vector
+    };
+    let mut docs: Vec<(String, f32)> = (0..20)
+        .map(|i| (format!("near{i}"), i as f32 * 0.02 - 0.19))
+        .collect();
+    docs.push(("edge".to_string(), 2.6));
+    docs.extend((0..4).map(|i| (format!("far{i}"), 4.4 + i as f32 * 0.1)));
+    let nearest = async |engine: &Engine| {
+        let request = SearchRequestBuilder::new()
+            .vector_query(VectorSearchQuery::Vectors(vec![QueryVector {
+                vector: Vector::new(at(2.0)),
+                weight: 1.0,
+                fields: Some(vec!["vec".into()]),
+            }]))
+            .limit(1)
+            .build();
+        let results = engine.search(request).await.unwrap().results;
+        results[0].id.clone()
+    };
+
     let dir = TempDir::new().unwrap();
-    let broken = FieldOption::Ivf(ivf().n_probe(0));
+    let option = |n_probe| {
+        let option = ivf().distance(DistanceMetric::Euclidean);
+        FieldOption::Ivf(option.n_probe(n_probe))
+    };
+    let broken = option(0);
     let engine = Engine::new(create_storage(&dir), schema_with(broken.clone()))
         .await
         .unwrap();
-    put_four(&engine).await;
-    assert_eq!(search_ids(&engine).await, Vec::<String>::new());
+    for (id, x) in &docs {
+        let doc = Document::builder().add_field("vec", at(*x)).build();
+        engine.put_document(id, doc).await.unwrap();
+    }
+    engine.commit().await.unwrap();
+    assert_eq!(nearest(&engine).await, "near19");
     drop(engine);
 
     let persisted = Schema::from_toml(&schema_with(broken).to_toml().unwrap()).unwrap();
     let engine = Engine::new(open_storage(&dir), persisted).await.unwrap();
     // This search caches a searcher built with `n_probe` 0, which the
     // update must not leave in place.
-    assert_eq!(search_ids(&engine).await, Vec::<String>::new());
+    assert_eq!(nearest(&engine).await, "near19");
     let outcome = engine
-        .update_field("vec", FieldOption::Ivf(ivf()), REINDEX)
+        .update_field("vec", option(2), REINDEX)
         .await
         .unwrap();
     assert_eq!(outcome.classification, FieldChangeKind::MetadataOnly);
     assert_eq!(
-        search_ids(&engine).await.len(),
-        4,
+        nearest(&engine).await,
+        "edge",
         "the open engine must probe with the new n_probe (Issue #1494)"
     );
     let repaired = engine.schema();
     drop(engine);
 
     let reopened = Engine::new(open_storage(&dir), repaired).await.unwrap();
-    assert_eq!(search_ids(&reopened).await.len(), 4);
+    assert_eq!(nearest(&reopened).await, "edge");
 }
