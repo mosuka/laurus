@@ -232,15 +232,16 @@ pub struct InvertedIndexConfig {
     /// Cache budget of query readers, in bytes (Issue #1200). Defaults to
     /// 128 MiB.
     ///
-    /// It bounds the reader's term-info cache and, while
-    /// [`Self::enable_posting_cache`] is on, **each** segment reader's
-    /// posting cache: the posting caches do not share one budget, so the
-    /// worst case is `(1 + segment count) × max_cache_memory`. A posting
-    /// cache accounts what a search decoded when the search lets go of the
-    /// list, so a running search can take it over the budget for that long
-    /// (Issue #2084). The caches grow as they fill; building a reader
-    /// reserves none of the budget (Issue #1431). `0` effectively disables
-    /// the posting cache; the term-info cache still keeps one entry.
+    /// It bounds the heap that the reader's term-info cache takes and, while
+    /// [`Self::enable_posting_cache`] is on, that of **each** segment reader's
+    /// posting cache: the caches do not share one budget, so the worst case is
+    /// `(1 + segment count) × max_cache_memory`. The term-info cache holds the
+    /// statistics of the terms searches looked up, about 475,000 short terms
+    /// in the default budget (Issue #2095). A posting cache accounts what a
+    /// search decoded when the search lets go of the list, so a running search
+    /// can take it over the budget for that long (Issue #2084). The caches
+    /// grow as they fill; building a reader reserves none of the budget
+    /// (Issue #1431). `0` disables them all.
     #[serde(default = "default_max_cache_memory")]
     pub max_cache_memory: usize,
 }

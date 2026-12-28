@@ -891,8 +891,8 @@ lists of the ids past it: an id is seldom looked up twice, and a large batch wou
 lists that searches reuse.
 
 The cache is enabled by default, and each segment's cache gets its own `max_cache_memory` budget
-(default 128 MiB, which also bounds the reader's term-info cache), so the worst case grows with
-the segment count. A list of up to 128 documents, one block, takes about 1.6 KB once decoded, so
+(default 128 MiB, which also bounds the reader's [term-info cache](#term-info-cache)), so the worst
+case grows with the segment count. A list of up to 128 documents, one block, takes about 1.6 KB once decoded, so
 the default holds about 80,000 of them per segment. If the terms your searches repeat do not fit,
 lists are evicted before they are used again and each search decodes them anew: raise the budget
 then. Control the cache via the index config:
@@ -908,6 +908,23 @@ let config = LexicalIndexConfig::builder()
     .max_cache_memory(256 * 1024 * 1024) // or resize the per-segment budget (bytes)
     .build();
 ```
+
+## Term-Info Cache
+
+Scoring a term takes its statistics over the whole index: how many documents contain it, how often
+it occurs, and the upper bounds of its scores that let a search skip documents. Gathering them
+means looking the term up in the term dictionary of every segment. A reader keeps the statistics
+of the terms that searches looked up, so a repeated `(field, term)` lookup within a snapshot takes
+one look into this cache. The reader built after a commit starts with an empty one.
+
+The cache has a `max_cache_memory` budget of its own (default 128 MiB), beside those of the
+[posting caches](#posting-cache), and evicts the least recently used terms once the heap it takes
+exceeds the budget (Issue #2095). A short term takes about 280 bytes, so the default holds about
+475,000 of them. A longer term takes the bytes it is longer by, and a term that only one segment
+holds takes 16 bytes more for every 128 documents beyond the first 512 that contain it. If the
+terms your searches repeat do not fit, each search looks them up in the dictionaries again: raise
+the budget then. `max_cache_memory(0)` turns off this cache and the posting caches;
+`enable_posting_cache(false)` leaves this one on.
 
 ## Next Steps
 

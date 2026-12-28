@@ -37,112 +37,55 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
-use lru::LruCache;
 use parking_lot::Mutex;
 
 use crate::lexical::index::inverted::block_postings::BlockPostingList;
+use crate::lexical::index::inverted::byte_lru::ByteLru;
 
-/// A cached list, with the bytes it was last accounted at.
-#[derive(Debug)]
-struct Entry {
-    list: Arc<BlockPostingList>,
-    accounted: usize,
-}
+/// The lists a cache holds, by key.
+type Lists = ByteLru<Arc<str>, Arc<BlockPostingList>>;
 
-/// What an entry takes besides its list and the bytes of its key: the
-/// reference counts of the two [`Arc`]s, its node in the LRU, with two links,
-/// and its place in the LRU's index, two pointers and a control byte. The
-/// index is a hash table, which grows when 7/8 of it is taken, by entries and
-/// by the marks that removed entries leave. It doubles then if the entries
-/// alone are more than half of that, so it can be as little as 7/32 full.
-const ENTRY_OVERHEAD: usize = {
-    let word = std::mem::size_of::<usize>();
-    let counts = 2 * 2 * word;
-    let node = std::mem::size_of::<(Arc<str>, Entry)>() + 2 * word;
-    let index = (2 * word + 1) * 32 / 7;
-    counts + node + index
-};
-
-/// The heap bytes that caching `list` for `key` takes now.
-fn entry_bytes(key: &str, list: &BlockPostingList) -> usize {
-    ENTRY_OVERHEAD + key.len() + list.heap_bytes()
+/// The heap bytes that caching `list` for `key` takes now: the bytes and the
+/// reference counts of both.
+fn heap_bytes(key: &str, list: &BlockPostingList) -> usize {
+    let counts = 2 * std::mem::size_of::<usize>();
+    counts + key.len() + counts + list.heap_bytes()
 }
 
 /// Where a cached list is kept: what its iterators account their decoding
 /// with. It does not keep the cache alive, which holds the list.
 #[derive(Debug)]
 pub(crate) struct CacheSlot {
-    cache: Weak<Mutex<PostingCacheInner>>,
+    cache: Weak<Mutex<Lists>>,
     key: Arc<str>,
 }
 
 impl CacheSlot {
-    /// Account `list`, the slot's list, at the bytes it holds now. Does
-    /// nothing when the cache is gone or no longer holds the list.
+    /// Account `list`, the slot's list, at the bytes it holds now, and evict
+    /// what no longer fits. Does nothing when the cache is gone or no longer
+    /// holds the list: it was evicted, or replaced by a search that opened it
+    /// at the same time.
     pub(crate) fn account(&self, list: &Arc<BlockPostingList>) {
         if let Some(cache) = self.cache.upgrade() {
-            cache.lock().account(&self.key, list);
+            // Under the lock, so that of two threads the later one sees all
+            // that both have decoded.
+            let mut cache = cache.lock();
+            cache.reaccount(&*self.key, heap_bytes(&self.key, list), |held| {
+                Arc::ptr_eq(held, list)
+            });
         }
-    }
-}
-
-/// Mutable cache state guarded by the [`PostingCache`] mutex.
-#[derive(Debug)]
-struct PostingCacheInner {
-    /// Unbounded LRU; eviction is driven by `cur_bytes` against `max_bytes`.
-    lru: LruCache<Arc<str>, Entry>,
-    /// Sum of `accounted` over the cached entries.
-    cur_bytes: usize,
-    /// Soft byte budget. Eviction runs until `cur_bytes <= max_bytes`.
-    max_bytes: usize,
-}
-
-impl PostingCacheInner {
-    /// Evict least-recently-used entries until back under budget.
-    fn evict(&mut self) {
-        while self.cur_bytes > self.max_bytes {
-            match self.lru.pop_lru() {
-                Some((_, evicted)) => {
-                    self.cur_bytes = self.cur_bytes.saturating_sub(evicted.accounted);
-                }
-                None => break,
-            }
-        }
-    }
-
-    /// Account the entry of `key` at the bytes it takes now, and evict what
-    /// no longer fits: that entry alone when it takes more than the whole
-    /// budget. Does nothing when the entry holds another list than `list`,
-    /// which was evicted, or replaced by a search that opened it at the same
-    /// time.
-    fn account(&mut self, key: &str, list: &Arc<BlockPostingList>) {
-        let Some(entry) = self.lru.peek_mut(key) else {
-            return;
-        };
-        if !Arc::ptr_eq(&entry.list, list) {
-            return;
-        }
-        let now = entry_bytes(key, list);
-        let before = std::mem::replace(&mut entry.accounted, now);
-        self.cur_bytes = self.cur_bytes.saturating_sub(before);
-        if now > self.max_bytes {
-            self.lru.pop(key);
-            return;
-        }
-        self.cur_bytes += now;
-        self.evict();
     }
 }
 
 /// A byte-budget LRU cache of opened posting lists, scoped to one
 /// [`SegmentReader`](crate::lexical::index::inverted::reader::SegmentReader).
 ///
-/// A [`Mutex`] guards the state because [`LruCache::get`] takes `&mut self` to
-/// update recency and the byte accounting mutates as lists come and grow.
+/// A [`Mutex`] guards the lists because a lookup updates their recency, and
+/// the accounting changes as lists come and grow.
 #[derive(Debug)]
 pub struct PostingCache {
     /// `None` when disabled (budget 0).
-    inner: Option<Arc<Mutex<PostingCacheInner>>>,
+    inner: Option<Arc<Mutex<Lists>>>,
     hits: AtomicU64,
     misses: AtomicU64,
 }
@@ -155,13 +98,7 @@ impl PostingCache {
     ///
     /// * `max_bytes` - Soft heap budget for cached posting lists.
     pub fn new(max_bytes: usize) -> Self {
-        let inner = (max_bytes > 0).then(|| {
-            Arc::new(Mutex::new(PostingCacheInner {
-                lru: LruCache::unbounded(),
-                cur_bytes: 0,
-                max_bytes,
-            }))
-        });
+        let inner = (max_bytes > 0).then(|| Arc::new(Mutex::new(ByteLru::new(max_bytes))));
         PostingCache {
             inner,
             hits: AtomicU64::new(0),
@@ -181,10 +118,10 @@ impl PostingCache {
     ///
     /// * `key` - The `"field\u{1}term"` cache key.
     pub fn get(&self, key: &str) -> Option<Arc<BlockPostingList>> {
-        let hit = self.inner.as_ref().and_then(|inner| {
-            let mut guard = inner.lock();
-            guard.lru.get(key).map(|entry| Arc::clone(&entry.list))
-        });
+        let hit = self
+            .inner
+            .as_ref()
+            .and_then(|inner| inner.lock().get(key).cloned());
         if hit.is_some() {
             self.hits.fetch_add(1, Ordering::Relaxed);
         } else {
@@ -206,11 +143,10 @@ impl PostingCache {
         let Some(inner) = self.inner.as_ref() else {
             return;
         };
-        let size = entry_bytes(&key, &list);
+        let bytes = heap_bytes(&key, &list);
         let mut guard = inner.lock();
-        // A single list bigger than the whole budget is not cached — caching it
-        // would evict everything else and still not fit.
-        if size > guard.max_bytes {
+        // A list that is not kept gets no slot.
+        if !guard.fits(bytes) {
             return;
         }
         let key: Arc<str> = key.into();
@@ -219,33 +155,19 @@ impl PostingCache {
             cache: Arc::downgrade(inner),
             key: Arc::clone(&key),
         });
-        let entry = Entry {
-            list,
-            accounted: size,
-        };
-        if let Some(old) = guard.lru.put(key, entry) {
-            guard.cur_bytes = guard.cur_bytes.saturating_sub(old.accounted);
-        }
-        guard.cur_bytes += size;
-        // The just-inserted entry is the MRU, and `size <= max_bytes`, so it
-        // is never the one evicted.
-        guard.evict();
+        guard.put(key, list, bytes);
     }
 
     /// Drop every cached list, keeping the statistics.
     pub fn clear(&self) {
         if let Some(inner) = self.inner.as_ref() {
-            let mut guard = inner.lock();
-            guard.lru.clear();
-            guard.cur_bytes = 0;
+            inner.lock().clear();
         }
     }
 
     /// Number of cached entries (0 when disabled). For tests / observability.
     pub fn len(&self) -> usize {
-        self.inner
-            .as_ref()
-            .map_or(0, |inner| inner.lock().lru.len())
+        self.inner.as_ref().map_or(0, |inner| inner.lock().len())
     }
 
     /// Returns `true` if the cache holds no entries (or is disabled).
@@ -253,12 +175,10 @@ impl PostingCache {
         self.len() == 0
     }
 
-    /// The heap bytes the cached entries take, as last accounted: without
-    /// what the iterators still over them have decoded.
+    /// The heap bytes the cache is accounted at: without what the iterators
+    /// still over its lists have decoded.
     pub fn bytes(&self) -> usize {
-        self.inner
-            .as_ref()
-            .map_or(0, |inner| inner.lock().cur_bytes)
+        self.inner.as_ref().map_or(0, |inner| inner.lock().bytes())
     }
 
     /// Snapshot of the cache hit / miss counters.
@@ -299,6 +219,11 @@ mod tests {
             .unwrap();
         let blocks = PostingBlocks::open(Bytes::from(out), u64::MAX).unwrap();
         Arc::new(BlockPostingList::new(blocks, true))
+    }
+
+    /// The bytes that `list` cached for `key` is accounted at now.
+    fn entry_bytes(key: &str, list: &BlockPostingList) -> usize {
+        Lists::OVERHEAD + heap_bytes(key, list)
     }
 
     /// Walk the whole list, decoding every block and its positions.
@@ -436,7 +361,10 @@ mod tests {
             assert!(cache.bytes() <= budget, "after {} lists", i + 1);
         }
         assert_eq!(cache.len(), 10);
-        assert_eq!(cache.bytes(), one * 10);
+        // The index was made for one more: a list put, but not decoded yet,
+        // fits beside the 10.
+        let index_of_one = Lists::OVERHEAD - Lists::NODE_BYTES;
+        assert_eq!(cache.bytes(), one * 10 + index_of_one);
         for i in 0..100 {
             assert_eq!(
                 cache.get(&format!("term{i:02}")).is_some(),
@@ -555,12 +483,8 @@ mod tests {
         assert!(cache.stats().hits > 0 && cache.stats().misses > 0);
         assert!(!cache.is_empty());
         let guard = cache.inner.as_ref().expect("enabled").lock();
-        let held: usize = guard
-            .lru
-            .iter()
-            .map(|(key, entry)| entry_bytes(key, &entry.list))
-            .sum();
-        assert_eq!(guard.cur_bytes, held);
+        let held = guard.recount(|key, list| heap_bytes(key, list));
+        assert_eq!(guard.bytes(), held);
         assert!(held <= budget, "{held} bytes in a budget of {budget}");
     }
 

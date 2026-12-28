@@ -13,6 +13,7 @@ use parking_lot::Mutex;
 use crate::error::Result;
 use crate::lexical::index::inverted::id_filter::{GrowingIdFilter, ID_FIELD, id_key_hash};
 use crate::lexical::index::inverted::reader::SegmentReader;
+use crate::lexical::index::structures::dictionary::term_key;
 
 /// A term to look up in several segments.
 #[derive(Debug)]
@@ -27,7 +28,7 @@ pub(crate) struct TermLookup<'a> {
 impl<'a> TermLookup<'a> {
     /// The lookup of the term `field:term`.
     pub(crate) fn new(field: &'a str, term: &'a str) -> Self {
-        let id_hash = (field == ID_FIELD).then(|| id_key_hash(&format!("{field}:{term}")));
+        let id_hash = (field == ID_FIELD).then(|| id_key_hash(&term_key(field, term)));
         TermLookup {
             field,
             term,
