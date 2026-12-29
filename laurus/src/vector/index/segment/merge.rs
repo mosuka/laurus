@@ -580,7 +580,7 @@ mod tests {
                 .merge_segments(segments, "segment_1".to_string())
         };
         let rows = 100 * (size_of::<(u64, u32)>() + size_of::<Row<'_>>());
-        let graph = 100 * (hnsw().m * 2 * size_of::<u64>() + 128);
+        let graph = 100 * HnswIndexWriter::graph_memory_per_vector(hnsw().m);
         let error = merge(rows + graph - 1).unwrap_err();
         assert!(
             matches!(error, LaurusError::ResourceExhausted(_)),

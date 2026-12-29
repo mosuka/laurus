@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::error::{LaurusError, Result};
 use crate::storage::Storage;
-use crate::util::alloc_bounds::{checked_capacity, checked_capacity_u64, checked_usize};
+use crate::util::alloc_bounds::{checked_capacity, checked_usize};
 use crate::vector::core::distance::DistanceMetric;
 use crate::vector::core::rerank::RerankStorageKind;
 use crate::vector::core::vector::{Vector, l2_norm};
@@ -14,7 +14,7 @@ use crate::vector::index::format::{
     QuantHeader, VERSION_FIELD_DICT, VERSION_ORDINAL_GRAPH, VectorSegmentHeader, build_field_dict,
     record_prefix_size,
 };
-use crate::vector::index::hnsw::graph::HnswGraph;
+use crate::vector::index::hnsw::build_graph::BuildGraph;
 use crate::vector::index::quantized_io::{
     quantize_into, quantized_record_payload_size, read_dequantized_vector,
     train_quant_params_or_neutral, write_quantized_record,
@@ -23,13 +23,12 @@ use crate::vector::index::rerank_sidecar::{read_sidecar, write_sidecar_streaming
 use crate::vector::index::row::{Row, check_vector, rows_of};
 use crate::vector::writer::{VectorIndexWriter, VectorIndexWriterConfig};
 use bit_vec::BitVec;
-use parking_lot::RwLock;
 use rand::{RngExt, SeedableRng};
 #[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 
 /// Fixed seed for the HNSW level-selection RNG (Issue #841).
 ///
@@ -72,9 +71,15 @@ fn level_rng_seed_for(doc_id: u64) -> u64 {
 /// The highest layer that a node can have.
 const MAX_LAYER: usize = 16;
 
-/// The order in which a build inserts the new nodes, given as `(doc_id,
-/// layer)` by doc id (Issue #2102): first the nodes of the upper layers,
-/// scattered by a hash of their doc id, then the others by doc id.
+/// The order in which a build inserts `new_nodes`, given by doc id (Issue
+/// #2102): first the nodes of the upper layers, scattered by a hash of their
+/// doc id, then the others by doc id.
+///
+/// # Arguments
+///
+/// * `new_nodes` - The nodes to insert.
+/// * `is_upper` - Whether a node is on a layer above the lowest one.
+/// * `doc_id` - The document of a node.
 ///
 /// By doc id alone, a build of vectors that move slowly with the doc id, as
 /// the frames of a video do, links each node to the ones right before it. Few
@@ -88,17 +93,15 @@ const MAX_LAYER: usize = 16;
 /// Scattering the other nodes as well finds little more, and it took 1.8 to
 /// 1.9 times the CPU time on such data: nodes that are near to each other are
 /// cheap to insert one after the other.
-fn insertion_order(new_nodes: &[(u64, usize)]) -> Vec<u64> {
-    let ids_where = |upper: bool| {
-        new_nodes
-            .iter()
-            .filter(move |(_, layer)| (*layer > 0) == upper)
-            .map(|(doc_id, _)| *doc_id)
-    };
-    let mut order = Vec::with_capacity(new_nodes.len());
-    order.extend(ids_where(true));
-    order.sort_by_cached_key(|doc_id| level_rng_seed_for(*doc_id));
-    order.extend(ids_where(false));
+fn insertion_order(
+    new_nodes: impl Iterator<Item = u32> + Clone,
+    is_upper: impl Fn(u32) -> bool,
+    doc_id: impl Fn(u32) -> u64,
+) -> Vec<u32> {
+    let mut order: Vec<u32> = new_nodes.clone().filter(|&node| is_upper(node)).collect();
+    order.sort_by_cached_key(|&node| level_rng_seed_for(doc_id(node)));
+    order.reserve_exact(new_nodes.clone().count() - order.len());
+    order.extend(new_nodes.filter(|&node| !is_upper(node)));
     order
 }
 
@@ -149,9 +152,9 @@ const PARALLEL_INSERT_BATCH: usize = 16;
 /// moved past the end so no worker claims another batch; batches already
 /// claimed run to completion.
 #[cfg(not(target_arch = "wasm32"))]
-fn par_for_each_in_order<F>(ids: &[u64], batch: usize, f: F) -> Result<()>
+fn par_for_each_in_order<F>(ids: &[u32], batch: usize, f: F) -> Result<()>
 where
-    F: Fn(u64) -> Result<()> + Sync,
+    F: Fn(u32) -> Result<()> + Sync,
 {
     let batch = batch.max(1);
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -190,207 +193,29 @@ const PQ_MIN_TRAIN_VECTORS: usize = 256;
 #[cfg(feature = "pq-fastscan")]
 const PQ_FASTSCAN_MIN_TRAIN_VECTORS: usize = 16;
 
-/// Abstract trait to allow reading from both HnswGraph (serial) and ConcurrentHnswGraph (parallel)
-trait GraphView {
-    /// Copy `doc_id`'s neighbor list at `level` into `out` (`out` is always
-    /// cleared first, regardless of whether the node/level is found — an
-    /// absent list simply leaves `out` empty, which every caller already
-    /// treats identically to "nothing to iterate").
-    ///
-    /// Takes a caller-owned buffer instead of returning `Option<Vec<u64>>`
-    /// (Issue #1137): the build-time traversal loops that call this
-    /// (`search_layer`'s candidate loop, `insert_one`'s Phase A descent) do
-    /// so far more often per node insertion than the containers Issue #632
-    /// addressed, so a fresh `Vec` per call was actually the dominant
-    /// allocation source on this hot path.
-    fn copy_neighbors_into(&self, doc_id: u64, level: usize, out: &mut Vec<u64>);
-
-    /// Whether a node may be traversed/selected during a build-time search.
-    ///
-    /// Defaults to `true` (every node visible), so query-time searches over a
-    /// finished [`HnswGraph`] are unaffected. [`ConcurrentHnswGraph`] overrides
-    /// it to hide nodes that are not yet fully linked (Issue #868 / #621): a
-    /// concurrent inserter must never select a node whose forward edges are
-    /// still being written, or it would connect to a half-built dead end.
-    #[inline]
-    fn is_visible(&self, _doc_id: u64) -> bool {
-        true
-    }
+/// A graph that is built, and the documents of its nodes by doc id.
+///
+/// The documents tell the nodes apart once others are added between them.
+#[derive(Debug)]
+struct BuiltGraph {
+    doc_ids: Vec<u64>,
+    graph: BuildGraph,
 }
 
-impl GraphView for HnswGraph {
-    fn copy_neighbors_into(&self, doc_id: u64, level: usize, out: &mut Vec<u64>) {
-        out.clear();
-        if let Some(neighbors) = self.get_neighbors(doc_id, level) {
-            out.extend_from_slice(neighbors);
-        }
-    }
-}
-
-/// A node's per-level neighbor lists plus a "fully linked" flag used to gate
-/// build-time visibility (Issue #868 / #621).
-struct NodeEntry {
-    /// `false` until this node's forward edges have been written at **all** of
-    /// its levels; set once, with `Release`, as the last step of inserting the
-    /// node. Readers load it with `Acquire`, so observing `true` guarantees
-    /// every `set_neighbors` write for this node is visible.
-    linked: std::sync::atomic::AtomicBool,
-    /// One RwLock-protected neighbor list per level `0..=level`.
-    layers: Vec<RwLock<Vec<u64>>>,
-}
-
-/// A thread-safe view of the HNSW graph during construction
-struct ConcurrentHnswGraph {
-    max_level: usize,
-    // Map from doc_id to its NodeEntry (per-level neighbor lists + linked flag)
-    nodes: HashMap<u64, NodeEntry>,
-}
-
-impl ConcurrentHnswGraph {
-    /// Build an entry with empty neighbor lists for levels `0..=level` and the
-    /// given initial `linked` state (`true` for pre-existing/seed nodes that
-    /// are already searchable, `false` for new nodes still to be inserted).
-    fn new_entry(level: usize, linked: bool) -> NodeEntry {
-        let mut layers = Vec::with_capacity(level + 1);
-        for _ in 0..=level {
-            layers.push(RwLock::new(Vec::new()));
-        }
-        NodeEntry {
-            linked: std::sync::atomic::AtomicBool::new(linked),
-            layers,
-        }
-    }
-
-    fn new(nodes_with_levels: Vec<(u64, usize)>, max_level: usize) -> Self {
-        let mut nodes = HashMap::new();
-        for (doc_id, level) in nodes_with_levels {
-            // New nodes start unlinked (invisible to build-time search until
-            // their forward edges are set).
-            nodes.insert(doc_id, Self::new_entry(level, false));
-        }
-
-        Self { max_level, nodes }
-    }
-
-    /// Whether `doc_id` is fully linked and therefore visible to build-time
-    /// search (Issue #868 / #621). Acquire-loads the flag so all of the node's
-    /// `set_neighbors` writes are visible once this returns `true`.
-    #[inline]
-    fn is_linked(&self, doc_id: u64) -> bool {
-        self.nodes
-            .get(&doc_id)
-            .map(|e| e.linked.load(std::sync::atomic::Ordering::Acquire))
-            .unwrap_or(false)
-    }
-
-    /// Publish `doc_id` as fully linked. Must be called **after** every
-    /// `set_neighbors` for the node; the `Release` store pairs with the
-    /// `Acquire` in [`Self::is_linked`].
-    #[inline]
-    fn mark_linked(&self, doc_id: u64) {
-        if let Some(e) = self.nodes.get(&doc_id) {
-            e.linked.store(true, std::sync::atomic::Ordering::Release);
-        }
-    }
-
-    fn set_neighbors(&self, doc_id: u64, level: usize, new_neighbors: Vec<u64>) {
-        if let Some(entry) = self.nodes.get(&doc_id)
-            && let Some(lock) = entry.layers.get(level)
-        {
-            *lock.write() = new_neighbors;
-        }
-    }
-
-    fn add_neighbor_with_pruning(
-        &self,
-        doc_id: u64,
-        level: usize,
-        neighbor_id: u64,
-        max_conn: usize,
-        builder: &GraphBuilder<'_>,
-    ) -> Result<()> {
-        if let Some(entry) = self.nodes.get(&doc_id)
-            && let Some(lock) = entry.layers.get(level)
-        {
-            // Push + prune under a SINGLE held write lock (Issue #868). The
-            // previous version dropped the lock between snapshotting the list
-            // and writing the pruned result back, so a concurrent thread's
-            // back-edge push in that window was clobbered by the stale
-            // overwrite — losing the only in-edge of some node made it
-            // unreachable from the entry point (silent recall loss). Pruning
-            // needs only the immutable rows and `doc_id_map` of the builder
-            // (via `prune_neighbors`), and touches no other node's lock, so
-            // holding the write lock across it is deadlock-free. Since the
-            // diversity heuristic (#1241), the extra work is a bounded pass of
-            // at most `(max_conn + 1) * max_conn` distance computations, with
-            // an early break on the first occlusion, that runs only when a
-            // node exceeds its degree bound — and overflow now recurs less
-            // often, because the heuristic returns fewer than `max_conn`
-            // neighbors, leaving more headroom before the next push
-            // overflows again. Computing the diverse subset on a snapshot
-            // outside the lock and writing it back would reopen the exact
-            // #868 race this lock closes: a concurrent back-edge push in that
-            // window would be clobbered by the stale overwrite.
-            let mut neighbors = lock.write();
-            if !neighbors.contains(&neighbor_id) {
-                neighbors.push(neighbor_id);
-            }
-            if neighbors.len() > max_conn {
-                let pruned = builder.prune_neighbors(doc_id, neighbors.clone(), max_conn)?;
-                *neighbors = pruned;
-            }
-        }
-        Ok(())
-    }
-
-    fn from_hnsw_graph(graph: HnswGraph, extended_max_level: usize) -> Self {
-        let mut nodes = HashMap::with_capacity(graph.node_count());
-        for (doc_id, layered_neighbors) in graph.into_iter_nodes() {
-            let layers = layered_neighbors.into_iter().map(RwLock::new).collect();
-            // Nodes loaded from a finished graph are already fully linked and
-            // searchable.
-            nodes.insert(
-                doc_id,
-                NodeEntry {
-                    linked: std::sync::atomic::AtomicBool::new(true),
-                    layers,
-                },
-            );
-        }
-
-        Self {
-            max_level: extended_max_level,
-            nodes,
-        }
-    }
-
-    fn add_nodes(&mut self, nodes_with_levels: Vec<(u64, usize)>) {
-        for (doc_id, level) in nodes_with_levels {
-            if self.nodes.contains_key(&doc_id) {
-                continue;
-            }
-            // New nodes start unlinked (invisible until inserted).
-            self.nodes.insert(doc_id, Self::new_entry(level, false));
-        }
-    }
-}
-
-impl GraphView for ConcurrentHnswGraph {
-    fn copy_neighbors_into(&self, doc_id: u64, level: usize, out: &mut Vec<u64>) {
-        out.clear();
-        if let Some(lock) = self
-            .nodes
-            .get(&doc_id)
-            .and_then(|entry| entry.layers.get(level))
-        {
-            out.extend_from_slice(&lock.read());
-        }
-    }
-
-    #[inline]
-    fn is_visible(&self, doc_id: u64) -> bool {
-        self.is_linked(doc_id)
-    }
+/// What a build begins with ([`GraphBuilder::start`]).
+struct BuildStart {
+    /// All the nodes, on their layers. Those of the graph that the build adds
+    /// to are linked, the others have no neighbors yet.
+    graph: BuildGraph,
+    /// The nodes to insert, in the order of it.
+    new_nodes: Vec<u32>,
+    /// Where a search of the finished graph begins.
+    entry_point: Option<u32>,
+    /// Where a search of the build begins.
+    search_start: Option<u32>,
+    /// The new entry point, if there is one instead of that of the graph the
+    /// build adds to. It is inserted first, and is the start then.
+    promoted: Option<u32>,
 }
 
 /// Builder for HNSW vector indexes (approximate search).
@@ -405,7 +230,7 @@ pub struct HnswIndexWriter {
     /// `vectors` keeps it in step, so `add_vectors` and `delete_document`
     /// can trust it without a rebuild.
     doc_id_map: HashMap<u64, usize>,
-    graph: Option<HnswGraph>,
+    graph: Option<BuiltGraph>,
     is_finalized: bool,
     total_vectors_to_add: Option<usize>,
     next_vec_id: u64,
@@ -414,9 +239,8 @@ pub struct HnswIndexWriter {
 /// Builds the graph of a segment over its rows, wherever they are kept.
 struct GraphBuilder<'a> {
     index_config: &'a HnswIndexConfig,
+    /// The vector of each node.
     rows: &'a [Row<'a>],
-    /// Map from doc_id to its index in `rows`.
-    doc_id_map: &'a HashMap<u64, usize>,
     /// What [`Self::pick_neighbors`] fills free places by
     /// ([`Self::metric_to_fill_by`]).
     fill_metric: Option<DistanceMetric>,
@@ -424,9 +248,8 @@ struct GraphBuilder<'a> {
 
 #[derive(Debug, Clone, PartialEq)]
 struct Candidate {
-    id: u64,
+    node: u32,
     distance: f32,
-    similarity: f32,
 }
 
 impl Eq for Candidate {}
@@ -455,7 +278,7 @@ impl Ord for Candidate {
 /// [`SearchLayerArena`] below.
 #[derive(Debug, Clone, PartialEq)]
 struct VisitorCandidate {
-    id: u64,
+    node: u32,
     distance: f32,
 }
 impl Eq for VisitorCandidate {}
@@ -479,10 +302,8 @@ impl PartialOrd for VisitorCandidate {
 /// allocator calls under a parallel build).
 ///
 /// Design notes:
-/// - `visited` is a `BitVec` indexed by the dense index `doc_id_map` maps
-///   each `doc_id` to (not the `doc_id` itself), mirroring the convention
-///   the read-side `HnswSearcher` (`searcher.rs`) already uses for its own
-///   visited bitmap.
+/// - `visited` is a `BitVec` indexed by the node, as the visited bitmap of
+///   the read-side `HnswSearcher` (`searcher.rs`) is.
 /// - Deliberately NOT the generation-counter `Vec<u32>` this issue
 ///   originally proposed: that shape is retained per OS thread for the
 ///   life of the process (rayon's global pool threads never die), so at
@@ -499,22 +320,22 @@ impl PartialOrd for VisitorCandidate {
 ///   without needing a cleanup-on-every-exit-path discipline.
 /// - Invariant this design depends on: `search_layer` never reenters
 ///   itself on the same thread (no nested `rayon::join`/`par_iter` inside
-///   it). Verified for the current body: `calc_dist`/`calc_dist_by_idx` is
-///   pure SIMD arithmetic and `GraphView::copy_neighbors_into` only takes a
-///   `parking_lot` read lock (never yields to a scheduler), so neither can
-///   trigger a reentrant call. If `search_layer` ever gains internal
+///   it). Verified for the current body: `distance` is pure SIMD arithmetic
+///   and `BuildGraph::copy_neighbors_into` only takes a `parking_lot` read
+///   lock (never yields to a scheduler), so neither can trigger a reentrant
+///   call. If `search_layer` ever gains internal
 ///   parallelism, revisit this — `RefCell::borrow_mut()` below would
 ///   panic on reentry.
 struct SearchLayerArena {
     visited: BitVec,
-    touched: Vec<usize>,
+    touched: Vec<u32>,
     to_visit: BinaryHeap<VisitorCandidate>,
     found: BinaryHeap<Candidate>,
-    /// Scratch buffer for `GraphView::copy_neighbors_into` (Issue #1137),
+    /// Scratch buffer for `BuildGraph::copy_neighbors_into` (Issue #1137),
     /// reused across calls instead of letting each call allocate its own
-    /// `Vec<u64>`. Cleared and refilled by `copy_neighbors_into` itself on
+    /// `Vec<u32>`. Cleared and refilled by `copy_neighbors_into` itself on
     /// every use, so `reset` doesn't need to touch it.
-    neighbor_buf: Vec<u64>,
+    neighbor_buf: Vec<u32>,
 }
 
 impl SearchLayerArena {
@@ -536,34 +357,26 @@ impl SearchLayerArena {
             let grow_by = node_capacity - self.visited.len();
             self.visited.grow(grow_by, false);
         }
-        for idx in self.touched.drain(..) {
-            self.visited.set(idx, false);
+        for node in self.touched.drain(..) {
+            self.visited.set(node as usize, false);
         }
         self.to_visit.clear();
         self.found.clear();
     }
 
-    /// Same semantics as `HashSet::insert`: `true` if `idx` was not
-    /// already visited (and it is now), `false` if it already was.
-    fn mark_visited(&mut self, idx: usize) -> bool {
-        if self.visited.get(idx).unwrap_or(false) {
-            false
-        } else {
-            self.visited.set(idx, true);
-            self.touched.push(idx);
-            true
-        }
+    fn is_visited(&self, node: u32) -> bool {
+        self.visited.get(node as usize).unwrap_or(false)
+    }
+
+    fn mark_visited(&mut self, node: u32) {
+        self.visited.set(node as usize, true);
+        self.touched.push(node);
     }
 }
 
 thread_local! {
     static SEARCH_LAYER_ARENA: RefCell<SearchLayerArena> = RefCell::new(SearchLayerArena::new());
 }
-
-/// Result of parsing a serialized graph block back into the writer's
-/// doc_id-keyed shape: `(entry_point, max_level, doc_id -> layered
-/// neighbour doc ids)`.
-type ParsedGraphBlock = (Option<u64>, usize, HashMap<u64, Vec<Vec<u64>>>);
 
 impl HnswIndexWriter {
     /// Reject a config the writer cannot build a graph or encode vectors
@@ -671,90 +484,8 @@ impl HnswIndexWriter {
         LegacyVectorFieldWriter::new(field_name, self)
     }
 
-    /// Parse a v1 (doc_id-encoded) graph block into the writer's
-    /// doc_id-keyed representation. The caller has already consumed the
-    /// leading `has_graph = 1` byte.
-    ///
-    /// # Arguments
-    ///
-    /// * `input` - Stream positioned after the `has_graph` byte.
-    /// * `file_size` - Total file size, for allocation bounding (#806).
-    ///
-    /// # Returns
-    ///
-    /// `(entry_point, max_level, doc_id → layered neighbour doc ids)`.
-    fn load_graph_block_v1(
-        input: &mut dyn crate::storage::StorageInput,
-        file_size: u64,
-    ) -> Result<ParsedGraphBlock> {
-        // Read entry point
-        let mut entry_point_buf = [0u8; 8];
-        input.read_exact(&mut entry_point_buf)?;
-        let entry_point_raw = u64::from_le_bytes(entry_point_buf);
-        let entry_point = if entry_point_raw == u64::MAX {
-            None
-        } else {
-            Some(entry_point_raw)
-        };
-
-        // Read max level
-        let mut max_level_buf = [0u8; 4];
-        input.read_exact(&mut max_level_buf)?;
-        let max_level = u32::from_le_bytes(max_level_buf) as usize;
-
-        // Read nodes (u64 to match the v1 write format)
-        let mut node_count_buf = [0u8; 8];
-        input.read_exact(&mut node_count_buf)?;
-        let node_count = u64::from_le_bytes(node_count_buf);
-
-        // Bound every graph allocation by the bytes left in the file
-        // (Issue #806). Reused for the inner layer / neighbor counts so
-        // no extra syscall is taken inside the per-node / per-layer
-        // loops.
-        let graph_remaining =
-            file_size.saturating_sub(input.stream_position().map_err(LaurusError::Io)?);
-        // Each node serializes at least doc_id (8) + layer_count (4).
-        // Compared before it is narrowed (Issue #1220).
-        let node_count = checked_capacity_u64(node_count, 12, graph_remaining, "hnsw node_count")?;
-        let mut nodes = HashMap::with_capacity(node_count);
-
-        for _ in 0..node_count {
-            let mut doc_id_buf = [0u8; 8];
-            input.read_exact(&mut doc_id_buf)?;
-            let doc_id = u64::from_le_bytes(doc_id_buf);
-
-            let mut layer_count_buf = [0u8; 4];
-            input.read_exact(&mut layer_count_buf)?;
-            let layer_count = u32::from_le_bytes(layer_count_buf) as usize;
-
-            // Each layer serializes at least its neighbor_count (4).
-            checked_capacity(layer_count, 4, graph_remaining, "hnsw layer_count")?;
-            let mut layers = Vec::with_capacity(layer_count);
-
-            for _ in 0..layer_count {
-                let mut neighbor_count_buf = [0u8; 4];
-                input.read_exact(&mut neighbor_count_buf)?;
-                let neighbor_count = u32::from_le_bytes(neighbor_count_buf) as usize;
-
-                // Each v1 neighbor serializes as a u64 (8 bytes).
-                checked_capacity(neighbor_count, 8, graph_remaining, "hnsw neighbor_count")?;
-                let mut neighbors = Vec::with_capacity(neighbor_count);
-                for _ in 0..neighbor_count {
-                    let mut neighbor_buf = [0u8; 8];
-                    input.read_exact(&mut neighbor_buf)?;
-                    neighbors.push(u64::from_le_bytes(neighbor_buf));
-                }
-                layers.push(neighbors);
-            }
-            nodes.insert(doc_id, layers);
-        }
-
-        Ok((entry_point, max_level, nodes))
-    }
-
-    /// Parse a v2 (ordinal-encoded, Issue #686) graph block and translate
-    /// it back to the writer's doc_id-keyed representation. The caller
-    /// has already consumed the leading `has_graph = 1` byte.
+    /// Parse a v2 (ordinal-encoded, Issue #686) graph block. The caller has
+    /// already consumed the leading `has_graph = 1` byte.
     ///
     /// # Arguments
     ///
@@ -764,18 +495,23 @@ impl HnswIndexWriter {
     ///   on-disk (doc_id-ascending) order; the ordinal table is their
     ///   deduplicated id sequence.
     ///
-    /// # Returns
+    /// # Errors
     ///
-    /// `(entry_point, max_level, doc_id → layered neighbour doc ids)`,
-    /// or an error on any count/ordinal inconsistency (corrupt segment).
+    /// Returns an error on any count/ordinal inconsistency (corrupt segment).
     fn load_graph_block_v2(
         input: &mut dyn crate::storage::StorageInput,
         file_size: u64,
         vectors: &[(u64, String, Vector)],
-    ) -> Result<ParsedGraphBlock> {
-        let mut unique_ids: Vec<u64> = Vec::with_capacity(vectors.len());
+    ) -> Result<BuiltGraph> {
+        fn read_u32(input: &mut dyn crate::storage::StorageInput) -> Result<u32> {
+            let mut buf = [0u8; 4];
+            input.read_exact(&mut buf)?;
+            Ok(u32::from_le_bytes(buf))
+        }
+
+        let mut doc_ids: Vec<u64> = Vec::with_capacity(vectors.len());
         for (doc_id, _, _) in vectors {
-            match unique_ids.last() {
+            match doc_ids.last() {
                 Some(&last) if *doc_id == last => {}
                 Some(&last) if *doc_id < last => {
                     return Err(LaurusError::index(format!(
@@ -783,40 +519,32 @@ impl HnswIndexWriter {
                          ({doc_id} follows {last})"
                     )));
                 }
-                _ => unique_ids.push(*doc_id),
+                _ => doc_ids.push(*doc_id),
             }
         }
-        let doc_of = |ord: u32| -> Result<u64> {
-            unique_ids.get(ord as usize).copied().ok_or_else(|| {
-                LaurusError::index(format!(
-                    "HNSW v2 graph corrupt: ordinal {ord} out of range \
-                     (node count {})",
-                    unique_ids.len()
-                ))
-            })
+        let check_node = |ord: u32| -> Result<u32> {
+            if (ord as usize) < doc_ids.len() {
+                return Ok(ord);
+            }
+            Err(LaurusError::index(format!(
+                "HNSW v2 graph corrupt: ordinal {ord} out of range \
+                 (node count {})",
+                doc_ids.len()
+            )))
         };
 
-        let mut entry_point_buf = [0u8; 4];
-        input.read_exact(&mut entry_point_buf)?;
-        let entry_point_raw = u32::from_le_bytes(entry_point_buf);
-        let entry_point = if entry_point_raw == u32::MAX {
-            None
-        } else {
-            Some(doc_of(entry_point_raw)?)
+        let entry_point = match read_u32(input)? {
+            u32::MAX => None,
+            ord => Some(check_node(ord)?),
         };
-
-        let mut max_level_buf = [0u8; 4];
-        input.read_exact(&mut max_level_buf)?;
-        let max_level = u32::from_le_bytes(max_level_buf) as usize;
-
-        let mut node_count_buf = [0u8; 4];
-        input.read_exact(&mut node_count_buf)?;
-        let node_count = u32::from_le_bytes(node_count_buf) as usize;
-        if node_count != unique_ids.len() {
+        // The max level, which follows from the layers of the nodes.
+        read_u32(input)?;
+        let node_count = read_u32(input)? as usize;
+        if node_count != doc_ids.len() {
             return Err(LaurusError::index(format!(
                 "HNSW v2 graph corrupt: node_count {node_count} does not match \
                  the segment's {} unique record doc ids",
-                unique_ids.len()
+                doc_ids.len()
             )));
         }
 
@@ -826,34 +554,24 @@ impl HnswIndexWriter {
             file_size.saturating_sub(input.stream_position().map_err(LaurusError::Io)?);
         checked_capacity(node_count, 4, graph_remaining, "hnsw node_count")?;
 
-        let mut nodes = HashMap::with_capacity(node_count);
-        // node_count == unique_ids.len() (validated above), so iterating
-        // the ordinal table walks exactly the serialized node sequence.
-        for &doc_id in unique_ids.iter() {
-            let mut layer_count_buf = [0u8; 4];
-            input.read_exact(&mut layer_count_buf)?;
-            let layer_count = u32::from_le_bytes(layer_count_buf) as usize;
-
+        let mut graph = BuildGraph::new(std::iter::empty())?;
+        for _ in 0..node_count {
+            let layer_count = read_u32(input)? as usize;
             checked_capacity(layer_count, 4, graph_remaining, "hnsw layer_count")?;
             let mut layers = Vec::with_capacity(layer_count);
             for _ in 0..layer_count {
-                let mut neighbor_count_buf = [0u8; 4];
-                input.read_exact(&mut neighbor_count_buf)?;
-                let neighbor_count = u32::from_le_bytes(neighbor_count_buf) as usize;
-
+                let neighbor_count = read_u32(input)? as usize;
                 checked_capacity(neighbor_count, 4, graph_remaining, "hnsw neighbor_count")?;
                 let mut neighbors = Vec::with_capacity(neighbor_count);
-                let mut neighbor_buf = [0u8; 4];
                 for _ in 0..neighbor_count {
-                    input.read_exact(&mut neighbor_buf)?;
-                    neighbors.push(doc_of(u32::from_le_bytes(neighbor_buf))?);
+                    neighbors.push(check_node(read_u32(input)?)?);
                 }
                 layers.push(neighbors);
             }
-            nodes.insert(doc_id, layers);
+            graph.push_node(layers)?;
         }
-
-        Ok((entry_point, max_level, nodes))
+        graph.entry_point = entry_point;
+        Ok(BuiltGraph { doc_ids, graph })
     }
 
     /// Load an existing HNSW index from storage.
@@ -1047,22 +765,13 @@ impl HnswIndexWriter {
         let mut has_graph_buf = [0u8; 1];
         let graph = if input.read_exact(&mut has_graph_buf).is_ok() {
             if has_graph_buf[0] == 1 {
-                let (entry_point, max_level, nodes) = if header.version >= VERSION_ORDINAL_GRAPH {
-                    Self::load_graph_block_v2(&mut input, file_size, &vectors)?
+                // The graph of a version 1 segment has doc ids for its nodes.
+                // It is not read: the next build makes a new one.
+                if header.version >= VERSION_ORDINAL_GRAPH {
+                    Some(Self::load_graph_block_v2(&mut input, file_size, &vectors)?)
                 } else {
-                    Self::load_graph_block_v1(&mut input, file_size)?
-                };
-
-                Some(HnswGraph::new(
-                    entry_point,
-                    max_level,
-                    nodes,
-                    index_config.m,
-                    index_config.m,
-                    index_config.m * 2,
-                    index_config.ef_construction,
-                    1.0 / (index_config.m as f64).ln(),
-                ))
+                    None
+                }
             } else {
                 None
             }
@@ -1150,17 +859,12 @@ impl HnswIndexWriter {
         // `with_hnsw_params` takes any `m`.
         Self::check_m(self.index_config.m)?;
 
-        // Ensure doc_id_map is up to date
-        self.rebuild_doc_id_map();
         let existing = self.graph.take();
-        let rows = rows_of(&self.vectors);
-        self.graph = Some(self.graph_builder(&rows).build(existing)?);
+        let rows = unique_rows(rows_of(&self.vectors));
+        let graph = GraphBuilder::new(&self.index_config, &rows).build(existing)?;
+        let doc_ids = rows.iter().map(|row| row.doc_id).collect();
+        self.graph = Some(BuiltGraph { doc_ids, graph });
         Ok(())
-    }
-
-    /// A builder of the graph over `rows`, those of the buffer.
-    fn graph_builder<'a>(&'a self, rows: &'a [Row<'a>]) -> GraphBuilder<'a> {
-        GraphBuilder::new(&self.index_config, rows, &self.doc_id_map)
     }
 }
 
@@ -1170,17 +874,12 @@ impl<'a> GraphBuilder<'a> {
     /// # Arguments
     ///
     /// * `index_config` - The config of the field.
-    /// * `rows` - The vectors of the segment, at most one per document.
-    /// * `doc_id_map` - The index in `rows` of each document.
-    fn new(
-        index_config: &'a HnswIndexConfig,
-        rows: &'a [Row<'a>],
-        doc_id_map: &'a HashMap<u64, usize>,
-    ) -> Self {
+    /// * `rows` - The vectors of the segment by doc id, one per document
+    ///   ([`unique_rows`]). The node of a document is the index of its row.
+    fn new(index_config: &'a HnswIndexConfig, rows: &'a [Row<'a>]) -> Self {
         Self {
             index_config,
             rows,
-            doc_id_map,
             fill_metric: Self::metric_to_fill_by(index_config.distance_metric, rows),
         }
     }
@@ -1212,33 +911,132 @@ impl<'a> GraphBuilder<'a> {
         ((-u.ln() * self.level_mult()) as usize).min(MAX_LAYER)
     }
 
-    /// Assign a level to each doc_id in `doc_ids`, in parallel when not
-    /// targeting wasm32 (Issue #637). `rayon` has no thread pool on
+    /// How many layers each node is on, by [`Self::select_layer`], in parallel
+    /// when not targeting wasm32 (Issue #637). `rayon` has no thread pool on
     /// `wasm32-unknown-unknown`, so that target falls back to a plain
     /// sequential loop; both paths use the same per-doc-id-seeded scheme
     /// (`level_rng_seed_for`), so the result is identical either way, just
     /// computed with or without threads.
-    fn assign_levels(&self, doc_ids: &[u64]) -> Vec<(u64, usize)> {
+    fn layer_counts(&self) -> Vec<u32> {
+        let layer_count = |row: &Row<'_>| {
+            let seed = level_rng_seed_for(row.doc_id);
+            let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+            self.select_layer(&mut rng) as u32 + 1
+        };
         #[cfg(not(target_arch = "wasm32"))]
         {
-            doc_ids
-                .par_iter()
-                .map(|&doc_id| {
-                    let mut rng = rand::rngs::StdRng::seed_from_u64(level_rng_seed_for(doc_id));
-                    (doc_id, self.select_layer(&mut rng))
-                })
-                .collect()
+            self.rows.par_iter().map(layer_count).collect()
         }
         #[cfg(target_arch = "wasm32")]
         {
-            doc_ids
-                .iter()
-                .map(|&doc_id| {
-                    let mut rng = rand::rngs::StdRng::seed_from_u64(level_rng_seed_for(doc_id));
-                    (doc_id, self.select_layer(&mut rng))
-                })
-                .collect()
+            self.rows.iter().map(layer_count).collect()
         }
+    }
+
+    /// The node of each of `doc_ids`, the documents of an existing graph.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a document has no row.
+    fn nodes_of(&self, doc_ids: &[u64]) -> Result<Vec<u32>> {
+        // Both are in the order of the doc ids.
+        let mut rows = (0..).zip(self.rows);
+        let node_of = |&doc_id: &u64| {
+            rows.find(|(_, row)| row.doc_id >= doc_id)
+                .filter(|(_, row)| row.doc_id == doc_id)
+                .map(|(node, _)| node)
+                .ok_or_else(|| {
+                    LaurusError::internal(format!(
+                        "Doc ID {doc_id} of the HNSW graph has no vector"
+                    ))
+                })
+        };
+        doc_ids.iter().map(node_of).collect()
+    }
+
+    /// The graph that a build begins with, and the nodes it has to insert.
+    ///
+    /// # Arguments
+    ///
+    /// * `existing` - The graph to add the others to, if there is one. Its
+    ///   nodes get new numbers, as rows can come between them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a document of `existing` has no row, or there are
+    /// too many rows for a segment.
+    fn start(&self, existing: Option<BuiltGraph>) -> Result<BuildStart> {
+        // The file has `u32::MAX` for no node.
+        let node_count = u32::try_from(self.rows.len()).unwrap_or(u32::MAX);
+        if node_count == u32::MAX {
+            return Err(LaurusError::InvalidOperation(format!(
+                "HNSW segment has {} unique doc ids — the v2 ordinal graph \
+                 format supports at most u32::MAX - 1 nodes per segment",
+                self.rows.len()
+            )));
+        }
+
+        let mut layer_counts = self.layer_counts();
+        let mut is_new = BitVec::from_elem(self.rows.len(), true);
+        let existing = match existing {
+            Some(BuiltGraph { doc_ids, graph }) => Some((graph, self.nodes_of(&doc_ids)?)),
+            None => None,
+        };
+        if let Some((old, nodes)) = &existing {
+            for (old_node, &node) in (0..).zip(nodes) {
+                layer_counts[node as usize] = old.layer_count(old_node) as u32;
+                is_new.set(node as usize, false);
+            }
+        }
+        let new_nodes = insertion_order(
+            (0..node_count).filter(|&node| is_new[node as usize]),
+            |node| layer_counts[node as usize] > 1,
+            |node| self.rows[node as usize].doc_id,
+        );
+        let graph = BuildGraph::new(layer_counts.iter().map(|&count| count as usize))?;
+        let top_node = || (0..node_count).find(|&node| graph.layer_count(node) > graph.max_layer());
+
+        let Some((old, nodes)) = existing else {
+            // The seed is a node of the highest layer already.
+            let seed = top_node();
+            return Ok(BuildStart {
+                graph,
+                new_nodes,
+                entry_point: seed,
+                search_start: seed,
+                promoted: None,
+            });
+        };
+        let mut neighbors = Vec::new();
+        for (old_node, &node) in (0..).zip(&nodes) {
+            for layer in 0..old.layer_count(old_node) {
+                old.copy_neighbors_into(old_node, layer, &mut neighbors);
+                for neighbor in &mut neighbors {
+                    *neighbor = nodes[*neighbor as usize];
+                }
+                graph.set_neighbors(node, layer, &neighbors);
+            }
+            // The nodes of a finished graph are fully linked and searchable.
+            graph.mark_linked(node);
+        }
+        // If new nodes reach a higher layer than the existing graph, the entry
+        // point is promoted to one of them, which is inserted first and used
+        // as the build search start (Issue #872) — otherwise searches would
+        // start from the low-level old one and couldn't route through the
+        // upper layers, funneling every insert through the small base. Its own
+        // search starts from the old one, so that it connects to the existing
+        // component.
+        let old_entry_point = old.entry_point.map(|node| nodes[node as usize]);
+        let promoted = (graph.max_layer() > old.max_layer())
+            .then(top_node)
+            .flatten();
+        Ok(BuildStart {
+            graph,
+            new_nodes,
+            entry_point: promoted.or(old_entry_point),
+            search_start: old_entry_point.or(promoted),
+            promoted,
+        })
     }
 
     /// Build the graph.
@@ -1250,9 +1048,10 @@ impl<'a> GraphBuilder<'a> {
     ///
     /// # Errors
     ///
-    /// Returns an error if a row does not have the dimension of the field,
-    /// or a document is missing from `doc_id_map`.
-    fn build(&self, existing: Option<HnswGraph>) -> Result<HnswGraph> {
+    /// Returns an error if a row does not have the dimension of the field, a
+    /// document of `existing` has no row, or there are too many rows for a
+    /// segment.
+    fn build(&self, existing: Option<BuiltGraph>) -> Result<BuildGraph> {
         // TODO: replace with tracing::info! when a logging crate is added
         // "Building HNSW graph with {count} vectors (parallel), M={m}, efConstruction={ef}"
 
@@ -1261,9 +1060,6 @@ impl<'a> GraphBuilder<'a> {
         let m_max = m;
         let m_max_0 = m * 2;
         let ef_construction = self.index_config.ef_construction;
-
-        // The nodes that need insertion, in the order of it.
-        let mut new_doc_ids_in_order;
 
         // Rebuild from scratch instead of appending when the loaded base is
         // too small to serve as a routing hierarchy for the new nodes (Issue
@@ -1277,88 +1073,17 @@ impl<'a> GraphBuilder<'a> {
         // that is little larger has few nodes on its upper layers, too, and
         // the new nodes of those layers build them up, as `insertion_order`
         // puts them first (Issue #2102).
-        let existing = existing.filter(|g| g.node_count() >= ef_construction);
+        let existing = existing.filter(|built| built.graph.node_count() >= ef_construction);
+        let BuildStart {
+            mut graph,
+            new_nodes,
+            entry_point,
+            search_start,
+            promoted,
+        } = self.start(existing)?;
+        let max_layer = graph.max_layer();
 
-        // Check if we have an existing graph to append to
-        let (graph, entry_point, max_level, search_entry_point, promoted_ep) =
-            if let Some(existing_graph) = existing {
-                // Identify new vectors
-                let mut new_doc_ids: Vec<u64> = self
-                    .rows
-                    .iter()
-                    .map(|row| row.doc_id)
-                    .filter(|doc_id| !existing_graph.contains_node(doc_id))
-                    .collect();
-                new_doc_ids.sort_unstable();
-
-                // Assign levels to new vectors (Issue #637).
-                let new_node_levels: Vec<(u64, usize)> = self.assign_levels(&new_doc_ids);
-                new_doc_ids_in_order = insertion_order(&new_node_levels);
-
-                let current_max_level = existing_graph.max_level;
-                let new_max_level = new_node_levels.iter().map(|(_, l)| *l).max().unwrap_or(0);
-                let total_max_level = current_max_level.max(new_max_level);
-
-                let old_ep = existing_graph.entry_point;
-                let mut ep = old_ep;
-
-                // If new nodes reach a higher level than the loaded graph, the
-                // entry point is promoted to one of them. `promoted_ep` records
-                // that new top-level node so it can be inserted first and used
-                // as the build search start (Issue #872) — otherwise searches
-                // start from the low-level `old_ep` and can't route through the
-                // upper layers, funneling every insert through the small base.
-                let mut promoted_ep = None;
-                if new_max_level > current_max_level
-                    && let Some(new_top) = new_node_levels
-                        .iter()
-                        .find(|(_, l)| *l == total_max_level)
-                        .map(|(id, _)| *id)
-                {
-                    ep = Some(new_top);
-                    promoted_ep = Some(new_top);
-                }
-
-                // Convert to ConcurrentHnswGraph and extend
-                let mut concurrent_graph =
-                    ConcurrentHnswGraph::from_hnsw_graph(existing_graph, total_max_level);
-                concurrent_graph.add_nodes(new_node_levels.clone());
-
-                // Insert searches start from the loaded graph's entry point so
-                // new nodes connect to the existing component; the promoted top
-                // node (if any) is inserted first from here, then becomes the
-                // start (see the loop below).
-                let search_ep = old_ep.or(ep);
-
-                (
-                    concurrent_graph,
-                    ep,
-                    total_max_level,
-                    search_ep,
-                    promoted_ep,
-                )
-            } else {
-                // Full build
-                let mut doc_ids: Vec<u64> = self.rows.iter().map(|row| row.doc_id).collect();
-                doc_ids.sort_unstable();
-
-                // Assign levels to all vectors (Issue #637).
-                let new_node_levels: Vec<(u64, usize)> = self.assign_levels(&doc_ids);
-                new_doc_ids_in_order = insertion_order(&new_node_levels);
-
-                let max_level = new_node_levels.iter().map(|(_, l)| *l).max().unwrap_or(0);
-                let ep = new_node_levels
-                    .iter()
-                    .find(|(_, l)| *l == max_level)
-                    .map(|(id, _)| *id);
-
-                let concurrent_graph = ConcurrentHnswGraph::new(new_node_levels.clone(), max_level);
-                // Full build: the seed `ep` is already the max-level node, so
-                // the search start needs no promotion.
-                (concurrent_graph, ep, max_level, ep, None)
-            };
-
-        // 3. Concurrent insertion (Issues #868 / #621).
+        // Concurrent insertion (Issues #868 / #621).
         //
         // Every new node is pre-populated into the graph with an empty
         // neighbor list but marked *unlinked*; a node becomes visible to
@@ -1382,58 +1107,44 @@ impl<'a> GraphBuilder<'a> {
         // so traversals that reach it are not filtered out. For an incremental
         // build it is the (already-linked) old entry point; for a full build
         // it is the seed, which has no edges yet but is a valid, linked start.
-        if let Some(sp) = search_entry_point {
-            graph.mark_linked(sp);
+        if let Some(start) = search_start {
+            graph.mark_linked(start);
         }
 
-        let insert_one = |doc_id: u64, start_node: u64| -> Result<()> {
+        let insert_one = |node: u32, start_node: u32| -> Result<()> {
             // Skip insertion of the search start node itself (the seed / entry
             // point — other nodes link TO it via bidirectional edges).
-            if start_node == doc_id {
+            if start_node == node {
                 return Ok(());
             }
-
-            let doc_vector_idx = *self.doc_id_map.get(&doc_id).ok_or_else(|| {
-                LaurusError::internal(format!("Doc ID {} not found in doc_id_map", doc_id))
-            })?;
-            let vector = self.rows[doc_vector_idx].values;
-
-            // Determine the assigned level from the pre-populated graph
-            let layers_len = graph
-                .nodes
-                .get(&doc_id)
-                .map(|e| e.layers.len())
-                .unwrap_or(0);
-            if layers_len == 0 {
+            let vector = self.rows[node as usize].values;
+            let Some(level) = graph.layer_count(node).checked_sub(1) else {
                 return Ok(());
-            }
-            let level = layers_len - 1;
-
-            let max_level = graph.max_level;
+            };
             let mut curr_obj = start_node;
-            let mut dist = self.calc_dist(vector, curr_obj)?;
+            let mut dist = self.distance(metric, vector, curr_obj)?;
 
             // Scratch buffer for `copy_neighbors_into` (Issue #1137), reused
             // across every iteration of the descent loop below instead of
-            // allocating a fresh `Vec<u64>` per level. A plain local
+            // allocating a fresh `Vec<u32>` per level. A plain local
             // suffices here (no thread-local needed, unlike `search_layer`'s
             // `SearchLayerArena`): Phase A never calls `search_layer`, so
             // this buffer's lifetime never needs to span or nest with that
             // arena's own borrow.
-            let mut neighbor_buf: Vec<u64> = Vec::new();
+            let mut neighbor_buf: Vec<u32> = Vec::new();
 
             // Phase A: Greedy descent from top layer down to level + 1
-            for lc in (level + 1..=max_level).rev() {
+            for lc in (level + 1..=max_layer).rev() {
                 let mut changed = true;
                 while changed {
                     changed = false;
                     graph.copy_neighbors_into(curr_obj, lc, &mut neighbor_buf);
                     for &neighbor_id in &neighbor_buf {
                         // Skip nodes still being inserted (Issue #868).
-                        if !graph.is_visible(neighbor_id) {
+                        if !graph.is_linked(neighbor_id) {
                             continue;
                         }
-                        let d = self.calc_dist(vector, neighbor_id)?;
+                        let d = self.distance(metric, vector, neighbor_id)?;
                         if d < dist {
                             dist = d;
                             curr_obj = neighbor_id;
@@ -1443,9 +1154,8 @@ impl<'a> GraphBuilder<'a> {
                 }
             }
 
-            // Phase B: Search & connect from min(max_level, level) down to 0
-            let top_level = usize::min(max_level, level);
-            for lc in (0..=top_level).rev() {
+            // Phase B: Search & connect from the node's highest layer down to 0
+            for lc in (0..=level).rev() {
                 let candidates =
                     self.search_layer(metric, &graph, curr_obj, vector, ef_construction, lc)?;
 
@@ -1453,31 +1163,27 @@ impl<'a> GraphBuilder<'a> {
                     .iter()
                     .min_by(|a, b| a.distance.total_cmp(&b.distance))
                 {
-                    curr_obj = min_cand.id;
+                    curr_obj = min_cand.node;
                 }
 
                 let neighbors = self.pick_neighbors(&candidates, m, |metric| {
                     self.search_layer(metric, &graph, curr_obj, vector, ef_construction, lc)
                 })?;
 
-                graph.set_neighbors(doc_id, lc, neighbors.clone());
+                graph.set_neighbors(node, lc, &neighbors);
 
                 for neighbor_id in neighbors {
                     let current_m_max = if lc == 0 { m_max_0 } else { m_max };
-                    graph.add_neighbor_with_pruning(
-                        neighbor_id,
-                        lc,
-                        doc_id,
-                        current_m_max,
-                        self,
-                    )?;
+                    graph.add_neighbor(neighbor_id, lc, node, current_m_max, |neighbors| {
+                        self.prune_neighbors(neighbor_id, neighbors, current_m_max)
+                    })?;
                 }
             }
 
             // Publish this node as fully linked — MUST be the last step, after
             // every `set_neighbors`, so a concurrent reader observing the flag
             // (Acquire) sees all forward edges (Issue #868).
-            graph.mark_linked(doc_id);
+            graph.mark_linked(node);
             Ok(())
         };
 
@@ -1505,70 +1211,51 @@ impl<'a> GraphBuilder<'a> {
         // so it joins the existing component) and then becomes the start —
         // matching the full-build regime where searches descend from the
         // max-level node. Otherwise it stays the loaded/seed entry point.
-        if let Some(start) = search_entry_point {
-            let effective_start = match promoted_ep {
-                Some(pep) => {
-                    insert_one(pep, start)?;
-                    pep
+        if let Some(start) = search_start {
+            let effective_start = match promoted {
+                Some(node) => {
+                    insert_one(node, start)?;
+                    node
                 }
                 None => start,
             };
 
             const BOOTSTRAP_FLOOR: usize = 32;
-            let new_count = new_doc_ids_in_order.len();
-            let existing_linked = graph.nodes.len().saturating_sub(new_count);
+            let new_count = new_nodes.len();
+            let existing_linked = graph.node_count() - new_count;
             let bootstrap_count = ef_construction
                 .max(BOOTSTRAP_FLOOR)
                 .saturating_sub(existing_linked)
                 .min(new_count);
-            let parallel_ids: Vec<u64> = new_doc_ids_in_order.split_off(bootstrap_count);
-            for doc_id in new_doc_ids_in_order {
-                insert_one(doc_id, effective_start)?;
+            let (bootstrap, rest) = new_nodes.split_at(bootstrap_count);
+            for &node in bootstrap {
+                insert_one(node, effective_start)?;
             }
 
             // Claim the rest in their order (Issue #1238): a contiguous range
             // per thread splits the layer-0 graph at the ranges' boundaries.
             #[cfg(not(target_arch = "wasm32"))]
-            par_for_each_in_order(&parallel_ids, PARALLEL_INSERT_BATCH, |doc_id| {
-                insert_one(doc_id, effective_start)
+            par_for_each_in_order(rest, PARALLEL_INSERT_BATCH, |node| {
+                insert_one(node, effective_start)
             })?;
             #[cfg(target_arch = "wasm32")]
-            for doc_id in parallel_ids {
-                insert_one(doc_id, effective_start)?;
+            for &node in rest {
+                insert_one(node, effective_start)?;
             }
         }
+        drop(new_nodes);
 
-        // 4. Convert ConcurrentGraph to HnswGraph
-        let mut final_nodes = HashMap::new();
-
-        for (doc_id, entry) in graph.nodes {
-            let mut vec_layers = Vec::with_capacity(entry.layers.len());
-            for lock in entry.layers {
-                vec_layers.push(lock.into_inner()); // Consume RwLock
-            }
-            final_nodes.insert(doc_id, vec_layers);
-        }
-
-        // 5. Connectivity repair (Issue #868). The concurrent build produces a
+        // Connectivity repair (Issue #868). The concurrent build produces a
         // near-serial-quality graph, but interleaving can still leave a few
         // nodes with no in-edge and thus unreachable from the entry point.
         // Guarantee full layer-0 reachability by reconnecting any residual
         // stragglers to their nearest reachable node. For a healthy build this
         // touches ~0 nodes.
-        if let Some(ep) = entry_point {
-            self.repair_layer0_connectivity(ep, &mut final_nodes)?;
+        if let Some(entry) = entry_point {
+            self.repair_layer0_connectivity(entry, &mut graph)?;
         }
-
-        Ok(HnswGraph::new(
-            entry_point,
-            max_level,
-            final_nodes,
-            m,
-            m_max,
-            m_max_0,
-            ef_construction,
-            self.level_mult(),
-        ))
+        graph.entry_point = entry_point;
+        Ok(graph)
     }
 
     /// The metric to fill the places of a node by that the index metric
@@ -1597,34 +1284,21 @@ impl<'a> GraphBuilder<'a> {
         (longest > shortest * (1.0 + EQUAL_LENGTH_TOLERANCE)).then_some(DistanceMetric::Euclidean)
     }
 
-    /// Calculate the distance by `metric` between a query vector and a
-    /// document already resolved to its dense `rows`/`doc_id_map` index.
-    /// Split out of [`Self::calc_dist`] (Issue #632) so hot loops that
-    /// already have the index (e.g. `search_layer`'s neighbor traversal)
-    /// don't pay for a second `doc_id_map` lookup.
-    fn calc_dist_by_idx(&self, metric: DistanceMetric, query: &[f32], idx: usize) -> Result<f32> {
-        metric.distance(query, self.rows[idx].values)
-    }
-
-    /// Calculate the distance by the index metric between a query vector and
-    /// a document in the index.
-    fn calc_dist(&self, query: &[f32], doc_id: u64) -> Result<f32> {
-        let idx = *self
-            .doc_id_map
-            .get(&doc_id)
-            .ok_or_else(|| LaurusError::internal(format!("Doc ID {} not found in map", doc_id)))?;
-        self.calc_dist_by_idx(self.index_config.distance_metric, query, idx)
+    /// The distance by `metric` between a vector and that of a node.
+    #[inline]
+    fn distance(&self, metric: DistanceMetric, query: &[f32], node: u32) -> Result<f32> {
+        metric.distance(query, self.rows[node as usize].values)
     }
 
     /// Search for the nearest neighbors by `metric` in a specific layer.
     ///
     /// Uses the thread-local [`SearchLayerArena`] (Issue #632) instead of
     /// allocating a fresh visited-set and two heaps on every call.
-    fn search_layer<G: GraphView>(
+    fn search_layer(
         &self,
         metric: DistanceMetric,
-        graph: &G,
-        entry_point: u64,
+        graph: &BuildGraph,
+        entry_point: u32,
         query: &[f32],
         ef: usize,
         level: usize,
@@ -1637,21 +1311,17 @@ impl<'a> GraphBuilder<'a> {
             // No, HNSW "v" list (candidates to visit) is min-heap (nearest first).
             // "C" list (found candidates) is max-heap (furthest first) to keep ef smallest.
 
-            let entry_idx = *self.doc_id_map.get(&entry_point).ok_or_else(|| {
-                LaurusError::internal(format!("Doc ID {} not found in map", entry_point))
-            })?;
-            let dist = self.calc_dist_by_idx(metric, query, entry_idx)?;
+            let dist = self.distance(metric, query, entry_point)?;
 
             arena.to_visit.push(VisitorCandidate {
-                id: entry_point,
+                node: entry_point,
                 distance: dist,
             });
             arena.found.push(Candidate {
-                id: entry_point,
+                node: entry_point,
                 distance: dist,
-                similarity: 0.0,
             });
-            arena.mark_visited(entry_idx);
+            arena.mark_visited(entry_point);
 
             while let Some(curr) = arena.to_visit.pop() {
                 // If closest candidate to visit is further than the furthest found candidate, and we found enough, stop
@@ -1662,7 +1332,7 @@ impl<'a> GraphBuilder<'a> {
                     break;
                 }
 
-                graph.copy_neighbors_into(curr.id, level, &mut arena.neighbor_buf);
+                graph.copy_neighbors_into(curr.node, level, &mut arena.neighbor_buf);
                 // Indexed rather than `for x in &arena.neighbor_buf`: `arena`
                 // is a `RefMut`, so every field access goes through
                 // `DerefMut` and Rust's field-disjoint-borrow splitting does
@@ -1673,45 +1343,25 @@ impl<'a> GraphBuilder<'a> {
                 // `u64`, which ends immediately (NLL), so it coexists fine.
                 for i in 0..arena.neighbor_buf.len() {
                     let neighbor_id = arena.neighbor_buf[i];
-                    // Skip nodes still being inserted (Issue #868). Checked
-                    // before the visited check so a node hidden now can still
-                    // be discovered later in the same search if it becomes
-                    // linked. A no-op for query-time / finished graphs
-                    // (`is_visible` defaults to `true`).
-                    if !graph.is_visible(neighbor_id) {
+                    // Skip nodes still being inserted (Issue #868). They are
+                    // not marked as visited, so that a node hidden now can
+                    // still be discovered later in the same search if it
+                    // becomes linked.
+                    if arena.is_visited(neighbor_id) || !graph.is_linked(neighbor_id) {
                         continue;
                     }
+                    arena.mark_visited(neighbor_id);
 
-                    // Resolve the dense index once and reuse it for both the
-                    // visited-check and the distance calculation (Issue
-                    // #632) — this keeps the already-visited case at one
-                    // lookup (was zero) but the newly-visited case at one
-                    // lookup (was two: `visited.insert` here plus
-                    // `calc_dist`'s own lookup), so it doesn't regress net
-                    // lookup count. Resolved before the visited check so a
-                    // missing id still errors on first encounter, matching
-                    // today's behaviour.
-                    let idx = *self.doc_id_map.get(&neighbor_id).ok_or_else(|| {
-                        LaurusError::internal(format!(
-                            "Doc ID {} not found in doc_id_map",
-                            neighbor_id
-                        ))
-                    })?;
-                    if !arena.mark_visited(idx) {
-                        continue;
-                    }
-
-                    let neighbor_dist = self.calc_dist_by_idx(metric, query, idx)?;
+                    let neighbor_dist = self.distance(metric, query, neighbor_id)?;
                     let furthest_dist = arena.found.peek().map(|c| c.distance).unwrap_or(f32::MAX);
 
                     if neighbor_dist < furthest_dist || arena.found.len() < ef {
                         arena.found.push(Candidate {
-                            id: neighbor_id,
+                            node: neighbor_id,
                             distance: neighbor_dist,
-                            similarity: 0.0,
                         });
                         arena.to_visit.push(VisitorCandidate {
-                            id: neighbor_id,
+                            node: neighbor_id,
                             distance: neighbor_dist,
                         });
 
@@ -1743,18 +1393,18 @@ impl<'a> GraphBuilder<'a> {
     ///
     /// `candidates[i].distance` MUST already be the distance by `metric` to
     /// the same reference point (the callers compute it that way: from the query
-    /// vector during insertion, or from `doc_id`'s own vector during
-    /// back-edge pruning) — the reference point's own vector is otherwise
+    /// vector during insertion, or from the node's own vector during back-edge
+    /// pruning) — the reference point's own vector is otherwise
     /// unneeded, since diversity only compares candidates against each other
     /// and against their own precomputed distance.
     ///
-    /// Ties in distance are broken by doc id so the result is deterministic
+    /// Ties in distance are broken by node, that is by doc id, so the result is deterministic
     /// regardless of the candidates' input order (a plain nearest-first sort
     /// left exact ties to resolve arbitrarily, which was harmless when only
     /// the sort order mattered — under this heuristic, selection order
     /// decides which edges exist).
     ///
-    /// May return fewer than `cap` ids: that is the point. When `candidates`
+    /// May return fewer than `cap` nodes: that is the point. When `candidates`
     /// holds `cap` or fewer, every one of them is kept unfiltered (hnswlib's
     /// early return) — during the serial bootstrap the graph is smaller than
     /// `m`, and applying diversity there would starve the core the rest of
@@ -1764,39 +1414,33 @@ impl<'a> GraphBuilder<'a> {
         metric: DistanceMetric,
         candidates: &[Candidate],
         cap: usize,
-    ) -> Result<Vec<u64>> {
+    ) -> Result<Vec<u32>> {
         let mut ordered: Vec<&Candidate> = candidates.iter().collect();
-        ordered.sort_unstable_by(|a, b| a.distance.total_cmp(&b.distance).then(a.id.cmp(&b.id)));
+        ordered
+            .sort_unstable_by(|a, b| a.distance.total_cmp(&b.distance).then(a.node.cmp(&b.node)));
 
         if ordered.len() <= cap {
-            return Ok(ordered.into_iter().map(|c| c.id).collect());
+            return Ok(ordered.into_iter().map(|c| c.node).collect());
         }
 
-        let mut kept: Vec<u64> = Vec::with_capacity(cap);
-        // Dense indices of `kept`, parallel to it, so each diversity check
-        // reuses `calc_dist_by_idx` without re-resolving `doc_id_map`.
-        let mut kept_idx: Vec<usize> = Vec::with_capacity(cap);
+        let mut kept: Vec<u32> = Vec::with_capacity(cap);
         for cand in ordered {
             if kept.len() >= cap {
                 break;
             }
-            let cand_idx = *self.doc_id_map.get(&cand.id).ok_or_else(|| {
-                LaurusError::internal(format!("Doc ID {} not found in doc_id_map", cand.id))
-            })?;
-            let cand_vec = self.rows[cand_idx].values;
+            let cand_vec = self.rows[cand.node as usize].values;
             let mut diverse = true;
-            for &sel in &kept_idx {
+            for &sel in &kept {
                 // Strict `<`: an exact tie between "distance to base" and
                 // "distance to an already-kept neighbor" keeps the
                 // candidate, matching hnswlib.
-                if self.calc_dist_by_idx(metric, cand_vec, sel)? < cand.distance {
+                if self.distance(metric, cand_vec, sel)? < cand.distance {
                     diverse = false;
                     break;
                 }
             }
             if diverse {
-                kept.push(cand.id);
-                kept_idx.push(cand_idx);
+                kept.push(cand.node);
             }
         }
         Ok(kept)
@@ -1816,70 +1460,47 @@ impl<'a> GraphBuilder<'a> {
     ///
     /// # Returns
     ///
-    /// The doc ids of the neighbors: those by the index metric first, then
-    /// those by the fill metric, no doc id twice.
+    /// The neighbors: those by the index metric first, then those by the fill
+    /// metric, none twice.
     ///
     /// # Errors
     ///
-    /// Returns an error if a candidate is missing from `doc_id_map`, or the
-    /// error of `candidates_by`.
+    /// Returns the error of `candidates_by`, or that of a distance.
     fn pick_neighbors(
         &self,
         candidates: &[Candidate],
         cap: usize,
         candidates_by: impl FnOnce(DistanceMetric) -> Result<Vec<Candidate>>,
-    ) -> Result<Vec<u64>> {
+    ) -> Result<Vec<u32>> {
         let mut picked =
             self.select_neighbors(self.index_config.distance_metric, candidates, cap)?;
         if let Some(metric) = self.fill_metric
             && picked.len() < cap
         {
-            for id in self.select_neighbors(metric, &candidates_by(metric)?, cap)? {
+            for node in self.select_neighbors(metric, &candidates_by(metric)?, cap)? {
                 if picked.len() == cap {
                     break;
                 }
-                if !picked.contains(&id) {
-                    picked.push(id);
+                if !picked.contains(&node) {
+                    picked.push(node);
                 }
             }
         }
         Ok(picked)
     }
 
-    fn prune_neighbors(
-        &self,
-        doc_id: u64,
-        neighbors: Vec<u64>,
-        max_conn: usize,
-    ) -> Result<Vec<u64>> {
-        if neighbors.len() <= max_conn {
-            return Ok(neighbors);
-        }
-
-        // Distances from doc_id, the node whose back-edge list overflowed —
-        // select_neighbors judges diversity relative to whatever reference
-        // point these distances were computed against.
-        let idx = *self.doc_id_map.get(&doc_id).ok_or_else(|| {
-            LaurusError::internal(format!(
-                "Doc ID {} not found in doc_id_map during pruning",
-                doc_id
-            ))
-        })?;
-        let doc_vec = self.rows[idx].values;
-
+    /// Pick up to `max_conn` of `neighbors`, the list of `node` that got too
+    /// long, as [`Self::pick_neighbors`] does.
+    fn prune_neighbors(&self, node: u32, neighbors: &[u32], max_conn: usize) -> Result<Vec<u32>> {
+        // Distances from `node` — select_neighbors judges diversity relative
+        // to whatever reference point these distances were computed against.
+        let vector = self.rows[node as usize].values;
         let candidates_by = |metric| -> Result<Vec<Candidate>> {
-            let mut candidates = Vec::with_capacity(neighbors.len());
-            for &id in &neighbors {
-                let idx = *self.doc_id_map.get(&id).ok_or_else(|| {
-                    LaurusError::internal(format!("Doc ID {} not found in map", id))
-                })?;
-                candidates.push(Candidate {
-                    id,
-                    distance: self.calc_dist_by_idx(metric, doc_vec, idx)?,
-                    similarity: 0.0,
-                });
-            }
-            Ok(candidates)
+            let candidate = |&node: &u32| {
+                let distance = self.distance(metric, vector, node)?;
+                Ok(Candidate { node, distance })
+            };
+            neighbors.iter().map(candidate).collect()
         };
         let candidates = candidates_by(self.index_config.distance_metric)?;
         self.pick_neighbors(&candidates, max_conn, candidates_by)
@@ -1899,9 +1520,9 @@ impl<'a> GraphBuilder<'a> {
     ///
     /// # Parameters
     ///
-    /// - `entry` - The graph entry point (BFS root) doc id.
-    /// - `nodes` - The final `doc_id -> per-level neighbor lists` map, mutated
-    ///   in place at level 0.
+    /// - `entry` - The graph entry point (BFS root).
+    /// - `graph` - The graph with all of its nodes inserted, mutated in place
+    ///   at level 0.
     ///
     /// # Returns
     ///
@@ -1909,44 +1530,31 @@ impl<'a> GraphBuilder<'a> {
     ///
     /// # Errors
     ///
-    /// Returns an error if a doc id is missing from `doc_id_map` during the
-    /// nearest-node distance scan.
-    fn repair_layer0_connectivity(
-        &self,
-        entry: u64,
-        nodes: &mut HashMap<u64, Vec<Vec<u64>>>,
-    ) -> Result<usize> {
-        use std::collections::VecDeque;
-
-        // BFS from `entry` over layer-0 adjacency to collect the reachable set.
-        fn bfs_from(start: u64, nodes: &HashMap<u64, Vec<Vec<u64>>>, reachable: &mut HashSet<u64>) {
+    /// Returns the error of a distance of the nearest-node scan.
+    fn repair_layer0_connectivity(&self, entry: u32, graph: &mut BuildGraph) -> Result<usize> {
+        // BFS from `start` over layer-0 adjacency to extend the reachable set.
+        fn bfs_from(start: u32, graph: &BuildGraph, reachable: &mut BitVec) {
             let mut queue = VecDeque::new();
-            if reachable.insert(start) {
+            let mut neighbors = Vec::new();
+            if !reachable[start as usize] {
+                reachable.set(start as usize, true);
                 queue.push_back(start);
             }
-            while let Some(cur) = queue.pop_front() {
-                if let Some(layers) = nodes.get(&cur)
-                    && let Some(level0) = layers.first()
-                {
-                    for &nb in level0 {
-                        if reachable.insert(nb) {
-                            queue.push_back(nb);
-                        }
+            while let Some(node) = queue.pop_front() {
+                graph.copy_neighbors_into(node, 0, &mut neighbors);
+                for &neighbor in &neighbors {
+                    if !reachable[neighbor as usize] {
+                        reachable.set(neighbor as usize, true);
+                        queue.push_back(neighbor);
                     }
                 }
             }
         }
 
-        let mut reachable = HashSet::new();
-        bfs_from(entry, nodes, &mut reachable);
-
-        // Deterministic order over the residual unreachable nodes.
-        let mut remaining: Vec<u64> = nodes
-            .keys()
-            .copied()
-            .filter(|id| !reachable.contains(id))
-            .collect();
-        remaining.sort_unstable();
+        let metric = self.index_config.distance_metric;
+        let nodes = 0..graph.node_count() as u32;
+        let mut reachable = BitVec::from_elem(nodes.len(), false);
+        bfs_from(entry, graph, &mut reachable);
 
         // Bound the total repair cost. A healthy concurrent build leaves only
         // a handful of components (~13/20000 measured), so scanning the whole
@@ -1962,57 +1570,60 @@ impl<'a> GraphBuilder<'a> {
         // the build fragmented; see the seed-then-bulk-load follow-up.
         const FULL_SCAN_BUDGET: usize = 512;
         let mut repairs = 0usize;
-        for u in remaining {
+        for u in nodes.clone() {
             // May have been pulled in by an earlier repair's cascade.
-            if reachable.contains(&u) {
+            if reachable[u as usize] {
                 continue;
             }
 
             // Pick the in-edge source V: the exact nearest reachable node while
             // within the scan budget, else the entry point (bounded fallback).
-            let v = if repairs < FULL_SCAN_BUDGET {
-                let u_vec = {
-                    let idx = *self.doc_id_map.get(&u).ok_or_else(|| {
-                        LaurusError::internal(format!(
-                            "Doc ID {u} not found during connectivity repair"
-                        ))
-                    })?;
-                    self.rows[idx].values
-                };
-                let mut best: Option<(f32, u64)> = None;
-                for &v in &reachable {
-                    let d = self.calc_dist(u_vec, v)?;
-                    match best {
-                        Some((bd, bid)) if !(d < bd || (d == bd && v < bid)) => {}
-                        _ => best = Some((d, v)),
+            let mut v = entry;
+            if repairs < FULL_SCAN_BUDGET {
+                let vector = self.rows[u as usize].values;
+                let mut nearest = f32::INFINITY;
+                for candidate in nodes.clone().filter(|&node| reachable[node as usize]) {
+                    let distance = self.distance(metric, vector, candidate)?;
+                    if distance < nearest {
+                        (nearest, v) = (distance, candidate);
                     }
                 }
-                match best {
-                    Some((_, v)) => v,
-                    // `reachable` is non-empty (contains `entry`), so this is
-                    // unreachable in practice; skip defensively.
-                    None => continue,
-                }
-            } else {
-                entry
-            };
+            }
 
             // Add the in-edge V -> U at level 0 without pruning, so U cannot be
             // dropped again.
-            if let Some(layers) = nodes.get_mut(&v)
-                && let Some(level0) = layers.first_mut()
-                && !level0.contains(&u)
-            {
-                level0.push(u);
-            }
+            graph.add_neighbor_beyond_cap(v, 0, u);
             repairs += 1;
 
             // Extend the reachable set through U (fixes its whole component).
-            bfs_from(u, nodes, &mut reachable);
+            bfs_from(u, graph, &mut reachable);
         }
 
         Ok(repairs)
     }
+}
+
+/// Put `rows` in the order of their doc ids.
+///
+/// Those of a merge are in it already, and a sort would take the heap of half
+/// of them before it finds that out (Issue #2103).
+fn sort_rows(rows: &mut [Row<'_>]) {
+    if !rows.is_sorted_by_key(|row| row.doc_id) {
+        rows.sort_by_key(|row| row.doc_id);
+    }
+}
+
+/// `rows` in the order of their doc ids, the last one of each document.
+fn unique_rows(mut rows: Vec<Row<'_>>) -> Vec<Row<'_>> {
+    sort_rows(&mut rows);
+    rows.dedup_by(|next, kept| {
+        let same = next.doc_id == kept.doc_id;
+        if same {
+            *kept = *next;
+        }
+        same
+    });
+    rows
 }
 
 impl HnswIndexWriter {
@@ -2256,7 +1867,7 @@ impl VectorIndexWriter for HnswIndexWriter {
             &self.path,
             &self.index_config,
             rows_of(&self.vectors),
-            self.graph.as_ref(),
+            self.graph.as_ref().map(|built| &built.graph),
         )
     }
 
@@ -2351,13 +1962,20 @@ impl VectorIndexWriter for HnswIndexWriter {
 }
 
 impl HnswIndexWriter {
-    /// The heap that a graph takes per vector, in bytes (rough estimate).
+    /// The most heap that the build of a graph takes per vector, in bytes: a
+    /// list of `2 * m` neighbors on the lowest layer, those of `m` on the
+    /// `1 / (m - 1)` layers above it that a node is on by average, and 16 for
+    /// the numbers and the mark that [`BuildGraph`] and [`BuildStart`] have of
+    /// each node.
+    ///
+    /// The lists are shorter for most data (Issue #2103): the build for
+    /// 1,000,000 SIFT vectors takes about 130 bytes per vector of the 174 for
+    /// an `m` of 16.
     pub(crate) fn graph_memory_per_vector(m: usize) -> usize {
-        // Each vector can have up to M connections per layer
-        // Average layers per vector is approximately 1/(1-p) where p=0.5
-        let avg_layers = 2;
-        let metadata = 128;
-        m * avg_layers * size_of::<u64>() + metadata
+        // `with_hnsw_params` takes any `m`, and the build rejects it.
+        let m = m.max(2);
+        let list = |neighbors| 24 + neighbors * size_of::<u32>();
+        list(2 * m) + list(m).div_ceil(m - 1) + 16
     }
 
     /// Build the graph of a segment and write it, without a writer's buffer
@@ -2380,23 +1998,14 @@ impl HnswIndexWriter {
         storage: &dyn Storage,
         path: &str,
         config: &HnswIndexConfig,
-        mut rows: Vec<Row<'_>>,
+        rows: Vec<Row<'_>>,
     ) -> Result<()> {
         Self::check_config(config)?;
-        rows.sort_by_key(|row| row.doc_id);
-        rows.dedup_by(|next, kept| {
-            let same = next.doc_id == kept.doc_id;
-            if same {
-                *kept = *next;
-            }
-            same
-        });
+        let rows = unique_rows(rows);
         let graph = if rows.is_empty() {
             None
         } else {
-            let doc_id_map = rows.iter().enumerate();
-            let doc_id_map = doc_id_map.map(|(i, row)| (row.doc_id, i)).collect();
-            Some(GraphBuilder::new(config, &rows, &doc_id_map).build(None)?)
+            Some(GraphBuilder::new(config, &rows).build(None)?)
         };
         Self::write_segment(storage, path, config, rows, graph.as_ref())
     }
@@ -2409,18 +2018,19 @@ impl HnswIndexWriter {
     /// * `path` - Its name, without an extension.
     /// * `config` - The config of the field.
     /// * `rows` - Its vectors, in any order.
-    /// * `graph` - The graph over `rows`, `None` when there are none.
+    /// * `graph` - The graph over the documents of `rows`, `None` when there
+    ///   are none.
     ///
     /// # Errors
     ///
-    /// Returns an error if `graph` does not have the documents of `rows`, no
+    /// Returns an error if `graph` does not have a node per document, no
     /// PQ codebook can be made for them, or the storage fails.
     fn write_segment(
         storage: &dyn Storage,
         path: &str,
         config: &HnswIndexConfig,
         mut rows: Vec<Row<'_>>,
-        graph: Option<&HnswGraph>,
+        graph: Option<&BuildGraph>,
     ) -> Result<()> {
         use std::io::Write;
 
@@ -2449,7 +2059,7 @@ impl HnswIndexWriter {
         // (LVS1).
 
         // Sort by doc_id for deterministic serialization.
-        rows.sort_by_key(|row| row.doc_id);
+        sort_rows(&mut rows);
 
         // Per-segment field-name dictionary (Issue #633): ids assigned in
         // first-appearance order over the exact emission order below.
@@ -2614,83 +2224,44 @@ impl HnswIndexWriter {
         // (the rank of a doc id in the ascending unique record id
         // sequence); the per-node doc id is dropped because node order is
         // the same rank. The reader reconstructs doc ids from the record
-        // section, which is written doc_id-sorted above.
+        // section, which is written doc_id-sorted above. The nodes of `graph`
+        // have these numbers already.
         if let Some(graph) = graph {
             output.write_all(&[1u8])?;
 
-            // Ordinal table from the already-sorted record sequence.
-            let mut unique_ids: Vec<u64> = Vec::with_capacity(rows.len());
-            for row in &rows {
-                if unique_ids.last() != Some(&row.doc_id) {
-                    unique_ids.push(row.doc_id);
-                }
-            }
-            if unique_ids.len() >= u32::MAX as usize {
-                return Err(LaurusError::InvalidOperation(format!(
-                    "HNSW segment has {} unique doc ids — the v2 ordinal graph \
-                     format supports at most u32::MAX - 1 nodes per segment",
-                    unique_ids.len()
-                )));
-            }
             // Defensive: the graph's node set must be exactly the unique
             // record id set, otherwise the ordinal encoding would be
             // corrupt on disk. This never fires for writer-built graphs
             // (the graph is derived from the same rows).
-            if graph.node_count() != unique_ids.len() {
+            let documents = rows.chunk_by(|a, b| a.doc_id == b.doc_id).count();
+            if graph.node_count() != documents {
                 return Err(LaurusError::InvalidOperation(format!(
-                    "HNSW graph has {} nodes but the segment has {} unique \
+                    "HNSW graph has {} nodes but the segment has {documents} unique \
                      record doc ids; refusing to write a corrupt v2 graph block",
                     graph.node_count(),
-                    unique_ids.len()
                 )));
             }
-            let ord_of: ahash::AHashMap<u64, u32> = unique_ids
-                .iter()
-                .enumerate()
-                .map(|(ord, &id)| (id, ord as u32))
-                .collect();
-            let ord_of_doc = |doc_id: u64| -> Result<u32> {
-                ord_of.get(&doc_id).copied().ok_or_else(|| {
-                    LaurusError::InvalidOperation(format!(
-                        "HNSW graph references doc id {doc_id} that has no \
-                         record in the segment; refusing to write a corrupt \
-                         v2 graph block"
-                    ))
-                })
-            };
 
             // Entry point as an ordinal; u32::MAX = None.
-            let entry_ord = match graph.entry_point {
-                Some(id) => ord_of_doc(id)?,
-                None => u32::MAX,
-            };
-            output.write_all(&entry_ord.to_le_bytes())?;
-            output.write_all(&(graph.max_level as u32).to_le_bytes())?;
-            output.write_all(&(unique_ids.len() as u32).to_le_bytes())?;
+            output.write_all(&graph.entry_point.unwrap_or(u32::MAX).to_le_bytes())?;
+            output.write_all(&(graph.max_layer() as u32).to_le_bytes())?;
+            output.write_all(&(documents as u32).to_le_bytes())?;
 
-            // Sort nodes by doc_id: node order == ordinal order.
-            let sorted_nodes = graph.sorted_nodes();
-
-            for (ord, (doc_id, layers)) in sorted_nodes.into_iter().enumerate() {
-                if unique_ids[ord] != doc_id {
-                    return Err(LaurusError::InvalidOperation(format!(
-                        "HNSW graph node order diverges from the record order \
-                         at ordinal {ord} (graph {doc_id}, records {}); \
-                         refusing to write a corrupt v2 graph block",
-                        unique_ids[ord]
-                    )));
-                }
-
-                let layer_count = layers.len() as u32;
-                output.write_all(&layer_count.to_le_bytes())?;
-
-                for neighbors in layers {
-                    let neighbor_count = neighbors.len() as u32;
-                    output.write_all(&neighbor_count.to_le_bytes())?;
-                    for &neighbor in neighbors {
-                        output.write_all(&ord_of_doc(neighbor)?.to_le_bytes())?;
+            // The lists of a node, in one write.
+            let mut node_bytes: Vec<u8> = Vec::new();
+            let mut neighbors = Vec::new();
+            for node in 0..documents as u32 {
+                let layer_count = graph.layer_count(node);
+                node_bytes.clear();
+                node_bytes.extend_from_slice(&(layer_count as u32).to_le_bytes());
+                for layer in 0..layer_count {
+                    graph.copy_neighbors_into(node, layer, &mut neighbors);
+                    node_bytes.extend_from_slice(&(neighbors.len() as u32).to_le_bytes());
+                    for neighbor in &neighbors {
+                        node_bytes.extend_from_slice(&neighbor.to_le_bytes());
                     }
                 }
+                output.write_all(&node_bytes)?;
             }
         } else {
             // No graph built
@@ -2757,10 +2328,11 @@ mod search_layer_arena_tests {
     use super::*;
     use crate::vector::core::distance::DistanceMetric;
     use crate::vector::index::HnswIndexConfig;
-    use crate::vector::index::hnsw::graph::HnswGraph;
 
     /// A minimal, storage-less writer with `vectors`/`doc_id_map` populated
-    /// directly (bypassing `build`/`add_vectors`, which need a `Storage`).
+    /// directly (bypassing `build`/`add_vectors`, which need a `Storage`). The
+    /// tests that search its rows give them doc ids from 1, so the node of a
+    /// document is its doc id less 1.
     fn make_writer(vectors: Vec<(u64, String, Vector)>) -> HnswIndexWriter {
         let config = HnswIndexConfig {
             dimension: vectors.first().map(|(_, _, v)| v.data.len()).unwrap_or(2),
@@ -2776,21 +2348,16 @@ mod search_layer_arena_tests {
         writer
     }
 
-    /// A single-level (level 0) line graph over `node_ids` in order:
-    /// `node_ids[0] - node_ids[1] - node_ids[2] - ...`.
-    fn line_graph(node_ids: &[u64]) -> HnswGraph {
-        let mut nodes = HashMap::new();
-        for (i, &id) in node_ids.iter().enumerate() {
-            let mut neighbors = Vec::new();
-            if i > 0 {
-                neighbors.push(node_ids[i - 1]);
-            }
-            if i + 1 < node_ids.len() {
-                neighbors.push(node_ids[i + 1]);
-            }
-            nodes.insert(id, vec![neighbors]);
+    /// A single-level (level 0) line graph over `count` nodes in order:
+    /// `0 - 1 - 2 - ...`.
+    fn line_graph(count: u32) -> BuildGraph {
+        let mut graph = BuildGraph::new(std::iter::empty()).unwrap();
+        for node in 0..count {
+            let neighbors = [node.checked_sub(1), Some(node + 1)];
+            let neighbors = neighbors.into_iter().flatten().filter(|&n| n < count);
+            graph.push_node(vec![neighbors.collect()]).unwrap();
         }
-        HnswGraph::new(Some(node_ids[0]), 0, nodes, 4, 4, 8, 8, 1.0)
+        graph
     }
 
     /// The layers follow the `m` that `with_hnsw_params` sets, and an `m` of
@@ -2806,9 +2373,10 @@ mod search_layer_arena_tests {
         let nodes_above_layer_0 = |m: usize| {
             let mut writer = make_writer(vectors()).with_hnsw_params(m, 16);
             writer.finalize().unwrap();
-            let graph = writer.graph.unwrap();
-            let above = |doc: &u64| graph.get_neighbors(*doc, 1).is_some();
-            (0..2000).filter(above).count()
+            let graph = writer.graph.unwrap().graph;
+            (0..2000)
+                .filter(|&node| graph.layer_count(node) > 1)
+                .count()
         };
         // 1 / 16 of the 2000 nodes are 125, and 1 / 64 are 31.
         assert!((85..165).contains(&nodes_above_layer_0(16)));
@@ -2822,22 +2390,28 @@ mod search_layer_arena_tests {
     /// Issue #2102: each layer has `1 / m` of the nodes of the one below it.
     #[test]
     fn each_layer_has_one_in_m_of_the_nodes_below() {
-        let doc_ids: Vec<u64> = (0..200_000).collect();
+        let row = |doc_id| Row {
+            doc_id,
+            field: "v",
+            values: &[],
+        };
+        let rows: Vec<Row<'_>> = (0..200_000).map(row).collect();
         let mut off = Vec::new();
         for m in [2usize, 4, 16, 64] {
             let writer = make_writer(Vec::new()).with_hnsw_params(m, 16);
-            let layers = writer.graph_builder(&[]).assign_levels(&doc_ids);
+            let layer_counts = GraphBuilder::new(&writer.index_config, &rows).layer_counts();
             for layer in 1..=2 {
-                let nodes = layers.iter().filter(|(_, top)| *top >= layer).count() as f64;
+                let nodes = layer_counts.iter().filter(|&&count| count > layer).count() as f64;
                 let share = (m as f64).powi(-(layer as i32));
-                let expected = doc_ids.len() as f64 * share;
+                let expected = rows.len() as f64 * share;
                 // 5 standard deviations of a binomial distribution.
                 let slack = 5.0 * (expected * (1.0 - share)).sqrt();
                 if (nodes - expected).abs() > slack {
                     off.push(format!("m {m}, layer {layer}: {nodes} of {expected:.0}"));
                 }
             }
-            assert!(layers.iter().all(|(_, top)| *top <= MAX_LAYER));
+            let most = MAX_LAYER as u32 + 1;
+            assert!(layer_counts.iter().all(|count| (1..=most).contains(count)));
         }
         assert!(off.is_empty(), "{off:?}");
     }
@@ -2852,14 +2426,14 @@ mod search_layer_arena_tests {
         ];
         let writer = make_writer(vectors);
         let rows = rows_of(&writer.vectors);
-        let builder = writer.graph_builder(&rows);
-        let graph = line_graph(&[1, 2, 3, 4]);
+        let builder = GraphBuilder::new(&writer.index_config, &rows);
+        let graph = line_graph(4);
 
         let query_near_1 = Vector::new(vec![0.1, 0.0]);
         let result1 = builder.search_layer(
             DistanceMetric::Euclidean,
             &graph,
-            1,
+            0,
             &query_near_1.data,
             10,
             0,
@@ -2877,7 +2451,7 @@ mod search_layer_arena_tests {
         let result2 = builder.search_layer(
             DistanceMetric::Euclidean,
             &graph,
-            1,
+            0,
             &query_near_4.data,
             10,
             0,
@@ -2901,25 +2475,25 @@ mod search_layer_arena_tests {
         ];
         let writer = make_writer(vectors);
         let rows = rows_of(&writer.vectors);
-        let builder = writer.graph_builder(&rows);
-        let graph = line_graph(&[1, 2, 3]);
+        let builder = GraphBuilder::new(&writer.index_config, &rows);
+        let graph = line_graph(3);
         let query = Vector::new(vec![2.0, 0.0]);
         for (metric, expected) in [
             (
                 DistanceMetric::Euclidean,
-                vec![(2, 0.0), (1, 1.0), (3, 7.0)],
+                vec![(1, 0.0), (0, 1.0), (2, 7.0)],
             ),
             (
                 DistanceMetric::DotProduct,
-                vec![(3, -18.0), (2, -4.0), (1, -2.0)],
+                vec![(2, -18.0), (1, -4.0), (0, -2.0)],
             ),
         ] {
-            // From the entry point (1), too, whose distance is a call of its
+            // From the entry point (0), too, whose distance is a call of its
             // own.
-            let mut found: Vec<(u64, f32)> = builder
-                .search_layer(metric, &graph, 1, &query.data, 10, 0)?
+            let mut found: Vec<(u32, f32)> = builder
+                .search_layer(metric, &graph, 0, &query.data, 10, 0)?
                 .iter()
-                .map(|c| (c.id, c.distance))
+                .map(|c| (c.node, c.distance))
                 .collect();
             found.sort_by(|a, b| a.1.total_cmp(&b.1));
             assert_eq!(found, expected, "{metric:?}");
@@ -2935,13 +2509,13 @@ mod search_layer_arena_tests {
         ];
         let mut writer = make_writer(vectors);
         let rows = rows_of(&writer.vectors);
-        let builder = writer.graph_builder(&rows);
-        let small_graph = line_graph(&[1, 2]);
+        let builder = GraphBuilder::new(&writer.index_config, &rows);
+        let small_graph = line_graph(2);
         let query = Vector::new(vec![0.5, 0.0]);
         let result = builder.search_layer(
             DistanceMetric::Euclidean,
             &small_graph,
-            1,
+            0,
             &query.data,
             10,
             0,
@@ -2949,19 +2523,19 @@ mod search_layer_arena_tests {
         assert_eq!(result.len(), 2);
 
         // Grow the vector set as a real incremental build would, adding a
-        // node whose dense index exceeds the arena's previously-sized
+        // node whose number exceeds the arena's previously-sized
         // BitVec, then search a graph that includes it.
         writer
             .vectors
             .push((3, "t".to_string(), Vector::new(vec![2.0, 0.0])));
         writer.rebuild_doc_id_map();
         let rows = rows_of(&writer.vectors);
-        let builder = writer.graph_builder(&rows);
-        let bigger_graph = line_graph(&[1, 2, 3]);
+        let builder = GraphBuilder::new(&writer.index_config, &rows);
+        let bigger_graph = line_graph(3);
         let result2 = builder.search_layer(
             DistanceMetric::Euclidean,
             &bigger_graph,
-            1,
+            0,
             &query.data,
             10,
             0,
@@ -2969,28 +2543,37 @@ mod search_layer_arena_tests {
         assert_eq!(
             result2.len(),
             3,
-            "the newly added node's dense index must be reachable after growth"
+            "the newly added node must be reachable after growth"
         );
         Ok(())
     }
 
+    /// Issue #868: a search does not go through a node that is still being
+    /// inserted, but finds it once it is linked.
     #[test]
-    fn search_layer_errors_when_neighbor_missing_from_doc_id_map() {
-        let vectors = vec![(1, "t".to_string(), Vector::new(vec![0.0, 0.0]))];
-        let writer = make_writer(vectors);
+    fn search_layer_does_not_see_a_node_that_is_not_linked() -> Result<()> {
+        let vectors = [0.0, 1.0, 2.0].map(|x| Vector::new(vec![x, 0.0]));
+        let vectors = (1..).zip(vectors).map(|(id, v)| (id, "t".to_string(), v));
+        let writer = make_writer(vectors.collect());
         let rows = rows_of(&writer.vectors);
-        let builder = writer.graph_builder(&rows);
-        // Node 1's neighbor list references doc_id 999, which has no entry
-        // in `vectors`/`doc_id_map` — this must error, not be silently
-        // skipped, matching pre-refactor behaviour.
-        let mut nodes = HashMap::new();
-        nodes.insert(1u64, vec![vec![999u64]]);
-        let graph = HnswGraph::new(Some(1), 0, nodes, 4, 4, 8, 8, 1.0);
-        let query = Vector::new(vec![0.0, 0.0]);
-        let err = builder
-            .search_layer(DistanceMetric::Euclidean, &graph, 1, &query.data, 10, 0)
-            .expect_err("a neighbor missing from doc_id_map must error");
-        assert!(err.to_string().contains("999"), "{err}");
+        let builder = GraphBuilder::new(&writer.index_config, &rows);
+        let graph = BuildGraph::new([1, 1, 1].into_iter())?;
+        graph.set_neighbors(0, 0, &[1]);
+        graph.set_neighbors(1, 0, &[0, 2]);
+        graph.mark_linked(0);
+        graph.mark_linked(2);
+
+        let found = || -> Result<Vec<u32>> {
+            let metric = DistanceMetric::Euclidean;
+            let found = builder.search_layer(metric, &graph, 0, &[0.0, 0.0], 10, 0)?;
+            let mut nodes: Vec<u32> = found.iter().map(|c| c.node).collect();
+            nodes.sort_unstable();
+            Ok(nodes)
+        };
+        assert_eq!(found()?, [0]);
+        graph.mark_linked(1);
+        assert_eq!(found()?, [0, 1, 2]);
+        Ok(())
     }
 
     #[test]
@@ -3011,13 +2594,13 @@ mod search_layer_arena_tests {
                     ];
                     let writer = make_writer(vectors);
                     let rows = rows_of(&writer.vectors);
-                    let builder = writer.graph_builder(&rows);
-                    let graph = line_graph(&[base + 1, base + 2, base + 3]);
+                    let builder = GraphBuilder::new(&writer.index_config, &rows);
+                    let graph = line_graph(3);
                     let query = Vector::new(vec![1.0, 0.0]);
                     let result = builder.search_layer(
                         DistanceMetric::Euclidean,
                         &graph,
-                        base + 1,
+                        0,
                         &query.data,
                         10,
                         0,
@@ -3034,52 +2617,11 @@ mod search_layer_arena_tests {
             assert_eq!(len, 3);
         }
     }
-
-    // ── GraphView::copy_neighbors_into buffer reuse (Issue #1137) ───────────
-
-    #[test]
-    fn hnsw_graph_copy_neighbors_into_clears_buffer_between_calls() {
-        let mut nodes = HashMap::new();
-        nodes.insert(1u64, vec![vec![10u64, 20, 30]]);
-        nodes.insert(2u64, vec![vec![99u64]]);
-        let graph = HnswGraph::new(Some(1), 0, nodes, 4, 4, 8, 8, 1.0);
-
-        let mut buf = Vec::new();
-        graph.copy_neighbors_into(1, 0, &mut buf);
-        assert_eq!(buf, vec![10, 20, 30]);
-
-        // Reusing the same buffer for a node with FEWER neighbors must not
-        // retain any of the previous call's entries.
-        graph.copy_neighbors_into(2, 0, &mut buf);
-        assert_eq!(
-            buf,
-            vec![99],
-            "buffer must be cleared, not appended to, between calls"
-        );
-    }
-
-    #[test]
-    fn concurrent_hnsw_graph_copy_neighbors_into_clears_buffer_between_calls() {
-        let graph = ConcurrentHnswGraph::new(vec![(1, 0), (2, 0)], 0);
-        graph.set_neighbors(1, 0, vec![10, 20, 30]);
-        graph.set_neighbors(2, 0, vec![99]);
-
-        let mut buf = Vec::new();
-        graph.copy_neighbors_into(1, 0, &mut buf);
-        assert_eq!(buf, vec![10, 20, 30]);
-
-        graph.copy_neighbors_into(2, 0, &mut buf);
-        assert_eq!(
-            buf,
-            vec![99],
-            "buffer must be cleared, not appended to, between calls"
-        );
-    }
 }
 
 /// Unit tests for `select_neighbors`'s diversity heuristic (Issue #1241):
 /// which candidates the occlusion check drops, the below-cap early return,
-/// tie handling, `prune_neighbors` delegation, and error propagation.
+/// tie handling, and `prune_neighbors` delegation.
 /// `Candidate`/`select_neighbors`/`prune_neighbors` are private to this
 /// module, so these tests live here (see `search_layer_arena_tests` above for
 /// the same reasoning). Broader recall behaviour is covered by
@@ -3092,7 +2634,8 @@ mod neighbor_selection_tests {
     use crate::vector::index::HnswIndexConfig;
 
     /// A minimal, storage-less writer with `vectors`/`doc_id_map` populated
-    /// directly, mirroring `search_layer_arena_tests::make_writer`.
+    /// directly, mirroring `search_layer_arena_tests::make_writer`. The tests
+    /// give the vectors doc ids from 0, so they are the nodes.
     fn make_writer(vectors: Vec<(u64, String, Vector)>) -> HnswIndexWriter {
         let config = HnswIndexConfig {
             dimension: vectors.first().map(|(_, _, v)| v.data.len()).unwrap_or(2),
@@ -3108,20 +2651,13 @@ mod neighbor_selection_tests {
         writer
     }
 
-    fn candidate(id: u64, distance: f32) -> Candidate {
-        Candidate {
-            id,
-            distance,
-            similarity: 0.0,
-        }
-    }
-
-    /// Build a `Candidate` for `id` with its distance to `base` computed via
-    /// `calc_dist`, so the test's expectations use the exact same arithmetic
+    /// Build a `Candidate` for `node` with its distance to `base` computed via
+    /// `distance`, so the test's expectations use the exact same arithmetic
     /// as the code under test rather than a hand-typed value that could
     /// drift from it (relevant for the exact-tie test below).
-    fn candidate_from(builder: &GraphBuilder<'_>, base: &Vector, id: u64) -> Result<Candidate> {
-        Ok(candidate(id, builder.calc_dist(&base.data, id)?))
+    fn candidate_from(builder: &GraphBuilder<'_>, base: &Vector, node: u32) -> Result<Candidate> {
+        let distance = builder.distance(DistanceMetric::Euclidean, &base.data, node)?;
+        Ok(Candidate { node, distance })
     }
 
     #[test]
@@ -3138,11 +2674,11 @@ mod neighbor_selection_tests {
         ];
         let writer = make_writer(vectors);
         let rows = rows_of(&writer.vectors);
-        let builder = writer.graph_builder(&rows);
+        let builder = GraphBuilder::new(&writer.index_config, &rows);
         let base = Vector::new(vec![0.0, 0.0]);
         let candidates = [1, 2, 3, 4]
             .into_iter()
-            .map(|id| candidate_from(&builder, &base, id))
+            .map(|node| candidate_from(&builder, &base, node))
             .collect::<Result<Vec<_>>>()?;
         let kept = builder.select_neighbors(DistanceMetric::Euclidean, &candidates, 3)?;
         assert_eq!(
@@ -3162,11 +2698,11 @@ mod neighbor_selection_tests {
         ];
         let writer = make_writer(vectors);
         let rows = rows_of(&writer.vectors);
-        let builder = writer.graph_builder(&rows);
+        let builder = GraphBuilder::new(&writer.index_config, &rows);
         let base = Vector::new(vec![0.0, 0.0]);
         let candidates = [1, 2]
             .into_iter()
-            .map(|id| candidate_from(&builder, &base, id))
+            .map(|node| candidate_from(&builder, &base, node))
             .collect::<Result<Vec<_>>>()?;
         let kept = builder.select_neighbors(DistanceMetric::Euclidean, &candidates, 4)?;
         assert_eq!(
@@ -3181,7 +2717,7 @@ mod neighbor_selection_tests {
     fn exact_tie_keeps_the_candidate() -> Result<()> {
         // By construction d(1,2) == d(base,2) bit-for-bit: both reduce to
         // sqrt(0.25^2 + 1.0^2), computed from exactly-representable f32
-        // inputs (0.5, 0.25, 1.0), so the two calc_dist calls take the same
+        // inputs (0.5, 0.25, 1.0), so the two `distance` calls take the same
         // path to the same result. This pins strict `<` (occlude only if
         // strictly closer) against `<=` (which would drop 2).
         let vectors = vec![
@@ -3192,11 +2728,11 @@ mod neighbor_selection_tests {
         ];
         let writer = make_writer(vectors);
         let rows = rows_of(&writer.vectors);
-        let builder = writer.graph_builder(&rows);
+        let builder = GraphBuilder::new(&writer.index_config, &rows);
         let base = Vector::new(vec![0.0, 0.0]);
         let candidates = [1, 2, 3]
             .into_iter()
-            .map(|id| candidate_from(&builder, &base, id))
+            .map(|node| candidate_from(&builder, &base, node))
             .collect::<Result<Vec<_>>>()?;
         let kept = builder.select_neighbors(DistanceMetric::Euclidean, &candidates, 2)?;
         assert_eq!(
@@ -3208,26 +2744,26 @@ mod neighbor_selection_tests {
     }
 
     #[test]
-    fn equal_distances_break_by_doc_id() -> Result<()> {
+    fn equal_distances_break_by_node() -> Result<()> {
         let vectors = vec![
             (0, "t".to_string(), Vector::new(vec![0.0, 0.0])),
-            (7, "t".to_string(), Vector::new(vec![1.0, 0.0])),
-            (3, "t".to_string(), Vector::new(vec![0.0, 1.0])),
-            (9, "t".to_string(), Vector::new(vec![2.0, 2.0])),
+            (1, "t".to_string(), Vector::new(vec![1.0, 0.0])),
+            (2, "t".to_string(), Vector::new(vec![0.0, 1.0])),
+            (3, "t".to_string(), Vector::new(vec![2.0, 2.0])),
         ];
         let writer = make_writer(vectors);
         let rows = rows_of(&writer.vectors);
-        let builder = writer.graph_builder(&rows);
+        let builder = GraphBuilder::new(&writer.index_config, &rows);
         let base = Vector::new(vec![0.0, 0.0]);
-        let candidates = [7, 3, 9]
+        let candidates = [2, 1, 3]
             .into_iter()
-            .map(|id| candidate_from(&builder, &base, id))
+            .map(|node| candidate_from(&builder, &base, node))
             .collect::<Result<Vec<_>>>()?;
         let kept = builder.select_neighbors(DistanceMetric::Euclidean, &candidates, 2)?;
         assert_eq!(
             kept,
-            vec![3, 7],
-            "a distance tie must break by ascending doc id, not input order"
+            vec![1, 2],
+            "a distance tie must break by ascending node, not input order"
         );
         Ok(())
     }
@@ -3246,30 +2782,14 @@ mod neighbor_selection_tests {
         ];
         let writer = make_writer(vectors);
         let rows = rows_of(&writer.vectors);
-        let builder = writer.graph_builder(&rows);
-        let kept = builder.prune_neighbors(0, vec![1, 2, 3, 4], 3)?;
+        let builder = GraphBuilder::new(&writer.index_config, &rows);
+        let kept = builder.prune_neighbors(0, &[1, 2, 3, 4], 3)?;
         assert_eq!(
             kept,
             vec![1, 4],
             "pruning an overflowing back-edge list must diversify, same as select_neighbors"
         );
         Ok(())
-    }
-
-    #[test]
-    fn errors_when_a_candidate_is_missing_from_doc_id_map() {
-        let vectors = vec![(2, "t".to_string(), Vector::new(vec![1.0, 0.0]))];
-        let writer = make_writer(vectors);
-        let rows = rows_of(&writer.vectors);
-        let builder = writer.graph_builder(&rows);
-        // id 999 sorts first (nearest), so the missing-id error surfaces on
-        // the very first doc_id_map lookup rather than being short-circuited
-        // by the cap.
-        let candidates = vec![candidate(999, 0.1), candidate(2, 5.0)];
-        let err = builder
-            .select_neighbors(DistanceMetric::Euclidean, &candidates, 1)
-            .expect_err("a candidate missing from doc_id_map must error");
-        assert!(err.to_string().contains("999"), "{err}");
     }
 }
 
@@ -3283,12 +2803,12 @@ mod neighbor_fill_tests {
     use crate::vector::index::HnswIndexConfig;
 
     /// The node whose neighbors are picked.
-    const NODE: u64 = 0;
+    const NODE: u32 = 0;
     /// Much longer than the others, which are all nearer to it than to the
     /// node by the inner product.
-    const LONG: u64 = 1;
+    const LONG: u32 = 1;
 
-    /// A writer over `vectors`, with doc ids from 0.
+    /// A writer over `vectors`, with doc ids from 0, which are the nodes.
     fn make_writer(metric: DistanceMetric, vectors: &[Vec<f32>]) -> HnswIndexWriter {
         let config = HnswIndexConfig {
             dimension: vectors.first().map_or(2, Vec::len),
@@ -3322,42 +2842,40 @@ mod neighbor_fill_tests {
     fn candidates(
         builder: &GraphBuilder<'_>,
         metric: DistanceMetric,
-        ids: &[u64],
+        nodes: &[u32],
     ) -> Result<Vec<Candidate>> {
-        let node = builder.rows[NODE as usize].values;
-        ids.iter()
-            .map(|&id| {
-                Ok(Candidate {
-                    id,
-                    distance: builder.calc_dist_by_idx(metric, node, id as usize)?,
-                    similarity: 0.0,
-                })
+        let vector = builder.rows[NODE as usize].values;
+        nodes
+            .iter()
+            .map(|&node| {
+                let distance = builder.distance(metric, vector, node)?;
+                Ok(Candidate { node, distance })
             })
             .collect()
     }
 
-    /// The neighbors of [`NODE`] out of `ids`, as when it is inserted.
-    fn pick(builder: &GraphBuilder<'_>, ids: &[u64], cap: usize) -> Result<Vec<u64>> {
-        let by_index = candidates(builder, builder.index_config.distance_metric, ids)?;
-        builder.pick_neighbors(&by_index, cap, |metric| candidates(builder, metric, ids))
+    /// The neighbors of [`NODE`] out of `nodes`, as when it is inserted.
+    fn pick(builder: &GraphBuilder<'_>, nodes: &[u32], cap: usize) -> Result<Vec<u32>> {
+        let by_index = candidates(builder, builder.index_config.distance_metric, nodes)?;
+        builder.pick_neighbors(&by_index, cap, |metric| candidates(builder, metric, nodes))
     }
 
     #[test]
     fn free_places_are_filled_by_the_euclidean_distance() -> Result<()> {
         let writer = make_writer(DistanceMetric::DotProduct, &one_long_vector());
         let rows = rows_of(&writer.vectors);
-        let mut builder = writer.graph_builder(&rows);
-        let ids = [1, 2, 3, 4, 5];
-        assert_eq!(pick(&builder, &ids, 4)?, vec![LONG, 4, 2, 3]);
+        let mut builder = GraphBuilder::new(&writer.index_config, &rows);
+        let nodes = [1, 2, 3, 4, 5];
+        assert_eq!(pick(&builder, &nodes, 4)?, vec![LONG, 4, 2, 3]);
         assert_eq!(
-            pick(&builder, &ids, 3)?,
+            pick(&builder, &nodes, 3)?,
             vec![LONG, 4, 2],
             "filling must stop at the cap, and not take the place of the long vector"
         );
 
         builder.fill_metric = None;
         assert_eq!(
-            pick(&builder, &ids, 4)?,
+            pick(&builder, &nodes, 4)?,
             vec![LONG],
             "the inner product alone must leave places free here"
         );
@@ -3371,7 +2889,7 @@ mod neighbor_fill_tests {
         let vectors = [[1.0, 0.0], [2.0, 0.0], [0.5, 1.5], [0.5, -1.5], [0.4, 1.6]];
         let writer = make_writer(DistanceMetric::DotProduct, &vectors.map(Vec::from));
         let rows = rows_of(&writer.vectors);
-        let builder = writer.graph_builder(&rows);
+        let builder = GraphBuilder::new(&writer.index_config, &rows);
         assert_eq!(pick(&builder, &[1, 2, 3, 4], 3)?, vec![1, 2, 3]);
         Ok(())
     }
@@ -3380,8 +2898,8 @@ mod neighbor_fill_tests {
     fn pruning_fills_free_places_in_the_same_way() -> Result<()> {
         let writer = make_writer(DistanceMetric::DotProduct, &one_long_vector());
         let rows = rows_of(&writer.vectors);
-        let builder = writer.graph_builder(&rows);
-        let kept = builder.prune_neighbors(NODE, vec![5, 4, 3, 2, 1], 4)?;
+        let builder = GraphBuilder::new(&writer.index_config, &rows);
+        let kept = builder.prune_neighbors(NODE, &[5, 4, 3, 2, 1], 4)?;
         assert_eq!(kept, vec![LONG, 4, 2, 3]);
         Ok(())
     }
@@ -3390,7 +2908,7 @@ mod neighbor_fill_tests {
     fn nothing_is_searched_for_when_no_place_is_free() -> Result<()> {
         let writer = make_writer(DistanceMetric::DotProduct, &one_long_vector());
         let rows = rows_of(&writer.vectors);
-        let builder = writer.graph_builder(&rows);
+        let builder = GraphBuilder::new(&writer.index_config, &rows);
         assert_eq!(builder.fill_metric, Some(DistanceMetric::Euclidean));
         // As many candidates as places are all kept.
         let by_index = candidates(&builder, DistanceMetric::DotProduct, &[1, 2])?;
@@ -3405,7 +2923,7 @@ mod neighbor_fill_tests {
     fn an_error_of_the_second_search_is_returned() -> Result<()> {
         let writer = make_writer(DistanceMetric::DotProduct, &one_long_vector());
         let rows = rows_of(&writer.vectors);
-        let builder = writer.graph_builder(&rows);
+        let builder = GraphBuilder::new(&writer.index_config, &rows);
         let by_index = candidates(&builder, DistanceMetric::DotProduct, &[1, 2, 3])?;
         let error = builder
             .pick_neighbors(&by_index, 2, |_| Err(LaurusError::internal("no search")))
@@ -3430,7 +2948,7 @@ mod neighbor_fill_tests {
             for (vectors, expected) in [(&uneven, expected), (&equal, None)] {
                 let writer = make_writer(metric, vectors);
                 let rows = rows_of(&writer.vectors);
-                let fill_metric = writer.graph_builder(&rows).fill_metric;
+                let fill_metric = GraphBuilder::new(&writer.index_config, &rows).fill_metric;
                 assert_eq!(fill_metric, expected, "{metric:?}");
             }
         }
@@ -3452,7 +2970,7 @@ mod neighbor_fill_tests {
             let vectors: Vec<Vec<f32>> = lengths.iter().map(|&x| vec![0.0, x]).collect();
             let writer = make_writer(DistanceMetric::DotProduct, &vectors);
             let rows = rows_of(&writer.vectors);
-            let builder = writer.graph_builder(&rows);
+            let builder = GraphBuilder::new(&writer.index_config, &rows);
             assert_eq!(builder.fill_metric.is_some(), uneven, "{name}");
         }
     }
@@ -3462,45 +2980,337 @@ mod neighbor_fill_tests {
 mod insertion_order_tests {
     use super::*;
 
-    /// 1,000 nodes, every tenth of which is on an upper layer.
-    fn nodes() -> Vec<(u64, usize)> {
-        let layer = |doc: u64| {
-            if doc % 10 == 3 {
-                1 + doc as usize % 3
-            } else {
-                0
-            }
-        };
-        (0..1000).map(|doc| (doc, layer(doc))).collect()
+    /// The order of the first `count` nodes, every tenth of which is on an
+    /// upper layer. The doc id of a node is not the node.
+    fn order(count: u32) -> Vec<u32> {
+        let is_upper = |node| node % 10 == 3;
+        insertion_order(0..count, is_upper, |node| 7_000 + 3 * u64::from(node))
     }
 
     #[test]
     fn nodes_of_the_upper_layers_come_first_and_scattered() {
-        let order = insertion_order(&nodes());
+        let order = order(1000);
         let (upper, others) = order.split_at(100);
-        assert!(upper.iter().all(|doc| doc % 10 == 3), "{upper:?}");
-        // In the order of the doc ids, a tenth of them has a tenth of the ids.
+        assert!(upper.iter().all(|node| node % 10 == 3), "{upper:?}");
+        // In the order of the nodes, a tenth of them has a tenth of the nodes.
         for part in upper.chunks(10) {
             let (min, max) = (part.iter().min().unwrap(), part.iter().max().unwrap());
             assert!(max - min > 300, "not scattered: {part:?}");
         }
-        assert!(others.is_sorted(), "the others are in the order of the ids");
+        assert!(
+            others.is_sorted(),
+            "the others are in the order of the nodes"
+        );
     }
 
     #[test]
     fn every_node_comes_once() {
-        let mut order = insertion_order(&nodes());
-        order.sort_unstable();
-        assert_eq!(order, (0..1000).collect::<Vec<u64>>());
-        assert_eq!(insertion_order(&[]), Vec::<u64>::new());
-        assert_eq!(insertion_order(&[(7, 0)]), [7]);
-        assert_eq!(insertion_order(&[(7, 2)]), [7]);
+        for count in [0, 1, 4, 1000] {
+            let mut order = order(count);
+            order.sort_unstable();
+            assert_eq!(order, (0..count).collect::<Vec<u32>>());
+        }
     }
 
     /// Builds of the same nodes insert them in the same order (Issue #841).
     #[test]
     fn the_order_is_the_same_every_time() {
-        assert_eq!(insertion_order(&nodes()), insertion_order(&nodes()));
+        assert_eq!(order(1000), order(1000));
+    }
+
+    /// The nodes are scattered by their doc ids, not by their numbers, which
+    /// depend on the other documents of the segment.
+    #[test]
+    fn the_order_goes_by_the_doc_ids() {
+        let doc_ids_in_order = |doc_ids: &[u64]| -> Vec<u64> {
+            let doc_id = |node: u32| doc_ids[node as usize];
+            let order = insertion_order(0..doc_ids.len() as u32, |_| true, doc_id);
+            order.into_iter().map(doc_id).collect()
+        };
+        let all: Vec<u64> = (0..600).collect();
+        let even: Vec<u64> = (0..600).step_by(2).collect();
+        let mut expected = doc_ids_in_order(&all);
+        expected.retain(|doc_id| doc_id.is_multiple_of(2));
+        assert_eq!(doc_ids_in_order(&even), expected);
+    }
+}
+
+/// Issue #2103: the nodes of a graph are the ranks of its documents, so they
+/// change when documents are added between them.
+#[cfg(test)]
+mod start_tests {
+    use super::*;
+
+    fn config() -> HnswIndexConfig {
+        HnswIndexConfig {
+            dimension: 2,
+            m: 4,
+            ef_construction: 16,
+            distance_metric: DistanceMetric::Euclidean,
+            ..Default::default()
+        }
+    }
+
+    /// The vectors of `doc_ids`, on a spiral.
+    fn values(doc_ids: &[u64]) -> Vec<[f32; 2]> {
+        let point = |&doc_id: &u64| {
+            let angle = doc_id as f32 / 10.0;
+            [angle * angle.cos(), angle * angle.sin()]
+        };
+        doc_ids.iter().map(point).collect()
+    }
+
+    fn rows<'a>(doc_ids: &[u64], values: &'a [[f32; 2]]) -> Vec<Row<'a>> {
+        let row = |(&doc_id, values): (&u64, &'a [f32; 2])| Row {
+            doc_id,
+            field: "v",
+            values,
+        };
+        doc_ids.iter().zip(values).map(row).collect()
+    }
+
+    fn built(doc_ids: &[u64]) -> BuiltGraph {
+        let (config, values) = (config(), values(doc_ids));
+        let rows = rows(doc_ids, &values);
+        BuiltGraph {
+            doc_ids: doc_ids.to_vec(),
+            graph: GraphBuilder::new(&config, &rows).build(None).unwrap(),
+        }
+    }
+
+    /// The doc ids of the neighbors of each document, layer by layer.
+    fn neighbors(graph: &BuildGraph, doc_ids: &[u64]) -> HashMap<u64, Vec<Vec<u64>>> {
+        let of_node = |(node, &doc_id): (u32, &u64)| {
+            let mut buffer = Vec::new();
+            let layers = (0..graph.layer_count(node)).map(|layer| {
+                graph.copy_neighbors_into(node, layer, &mut buffer);
+                buffer.iter().map(|&n| doc_ids[n as usize]).collect()
+            });
+            (doc_id, layers.collect())
+        };
+        (0..).zip(doc_ids).map(of_node).collect()
+    }
+
+    #[test]
+    fn nodes_keep_their_neighbors_when_documents_come_between_them() {
+        let old_ids: Vec<u64> = (1..=100).map(|i| i * 3).collect();
+        let all_ids: Vec<u64> = (0..=310).collect();
+        let old = built(&old_ids);
+        let old_entry = old_ids[old.graph.entry_point.unwrap() as usize];
+        let old_max_layer = old.graph.max_layer();
+        let old_neighbors = neighbors(&old.graph, &old_ids);
+        assert!(old_max_layer > 0);
+
+        let (config, values) = (config(), values(&all_ids));
+        let rows = rows(&all_ids, &values);
+        let start = GraphBuilder::new(&config, &rows).start(Some(old)).unwrap();
+
+        // The node of a document is its doc id here.
+        let started = neighbors(&start.graph, &all_ids);
+        for &doc_id in &all_ids {
+            let is_old = old_ids.contains(&doc_id);
+            assert_eq!(start.graph.is_linked(doc_id as u32), is_old, "{doc_id}");
+            if is_old {
+                assert_eq!(started[&doc_id], old_neighbors[&doc_id], "{doc_id}");
+            } else {
+                assert!(started[&doc_id].iter().all(Vec::is_empty), "{doc_id}");
+            }
+        }
+        let mut new_nodes = start.new_nodes;
+        new_nodes.sort_unstable();
+        let mut expected: Vec<u32> = (0..=310).collect();
+        expected.retain(|&node| !old_ids.contains(&u64::from(node)));
+        assert_eq!(new_nodes, expected);
+
+        assert_eq!(start.search_start, Some(old_entry as u32));
+        assert_eq!(start.entry_point, start.promoted.or(start.search_start));
+        assert_eq!(
+            start.promoted.is_some(),
+            start.graph.max_layer() > old_max_layer
+        );
+    }
+
+    /// Issue #872: a new node that is above all of the old ones is the entry
+    /// point, and a search of the build begins at the old one until then.
+    #[test]
+    fn a_new_node_above_the_others_is_promoted() {
+        let all_ids: Vec<u64> = (0..2000).collect();
+        let (config, values) = (config(), values(&all_ids));
+        let rows = rows(&all_ids, &values);
+        let builder = GraphBuilder::new(&config, &rows);
+        let fresh = builder.start(None).unwrap();
+        assert_eq!(fresh.promoted, None);
+        assert_eq!(fresh.entry_point, fresh.search_start);
+        let top_node = fresh.entry_point.unwrap();
+        let top_layers = fresh.graph.max_layer() + 1;
+        assert_eq!(fresh.graph.layer_count(top_node), top_layers);
+
+        let below = |&doc_id: &u64| fresh.graph.layer_count(doc_id as u32) < top_layers;
+        let old_ids: Vec<u64> = all_ids.iter().copied().filter(below).take(200).collect();
+        let old = built(&old_ids);
+        let old_entry = old_ids[old.graph.entry_point.unwrap() as usize];
+        let start = builder.start(Some(old)).unwrap();
+        assert_eq!(start.promoted, Some(top_node));
+        assert_eq!(start.entry_point, Some(top_node));
+        assert_eq!(start.search_start, Some(old_entry as u32));
+    }
+
+    /// A search of the lowest layer reaches every document in the end.
+    #[test]
+    fn every_document_is_reachable_after_documents_come_between_them() {
+        let old_ids: Vec<u64> = (0..100).map(|i| i * 7).collect();
+        let all_ids: Vec<u64> = (0..700).collect();
+        let (config, values) = (config(), values(&all_ids));
+        let rows = rows(&all_ids, &values);
+        let builder = GraphBuilder::new(&config, &rows);
+        for existing in [None, Some(built(&old_ids))] {
+            let graph = builder.build(existing).unwrap();
+            let neighbors = neighbors(&graph, &all_ids);
+            let mut found = vec![u64::from(graph.entry_point.unwrap())];
+            let mut at = 0;
+            while at < found.len() {
+                for neighbor in &neighbors[&found[at]][0] {
+                    if !found.contains(neighbor) {
+                        found.push(*neighbor);
+                    }
+                }
+                at += 1;
+            }
+            found.sort_unstable();
+            assert_eq!(found, all_ids);
+        }
+    }
+
+    #[test]
+    fn a_graph_of_documents_without_a_vector_is_an_error() {
+        let old_ids: Vec<u64> = (0..50).collect();
+        for missing in [0, 20, 49] {
+            let doc_ids: Vec<u64> = (0..80).filter(|&doc_id| doc_id != missing).collect();
+            let (config, values) = (config(), values(&doc_ids));
+            let rows = rows(&doc_ids, &values);
+            let result = GraphBuilder::new(&config, &rows).build(Some(built(&old_ids)));
+            let error = result.unwrap_err().to_string();
+            let expected = format!("Doc ID {missing} of the HNSW graph has no vector");
+            assert!(error.contains(&expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn rows_are_put_in_order_and_the_last_one_of_a_document_stays() {
+        let values: Vec<[f32; 2]> = (0..5).map(|i| [i as f32, 0.0]).collect();
+        for (doc_ids, expected) in [
+            (
+                [1, 2, 3, 4, 5],
+                vec![(1, 0), (2, 1), (3, 2), (4, 3), (5, 4)],
+            ),
+            ([1, 1, 2, 2, 2], vec![(1, 1), (2, 4)]),
+            ([9, 4, 9, 4, 1], vec![(1, 4), (4, 3), (9, 2)]),
+        ] {
+            let unique = unique_rows(rows(&doc_ids, &values));
+            let unique = unique.iter().map(|row| (row.doc_id, row.values[0] as i32));
+            assert_eq!(unique.collect::<Vec<_>>(), expected);
+        }
+        assert!(unique_rows(Vec::new()).is_empty());
+    }
+}
+
+/// Unit tests for the graph that `load` reads from a segment, to add vectors
+/// to it. A segment has a checksum, so these are errors that only a file
+/// without one (Issue #786), or a writer with a bug, can cause.
+#[cfg(test)]
+mod load_graph_tests {
+    use super::*;
+    use crate::storage::memory::MemoryStorage;
+
+    /// Read `words`, the block after its `has_graph` byte, as the graph of a
+    /// segment of `doc_ids`.
+    fn load(words: &[u32], doc_ids: &[u64]) -> Result<BuiltGraph> {
+        let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let storage = MemoryStorage::new(Default::default());
+        let mut output = storage.create_output("graph").unwrap();
+        std::io::Write::write_all(&mut output, &bytes).unwrap();
+        output.close().unwrap();
+        let mut input = storage.open_input("graph").unwrap();
+        let vector = |&doc_id: &u64| (doc_id, "v".to_string(), Vector::new(vec![0.0]));
+        let vectors: Vec<_> = doc_ids.iter().map(vector).collect();
+        HnswIndexWriter::load_graph_block_v2(input.as_mut(), bytes.len() as u64, &vectors)
+    }
+
+    #[test]
+    fn a_graph_is_read_with_the_nodes_of_the_file() {
+        // The entry point, the highest layer, the number of nodes, then each
+        // node: its layers, and the length and the neighbors of each list.
+        let words = [1, 1, 3, 1, 1, 1, 2, 2, 0, 2, 0, 1, 1, 1];
+        // A document can have more than one record.
+        let built = load(&words, &[4, 7, 7, 9]).unwrap();
+        assert_eq!(built.doc_ids, [4, 7, 9]);
+        let graph = built.graph;
+        assert_eq!((graph.entry_point, graph.max_layer()), (Some(1), 1));
+        let mut neighbors = Vec::new();
+        for (node, lists) in [
+            (0, vec![vec![1]]),
+            (1, vec![vec![0, 2], vec![]]),
+            (2, vec![vec![1]]),
+        ] {
+            assert_eq!(graph.layer_count(node), lists.len(), "{node}");
+            assert!(graph.is_linked(node), "{node}");
+            for (layer, expected) in lists.iter().enumerate() {
+                graph.copy_neighbors_into(node, layer, &mut neighbors);
+                assert_eq!(&neighbors, expected, "{node} {layer}");
+            }
+        }
+        let empty = load(&[u32::MAX, 0, 0], &[]).unwrap();
+        assert_eq!(
+            (empty.graph.entry_point, empty.graph.node_count()),
+            (None, 0)
+        );
+    }
+
+    #[test]
+    fn a_corrupt_graph_is_an_error() {
+        let doc_ids = [4, 7];
+        load(&[0, 0, 2, 1, 1, 1, 1, 1, 0], &doc_ids).unwrap();
+        for (name, words, doc_ids, expected) in [
+            (
+                "entry point",
+                vec![2, 0, 2, 1, 0, 1, 0],
+                &doc_ids[..],
+                "ordinal 2 out of range",
+            ),
+            (
+                "neighbor",
+                vec![0, 0, 2, 1, 1, 2, 1, 0],
+                &doc_ids,
+                "ordinal 2 out of range",
+            ),
+            (
+                "nodes",
+                vec![0, 0, 3, 1, 0, 1, 0, 1, 0],
+                &doc_ids,
+                "node_count 3 does not match",
+            ),
+            (
+                "layers",
+                vec![0, 0, 2, u32::MAX, 0],
+                &doc_ids,
+                "hnsw layer_count",
+            ),
+            (
+                "neighbors",
+                vec![0, 0, 2, 1, u32::MAX, 0],
+                &doc_ids,
+                "hnsw neighbor_count",
+            ),
+            (
+                "records",
+                vec![0, 0, 2, 1, 0, 1, 0],
+                &[7, 4],
+                "record doc ids not sorted",
+            ),
+        ] {
+            let error = load(&words, doc_ids).unwrap_err().to_string();
+            assert!(error.contains(expected), "{name}: {error}");
+        }
     }
 }
 
@@ -3519,7 +3329,7 @@ mod par_for_each_in_order_tests {
 
     /// Run `par_for_each_in_order` on `pool` and return `(thread, id)` for
     /// every call, in call order.
-    fn record_calls(pool: &rayon::ThreadPool, ids: &[u64], batch: usize) -> Vec<(usize, u64)> {
+    fn record_calls(pool: &rayon::ThreadPool, ids: &[u32], batch: usize) -> Vec<(usize, u32)> {
         let calls = Mutex::new(Vec::new());
         pool.install(|| {
             par_for_each_in_order(ids, batch, |id| {
@@ -3535,9 +3345,9 @@ mod par_for_each_in_order_tests {
     #[test]
     fn processes_every_id_exactly_once() {
         let pool = pool(4);
-        for n in [0u64, 1, 15, 16, 17, 1000] {
-            let ids: Vec<u64> = (0..n).collect();
-            let mut seen: Vec<u64> = record_calls(&pool, &ids, 16)
+        for n in [0u32, 1, 15, 16, 17, 1000] {
+            let ids: Vec<u32> = (0..n).collect();
+            let mut seen: Vec<u32> = record_calls(&pool, &ids, 16)
                 .into_iter()
                 .map(|(_, id)| id)
                 .collect();
@@ -3549,8 +3359,8 @@ mod par_for_each_in_order_tests {
     #[test]
     fn single_thread_pool_runs_in_input_order() {
         // Deliberately not sorted: the order must be the input order.
-        let ids: Vec<u64> = (0..100).rev().chain(200..250).collect();
-        let seen: Vec<u64> = record_calls(&pool(1), &ids, 16)
+        let ids: Vec<u32> = (0..100).rev().chain(200..250).collect();
+        let seen: Vec<u32> = record_calls(&pool(1), &ids, 16)
             .into_iter()
             .map(|(_, id)| id)
             .collect();
@@ -3560,10 +3370,10 @@ mod par_for_each_in_order_tests {
     #[test]
     fn each_batch_runs_on_one_thread_in_input_order() {
         let batch = 16;
-        let ids: Vec<u64> = (0..1000).collect();
+        let ids: Vec<u32> = (0..1000).collect();
         let calls = record_calls(&pool(4), &ids, batch);
         for chunk in ids.chunks(batch) {
-            let in_chunk: Vec<(usize, u64)> = calls
+            let in_chunk: Vec<(usize, u32)> = calls
                 .iter()
                 .copied()
                 .filter(|(_, id)| chunk.contains(id))
@@ -3574,7 +3384,7 @@ mod par_for_each_in_order_tests {
                 "batch starting at {} must run on one thread: {in_chunk:?}",
                 chunk[0],
             );
-            let order: Vec<u64> = in_chunk.iter().map(|&(_, id)| id).collect();
+            let order: Vec<u32> = in_chunk.iter().map(|&(_, id)| id).collect();
             assert_eq!(
                 order, chunk,
                 "batch starting at {} must run in order",
@@ -3585,7 +3395,7 @@ mod par_for_each_in_order_tests {
 
     #[test]
     fn error_stops_the_iteration() {
-        let ids: Vec<u64> = (0..10_000).collect();
+        let ids: Vec<u32> = (0..10_000).collect();
         let fail_at = 20;
         let calls = AtomicUsize::new(0);
         let result = pool(1).install(|| {
@@ -3608,7 +3418,7 @@ mod par_for_each_in_order_tests {
 
     #[test]
     fn error_propagates_from_a_multi_thread_pool() {
-        let ids: Vec<u64> = (0..10_000).collect();
+        let ids: Vec<u32> = (0..10_000).collect();
         let result = pool(4).install(|| {
             par_for_each_in_order(&ids, 16, |id| {
                 if id == 5_000 {

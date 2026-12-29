@@ -1,5 +1,6 @@
 //! HNSW vector index implementation.
 
+mod build_graph;
 pub mod graph;
 pub mod reader;
 pub mod searcher;
