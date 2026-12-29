@@ -8,13 +8,14 @@
 //!   per scored candidate, so a search over 1,000 vectors makes far fewer
 //!   than 1,000 allocations in either mode.
 //!
-//! The counter is a process-wide `#[global_allocator]`, so this binary
-//! holds a single test, and the corpus stays below the parallel-scan
-//! threshold so the scans run on the calling thread.
+//! The counting `#[global_allocator]` counts each thread by itself (Issue
+//! #2109): building an index starts the workers of rayon, and those still
+//! starting when a search is measured allocate, too. The corpus stays below
+//! the parallel-scan threshold, so a search runs on the calling thread.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use laurus::storage::file::FileStorageConfig;
 use laurus::storage::{Storage, StorageConfig, StorageFactory};
@@ -29,27 +30,36 @@ use laurus::vector::index::ivf::IvfIndex;
 use laurus::vector::search::searcher::{VectorIndexQuery, VectorIndexSearcher};
 use tempfile::TempDir;
 
-/// Counts every allocation, reallocation included.
+/// Counts every allocation of each thread, reallocation included.
 struct CountingAllocator;
 
-static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    // Needs neither memory nor a destructor, so the allocator can use it at
+    // any time in the life of a thread.
+    static ALLOCATIONS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Count one more.
+fn count() {
+    ALLOCATIONS.set(ALLOCATIONS.get() + 1);
+}
 
 // SAFETY: forwards every call to the system allocator unchanged.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        count();
         // SAFETY: same contract as the caller's.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        count();
         // SAFETY: same contract as the caller's.
         unsafe { System.alloc_zeroed(layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        count();
         // SAFETY: same contract as the caller's.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -98,12 +108,12 @@ fn storages(dir: &TempDir) -> (Arc<dyn Storage>, Arc<dyn Storage>) {
     (open(true), open(false))
 }
 
-/// Allocations made by one search, after a warm-up search.
+/// Allocations this thread makes for one search, after a warm-up search.
 fn allocations_per_search(searcher: &dyn VectorIndexSearcher, request: &VectorIndexQuery) -> u64 {
     searcher.search(request).unwrap();
-    let before = ALLOCATIONS.load(Ordering::SeqCst);
+    let before = ALLOCATIONS.get();
     let results = searcher.search(request).unwrap();
-    let after = ALLOCATIONS.load(Ordering::SeqCst);
+    let after = ALLOCATIONS.get();
     assert!(!results.results.is_empty());
     drop(results);
     after - before
