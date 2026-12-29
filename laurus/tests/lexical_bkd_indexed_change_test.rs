@@ -37,7 +37,7 @@ fn store(option: FieldOption, filter_cache: usize) -> (LexicalStore, Arc<dyn Sto
     let mut config = LexicalIndexConfig::builder()
         .add_field("v", option)
         .add_field("body", FieldOption::Text(TextOption::default()))
-        .query_filter_cache_capacity(filter_cache)
+        .max_filter_cache_memory(filter_cache)
         .build();
     let LexicalIndexConfig::Inverted(inverted) = &mut config;
     inverted.use_compound = false;
@@ -195,7 +195,7 @@ fn update_field_option_refuses_a_change_of_indexed_on_a_scanned_field() {
 /// and after it, before and after a merge, with the filter cache on and off.
 #[test]
 fn rebuild_field_to_not_indexed_leaves_no_tree_and_every_path_finds_every_document() {
-    for filter_cache in [1024, 0] {
+    for filter_cache in [1 << 20, 0] {
         let (store, storage) = store(integer(true), filter_cache);
         put(&store, 1..=4);
         assert_eq!(trees(&storage).len(), 1, "the first segment has a tree");
