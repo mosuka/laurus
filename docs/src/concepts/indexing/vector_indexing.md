@@ -94,6 +94,8 @@ graph TB
     D1 -.-> D0
 ```
 
+Every vector is on layer 0, and about one in `m` of the vectors of a layer is on the layer above as well. With the default `m` of 16, 6% of the vectors are on layer 1 and 0.4% on layer 2.
+
 The HNSW algorithm searches from the top (sparse) layer down to the bottom (dense) layer, narrowing the search space at each level.
 
 ```rust
@@ -121,8 +123,10 @@ let opt = HnswOption {
 **Tuning tips:**
 
 - Increase `m` (e.g., 32 or 64) for higher recall at the cost of memory
+- Keep `m` at 8 or more. With fewer connections a search misses documents, and a larger `ef_search` makes up for only a part of them: on 100,000 SIFT vectors, recall@10 at an `ef_search` of 400 was 0.70 with an `m` of 2, 0.98 with 4 and 0.999 with 8
 - Increase `ef_construction` (e.g., 400) for better index quality at the cost of build time
 - At search time, the `ef_search` parameter (set in the search request) controls the search width
+- A search with a filter needs a larger `ef_search` than one without. On the same vectors with an `m` of 16, recall@10 at an `ef_search` of 10, 50 and 200 was 0.80, 0.98 and 0.999, but 0.40, 0.87 and 0.996 with a filter that allows a tenth of the documents
 
 #### Vectors of Different Lengths with `DotProduct`
 
