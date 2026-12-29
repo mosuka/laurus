@@ -269,3 +269,51 @@ fn a_merge_does_not_hold_the_vectors() {
         );
     }
 }
+
+/// Issue #2103: building the graph of a merge takes no more heap than a merge
+/// is estimated to take, which is what `memory_limit` is compared with.
+#[test]
+fn a_merge_takes_little_heap_for_the_graph() {
+    const SEGMENTS: u64 = 4;
+    const COUNT: u64 = 1_000;
+    const DIMENSION: usize = 16;
+    /// The id of a vector, and its row.
+    const ROW: usize = 16 + 40;
+    /// What a writer estimates for a vector apart from the graph.
+    const BUFFERED: usize = 40 + DIMENSION * size_of::<f32>();
+    /// The buffers of the threads and of the files: 50 kB, however many
+    /// vectors there are.
+    const BUFFERS: u64 = 100_000;
+
+    let _serial = serial();
+    // Each thread has buffers of its own.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+    let mut too_much = Vec::new();
+    for m in [2, 3, 4, 16, 64] {
+        let config = HnswIndexConfig {
+            dimension: DIMENSION,
+            m,
+            ef_construction: 64,
+            rerank_storage: Some(RerankStorageKind::F32),
+            ..Default::default()
+        };
+        let mut writer =
+            HnswIndexWriter::new(config.clone(), Default::default(), "estimate").unwrap();
+        writer.build(vectors(1, DIMENSION)).unwrap();
+        let graph = writer.estimated_memory_usage() - BUFFERED;
+
+        let open = |storage| -> Box<dyn VectorIndex> {
+            Box::new(SegmentedHnswIndex::open_or_create(storage, "index", config.clone()).unwrap())
+        };
+        let heap = pool.install(|| heap_of_a_merge(open, SEGMENTS, COUNT, DIMENSION)) as u64;
+        let estimate = SEGMENTS * COUNT * (ROW + graph) as u64;
+        println!("m {m}: {heap} bytes, estimated to {estimate}");
+        if heap > estimate + BUFFERS {
+            too_much.push((m, heap, estimate));
+        }
+    }
+    assert!(too_much.is_empty(), "{too_much:?}");
+}

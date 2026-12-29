@@ -1355,7 +1355,7 @@ fn eager_load_rejects_corrupted_pq_fastscan_segment() -> Result<()> {
 /// point, max level, and per-node layer counts.
 ///
 /// Neighbor lists are deliberately NOT compared: graph insertion runs in
-/// parallel (`ConcurrentHnswGraph` + rayon), so neighbor selection still
+/// parallel (`BuildGraph` + rayon), so neighbor selection still
 /// depends on thread interleaving. That residual nondeterminism is
 /// documented on #841; this test pins exactly the invariant the seeded
 /// RNG guarantees.

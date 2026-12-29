@@ -1121,7 +1121,7 @@ segments:
   ([#630](https://github.com/mosuka/laurus/issues/630)). The `put` or `add`
   that finds the buffer full first writes it as a segment. That builds the
   segment's graph or centroids, as a commit of as many vectors would: on a
-  32-thread AMD Ryzen AI Max+ 395, about 12 seconds for the 77,000 vectors
+  32-thread AMD Ryzen AI Max+ 395, about 8 seconds for the 82,000 vectors
   of 768 dimensions that fill the buffer of an HNSW field, and between one
   and two for an IVF field. The call and the `put`s and `add`s after it wait
   meanwhile; searches and deletes do not. No search sees the segment until
@@ -1155,7 +1155,7 @@ segments:
   the segments, maps that file, and builds their graph or centroids anew
   from it ([#2076](https://github.com/mosuka/laurus/issues/2076)). The heap
   it takes therefore does not depend on the dimension: for 40,000 vectors,
-  about 23 MB in an HNSW field, most of it for the graph, and 2 MB in a Flat
+  about 8 MB in an HNSW field, most of it for the graph, and 2 MB in a Flat
   or an IVF field. The file takes 4 bytes per value, about 3.1 GB for
   1,000,000 vectors of 768 dimensions, so a merge fails when the disk does
   not have that much space free. It is deleted when the merge ends. The page
