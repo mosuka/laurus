@@ -831,16 +831,45 @@ walk.
   (never cached), so results are always correct. A `ConstantScoreQuery` shares
   the key of the query it wraps, as both match the same documents.
 
-The cache is enabled by default. Tune or disable it via the index config; without
-it, a filter clause is matched against each segment's postings on every search:
+- **Bounded by memory.** The sets and their keys take up to
+  `max_filter_cache_memory` bytes of heap per snapshot, 128 MiB by default. When
+  a new set needs room, the sets that have not been used for the longest time are
+  dropped. A set larger than the whole budget is not cached, and the others are
+  not dropped to make room for it: only its key is kept, and each segment matches
+  that filter on its own documents, as it does without the cache. Until Issue
+  #2101 the cache was bounded by a number of entries, whatever the size of their
+  sets.
+
+The size of a set depends on the number of documents in the index and on how many
+of them the filter matches: about 2 bytes for each match, and at most about 1 bit
+for each document. The default budget holds about this many filters, if their
+matches are spread over the index:
+
+| Documents in the index | Filters that match 1% | Filters that match 6% or more |
+| --- | --- | --- |
+| 1,000,000 | 6,300 | 1,000 |
+| 10,000,000 | 650 | 106 |
+| 100,000,000 | 65 | 10 |
+
+If the filters that your searches repeat do not fit together, they are evaluated
+again and again. A filter that is different on every search, such as "newer than one
+hour ago" with the current time in it, never hits the cache and takes room from the
+others; round its bounds, for example to the minute, so that searches share it.
+
+The cache is enabled by default. When you use a `LexicalStore` directly, you can
+raise the budget or disable the cache in the index config; without the cache, a
+filter clause is matched against each segment's postings on every search:
 
 ```rust
 use laurus::lexical::store::config::LexicalIndexConfig;
 
 let config = LexicalIndexConfig::builder()
-    .query_filter_cache_capacity(4096) // entries per snapshot; 0 disables the cache
+    .max_filter_cache_memory(512 * 1024 * 1024) // bytes per snapshot; 0 disables the cache
     .build();
 ```
+
+An `Engine` does not have this setting: it always uses the default budget, and
+so do the server, the CLI and the language bindings.
 
 ## Parsed Query Cache
 

@@ -25,6 +25,21 @@
 //! identified by the key (and `None` otherwise, bypassing the cache). The
 //! cached set is **score-independent**, so it is sound for filters and counts.
 //!
+//! # Budget
+//!
+//! A set takes up to a bit for each document of the index, so a number of
+//! entries does not bound the cache: it is bounded by the heap bytes of its
+//! keys and sets instead (Issue
+//! [#2101](https://github.com/mosuka/laurus/issues/2101)). A set is copied
+//! before it is cached, which leaves out the slack it was built with.
+//!
+//! A set larger than the whole budget is not cached, and evicts nothing. Its
+//! key stays, marked, so that the searches after it do not compute the set over
+//! the whole index only to drop it: each segment matches the filter on its own
+//! documents instead, as it does when the cache is disabled. The mark is an
+//! entry like the others, of the size of its key. A key that does not fit in
+//! the budget by itself is treated as marked.
+//!
 //! # Concurrent misses
 //!
 //! The segments of a fanned-out search ask for a filter's set in parallel,
@@ -42,16 +57,15 @@
 //! nested filter over the whole index without the cache.
 
 use std::collections::HashSet;
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use lru::LruCache;
 use parking_lot::Mutex;
 use roaring::RoaringTreemap;
 
 use crate::engine::interrupt::{Interrupt, Site};
 use crate::error::Result;
+use crate::lexical::index::inverted::byte_lru::ByteLru;
 use crate::lexical::query::matcher::Matcher;
 
 /// Drain a fully-constructed matcher into a [`RoaringTreemap`] of document ids.
@@ -97,18 +111,20 @@ pub(crate) fn drain_matcher(mut matcher: Box<dyn Matcher>) -> Result<RoaringTree
     Ok(bitmap)
 }
 
-/// A bounded LRU cache mapping a query's canonical cache key to the set of
-/// document ids it matches within one reader snapshot.
+/// An LRU cache mapping a query's canonical cache key to the set of document
+/// ids it matches within one reader snapshot, bounded by the heap bytes it
+/// takes (Issue #2101).
 ///
-/// A [`Mutex`] (not an `RwLock`) guards the map because [`LruCache::get`] takes
-/// `&mut self` to update recency; critical sections are a single map probe plus
-/// an [`Arc`] clone. The same lock guards the keys whose sets are being
-/// computed (Issue #1884). When the configured capacity is
-/// zero the cache is disabled and every operation is a no-op.
+/// A [`Mutex`] (not an `RwLock`) guards the map because a lookup updates the
+/// recency of the entry; critical sections are a single map probe plus an
+/// [`Arc`] clone, and dropping the sets that a new one evicts. The same lock
+/// guards the keys whose sets are being computed (Issue #1884). When the
+/// configured budget is zero the cache is disabled and every operation is a
+/// no-op.
 #[derive(Debug)]
 pub struct QueryFilterCache {
     /// The map and the claimed keys, or `None` when caching is disabled
-    /// (capacity 0).
+    /// (budget 0).
     inner: Option<Mutex<CacheState>>,
     /// Number of lookups that returned a cached set.
     hits: AtomicU64,
@@ -117,23 +133,23 @@ pub struct QueryFilterCache {
 }
 
 impl QueryFilterCache {
-    /// Create a cache holding up to `capacity` entries.
+    /// Create a cache that takes up to `max_bytes` of heap.
     ///
-    /// A `capacity` of `0` disables the cache: [`get`](Self::get) always misses
-    /// and [`put`](Self::put) is a no-op, so callers always compute fresh.
+    /// A budget of `0` disables the cache: [`get`](Self::get) always misses
+    /// and [`put`](Self::put) holds nothing, so callers always compute fresh.
     ///
-    /// The map starts empty and grows with the entries it holds; nothing is
-    /// reserved for `capacity` up front (Issue #1431), so building a reader
-    /// costs the same for any capacity.
+    /// The map starts empty and grows with the entries it holds; none of the
+    /// budget is reserved up front (Issue #1431), so building a reader costs
+    /// the same for any budget.
     ///
     /// # Arguments
     ///
-    /// * `capacity` - Maximum number of `(query key, doc-id set)` entries to
-    ///   retain. The least-recently-used entry is evicted when full.
-    pub fn new(capacity: usize) -> Self {
-        let inner = NonZeroUsize::new(capacity).map(|c| {
+    /// * `max_bytes` - The budget, in heap bytes, of the keys and their doc-id
+    ///   sets. The least recently used entries are evicted to stay within it.
+    pub fn new(max_bytes: usize) -> Self {
+        let inner = (max_bytes > 0).then(|| {
             Mutex::new(CacheState {
-                lru: LruCache::sparse(c),
+                sets: ByteLru::new(max_bytes),
                 claimed: HashSet::new(),
             })
         });
@@ -144,7 +160,7 @@ impl QueryFilterCache {
         }
     }
 
-    /// Returns `true` if caching is enabled (capacity was non-zero).
+    /// Returns `true` if caching is enabled (budget was non-zero).
     pub fn is_enabled(&self) -> bool {
         self.inner.is_some()
     }
@@ -152,8 +168,9 @@ impl QueryFilterCache {
     /// Look up the doc-id set cached for `key`, bumping its recency on a hit.
     ///
     /// Records a hit or miss in the cache statistics. Returns `None` when the
-    /// key is absent or the cache is disabled; the cloned [`Arc`] on a hit is a
-    /// refcount bump, not a copy of the bitmap.
+    /// key is absent, its set does not fit in the budget, or the cache is
+    /// disabled; the cloned [`Arc`] on a hit is a refcount bump, not a copy of
+    /// the bitmap.
     ///
     /// # Arguments
     ///
@@ -166,7 +183,7 @@ impl QueryFilterCache {
         let hit = self
             .inner
             .as_ref()
-            .and_then(|inner| inner.lock().lru.get(key).cloned());
+            .and_then(|inner| inner.lock().sets.get(key).cloned().flatten());
         if hit.is_some() {
             self.hits.fetch_add(1, Ordering::Relaxed);
         } else {
@@ -175,16 +192,23 @@ impl QueryFilterCache {
         hit
     }
 
-    /// Insert a doc-id set for `key`, evicting the least-recently-used entry
-    /// when full. A no-op when the cache is disabled.
+    /// Cache the doc-id set of `key`, evicting the least recently used entries
+    /// until the cache is back within its budget. A set larger than the whole
+    /// budget is not cached (Issue #2101); nothing is when the cache is
+    /// disabled.
     ///
     /// # Arguments
     ///
     /// * `key` - The query's canonical cache key.
-    /// * `value` - The set of matching document ids for this snapshot.
-    pub fn put(&self, key: String, value: Arc<RoaringTreemap>) {
-        if let Some(inner) = self.inner.as_ref() {
-            inner.lock().lru.put(key, value);
+    /// * `set` - The set of matching document ids for this snapshot.
+    ///
+    /// # Returns
+    ///
+    /// The set, shared with the cache if it was cached.
+    pub fn put(&self, key: &str, set: RoaringTreemap) -> Arc<RoaringTreemap> {
+        match &self.inner {
+            Some(state) => hold(state, key, set),
+            None => Arc::new(set),
         }
     }
 
@@ -196,9 +220,12 @@ impl QueryFilterCache {
     /// through the claim; the claim releases the key when it is dropped,
     /// whether or not a set was put, so a failed computation leaves the key
     /// to the next caller. A caller that finds the key claimed does not wait
-    /// for the set: it computes what it needs without the cache. Records a
-    /// hit or a miss as [`get`](Self::get) does: a claim and a claimed key
-    /// are misses.
+    /// for the set: it computes what it needs without the cache. So does a
+    /// caller whose key has a set that does not fit in the budget, or does not
+    /// fit by itself (Issue #2101): it is not given a claim, and computes
+    /// nothing for the cache.
+    /// Records a hit or a miss as [`get`](Self::get) does: all but a cached
+    /// set are misses.
     ///
     /// # Arguments
     ///
@@ -207,35 +234,40 @@ impl QueryFilterCache {
     /// # Returns
     ///
     /// [`Lookup::Hit`] with the cached set, [`Lookup::Claimed`] with the
-    /// caller's claim, or [`Lookup::Busy`] when another caller holds the
-    /// claim, or the cache is disabled, so no set will be put for this
-    /// caller.
+    /// caller's claim, or [`Lookup::Unavailable`] when another caller holds
+    /// the claim, the set does not fit, or the cache is disabled, so no set
+    /// will be put for this caller.
     pub(crate) fn lookup_or_claim(&self, key: &str) -> Lookup<'_> {
         let Some(inner) = self.inner.as_ref() else {
             self.misses.fetch_add(1, Ordering::Relaxed);
-            return Lookup::Busy;
+            return Lookup::Unavailable;
         };
         let mut state = inner.lock();
-        if let Some(hit) = state.lru.get(key).cloned() {
+        let held = state.sets.get(key).cloned();
+        if let Some(Some(set)) = held {
             self.hits.fetch_add(1, Ordering::Relaxed);
-            return Lookup::Hit(hit);
+            return Lookup::Hit(set);
         }
         self.misses.fetch_add(1, Ordering::Relaxed);
-        if state.claimed.insert(key.to_string()) {
+        // A key that does not fit could not be marked either: every search
+        // would compute the set only to drop it.
+        let too_large = held.is_some() || !state.sets.fits(key.len());
+        if !too_large && state.claimed.insert(key.to_string()) {
             Lookup::Claimed(FillClaim {
                 state: inner,
                 key: key.to_string(),
             })
         } else {
-            Lookup::Busy
+            Lookup::Unavailable
         }
     }
 
-    /// Number of entries currently cached (0 when disabled).
+    /// Number of entries currently held (0 when disabled): the cached sets,
+    /// and the keys whose sets do not fit in the budget.
     pub fn len(&self) -> usize {
         self.inner
             .as_ref()
-            .map_or(0, |inner| inner.lock().lru.len())
+            .map_or(0, |inner| inner.lock().sets.len())
     }
 
     /// Returns `true` if the cache holds no entries (or is disabled).
@@ -243,21 +275,74 @@ impl QueryFilterCache {
         self.len() == 0
     }
 
-    /// Snapshot of the cache hit / miss counters.
+    /// Snapshot of the cache hit / miss counters and of the heap it takes.
     pub fn stats(&self) -> QueryFilterCacheStats {
         QueryFilterCacheStats {
             hits: self.hits.load(Ordering::Relaxed),
             misses: self.misses.load(Ordering::Relaxed),
+            memory_usage: self
+                .inner
+                .as_ref()
+                .map_or(0, |inner| inner.lock().sets.bytes()),
         }
     }
+}
+
+/// The heap bytes that a copy of `set` takes, shared. A copy has no slack, so
+/// the number of containers, which each hold the ids that share their upper
+/// 48 bits, and what is in them tell it.
+fn shared_copy_bytes(set: &RoaringTreemap) -> usize {
+    /// What a bitmap of up to 2^32 ids takes besides its containers: a node of
+    /// the map that holds the bitmaps. A node has room for several.
+    const BITMAP: usize = 320;
+    /// What a container takes besides its ids.
+    const CONTAINER: usize = 40;
+    /// The ids of a container that holds more than 4,096: a bit for each of
+    /// the 65,536 it can hold.
+    const BIT_SET: usize = 8192;
+
+    let bitmaps: usize = set
+        .bitmaps()
+        .map(|(_, bitmap)| {
+            let held = bitmap.statistics();
+            BITMAP
+                + held.n_containers as usize * CONTAINER
+                + held.n_bitset_containers as usize * BIT_SET
+                + held.n_values_array_containers as usize * std::mem::size_of::<u16>()
+                + held.n_bytes_run_containers as usize
+        })
+        .sum();
+    let counts = 2 * std::mem::size_of::<usize>();
+    counts + std::mem::size_of::<RoaringTreemap>() + bitmaps
+}
+
+/// Hold `set` for `key` in the cache behind `state`, or, when it does not fit
+/// in the budget, only that it does not.
+///
+/// # Returns
+///
+/// The set, shared with the cache if the cache holds it.
+fn hold(state: &Mutex<CacheState>, key: &str, set: RoaringTreemap) -> Arc<RoaringTreemap> {
+    let bytes = key.len() + shared_copy_bytes(&set);
+    let fits = state.lock().sets.fits(bytes);
+    // Copied outside the lock: the set of a large index takes megabytes.
+    let set = Arc::new(if fits { set.clone() } else { set });
+    let (held, bytes) = if fits {
+        (Some(Arc::clone(&set)), bytes)
+    } else {
+        (None, key.len())
+    };
+    state.lock().sets.put(key.into(), held, bytes);
+    set
 }
 
 /// What a [`QueryFilterCache`] guards: the cached sets, and the keys whose
 /// sets a caller has claimed to compute.
 #[derive(Debug)]
 struct CacheState {
-    /// The cached sets by key.
-    lru: LruCache<String, Arc<RoaringTreemap>>,
+    /// The cached sets by key; `None` for a key whose set does not fit in the
+    /// budget.
+    sets: ByteLru<Box<str>, Option<Arc<RoaringTreemap>>>,
     /// The keys claimed through [`QueryFilterCache::lookup_or_claim`] and not
     /// yet released.
     claimed: HashSet<String>,
@@ -271,8 +356,9 @@ pub(crate) enum Lookup<'a> {
     /// through the claim.
     Claimed(FillClaim<'a>),
     /// No set, and none will be put for this caller: another caller holds
-    /// the key's claim, or the cache is disabled.
-    Busy,
+    /// the key's claim, the set does not fit in the budget, or the cache is
+    /// disabled.
+    Unavailable,
 }
 
 /// A caller's claim to compute a key's set, from
@@ -286,17 +372,22 @@ pub(crate) struct FillClaim<'a> {
 }
 
 impl FillClaim<'_> {
-    /// Cache `value` as the key's set, then release the key.
+    /// Cache `set` as the key's set, as [`QueryFilterCache::put`] does, then
+    /// release the key.
     ///
-    /// The set is in the map before the key is released, so a caller that
-    /// looks the key up in between finds the set instead of claiming the key
-    /// again.
+    /// The set, or that it does not fit, is in the map before the key is
+    /// released, so a caller that looks the key up in between finds it there
+    /// instead of claiming the key again.
     ///
     /// # Arguments
     ///
-    /// * `value` - The set of matching document ids for this snapshot.
-    pub(crate) fn put(self, value: Arc<RoaringTreemap>) {
-        self.state.lock().lru.put(self.key.clone(), value);
+    /// * `set` - The set of matching document ids for this snapshot.
+    ///
+    /// # Returns
+    ///
+    /// The set, shared with the cache if it was cached.
+    pub(crate) fn put(self, set: RoaringTreemap) -> Arc<RoaringTreemap> {
+        hold(self.state, &self.key, set)
     }
 }
 
@@ -306,62 +397,76 @@ impl Drop for FillClaim<'_> {
     }
 }
 
-/// Hit / miss counters for a [`QueryFilterCache`].
+/// Hit / miss counters for a [`QueryFilterCache`], and the heap it takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QueryFilterCacheStats {
     /// Number of lookups served from the cache.
     pub hits: u64,
     /// Number of lookups that found no cached set: the caller computed the
     /// result, or matched without the cache while another caller computed
-    /// the set.
+    /// the set, or because the set does not fit in the budget.
     pub misses: u64,
+    /// The heap bytes the entries are accounted at (Issue #2101): what they
+    /// take, or somewhat more, since the cache's index is counted at the
+    /// emptiest it gets. At most the budget.
+    pub memory_usage: usize,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn set(ids: &[u64]) -> Arc<RoaringTreemap> {
-        Arc::new(ids.iter().copied().collect())
+    /// A budget that holds every set of the tests that do not fill the cache.
+    const BUDGET: usize = 1 << 20;
+
+    fn set(ids: &[u64]) -> RoaringTreemap {
+        ids.iter().copied().collect()
+    }
+
+    /// What an entry for `key` is accounted at whose set takes `set_bytes`.
+    fn entry(key: &str, set_bytes: usize) -> usize {
+        ByteLru::<Box<str>, Option<Arc<RoaringTreemap>>>::OVERHEAD + key.len() + set_bytes
     }
 
     #[test]
     fn put_then_get_returns_same_set() {
-        let cache = QueryFilterCache::new(4);
-        cache.put("k".to_string(), set(&[1, 2, 3]));
+        let cache = QueryFilterCache::new(BUDGET);
+        let put = cache.put("k", set(&[1, 2, 3]));
 
         let got = cache.get("k").expect("entry should be present");
         assert_eq!(got.iter().collect::<Vec<_>>(), vec![1, 2, 3]);
+        assert!(Arc::ptr_eq(&put, &got), "put gives the set the cache holds");
         assert_eq!(cache.stats().hits, 1);
         assert_eq!(cache.stats().misses, 0);
     }
 
     #[test]
     fn miss_increments_miss_counter() {
-        let cache = QueryFilterCache::new(4);
+        let cache = QueryFilterCache::new(BUDGET);
         assert!(cache.get("absent").is_none());
         assert_eq!(cache.stats().misses, 1);
         assert_eq!(cache.stats().hits, 0);
     }
 
     #[test]
-    fn capacity_zero_disables_cache() {
+    fn budget_zero_disables_cache() {
         let cache = QueryFilterCache::new(0);
         assert!(!cache.is_enabled());
-        cache.put("k".to_string(), set(&[1]));
+        assert_eq!(*cache.put("k", set(&[1])), set(&[1]));
         // Disabled cache never retains anything.
         assert!(cache.get("k").is_none());
         assert!(cache.is_empty());
+        assert_eq!(cache.stats().memory_usage, 0);
     }
 
     #[test]
     fn lru_evicts_least_recently_used() {
-        let cache = QueryFilterCache::new(2);
-        cache.put("a".to_string(), set(&[1]));
-        cache.put("b".to_string(), set(&[2]));
+        let cache = QueryFilterCache::new(2 * entry("a", shared_copy_bytes(&set(&[1]))));
+        cache.put("a", set(&[1]));
+        cache.put("b", set(&[2]));
         // Touch "a" so "b" becomes the LRU victim.
         assert!(cache.get("a").is_some());
-        cache.put("c".to_string(), set(&[3]));
+        cache.put("c", set(&[3]));
 
         assert!(cache.get("a").is_some(), "a was recently used");
         assert!(cache.get("c").is_some(), "c was just inserted");
@@ -369,13 +474,143 @@ mod tests {
         assert_eq!(cache.len(), 2);
     }
 
-    /// Nothing is reserved for the capacity (Issue #1431): a `usize::MAX`
-    /// capacity, whose up-front table could never be allocated, still
-    /// caches.
+    /// The budget bounds what the sets take, not their number (Issue #2101):
+    /// a set of many documents evicts as many small ones as it needs the room
+    /// of, and no more.
     #[test]
-    fn capacity_is_not_reserved_up_front() {
+    fn a_large_set_evicts_the_small_ones_it_needs_the_room_of() {
+        let small = set(&[1]);
+        let large = set(&(0..2_000).collect::<Vec<_>>());
+        let keys: Vec<String> = (0..60).map(|i| format!("small {i:02}")).collect();
+        let each = entry(&keys[0], shared_copy_bytes(&small));
+        let cache = QueryFilterCache::new(60 * each);
+        for key in &keys {
+            cache.put(key, small.clone());
+        }
+        assert_eq!(cache.len(), 60);
+        assert_eq!(cache.stats().memory_usage, 60 * each, "the budget is full");
+
+        cache.put("large one", large.clone());
+        // The room of an entry in the index is not free yet: the index is
+        // shrunk when half of the entries are gone.
+        let gone = 60 + 1 - cache.len();
+        let needed = shared_copy_bytes(&large).div_ceil(each);
+        assert!(
+            (needed..=needed + 3).contains(&gone),
+            "{gone} gone, {needed} needed"
+        );
+        assert_eq!(cache.get("large one").as_deref(), Some(&large));
+        for (i, key) in keys.iter().enumerate() {
+            assert_eq!(cache.get(key).is_some(), i >= gone, "{key}, {gone} gone");
+        }
+        assert!(cache.stats().memory_usage <= 60 * each);
+    }
+
+    /// A set put again for its key takes the place of the one before, in the
+    /// account too.
+    #[test]
+    fn a_set_put_again_is_accounted_once() {
+        let cache = QueryFilterCache::new(BUDGET);
+        cache.put("k", set(&(0..1_000).collect::<Vec<_>>()));
+        let one = cache.stats().memory_usage;
+        cache.put("k", set(&(0..1_000).collect::<Vec<_>>()));
+        assert_eq!((cache.len(), cache.stats().memory_usage), (1, one));
+        cache.put("k", set(&[1]));
+        assert_eq!(
+            cache.stats().memory_usage,
+            entry("k", shared_copy_bytes(&set(&[1])))
+        );
+    }
+
+    /// Issue #2101: a set larger than the whole budget is given back but not
+    /// cached, and the others stay. Only its key is held, so that no caller
+    /// is asked to compute the set for the cache again.
+    #[test]
+    fn a_set_larger_than_the_budget_leaves_the_others() {
+        let small = set(&[1]);
+        let large = set(&(0..2_000).collect::<Vec<_>>());
+        let small_entry = entry("a", shared_copy_bytes(&small));
+        let large_entry = entry("large", shared_copy_bytes(&large));
+        assert!(2 * small_entry + entry("large", 0) < large_entry);
+
+        for (budget, fits) in [(large_entry - 1, false), (large_entry, true)] {
+            let cache = QueryFilterCache::new(budget);
+            cache.put("a", small.clone());
+            cache.put("b", small.clone());
+            assert_eq!(*cache.put("large", large.clone()), large, "budget {budget}");
+            assert_eq!(cache.get("large").is_some(), fits, "budget {budget}");
+            if fits {
+                assert_eq!(cache.len(), 1, "it takes the whole budget");
+                continue;
+            }
+            assert_eq!(found(&cache.lookup_or_claim("large")), "unavailable");
+            assert_eq!(cache.get("a").as_deref(), Some(&small));
+            assert_eq!(cache.get("b").as_deref(), Some(&small));
+            assert_eq!(cache.len(), 3);
+            assert_eq!(
+                cache.stats().memory_usage,
+                2 * small_entry + entry("large", 0)
+            );
+        }
+    }
+
+    /// Issue #2101: a claim whose set does not fit gives the set back and
+    /// releases the key, which is not claimed again.
+    #[test]
+    fn a_claim_whose_set_does_not_fit_is_not_claimed_again() {
+        let large = set(&(0..2_000).collect::<Vec<_>>());
+        let cache = QueryFilterCache::new(1_000);
+
+        let Lookup::Claimed(claim) = cache.lookup_or_claim("k") else {
+            panic!("a missing key is claimed");
+        };
+        assert_eq!(*claim.put(large.clone()), large);
+
+        assert_eq!(found(&cache.lookup_or_claim("k")), "unavailable");
+        assert_eq!(found(&cache.lookup_or_claim("k")), "unavailable");
+        assert_eq!((cache.stats().hits, cache.stats().misses), (0, 3));
+        let state = cache.inner.as_ref().unwrap().lock();
+        assert!(state.claimed.is_empty(), "the claim is released");
+    }
+
+    /// Issue #2101: in a full cache, a set that does not fit takes the room of
+    /// its key, not of its documents.
+    #[test]
+    fn a_set_larger_than_the_budget_costs_a_full_cache_one_entry() {
+        let small = set(&[1]);
+        let each = entry("small 0", shared_copy_bytes(&small));
+        let cache = QueryFilterCache::new(6 * each);
+        for i in 0..6 {
+            cache.put(&format!("small {i}"), small.clone());
+        }
+        assert_eq!(cache.stats().memory_usage, 6 * each, "the budget is full");
+
+        cache.put("large", set(&(0..2_000).collect::<Vec<_>>()));
+        assert_eq!(found(&cache.lookup_or_claim("large")), "unavailable");
+        for i in 0..6 {
+            assert_eq!(cache.get(&format!("small {i}")).is_some(), i > 0, "{i}");
+        }
+    }
+
+    /// Issue #2101: a key that does not fit in the budget by itself, which
+    /// could not be marked either, is not claimed.
+    #[test]
+    fn a_key_that_does_not_fit_is_not_claimed() {
+        let longest = "k".repeat(100);
+        let cache = QueryFilterCache::new(entry(&longest, 0));
+        assert_eq!(found(&cache.lookup_or_claim(&longest)), "claimed");
+        let longer = "k".repeat(101);
+        assert_eq!(found(&cache.lookup_or_claim(&longer)), "unavailable");
+        assert_eq!(*cache.put(&longer, set(&[1])), set(&[1]));
+        assert_eq!((cache.len(), cache.stats().misses), (0, 2));
+    }
+
+    /// None of the budget is reserved up front (Issue #1431): a `usize::MAX`
+    /// budget, whose table could never be allocated, still caches.
+    #[test]
+    fn budget_is_not_reserved_up_front() {
         let cache = QueryFilterCache::new(usize::MAX);
-        cache.put("k".to_string(), set(&[1, 2]));
+        cache.put("k", set(&[1, 2]));
 
         let got = cache.get("k").expect("entry should be present");
         assert_eq!(got.iter().collect::<Vec<_>>(), vec![1, 2]);
@@ -387,20 +622,20 @@ mod tests {
         match lookup {
             Lookup::Hit(_) => "hit",
             Lookup::Claimed(_) => "claimed",
-            Lookup::Busy => "busy",
+            Lookup::Unavailable => "unavailable",
         }
     }
 
     /// Issue #1884: a missing key is claimed by its first caller only. While
-    /// the claim is held, the key is busy for the others, and another key is
+    /// the claim is held, the set is unavailable to the others, and another key is
     /// free; once the claim puts its set, the key is a hit.
     #[test]
     fn a_missing_key_is_claimed_once_until_its_set_is_put() {
-        let cache = QueryFilterCache::new(4);
+        let cache = QueryFilterCache::new(BUDGET);
 
         let claim = cache.lookup_or_claim("k");
         assert_eq!(found(&claim), "claimed");
-        assert_eq!(found(&cache.lookup_or_claim("k")), "busy");
+        assert_eq!(found(&cache.lookup_or_claim("k")), "unavailable");
         assert_eq!(found(&cache.lookup_or_claim("other")), "claimed");
         let Lookup::Claimed(claim) = claim else {
             unreachable!()
@@ -412,14 +647,18 @@ mod tests {
             other => panic!("expected a hit, found {}", found(&other)),
         }
         assert_eq!(cache.stats().hits, 1);
-        assert_eq!(cache.stats().misses, 3, "a claim and a busy key are misses");
+        assert_eq!(
+            cache.stats().misses,
+            3,
+            "a claim and a claimed key are misses"
+        );
     }
 
     /// Issue #1884: a claim dropped without a set, as when computing the set
     /// failed, releases the key, so the next caller claims it again.
     #[test]
     fn a_claim_dropped_without_a_set_releases_the_key() {
-        let cache = QueryFilterCache::new(4);
+        let cache = QueryFilterCache::new(BUDGET);
 
         let claim = cache.lookup_or_claim("k");
         assert_eq!(found(&claim), "claimed");
@@ -435,8 +674,8 @@ mod tests {
     fn a_disabled_cache_claims_nothing() {
         let cache = QueryFilterCache::new(0);
 
-        assert_eq!(found(&cache.lookup_or_claim("k")), "busy");
-        assert_eq!(found(&cache.lookup_or_claim("k")), "busy");
+        assert_eq!(found(&cache.lookup_or_claim("k")), "unavailable");
+        assert_eq!(found(&cache.lookup_or_claim("k")), "unavailable");
         assert_eq!(cache.stats().misses, 2);
     }
 }

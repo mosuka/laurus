@@ -1,10 +1,12 @@
 //! An LRU map bounded by the heap bytes of its entries.
 //!
 //! The caches of a query reader are built on it: the posting lists of each
-//! segment (Issue [#2084](https://github.com/mosuka/laurus/issues/2084)) and
-//! the statistics of the terms searches looked up (Issue
-//! [#2095](https://github.com/mosuka/laurus/issues/2095)). Their entries range
-//! from a few bytes to megabytes, so a number of entries does not bound them.
+//! segment (Issue [#2084](https://github.com/mosuka/laurus/issues/2084)), the
+//! statistics of the terms searches looked up (Issue
+//! [#2095](https://github.com/mosuka/laurus/issues/2095)) and the document sets
+//! of filters (Issue [#2101](https://github.com/mosuka/laurus/issues/2101)).
+//! Their entries range from a few bytes to megabytes, so a number of entries
+//! does not bound them.
 
 use std::borrow::Borrow;
 use std::hash::Hash;

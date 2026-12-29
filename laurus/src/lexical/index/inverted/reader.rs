@@ -66,6 +66,10 @@ use crate::storage::{LoadingMode, Storage};
 /// the reader's (Issue #1200).
 pub(crate) const DEFAULT_MAX_CACHE_MEMORY: usize = 128 * 1024 * 1024;
 
+/// Default [`InvertedIndexReaderConfig::max_filter_cache_memory`] (128 MiB),
+/// shared with `InvertedIndexConfig` as [`DEFAULT_MAX_CACHE_MEMORY`] is.
+pub(crate) const DEFAULT_MAX_FILTER_CACHE_MEMORY: usize = 128 * 1024 * 1024;
+
 /// The most matching terms of a segment whose posting lists a top-k search
 /// of a constant-score multi-term query keeps unread (Issue #2045): those
 /// with the most documents. The number of Lucene's blended rewrite, which
@@ -94,10 +98,11 @@ pub struct InvertedIndexReaderConfig {
     /// Preload segments on open.
     pub preload_segments: bool,
 
-    /// Maximum number of entries in the snapshot-scoped query / filter result
-    /// cache (Issue #578). `0` disables the cache. See
-    /// [`QueryFilterCache`].
-    pub query_filter_cache_capacity: usize,
+    /// Maximum memory for the snapshot-scoped query / filter result cache
+    /// (Issue #578), in heap bytes. It is a budget of its own, beside
+    /// [`Self::max_cache_memory`], and none of it is reserved up front. `0`
+    /// disables the cache. Default: 128 MiB. See [`QueryFilterCache`].
+    pub max_filter_cache_memory: usize,
 
     /// Analyzer for query term analysis.
     pub analyzer: Arc<dyn Analyzer>,
@@ -109,10 +114,7 @@ impl std::fmt::Debug for InvertedIndexReaderConfig {
             .field("max_cache_memory", &self.max_cache_memory)
             .field("enable_posting_cache", &self.enable_posting_cache)
             .field("preload_segments", &self.preload_segments)
-            .field(
-                "query_filter_cache_capacity",
-                &self.query_filter_cache_capacity,
-            )
+            .field("max_filter_cache_memory", &self.max_filter_cache_memory)
             .field("analyzer", &self.analyzer.name())
             .finish()
     }
@@ -124,7 +126,7 @@ impl Default for InvertedIndexReaderConfig {
             max_cache_memory: DEFAULT_MAX_CACHE_MEMORY,
             enable_posting_cache: true,
             preload_segments: false,
-            query_filter_cache_capacity: 1024,
+            max_filter_cache_memory: DEFAULT_MAX_FILTER_CACHE_MEMORY,
             analyzer: Arc::new(
                 StandardAnalyzer::new().expect("StandardAnalyzer should be creatable"),
             ),
@@ -3138,7 +3140,7 @@ impl InvertedIndexReader {
             segment_readers,
             segment_infos: segments,
             cache_manager: Arc::new(CacheManager::new(config.max_cache_memory)),
-            query_cache: Arc::new(QueryFilterCache::new(config.query_filter_cache_capacity)),
+            query_cache: Arc::new(QueryFilterCache::new(config.max_filter_cache_memory)),
             config,
             closed: Arc::new(AtomicBool::new(false)),
             total_doc_count,
@@ -3172,8 +3174,8 @@ impl InvertedIndexReader {
         self.cache_manager.stats()
     }
 
-    /// Snapshot of the query / filter result cache hit / miss counters (Issue
-    /// #578).
+    /// Snapshot of the query / filter result cache hit / miss counters, and of
+    /// the heap it takes (Issue #578).
     pub fn query_cache_stats(
         &self,
     ) -> crate::lexical::index::inverted::query_cache::QueryFilterCacheStats {
@@ -3193,8 +3195,10 @@ impl InvertedIndexReader {
     ///
     /// `None`, so that the caller matches the query itself instead:
     ///
-    /// - when the cache is disabled (a capacity of 0): a set would be drained
+    /// - when the cache is disabled (a budget of 0): a set would be drained
     ///   and dropped on every call then (Issue #1743);
+    /// - when the query's set was found not to fit in the budget, or its key
+    ///   alone does not: the set would be dropped too (Issue #2101);
     /// - when another caller is computing the query's set.
     ///
     /// # Errors
@@ -3214,12 +3218,8 @@ impl InvertedIndexReader {
         };
         match self.query_cache.lookup_or_claim(&key) {
             Lookup::Hit(set) => Ok(Some(set)),
-            Lookup::Claimed(claim) => {
-                let set = Arc::new(self.drain_matching(query)?);
-                claim.put(Arc::clone(&set));
-                Ok(Some(set))
-            }
-            Lookup::Busy => Ok(None),
+            Lookup::Claimed(claim) => Ok(Some(claim.put(self.drain_matching(query)?))),
+            Lookup::Unavailable => Ok(None),
         }
     }
 
@@ -3231,10 +3231,10 @@ impl InvertedIndexReader {
     /// On a cache hit the stored [`RoaringTreemap`] is returned as a refcount
     /// bump. On a miss — or for an uncacheable query, i.e. one whose
     /// [`Query::cache_key`] is `None` — the query's matcher is drained into a
-    /// fresh bitmap; cacheable results are then stored for reuse. The returned
-    /// set is **score-independent** and excludes deleted documents (deletions
-    /// are filtered at the posting-iterator level, so a posting-derived matcher
-    /// never emits them).
+    /// fresh bitmap; cacheable results that fit in the cache's budget are then
+    /// stored for reuse. The returned set is **score-independent** and excludes
+    /// deleted documents (deletions are filtered at the posting-iterator level,
+    /// so a posting-derived matcher never emits them).
     ///
     /// # Arguments
     ///
@@ -3243,15 +3243,13 @@ impl InvertedIndexReader {
     /// # Returns
     ///
     /// An `Arc<RoaringTreemap>` of matching document ids, shared with the cache
-    /// when the query is cacheable.
+    /// when the cache holds it.
     pub fn matching_doc_ids(&self, query: &dyn Query) -> Result<Arc<RoaringTreemap>> {
         if let Some(key) = query.cache_key() {
             if let Some(cached) = self.query_cache.get(&key) {
                 return Ok(cached);
             }
-            let bitmap = Arc::new(self.drain_matching(query)?);
-            self.query_cache.put(key, Arc::clone(&bitmap));
-            Ok(bitmap)
+            Ok(self.query_cache.put(&key, self.drain_matching(query)?))
         } else {
             Ok(Arc::new(self.drain_matching(query)?))
         }

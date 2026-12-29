@@ -1425,13 +1425,13 @@ impl LexicalIndex for InvertedIndex {
 
         // Every field is set here, with no
         // `..InvertedIndexReaderConfig::default()`: it would mask the values
-        // configured on the index — the query/filter cache capacity
+        // configured on the index — the query/filter cache budget
         // (Issue #578) and the posting-cache settings (Issue #1200) — and it
         // builds a `StandardAnalyzer`, compiling its regex, only to drop it
         // at each reader (Issue #1819). The index has no preload setting.
         let reader_config = InvertedIndexReaderConfig {
             analyzer: self.config.analyzer.clone(),
-            query_filter_cache_capacity: self.config.query_filter_cache_capacity,
+            max_filter_cache_memory: self.config.max_filter_cache_memory,
             enable_posting_cache: self.config.enable_posting_cache,
             max_cache_memory: self.config.max_cache_memory,
             preload_segments: false,

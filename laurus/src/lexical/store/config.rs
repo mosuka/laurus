@@ -137,7 +137,7 @@ pub struct LexicalIndexConfigBuilder {
     max_merged_segment_bytes: Option<u64>,
     default_fields: Vec<String>,
     fields: HashMap<String, FieldOption>,
-    query_filter_cache_capacity: Option<usize>,
+    max_filter_cache_memory: Option<usize>,
     parsed_query_cache_capacity: Option<usize>,
     enable_posting_cache: Option<bool>,
     max_cache_memory: Option<usize>,
@@ -165,7 +165,7 @@ impl LexicalIndexConfigBuilder {
             max_merged_segment_bytes: None,
             default_fields: Vec::new(),
             fields: HashMap::new(),
-            query_filter_cache_capacity: None,
+            max_filter_cache_memory: None,
             parsed_query_cache_capacity: None,
             enable_posting_cache: None,
             max_cache_memory: None,
@@ -306,14 +306,16 @@ impl LexicalIndexConfigBuilder {
         self
     }
 
-    /// Set the maximum number of entries in the snapshot-scoped query / filter
-    /// result cache (Issue #578).
+    /// Set the budget of the snapshot-scoped query / filter result cache
+    /// (Issue #578), in bytes.
     ///
     /// Repeated filter clauses are memoised as document-id sets and reused
-    /// within a reader snapshot. `0` disables the cache.
-    /// Default: 1024
-    pub fn query_filter_cache_capacity(mut self, capacity: usize) -> Self {
-        self.query_filter_cache_capacity = Some(capacity);
+    /// within a reader snapshot. The budget bounds the heap they take (Issue
+    /// #2101). `0` disables the cache. See
+    /// [`InvertedIndexConfig::max_filter_cache_memory`].
+    /// Default: 128 MiB (134,217,728 bytes)
+    pub fn max_filter_cache_memory(mut self, bytes: usize) -> Self {
+        self.max_filter_cache_memory = Some(bytes);
         self
     }
 
@@ -393,8 +395,8 @@ impl LexicalIndexConfigBuilder {
         if !self.fields.is_empty() {
             config.fields = self.fields;
         }
-        if let Some(capacity) = self.query_filter_cache_capacity {
-            config.query_filter_cache_capacity = capacity;
+        if let Some(bytes) = self.max_filter_cache_memory {
+            config.max_filter_cache_memory = bytes;
         }
         if let Some(capacity) = self.parsed_query_cache_capacity {
             config.parsed_query_cache_capacity = capacity;

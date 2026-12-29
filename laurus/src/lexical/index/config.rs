@@ -196,14 +196,23 @@ pub struct InvertedIndexConfig {
     #[serde(default)]
     pub fields: HashMap<String, FieldOption>,
 
-    /// Maximum number of entries in the snapshot-scoped query / filter result
-    /// cache (Issue #578).
+    /// Budget of the snapshot-scoped query / filter result cache (Issue #578),
+    /// in bytes. Defaults to 128 MiB.
     ///
     /// Repeated filter clauses (tenancy, category, status, …) are memoised as
     /// document-id sets so they are evaluated once per reader snapshot instead
-    /// of on every request. `0` disables the cache. Defaults to `1024`.
-    #[serde(default = "default_query_filter_cache_capacity")]
-    pub query_filter_cache_capacity: usize,
+    /// of on every request. The budget bounds the heap that the sets and their
+    /// keys take (Issue #2101); the least recently used go first. A filter that
+    /// matches more than 1/16 of the documents takes about a bit for each
+    /// document of the index, and one that matches fewer about 2 bytes for
+    /// each match: of filters that match 1%, the default holds about 6,300 with
+    /// 1,000,000 documents, and about 65 with 100,000,000. If the filters your
+    /// searches repeat do not fit together, they are evaluated again: raise the
+    /// budget then. None of it is reserved up front. `0` disables the cache.
+    ///
+    /// It is a budget of its own, beside [`Self::max_cache_memory`].
+    #[serde(default = "default_max_filter_cache_memory")]
+    pub max_filter_cache_memory: usize,
 
     /// Maximum number of entries in the snapshot-scoped parsed-DSL query cache
     /// (Issue #590).
@@ -241,7 +250,8 @@ pub struct InvertedIndexConfig {
     /// search decoded when the search lets go of the list, so a running search
     /// can take it over the budget for that long (Issue #2084). The caches
     /// grow as they fill; building a reader reserves none of the budget
-    /// (Issue #1431). `0` disables them all.
+    /// (Issue #1431). `0` disables them all. The cache of filter results is not
+    /// among them: see [`Self::max_filter_cache_memory`].
     #[serde(default = "default_max_cache_memory")]
     pub max_cache_memory: usize,
 }
@@ -250,8 +260,10 @@ fn default_analyzer() -> Arc<dyn Analyzer> {
     Arc::new(StandardAnalyzer::new().expect("StandardAnalyzer should be creatable"))
 }
 
-fn default_query_filter_cache_capacity() -> usize {
-    1024
+/// serde default for [`InvertedIndexConfig::max_filter_cache_memory`] -- the
+/// reader's own default, as for [`default_max_cache_memory`].
+fn default_max_filter_cache_memory() -> usize {
+    crate::lexical::index::inverted::reader::DEFAULT_MAX_FILTER_CACHE_MEMORY
 }
 
 /// serde default for [`InvertedIndexConfig::max_merged_segment_bytes`].
@@ -281,7 +293,7 @@ impl Default for InvertedIndexConfig {
             default_fields: Vec::new(),
             shard_id: 0,
             fields: HashMap::new(),
-            query_filter_cache_capacity: default_query_filter_cache_capacity(),
+            max_filter_cache_memory: default_max_filter_cache_memory(),
             parsed_query_cache_capacity: default_parsed_query_cache_capacity(),
             enable_posting_cache: default_true(),
             max_cache_memory: default_max_cache_memory(),
@@ -301,10 +313,7 @@ impl std::fmt::Debug for InvertedIndexConfig {
             .field("max_merged_segment_bytes", &self.max_merged_segment_bytes)
             .field("analyzer", &self.analyzer.name())
             .field("default_fields", &self.default_fields)
-            .field(
-                "query_filter_cache_capacity",
-                &self.query_filter_cache_capacity,
-            )
+            .field("max_filter_cache_memory", &self.max_filter_cache_memory)
             .field(
                 "parsed_query_cache_capacity",
                 &self.parsed_query_cache_capacity,

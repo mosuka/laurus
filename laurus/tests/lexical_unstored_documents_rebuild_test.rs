@@ -21,7 +21,7 @@ fn store(option: FieldOption, filter_cache: usize) -> LexicalStore {
     let config = LexicalIndexConfig::builder()
         .add_field("v", option)
         .add_field("body", FieldOption::Text(TextOption::default()))
-        .query_filter_cache_capacity(filter_cache)
+        .max_filter_cache_memory(filter_cache)
         .build();
     LexicalStore::new(
         Arc::new(MemoryStorage::new(MemoryStorageConfig::default())),
@@ -96,7 +96,7 @@ fn a_rebuild_that_indexes_the_field_alike_keeps_the_documents_without_a_stored_v
         )
     };
     let value = |i: u64| DataValue::Int64(i as i64 * 100);
-    for filter_cache in [1024, 0] {
+    for filter_cache in [1 << 20, 0] {
         let store = store(integer(false, false), filter_cache);
         put(&store, 1..=4, value);
         store

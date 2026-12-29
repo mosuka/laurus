@@ -21,7 +21,7 @@ use laurus::{DataValue, Document, TrackTotalHits};
 /// A store with `v` as an Integer and `body` as a text.
 fn store(filter_cache: usize) -> LexicalStore {
     let config = LexicalIndexConfig::builder()
-        .query_filter_cache_capacity(filter_cache)
+        .max_filter_cache_memory(filter_cache)
         .add_field("v", FieldOption::Integer(IntegerOption::default()))
         .add_field("body", FieldOption::Text(TextOption::default()))
         .build();
@@ -116,7 +116,7 @@ fn a_range_finds_the_same_documents_on_every_path_before_and_after_a_merge() {
     let mut wrong = Vec::new();
     let mut checked = 0;
     for split in [true, false] {
-        for filter_cache in [0, 16] {
+        for filter_cache in [0, 1 << 20] {
             let store = store(filter_cache);
             fill(&store, split);
             let before = found(&store);

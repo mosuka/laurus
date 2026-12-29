@@ -2015,6 +2015,14 @@ mod tests {
     use crate::storage::memory::MemoryStorageConfig;
     use std::sync::Arc;
 
+    /// A budget of the filter cache, in bytes, that holds every set of these
+    /// tests.
+    const FILTER_CACHE: usize = 1 << 20;
+
+    /// A budget of the filter cache, in bytes, that holds a key, but no set
+    /// of these tests that has a document.
+    const TOO_SMALL: usize = 300;
+
     #[allow(dead_code)]
     fn create_test_searcher() -> InvertedIndexSearcher {
         let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
@@ -2376,11 +2384,11 @@ mod tests {
                     .build(),
             )
         };
-        for (capacity, recorded) in [(1024, false), (0, true)] {
+        for (budget, recorded) in [(FILTER_CACHE, false), (0, true)] {
             let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
             let config = LexicalIndexConfig::Inverted(InvertedIndexConfig {
                 use_compound: false,
-                query_filter_cache_capacity: capacity,
+                max_filter_cache_memory: budget,
                 ..Default::default()
             });
             let store = LexicalStore::new(storage.clone(), config).unwrap();
@@ -2399,7 +2407,7 @@ mod tests {
                 }
                 store.refresh().unwrap();
             }
-            let what = format!("capacity {capacity}, recorded ids {recorded}");
+            let what = format!("budget {budget}, recorded ids {recorded}");
 
             let reader = store.reader_for_tests().unwrap();
             let inverted = reader
@@ -2435,7 +2443,7 @@ mod tests {
             let mut ids: Vec<u64> = hits.iter().map(|hit| hit.doc_id).collect();
             ids.sort_unstable();
             assert_eq!(ids, [1, 2, 3, 4, 5], "{what}");
-            if capacity == 0 {
+            if budget == 0 {
                 assert_eq!(
                     inverted.query_cache_stats(),
                     before,
@@ -7559,10 +7567,10 @@ mod tests {
                     .build(),
             )
         };
-        for (segments, capacity) in [(4u64, 1024), (4, 0), (1, 0)] {
+        for (segments, budget) in [(4u64, FILTER_CACHE), (4, 0), (1, 0)] {
             let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
             let config = LexicalIndexConfig::builder()
-                .query_filter_cache_capacity(capacity)
+                .max_filter_cache_memory(budget)
                 .build();
             let store = LexicalStore::new(storage, config).unwrap();
             for id in 0..40u64 {
@@ -7588,12 +7596,12 @@ mod tests {
                     .results();
                 assert_eq!(hits.len(), 40);
             };
-            let what = format!("{segments} segments, capacity {capacity}");
+            let what = format!("{segments} segments, budget {budget}");
             search();
             let first = inverted.query_cache_stats();
             search();
             let second = inverted.query_cache_stats();
-            if capacity == 0 {
+            if budget == 0 {
                 assert_eq!(second.hits + second.misses, 0, "{what}: {second:?}");
             } else {
                 assert_eq!(second.hits - first.hits, segments, "{what}: {second:?}");
@@ -7604,7 +7612,8 @@ mod tests {
 
     /// Cache-on must produce exactly the same result set as cache-off for a
     /// filtered boolean across a multi-segment index (exercises the fanout
-    /// path through `PerSegmentReaderView::matching_doc_ids`).
+    /// path through `PerSegmentReaderView::matching_doc_ids`), and so must a
+    /// cache that the filter's set does not fit in (Issue #2101).
     #[test]
     fn filter_clause_cache_matches_uncached_multi_segment() {
         use crate::Document;
@@ -7613,12 +7622,12 @@ mod tests {
         use crate::lexical::store::config::LexicalIndexConfig;
         use std::collections::BTreeSet;
 
-        // Build a 4-segment store with the given cache capacity. alpha = even
+        // Build a 4-segment store with the given cache budget. alpha = even
         // ids, beta = multiples of 3, so must(alpha) ∩ filter(beta) = ids % 6.
-        let build = |capacity: usize| -> LexicalStore {
+        let build = |budget: usize| -> LexicalStore {
             let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
             let config = LexicalIndexConfig::builder()
-                .query_filter_cache_capacity(capacity)
+                .max_filter_cache_memory(budget)
                 .build();
             let store = LexicalStore::new(storage, config).unwrap();
             for id in 0..400u64 {
@@ -7686,7 +7695,7 @@ mod tests {
                 .collect()
         };
 
-        let cached_set = run(&build(1024));
+        let cached_set = run(&build(FILTER_CACHE));
         let uncached_set = run(&build(0));
 
         assert_eq!(
@@ -7700,8 +7709,15 @@ mod tests {
         );
 
         let thirds: Vec<u64> = (0..400).filter(|id| id % 3 == 0).collect();
-        assert_eq!(list(&build(1024)), thirds, "filters alone, cached");
+        assert_eq!(list(&build(FILTER_CACHE)), thirds, "filters alone, cached");
         assert_eq!(list(&build(0)), thirds, "filters alone, not cached");
+
+        // Twice: the first search finds that the set does not fit.
+        let small = build(TOO_SMALL);
+        for time in ["first", "second"] {
+            assert_eq!(run(&small), uncached_set, "too small, {time} search");
+            assert_eq!(list(&small), thirds, "too small, {time} search");
+        }
     }
 
     // ----- Issue #587: Roaring-backed parallel boolean executor -----
@@ -8588,15 +8604,15 @@ mod tests {
     const COUNT_WORDS: [&str; 7] = ["word", "ward", "wore", "cord", "lord", "wood", "worm"];
 
     /// A `LexicalStore` of 120 documents for the count tests of Issue
-    /// #1856, committed as one segment or as three, with the filter cache
-    /// of `capacity` entries (0 for none).
+    /// #1856, committed as one segment or as three, with a filter cache of
+    /// `budget` bytes (0 for none).
     ///
     /// Document `i` holds `body` (`COUNT_WORDS[i % 7] alpha{i % 3} beta`),
     /// `title` (`t{i % 5}`), the integer `n` (`i`), the geo point `loc` and
     /// the geo3d point `pos`. Documents 5, 17 (first segment) and 50
     /// (second) are deleted, and document 3 is written again, as
     /// `word alpha2 beta`, in the last segment.
-    fn count_fixture(segments: u64, capacity: usize) -> crate::lexical::store::LexicalStore {
+    fn count_fixture(segments: u64, budget: usize) -> crate::lexical::store::LexicalStore {
         use crate::Document;
         use crate::lexical::core::field::{
             FieldOption, Geo3dOption, GeoOption, IntegerOption, TextOption,
@@ -8612,7 +8628,7 @@ mod tests {
             .add_field("n", FieldOption::Integer(IntegerOption::default()))
             .add_field("loc", FieldOption::Geo(GeoOption::default()))
             .add_field("pos", FieldOption::Geo3d(Geo3dOption::default()))
-            .query_filter_cache_capacity(capacity)
+            .max_filter_cache_memory(budget)
             .build();
         let store = LexicalStore::new(storage, config).unwrap();
         let doc = |i: u64, body: String| {
@@ -8839,8 +8855,8 @@ mod tests {
     #[test]
     fn count_matches_the_scored_count_of_every_kind_of_query() {
         let mut wrong = Vec::new();
-        for (segments, capacity) in [(1u64, 1024), (3, 1024), (3, 0)] {
-            let store = count_fixture(segments, capacity);
+        for (segments, budget) in [(1u64, FILTER_CACHE), (3, FILTER_CACHE), (3, 0)] {
+            let store = count_fixture(segments, budget);
             let reader = store.reader_for_tests().unwrap();
             let held = reader
                 .as_any()
@@ -8857,7 +8873,7 @@ mod tests {
                     .total_hits();
                 if counted != scored || counted == 0 {
                     wrong.push(format!(
-                        "{name} on {segments} segments, cache {capacity}: \
+                        "{name} on {segments} segments, cache {budget}: \
                          count {counted}, scored {scored}"
                     ));
                 }
@@ -9041,8 +9057,8 @@ mod tests {
             }
         }
 
-        for capacity in [1024, 0] {
-            let store = count_fixture(3, capacity);
+        for budget in [FILTER_CACHE, 0] {
+            let store = count_fixture(3, budget);
             let searcher = InvertedIndexSearcher::from_arc(store.reader_for_tests().unwrap());
             let nearest = || -> Box<dyn Query> {
                 Box::new(Geo3dNearestQuery::new(
@@ -9063,7 +9079,7 @@ mod tests {
             ));
             if near != 5 || rest + 5 != all {
                 wrong.push(format!(
-                    "Geo3dNearestQuery k = 5, cache {capacity}: alone {near}, excluded from \
+                    "Geo3dNearestQuery k = 5, cache {budget}: alone {near}, excluded from \
                      {all}: {rest}"
                 ));
             }
@@ -9208,7 +9224,7 @@ mod tests {
     /// half a thousandth north of the center, in a fourth segment: the
     /// index's five nearest live points are documents 0, 7, 2, 3 and 4. Not
     /// spread, the same live documents are in one segment.
-    fn nearest_fixture(spread: bool, capacity: usize) -> crate::lexical::store::LexicalStore {
+    fn nearest_fixture(spread: bool, budget: usize) -> crate::lexical::store::LexicalStore {
         use crate::Document;
         use crate::lexical::core::field::{FieldOption, Geo3dOption, IntegerOption, TextOption};
         use crate::lexical::store::LexicalStore;
@@ -9220,7 +9236,7 @@ mod tests {
             .add_field("body", FieldOption::Text(TextOption::default()))
             .add_field("n", FieldOption::Integer(IntegerOption::default()))
             .add_field("pos", FieldOption::Geo3d(Geo3dOption::default()))
-            .query_filter_cache_capacity(capacity)
+            .max_filter_cache_memory(budget)
             .build();
         let store = LexicalStore::new(storage, config).unwrap();
         let doc = |i: u64, north: f64| {
@@ -9332,11 +9348,9 @@ mod tests {
         let total = |r: &LexicalSearchResults| r.total_hits.as_ref().map(|t| t.value);
 
         let mut wrong = Vec::new();
-        for capacity in [1024, 0] {
+        for budget in [FILTER_CACHE, 0] {
             let searchers = [true, false].map(|spread| {
-                let reader = nearest_fixture(spread, capacity)
-                    .reader_for_tests()
-                    .unwrap();
+                let reader = nearest_fixture(spread, budget).reader_for_tests().unwrap();
                 InvertedIndexSearcher::from_arc(reader)
             });
             let segments = searchers.each_ref().map(|s| {
@@ -9375,7 +9389,7 @@ mod tests {
                             });
                             let label = format!(
                                 "{name}, {order}, {limit} hits, timeout {timeout}, \
-                                 cache {capacity}"
+                                 cache {budget}"
                             );
                             for (parallel, [got, want]) in [false, true].into_iter().zip(&results) {
                                 let label = format!("{label}, parallel {parallel}");
@@ -9441,7 +9455,7 @@ mod tests {
                     .unwrap();
                 if got != want || Some(got) != total(&searched) {
                     wrong.push(format!(
-                        "{name}, cache {capacity}: count {got}, on one segment {want}, \
+                        "{name}, cache {budget}: count {got}, on one segment {want}, \
                          searched {:?}",
                         total(&searched)
                     ));
@@ -9649,7 +9663,7 @@ mod tests {
     #[test]
     fn a_fanned_out_search_drains_a_missing_filter_once() {
         let expected = expected_drain_hits();
-        let store = count_fixture(DRAIN_SEGMENTS, 1024);
+        let store = count_fixture(DRAIN_SEGMENTS, FILTER_CACHE);
         let filter = DrainCountingQuery::new(DRAIN_WAIT, false);
 
         assert_eq!(drain_search(&store, &filter).unwrap(), expected);
@@ -9680,7 +9694,7 @@ mod tests {
     #[test]
     fn a_failed_drain_leaves_the_filter_to_the_next_search() {
         let expected = expected_drain_hits();
-        let store = count_fixture(DRAIN_SEGMENTS, 1024);
+        let store = count_fixture(DRAIN_SEGMENTS, FILTER_CACHE);
         let filter = DrainCountingQuery::new(DRAIN_WAIT, true);
 
         let failed = drain_search(&store, &filter);
@@ -9693,6 +9707,58 @@ mod tests {
             built,
             "the third search built a matcher instead of reading the cached set"
         );
+    }
+
+    /// #2101: a filter whose set does not fit in the filter cache's budget is
+    /// drained on the whole reader once, to find that out. From then on, every
+    /// segment matches it on its own documents, as without the cache. The
+    /// caller that asks for the set itself still gets it.
+    #[test]
+    fn a_filter_that_does_not_fit_is_not_drained_again() {
+        let expected = expected_drain_hits();
+        let store = count_fixture(DRAIN_SEGMENTS, TOO_SMALL);
+        let filter = DrainCountingQuery::new(DRAIN_WAIT, false);
+
+        assert_eq!(drain_search(&store, &filter).unwrap(), expected);
+        let (whole, views) = filter.built();
+        assert_eq!(whole, 1, "drains of the first search");
+        for search in 1..=2 {
+            assert_eq!(drain_search(&store, &filter).unwrap(), expected);
+            assert_eq!(
+                filter.built(),
+                (whole, views + search * DRAIN_SEGMENTS),
+                "later search {search}: every segment matches the filter itself"
+            );
+        }
+
+        let reader = store.reader_for_tests().unwrap();
+        let inverted = reader
+            .as_any()
+            .downcast_ref::<InvertedIndexReader>()
+            .unwrap();
+        for _ in 0..2 {
+            let set = inverted.matching_doc_ids(&filter).unwrap();
+            assert_eq!(set.iter().collect::<Vec<u64>>(), expected);
+        }
+        let stats = inverted.query_cache_stats();
+        assert_eq!((stats.hits, stats.misses), (0, 2), "{stats:?}");
+        assert!(
+            (1..=TOO_SMALL).contains(&stats.memory_usage),
+            "only the key is held: {stats:?}"
+        );
+    }
+
+    /// #2101: with a budget that not even the filter's key fits in, no segment
+    /// drains the filter on the whole reader, as without the cache.
+    #[test]
+    fn a_filter_whose_key_does_not_fit_is_not_drained() {
+        let expected = expected_drain_hits();
+        let store = count_fixture(DRAIN_SEGMENTS, 100);
+        let filter = DrainCountingQuery::new(DRAIN_WAIT, false);
+        for search in 1..=2 {
+            assert_eq!(drain_search(&store, &filter).unwrap(), expected);
+            assert_eq!(filter.built(), (0, search * DRAIN_SEGMENTS), "{search}");
+        }
     }
 
     /// The clause of a [`ClauseErrorQuery`]: its documents, through a
