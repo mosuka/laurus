@@ -13,6 +13,7 @@
 #![allow(clippy::enum_variant_names)]
 
 mod analysis;
+mod cache_limits;
 mod commit;
 mod convert;
 mod embedder;

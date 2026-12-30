@@ -3,6 +3,7 @@
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
+use crate::cache_limits::RbQueryCacheLimits;
 use crate::commit_policy::RbCommitPolicy;
 use crate::convert::{document_to_hash, hash_to_document};
 use crate::errors::{closed_err, index_dir_err, laurus_err, with_context};
@@ -100,6 +101,8 @@ impl RbIndex {
     ///     Defaults to manual (the caller drives every commit). Pass
     ///     `Laurus::CommitPolicy.every_docs(n)` to auto-commit every `n`
     ///     applied documents.
+    ///   - `query_cache_limits:` (QueryCacheLimits, optional): limits of the
+    ///     memory the query caches take. Defaults to the engine's.
     ///
     /// # Errors
     ///
@@ -124,18 +127,26 @@ impl RbIndex {
                 Option<Option<&RbSchema>>,
                 Option<Option<&RbWalSyncPolicy>>,
                 Option<Option<&RbCommitPolicy>>,
+                Option<Option<&RbQueryCacheLimits>>,
             ),
             (),
         >(
             args.keywords,
             &[],
-            &["path", "schema", "wal_sync_policy", "commit_policy"],
+            &[
+                "path",
+                "schema",
+                "wal_sync_policy",
+                "commit_policy",
+                "query_cache_limits",
+            ],
         )?;
-        let (path, schema, wal_sync_policy, commit_policy) = kwargs.optional;
+        let (path, schema, wal_sync_policy, commit_policy, query_cache_limits) = kwargs.optional;
         let path = path.flatten();
         let schema_ref = schema.flatten();
         let wal_sync_policy = wal_sync_policy.flatten();
         let commit_policy = commit_policy.flatten();
+        let query_cache_limits = query_cache_limits.flatten();
 
         let rt = tokio::runtime::Runtime::new()
             .map_err(|e| Error::new(ruby.exception_runtime_error(), e.to_string()))?;
@@ -149,6 +160,7 @@ impl RbIndex {
         let (schema, storage, claim) = resolve_storage_and_schema(path.as_deref(), schema)?;
         let wal_sync_policy = wal_sync_policy.map(|p| p.inner);
         let commit_policy = commit_policy.map(|p| p.inner);
+        let query_cache_limits = query_cache_limits.map(|l| l.inner);
 
         let rt_for_build = rt.clone();
         let engine = without_gvl(move || -> Result<Engine, laurus::LaurusError> {
@@ -158,6 +170,9 @@ impl RbIndex {
             }
             if let Some(policy) = commit_policy {
                 builder = builder.commit_policy(policy);
+            }
+            if let Some(limits) = query_cache_limits {
+                builder = builder.query_cache_limits(limits);
             }
             // A build failure must not leave schema.toml/store/ behind to
             // block a retry (Issue #1308), so undo exactly what

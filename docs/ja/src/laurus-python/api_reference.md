@@ -12,6 +12,7 @@ class Index:
         schema: Schema | None = None,
         wal_sync_policy: WalSyncPolicy | None = None,
         commit_policy: CommitPolicy | None = None,
+        query_cache_limits: QueryCacheLimits | None = None,
     ) -> None: ...
 ```
 
@@ -23,6 +24,7 @@ class Index:
 | `schema` | `Schema \| None` | `None` | スキーマ定義。新規にファイルベース（またはインメモリ）インデックスを*作成*する場合のみ意味を持ちます。既存のファイルベースインデックスを再オープンする場合は省略（`None`）する必要があり、永続化済みのスキーマが代わりに読み込まれます。新規インデックスで省略した場合は空のスキーマが使用されます。 |
 | `wal_sync_policy` | `WalSyncPolicy \| None` | `None` | WAL の永続性ポリシー。`None` の場合はデフォルトのレコードごとの `fsync` を使用します。[WAL 同期ポリシー / 永続性](#wal-同期ポリシー--永続性)を参照してください。 |
 | `commit_policy` | `CommitPolicy \| None` | `None` | 自動コミットポリシー。`None` の場合はデフォルトの手動コミット（自動コミットなし）を使用します。[コミットポリシー / 自動コミット](#コミットポリシー--自動コミット)を参照してください。 |
+| `query_cache_limits` | `QueryCacheLimits \| None` | `None` | クエリのキャッシュが使うメモリの上限。`None` の場合はデフォルトを使用します。[クエリのキャッシュの上限](#クエリのキャッシュの上限)を参照してください。 |
 
 **ファイルベースインデックスの作成 vs 再オープン**（`path` を指定した場合）: `<path>/schema.toml` がまだ存在しない場合、この呼び出しは新規インデックスを**作成**し、`schema`（省略時は空のスキーマ）をそこに永続化します。`<path>/schema.toml` が既に存在する場合、この呼び出しは既存インデックスを**再オープン**します -- `schema` は省略しなければならず、指定すると `ValueError` になります（どちらのスキーマを優先すべきか曖昧になるため）。`path` がこの規約導入以前のレイアウト（`schema.toml` が無く、セグメントファイルが `path` 直下にある）のインデックスを含んでいる場合も `ValueError` になります。`path` に `store/` があり `schema.toml` がない場合も `ValueError` になります（Issue #1560）。`store/` に以前のインデックスのドキュメントが残っている可能性があるため、何も書き込まず何も削除しません。そのインデックスを開くには `schema.toml` を戻し、新しいインデックスを作るには `store/` を削除してください。このチェックより前の版は、そのような `store/` を新しいインデックスのストレージとして開き、そのドキュメントを返していました。同じ時に、ほかの呼び出し（同じプロセスでも、別のプロセスでも）が `path` のインデックスを作成または open している場合は、待たずにすぐ `RuntimeError` が発生します。その呼び出しが終わってからやり直してください（Issue #1665）。
 
@@ -391,6 +393,45 @@ for i in range(1_000):
 
 `commit_policy` を省略する（または `CommitPolicy.manual()` を渡す）と、
 デフォルトの手動コミットの動作が維持されます。
+
+### クエリのキャッシュの上限
+
+検索は、読んだものと計算したものを残し、次の検索で使い回します。`query_cache_limits` は、
+それに使うメモリの上限をバイト数で指定します。どちらの上限も、セグメントがいくつ
+あっても、インデックス全体に対するものです（Issue #2105）。
+
+```python
+class QueryCacheLimits:
+    def __init__(
+        self,
+        max_cache_memory: int | None = None,
+        max_filter_cache_memory: int | None = None,
+    ) -> None: ...
+```
+
+| パラメータ | デフォルト | 説明 |
+| :--- | :--- | :--- |
+| `max_cache_memory` | `None` (512 MiB) | 検索した語の posting list と統計が使うメモリの上限。増やす目安は [Posting キャッシュ](../concepts/search/lexical_search.md#posting-キャッシュposting-cache) を参照してください。 |
+| `max_filter_cache_memory` | `None` (128 MiB) | filter がマッチしたドキュメントが使うメモリの上限。入る filter の数は [フィルタ結果キャッシュ](../concepts/search/lexical_search.md#フィルタ結果キャッシュfilter-result-cache) を参照してください。 |
+
+省略した上限はデフォルトのままです。`0` にするとキャッシュを使いません。検索で
+見つかるドキュメントは同じですが、毎回すべてを読み、計算し直します。メモリを先に
+確保することはありません。上限はインデックスに保存されないので、開くたびに渡して
+ください。`reload()` の後も保たれます。
+
+負の数を渡すと `OverflowError` が発生します。どちらの上限も、同じ名前の属性で
+読めます。
+
+```python
+import laurus
+
+# posting list と語の統計に 1 GiB まで使います。
+limits = laurus.QueryCacheLimits(max_cache_memory=1024 * 1024 * 1024)
+index = laurus.Index(path="./myindex", query_cache_limits=limits)
+
+print(limits)
+# QueryCacheLimits(max_cache_memory=1073741824, max_filter_cache_memory=134217728)
+```
 
 ---
 

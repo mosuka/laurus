@@ -9,7 +9,7 @@ A keyword argument shown below with a `nil` default (such as `highlight: nil` or
 The primary entry point. Wraps the Laurus search engine.
 
 ```ruby
-Laurus::Index.new(path: nil, schema: nil, wal_sync_policy: nil, commit_policy: nil)
+Laurus::Index.new(path: nil, schema: nil, wal_sync_policy: nil, commit_policy: nil, query_cache_limits: nil)
 ```
 
 ### Constructor
@@ -20,6 +20,7 @@ Laurus::Index.new(path: nil, schema: nil, wal_sync_policy: nil, commit_policy: n
 | `schema:` | `Schema \| nil` | `nil` | Schema definition. Only meaningful when *creating* a new file-backed index (or an in-memory one); must be omitted when reopening an existing file-backed index -- the persisted schema is loaded instead. An empty schema is used when omitted for a new index. |
 | `wal_sync_policy:` | `WalSyncPolicy \| nil` | `nil` | Write-ahead log (WAL) durability policy. `nil` keeps the default per-record fsync. See [WAL sync policy & durability](#wal-sync-policy--durability). |
 | `commit_policy:` | `CommitPolicy \| nil` | `nil` | Auto-commit policy. `nil` keeps the default manual mode (the caller drives every `commit`). See [Commit policy & auto-commit](#commit-policy--auto-commit). |
+| `query_cache_limits:` | `QueryCacheLimits \| nil` | `nil` | Limits of the memory that the query caches take. `nil` keeps the defaults. See [Query cache limits](#query-cache-limits). |
 
 **Creating vs. reopening a file-backed index** (`path:` given): if `<path>/schema.toml` does not yet exist, this call **creates** a new index and persists `schema:` (or an empty schema, if omitted) to it. If `<path>/schema.toml` already exists, this call **reopens** the index -- `schema:` must be omitted, or an `ArgumentError` is raised (it would be ambiguous which schema should win). An `ArgumentError` is also raised if `path:` contains an index in the layout used before this convention was introduced (segment files directly under `path:`, no `schema.toml`), and if `path:` has a `store/` but no `schema.toml` (Issue #1560): the `store/` may hold the documents of an earlier index, so nothing is written or removed. Restore `schema.toml` to open that index, or remove `store/` to create a new one. A version older than this check opened such a `store/` as the new index's storage and served its documents. If another call (in this process or another) is creating or opening an index at `path:` at the same moment, a `RuntimeError` is raised at once instead of waiting; try again once it has finished (Issue #1665).
 
@@ -352,6 +353,44 @@ when the stores materialise buffered writes. Set them independently.
 # Auto-commit after every 1000 applied documents.
 policy = Laurus::CommitPolicy.every_docs(1000)
 index = Laurus::Index.new(path: "./myindex", commit_policy: policy)
+```
+
+### Query cache limits
+
+Searches keep what they read and compute, so that later searches need not do it
+again. `query_cache_limits:` limits the memory that this takes, in bytes. Each limit
+covers the whole index, however many segments it has (Issue #2105).
+
+#### QueryCacheLimits
+
+`Laurus::QueryCacheLimits` is an immutable value object holding both limits. Pass it
+to `Index.new(query_cache_limits:)`.
+
+```ruby
+Laurus::QueryCacheLimits.new(max_cache_memory: nil, max_filter_cache_memory: nil)
+```
+
+| Parameter | Default | Description |
+| :--- | :--- | :--- |
+| `max_cache_memory:` | `nil` (512 MiB) | Memory that the posting lists and the statistics of the terms searched may take. See [Posting Cache](../concepts/search/lexical_search.md#posting-cache) for when to raise it. |
+| `max_filter_cache_memory:` | `nil` (128 MiB) | Memory that the documents filters match may take. See [Filter Result Cache](../concepts/search/lexical_search.md#filter-result-cache) for how many filters fit. |
+
+A limit left out keeps its default. `0` turns the caches off: searches find the
+same documents, but read and compute everything each time. No memory is reserved
+up front. The limits are not stored in the index, so pass them each time you
+open it.
+
+A negative number raises `RangeError`, and a value that is not an `Integer`, such
+as `0.5`, raises `TypeError`. Both limits can be read back with methods
+of the same names.
+
+```ruby
+# Up to 1 GiB of posting lists and term statistics.
+limits = Laurus::QueryCacheLimits.new(max_cache_memory: 1024 * 1024 * 1024)
+index = Laurus::Index.new(path: "./myindex", query_cache_limits: limits)
+
+puts limits
+# QueryCacheLimits(max_cache_memory=1073741824, max_filter_cache_memory=134217728)
 ```
 
 ---

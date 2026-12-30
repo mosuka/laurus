@@ -37,7 +37,7 @@ The main entry point for creating and querying search indexes.
 
 ### Static Methods
 
-#### `Index.create(schema?, walSyncPolicy?, commitPolicy?)`
+#### `Index.create(schema?, walSyncPolicy?, commitPolicy?, queryCacheLimits?)`
 
 Create a new in-memory (ephemeral) index.
 
@@ -50,9 +50,12 @@ Create a new in-memory (ephemeral) index.
   - `commitPolicy` (CommitPolicy, optional) -- Auto-commit policy. Omit to keep
     the default (manual; caller-driven commits). See
     [Commit policy / auto-commit](#commit-policy--auto-commit).
+  - `queryCacheLimits` (QueryCacheLimits, optional) -- Limits of the memory that
+    the query caches take. Omit to keep the defaults. See
+    [Query cache limits](#query-cache-limits).
 - **Returns:** `Promise<Index>`
 
-#### `Index.open(name, schema?, walSyncPolicy?, commitPolicy?)`
+#### `Index.open(name, schema?, walSyncPolicy?, commitPolicy?, queryCacheLimits?)`
 
 Open or create a persistent index backed by OPFS.
 
@@ -74,6 +77,9 @@ Open or create a persistent index backed by OPFS.
   - `commitPolicy` (CommitPolicy, optional) -- Auto-commit policy. Omit to keep
     the default (manual; caller-driven commits). See
     [Commit policy / auto-commit](#commit-policy--auto-commit).
+  - `queryCacheLimits` (QueryCacheLimits, optional) -- Limits of the memory that
+    the query caches take. Omit to keep the defaults. See
+    [Query cache limits](#query-cache-limits).
 - **Returns:** `Promise<Index>`
 - **Throws:** if this OPFS index already has data persisted from before
   schema tracking was added, and `schema` was not supplied to complete
@@ -891,6 +897,51 @@ for (let i = 0; i < 10000; i++) {
   await index.putDocument(`doc${i}`, { title: `Document ${i}` });
 }
 // The engine has auto-committed 10 times; no explicit commit() required.
+```
+
+## Query cache limits
+
+Searches keep what they read and compute, so that later searches need not do it
+again. `queryCacheLimits` limits the memory that this takes, in bytes. Each limit
+covers the whole index, however many segments it has (Issue #2105).
+
+```typescript
+class QueryCacheLimits {
+  constructor(maxCacheMemory?: number, maxFilterCacheMemory?: number);
+  get maxCacheMemory(): number;
+  get maxFilterCacheMemory(): number;
+}
+```
+
+| Parameter | Default | Description |
+| :--- | :--- | :--- |
+| `maxCacheMemory` | 512 MiB | Memory that the posting lists and the statistics of the terms searched may take. See [Posting Cache](../concepts/search/lexical_search.md#posting-cache) for when to raise it. |
+| `maxFilterCacheMemory` | 128 MiB | Memory that the documents filters match may take. See [Filter Result Cache](../concepts/search/lexical_search.md#filter-result-cache) for how many filters fit. |
+
+A limit left out keeps its default. `0` turns the caches off: searches find the
+same documents, but read and compute everything each time. No memory is reserved
+up front. The limits are not stored in the index, so pass them each time you
+open it.
+
+`Index.create` and `Index.open` take over the object passed to them, also when
+they fail. Make a new `QueryCacheLimits` for each call: one that was already
+passed counts as omitted, without an error.
+
+Lower the limits if the page has little memory to spare: WebAssembly can address
+4 GiB in all, and does not give memory back to the browser once it has grown.
+
+```javascript
+import { Index, Schema, QueryCacheLimits } from "./pkg/laurus_wasm.js";
+
+const schema = new Schema();
+schema.addTextField("title");
+
+// Up to 64 MiB of posting lists and term statistics, and 16 MiB of filter results.
+const limits = new QueryCacheLimits(64 * 1024 * 1024, 16 * 1024 * 1024);
+console.log(limits.maxCacheMemory, limits.maxFilterCacheMemory);
+// 67108864 16777216
+
+const index = await Index.open("my-index", schema, undefined, undefined, limits);
 ```
 
 ## Schema

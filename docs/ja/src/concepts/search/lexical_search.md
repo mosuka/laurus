@@ -849,7 +849,8 @@ let config = LexicalIndexConfig::builder()
 
 サーバーは [`[index.query_cache]`](../../laurus-server/configuration.md#indexquery_cache-セクション)、
 `laurus serve` と [`laurus repl`](../../laurus-cli/commands.md#repl) は `--max-filter-cache-memory` で
-設定します。言語バインディングは、デフォルトの上限を使います。
+設定します。言語バインディングでは、インデックスを開くときに `QueryCacheLimits` で渡します。各言語の
+API リファレンスを参照してください。
 
 ## パース済みクエリキャッシュ（Parsed Query Cache）
 

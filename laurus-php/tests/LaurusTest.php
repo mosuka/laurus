@@ -2858,6 +2858,63 @@ class LaurusTest extends TestCase
         $this->assertCount(1, $idx->getDocuments("d1"));
     }
 
+    // ── Limits of the query caches (Issue #2105) ──────────────────────────
+    //
+    // What the caches take is not visible from PHP, so these tests cover the
+    // value object and that an index opens and searches with it.
+
+    public function testQueryCacheLimitsKeepTheDefaultOfAnOmittedLimit(): void
+    {
+        $mib = 1024 * 1024;
+        $read = fn ($limits) => [$limits->getMaxCacheMemory(), $limits->getMaxFilterCacheMemory()];
+        $this->assertSame([512 * $mib, 128 * $mib], $read(new Laurus\QueryCacheLimits()));
+        $this->assertSame([8192 * $mib, 128 * $mib], $read(new Laurus\QueryCacheLimits(8192 * $mib)));
+        $limits = new Laurus\QueryCacheLimits(null, 0);
+        $this->assertSame([512 * $mib, 0], $read($limits));
+        $this->assertSame(
+            "QueryCacheLimits(maxCacheMemory=536870912, maxFilterCacheMemory=0)",
+            (string) $limits
+        );
+    }
+
+    public function testQueryCacheLimitsRefuseANegativeNumber(): void
+    {
+        $cases = [
+            "maxCacheMemory" => fn () => new Laurus\QueryCacheLimits(-1),
+            "maxFilterCacheMemory" => fn () => new Laurus\QueryCacheLimits(null, -1),
+        ];
+        foreach ($cases as $name => $build) {
+            $e = $this->thrownBy($build);
+            $this->assertInstanceOf(\ValueError::class, $e, $name);
+            $this->assertSame("QueryCacheLimits: $name must be at least 0, got -1", $e->getMessage());
+        }
+    }
+
+    public function testSearchesMatchTheSameDocumentsWhateverTheQueryCacheLimits(): void
+    {
+        $cases = [
+            "null" => null,
+            "default" => new Laurus\QueryCacheLimits(),
+            "small" => new Laurus\QueryCacheLimits(4096, 4096),
+            "off" => new Laurus\QueryCacheLimits(0, 0),
+        ];
+        foreach ($cases as $label => $limits) {
+            $schema = new Laurus\Schema();
+            $schema->addTextField("title");
+            $idx = new Laurus\Index(null, $schema, null, null, $limits);
+            foreach (["a", "b", "c"] as $id) {
+                $idx->putDocument($id, ["title" => "rust $id"]);
+                $idx->commit();
+            }
+            // The second search is the one that the caches may answer.
+            for ($i = 0; $i < 2; $i++) {
+                $ids = $this->idsOf($idx->search("title:rust", 10)->getResults());
+                sort($ids);
+                $this->assertSame(["a", "b", "c"], $ids, $label);
+            }
+        }
+    }
+
     // ── Index directory layout (Issue #1059) ──────────────────────────────
     //
     // Before this change, `new Laurus\Index($path)` wrote segment files

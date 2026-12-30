@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use crate::cache_limits::WasmQueryCacheLimits;
 use crate::commit::WasmCommitPolicy;
 use crate::convert::unsigned_param;
 use crate::convert::{data_value_to_json, json_to_document, track_total_hits_param};
@@ -255,6 +256,8 @@ impl WasmIndex {
     /// * `commit_policy` - Optional auto-commit policy. Defaults to manual
     ///   (caller-driven commits) when omitted. Pass `CommitPolicy.everyDocs(n)`
     ///   to auto-commit every `n` documents.
+    /// * `query_cache_limits` - Optional limits of the memory the query caches
+    ///   take. The defaults apply when omitted.
     ///
     /// # Returns
     ///
@@ -270,6 +273,7 @@ impl WasmIndex {
         schema: Option<WasmSchema>,
         wal_sync_policy: Option<WasmWalSyncPolicy>,
         commit_policy: Option<WasmCommitPolicy>,
+        query_cache_limits: Option<WasmQueryCacheLimits>,
     ) -> Result<WasmIndex, JsValue> {
         let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
         let (js_embedders, runtime_analyzers, schema) = match schema {
@@ -301,6 +305,9 @@ impl WasmIndex {
         }
         if let Some(policy) = commit_policy {
             builder = builder.commit_policy(policy.inner);
+        }
+        if let Some(limits) = query_cache_limits {
+            builder = builder.query_cache_limits(limits.inner);
         }
 
         let engine = builder.build().await.map_err(laurus_err)?;
@@ -341,6 +348,8 @@ impl WasmIndex {
     /// * `commit_policy` - Optional auto-commit policy. Defaults to manual
     ///   (caller-driven commits) when omitted. Pass `CommitPolicy.everyDocs(n)`
     ///   to auto-commit every `n` documents.
+    /// * `query_cache_limits` - Optional limits of the memory the query caches
+    ///   take. The defaults apply when omitted.
     ///
     /// # Returns
     ///
@@ -357,6 +366,7 @@ impl WasmIndex {
         schema: Option<WasmSchema>,
         wal_sync_policy: Option<WasmWalSyncPolicy>,
         commit_policy: Option<WasmCommitPolicy>,
+        query_cache_limits: Option<WasmQueryCacheLimits>,
     ) -> Result<WasmIndex, JsValue> {
         let opfs = OpfsPersistence::open(&name).await?;
         let (js_embedders, runtime_analyzers, schema_candidate) = match schema {
@@ -384,6 +394,9 @@ impl WasmIndex {
         }
         if let Some(policy) = commit_policy {
             builder = builder.commit_policy(policy.inner);
+        }
+        if let Some(limits) = query_cache_limits {
+            builder = builder.query_cache_limits(limits.inner);
         }
 
         let engine = builder.build().await.map_err(laurus_err)?;
@@ -1402,7 +1415,7 @@ mod tests {
                 None,
             )
             .expect("addTextField must succeed");
-        let index = WasmIndex::create(Some(schema), None, None)
+        let index = WasmIndex::create(Some(schema), None, None, None)
             .await
             .expect("index creation must succeed");
         let doc = serde_wasm_bindgen::to_value(&serde_json::json!({
@@ -1550,7 +1563,7 @@ mod tests {
             )
             .expect("addTextField must succeed");
 
-        let index = WasmIndex::create(Some(schema), None, None)
+        let index = WasmIndex::create(Some(schema), None, None, None)
             .await
             .expect("index creation must succeed");
         let doc = serde_wasm_bindgen::to_value(&serde_json::json!({
@@ -1634,7 +1647,7 @@ mod tests {
         assert_eq!(restored.field_names(), schema.field_names());
         assert_eq!(restored.analyzer_names(), schema.analyzer_names());
 
-        let index = WasmIndex::create(Some(restored), None, None)
+        let index = WasmIndex::create(Some(restored), None, None, None)
             .await
             .expect("index creation must succeed");
         let doc = serde_wasm_bindgen::to_value(&serde_json::json!({ "title": "hello" })).unwrap();
@@ -1734,7 +1747,7 @@ mod tests {
             .to_string(),
         )
         .expect("fromToml accepts the entry; Index.create rejects it");
-        let Err(err) = WasmIndex::create(Some(schema), None, None).await else {
+        let Err(err) = WasmIndex::create(Some(schema), None, None, None).await else {
             panic!("a reserved analyzer name must be rejected");
         };
         let message = err.as_string().unwrap();
@@ -1753,7 +1766,7 @@ mod tests {
             .to_string(),
         )
         .expect("fromToml accepts the field; Index.create rejects it");
-        let Err(err) = WasmIndex::create(Some(schema), None, None).await else {
+        let Err(err) = WasmIndex::create(Some(schema), None, None, None).await else {
             panic!("a reserved field name must be rejected");
         };
         let message = err.as_string().unwrap();
@@ -1924,7 +1937,7 @@ mod tests {
     /// the token vectors themselves.
     async fn rescore_index(callback: Option<js_sys::Function>) -> WasmIndex {
         let embedded = callback.is_some();
-        let index = WasmIndex::create(Some(rescore_schema(callback.as_ref())), None, None)
+        let index = WasmIndex::create(Some(rescore_schema(callback.as_ref())), None, None, None)
             .await
             .expect("index creation must succeed");
         for doc in corpus().as_array().unwrap() {
@@ -2078,7 +2091,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        let Err(err) = WasmIndex::create(Some(schema), None, None).await else {
+        let Err(err) = WasmIndex::create(Some(schema), None, None, None).await else {
             panic!("a dimension mismatch must be rejected");
         };
         let message = err.as_string().unwrap();
@@ -2091,7 +2104,7 @@ mod tests {
     #[wasm_bindgen_test]
     async fn token_callback_must_return_numbers() {
         let callback = js_sys::Function::new_with_args("text, role", "return [[1, 'x']];");
-        let index = WasmIndex::create(Some(rescore_schema(Some(&callback))), None, None)
+        let index = WasmIndex::create(Some(rescore_schema(Some(&callback))), None, None, None)
             .await
             .unwrap();
         let doc = serde_wasm_bindgen::to_value(&serde_json::json!({ "tokens": "a" })).unwrap();
@@ -2269,7 +2282,7 @@ mod tests {
     ];
 
     async fn group_index() -> WasmIndex {
-        let index = WasmIndex::create(Some(rescore_schema(None)), None, None)
+        let index = WasmIndex::create(Some(rescore_schema(None)), None, None, None)
             .await
             .expect("index creation must succeed");
         for (id, title, vec) in GROUP_CHUNKS {
@@ -2487,7 +2500,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        let index = WasmIndex::create(Some(schema), None, None)
+        let index = WasmIndex::create(Some(schema), None, None, None)
             .await
             .expect("index creation must succeed");
         for doc in corpus().as_array().unwrap() {
@@ -2770,6 +2783,7 @@ mod tests {
     // every value of `BAD` to each parameter, collects the calls that did
     // not fail with the expected message, and asserts once.
 
+    use crate::cache_limits::WasmQueryCacheLimits;
     use crate::commit::WasmCommitPolicy;
     use crate::convert::unsigned_param_testing::{BAD, check};
     use crate::wal::WasmWalSyncPolicy;
@@ -3229,8 +3243,45 @@ mod tests {
             check(&mut m, "WalSyncPolicy.group", "maxRecords", case, result);
             let result = WasmWalSyncPolicy::group(None, Some(v), None);
             check(&mut m, "WalSyncPolicy.group", "maxBytes", case, result);
+            let result = WasmQueryCacheLimits::new(Some(v), None);
+            check(&mut m, "QueryCacheLimits", "maxCacheMemory", case, result);
+            let result = WasmQueryCacheLimits::new(None, Some(v));
+            check(
+                &mut m,
+                "QueryCacheLimits",
+                "maxFilterCacheMemory",
+                case,
+                result,
+            );
         }
         assert!(m.is_empty(), "{m:#?}");
+    }
+
+    /// Issue #2105: an omitted limit keeps its default, and the engine gets
+    /// the limits passed to `Index.create`. (`Index.open` needs OPFS, which
+    /// Node.js does not have.)
+    #[wasm_bindgen_test]
+    async fn an_index_takes_the_query_cache_limits() {
+        const MIB: usize = 1024 * 1024;
+        let new = |cache: Option<f64>, filter: Option<f64>| {
+            WasmQueryCacheLimits::new(cache, filter).unwrap()
+        };
+        for (limits, cache, filter) in [
+            (None, 512 * MIB, 128 * MIB),
+            (Some(new(None, None)), 512 * MIB, 128 * MIB),
+            (Some(new(Some(65536.0), None)), 65536, 128 * MIB),
+            (Some(new(None, Some(0.0))), 512 * MIB, 0),
+            (Some(new(Some(0.0), Some(7.0))), 0, 7),
+        ] {
+            if let Some(limits) = limits {
+                assert_eq!(limits.max_cache_memory(), cache as f64);
+                assert_eq!(limits.max_filter_cache_memory(), filter as f64);
+            }
+            let index = WasmIndex::create(None, None, None, limits).await.unwrap();
+            let engine = index.engine.query_cache_limits();
+            assert_eq!(engine.max_cache_memory, cache);
+            assert_eq!(engine.max_filter_cache_memory, filter);
+        }
     }
 
     /// An integer from 0 to 4294967295 behaves as before: `-0` is 0, the
@@ -3289,7 +3340,7 @@ mod tests {
                 None,
             )
             .expect("addTextField must succeed");
-        let index = WasmIndex::create(Some(schema), None, None)
+        let index = WasmIndex::create(Some(schema), None, None, None)
             .await
             .expect("index creation must succeed");
         let bodies = (0..5)
@@ -3585,7 +3636,9 @@ mod tests {
         schema
             .add_geo3d_field("position".to_string(), None, None, None, None)
             .unwrap();
-        let index = WasmIndex::create(Some(schema), None, None).await.unwrap();
+        let index = WasmIndex::create(Some(schema), None, None, None)
+            .await
+            .unwrap();
         for (id, lat, lon) in GEO_SHAPE_POINTS {
             let kind = if id == "inside_east" { "bar" } else { "cafe" };
             let doc = plain(serde_json::json!({
@@ -4057,7 +4110,7 @@ mod tests {
             .add_integer_field("count".to_string(), None, None, None, None)
             .expect("addIntegerField must succeed");
         schema.set_default_fields(vec!["body".to_string()]);
-        let index = WasmIndex::create(Some(schema), None, None)
+        let index = WasmIndex::create(Some(schema), None, None, None)
             .await
             .expect("index creation must succeed");
         for (i, body) in ["search engine", "search index", "engine room", "engin"]
@@ -4744,7 +4797,7 @@ mod tests {
             )
             .expect("addTextField must succeed");
         schema.set_default_fields(vec!["body".to_string()]);
-        let index = WasmIndex::create(Some(schema), None, None)
+        let index = WasmIndex::create(Some(schema), None, None, None)
             .await
             .expect("index creation must succeed");
         for (i, body) in bodies.iter().enumerate() {
@@ -5102,7 +5155,7 @@ mod tests {
             .add_integer_field("count".to_string(), None, None, None, None)
             .expect("addIntegerField must succeed");
         schema.set_default_fields(vec!["body".to_string()]);
-        let index = WasmIndex::create(Some(schema), None, None)
+        let index = WasmIndex::create(Some(schema), None, None, None)
             .await
             .expect("index creation must succeed");
         for (i, body) in bodies.iter().enumerate() {
