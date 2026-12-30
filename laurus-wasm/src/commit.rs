@@ -45,6 +45,13 @@ pub struct WasmCommitPolicy {
 
 #[wasm_bindgen(js_class = "CommitPolicy")]
 impl WasmCommitPolicy {
+    /// A copy for `Index.create` and `Index.open`, which leave the caller's
+    /// object as it is (Issue #2115).
+    #[wasm_bindgen(js_name = "__copy", skip_typescript)]
+    pub fn copy(&self) -> WasmCommitPolicy {
+        *self
+    }
+
     /// The manual policy: the engine commits only when `commit()` is called
     /// explicitly. This is the default when no policy is supplied.
     ///

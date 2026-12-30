@@ -51,6 +51,13 @@ pub struct WasmWalSyncPolicy {
 
 #[wasm_bindgen(js_class = "WalSyncPolicy")]
 impl WasmWalSyncPolicy {
+    /// A copy for `Index.create` and `Index.open`, which leave the caller's
+    /// object as it is (Issue #2115).
+    #[wasm_bindgen(js_name = "__copy", skip_typescript)]
+    pub fn copy(&self) -> WasmWalSyncPolicy {
+        *self
+    }
+
     /// The per-record durability policy: every WAL append is fsync'd before the
     /// write returns. This is the default and the safest policy.
     ///

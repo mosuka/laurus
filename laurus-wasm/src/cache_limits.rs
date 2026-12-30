@@ -15,9 +15,6 @@ use crate::convert::optional_unsigned_param;
 /// off. They are settings of the page, not of the index: they are not stored
 /// in it.
 ///
-/// `Index.create` and `Index.open` take over the object passed to them. Make a
-/// new one for each call: one that was already passed counts as omitted.
-///
 /// ```javascript
 /// import { Index, QueryCacheLimits } from "laurus-wasm";
 ///
@@ -36,6 +33,13 @@ pub struct WasmQueryCacheLimits {
 
 #[wasm_bindgen(js_class = "QueryCacheLimits")]
 impl WasmQueryCacheLimits {
+    /// A copy for `Index.create` and `Index.open`, which leave the caller's
+    /// object as it is (Issue #2115).
+    #[wasm_bindgen(js_name = "__copy", skip_typescript)]
+    pub fn copy(&self) -> WasmQueryCacheLimits {
+        *self
+    }
+
     /// Create the limits. An omitted one keeps its default.
     ///
     /// # Arguments

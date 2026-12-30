@@ -2,6 +2,10 @@
 
 use std::sync::Arc;
 
+use crate::arguments::{
+    CommitPolicyArgument, QueryCacheLimitsArgument, SchemaArgument, WalSyncPolicyArgument,
+    copy_argument,
+};
 use crate::cache_limits::WasmQueryCacheLimits;
 use crate::commit::WasmCommitPolicy;
 use crate::convert::unsigned_param;
@@ -31,6 +35,7 @@ use laurus::storage::Storage;
 use laurus::storage::memory::{MemoryStorage, MemoryStorageConfig};
 use laurus::{Engine, EngineBuilder};
 use wasm_bindgen::prelude::*;
+use wasm_bindgen_futures::future_to_promise;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -243,32 +248,46 @@ pub struct WasmIndex {
     opfs: Option<OpfsPersistence>,
 }
 
-#[wasm_bindgen(js_class = "Index")]
+/// The optional arguments of `Index.create` and `Index.open`.
+type IndexArguments = (
+    Option<WasmSchema>,
+    Option<WasmWalSyncPolicy>,
+    Option<WasmCommitPolicy>,
+    Option<WasmQueryCacheLimits>,
+);
+
+/// Copy the optional arguments of `Index.create` and `Index.open`, so that
+/// the caller can pass the same objects again (Issue #2115).
+///
+/// # Errors
+///
+/// Those of [`copy_argument`]. `context` is the method.
+fn copy_arguments(
+    context: &str,
+    schema: Option<SchemaArgument>,
+    wal_sync_policy: Option<WalSyncPolicyArgument>,
+    commit_policy: Option<CommitPolicyArgument>,
+    query_cache_limits: Option<QueryCacheLimitsArgument>,
+) -> Result<IndexArguments, JsValue> {
+    Ok((
+        copy_argument(context, "schema", "Schema", schema)?,
+        copy_argument(context, "walSyncPolicy", "WalSyncPolicy", wal_sync_policy)?,
+        copy_argument(context, "commitPolicy", "CommitPolicy", commit_policy)?,
+        copy_argument(
+            context,
+            "queryCacheLimits",
+            "QueryCacheLimits",
+            query_cache_limits,
+        )?,
+    ))
+}
+
 impl WasmIndex {
-    /// Create a new in-memory index (ephemeral, not persisted).
-    ///
-    /// # Arguments
-    ///
-    /// * `schema` - Schema definition. An empty schema is used when omitted.
-    /// * `wal_sync_policy` - Optional WAL durability policy. Defaults to
-    ///   per-record fsync when omitted. Pass `WalSyncPolicy.group()` to opt into
-    ///   group-commit batching.
-    /// * `commit_policy` - Optional auto-commit policy. Defaults to manual
-    ///   (caller-driven commits) when omitted. Pass `CommitPolicy.everyDocs(n)`
-    ///   to auto-commit every `n` documents.
-    /// * `query_cache_limits` - Optional limits of the memory the query caches
-    ///   take. The defaults apply when omitted.
-    ///
-    /// # Returns
-    ///
-    /// A new `Index` instance backed by in-memory storage.
+    /// `Index.create`, with the arguments already copied.
     ///
     /// # Errors
     ///
-    /// Rejects if `schema` defines a custom analyzer (via
-    /// `addAnalyzerDefinition` or `fromToml`) under a name reserved for a
-    /// built-in analyzer.
-    #[wasm_bindgen]
+    /// Those of [`Self::create_from_js`], except for wrong arguments.
     pub async fn create(
         schema: Option<WasmSchema>,
         wal_sync_policy: Option<WasmWalSyncPolicy>,
@@ -319,48 +338,11 @@ impl WasmIndex {
         })
     }
 
-    /// Open or create a persistent index backed by OPFS.
-    ///
-    /// If an index with the given name already exists in OPFS, its data
-    /// (and its persisted schema, if any) is loaded. Otherwise, a new
-    /// empty index is created.
-    ///
-    /// The field-schema part of `schema` is only used when *creating* a
-    /// new index (or backfilling one persisted before this method existed
-    /// -- see below); once a schema is persisted for this index, it always
-    /// wins and the `schema` argument's field definitions are ignored on
-    /// subsequent opens. `schema`'s embedder callbacks and runtime
-    /// analyzers, however, are **not** persisted (they can't be) and must
-    /// still be supplied on every call that needs them, including reopens.
-    ///
-    /// Data is automatically persisted to OPFS on each `commit()` call.
-    ///
-    /// # Arguments
-    ///
-    /// * `name` - Index name (used as the OPFS subdirectory name).
-    /// * `schema` - Schema definition, plus any embedder callbacks /
-    ///   runtime analyzers this session needs. Required the first time an
-    ///   index is created (or when opening one persisted before schema
-    ///   tracking was added); optional afterwards.
-    /// * `wal_sync_policy` - Optional WAL durability policy. Defaults to
-    ///   per-record fsync when omitted. Pass `WalSyncPolicy.group()` to opt into
-    ///   group-commit batching.
-    /// * `commit_policy` - Optional auto-commit policy. Defaults to manual
-    ///   (caller-driven commits) when omitted. Pass `CommitPolicy.everyDocs(n)`
-    ///   to auto-commit every `n` documents.
-    /// * `query_cache_limits` - Optional limits of the memory the query caches
-    ///   take. The defaults apply when omitted.
-    ///
-    /// # Returns
-    ///
-    /// A new `Index` instance backed by OPFS-persistent storage.
+    /// `Index.open`, with the arguments already copied.
     ///
     /// # Errors
     ///
-    /// Rejects if this OPFS index has data from before schema tracking was
-    /// added and `schema` was not supplied to complete the one-time
-    /// migration.
-    #[wasm_bindgen]
+    /// Those of [`Self::open_from_js`], except for wrong arguments.
     pub async fn open(
         name: String,
         schema: Option<WasmSchema>,
@@ -405,6 +387,129 @@ impl WasmIndex {
             engine: Arc::new(engine),
             storage,
             opfs: Some(opfs),
+        })
+    }
+}
+
+#[wasm_bindgen(js_class = "Index")]
+impl WasmIndex {
+    /// Create a new in-memory index (ephemeral, not persisted).
+    ///
+    /// The arguments are copied when this is called. The same objects can be
+    /// passed again, and changing them later does not change this index.
+    ///
+    /// # Arguments
+    ///
+    /// * `schema` - Schema definition. An empty schema is used when omitted.
+    /// * `wal_sync_policy` - Optional WAL durability policy. Defaults to
+    ///   per-record fsync when omitted. Pass `WalSyncPolicy.group()` to opt into
+    ///   group-commit batching.
+    /// * `commit_policy` - Optional auto-commit policy. Defaults to manual
+    ///   (caller-driven commits) when omitted. Pass `CommitPolicy.everyDocs(n)`
+    ///   to auto-commit every `n` documents.
+    /// * `query_cache_limits` - Optional limits of the memory the query caches
+    ///   take. The defaults apply when omitted.
+    ///
+    /// # Returns
+    ///
+    /// A new `Index` instance backed by in-memory storage.
+    ///
+    /// # Errors
+    ///
+    /// Rejects if `schema` defines a custom analyzer (via
+    /// `addAnalyzerDefinition` or `fromToml`) under a name reserved for a
+    /// built-in analyzer, or if an argument is not of its class or has been
+    /// freed.
+    #[wasm_bindgen(js_name = "create", unchecked_return_type = "Promise<Index>")]
+    pub fn create_from_js(
+        schema: Option<SchemaArgument>,
+        wal_sync_policy: Option<WalSyncPolicyArgument>,
+        commit_policy: Option<CommitPolicyArgument>,
+        query_cache_limits: Option<QueryCacheLimitsArgument>,
+    ) -> js_sys::Promise {
+        let arguments = copy_arguments(
+            "Index.create",
+            schema,
+            wal_sync_policy,
+            commit_policy,
+            query_cache_limits,
+        );
+        future_to_promise(async move {
+            let (schema, wal_sync_policy, commit_policy, query_cache_limits) = arguments?;
+            let index = Self::create(schema, wal_sync_policy, commit_policy, query_cache_limits);
+            Ok(index.await?.into())
+        })
+    }
+
+    /// Open or create a persistent index backed by OPFS.
+    ///
+    /// If an index with the given name already exists in OPFS, its data
+    /// (and its persisted schema, if any) is loaded. Otherwise, a new
+    /// empty index is created.
+    ///
+    /// The field-schema part of `schema` is only used when *creating* a
+    /// new index (or backfilling one persisted before this method existed
+    /// -- see below); once a schema is persisted for this index, it always
+    /// wins and the `schema` argument's field definitions are ignored on
+    /// subsequent opens. `schema`'s embedder callbacks and runtime
+    /// analyzers, however, are **not** persisted (they can't be) and must
+    /// still be supplied on every call that needs them, including reopens.
+    ///
+    /// Data is automatically persisted to OPFS on each `commit()` call.
+    ///
+    /// The arguments are copied when this is called. The same objects can be
+    /// passed again, and changing them later does not change this index.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - Index name (used as the OPFS subdirectory name).
+    /// * `schema` - Schema definition, plus any embedder callbacks /
+    ///   runtime analyzers this session needs. Required the first time an
+    ///   index is created (or when opening one persisted before schema
+    ///   tracking was added); optional afterwards.
+    /// * `wal_sync_policy` - Optional WAL durability policy. Defaults to
+    ///   per-record fsync when omitted. Pass `WalSyncPolicy.group()` to opt into
+    ///   group-commit batching.
+    /// * `commit_policy` - Optional auto-commit policy. Defaults to manual
+    ///   (caller-driven commits) when omitted. Pass `CommitPolicy.everyDocs(n)`
+    ///   to auto-commit every `n` documents.
+    /// * `query_cache_limits` - Optional limits of the memory the query caches
+    ///   take. The defaults apply when omitted.
+    ///
+    /// # Returns
+    ///
+    /// A new `Index` instance backed by OPFS-persistent storage.
+    ///
+    /// # Errors
+    ///
+    /// Rejects if this OPFS index has data from before schema tracking was
+    /// added and `schema` was not supplied to complete the one-time
+    /// migration, or if an argument is not of its class or has been freed.
+    #[wasm_bindgen(js_name = "open", unchecked_return_type = "Promise<Index>")]
+    pub fn open_from_js(
+        name: String,
+        schema: Option<SchemaArgument>,
+        wal_sync_policy: Option<WalSyncPolicyArgument>,
+        commit_policy: Option<CommitPolicyArgument>,
+        query_cache_limits: Option<QueryCacheLimitsArgument>,
+    ) -> js_sys::Promise {
+        let arguments = copy_arguments(
+            "Index.open",
+            schema,
+            wal_sync_policy,
+            commit_policy,
+            query_cache_limits,
+        );
+        future_to_promise(async move {
+            let (schema, wal_sync_policy, commit_policy, query_cache_limits) = arguments?;
+            let index = Self::open(
+                name,
+                schema,
+                wal_sync_policy,
+                commit_policy,
+                query_cache_limits,
+            );
+            Ok(index.await?.into())
         })
     }
 

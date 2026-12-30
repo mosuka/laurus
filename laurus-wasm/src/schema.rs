@@ -241,6 +241,7 @@ impl AnalyzerDefinitionInput {
 /// schema.setDefaultFields(["title"]);
 /// ```
 #[wasm_bindgen(js_name = "Schema")]
+#[derive(Clone)]
 pub struct WasmSchema {
     pub(crate) inner: Schema,
     /// JS callback embedders registered via `addEmbedder({ type: "callback" })`
@@ -256,6 +257,13 @@ pub struct WasmSchema {
 
 #[wasm_bindgen(js_class = "Schema")]
 impl WasmSchema {
+    /// A copy for `Index.create` and `Index.open`, which leave the caller's
+    /// object as it is (Issue #2115).
+    #[wasm_bindgen(js_name = "__copy", skip_typescript)]
+    pub fn copy(&self) -> WasmSchema {
+        self.clone()
+    }
+
     /// Create a new empty schema.
     #[wasm_bindgen(constructor)]
     pub fn new() -> Self {
