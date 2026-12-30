@@ -92,7 +92,7 @@ AND（`Must` 句と `Filter` 句、および `minimum_should_match` の下で数
 
 - Boolean クエリの `parallel` の検索は、句を 1 つずつ単独で検索するので、そこのフレーズは候補を全部読みます。
 - キャッシュできる `Filter` 句は、まだ[フィルタ結果キャッシュ](#フィルタ結果キャッシュfilter-result-cache)に無いときに、全部を読みます。
-- Boolean の scorer は句ごとに自分の matcher を持つので、一致したドキュメントの位置は、見つけるときと採点するときの 2 回読みます。
+- `Should` 句を数える Boolean クエリ（`Must` 句か `Filter` 句があって `minimum_should_match` が 1 以上、または、どちらも無くて 2 以上）は、下の block-max MaxScore で走らないときは、採点のために句ごとに別の matcher を持ちます。そのため、一致したドキュメントの位置は、見つけるときと採点するときの 2 回読みます。それ以外の Boolean クエリは、入れ子のものも含めて、ドキュメントを見つけた matcher からそのまま採点し、1 回だけ読みます（Issue #2121）。Lucene の `ConjunctionScorer`・`DisjunctionSumScorer` と同じです。
 
 - AND は、二相でない句があれば、それを先頭にして進みます。
 - Boolean クエリの中に入れ子にした OR・AND・除外は、句のどれかが二相なら、それ自身も二相です。
@@ -104,7 +104,7 @@ AND（`Must` 句と `Filter` 句、および `minimum_should_match` の下で数
 
 `minimum_should_match` の m が 1 を超えるとき（Issue #2036）、ドキュメントは `Should` 句のうち m 句に一致しなければなりません。そのため、上限によらず、どの m − 1 句も non-essential にできます。それらの句だけが持つドキュメントは、一致する句が足りないからです。Lucene の `WANDScorer` が句を tail に置くのと同じです。上位 k が埋まるまでと、総数を正確に数える間は、持つドキュメントの多い m − 1 句を non-essential にし、残りの句のドキュメントだけを候補にします。候補ごとに一致した句を数え、まだ読んでいない non-essential な句を足しても m に届かなくなったら落とし、m 句に一致したものだけを集めます。句は点数によらず数え、点数が 0 でも 1 句と数えます。1 つでもドキュメントに一致する句が m 句に満たない segment では、どのドキュメントも一致しません。ヒットとその点数は、これも Boolean の scorer とビット単位で同じです。`minimum_should_match` が 0 か 1 のクエリは、それが無いクエリと同じに走ります。
 
-`Must` 句を 1 つと `Should` 句を 1 つ以上持ち、`minimum_should_match` の無い Boolean クエリで、句がどれも上に挙げた種類なら、`parallel` でない上位 k 件の検索は、これも block-max MaxScore で走ります（Issue #2034）。Lucene がこの形のクエリを `ReqOptSumScorer` で走らせるのと同じです。`Must` 句が先頭に立ち、上位 k が埋まる前も後も、その句のドキュメントだけが候補になります。`Should` 句は、上位 k が埋まると上と同じく non-essential になり、それが無いと候補が上位 k に届かない間は、上限の大きい `Should` 句を必須にします。窓は `Must` 句が今いるドキュメントより前からは始めず、窓の中の全部の句の上限を足してもドキュメントが上位 k に入らなければ、その窓を飛ばします。ヒットとその点数は、これも Boolean の scorer とビット単位で同じです。`Must` 句を 2 つ以上持つクエリ（`Should` 句の有無を問わない）、`Must` 句と `Should` 句を持ち `minimum_should_match` のあるクエリ、`Filter` 句か `MustNot` 句のある Boolean クエリは、Boolean の scorer で走ります。Boolean の scorer は、`Must` 句がそろうドキュメントを先に求めてから採点します。
+`Must` 句を 1 つと `Should` 句を 1 つ以上持ち、`minimum_should_match` の無い Boolean クエリで、句がどれも上に挙げた種類なら、`parallel` でない上位 k 件の検索は、これも block-max MaxScore で走ります（Issue #2034）。Lucene がこの形のクエリを `ReqOptSumScorer` で走らせるのと同じです。`Must` 句が先頭に立ち、上位 k が埋まる前も後も、その句のドキュメントだけが候補になります。`Should` 句は、上位 k が埋まると上と同じく non-essential になり、それが無いと候補が上位 k に届かない間は、上限の大きい `Should` 句を必須にします。窓は `Must` 句が今いるドキュメントより前からは始めず、窓の中の全部の句の上限を足してもドキュメントが上位 k に入らなければ、その窓を飛ばします。ヒットとその点数は、これも Boolean の scorer とビット単位で同じです。`Must` 句を 2 つ以上持つクエリ（`Should` 句の有無を問わない）、`Must` 句と `Should` 句を持ち `minimum_should_match` のあるクエリ、`Filter` 句か `MustNot` 句のある Boolean クエリは、Boolean 自身の matcher と scorer で走ります。matcher は、句がそろうドキュメントを見つけてから、そこで句を採点します。上位 k が埋まると、句の上限を足しても k 番目の点数を越えない block は飛ばします。
 
 ### ConstantScoreQuery
 

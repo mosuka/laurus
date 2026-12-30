@@ -7,13 +7,18 @@ use roaring::RoaringTreemap;
 use crate::error::Result;
 use crate::lexical::index::inverted::per_segment_view::PerSegmentReaderView;
 use crate::lexical::index::inverted::reader::InvertedIndexReader;
+use crate::lexical::query::clause_sum::{
+    ClauseSumMatcher, ClauseSumScorer, ConjunctionScores, DisjunctionScores, ScoredClause,
+};
 use crate::lexical::query::constant_score::ConstantScoreQuery;
 use crate::lexical::query::matcher::{
-    ConjunctionMatcher, ConjunctionNotMatcher, DisjunctionMatcher, EmptyMatcher, Matcher,
-    MinShouldMatchMatcher, PreComputedMatcher,
+    ConjunctionMatcher, ConjunctionNotMatcher, DisjunctionMatcher, EmptyMatcher, LeafMatcher,
+    Matcher, MinShouldMatchMatcher, PreComputedMatcher,
 };
-use crate::lexical::query::scorer::{ConstantScorer, Scorer};
-use crate::lexical::query::{HighlightTerm, Query, QueryShape, check_query_boost};
+use crate::lexical::query::scorer::{ConstantScorer, LeafScorer, Scorer, clause_matcher_scorer};
+use crate::lexical::query::{
+    ClauseMatcher, HighlightTerm, MatcherScorer, Query, QueryShape, check_query_boost,
+};
 use crate::lexical::reader::LexicalIndexReader;
 
 /// Occurrence requirements for boolean clauses.
@@ -223,7 +228,7 @@ fn cached_filter_doc_ids(
 /// With `two_phase`, for a consumer that moves the matcher in two phases
 /// (Issue #579), a clause not served from the cache gives its two-phase
 /// matcher, not moved to a match, when it has one.
-fn clause_matcher(
+fn lone_required_matcher(
     clause: &BooleanClause,
     reader: &dyn LexicalIndexReader,
     two_phase: bool,
@@ -258,11 +263,15 @@ fn cached_filter_matcher(
 
 /// The matchers of a conjunction's `required` clauses, each its two-phase
 /// matcher (Issue #579) or its cached set, in the clauses' order; `None`
-/// when one of them can match nothing.
+/// when one of them can match nothing. With `scored`, a `Must` clause that
+/// makes its scorer with its matcher gives both (Issue #2121).
 ///
-/// A clause with an [`index_cost_estimate`](Query::index_cost_estimate),
-/// such as a geo query, is made last (Issue #1951), in the order of the
-/// estimates. Its lead is the cheapest of the clauses that give their
+/// The clauses are made in their order, but a `Filter` clause after the
+/// others (Issue #2121): its cached set is copied for each search, which a
+/// clause that matches nothing spares, as over many small segments one often
+/// does. A clause with an [`index_cost_estimate`](Query::index_cost_estimate),
+/// such as a geo query, is made after all of them (Issue #1951), in the order
+/// of the estimates. Its lead is the cheapest of the clauses that give their
 /// documents: those without an estimate, and those before it that walk
 /// their index; a clause that checks from DocValues gives none, as its
 /// approximation is every id. It checks the lead's documents from DocValues
@@ -273,49 +282,63 @@ fn cached_filter_matcher(
 fn conjunction_matchers(
     required: &[&BooleanClause],
     reader: &dyn LexicalIndexReader,
-) -> Result<Option<Vec<Box<dyn Matcher>>>> {
-    let mut matchers: Vec<Option<Box<dyn Matcher>>> = Vec::with_capacity(required.len());
+    scored: bool,
+) -> Result<Option<Vec<ClauseMatcher>>> {
+    let make = |clause: &BooleanClause| -> Result<ClauseMatcher> {
+        if scored && clause.occur == Occur::Must {
+            clause.query.clause_matcher(reader, true)
+        } else {
+            Ok((two_phase_or_matcher(clause.query.as_ref(), reader)?, None))
+        }
+    };
+    let mut made: Vec<Option<ClauseMatcher>> = Vec::new();
+    made.resize_with(required.len(), || None);
+    let slots = |filters: bool| {
+        let clauses = required.iter().enumerate();
+        clauses.filter(move |(_, clause)| (clause.occur == Occur::Filter) == filters)
+    };
     let mut deferred = Vec::new();
     // The cost of the cheapest clause that gives its documents.
     let mut lead_cost = u64::MAX;
-    for &clause in required {
-        let matcher = match cached_filter_matcher(clause, reader)? {
-            Some(matcher) => matcher,
+    for (slot, &clause) in slots(false).chain(slots(true)) {
+        let clause_made = match cached_filter_matcher(clause, reader)? {
+            Some(matcher) => (matcher, None),
             None => {
                 if let Some(estimate) = clause.query.index_cost_estimate(reader)? {
-                    deferred.push((matchers.len(), clause, estimate));
-                    matchers.push(None);
+                    deferred.push((slot, estimate));
                     continue;
                 }
-                two_phase_or_matcher(clause.query.as_ref(), reader)?
+                make(clause)?
             }
         };
-        if matcher.is_exhausted() {
+        if clause_made.0.is_exhausted() {
             return Ok(None);
         }
-        lead_cost = lead_cost.min(matcher.cost());
-        matchers.push(Some(matcher));
+        lead_cost = lead_cost.min(clause_made.0.cost());
+        made[slot] = Some(clause_made);
     }
-    deferred.sort_by_key(|&(_, _, estimate)| estimate);
-    for (slot, clause, estimate) in deferred {
-        let matcher = match clause
+    // By the estimate, and in the clauses' order where they are equal.
+    deferred.sort_by_key(|&(slot, estimate)| (estimate, slot));
+    for (slot, estimate) in deferred {
+        let clause = required[slot];
+        let clause_made = match clause
             .query
             .doc_values_matcher_scorer(reader, lead_cost, estimate)?
         {
-            Some((matcher, _)) => matcher,
+            Some((matcher, scorer)) => (matcher, Some(scorer)),
             None => {
                 // It walks its index and gives its documents.
-                let matcher = two_phase_or_matcher(clause.query.as_ref(), reader)?;
-                lead_cost = lead_cost.min(matcher.cost());
-                matcher
+                let walked = make(clause)?;
+                lead_cost = lead_cost.min(walked.0.cost());
+                walked
             }
         };
-        if matcher.is_exhausted() {
+        if clause_made.0.is_exhausted() {
             return Ok(None);
         }
-        matchers[slot] = Some(matcher);
+        made[slot] = Some(clause_made);
     }
-    Ok(Some(matchers.into_iter().flatten().collect()))
+    Ok(Some(made.into_iter().flatten().collect()))
 }
 
 /// The smallest of `costs`, by slot, but the one at `slot`, and of `floor`:
@@ -327,14 +350,28 @@ fn cheapest_but(costs: impl Iterator<Item = (usize, u64)>, slot: usize, floor: u
         .fold(floor, |cheapest, (_, cost)| cheapest.min(cost))
 }
 
+/// The cost of the cheapest of a conjunction's clauses `made`, which bounds
+/// the documents the conjunction gives.
+fn cheapest(made: &[ClauseMatcher]) -> u64 {
+    made.iter()
+        .map(|(matcher, _)| matcher.cost())
+        .min()
+        .unwrap_or(0)
+}
+
 /// The conjunction of `matchers`: with `two_phase`, not moved to a match
 /// (Issue #579).
 fn conjunction(matchers: Vec<Box<dyn Matcher>>, two_phase: bool) -> Result<Box<dyn Matcher>> {
-    Ok(Box::new(if two_phase {
-        ConjunctionMatcher::approximate(matchers)?
+    Ok(Box::new(aligned(matchers, two_phase)?))
+}
+
+/// [`conjunction`], not boxed.
+fn aligned(matchers: Vec<Box<dyn Matcher>>, two_phase: bool) -> Result<ConjunctionMatcher> {
+    if two_phase {
+        ConjunctionMatcher::approximate(matchers)
     } else {
-        ConjunctionMatcher::new(matchers)?
-    }))
+        ConjunctionMatcher::new(matchers)
+    }
 }
 
 /// The exclusion of `negatives` from `positive`: with `two_phase`, not moved
@@ -465,19 +502,16 @@ impl BooleanQuery {
             let (mut positive_matcher, mut positive_lead) = if !required_clauses.is_empty() {
                 if required_clauses.len() == 1 {
                     // Single required clause
-                    let matcher = clause_matcher(required_clauses[0], reader, two_phase)?;
+                    let matcher = lone_required_matcher(required_clauses[0], reader, two_phase)?;
                     let lead = matcher.cost();
                     (matcher, lead)
                 } else {
                     // Multiple required clauses - use ConjunctionMatcher
-                    let Some(matchers) = conjunction_matchers(&required_clauses, reader)? else {
+                    let Some(made) = conjunction_matchers(&required_clauses, reader, false)? else {
                         return Ok(Box::new(EmptyMatcher::new()));
                     };
-                    let lead = matchers
-                        .iter()
-                        .map(|matcher| matcher.cost())
-                        .min()
-                        .unwrap_or(0);
+                    let lead = cheapest(&made);
+                    let matchers = made.into_iter().map(|(matcher, _)| matcher).collect();
                     (conjunction(matchers, two_phase)?, lead)
                 }
             } else {
@@ -541,34 +575,12 @@ impl BooleanQuery {
                 }
             }
 
-            // Handle MUST_NOT clauses, but for a positive matcher that
-            // matches nothing: an excluded geo clause would read its column
-            // or walk its tree for nothing (Issue #1951).
-            if !must_not_clauses.is_empty() && !positive_matcher.is_exhausted() {
-                let mut negative_matchers = Vec::new();
-                for clause in &must_not_clauses {
-                    let matcher = excluded_matcher(clause.query.as_ref(), reader, positive_lead)?;
-                    if !matcher.is_exhausted() {
-                        negative_matchers.push(matcher);
-                    }
-                }
-
-                if !negative_matchers.is_empty() {
-                    // The positive matcher is either the required-clause
-                    // conjunction or the present-live universe (MustNot-only
-                    // shape); either way `ConjunctionNotMatcher` applies the
-                    // exclusions. #997 removed the dense `NotMatcher` path,
-                    // which walked `0..max_doc()` and broke multi-segment
-                    // MustNot-only results.
-                    exclusion(positive_matcher, negative_matchers, two_phase)
-                } else {
-                    // All negative matchers are exhausted, just return positive matcher
-                    Ok(positive_matcher)
-                }
-            } else {
-                // No MUST_NOT clauses, just return positive matcher
-                Ok(positive_matcher)
-            }
+            // The positive matcher is either the required-clause conjunction
+            // or the present-live universe (MustNot-only shape); either way
+            // `ConjunctionNotMatcher` applies the exclusions. #997 removed the
+            // dense `NotMatcher` path, which walked `0..max_doc()` and broke
+            // multi-segment MustNot-only results.
+            self.without_excluded(positive_matcher, positive_lead, reader, two_phase)
         } else if !should_clauses.is_empty() {
             // SHOULD clauses (possibly with MUST_NOT). Counted ones, under a
             // `minimum_should_match` of 2 or more, are their two-phase
@@ -609,37 +621,199 @@ impl BooleanQuery {
                 Box::new(DisjunctionMatcher::new(should_matchers))
             };
 
-            // Counted clauses may have no document in common.
-            if positive_matcher.is_exhausted() {
-                return Ok(positive_matcher);
-            }
-
-            // Handle MUST_NOT clauses with SHOULD. The positive matcher is
-            // not exhausted; its cost bounds the documents it gives: the
-            // clauses' sum for their disjunction.
-            if !must_not_clauses.is_empty() {
-                let lead_cost = positive_matcher.cost();
-                let mut negative_matchers = Vec::new();
-                for clause in &must_not_clauses {
-                    let matcher = excluded_matcher(clause.query.as_ref(), reader, lead_cost)?;
-                    if !matcher.is_exhausted() {
-                        negative_matchers.push(matcher);
-                    }
-                }
-
-                if !negative_matchers.is_empty() {
-                    // Combine SHOULD (positive) with MUST_NOT (negative)
-                    exclusion(positive_matcher, negative_matchers, two_phase)
-                } else {
-                    Ok(positive_matcher)
-                }
-            } else {
-                Ok(positive_matcher)
-            }
+            // The matcher's cost bounds the documents it gives: the clauses'
+            // sum for their disjunction.
+            let lead = positive_matcher.cost();
+            self.without_excluded(positive_matcher, lead, reader, two_phase)
         } else {
             Ok(Box::new(EmptyMatcher::new()))
         }
     }
+
+    /// The documents of `positive` that no `MustNot` clause matches, where
+    /// `positive` gives about `lead` documents at most: with `two_phase`,
+    /// not moved to a match (Issue #579).
+    ///
+    /// With a `positive` that matches nothing, the excluded clauses are not
+    /// made: a geo clause would read its column or walk its tree for nothing
+    /// (Issue #1951).
+    fn without_excluded(
+        &self,
+        positive: Box<dyn Matcher>,
+        lead: u64,
+        reader: &dyn LexicalIndexReader,
+        two_phase: bool,
+    ) -> Result<Box<dyn Matcher>> {
+        if positive.is_exhausted() {
+            return Ok(positive);
+        }
+        let mut negatives = Vec::new();
+        for clause in &self.clauses {
+            if clause.occur == Occur::MustNot {
+                let matcher = excluded_matcher(clause.query.as_ref(), reader, lead)?;
+                if !matcher.is_exhausted() {
+                    negatives.push(matcher);
+                }
+            }
+        }
+        if negatives.is_empty() {
+            Ok(positive)
+        } else {
+            exclusion(positive, negatives, two_phase)
+        }
+    }
+
+    /// The conjunction of the `required` clauses, which sums the scores of the
+    /// `Must` and `Should` clauses, with the most documents it can give;
+    /// `None` when it matches nothing.
+    fn summed_conjunction(
+        &self,
+        required: &[&BooleanClause],
+        reader: &dyn LexicalIndexReader,
+        two_phase: bool,
+    ) -> Result<Option<(Box<dyn Matcher>, u64)>> {
+        let Some(made) = conjunction_matchers(required, reader, true)? else {
+            return Ok(None);
+        };
+        let (matchers, made): (Vec<_>, Vec<_>) = made.into_iter().unzip();
+        let walk = aligned(matchers, two_phase)?;
+        let lead = walk.lead_cost();
+        let scores = ConjunctionScores {
+            made,
+            clauses: None,
+        };
+        Ok(Some((Box::new(ConjunctionSum::new(walk, scores)), lead)))
+    }
+
+    /// Give the matcher of [`summed_conjunction`](Self::summed_conjunction)
+    /// the scorers of its clauses, and return their bounds, in the query's
+    /// order. Its `Should` clauses' matchers are made here, as they are only
+    /// asked about the documents scored.
+    fn score_conjunction(
+        &self,
+        matcher: &mut ConjunctionSum,
+        reader: &dyn LexicalIndexReader,
+    ) -> Result<Vec<LeafScorer>> {
+        let (walk, scores) = matcher.parts();
+        let lead = walk.lead_cost();
+        // The required clauses in the query's order, as they were given.
+        let mut required = walk.places().into_iter().zip(&mut scores.made);
+        let mut clauses = Vec::with_capacity(self.clauses.len());
+        let mut bounds = Vec::with_capacity(self.clauses.len());
+        for clause in &self.clauses {
+            let query = clause.query.as_ref();
+            let (scorer, scored) = match clause.occur {
+                Occur::MustNot => continue,
+                Occur::Must | Occur::Filter => {
+                    let (place, made) = required.next().expect("a matcher per required clause");
+                    if clause.occur == Occur::Filter {
+                        continue;
+                    }
+                    let scorer = match made.take() {
+                        Some(scorer) => scorer,
+                        None => query.clause_scorer(reader, walk.matcher_at(place))?,
+                    };
+                    (scorer, ScoredClause::Required(place))
+                }
+                Occur::Should => {
+                    let (matcher, scorer) = optional_clause(query, reader, lead)?;
+                    if matcher.is_exhausted() {
+                        continue;
+                    }
+                    (
+                        scorer,
+                        ScoredClause::Optional(LeafMatcher::from_box(matcher)),
+                    )
+                }
+            };
+            let scorer = LeafScorer::from_box(scorer);
+            bounds.push(scorer.bounds());
+            clauses.push((scorer, scored));
+        }
+        scores.clauses = Some(clauses);
+        Ok(bounds)
+    }
+
+    /// The disjunction of the `Should` clauses, which sums their scores, with
+    /// the most documents it can give.
+    fn summed_disjunction(
+        &self,
+        reader: &dyn LexicalIndexReader,
+        two_phase: bool,
+    ) -> Result<(Box<dyn Matcher>, u64)> {
+        let mut matchers = Vec::with_capacity(self.clauses.len());
+        let mut made = Vec::with_capacity(self.clauses.len());
+        for clause in self.clauses_by_occur(Occur::Should) {
+            let (matcher, scorer) = clause.query.clause_matcher(reader, two_phase)?;
+            matchers.push(matcher);
+            made.push(scorer);
+        }
+        let walk = if two_phase {
+            DisjunctionMatcher::approximate(matchers)
+        } else {
+            DisjunctionMatcher::new(matchers)
+        };
+        let lead = walk.cost();
+        let scores = DisjunctionScores::new(made);
+        Ok((Box::new(DisjunctionSum::new(walk, scores)), lead))
+    }
+
+    /// Give the matcher of [`summed_disjunction`](Self::summed_disjunction)
+    /// the scorers of its clauses, and return the bounds of those that match
+    /// anything, in the query's order.
+    fn score_disjunction(
+        &self,
+        matcher: &mut DisjunctionSum,
+        reader: &dyn LexicalIndexReader,
+    ) -> Result<Vec<LeafScorer>> {
+        let (walk, scores) = matcher.parts();
+        let mut scorers = Vec::with_capacity(self.clauses.len());
+        let mut bounds = Vec::with_capacity(self.clauses.len());
+        let clauses = self.clauses_by_occur(Occur::Should);
+        let matchers = walk.matchers_mut().iter_mut().zip(scores.take_made());
+        for (clause, (matcher, made)) in clauses.into_iter().zip(matchers) {
+            let scorer = match made {
+                // Never asked for a score.
+                _ if matcher.is_exhausted() => {
+                    scorers.push(LeafScorer::from_box(Box::new(ConstantScorer::new(0.0))));
+                    continue;
+                }
+                Some(scorer) => scorer,
+                None => clause.query.clause_scorer(reader, matcher.as_mut())?,
+            };
+            let scorer = LeafScorer::from_box(scorer);
+            bounds.push(scorer.bounds());
+            scorers.push(scorer);
+        }
+        scores.give(scorers);
+        Ok(bounds)
+    }
+}
+
+/// The matcher of a Boolean query with a required clause, which sums its
+/// clauses' scores.
+type ConjunctionSum = ClauseSumMatcher<ConjunctionMatcher, ConjunctionScores>;
+
+/// The matcher of a Boolean query of `Should` clauses, which sums their
+/// scores.
+type DisjunctionSum = ClauseSumMatcher<DisjunctionMatcher, DisjunctionScores>;
+
+/// The matcher and scorer of a `Should` clause that a conjunction only
+/// scores, asked about the conjunction's documents, `lead` at most: a clause
+/// with an [`index_cost_estimate`](Query::index_cost_estimate), such as a
+/// geo query, checks them from DocValues when that costs less than its index
+/// (Issue #1951).
+fn optional_clause(
+    query: &dyn Query,
+    reader: &dyn LexicalIndexReader,
+    lead: u64,
+) -> Result<MatcherScorer> {
+    if let Some(estimate) = query.index_cost_estimate(reader)?
+        && let Some(pair) = query.doc_values_matcher_scorer(reader, lead, estimate)?
+    {
+        return Ok(pair);
+    }
+    clause_matcher_scorer(reader, query, true)
 }
 
 impl Query for BooleanQuery {
@@ -657,22 +831,75 @@ impl Query for BooleanQuery {
         Ok(Some(self.build_matcher(reader, true)?))
     }
 
-    /// The matcher and, when it has a match, the scorer (Issue #2121).
-    ///
-    /// Over many small segments a conjunction matches nothing in most of
-    /// them. Its scorer would look up every scored clause there again, only
-    /// to be asked about no document, so a constant one of 0 stands for it.
+    /// The matcher that finds a document sums its clauses' scores (Issue
+    /// #2121), so that no clause's postings are read a second time to score
+    /// it. No scorer is made where nothing matches.
     fn matcher_scorer(
         &self,
         reader: &dyn LexicalIndexReader,
     ) -> Result<(Box<dyn Matcher>, Box<dyn Scorer>)> {
-        let matcher = self.matcher(reader)?;
-        let scorer = if matcher.is_exhausted() {
-            Box::new(ConstantScorer::new(0.0))
+        clause_matcher_scorer(reader, self, false)
+    }
+
+    /// The query's matcher, which finds the documents of
+    /// [`matcher`](Query::matcher) and sums the scores of the clauses that
+    /// match one, each read where the matcher found it (Issue #2121), once
+    /// [`clause_scorer`](Query::clause_scorer) has given it their scorers.
+    ///
+    /// `Should` clauses counted for a `minimum_should_match` are not summed,
+    /// as the counting stops at the number required and does not know every
+    /// clause that matches, and a query without a scored clause has nothing
+    /// to sum. Either has the matcher of [`matcher`](Query::matcher).
+    fn clause_matcher(
+        &self,
+        reader: &dyn LexicalIndexReader,
+        two_phase: bool,
+    ) -> Result<ClauseMatcher> {
+        let required: Vec<&BooleanClause> = self
+            .clauses
+            .iter()
+            .filter(|clause| matches!(clause.occur, Occur::Must | Occur::Filter))
+            .collect();
+        let scored = self
+            .clauses
+            .iter()
+            .any(|clause| matches!(clause.occur, Occur::Must | Occur::Should));
+        // A match of `Should` clauses alone matches one of them already.
+        let counted = self.minimum_should_match > usize::from(required.is_empty());
+        if counted || !scored {
+            return Ok((self.build_matcher(reader, two_phase)?, None));
+        }
+        let (positive, lead) = if required.is_empty() {
+            self.summed_disjunction(reader, two_phase)?
         } else {
-            self.scorer(reader)?
+            match self.summed_conjunction(&required, reader, two_phase)? {
+                Some(summed) => summed,
+                None => return Ok((Box::new(EmptyMatcher::new()), None)),
+            }
         };
-        Ok((matcher, scorer))
+        let matcher = self.without_excluded(positive, lead, reader, two_phase)?;
+        Ok((matcher, None))
+    }
+
+    /// The scorer with the bounds of the clauses whose scorers it gives
+    /// `matcher` to sum with, or, for a matcher that sums none,
+    /// [`scorer`](Query::scorer)'s, with matchers of its own.
+    fn clause_scorer(
+        &self,
+        reader: &dyn LexicalIndexReader,
+        matcher: &mut dyn Matcher,
+    ) -> Result<Box<dyn Scorer>> {
+        let Some(summed) = matcher.clause_sum() else {
+            return self.scorer(reader);
+        };
+        let bounds = if let Some(conjunction) = summed.downcast_mut::<ConjunctionSum>() {
+            self.score_conjunction(conjunction, reader)?
+        } else if let Some(disjunction) = summed.downcast_mut::<DisjunctionSum>() {
+            self.score_disjunction(disjunction, reader)?
+        } else {
+            return self.scorer(reader);
+        };
+        Ok(Box::new(ClauseSumScorer::new(bounds, self.boost)))
     }
 
     /// The query with its `Must`, `Should` and `MustNot` clauses' copies
@@ -714,7 +941,10 @@ impl Query for BooleanQuery {
         })
     }
 
-    /// The scorer of the `Must` and `Should` clauses, which sums their scores.
+    /// The scorer of the `Must` and `Should` clauses, which sums their scores,
+    /// for a matcher made apart: it moves matchers of its own to the documents
+    /// it scores. [`matcher_scorer`](Query::matcher_scorer) makes none where
+    /// its matcher can score the clauses.
     ///
     /// Without such a clause every match scores 0, whatever the boost (Issue
     /// #1744): `Filter` and `MustNot` clauses decide which documents match and
@@ -730,13 +960,13 @@ impl Query for BooleanQuery {
     /// index (Issue #1951), as in the matcher. When a `Must` clause matches
     /// nothing, no document is scored, and such a clause takes neither.
     fn scorer(&self, reader: &dyn LexicalIndexReader) -> Result<Box<dyn Scorer>> {
-        use crate::lexical::query::scorer::{BooleanScorer, clause_matcher_scorer};
+        use crate::lexical::query::scorer::BooleanScorer;
 
         let required = self
             .clauses
             .iter()
             .any(|clause| matches!(clause.occur, Occur::Must | Occur::Filter));
-        let mut clauses: Vec<Option<crate::lexical::query::MatcherScorer>> = Vec::new();
+        let mut clauses: Vec<Option<MatcherScorer>> = Vec::new();
         let mut deferred = Vec::new();
         // The cost of each Must clause as a lead, by slot: its estimate or
         // its matcher's.
@@ -757,7 +987,7 @@ impl Query for BooleanQuery {
                 clauses.push(None);
                 continue;
             }
-            let (matcher, scorer) = clause_matcher_scorer(reader, clause.query.as_ref())?;
+            let (matcher, scorer) = clause_matcher_scorer(reader, clause.query.as_ref(), true)?;
             if clause.occur == Occur::Must {
                 must_costs.push((clauses.len(), matcher.cost()));
                 nothing_scored |= matcher.is_exhausted();
@@ -799,7 +1029,7 @@ impl Query for BooleanQuery {
                         .doc_values_matcher_scorer(reader, lead_cost, estimate)?
                     {
                         Some(pair) => pair,
-                        None => clause_matcher_scorer(reader, clause.query.as_ref())?,
+                        None => clause_matcher_scorer(reader, clause.query.as_ref(), true)?,
                     },
                 );
             }
@@ -1727,8 +1957,8 @@ mod tests {
     /// Issue #1951: a query of fixed documents and score, which may say
     /// its index would match `estimate` points, and records each lead cost
     /// and estimate a conjunction passes it. With `check`, its check from
-    /// DocValues matches its documents with its score. It counts the scorers
-    /// it makes in `scorers`.
+    /// DocValues matches its documents with its score. It counts the matchers
+    /// it makes in `matchers`, and the scorers in `scorers`.
     #[derive(Debug, Clone, Default)]
     struct Fixed {
         docs: Vec<u64>,
@@ -1736,6 +1966,7 @@ mod tests {
         estimate: Option<u64>,
         check: bool,
         leads: Arc<std::sync::Mutex<Vec<(u64, u64)>>>,
+        matchers: Arc<std::sync::atomic::AtomicUsize>,
         scorers: Arc<std::sync::atomic::AtomicUsize>,
     }
 
@@ -1744,6 +1975,8 @@ mod tests {
             &self,
             _reader: &dyn LexicalIndexReader,
         ) -> crate::error::Result<Box<dyn Matcher>> {
+            self.matchers
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(Box::new(PreComputedMatcher::new(self.docs.clone())))
         }
 
@@ -1927,20 +2160,93 @@ mod tests {
         query.add_should(fixed(1.0, None));
 
         let score = query.scorer(&reader).unwrap().score(0, 1.0, None).unwrap();
+        // The scorer made with the matcher, which sums the scores (Issue
+        // #2121).
+        let (mut matcher, scorer) = query.matcher_scorer(&reader).unwrap();
+        let input = matcher.score_input().unwrap();
+        let from_matcher = scorer.score(0, input, None).unwrap();
         assert_eq!(
             *leads.lock().unwrap(),
-            vec![(1, 10)],
+            vec![(1, 10); 2],
             "the premise: checked"
         );
         let in_order = (4e-8_f32 + 4e-8_f32) + 1.0_f32;
         let moved_last = (4e-8_f32 + 1.0_f32) + 4e-8_f32;
         assert_ne!(in_order.to_bits(), moved_last.to_bits(), "the premise");
         assert_eq!(score.to_bits(), in_order.to_bits(), "score {score}");
+        assert_eq!(
+            from_matcher.to_bits(),
+            in_order.to_bits(),
+            "score {from_matcher} from the matcher"
+        );
+    }
+
+    /// Issue #2121: a conjunction makes its `Must` clauses in the order they
+    /// are written, a leaf or a nested query, and its `Filter` clauses after
+    /// them, wherever they are written. One that matches nothing spares those
+    /// after it, whether the query is scored or only matched.
+    #[test]
+    fn a_clause_that_matches_nothing_spares_the_filters() {
+        let reader = SparseIdReader {
+            ids: (0..10).collect(),
+            max_doc: 10,
+        };
+        let made = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fixed = |empty: bool| -> Box<dyn Query> {
+            Box::new(Fixed {
+                docs: if empty { vec![] } else { vec![0, 1] },
+                score: 1.0,
+                matchers: Arc::clone(&made),
+                ..Default::default()
+            })
+        };
+        // `empty` is the clause that matches nothing.
+        let clause = |kind: usize, empty: usize| match kind {
+            0 => BooleanClause::new(fixed(empty == 0), Occur::Must),
+            1 => {
+                let mut nested = BooleanQuery::new();
+                nested.add_should(fixed(empty == 1));
+                BooleanClause::new(Box::new(nested), Occur::Must)
+            }
+            _ => BooleanClause::new(fixed(empty == 2), Occur::Filter),
+        };
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let (filter, musts): (Vec<_>, Vec<_>) = order.iter().partition(|&&kind| kind == 2);
+            let making: Vec<usize> = musts.into_iter().chain(filter).copied().collect();
+            for empty in 0..4 {
+                let made_of_them = making.iter().position(|&kind| kind == empty);
+                let mut query = BooleanQuery::new();
+                for kind in order {
+                    query.add_clause(clause(kind, empty));
+                }
+                for scored in [true, false] {
+                    made.store(0, std::sync::atomic::Ordering::Relaxed);
+                    let exhausted = if scored {
+                        query.matcher_scorer(&reader).unwrap().0.is_exhausted()
+                    } else {
+                        query.matcher(&reader).unwrap().is_exhausted()
+                    };
+                    assert_eq!(
+                        (exhausted, made.load(std::sync::atomic::Ordering::Relaxed)),
+                        (empty < 3, made_of_them.map_or(3, |at| at + 1)),
+                        "clauses {order:?}, {empty} empty, scored {scored}: exhausted, made"
+                    );
+                }
+            }
+        }
     }
 
     /// Issue #2121: a Boolean of any shape that matches nothing makes no
-    /// clause's scorer, and the scorer it gives scores 0; one that matches
-    /// makes the scorer of each scored clause.
+    /// clause's scorer, and the scorer it gives scores 0. One that matches
+    /// makes the scorer of each scored clause, its matcher giving the sum of
+    /// their scores.
     #[test]
     fn a_boolean_without_a_match_makes_no_scorer() {
         let reader = SparseIdReader {
@@ -1963,28 +2269,44 @@ mod tests {
             query
         };
         use Occur::{Filter, Must, MustNot, Should};
-        let empty: [(&str, usize, &Clauses); 8] = [
+        let empty: [(&str, usize, &Clauses); 10] = [
             ("musts apart", 0, &[(Must, &[0, 1]), (Must, &[2, 3])]),
             ("an empty must", 0, &[(Must, &[]), (Should, &[1])]),
+            (
+                "an empty must, excluded",
+                0,
+                &[(Must, &[]), (Should, &[1]), (MustNot, &[1])],
+            ),
             (
                 "a must and a filter apart",
                 0,
                 &[(Filter, &[0]), (Must, &[1])],
             ),
-            ("all excluded", 0, &[(Must, &[4]), (MustNot, &[4, 5])]),
             ("empty shoulds", 0, &[(Should, &[]), (Should, &[])]),
-            ("an excluded should", 0, &[(Should, &[4]), (MustNot, &[4])]),
+            (
+                "empty shoulds, excluded",
+                0,
+                &[(Should, &[]), (MustNot, &[4])],
+            ),
             ("too few shoulds", 2, &[(Should, &[0]), (Should, &[1])]),
             (
                 "a must without its should",
                 1,
                 &[(Must, &[0]), (Should, &[1])],
             ),
+            ("an excluded must", 0, &[(Must, &[4]), (MustNot, &[4, 5])]),
+            ("an excluded should", 0, &[(Should, &[4]), (MustNot, &[4])]),
         ];
         let made = |query: &BooleanQuery| {
             scorers.store(0, std::sync::atomic::Ordering::Relaxed);
-            let (matcher, scorer) = query.matcher_scorer(&reader).unwrap();
-            let score = scorer.score(0, 1.0, None).unwrap();
+            let (mut matcher, scorer) = query.matcher_scorer(&reader).unwrap();
+            let input = if matcher.is_exhausted() {
+                1.0
+            } else {
+                assert_eq!(matcher.doc_id(), 0, "the first match");
+                matcher.score_input().unwrap()
+            };
+            let score = scorer.score(0, input, None).unwrap();
             let made = scorers.load(std::sync::atomic::Ordering::Relaxed);
             (matcher.is_exhausted(), made, score)
         };

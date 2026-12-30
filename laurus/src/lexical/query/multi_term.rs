@@ -401,8 +401,8 @@ impl Matcher for CountedMatcher {
         self.inner.term_freq()
     }
 
-    fn weighted_term_freq(&self) -> f32 {
-        self.inner.weighted_term_freq()
+    fn score_input(&mut self) -> Result<f32> {
+        self.inner.score_input()
     }
 
     fn fill_until(

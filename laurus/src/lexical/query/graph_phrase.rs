@@ -1151,8 +1151,8 @@ impl<W: PathWeight> Matcher for TwoPhaseGraphMatcher<W> {
 
     /// The current match's frequency to score with: its number of anchors,
     /// or for a weighted graph their weights (Issue #1704).
-    fn weighted_term_freq(&self) -> f32 {
-        self.weight
+    fn score_input(&mut self) -> Result<f32> {
+        Ok(self.weight)
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -1711,7 +1711,7 @@ pub(crate) mod tests {
         let mut docs = Vec::new();
         while !matcher.is_exhausted() {
             let doc_id = matcher.doc_id();
-            let freq = matcher.weighted_term_freq();
+            let freq = matcher.score_input().unwrap();
             assert!(scorer.score(doc_id, freq, None).unwrap() > 0.0, "{doc_id}");
             docs.push(doc_id);
             matcher.next().unwrap();
@@ -1892,7 +1892,7 @@ pub(crate) mod tests {
         let mut scores = Vec::new();
         while !matcher.is_exhausted() {
             let doc_id = matcher.doc_id();
-            let freq = matcher.weighted_term_freq();
+            let freq = matcher.score_input().unwrap();
             let score = scorer.score(doc_id, freq, None).unwrap();
             assert_eq!(
                 alone.score(doc_id, freq, None).unwrap(),
@@ -2164,9 +2164,10 @@ pub(crate) mod tests {
 
     /// Issue #1936: whether `matcher`, after a move that returned `moved`,
     /// is on `want` with its frequency and the bits of its weighted
-    /// frequency, or past the last match when `want` is `None`.
+    /// frequency, or past the last match when `want` is `None`. A frequency
+    /// of 0, which no match has, is not compared.
     pub(crate) fn landed_on(
-        matcher: &dyn Matcher,
+        matcher: &mut dyn Matcher,
         want: Option<(u64, u32, f32)>,
         moved: bool,
     ) -> bool {
@@ -2175,8 +2176,8 @@ pub(crate) mod tests {
             Some((doc, count, weight)) => {
                 moved
                     && matcher.doc_id() == doc
-                    && matcher.term_freq() == u64::from(count)
-                    && matcher.weighted_term_freq().to_bits() == weight.to_bits()
+                    && (count == 0 || matcher.term_freq() == u64::from(count))
+                    && matcher.score_input().unwrap().to_bits() == weight.to_bits()
             }
         }
     }
@@ -2190,7 +2191,7 @@ pub(crate) mod tests {
     ) -> Option<String> {
         let first = |from: u64| reference.iter().find(|found| found.0 >= from).copied();
         let made = matcher.doc_id();
-        if !landed_on(&*matcher, first(0), made != u64::MAX) {
+        if !landed_on(matcher, first(0), made != u64::MAX) {
             return Some(format!("made on {made}, want {:?}", first(0)));
         }
         for _ in 0..40 {
@@ -2213,12 +2214,12 @@ pub(crate) mod tests {
                     format!("skip_to({target}) from {doc}"),
                 )
             };
-            if !landed_on(&*matcher, want, moved) {
+            if !landed_on(matcher, want, moved) {
                 return Some(format!(
                     "{what}: on {} ({}, {}), want {want:?}",
                     matcher.doc_id(),
                     matcher.term_freq(),
-                    matcher.weighted_term_freq()
+                    matcher.score_input().unwrap()
                 ));
             }
         }
@@ -2279,19 +2280,19 @@ pub(crate) mod tests {
                     let right = matcher.doc_id() == doc
                         && match want {
                             None => !found,
-                            Some(_) => landed_on(&*matcher, want, found),
+                            Some(_) => landed_on(matcher, want, found),
                         };
                     (!right).then(|| format!("matches on {doc}: {found}"))
                 }
                 4 => {
                     let moved = matcher.next().unwrap();
-                    (!landed_on(&*matcher, first(doc + 1), moved))
+                    (!landed_on(matcher, first(doc + 1), moved))
                         .then(|| format!("next from {doc} to {}", matcher.doc_id()))
                 }
                 _ => {
                     let target = doc.saturating_sub(2) + rng.below(6);
                     let moved = matcher.skip_to(target).unwrap();
-                    (!landed_on(&*matcher, first(target.max(doc)), moved))
+                    (!landed_on(matcher, first(target.max(doc)), moved))
                         .then(|| format!("skip_to({target}) from {doc} to {}", matcher.doc_id()))
                 }
             };
@@ -2619,8 +2620,8 @@ pub(crate) mod tests {
                 .get(self.index)
                 .map_or(0, |found| u64::from(found.1))
         }
-        fn weighted_term_freq(&self) -> f32 {
-            self.matches.get(self.index).map_or(0.0, |found| found.2)
+        fn score_input(&mut self) -> Result<f32> {
+            Ok(self.matches.get(self.index).map_or(0.0, |found| found.2))
         }
         fn as_any(&self) -> &dyn std::any::Any {
             self

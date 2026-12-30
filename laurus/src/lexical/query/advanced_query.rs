@@ -8,9 +8,10 @@ use crate::error::{LaurusError, Result};
 use crate::lexical::index::inverted::reader::InvertedIndexReader;
 use crate::lexical::query::boolean::{BooleanClause, BooleanQuery, Occur};
 use crate::lexical::query::matcher::Matcher;
-use crate::lexical::query::scorer::Scorer;
+use crate::lexical::query::scorer::{Scorer, clause_matcher_scorer};
 use crate::lexical::query::{
-    HighlightTerm, Query, QueryResult, QueryShape, check_field_boosts, check_query_boost,
+    ClauseMatcher, HighlightTerm, Query, QueryResult, QueryShape, check_field_boosts,
+    check_query_boost,
 };
 use crate::lexical::reader::LexicalIndexReader;
 
@@ -240,7 +241,7 @@ impl AdvancedQuery {
                 break;
             }
 
-            let score = scorer.score(doc_id, matcher.weighted_term_freq(), None)?;
+            let score = scorer.score(doc_id, matcher.score_input()?, None)?;
             if score >= min_score {
                 results.push(QueryResult { doc_id, score });
 
@@ -320,6 +321,23 @@ impl Query for AdvancedQuery {
         reader: &dyn LexicalIndexReader,
     ) -> Result<(Box<dyn Matcher>, Box<dyn Scorer>)> {
         self.lowered().matcher_scorer(reader)
+    }
+
+    /// The lowered query's (Issue #2121).
+    fn clause_matcher(
+        &self,
+        reader: &dyn LexicalIndexReader,
+        two_phase: bool,
+    ) -> Result<ClauseMatcher> {
+        self.lowered().clause_matcher(reader, two_phase)
+    }
+
+    fn clause_scorer(
+        &self,
+        reader: &dyn LexicalIndexReader,
+        matcher: &mut dyn Matcher,
+    ) -> Result<Box<dyn Scorer>> {
+        self.lowered().clause_scorer(reader, matcher)
     }
 
     fn rewrite(&self, reader: &dyn LexicalIndexReader) -> Result<Option<Box<dyn Query>>> {
@@ -736,7 +754,7 @@ impl MultiFieldQuery {
     /// `Must` for [`MultiFieldQueryType::MostFields`] and `Should`
     /// otherwise, carrying this query's boost. Used for matching by every
     /// query type, and for scoring [`MultiFieldQueryType::MostFields`]
-    /// (summed, like `BooleanScorer`); [`MultiFieldQueryType::BestFields`]
+    /// (summed); [`MultiFieldQueryType::BestFields`]
     /// and [`MultiFieldQueryType::CombinedFields`] score through their own
     /// scorers instead (see `scorer`).
     fn boolean_query(&self) -> BooleanQuery {
@@ -795,6 +813,45 @@ impl Query for MultiFieldQuery {
         }
     }
 
+    /// `MostFields` runs as its `BooleanQuery`, whose matcher sums the fields'
+    /// scores (Issue #2121). The others score with matchers of their own,
+    /// which are made only when a document matches.
+    fn matcher_scorer(
+        &self,
+        reader: &dyn LexicalIndexReader,
+    ) -> Result<(Box<dyn Matcher>, Box<dyn Scorer>)> {
+        if matches!(self.query_type, MultiFieldQueryType::MostFields) {
+            return self.boolean_query().matcher_scorer(reader);
+        }
+        clause_matcher_scorer(reader, self, false)
+    }
+
+    /// As [`matcher_scorer`](Query::matcher_scorer): `MostFields` runs as its
+    /// `BooleanQuery`.
+    fn clause_matcher(
+        &self,
+        reader: &dyn LexicalIndexReader,
+        two_phase: bool,
+    ) -> Result<ClauseMatcher> {
+        if matches!(self.query_type, MultiFieldQueryType::MostFields) {
+            return self.boolean_query().clause_matcher(reader, two_phase);
+        }
+        Ok((self.matcher(reader)?, None))
+    }
+
+    /// The scorer for the matcher of [`clause_matcher`](Query::clause_matcher):
+    /// `MostFields` gives its matcher the fields' scorers.
+    fn clause_scorer(
+        &self,
+        reader: &dyn LexicalIndexReader,
+        matcher: &mut dyn Matcher,
+    ) -> Result<Box<dyn Scorer>> {
+        if matches!(self.query_type, MultiFieldQueryType::MostFields) {
+            return self.boolean_query().clause_scorer(reader, matcher);
+        }
+        self.scorer(reader)
+    }
+
     /// Freezes a `CombinedFields` query's blended document frequency against
     /// the top-level reader (see `doc_freq`); every other query type, and an
     /// already-frozen one, is left as is.
@@ -804,7 +861,7 @@ impl Query for MultiFieldQuery {
     /// `boolean_query()` would route it into the parallel path's
     /// `downcast::<BooleanQuery>()` or the block-max MaxScore path, both of which discard
     /// the `DisjunctionMaxScorer` / `CombinedFieldsScorer` and silently fall
-    /// back to the summed `BooleanScorer` instead.
+    /// back to the Boolean query's sum instead.
     fn rewrite(&self, reader: &dyn LexicalIndexReader) -> Result<Option<Box<dyn Query>>> {
         if !matches!(self.query_type, MultiFieldQueryType::CombinedFields)
             || self.doc_freq.is_some()
@@ -941,6 +998,61 @@ mod tests {
     use crate::lexical::store::LexicalStore;
     use crate::lexical::store::config::LexicalIndexConfig;
     use crate::storage::memory::{MemoryStorage, MemoryStorageConfig};
+
+    /// Issue #2121: a query that runs as a Boolean query of `Must` clauses
+    /// gives its matcher the clauses' scorers, alone and as a clause, so
+    /// that the matcher scores its matches: an `AdvancedQuery` that no
+    /// `rewrite` replaced, and a `MostFields` query, which none does. The
+    /// other query types score with a scorer of their own.
+    #[test]
+    fn a_query_run_as_a_boolean_scores_from_its_matcher() {
+        let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let store = LexicalStore::new(storage, LexicalIndexConfig::default()).unwrap();
+        let doc = Document::builder()
+            .add_text("title", "red")
+            .add_text("body", "red green")
+            .build();
+        store.upsert_document(0, doc).unwrap();
+        store.commit().unwrap();
+        let reader = store.reader_for_tests().unwrap();
+
+        let mut both = BooleanQuery::new();
+        both.add_must(Box::new(TermQuery::new("body", "red")));
+        both.add_must(Box::new(TermQuery::new("body", "green")));
+        let fields = |query_type: MultiFieldQueryType| {
+            MultiFieldQuery::new("red".to_string())
+                .add_field("title".to_string(), 1.0)
+                .add_field("body".to_string(), 2.0)
+                .query_type(query_type)
+        };
+        let queries: [(Box<dyn Query>, bool); 4] = [
+            (
+                Box::new(AdvancedQuery::new(Box::new(both)).with_boost(2.0)),
+                true,
+            ),
+            (Box::new(fields(MultiFieldQueryType::MostFields)), true),
+            (Box::new(fields(MultiFieldQueryType::BestFields)), false),
+            (Box::new(fields(MultiFieldQueryType::CombinedFields)), false),
+        ];
+        for (query, summed) in queries {
+            let reader = reader.as_ref();
+            let name = query.description();
+            let want = query.scorer(reader).unwrap().score(0, 1.0, None).unwrap();
+            let (mut matcher, scorer) = query.matcher_scorer(reader).unwrap();
+            let input = matcher.score_input().unwrap();
+            assert_eq!(scorer.score(0, input, None).unwrap(), want, "{name}");
+            assert_eq!(scorer.name() == "ClauseSum", summed, "{name}");
+            for two_phase in [false, true] {
+                let (mut matcher, scorer) =
+                    clause_matcher_scorer(reader, query.as_ref(), two_phase).unwrap();
+                assert_eq!(scorer.name() == "ClauseSum", summed, "{name}, {two_phase}");
+                assert_eq!(matcher.approximate_advance(0).unwrap(), 0);
+                assert!(matcher.matches().unwrap(), "{name}, {two_phase}");
+                let input = matcher.score_input().unwrap();
+                assert_eq!(scorer.score(0, input, None).unwrap(), want, "{name}");
+            }
+        }
+    }
 
     #[allow(dead_code)]
     #[test]

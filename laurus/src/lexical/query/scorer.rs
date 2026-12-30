@@ -8,7 +8,8 @@ use wide::f32x8;
 
 use crate::error::Result;
 use crate::lexical::index::structures::dictionary::BlockMax;
-use crate::lexical::query::Query;
+use crate::lexical::query::clause_sum::{ClauseSumScorer, nearest_boundary};
+use crate::lexical::query::{MatcherScorer, Query};
 use crate::lexical::reader::FieldLengths;
 
 /// Type alias for boolean scorer clauses.
@@ -56,6 +57,15 @@ impl LeafScorer {
             LeafScorer::Constant(s)
         } else {
             LeafScorer::Other(b)
+        }
+    }
+
+    /// [`Scorer::bounds`], specialised as this one is.
+    pub(crate) fn bounds(&self) -> LeafScorer {
+        match self {
+            LeafScorer::BM25(s) => LeafScorer::BM25(s.clone()),
+            LeafScorer::Constant(s) => LeafScorer::Constant(s.clone()),
+            LeafScorer::Other(s) => LeafScorer::from_box(s.bounds()),
         }
     }
 
@@ -164,9 +174,10 @@ pub trait Scorer: Send + Debug {
     ///
     /// # Arguments
     /// * `doc_id` - Document ID
-    /// * `term_freq` - Term frequency in the document, as the matcher's
-    ///   [`Matcher::weighted_term_freq`](super::matcher::Matcher::weighted_term_freq)
-    ///   reports it: fractional for a weighted synonym (Issue #1704)
+    /// * `term_freq` - What the matcher's
+    ///   [`Matcher::score_input`](super::matcher::Matcher::score_input) gives
+    ///   for the document: for most queries the term frequency, fractional
+    ///   for a weighted synonym (Issue #1704)
     /// * `field_length` - Length of the field (number of tokens). If `None`, a
     ///   scorer that knows its field's per-document lengths looks `doc_id`'s up;
     ///   otherwise it uses the average field length.
@@ -281,6 +292,22 @@ pub trait Scorer: Send + Debug {
     /// [`Self::max_score`]: correct but loose.
     fn max_score_between(&self, _from: u64, _to: u64) -> f32 {
         self.max_score()
+    }
+
+    /// A scorer with the bounds of this one, for a search loop that skips
+    /// blocks by them while a matcher holds this scorer (Issue #2121): a
+    /// Boolean query's matcher scores its clauses itself. It is asked for
+    /// [`max_score`](Self::max_score),
+    /// [`block_max_score_at`](Self::block_max_score_at),
+    /// [`current_block_max_score`](Self::current_block_max_score) and
+    /// [`next_block_boundary`](Self::next_block_boundary), and never scores
+    /// a document.
+    ///
+    /// The default gives [`max_score`](Self::max_score) for every block:
+    /// correct but loose. A scorer with per-block bounds overrides it, so
+    /// that a Boolean query of it skips blocks.
+    fn bounds(&self) -> Box<dyn Scorer> {
+        Box::new(ConstantScorer::new(self.max_score()))
     }
 
     /// Get the name of this scorer.
@@ -927,6 +954,11 @@ impl Scorer for BM25Scorer {
         self.boost * self.idf() * factor
     }
 
+    /// A copy, which finds its blocks from a place of its own.
+    fn bounds(&self) -> Box<dyn Scorer> {
+        Box::new(self.clone())
+    }
+
     fn name(&self) -> &'static str {
         "BM25"
     }
@@ -1125,21 +1157,23 @@ impl Scorer for ConstantScorer {
     }
 }
 
-/// A clause's matcher and scorer, for a scorer that asks the matcher only
-/// about the documents it scores, by its approximation (Issue #579): the
-/// clause's two-phase matcher, not moved to a match, with its scorer, or
-/// else its matcher and scorer from one pass (#996).
+/// The matcher and scorer of [`Query::clause_matcher`], the scorer made only
+/// when the matcher has a document (Issue #2121): over none, a constant
+/// scorer of 0 stands for it. With `two_phase`, for a scorer that asks the
+/// matcher only about the documents it scores, by its approximation (Issue
+/// #579), the matcher need not be on a match.
 pub(crate) fn clause_matcher_scorer(
     reader: &dyn crate::lexical::reader::LexicalIndexReader,
     query: &dyn Query,
-) -> Result<(
-    Box<dyn crate::lexical::query::matcher::Matcher>,
-    Box<dyn Scorer>,
-)> {
-    match query.two_phase_matcher(reader)? {
-        Some(matcher) => Ok((matcher, query.scorer(reader)?)),
-        None => query.matcher_scorer(reader),
-    }
+    two_phase: bool,
+) -> Result<MatcherScorer> {
+    let (mut matcher, scorer) = query.clause_matcher(reader, two_phase)?;
+    let scorer = match scorer {
+        Some(scorer) => scorer,
+        None if matcher.is_exhausted() => Box::new(ConstantScorer::new(0.0)),
+        None => query.clause_scorer(reader, matcher.as_mut())?,
+    };
+    Ok((matcher, scorer))
 }
 
 /// A scorer that combines multiple scorers by summing their scores.
@@ -1172,7 +1206,7 @@ impl BooleanScorer {
             // be on a match when made. Otherwise one pass per clause (#996):
             // queries with an expensive shared candidate computation build
             // both from a single run.
-            clauses.push(clause_matcher_scorer(reader, query.as_ref())?);
+            clauses.push(clause_matcher_scorer(reader, query.as_ref(), true)?);
         }
         Ok(Self::from_clauses(clauses))
     }
@@ -1222,7 +1256,7 @@ impl Scorer for BooleanScorer {
             // confirm it there only (Issue #579); a clause that does not
             // match it contributes zero.
             if matcher.approximate_advance(doc_id)? == doc_id && matcher.matches()? {
-                let tf = matcher.weighted_term_freq();
+                let tf = matcher.score_input()?;
                 total_score += scorer.score(doc_id, tf, None)?;
             }
         }
@@ -1282,15 +1316,13 @@ impl Scorer for BooleanScorer {
         // the searcher overshoot a clause that is still potentially
         // competitive but lacks block metadata.
         let clauses = self.clauses.borrow();
-        let mut min_boundary: Option<u64> = None;
-        for (scorer, _) in clauses.iter() {
-            let b = scorer.next_block_boundary(doc_id)?;
-            min_boundary = Some(match min_boundary {
-                None => b,
-                Some(m) => m.min(b),
-            });
-        }
-        min_boundary
+        nearest_boundary(clauses.iter().map(|(scorer, _)| scorer), doc_id)
+    }
+
+    fn bounds(&self) -> Box<dyn Scorer> {
+        let clauses = self.clauses.borrow();
+        let bounds = clauses.iter().map(|(scorer, _)| scorer.bounds()).collect();
+        Box::new(ClauseSumScorer::new(bounds, self.boost))
     }
 
     fn name(&self) -> &'static str {
@@ -1335,7 +1367,7 @@ impl DisjunctionMaxScorer {
     ) -> Result<Self> {
         let mut clauses = Vec::with_capacity(queries.len());
         for query in queries {
-            let (matcher, scorer) = clause_matcher_scorer(reader, query.as_ref())?;
+            let (matcher, scorer) = clause_matcher_scorer(reader, query.as_ref(), true)?;
             clauses.push((
                 LeafScorer::from_box(scorer),
                 crate::lexical::query::matcher::LeafMatcher::from_box(matcher),
@@ -1367,7 +1399,7 @@ impl Scorer for DisjunctionMaxScorer {
             // As in `BooleanScorer::score` (Issue #579).
             if matcher.approximate_advance(doc_id)? == doc_id && matcher.matches()? {
                 matched = true;
-                let tf = matcher.weighted_term_freq();
+                let tf = matcher.score_input()?;
                 let score = scorer.score(doc_id, tf, None)?;
                 if score > max_score {
                     sum_of_others += max_score;
@@ -1535,7 +1567,7 @@ impl Scorer for CombinedFieldsScorer {
             if field.matcher.skip_to(doc_id)? && field.matcher.doc_id() == doc_id {
                 // A field's matcher is always a `TermQuery`'s, never a
                 // weighted synonym's, so its plain frequency is the one to
-                // weight (`Matcher::weighted_term_freq`, Issue #1704).
+                // weight (Issue #1704).
                 term_freq += field.weight * field.matcher.term_freq() as f32;
             }
             // A document without the field adds nothing to the length.

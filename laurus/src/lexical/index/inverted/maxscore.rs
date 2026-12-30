@@ -6,10 +6,11 @@
 //! more `Should` clauses and no `minimum_should_match`, each a term, a
 //! synonym, a phrase, a graph phrase, or a prefix, wildcard, regexp or
 //! fuzzy query that scores by a constant (Issue #2042), runs on
-//! [`MaxScoreExecutor`] instead of the Boolean's scorer. Lucene's `BooleanScorerSupplier` runs
-//! the first on its `MaxScoreBulkScorer`, or with a `minimumNumberShouldMatch`
-//! above 1 on its `WANDScorer`, and the second on its `ReqOptSumScorer`.
-//! The design follows Lucene's; the code is laurus's own.
+//! [`MaxScoreExecutor`] instead of the Boolean's own matcher and scorer.
+//! Lucene's `BooleanScorerSupplier` runs the first on its
+//! `MaxScoreBulkScorer`, or with a `minimumNumberShouldMatch` above 1 on its
+//! `WANDScorer`, and the second on its `ReqOptSumScorer`. The design follows
+//! Lucene's; the code is laurus's own.
 //!
 //! The documents are cut into *outer windows* at the block boundaries of
 //! the clauses. In a window, each clause's bound is the largest bound of its
@@ -967,9 +968,9 @@ impl MaxScore {
                     self.clauses[clause].advance(doc)?;
                     self.read += 1;
                 }
-                let c = &self.clauses[clause];
+                let c = &mut self.clauses[clause];
                 if c.doc == doc {
-                    let tf = c.matcher.weighted_term_freq();
+                    let tf = c.matcher.score_input()?;
                     let score = c.scorer.score(doc, tf, None)?;
                     total += f64::from(score);
                     let row = self.row(i);

@@ -210,7 +210,7 @@ pub(crate) fn doc_values_matcher_scorer<C: PointCheck>(
 /// two-phase clauses that cost at least as many, where walking its ids one
 /// at a time costs no more than theirs. [`matches`](Matcher::matches) tests the
 /// document's live values with the query's [`PointCheck`] and keeps the
-/// score it gives for [`weighted_term_freq`](Matcher::weighted_term_freq).
+/// score it gives for [`score_input`](Matcher::score_input).
 ///
 /// [`next`](Matcher::next) and [`skip_to`](Matcher::skip_to) check id after
 /// id. Conjunctions and the Boolean scorer move it by its approximation and
@@ -296,11 +296,11 @@ impl<C: PointCheck> Matcher for DocValuesPointMatcher<C> {
         self.doc == u64::MAX
     }
 
-    fn weighted_term_freq(&self) -> f32 {
-        match self.checked {
+    fn score_input(&mut self) -> Result<f32> {
+        Ok(match self.checked {
             Some(Some(score)) => score,
             _ => 0.0,
-        }
+        })
     }
 
     fn is_two_phase(&self) -> bool {
@@ -441,8 +441,6 @@ pub(crate) mod test_support {
     use crate::lexical::index::structures::aabb::AABB;
     use crate::lexical::index::structures::bkd_tree::test_hooks::{estimates, walks};
     use crate::lexical::index::structures::visitor::{CellRelation, IntersectVisitor};
-    use crate::lexical::query::BooleanQuery;
-    use crate::lexical::query::Query;
     use crate::lexical::query::boolean::{BooleanClause, Occur};
     use crate::lexical::query::constant_score::ConstantScoreQuery;
     use crate::lexical::query::graph_phrase::test_support::Lcg;
@@ -450,6 +448,7 @@ pub(crate) mod test_support {
     use crate::lexical::query::matcher::Matcher;
     use crate::lexical::query::scorer::Scorer;
     use crate::lexical::query::term::TermQuery;
+    use crate::lexical::query::{BooleanQuery, ClauseMatcher, Query};
     use crate::lexical::reader::LexicalIndexReader;
     use crate::lexical::{LexicalIndexConfig, LexicalSearchRequest, LexicalStore};
     use crate::storage::memory::{MemoryStorage, MemoryStorageConfig};
@@ -579,7 +578,9 @@ pub(crate) mod test_support {
         let mut reference = Vec::new();
         while !walk.is_exhausted() && walk.doc_id() != u64::MAX {
             let doc = walk.doc_id();
-            let score = scorer.score(doc, walk.weighted_term_freq(), None).unwrap();
+            let score = scorer
+                .score(doc, walk.score_input().unwrap(), None)
+                .unwrap();
             reference.push((doc, 1, score));
             if !walk.next().unwrap() {
                 break;
@@ -641,7 +642,7 @@ pub(crate) mod test_support {
             } else if found {
                 scored += 1;
                 let got = scorer
-                    .score(id, matcher.weighted_term_freq(), None)
+                    .score(id, matcher.score_input().unwrap(), None)
                     .unwrap();
                 let want = walk_scorer.score(id, 1.0, None).unwrap();
                 if got.to_bits() != want.to_bits() {
@@ -682,6 +683,14 @@ pub(crate) mod test_support {
             reader: &dyn LexicalIndexReader,
         ) -> Result<(Box<dyn Matcher>, Box<dyn Scorer>)> {
             self.0.matcher_scorer(reader)
+        }
+
+        fn clause_matcher(
+            &self,
+            reader: &dyn LexicalIndexReader,
+            two_phase: bool,
+        ) -> Result<ClauseMatcher> {
+            self.0.clause_matcher(reader, two_phase)
         }
 
         fn boost(&self) -> f32 {

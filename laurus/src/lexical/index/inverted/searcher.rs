@@ -21,11 +21,14 @@ use crate::lexical::index::inverted::per_segment_view::SegmentViews;
 use crate::lexical::index::inverted::reader::{InvertedIndexReader, SegmentReader};
 use crate::lexical::query::Query;
 use crate::lexical::query::boolean::{BooleanQuery, Occur};
+use crate::lexical::query::clause_sum::ClauseSumScorer;
 use crate::lexical::query::collector::{
     Collector, CountCollector, FieldHit, FieldTopK, SharedFloor, TopDocsCollector,
     TopFieldCollector,
 };
+use crate::lexical::query::matcher::Matcher;
 use crate::lexical::query::parser::LexicalQueryParser;
+use crate::lexical::query::scorer::Scorer;
 use crate::lexical::query::term::TermQuery;
 use crate::lexical::query::{LexicalSearchResults, SearchHit};
 use crate::lexical::reader::LexicalIndexReader;
@@ -338,7 +341,8 @@ fn matched_docs(
 }
 
 /// How many documents the default loop scores together, in
-/// [`read_blocks_until_floor`] and in the loop that follows it.
+/// [`read_blocks_until_floor`] and, but for a Boolean query, in the loop that
+/// follows it.
 const BATCH_SIZE: usize = 8;
 
 #[cfg(test)]
@@ -348,9 +352,208 @@ thread_local! {
     static BLOCK_BATCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// The matcher-driven loop of `search_with_collector_deadline`: score the
+/// documents of `matcher` with `scorer` and give them to `collector`, which
+/// is returned.
+///
+/// SIMD-batched (#506): once the collector has a floor, it gathers `BATCH`
+/// per-doc inputs (doc id / TF / field length) and lowers the cross-doc
+/// kernel through [`Scorer::batch_score`], whose BM25 override is an `f32x8`
+/// SIMD kernel. Other scorers inherit the trait's per-element default, so
+/// behaviour is identical there.
+///
+/// Trade-off: the cumulative early-break (#403 PR-C) and the count-cap
+/// `needs_more()` check both consume the latest `min_competitive()`, so
+/// batching delays them by up to `BATCH - 1` docs. The buffer flushes also
+/// fire before any per-block skip so the skip target stays accurate.
+///
+/// While the collector has no floor, [`read_blocks_until_floor`] reads whole
+/// batches first, one call to the matcher for each batch (Issue #588). This
+/// loop goes on from the first batch that starts with a floor, and is the
+/// one that skips.
+fn score_matches<C: Collector, S: Scorer + ?Sized, const BATCH: usize>(
+    matcher: &mut dyn Matcher,
+    scorer: &S,
+    mut collector: C,
+    deadline: Option<&Interrupt>,
+) -> Result<C> {
+    let mut doc_buf: [u64; BATCH] = [0; BATCH];
+    let mut tf_buf: [f32; BATCH] = [0.0; BATCH];
+    let mut fl_buf: [f32; BATCH] = [0.0; BATCH];
+    let mut score_buf: [f32; BATCH] = [0.0; BATCH];
+    let mut n: usize = 0;
+    let avg_fl = scorer.avg_field_length();
+    // Taken from the scorer that consumes them, so a query wrapping its
+    // leaf still scores each document at its own length (#1289). The
+    // scorer resolved them once when it was built, so a document's length
+    // costs no lock, downcast or field-name lookup (#1298).
+    let field_lengths = scorer.field_lengths();
+
+    // Running count of scanned documents, used to throttle the deadline
+    // clock read (Issue #600). Starts at 0 so the first iteration checks
+    // immediately, which makes a zero/expired budget fail fast.
+    let mut scanned: u64 = 0;
+
+    if read_blocks_until_floor(
+        matcher,
+        scorer,
+        &mut collector,
+        deadline,
+        field_lengths,
+        avg_fl,
+        &mut scanned,
+    )? {
+        return Ok(collector);
+    }
+
+    // Iterate through matching documents
+    while !matcher.is_exhausted() {
+        if let Some(d) = deadline
+            && let Err(err) = d.check_every(Site::Scan, scanned)
+        {
+            // Issue #1980: a search that allows partial results keeps
+            // what it collected; the buffered batch is flushed below.
+            d.keep_at_cut(err)?;
+            break;
+        }
+        scanned = scanned.wrapping_add(1);
+
+        let doc_id = matcher.doc_id();
+
+        if doc_id == u64::MAX {
+            break;
+        }
+
+        // Block-Max skip-ahead pre-check (#403 PR-E). Before paying
+        // the score / field-length cost on this doc, see whether
+        // the block containing it is even competitive. The current
+        // block's bound (`current_block_max_score`) is non-cumulative
+        // — when it falls below the K-th score, jumping past the
+        // block via `next_block_boundary` is sound (the global
+        // `block_max_score_at` cumulative bound, queried right
+        // below, still controls the hard `break`).
+        //
+        // While the collector has no floor (`NEG_INFINITY`: its top K
+        // is not full yet, it counts an exact total, or it only counts),
+        // no bound can be at or below it, so nothing can be skipped and
+        // the bound is not looked up at all (Issue #1855). With valid
+        // boosts (finite, at least 0) no bound is `-inf`, so this
+        // changes no result.
+        let min_comp = collector.min_competitive();
+        if min_comp != f32::NEG_INFINITY && scorer.current_block_max_score(doc_id) <= min_comp {
+            // Flush the buffered batch before deciding the skip
+            // target. The skip relies on `block_max_score_at`,
+            // which factors in the K-th score; that score can only
+            // be tight once buffered hits have been collected.
+            if n > 0 {
+                scorer.batch_score(
+                    &doc_buf[..n],
+                    &tf_buf[..n],
+                    &fl_buf[..n],
+                    &mut score_buf[..n],
+                )?;
+                for i in 0..n {
+                    collector.collect(doc_buf[i], score_buf[i])?;
+                    if !collector.needs_more() {
+                        return Ok(collector);
+                    }
+                }
+                n = 0;
+            }
+            let min_comp = collector.min_competitive();
+            if scorer.block_max_score_at(doc_id) <= min_comp {
+                // Cumulative suffix bound already non-competitive
+                // → no later block can produce a top-K hit.
+                break;
+            }
+            if let Some(target) = scorer.next_block_boundary(doc_id) {
+                if target == u64::MAX || target <= doc_id {
+                    break;
+                }
+                if !matcher.skip_to(target)? || matcher.is_exhausted() {
+                    break;
+                }
+                continue;
+            }
+            // No per-block info → fall through to existing PR-C
+            // break path after scoring this doc.
+        }
+
+        // Gather per-doc inputs into the batch buffer, substituting the
+        // scorer's avg when no per-doc length is available so the dense
+        // SIMD slice stays valid.
+        let term_freq = matcher.score_input()?;
+        let field_length = field_lengths
+            .and_then(|lengths| lengths.get(doc_id))
+            .map_or(avg_fl, |len| len as f32);
+
+        doc_buf[n] = doc_id;
+        tf_buf[n] = term_freq;
+        fl_buf[n] = field_length;
+        n += 1;
+
+        if n == BATCH {
+            scorer.batch_score(
+                &doc_buf[..n],
+                &tf_buf[..n],
+                &fl_buf[..n],
+                &mut score_buf[..n],
+            )?;
+            let last_doc = doc_buf[n - 1];
+            for i in 0..n {
+                collector.collect(doc_buf[i], score_buf[i])?;
+                if !collector.needs_more() {
+                    return Ok(collector);
+                }
+            }
+            n = 0;
+
+            // Cumulative early-break (#403 PR-C) once per batch.
+            // The K-th score is at its tightest right after the
+            // batch is collected; if the right-cumulative suffix
+            // bound has already fallen below it, no later doc can
+            // enter the top-K. Without a floor nothing can be cut, so
+            // the bound is not looked up (Issue #1855). The floor is
+            // read once, as other segments' searches can raise it.
+            // Without batches the check of the next document does it.
+            let min_comp = collector.min_competitive();
+            if BATCH > 1
+                && min_comp != f32::NEG_INFINITY
+                && scorer.block_max_score_at(last_doc) <= min_comp
+            {
+                return Ok(collector);
+            }
+        }
+
+        // Move to next document
+        if !matcher.next()? {
+            break;
+        }
+    }
+
+    // Final flush for any partial batch left when the matcher is
+    // exhausted (or a `break` above was taken without flushing).
+    if n > 0 {
+        scorer.batch_score(
+            &doc_buf[..n],
+            &tf_buf[..n],
+            &fl_buf[..n],
+            &mut score_buf[..n],
+        )?;
+        for i in 0..n {
+            collector.collect(doc_buf[i], score_buf[i])?;
+            if !collector.needs_more() {
+                return Ok(collector);
+            }
+        }
+    }
+
+    Ok(collector)
+}
+
 /// Read, score and collect whole batches from `matcher` while `collector`
-/// has no floor, as the default loop of `search_with_collector_deadline`
-/// would one document at a time (Issue #588).
+/// has no floor, as [`score_matches`] would one document at a time (Issue
+/// #588).
 ///
 /// Without a floor (`min_competitive()` is `-inf`) that loop skips nothing,
 /// and on one thread the floor changes only when the loop hands a batch to
@@ -380,9 +583,9 @@ thread_local! {
 /// [`Matcher::fill_block`]: crate::lexical::query::matcher::Matcher::fill_block
 /// [`FieldLengths::fill_lengths`]: crate::lexical::reader::FieldLengths::fill_lengths
 #[inline(never)]
-fn read_blocks_until_floor<C: Collector>(
-    matcher: &mut dyn crate::lexical::query::matcher::Matcher,
-    scorer: &dyn crate::lexical::query::scorer::Scorer,
+fn read_blocks_until_floor<C: Collector, S: Scorer + ?Sized>(
+    matcher: &mut dyn Matcher,
+    scorer: &S,
     collector: &mut C,
     deadline: Option<&Interrupt>,
     field_lengths: Option<&dyn crate::lexical::reader::FieldLengths>,
@@ -729,7 +932,7 @@ impl InvertedIndexSearcher {
     fn search_with_collector_deadline<C: Collector>(
         &self,
         query: Box<dyn Query>,
-        mut collector: C,
+        collector: C,
         parallel: bool,
         deadline: Option<&Interrupt>,
     ) -> Result<C> {
@@ -820,194 +1023,18 @@ impl InvertedIndexSearcher {
         // both from a single run of it).
         let (mut matcher, scorer) = query.matcher_scorer(self.reader.as_ref())?;
 
-        // SIMD-batched default loop (#506). The scalar path collected
-        // one doc at a time via `scorer.score`; this version gathers up
-        // to `BATCH_SIZE` per-doc inputs (doc id / TF / field length)
-        // and lowers the cross-doc kernel through
-        // [`crate::lexical::query::scorer::Scorer::batch_score`], whose
-        // BM25 override is an `f32x8` SIMD kernel. Non-BM25 scorers
-        // inherit the trait's per-element default, so behaviour is
-        // identical there.
-        //
-        // Trade-off: the cumulative early-break (#403 PR-C) and the
-        // count-cap `needs_more()` check both consume the latest
-        // `min_competitive()`, so batching delays them by up to
-        // `BATCH_SIZE - 1` docs. The buffer flushes also fire before
-        // any per-block skip so the skip target stays accurate.
-        //
-        // While the collector has no floor, `read_blocks_until_floor` reads
-        // whole batches first, one call to the matcher for each batch
-        // (Issue #588). This loop goes on from the first batch that starts
-        // with a floor, and is the one that skips.
-        let mut doc_buf: [u64; BATCH_SIZE] = [0; BATCH_SIZE];
-        let mut tf_buf: [f32; BATCH_SIZE] = [0.0; BATCH_SIZE];
-        let mut fl_buf: [f32; BATCH_SIZE] = [0.0; BATCH_SIZE];
-        let mut score_buf: [f32; BATCH_SIZE] = [0.0; BATCH_SIZE];
-        let mut n: usize = 0;
-        let avg_fl = scorer.avg_field_length();
-        // Taken from the scorer that consumes them, so a query wrapping its
-        // leaf still scores each document at its own length (#1289). The
-        // scorer resolved them once when it was built, so a document's length
-        // costs no lock, downcast or field-name lookup (#1298).
-        let field_lengths = scorer.field_lengths();
-
-        // Running count of scanned documents, used to throttle the deadline
-        // clock read (Issue #600). Starts at 0 so the first iteration checks
-        // immediately, which makes a zero/expired budget fail fast.
-        let mut scanned: u64 = 0;
-
-        if read_blocks_until_floor(
-            matcher.as_mut(),
-            scorer.as_ref(),
-            &mut collector,
-            deadline,
-            field_lengths,
-            avg_fl,
-            &mut scanned,
-        )? {
-            return Ok(collector);
+        // A Boolean query's matcher has summed its clauses' scores, so
+        // that its scorer only scales them (Issue #2121): a batch gains it
+        // nothing once there is a floor, and holds the floor back.
+        match scorer.as_any().downcast_ref::<ClauseSumScorer>() {
+            Some(sum) => score_matches::<C, _, 1>(matcher.as_mut(), sum, collector, deadline),
+            None => score_matches::<C, dyn Scorer, BATCH_SIZE>(
+                matcher.as_mut(),
+                scorer.as_ref(),
+                collector,
+                deadline,
+            ),
         }
-
-        // Iterate through matching documents
-        while !matcher.is_exhausted() {
-            if let Some(d) = deadline
-                && let Err(err) = d.check_every(Site::Scan, scanned)
-            {
-                // Issue #1980: a search that allows partial results keeps
-                // what it collected; the buffered batch is flushed below.
-                d.keep_at_cut(err)?;
-                break;
-            }
-            scanned = scanned.wrapping_add(1);
-
-            let doc_id = matcher.doc_id();
-
-            if doc_id == u64::MAX {
-                break;
-            }
-
-            // Block-Max skip-ahead pre-check (#403 PR-E). Before paying
-            // the score / field-length cost on this doc, see whether
-            // the block containing it is even competitive. The current
-            // block's bound (`current_block_max_score`) is non-cumulative
-            // — when it falls below the K-th score, jumping past the
-            // block via `next_block_boundary` is sound (the global
-            // `block_max_score_at` cumulative bound, queried right
-            // below, still controls the hard `break`).
-            //
-            // While the collector has no floor (`NEG_INFINITY`: its top K
-            // is not full yet, it counts an exact total, or it only counts),
-            // no bound can be at or below it, so nothing can be skipped and
-            // the bound is not looked up at all (Issue #1855). With valid
-            // boosts (finite, at least 0) no bound is `-inf`, so this
-            // changes no result.
-            let min_comp = collector.min_competitive();
-            if min_comp != f32::NEG_INFINITY && scorer.current_block_max_score(doc_id) <= min_comp {
-                // Flush the buffered batch before deciding the skip
-                // target. The skip relies on `block_max_score_at`,
-                // which factors in the K-th score; that score can only
-                // be tight once buffered hits have been collected.
-                if n > 0 {
-                    scorer.batch_score(
-                        &doc_buf[..n],
-                        &tf_buf[..n],
-                        &fl_buf[..n],
-                        &mut score_buf[..n],
-                    )?;
-                    for i in 0..n {
-                        collector.collect(doc_buf[i], score_buf[i])?;
-                        if !collector.needs_more() {
-                            return Ok(collector);
-                        }
-                    }
-                    n = 0;
-                }
-                let min_comp = collector.min_competitive();
-                if scorer.block_max_score_at(doc_id) <= min_comp {
-                    // Cumulative suffix bound already non-competitive
-                    // → no later block can produce a top-K hit.
-                    break;
-                }
-                if let Some(target) = scorer.next_block_boundary(doc_id) {
-                    if target == u64::MAX || target <= doc_id {
-                        break;
-                    }
-                    if !matcher.skip_to(target)? || matcher.is_exhausted() {
-                        break;
-                    }
-                    continue;
-                }
-                // No per-block info → fall through to existing PR-C
-                // break path after scoring this doc.
-            }
-
-            // Gather per-doc inputs into the batch buffer, substituting the
-            // scorer's avg when no per-doc length is available so the dense
-            // SIMD slice stays valid.
-            let term_freq = matcher.weighted_term_freq();
-            let field_length = field_lengths
-                .and_then(|lengths| lengths.get(doc_id))
-                .map_or(avg_fl, |len| len as f32);
-
-            doc_buf[n] = doc_id;
-            tf_buf[n] = term_freq;
-            fl_buf[n] = field_length;
-            n += 1;
-
-            if n == BATCH_SIZE {
-                scorer.batch_score(
-                    &doc_buf[..n],
-                    &tf_buf[..n],
-                    &fl_buf[..n],
-                    &mut score_buf[..n],
-                )?;
-                let last_doc = doc_buf[n - 1];
-                for i in 0..n {
-                    collector.collect(doc_buf[i], score_buf[i])?;
-                    if !collector.needs_more() {
-                        return Ok(collector);
-                    }
-                }
-                n = 0;
-
-                // Cumulative early-break (#403 PR-C) once per batch.
-                // The K-th score is at its tightest right after the
-                // batch is collected; if the right-cumulative suffix
-                // bound has already fallen below it, no later doc can
-                // enter the top-K. Without a floor nothing can be cut, so
-                // the bound is not looked up (Issue #1855). The floor is
-                // read once, as other segments' searches can raise it.
-                let min_comp = collector.min_competitive();
-                if min_comp != f32::NEG_INFINITY && scorer.block_max_score_at(last_doc) <= min_comp
-                {
-                    return Ok(collector);
-                }
-            }
-
-            // Move to next document
-            if !matcher.next()? {
-                break;
-            }
-        }
-
-        // Final flush for any partial batch left when the matcher is
-        // exhausted (or a `break` above was taken without flushing).
-        if n > 0 {
-            scorer.batch_score(
-                &doc_buf[..n],
-                &tf_buf[..n],
-                &fl_buf[..n],
-                &mut score_buf[..n],
-            )?;
-            for i in 0..n {
-                collector.collect(doc_buf[i], score_buf[i])?;
-                if !collector.needs_more() {
-                    return Ok(collector);
-                }
-            }
-        }
-
-        Ok(collector)
     }
 
     /// Execute a top-K query against a multi-segment reader by
@@ -2008,7 +2035,7 @@ mod tests {
     use crate::lexical::index::inverted::fanout::test_hooks::with_own_count;
     use crate::lexical::index::inverted::per_segment_view::PerSegmentReaderView;
     use crate::lexical::index::inverted::reader::{InvertedIndexReader, InvertedIndexReaderConfig};
-    use crate::lexical::query::boolean::{BooleanQuery, BooleanQueryBuilder};
+    use crate::lexical::query::boolean::{BooleanClause, BooleanQuery, BooleanQueryBuilder};
     use crate::lexical::query::term::TermQuery;
     use crate::lexical::search::searcher::TrackTotalHits;
 
@@ -2943,13 +2970,20 @@ mod tests {
             .collect()
     }
 
-    /// Issue #2121: a conjunction opens its terms' lists for its scorer
-    /// only in the segments where it matches: not in the second, which
-    /// holds both terms in different documents, nor in the third, which
-    /// lacks one.
+    /// Issue #2121: a Boolean query opens each of its terms' lists once in a
+    /// segment, scoring its matches from the lists that found them, at any
+    /// depth. The first segment holds a match of every query; the second
+    /// holds "alpha" and "beta" in different documents, and the third lacks
+    /// "beta". A term a segment lacks is looked up too, and a conjunction
+    /// looks up none after a clause that matches nothing. A filter's set is
+    /// made for the whole index at once (Issue #1743), from a lookup in every
+    /// segment.
     #[test]
-    fn a_conjunction_opens_no_list_to_score_in_a_segment_without_a_match() {
+    fn a_boolean_query_opens_each_term_s_list_once_in_a_segment() {
         use crate::Document;
+        use crate::lexical::query::advanced_query::{
+            AdvancedQuery, MultiFieldQuery, MultiFieldQueryType,
+        };
         use crate::lexical::store::LexicalStore;
         use crate::lexical::store::config::LexicalIndexConfig;
 
@@ -2963,33 +2997,117 @@ mod tests {
         let mut id = 0;
         for texts in segments {
             for text in texts {
-                let doc = Document::builder().add_text("body", *text).build();
+                let doc = Document::builder()
+                    .add_text("body", *text)
+                    .add_text("title", *text)
+                    .build();
                 store.upsert_document(id, doc).unwrap();
                 id += 1;
             }
             store.commit().unwrap();
         }
         let reader = store.reader_for_tests().unwrap();
-        let before = posting_lookups(reader.as_ref());
-        assert_eq!(before.len(), 3, "segments of the fixture");
 
-        let mut query = BooleanQuery::new();
-        query.add_must(Box::new(TermQuery::new("body", "alpha")));
-        query.add_must(Box::new(TermQuery::new("body", "beta")));
-        let hits = InvertedIndexSearcher::from_arc(reader.clone())
-            .search_with_collector(Box::new(query), TopDocsCollector::new(10))
-            .unwrap()
-            .results();
-        assert_eq!(hits.iter().map(|hit| hit.doc_id).collect::<Vec<_>>(), [0]);
-
-        let lookups: Vec<u64> = posting_lookups(reader.as_ref())
-            .iter()
-            .zip(&before)
-            .map(|(after, before)| after - before)
-            .collect();
-        // Its matcher looks up both terms in each segment, the one the third
-        // lacks too, and its scorer both again in the first.
-        assert_eq!(lookups, [4, 2, 2], "lookups of each segment");
+        let term = |term: &str| -> Box<dyn Query> { Box::new(TermQuery::new("body", term)) };
+        let boolean = |clauses: Vec<(Occur, Box<dyn Query>)>| -> Box<dyn Query> {
+            let mut query = BooleanQuery::new();
+            for (occur, clause) in clauses {
+                query.add_clause(BooleanClause::new(clause, occur));
+            }
+            Box::new(query)
+        };
+        use Occur::{Filter, Must, MustNot, Should};
+        let and = || boolean(vec![(Must, term("alpha")), (Must, term("beta"))]);
+        let or = || boolean(vec![(Should, term("alpha")), (Should, term("beta"))]);
+        let both_fields = |word: &str| -> Box<dyn Query> {
+            Box::new(
+                MultiFieldQuery::new(word.to_string())
+                    .add_field("body".to_string(), 1.0)
+                    .add_field("title".to_string(), 2.0)
+                    .query_type(MultiFieldQueryType::MostFields),
+            )
+        };
+        let cases: [(&str, Box<dyn Query>, [u64; 3]); 9] = [
+            ("+alpha +beta", and(), [2, 2, 2]),
+            (
+                "+alpha +beta gamma",
+                boolean(vec![
+                    (Must, term("alpha")),
+                    (Must, term("beta")),
+                    (Should, term("gamma")),
+                ]),
+                [3, 2, 2],
+            ),
+            (
+                "alpha beta -gamma",
+                boolean(vec![
+                    (Should, term("alpha")),
+                    (Should, term("beta")),
+                    (MustNot, term("gamma")),
+                ]),
+                [3, 3, 3],
+            ),
+            (
+                "+(+alpha +beta) #title:alpha",
+                boolean(vec![
+                    (Must, and()),
+                    (Filter, Box::new(TermQuery::new("title", "alpha"))),
+                ]),
+                [3, 3, 3],
+            ),
+            (
+                "+(+(alpha beta) +title:beta) title:alpha",
+                boolean(vec![
+                    (
+                        Must,
+                        boolean(vec![
+                            (Must, or()),
+                            (Must, Box::new(TermQuery::new("title", "beta"))),
+                        ]),
+                    ),
+                    (Should, Box::new(TermQuery::new("title", "alpha"))),
+                ]),
+                [4, 4, 3],
+            ),
+            (
+                "+(+alpha +beta), boosted from outside",
+                Box::new(AdvancedQuery::new(and()).with_boost(2.0)),
+                [2, 2, 2],
+            ),
+            (
+                "+(+alpha +beta), boosted within",
+                boolean(vec![(
+                    Must,
+                    Box::new(AdvancedQuery::new(and()).with_boost(2.0)),
+                )]),
+                [2, 2, 2],
+            ),
+            ("alpha in both fields", both_fields("alpha"), [2, 2, 2]),
+            (
+                "+alpha +(beta in both fields)",
+                boolean(vec![(Must, term("alpha")), (Must, both_fields("beta"))]),
+                [3, 3, 2],
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (name, query, want) in cases {
+            let before = posting_lookups(reader.as_ref());
+            assert_eq!(before.len(), 3, "segments of the fixture");
+            let hits = InvertedIndexSearcher::from_arc(reader.clone())
+                .search_with_collector(query, TopDocsCollector::new(10))
+                .unwrap()
+                .results();
+            assert!(hits.iter().any(|hit| hit.doc_id == 0), "{name}: {hits:?}");
+            let lookups: Vec<u64> = posting_lookups(reader.as_ref())
+                .iter()
+                .zip(&before)
+                .map(|(after, before)| after - before)
+                .collect();
+            if lookups != want {
+                wrong.push(format!("{name}: {lookups:?}, want {want:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "lookups of each segment: {wrong:#?}");
     }
 
     /// Issue #588: reading whole batches while the collector has no floor
@@ -3231,7 +3349,7 @@ mod tests {
             .collect();
         assert_eq!(top, every, "the store's top 10");
 
-        // And against the regular path's `BooleanScorer` (#1287).
+        // And against the regular path's scores (#1287).
         let searcher = InvertedIndexSearcher::from_arc(store.reader_for_tests().unwrap());
         for k in [1, 10, 100] {
             assert_top_k_is_exact(&searcher, make_query().as_ref(), k, "skewed TF");
@@ -3239,9 +3357,9 @@ mod tests {
     }
 
     /// #1256, Issue #2024: the outer `BooleanQuery`'s own boost reaches
-    /// block-max MaxScore, which multiplies the clauses' sum by it as
-    /// `BooleanScorer` does (`set_boost` in `BooleanQuery::scorer`), so that
-    /// a boosted query scores to the bit what the regular path scores.
+    /// block-max MaxScore, which multiplies the clauses' sum by it as the
+    /// query's own scorer does, so that a boosted query scores to the bit
+    /// what the regular path scores.
     #[test]
     fn maxscore_applies_the_boolean_query_boost() {
         use crate::Document;
@@ -3324,9 +3442,9 @@ mod tests {
             );
         }
 
-        // It scores a boosted query as the regular path's `BooleanScorer`
-        // does, which sums each clause's score and then multiplies by
-        // `self.boost` (`boolean_scorer.set_boost`). Every doc's "body" is
+        // It scores a boosted query as `BooleanScorer` does, which sums each
+        // clause's score and then multiplies by `self.boost`
+        // (`boolean_scorer.set_boost`). Every doc's "body" is
         // `BODY_LEN` tokens, so that constant is this reference scorer's
         // field length too.
         let reference_scorer = make_query(2.0).scorer(searcher.reader().as_ref()).unwrap();
@@ -3757,7 +3875,7 @@ mod tests {
     }
 
     /// Asserts that block-max MaxScore's top-`k` for `query` is the top-`k`
-    /// of the regular path, which scores every match with `BooleanScorer`
+    /// of the regular path, which scores a match as its matcher finds it
     /// (Issue #2024): the same documents, ties included, with the same
     /// scores to the bit. Each hit also scores to the bit what the regular
     /// path scores that document in a search that keeps every match.
@@ -4236,9 +4354,10 @@ mod tests {
     /// matches "red green", which is in most of 1,000 documents, so its IDFs
     /// and its bound are low; "gold", the other clause, many times, is in
     /// every 50th document only. A search for the top 3 checks fewer
-    /// candidates than one whose k no heap fills, and that one fewer than
-    /// the matcher-driven path, which checks a match twice (its matcher's
-    /// and its scorer's own).
+    /// candidates than one whose k no heap fills, and fewer than the
+    /// matcher-driven path does for the top 3. Without a full heap both
+    /// paths check each candidate once: the matcher-driven one scores a
+    /// match from the matcher that found it (Issue #2121).
     fn assert_maxscore_skips_candidates_beside_gold(first: PhraseOrClause) {
         use crate::Document;
         use crate::lexical::query::phrase::test_hooks::candidates_checked;
@@ -4273,16 +4392,17 @@ mod tests {
             candidates_checked() - before
         };
         let pruned = checked(3, true);
-        let unpruned = checked(1_000_000, true);
         let regular = checked(3, false);
-        assert!(
-            pruned < unpruned,
-            "{first:?}: MaxScore checked {pruned} candidates for the top 3, {unpruned} unpruned"
+        // Every document but the 20 of "gold" holds "red green".
+        assert_eq!(
+            (checked(1_000_000, true), checked(1_000_000, false)),
+            (980, 980),
+            "{first:?}: candidates checked unpruned, by MaxScore and by the matcher-driven path"
         );
         assert!(
-            unpruned < regular,
-            "{first:?}: MaxScore checked {unpruned} candidates unpruned, the matcher-driven path \
-             {regular}"
+            pruned < regular && regular < 980,
+            "{first:?}: MaxScore checked {pruned} candidates for the top 3, the matcher-driven \
+             path {regular}, of 980"
         );
     }
 
@@ -6209,9 +6329,8 @@ mod tests {
 
     /// Issue #1704: under a `BooleanQuery`, a weighted synonym scores the
     /// same through block-max MaxScore (`TopDocsCollector`) as through the
-    /// regular loop's `BooleanScorer` (`NonBmwTopDocs`), and in both a
-    /// document holding the lighter alternative scores below one holding
-    /// the original.
+    /// regular loop (`NonBmwTopDocs`), and in both a document holding the
+    /// lighter alternative scores below one holding the original.
     #[test]
     fn a_weighted_synonym_in_a_boolean_query_scores_the_same_with_and_without_maxscore() {
         let store = weighted_synonym_store();
@@ -9830,11 +9949,13 @@ mod tests {
 
     /// The clause of a [`ClauseErrorQuery`]: its documents, through a
     /// `FailingMoves` whose move to `fail_at` fails, scored 1 by a
-    /// `FailingScorer` whose bounds are 2 but at `drop_at` (Issue #1918).
+    /// `FailingScorer` whose bounds are 2 but at `drop_at` (Issue #1918), and
+    /// which fails from `score_fail_at` on.
     #[derive(Debug, Clone)]
     struct FailingClause {
         docs: Vec<u64>,
         fail_at: u64,
+        score_fail_at: u64,
         drop_at: Option<u64>,
     }
 
@@ -9853,7 +9974,7 @@ mod tests {
             _reader: &dyn LexicalIndexReader,
         ) -> Result<Box<dyn crate::lexical::query::scorer::Scorer>> {
             Ok(Box::new(crate::lexical::query::scorer::FailingScorer {
-                fail_at: u64::MAX,
+                fail_at: self.score_fail_at,
                 bound: 2.0,
                 drop_at: self.drop_at,
             }))
@@ -9926,6 +10047,79 @@ mod tests {
         }
     }
 
+    /// Issue #2121: the error of a clause that a Boolean query's matcher
+    /// moves or scores, at any depth, before and after a floor, reaches the
+    /// search.
+    #[test]
+    fn a_boolean_search_returns_a_clauses_error() {
+        let searcher = create_test_searcher();
+        let docs: Vec<u64> = (0..38).collect();
+        let clause = |fail_at: u64, score_fail_at: u64| -> Box<dyn Query> {
+            Box::new(FailingClause {
+                docs: docs.clone(),
+                fail_at,
+                score_fail_at,
+                drop_at: None,
+            })
+        };
+        let sound = || clause(u64::MAX, u64::MAX);
+        let boolean = |clauses: Vec<(Occur, Box<dyn Query>)>| -> Box<dyn Query> {
+            let mut query = BooleanQuery::new();
+            for (occur, clause) in clauses {
+                query.add_clause(BooleanClause::new(clause, occur));
+            }
+            Box::new(query)
+        };
+        use Occur::{Must, Should};
+        type Shape<'a> = &'a dyn Fn(Box<dyn Query>) -> Box<dyn Query>;
+        let shapes: [(&str, Shape); 5] = [
+            ("+sound +clause", &|clause| {
+                boolean(vec![(Must, sound()), (Must, clause)])
+            }),
+            ("+sound clause", &|clause| {
+                boolean(vec![(Must, sound()), (Should, clause)])
+            }),
+            ("sound clause", &|clause| {
+                boolean(vec![(Should, sound()), (Should, clause)])
+            }),
+            ("+(+sound clause) +sound", &|clause| {
+                let nested = boolean(vec![(Must, sound()), (Should, clause)]);
+                boolean(vec![(Must, nested), (Must, sound())])
+            }),
+            ("(sound clause) sound", &|clause| {
+                let nested = boolean(vec![(Should, sound()), (Should, clause)]);
+                boolean(vec![(Should, nested), (Should, sound())])
+            }),
+        ];
+        let mut missed = Vec::new();
+        for (name, shape) in shapes {
+            let search = |fail_at: u64, score_fail_at: u64| {
+                let query = shape(clause(fail_at, score_fail_at));
+                searcher.search_with_collector(query, TopDocsCollector::new(4))
+            };
+            let top = search(u64::MAX, u64::MAX).unwrap();
+            assert_eq!(top.results().len(), 4, "{name}");
+            // Doc 3 is in the first batch, before a floor.
+            for doc in [3, 11, 37] {
+                for (fails, search) in [
+                    (format!("a move to doc {doc} fails"), search(doc, u64::MAX)),
+                    (format!("scoring doc {doc} fails"), search(u64::MAX, doc)),
+                ] {
+                    match search {
+                        Ok(top) => missed.push(format!("{name}: {fails}: {:?}", top.results())),
+                        Err(error) => {
+                            assert!(error.to_string().contains(&fails), "{name}: {error}")
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            missed.is_empty(),
+            "the error did not reach the search: {missed:#?}"
+        );
+    }
+
     /// A clause's move error reaches the search, rather than a hit that
     /// leaves the clause out of its score (Issue #1918). The top 4 is full
     /// after the first batch, so the clause fails while the search reads
@@ -9946,6 +10140,7 @@ mod tests {
                     clause: FailingClause {
                         docs: docs.clone(),
                         fail_at,
+                        score_fail_at: u64::MAX,
                         drop_at,
                     },
                 }),
