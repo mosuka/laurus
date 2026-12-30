@@ -1,6 +1,6 @@
 //! Issue #2095: the heap that a reader's cache of term statistics holds.
 //!
-//! The cache stays within `max_cache_memory`, whatever the length of the
+//! The cache stays within its budget, whatever the length of the
 //! terms and of their posting lists, and reports what it holds. Before, it was
 //! bounded by a number of entries, each taken to be 64 bytes, and held about
 //! three times its budget of short terms, and any amount of terms with long
@@ -184,6 +184,8 @@ fn a_reader_keeps_its_term_statistics_within_the_budget() {
         let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
         let config = InvertedIndexConfig {
             max_cache_memory,
+            // The posting caches would get most of the budget (Issue #2105).
+            enable_posting_cache: false,
             ..InvertedIndexConfig::default()
         };
         let index = InvertedIndex::create(storage, config).unwrap();

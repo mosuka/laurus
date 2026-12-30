@@ -37,6 +37,7 @@ use crate::storage::manifest as manifest_io;
 
 pub mod block_postings;
 pub(crate) mod byte_lru;
+pub(crate) mod cache_budget;
 pub(crate) mod compound;
 pub mod core;
 pub(crate) mod deleted_docs;
@@ -2398,7 +2399,9 @@ mod tests {
     }
 
     /// `max_cache_memory` on the index config reaches the reader `reader()`
-    /// builds (Issue #1200). Ignored, the reader's 128 MiB default applies.
+    /// builds (Issue #1200), whose caches share it (Issue #2105): 1/8 for the
+    /// term statistics, and the rest for the posting lists. Ignored, the
+    /// reader's 512 MiB default applies.
     #[test]
     fn reader_honours_the_index_max_cache_memory() {
         let reader = committed_reader(InvertedIndexConfig {
@@ -2409,7 +2412,9 @@ mod tests {
             .as_any()
             .downcast_ref::<InvertedIndexReader>()
             .unwrap();
-        assert_eq!(inverted.cache_stats().memory_limit, 4096);
+        assert_eq!(inverted.cache_stats().memory_limit, 512);
+        let segment = inverted.segment_readers()[0].read().unwrap();
+        assert_eq!(segment.posting_cache_stats().memory_limit, 3584);
     }
 
     /// `reader()` reserves none of `max_cache_memory` (Issue #1431): with a
@@ -2435,17 +2440,20 @@ mod tests {
 
     /// `enable_posting_cache: false` on the index config reaches the reader
     /// (Issue #1200): a repeated lookup decodes again and never consults the
-    /// cache. Ignored, the default-on cache records a miss and then a hit.
+    /// cache, and the term statistics get the whole budget (Issue #2105).
+    /// Ignored, the default-on cache records a miss and then a hit.
     #[test]
     fn reader_honours_the_index_enable_posting_cache() {
         let reader = committed_reader(InvertedIndexConfig {
             enable_posting_cache: false,
+            max_cache_memory: 4096,
             ..Default::default()
         });
         let inverted = reader
             .as_any()
             .downcast_ref::<InvertedIndexReader>()
             .unwrap();
+        assert_eq!(inverted.cache_stats().memory_limit, 4096);
         let segment = inverted.segment_readers()[0].read().unwrap();
 
         for _ in 0..2 {
@@ -3343,6 +3351,76 @@ mod tests {
         assert_eq!(body_matches(&second[0], "alpha"), alpha);
         let stats = second[0].read().unwrap().posting_cache_stats();
         assert_eq!((stats.hits, stats.misses), (1, 1));
+    }
+
+    /// The part of the budget each posting cache of `reader` has.
+    fn posting_limits(reader: &Arc<dyn LexicalIndexReader>) -> Vec<usize> {
+        segment_readers_of(reader)
+            .iter()
+            .map(|segment| segment.read().unwrap().posting_cache_stats().memory_limit)
+            .collect()
+    }
+
+    /// Every reader splits the budget among the segments there are then, by
+    /// their number and their documents, whether a segment's reader is new,
+    /// kept, or new over the same core. A segment that stays keeps the lists
+    /// that fit in its part, also when a reader built before is still in use
+    /// (Issue #2105).
+    #[test]
+    fn each_reader_splits_the_cache_budget_anew() {
+        let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let config = InvertedIndexConfig {
+            max_cache_memory: 64_000,
+            ..Default::default()
+        };
+        let index = InvertedIndex::create(storage, config).unwrap();
+        let mut writer = index.writer().unwrap();
+        let add = |writer: &mut Box<dyn LexicalIndexWriter>, docs: usize| {
+            let ids: Vec<u64> = (0..docs)
+                .map(|_| writer.add_document(doc_with_body("alpha")).unwrap())
+                .collect();
+            writer.commit().unwrap();
+            ids
+        };
+
+        let ids = add(&mut writer, 3);
+        let first = index.reader().unwrap();
+        assert_eq!(posting_limits(&first), [56_000]);
+        let kept = segment_readers_of(&first)[0].clone();
+        assert_eq!(body_matches(&kept, "alpha"), ids);
+
+        // 14,000 for being one of two, and 28,000 by 3 and by 1 of 4 documents.
+        add(&mut writer, 1);
+        let second = index.reader().unwrap();
+        assert_eq!(posting_limits(&second), [35_000, 21_000]);
+        assert_eq!(posting_limits(&first), [35_000], "the same segment reader");
+        assert_eq!(body_matches(&kept, "alpha"), ids);
+        let stats = kept.read().unwrap().posting_cache_stats();
+        assert_eq!((stats.hits, stats.misses), (1, 1));
+
+        // A reader that shares no segment readers splits its budget as well.
+        let own = InvertedIndexReader::new(
+            index.load_segments().unwrap(),
+            index.storage.clone(),
+            InvertedIndexReaderConfig {
+                max_cache_memory: 640,
+                ..Default::default()
+            },
+        );
+        let own: Arc<dyn LexicalIndexReader> = Arc::new(own.unwrap());
+        assert_eq!(posting_limits(&own), [350, 210]);
+
+        // A deletion gives the segment a new reader, and changes no part: the
+        // lists on storage still hold the document.
+        writer.delete_document(ids[0]).unwrap();
+        writer.commit().unwrap();
+        let third = index.reader().unwrap();
+        assert!(!Arc::ptr_eq(&segment_readers_of(&third)[0], &kept));
+        assert_eq!(posting_limits(&third), [35_000, 21_000]);
+
+        drop(writer);
+        index.optimize().unwrap();
+        assert_eq!(posting_limits(&index.reader().unwrap()), [56_000]);
     }
 
     /// A commit that only adds a deletion to a segment gives the next reader

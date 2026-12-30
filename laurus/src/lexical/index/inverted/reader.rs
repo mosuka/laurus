@@ -20,6 +20,7 @@ use crate::lexical::core::document::Document;
 use crate::lexical::core::field::FieldValue;
 use crate::lexical::index::inverted::block_postings::BlockPostingList;
 use crate::lexical::index::inverted::byte_lru::ByteLru;
+use crate::lexical::index::inverted::cache_budget::CacheBudget;
 use crate::lexical::index::inverted::core::automaton::{Automaton, TermCheck};
 use crate::lexical::index::inverted::core::posting::{DecodedPostingList, Posting};
 use crate::lexical::index::inverted::core::posting_blocks::{BLOCK_LEN, PostingBlocks};
@@ -61,10 +62,11 @@ use crate::storage::structured::{
 };
 use crate::storage::{LoadingMode, Storage};
 
-/// Default [`InvertedIndexReaderConfig::max_cache_memory`] (128 MiB), shared
+/// Default [`InvertedIndexReaderConfig::max_cache_memory`] (512 MiB), shared
 /// with `InvertedIndexConfig` so the index-level default cannot drift from
-/// the reader's (Issue #1200).
-pub(crate) const DEFAULT_MAX_CACHE_MEMORY: usize = 128 * 1024 * 1024;
+/// the reader's (Issue #1200). It is for all the segments together. Until
+/// Issue #2105, the default was 128 MiB for each segment.
+pub(crate) const DEFAULT_MAX_CACHE_MEMORY: usize = 512 * 1024 * 1024;
 
 /// Default [`InvertedIndexReaderConfig::max_filter_cache_memory`] (128 MiB),
 /// shared with `InvertedIndexConfig` as [`DEFAULT_MAX_CACHE_MEMORY`] is.
@@ -86,13 +88,14 @@ const READ_AT_MOST: u64 = 512;
 /// Advanced index reader configuration.
 #[derive(Clone)]
 pub struct InvertedIndexReaderConfig {
-    /// Maximum memory for caching (in heap bytes): the budget of the reader's
-    /// term-info cache, and of each segment reader's posting cache. The
-    /// caches grow as they fill; none of the budget is reserved up front.
-    /// `0` disables them. Default: 128 MiB.
+    /// Maximum memory for caching (in heap bytes), shared by the reader's
+    /// term-info cache and the posting caches of all its segments (Issue
+    /// #2105). The caches grow as they fill; none of the budget is reserved
+    /// up front. `0` disables them. Default: 512 MiB.
     pub max_cache_memory: usize,
 
-    /// Enable posting cache.
+    /// Enable the posting caches. The term-info cache has the whole
+    /// [`Self::max_cache_memory`] otherwise.
     pub enable_posting_cache: bool,
 
     /// Preload segments on open.
@@ -106,6 +109,13 @@ pub struct InvertedIndexReaderConfig {
 
     /// Analyzer for query term analysis.
     pub analyzer: Arc<dyn Analyzer>,
+}
+
+impl InvertedIndexReaderConfig {
+    /// How [`Self::max_cache_memory`] is split among the caches it bounds.
+    fn cache_budget(&self) -> CacheBudget {
+        CacheBudget::new(self.max_cache_memory, self.enable_posting_cache)
+    }
 }
 
 impl std::fmt::Debug for InvertedIndexReaderConfig {
@@ -1320,7 +1330,8 @@ impl SegmentReader {
         *self.core.term_dictionary.write().unwrap() = Some(dictionary);
     }
 
-    /// Snapshot of this segment's posting-cache hit / miss counters (Issue #612).
+    /// Snapshot of this segment's posting-cache hit / miss counters (Issue
+    /// #612), of the heap the cache takes and of its budget (Issue #2105).
     pub fn posting_cache_stats(
         &self,
     ) -> crate::lexical::index::inverted::posting_cache::PostingCacheStats {
@@ -2870,7 +2881,8 @@ impl CacheManager {
     pub fn cache_term_info(&self, key: String, info: TermInfo) {
         let key = key.into_boxed_str();
         let bytes = term_heap_bytes(&key, &info);
-        self.term_cache.lock().put(key, Arc::new(info), bytes);
+        // Freed when this returns, without the lock.
+        let _evicted = self.term_cache.lock().put(key, Arc::new(info), bytes);
     }
 
     /// Get cache statistics.
@@ -3044,6 +3056,7 @@ impl InvertedIndexReader {
                 Self::configured(SegmentReader::open(info.clone(), storage.clone())?, &config)
             })
             .collect::<Result<Vec<_>>>()?;
+        Self::share_posting_budget(&config, &segments, &segment_readers);
         Ok(Self::from_segment_readers(
             segments,
             segment_readers,
@@ -3067,7 +3080,9 @@ impl InvertedIndexReader {
     ///
     /// The cached readers were configured by an earlier call, so every call
     /// with one `cache` must pass the same `config`, as the index's
-    /// `reader()` does.
+    /// `reader()` does. Only the budgets of their posting caches are set
+    /// anew, for the segments there are now (Issue #2105): under the lock of
+    /// `cache`, so that the reader of the newest snapshot has the last word.
     ///
     /// # Arguments
     ///
@@ -3086,18 +3101,24 @@ impl InvertedIndexReader {
         cache: &SegmentReaderCache,
         snapshot: impl FnOnce() -> Result<Vec<SegmentInfo>>,
     ) -> Result<Self> {
-        let (segments, segment_readers) = cache.build(snapshot, |info, cached, lease| {
-            let reader = match cached {
-                Some(cached) => match cached.read().unwrap().reopen(info)? {
-                    None => return Ok(Arc::clone(cached)),
-                    Some(reader) => reader,
-                },
-                None => {
-                    SegmentReader::open_with_lease(info.clone(), storage.clone(), Some(lease()))?
-                }
-            };
-            Self::configured(reader, &config)
-        })?;
+        let (segments, segment_readers) = cache.build(
+            snapshot,
+            |info, cached, lease| {
+                let reader = match cached {
+                    Some(cached) => match cached.read().unwrap().reopen(info)? {
+                        None => return Ok(Arc::clone(cached)),
+                        Some(reader) => reader,
+                    },
+                    None => SegmentReader::open_with_lease(
+                        info.clone(),
+                        storage.clone(),
+                        Some(lease()),
+                    )?,
+                };
+                Self::configured(reader, &config)
+            },
+            |segments, readers| Self::share_posting_budget(&config, segments, readers),
+        )?;
         Ok(Self::from_segment_readers(
             segments,
             segment_readers,
@@ -3105,20 +3126,31 @@ impl InvertedIndexReader {
         ))
     }
 
-    /// `reader` set up for a reader with `config`, ready to share.
+    /// Give the posting cache of each of `readers`, one per entry of
+    /// `segments`, its part of the budget of `config` (Issue #2105). A cache
+    /// keeps what fits in its part.
+    fn share_posting_budget(
+        config: &InvertedIndexReaderConfig,
+        segments: &[SegmentInfo],
+        readers: &[Arc<RwLock<SegmentReader>>],
+    ) {
+        let doc_counts: Vec<u64> = segments.iter().map(|info| info.doc_count).collect();
+        let parts = config.cache_budget().posting_parts(&doc_counts);
+        for (reader, part) in readers.iter().zip(parts) {
+            reader.read().unwrap().posting_cache.resize(part);
+        }
+    }
+
+    /// `reader` set up for a reader with `config`, ready to share once
+    /// [`Self::share_posting_budget`] has sized its posting cache.
     fn configured(
         reader: SegmentReader,
         config: &InvertedIndexReaderConfig,
     ) -> Result<Arc<RwLock<SegmentReader>>> {
-        // Enable the per-segment posting cache (Issue #612) for query readers,
-        // gated by `enable_posting_cache` and budgeted by `max_cache_memory`.
-        let posting_cache_bytes = if config.enable_posting_cache {
-            config.max_cache_memory
-        } else {
-            0
-        };
         let mut reader = reader
-            .with_posting_cache_bytes(posting_cache_bytes)
+            // The per-segment posting cache (Issue #612). The budget here is
+            // that of all the segments, which says whether there are caches.
+            .with_posting_cache_bytes(config.cache_budget().postings)
             // The `.post`-less scan fallback must analyze like the
             // writer did (Issue #1196); the per-segment fanout shares
             // these same readers, so this covers every query path.
@@ -3139,7 +3171,7 @@ impl InvertedIndexReader {
         InvertedIndexReader {
             segment_readers,
             segment_infos: segments,
-            cache_manager: Arc::new(CacheManager::new(config.max_cache_memory)),
+            cache_manager: Arc::new(CacheManager::new(config.cache_budget().term_info)),
             query_cache: Arc::new(QueryFilterCache::new(config.max_filter_cache_memory)),
             config,
             closed: Arc::new(AtomicBool::new(false)),
@@ -5452,18 +5484,24 @@ mod tests {
         let cache = SegmentReaderCache::default();
 
         let (_, first) = cache
-            .build(|| Ok(vec![a.clone(), b.clone()]), open)
+            .build(|| Ok(vec![a.clone(), b.clone()]), open, |_, _| {})
             .unwrap();
         let a_reader = Arc::downgrade(&first[0]);
         let b_reader = Arc::clone(&first[1]);
         drop(first);
 
-        let failed = cache.build(|| Err(LaurusError::index("no snapshot")), open);
+        let failed = cache.build(
+            || Err(LaurusError::index("no snapshot")),
+            open,
+            |_, _| unreachable!("there is no reader to make ready"),
+        );
         assert!(failed.is_err());
         assert_eq!(cache.len(), 2);
         assert!(a_reader.upgrade().is_some());
 
-        let (_, second) = cache.build(|| Ok(vec![b.clone()]), open).unwrap();
+        let (_, second) = cache
+            .build(|| Ok(vec![b.clone()]), open, |_, _| {})
+            .unwrap();
         assert_eq!(cache.len(), 1);
         assert!(a_reader.upgrade().is_none());
         assert!(Arc::ptr_eq(&second[0], &b_reader));

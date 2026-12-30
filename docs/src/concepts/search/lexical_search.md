@@ -856,9 +856,24 @@ again and again. A filter that is different on every search, such as "newer than
 hour ago" with the current time in it, never hits the cache and takes room from the
 others; round its bounds, for example to the minute, so that searches share it.
 
-The cache is enabled by default. When you use a `LexicalStore` directly, you can
-raise the budget or disable the cache in the index config; without the cache, a
-filter clause is matched against each segment's postings on every search:
+The cache is enabled by default. You can raise the budget or disable the cache;
+without the cache, a filter clause is matched against each segment's postings on
+every search. An `Engine` takes the budget from
+[`query_cache_limits`](../../laurus/engine.md#query-cache-limits):
+
+```rust
+use laurus::{Engine, QueryCacheLimits};
+
+let engine = Engine::builder(storage, schema)
+    .query_cache_limits(QueryCacheLimits {
+        max_filter_cache_memory: 512 * 1024 * 1024, // bytes; 0 disables the cache
+        ..QueryCacheLimits::default()
+    })
+    .build()
+    .await?;
+```
+
+When you use a `LexicalStore` directly, it is in the index config:
 
 ```rust
 use laurus::lexical::store::config::LexicalIndexConfig;
@@ -868,8 +883,7 @@ let config = LexicalIndexConfig::builder()
     .build();
 ```
 
-An `Engine` does not have this setting: it always uses the default budget, and
-so do the server, the CLI and the language bindings.
+The server, the CLI and the language bindings use the default budget.
 
 ## Parsed Query Cache
 
@@ -919,24 +933,52 @@ Only searches use the cache. Getting, replacing and deleting documents by id rea
 lists of the ids past it: an id is seldom looked up twice, and a large batch would push out the
 lists that searches reuse.
 
-The cache is enabled by default, and each segment's cache gets its own `max_cache_memory` budget
-(default 128 MiB, which also bounds the reader's [term-info cache](#term-info-cache)), so the worst
-case grows with the segment count. A list of up to 128 documents, one block, takes about 1.6 KB once decoded, so
-the default holds about 80,000 of them per segment. If the terms your searches repeat do not fit,
-lists are evicted before they are used again and each search decodes them anew: raise the budget
-then. Control the cache via the index config:
+The cache is enabled by default. `max_cache_memory` (512 MiB by default) bounds what the posting
+caches of all the segments and the reader's [term-info cache](#term-info-cache) take together,
+however many segments the index has. The posting caches get 7/8 of it: half of that is split evenly
+among the segments, and half by the documents they hold. A commit or a merge that changes the
+segments changes the parts, and the caches of the segments that stay keep the lists that fit in
+their new part.
+
+Until Issue #2105, each cache had a budget of 128 MiB of its own: those of an index of 100 segments
+could take 12.6 GiB, and those of an index of one segment 256 MiB. So an index of one or two segments
+can take more memory than before by default. Lower the budget if that is too much.
+
+A list of up to 128 documents, one block, takes about 1.6 KB once decoded, so the default holds
+about 280,000 of them. A term that occurs in several segments has a list in each. If the terms your
+searches repeat do not fit, lists are evicted before they are used again and each search decodes
+them anew: raise the budget then, or merge the segments with `optimize()`. An `Engine` takes the
+budget from [`query_cache_limits`](../../laurus/engine.md#query-cache-limits):
+
+```rust
+use laurus::{Engine, QueryCacheLimits};
+
+let engine = Engine::builder(storage, schema)
+    .query_cache_limits(QueryCacheLimits {
+        max_cache_memory: 1024 * 1024 * 1024, // bytes, for the whole index
+        ..QueryCacheLimits::default()
+    })
+    .build()
+    .await?;
+```
+
+When you use a `LexicalStore` directly, control the cache via the index config:
 
 ```rust
 use laurus::lexical::store::config::LexicalIndexConfig;
 
 let config = LexicalIndexConfig::builder()
-    .enable_posting_cache(false) // disable entirely
+    .enable_posting_cache(false) // disable the posting caches only
     .build();
 
 let config = LexicalIndexConfig::builder()
-    .max_cache_memory(256 * 1024 * 1024) // or resize the per-segment budget (bytes)
+    .max_cache_memory(1024 * 1024 * 1024) // or change the budget (bytes, for the whole index)
     .build();
 ```
+
+The caches can be over the budget for a while: by what a running search decodes, until it is done
+with the list, and by the caches of segments that only an older snapshot has, while a search still
+runs on it after a commit.
 
 ## Term-Info Cache
 
@@ -946,10 +988,10 @@ means looking the term up in the term dictionary of every segment. A reader keep
 of the terms that searches looked up, so a repeated `(field, term)` lookup within a snapshot takes
 one look into this cache. The reader built after a commit starts with an empty one.
 
-The cache has a `max_cache_memory` budget of its own (default 128 MiB), beside those of the
-[posting caches](#posting-cache), and evicts the least recently used terms once the heap it takes
-exceeds the budget (Issue #2095). A short term takes about 280 bytes, so the default holds about
-475,000 of them. A longer term takes the bytes it is longer by, and a term that only one segment
+The cache gets 1/8 of `max_cache_memory`, the budget it shares with the
+[posting caches](#posting-cache), or all of it when those are disabled. It evicts the least recently
+used terms once the heap it takes exceeds its part (Issue #2095). A short term takes about 280 bytes,
+so the default holds about 240,000 of them. A longer term takes the bytes it is longer by, and a term that only one segment
 holds takes 16 bytes more for every 128 documents beyond the first 512 that contain it. If the
 terms your searches repeat do not fit, each search looks them up in the dictionaries again: raise
 the budget then. `max_cache_memory(0)` turns off this cache and the posting caches;

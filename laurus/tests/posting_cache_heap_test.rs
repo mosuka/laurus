@@ -19,6 +19,7 @@ use laurus::lexical::index::LexicalIndex;
 use laurus::lexical::index::config::InvertedIndexConfig;
 use laurus::lexical::index::inverted::InvertedIndex;
 use laurus::lexical::index::inverted::reader::{InvertedIndexReader, SegmentReader};
+use laurus::lexical::reader::LexicalIndexReader;
 use laurus::storage::Storage;
 use laurus::storage::file::{FileStorage, FileStorageConfig};
 use laurus::{Document, Engine, Schema, WalSyncPolicy};
@@ -238,4 +239,92 @@ fn a_cache_of_lists_read_once_stays_within_its_budget() {
         held <= BUDGET,
         "{held} bytes held with a budget of {BUDGET}"
     );
+}
+
+/// The caches of all the segments and of the term statistics hold no more
+/// than `max_cache_memory` together, and use it, however many segments there
+/// are (Issue #2105). Before, each of them could hold as much.
+#[test]
+fn the_caches_of_all_segments_stay_within_one_budget() {
+    let _serial = serial();
+    const BUDGET: i64 = 1_000_000;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let config = InvertedIndexConfig {
+        max_cache_memory: BUDGET as usize,
+        ..InvertedIndexConfig::default()
+    };
+    let index = InvertedIndex::create(storage(&dir), config).unwrap();
+    let mut writer = index.writer().unwrap();
+    let mut documents = 0;
+    let mut commit = |docs: usize| {
+        for _ in 0..docs {
+            writer.add_document(document(documents)).unwrap();
+            documents += 1;
+        }
+        writer.commit().unwrap();
+    };
+    // Uneven segments, whose words together take several times the budget.
+    for docs in [4_000, 1_000, 1_000, 500, 500] {
+        commit(docs);
+    }
+
+    let read = |reader: &InvertedIndexReader, i: usize| {
+        let word = format!("word{i}");
+        let info = reader.term_info("body", &word).unwrap();
+        assert_eq!(info.expect("indexed").doc_freq, 1, "{word}");
+        let mut found = 0;
+        for segment in reader.segment_readers() {
+            let segment = segment.read().unwrap();
+            if let Some(mut postings) = segment.postings("body", &word).unwrap() {
+                while postings.next().unwrap() {
+                    assert_eq!(postings.positions().unwrap().len(), 1);
+                    found += 1;
+                }
+            }
+        }
+        assert_eq!(found, 1, "{word}");
+    };
+    let usage = |reader: &InvertedIndexReader| {
+        let postings: usize = reader
+            .segment_readers()
+            .iter()
+            .map(|segment| segment.read().unwrap().posting_cache_stats().memory_usage)
+            .sum();
+        reader.cache_stats().memory_usage + postings
+    };
+
+    // The last reader is over one more segment, and gets the caches that the
+    // first one filled.
+    for (docs, segments) in [(7_000, 5), (8_000, 6)] {
+        let reader = index.reader().unwrap();
+        let reader: &InvertedIndexReader = reader.as_any().downcast_ref().unwrap();
+        assert_eq!(reader.segment_readers().len(), segments);
+        // Opens the parts of every segment, which stay open.
+        let filled = usage(reader) as i64;
+        let first_of_each = [0, 4_000, 5_000, 6_000, 6_500, 7_000];
+        for &i in &first_of_each[..segments] {
+            read(reader, i);
+        }
+        let before = live() - usage(reader) as i64;
+        let mut most = filled;
+        for i in 0..docs {
+            read(reader, i);
+            most = most.max(live() - before);
+        }
+        let held = live() - before;
+        println!("{segments} segments: {held} bytes held, {most} at most");
+        assert!(
+            most <= BUDGET,
+            "{most} bytes held over {segments} segments with a budget of {BUDGET}"
+        );
+        assert!(
+            held >= BUDGET * 7 / 10,
+            "only {held} bytes held over {segments} segments with a budget of {BUDGET}"
+        );
+        assert!(usage(reader) as i64 <= BUDGET);
+        if segments == 5 {
+            commit(1_000);
+        }
+    }
 }

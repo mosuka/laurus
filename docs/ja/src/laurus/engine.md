@@ -55,6 +55,7 @@ let engine = Engine::builder(storage, schema)
 | `wal_sync_policy()` | `WalSyncPolicy` | `PerRecord` | WAL fsync の耐久性（per-record か group commit か） |
 | `commit_policy()` | `CommitPolicy` | `Manual` | 自動コミットのタイミング — 例: `EveryDocs(n)` は `n` 件ごとにコミット |
 | `query_limits()` | `QueryLimits` | 節 1024、入れ子 30、token 1000、collation の試し 100 | 1 つの検索・suggest の要求の形の上限（[クエリの上限](#クエリの上限) を参照） |
+| `query_cache_limits()` | `QueryCacheLimits` | 語 512 MiB、filter 128 MiB | 検索が共有するキャッシュのメモリの上限（[クエリのキャッシュの上限](#クエリのキャッシュの上限) を参照） |
 | `build()` | -- | -- | Engineを構築（非同期） |
 
 ### クエリEmbeddingキャッシュ
@@ -119,6 +120,36 @@ let engine = Engine::builder(storage, schema)
 
 fuzzy の語の編集距離も 2 までです。`term~3` や `FuzzyQuery::max_edits(3)` は、
 Lucene・Elasticsearch・Solr と同じく断られます。
+
+### クエリのキャッシュの上限
+
+検索は、読んだものと計算したものを残し、次の検索で使い回します。`query_cache_limits(limits)` は、
+そのためのメモリの上限 `QueryCacheLimits` を設定します（Issue #2105）。
+
+| フィールド | デフォルト | 縛るもの |
+| :--- | :--- | :--- |
+| `max_cache_memory` | 512 MiB（536870912） | 検索した語の posting list と統計。[Posting キャッシュ](../concepts/search/lexical_search.md#posting-キャッシュposting-cache)と [Term-info キャッシュ](../concepts/search/lexical_search.md#term-info-キャッシュterm-info-cache) |
+| `max_filter_cache_memory` | 128 MiB（134217728） | filter がマッチしたドキュメント。[フィルタ結果キャッシュ](../concepts/search/lexical_search.md#フィルタ結果キャッシュfilter-result-cache) |
+
+どちらもバイト数で、インデックスのセグメントがいくつあっても、インデックス全体の上限です。メモリを
+先に確保することはありません。キャッシュは検索のたびに大きくなり、上限に達すると、最後に使われてから
+最も長く経ったものから捨てます。`0` にするとキャッシュを使いません。検索で見つかるドキュメントは
+同じですが、毎回すべてを読み、計算し直します。
+
+```rust
+use laurus::{Engine, QueryCacheLimits};
+
+let engine = Engine::builder(storage, schema)
+    .query_cache_limits(QueryCacheLimits {
+        max_cache_memory: 1024 * 1024 * 1024,
+        ..QueryCacheLimits::default()
+    })
+    .build()
+    .await?;
+```
+
+上限は、インデックスではなく Engine の設定です。Engine を開いている間は、commit やスキーマの変更の
+後も有効で、インデックスには保存されません。今の値は `engine.query_cache_limits()` で取れます。
 
 ### Buildライフサイクル
 

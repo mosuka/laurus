@@ -229,29 +229,37 @@ pub struct InvertedIndexConfig {
     /// A repeated `(field, term)` lookup on a segment reader reuses the
     /// opened list and the blocks earlier searches decoded, with the
     /// segment's deletions applied, instead of reading and decoding them
-    /// again (Issue #589). Each segment's cache is bounded by
-    /// [`Self::max_cache_memory`]. A commit keeps the readers, and so the
-    /// caches, of the segments it left unchanged; a segment whose deletions
-    /// changed gets a new reader with an empty cache (Issue #1423). Looking
-    /// documents up by id, to get, replace or delete them, does not use the
-    /// caches (Issue #2084).
+    /// again (Issue #589). [`Self::max_cache_memory`] bounds the caches of all
+    /// the segments, and the term-info cache with them. A commit keeps the
+    /// readers, and so the caches, of the segments it left unchanged; a
+    /// segment whose deletions changed gets a new reader with an empty cache
+    /// (Issue #1423). Looking documents up by id, to get, replace or delete
+    /// them, does not use the caches (Issue #2084).
     #[serde(default = "default_true")]
     pub enable_posting_cache: bool,
 
     /// Cache budget of query readers, in bytes (Issue #1200). Defaults to
-    /// 128 MiB.
+    /// 512 MiB.
     ///
-    /// It bounds the heap that the reader's term-info cache takes and, while
-    /// [`Self::enable_posting_cache`] is on, that of **each** segment reader's
-    /// posting cache: the caches do not share one budget, so the worst case is
-    /// `(1 + segment count) × max_cache_memory`. The term-info cache holds the
-    /// statistics of the terms searches looked up, about 475,000 short terms
-    /// in the default budget (Issue #2095). A posting cache accounts what a
-    /// search decoded when the search lets go of the list, so a running search
-    /// can take it over the budget for that long (Issue #2084). The caches
-    /// grow as they fill; building a reader reserves none of the budget
-    /// (Issue #1431). `0` disables them all. The cache of filter results is not
-    /// among them: see [`Self::max_filter_cache_memory`].
+    /// It bounds the heap of the reader's term-info cache and of the posting
+    /// caches of its segments, all together (Issue #2105). The term-info cache
+    /// gets 1/8: it holds the statistics of the terms searches looked up,
+    /// about 240,000 short terms in the default budget (Issue #2095). The
+    /// posting caches get the rest, or nothing while
+    /// [`Self::enable_posting_cache`] is off, and the term-info cache all of
+    /// it. Half of their budget is split evenly among the segments, and half
+    /// by the documents they hold. A commit or a merge that changes the
+    /// segments changes the parts: the caches of the segments that stay keep
+    /// what fits in their new part.
+    ///
+    /// Two things come on top of the budget for a while. A posting cache
+    /// accounts what a search decoded when the search lets go of the list
+    /// (Issue #2084), and a search that goes on over an older reader after a
+    /// commit keeps the caches that only that reader has.
+    ///
+    /// The caches grow as they fill; building a reader reserves none of the
+    /// budget (Issue #1431). `0` disables them all. The cache of filter
+    /// results is not among them: see [`Self::max_filter_cache_memory`].
     #[serde(default = "default_max_cache_memory")]
     pub max_cache_memory: usize,
 }
