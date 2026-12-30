@@ -37,6 +37,15 @@ The main entry point for creating and querying search indexes.
 
 ### Static Methods
 
+`Index.create` and `Index.open` copy the objects passed to them. You can pass the
+same `Schema`, policy or limits to several calls, also after one that failed, and
+changing an object after the call does not change the index. An argument that is
+not of its class, or that was freed with `free()`, rejects the promise with an
+error such as
+`Index.create: schema must be a Schema that has not been freed`. Before, an object
+could be passed only once: one passed again counted as omitted, without an error
+(Issue #2115).
+
 #### `Index.create(schema?, walSyncPolicy?, commitPolicy?, queryCacheLimits?)`
 
 Create a new in-memory (ephemeral) index.
@@ -922,10 +931,6 @@ A limit left out keeps its default. `0` turns the caches off: searches find the
 same documents, but read and compute everything each time. No memory is reserved
 up front. The limits are not stored in the index, so pass them each time you
 open it.
-
-`Index.create` and `Index.open` take over the object passed to them, also when
-they fail. Make a new `QueryCacheLimits` for each call: one that was already
-passed counts as omitted, without an error.
 
 Lower the limits if the page has little memory to spare: WebAssembly can address
 4 GiB in all, and does not give memory back to the browser once it has grown.
