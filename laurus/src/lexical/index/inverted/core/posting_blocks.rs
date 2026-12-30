@@ -57,8 +57,10 @@
 //! strictly ascend and that the ends never decrease. Each block's decoder
 //! checks the rest when the block is decoded: the bit widths, that the
 //! block spans exactly its directory range, that its doc ids strictly
-//! ascend from the previous block's last doc id to its own, and that its
-//! positions fill exactly their range. A reader that decodes every block
+//! ascend from the previous block's last doc id to its own. A reader of any
+//! of a block's positions checks that they are as many as the block's
+//! frequencies say and fill exactly their range, and that those it reads fit
+//! in `u32`. A reader that decodes every block and every posting's positions
 //! has therefore checked the whole list.
 
 use std::borrow::Cow;
@@ -97,8 +99,66 @@ fn corrupted(what: impl std::fmt::Display) -> LaurusError {
 
 /// A varint at `*cursor`, as a corruption error when it is truncated or
 /// overflows.
+///
+/// Most of a list's varints take one byte, which is read in place (Issue
+/// #2116).
+#[inline]
 fn varint(bytes: &[u8], cursor: &mut usize) -> Result<u64> {
+    if let Some(&byte) = bytes.get(*cursor)
+        && byte < 0x80
+    {
+        *cursor += 1;
+        return Ok(u64::from(byte));
+    }
+    long_varint(bytes, cursor)
+}
+
+/// [`varint`] for one of several bytes, or none.
+#[cold]
+fn long_varint(bytes: &[u8], cursor: &mut usize) -> Result<u64> {
     read_varint(bytes, cursor, "posting list").map_err(|e| corrupted(e.to_string()))
+}
+
+/// Move `*cursor` past the next `n` varints without decoding them, by their
+/// last bytes, the only ones below 0x80.
+fn skip_varints(bytes: &[u8], cursor: &mut usize, n: u64) -> Result<()> {
+    /// The top bit of each byte.
+    const TOP_BITS: u64 = 0x8080_8080_8080_8080;
+    let mut left = n;
+    // A word ends at most eight varints, so none of them is one too many.
+    while left >= 8 {
+        let Some(word) = bytes
+            .get(*cursor..)
+            .and_then(|rest| rest.first_chunk::<8>())
+        else {
+            break;
+        };
+        left -= u64::from((!u64::from_le_bytes(*word) & TOP_BITS).count_ones());
+        *cursor += 8;
+    }
+    while left > 0 {
+        let byte = *bytes
+            .get(*cursor)
+            .ok_or_else(|| corrupted("the varints end before their count"))?;
+        left -= u64::from(byte < 0x80);
+        *cursor += 1;
+    }
+    Ok(())
+}
+
+/// How many varints end in `bytes`.
+fn varint_ends(bytes: &[u8]) -> u64 {
+    // Counts of up to 255 bytes fit in a byte, which lets the inner loop
+    // work on many bytes at a time.
+    bytes
+        .chunks(255)
+        .map(|chunk| {
+            let ends = chunk
+                .iter()
+                .fold(0u8, |ends, &byte| ends + u8::from(byte < 0x80));
+            u64::from(ends)
+        })
+        .sum()
 }
 
 /// A block's bit width, rejected above 32: no `u32` needs more, and
@@ -601,8 +661,8 @@ impl PostingBlocks {
     }
 
     /// Find where a one-block list's doc/freq area ends, which no
-    /// directory records: from the full block's two widths, or by reading
-    /// a short block's varints.
+    /// directory records: from the full block's two widths, or by counting
+    /// a short block's varints, which are checked when it is decoded.
     fn open_single_block(&mut self, data: &[u8]) -> Result<()> {
         let start = self.df_start;
         let end = if self.len == BLOCK_LEN {
@@ -616,9 +676,7 @@ impl PostingBlocks {
             freq_at + 1 + width_at(freq_at)?
         } else {
             let mut cursor = start;
-            for _ in 0..2 * self.len {
-                varint(data, &mut cursor)?;
-            }
+            skip_varints(data, &mut cursor, 2 * self.len as u64)?;
             cursor
         };
         if end > data.len() {
@@ -1052,45 +1110,38 @@ impl PostingBlocks {
         Ok(())
     }
 
-    /// Decode block `b`'s positions into `out`.
+    /// Start reading the positions of block `b`, whose postings
+    /// [`Self::read_positions`] then reads one at a time.
+    ///
+    /// It checks that the block holds as many positions as its frequencies
+    /// say, whichever of them are read.
     ///
     /// # Arguments
     ///
     /// * `b` - The block.
     /// * `freqs` - The block's frequencies, as [`Self::decode_block`]
     ///   decodes them: one per posting of the block.
-    /// * `out` - Where to decode to, replacing what it held.
     ///
     /// # Errors
     ///
-    /// Returns a corruption error when the positions are not those the
-    /// encoder writes for these frequencies.
+    /// Returns a corruption error when the positions are not as many as the
+    /// frequencies say, or the presence bitmap marks a posting past the
+    /// block's.
     ///
     /// # Panics
     ///
     /// Panics if `b` is not below [`Self::block_count`], or if `freqs` is
     /// not as long as the block.
-    pub fn decode_block_positions(
-        &self,
-        b: usize,
-        freqs: &[u32],
-        out: &mut BlockPositions,
-    ) -> Result<()> {
+    pub fn start_positions(&self, b: usize, freqs: &[u32]) -> Result<PositionsCursor> {
         let len = self.block_len(b);
         assert_eq!(freqs.len(), len, "frequencies of block {b}");
-        out.starts.clear();
-        out.values.clear();
-        out.present = None;
         if !self.has_positions() {
-            out.present = Some(vec![false; len]);
-            out.starts.resize(len + 1, 0);
-            return Ok(());
+            return Ok(PositionsCursor::default());
         }
         let (start, end) = self.positions_range(b);
         let block = &self.bytes[start..end];
-        let mut cursor = 0usize;
-        if self.flags & FLAG_MIXED_POSITIONS != 0 {
-            let bitmap = block.get(..len.div_ceil(8)).ok_or_else(|| {
+        let (bitmap, positions, count) = if self.flags & FLAG_MIXED_POSITIONS != 0 {
+            let (bitmap, positions) = block.split_at_checked(len.div_ceil(8)).ok_or_else(|| {
                 corrupted(format_args!(
                     "block {b}'s positions end before their presence bitmap"
                 ))
@@ -1105,62 +1156,93 @@ impl PostingBlocks {
                     "block {b}'s presence bitmap marks postings past its {len}"
                 )));
             }
-            out.present = Some(
-                (0..len)
-                    .map(|i| bitmap[i / 8] & (1 << (i % 8)) != 0)
-                    .collect(),
-            );
-            cursor = bitmap.len();
-        }
-        let present = |i: usize| out.present.as_ref().is_none_or(|present| present[i]);
-        // Each position takes at least one byte, so a count above the bytes
-        // left is corrupt; checking it first bounds the allocation.
-        let count: u64 = (0..len)
-            .filter(|&i| present(i))
-            .map(|i| u64::from(freqs[i]))
-            .sum();
-        let left = (block.len() - cursor) as u64;
-        if count > left || count > u64::from(u32::MAX) {
+            (bitmap, positions, positions_of(freqs, Some((bitmap, 0))))
+        } else {
+            (&block[..0], block, positions_of(freqs, None))
+        };
+        let ends = varint_ends(positions);
+        if ends != count || positions.last().is_some_and(|&byte| byte >= 0x80) {
             return Err(corrupted(format_args!(
-                "block {b}'s frequencies make {count} positions, but only {left} bytes hold \
-                 them"
+                "block {b}'s frequencies make {count} positions, but its {} bytes of them hold \
+                 {ends}",
+                positions.len()
             )));
         }
-        let mut starts = std::mem::take(&mut out.starts);
-        let mut values = std::mem::take(&mut out.values);
-        starts.reserve(len + 1);
-        values.reserve(count as usize);
-        for (i, &freq) in freqs.iter().enumerate() {
-            // At most `count`, checked against `u32::MAX` above.
-            starts.push(values.len() as u32);
-            if !present(i) {
-                continue;
-            }
-            let mut prev = 0u32;
-            for _ in 0..freq {
-                let delta = varint(block, &mut cursor)?;
-                let pos = u32::try_from(delta)
-                    .ok()
-                    .and_then(|delta| prev.checked_add(delta))
-                    .ok_or_else(|| {
-                        corrupted(format_args!(
-                            "position delta {delta} after {prev} exceeds u32::MAX"
-                        ))
-                    })?;
-                values.push(pos);
-                prev = pos;
-            }
+        Ok(PositionsCursor {
+            bitmap: start,
+            first: start + bitmap.len(),
+            end,
+            i: 0,
+            at: start + bitmap.len(),
+        })
+    }
+
+    /// Append the positions of posting `i` of a block to `out`, in ascending
+    /// order.
+    ///
+    /// The positions of the postings before it are passed over without
+    /// decoding them. `cursor` is left behind posting `i`, so that reading a
+    /// block's postings in turn passes over each only once.
+    ///
+    /// # Arguments
+    ///
+    /// * `freqs` - The block's frequencies, as for [`Self::start_positions`].
+    /// * `i` - The posting's index in its block.
+    /// * `cursor` - What [`Self::start_positions`] returned for the block.
+    /// * `out` - Where to append them.
+    ///
+    /// # Returns
+    ///
+    /// Whether the posting carries positions.
+    ///
+    /// # Errors
+    ///
+    /// Returns a corruption error when one of the positions exceeds
+    /// `u32::MAX`. What was appended to `out` before is unspecified then.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `i` is not a posting of the block.
+    pub fn read_positions<T: From<u32>>(
+        &self,
+        freqs: &[u32],
+        i: usize,
+        cursor: &mut PositionsCursor,
+        out: &mut Vec<T>,
+    ) -> Result<bool> {
+        let freq = freqs[i];
+        if cursor.end == 0 {
+            // The list has no positions.
+            return Ok(false);
         }
-        starts.push(values.len() as u32);
-        out.starts = starts;
-        out.values = values;
-        if cursor != block.len() {
-            return Err(corrupted(format_args!(
-                "block {b}'s positions span {} bytes, but its postings' take {cursor}",
-                block.len()
-            )));
+        let bitmap = &self.bytes[cursor.bitmap..cursor.first];
+        let mixed = !bitmap.is_empty();
+        if mixed && !is_present(bitmap, i) {
+            return Ok(false);
         }
-        Ok(())
+        let block = &self.bytes[..cursor.end];
+        if i < cursor.i {
+            (cursor.i, cursor.at) = (0, cursor.first);
+        }
+        let between = positions_of(&freqs[cursor.i..i], mixed.then_some((bitmap, cursor.i)));
+        let mut at = cursor.at;
+        skip_varints(block, &mut at, between)?;
+        out.reserve(freq as usize);
+        let mut prev = 0u32;
+        for _ in 0..freq {
+            let delta = varint(block, &mut at)?;
+            prev = u32::try_from(delta)
+                .ok()
+                .and_then(|delta| prev.checked_add(delta))
+                .ok_or_else(|| {
+                    corrupted(format_args!(
+                        "position delta {delta} after {prev} exceeds u32::MAX"
+                    ))
+                })?;
+            out.push(T::from(prev));
+        }
+        (cursor.i, cursor.at) = (i + 1, at);
+        Ok(true)
     }
 
     /// Decode the whole list, checking every block.
@@ -1180,14 +1262,17 @@ impl PostingBlocks {
         let mut positions = self.has_positions().then(|| Vec::with_capacity(self.len));
         let mut ids = [0u32; BLOCK_LEN];
         let mut freqs = [0u32; BLOCK_LEN];
-        let mut block_positions = BlockPositions::default();
         for b in 0..self.block_count {
             let len = self.decode_block(b, &mut ids, &mut freqs)?;
             doc_ids.extend_from_slice(&ids[..len]);
             frequencies.extend_from_slice(&freqs[..len]);
             if let Some(positions) = positions.as_mut() {
-                self.decode_block_positions(b, &freqs[..len], &mut block_positions)?;
-                positions.extend((0..len).map(|i| block_positions.get(i).map(<[u32]>::to_vec)));
+                let mut cursor = self.start_positions(b, &freqs[..len])?;
+                for i in 0..len {
+                    let mut own = Vec::new();
+                    let present = self.read_positions(&freqs[..len], i, &mut cursor, &mut own)?;
+                    positions.push(present.then_some(own));
+                }
             }
         }
         Ok(DecodedPostingList {
@@ -1210,39 +1295,41 @@ fn read_end(column: &[u8], width: usize, b: usize) -> u64 {
     u64::from_le_bytes(le)
 }
 
-/// One block's positions, as [`PostingBlocks::decode_block_positions`]
-/// decodes them.
-#[derive(Debug, Clone, Default)]
-pub struct BlockPositions {
-    /// Where posting `i`'s positions start in `values`; one more entry
-    /// than the block has postings, the last being `values.len()`.
-    starts: Vec<u32>,
-    /// Every posting's positions, one after another.
-    values: Vec<u32>,
-    /// Which postings carry positions, or `None` when all do.
-    present: Option<Vec<bool>>,
+/// Where a reader of a block's positions is, between two calls of
+/// [`PostingBlocks::read_positions`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PositionsCursor {
+    /// Where the block's presence bitmap starts in the list; it ends at
+    /// `first`, so it is empty when every posting carries positions.
+    bitmap: usize,
+    /// Where the first posting's positions start in the list.
+    first: usize,
+    /// Where the block's positions end in the list; 0 for a list without
+    /// positions.
+    end: usize,
+    /// The posting whose positions start at `at`, or would if it had any.
+    i: usize,
+    /// Where the next positions to read start in the list.
+    at: usize,
 }
 
-impl BlockPositions {
-    /// Posting `i`'s positions in ascending order, or `None` when it
-    /// carries none.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `i` is not a posting of the block.
-    pub fn get(&self, i: usize) -> Option<&[u32]> {
-        if self.present.as_ref().is_some_and(|present| !present[i]) {
-            return None;
-        }
-        let start = self.starts[i] as usize;
-        let end = self.starts[i + 1] as usize;
-        Some(&self.values[start..end])
-    }
+/// Whether a presence bitmap marks posting `i` of its block.
+fn is_present(bitmap: &[u8], i: usize) -> bool {
+    bitmap[i / 8] & (1 << (i % 8)) != 0
+}
 
-    /// Heap bytes held, by capacity.
-    pub fn heap_bytes(&self) -> usize {
-        (self.starts.capacity() + self.values.capacity()) * std::mem::size_of::<u32>()
-            + self.present.as_ref().map_or(0, Vec::capacity)
+/// How many positions the postings of the frequencies `freqs` carry together.
+/// Where only some carry any, `present` is the block's presence bitmap and
+/// the index in the block of the first of them.
+fn positions_of(freqs: &[u32], present: Option<(&[u8], usize)>) -> u64 {
+    match present {
+        None => freqs.iter().map(|&freq| u64::from(freq)).sum(),
+        Some((bitmap, first)) => freqs
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| is_present(bitmap, first + i))
+            .map(|(_, &freq)| u64::from(freq))
+            .sum(),
     }
 }
 
@@ -1394,7 +1481,6 @@ mod tests {
         let mut ids = [0u32; BLOCK_LEN];
         let mut freqs = [0u32; BLOCK_LEN];
         let mut doc_ids_only = [0u32; BLOCK_LEN];
-        let mut positions = BlockPositions::default();
         for b in (0..blocks.block_count()).rev() {
             let chunk = &list.postings[b * BLOCK_LEN..(b * BLOCK_LEN + BLOCK_LEN).min(1000)];
             let len = blocks.decode_block(b, &mut ids, &mut freqs).unwrap();
@@ -1409,14 +1495,111 @@ mod tests {
                 Some(chunk[len - 1].doc_id as u32),
                 "block {b}"
             );
-            blocks
-                .decode_block_positions(b, &freqs[..len], &mut positions)
-                .unwrap();
+            let mut cursor = blocks.start_positions(b, &freqs[..len]).unwrap();
             for (i, posting) in chunk.iter().enumerate() {
                 assert_eq!(ids[i], posting.doc_id as u32);
                 assert_eq!(freqs[i], posting.frequency);
-                assert_eq!(positions.get(i), posting.positions.as_deref(), "{b}/{i}");
+                assert_eq!(
+                    positions_at(&blocks, &freqs[..len], i, &mut cursor),
+                    posting.positions,
+                    "{b}/{i}"
+                );
             }
+        }
+    }
+
+    /// The positions of posting `i` of the block `cursor` is in.
+    fn positions_at(
+        blocks: &PostingBlocks,
+        freqs: &[u32],
+        i: usize,
+        cursor: &mut PositionsCursor,
+    ) -> Option<Vec<u32>> {
+        let mut out = vec![7];
+        let present = blocks.read_positions(freqs, i, cursor, &mut out).unwrap();
+        assert_eq!(out.remove(0), 7, "appended to what was there");
+        assert!(present || out.is_empty());
+        present.then_some(out)
+    }
+
+    /// A posting's positions do not depend on which postings of its block
+    /// were read before: none, some of those before it, itself, or ones past
+    /// it. Positions of one byte, of several, and a mix of them.
+    #[test]
+    fn positions_are_read_in_any_order() {
+        let mut rng = Rng(2116);
+        for (kind, largest_step) in [
+            (Positions::All, 100),
+            (Positions::All, 100_000),
+            (Positions::Mixed, 300),
+        ] {
+            for n in [1, 5, 127, 128, 200] {
+                let mut list = PostingList::new("body:t".to_string());
+                for doc in 0..n {
+                    let most = if rng.below(8) == 0 { 60 } else { 3 };
+                    let freq = 1 + rng.below(most);
+                    let mut at = 0;
+                    let positions = (0..freq).map(|_| {
+                        at += rng.below(largest_step) as u32;
+                        at
+                    });
+                    let positions = positions.collect();
+                    list.add_posting(if kind == Positions::Mixed && doc % 3 == 0 {
+                        Posting::with_frequency(doc, freq as u32)
+                    } else {
+                        Posting::with_positions(doc, positions)
+                    });
+                }
+                let blocks = PostingBlocks::open(encode(&list), n).unwrap();
+                let mut ids = [0u32; BLOCK_LEN];
+                let mut freqs = [0u32; BLOCK_LEN];
+                for b in 0..blocks.block_count() {
+                    let len = blocks.decode_block(b, &mut ids, &mut freqs).unwrap();
+                    let freqs = &freqs[..len];
+                    let expected = &list.postings[b * BLOCK_LEN..][..len];
+                    let mut cursor = blocks.start_positions(b, freqs).unwrap();
+                    for _ in 0..4 * len {
+                        let i = rng.below(len as u64) as usize;
+                        for _ in 0..1 + rng.below(2) {
+                            assert_eq!(
+                                positions_at(&blocks, freqs, i, &mut cursor),
+                                expected[i].positions,
+                                "{kind:?}, {largest_step}, n={n}, {b}/{i}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Varints are passed over and counted by their last bytes, wherever
+    /// they fall in the words of eight bytes.
+    #[test]
+    fn varints_are_skipped_and_counted() {
+        let mut rng = Rng(9);
+        for _ in 0..200 {
+            let mut bytes = Vec::new();
+            let mut starts = vec![0];
+            for _ in 0..rng.below(700) {
+                let bits = 1 + rng.below(33);
+                write_varint(&mut bytes, rng.below(1 << bits));
+                starts.push(bytes.len());
+            }
+            let count = starts.len() - 1;
+            assert_eq!(varint_ends(&bytes), count as u64);
+            let from = rng.below(starts.len() as u64) as usize;
+            for n in 0..=count - from {
+                let mut cursor = starts[from];
+                skip_varints(&bytes, &mut cursor, n as u64).unwrap();
+                assert_eq!(cursor, starts[from + n]);
+            }
+            let mut cursor = starts[from];
+            let past = (count - from) as u64 + 1;
+            assert_corrupted(skip_varints(&bytes, &mut cursor, past), "end before");
+        }
+        for n in [254, 255, 256, 257, 1000] {
+            assert_eq!(varint_ends(&vec![0; n]), n as u64);
         }
     }
 
@@ -1733,23 +1916,41 @@ mod tests {
         let mut ids = [0u32; BLOCK_LEN];
         let mut freqs = [0u32; BLOCK_LEN];
         let len = opened.decode_block(0, &mut ids, &mut freqs).unwrap();
-        let positions =
-            |freqs: &[u32]| opened.decode_block_positions(0, freqs, &mut BlockPositions::default());
-        assert!(positions(&freqs[..len]).is_ok());
+        let start = |freqs: &[u32]| opened.start_positions(0, freqs);
+        assert!(start(&freqs[..len]).is_ok());
 
-        // Frequencies that make more positions than the bytes hold.
-        let mut too_many = freqs;
-        too_many[0] = u32::MAX;
-        assert_corrupted(positions(&too_many[..len]), "positions, but only");
-
-        // Frequencies that make fewer positions than the span holds: one
-        // fewer for a posting that has positions.
+        // Frequencies of a posting that has positions which make more of
+        // them than the bytes hold, by many and by one, and one fewer.
         let i = (0..len)
             .find(|&i| list.postings[i].positions.is_some() && freqs[i] > 0)
             .unwrap();
-        let mut fewer = freqs;
-        fewer[i] -= 1;
-        assert_corrupted(positions(&fewer[..len]), "postings' take");
+        for wrong in [u32::MAX, freqs[i] + 1, freqs[i] - 1] {
+            let mut freqs = freqs;
+            freqs[i] = wrong;
+            assert_corrupted(start(&freqs[..len]), "positions, but its");
+        }
+
+        // The last position of the block goes on past it.
+        let (_, end) = opened.positions_range(0);
+        let mut open_end = bytes.clone();
+        open_end[end - 1] |= 0x80;
+        assert_corrupted(decode(open_end), "positions, but its");
+
+        // As many positions as there should be, and the start of another.
+        let mut one_block = PostingList::new("body:t100".to_string());
+        for posting in &list.postings[..100] {
+            one_block.add_posting(posting.clone());
+        }
+        let mut one_block = encode(&one_block).to_vec();
+        assert!(
+            PostingBlocks::open(Bytes::from(one_block.clone()), 100)
+                .unwrap()
+                .decode_all()
+                .is_ok()
+        );
+        one_block.push(0x80);
+        let one_block = PostingBlocks::open(Bytes::from(one_block), 100).unwrap();
+        assert_corrupted(one_block.decode_all(), "positions, but its");
 
         // A position delta past `u32::MAX`: the first posting with
         // positions gets a five-byte varint in place of its first delta, and
@@ -1768,7 +1969,24 @@ mod tests {
             let old = u32::from_le_bytes(overflow[at..at + 4].try_into().unwrap());
             overflow[at..at + 4].copy_from_slice(&(old + grown as u32).to_le_bytes());
         }
-        assert_corrupted(decode(overflow), "exceeds u32::MAX");
+        assert_corrupted(decode(overflow.clone()), "exceeds u32::MAX");
+        // Only a read of that posting finds it.
+        let opened = PostingBlocks::open(Bytes::from(overflow), 300).unwrap();
+        let freqs = &freqs[..len];
+        let mut cursor = opened.start_positions(0, freqs).unwrap();
+        let first = (0..len)
+            .find(|&i| list.postings[i].positions.is_some())
+            .unwrap();
+        for (i, posting) in list.postings[..len].iter().enumerate().skip(first + 1) {
+            assert_eq!(
+                positions_at(&opened, freqs, i, &mut cursor),
+                posting.positions
+            );
+        }
+        assert_corrupted(
+            opened.read_positions(freqs, first, &mut cursor, &mut Vec::<u32>::new()),
+            "exceeds u32::MAX",
+        );
     }
 
     #[test]

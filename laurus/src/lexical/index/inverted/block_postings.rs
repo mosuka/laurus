@@ -6,8 +6,8 @@
 //! steps through the current block and decodes the next one only at its
 //! end, and `skip_to` gallops over the directory's last doc ids to the block
 //! that can hold its target, so the blocks it passes are never decoded. A
-//! block's positions are decoded only when a posting's positions are asked
-//! for.
+//! posting's positions are read when they are asked for, past those of the
+//! postings before it in its block, which are not decoded (Issue #2116).
 //!
 //! A list opened for the posting cache is *shared*: it keeps each decoded
 //! block in a slot, so that every iterator over it (the matcher's and the
@@ -23,13 +23,14 @@
 //! fixed for the reader's life, which makes a decoded block valid for as
 //! long as the list.
 
+use std::cell::Cell;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 
 use crate::error::{LaurusError, Result};
 use crate::lexical::index::inverted::core::posting_blocks::{
-    BLOCK_LEN, BlockPositions, PostingBlocks,
+    BLOCK_LEN, PositionsCursor, PostingBlocks,
 };
 use crate::lexical::index::inverted::deleted_docs::DeletedDocs;
 use crate::lexical::index::inverted::posting_cache::CacheSlot;
@@ -48,20 +49,23 @@ pub struct DecodedBlock {
     ids: [u32; BLOCK_LEN],
     /// The live postings' frequencies, in the first `len` entries.
     freqs: [u32; BLOCK_LEN],
-    /// What the block's deletions dropped, when they dropped any posting.
-    deleted: Option<Box<Dropped>>,
-    /// The block's positions, decoded on the first request for one.
-    positions: OnceLock<BlockPositions>,
+    /// Room for what the block's deletions dropped, once a block decoded
+    /// here had any: see [`Self::dropped`].
+    dropped: Option<Box<Dropped>>,
 }
 
-/// What a block's deletions dropped: what its positions are decoded and
-/// looked up with.
+/// What a block's deletions dropped: what the positions of the live postings
+/// are found with.
 #[derive(Debug)]
 struct Dropped {
-    /// Each live posting's index in the block, in the first `len` entries.
+    /// How many postings the block holds, deleted ones included, or 0 when
+    /// its deletions dropped none.
+    len: usize,
+    /// Each live posting's index in the block, in the first entries.
     orig: [u8; BLOCK_LEN],
-    /// Every posting's frequency, deleted ones included.
-    all_freqs: Vec<u32>,
+    /// Every posting's frequency, deleted ones included, in the first `len`
+    /// entries.
+    all_freqs: [u32; BLOCK_LEN],
 }
 
 impl DecodedBlock {
@@ -71,18 +75,23 @@ impl DecodedBlock {
             len: 0,
             ids: [0; BLOCK_LEN],
             freqs: [0; BLOCK_LEN],
-            deleted: None,
-            positions: OnceLock::new(),
+            dropped: None,
         }
     }
 
-    /// Heap bytes held, the positions excepted.
+    /// What the block's deletions dropped, or `None` when they dropped
+    /// nothing or the list has no positions to find.
+    fn dropped(&self) -> Option<&Dropped> {
+        self.dropped.as_deref().filter(|dropped| dropped.len > 0)
+    }
+
+    /// Heap bytes held.
     fn heap_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
-            + self.deleted.as_ref().map_or(0, |dropped| {
-                std::mem::size_of::<Dropped>()
-                    + dropped.all_freqs.capacity() * std::mem::size_of::<u32>()
-            })
+            + self
+                .dropped
+                .as_ref()
+                .map_or(0, |_| std::mem::size_of::<Dropped>())
     }
 }
 
@@ -96,7 +105,7 @@ pub struct BlockPostingList {
     /// One slot per block when the list is shared, holding the block once
     /// decoded; `None` when it is not.
     slots: Option<Box<[OnceLock<Box<DecodedBlock>>]>>,
-    /// Heap bytes the slots have come to hold, positions included.
+    /// Heap bytes the slots have come to hold.
     decoded_bytes: AtomicUsize,
     /// What corruption errors name, such as `"segment seg_1: body:fox"`;
     /// empty to name nothing.
@@ -155,9 +164,9 @@ impl BlockPostingList {
         &self.blocks
     }
 
-    /// Heap bytes held: the list itself, its slots, and the blocks and
-    /// positions decoded into them so far. The encoded bytes are not
-    /// counted: they are the segment's, read in place.
+    /// Heap bytes held: the list itself, its slots, and the blocks decoded
+    /// into them so far. The encoded bytes are not counted: they are the
+    /// segment's, read in place.
     pub fn heap_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.context.capacity()
@@ -176,6 +185,7 @@ impl BlockPostingList {
             next_b: 0,
             pos: 0,
             started: false,
+            positions: Cell::new(None),
             own: None,
             decoded_before: self.decoded_bytes.load(Ordering::Relaxed),
         }
@@ -195,40 +205,54 @@ impl BlockPostingList {
     /// postings of deleted documents.
     fn decode(&self, b: usize, into: &mut DecodedBlock) -> Result<()> {
         into.len = 0;
-        into.deleted = None;
-        into.positions = OnceLock::new();
+        if let Some(dropped) = &mut into.dropped {
+            dropped.len = 0;
+        }
         let len = self
             .blocks
             .decode_block(b, &mut into.ids, &mut into.freqs)
             .map_err(|e| self.name(e))?;
         let deleted = self.deleted.as_deref().filter(|deleted| {
-            deleted
-                .ids()
-                .range_cardinality(u64::from(into.ids[0])..=u64::from(into.ids[len - 1]))
-                > 0
+            deleted.may_hold_any(u64::from(into.ids[0])..=u64::from(into.ids[len - 1]))
         });
         let Some(deleted) = deleted else {
             into.len = len;
             return Ok(());
         };
-        // Keep the live postings at the front, in order.
-        let mut dropped = Box::new(Dropped {
-            orig: [0; BLOCK_LEN],
-            all_freqs: into.freqs[..len].to_vec(),
+        // Only a list with positions has a use for what is dropped.
+        let mut dropped = self.blocks.has_positions().then(|| {
+            into.dropped.get_or_insert_with(|| {
+                Box::new(Dropped {
+                    len: 0,
+                    orig: [0; BLOCK_LEN],
+                    all_freqs: [0; BLOCK_LEN],
+                })
+            })
         });
+        if let Some(dropped) = &mut dropped {
+            dropped.all_freqs = into.freqs;
+        }
+        // Keep the live postings at the front, in order. Every posting is
+        // written, and only a live one moves the end past it: whether a
+        // posting is deleted is not predictable, so a branch on it costs more
+        // than the write (Issue #2116).
+        let mut orig = [0u8; BLOCK_LEN];
         let mut live = 0;
         for i in 0..len {
             let id = into.ids[i];
-            if !deleted.contains(u64::from(id)) {
-                into.ids[live] = id;
-                into.freqs[live] = into.freqs[i];
-                // `i` is below `BLOCK_LEN`, 128.
-                dropped.orig[live] = i as u8;
-                live += 1;
-            }
+            into.ids[live] = id;
+            into.freqs[live] = into.freqs[i];
+            // `i` is below `BLOCK_LEN`, 128.
+            orig[live] = i as u8;
+            live += usize::from(!deleted.contains(u64::from(id)));
         }
         into.len = live;
-        into.deleted = Some(dropped);
+        if let Some(dropped) = dropped
+            && live < len
+        {
+            dropped.len = len;
+            dropped.orig = orig;
+        }
         Ok(())
     }
 
@@ -246,34 +270,15 @@ impl BlockPostingList {
         }
         let mut block = Box::new(DecodedBlock::empty());
         self.decode(b, &mut block)?;
+        if block.dropped().is_none() {
+            // The block is kept, but not decoded into again.
+            block.dropped = None;
+        }
         let bytes = block.heap_bytes();
         if slots[b].set(block).is_ok() {
             self.decoded_bytes.fetch_add(bytes, Ordering::Relaxed);
         }
         Ok(slots[b]
-            .get()
-            .expect("set just above, by this thread or another"))
-    }
-
-    /// Block `b`'s positions, decoding them into `block` the first time.
-    fn positions<'a>(&self, b: usize, block: &'a DecodedBlock) -> Result<&'a BlockPositions> {
-        if let Some(positions) = block.positions.get() {
-            return Ok(positions);
-        }
-        let freqs = match &block.deleted {
-            None => &block.freqs[..block.len],
-            Some(dropped) => &dropped.all_freqs[..],
-        };
-        let mut positions = BlockPositions::default();
-        self.blocks
-            .decode_block_positions(b, freqs, &mut positions)
-            .map_err(|e| self.name(e))?;
-        let bytes = positions.heap_bytes();
-        if block.positions.set(positions).is_ok() && self.slots.is_some() {
-            self.decoded_bytes.fetch_add(bytes, Ordering::Relaxed);
-        }
-        Ok(block
-            .positions
             .get()
             .expect("set just above, by this thread or another"))
     }
@@ -311,6 +316,9 @@ pub struct BlockPostingIterator {
     pos: usize,
     /// Whether `next` or `skip_to` has been called.
     started: bool,
+    /// Where the positions read last in the current block end, or `None`
+    /// when none were read in it.
+    positions: Cell<Option<PositionsCursor>>,
     /// The buffer the iterator of an unshared list decodes into, reused
     /// from block to block.
     own: Option<Box<DecodedBlock>>,
@@ -371,6 +379,7 @@ impl BlockPostingIterator {
                 self.b = b;
                 self.next_b = b + 1;
                 self.pos = 0;
+                self.positions.set(None);
                 Ok(())
             }
             Err(e) => {
@@ -458,14 +467,24 @@ impl PostingIterator for BlockPostingIterator {
         if self.pos >= block.len || !self.list.blocks.has_positions() {
             return Ok(());
         }
-        let positions = self.list.positions(self.b, block)?;
-        let i = match &block.deleted {
-            Some(dropped) => usize::from(dropped.orig[self.pos]),
-            None => self.pos,
+        let (freqs, i) = match block.dropped() {
+            Some(dropped) => (
+                &dropped.all_freqs[..dropped.len],
+                usize::from(dropped.orig[self.pos]),
+            ),
+            None => (&block.freqs[..block.len], self.pos),
         };
-        if let Some(positions) = positions.get(i) {
-            out.extend(positions.iter().map(|&p| u64::from(p)));
-        }
+        let blocks = &self.list.blocks;
+        let mut cursor = match self.positions.get() {
+            Some(cursor) => cursor,
+            None => blocks
+                .start_positions(self.b, freqs)
+                .map_err(|e| self.list.name(e))?,
+        };
+        blocks
+            .read_positions(freqs, i, &mut cursor, out)
+            .map_err(|e| self.list.name(e))?;
+        self.positions.set(Some(cursor));
         Ok(())
     }
 
@@ -647,6 +666,15 @@ mod tests {
         ))
     }
 
+    /// [`deleted_docs`] of a segment whose range is too wide for its
+    /// documents to have a bitset.
+    fn deleted_docs_without_bits(list: &PostingList, ids: RoaringTreemap) -> Arc<DeletedDocs> {
+        let last = list.postings.last().map_or(0, |p| p.doc_id);
+        let deleted = DeletedDocs::new(ids, 0, last, 1);
+        assert!(!deleted.has_bits());
+        Arc::new(deleted)
+    }
+
     /// The flat iterator over `list` without the documents in `deleted`:
     /// the oracle.
     fn oracle(list: &PostingList, deleted: &RoaringTreemap) -> InvertedIndexPostingIterator {
@@ -720,6 +748,10 @@ mod tests {
         }
         assert_eq!(ours.doc_id(), theirs.doc_id(), "{label}: doc id");
         assert_eq!(ours.term_freq(), theirs.term_freq(), "{label}: freq");
+        if rng.below(2) == 0 {
+            // The positions read next are further on in the block.
+            return true;
+        }
         assert_eq!(
             ours.positions().unwrap(),
             theirs.positions().unwrap(),
@@ -801,10 +833,15 @@ mod tests {
         ];
         for (label, deleted) in cases {
             let deleted: RoaringTreemap = deleted.into_iter().collect();
-            for shared in [false, true] {
+            for (shared, bits) in [(false, true), (true, true), (false, false), (true, false)] {
+                let deleted_docs = if bits {
+                    deleted_docs(&list, deleted.clone())
+                } else {
+                    deleted_docs_without_bits(&list, deleted.clone())
+                };
                 let block_list = Arc::new(BlockPostingList::with_deletions(
                     encode(&list),
-                    Some(deleted_docs(&list, deleted.clone())),
+                    Some(deleted_docs),
                     shared,
                     String::new(),
                 ));
@@ -822,7 +859,7 @@ mod tests {
                         (p.doc_id, positions.iter().map(|&v| u64::from(v)).collect())
                     })
                     .collect();
-                assert_eq!(seen, expected, "{label}, shared={shared}");
+                assert_eq!(seen, expected, "{label}, shared={shared}, bits={bits}");
                 assert_eq!(iter.doc_id(), u64::MAX, "{label}");
             }
         }
@@ -854,7 +891,7 @@ mod tests {
         let after_one = block_list.heap_bytes();
         assert!(after_one > before);
         first.positions().unwrap();
-        assert!(block_list.heap_bytes() > after_one, "positions are counted");
+        assert_eq!(block_list.heap_bytes(), after_one, "positions are not kept");
 
         let mut second = block_list.iter();
         assert!(second.skip_to(target).unwrap());
@@ -950,6 +987,39 @@ mod tests {
             // Block 2 is past the corrupt one and decodes.
             let mut past = block_list.iter();
             assert!(past.skip_to(list.postings[2 * BLOCK_LEN].doc_id).unwrap());
+        }
+    }
+
+    /// Reading the positions of one posting finds that those of its block do
+    /// not add up, and names the list.
+    #[test]
+    fn positions_that_do_not_add_up_fail_any_read_of_them() {
+        let mut list = PostingList::new("body:t".to_string());
+        for doc in 0..100 {
+            list.add_posting(Posting::with_positions(doc, vec![1, 5]));
+        }
+        let mut out = Vec::new();
+        list.encode_v5(&mut out, &mut EncodeScratch::default())
+            .unwrap();
+        // The last position of the list goes on past its end.
+        *out.last_mut().unwrap() |= 0x80;
+        for shared in [false, true] {
+            let blocks = PostingBlocks::open(Bytes::from(out.clone()), u64::MAX).unwrap();
+            let block_list = Arc::new(BlockPostingList::with_deletions(
+                blocks,
+                None,
+                shared,
+                "segment seg_9: body:t".to_string(),
+            ));
+            let mut iter = block_list.iter();
+            assert!(iter.skip_to(3).unwrap());
+            match iter.positions() {
+                Err(LaurusError::Index(msg)) => {
+                    assert!(msg.starts_with("segment seg_9: body:t: "), "{msg}");
+                    assert!(msg.contains("make 200 positions"), "{msg}");
+                }
+                other => panic!("shared={shared}: {other:?}"),
+            }
         }
     }
 

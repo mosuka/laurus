@@ -1,5 +1,7 @@
 //! The deleted documents a segment reader sees (Issue #1301).
 
+use std::ops::RangeInclusive;
+
 use roaring::RoaringTreemap;
 
 use crate::lexical::index::inverted::segment::range_width;
@@ -60,6 +62,14 @@ impl DeletedDocs {
     #[inline(never)]
     fn contains_uncovered(&self, doc_id: u64) -> bool {
         self.ids.contains(doc_id)
+    }
+
+    /// Whether some id in `range` may be deleted. `true` where checking each
+    /// id of a block of postings with [`Self::contains`] is cheap, which finds
+    /// out by itself. Without the bitset each check searches the treemap, so
+    /// the range is counted first.
+    pub(crate) fn may_hold_any(&self, range: RangeInclusive<u64>) -> bool {
+        self.bits.is_some() || self.ids.range_cardinality(range) > 0
     }
 
     /// Every deleted id, for set operations such as counting the deletions
@@ -166,11 +176,15 @@ mod tests {
                 "doc {doc_id}"
             );
         }
+        // It counts a range before its ids are checked one by one.
+        assert!(!deleted.may_hold_any(6..=20));
+        assert!(deleted.may_hold_any(5..=5) && deleted.may_hold_any(6..=21));
 
         // At the limit, the bitset is built.
         let (_, deleted) = deleted_docs(&[5, 20], 5, 20, 2);
         assert!(deleted.has_bits());
         assert!(deleted.contains(20) && !deleted.contains(19));
+        assert!(deleted.may_hold_any(6..=19), "checking the ids is cheap");
     }
 
     /// An empty segment and a range whose width overflows get no bitset.
