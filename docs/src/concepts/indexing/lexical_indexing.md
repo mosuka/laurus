@@ -133,8 +133,10 @@ segment's deletions to it then, so it never yields a deleted document
   gallops the same way over the directory's last doc ids to the block that
   can hold the target, and decodes only that one, so a far target costs a
   search of the directory instead of decoding the blocks in between.
-- A posting's positions are decoded, a block at a time, when they are first
-  asked for.
+- A posting's positions are read when they are asked for. Those of the
+  postings before it in its block are passed over without decoding them, so
+  a phrase query decodes only the positions of the documents it compares
+  (Issue #2116).
 
 An iterator's cost, which plans a conjunction, is the posting count before
 deletions: an exact count would decode every block.
@@ -160,12 +162,14 @@ block:
   and its ends never decrease;
 - the dictionary's block-max entries end where its blocks do.
 
-When a block is first decoded: its bit widths are at most 32, it spans
-exactly the bytes the directory gives it, its doc ids strictly ascend from
-the previous block's last doc id to its own, and its positions fill exactly
-their range. A corrupt block fails the move into it with an error naming
-the segment and the term; a search that never reaches it is not affected.
-No block is served unchecked, and a merge decodes every block, after
+When a block is decoded: its bit widths are at most 32, it spans exactly
+the bytes the directory gives it, and its doc ids strictly ascend from the
+previous block's last doc id to its own. When the first of its positions
+are read: the block holds as many of them as its frequencies say, and they
+fill exactly their range. A corrupt block fails the move into it, or the
+read of its positions, with an error naming the segment and the term; a
+search that never reaches it is not affected. No block is served
+unchecked, and a merge decodes every block and all its positions, after
 verifying the whole `.post` file's checksum.
 
 ### Term Dictionary Storage Layers
