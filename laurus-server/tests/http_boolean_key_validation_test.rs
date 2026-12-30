@@ -19,8 +19,8 @@ use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::{Endpoint, Server};
 use tower::ServiceExt;
 
-use laurus::{CommitPolicy, WalSyncPolicy};
 use laurus_server::config::DEFAULT_MAX_RESULT_WINDOW;
+use laurus_server::config::EngineOptions;
 use laurus_server::gateway::{self, GatewayState};
 use laurus_server::proto::laurus::v1::index_service_server::IndexServiceServer;
 use laurus_server::proto::laurus::v1::search_service_server::SearchServiceServer;
@@ -37,9 +37,7 @@ async fn gateway(data_dir: PathBuf) -> Router {
     let index = IndexService {
         engine: engine.clone(),
         data_dir,
-        wal_policy: WalSyncPolicy::PerRecord,
-        commit_policy: CommitPolicy::Manual,
-        query_limits: laurus::QueryLimits::default(),
+        engine_options: EngineOptions::default(),
     };
     let search = SearchService {
         engine,

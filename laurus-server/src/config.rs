@@ -1,18 +1,19 @@
 //! Server configuration types deserialized from a TOML file.
 //!
 //! The top-level [`Config`] struct contains sections for the gRPC/HTTP server
-//! and for index storage, with its WAL and auto-commit settings and the
-//! limits on one search or suggest request. All sections
-//! have sensible defaults so that a minimal (or even empty) TOML file produces
-//! a working configuration. Every section accepts only the keys its type
-//! declares: an unknown key is an error, not dropped (Issue #1708). The file
-//! does not set the index directory: `laurus serve` sets
-//! [`IndexConfig::data_dir`] from its `--index-dir` option, and a `data_dir`
-//! key in the file is an error (Issue #1718).
+//! and for index storage, with its WAL and auto-commit settings, the limits
+//! on one search or suggest request and those of the memory that the caches
+//! of searches take. All sections have sensible defaults so that a minimal
+//! (or even empty) TOML file produces a working configuration. Every section
+//! accepts only the keys its type declares: an unknown key is an error, not
+//! dropped (Issue #1708). The file does not set the index directory:
+//! `laurus serve` sets [`IndexConfig::data_dir`] from its `--index-dir`
+//! option, and a `data_dir` key in the file is an error (Issue #1718).
 
 use anyhow::Context;
 use laurus::{
-    CommitPolicy, DEFAULT_GROUP_MAX_BYTES, DEFAULT_GROUP_MAX_RECORDS, QueryLimits, WalSyncPolicy,
+    CommitPolicy, DEFAULT_GROUP_MAX_BYTES, DEFAULT_GROUP_MAX_RECORDS, EngineBuilder,
+    QueryCacheLimits, QueryLimits, WalSyncPolicy,
 };
 use serde::Deserialize;
 use std::num::NonZeroUsize;
@@ -111,6 +112,22 @@ pub struct IndexConfig {
     /// Defaults to the engine's, [`laurus::QueryLimits::default`].
     #[serde(default)]
     pub query_limits: QueryLimitsConfig,
+    /// Limits of the memory that the caches of searches take (Issue #2105).
+    /// Defaults to the engine's, [`laurus::QueryCacheLimits::default`].
+    #[serde(default)]
+    pub query_cache: QueryCacheConfig,
+}
+
+impl IndexConfig {
+    /// The settings that every engine of the server is built with.
+    pub fn engine_options(&self) -> EngineOptions {
+        EngineOptions {
+            wal_policy: self.wal.to_policy(),
+            commit_policy: self.commit.to_policy(),
+            query_limits: self.query_limits.to_limits(),
+            query_cache_limits: self.query_cache.to_limits(),
+        }
+    }
 }
 
 impl Default for IndexConfig {
@@ -120,7 +137,44 @@ impl Default for IndexConfig {
             wal: WalConfig::default(),
             commit: CommitConfig::default(),
             query_limits: QueryLimitsConfig::default(),
+            query_cache: QueryCacheConfig::default(),
         }
+    }
+}
+
+/// The settings of the server that every [`laurus::Engine`] it builds takes,
+/// for the index opened at startup as for one created later (Issue #2105).
+///
+/// They are settings of the process and not of the index, so `schema.toml`
+/// does not hold them. [`IndexConfig::engine_options`] reads them from the
+/// configuration. The default is the engine's own for each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EngineOptions {
+    /// When WAL appends are synced.
+    pub wal_policy: WalSyncPolicy,
+    /// When the engine commits on its own.
+    pub commit_policy: CommitPolicy,
+    /// Limits on one search or suggest request (Issue #1965).
+    pub query_limits: QueryLimits,
+    /// The memory that the caches of searches may take (Issue #2105).
+    pub query_cache_limits: QueryCacheLimits,
+}
+
+impl EngineOptions {
+    /// Sets the options on `builder`.
+    pub(crate) fn apply(self, builder: EngineBuilder) -> EngineBuilder {
+        // Named one by one, so that an option added later is not forgotten.
+        let EngineOptions {
+            wal_policy,
+            commit_policy,
+            query_limits,
+            query_cache_limits,
+        } = self;
+        builder
+            .wal_sync_policy(wal_policy)
+            .commit_policy(commit_policy)
+            .query_limits(query_limits)
+            .query_cache_limits(query_cache_limits)
     }
 }
 
@@ -191,6 +245,44 @@ impl QueryLimitsConfig {
             max_collation_tries: self
                 .max_collation_tries
                 .unwrap_or(defaults.max_collation_tries),
+        }
+    }
+}
+
+/// Limits of the memory that the caches of searches take, in bytes (Issue
+/// #2105). Each is a limit for the whole index, however many segments it
+/// has. An unset key keeps the engine's default, and `0` turns the caches
+/// off.
+#[derive(Debug, Clone, Copy, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct QueryCacheConfig {
+    /// The heap that the posting lists and the statistics of the terms
+    /// searched may take. Defaults to
+    /// [`laurus::QueryCacheLimits::DEFAULT_MAX_CACHE_MEMORY`] (512 MiB).
+    #[serde(default)]
+    pub max_cache_memory: Option<usize>,
+    /// The heap that the sets of documents that filters match may take.
+    /// Defaults to
+    /// [`laurus::QueryCacheLimits::DEFAULT_MAX_FILTER_CACHE_MEMORY`]
+    /// (128 MiB).
+    #[serde(default)]
+    pub max_filter_cache_memory: Option<usize>,
+}
+
+impl QueryCacheConfig {
+    /// Convert this configuration into a [`laurus::QueryCacheLimits`].
+    ///
+    /// # Returns
+    ///
+    /// The engine's default limits, with each key that is set in place of
+    /// its default.
+    pub fn to_limits(&self) -> QueryCacheLimits {
+        let defaults = QueryCacheLimits::default();
+        QueryCacheLimits {
+            max_cache_memory: self.max_cache_memory.unwrap_or(defaults.max_cache_memory),
+            max_filter_cache_memory: self
+                .max_filter_cache_memory
+                .unwrap_or(defaults.max_filter_cache_memory),
         }
     }
 }
@@ -590,6 +682,67 @@ mod tests {
         );
     }
 
+    /// Issue #2105: unset keys keep the engine's defaults, and set ones
+    /// replace them one by one. `0`, which turns a cache off, is a value.
+    #[test]
+    fn query_cache_limits_default_to_the_engines_and_take_each_key() {
+        let limits = |toml: &str| {
+            let config: Config = toml::from_str(toml).unwrap();
+            config.index.query_cache.to_limits()
+        };
+        let defaults = QueryCacheLimits::default();
+        assert_eq!(limits(""), defaults);
+        assert_eq!(limits("[index.query_cache]"), defaults);
+        assert_eq!(
+            limits("[index.query_cache]\nmax_cache_memory = 1073741824"),
+            QueryCacheLimits {
+                max_cache_memory: 1 << 30,
+                ..defaults
+            }
+        );
+        assert_eq!(
+            limits("[index.query_cache]\nmax_filter_cache_memory = 0"),
+            QueryCacheLimits {
+                max_filter_cache_memory: 0,
+                ..defaults
+            }
+        );
+        let err = toml::from_str::<Config>("[index.query_cache]\nmax_cache_memory = -1")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("max_cache_memory = -1"), "{err}");
+    }
+
+    /// Issue #2105: the options of the engine hold what each table sets.
+    #[test]
+    fn engine_options_hold_every_table() {
+        let options = |toml: &str| {
+            let config: Config = toml::from_str(toml).unwrap();
+            config.index.engine_options()
+        };
+        assert_eq!(options(""), EngineOptions::default());
+        assert_eq!(
+            options(
+                "[index.wal]\nsync_policy = \"group\"\n\
+                 [index.commit]\npolicy = \"every_docs\"\nevery_docs = 7\n\
+                 [index.query_limits]\nmax_clause_count = 10\n\
+                 [index.query_cache]\nmax_cache_memory = 1000\nmax_filter_cache_memory = 2000"
+            ),
+            EngineOptions {
+                wal_policy: WalSyncPolicy::group_with_defaults(),
+                commit_policy: CommitPolicy::EveryDocs(7),
+                query_limits: QueryLimits {
+                    max_clause_count: NonZeroUsize::new(10).unwrap(),
+                    ..QueryLimits::default()
+                },
+                query_cache_limits: QueryCacheLimits {
+                    max_cache_memory: 1000,
+                    max_filter_cache_memory: 2000,
+                },
+            }
+        );
+    }
+
     /// Issue #1965: `max_nested_depth` takes values up to the ceiling only.
     #[test]
     fn max_nested_depth_rejects_a_value_above_the_ceiling() {
@@ -648,6 +801,11 @@ mod tests {
                 "[index.query_limits]",
                 "[index.query_limits]\nmax_clauses = 10",
                 "max_clauses",
+            ),
+            (
+                "[index.query_cache]",
+                "[index.query_cache]\nmax_memory = 1000",
+                "max_memory",
             ),
         ];
         let mut wrong = Vec::new();

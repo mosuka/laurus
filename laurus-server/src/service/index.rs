@@ -9,8 +9,9 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 use tonic::{Request, Response, Status};
 
-use laurus::{CommitPolicy, Engine, QueryLimits, UpdateFieldOptions, WalSyncPolicy};
+use laurus::{Engine, UpdateFieldOptions};
 
+use crate::config::EngineOptions;
 use crate::context;
 use crate::convert::{error, schema as schema_convert};
 use crate::proto::laurus::v1::{
@@ -28,13 +29,9 @@ pub struct IndexService {
     pub engine: Arc<RwLock<Option<Engine>>>,
     /// Filesystem path where the index data is persisted.
     pub data_dir: PathBuf,
-    /// WAL durability policy applied to indices created via this service.
-    pub wal_policy: WalSyncPolicy,
-    /// Auto-commit policy applied to indices created via this service.
-    pub commit_policy: CommitPolicy,
-    /// Limits on one search or suggest request (Issue #1965), applied to
-    /// indices created via this service.
-    pub query_limits: QueryLimits,
+    /// The settings the engine of an index created via this service is
+    /// built with.
+    pub engine_options: EngineOptions,
 }
 
 #[tonic::async_trait]
@@ -68,15 +65,9 @@ impl IndexServiceTrait for IndexService {
         // ALREADY_EXISTS, as one this server loaded is above. A schema the
         // engine cannot be built from is classified by its error, as
         // AddField does (Issue #1730).
-        let engine = context::create_index(
-            &self.data_dir,
-            &schema,
-            self.wal_policy,
-            self.commit_policy,
-            self.query_limits,
-        )
-        .await
-        .map_err(error::index_dir_to_status)?;
+        let engine = context::create_index(&self.data_dir, &schema, self.engine_options)
+            .await
+            .map_err(error::index_dir_to_status)?;
         *guard = Some(engine);
 
         tracing::info!("Index created at {}", self.data_dir.display());
@@ -274,9 +265,7 @@ mod tests {
         let service = IndexService {
             engine: Arc::new(RwLock::new(None)),
             data_dir: dir.path().join("data"),
-            wal_policy: WalSyncPolicy::PerRecord,
-            commit_policy: CommitPolicy::Manual,
-            query_limits: laurus::QueryLimits::default(),
+            engine_options: EngineOptions::default(),
         };
         let schema = Schema::from_toml(schema_toml).unwrap();
         service
@@ -293,9 +282,7 @@ mod tests {
         IndexService {
             engine: Arc::new(RwLock::new(None)),
             data_dir: data_dir.to_path_buf(),
-            wal_policy: WalSyncPolicy::PerRecord,
-            commit_policy: CommitPolicy::Manual,
-            query_limits: laurus::QueryLimits::default(),
+            engine_options: EngineOptions::default(),
         }
     }
 
@@ -329,21 +316,41 @@ mod tests {
     async fn create_index_over_an_index_created_elsewhere_is_already_exists() {
         let dir = tempfile::tempdir().unwrap();
         let data_dir = dir.path().join("data");
-        let engine = context::create_index(
-            &data_dir,
-            &Schema::new(),
-            WalSyncPolicy::PerRecord,
-            CommitPolicy::Manual,
-            laurus::QueryLimits::default(),
-        )
-        .await
-        .unwrap();
+        let engine = context::create_index(&data_dir, &Schema::new(), EngineOptions::default())
+            .await
+            .unwrap();
         drop(engine);
         let service = service_without_index(&data_dir);
 
         let status = service.create_index(create_request()).await.unwrap_err();
 
         assert_eq!(status.code(), tonic::Code::AlreadyExists, "{status:?}");
+    }
+
+    /// Issue #2105: an index created here takes the configured limits of the
+    /// caches, not the engine's defaults.
+    #[tokio::test]
+    async fn create_index_takes_the_query_cache_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = laurus::QueryCacheLimits {
+            max_cache_memory: 1000,
+            max_filter_cache_memory: 2000,
+        };
+        let service = IndexService {
+            engine_options: EngineOptions {
+                query_cache_limits: limits,
+                ..EngineOptions::default()
+            },
+            ..service_without_index(&dir.path().join("data"))
+        };
+        service
+            .create_index(Request::new(CreateIndexRequest {
+                schema: Some(schema_convert::to_proto(&Schema::new())),
+            }))
+            .await
+            .unwrap();
+        let engine = service.engine.read().await;
+        assert_eq!(engine.as_ref().unwrap().query_cache_limits(), limits);
     }
 
     /// Issue #1724: with no index open, `GetSchema` answers as the other
@@ -362,15 +369,9 @@ mod tests {
         assert_eq!(status.message(), "No index is open");
 
         // Another process creates an index in the data directory.
-        let engine = context::create_index(
-            &data_dir,
-            &Schema::new(),
-            WalSyncPolicy::PerRecord,
-            CommitPolicy::Manual,
-            laurus::QueryLimits::default(),
-        )
-        .await
-        .unwrap();
+        let engine = context::create_index(&data_dir, &Schema::new(), EngineOptions::default())
+            .await
+            .unwrap();
         drop(engine);
         assert!(data_dir.join("schema.toml").exists());
         let status = get_schema().await.unwrap_err();
@@ -662,9 +663,7 @@ mod tests {
         let service = IndexService {
             engine: Arc::new(RwLock::new(None)),
             data_dir: data_dir.clone(),
-            wal_policy: WalSyncPolicy::PerRecord,
-            commit_policy: CommitPolicy::Manual,
-            query_limits: laurus::QueryLimits::default(),
+            engine_options: EngineOptions::default(),
         };
         let schema = Schema::from_toml(
             r#"
@@ -747,14 +746,9 @@ mod tests {
         );
 
         std::fs::write(data_dir.join("schema.toml"), schema_toml).unwrap();
-        let engine = context::open_index(
-            &data_dir,
-            WalSyncPolicy::PerRecord,
-            CommitPolicy::Manual,
-            laurus::QueryLimits::default(),
-        )
-        .await
-        .unwrap();
+        let engine = context::open_index(&data_dir, EngineOptions::default())
+            .await
+            .unwrap();
         assert_eq!(
             engine.get_documents("old").await.unwrap().len(),
             1,
@@ -771,9 +765,7 @@ mod tests {
         let service = IndexService {
             engine: Arc::new(RwLock::new(None)),
             data_dir: data_dir.clone(),
-            wal_policy: WalSyncPolicy::PerRecord,
-            commit_policy: CommitPolicy::Manual,
-            query_limits: laurus::QueryLimits::default(),
+            engine_options: EngineOptions::default(),
         };
         let schema = Schema::from_toml(
             r#"
@@ -810,9 +802,7 @@ mod tests {
         let service = IndexService {
             engine: Arc::new(RwLock::new(None)),
             data_dir: data_dir.clone(),
-            wal_policy: WalSyncPolicy::PerRecord,
-            commit_policy: CommitPolicy::Manual,
-            query_limits: laurus::QueryLimits::default(),
+            engine_options: EngineOptions::default(),
         };
         let schema = Schema::from_toml(
             r#"
@@ -881,9 +871,7 @@ mod tests {
         let service = IndexService {
             engine: Arc::new(RwLock::new(None)),
             data_dir: data_dir.clone(),
-            wal_policy: WalSyncPolicy::PerRecord,
-            commit_policy: CommitPolicy::Manual,
-            query_limits: laurus::QueryLimits::default(),
+            engine_options: EngineOptions::default(),
         };
         let schema = Schema::from_toml(
             r#"
@@ -925,9 +913,7 @@ mod tests {
         let service = IndexService {
             engine: Arc::new(RwLock::new(None)),
             data_dir: data_dir.clone(),
-            wal_policy: WalSyncPolicy::PerRecord,
-            commit_policy: CommitPolicy::Manual,
-            query_limits: laurus::QueryLimits::default(),
+            engine_options: EngineOptions::default(),
         };
 
         let status = service
@@ -1106,9 +1092,7 @@ mod tests {
             let service = IndexService {
                 engine: Arc::new(RwLock::new(None)),
                 data_dir: data_dir.clone(),
-                wal_policy: WalSyncPolicy::PerRecord,
-                commit_policy: CommitPolicy::Manual,
-                query_limits: laurus::QueryLimits::default(),
+                engine_options: EngineOptions::default(),
             };
 
             let status = service
@@ -1281,9 +1265,7 @@ mod tests {
             let service = IndexService {
                 engine: Arc::new(RwLock::new(None)),
                 data_dir: data_dir.clone(),
-                wal_policy: WalSyncPolicy::PerRecord,
-                commit_policy: CommitPolicy::Manual,
-                query_limits: laurus::QueryLimits::default(),
+                engine_options: EngineOptions::default(),
             };
 
             let status = service
@@ -1384,9 +1366,7 @@ mod tests {
         let service = IndexService {
             engine: Arc::new(RwLock::new(None)),
             data_dir: dir.path().join("data"),
-            wal_policy: WalSyncPolicy::PerRecord,
-            commit_policy: CommitPolicy::Manual,
-            query_limits: laurus::QueryLimits::default(),
+            engine_options: EngineOptions::default(),
         };
         let field = |option| v1::FieldOption {
             option: Some(option),

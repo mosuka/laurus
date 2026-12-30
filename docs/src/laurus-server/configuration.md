@@ -58,6 +58,10 @@ max_clause_count = 1024        # optional; default 1024
 max_nested_depth = 30          # optional; default 30
 max_suggest_tokens = 1000      # optional; default 1000
 max_collation_tries = 100      # optional; default 100
+
+[index.query_cache]
+max_cache_memory = 536870912         # optional; bytes, default 512 MiB, 0 for no cache
+max_filter_cache_memory = 134217728  # optional; bytes, default 128 MiB, 0 for no cache
 ```
 
 Log verbosity is controlled by the `RUST_LOG` environment variable (default: `info`), not through the config file.
@@ -92,7 +96,7 @@ Caused by:
 
 #### `[index]` Section
 
-The `[index]` table only holds the `[index.wal]`, `[index.commit]` and `[index.query_limits]` tables below. It does not set the index directory, which comes from `--index-dir` or `LAURUS_INDEX_DIR` (see [CLI Arguments](#cli-arguments)): a `data_dir` key is an error, and the server does not start (Issue #1718). Before, the key was accepted and ignored, and the server used `./laurus_index`, the default of `--index-dir`. For example, with `data_dir = "/var/lib/laurus/data"` under `[index]`:
+The `[index]` table only holds the `[index.wal]`, `[index.commit]`, `[index.query_limits]` and `[index.query_cache]` tables below. It does not set the index directory, which comes from `--index-dir` or `LAURUS_INDEX_DIR` (see [CLI Arguments](#cli-arguments)): a `data_dir` key is an error, and the server does not start (Issue #1718). Before, the key was accepted and ignored, and the server used `./laurus_index`, the default of `--index-dir`. For example, with `data_dir = "/var/lib/laurus/data"` under `[index]`:
 
 ```text
 $ laurus serve --config config.toml
@@ -171,6 +175,26 @@ opened at boot and any index created later through `CreateIndex`.
 A fuzzy term also takes at most 2 edits (`term~3` is refused), as in Lucene,
 Elasticsearch and Solr; this is not a setting.
 
+#### `[index.query_cache]` Section
+
+Limits of the memory that the caches of searches take, in bytes (Issue #2105).
+Searches keep what they read and compute, so that later searches need not do it
+again. Each limit covers the whole index, however many segments it has. A key
+left unset keeps its default, the same as the engine's
+[`QueryCacheLimits`](../laurus/engine.md#query-cache-limits). `0` turns the
+caches off: searches find the same documents, but read and compute everything
+each time. The limits apply to both an index opened at boot and any index
+created later through `CreateIndex`.
+
+| Field | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `max_cache_memory` | Integer | `536870912` | Memory that the posting lists and the statistics of the terms searched may take (512 MiB). See [Posting Cache](../concepts/search/lexical_search.md#posting-cache) for when to raise it |
+| `max_filter_cache_memory` | Integer | `134217728` | Memory that the documents filters match may take (128 MiB). See [Filter Result Cache](../concepts/search/lexical_search.md#filter-result-cache) for how many filters fit |
+
+No memory is reserved up front, but a server that runs many different searches
+fills the caches over time. Leave room for both limits, on top of what the
+server takes otherwise, when you size a container.
+
 ## Environment Variables
 
 | Variable | Maps To | Description |
@@ -180,6 +204,8 @@ Elasticsearch and Solr; this is not a setting.
 | `LAURUS_HTTP_PORT` | `server.http_port` | HTTP Gateway port |
 | `LAURUS_MAX_RESULT_WINDOW` | `server.max_result_window` | Largest `offset + limit` per search |
 | `LAURUS_SEARCH_TIMEOUT_MS` | `server.search_timeout_ms` | Time limit of a search or suggest call, in milliseconds (`0` for none) |
+| `LAURUS_MAX_CACHE_MEMORY` | `index.query_cache.max_cache_memory` | Memory for the posting lists and the statistics of terms, in bytes (`0` for no cache) |
+| `LAURUS_MAX_FILTER_CACHE_MEMORY` | `index.query_cache.max_filter_cache_memory` | Memory for the documents that filters match, in bytes (`0` for no cache) |
 | `LAURUS_INDEX_DIR` | `--index-dir` (global option) | Index data directory |
 | `RUST_LOG` | -- | Log filter directive (e.g. `info`, `debug`, `laurus=debug,tonic=warn`) |
 | `LAURUS_CONFIG` | -- | Path to TOML config file |
@@ -194,6 +220,8 @@ Elasticsearch and Solr; this is not a setting.
 | `--http-port <PORT>` | -- | -- | HTTP Gateway port |
 | `--max-result-window <N>` | -- | `10000` | Largest `offset + limit` per search |
 | `--search-timeout-ms <MS>` | -- | `30000` | Time limit of a search or suggest call, in milliseconds (`0` for none) |
+| `--max-cache-memory <BYTES>` | -- | `536870912` | Memory for the posting lists and the statistics of terms (`0` for no cache) |
+| `--max-filter-cache-memory <BYTES>` | -- | `134217728` | Memory for the documents that filters match (`0` for no cache) |
 | `--index-dir <PATH>` | -- | `./laurus_index` | Index data directory (global option) |
 
 ## Common Configurations

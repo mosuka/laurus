@@ -58,6 +58,10 @@ max_clause_count = 1024        # オプション; デフォルト 1024
 max_nested_depth = 30          # オプション; デフォルト 30
 max_suggest_tokens = 1000      # オプション; デフォルト 1000
 max_collation_tries = 100      # オプション; デフォルト 100
+
+[index.query_cache]
+max_cache_memory = 536870912         # オプション; バイト数、デフォルト 512 MiB、0 で無効
+max_filter_cache_memory = 134217728  # オプション; バイト数、デフォルト 128 MiB、0 で無効
 ```
 
 ログの詳細度は設定ファイルではなく、`RUST_LOG` 環境変数で制御します（デフォルト: `info`）。
@@ -92,7 +96,7 @@ Caused by:
 
 #### `[index]` セクション
 
-`[index]` テーブルは、下の `[index.wal]`・`[index.commit]`・`[index.query_limits]` のテーブルをまとめるだけです。インデックスのディレクトリはここでは指定せず、`--index-dir` か `LAURUS_INDEX_DIR` で決まります（[CLI 引数](#cli-引数) を参照）。`data_dir` キーはエラーになり、サーバーは起動しません（Issue #1718）。以前はこのキーを受け付けたうえで無視し、`--index-dir` のデフォルトの `./laurus_index` を使っていました。たとえば `[index]` の下に `data_dir = "/var/lib/laurus/data"` と書くと、次のようになります。
+`[index]` テーブルは、下の `[index.wal]`・`[index.commit]`・`[index.query_limits]`・`[index.query_cache]` のテーブルをまとめるだけです。インデックスのディレクトリはここでは指定せず、`--index-dir` か `LAURUS_INDEX_DIR` で決まります（[CLI 引数](#cli-引数) を参照）。`data_dir` キーはエラーになり、サーバーは起動しません（Issue #1718）。以前はこのキーを受け付けたうえで無視し、`--index-dir` のデフォルトの `./laurus_index` を使っていました。たとえば `[index]` の下に `data_dir = "/var/lib/laurus/data"` と書くと、次のようになります。
 
 ```text
 $ laurus serve --config config.toml
@@ -169,6 +173,25 @@ WebAssembly では background thread がないため no-op になります。
 fuzzy の語の編集距離も 2 までです（`term~3` は断られます）。Lucene・Elasticsearch・
 Solr と同じで、設定にはしていません。
 
+#### `[index.query_cache]` セクション
+
+検索のキャッシュが使うメモリの上限です。単位はバイトです（Issue #2105）。検索は、
+読んだものと計算したものを残し、次の検索で使い回します。どちらの上限も、セグメントが
+いくつあっても、インデックス全体に対するものです。設定しないキーはデフォルトのままで、
+engine の [`QueryCacheLimits`](../laurus/engine.md#クエリのキャッシュの上限) と同じです。
+`0` にするとキャッシュを使いません。検索で見つかるドキュメントは同じですが、毎回すべてを
+読み、計算し直します。起動時に開いたインデックスにも、後から `CreateIndex` で作った
+インデックスにも効きます。
+
+| フィールド | 型 | デフォルト | 説明 |
+| :--- | :--- | :--- | :--- |
+| `max_cache_memory` | Integer | `536870912` | 検索した語の posting list と統計が使うメモリの上限（512 MiB）。増やす目安は [Posting キャッシュ](../concepts/search/lexical_search.md#posting-キャッシュposting-cache) を参照 |
+| `max_filter_cache_memory` | Integer | `134217728` | filter がマッチしたドキュメントが使うメモリの上限（128 MiB）。入る filter の数は [フィルタ結果キャッシュ](../concepts/search/lexical_search.md#フィルタ結果キャッシュfilter-result-cache) を参照 |
+
+メモリを先に確保することはありませんが、さまざまな検索を受けるサーバーでは、キャッシュは
+やがて上限まで増えます。コンテナのメモリを決めるときは、サーバーがほかに使う分に加えて、
+両方の上限の分を見込んでください。
+
 ## 環境変数
 
 | 変数 | 対応する設定 | 説明 |
@@ -178,6 +201,8 @@ Solr と同じで、設定にはしていません。
 | `LAURUS_HTTP_PORT` | `server.http_port` | HTTP ゲートウェイポート |
 | `LAURUS_MAX_RESULT_WINDOW` | `server.max_result_window` | 1 回の検索の `offset + limit` の上限 |
 | `LAURUS_SEARCH_TIMEOUT_MS` | `server.search_timeout_ms` | 検索・suggest の 1 回の呼び出しの時間の上限（ミリ秒、`0` で無し） |
+| `LAURUS_MAX_CACHE_MEMORY` | `index.query_cache.max_cache_memory` | 語の posting list と統計に使うメモリ（バイト数、`0` で無効） |
+| `LAURUS_MAX_FILTER_CACHE_MEMORY` | `index.query_cache.max_filter_cache_memory` | filter がマッチしたドキュメントに使うメモリ（バイト数、`0` で無効） |
 | `LAURUS_INDEX_DIR` | `--index-dir`（グローバルオプション） | インデックスデータディレクトリ |
 | `RUST_LOG` | -- | ログフィルタディレクティブ（例: `info`, `debug`, `laurus=debug,tonic=warn`） |
 | `LAURUS_CONFIG` | -- | TOML 設定ファイルのパス |
@@ -192,6 +217,8 @@ Solr と同じで、設定にはしていません。
 | `--http-port <PORT>` | -- | -- | HTTP ゲートウェイポート |
 | `--max-result-window <N>` | -- | `10000` | 1 回の検索の `offset + limit` の上限 |
 | `--search-timeout-ms <MS>` | -- | `30000` | 検索・suggest の 1 回の呼び出しの時間の上限（ミリ秒、`0` で無し） |
+| `--max-cache-memory <BYTES>` | -- | `536870912` | 語の posting list と統計に使うメモリ（`0` で無効） |
+| `--max-filter-cache-memory <BYTES>` | -- | `134217728` | filter がマッチしたドキュメントに使うメモリ（`0` で無効） |
 | `--index-dir <PATH>` | -- | `./laurus_index` | インデックスデータディレクトリ（グローバルオプション） |
 
 ## よくある設定例

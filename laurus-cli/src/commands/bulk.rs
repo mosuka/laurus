@@ -103,9 +103,10 @@ pub async fn run(
     // `--commit-every 0` (the default) keeps manual control: only the final
     // commit below runs.
     let engine = if commit_every > 0 {
-        context::open_index_with_commit_policy(
+        context::open_index_with(
             index_dir,
             laurus::CommitPolicy::EveryDocs(commit_every),
+            laurus::QueryCacheLimits::default(),
         )
         .await?
     } else {

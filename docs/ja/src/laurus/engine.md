@@ -150,6 +150,8 @@ let engine = Engine::builder(storage, schema)
 
 上限は、インデックスではなく Engine の設定です。Engine を開いている間は、commit やスキーマの変更の
 後も有効で、インデックスには保存されません。今の値は `engine.query_cache_limits()` で取れます。
+サーバーは [`[index.query_cache]`](../laurus-server/configuration.md#indexquery_cache-セクション) で、
+`laurus serve` と [`laurus repl`](../laurus-cli/commands.md#repl) はオプションで設定します。
 
 ### Buildライフサイクル
 

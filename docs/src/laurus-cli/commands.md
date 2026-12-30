@@ -1250,8 +1250,18 @@ error: invalid value '{}' for '--smoothing <JSON>': smoothing must have exactly 
 Start an interactive REPL session. See [REPL](repl.md) for details.
 
 ```bash
-laurus repl
+laurus repl [OPTIONS]
 ```
+
+**Options:**
+
+| Flag | Environment Variable | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--max-cache-memory <BYTES>` | `LAURUS_MAX_CACHE_MEMORY` | `536870912` | Memory that the posting lists and the statistics of the terms searched may take for the whole index (`0` for no cache) |
+| `--max-filter-cache-memory <BYTES>` | `LAURUS_MAX_FILTER_CACHE_MEMORY` | `134217728` | Memory that the documents filters match may take for the whole index (`0` for no cache) |
+
+`serve` takes the same two options. The other commands open the index anew every
+time, so nothing that they cache is used again, and they have no such options.
 
 ---
 
