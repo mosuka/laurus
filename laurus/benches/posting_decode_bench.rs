@@ -8,13 +8,12 @@
 //! Each list has random doc-id gaps and frequencies, with and without
 //! positions, so that block bit widths vary.
 //!
-//! `posting/iterate` compares walking a list already decoded, as a search
-//! walks a cached list, between the flat iterator over a whole decoded list
-//! (`flat`, `InvertedIndexPostingIterator`) and the block iterator over a
-//! shared list whose blocks are all decoded (`blocks`,
-//! `BlockPostingIterator`): every posting with `next`, every posting with
-//! `fill_block` into 128-entry buffers, and `skip_to` calls `d` postings
-//! ahead of the cursor.
+//! `posting/iterate` compares walking a list between the flat iterator over
+//! a whole list decoded beforehand (`flat`, `InvertedIndexPostingIterator`)
+//! and the block iterator, which decodes the blocks it reaches, as a search
+//! does over a cached list (`blocks`, `BlockPostingIterator`): every posting
+//! with `next`, every posting with `fill_block` into 128-entry buffers, and
+//! `skip_to` calls `d` postings ahead of the cursor.
 
 use std::hint::black_box;
 use std::sync::Arc;
@@ -96,26 +95,22 @@ fn bench_decode_all(c: &mut Criterion) {
     group.finish();
 }
 
-/// The two iterators over the same list, warm: the flat one over the whole
-/// decoded list, and the block one over a shared list whose every block has
-/// been decoded.
+/// The same list for the two iterators: decoded for the flat one, and opened
+/// for the block one.
 fn iterators(list: &PostingList) -> (Arc<DecodedPostingList>, Arc<BlockPostingList>) {
     let flat = Arc::new(DecodedPostingList::from_posting_list(list));
     let mut out = Vec::new();
     list.encode_v5(&mut out, &mut EncodeScratch::default())
         .unwrap();
     let blocks = PostingBlocks::open(Bytes::from(out), u64::MAX).unwrap();
-    let shared = Arc::new(BlockPostingList::new(blocks, true));
-    let mut warm = shared.iter();
-    while warm.next().unwrap() {}
-    (flat, shared)
+    (flat, Arc::new(BlockPostingList::new(blocks)))
 }
 
 fn bench_iterate(c: &mut Criterion) {
     let n = 1_000_000;
     let list = list(n, false);
     let ids: Vec<u64> = list.postings.iter().map(|p| p.doc_id).collect();
-    let (flat, shared) = iterators(&list);
+    let (flat, opened) = iterators(&list);
     let flat_iter = || InvertedIndexPostingIterator::from_decoded_soa_arc(Arc::clone(&flat));
     let mut group = c.benchmark_group("posting/iterate");
     group.measurement_time(Duration::from_secs(5));
@@ -132,7 +127,7 @@ fn bench_iterate(c: &mut Criterion) {
         b.iter(|| black_box(walk(Box::new(flat_iter()))))
     });
     group.bench_function(BenchmarkId::new("next", "blocks"), |b| {
-        b.iter(|| black_box(walk(Box::new(shared.iter()))))
+        b.iter(|| black_box(walk(Box::new(opened.iter()))))
     });
 
     fn fill(mut iter: Box<dyn PostingIterator>) -> u64 {
@@ -154,7 +149,7 @@ fn bench_iterate(c: &mut Criterion) {
         b.iter(|| black_box(fill(Box::new(flat_iter()))))
     });
     group.bench_function(BenchmarkId::new("fill_block", "blocks"), |b| {
-        b.iter(|| black_box(fill(Box::new(shared.iter()))))
+        b.iter(|| black_box(fill(Box::new(opened.iter()))))
     });
 
     for d in [1usize, 16, 256, 4096] {
@@ -174,7 +169,7 @@ fn bench_iterate(c: &mut Criterion) {
             b.iter(|| black_box(seek(Box::new(flat_iter()))))
         });
         group.bench_function(BenchmarkId::new(format!("skip_to_{d}"), "blocks"), |b| {
-            b.iter(|| black_box(seek(Box::new(shared.iter()))))
+            b.iter(|| black_box(seek(Box::new(opened.iter()))))
         });
     }
     group.finish();

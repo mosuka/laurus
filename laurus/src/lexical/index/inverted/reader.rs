@@ -494,6 +494,10 @@ pub(crate) struct SegmentCore {
     /// own [`SegmentInfo`] also says whether the segment has deletions.
     key: SegmentKey,
 
+    /// The segment's id, shared with the posting lists opened over it, whose
+    /// corruption errors name it.
+    name: Arc<str>,
+
     /// Storage backend: the compound facade for a compound segment.
     storage: Arc<dyn Storage>,
 
@@ -582,7 +586,7 @@ pub struct SegmentReader {
     /// the segment has no deletions.
     deleted_docs: Option<Arc<DeletedDocs>>,
 
-    /// Decoded posting-list cache (Issue #612). Disabled by default
+    /// Cache of opened posting lists (Issue #612). Disabled by default
     /// (`open` builds it with a zero budget); query readers enable it via
     /// [`Self::with_posting_cache_bytes`]. It holds lists with this reader's
     /// deletions applied, so it belongs to the reader, not to the core, and
@@ -714,6 +718,7 @@ impl SegmentCore {
         };
         Ok(SegmentCore {
             key: SegmentKey::of(info),
+            name: info.segment_id.as_str().into(),
             storage,
             compound,
             term_dictionary: RwLock::new(None),
@@ -1291,9 +1296,9 @@ impl SegmentReader {
         self.core.check_integrity(strict)
     }
 
-    /// Enable (or resize) this segment's decoded posting-list cache with a byte
-    /// budget (Issue #612). `0` keeps it disabled. Returns `self` for chaining
-    /// after [`Self::open`].
+    /// Enable (or resize) this segment's cache of opened posting lists with a
+    /// byte budget (Issue #612). `0` keeps it disabled. Returns `self` for
+    /// chaining after [`Self::open`].
     ///
     /// # Arguments
     ///
@@ -1997,8 +2002,8 @@ impl SegmentReader {
     ///
     /// The list is read past the posting cache (Issue #2084): this is for
     /// looking a document up by its id, which reads a list once and only its
-    /// doc ids. A cached list would hold a decoded block for each id looked
-    /// up, and push the lists of searches out of the cache.
+    /// doc ids. Caching a list for each id looked up would push the lists of
+    /// searches out of the cache.
     ///
     /// # Arguments
     ///
@@ -2091,10 +2096,9 @@ impl SegmentReader {
         }
 
         // Posting cache (#612): a repeated `(field, term)` lookup on this
-        // segment reader reuses the opened list and the blocks earlier
-        // searches decoded (Issue #589). The key allocation and the lookup
-        // are skipped when the cache is disabled (budget 0), as for merge
-        // and test readers, whose lists keep no decoded blocks.
+        // segment reader reuses the opened list. The key allocation and the
+        // lookup are skipped when the cache is disabled (budget 0), as for
+        // merge and test readers.
         let cache_key = self
             .posting_cache
             .is_enabled()
@@ -2122,11 +2126,15 @@ impl SegmentReader {
             .and_then(|bytes| PostingBlocks::open(bytes, self.info.doc_count))
             .and_then(|blocks| self.check_posting_list(blocks, field, term, &term_info))
             .map_err(|e| self.name_corruption(field, term, e))?;
-        let list = Arc::new(BlockPostingList::with_deletions(
+        let encoded_heap_bytes = match part {
+            PostingsPart::ByRead => blocks.encoded_len(),
+            PostingsPart::InPlace(_) | PostingsPart::Missing => 0,
+        };
+        let list = Arc::new(BlockPostingList::of_segment(
             blocks,
             self.deleted_docs.clone(),
-            cache_key.is_some(),
-            format!("segment {}: {field}:{term}", self.info.segment_id),
+            encoded_heap_bytes,
+            Arc::clone(&self.core.name),
         ));
         if let Some(key) = cache_key {
             self.posting_cache.put(key, Arc::clone(&list));
@@ -2135,9 +2143,8 @@ impl SegmentReader {
     }
 
     /// Drop the lists this reader's posting cache holds, so that the next
-    /// searches open and decode their lists again, as the first searches
-    /// after a commit do. For measuring searches whose postings are not
-    /// cached (Issue #589).
+    /// searches open their lists again, as the first searches after a commit
+    /// do. For measuring searches whose postings are not cached (Issue #589).
     #[doc(hidden)]
     pub fn clear_posting_cache(&self) {
         self.posting_cache.clear();
@@ -9133,19 +9140,23 @@ mod tests {
         assert_eq!((stats.memory_usage, stats.hits, stats.misses), (0, 0, 1));
     }
 
-    /// The posting cache keeps a list opened, so a later search over it
-    /// reuses the blocks an earlier one decoded, and a block no search
-    /// reaches is not decoded (Issue #589). The cache accounts what a search
-    /// decoded when the search lets go of the list (Issue #2084).
+    /// The posting cache keeps a list opened for later searches over it, and
+    /// takes no more for what they read of it (Issue #2116). A list of a
+    /// segment that is not memory-mapped has its encoded bytes on the heap,
+    /// so they count.
     #[test]
-    fn a_cached_list_shares_the_blocks_searches_decode() {
+    fn a_cached_list_is_accounted_at_what_it_takes() {
         use crate::lexical::index::LexicalIndex;
         use crate::lexical::index::inverted::{InvertedIndex, InvertedIndexConfig};
-        use crate::storage::memory::{MemoryStorage, MemoryStorageConfig};
+        use crate::storage::file::{FileStorage, FileStorageConfig};
 
-        let storage: Arc<dyn crate::storage::Storage> =
-            Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
-        let index = InvertedIndex::create(storage.clone(), InvertedIndexConfig::default()).unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage = |use_mmap| -> Arc<dyn crate::storage::Storage> {
+            let mut config = FileStorageConfig::new(dir.path());
+            config.use_mmap = use_mmap;
+            Arc::new(FileStorage::new(dir.path(), config).unwrap())
+        };
+        let index = InvertedIndex::create(storage(true), InvertedIndexConfig::default()).unwrap();
         let mut writer = index.writer().unwrap();
         // Eight blocks of postings.
         for _ in 0..1000 {
@@ -9164,39 +9175,28 @@ mod tests {
             .unwrap()
             .segment_info()
             .clone();
-        let segment = SegmentReader::open(info.clone(), storage)
-            .unwrap()
-            .with_posting_cache_bytes(1 << 20);
-        let postings = || {
-            segment
-                .postings("body", "alpha")
+
+        let accounted = [true, false].map(|use_mmap| {
+            let segment = SegmentReader::open(info.clone(), storage(use_mmap))
                 .unwrap()
-                .expect("term must have postings")
-        };
-
-        // Into block 5, past blocks 0 to 4.
-        let target = info.min_doc_id + 5 * 128 + 3;
-        let mut first = postings();
-        let opened = segment.posting_cache.bytes();
-        assert!(first.skip_to(target).unwrap());
-        assert_eq!(first.doc_id(), target);
-        drop(first);
-        let one_block = segment.posting_cache.bytes();
-        assert!(one_block > opened, "{one_block} after {opened}");
-
-        // The second search decodes nothing: it reuses the block.
-        let mut second = postings();
-        assert!(second.skip_to(target).unwrap());
-        assert_eq!(second.doc_id(), target);
-        drop(second);
-        assert_eq!(segment.posting_cache.bytes(), one_block);
-
-        // A block no search had reached grows the list.
-        let mut third = postings();
-        assert!(third.skip_to(info.min_doc_id + 990).unwrap());
-        drop(third);
-        assert!(segment.posting_cache.bytes() > one_block);
-        assert_eq!(segment.posting_cache_stats().misses, 1);
+                .with_posting_cache_bytes(1 << 20);
+            let postings = || segment.postings("body", "alpha").unwrap().expect("indexed");
+            drop(postings());
+            let opened = segment.posting_cache.bytes();
+            let mut all = postings();
+            for _ in 0..1000 {
+                assert!(all.next().unwrap());
+                assert_eq!(all.positions().unwrap(), [0]);
+            }
+            assert!(!all.next().unwrap());
+            drop(all);
+            assert_eq!(segment.posting_cache.bytes(), opened, "mmap {use_mmap}");
+            let stats = segment.posting_cache_stats();
+            assert_eq!((stats.hits, stats.misses), (1, 1), "mmap {use_mmap}");
+            opened
+        });
+        // Each posting has a position, which takes a byte.
+        assert!(accounted[1] > accounted[0] + 1000, "{accounted:?}");
     }
 
     /// A repeated `postings(field, term)` within a snapshot is served from the

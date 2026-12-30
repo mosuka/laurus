@@ -912,26 +912,24 @@ let config = LexicalIndexConfig::builder()
 
 ## Posting Cache
 
-Evaluating a term opens its posting list in the segment's `.post` file, and decodes the
-128-posting blocks the search reaches, applying the segment's deletions to each (see
+Evaluating a term starts with opening its posting list in each segment: the term is looked up in the
+segment's dictionary, and the list's directory is checked against it (see
 [Reading a Posting List Block by Block](../indexing/lexical_indexing.md#reading-a-posting-list-block-by-block)).
-Without caching, every query for the same term repeats that read and decode — and on
-cloud/remote storage the read dominates. Each segment reader keeps a cache of opened posting
-lists, so a repeated `(field, term)` lookup within a snapshot reuses the list and every block
-earlier searches decoded (Issue #589): a block is decoded once for all the searches over the
-cached list, on any thread, and a block no search reaches is never decoded. The iterators of
-one search, such as a Boolean query's matcher and its scorer, share the list's blocks the same
-way.
+A segment that is not memory-mapped has the list read from storage first, and on cloud/remote storage
+that read dominates. Each segment reader keeps a cache of opened posting lists, so that a repeated
+`(field, term)` lookup within a snapshot does none of this again.
+
+The cache does not keep the blocks that searches decode. Each search decodes the blocks it reaches
+into a buffer of its own, with the segment's deletions applied. A decoded block takes 1 KB or more, and
+decoding it again costs less than keeping it: until Issue #2116 the cache kept the decoded blocks, and
+an OR over one segment of 8.8 million documents took longer with the cache than without it.
 
 A segment reader's deletions are fixed for its life, so a cached list is always consistent with
 them. A commit that leaves a segment unchanged keeps its reader, and the cache with it; a segment
 whose deletions changed gets a new reader with an empty cache (see
 [Reading After a Commit](../indexing/lexical_indexing.md#reading-after-a-commit)). The cache is **byte-budget
-bounded** (posting lists vary widely in size) — least-recently-used lists are evicted once the
-budget is exceeded, and a single list larger than the whole budget is not kept. A cached list
-grows as searches decode more of its blocks. When a search is done with a list, the cache accounts
-what the search decoded and evicts in the same way, so it is back within its budget whenever no
-search is running (Issue #2084).
+bounded**: least-recently-used lists are evicted once the budget is exceeded, and a single list larger
+than the whole budget is not kept.
 
 Only searches use the cache. Getting, replacing and deleting documents by id read the posting
 lists of the ids past it: an id is seldom looked up twice, and a large batch would push out the
@@ -948,10 +946,12 @@ Until Issue #2105, each cache had a budget of 128 MiB of its own: those of an in
 could take 12.6 GiB, and those of an index of one segment 256 MiB. So an index of one or two segments
 can take more memory than before by default. Lower the budget if that is too much.
 
-A list of up to 128 documents, one block, takes about 1.6 KB once decoded, so the default holds
-about 280,000 of them. A term that occurs in several segments has a list in each. If the terms your
-searches repeat do not fit, lists are evicted before they are used again and each search decodes
-them anew: raise the budget then, or merge the segments with `optimize()`. An `Engine` takes the
+A list of a memory-mapped segment takes about 310 bytes in the cache, however many documents it has,
+so the default holds about 1,500,000 of them. A list of a segment that is not memory-mapped takes its
+encoded bytes too, which can be many megabytes for a common term. A term that occurs in several
+segments has a list in each. If the terms your searches repeat do not fit, lists are evicted before
+they are used again and each search opens them anew: raise the budget then, or merge the segments with
+`optimize()`. An `Engine` takes the
 budget from [`query_cache_limits`](../../laurus/engine.md#query-cache-limits):
 
 ```rust
@@ -980,9 +980,8 @@ let config = LexicalIndexConfig::builder()
     .build();
 ```
 
-The caches can be over the budget for a while: by what a running search decodes, until it is done
-with the list, and by the caches of segments that only an older snapshot has, while a search still
-runs on it after a commit.
+The caches can be over the budget for a while: while a search still runs on an older snapshot after a
+commit, the caches of the segments that only this snapshot has stay.
 
 ## Term-Info Cache
 

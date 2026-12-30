@@ -1,12 +1,16 @@
 //! Posting-list cache (Issue
 //! [#612](https://github.com/mosuka/laurus/issues/612)).
 //!
-//! Without it, every `SegmentReader::postings` opens its posting list again
-//! and decodes the blocks it reaches again, on every query. [`PostingCache`]
-//! keeps each list opened, as a shared [`BlockPostingList`], per
-//! `(field, term)`, so that a repeated lookup reuses the blocks an earlier
-//! one decoded (Issue #589): a list's blocks are decoded as searches reach
-//! them, once for every search over the cached list.
+//! Without it, every `SegmentReader::postings` opens its posting list again,
+//! on every query: it looks the term up in the dictionary, checks the list's
+//! directory and what the dictionary says of the list, and reads the list
+//! first where the segment is not memory-mapped. [`PostingCache`] keeps each
+//! list opened, as a [`BlockPostingList`], per `(field, term)`.
+//!
+//! It does not keep the blocks that searches decode. It did until Issue
+//! #2116: a decoded block takes 1 KB or more to hold what the segment has in
+//! a few hundred bytes, and decoding one takes less time than keeping it, so
+//! over one large segment the cache made searches slower.
 //!
 //! # Lifetime and key
 //!
@@ -18,27 +22,21 @@
 //!
 //! # Eviction
 //!
-//! Posting lists range from a few bytes to many megabytes, so the cache is
-//! bounded by a byte budget, not an entry count: on insert it evicts the
-//! least-recently-used entries until back under budget. A budget of `0`
-//! disables the cache.
+//! The cache is bounded by a byte budget, not an entry count: on insert it
+//! evicts the least-recently-used entries until back under budget. A list
+//! read in place takes a few hundred bytes however long it is, but one of a
+//! segment that is not memory-mapped has its encoded bytes on the heap, which
+//! can be many megabytes. A list larger than the whole budget is not kept. A
+//! budget of `0` disables the cache.
 //!
 //! The caches of an index's segments share one budget (Issue #2105): each
 //! gets a part of it, which changes with the segments of the index.
 //!
-//! A cached list grows as searches decode more of its blocks. The iterator
-//! that decoded them tells the cache when it is dropped (Issue #2084), which
-//! then accounts what the list has grown by and evicts in the same way. So a
-//! list that is looked up once is accounted in full too, and the cache is
-//! within its budget whenever no search is running; a running search can take
-//! it over by what it decodes. A list larger than the whole budget is not
-//! kept: it is evicted alone, and the other lists stay.
-//!
 //! What a search reads once and does not come back to does not belong here:
 //! looking a document up by its id reads its list past the cache.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
 
 use parking_lot::Mutex;
 
@@ -46,52 +44,22 @@ use crate::lexical::index::inverted::block_postings::BlockPostingList;
 use crate::lexical::index::inverted::byte_lru::ByteLru;
 
 /// The lists a cache holds, by key.
-type Lists = ByteLru<Arc<str>, Arc<BlockPostingList>>;
+type Lists = ByteLru<Box<str>, Arc<BlockPostingList>>;
 
-/// The heap bytes that caching `list` for `key` takes now: the bytes and the
-/// reference counts of both.
+/// The heap bytes that caching `list` for `key` takes: those of both, and the
+/// list's reference counts.
 fn heap_bytes(key: &str, list: &BlockPostingList) -> usize {
-    let counts = 2 * std::mem::size_of::<usize>();
-    counts + key.len() + counts + list.heap_bytes()
-}
-
-/// Where a cached list is kept: what its iterators account their decoding
-/// with. It does not keep the cache alive, which holds the list.
-#[derive(Debug)]
-pub(crate) struct CacheSlot {
-    cache: Weak<Mutex<Lists>>,
-    key: Arc<str>,
-}
-
-impl CacheSlot {
-    /// Account `list`, the slot's list, at the bytes it holds now, and evict
-    /// what no longer fits. Does nothing when the cache is gone or no longer
-    /// holds the list: it was evicted, or replaced by a search that opened it
-    /// at the same time.
-    pub(crate) fn account(&self, list: &Arc<BlockPostingList>) {
-        if let Some(cache) = self.cache.upgrade() {
-            let mut lists = cache.lock();
-            // Under the lock, so that of two threads the later one sees all
-            // that both have decoded.
-            let evicted = lists.reaccount(&*self.key, heap_bytes(&self.key, list), |held| {
-                Arc::ptr_eq(held, list)
-            });
-            // Freed after it (Issue #2105).
-            drop(lists);
-            drop(evicted);
-        }
-    }
+    key.len() + 2 * std::mem::size_of::<usize>() + list.heap_bytes()
 }
 
 /// A byte-budget LRU cache of opened posting lists, scoped to one
 /// [`SegmentReader`](crate::lexical::index::inverted::reader::SegmentReader).
 ///
-/// A [`Mutex`] guards the lists because a lookup updates their recency, and
-/// the accounting changes as lists come and grow.
+/// A [`Mutex`] guards the lists because a lookup updates their recency.
 #[derive(Debug)]
 pub struct PostingCache {
     /// `None` when disabled (budget 0).
-    inner: Option<Arc<Mutex<Lists>>>,
+    inner: Option<Mutex<Lists>>,
     hits: AtomicU64,
     misses: AtomicU64,
 }
@@ -104,7 +72,7 @@ impl PostingCache {
     ///
     /// * `max_bytes` - Soft heap budget for cached posting lists.
     pub fn new(max_bytes: usize) -> Self {
-        let inner = (max_bytes > 0).then(|| Arc::new(Mutex::new(ByteLru::new(max_bytes))));
+        let inner = (max_bytes > 0).then(|| Mutex::new(ByteLru::new(max_bytes)));
         PostingCache {
             inner,
             hits: AtomicU64::new(0),
@@ -148,33 +116,19 @@ impl PostingCache {
 
     /// Insert a list for `key`, evicting least-recently-used entries until
     /// back under the byte budget. A no-op when the cache is disabled or when
-    /// this single entry exceeds the whole budget. From here on, the list's
-    /// iterators tell the cache what they decode.
+    /// this single entry exceeds the whole budget.
     ///
     /// # Arguments
     ///
     /// * `key` - The `"field\u{1}term"` cache key.
-    /// * `list` - The shared list to keep.
+    /// * `list` - The list to keep.
     pub fn put(&self, key: String, list: Arc<BlockPostingList>) {
         let Some(inner) = self.inner.as_ref() else {
             return;
         };
         let bytes = heap_bytes(&key, &list);
-        let mut guard = inner.lock();
-        // A list that is not kept gets no slot.
-        if !guard.fits(bytes) {
-            return;
-        }
-        let key: Arc<str> = key.into();
-        // Before another thread can get the list and decode a block of it.
-        list.set_cache_slot(CacheSlot {
-            cache: Arc::downgrade(inner),
-            key: Arc::clone(&key),
-        });
-        let evicted = guard.put(key, list, bytes);
-        // Freed without the lock: a long list has thousands of blocks, and
-        // other searches would wait (Issue #2105).
-        drop(guard);
+        let evicted = inner.lock().put(key.into(), list, bytes);
+        // Freed here, without the lock.
         drop(evicted);
     }
 
@@ -195,8 +149,7 @@ impl PostingCache {
         self.len() == 0
     }
 
-    /// The heap bytes the cache is accounted at: without what the iterators
-    /// still over its lists have decoded.
+    /// The heap bytes the cache is accounted at.
     pub fn bytes(&self) -> usize {
         self.inner.as_ref().map_or(0, |inner| inner.lock().bytes())
     }
@@ -241,7 +194,7 @@ mod tests {
     use crate::lexical::reader::PostingIterator;
     use bytes::Bytes;
 
-    /// A shared list of `n` postings, nothing decoded yet.
+    /// A list of `n` postings.
     fn list(n: u64) -> Arc<BlockPostingList> {
         let mut postings = PostingList::new("body:t".to_string());
         for i in 0..n {
@@ -252,20 +205,12 @@ mod tests {
             .encode_v5(&mut out, &mut EncodeScratch::default())
             .unwrap();
         let blocks = PostingBlocks::open(Bytes::from(out), u64::MAX).unwrap();
-        Arc::new(BlockPostingList::new(blocks, true))
+        Arc::new(BlockPostingList::new(blocks))
     }
 
-    /// The bytes that `list` cached for `key` is accounted at now.
+    /// The bytes that `list` cached for `key` is accounted at.
     fn entry_bytes(key: &str, list: &BlockPostingList) -> usize {
         Lists::OVERHEAD + heap_bytes(key, list)
-    }
-
-    /// Walk the whole list, decoding every block and its positions.
-    fn decode_all(list: &Arc<BlockPostingList>) {
-        let mut iter = list.iter();
-        while iter.next().unwrap() {
-            iter.positions().unwrap();
-        }
     }
 
     #[test]
@@ -315,7 +260,7 @@ mod tests {
     #[test]
     fn oversized_entry_is_not_cached() {
         let big = list(1024);
-        let cache = PostingCache::new(big.heap_bytes() / 2);
+        let cache = PostingCache::new(entry_bytes("big", &big) - 1);
         cache.put("big".to_string(), big);
         assert!(
             cache.get("big").is_none(),
@@ -324,170 +269,54 @@ mod tests {
         assert!(cache.is_empty());
     }
 
-    /// The bytes a cached list of `n` postings takes once wholly decoded.
-    fn decoded_bytes(key: &str, n: u64) -> usize {
-        let list = list(n);
-        decode_all(&list);
-        entry_bytes(key, &list)
-    }
-
-    /// A list is accounted in full once the iterator that decoded it is
-    /// gone, without another lookup of it (Issue #2084).
+    /// Reading a cached list changes neither what it is accounted at nor what
+    /// it takes: the blocks an iterator decodes are its own (Issue #2116).
     #[test]
-    fn a_list_read_once_is_accounted_in_full() {
+    fn reading_a_list_accounts_nothing() {
         let cache = PostingCache::new(1 << 20);
-        let once = list(1000);
-        cache.put("once".to_string(), Arc::clone(&once));
-        let undecoded = entry_bytes("once", &once);
-        assert_eq!(cache.bytes(), undecoded);
-
-        let mut iter = once.iter();
+        cache.put("k".to_string(), list(1000));
+        let accounted = cache.bytes();
+        let cached = cache.get("k").expect("present");
+        assert_eq!(accounted, entry_bytes("k", &cached));
+        let mut iter = cached.iter();
         while iter.next().unwrap() {
             iter.positions().unwrap();
         }
-        assert_eq!(cache.bytes(), undecoded, "the iterator is still there");
-        drop(iter);
-        assert_eq!(cache.bytes(), entry_bytes("once", &once));
-        assert_eq!(cache.bytes(), decoded_bytes("once", 1000));
-        assert!(cache.bytes() > undecoded);
-
-        // Reading it again decodes nothing, and accounts nothing twice.
-        decode_all(&cache.get("once").expect("present"));
-        assert_eq!(cache.bytes(), decoded_bytes("once", 1000));
+        assert_eq!(cache.bytes(), accounted);
+        assert_eq!(cache.bytes(), entry_bytes("k", &cached));
     }
 
-    /// What two iterators over one list decode is accounted once, whichever
-    /// of them goes first.
+    /// A list that left the cache while a search reads it is read to its end.
     #[test]
-    fn iterators_over_one_list_account_it_once() {
-        for first_goes_first in [true, false] {
-            let cache = PostingCache::new(1 << 20);
-            let shared = list(1000);
-            cache.put("shared".to_string(), Arc::clone(&shared));
-            let (mut first, mut second) = (shared.iter(), shared.iter());
-            // Block 0 by the first, and block 5 by the second.
-            assert!(first.next().unwrap());
-            assert!(second.skip_to(5 * 128 * 3 + 1).unwrap());
-            if first_goes_first {
-                drop(first);
-                drop(second);
-            } else {
-                drop(second);
-                drop(first);
-            }
-            assert_eq!(cache.bytes(), entry_bytes("shared", &shared));
-            assert_eq!(cache.len(), 1);
-        }
-    }
-
-    /// Lists that are each read once fill the cache up to its budget and no
-    /// further: the least recently used go first.
-    #[test]
-    fn lists_read_once_stay_within_the_budget() {
-        let one = decoded_bytes("term00", 1);
-        let budget = one * 10 + one / 2;
-        let cache = PostingCache::new(budget);
-        for i in 0..100 {
-            let key = format!("term{i:02}");
-            let list = list(1);
-            cache.put(key, Arc::clone(&list));
-            decode_all(&list);
-            assert!(cache.bytes() <= budget, "after {} lists", i + 1);
-        }
-        assert_eq!(cache.len(), 10);
-        // The index was made for one more: a list put, but not decoded yet,
-        // fits beside the 10.
-        let index_of_one = Lists::OVERHEAD - Lists::NODE_BYTES;
-        assert_eq!(cache.bytes(), one * 10 + index_of_one);
-        for i in 0..100 {
-            assert_eq!(
-                cache.get(&format!("term{i:02}")).is_some(),
-                i >= 90,
-                "term{i:02}"
-            );
-        }
-    }
-
-    /// A list that outgrows the whole budget is evicted alone, though it is
-    /// the most recently used.
-    #[test]
-    fn a_list_that_outgrows_the_budget_goes_alone() {
-        let grown = list(1000);
-        let small = decoded_bytes("small", 4);
-        let cache = PostingCache::new(small + entry_bytes("grown", &grown));
-        assert!(decoded_bytes("grown", 1000) > small + entry_bytes("grown", &grown));
-        let kept = list(4);
-        cache.put("small".to_string(), Arc::clone(&kept));
-        decode_all(&kept);
-        cache.put("grown".to_string(), Arc::clone(&grown));
-        assert_eq!(cache.len(), 2);
-
-        decode_all(&grown);
-        assert!(cache.get("grown").is_none(), "the outgrown list is evicted");
-        assert!(cache.get("small").is_some(), "the other list stays");
-        assert_eq!(cache.bytes(), small);
-    }
-
-    /// An iterator over a list that the cache no longer holds, because it was
-    /// evicted, replaced or cleared away, changes no account.
-    #[test]
-    fn a_list_the_cache_no_longer_holds_is_not_accounted() {
-        // Replaced by another list of the same key.
+    fn a_list_outlives_its_place_in_the_cache() {
         let cache = PostingCache::new(1 << 20);
-        let (old, new) = (list(1000), list(4));
-        cache.put("k".to_string(), Arc::clone(&old));
-        cache.put("k".to_string(), Arc::clone(&new));
-        let accounted = cache.bytes();
-        assert_eq!(accounted, entry_bytes("k", &new));
-        decode_all(&old);
-        assert_eq!(cache.bytes(), accounted, "after reading the replaced list");
-        assert!(Arc::ptr_eq(&cache.get("k").expect("present"), &new));
-
-        // Cleared away.
+        let mut iters = Vec::new();
+        for key in ["replaced", "evicted", "cleared"] {
+            cache.put(key.to_string(), list(300));
+            let mut iter = cache.get(key).expect("present").iter();
+            assert!(iter.next().unwrap());
+            iters.push(iter);
+        }
+        cache.put("replaced".to_string(), list(4));
+        cache.resize(2 * entry_bytes("replaced", &list(4)));
+        assert!(cache.get("evicted").is_none());
         cache.clear();
-        decode_all(&new);
-        assert_eq!(cache.bytes(), 0, "after reading the cleared list");
-        assert!(cache.is_empty());
-
-        // Evicted while an iterator is on it.
-        let evicted = list(1000);
-        let cache = PostingCache::new(entry_bytes("a", &evicted) + 1);
-        cache.put("a".to_string(), Arc::clone(&evicted));
-        let mut iter = evicted.iter();
-        assert!(iter.next().unwrap());
-        cache.put("b".to_string(), list(4));
-        assert_eq!(cache.len(), 1);
-        let accounted = cache.bytes();
-        while iter.next().unwrap() {}
-        drop(iter);
-        assert_eq!(cache.bytes(), accounted, "after reading the evicted list");
-        assert!(cache.get("b").is_some());
-    }
-
-    /// A list does not keep its cache alive, and can be read after it.
-    #[test]
-    fn a_list_outlives_its_cache() {
-        let cache = PostingCache::new(1 << 20);
-        let kept = list(300);
-        cache.put("k".to_string(), Arc::clone(&kept));
-        let state = Arc::downgrade(cache.inner.as_ref().expect("enabled"));
-        let mut iter = kept.iter();
-        assert!(iter.next().unwrap());
         drop(cache);
-        assert!(state.upgrade().is_none(), "nothing keeps the cache");
-        let mut read = 1;
-        while iter.next().unwrap() {
-            read += 1;
+        for mut iter in iters {
+            let mut read = 1;
+            while iter.next().unwrap() {
+                read += 1;
+            }
+            assert_eq!(read, 300);
         }
-        assert_eq!(read, 300);
     }
 
-    /// Threads that open and read the same lists, evicting each other's,
-    /// leave the account at what the lists still held take.
+    /// Threads that open and read the same lists, evicting each other's, read
+    /// every posting, and leave the account at what the lists still held take.
     #[test]
     fn the_account_is_right_after_threads_have_read() {
         const KEYS: u64 = 24;
-        let budget = decoded_bytes("k00", 300) * 9;
+        let budget = entry_bytes("k00", &list(300)) * 9;
         let cache = PostingCache::new(budget);
         std::thread::scope(|scope| {
             for t in 0..4u64 {
@@ -502,20 +331,17 @@ mod tests {
                             opened
                         });
                         let mut iter = read.iter();
-                        // Part of the list in some rounds, so that lists grow
-                        // while other threads read them.
-                        let postings = if round.is_multiple_of(3) { 1 } else { u64::MAX };
-                        for _ in 0..postings {
-                            if !iter.next().unwrap() {
-                                break;
-                            }
+                        for i in 0..1 + k * 25 {
+                            assert!(iter.next().unwrap());
+                            assert_eq!(iter.doc_id(), i * 3 + 1);
                         }
+                        assert!(!iter.next().unwrap());
                     }
                 });
             }
         });
         assert!(cache.stats().hits > 0 && cache.stats().misses > 0);
-        assert!(!cache.is_empty());
+        assert_eq!(cache.len(), 9);
         let guard = cache.inner.as_ref().expect("enabled").lock();
         let held = guard.recount(|key, list| heap_bytes(key, list));
         assert_eq!(guard.bytes(), held);

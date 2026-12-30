@@ -2,10 +2,9 @@
 //!
 //! Looking a document up by its id, to delete, replace or get it, reads a
 //! posting list once and keeps nothing of it. A search keeps the lists it
-//! read in the segment's posting cache, which stays within its budget also
-//! when each list is read only once. Before, every id looked up left about
-//! 1.5 KB in the cache, and the cache did not account a list's decoded
-//! blocks until the list was looked up again.
+//! read opened in the segment's posting cache, which stays within its budget.
+//! Where a segment is not memory-mapped, that takes their encoded bytes in
+//! (Issue #2116).
 //!
 //! The counter is a process-wide `#[global_allocator]`, so the tests of
 //! this binary run one at a time.
@@ -71,6 +70,18 @@ fn serial() -> MutexGuard<'static, ()> {
 
 fn storage(dir: &tempfile::TempDir) -> Arc<dyn Storage> {
     Arc::new(FileStorage::new(dir.path(), FileStorageConfig::new(dir.path())).unwrap())
+}
+
+/// The one segment of `index`, read through `storage` with a posting cache of
+/// `budget` bytes.
+fn only_segment(index: &InvertedIndex, storage: Arc<dyn Storage>, budget: i64) -> SegmentReader {
+    let reader = index.reader().unwrap();
+    let reader: &InvertedIndexReader = reader.as_any().downcast_ref().unwrap();
+    assert_eq!(reader.segment_readers().len(), 1);
+    let segment = reader.segment_readers()[0].read().unwrap();
+    SegmentReader::open(segment.segment_info().clone(), storage)
+        .unwrap()
+        .with_posting_cache_bytes(budget as usize)
 }
 
 fn document(i: usize) -> Document {
@@ -183,20 +194,7 @@ fn a_cache_of_lists_read_once_stays_within_its_budget() {
         writer.add_document(document(i)).unwrap();
     }
     writer.commit().unwrap();
-    let reader = index.reader().unwrap();
-    let inverted = reader
-        .as_any()
-        .downcast_ref::<InvertedIndexReader>()
-        .unwrap();
-    assert_eq!(inverted.segment_readers().len(), 1);
-    let info = inverted.segment_readers()[0]
-        .read()
-        .unwrap()
-        .segment_info()
-        .clone();
-    let segment = SegmentReader::open(info, storage)
-        .unwrap()
-        .with_posting_cache_bytes(BUDGET as usize);
+    let segment = only_segment(&index, storage, BUDGET);
     let read = |term: &str| {
         let mut postings = segment.postings("body", term).unwrap().expect(term);
         let mut read = 0;
@@ -226,8 +224,8 @@ fn a_cache_of_lists_read_once_stays_within_its_budget() {
         "only {held} bytes held with a budget of {BUDGET}: the cache accounts too much"
     );
 
-    // The latest are still there, and the long list, which takes 47 blocks,
-    // joins them within the budget.
+    // The latest are still there, and the long list joins them within the
+    // budget.
     let hits = segment.posting_cache_stats().hits;
     assert_eq!(read(&format!("word{}", TERMS - 1)), 1);
     assert_eq!(segment.posting_cache_stats().hits, hits + 1);
@@ -239,6 +237,68 @@ fn a_cache_of_lists_read_once_stays_within_its_budget() {
         held <= BUDGET,
         "{held} bytes held with a budget of {BUDGET}"
     );
+}
+
+/// The lists of a segment that is not memory-mapped are read into the heap.
+/// The cache counts them there, and holds no more than its budget (Issue
+/// #2116): it used to count only what it made of them.
+#[test]
+fn a_cache_of_lists_read_into_the_heap_stays_within_its_budget() {
+    let _serial = serial();
+    const DOCS: usize = 4_000;
+    const WORDS: usize = 400;
+    const BUDGET: i64 = 200_000;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let index = InvertedIndex::create(storage(&dir), InvertedIndexConfig::default()).unwrap();
+    let mut writer = index.writer().unwrap();
+    // Each word is in a tenth of the documents, three times in each.
+    for doc in 0..DOCS {
+        let words: Vec<String> = (doc % 10..WORDS)
+            .step_by(10)
+            .map(|word| format!("word{word} word{word} word{word}"))
+            .collect();
+        let document = Document::builder().add_text("body", words.join(" "));
+        writer.add_document(document.build()).unwrap();
+    }
+    writer.commit().unwrap();
+    let mut by_read = FileStorageConfig::new(dir.path());
+    by_read.use_mmap = false;
+    let by_read = Arc::new(FileStorage::new(dir.path(), by_read).unwrap());
+    let segment = only_segment(&index, by_read, BUDGET);
+    let read = |word: usize| {
+        let word = format!("word{word}");
+        let mut postings = segment.postings("body", &word).unwrap().expect(&word);
+        let mut read = 0;
+        while postings.next().unwrap() {
+            assert_eq!(postings.positions().unwrap().len(), 3);
+            read += 1;
+        }
+        assert_eq!(read, DOCS / 10, "{word}");
+    };
+    // Opens the segment's parts, which stay open.
+    read(0);
+    segment.clear_posting_cache();
+
+    let before = live();
+    let mut most = 0;
+    for word in 0..WORDS {
+        read(word);
+        most = most.max(live() - before);
+    }
+    let held = live() - before;
+    println!("{held} bytes held, {most} at most");
+    assert!(
+        most <= BUDGET,
+        "{most} bytes held with a budget of {BUDGET}"
+    );
+    assert!(
+        held >= BUDGET * 8 / 10,
+        "only {held} bytes held with a budget of {BUDGET}: the cache accounts too much"
+    );
+    let hits = segment.posting_cache_stats().hits;
+    read(WORDS - 1);
+    assert_eq!(segment.posting_cache_stats().hits, hits + 1);
 }
 
 /// The caches of all the segments and of the term statistics hold no more

@@ -855,6 +855,11 @@ impl PostingBlocks {
         self.flags & FLAG_POSITIONS != 0
     }
 
+    /// The length of the encoded list in bytes.
+    pub fn encoded_len(&self) -> usize {
+        self.bytes.len()
+    }
+
     /// The number of blocks, `ceil(len / BLOCK_LEN)`.
     pub fn block_count(&self) -> usize {
         self.block_count
