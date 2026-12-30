@@ -5396,10 +5396,13 @@ mod doc_values_tests {
             );
             assert!(estimated >= 1, "{name} leading: {estimated} estimates");
             assert_eq!(got, count(&store, &oracle), "{name} leading");
+            // One walk for the matcher and, where it matches, one for the
+            // scorer (Issue #2121); a shape this small may match nothing.
+            let walks = 1 + usize::from(got > 0);
             let (got, [walked, _, made, _]) = counted(|| top_hits(&store, &query, 10));
             assert_eq!(
                 (walked, made),
-                (2, 0),
+                (walks, 0),
                 "{name} leading: walks and DocValues matchers made"
             );
             assert_eq!(got, top_hits(&store, &oracle, 10), "{name} leading");
