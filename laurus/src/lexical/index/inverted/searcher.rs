@@ -2005,6 +2005,7 @@ impl crate::lexical::search::searcher::LexicalSearcher for InvertedIndexSearcher
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lexical::index::inverted::fanout::test_hooks::with_own_count;
     use crate::lexical::index::inverted::per_segment_view::PerSegmentReaderView;
     use crate::lexical::index::inverted::reader::{InvertedIndexReader, InvertedIndexReaderConfig};
     use crate::lexical::query::boolean::{BooleanQuery, BooleanQueryBuilder};
@@ -9606,8 +9607,8 @@ mod tests {
     }
 
     /// `beta` filtered by `filter` over `store`, asking for every document,
-    /// run on a pool of [`DRAIN_SEGMENTS`] threads; the ids of its hits, in
-    /// order.
+    /// run on a pool of [`DRAIN_SEGMENTS`] threads that no other search has a
+    /// share of; the ids of its hits, in order.
     fn drain_search(
         store: &crate::lexical::store::LexicalStore,
         filter: &DrainCountingQuery,
@@ -9623,7 +9624,7 @@ mod tests {
             .num_threads(DRAIN_SEGMENTS as usize)
             .build()
             .unwrap();
-        let results = pool.install(|| store.search(request))?;
+        let results = pool.install(|| with_own_count(|| store.search(request)))?;
         let mut ids: Vec<u64> = results.hits.iter().map(|hit| hit.doc_id).collect();
         ids.sort_unstable();
         Ok(ids)
