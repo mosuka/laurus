@@ -2926,6 +2926,72 @@ mod tests {
         }
     }
 
+    /// The posting cache lookups, hits and misses, each segment of `reader`
+    /// has had, in the segments' order.
+    fn posting_lookups(reader: &dyn LexicalIndexReader) -> Vec<u64> {
+        let reader = reader
+            .as_any()
+            .downcast_ref::<InvertedIndexReader>()
+            .unwrap();
+        reader
+            .segment_readers()
+            .iter()
+            .map(|segment| {
+                let stats = segment.read().unwrap().posting_cache_stats();
+                stats.hits + stats.misses
+            })
+            .collect()
+    }
+
+    /// Issue #2121: a conjunction opens its terms' lists for its scorer
+    /// only in the segments where it matches: not in the second, which
+    /// holds both terms in different documents, nor in the third, which
+    /// lacks one.
+    #[test]
+    fn a_conjunction_opens_no_list_to_score_in_a_segment_without_a_match() {
+        use crate::Document;
+        use crate::lexical::store::LexicalStore;
+        use crate::lexical::store::config::LexicalIndexConfig;
+
+        let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let store = LexicalStore::new(storage, LexicalIndexConfig::default()).unwrap();
+        let segments: [&[&str]; 3] = [
+            &["alpha beta", "alpha", "beta"],
+            &["alpha", "beta"],
+            &["alpha", "gamma"],
+        ];
+        let mut id = 0;
+        for texts in segments {
+            for text in texts {
+                let doc = Document::builder().add_text("body", *text).build();
+                store.upsert_document(id, doc).unwrap();
+                id += 1;
+            }
+            store.commit().unwrap();
+        }
+        let reader = store.reader_for_tests().unwrap();
+        let before = posting_lookups(reader.as_ref());
+        assert_eq!(before.len(), 3, "segments of the fixture");
+
+        let mut query = BooleanQuery::new();
+        query.add_must(Box::new(TermQuery::new("body", "alpha")));
+        query.add_must(Box::new(TermQuery::new("body", "beta")));
+        let hits = InvertedIndexSearcher::from_arc(reader.clone())
+            .search_with_collector(Box::new(query), TopDocsCollector::new(10))
+            .unwrap()
+            .results();
+        assert_eq!(hits.iter().map(|hit| hit.doc_id).collect::<Vec<_>>(), [0]);
+
+        let lookups: Vec<u64> = posting_lookups(reader.as_ref())
+            .iter()
+            .zip(&before)
+            .map(|(after, before)| after - before)
+            .collect();
+        // Its matcher looks up both terms in each segment, the one the third
+        // lacks too, and its scorer both again in the first.
+        assert_eq!(lookups, [4, 2, 2], "lookups of each segment");
+    }
+
     /// Issue #588: reading whole batches while the collector has no floor
     /// returns what reading one document at a time returns: the same top
     /// documents, with the same score bits, in the same order, and the same

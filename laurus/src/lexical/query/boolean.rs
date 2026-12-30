@@ -12,7 +12,7 @@ use crate::lexical::query::matcher::{
     ConjunctionMatcher, ConjunctionNotMatcher, DisjunctionMatcher, EmptyMatcher, Matcher,
     MinShouldMatchMatcher, PreComputedMatcher,
 };
-use crate::lexical::query::scorer::Scorer;
+use crate::lexical::query::scorer::{ConstantScorer, Scorer};
 use crate::lexical::query::{HighlightTerm, Query, QueryShape, check_query_boost};
 use crate::lexical::reader::LexicalIndexReader;
 
@@ -657,6 +657,24 @@ impl Query for BooleanQuery {
         Ok(Some(self.build_matcher(reader, true)?))
     }
 
+    /// The matcher and, when it has a match, the scorer (Issue #2121).
+    ///
+    /// Over many small segments a conjunction matches nothing in most of
+    /// them. Its scorer would look up every scored clause there again, only
+    /// to be asked about no document, so a constant one of 0 stands for it.
+    fn matcher_scorer(
+        &self,
+        reader: &dyn LexicalIndexReader,
+    ) -> Result<(Box<dyn Matcher>, Box<dyn Scorer>)> {
+        let matcher = self.matcher(reader)?;
+        let scorer = if matcher.is_exhausted() {
+            Box::new(ConstantScorer::new(0.0))
+        } else {
+            self.scorer(reader)?
+        };
+        Ok((matcher, scorer))
+    }
+
     /// The query with its `Must`, `Should` and `MustNot` clauses' copies
     /// for a search that only ranks its top hits (Issue #2045), or `None`
     /// when none of them has one.
@@ -712,7 +730,7 @@ impl Query for BooleanQuery {
     /// index (Issue #1951), as in the matcher. When a `Must` clause matches
     /// nothing, no document is scored, and such a clause takes neither.
     fn scorer(&self, reader: &dyn LexicalIndexReader) -> Result<Box<dyn Scorer>> {
-        use crate::lexical::query::scorer::{BooleanScorer, ConstantScorer, clause_matcher_scorer};
+        use crate::lexical::query::scorer::{BooleanScorer, clause_matcher_scorer};
 
         let required = self
             .clauses
@@ -1709,14 +1727,16 @@ mod tests {
     /// Issue #1951: a query of fixed documents and score, which may say
     /// its index would match `estimate` points, and records each lead cost
     /// and estimate a conjunction passes it. With `check`, its check from
-    /// DocValues matches its documents with its score.
-    #[derive(Debug, Clone)]
+    /// DocValues matches its documents with its score. It counts the scorers
+    /// it makes in `scorers`.
+    #[derive(Debug, Clone, Default)]
     struct Fixed {
         docs: Vec<u64>,
         score: f32,
         estimate: Option<u64>,
         check: bool,
         leads: Arc<std::sync::Mutex<Vec<(u64, u64)>>>,
+        scorers: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl Query for Fixed {
@@ -1731,9 +1751,9 @@ mod tests {
             &self,
             _reader: &dyn LexicalIndexReader,
         ) -> crate::error::Result<Box<dyn Scorer>> {
-            Ok(Box::new(
-                crate::lexical::query::scorer::ConstantScorer::new(self.score),
-            ))
+            self.scorers
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(Box::new(ConstantScorer::new(self.score)))
         }
 
         fn index_cost_estimate(
@@ -1810,6 +1830,7 @@ mod tests {
                 estimate,
                 check: false,
                 leads: Arc::clone(&leads),
+                ..Default::default()
             })
         };
         let learned = |query: &BooleanQuery, scorer: bool| {
@@ -1897,6 +1918,7 @@ mod tests {
                 estimate,
                 check: true,
                 leads: Arc::clone(&leads),
+                ..Default::default()
             })
         };
         let mut query = BooleanQuery::new();
@@ -1914,6 +1936,73 @@ mod tests {
         let moved_last = (4e-8_f32 + 1.0_f32) + 4e-8_f32;
         assert_ne!(in_order.to_bits(), moved_last.to_bits(), "the premise");
         assert_eq!(score.to_bits(), in_order.to_bits(), "score {score}");
+    }
+
+    /// Issue #2121: a Boolean of any shape that matches nothing makes no
+    /// clause's scorer, and the scorer it gives scores 0; one that matches
+    /// makes the scorer of each scored clause.
+    #[test]
+    fn a_boolean_without_a_match_makes_no_scorer() {
+        let reader = SparseIdReader {
+            ids: (0..10).collect(),
+            max_doc: 10,
+        };
+        let scorers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        type Clauses = [(Occur, &'static [u64])];
+        let build = |minimum: usize, clauses: &Clauses| {
+            let mut query = BooleanQuery::new().with_minimum_should_match(minimum);
+            for &(occur, docs) in clauses {
+                let fixed = Fixed {
+                    docs: docs.to_vec(),
+                    score: 1.0,
+                    scorers: Arc::clone(&scorers),
+                    ..Default::default()
+                };
+                query.add_clause(BooleanClause::new(Box::new(fixed), occur));
+            }
+            query
+        };
+        use Occur::{Filter, Must, MustNot, Should};
+        let empty: [(&str, usize, &Clauses); 8] = [
+            ("musts apart", 0, &[(Must, &[0, 1]), (Must, &[2, 3])]),
+            ("an empty must", 0, &[(Must, &[]), (Should, &[1])]),
+            (
+                "a must and a filter apart",
+                0,
+                &[(Filter, &[0]), (Must, &[1])],
+            ),
+            ("all excluded", 0, &[(Must, &[4]), (MustNot, &[4, 5])]),
+            ("empty shoulds", 0, &[(Should, &[]), (Should, &[])]),
+            ("an excluded should", 0, &[(Should, &[4]), (MustNot, &[4])]),
+            ("too few shoulds", 2, &[(Should, &[0]), (Should, &[1])]),
+            (
+                "a must without its should",
+                1,
+                &[(Must, &[0]), (Should, &[1])],
+            ),
+        ];
+        let made = |query: &BooleanQuery| {
+            scorers.store(0, std::sync::atomic::Ordering::Relaxed);
+            let (matcher, scorer) = query.matcher_scorer(&reader).unwrap();
+            let score = scorer.score(0, 1.0, None).unwrap();
+            let made = scorers.load(std::sync::atomic::Ordering::Relaxed);
+            (matcher.is_exhausted(), made, score)
+        };
+        for (name, minimum, clauses) in empty {
+            assert_eq!(
+                made(&build(minimum, clauses)),
+                (true, 0, 0.0),
+                "{name}: exhausted, scorers made, score"
+            );
+        }
+        assert_eq!(
+            made(&build(
+                0,
+                &[(Must, &[0, 1]), (Filter, &[0]), (Should, &[0])]
+            )),
+            (false, 2, 2.0),
+            "a match: exhausted, scorers made, score"
+        );
     }
 
     /// `levels` Boolean queries, each the only clause of the one around it,
