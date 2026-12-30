@@ -103,7 +103,11 @@ pub(crate) trait SegmentJobs: Send + Sync + 'static {
 pub(crate) fn run<J: SegmentJobs>(jobs: J) -> Result<Vec<J::Part>> {
     /// The fan-outs running in the process.
     static RUNNING: AtomicUsize = AtomicUsize::new(0);
-    run_among(jobs, &RUNNING)
+    #[cfg(test)]
+    let running = test_hooks::current_count().unwrap_or(&RUNNING);
+    #[cfg(not(test))]
+    let running = &RUNNING;
+    run_among(jobs, running)
 }
 
 /// [`run`] where there are no threads: the caller searches every segment.
@@ -383,8 +387,47 @@ impl<J: SegmentJobs> Shared<J> {
     }
 }
 
+/// Test-only: a count of running fan-outs for one test.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) mod test_hooks {
+    use std::cell::Cell;
+    use std::sync::atomic::AtomicUsize;
+
+    thread_local! {
+        static OWN_COUNT: Cell<Option<&'static AtomicUsize>> = const { Cell::new(None) };
+    }
+
+    /// A count of running fan-outs of the test's own, never freed, as a
+    /// helper may read it at any time.
+    pub(crate) fn own_count() -> &'static AtomicUsize {
+        Box::leak(Box::new(AtomicUsize::new(0)))
+    }
+
+    /// Run `f`, whose fan-outs called on this thread share the pool with each
+    /// other only (Issue #2114). A test that waits for a helper needs this,
+    /// and a pool of its own: with the fan-outs of the other tests counted
+    /// too, its share of the pool may be no helper at all.
+    pub(crate) fn with_own_count<T>(f: impl FnOnce() -> T) -> T {
+        /// Puts the count before back, also when `f` panics.
+        struct Restore(Option<&'static AtomicUsize>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                OWN_COUNT.set(self.0);
+            }
+        }
+        let _restore = Restore(OWN_COUNT.replace(Some(own_count())));
+        f()
+    }
+
+    /// The count of [`with_own_count`], when this thread is in it.
+    pub(super) fn current_count() -> Option<&'static AtomicUsize> {
+        OWN_COUNT.get()
+    }
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
+    use super::test_hooks::own_count;
     use super::*;
 
     use std::collections::HashSet;
@@ -438,11 +481,6 @@ mod tests {
             _alive: alive,
         };
         (jobs, held)
-    }
-
-    /// A count of running fan-outs of the test's own.
-    fn own_count() -> &'static AtomicUsize {
-        Box::leak(Box::new(AtomicUsize::new(0)))
     }
 
     fn pool(threads: usize) -> rayon::ThreadPool {

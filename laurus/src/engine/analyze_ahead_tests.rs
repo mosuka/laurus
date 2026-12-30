@@ -16,6 +16,7 @@ use crate::data::{DataValue, Document};
 use crate::engine::schema::Schema;
 use crate::error::{LaurusError, Result};
 use crate::lexical::core::field::{IntegerOption, TextOption};
+use crate::lexical::index::inverted::fanout::test_hooks::with_own_count;
 use crate::lexical::search::searcher::{LexicalSearchQuery, SortField, SortOrder};
 use crate::storage::Storage;
 use crate::storage::memory::MemoryStorage;
@@ -497,10 +498,8 @@ impl Analyzer for HoldingAnalyzer {
 
 /// A batch put from one of rayon's threads, inside a runtime, waits for its
 /// helper without running another task of the pool, which could not enter a
-/// runtime of its own there. The pool's only other free thread is the helper,
-/// held in a document, so that a second put waits for the first to end. (The
-/// pool is larger, as the batch's share of it depends on the other tests'
-/// searches.)
+/// runtime of its own there. The pool's only other thread is the helper, held
+/// in a document, so that a second put waits for the first to end.
 #[test]
 fn a_batch_put_from_a_worker_runs_no_other_task() {
     const DOCS: usize = 32;
@@ -517,22 +516,9 @@ fn a_batch_put_from_a_worker_runs_no_other_task() {
             .unwrap()
     }));
     let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(8)
+        .num_threads(2)
         .build()
         .unwrap();
-    let busy = Arc::new(AtomicUsize::new(0));
-    for _ in 0..6 {
-        let (state, busy) = (state.clone(), busy.clone());
-        pool.spawn(move || {
-            busy.fetch_add(1, Ordering::AcqRel);
-            // No panic, which would end the process.
-            let started = Instant::now();
-            while !state.open.load(Ordering::Acquire) && started.elapsed().as_secs() < 90 {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        });
-    }
-    wait_until("busy pool", || busy.load(Ordering::Acquire) == 6);
     let (sender, receiver) = std::sync::mpsc::channel();
     let spawn = |docs: Batch, first: bool| {
         let (engine, state, sender) = (engine.clone(), state.clone(), sender.clone());
@@ -541,7 +527,7 @@ fn a_batch_put_from_a_worker_runs_no_other_task() {
                 state.putting.set(std::thread::current().id()).unwrap();
             }
             let put = std::panic::AssertUnwindSafe(|| {
-                runtime().block_on(engine.put_documents(docs)).unwrap();
+                with_own_count(|| runtime().block_on(engine.put_documents(docs))).unwrap();
             });
             let _ = sender.send(std::panic::catch_unwind(put).is_ok());
         });
