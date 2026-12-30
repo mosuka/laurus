@@ -32,17 +32,31 @@ pub trait Matcher: Send + Debug {
         1 // Default implementation for matchers that don't track term frequency
     }
 
-    /// Get the frequency to score the current document with: the term
-    /// frequency, with each occurrence weighted by its term's weight.
+    /// What the current document's score is made from: the value every
+    /// consumer passes to [`Scorer::score`](super::scorer::Scorer::score) as
+    /// the term frequency.
     ///
-    /// Every place that passes a matcher's frequency to
-    /// [`Scorer::score`](super::scorer::Scorer::score) reads this one. It is
-    /// [`term_freq`](Self::term_freq) for every matcher but a weighted
-    /// synonym's, whose alternatives weigh their occurrences by their token
-    /// boosts (Issue #1704).
+    /// For most matchers it is [`term_freq`](Self::term_freq). A weighted
+    /// synonym's alternatives weigh their occurrences by their token boosts
+    /// (Issue #1704), a sloppy phrase its matches by their slack, and a geo
+    /// query that checks DocValues gives the document's score. A matcher made
+    /// with its scorer by
+    /// [`Query::matcher_scorer`](super::Query::matcher_scorer) may give what
+    /// only that scorer reads: a Boolean query's gives the sum of its
+    /// clauses' scores (Issue #2121), so that each clause's postings are read
+    /// once, by the matcher that finds the document.
+    ///
+    /// It takes `&mut self` as a clause that does not decide which documents
+    /// match, such as a `Should` clause beside a `Must` one, is moved to the
+    /// document here.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a clause cannot be moved to the document or
+    /// scored there.
     #[inline]
-    fn weighted_term_freq(&self) -> f32 {
-        self.term_freq() as f32
+    fn score_input(&mut self) -> Result<f32> {
+        Ok(self.term_freq() as f32)
     }
 
     /// Whether this matcher has a two-phase view (Issue #579), as Lucene's
@@ -75,7 +89,7 @@ pub trait Matcher: Send + Debug {
     ///   document, as a disjunction's heap does, stays right. `matches` is
     ///   right without `approximation_on_doc` before it.
     /// - [`term_freq`](Self::term_freq) and
-    ///   [`weighted_term_freq`](Self::weighted_term_freq) hold on a confirmed
+    ///   [`score_input`](Self::score_input) hold on a confirmed
     ///   match only: after [`next`](Self::next) or [`skip_to`](Self::skip_to)
     ///   returned `true`, or after `matches` did.
     /// - `next` and `skip_to` land on a confirmed match from any state, as
@@ -136,10 +150,10 @@ pub trait Matcher: Send + Debug {
         0.0
     }
 
-    /// Copy the documents from the current one on into `docs`, each with the
-    /// frequency to score it with ([`weighted_term_freq`](Self::weighted_term_freq))
-    /// into `tfs`, and move past them, until the shorter of the two is full
-    /// or the matcher has no document left (Issue #588).
+    /// Copy the documents from the current one on into `docs`, each with what
+    /// its score is made from ([`score_input`](Self::score_input)) into
+    /// `tfs`, and move past them, until the shorter of the two is full or the
+    /// matcher has no document left (Issue #588).
     ///
     /// Returns how many it copied, and whether a document is left where it
     /// stopped. It is `false` where a caller reading one document at a time
@@ -157,8 +171,8 @@ pub trait Matcher: Send + Debug {
     /// this way. Returns what `fill_block` returns.
     ///
     /// The default reads one document at a time through
-    /// [`doc_id`](Self::doc_id), [`weighted_term_freq`](Self::weighted_term_freq)
-    /// and [`next`](Self::next). As a provided method it is compiled for each
+    /// [`doc_id`](Self::doc_id), [`score_input`](Self::score_input) and
+    /// [`next`](Self::next). As a provided method it is compiled for each
     /// matcher type, so a caller holding a `Box<dyn Matcher>` makes one
     /// dynamic call for a whole batch instead of several for each document.
     /// [`PostingMatcher`] copies from its posting iterator's
@@ -183,7 +197,7 @@ pub trait Matcher: Send + Debug {
                 return Ok((n, true));
             }
             docs[n] = doc;
-            tfs[n] = self.weighted_term_freq();
+            tfs[n] = self.score_input()?;
             n += 1;
             if !self.next()? {
                 return Ok((n, false));
@@ -195,10 +209,19 @@ pub trait Matcher: Send + Debug {
     /// Used by [`super::scorer::LeafScorer::from_box`] / `LeafMatcher`
     /// dispatch helpers to specialise production hot-path matcher
     /// types (`PostingMatcher`, `AllMatcher`, `EmptyMatcher`) so
-    /// `BooleanScorer` / `MaxScoreExecutor` inner loops can match-
-    /// dispatch into the concrete matcher without the per-doc vtable
-    /// lookup.
+    /// `BooleanScorer` / `ConjunctionScores` / `MaxScoreExecutor` inner
+    /// loops can match-dispatch into the concrete matcher without the
+    /// per-doc vtable lookup.
     fn as_any(&self) -> &dyn std::any::Any;
+
+    /// The matcher in this one that sums its clauses' scores, for the
+    /// Boolean query that made it to give it their scorers
+    /// ([`Query::clause_scorer`](super::Query::clause_scorer), Issue #2121):
+    /// itself, or the one it excludes documents from. `None`, the default,
+    /// for a matcher that sums none.
+    fn clause_sum(&mut self) -> Option<&mut dyn std::any::Any> {
+        None
+    }
 }
 
 /// A matcher that matches no documents.
@@ -406,7 +429,7 @@ impl Matcher for PostingMatcher {
     /// Copies from the posting iterator's
     /// [`fill_until`](PostingIterator::fill_until) (Issues #588, #2024): the
     /// term frequency is the frequency to score with, as
-    /// [`weighted_term_freq`](Matcher::weighted_term_freq) reads it.
+    /// [`score_input`](Matcher::score_input) reads it.
     fn fill_until(
         &mut self,
         upto: u64,
@@ -428,13 +451,15 @@ impl Matcher for PostingMatcher {
     }
 }
 
-/// A sub-matcher in the disjunction heap, with the document it is on
-/// (Issue #592), as Lucene's `DisiWrapper` carries its iterator's.
+/// A sub-matcher in a heap, with the document it is on (Issue #592), as
+/// Lucene's `DisiWrapper` carries its iterator's: the matcher itself, or, for
+/// a [`DisjunctionMatcher`], its index among the disjunction's matchers
+/// (Issue #2121).
 #[derive(Debug)]
-struct MatcherEntry {
+struct MatcherEntry<M = Box<dyn Matcher>> {
     /// The document `matcher` is on, read again each time it moves.
     doc: u64,
-    matcher: Box<dyn Matcher>,
+    matcher: M,
 }
 
 impl MatcherEntry {
@@ -445,21 +470,21 @@ impl MatcherEntry {
     }
 }
 
-impl PartialEq for MatcherEntry {
+impl<M> PartialEq for MatcherEntry<M> {
     fn eq(&self, other: &Self) -> bool {
         self.doc == other.doc
     }
 }
 
-impl Eq for MatcherEntry {}
+impl<M> Eq for MatcherEntry<M> {}
 
-impl PartialOrd for MatcherEntry {
+impl<M> PartialOrd for MatcherEntry<M> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl Ord for MatcherEntry {
+impl<M> Ord for MatcherEntry<M> {
     fn cmp(&self, other: &Self) -> Ordering {
         // Min-heap: lower doc IDs come first
         other.doc.cmp(&self.doc)
@@ -473,7 +498,9 @@ impl Ord for MatcherEntry {
 /// heap's top moves: the sub-matchers on the current document, on `next`, and
 /// those before the target, on `skip_to`. Each one is moved and its document
 /// read again in place, then sifted down once, as Lucene's
-/// `DisjunctionDISIApproximation` does with `updateTop`.
+/// `DisjunctionDISIApproximation` does with `updateTop`. The sub-matchers
+/// themselves stay where they were given, so that a matcher that sums their
+/// scores knows which clause each is (Issue #2121).
 ///
 /// With a two-phase sub-matcher it is two-phase itself (Issue #579), as
 /// Lucene's `DisjunctionScorer`: its approximation is the union of its
@@ -488,8 +515,10 @@ impl Ord for MatcherEntry {
 /// sub-matchers on a document whether they match before it lands there.
 #[derive(Debug)]
 pub struct DisjunctionMatcher {
-    /// Min-heap of active matchers, ordered by current doc_id.
-    heap: BinaryHeap<MatcherEntry>,
+    /// Min-heap of the sub-matchers not exhausted, ordered by current doc_id.
+    heap: BinaryHeap<MatcherEntry<usize>>,
+    /// The sub-matchers, in the order given.
+    matchers: Vec<Box<dyn Matcher>>,
     /// Current document ID.
     current_doc: u64,
     /// Whether this matcher is exhausted.
@@ -520,17 +549,20 @@ impl DisjunctionMatcher {
 
     /// Create a new disjunction matcher from multiple matchers, each on its
     /// first match.
-    pub fn new(mut matchers: Vec<Box<dyn Matcher>>) -> Self {
-        let mut heap = BinaryHeap::new();
+    pub fn new(matchers: Vec<Box<dyn Matcher>>) -> Self {
+        let mut heap = BinaryHeap::with_capacity(matchers.len());
         let mut cost = 0;
         let mut two_phase = false;
 
         // Initialize heap with all non-empty matchers
-        for matcher in matchers.drain(..) {
+        for (index, matcher) in matchers.iter().enumerate() {
             if !matcher.is_exhausted() {
                 cost += matcher.cost();
                 two_phase |= matcher.is_two_phase();
-                heap.push(MatcherEntry::new(matcher));
+                heap.push(MatcherEntry {
+                    doc: matcher.doc_id(),
+                    matcher: index,
+                });
             }
         }
 
@@ -539,6 +571,7 @@ impl DisjunctionMatcher {
 
         DisjunctionMatcher {
             heap,
+            matchers,
             current_doc,
             exhausted,
             cost,
@@ -552,17 +585,47 @@ impl DisjunctionMatcher {
     /// left it (Issue #2045): on the current document or past it, or, after
     /// a skip that did not need to move it, before it.
     pub(crate) fn into_matchers(self) -> Vec<Box<dyn Matcher>> {
+        let mut matchers: Vec<_> = self.matchers.into_iter().map(Some).collect();
         self.heap
-            .into_vec()
             .into_iter()
-            .map(|entry| entry.matcher)
+            .filter_map(|entry| matchers[entry.matcher].take())
             .collect()
+    }
+
+    /// The sub-matchers, in the order given, the exhausted ones too (Issue
+    /// #2121).
+    pub(crate) fn matchers_mut(&mut self) -> &mut [Box<dyn Matcher>] {
+        &mut self.matchers
+    }
+
+    /// Call `visit` with the index and the matcher of each sub-matcher that
+    /// matches the current document, a confirmed match (Issue #2121): of
+    /// those on it, the two-phase ones are asked unless every move so far
+    /// confirmed them.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of a sub-matcher's `matches`, or of `visit`.
+    pub(crate) fn for_each_match(
+        &mut self,
+        mut visit: impl FnMut(usize, &mut dyn Matcher) -> Result<()>,
+    ) -> Result<()> {
+        for entry in &self.heap {
+            if entry.doc == self.current_doc {
+                let matcher = self.matchers[entry.matcher].as_mut();
+                if self.settled || matcher.matches()? {
+                    visit(entry.matcher, matcher)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Create an empty disjunction matcher.
     pub fn empty() -> Self {
         DisjunctionMatcher {
             heap: BinaryHeap::new(),
+            matchers: Vec::new(),
             current_doc: u64::MAX,
             exhausted: true,
             cost: 0,
@@ -585,8 +648,9 @@ impl DisjunctionMatcher {
             if !must_move(top.doc) {
                 break;
             }
-            if step(top.matcher.as_mut())? && !top.matcher.is_exhausted() {
-                top.doc = top.matcher.doc_id();
+            let matcher = self.matchers[top.matcher].as_mut();
+            if step(matcher)? && !matcher.is_exhausted() {
+                top.doc = matcher.doc_id();
                 // A sub-matcher moves forward, past the condition: one that
                 // did not would be moved again forever.
                 debug_assert!(!must_move(top.doc), "a sub-matcher did not move");
@@ -614,7 +678,7 @@ impl DisjunctionMatcher {
             if !must_move(top.doc) {
                 break;
             }
-            let doc = step(top.matcher.as_mut())?;
+            let doc = step(self.matchers[top.matcher].as_mut())?;
             if doc == u64::MAX {
                 PeekMut::pop(top);
             } else {
@@ -650,46 +714,23 @@ impl DisjunctionMatcher {
         let current = self.current_doc;
         match self.heap.peek() {
             None => return Ok(false),
-            Some(top) if !top.matcher.is_two_phase() => return Ok(true),
+            Some(top) if !self.matchers[top.matcher].is_two_phase() => return Ok(true),
             Some(_) => {}
         }
         if self
             .heap
             .iter()
-            .any(|entry| entry.doc == current && !entry.matcher.is_two_phase())
+            .any(|entry| entry.doc == current && !self.matchers[entry.matcher].is_two_phase())
         {
             return Ok(true);
         }
-        let others = self.heap.len() > 1;
-        if let Some(mut top) = self.heap.peek_mut()
-            && check(top.matcher.as_mut())?
-        {
-            return Ok(true);
-        }
-        if !others {
-            return Ok(false);
-        }
-        // The others on the current document: rare, as the top is a
-        // sub-matcher on its match unless the disjunction moved its
-        // approximation. The heap is taken apart to ask them, and put back
-        // whatever they answer.
-        let mut entries = std::mem::take(&mut self.heap).into_vec();
-        let mut outcome = Ok(false);
-        for entry in entries
-            .iter_mut()
-            .skip(1)
-            .filter(|entry| entry.doc == current)
-        {
-            match check(entry.matcher.as_mut()) {
-                Ok(false) => {}
-                other => {
-                    outcome = other;
-                    break;
-                }
+        // The heap iterates from its top on.
+        for entry in &self.heap {
+            if entry.doc == current && check(self.matchers[entry.matcher].as_mut())? {
+                return Ok(true);
             }
         }
-        self.heap = BinaryHeap::from(entries);
-        outcome
+        Ok(false)
     }
 
     /// After the sub-matchers' confirmed moves in a disjunction that is not
@@ -818,7 +859,7 @@ impl Matcher for DisjunctionMatcher {
     fn match_cost(&self) -> f32 {
         self.heap
             .iter()
-            .map(|entry| entry.matcher.match_cost())
+            .map(|entry| self.matchers[entry.matcher].match_cost())
             .sum()
     }
 
@@ -835,7 +876,7 @@ impl Matcher for DisjunctionMatcher {
         let mut total_freq = 0;
         for entry in self.heap.iter() {
             if entry.doc == self.current_doc {
-                total_freq += entry.matcher.term_freq();
+                total_freq += self.matchers[entry.matcher].term_freq();
             }
         }
         total_freq
@@ -1228,6 +1269,8 @@ pub struct ConjunctionMatcher {
     cost: u64,
     /// The indexes of the two-phase matchers, cheapest `match_cost` first.
     two_phase: Vec<usize>,
+    /// Which of the matchers given each of `matchers` is (Issue #2121).
+    given: Vec<usize>,
     /// Whether `current_doc` is a confirmed match: every two-phase matcher
     /// matches it. Always so with no two-phase matcher.
     confirmed: bool,
@@ -1273,7 +1316,7 @@ impl ConjunctionMatcher {
     }
 
     /// The conjunction of `matchers`, sorted, before any alignment.
-    fn unaligned(mut matchers: Vec<Box<dyn Matcher>>) -> Self {
+    fn unaligned(matchers: Vec<Box<dyn Matcher>>) -> Self {
         if matchers.is_empty() {
             return ConjunctionMatcher {
                 matchers: vec![],
@@ -1282,6 +1325,7 @@ impl ConjunctionMatcher {
                 exhausted: true,
                 cost: 0,
                 two_phase: vec![],
+                given: vec![],
                 confirmed: true,
                 aligned: true,
             };
@@ -1289,7 +1333,9 @@ impl ConjunctionMatcher {
 
         let cost = matchers.iter().map(|m| m.cost()).sum();
         // A stable sort: matchers alike keep the clauses' order.
-        matchers.sort_by_key(|m| (m.is_two_phase(), m.cost()));
+        let mut sorted: Vec<(usize, Box<dyn Matcher>)> = matchers.into_iter().enumerate().collect();
+        sorted.sort_by_key(|(_, m)| (m.is_two_phase(), m.cost()));
+        let (given, matchers): (Vec<usize>, Vec<Box<dyn Matcher>>) = sorted.into_iter().unzip();
         let mut two_phase: Vec<usize> = (0..matchers.len())
             .filter(|&i| matchers[i].is_two_phase())
             .collect();
@@ -1306,9 +1352,34 @@ impl ConjunctionMatcher {
             exhausted: false,
             cost,
             two_phase,
+            given,
             confirmed: false,
             aligned: false,
         }
+    }
+
+    /// Where each of the matchers given is among the conjunction's, for
+    /// [`matcher_at`](Self::matcher_at) (Issue #2121).
+    pub(crate) fn places(&self) -> Vec<usize> {
+        let mut places = vec![0; self.given.len()];
+        for (place, &given) in self.given.iter().enumerate() {
+            places[given] = place;
+        }
+        places
+    }
+
+    /// The cost of its cheapest clause, which bounds the documents it gives
+    /// (Issue #2121): its own [`cost`](Matcher::cost) is the clauses' sum.
+    pub(crate) fn lead_cost(&self) -> u64 {
+        let costs = self.matchers.iter().map(|matcher| matcher.cost());
+        costs.min().unwrap_or(0)
+    }
+
+    /// The matcher at `place`: on the conjunction's current document, and
+    /// confirmed there, once the conjunction is (Issue #2121).
+    #[inline]
+    pub(crate) fn matcher_at(&mut self, place: usize) -> &mut dyn Matcher {
+        self.matchers[place].as_mut()
     }
 
     /// Move the lead to its next approximate document, and return it; the
@@ -1803,8 +1874,13 @@ impl Matcher for ConjunctionNotMatcher {
         self.positive.term_freq()
     }
 
-    fn weighted_term_freq(&self) -> f32 {
-        self.positive.weighted_term_freq()
+    /// The positive matcher's: the excluded ones are not scored.
+    fn score_input(&mut self) -> Result<f32> {
+        self.positive.score_input()
+    }
+
+    fn clause_sum(&mut self) -> Option<&mut dyn std::any::Any> {
+        self.positive.clause_sum()
     }
 
     fn is_exhausted(&self) -> bool {
@@ -2186,7 +2262,8 @@ impl Matcher for FailingMoves {
 }
 
 /// Concrete-type dispatch enum for the production matcher hot path
-/// (#466). Used by `BooleanScorer` and the block-max MaxScore executor
+/// (#466). Used by `BooleanScorer`, by a conjunction's optional clauses
+/// (Issue #2121) and by the block-max MaxScore executor
 /// (Issue #2024) so that the per-doc `skip_to` / `next` / `term_freq`
 /// calls in the inner loop dispatch by `match` (BM25-friendly inlining)
 /// instead of through a vtable.
@@ -2304,15 +2381,15 @@ impl LeafMatcher {
         }
     }
 
-    /// The frequency to score the current document with
-    /// ([`Matcher::weighted_term_freq`]).
+    /// What the current document's score is made from
+    /// ([`Matcher::score_input`]).
     #[inline(always)]
-    pub fn weighted_term_freq(&self) -> f32 {
+    pub fn score_input(&mut self) -> Result<f32> {
         match self {
-            LeafMatcher::Posting(m) => m.weighted_term_freq(),
-            LeafMatcher::Empty(m) => m.weighted_term_freq(),
-            LeafMatcher::All(m) => m.weighted_term_freq(),
-            LeafMatcher::Other(m) => m.weighted_term_freq(),
+            LeafMatcher::Posting(m) => m.score_input(),
+            LeafMatcher::Empty(m) => m.score_input(),
+            LeafMatcher::All(m) => m.score_input(),
+            LeafMatcher::Other(m) => m.score_input(),
         }
     }
 
@@ -3516,7 +3593,7 @@ mod tests {
                 return (docs, tfs, true);
             }
             docs.push(matcher.doc_id());
-            tfs.push(matcher.weighted_term_freq().to_bits());
+            tfs.push(matcher.score_input().unwrap().to_bits());
             if !matcher.next().unwrap() {
                 return (docs, tfs, false);
             }
@@ -3565,10 +3642,10 @@ mod tests {
             };
             let (mut actual, mut expected) = (build(), build());
             empty += usize::from(expected.is_exhausted());
-            let state = |m: &dyn Matcher| {
+            let state = |m: &mut dyn Matcher| {
                 (
                     m.doc_id(),
-                    m.weighted_term_freq().to_bits(),
+                    m.score_input().unwrap().to_bits(),
                     m.is_exhausted(),
                 )
             };
@@ -3621,8 +3698,8 @@ mod tests {
                     }
                 }
                 assert_eq!(
-                    state(actual.as_ref()),
-                    state(expected.as_ref()),
+                    state(actual.as_mut()),
+                    state(expected.as_mut()),
                     "state after {at}"
                 );
             }

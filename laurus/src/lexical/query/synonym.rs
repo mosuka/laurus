@@ -411,8 +411,8 @@ fn unweighted_matcher(mut matchers: Vec<Box<dyn Matcher>>) -> Box<dyn Matcher> {
     match matchers.len() {
         0 => Box::new(EmptyMatcher::new()),
         // A single surviving alternative keeps the specialized
-        // `LeafMatcher::Posting` arm in a parent `BooleanScorer` instead of
-        // the generic vtable arm `DisjunctionMatcher` would force.
+        // `LeafMatcher::Posting` arm as a clause of a Boolean query instead
+        // of the generic vtable arm `DisjunctionMatcher` would force.
         1 => matchers.remove(0),
         _ => Box::new(DisjunctionMatcher::new(matchers)),
     }
@@ -517,14 +517,14 @@ impl Matcher for WeightedSynonymMatcher {
             .sum()
     }
 
-    fn weighted_term_freq(&self) -> f32 {
+    fn score_input(&mut self) -> Result<f32> {
         let mut total = 0.0_f32;
         for (matcher, weight) in &self.alternatives {
             if matcher.doc_id() == self.current_doc {
                 total += weight * matcher.term_freq() as f32;
             }
         }
-        total
+        Ok(total)
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -643,7 +643,7 @@ mod tests {
             scores.push((
                 doc_id,
                 scorer
-                    .score(doc_id, matcher.weighted_term_freq(), None)
+                    .score(doc_id, matcher.score_input().unwrap(), None)
                     .unwrap(),
             ));
             matcher.next().unwrap();
@@ -708,7 +708,7 @@ mod tests {
                             .map(|&(_, freq)| weight * freq as f32)
                     })
                     .sum();
-                assert_eq!(weighted.weighted_term_freq(), expected, "round {round}");
+                assert_eq!(weighted.score_input().unwrap(), expected, "round {round}");
                 if next() % 3 == 0 {
                     let target = doc_id + 1 + next() % 5;
                     assert_eq!(
@@ -737,11 +737,11 @@ mod tests {
         let positive =
             WeightedSynonymMatcher::new(vec![(posting_matcher(&[(1, 2), (3, 1)]), 0.25)]);
         let negative = posting_matcher(&[(3, 1)]);
-        let matcher =
+        let mut matcher =
             ConjunctionNotMatcher::new(Box::new(positive), vec![Box::new(negative)]).unwrap();
         assert_eq!(matcher.doc_id(), 1);
         assert_eq!(matcher.term_freq(), 2);
-        assert_eq!(matcher.weighted_term_freq(), 0.5);
+        assert_eq!(matcher.score_input().unwrap(), 0.5);
     }
 
     #[test]

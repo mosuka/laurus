@@ -350,7 +350,7 @@ impl PhraseSlot {
 /// the sum of its positions' IDFs and each document's own length, and this
 /// matcher reports the document's weighted phrase frequency, each match
 /// weighing `1 / (1 + slack)` (see [`PhraseQuery`]'s scoring), through
-/// [`Matcher::weighted_term_freq`].
+/// [`Matcher::score_input`].
 #[derive(Debug)]
 pub struct TwoPhasePhraseMatcher {
     /// One slot per phrase position.
@@ -692,8 +692,8 @@ impl Matcher for TwoPhasePhraseMatcher {
 
     /// The current match's phrase frequency to score with, each sloppy
     /// match weighing `1 / (1 + slack)`.
-    fn weighted_term_freq(&self) -> f32 {
-        self.weight
+    fn score_input(&mut self) -> Result<f32> {
+        Ok(self.weight)
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -752,11 +752,6 @@ impl Matcher for PhraseMatcher {
         self.matches
             .get(self.current_index)
             .map_or(0, |phrase_match| u64::from(phrase_match.phrase_freq))
-    }
-
-    /// The current match's phrase frequency.
-    fn weighted_term_freq(&self) -> f32 {
-        self.term_freq() as f32
     }
 
     fn doc_id(&self) -> u64 {
@@ -1342,12 +1337,12 @@ pub(crate) mod tests {
                 .unwrap_or(u64::MAX)
         };
         let first_match = |from: u64| matches.get(matches.partition_point(|m| m.0 < from));
-        let same_frequencies = |matcher: &dyn Matcher, want: &(u64, u32, Vec<u64>, f32)| {
+        let same_frequencies = |matcher: &mut dyn Matcher, want: &(u64, u32, Vec<u64>, f32)| {
             matcher.term_freq() == u64::from(want.1)
-                && (matcher.weighted_term_freq() - want.3).abs() <= 1e-5
+                && (matcher.score_input().unwrap() - want.3).abs() <= 1e-5
         };
         let lands_on =
-            |matcher: &dyn Matcher, moved: bool, want: Option<&(u64, u32, Vec<u64>, f32)>| {
+            |matcher: &mut dyn Matcher, moved: bool, want: Option<&(u64, u32, Vec<u64>, f32)>| {
                 match want {
                     None => !moved && matcher.doc_id() == u64::MAX,
                     Some(want) => {
@@ -1387,18 +1382,18 @@ pub(crate) mod tests {
                     let want = first_match(doc).filter(|m| m.0 == doc);
                     let right = found == want.is_some()
                         && matcher.doc_id() == doc
-                        && want.is_none_or(|want| same_frequencies(matcher.as_ref(), want));
+                        && want.is_none_or(|want| same_frequencies(matcher.as_mut(), want));
                     (!right).then(|| format!("matches on {doc}: {found}"))
                 }
                 4 => {
                     let moved = matcher.next().unwrap();
-                    (!lands_on(matcher.as_ref(), moved, first_match(doc + 1)))
+                    (!lands_on(matcher.as_mut(), moved, first_match(doc + 1)))
                         .then(|| format!("next from {doc} to {}", matcher.doc_id()))
                 }
                 _ => {
                     let target = doc.saturating_sub(2) + rng.next() % 8;
                     let moved = matcher.skip_to(target).unwrap();
-                    (!lands_on(matcher.as_ref(), moved, first_match(target.max(doc))))
+                    (!lands_on(matcher.as_mut(), moved, first_match(target.max(doc))))
                         .then(|| format!("skip_to({target}) from {doc} to {}", matcher.doc_id()))
                 }
             };
@@ -1536,7 +1531,7 @@ pub(crate) mod tests {
                         break;
                     };
                     if matcher.term_freq() != u64::from(want.1)
-                        || (matcher.weighted_term_freq() - want.3).abs() > 1e-5
+                        || (matcher.score_input().unwrap() - want.3).abs() > 1e-5
                     {
                         wrong.push(format!(
                             "two-phase frequency {phrase:?} slop {slop} doc {}",
@@ -1966,7 +1961,7 @@ pub(crate) mod tests {
         let mut scores = Vec::new();
         while !matcher.is_exhausted() && matcher.doc_id() != u64::MAX {
             let doc_id = matcher.doc_id();
-            let freq = matcher.weighted_term_freq();
+            let freq = matcher.score_input().unwrap();
             scores.push((doc_id, freq, scorer.score(doc_id, freq, None).unwrap()));
             if !matcher.next().unwrap() {
                 break;
@@ -2061,7 +2056,7 @@ pub(crate) mod tests {
             found.push((
                 matcher.doc_id(),
                 matcher.term_freq(),
-                matcher.weighted_term_freq(),
+                matcher.score_input().unwrap(),
             ));
             matcher.next().unwrap();
         }
@@ -2271,10 +2266,10 @@ pub(crate) mod tests {
         assert_eq!(docs, vec![3, 13, 23]);
         assert_eq!(test_hooks::matches_found() - found_before, 0);
         // The conjunction's phrase checks its first candidate and the three
-        // the rare term reaches; the `BooleanScorer`'s own phrase matcher
-        // checks its first.
+        // the rare term reaches at most. The scorer has no phrase matcher of
+        // its own (Issue #2121).
         assert!(
-            (1..=6).contains(&checked),
+            (1..=4).contains(&checked),
             "{checked} candidates checked, of 30"
         );
     }
@@ -2354,7 +2349,7 @@ pub(crate) mod tests {
             docs.push(doc);
             if let Some(scorer) = &scorer {
                 scorer
-                    .score(doc, matcher.weighted_term_freq(), None)
+                    .score(doc, matcher.score_input().unwrap(), None)
                     .unwrap();
             }
             if !matcher.next().unwrap() {
@@ -2698,8 +2693,8 @@ pub(crate) mod tests {
             self.0.term_freq()
         }
 
-        fn weighted_term_freq(&self) -> f32 {
-            self.0.weighted_term_freq()
+        fn score_input(&mut self) -> Result<f32> {
+            self.0.score_input()
         }
 
         fn as_any(&self) -> &dyn std::any::Any {
@@ -2863,7 +2858,7 @@ pub(crate) mod tests {
         while !matcher.is_exhausted() && matcher.doc_id() != u64::MAX {
             let doc = matcher.doc_id();
             let score = scorer
-                .score(doc, matcher.weighted_term_freq(), None)
+                .score(doc, matcher.score_input().unwrap(), None)
                 .unwrap();
             hits.push((doc, score.to_bits()));
             if !matcher.next().unwrap() {

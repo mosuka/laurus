@@ -2041,7 +2041,7 @@ mod tests {
             found.push((
                 matcher.doc_id(),
                 matcher.term_freq(),
-                matcher.weighted_term_freq(),
+                matcher.score_input().unwrap(),
             ));
             matcher.next().unwrap();
         }
@@ -2648,7 +2648,7 @@ mod tests {
                     let (mut freqs, mut scored) = (Vec::new(), Vec::new());
                     while !matcher.is_exhausted() {
                         let doc_id = matcher.doc_id();
-                        let freq = matcher.weighted_term_freq();
+                        let freq = matcher.score_input().unwrap();
                         if freq != matcher.term_freq() as f32 {
                             wrong.push(format!(
                                 "{what}, {part}, document {doc_id}: frequency {}, weighted {freq}",
@@ -3157,7 +3157,7 @@ mod tests {
         let mut found = Vec::new();
         while !matcher.is_exhausted() {
             let doc_id = matcher.doc_id();
-            let freq = matcher.weighted_term_freq();
+            let freq = matcher.score_input().unwrap();
             let score = scorer.score(doc_id, freq, None).unwrap();
             found.push((doc_id, matcher.term_freq() as u32, score));
             matcher.next().unwrap();
@@ -3292,7 +3292,7 @@ mod tests {
                 found.push((
                     matcher.doc_id(),
                     matcher.term_freq() as u32,
-                    matcher.weighted_term_freq(),
+                    matcher.score_input().unwrap(),
                 ));
                 matcher.next().unwrap();
             }

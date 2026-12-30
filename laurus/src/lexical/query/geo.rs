@@ -12,7 +12,6 @@ pub use crate::data::GeoPoint;
 use crate::error::Result;
 use crate::lexical::index::structures::aabb::AABB;
 use crate::lexical::index::structures::visitor::{CellRelation, IntersectVisitor};
-use crate::lexical::query::Query;
 use crate::lexical::query::geo_doc_values::{
     PointCheck, checked_from_doc_values, closer, estimate_in_dimensions, estimate_tree,
     related_estimate,
@@ -21,6 +20,7 @@ use crate::lexical::query::matcher::{Matcher, PreComputedMatcher};
 use crate::lexical::query::planar_polygon::{PlanarPolygon, PlanarTolerance, ring_bounds};
 use crate::lexical::query::polyline_tree::{PolylineTree, Volume};
 use crate::lexical::query::scorer::{ConstantScorer, Scorer};
+use crate::lexical::query::{ClauseMatcher, Query, made_together};
 use crate::lexical::reader::{LexicalIndexReader, scan_doc_ids};
 
 /// A 2D geographical bounding box, expressed as the south-west `min` corner
@@ -908,6 +908,16 @@ impl Query for GeoDistanceQuery {
         ))
     }
 
+    /// Both from one candidate scan, as [`matcher_scorer`](Query::matcher_scorer)
+    /// makes them.
+    fn clause_matcher(
+        &self,
+        reader: &dyn LexicalIndexReader,
+        _two_phase: bool,
+    ) -> Result<ClauseMatcher> {
+        made_together(self, reader)
+    }
+
     /// The points in the bounds of the cap, which the walks of
     /// [`find_matches`](Self::find_matches) visit (Issue #1951).
     fn index_cost_estimate(&self, reader: &dyn LexicalIndexReader) -> Result<Option<u64>> {
@@ -1336,6 +1346,16 @@ impl Query for GeoBoundingBoxQuery {
             Box::new(GeoMatcher::new(matches.clone())),
             Box::new(GeoScorer::new(matches, self.boost)),
         ))
+    }
+
+    /// Both from one candidate scan, as [`matcher_scorer`](Query::matcher_scorer)
+    /// makes them.
+    fn clause_matcher(
+        &self,
+        reader: &dyn LexicalIndexReader,
+        _two_phase: bool,
+    ) -> Result<ClauseMatcher> {
+        made_together(self, reader)
     }
 
     /// The points in the box, which the walks of
@@ -2816,6 +2836,16 @@ impl Query for GeoPolylineQuery {
             Box::new(GeoMatcher::new(matches.clone())),
             Box::new(GeoScorer::new(matches, self.boost)),
         ))
+    }
+
+    /// Both from one candidate scan, as [`matcher_scorer`](Query::matcher_scorer)
+    /// makes them.
+    fn clause_matcher(
+        &self,
+        reader: &dyn LexicalIndexReader,
+        _two_phase: bool,
+    ) -> Result<ClauseMatcher> {
+        made_together(self, reader)
     }
 
     /// About half the points of the leaves whose cells the edges' bounds
@@ -7726,9 +7756,9 @@ mod doc_values_tests {
     /// Issue #1951: a rare term (10 documents) leading a geo clause of each
     /// shape that holds about 2,400 points walks no tree, counted or
     /// searched for its top 10: the geo clause checks the term's documents
-    /// from DocValues, and the results are those of its walk. The walk
-    /// counts once and searches twice, where the Boolean scorer makes the
-    /// clause again.
+    /// from DocValues, and the results are those of its walk. Either runs
+    /// once in a search too, whose scores come from the matcher that found
+    /// the documents (Issue #2121).
     #[test]
     fn a_rare_lead_does_not_walk_the_tree() {
         let store = lead_store(GeoOption::default());
@@ -7755,14 +7785,14 @@ mod doc_values_tests {
 
             let (got, [walked, _, made, checked]) = counted(|| top_hits(&store, &query, 10));
             assert_eq!(walked, 0, "{name}: walks of a search");
-            assert!(made >= 2, "{name}: {made} made");
+            assert_eq!(made, 1, "{name}: DocValues matchers made");
             assert!(
-                (1..=20).contains(&checked),
+                (1..=10).contains(&checked),
                 "{name}: {checked} documents checked"
             );
             let (want, [walked, ..]) = counted(|| top_hits(&store, &oracle, 10));
             assert_eq!(
-                walked, 2,
+                walked, 1,
                 "{name}: the premise: the walks of the oracle's search"
             );
             assert_eq!(got, want, "{name}");
@@ -7796,13 +7826,10 @@ mod doc_values_tests {
             );
             assert!(estimated >= 1, "{name}: {estimated} estimates");
             assert_eq!(got, count(&store, &oracle), "{name}");
-            // One walk for the matcher and, where it matches, one for the
-            // scorer (Issue #2121); a shape this small may match nothing.
-            let walks = 1 + usize::from(got > 0);
             let (got, [walked, _, made, _]) = counted(|| top_hits(&store, &query, 10));
             assert_eq!(
                 (walked, made),
-                (walks, 0),
+                (1, 0),
                 "{name}: walks and DocValues matchers made"
             );
             assert_eq!(got, top_hits(&store, &oracle, 10), "{name}");

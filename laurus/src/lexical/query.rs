@@ -2,6 +2,7 @@
 
 pub mod advanced_query;
 pub mod boolean;
+pub(crate) mod clause_sum;
 pub mod collector;
 pub mod constant_score;
 pub mod fuzzy;
@@ -161,6 +162,21 @@ pub enum HighlightTerm {
 /// [`Query::doc_values_matcher_scorer`] gives them (Issue #1951).
 pub(crate) type MatcherScorer = (Box<dyn Matcher>, Box<dyn Scorer>);
 
+/// A clause's matcher and, when the query makes them together, its scorer,
+/// as [`Query::clause_matcher`] gives them (Issue #2121).
+pub(crate) type ClauseMatcher = (Box<dyn Matcher>, Option<Box<dyn Scorer>>);
+
+/// [`Query::clause_matcher`] of a query whose
+/// [`matcher_scorer`](Query::matcher_scorer) makes both from one computation,
+/// such as a geo query's walk of its tree (#996).
+pub(crate) fn made_together(
+    query: &dyn Query,
+    reader: &dyn LexicalIndexReader,
+) -> Result<ClauseMatcher> {
+    let (matcher, scorer) = query.matcher_scorer(reader)?;
+    Ok((matcher, Some(scorer)))
+}
+
 /// The size of a query that [`QueryLimits`](crate::engine::limits::QueryLimits)
 /// bounds (Issue #1965): its leaf clauses and how deep its compound queries
 /// nest, as [`Query::shape`] reports them.
@@ -233,7 +249,12 @@ pub trait Query: Send + Sync + Debug {
     /// scorer derive from the same expensive candidate computation
     /// (e.g. geo queries computing per-document distances) override
     /// this to run that computation once and build both from the
-    /// shared result (#996).
+    /// shared result (#996). A query that overrides it overrides
+    /// [`clause_matcher`](Query::clause_matcher) too, which serves the query
+    /// inside another one.
+    ///
+    /// The two belong together: the scorer may read what only this matcher
+    /// gives ([`Matcher::score_input`]).
     ///
     /// # Arguments
     ///
@@ -247,6 +268,65 @@ pub trait Query: Send + Sync + Debug {
         reader: &dyn LexicalIndexReader,
     ) -> Result<(Box<dyn Matcher>, Box<dyn Scorer>)> {
         Ok((self.matcher(reader)?, self.scorer(reader)?))
+    }
+
+    /// The matcher of this query as a clause of another one that scores it
+    /// (Issue #2121), with its scorer when one computation makes both, as a
+    /// geo query's [`matcher_scorer`](Query::matcher_scorer) does.
+    ///
+    /// `None` for the scorer, the default, lets the caller make it with
+    /// [`clause_scorer`](Query::clause_scorer) once it knows that a document
+    /// matches, or not at all: over many small segments most clauses'
+    /// scorers would score nothing. A matcher that needs its scorer to give
+    /// the [`score_input`](Matcher::score_input), as a Boolean query's does,
+    /// gives an error until then.
+    ///
+    /// # Arguments
+    ///
+    /// * `reader` - The index reader to search.
+    /// * `two_phase` - Whether the caller moves the matcher in two phases:
+    ///   it is then the [`two_phase_matcher`](Query::two_phase_matcher),
+    ///   which need not be on a match, when the query has one. Otherwise
+    ///   it is on its first match, as [`matcher`](Query::matcher) gives it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the matcher or the scorer cannot be made.
+    fn clause_matcher(
+        &self,
+        reader: &dyn LexicalIndexReader,
+        two_phase: bool,
+    ) -> Result<ClauseMatcher> {
+        if two_phase && let Some(matcher) = self.two_phase_matcher(reader)? {
+            return Ok((matcher, None));
+        }
+        Ok((self.matcher(reader)?, None))
+    }
+
+    /// The scorer of `_matcher`, which this query's
+    /// [`clause_matcher`](Query::clause_matcher) gave without one (Issue
+    /// #2121).
+    ///
+    /// The default is [`scorer`](Query::scorer), which scores any matcher of
+    /// the query. A Boolean query's matcher sums its clauses' scores: the
+    /// query gives it the clauses' scorers here, and returns one that has
+    /// their bounds. A query that gives another one's `clause_matcher` as its
+    /// own gives its `clause_scorer` too.
+    ///
+    /// # Arguments
+    ///
+    /// * `reader` - The index reader the matcher was made with.
+    /// * `_matcher` - The matcher, which is not exhausted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a scorer cannot be made.
+    fn clause_scorer(
+        &self,
+        reader: &dyn LexicalIndexReader,
+        _matcher: &mut dyn Matcher,
+    ) -> Result<Box<dyn Scorer>> {
+        self.scorer(reader)
     }
 
     /// This query for a search that only ranks its top hits, counting no
