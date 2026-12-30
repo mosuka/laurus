@@ -44,11 +44,11 @@ impl CacheBudget {
     /// The bytes for the posting cache of each segment, which add up to no
     /// more than [`Self::postings`].
     ///
-    /// Half is split evenly, and half by the documents. Part of what a cached
-    /// list takes does not depend on how many documents it has, so by the
-    /// documents alone a small segment could keep next to nothing: with 26
-    /// segments of 100 to 500,000 documents, 28% of the lookups were hits, and
-    /// 46% are.
+    /// Half is split evenly, and half by the documents. A cached list that is
+    /// read in place takes the same however many documents it has, so by the
+    /// documents alone a small segment could keep next to nothing. A large
+    /// segment has more terms, though, and where it is not memory-mapped its
+    /// lists take more (Issue #2116).
     ///
     /// # Arguments
     ///

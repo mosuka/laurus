@@ -43,7 +43,7 @@ pub struct QueryCacheLimits {
     /// for how it is shared among them.
     ///
     /// Raise it if searches repeat more terms than fit: a list that is not
-    /// cached is read and decoded again.
+    /// cached is looked up and checked again.
     pub max_cache_memory: usize,
     /// The heap that the sets of documents that filters match may take. See
     /// [`InvertedIndexConfig::max_filter_cache_memory`](crate::lexical::index::config::InvertedIndexConfig::max_filter_cache_memory)

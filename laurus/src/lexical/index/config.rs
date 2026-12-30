@@ -227,10 +227,10 @@ pub struct InvertedIndexConfig {
     /// Defaults to `true`.
     ///
     /// A repeated `(field, term)` lookup on a segment reader reuses the
-    /// opened list and the blocks earlier searches decoded, with the
-    /// segment's deletions applied, instead of reading and decoding them
-    /// again (Issue #589). [`Self::max_cache_memory`] bounds the caches of all
-    /// the segments, and the term-info cache with them. A commit keeps the
+    /// opened list, instead of looking it up in the dictionary and checking
+    /// it again. The blocks that searches decode are not kept (Issue #2116).
+    /// [`Self::max_cache_memory`] bounds the caches of all the segments, and
+    /// the term-info cache with them. A commit keeps the
     /// readers, and so the caches, of the segments it left unchanged; a
     /// segment whose deletions changed gets a new reader with an empty cache
     /// (Issue #1423). Looking documents up by id, to get, replace or delete
@@ -252,10 +252,9 @@ pub struct InvertedIndexConfig {
     /// segments changes the parts: the caches of the segments that stay keep
     /// what fits in their new part.
     ///
-    /// Two things come on top of the budget for a while. A posting cache
-    /// accounts what a search decoded when the search lets go of the list
-    /// (Issue #2084), and a search that goes on over an older reader after a
-    /// commit keeps the caches that only that reader has.
+    /// A search that goes on over an older reader after a commit keeps the
+    /// caches that only that reader has, on top of the budget, until it is
+    /// done.
     ///
     /// The caches grow as they fill; building a reader reserves none of the
     /// budget (Issue #1431). `0` disables them all. The cache of filter
