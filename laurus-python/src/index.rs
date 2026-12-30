@@ -20,7 +20,7 @@ use crate::suggest::{SuggestOptions, suggest_request, suggest_response_to_dict};
 use laurus::index_dir::IndexDirClaim;
 use laurus::{
     CommitPolicy, DEFAULT_GROUP_MAX_BYTES, DEFAULT_GROUP_MAX_RECORDS, Embedder, Engine,
-    EngineStats, Schema, Storage, StorageConfig, StorageFactory, WalSyncPolicy,
+    EngineStats, QueryCacheLimits, Schema, Storage, StorageConfig, StorageFactory, WalSyncPolicy,
 };
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -252,6 +252,81 @@ impl PyCommitPolicy {
 }
 
 // ---------------------------------------------------------------------------
+// QueryCacheLimits
+// ---------------------------------------------------------------------------
+
+/// Memory that an index may keep taken with what earlier searches read and
+/// computed.
+///
+/// This is a value object wrapping the Rust [`laurus::QueryCacheLimits`]. It
+/// is passed to [`Index`] at construction time via the `query_cache_limits`
+/// keyword argument. Both limits are in bytes, for the whole index, and `0`
+/// turns the caches off. They are settings of the process, not of the index:
+/// they are not stored in it.
+///
+/// ## Setting the limits
+///
+/// ```python
+/// import laurus
+///
+/// # Up to 1 GiB of posting lists and term statistics (default: 512 MiB).
+/// limits = laurus.QueryCacheLimits(max_cache_memory=1024 * 1024 * 1024)
+///
+/// index = laurus.Index(query_cache_limits=limits)
+/// ```
+#[pyclass(name = "QueryCacheLimits")]
+#[derive(Clone)]
+pub struct PyQueryCacheLimits {
+    /// The wrapped Rust limits.
+    pub inner: QueryCacheLimits,
+}
+
+#[pymethods]
+impl PyQueryCacheLimits {
+    /// Create the limits. An omitted one keeps its default.
+    ///
+    /// Args:
+    ///     max_cache_memory: Bytes that the posting lists and the statistics
+    ///         of the terms searched may take, all segments together. `0`
+    ///         turns these caches off. Defaults to 512 MiB when `None`.
+    ///     max_filter_cache_memory: Bytes that the documents matched by
+    ///         filters may take. `0` turns this cache off. Defaults to
+    ///         128 MiB when `None`.
+    #[new]
+    #[pyo3(signature = (max_cache_memory=None, max_filter_cache_memory=None))]
+    pub fn new(max_cache_memory: Option<usize>, max_filter_cache_memory: Option<usize>) -> Self {
+        let default = QueryCacheLimits::default();
+        Self {
+            inner: QueryCacheLimits {
+                max_cache_memory: max_cache_memory.unwrap_or(default.max_cache_memory),
+                max_filter_cache_memory: max_filter_cache_memory
+                    .unwrap_or(default.max_filter_cache_memory),
+            },
+        }
+    }
+
+    /// Bytes that the posting lists and the statistics of the terms searched
+    /// may take.
+    #[getter]
+    pub fn max_cache_memory(&self) -> usize {
+        self.inner.max_cache_memory
+    }
+
+    /// Bytes that the documents matched by filters may take.
+    #[getter]
+    pub fn max_filter_cache_memory(&self) -> usize {
+        self.inner.max_filter_cache_memory
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "QueryCacheLimits(max_cache_memory={}, max_filter_cache_memory={})",
+            self.inner.max_cache_memory, self.inner.max_filter_cache_memory
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Index
 // ---------------------------------------------------------------------------
 
@@ -315,6 +390,9 @@ pub struct PyIndex {
     /// Auto-commit policy this index was constructed with, retained for the
     /// same reason as `wal_sync_policy`.
     commit_policy: Option<PyCommitPolicy>,
+    /// Limits of the query caches this index was constructed with, retained
+    /// for the same reason as `wal_sync_policy`.
+    query_cache_limits: Option<PyQueryCacheLimits>,
     /// Schema of the most recently built `Engine` (construction or
     /// `reload`), used to decide whether [`Self::reload`] can reuse
     /// `last_embedder` instead of rebuilding the embedder(s) from scratch.
@@ -384,13 +462,14 @@ impl PyIndex {
     ///         this call, so retrying with a fixed schema at the same `path`
     ///         works (Issue #1308).
     #[new]
-    #[pyo3(signature = (path=None, schema=None, wal_sync_policy=None, commit_policy=None))]
+    #[pyo3(signature = (path=None, schema=None, wal_sync_policy=None, commit_policy=None, query_cache_limits=None))]
     pub fn new(
         py: Python,
         path: Option<String>,
         schema: Option<&PySchema>,
         wal_sync_policy: Option<&PyWalSyncPolicy>,
         commit_policy: Option<&PyCommitPolicy>,
+        query_cache_limits: Option<&PyQueryCacheLimits>,
     ) -> PyResult<Self> {
         let rt =
             tokio::runtime::Runtime::new().map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
@@ -398,6 +477,7 @@ impl PyIndex {
         let schema_arg = schema.map(|s| s.inner.clone());
         let wal_sync_policy_inner = wal_sync_policy.map(|p| p.inner);
         let commit_policy_inner = commit_policy.map(|p| p.inner);
+        let query_cache_limits_inner = query_cache_limits.map(|l| l.inner);
         let path_for_resolve = path.clone();
 
         let engine = py.detach(|| -> PyResult<Engine> {
@@ -412,6 +492,9 @@ impl PyIndex {
             }
             if let Some(p) = commit_policy_inner {
                 builder = builder.commit_policy(p);
+            }
+            if let Some(limits) = query_cache_limits_inner {
+                builder = builder.query_cache_limits(limits);
             }
 
             match rt.block_on(builder.build()) {
@@ -439,6 +522,7 @@ impl PyIndex {
             path,
             wal_sync_policy: wal_sync_policy.cloned(),
             commit_policy: commit_policy.cloned(),
+            query_cache_limits: query_cache_limits.cloned(),
         })
     }
 
@@ -541,6 +625,7 @@ impl PyIndex {
         let last_embedder = self.last_embedder.clone();
         let wal_sync_policy = self.wal_sync_policy.as_ref().map(|p| p.inner);
         let commit_policy = self.commit_policy.as_ref().map(|p| p.inner);
+        let query_cache_limits = self.query_cache_limits.as_ref().map(|l| l.inner);
         let rt = self.rt.clone();
 
         let engine = py.detach(move || -> PyResult<Engine> {
@@ -561,6 +646,9 @@ impl PyIndex {
             }
             if let Some(policy) = commit_policy {
                 builder = builder.commit_policy(policy);
+            }
+            if let Some(limits) = query_cache_limits {
+                builder = builder.query_cache_limits(limits);
             }
 
             match rt.block_on(builder.build()) {

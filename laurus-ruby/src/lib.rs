@@ -12,6 +12,7 @@
 #![allow(dead_code)]
 
 mod analysis;
+mod cache_limits;
 mod commit_policy;
 mod convert;
 mod errors;
@@ -37,6 +38,7 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     schema::define(ruby, &module)?;
     wal::define(ruby, &module)?;
     commit_policy::define(ruby, &module)?;
+    cache_limits::define(ruby, &module)?;
 
     // Search result & request, fusion algorithms
     search::define(ruby, &module)?;

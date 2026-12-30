@@ -46,6 +46,7 @@ pub fn get_module(module: ModuleBuilder) -> ModuleBuilder {
         .class::<index::PhpIndex>()
         .class::<index::PhpWalSyncPolicy>()
         .class::<index::PhpCommitPolicy>()
+        .class::<index::PhpQueryCacheLimits>()
         .class::<schema::PhpSchema>()
         .function(index::peek_commit_generation_function_entry())
         // Search result & request, fusion algorithms

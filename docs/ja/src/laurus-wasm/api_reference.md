@@ -38,7 +38,7 @@ laurus の状態を OPFS に永続化するアプリケーションは、この�
 
 ### 静的メソッド
 
-#### `Index.create(schema?, walSyncPolicy?, commitPolicy?)`
+#### `Index.create(schema?, walSyncPolicy?, commitPolicy?, queryCacheLimits?)`
 
 新しいインメモリ（一時）インデックスを作成します。
 
@@ -50,9 +50,12 @@ laurus の状態を OPFS に永続化するアプリケーションは、この�
   - `commitPolicy` (CommitPolicy, 省略可) -- 自動コミットポリシー。省略すると
     デフォルト（manual: 呼び出し側がコミットを駆動）を使用します。
     [コミットポリシー / 自動コミット](#コミットポリシー--自動コミット)を参照してください。
+  - `queryCacheLimits` (QueryCacheLimits, 省略可) -- クエリのキャッシュが使う
+    メモリの上限。省略するとデフォルトを使用します。
+    [クエリのキャッシュの上限](#クエリのキャッシュの上限)を参照してください。
 - **戻り値:** `Promise<Index>`
 
-#### `Index.open(name, schema?, walSyncPolicy?, commitPolicy?)`
+#### `Index.open(name, schema?, walSyncPolicy?, commitPolicy?, queryCacheLimits?)`
 
 OPFS で永続化されたインデックスを開くか、新規作成します。
 
@@ -73,6 +76,9 @@ OPFS で永続化されたインデックスを開くか、新規作成します
   - `commitPolicy` (CommitPolicy, 省略可) -- 自動コミットポリシー。省略すると
     デフォルト（manual: 呼び出し側がコミットを駆動）を使用します。
     [コミットポリシー / 自動コミット](#コミットポリシー--自動コミット)を参照してください。
+  - `queryCacheLimits` (QueryCacheLimits, 省略可) -- クエリのキャッシュが使う
+    メモリの上限。省略するとデフォルトを使用します。
+    [クエリのキャッシュの上限](#クエリのキャッシュの上限)を参照してください。
 - **戻り値:** `Promise<Index>`
 - **例外:** この OPFS インデックスにスキーマ永続化対応前のデータが既に存在し、
   かつ一度きりの移行を完了するための `schema` が渡されなかった場合に発生します
@@ -800,6 +806,51 @@ for (let i = 0; i < 10000; i++) {
   await index.putDocument(`doc${i}`, { title: `Document ${i}` });
 }
 // エンジンは 10 回自動コミット済み。明示的な commit() は不要。
+```
+
+## クエリのキャッシュの上限
+
+検索は、読んだものと計算したものを残し、次の検索で使い回します。`queryCacheLimits` は、
+それに使うメモリの上限をバイト数で指定します。どちらの上限も、セグメントがいくつ
+あっても、インデックス全体に対するものです（Issue #2105）。
+
+```typescript
+class QueryCacheLimits {
+  constructor(maxCacheMemory?: number, maxFilterCacheMemory?: number);
+  get maxCacheMemory(): number;
+  get maxFilterCacheMemory(): number;
+}
+```
+
+| パラメータ | デフォルト | 説明 |
+| :--- | :--- | :--- |
+| `maxCacheMemory` | 512 MiB | 検索した語の posting list と統計が使うメモリの上限。増やす目安は [Posting キャッシュ](../concepts/search/lexical_search.md#posting-キャッシュposting-cache) を参照してください。 |
+| `maxFilterCacheMemory` | 128 MiB | filter がマッチしたドキュメントが使うメモリの上限。入る filter の数は [フィルタ結果キャッシュ](../concepts/search/lexical_search.md#フィルタ結果キャッシュfilter-result-cache) を参照してください。 |
+
+省略した上限はデフォルトのままです。`0` にするとキャッシュを使いません。検索で
+見つかるドキュメントは同じですが、毎回すべてを読み、計算し直します。メモリを先に
+確保することはありません。上限はインデックスに保存されないので、開くたびに渡して
+ください。
+
+`Index.create` と `Index.open` は、失敗したときも、渡されたオブジェクトを引き取り
+ます。呼び出しごとに新しい `QueryCacheLimits` を作ってください。一度渡した
+オブジェクトは、エラーにならず、省略したものとして扱われます。
+
+ページが使えるメモリが少ない場合は、上限を下げてください。WebAssembly が扱える
+メモリは全部で 4 GiB までで、一度増えたメモリはブラウザーに返されません。
+
+```javascript
+import { Index, Schema, QueryCacheLimits } from "./pkg/laurus_wasm.js";
+
+const schema = new Schema();
+schema.addTextField("title");
+
+// posting list と語の統計に 64 MiB まで、filter の結果に 16 MiB まで使います。
+const limits = new QueryCacheLimits(64 * 1024 * 1024, 16 * 1024 * 1024);
+console.log(limits.maxCacheMemory, limits.maxFilterCacheMemory);
+// 67108864 16777216
+
+const index = await Index.open("my-index", schema, undefined, undefined, limits);
 ```
 
 ## Schema

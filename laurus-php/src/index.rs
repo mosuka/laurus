@@ -14,8 +14,8 @@ use ext_php_rs::types::{ZendHashTable, Zval};
 use ext_php_rs::zend::ce;
 use laurus::index_dir::IndexDirClaim;
 use laurus::{
-    CommitPolicy, DEFAULT_GROUP_MAX_BYTES, DEFAULT_GROUP_MAX_RECORDS, Engine, EngineStats, Storage,
-    StorageConfig, StorageFactory, WalSyncPolicy,
+    CommitPolicy, DEFAULT_GROUP_MAX_BYTES, DEFAULT_GROUP_MAX_RECORDS, Engine, EngineStats,
+    QueryCacheLimits, Storage, StorageConfig, StorageFactory, WalSyncPolicy,
 };
 
 use crate::convert::{document_to_hashtable, hashtable_to_document, unsigned_param};
@@ -272,6 +272,91 @@ impl PhpCommitPolicy {
 }
 
 // ---------------------------------------------------------------------------
+// QueryCacheLimits
+// ---------------------------------------------------------------------------
+
+/// Memory that an index may keep taken with what earlier searches read and
+/// computed (`Laurus\QueryCacheLimits`).
+///
+/// This is a value object wrapping the Rust [`laurus::QueryCacheLimits`]. It
+/// is passed to [`PhpIndex::__construct`] as the optional fifth argument.
+/// Both limits are in bytes, for the whole index, and `0` turns the caches
+/// off. They are settings of the process, not of the index: they are not
+/// stored in it.
+///
+/// ```php
+/// use Laurus\Index;
+/// use Laurus\QueryCacheLimits;
+///
+/// // Up to 1 GiB of posting lists and term statistics (default: 512 MiB).
+/// $limits = new QueryCacheLimits(1024 * 1024 * 1024);
+///
+/// $index = new Index(null, null, null, null, $limits);
+/// ```
+#[php_class]
+#[php(name = "Laurus\\QueryCacheLimits")]
+#[derive(Clone, Copy)]
+pub struct PhpQueryCacheLimits {
+    /// The wrapped Rust limits passed to the engine builder.
+    pub inner: QueryCacheLimits,
+}
+
+#[php_impl]
+impl PhpQueryCacheLimits {
+    /// Create the limits. An omitted or null one keeps its default.
+    ///
+    /// # Arguments
+    ///
+    /// * `maxCacheMemory` - Bytes that the posting lists and the statistics
+    ///   of the terms searched may take, all segments together. `0` turns
+    ///   these caches off. Defaults to 512 MiB when null.
+    /// * `maxFilterCacheMemory` - Bytes that the documents matched by filters
+    ///   may take. `0` turns this cache off. Defaults to 128 MiB when null.
+    ///
+    /// # Errors
+    ///
+    /// Throws `\ValueError` if an argument is negative.
+    pub fn __construct(
+        maxCacheMemory: Option<i64>,
+        maxFilterCacheMemory: Option<i64>,
+    ) -> PhpResult<Self> {
+        const CONTEXT: &str = "QueryCacheLimits";
+        let default = QueryCacheLimits::default();
+        Ok(Self {
+            inner: QueryCacheLimits {
+                max_cache_memory: maxCacheMemory
+                    .map(|v| unsigned_param(CONTEXT, "maxCacheMemory", v))
+                    .transpose()?
+                    .unwrap_or(default.max_cache_memory),
+                max_filter_cache_memory: maxFilterCacheMemory
+                    .map(|v| unsigned_param(CONTEXT, "maxFilterCacheMemory", v))
+                    .transpose()?
+                    .unwrap_or(default.max_filter_cache_memory),
+            },
+        })
+    }
+
+    /// Bytes that the posting lists and the statistics of the terms searched
+    /// may take.
+    pub fn get_max_cache_memory(&self) -> i64 {
+        self.inner.max_cache_memory as i64
+    }
+
+    /// Bytes that the documents matched by filters may take.
+    pub fn get_max_filter_cache_memory(&self) -> i64 {
+        self.inner.max_filter_cache_memory as i64
+    }
+
+    /// Return a string representation.
+    pub fn __to_string(&self) -> String {
+        format!(
+            "QueryCacheLimits(maxCacheMemory={}, maxFilterCacheMemory={})",
+            self.inner.max_cache_memory, self.inner.max_filter_cache_memory
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Index
 // ---------------------------------------------------------------------------
 
@@ -339,6 +424,8 @@ impl PhpIndex {
     ///   commits during ingestion. Defaults to manual (caller-driven commits)
     ///   when null. Use [`PhpCommitPolicy::every_docs`] to auto-commit every
     ///   `n` documents.
+    /// * `queryCacheLimits` - Optional [`PhpQueryCacheLimits`] limiting the
+    ///   memory the query caches take. The defaults apply when null.
     ///
     /// # Exceptions
     ///
@@ -359,6 +446,7 @@ impl PhpIndex {
         schema: Option<&PhpSchema>,
         walSyncPolicy: Option<&PhpWalSyncPolicy>,
         commitPolicy: Option<&PhpCommitPolicy>,
+        queryCacheLimits: Option<&PhpQueryCacheLimits>,
     ) -> PhpResult<Self> {
         let rt = tokio::runtime::Runtime::new()
             .map_err(|e| ext_php_rs::exception::PhpException::from_message(e.to_string()))?;
@@ -374,6 +462,9 @@ impl PhpIndex {
         }
         if let Some(policy) = commitPolicy {
             builder = builder.commit_policy(policy.inner);
+        }
+        if let Some(limits) = queryCacheLimits {
+            builder = builder.query_cache_limits(limits.inner);
         }
 
         match rt.block_on(builder.build()) {

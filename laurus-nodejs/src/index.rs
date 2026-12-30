@@ -3,6 +3,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::cache_limits::JsQueryCacheLimits;
 use crate::commit::JsCommitPolicy;
 use crate::convert::{data_value_to_json, json_to_document, track_total_hits_param};
 use crate::errors::{closed_err, index_dir_err, laurus_err};
@@ -114,6 +115,9 @@ impl JsIndex {
     /// * `commit_policy` - Optional auto-commit policy (see `CommitPolicy`).
     ///     When omitted, the engine is manual — the caller drives every
     ///     `commit()`.
+    /// * `query_cache_limits` - Optional limits of the memory the query
+    ///     caches take (see `QueryCacheLimits`). When omitted, the defaults
+    ///     apply.
     ///
     /// # Returns
     ///
@@ -141,6 +145,7 @@ impl JsIndex {
         schema: Option<&JsSchema>,
         wal_sync_policy: Option<&JsWalSyncPolicy>,
         commit_policy: Option<&JsCommitPolicy>,
+        query_cache_limits: Option<&JsQueryCacheLimits>,
     ) -> Result<Self> {
         let schema = schema.map(|s| s.inner.clone());
         // A file-backed index's claim is held until the engine is built
@@ -153,6 +158,9 @@ impl JsIndex {
         }
         if let Some(policy) = commit_policy {
             builder = builder.commit_policy(policy.inner);
+        }
+        if let Some(limits) = query_cache_limits {
+            builder = builder.query_cache_limits(limits.inner);
         }
         match builder.build().await {
             Ok(engine) => {

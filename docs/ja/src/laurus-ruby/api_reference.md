@@ -9,7 +9,7 @@
 Laurus 検索エンジンをラップするメインクラスです。
 
 ```ruby
-Laurus::Index.new(path: nil, schema: nil, wal_sync_policy: nil, commit_policy: nil)
+Laurus::Index.new(path: nil, schema: nil, wal_sync_policy: nil, commit_policy: nil, query_cache_limits: nil)
 ```
 
 ### コンストラクタ
@@ -20,6 +20,7 @@ Laurus::Index.new(path: nil, schema: nil, wal_sync_policy: nil, commit_policy: n
 | `schema:` | `Schema \| nil` | `nil` | スキーマ定義。新規にファイルベース（またはインメモリ）インデックスを*作成*する場合のみ意味を持ちます。既存のファイルベースインデックスを再オープンする場合は省略する必要があり、永続化済みのスキーマが代わりに読み込まれます。新規インデックスで省略した場合は空のスキーマが使用されます。 |
 | `wal_sync_policy:` | `WalSyncPolicy \| nil` | `nil` | 先行書き込みログ（WAL）の耐久性ポリシー。`nil` の場合はデフォルトのレコードごと fsync を維持します。[WAL 同期ポリシーと耐久性](#wal-同期ポリシーと耐久性) を参照。 |
 | `commit_policy:` | `CommitPolicy \| nil` | `nil` | 自動コミットポリシー。`nil` の場合はデフォルトの manual モード（呼び出し側がすべての `commit` を駆動）を維持します。[コミットポリシーと自動コミット](#コミットポリシーと自動コミット) を参照。 |
+| `query_cache_limits:` | `QueryCacheLimits \| nil` | `nil` | クエリのキャッシュが使うメモリの上限。`nil` の場合はデフォルトを使用します。[クエリのキャッシュの上限](#クエリのキャッシュの上限) を参照。 |
 
 **ファイルベースインデックスの作成 vs 再オープン**（`path:` を指定した場合）: `<path>/schema.toml` がまだ存在しない場合、この呼び出しは新規インデックスを**作成**し、`schema:`（省略時は空のスキーマ）をそこに永続化します。`<path>/schema.toml` が既に存在する場合、この呼び出しは既存インデックスを**再オープン**します -- `schema:` は省略しなければならず、指定すると `ArgumentError` が発生します（どちらのスキーマを優先すべきか曖昧になるため）。`path:` がこの規約導入以前のレイアウト（`schema.toml` が無く、セグメントファイルが `path:` 直下にある）のインデックスを含んでいる場合も `ArgumentError` になります。`path:` に `store/` があり `schema.toml` がない場合も `ArgumentError` になります（Issue #1560）。`store/` に以前のインデックスのドキュメントが残っている可能性があるため、何も書き込まず何も削除しません。そのインデックスを開くには `schema.toml` を戻し、新しいインデックスを作るには `store/` を削除してください。このチェックより前の版は、そのような `store/` を新しいインデックスのストレージとして開き、そのドキュメントを返していました。同じ時に、ほかの呼び出し（同じプロセスでも、別のプロセスでも）が `path:` のインデックスを作成または open している場合は、待たずにすぐ `RuntimeError` が発生します。その呼び出しが終わってからやり直してください（Issue #1665）。
 
@@ -354,6 +355,44 @@ Laurus::CommitPolicy.interval_ms(5000)
 # 1000 ドキュメント適用ごとに自動コミット。
 policy = Laurus::CommitPolicy.every_docs(1000)
 index = Laurus::Index.new(path: "./myindex", commit_policy: policy)
+```
+
+### クエリのキャッシュの上限
+
+検索は、読んだものと計算したものを残し、次の検索で使い回します。`query_cache_limits:` は、
+それに使うメモリの上限をバイト数で指定します。どちらの上限も、セグメントがいくつ
+あっても、インデックス全体に対するものです（Issue #2105）。
+
+#### QueryCacheLimits
+
+`Laurus::QueryCacheLimits` は 2 つの上限を持つイミュータブルな値オブジェクトです。
+`Index.new(query_cache_limits:)` に渡します。
+
+```ruby
+Laurus::QueryCacheLimits.new(max_cache_memory: nil, max_filter_cache_memory: nil)
+```
+
+| パラメータ | デフォルト | 説明 |
+| :--- | :--- | :--- |
+| `max_cache_memory:` | `nil` (512 MiB) | 検索した語の posting list と統計が使うメモリの上限。増やす目安は [Posting キャッシュ](../concepts/search/lexical_search.md#posting-キャッシュposting-cache) を参照してください。 |
+| `max_filter_cache_memory:` | `nil` (128 MiB) | filter がマッチしたドキュメントが使うメモリの上限。入る filter の数は [フィルタ結果キャッシュ](../concepts/search/lexical_search.md#フィルタ結果キャッシュfilter-result-cache) を参照してください。 |
+
+省略した上限はデフォルトのままです。`0` にするとキャッシュを使いません。検索で
+見つかるドキュメントは同じですが、毎回すべてを読み、計算し直します。メモリを先に
+確保することはありません。上限はインデックスに保存されないので、開くたびに渡して
+ください。
+
+負の数を渡すと `RangeError`、`0.5` のように `Integer` でない値を渡すと `TypeError` が
+発生します。どちらの上限も、同じ名前のメソッドで
+読めます。
+
+```ruby
+# posting list と語の統計に 1 GiB まで使います。
+limits = Laurus::QueryCacheLimits.new(max_cache_memory: 1024 * 1024 * 1024)
+index = Laurus::Index.new(path: "./myindex", query_cache_limits: limits)
+
+puts limits
+# QueryCacheLimits(max_cache_memory=1073741824, max_filter_cache_memory=134217728)
 ```
 
 ---

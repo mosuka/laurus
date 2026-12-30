@@ -63,6 +63,39 @@ pub fn optional_unsigned_param(
     value.map(|v| unsigned_param(context, name, v)).transpose()
 }
 
+/// Convert a number of bytes passed to a parameter to a `usize`.
+///
+/// [`unsigned_param`] stops at 4 GiB. This one takes every integer that a
+/// JavaScript number holds exactly, up to `Number.MAX_SAFE_INTEGER`, as far
+/// as a `usize` holds it.
+///
+/// # Arguments
+///
+/// * `context` - The class, which starts the error message.
+/// * `name` - The parameter's JavaScript name.
+/// * `value` - The number passed.
+///
+/// # Errors
+///
+/// Returns an `InvalidArg` error such as
+/// `QueryCacheLimits: maxCacheMemory must be an integer from 0 to
+/// 9007199254740991, got -1` for any other value.
+pub fn byte_count_param(context: &str, name: &str, value: f64) -> napi::Result<usize> {
+    const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+    let max = MAX_SAFE_INTEGER.min(usize::MAX as u64);
+    if value.fract() == 0.0 && (0.0..=max as f64).contains(&value) {
+        Ok(value as usize)
+    } else {
+        Err(napi::Error::new(
+            Status::InvalidArg,
+            format!(
+                "{context}: {name} must be an integer from 0 to {max}, got {}",
+                js_number(value)
+            ),
+        ))
+    }
+}
+
 /// Read a `trackTotalHits` argument or option as the HTTP gateway reads
 /// `"track_total_hits"` (Issue #1472): an integer from 0 to 4294967295
 /// counts exactly up to it, `true` counts every match, and `false`, `null`

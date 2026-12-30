@@ -9,7 +9,7 @@ Schema.addHnswField: m must be an integer from 0 to 4294967295, got -1
 Index.search: highlight.fragmentSize must be an integer from 0 to 4294967295, got 1.5
 ```
 
-以前は、こうした値がエラーにならずに別の数に変わっていました（`-1` は 4294967295、`1.5` は 1、4294967296 は 0）。範囲内の整数の扱いは変わらず、エンジンの検査（`dimension` は 0 より大きい、など）もこれまでどおり行われます。`WalSyncPolicy.group` の `maxIntervalMs` はミリ秒の数値で、この規則の対象ではありません。[WAL 同期ポリシー / 永続性](#wal-同期ポリシー--永続性)を参照してください。
+以前は、こうした値がエラーにならずに別の数に変わっていました（`-1` は 4294967295、`1.5` は 1、4294967296 は 0）。範囲内の整数の扱いは変わらず、エンジンの検査（`dimension` は 0 より大きい、など）もこれまでどおり行われます。`WalSyncPolicy.group` の `maxIntervalMs` はミリ秒の数値で、この規則の対象ではありません。[WAL 同期ポリシー / 永続性](#wal-同期ポリシー--永続性)を参照してください。`QueryCacheLimits` の上限はバイト数で、`Number.MAX_SAFE_INTEGER` まで指定できます。[クエリのキャッシュの上限](#クエリのキャッシュの上限)を参照してください。
 
 ## オブジェクトの引数
 
@@ -34,6 +34,7 @@ class Index {
     schema?: Schema,
     walSyncPolicy?: WalSyncPolicy,
     commitPolicy?: CommitPolicy,
+    queryCacheLimits?: QueryCacheLimits,
   ): Promise<Index>;
 }
 ```
@@ -46,6 +47,7 @@ class Index {
 | `schema` | `Schema` | 空 | スキーマ定義。新規にファイルベース（またはインメモリ）インデックスを*作成*する場合のみ意味を持ちます。既存のファイルベースインデックスを再オープンする場合は省略する必要があり、永続化済みのスキーマが代わりに読み込まれます。新規インデックスで省略した場合は空のスキーマが使用されます。 |
 | `walSyncPolicy` | `WalSyncPolicy` | レコードごと | WAL の永続性ポリシー。省略するとデフォルトのレコードごとの `fsync` を使用します。[WAL 同期ポリシー / 永続性](#wal-同期ポリシー--永続性)を参照。 |
 | `commitPolicy` | `CommitPolicy` | 手動 | 自動コミットポリシー。省略するとデフォルトの手動ポリシー（呼び出し側がすべての `commit()` を駆動）を使用します。[コミットポリシー / 自動コミット](#コミットポリシー--自動コミット)を参照。 |
+| `queryCacheLimits` | `QueryCacheLimits` | 512 MiB と 128 MiB | クエリのキャッシュが使うメモリの上限。省略するとデフォルトを使用します。[クエリのキャッシュの上限](#クエリのキャッシュの上限)を参照。 |
 
 **ファイルベースインデックスの作成 vs 再オープン**（`path` を指定した場合）: `<path>/schema.toml` がまだ存在しない場合、この呼び出しは新規インデックスを**作成**し、`schema`（省略時は空のスキーマ）をそこに永続化します。`<path>/schema.toml` が既に存在する場合、この呼び出しは既存インデックスを**再オープン**します -- `schema` は省略しなければならず、指定すると例外が投げられます（どちらのスキーマを優先すべきか曖昧になるため）。`path` がこの規約導入以前のレイアウト（`schema.toml` が無く、セグメントファイルが `path` 直下にある）のインデックスを含んでいる場合も例外になります。`path` に `store/` があり `schema.toml` がない場合も例外になります（Issue #1560）。`store/` に以前のインデックスのドキュメントが残っている可能性があるため、何も書き込まず何も削除しません。そのインデックスを開くには `schema.toml` を戻し、新しいインデックスを作るには `store/` を削除してください。このチェックより前の版は、そのような `store/` を新しいインデックスのストレージとして開き、そのドキュメントを返していました。同じ時に、ほかの呼び出し（同じプロセスでも、別のプロセスでも）が `path` のインデックスを作成または open している場合は、待たずにすぐ例外が投げられます。その呼び出しが終わってからやり直してください（Issue #1665）。
 
@@ -383,6 +385,48 @@ for (let i = 0; i < 10000; i++) {
 
 `commitPolicy` を省略する（または `CommitPolicy.manual()` を渡す）と、
 デフォルトの呼び出し側駆動のコミット動作が維持されます。
+
+### クエリのキャッシュの上限
+
+検索は、読んだものと計算したものを残し、次の検索で使い回します。`queryCacheLimits` は、
+それに使うメモリの上限をバイト数で指定します。どちらの上限も、セグメントがいくつ
+あっても、インデックス全体に対するものです（Issue #2105）。
+
+```typescript
+class QueryCacheLimits {
+  constructor(maxCacheMemory?: number, maxFilterCacheMemory?: number);
+  get maxCacheMemory(): number;
+  get maxFilterCacheMemory(): number;
+}
+```
+
+| パラメータ | デフォルト | 説明 |
+| :--- | :--- | :--- |
+| `maxCacheMemory` | 512 MiB | 検索した語の posting list と統計が使うメモリの上限。増やす目安は [Posting キャッシュ](../concepts/search/lexical_search.md#posting-キャッシュposting-cache) を参照してください。 |
+| `maxFilterCacheMemory` | 128 MiB | filter がマッチしたドキュメントが使うメモリの上限。入る filter の数は [フィルタ結果キャッシュ](../concepts/search/lexical_search.md#フィルタ結果キャッシュfilter-result-cache) を参照してください。 |
+
+省略した上限はデフォルトのままです。`0` にするとキャッシュを使いません。検索で
+見つかるドキュメントは同じですが、毎回すべてを読み、計算し直します。メモリを先に
+確保することはありません。上限はインデックスに保存されないので、開くたびに渡して
+ください。
+
+上限は、0 から `Number.MAX_SAFE_INTEGER` までの整数です。それ以外の値は
+`InvalidArg` のエラーになります。
+
+```text
+QueryCacheLimits: maxCacheMemory must be an integer from 0 to 9007199254740991, got -1
+```
+
+```javascript
+import { Index, QueryCacheLimits } from "laurus-nodejs";
+
+// posting list と語の統計に 1 GiB まで使います。
+const limits = new QueryCacheLimits(1024 * 1024 * 1024);
+const index = await Index.create("./myindex", undefined, undefined, undefined, limits);
+
+console.log(limits.maxCacheMemory, limits.maxFilterCacheMemory);
+// 1073741824 134217728
+```
 
 ---
 

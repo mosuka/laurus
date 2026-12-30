@@ -9,7 +9,7 @@ Schema.addHnswField: m must be an integer from 0 to 4294967295, got -1
 Index.search: highlight.fragmentSize must be an integer from 0 to 4294967295, got 1.5
 ```
 
-Such a value used to become another number without an error: `-1` became 4294967295, `1.5` became 1 and 4294967296 became 0. An integer in the range behaves as before, and the checks of the engine (such as a `dimension` greater than 0) still apply. `WalSyncPolicy.group`'s `maxIntervalMs` is a number of milliseconds instead; see [WAL sync policy / durability](#wal-sync-policy--durability).
+Such a value used to become another number without an error: `-1` became 4294967295, `1.5` became 1 and 4294967296 became 0. An integer in the range behaves as before, and the checks of the engine (such as a `dimension` greater than 0) still apply. `WalSyncPolicy.group`'s `maxIntervalMs` is a number of milliseconds instead; see [WAL sync policy / durability](#wal-sync-policy--durability). The limits of `QueryCacheLimits` are numbers of bytes, up to `Number.MAX_SAFE_INTEGER`; see [Query cache limits](#query-cache-limits).
 
 ## Object arguments
 
@@ -34,6 +34,7 @@ class Index {
     schema?: Schema,
     walSyncPolicy?: WalSyncPolicy,
     commitPolicy?: CommitPolicy,
+    queryCacheLimits?: QueryCacheLimits,
   ): Promise<Index>;
 }
 ```
@@ -46,6 +47,7 @@ class Index {
 | `schema` | `Schema` | empty | Schema definition. Only meaningful when *creating* a new file-backed index (or an in-memory one); must be omitted when reopening an existing file-backed index -- the persisted schema is loaded instead. An empty schema is used when omitted for a new index. |
 | `walSyncPolicy` | `WalSyncPolicy` | per-record | WAL durability policy. Omit to keep the default per-record `fsync`. See [WAL sync policy / durability](#wal-sync-policy--durability). |
 | `commitPolicy` | `CommitPolicy` | manual | Auto-commit policy. Omit to keep the default manual policy (the caller drives every `commit()`). See [Commit policy / auto-commit](#commit-policy--auto-commit). |
+| `queryCacheLimits` | `QueryCacheLimits` | 512 MiB and 128 MiB | Limits of the memory that the query caches take. Omit to keep the defaults. See [Query cache limits](#query-cache-limits). |
 
 **Creating vs. reopening a file-backed index** (`path` given): if `<path>/schema.toml` does not yet exist, this call **creates** a new index and persists `schema` (or an empty schema, if omitted) to it. If `<path>/schema.toml` already exists, this call **reopens** the index -- `schema` must be omitted, or the call throws (it would be ambiguous which schema should win). It also throws if `path` contains an index in the layout used before this convention was introduced (segment files directly under `path`, no `schema.toml`), and if `path` has a `store/` but no `schema.toml` (Issue #1560): the `store/` may hold the documents of an earlier index, so nothing is written or removed. Restore `schema.toml` to open that index, or remove `store/` to create a new one. A version older than this check opened such a `store/` as the new index's storage and served its documents. If another call (in this process or another) is creating or opening an index at `path` at the same moment, the call throws at once instead of waiting; try again once it has finished (Issue #1665).
 
@@ -381,6 +383,48 @@ for (let i = 0; i < 10000; i++) {
 
 Omit `commitPolicy` (or pass `CommitPolicy.manual()`) to keep the default,
 caller-driven commit behaviour.
+
+### Query cache limits
+
+Searches keep what they read and compute, so that later searches need not do it
+again. `queryCacheLimits` limits the memory that this takes, in bytes. Each limit
+covers the whole index, however many segments it has (Issue #2105).
+
+```typescript
+class QueryCacheLimits {
+  constructor(maxCacheMemory?: number, maxFilterCacheMemory?: number);
+  get maxCacheMemory(): number;
+  get maxFilterCacheMemory(): number;
+}
+```
+
+| Parameter | Default | Description |
+| :--- | :--- | :--- |
+| `maxCacheMemory` | 512 MiB | Memory that the posting lists and the statistics of the terms searched may take. See [Posting Cache](../concepts/search/lexical_search.md#posting-cache) for when to raise it. |
+| `maxFilterCacheMemory` | 128 MiB | Memory that the documents filters match may take. See [Filter Result Cache](../concepts/search/lexical_search.md#filter-result-cache) for how many filters fit. |
+
+A limit left out keeps its default. `0` turns the caches off: searches find the
+same documents, but read and compute everything each time. No memory is reserved
+up front. The limits are not stored in the index, so pass them each time you
+open it.
+
+A limit is an integer from 0 to `Number.MAX_SAFE_INTEGER`. Anything else throws
+an `InvalidArg` error:
+
+```text
+QueryCacheLimits: maxCacheMemory must be an integer from 0 to 9007199254740991, got -1
+```
+
+```javascript
+import { Index, QueryCacheLimits } from "laurus-nodejs";
+
+// Up to 1 GiB of posting lists and term statistics.
+const limits = new QueryCacheLimits(1024 * 1024 * 1024);
+const index = await Index.create("./myindex", undefined, undefined, undefined, limits);
+
+console.log(limits.maxCacheMemory, limits.maxFilterCacheMemory);
+// 1073741824 134217728
+```
 
 ---
 

@@ -7,7 +7,7 @@
 Laurus 検索エンジンをラップするメインクラスです。
 
 ```php
-new \Laurus\Index(?string $path = null, ?Schema $schema = null, ?WalSyncPolicy $walSyncPolicy = null, ?CommitPolicy $commitPolicy = null)
+new \Laurus\Index(?string $path = null, ?Schema $schema = null, ?WalSyncPolicy $walSyncPolicy = null, ?CommitPolicy $commitPolicy = null, ?QueryCacheLimits $queryCacheLimits = null)
 ```
 
 ### コンストラクタ
@@ -18,6 +18,7 @@ new \Laurus\Index(?string $path = null, ?Schema $schema = null, ?WalSyncPolicy $
 | `$schema` | `Schema\|null` | `null` | スキーマ定義。新規にファイルベース（またはインメモリ）インデックスを*作成*する場合のみ意味を持ちます。既存のファイルベースインデックスを再オープンする場合は省略（`null`）する必要があり、永続化済みのスキーマが代わりに読み込まれます。新規インデックスで省略した場合は空のスキーマが使用されます。 |
 | `$walSyncPolicy` | `WalSyncPolicy\|null` | `null` | 先行書き込みログ（WAL）の耐久性ポリシー。`null` の場合はデフォルトのレコードごと fsync を維持します。[WAL 同期ポリシーと耐久性](#wal-同期ポリシーと耐久性) を参照。 |
 | `$commitPolicy` | `CommitPolicy\|null` | `null` | 自動コミットポリシー。`null` の場合はデフォルトの manual ポリシー（呼び出し側がすべての `commit()` を駆動）を維持します。[コミットポリシーと自動コミット](#コミットポリシーと自動コミット) を参照。 |
+| `$queryCacheLimits` | `QueryCacheLimits\|null` | `null` | クエリのキャッシュが使うメモリの上限。`null` の場合はデフォルトを使用します。[クエリのキャッシュの上限](#クエリのキャッシュの上限) を参照。 |
 
 **ファイルベースインデックスの作成 vs 再オープン**（`$path` を指定した場合）: `<path>/schema.toml` がまだ存在しない場合、この呼び出しは新規インデックスを**作成**し、`$schema`（省略時は空のスキーマ）をそこに永続化します。`<path>/schema.toml` が既に存在する場合、この呼び出しは既存インデックスを**再オープン**します -- `$schema` は省略しなければならず、指定すると `ValueError` が投げられます（どちらのスキーマを優先すべきか曖昧になるため）。`$path` がこの規約導入以前のレイアウト（`schema.toml` が無く、セグメントファイルが `$path` 直下にある）のインデックスを含んでいる場合も `ValueError` になります。`$path` に `store/` があり `schema.toml` がない場合も `ValueError` になります（Issue #1560）。`store/` に以前のインデックスのドキュメントが残っている可能性があるため、何も書き込まず何も削除しません。そのインデックスを開くには `schema.toml` を戻し、新しいインデックスを作るには `store/` を削除してください。このチェックより前の版は、そのような `store/` を新しいインデックスのストレージとして開き、そのドキュメントを返していました。同じ時に、ほかの呼び出し（同じプロセスでも、別のプロセスでも）が `$path` のインデックスを作成または open している場合は、待たずにすぐ `Exception` が投げられます。その呼び出しが終わってからやり直してください（Issue #1665）。
 
@@ -366,6 +367,43 @@ $index = new \Laurus\Index(null, $schema, null, \Laurus\CommitPolicy::everyDocs(
 foreach ($docs as $id => $doc) {
     $index->putDocument($id, $doc); // エンジンが 1000 件ごとに自動でコミットする
 }
+```
+
+### クエリのキャッシュの上限
+
+検索は、読んだものと計算したものを残し、次の検索で使い回します。`$queryCacheLimits` は、
+それに使うメモリの上限をバイト数で指定します。どちらの上限も、セグメントがいくつ
+あっても、インデックス全体に対するものです（Issue #2105）。
+
+#### QueryCacheLimits
+
+`Laurus\QueryCacheLimits` は 2 つの上限を持つイミュータブルな値オブジェクトです。
+`Index` コンストラクタの `$queryCacheLimits` 引数に渡します。
+
+```php
+new \Laurus\QueryCacheLimits(?int $maxCacheMemory = null, ?int $maxFilterCacheMemory = null)
+```
+
+| パラメータ | デフォルト | 説明 |
+| :--- | :--- | :--- |
+| `$maxCacheMemory` | `null` (512 MiB) | 検索した語の posting list と統計が使うメモリの上限。増やす目安は [Posting キャッシュ](../concepts/search/lexical_search.md#posting-キャッシュposting-cache) を参照してください。 |
+| `$maxFilterCacheMemory` | `null` (128 MiB) | filter がマッチしたドキュメントが使うメモリの上限。入る filter の数は [フィルタ結果キャッシュ](../concepts/search/lexical_search.md#フィルタ結果キャッシュfilter-result-cache) を参照してください。 |
+
+省略した上限はデフォルトのままです。`0` にするとキャッシュを使いません。検索で
+見つかるドキュメントは同じですが、毎回すべてを読み、計算し直します。メモリを先に
+確保することはありません。上限はインデックスに保存されないので、開くたびに渡して
+ください。
+
+負の数を渡すと `\ValueError` がスローされます。上限は `getMaxCacheMemory()` と
+`getMaxFilterCacheMemory()` で読めます。
+
+```php
+// posting list と語の統計に 1 GiB まで使います。
+$limits = new \Laurus\QueryCacheLimits(1024 * 1024 * 1024);
+$index = new \Laurus\Index("./myindex", null, null, null, $limits);
+
+echo $limits;
+// QueryCacheLimits(maxCacheMemory=1073741824, maxFilterCacheMemory=134217728)
 ```
 
 ---
