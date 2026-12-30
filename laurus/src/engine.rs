@@ -3,6 +3,9 @@ mod analyze_ahead_tests;
 mod applied_seqs;
 #[cfg(test)]
 mod batch_turn_tests;
+pub mod cache_limits;
+#[cfg(test)]
+mod cache_limits_tests;
 #[cfg(test)]
 mod dsl_vector_patterns_tests;
 #[cfg(test)]
@@ -1292,6 +1295,9 @@ pub struct Engine {
     /// checked before any work starts. Set with
     /// [`EngineBuilder::query_limits`].
     query_limits: self::limits::QueryLimits,
+    /// Budgets of the query caches (Issue #2105), as the lexical store was
+    /// opened with. Set with [`EngineBuilder::query_cache_limits`].
+    query_cache_limits: self::cache_limits::QueryCacheLimits,
     /// Documents applied since the last commit, tracking progress toward the
     /// [`CommitPolicy::EveryDocs`] threshold. Incremented once per applied
     /// document in [`Self::index_internal`] and reset to `0` by
@@ -3425,6 +3431,12 @@ impl Engine {
     /// #1963). See [`EngineStats::commit_generation`].
     pub fn commit_generation(&self) -> u64 {
         self.commit_generation.current()
+    }
+
+    /// Return the budgets of the query caches, as set with
+    /// [`EngineBuilder::query_cache_limits`] or by default (Issue #2105).
+    pub fn query_cache_limits(&self) -> self::cache_limits::QueryCacheLimits {
+        self.query_cache_limits
     }
 
     /// Returns the embedder used by the vector store.
@@ -5724,12 +5736,14 @@ impl Engine {
         Ok(results)
     }
 
-    /// Split the unified schema into specialized configs.
+    /// Split the unified schema into specialized configs, with the budgets of
+    /// the query caches in the lexical one.
     async fn split_schema(
         schema: &Schema,
         analyzer: Option<Arc<dyn Analyzer>>,
         embedder: Option<Arc<dyn Embedder>>,
         runtime_analyzers: &HashMap<String, Arc<dyn Analyzer>>,
+        query_cache_limits: self::cache_limits::QueryCacheLimits,
     ) -> Result<(LexicalIndexConfig, VectorIndexConfig)> {
         // Construct Lexical Config
         let analyzer = match analyzer {
@@ -5861,8 +5875,10 @@ impl Engine {
             }
         }
 
-        let mut lexical_builder =
-            LexicalIndexConfig::builder().analyzer(Arc::new(per_field_analyzer));
+        let mut lexical_builder = LexicalIndexConfig::builder()
+            .analyzer(Arc::new(per_field_analyzer))
+            .max_cache_memory(query_cache_limits.max_cache_memory)
+            .max_filter_cache_memory(query_cache_limits.max_filter_cache_memory);
 
         if !schema.default_fields.is_empty() {
             lexical_builder = lexical_builder.default_fields(schema.default_fields.clone());
@@ -7725,6 +7741,7 @@ pub struct EngineBuilder {
     wal_sync_policy: WalSyncPolicy,
     commit_policy: CommitPolicy,
     query_limits: self::limits::QueryLimits,
+    query_cache_limits: self::cache_limits::QueryCacheLimits,
     schema_persist_hook: Option<SchemaPersistHook>,
     /// The size limit of the buffered stored documents, for a test to reach.
     #[cfg(test)]
@@ -7744,6 +7761,7 @@ impl EngineBuilder {
             wal_sync_policy: WalSyncPolicy::default(),
             commit_policy: CommitPolicy::default(),
             query_limits: self::limits::QueryLimits::default(),
+            query_cache_limits: self::cache_limits::QueryCacheLimits::default(),
             schema_persist_hook: None,
             #[cfg(test)]
             max_pending_document_bytes: None,
@@ -7923,6 +7941,25 @@ impl EngineBuilder {
         self
     }
 
+    /// Set the budgets of the caches that searches share (Issue #2105): the
+    /// posting lists and statistics of the terms they looked up, and the
+    /// documents their filters match. Defaults to
+    /// [`QueryCacheLimits::default`]: 512 MiB and 128 MiB for the whole
+    /// index.
+    ///
+    /// They hold for as long as the engine lives, whatever is committed and
+    /// however the schema changes, and are not saved with the index.
+    ///
+    /// [`QueryCacheLimits::default`]: self::cache_limits::QueryCacheLimits::default
+    ///
+    /// # Arguments
+    ///
+    /// * `limits` - The budgets, in bytes. `0` turns a cache off.
+    pub fn query_cache_limits(mut self, limits: self::cache_limits::QueryCacheLimits) -> Self {
+        self.query_cache_limits = limits;
+        self
+    }
+
     /// Build the [`Engine`].
     ///
     /// Creates the lexical store, vector store, and document log (WAL),
@@ -8038,6 +8075,7 @@ impl EngineBuilder {
             self.analyzer,
             self.embedder,
             &self.runtime_analyzers,
+            self.query_cache_limits,
         )
         .await?;
 
@@ -8106,6 +8144,7 @@ impl EngineBuilder {
             dsl_vector_patterns: parking_lot::Mutex::new(None),
             commit_policy: self.commit_policy,
             query_limits: self.query_limits,
+            query_cache_limits: self.query_cache_limits,
             docs_since_commit,
             applied,
             id_locks: Arc::new(

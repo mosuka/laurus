@@ -23,6 +23,9 @@
 //! least-recently-used entries until back under budget. A budget of `0`
 //! disables the cache.
 //!
+//! The caches of an index's segments share one budget (Issue #2105): each
+//! gets a part of it, which changes with the segments of the index.
+//!
 //! A cached list grows as searches decode more of its blocks. The iterator
 //! that decoded them tells the cache when it is dropped (Issue #2084), which
 //! then accounts what the list has grown by and evicts in the same way. So a
@@ -67,12 +70,15 @@ impl CacheSlot {
     /// at the same time.
     pub(crate) fn account(&self, list: &Arc<BlockPostingList>) {
         if let Some(cache) = self.cache.upgrade() {
+            let mut lists = cache.lock();
             // Under the lock, so that of two threads the later one sees all
             // that both have decoded.
-            let mut cache = cache.lock();
-            cache.reaccount(&*self.key, heap_bytes(&self.key, list), |held| {
+            let evicted = lists.reaccount(&*self.key, heap_bytes(&self.key, list), |held| {
                 Arc::ptr_eq(held, list)
             });
+            // Freed after it (Issue #2105).
+            drop(lists);
+            drop(evicted);
         }
     }
 }
@@ -106,7 +112,17 @@ impl PostingCache {
         }
     }
 
-    /// Returns `true` if caching is enabled (budget was non-zero).
+    /// Change the byte budget to `max_bytes`, evicting the least recently
+    /// used entries until the rest fits. With `0`, an enabled cache holds
+    /// nothing until it gets a budget again; one created disabled stays so.
+    pub(crate) fn resize(&self, max_bytes: usize) {
+        if let Some(inner) = self.inner.as_ref() {
+            // Freed at the end of the block, without the lock.
+            let _evicted = inner.lock().set_max_bytes(max_bytes);
+        }
+    }
+
+    /// Returns `true` if caching is enabled (created with a budget).
     pub fn is_enabled(&self) -> bool {
         self.inner.is_some()
     }
@@ -155,7 +171,11 @@ impl PostingCache {
             cache: Arc::downgrade(inner),
             key: Arc::clone(&key),
         });
-        guard.put(key, list, bytes);
+        let evicted = guard.put(key, list, bytes);
+        // Freed without the lock: a long list has thousands of blocks, and
+        // other searches would wait (Issue #2105).
+        drop(guard);
+        drop(evicted);
     }
 
     /// Drop every cached list, keeping the statistics.
@@ -181,22 +201,36 @@ impl PostingCache {
         self.inner.as_ref().map_or(0, |inner| inner.lock().bytes())
     }
 
-    /// Snapshot of the cache hit / miss counters.
+    /// Snapshot of the cache hit / miss counters, the heap the cache takes and
+    /// its budget.
     pub fn stats(&self) -> PostingCacheStats {
+        let (memory_usage, memory_limit) = self.inner.as_ref().map_or((0, 0), |inner| {
+            let lists = inner.lock();
+            (lists.bytes(), lists.max_bytes())
+        });
         PostingCacheStats {
+            memory_usage,
+            memory_limit,
             hits: self.hits.load(Ordering::Relaxed),
             misses: self.misses.load(Ordering::Relaxed),
         }
     }
 }
 
-/// Hit / miss counters for a [`PostingCache`].
+/// Hit / miss counters for a [`PostingCache`], the heap it takes and its
+/// budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PostingCacheStats {
     /// Number of lookups served from the cache.
     pub hits: u64,
     /// Number of lookups that had to open the list from storage.
     pub misses: u64,
+    /// The heap bytes the cache is accounted at, as [`PostingCache::bytes`]
+    /// gives them. At most the budget.
+    pub memory_usage: usize,
+    /// The budget, in heap bytes: this segment's part of what the index's
+    /// caches may take (Issue #2105).
+    pub memory_limit: usize,
 }
 
 #[cfg(test)]
@@ -486,6 +520,39 @@ mod tests {
         let held = guard.recount(|key, list| heap_bytes(key, list));
         assert_eq!(guard.bytes(), held);
         assert!(held <= budget, "{held} bytes in a budget of {budget}");
+    }
+
+    /// A cache whose budget changes keeps the most recently used lists that
+    /// fit. Without a budget it holds nothing, but takes lists again once it
+    /// gets one; a cache created without one stays off (Issue #2105).
+    #[test]
+    fn a_resized_cache_keeps_what_fits() {
+        let one = entry_bytes("a", &list(64));
+        let cache = PostingCache::new(one * 4);
+        for key in ["a", "b", "c", "d"] {
+            cache.put(key.to_string(), list(64));
+        }
+        assert!(cache.get("a").is_some());
+        cache.resize(one * 2);
+        let stats = cache.stats();
+        assert_eq!((stats.memory_usage, stats.memory_limit), (one * 2, one * 2));
+        for (key, kept) in [("a", true), ("b", false), ("c", false), ("d", true)] {
+            assert_eq!(cache.get(key).is_some(), kept, "{key}");
+        }
+
+        cache.resize(0);
+        assert!(cache.is_enabled() && cache.is_empty());
+        cache.put("a".to_string(), list(64));
+        assert!(cache.is_empty());
+        cache.resize(one);
+        cache.put("a".to_string(), list(64));
+        assert!(cache.get("a").is_some());
+
+        let off = PostingCache::new(0);
+        off.resize(one);
+        off.put("a".to_string(), list(64));
+        assert!(!off.is_enabled() && off.is_empty());
+        assert_eq!(off.stats().memory_limit, 0);
     }
 
     #[test]

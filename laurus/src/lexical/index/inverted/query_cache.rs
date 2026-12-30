@@ -332,7 +332,8 @@ fn hold(state: &Mutex<CacheState>, key: &str, set: RoaringTreemap) -> Arc<Roarin
     } else {
         (None, key.len())
     };
-    state.lock().sets.put(key.into(), held, bytes);
+    // Freed when this returns, without the lock.
+    let _evicted = state.lock().sets.put(key.into(), held, bytes);
     set
 }
 

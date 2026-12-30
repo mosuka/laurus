@@ -15,6 +15,9 @@
 //!   `.delmap`.
 //! - A segment the cache does not hold is opened.
 //!
+//! The posting caches of the segments share one budget (Issue #2105), so each
+//! build sets the part of every one of its readers anew, those kept included.
+//!
 //! A reader built earlier keeps the segment readers it was built with, so it
 //! still sees exactly its own snapshot.
 //!
@@ -180,6 +183,10 @@ impl SegmentReaderCache {
     /// * `open` - The reader of a segment, given the one the cache holds for
     ///   it, if any, and a function returning the segment's lease, for a
     ///   reader over a new core.
+    /// * `ready` - Called with the segments and their readers once all are
+    ///   there, with the cache still locked, to set what depends on all of
+    ///   them. The readers kept from an earlier build are in use by its
+    ///   searches.
     ///
     /// # Returns
     ///
@@ -197,6 +204,7 @@ impl SegmentReaderCache {
             Option<&SharedSegmentReader>,
             &mut dyn FnMut() -> Arc<SegmentLease>,
         ) -> Result<SharedSegmentReader>,
+        ready: impl FnOnce(&[SegmentInfo], &[SharedSegmentReader]),
     ) -> Result<(Vec<SegmentInfo>, Vec<SharedSegmentReader>)> {
         let mut state = self.state.lock();
         let segments = snapshot()?;
@@ -213,6 +221,7 @@ impl SegmentReaderCache {
             opened.push(reader);
         }
         *readers = kept;
+        ready(&segments, &opened);
         Ok((segments, opened))
     }
 
@@ -328,6 +337,28 @@ fn lease_of(
     let lease = Arc::new(SegmentLease::new(segment_id, released));
     leases.insert(segment_id.to_string(), Arc::downgrade(&lease));
     lease
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What depends on all the segments is set before another build can
+    /// begin, so a build of an older snapshot cannot set it last (Issue
+    /// #2105).
+    #[test]
+    fn readers_are_made_ready_with_the_cache_locked() {
+        let cache = SegmentReaderCache::default();
+        let mut called = false;
+        let ready = |_: &[SegmentInfo], _: &[SharedSegmentReader]| {
+            called = true;
+            assert!(cache.state.try_lock().is_none(), "the cache is locked");
+        };
+        cache
+            .build(|| Ok(Vec::new()), |_, _, _| unreachable!(), ready)
+            .unwrap();
+        assert!(called);
+    }
 }
 
 /// Points where a test can act in the middle of a reader build or a retire

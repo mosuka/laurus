@@ -55,6 +55,7 @@ let engine = Engine::builder(storage, schema)
 | `wal_sync_policy()` | `WalSyncPolicy` | `PerRecord` | WAL fsync durability (per-record vs group commit) |
 | `commit_policy()` | `CommitPolicy` | `Manual` | Auto-commit cadence — e.g. `EveryDocs(n)` commits every `n` documents |
 | `query_limits()` | `QueryLimits` | 1024 clauses, 30 levels, 1000 tokens, 100 collation tries | Limits on the shape of one search or suggest request (see [Query limits](#query-limits)) |
+| `query_cache_limits()` | `QueryCacheLimits` | 512 MiB for terms, 128 MiB for filters | Memory budgets of the caches that searches share (see [Query cache limits](#query-cache-limits)) |
 | `build()` | -- | -- | Create the Engine (async) |
 
 ### Query embedding cache
@@ -118,6 +119,39 @@ let engine = Engine::builder(storage, schema)
 
 A fuzzy term also takes at most 2 edits: `term~3`, or `FuzzyQuery::max_edits(3)`,
 is refused, as in Lucene, Elasticsearch and Solr.
+
+### Query cache limits
+
+Searches keep what they read and compute, so that later searches need not do
+it again. `query_cache_limits(limits)` sets `QueryCacheLimits`, how much memory
+that may take (Issue #2105):
+
+| Field | Default | Bounds |
+| :--- | :--- | :--- |
+| `max_cache_memory` | 512 MiB (536870912) | The posting lists and the statistics of the terms searched: the [posting cache](../concepts/search/lexical_search.md#posting-cache) and the [term-info cache](../concepts/search/lexical_search.md#term-info-cache) |
+| `max_filter_cache_memory` | 128 MiB (134217728) | The documents that filters match: the [filter cache](../concepts/search/lexical_search.md#filter-result-cache) |
+
+Both are in bytes, and each covers the whole index, however many segments it
+has. No memory is reserved up front: a cache grows as searches fill it, and
+drops what has not been used for the longest time once it is full. `0` turns
+the caches off; searches find the same documents, but read and compute
+everything each time.
+
+```rust
+use laurus::{Engine, QueryCacheLimits};
+
+let engine = Engine::builder(storage, schema)
+    .query_cache_limits(QueryCacheLimits {
+        max_cache_memory: 1024 * 1024 * 1024,
+        ..QueryCacheLimits::default()
+    })
+    .build()
+    .await?;
+```
+
+The limits belong to the engine, not to the index: they stay in effect while
+the engine is open, also after commits and schema changes, and are not saved.
+`engine.query_cache_limits()` returns them.
 
 ### Build Lifecycle
 

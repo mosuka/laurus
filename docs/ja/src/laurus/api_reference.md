@@ -28,6 +28,7 @@ cargo doc --open
 | `engine.delete_field(name).await?` | 稼働中のエンジンからフィールドを動的に削除 |
 | `engine.schema()` | 現在のスキーマへの参照を取得 |
 | `engine.stats()?` | インデックス統計の取得 |
+| `engine.query_cache_limits()` | `Engine` を構築したときの `QueryCacheLimits` を取得 |
 | `engine.write_stop_reason()` | WAL への追記の後に書き込みが失敗した（または panic した）ために、エンジンが書き込みの受け付けを止めた理由。止まっていなければ `None`（[失敗した書き込み](persistence.md#失敗した書き込み)を参照） |
 
 > **`put_document` と `add_document` の違い:** `put_document` はUpsertを実行します。同じ外部IDのドキュメントが既に存在する場合、削除して置き換えます。`add_document` は常に追加し、複数のドキュメントチャンクが同じ外部IDを共有できます。詳細は [Schema & Fields -- ドキュメントのインデキシング](../concepts/schema_and_fields.md#ドキュメントのインデクシング) を参照してください。
@@ -42,6 +43,7 @@ cargo doc --open
 | `.analyzer(Arc<dyn Analyzer>)` | テキストAnalyzerを設定（デフォルト: `StandardAnalyzer`） |
 | `.embedder(Arc<dyn Embedder>)` | ベクトルEmbedderを設定（オプション） |
 | `.wal_sync_policy(policy)` | WAL 耐久性ポリシーを設定（デフォルト: `WalSyncPolicy::PerRecord`。[WAL 耐久性ポリシー](persistence.md#wal-耐久性ポリシー)参照） |
+| `.query_cache_limits(limits)` | 検索が共有するキャッシュのメモリの上限を設定（デフォルト: `QueryCacheLimits::default()`、語 512 MiB・filter 128 MiB。[クエリのキャッシュの上限](engine.md#クエリのキャッシュの上限)参照） |
 | `.build().await?` | `Engine` を構築 |
 
 ## Schema

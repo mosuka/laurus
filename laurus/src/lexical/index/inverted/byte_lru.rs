@@ -29,6 +29,12 @@ struct Entry<V> {
 /// what it takes for the entry itself. After every call, what the entries are
 /// accounted at is within the budget. The heap can go over it while the index
 /// is moved to a table of another size, by the smaller of the two tables.
+///
+/// The calls that evict give the caller the values that left the map. A cache
+/// drops them once it has let go of its lock: freeing a posting list of
+/// thousands of blocks takes long, and other searches would wait for it.
+/// Without that wait, searches of 8.8 million documents in 16 threads took
+/// 16% to 40% less time (Issue #2105).
 #[derive(Debug)]
 pub(crate) struct ByteLru<K: Hash + Eq, V> {
     /// Unbounded: the bytes bound it.
@@ -95,17 +101,25 @@ impl<K: Hash + Eq, V> ByteLru<K, V> {
     /// # Arguments
     ///
     /// * `heap_bytes` - The heap bytes that the key and the value take.
-    pub(crate) fn put(&mut self, key: K, value: V, heap_bytes: usize) {
+    ///
+    /// # Returns
+    ///
+    /// The value that `key` had, and the evicted ones.
+    #[must_use = "the values that left are to be dropped after the lock"]
+    pub(crate) fn put(&mut self, key: K, value: V, heap_bytes: usize) -> Vec<V> {
+        let mut left = Vec::new();
         if !self.fits(heap_bytes) {
-            return;
+            return left;
         }
         let bytes = Self::NODE_BYTES + heap_bytes;
         if let Some(old) = self.lru.put(key, Entry { value, bytes }) {
             self.entry_bytes -= old.bytes;
+            left.push(old.value);
         }
         self.entry_bytes += bytes;
         // The entry just put is the last to go, and it fits alone.
-        self.evict();
+        self.evict(&mut left);
+        left
     }
 
     /// Account the entry of `key` anew, after its value has grown or shrunk,
@@ -117,47 +131,56 @@ impl<K: Hash + Eq, V> ByteLru<K, V> {
     /// * `heap_bytes` - The heap bytes that the key and the value take now.
     /// * `is_same` - Whether the value held for `key` is the one the bytes are
     ///   of. If not, nothing changes.
+    ///
+    /// # Returns
+    ///
+    /// The evicted values.
+    #[must_use = "the values that left are to be dropped after the lock"]
     pub(crate) fn reaccount<Q>(
         &mut self,
         key: &Q,
         heap_bytes: usize,
         is_same: impl FnOnce(&V) -> bool,
-    ) where
+    ) -> Vec<V>
+    where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
+        let mut left = Vec::new();
         let fits = self.fits(heap_bytes);
         let Some(entry) = self.lru.peek_mut(key) else {
-            return;
+            return left;
         };
         if !is_same(&entry.value) {
-            return;
+            return left;
         }
         if fits {
             let bytes = Self::NODE_BYTES + heap_bytes;
             self.entry_bytes -= std::mem::replace(&mut entry.bytes, bytes);
             self.entry_bytes += bytes;
         } else if let Some(entry) = self.lru.pop(key) {
-            self.removed(&entry);
+            left.push(self.removed(entry));
         }
-        self.evict();
+        self.evict(&mut left);
+        left
     }
 
     /// Evict the least recently used entries until the rest is within the
-    /// budget.
-    fn evict(&mut self) {
+    /// budget, and add their values to `left`.
+    fn evict(&mut self, left: &mut Vec<V>) {
         while self.bytes() > self.max_bytes {
             let Some((_, entry)) = self.lru.pop_lru() else {
                 break;
             };
-            self.removed(&entry);
+            left.push(self.removed(entry));
         }
         self.most_entries = self.most_entries.max(self.lru.len());
     }
 
     /// Take `entry`, which has left the map, off the account, and shrink the
-    /// index when half of the entries it was made for are gone.
-    fn removed(&mut self, entry: &Entry<V>) {
+    /// index when half of the entries it was made for are gone. Returns the
+    /// value.
+    fn removed(&mut self, entry: Entry<V>) -> V {
         self.entry_bytes -= entry.bytes;
         let held = self.lru.len();
         if held <= self.most_entries / 2 {
@@ -167,6 +190,23 @@ impl<K: Hash + Eq, V> ByteLru<K, V> {
             self.lru.resize(NonZeroUsize::MAX);
             self.most_entries = held;
         }
+        entry.value
+    }
+
+    /// Change the budget to `max_bytes`, and evict what no longer fits: the
+    /// least recently used first, until the rest does. Returns the evicted
+    /// values.
+    #[must_use = "the values that left are to be dropped after the lock"]
+    pub(crate) fn set_max_bytes(&mut self, max_bytes: usize) -> Vec<V> {
+        self.max_bytes = max_bytes;
+        let mut left = Vec::new();
+        self.evict(&mut left);
+        left
+    }
+
+    /// The budget, in heap bytes.
+    pub(crate) fn max_bytes(&self) -> usize {
+        self.max_bytes
     }
 
     /// Drop every entry.
@@ -212,7 +252,7 @@ mod tests {
 
     /// Put `key` at `heap_bytes`.
     fn put(map: &mut Map, key: u32, heap_bytes: usize) {
-        map.put(key, heap_bytes, heap_bytes);
+        let _ = map.put(key, heap_bytes, heap_bytes);
     }
 
     /// Account `key`, whose value has grown or shrunk, at `heap_bytes`.
@@ -220,7 +260,7 @@ mod tests {
         if let Some(entry) = map.lru.peek_mut(&key) {
             entry.value = heap_bytes;
         }
-        map.reaccount(&key, heap_bytes, |_| true);
+        let _ = map.reaccount(&key, heap_bytes, |_| true);
     }
 
     /// The keys held, from the most recently used on.
@@ -320,11 +360,13 @@ mod tests {
     fn an_entry_of_another_value_is_not_accounted_anew() {
         let mut map = Map::new(1000);
         put(&mut map, 0, 100);
-        map.reaccount(&0, 200, |held| {
+        let evicted = map.reaccount(&0, 200, |held| {
             assert_eq!(*held, 100);
             false
         });
-        map.reaccount(&1, 200, |_| unreachable!("nothing is held for 1"));
+        assert!(evicted.is_empty());
+        let evicted = map.reaccount(&1, 200, |_| unreachable!("nothing is held for 1"));
+        assert!(evicted.is_empty());
         assert_eq!((map.len(), map.bytes()), (1, entry(100)));
     }
 
@@ -376,6 +418,59 @@ mod tests {
         assert_eq!((map.len(), map.bytes()), (1000, 1000 * entry(1 << 20)));
     }
 
+    /// A smaller budget evicts the least recently used until the rest fits,
+    /// and a larger one makes room without evicting.
+    #[test]
+    fn a_budget_can_be_changed() {
+        let mut map = Map::new(4 * entry(100));
+        for key in 0..4 {
+            put(&mut map, key, 100);
+        }
+        map.get(&0);
+        assert!(map.set_max_bytes(4 * entry(100)).is_empty());
+        assert_eq!(keys(&map), [0, 3, 2, 1]);
+
+        assert_eq!(map.set_max_bytes(2 * entry(100)).len(), 2);
+        assert_eq!(map.max_bytes(), 2 * entry(100));
+        assert_eq!(keys(&map), [0, 3]);
+        assert_eq!(map.bytes(), 2 * entry(100));
+        put(&mut map, 4, 100);
+        assert_eq!(keys(&map), [4, 0]);
+
+        assert!(map.set_max_bytes(3 * entry(100)).is_empty());
+        put(&mut map, 5, 100);
+        assert_eq!(keys(&map), [5, 4, 0]);
+
+        assert_eq!(map.set_max_bytes(0).len(), 3);
+        assert_eq!((map.len(), map.bytes()), (0, 0));
+        assert!(map.set_max_bytes(entry(100)).is_empty());
+        put(&mut map, 6, 100);
+        assert_eq!(keys(&map), [6]);
+    }
+
+    /// Every value that leaves the map is handed to the caller, so that a
+    /// cache can free it without its lock (Issue #2105).
+    #[test]
+    fn the_values_that_leave_are_handed_back() {
+        let mut map = Map::new(2 * entry(100));
+        assert!(map.put(1, 10, 100).is_empty());
+        assert!(map.put(2, 20, 100).is_empty());
+        assert_eq!(map.put(1, 11, 100), [10]);
+        assert_eq!(map.put(3, 30, 100), [20]);
+        // The value it had, then the evicted one.
+        assert_eq!(map.put(1, 12, 200), [11, 30]);
+
+        let mut map = Map::new(3 * entry(100));
+        for key in 1..=3 {
+            assert!(map.put(key, 10 * key as usize, 100).is_empty());
+        }
+        assert!(map.reaccount(&3, 100, |_| true).is_empty());
+        assert_eq!(map.reaccount(&3, 150, |_| true), [10]);
+        // It does not fit even alone.
+        assert_eq!(map.reaccount(&3, 10 * entry(100), |_| true), [30]);
+        assert_eq!(map.set_max_bytes(0), [20]);
+    }
+
     #[test]
     fn a_cleared_map_can_be_filled_again() {
         let mut map = Map::new(2 * entry(100));
@@ -400,7 +495,8 @@ mod tests {
                 .wrapping_add(1442695040888963407);
             (state >> 33) as usize % below
         };
-        for budget in [entry(0), 2_000, 30_000] {
+        for most in [entry(0), 2_000, 30_000] {
+            let mut budget = most;
             let mut map = Map::new(budget);
             for call in 0..20_000 {
                 // Mostly small entries, and at times ones that push most out.
@@ -409,6 +505,10 @@ mod tests {
                     _ => next(60),
                 };
                 let key = next(400) as u32;
+                if next(100) == 0 {
+                    budget = most - next(most / 2);
+                    let _ = map.set_max_bytes(budget);
+                }
                 match next(10) {
                     0..6 => put(&mut map, key, heap_bytes),
                     6..8 => resize(&mut map, key, heap_bytes),
@@ -425,7 +525,8 @@ mod tests {
                     "{at}"
                 );
             }
-            assert!(map.len() > 0, "budget {budget}");
+            // Half of the smallest budget has no room for an entry.
+            assert!(map.len() > 0 || most == entry(0), "budget {budget}");
         }
     }
 }

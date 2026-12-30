@@ -821,9 +821,23 @@ filter の数の目安は次のとおりです。
 ヒットしないうえに、ほかの filter の場所を使います。境界の値を分単位に丸めるなどして、
 複数の検索で同じ filter になるようにしてください。
 
-キャッシュはデフォルトで有効です。`LexicalStore` を直接使う場合は、インデックス設定で
-上限を上げたり、キャッシュを無効にしたりできます。無効にすると、filter 句は検索のたびに
-各セグメントの posting で評価されます。
+キャッシュはデフォルトで有効です。上限を上げたり、キャッシュを無効にしたりできます。無効に
+すると、filter 句は検索のたびに各セグメントの posting で評価されます。`Engine` では
+[`query_cache_limits`](../../laurus/engine.md#クエリのキャッシュの上限) で設定します。
+
+```rust
+use laurus::{Engine, QueryCacheLimits};
+
+let engine = Engine::builder(storage, schema)
+    .query_cache_limits(QueryCacheLimits {
+        max_filter_cache_memory: 512 * 1024 * 1024, // バイト数。0 で無効化
+        ..QueryCacheLimits::default()
+    })
+    .build()
+    .await?;
+```
+
+`LexicalStore` を直接使う場合は、インデックス設定で指定します。
 
 ```rust
 use laurus::lexical::store::config::LexicalIndexConfig;
@@ -833,8 +847,7 @@ let config = LexicalIndexConfig::builder()
     .build();
 ```
 
-`Engine` にはこの設定が無く、常にデフォルトの上限を使います。サーバー・CLI・言語
-バインディングも同じです。
+サーバー・CLI・言語バインディングは、デフォルトの上限を使います。
 
 ## パース済みクエリキャッシュ（Parsed Query Cache）
 
@@ -883,24 +896,53 @@ least-recently-used リストを退避し、予算全体より大きい単一リ
 posting list をキャッシュを通さずに読みます。同じ id を 2 度引くことはまれで、大量に処理すると、
 検索が再利用するリストを追い出してしまうためです。
 
-キャッシュはデフォルトで有効です。セグメントごとのキャッシュがそれぞれ `max_cache_memory` の予算（デフォルト
-128 MiB。reader の [Term-info キャッシュ](#term-info-キャッシュterm-info-cache)の上限も兼ねる）を持つため、最悪の使用量はセグメント数に比例して
-増えます。128 ドキュメントまでのリスト（1 ブロック）は、デコードすると約 1.6 KB になるので、
-デフォルトの予算には 1 セグメントあたり約 80,000 個が入ります。検索が繰り返し使う語が予算に
-収まらないと、リストは再利用の前に退避され、検索のたびにデコードし直すことになります。その場合は
-予算を増やしてください。インデックス設定で制御できます。
+キャッシュはデフォルトで有効です。`max_cache_memory`（デフォルト 512 MiB）は、すべてのセグメントの
+Posting キャッシュと、reader の [Term-info キャッシュ](#term-info-キャッシュterm-info-cache)が使う
+メモリの合計の上限です。インデックスのセグメントがいくつあっても変わりません。Posting キャッシュは
+その 7/8 を使います。半分は全セグメントに均等に、残りの半分はドキュメント数に比例して分けます。
+commit や merge でセグメントが変わると、分け方も変わります。残ったセグメントのキャッシュは、新しい
+取り分に収まるリストを持ち続けます。
+
+Issue #2105 までは、キャッシュの 1 つずつが 128 MiB の予算を持っていました。使うメモリは、
+100 セグメントのインデックスで最大 12.6 GiB、1 セグメントのインデックスで最大 256 MiB でした。
+そのため、1〜2 セグメントのインデックスは、デフォルトで以前より多くのメモリを使うことがあります。
+多すぎる場合は、予算を下げてください。
+
+128 ドキュメントまでのリスト（1 ブロック）は、デコードすると約 1.6 KB になるので、デフォルトの予算には
+約 280,000 個が入ります。複数のセグメントに現れる語は、それぞれのセグメントにリストを持ちます。
+検索が繰り返し使う語が予算に収まらないと、リストは再利用の前に退避され、検索のたびにデコードし直す
+ことになります。その場合は、予算を増やすか、`optimize()` でセグメントをまとめてください。`Engine` では
+[`query_cache_limits`](../../laurus/engine.md#クエリのキャッシュの上限) で設定します。
+
+```rust
+use laurus::{Engine, QueryCacheLimits};
+
+let engine = Engine::builder(storage, schema)
+    .query_cache_limits(QueryCacheLimits {
+        max_cache_memory: 1024 * 1024 * 1024, // バイト数。インデックス全体の上限
+        ..QueryCacheLimits::default()
+    })
+    .build()
+    .await?;
+```
+
+`LexicalStore` を直接使う場合は、インデックス設定で制御します。
 
 ```rust
 use laurus::lexical::store::config::LexicalIndexConfig;
 
 let config = LexicalIndexConfig::builder()
-    .enable_posting_cache(false) // 完全に無効化
+    .enable_posting_cache(false) // Posting キャッシュだけを無効化
     .build();
 
 let config = LexicalIndexConfig::builder()
-    .max_cache_memory(256 * 1024 * 1024) // またはセグメントごとの予算（バイト）を変更
+    .max_cache_memory(1024 * 1024 * 1024) // または予算（バイト数。インデックス全体）を変更
     .build();
 ```
+
+キャッシュは、しばらくの間、予算を超えることがあります。動いている検索がデコードした分は、検索が
+リストを使い終えるまで計上されません。また、commit の後も前のスナップショットで検索が続いている間は、
+そのスナップショットだけが持つセグメントのキャッシュも残ります。
 
 ## Term-info キャッシュ（Term-Info Cache）
 
@@ -910,10 +952,10 @@ let config = LexicalIndexConfig::builder()
 スナップショット内の同一 `(field, term)` 参照は、このキャッシュを 1 度見るだけで済みます。
 commit の後に作られる新しい reader のキャッシュは、空から始まります。
 
-このキャッシュは、[Posting キャッシュ](#posting-キャッシュposting-cache)とは別に、自分の
-`max_cache_memory` の予算（デフォルト 128 MiB）を持ちます。使っているヒープが予算を超えると、
-least-recently-used の語から退避します（Issue #2095）。短い語は約 280 バイトなので、デフォルトの
-予算には約 475,000 語が入ります。長い語は長い分だけ多く使います。1 つのセグメントにしかない語は、
+このキャッシュは、[Posting キャッシュ](#posting-キャッシュposting-cache)と分け合う予算
+`max_cache_memory` の 1/8 を使います。Posting キャッシュが無効なら、全部を使います。使っている
+ヒープが取り分を超えると、least-recently-used の語から退避します（Issue #2095）。短い語は約 280
+バイトなので、デフォルトの予算には約 240,000 語が入ります。長い語は長い分だけ多く使います。1 つのセグメントにしかない語は、
 含むドキュメントが 512 件を超えると、128 件ごとに 16 バイト多く使います。検索が繰り返し使う語が
 予算に収まらないと、検索のたびに辞書を引き直すことになります。その場合は予算を増やしてください。
 `max_cache_memory(0)` は、このキャッシュと Posting キャッシュの両方を無効にします。

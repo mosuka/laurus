@@ -28,6 +28,7 @@ The central coordinator for all indexing and search operations.
 | `engine.delete_field(name).await?` | Remove a field from the schema at runtime |
 | `engine.schema()` | Return the current `Schema` |
 | `engine.stats()?` | Get index statistics |
+| `engine.query_cache_limits()` | Return the `QueryCacheLimits` the engine was built with |
 | `engine.write_stop_reason()` | Why the engine stopped accepting writes after a write failed, or panicked, past its WAL append, or `None` (see [Failed Writes](persistence.md#failed-writes)) |
 
 > **`put_document` vs `add_document`:** `put_document` performs an upsert — if a document with the same external ID already exists, it is deleted and replaced. `add_document` always appends, allowing multiple document chunks to share the same external ID. See [Schema & Fields — Indexing Documents](../concepts/schema_and_fields.md#indexing-documents) for details.
@@ -42,6 +43,7 @@ The central coordinator for all indexing and search operations.
 | `.analyzer(Arc<dyn Analyzer>)` | Set the text analyzer (default: `StandardAnalyzer`) |
 | `.embedder(Arc<dyn Embedder>)` | Set the vector embedder (optional) |
 | `.wal_sync_policy(policy)` | Set the WAL durability policy (default: `WalSyncPolicy::PerRecord`; see [WAL Durability Policy](persistence.md#wal-durability-policy)) |
+| `.query_cache_limits(limits)` | Set how much memory the caches that searches share may take (default: `QueryCacheLimits::default()`, 512 MiB for terms and 128 MiB for filters; see [Query cache limits](engine.md#query-cache-limits)) |
 | `.build().await?` | Build the `Engine` |
 
 ## Schema
