@@ -16,9 +16,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use laurus::index_dir::schema_exists;
-use laurus::{Engine, FieldOption, Schema, SearchRequestBuilder};
+use laurus::{CommitPolicy, Engine, FieldOption, QueryCacheLimits, Schema, SearchRequestBuilder};
 use rustyline::DefaultEditor;
 
+use crate::cli::ReplCommand;
 use crate::commands::create;
 use crate::context;
 use crate::json_doc::parse_document_json;
@@ -35,6 +36,7 @@ const NO_INDEX_MSG: &str = "No index loaded. Use 'create index <schema_path>' fi
 ///
 /// # Arguments
 ///
+/// * `cmd` - Parsed [`ReplCommand`] with the limits of the caches.
 /// * `index_dir` - Path to the index directory holding the index.
 /// * `format` - The desired output format (table or JSON) for results.
 ///
@@ -47,9 +49,11 @@ const NO_INDEX_MSG: &str = "No index loaded. Use 'create index <schema_path>' fi
 ///
 /// Returns an error if the readline editor fails to initialise, or when the
 /// last `commit` failed, so that a script can tell.
-pub async fn run(index_dir: &Path, format: OutputFormat) -> Result<()> {
+pub async fn run(cmd: ReplCommand, index_dir: &Path, format: OutputFormat) -> Result<()> {
+    let cache_limits = cmd.query_cache.to_limits();
+
     // Try to open an existing index; if it fails, start without one.
-    let (mut engine, mut schema) = match try_open_index(index_dir).await {
+    let (mut engine, mut schema) = match try_open_index(index_dir, cache_limits).await {
         Some((e, s)) => (Some(e), Some(s)),
         None => (None, None),
     };
@@ -100,6 +104,7 @@ pub async fn run(index_dir: &Path, format: OutputFormat) -> Result<()> {
                 }
                 handle_create(
                     index_dir,
+                    cache_limits,
                     parts[1],
                     parts.get(2).copied(),
                     &mut engine,
@@ -206,7 +211,10 @@ pub async fn run(index_dir: &Path, format: OutputFormat) -> Result<()> {
 /// Try to open an existing index. Returns `None` if the index does not exist,
 /// or, with a warning, if it cannot be opened or whether it exists cannot be
 /// checked (Issue #1913).
-async fn try_open_index(index_dir: &Path) -> Option<(Engine, Schema)> {
+async fn try_open_index(
+    index_dir: &Path,
+    cache_limits: QueryCacheLimits,
+) -> Option<(Engine, Schema)> {
     match schema_exists(index_dir) {
         Ok(true) => {}
         Ok(false) => return None,
@@ -216,7 +224,7 @@ async fn try_open_index(index_dir: &Path) -> Option<(Engine, Schema)> {
         }
     }
 
-    match context::open_index(index_dir).await {
+    match context::open_index_with(index_dir, CommitPolicy::Manual, cache_limits).await {
         Ok(engine) => match context::read_schema(index_dir) {
             Ok(schema) => Some((engine, schema)),
             Err(e) => {
@@ -257,12 +265,14 @@ Available commands:
 /// # Arguments
 ///
 /// * `index_dir` - Path to the index directory.
+/// * `cache_limits` - The limits of the caches of the new index's engine.
 /// * `resource` - The resource type (`index` or `schema`).
 /// * `rest` - Remaining arguments (file path).
 /// * `engine` - Mutable reference to the optional engine slot.
 /// * `schema` - Mutable reference to the optional schema slot.
 async fn handle_create(
     index_dir: &Path,
+    cache_limits: QueryCacheLimits,
     resource: &str,
     rest: Option<&str>,
     engine: &mut Option<Engine>,
@@ -289,7 +299,8 @@ async fn handle_create(
             }
 
             // Open the newly created index.
-            let eng = context::open_index(index_dir).await?;
+            let eng =
+                context::open_index_with(index_dir, CommitPolicy::Manual, cache_limits).await?;
             let sch = context::read_schema(index_dir)?;
             *engine = Some(eng);
             *schema = Some(sch);
@@ -480,6 +491,36 @@ analyzer = "ja_bigram"
 [analyzers.ja_bigram]
 tokenizer = { type = "ngram", min_gram = 2, max_gram = 2 }
 "#;
+
+    /// Issue #2105: the limits of the caches reach the engine of an index that
+    /// the session finds and of one that it creates.
+    #[tokio::test]
+    async fn the_engine_takes_the_limits_of_the_caches() {
+        let limits = QueryCacheLimits {
+            max_cache_memory: 1000,
+            max_filter_cache_memory: 2000,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let schema_path = dir.path().join("new.toml");
+        std::fs::write(&schema_path, BIGRAM_SCHEMA).unwrap();
+        let index_dir = dir.path().join("idx");
+        let (mut engine, mut schema) = (None, None);
+
+        handle_create(
+            &index_dir,
+            limits,
+            "index",
+            schema_path.to_str(),
+            &mut engine,
+            &mut schema,
+        )
+        .await
+        .unwrap();
+        assert_eq!(engine.take().unwrap().query_cache_limits(), limits);
+
+        let (engine, _) = try_open_index(&index_dir, limits).await.unwrap();
+        assert_eq!(engine.query_cache_limits(), limits);
+    }
 
     /// `handle_search` used to build a `StandardAnalyzer`-only
     /// `LexicalQueryParser` regardless of the schema, so a query against a

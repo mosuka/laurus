@@ -20,7 +20,8 @@ use serde_json::{Value, json};
 use tokio::sync::RwLock;
 use tonic::{Code, Request};
 
-use laurus::{CommitPolicy, Schema, WalSyncPolicy};
+use laurus::Schema;
+use laurus_server::config::EngineOptions;
 use laurus_server::proto::laurus::v1::field_option::Option as Opt;
 use laurus_server::proto::laurus::v1::index_service_server::IndexService as _;
 use laurus_server::proto::laurus::v1::{self, CreateIndexRequest, GetSchemaRequest};
@@ -63,9 +64,7 @@ fn index_service(data_dir: &Path) -> IndexService {
     IndexService {
         engine: Arc::new(RwLock::new(None)),
         data_dir: data_dir.to_path_buf(),
-        wal_policy: WalSyncPolicy::PerRecord,
-        commit_policy: CommitPolicy::Manual,
-        query_limits: laurus::QueryLimits::default(),
+        engine_options: EngineOptions::default(),
     }
 }
 

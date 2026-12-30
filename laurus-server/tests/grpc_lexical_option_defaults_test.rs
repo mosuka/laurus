@@ -13,8 +13,9 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 use tonic::Request;
 
-use laurus::{CommitPolicy, Document, WalSyncPolicy};
+use laurus::Document;
 use laurus_server::config::DEFAULT_MAX_RESULT_WINDOW;
+use laurus_server::config::EngineOptions;
 use laurus_server::convert::document as doc_convert;
 use laurus_server::proto::laurus::v1::document_service_server::DocumentService as _;
 use laurus_server::proto::laurus::v1::field_option::Option as Opt;
@@ -44,9 +45,7 @@ async fn create_index(dir: &tempfile::TempDir, fields: HashMap<String, Opt>) -> 
     let index = IndexService {
         engine: engine.clone(),
         data_dir: dir.path().join("data"),
-        wal_policy: WalSyncPolicy::PerRecord,
-        commit_policy: CommitPolicy::Manual,
-        query_limits: laurus::QueryLimits::default(),
+        engine_options: EngineOptions::default(),
     };
     let fields = fields
         .into_iter()

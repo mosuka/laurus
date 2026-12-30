@@ -10,7 +10,9 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use laurus::index_dir::{IndexDirClaim, IndexDirError, STORE_DIR, schema_exists, store_exists};
 use laurus::storage::file::FileStorageConfig;
-use laurus::{CommitPolicy, Engine, LaurusError, Schema, StorageConfig, StorageFactory};
+use laurus::{
+    CommitPolicy, Engine, LaurusError, QueryCacheLimits, Schema, StorageConfig, StorageFactory,
+};
 
 /// Build a [`laurus::SchemaPersistHook`] that writes `schema.toml` inside
 /// `index_dir` (Issue #1078).
@@ -253,19 +255,21 @@ fn already_exists_message(index_dir: &Path) -> String {
 /// - The storage backend cannot be opened (or created) or the engine cannot
 ///   be initialised.
 pub async fn open_index(index_dir: &Path) -> Result<Engine> {
-    open_index_with_commit_policy(index_dir, CommitPolicy::Manual).await
+    open_index_with(index_dir, CommitPolicy::Manual, QueryCacheLimits::default()).await
 }
 
-/// Open an existing index with an explicit auto-commit policy (Issue #890).
+/// Open an existing index with explicit settings of the engine.
 ///
-/// Identical to [`open_index`] but builds the engine with the given
-/// [`CommitPolicy`], so a bulk ingest can hand commit cadence to the engine
-/// (e.g. `EveryDocs(n)`) instead of committing client-side.
+/// Identical to [`open_index`] but builds the engine with the given settings:
+/// a bulk ingest hands the commit cadence to the engine (e.g. `EveryDocs(n)`)
+/// instead of committing client-side (Issue #890), and a REPL session takes
+/// the limits of the caches from its options (Issue #2105).
 ///
 /// # Arguments
 ///
 /// * `index_dir` - Path to the index directory that contains an existing index.
 /// * `commit_policy` - The engine auto-commit policy.
+/// * `query_cache_limits` - The memory that the caches of searches may take.
 ///
 /// # Returns
 ///
@@ -274,9 +278,10 @@ pub async fn open_index(index_dir: &Path) -> Result<Engine> {
 /// # Errors
 ///
 /// Same as [`open_index`].
-pub async fn open_index_with_commit_policy(
+pub async fn open_index_with(
     index_dir: &Path,
     commit_policy: CommitPolicy,
+    query_cache_limits: QueryCacheLimits,
 ) -> Result<Engine> {
     let no_index = || {
         anyhow::anyhow!(
@@ -310,6 +315,7 @@ pub async fn open_index_with_commit_policy(
     };
     let engine = Engine::builder(storage, schema)
         .commit_policy(commit_policy)
+        .query_cache_limits(query_cache_limits)
         .persist_schema_with(schema_persist_hook(index_dir))
         .build()
         .await?;

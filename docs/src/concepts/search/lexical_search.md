@@ -883,7 +883,10 @@ let config = LexicalIndexConfig::builder()
     .build();
 ```
 
-The server, the CLI and the language bindings use the default budget.
+The server takes the budget from
+[`[index.query_cache]`](../../laurus-server/configuration.md#indexquery_cache-section), and
+`laurus serve` and [`laurus repl`](../../laurus-cli/commands.md#repl) from
+`--max-filter-cache-memory`. The language bindings use the default.
 
 ## Parsed Query Cache
 

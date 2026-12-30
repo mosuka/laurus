@@ -1135,8 +1135,18 @@ error: invalid value '{}' for '--smoothing <JSON>': smoothing must have exactly 
 対話型 REPL セッションを開始します。詳細は [REPL](repl.md) を参照してください。
 
 ```bash
-laurus repl
+laurus repl [OPTIONS]
 ```
+
+**オプション:**
+
+| フラグ | 環境変数 | デフォルト | 説明 |
+| :--- | :--- | :--- | :--- |
+| `--max-cache-memory <BYTES>` | `LAURUS_MAX_CACHE_MEMORY` | `536870912` | 検索した語の posting list と統計が、インデックス全体で使うメモリの上限（`0` で無効） |
+| `--max-filter-cache-memory <BYTES>` | `LAURUS_MAX_FILTER_CACHE_MEMORY` | `134217728` | filter がマッチしたドキュメントが、インデックス全体で使うメモリの上限（`0` で無効） |
+
+`serve` にも同じ 2 つのオプションがあります。ほかのコマンドは、実行のたびにインデックスを
+開き直すので、キャッシュが次の検索に使われることがなく、このオプションはありません。
 
 ---
 

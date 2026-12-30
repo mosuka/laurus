@@ -151,7 +151,10 @@ let engine = Engine::builder(storage, schema)
 
 The limits belong to the engine, not to the index: they stay in effect while
 the engine is open, also after commits and schema changes, and are not saved.
-`engine.query_cache_limits()` returns them.
+`engine.query_cache_limits()` returns them. The server takes them from
+[`[index.query_cache]`](../laurus-server/configuration.md#indexquery_cache-section),
+and `laurus serve` and [`laurus repl`](../laurus-cli/commands.md#repl) from their
+options.
 
 ### Build Lifecycle
 

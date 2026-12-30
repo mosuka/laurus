@@ -10,8 +10,8 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 use laurus::spelling::Smoothing;
 use laurus::{
-    LaurusError, SpellCorrection, StringDistance, SuggestMode, SuggestWordComparator,
-    TrackTotalHits,
+    LaurusError, QueryCacheLimits, SpellCorrection, StringDistance, SuggestMode,
+    SuggestWordComparator, TrackTotalHits,
 };
 
 use crate::output::OutputFormat;
@@ -60,7 +60,7 @@ pub enum Command {
     // Boxed: its many options make it far larger than the other commands.
     SuggestPhrase(Box<SuggestPhraseCommand>),
     /// Start an interactive REPL session.
-    Repl,
+    Repl(ReplCommand),
     /// Start the gRPC server.
     Serve(ServeCommand),
     /// Start the MCP (Model Context Protocol) server on stdio.
@@ -410,6 +410,53 @@ pub struct ServeCommand {
     /// stops it.
     #[arg(long = "search-timeout-ms", env = "LAURUS_SEARCH_TIMEOUT_MS")]
     pub search_timeout_ms: Option<u64>,
+
+    /// Limits of the caches of searches.
+    #[command(flatten)]
+    pub query_cache: QueryCacheArgs,
+}
+
+// --- Repl ---
+
+/// CLI arguments for the `repl` subcommand.
+#[derive(Parser)]
+pub struct ReplCommand {
+    /// Limits of the caches of searches.
+    #[command(flatten)]
+    pub query_cache: QueryCacheArgs,
+}
+
+// --- Limits of the caches ---
+
+/// Limits of the memory that the caches of searches take (Issue #2105), for
+/// the commands whose process runs more than one search. The others open the
+/// index anew every time, so that nothing they cache is used again.
+#[derive(clap::Args, Debug, Clone, Copy, Default)]
+pub struct QueryCacheArgs {
+    /// Memory, in bytes, that the posting lists and the statistics of the
+    /// terms searched may take for the whole index (default 536870912, 512
+    /// MiB; 0 turns these caches off).
+    #[arg(long, value_name = "BYTES", env = "LAURUS_MAX_CACHE_MEMORY")]
+    pub max_cache_memory: Option<usize>,
+
+    /// Memory, in bytes, that the documents filters match may take for the
+    /// whole index (default 134217728, 128 MiB; 0 turns this cache off).
+    #[arg(long, value_name = "BYTES", env = "LAURUS_MAX_FILTER_CACHE_MEMORY")]
+    pub max_filter_cache_memory: Option<usize>,
+}
+
+impl QueryCacheArgs {
+    /// The engine's default limits, with each limit given in place of its
+    /// default.
+    pub fn to_limits(self) -> QueryCacheLimits {
+        let defaults = QueryCacheLimits::default();
+        QueryCacheLimits {
+            max_cache_memory: self.max_cache_memory.unwrap_or(defaults.max_cache_memory),
+            max_filter_cache_memory: self
+                .max_filter_cache_memory
+                .unwrap_or(defaults.max_filter_cache_memory),
+        }
+    }
 }
 
 // --- Search ---
@@ -831,13 +878,64 @@ fn reason(error: LaurusError) -> String {
 #[cfg(test)]
 mod tests {
     use clap::Parser;
-    use laurus::TrackTotalHits;
+    use laurus::{QueryCacheLimits, TrackTotalHits};
 
     use laurus::{StringDistance, SuggestMode, SuggestWordComparator};
 
     use super::{Cli, Command, SearchCommand, SuggestCommand, SuggestPhraseCommand};
     use laurus::SpellCorrection;
     use laurus::spelling::Smoothing;
+
+    /// Issue #2105: `repl` takes the limits of the caches as `serve` does, on
+    /// the command line and from the environment. A command that runs one
+    /// search has no use for them.
+    #[test]
+    fn repl_and_serve_take_the_limits_of_the_caches() {
+        let repl = |args: &[&str]| {
+            let cli = Cli::try_parse_from(["laurus", "repl"].iter().chain(args)).unwrap();
+            match cli.command {
+                Command::Repl(repl) => repl.query_cache.to_limits(),
+                _ => unreachable!("parsed a repl command"),
+            }
+        };
+        let defaults = QueryCacheLimits::default();
+        assert_eq!(repl(&[]), defaults);
+        assert_eq!(
+            repl(&["--max-cache-memory", "1000"]),
+            QueryCacheLimits {
+                max_cache_memory: 1000,
+                ..defaults
+            }
+        );
+        assert_eq!(
+            repl(&["--max-filter-cache-memory", "0"]),
+            QueryCacheLimits {
+                max_filter_cache_memory: 0,
+                ..defaults
+            }
+        );
+        assert!(Cli::try_parse_from(["laurus", "repl", "--max-cache-memory", "1GB"]).is_err());
+        assert!(Cli::try_parse_from(["laurus", "search", "a", "--max-cache-memory", "1"]).is_err());
+
+        let command = <Cli as clap::CommandFactory>::command();
+        for name in ["repl", "serve"] {
+            let subcommand = command.find_subcommand(name).unwrap();
+            for (option, variable) in [
+                ("max-cache-memory", "LAURUS_MAX_CACHE_MEMORY"),
+                ("max-filter-cache-memory", "LAURUS_MAX_FILTER_CACHE_MEMORY"),
+            ] {
+                let arg = subcommand
+                    .get_arguments()
+                    .find(|arg| arg.get_long() == Some(option))
+                    .unwrap();
+                assert_eq!(
+                    arg.get_env().and_then(|name| name.to_str()),
+                    Some(variable),
+                    "{name} --{option}"
+                );
+            }
+        }
+    }
 
     fn serve_max_result_window(args: &[&str]) -> Result<Option<usize>, clap::Error> {
         let cli = Cli::try_parse_from(["laurus", "serve"].iter().chain(args))?;

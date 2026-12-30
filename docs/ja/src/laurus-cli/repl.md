@@ -23,6 +23,13 @@ Use 'create index <schema_path>' to create one, or 'help' for commands.
 laurus>
 ```
 
+セッションは、検索で読んだものを残し、次の検索を速くします。そのためのメモリの上限は、
+[`--max-cache-memory` と `--max-filter-cache-memory`](commands.md#repl) で変えられます:
+
+```bash
+laurus --index-dir ./my_index repl --max-cache-memory 1073741824
+```
+
 ## 利用可能なコマンド
 
 コマンドは CLI と同じ `<操作> <リソース>` の順序に従います。

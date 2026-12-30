@@ -10,10 +10,10 @@ use tokio::sync::RwLock;
 use tonic::{Code, Request};
 
 use laurus::{
-    CommitPolicy, DistanceMetric, Document, FieldOption, FlatOption, MultiVectorOption, Schema,
-    TextOption, WalSyncPolicy,
+    DistanceMetric, Document, FieldOption, FlatOption, MultiVectorOption, Schema, TextOption,
 };
 use laurus_server::config::DEFAULT_MAX_RESULT_WINDOW;
+use laurus_server::config::EngineOptions;
 use laurus_server::convert::search::rescore_params_from_json;
 use laurus_server::convert::{document as doc_convert, schema as schema_convert};
 use laurus_server::proto::laurus::v1::document_service_server::DocumentService as _;
@@ -56,9 +56,7 @@ async fn search_service(dir: &tempfile::TempDir) -> SearchService {
     IndexService {
         engine: engine.clone(),
         data_dir: dir.path().join("data"),
-        wal_policy: WalSyncPolicy::PerRecord,
-        commit_policy: CommitPolicy::Manual,
-        query_limits: laurus::QueryLimits::default(),
+        engine_options: EngineOptions::default(),
     }
     .create_index(Request::new(CreateIndexRequest {
         schema: Some(schema_convert::to_proto(&schema)),

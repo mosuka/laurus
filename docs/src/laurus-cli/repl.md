@@ -23,6 +23,14 @@ Use 'create index <schema_path>' to create one, or 'help' for commands.
 laurus>
 ```
 
+The session keeps what its searches read, so that later ones are faster. To
+change how much memory that may take, pass
+[`--max-cache-memory` and `--max-filter-cache-memory`](commands.md#repl):
+
+```bash
+laurus --index-dir ./my_index repl --max-cache-memory 1073741824
+```
+
 ## Available Commands
 
 Commands follow the same `<operation> <resource>` ordering as the CLI.

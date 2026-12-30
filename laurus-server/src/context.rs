@@ -11,10 +11,9 @@ use std::sync::Arc;
 use anyhow::Context;
 use laurus::index_dir::{IndexDirClaim, IndexDirError, STORE_DIR, schema_exists};
 use laurus::storage::file::FileStorageConfig;
-use laurus::{
-    CommitPolicy, Engine, LaurusError, QueryLimits, Schema, StorageConfig, StorageFactory,
-    WalSyncPolicy,
-};
+use laurus::{Engine, LaurusError, Schema, StorageConfig, StorageFactory};
+
+use crate::config::EngineOptions;
 
 /// Build a [`laurus::SchemaPersistHook`] that writes `schema.toml` inside
 /// `data_dir` (Issue #1078).
@@ -47,10 +46,7 @@ fn schema_persist_hook(data_dir: &Path) -> laurus::SchemaPersistHook {
 ///
 /// * `data_dir`  - Root directory where the index files will be stored.
 /// * `schema`    - The schema definition describing the index fields.
-/// * `wal_policy` - WAL durability policy threaded into the engine builder.
-/// * `commit_policy` - Auto-commit policy threaded into the engine builder.
-/// * `query_limits` - Limits on one search or suggest request (Issue #1965),
-///   threaded into the engine builder.
+/// * `options`   - The settings the engine is built with.
 ///
 /// # Returns
 ///
@@ -76,9 +72,7 @@ fn schema_persist_hook(data_dir: &Path) -> laurus::SchemaPersistHook {
 pub async fn create_index(
     data_dir: &Path,
     schema: &Schema,
-    wal_policy: WalSyncPolicy,
-    commit_policy: CommitPolicy,
-    query_limits: QueryLimits,
+    options: EngineOptions,
 ) -> Result<Engine, IndexDirError> {
     let already_exists = || IndexDirError::AlreadyExists {
         path: data_dir.to_path_buf(),
@@ -99,10 +93,8 @@ pub async fn create_index(
 
         // schema.toml, then store/, durably and in that order (Issue #1587).
         let storage = claim.create_schema_and_store(schema)?;
-        let engine = Engine::builder(storage, schema.clone())
-            .wal_sync_policy(wal_policy)
-            .commit_policy(commit_policy)
-            .query_limits(query_limits)
+        let engine = options
+            .apply(Engine::builder(storage, schema.clone()))
             .persist_schema_with(schema_persist_hook(data_dir))
             .build()
             .await?;
@@ -141,10 +133,7 @@ pub fn index_exists(data_dir: &Path) -> Result<bool, IndexDirError> {
 /// # Arguments
 ///
 /// * `data_dir`  - Root directory of an existing index.
-/// * `wal_policy` - WAL durability policy threaded into the engine builder.
-/// * `commit_policy` - Auto-commit policy threaded into the engine builder.
-/// * `query_limits` - Limits on one search or suggest request (Issue #1965),
-///   threaded into the engine builder.
+/// * `options`   - The settings the engine is built with.
 ///
 /// # Returns
 ///
@@ -161,12 +150,7 @@ pub fn index_exists(data_dir: &Path) -> Result<bool, IndexDirError> {
 /// ([`IndexDirError::Io`], Issue #1913), if another call holds the
 /// directory's claim ([`IndexDirError::InUse`]), if the schema file cannot
 /// be read or parsed, or if the engine fails to initialise.
-pub async fn open_index(
-    data_dir: &Path,
-    wal_policy: WalSyncPolicy,
-    commit_policy: CommitPolicy,
-    query_limits: QueryLimits,
-) -> anyhow::Result<Engine> {
+pub async fn open_index(data_dir: &Path, options: EngineOptions) -> anyhow::Result<Engine> {
     let no_index = || {
         anyhow::anyhow!(
             "No index found at {}. Create one first via the CreateIndex RPC.",
@@ -189,10 +173,8 @@ pub async fn open_index(
     let store_path = data_dir.join(STORE_DIR);
     let storage_config = StorageConfig::File(FileStorageConfig::new(&store_path));
     let storage = StorageFactory::open(storage_config)?;
-    let engine = Engine::builder(storage, schema)
-        .wal_sync_policy(wal_policy)
-        .commit_policy(commit_policy)
-        .query_limits(query_limits)
+    let engine = options
+        .apply(Engine::builder(storage, schema))
         .persist_schema_with(schema_persist_hook(data_dir))
         .build()
         .await?;
@@ -272,16 +254,10 @@ mod tests {
         let data_dir = dir.path().join("idx");
         let bad_schema = Schema::from_toml(MALFORMED_REGEX_SCHEMA_TOML).unwrap();
 
-        let err = create_index(
-            &data_dir,
-            &bad_schema,
-            WalSyncPolicy::default(),
-            CommitPolicy::default(),
-            laurus::QueryLimits::default(),
-        )
-        .await
-        .map(|_engine| ())
-        .unwrap_err();
+        let err = create_index(&data_dir, &bad_schema, EngineOptions::default())
+            .await
+            .map(|_engine| ())
+            .unwrap_err();
         assert!(
             format!("{err:#}").contains("Failed to resolve analyzer for field 'body'"),
             "got: {err:#}"
@@ -291,15 +267,9 @@ mod tests {
             "a build failure in a directory this call created must leave nothing behind"
         );
 
-        create_index(
-            &data_dir,
-            &Schema::new(),
-            WalSyncPolicy::default(),
-            CommitPolicy::default(),
-            laurus::QueryLimits::default(),
-        )
-        .await
-        .expect("retry with a fixed schema must succeed without deleting anything by hand");
+        create_index(&data_dir, &Schema::new(), EngineOptions::default())
+            .await
+            .expect("retry with a fixed schema must succeed without deleting anything by hand");
     }
 
     #[tokio::test]
@@ -311,16 +281,10 @@ mod tests {
         std::fs::write(data_dir.join("README.txt"), b"keep me").unwrap();
 
         let bad_schema = Schema::from_toml(MALFORMED_REGEX_SCHEMA_TOML).unwrap();
-        create_index(
-            &data_dir,
-            &bad_schema,
-            WalSyncPolicy::default(),
-            CommitPolicy::default(),
-            laurus::QueryLimits::default(),
-        )
-        .await
-        .map(|_engine| ())
-        .unwrap_err();
+        create_index(&data_dir, &bad_schema, EngineOptions::default())
+            .await
+            .map(|_engine| ())
+            .unwrap_err();
 
         assert!(
             data_dir.join("README.txt").is_file(),
@@ -332,7 +296,7 @@ mod tests {
 
     /// Issue #1504: `policy = "interval"` without `interval_ms` disables
     /// auto-commit, as the config docs say, on the path the server takes:
-    /// the config file, `to_policy`, then `create_index`. The engine used to
+    /// the config file, `engine_options`, then `create_index`. The engine used to
     /// start a zero-interval timer that committed back to back.
     #[tokio::test(flavor = "multi_thread")]
     async fn interval_policy_without_interval_ms_never_auto_commits() {
@@ -352,15 +316,9 @@ mod tests {
         let schema = Schema::builder()
             .add_text_field("title", TextOption::default())
             .build();
-        let engine = create_index(
-            &data_dir,
-            &schema,
-            config.index.wal.to_policy(),
-            config.index.commit.to_policy(),
-            laurus::QueryLimits::default(),
-        )
-        .await
-        .unwrap();
+        let engine = create_index(&data_dir, &schema, config.index.engine_options())
+            .await
+            .unwrap();
 
         engine
             .put_document("d1", Document::builder().add_text("title", "zero").build())
@@ -405,26 +363,15 @@ mod tests {
     async fn open_index_syncs_schema_toml_then_the_directory() {
         let root = tempfile::tempdir().unwrap();
         let data_dir = root.path().join("idx");
-        let engine = create_index(
-            &data_dir,
-            &Schema::new(),
-            WalSyncPolicy::default(),
-            CommitPolicy::default(),
-            laurus::QueryLimits::default(),
-        )
-        .await
-        .unwrap();
+        let engine = create_index(&data_dir, &Schema::new(), EngineOptions::default())
+            .await
+            .unwrap();
         drop(engine);
 
         let trace = SyncTrace::start();
-        let engine = open_index(
-            &data_dir,
-            WalSyncPolicy::default(),
-            CommitPolicy::default(),
-            laurus::QueryLimits::default(),
-        )
-        .await
-        .unwrap();
+        let engine = open_index(&data_dir, EngineOptions::default())
+            .await
+            .unwrap();
         drop(engine);
 
         assert_eq!(
@@ -447,15 +394,9 @@ mod tests {
         let tmp_path = data_dir.join(laurus::index_dir::SCHEMA_TMP_FILE);
 
         let trace = SyncTrace::start();
-        create_index(
-            &data_dir,
-            &Schema::new(),
-            WalSyncPolicy::default(),
-            CommitPolicy::default(),
-            laurus::QueryLimits::default(),
-        )
-        .await
-        .unwrap();
+        create_index(&data_dir, &Schema::new(), EngineOptions::default())
+            .await
+            .unwrap();
 
         assert_eq!(
             outside_store(trace.events(), &data_dir),
@@ -484,16 +425,10 @@ mod tests {
         let bad_schema = Schema::from_toml(MALFORMED_REGEX_SCHEMA_TOML).unwrap();
 
         let trace = SyncTrace::start();
-        let err = create_index(
-            &data_dir,
-            &bad_schema,
-            WalSyncPolicy::default(),
-            CommitPolicy::default(),
-            laurus::QueryLimits::default(),
-        )
-        .await
-        .map(|_engine| ())
-        .unwrap_err();
+        let err = create_index(&data_dir, &bad_schema, EngineOptions::default())
+            .await
+            .map(|_engine| ())
+            .unwrap_err();
 
         assert!(
             format!("{err:#}").contains("Failed to resolve analyzer for field 'body'"),
@@ -525,15 +460,9 @@ mod tests {
     async fn schema_change_replaces_schema_toml_durably() {
         let dir = tempfile::tempdir().unwrap();
         let data_dir = dir.path().join("idx");
-        let engine = create_index(
-            &data_dir,
-            &Schema::new(),
-            WalSyncPolicy::default(),
-            CommitPolicy::default(),
-            laurus::QueryLimits::default(),
-        )
-        .await
-        .unwrap();
+        let engine = create_index(&data_dir, &Schema::new(), EngineOptions::default())
+            .await
+            .unwrap();
         let tmp_path = data_dir.join(laurus::index_dir::SCHEMA_TMP_FILE);
 
         let trace = SyncTrace::start();
