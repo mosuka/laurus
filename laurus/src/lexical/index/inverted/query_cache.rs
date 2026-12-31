@@ -55,10 +55,18 @@
 //! that matches the outer filter itself may claim the nested one; the caller
 //! computing the outer set then finds the nested key claimed and matches the
 //! nested filter over the whole index without the cache.
+//!
+//! # One lookup per search
+//!
+//! Every lookup takes the cache's lock, which all searches share. The segments
+//! of a fanned-out search each need the filter's set, so each search keeps the
+//! sets it found in a `SearchFilters` of its own, which takes no lock to
+//! read, and asks the cache for a set once (Issue
+//! [#2131](https://github.com/mosuka/laurus/issues/2131)).
 
 use std::collections::HashSet;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
 use roaring::RoaringTreemap;
@@ -421,6 +429,50 @@ fn hold(
     // Freed when this returns, without the lock.
     let _evicted = state.lock().sets.put(key.into(), held, bytes);
     filter
+}
+
+/// The cached sets that one search found, by the keys of their queries, for
+/// its segments to share (Issue #2131).
+///
+/// Every segment of a fanned-out search needs a filter's set, and a lookup in
+/// the [`QueryFilterCache`] takes the lock that all searches share: over many
+/// small segments, the searches waited for it longer than they searched.
+///
+/// A segment that needs a set which no other has found yet asks the cache, so
+/// that segments that begin at once each do. A set that the cache does not
+/// give, as while another caller computes it, is not kept: the next segment
+/// asks again.
+#[derive(Debug, Default)]
+pub(crate) struct SearchFilters {
+    /// The sets found, in the first slots. More than a query is expected to
+    /// have filters; the set of one that finds no slot is looked up in the
+    /// cache by each segment.
+    found: [OnceLock<(String, Arc<CachedFilter>)>; 4],
+}
+
+impl SearchFilters {
+    /// The set found for `key`, if any.
+    pub(crate) fn get(&self, key: &str) -> Option<&Arc<CachedFilter>> {
+        let mut found = self.found.iter().map_while(OnceLock::get);
+        found.find_map(|(kept, filter)| (kept == key).then_some(filter))
+    }
+
+    /// Keep `filter`, the set of `key`, unless it is kept already or no slot
+    /// is left.
+    pub(crate) fn keep(&self, key: String, filter: Arc<CachedFilter>) {
+        let mut entry = (key, filter);
+        for slot in &self.found {
+            match slot.set(entry) {
+                Ok(()) => return,
+                Err(refused) => entry = refused,
+            }
+            // Segments that began at once found the same set: only one of them
+            // may take a slot, or none is left for the other filters.
+            if slot.get().is_some_and(|(kept, _)| *kept == entry.0) {
+                return;
+            }
+        }
+    }
 }
 
 /// What a [`QueryFilterCache`] guards: the cached sets, and the keys whose
@@ -792,6 +844,28 @@ mod tests {
 
         assert_eq!(found(&cache.lookup_or_claim("k")), "claimed");
         assert!(cache.is_empty());
+    }
+
+    /// Issue #2131: a search keeps the set of each key once, however many
+    /// segments found it, so that every filter has a slot, and finds each set
+    /// by its own key. A set that finds no slot is not kept.
+    #[test]
+    fn a_search_keeps_the_set_of_each_key_once() {
+        let filter = |id: u64| Arc::new(CachedFilter::new(Arc::new(set(&[id])), 1));
+        let search = SearchFilters::default();
+        assert!(search.get("0").is_none());
+        let slots = search.found.len() as u64;
+        for id in 0..=slots {
+            for _ in 0..2 * slots {
+                search.keep(id.to_string(), filter(id));
+            }
+        }
+        for id in 0..slots {
+            let kept = search.get(&id.to_string());
+            let docs = kept.map(|filter| filter.docs().iter().collect::<Vec<_>>());
+            assert_eq!(docs, Some(vec![id]), "filter {id}");
+        }
+        assert!(search.get(&slots.to_string()).is_none(), "no slot was left");
     }
 
     /// Issue #1884: a disabled cache claims nothing, so its callers compute

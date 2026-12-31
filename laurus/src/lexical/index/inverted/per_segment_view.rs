@@ -51,7 +51,7 @@ use crate::error::Result;
 use crate::lexical::core::document::Document;
 use crate::lexical::index::inverted::core::automaton::Automaton;
 use crate::lexical::index::inverted::filter_docs::FilterDocs;
-use crate::lexical::index::inverted::query_cache::CachedFilter;
+use crate::lexical::index::inverted::query_cache::{CachedFilter, SearchFilters};
 use crate::lexical::index::inverted::reader::{
     InvertedIndexReader, SegmentFieldLengths, SegmentReader,
 };
@@ -79,10 +79,11 @@ type GlobalTermInfoFn = dyn Fn(&str, &str) -> Result<Option<ReaderTermInfo>> + S
 /// itself instead of draining the whole index or waiting for the set.
 type GlobalMatchingDocIdsFn = dyn Fn(&dyn Query) -> Result<Option<Arc<CachedFilter>>> + Send + Sync;
 
-/// What the views of one reader's segments share: the whole reader's
-/// `doc_count` and `max_doc`, its term statistics for IDF (#476), and its
-/// cached filter sets (#764). [`Self::view`] makes the
-/// [`PerSegmentReaderView`] of one of the reader's segments.
+/// What the views of one reader's segments share in one search: the whole
+/// reader's `doc_count` and `max_doc`, its term statistics for IDF (#476), and
+/// its cached filter sets (#764), each looked up once for all of them (Issue
+/// #2131). [`Self::view`] makes the [`PerSegmentReaderView`] of one of the
+/// reader's segments.
 #[derive(Clone)]
 pub(crate) struct SegmentViews {
     doc_count: u64,
@@ -100,6 +101,7 @@ impl SegmentViews {
     pub(crate) fn new(reader: &Arc<dyn LexicalIndexReader>) -> Self {
         let term_reader = Arc::clone(reader);
         let cache_reader = Arc::clone(reader);
+        let filters = SearchFilters::default();
         SegmentViews {
             doc_count: reader.doc_count(),
             max_doc: reader.max_doc(),
@@ -111,7 +113,7 @@ impl SegmentViews {
             matching_doc_ids: Arc::new(
                 move |query: &dyn Query| -> Result<Option<Arc<CachedFilter>>> {
                     match cache_reader.as_any().downcast_ref::<InvertedIndexReader>() {
-                        Some(inverted) => inverted.cached_matching_doc_ids(query),
+                        Some(inverted) => inverted.cached_matching_doc_ids(query, Some(&filters)),
                         None => Ok(None),
                     }
                 },

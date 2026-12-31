@@ -34,7 +34,7 @@ use crate::lexical::index::inverted::id_filter::{
 };
 use crate::lexical::index::inverted::liveness::{LexicalLiveness, SegmentLiveness};
 use crate::lexical::index::inverted::posting_cache::PostingCache;
-use crate::lexical::index::inverted::query_cache::{CachedFilter, QueryFilterCache};
+use crate::lexical::index::inverted::query_cache::{CachedFilter, QueryFilterCache, SearchFilters};
 use crate::lexical::index::inverted::segment::{Membership, SegmentInfo, SegmentKey};
 use crate::lexical::index::inverted::segment_reader_cache::{SegmentLease, SegmentReaderCache};
 use crate::lexical::index::structures::bkd_tree::{BKDReader, BKDTree};
@@ -3213,6 +3213,10 @@ impl InvertedIndexReader {
 
     /// Snapshot of the query / filter result cache hit / miss counters, and of
     /// the heap it takes (Issue #578).
+    ///
+    /// The counters count lookups. A search over several segments looks a
+    /// filter's set up once, and shares it among its segments; only those that
+    /// begin at once may each look it up (Issue #2131).
     pub fn query_cache_stats(
         &self,
     ) -> crate::lexical::index::inverted::query_cache::QueryFilterCacheStats {
@@ -3228,6 +3232,13 @@ impl InvertedIndexReader {
     /// claimed by another, such as another segment of the same fanned-out
     /// search, gets `None` at once, and matches the query itself, instead of
     /// waiting for the set (Issue #1884).
+    ///
+    /// # Arguments
+    ///
+    /// * `query` - The query whose matching document set is requested.
+    /// * `search` - The sets that the search asking found before, which are
+    ///   asked first, and where a set found in the cache is kept for its other
+    ///   segments (Issue #2131).
     ///
     /// # Returns
     ///
@@ -3245,6 +3256,7 @@ impl InvertedIndexReader {
     pub(crate) fn cached_matching_doc_ids(
         &self,
         query: &dyn Query,
+        search: Option<&SearchFilters>,
     ) -> Result<Option<Arc<CachedFilter>>> {
         use crate::lexical::index::inverted::query_cache::Lookup;
 
@@ -3255,11 +3267,18 @@ impl InvertedIndexReader {
             let filter = CachedFilter::new(self.matching_doc_ids(query)?, self.segment_count());
             return Ok(Some(Arc::new(filter)));
         };
-        match self.query_cache.lookup_or_claim(&key) {
-            Lookup::Hit(filter) => Ok(Some(filter)),
-            Lookup::Claimed(claim) => Ok(Some(claim.put(self.drain_matching(query)?))),
-            Lookup::Unavailable => Ok(None),
+        if let Some(filter) = search.and_then(|search| search.get(&key)) {
+            return Ok(Some(Arc::clone(filter)));
         }
+        let filter = match self.query_cache.lookup_or_claim(&key) {
+            Lookup::Hit(filter) => filter,
+            Lookup::Claimed(claim) => claim.put(self.drain_matching(query)?),
+            Lookup::Unavailable => return Ok(None),
+        };
+        if let Some(search) = search {
+            search.keep(key, Arc::clone(&filter));
+        }
+        Ok(Some(filter))
     }
 
     /// Return the set of document ids matching `query` within this reader
