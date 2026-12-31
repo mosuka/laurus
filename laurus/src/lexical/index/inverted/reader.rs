@@ -28,12 +28,13 @@ use crate::lexical::index::inverted::core::terms::{
     InvertedIndexTerms, MergedInvertedIndexTerms, TermDictionaryAccess, Terms,
 };
 use crate::lexical::index::inverted::deleted_docs::DeletedDocs;
+use crate::lexical::index::inverted::filter_docs::FilterDocs;
 use crate::lexical::index::inverted::id_filter::{
     CommittedIdFilter, ID_FIELD, IdCheck, SegmentIdFilter, id_key_hash,
 };
 use crate::lexical::index::inverted::liveness::{LexicalLiveness, SegmentLiveness};
 use crate::lexical::index::inverted::posting_cache::PostingCache;
-use crate::lexical::index::inverted::query_cache::QueryFilterCache;
+use crate::lexical::index::inverted::query_cache::{CachedFilter, QueryFilterCache};
 use crate::lexical::index::inverted::segment::{Membership, SegmentInfo, SegmentKey};
 use crate::lexical::index::inverted::segment_reader_cache::{SegmentLease, SegmentReaderCache};
 use crate::lexical::index::structures::bkd_tree::{BKDReader, BKDTree};
@@ -1544,34 +1545,29 @@ impl SegmentReader {
         })
     }
 
-    /// The documents of `docs` that this segment holds live (Issue #1743):
-    /// `docs` ∩ [`Self::live_doc_ids`].
+    /// The documents of `filter`, cached for the whole index, that this
+    /// segment, the reader's at `position`, holds live (Issue #1743): the set
+    /// ∩ [`Self::live_doc_ids`], read in the set (Issue #2128). `None` when the
+    /// ids the segment holds are unknown.
     ///
-    /// Costs what the smaller of the two takes to read. A set no larger than
-    /// the segment is read from the segment's first id to its last, each id
-    /// checked against what the segment holds and its deletions; a larger
-    /// one is intersected with the segment's live documents.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a segment of unknown membership cannot read its
-    /// stored documents.
-    pub(crate) fn live_docs_among(&self, docs: &RoaringTreemap) -> Result<RoaringTreemap> {
-        let info = &self.info;
-        let membership = self.membership();
-        if matches!(membership, Membership::Unknown) || docs.len() > info.doc_count {
-            let mut live = self.live_doc_ids()?;
-            live &= docs;
-            return Ok(live);
-        }
-        let mut ids = docs.iter();
-        ids.advance_to(info.min_doc_id);
-        let held = ids
-            .take_while(|&id| id <= info.max_doc_id)
-            .filter(|&id| membership.holds(id) == Some(true))
-            .filter(|&id| !self.deleted_docs.as_ref().is_some_and(|d| d.contains(id)));
-        Ok(RoaringTreemap::from_sorted_iter(held)
-            .unwrap_or_else(|_| unreachable!("a treemap iterates its ids in ascending order")))
+    /// The first call for a filter counts them, and the count is kept with the
+    /// set. No copy of what the segment holds is made for it: a filter that
+    /// differs on every search is counted on every search.
+    pub(crate) fn filter_docs(&self, filter: &CachedFilter, position: usize) -> Option<FilterDocs> {
+        let (info, membership) = (&self.info, self.membership());
+        let docs = filter.docs();
+        let deleted = self.deletions();
+        let count = filter.count_in(position, || {
+            let held =
+                |ids: &RoaringTreemap| membership.held_among(ids, info.min_doc_id, info.max_doc_id);
+            // The set has a deleted id when another segment holds it live.
+            let gone = match &deleted {
+                Some(deleted) => held(&(&**docs & deleted.ids()))?,
+                None => 0,
+            };
+            Some(held(docs)? - gone)
+        })?;
+        FilterDocs::of_segment(Arc::clone(docs), info, membership, deleted, count)
     }
 
     /// Check whether a global doc_id is marked as deleted in this segment.
@@ -3175,11 +3171,13 @@ impl InvertedIndexReader {
         config: InvertedIndexReaderConfig,
     ) -> Self {
         let total_doc_count = segments.iter().map(|info| info.doc_count).sum();
+        let query_cache = QueryFilterCache::new(config.max_filter_cache_memory)
+            .with_segments(segment_readers.len());
         InvertedIndexReader {
             segment_readers,
             segment_infos: segments,
             cache_manager: Arc::new(CacheManager::new(config.cache_budget().term_info)),
-            query_cache: Arc::new(QueryFilterCache::new(config.max_filter_cache_memory)),
+            query_cache: Arc::new(query_cache),
             config,
             closed: Arc::new(AtomicBool::new(false)),
             total_doc_count,
@@ -3221,8 +3219,9 @@ impl InvertedIndexReader {
         self.query_cache.stats()
     }
 
-    /// The cached set of `query`, as [`Self::matching_doc_ids`] gives it, when
-    /// this reader keeps a query / filter cache.
+    /// The filter of the cached set of `query`, which is the set that
+    /// [`Self::matching_doc_ids`] gives, when this reader keeps a query /
+    /// filter cache.
     ///
     /// On a miss, the caller that claims the query's key drains the query
     /// over this reader and caches the set. A caller that finds the key
@@ -3246,17 +3245,18 @@ impl InvertedIndexReader {
     pub(crate) fn cached_matching_doc_ids(
         &self,
         query: &dyn Query,
-    ) -> Result<Option<Arc<RoaringTreemap>>> {
+    ) -> Result<Option<Arc<CachedFilter>>> {
         use crate::lexical::index::inverted::query_cache::Lookup;
 
         if !self.query_cache.is_enabled() {
             return Ok(None);
         }
         let Some(key) = query.cache_key() else {
-            return self.matching_doc_ids(query).map(Some);
+            let filter = CachedFilter::new(self.matching_doc_ids(query)?, self.segment_count());
+            return Ok(Some(Arc::new(filter)));
         };
         match self.query_cache.lookup_or_claim(&key) {
-            Lookup::Hit(set) => Ok(Some(set)),
+            Lookup::Hit(filter) => Ok(Some(filter)),
             Lookup::Claimed(claim) => Ok(Some(claim.put(self.drain_matching(query)?))),
             Lookup::Unavailable => Ok(None),
         }

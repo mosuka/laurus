@@ -1,4 +1,5 @@
-//! Issue #2101: the heap that a reader's cache of filter results holds.
+//! Issue #2101: the heap that a reader's cache of filter results holds, and
+//! Issue #2128: the heap that a search takes to read it.
 //!
 //! The cache stays within `max_filter_cache_memory`, whatever the number of
 //! documents that the filters match, and reports what it holds. Before, it was
@@ -15,13 +16,18 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use laurus::Document;
-use laurus::lexical::core::field::{FieldOption, IntegerOption};
+use laurus::lexical::core::field::{FieldOption, IntegerOption, TextOption};
 use laurus::lexical::index::LexicalIndex;
 use laurus::lexical::index::config::InvertedIndexConfig;
 use laurus::lexical::index::inverted::InvertedIndex;
 use laurus::lexical::index::inverted::query_cache::QueryFilterCache;
 use laurus::lexical::index::inverted::reader::InvertedIndexReader;
+use laurus::lexical::index::inverted::searcher::InvertedIndexSearcher;
+use laurus::lexical::query::Query;
+use laurus::lexical::query::boolean::BooleanQuery;
+use laurus::lexical::query::collector::{Collector, TopDocsCollector};
 use laurus::lexical::query::range::NumericRangeQuery;
+use laurus::lexical::query::term::TermQuery;
 use laurus::lexical::reader::LexicalIndexReader;
 use laurus::storage::memory::{MemoryStorage, MemoryStorageConfig};
 use roaring::RoaringTreemap;
@@ -215,6 +221,48 @@ fn a_set_that_does_not_fit_leaves_only_its_key() {
     assert!(held < 10 * 200, "{held} bytes held for ten keys");
 }
 
+/// An index of `docs` documents in `segments` segments, whose filter cache has
+/// `max_filter_cache_memory` bytes. The field `n` of a document is its number,
+/// and one in 500 has the word "rare".
+fn index_of(docs: i64, segments: i64, max_filter_cache_memory: usize) -> InvertedIndex {
+    let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+    let fields = HashMap::from([
+        ("n".into(), FieldOption::Integer(IntegerOption::default())),
+        ("body".into(), FieldOption::Text(TextOption::default())),
+    ]);
+    let config = InvertedIndexConfig {
+        fields,
+        max_filter_cache_memory,
+        // Only the commits make segments.
+        max_buffered_docs: usize::MAX,
+        ..InvertedIndexConfig::default()
+    };
+    let index = InvertedIndex::create(storage, config).unwrap();
+    let mut writer = index.writer().unwrap();
+    for n in 0..docs {
+        let mut doc = Document::builder().add_integer("n", n);
+        if n % 500 == 499 {
+            doc = doc.add_text("body", "rare");
+        }
+        writer.add_document(doc.build()).unwrap();
+        if (n + 1) % (docs / segments) == 0 {
+            writer.commit().unwrap();
+        }
+    }
+    writer.commit().unwrap();
+    index
+}
+
+/// `reader` as what it is.
+fn inverted(reader: &Arc<dyn LexicalIndexReader>) -> &InvertedIndexReader {
+    reader.as_any().downcast_ref().unwrap()
+}
+
+/// The documents whose number is at least `n`.
+fn newer_than(n: i64) -> NumericRangeQuery {
+    NumericRangeQuery::i64_range("n", Some(n), None)
+}
+
 /// The same through a reader, whose index sets the budget: a filter that
 /// differs on every search, as "newer than an hour ago" does, leaves the heap
 /// of the reader within the budget, and a filter that is repeated is served
@@ -224,34 +272,9 @@ fn a_reader_keeps_its_filter_results_within_the_budget() {
     const DOCS: i64 = 12_000;
     const FILTERS: i64 = 600;
     const BUDGET: usize = 500_000;
-    let index_of = |max_filter_cache_memory: usize| {
-        let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
-        let option = FieldOption::Integer(IntegerOption::default());
-        let config = InvertedIndexConfig {
-            fields: HashMap::from([("n".to_string(), option)]),
-            max_filter_cache_memory,
-            ..InvertedIndexConfig::default()
-        };
-        let index = InvertedIndex::create(storage, config).unwrap();
-        let mut writer = index.writer().unwrap();
-        for n in 0..DOCS {
-            let doc = Document::builder().add_integer("n", n).build();
-            writer.add_document(doc).unwrap();
-            if n == DOCS / 2 {
-                writer.commit().unwrap();
-            }
-        }
-        writer.commit().unwrap();
-        index
-    };
-    let (index, uncached) = (index_of(BUDGET), index_of(0));
+    let (index, uncached) = (index_of(DOCS, 2, BUDGET), index_of(DOCS, 2, 0));
     let (reader, uncached) = (index.reader().unwrap(), uncached.reader().unwrap());
-    let inverted = |reader| -> &InvertedIndexReader {
-        let reader: &Arc<dyn LexicalIndexReader> = reader;
-        reader.as_any().downcast_ref().unwrap()
-    };
     let (reader, uncached) = (inverted(&reader), inverted(&uncached));
-    let newer_than = |n: i64| NumericRangeQuery::i64_range("n", Some(n), None);
 
     // Opens what the two segments keep open for the field.
     reader.matching_doc_ids(&newer_than(DOCS / 2 - 1)).unwrap();
@@ -284,4 +307,68 @@ fn a_reader_keeps_its_filter_results_within_the_budget() {
     }
     let without = uncached.query_cache_stats();
     assert_eq!((without.hits, without.memory_usage), (0, 0));
+}
+
+/// Issue #2128: a search takes no more heap for a cached filter that matches
+/// 100 times as many documents, whether the filter is alone or beside a word,
+/// over one segment and over several. Copying the set took 8 bytes for each
+/// document that the filter matches.
+#[test]
+fn a_search_takes_no_heap_for_the_documents_a_cached_filter_matches() {
+    const DOCS: i64 = 12_000;
+    const FEW: i64 = 100;
+    // One thread searches every segment, so that it counts what they take.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    pool.install(|| {
+        for segments in [1, 4] {
+            let reader = index_of(DOCS, segments, 1 << 20).reader().unwrap();
+            assert_eq!(inverted(&reader).segment_readers().len(), segments as usize);
+            let searcher = InvertedIndexSearcher::from_arc(Arc::clone(&reader));
+            for beside in [None, Some("rare")] {
+                // The most heap that a search takes, and its hits.
+                let search = |matched: i64| -> (i64, Vec<u64>) {
+                    let filter = newer_than(DOCS - matched);
+                    // Puts the set in the cache.
+                    let set = inverted(&reader).matching_doc_ids(&filter).unwrap();
+                    assert_eq!(set.len(), matched as u64);
+                    let mut query = BooleanQuery::new();
+                    query.add_filter(Box::new(filter));
+                    if let Some(word) = beside {
+                        query.add_must(Box::new(TermQuery::new("body", word)));
+                    }
+                    let mut last = (0, Vec::new());
+                    // The first search opens what the reader keeps open.
+                    for _ in 0..2 {
+                        let query: Box<dyn Query> = Box::new(query.clone());
+                        let before = LIVE.get();
+                        PEAK.set(before);
+                        let collector = TopDocsCollector::new(10);
+                        let found = searcher.search_with_collector(query, collector).unwrap();
+                        let taken = PEAK.get() - before;
+                        let hits = found.results().iter().map(|hit| hit.doc_id).collect();
+                        last = (taken, hits);
+                    }
+                    last
+                };
+                let what = format!("{segments} segments, beside {beside:?}");
+                let hits = inverted(&reader).query_cache_stats().hits;
+                let (few, few_hits) = search(FEW);
+                let (many, many_hits) = search(100 * FEW);
+                println!("{what}: {few} bytes for {FEW} documents, {many} for 100 times");
+                assert!(!few_hits.is_empty(), "{what}");
+                assert_eq!(many_hits.len(), 10, "{what}");
+                assert!(
+                    inverted(&reader).query_cache_stats().hits >= hits + 4,
+                    "{what}: the searches read the cache"
+                );
+                assert!(
+                    many <= few + 1_000,
+                    "{what}: {few} bytes for {FEW} documents, {many} for 100 times"
+                );
+            }
+        }
+    });
 }

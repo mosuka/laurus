@@ -43,6 +43,7 @@ pub mod core;
 pub(crate) mod deleted_docs;
 pub(crate) mod document_buffer;
 pub(crate) mod fanout;
+pub(crate) mod filter_docs;
 pub(crate) mod flushed_segments;
 #[cfg(test)]
 mod flushed_segments_tests;

@@ -501,7 +501,8 @@ pub(crate) mod test_support {
             .unwrap()
             .segment_readers()
             .iter()
-            .map(|segment| views.view(segment))
+            .enumerate()
+            .map(|(position, segment)| views.view(position, segment))
             .collect();
         (reader, segments)
     }

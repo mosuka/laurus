@@ -111,6 +111,72 @@ pub(crate) fn drain_matcher(mut matcher: Box<dyn Matcher>) -> Result<RoaringTree
     Ok(bitmap)
 }
 
+/// The documents a filter matches in one reader snapshot, and how many of them
+/// each segment holds live (Issue #2128).
+///
+/// Neither the set nor the segments of a snapshot change, so each count is
+/// taken once, by the first search that needs it, and kept with the set.
+#[derive(Debug)]
+pub(crate) struct CachedFilter {
+    /// The documents of the whole index.
+    docs: Arc<RoaringTreemap>,
+    /// The count of each segment, by its position in the reader, or
+    /// [`Self::NOT_COUNTED`].
+    counts: Box<[AtomicU64]>,
+}
+
+impl CachedFilter {
+    /// The count of a segment whose documents were not counted yet. No segment
+    /// holds as many: a doc id is less than it.
+    const NOT_COUNTED: u64 = u64::MAX;
+
+    /// The filter that matches `docs` in an index of `segments` segments, none
+    /// of which was counted.
+    pub(crate) fn new(docs: Arc<RoaringTreemap>, segments: usize) -> Self {
+        let counts = (0..segments).map(|_| AtomicU64::new(Self::NOT_COUNTED));
+        CachedFilter {
+            docs,
+            counts: counts.collect(),
+        }
+    }
+
+    /// The documents of the whole index.
+    pub(crate) fn docs(&self) -> &Arc<RoaringTreemap> {
+        &self.docs
+    }
+
+    /// How many of the documents the segment at `position` holds live, which
+    /// `count` counts when no caller did before.
+    ///
+    /// Callers that find no count at the same time each count, and find the
+    /// same: none waits for another. Returns `None` when `count` does, after
+    /// which the next caller counts.
+    pub(crate) fn count_in(
+        &self,
+        position: usize,
+        count: impl FnOnce() -> Option<u64>,
+    ) -> Option<u64> {
+        let kept = &self.counts[position];
+        let known = kept.load(Ordering::Relaxed);
+        if known != Self::NOT_COUNTED {
+            return Some(known);
+        }
+        let counted = count()?;
+        kept.store(counted, Ordering::Relaxed);
+        Some(counted)
+    }
+
+    /// The heap bytes that the filter of a copy of `docs` takes, shared, in an
+    /// index of `segments` segments.
+    fn shared_bytes(docs: &RoaringTreemap, segments: usize) -> usize {
+        let counts = 2 * std::mem::size_of::<usize>();
+        counts
+            + std::mem::size_of::<Self>()
+            + segments * std::mem::size_of::<AtomicU64>()
+            + shared_copy_bytes(docs)
+    }
+}
+
 /// An LRU cache mapping a query's canonical cache key to the set of document
 /// ids it matches within one reader snapshot, bounded by the heap bytes it
 /// takes (Issue #2101).
@@ -126,6 +192,9 @@ pub struct QueryFilterCache {
     /// The map and the claimed keys, or `None` when caching is disabled
     /// (budget 0).
     inner: Option<Mutex<CacheState>>,
+    /// The number of segments of the snapshot, whose counts are kept with each
+    /// set (Issue #2128).
+    segments: usize,
     /// Number of lookups that returned a cached set.
     hits: AtomicU64,
     /// Number of lookups that missed (including lookups while disabled).
@@ -155,9 +224,17 @@ impl QueryFilterCache {
         });
         QueryFilterCache {
             inner,
+            segments: 0,
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
         }
+    }
+
+    /// The cache for a snapshot of `segments` segments: it keeps with each set
+    /// how many of its documents each of them holds (Issue #2128).
+    pub(crate) fn with_segments(mut self, segments: usize) -> Self {
+        self.segments = segments;
+        self
     }
 
     /// Returns `true` if caching is enabled (budget was non-zero).
@@ -183,7 +260,8 @@ impl QueryFilterCache {
         let hit = self
             .inner
             .as_ref()
-            .and_then(|inner| inner.lock().sets.get(key).cloned().flatten());
+            .and_then(|inner| inner.lock().sets.get(key).cloned().flatten())
+            .map(|filter| Arc::clone(filter.docs()));
         if hit.is_some() {
             self.hits.fetch_add(1, Ordering::Relaxed);
         } else {
@@ -207,7 +285,7 @@ impl QueryFilterCache {
     /// The set, shared with the cache if it was cached.
     pub fn put(&self, key: &str, set: RoaringTreemap) -> Arc<RoaringTreemap> {
         match &self.inner {
-            Some(state) => hold(state, key, set),
+            Some(state) => Arc::clone(hold(state, key, set, self.segments).docs()),
             None => Arc::new(set),
         }
     }
@@ -244,9 +322,9 @@ impl QueryFilterCache {
         };
         let mut state = inner.lock();
         let held = state.sets.get(key).cloned();
-        if let Some(Some(set)) = held {
+        if let Some(Some(filter)) = held {
             self.hits.fetch_add(1, Ordering::Relaxed);
-            return Lookup::Hit(set);
+            return Lookup::Hit(filter);
         }
         self.misses.fetch_add(1, Ordering::Relaxed);
         // A key that does not fit could not be marked either: every search
@@ -256,6 +334,7 @@ impl QueryFilterCache {
             Lookup::Claimed(FillClaim {
                 state: inner,
                 key: key.to_string(),
+                segments: self.segments,
             })
         } else {
             Lookup::Unavailable
@@ -321,20 +400,27 @@ fn shared_copy_bytes(set: &RoaringTreemap) -> usize {
 ///
 /// # Returns
 ///
-/// The set, shared with the cache if the cache holds it.
-fn hold(state: &Mutex<CacheState>, key: &str, set: RoaringTreemap) -> Arc<RoaringTreemap> {
-    let bytes = key.len() + shared_copy_bytes(&set);
+/// The filter of the set in an index of `segments` segments, shared with the
+/// cache if the cache holds it.
+fn hold(
+    state: &Mutex<CacheState>,
+    key: &str,
+    set: RoaringTreemap,
+    segments: usize,
+) -> Arc<CachedFilter> {
+    let bytes = key.len() + CachedFilter::shared_bytes(&set, segments);
     let fits = state.lock().sets.fits(bytes);
     // Copied outside the lock: the set of a large index takes megabytes.
     let set = Arc::new(if fits { set.clone() } else { set });
+    let filter = Arc::new(CachedFilter::new(set, segments));
     let (held, bytes) = if fits {
-        (Some(Arc::clone(&set)), bytes)
+        (Some(Arc::clone(&filter)), bytes)
     } else {
         (None, key.len())
     };
     // Freed when this returns, without the lock.
     let _evicted = state.lock().sets.put(key.into(), held, bytes);
-    set
+    filter
 }
 
 /// What a [`QueryFilterCache`] guards: the cached sets, and the keys whose
@@ -343,7 +429,7 @@ fn hold(state: &Mutex<CacheState>, key: &str, set: RoaringTreemap) -> Arc<Roarin
 struct CacheState {
     /// The cached sets by key; `None` for a key whose set does not fit in the
     /// budget.
-    sets: ByteLru<Box<str>, Option<Arc<RoaringTreemap>>>,
+    sets: ByteLru<Box<str>, Option<Arc<CachedFilter>>>,
     /// The keys claimed through [`QueryFilterCache::lookup_or_claim`] and not
     /// yet released.
     claimed: HashSet<String>,
@@ -351,8 +437,8 @@ struct CacheState {
 
 /// What [`QueryFilterCache::lookup_or_claim`] found for a key.
 pub(crate) enum Lookup<'a> {
-    /// The cached set.
-    Hit(Arc<RoaringTreemap>),
+    /// The filter of the cached set.
+    Hit(Arc<CachedFilter>),
     /// No set, and the key was free: the caller computes the set and puts it
     /// through the claim.
     Claimed(FillClaim<'a>),
@@ -370,6 +456,8 @@ pub(crate) struct FillClaim<'a> {
     state: &'a Mutex<CacheState>,
     /// The claimed key.
     key: String,
+    /// The number of segments that the filter has a count of.
+    segments: usize,
 }
 
 impl FillClaim<'_> {
@@ -386,9 +474,9 @@ impl FillClaim<'_> {
     ///
     /// # Returns
     ///
-    /// The set, shared with the cache if it was cached.
-    pub(crate) fn put(self, set: RoaringTreemap) -> Arc<RoaringTreemap> {
-        hold(self.state, &self.key, set)
+    /// The set's filter, shared with the cache if it was cached.
+    pub(crate) fn put(self, set: RoaringTreemap) -> Arc<CachedFilter> {
+        hold(self.state, &self.key, set, self.segments)
     }
 }
 
@@ -424,9 +512,9 @@ mod tests {
         ids.iter().copied().collect()
     }
 
-    /// What an entry for `key` is accounted at whose set takes `set_bytes`.
-    fn entry(key: &str, set_bytes: usize) -> usize {
-        ByteLru::<Box<str>, Option<Arc<RoaringTreemap>>>::OVERHEAD + key.len() + set_bytes
+    /// What an entry for `key` is accounted at whose filter takes `bytes`.
+    fn entry(key: &str, bytes: usize) -> usize {
+        ByteLru::<Box<str>, Option<Arc<CachedFilter>>>::OVERHEAD + key.len() + bytes
     }
 
     #[test]
@@ -462,7 +550,8 @@ mod tests {
 
     #[test]
     fn lru_evicts_least_recently_used() {
-        let cache = QueryFilterCache::new(2 * entry("a", shared_copy_bytes(&set(&[1]))));
+        let cache =
+            QueryFilterCache::new(2 * entry("a", CachedFilter::shared_bytes(&set(&[1]), 0)));
         cache.put("a", set(&[1]));
         cache.put("b", set(&[2]));
         // Touch "a" so "b" becomes the LRU victim.
@@ -483,7 +572,7 @@ mod tests {
         let small = set(&[1]);
         let large = set(&(0..2_000).collect::<Vec<_>>());
         let keys: Vec<String> = (0..60).map(|i| format!("small {i:02}")).collect();
-        let each = entry(&keys[0], shared_copy_bytes(&small));
+        let each = entry(&keys[0], CachedFilter::shared_bytes(&small, 0));
         let cache = QueryFilterCache::new(60 * each);
         for key in &keys {
             cache.put(key, small.clone());
@@ -495,7 +584,7 @@ mod tests {
         // The room of an entry in the index is not free yet: the index is
         // shrunk when half of the entries are gone.
         let gone = 60 + 1 - cache.len();
-        let needed = shared_copy_bytes(&large).div_ceil(each);
+        let needed = CachedFilter::shared_bytes(&large, 0).div_ceil(each);
         assert!(
             (needed..=needed + 3).contains(&gone),
             "{gone} gone, {needed} needed"
@@ -519,8 +608,44 @@ mod tests {
         cache.put("k", set(&[1]));
         assert_eq!(
             cache.stats().memory_usage,
-            entry("k", shared_copy_bytes(&set(&[1])))
+            entry("k", CachedFilter::shared_bytes(&set(&[1]), 0))
         );
+    }
+
+    /// Issue #2128: the documents of a cached set that a segment holds are
+    /// counted once, whoever asks, and each segment's by itself. That there is
+    /// no count is not kept.
+    #[test]
+    fn the_documents_of_a_segment_are_counted_once() {
+        let cache = QueryFilterCache::new(BUDGET).with_segments(3);
+        let Lookup::Claimed(claim) = cache.lookup_or_claim("k") else {
+            panic!("a missing key is claimed");
+        };
+        let filter = claim.put(set(&[1, 2, 3]));
+        assert_eq!(filter.count_in(1, || None), None);
+        assert_eq!(filter.count_in(1, || Some(2)), Some(2));
+        assert_eq!(filter.count_in(2, || Some(0)), Some(0));
+
+        let Lookup::Hit(again) = cache.lookup_or_claim("k") else {
+            panic!("the set is cached");
+        };
+        for (position, count) in [(1, 2), (2, 0)] {
+            let kept = again.count_in(position, || panic!("segment {position} was counted"));
+            assert_eq!(kept, Some(count), "segment {position}");
+        }
+        assert_eq!(again.count_in(0, || Some(1)), Some(1));
+    }
+
+    /// The counts of a snapshot's segments are accounted with each set (Issue
+    /// #2128).
+    #[test]
+    fn the_counts_are_accounted() {
+        let usage = |segments: usize| {
+            let cache = QueryFilterCache::new(BUDGET).with_segments(segments);
+            cache.put("k", set(&[1]));
+            cache.stats().memory_usage
+        };
+        assert_eq!(usage(1_000) - usage(0), 8_000);
     }
 
     /// Issue #2101: a set larger than the whole budget is given back but not
@@ -530,8 +655,8 @@ mod tests {
     fn a_set_larger_than_the_budget_leaves_the_others() {
         let small = set(&[1]);
         let large = set(&(0..2_000).collect::<Vec<_>>());
-        let small_entry = entry("a", shared_copy_bytes(&small));
-        let large_entry = entry("large", shared_copy_bytes(&large));
+        let small_entry = entry("a", CachedFilter::shared_bytes(&small, 0));
+        let large_entry = entry("large", CachedFilter::shared_bytes(&large, 0));
         assert!(2 * small_entry + entry("large", 0) < large_entry);
 
         for (budget, fits) in [(large_entry - 1, false), (large_entry, true)] {
@@ -565,7 +690,7 @@ mod tests {
         let Lookup::Claimed(claim) = cache.lookup_or_claim("k") else {
             panic!("a missing key is claimed");
         };
-        assert_eq!(*claim.put(large.clone()), large);
+        assert_eq!(**claim.put(large.clone()).docs(), large);
 
         assert_eq!(found(&cache.lookup_or_claim("k")), "unavailable");
         assert_eq!(found(&cache.lookup_or_claim("k")), "unavailable");
@@ -579,7 +704,7 @@ mod tests {
     #[test]
     fn a_set_larger_than_the_budget_costs_a_full_cache_one_entry() {
         let small = set(&[1]);
-        let each = entry("small 0", shared_copy_bytes(&small));
+        let each = entry("small 0", CachedFilter::shared_bytes(&small, 0));
         let cache = QueryFilterCache::new(6 * each);
         for i in 0..6 {
             cache.put(&format!("small {i}"), small.clone());
@@ -644,7 +769,7 @@ mod tests {
         claim.put(set(&[1, 2]));
 
         match cache.lookup_or_claim("k") {
-            Lookup::Hit(got) => assert_eq!(got.iter().collect::<Vec<_>>(), vec![1, 2]),
+            Lookup::Hit(got) => assert_eq!(got.docs().iter().collect::<Vec<_>>(), vec![1, 2]),
             other => panic!("expected a hit, found {}", found(&other)),
         }
         assert_eq!(cache.stats().hits, 1);

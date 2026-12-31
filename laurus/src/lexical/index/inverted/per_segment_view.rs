@@ -50,6 +50,8 @@ use roaring::RoaringTreemap;
 use crate::error::Result;
 use crate::lexical::core::document::Document;
 use crate::lexical::index::inverted::core::automaton::Automaton;
+use crate::lexical::index::inverted::filter_docs::FilterDocs;
+use crate::lexical::index::inverted::query_cache::CachedFilter;
 use crate::lexical::index::inverted::reader::{
     InvertedIndexReader, SegmentFieldLengths, SegmentReader,
 };
@@ -71,12 +73,11 @@ type GlobalTermInfoFn = dyn Fn(&str, &str) -> Result<Option<ReaderTermInfo>> + S
 /// matched document set against the **cross-segment** reader's snapshot-scoped
 /// query/filter cache, so a filter clause evaluated under this per-segment
 /// fanout view reuses the same cache as the top-level reader. The set is that
-/// of the **whole index**; the view keeps its segment's share of it (Issue
+/// of the **whole index**; the view reads its segment's share of it (Issue
 /// #1743). `None` when the reader keeps no cache, or another segment is
 /// computing the set (Issue #1884), so that the segment matches the query
 /// itself instead of draining the whole index or waiting for the set.
-type GlobalMatchingDocIdsFn =
-    dyn Fn(&dyn Query) -> Result<Option<Arc<RoaringTreemap>>> + Send + Sync;
+type GlobalMatchingDocIdsFn = dyn Fn(&dyn Query) -> Result<Option<Arc<CachedFilter>>> + Send + Sync;
 
 /// What the views of one reader's segments share: the whole reader's
 /// `doc_count` and `max_doc`, its term statistics for IDF (#476), and its
@@ -108,7 +109,7 @@ impl SegmentViews {
                 },
             ),
             matching_doc_ids: Arc::new(
-                move |query: &dyn Query| -> Result<Option<Arc<RoaringTreemap>>> {
+                move |query: &dyn Query| -> Result<Option<Arc<CachedFilter>>> {
                     match cache_reader.as_any().downcast_ref::<InvertedIndexReader>() {
                         Some(inverted) => inverted.cached_matching_doc_ids(query),
                         None => Ok(None),
@@ -167,10 +168,15 @@ impl SegmentViews {
         Ok(views)
     }
 
-    /// The view of `segment`, one of the reader's segments.
-    pub(crate) fn view(&self, segment: &Arc<RwLock<SegmentReader>>) -> PerSegmentReaderView {
+    /// The view of `segment`, the reader's segment at `position`.
+    pub(crate) fn view(
+        &self,
+        position: usize,
+        segment: &Arc<RwLock<SegmentReader>>,
+    ) -> PerSegmentReaderView {
         PerSegmentReaderView::new(
             Arc::clone(segment),
+            position,
             self.doc_count,
             self.max_doc,
             Arc::clone(&self.term_info),
@@ -190,6 +196,8 @@ impl SegmentViews {
 /// fanout path because each rayon worker owns a distinct segment.
 pub(crate) struct PerSegmentReaderView {
     segment: Arc<RwLock<SegmentReader>>,
+    /// The segment's position in the cross-segment reader.
+    position: usize,
     global_doc_count: u64,
     global_max_doc: u64,
     global_term_info_fn: Arc<GlobalTermInfoFn>,
@@ -197,12 +205,14 @@ pub(crate) struct PerSegmentReaderView {
 }
 
 impl PerSegmentReaderView {
-    /// Create a view over `segment` that reports the supplied global
+    /// Create a view over `segment`, the cross-segment reader's segment at
+    /// `position`, that reports the supplied global
     /// `doc_count` / `max_doc`, looks up cross-segment term-info via
     /// `global_term_info_fn`, and resolves cached filter doc-id sets via
     /// `global_matching_doc_ids_fn` (#764).
     pub fn new(
         segment: Arc<RwLock<SegmentReader>>,
+        position: usize,
         global_doc_count: u64,
         global_max_doc: u64,
         global_term_info_fn: Arc<GlobalTermInfoFn>,
@@ -210,6 +220,7 @@ impl PerSegmentReaderView {
     ) -> Self {
         PerSegmentReaderView {
             segment,
+            position,
             global_doc_count,
             global_max_doc,
             global_term_info_fn,
@@ -218,7 +229,8 @@ impl PerSegmentReaderView {
     }
 
     /// This segment's share of the cached doc-id set for `query` (#764): the
-    /// documents of the whole index's set that this segment holds live.
+    /// documents of the whole index's set that this segment holds live, which
+    /// are read in that set, not copied out of it (Issue #2128).
     ///
     /// The cross-segment reader's cache holds the set of the whole index. A
     /// view must not return it as it is (Issue #1743): the fanout merges the
@@ -227,8 +239,8 @@ impl PerSegmentReaderView {
     /// is the segment's live documents as
     /// [`SegmentReader::live_doc_ids`] defines them (Issue #1211), so an id
     /// this segment holds deleted is left out even when another segment holds
-    /// it live. It costs what the smaller of the set and the segment takes to
-    /// read.
+    /// it live. How many there are is counted once for the set, and kept with
+    /// it.
     ///
     /// # Arguments
     ///
@@ -243,9 +255,8 @@ impl PerSegmentReaderView {
     ///
     /// # Errors
     ///
-    /// Returns an error if the set cannot be computed or the segment's live
-    /// documents cannot be read.
-    pub fn matching_doc_ids(&self, query: &dyn Query) -> Result<Option<Arc<RoaringTreemap>>> {
+    /// Returns an error if the set cannot be computed.
+    pub(crate) fn matching_doc_ids(&self, query: &dyn Query) -> Result<Option<FilterDocs>> {
         // A segment of unknown membership tells its documents from its stored
         // documents, which its own matcher does not need to read.
         if matches!(
@@ -255,11 +266,11 @@ impl PerSegmentReaderView {
             return Ok(None);
         }
         // Not under this segment's lock: computing the set reads every segment.
-        let Some(docs) = (self.global_matching_doc_ids_fn)(query)? else {
+        let Some(filter) = (self.global_matching_doc_ids_fn)(query)? else {
             return Ok(None);
         };
-        let share = self.segment.read().unwrap().live_docs_among(&docs)?;
-        Ok(Some(Arc::new(share)))
+        let segment = self.segment.read().unwrap();
+        Ok(segment.filter_docs(&filter, self.position))
     }
 }
 
