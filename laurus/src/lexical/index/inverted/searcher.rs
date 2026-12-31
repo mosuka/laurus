@@ -2485,7 +2485,7 @@ mod tests {
                         .as_any()
                         .downcast_ref::<InvertedIndexReader>()
                         .unwrap()
-                        .cached_matching_doc_ids(query)
+                        .cached_matching_doc_ids(query, None)
                 }),
             );
             let share = view
@@ -8079,14 +8079,14 @@ mod tests {
         }
     }
 
-    /// Each segment's view takes a filter clause's share from the cache, which
-    /// is drained once (Issue #1743); without a cache no set is looked up, on
-    /// one segment or several, and the clause is matched by its own matcher.
-    /// On the first search, a segment that finds the set being computed
-    /// matches the clause itself (Issue #1884), so the shares are counted on
-    /// the second.
+    /// Each segment's view takes a filter clause's share from the set, which
+    /// is drained once (Issue #1743), and which a search looks up in the cache
+    /// once for all of its segments (Issue #2131); without a cache no set is
+    /// looked up, on one segment or several, and the clause is matched by its
+    /// own matcher.
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn a_filter_clause_uses_the_cache_on_every_segment_or_none() {
+    fn a_filter_clause_uses_the_cache_once_per_search_or_never() {
         use crate::lexical::store::LexicalStore;
         use crate::lexical::store::config::LexicalIndexConfig;
 
@@ -8121,23 +8121,119 @@ mod tests {
             assert_eq!(inverted.segment_count() as u64, segments);
             let searcher = InvertedIndexSearcher::from_arc(Arc::clone(&reader));
             let search = || {
-                let hits = searcher
-                    .search_with_collector(query(), TopDocsCollector::new(100))
-                    .unwrap()
-                    .results();
-                assert_eq!(hits.len(), 40);
+                let hits = on_one_thread(|| {
+                    searcher.search_with_collector(query(), TopDocsCollector::new(100))
+                });
+                assert_eq!(hits.unwrap().results().len(), 40);
             };
             let what = format!("{segments} segments, budget {budget}");
             search();
             let first = inverted.query_cache_stats();
             search();
             let second = inverted.query_cache_stats();
-            if budget == 0 {
-                assert_eq!(second.hits + second.misses, 0, "{what}: {second:?}");
+            let expected = if budget == 0 {
+                [(0, 0), (0, 0)]
             } else {
-                assert_eq!(second.hits - first.hits, segments, "{what}: {second:?}");
-                assert_eq!(second.misses, first.misses, "{what}: {second:?}");
+                [(0, 1), (1, 1)]
+            };
+            let lookups = [first, second].map(|stats| (stats.hits, stats.misses));
+            assert_eq!(lookups, expected, "{what}: hits and misses");
+        }
+    }
+
+    /// Issue #2131: a search over several segments with one to six filters,
+    /// one of them twice, looks each set up once, but those that find no room
+    /// among the sets it keeps in every segment. No filter reads the set of
+    /// another: the hits are those of the same search without the cache, for a
+    /// top k, a count and a sorted search, on one thread and on several.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_search_looks_each_of_its_filters_up_once() {
+        use crate::lexical::store::LexicalStore;
+        use crate::lexical::store::config::LexicalIndexConfig;
+
+        const SEGMENTS: u64 = 4;
+        // Document `id` has `m<n>` when `n` does not divide it, so that every
+        // filter leaves other documents, and some in every segment.
+        const FILTERS: [u64; 6] = [2, 3, 5, 7, 11, 13];
+        let build = |budget: usize| {
+            let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+            let config = LexicalIndexConfig::builder()
+                .max_filter_cache_memory(budget)
+                .build();
+            let store = LexicalStore::new(storage, config).unwrap();
+            for id in 0..400u64 {
+                let words = FILTERS.iter().filter(|&&n| !id.is_multiple_of(n));
+                let words: Vec<String> = words.map(|n| format!("m{n}")).collect();
+                let body = format!("alpha {}", words.join(" "));
+                let doc = crate::Document::builder()
+                    .add_text("body", &body)
+                    .add_integer("rank", ((id * 37) % 400) as i64)
+                    .build();
+                store.upsert_document(id, doc).unwrap();
+                if (id + 1) % (400 / SEGMENTS) == 0 {
+                    store.commit().unwrap();
+                }
             }
+            store
+        };
+        let query = |filters: &[u64]| -> Box<dyn Query> {
+            let builder =
+                BooleanQueryBuilder::new().must(Box::new(TermQuery::new("body", "alpha")));
+            let filtered = filters.iter().fold(builder, |builder, n| {
+                builder.filter(Box::new(TermQuery::new("body", format!("m{n}"))))
+            });
+            Box::new(filtered.build())
+        };
+        let ids = |searcher: &InvertedIndexSearcher, request: LexicalSearchRequest| -> Vec<u64> {
+            let hits = searcher.search(request.limit(400)).unwrap().hits;
+            hits.iter().map(|hit| hit.doc_id).collect()
+        };
+
+        // Searchers of one reader, whose cache the test reads.
+        let uncached = InvertedIndexSearcher::from_arc(build(0).reader_for_tests().unwrap());
+        for (filters, sets, kept) in [
+            (&FILTERS[..1], 1, 1),
+            (&[2, 3, 2][..], 2, 2),
+            (&FILTERS[..4], 4, 4),
+            (&FILTERS[..], 6, 4),
+        ] {
+            let reader = build(FILTER_CACHE).reader_for_tests().unwrap();
+            let searcher = InvertedIndexSearcher::from_arc(Arc::clone(&reader));
+            let inverted = reader.as_any().downcast_ref::<InvertedIndexReader>();
+            let inverted = inverted.unwrap();
+            assert_eq!(inverted.segment_count() as u64, SEGMENTS);
+            let request = || LexicalSearchRequest::new(query(filters));
+            let sorted = || request().sort_by_field_asc("rank");
+            let expected = ids(&uncached, request());
+            let mut matches = expected.clone();
+            matches.sort_unstable();
+            let left = (0..400).filter(|id: &u64| filters.iter().all(|&n| !id.is_multiple_of(n)));
+            assert_eq!(matches, left.collect::<Vec<_>>(), "{filters:?}: no cache");
+
+            let first = on_one_thread(|| ids(&searcher, request()));
+            assert_eq!(first, expected, "{filters:?}: the first search");
+            let before = inverted.query_cache_stats();
+            let second = on_one_thread(|| ids(&searcher, request()));
+            assert_eq!(second, expected, "{filters:?}: the second search");
+            let after = inverted.query_cache_stats();
+            assert_eq!(after.misses, before.misses, "{filters:?}");
+            assert_eq!(
+                after.hits - before.hits,
+                kept + (sets - kept) * SEGMENTS,
+                "{filters:?}: the lookups of the second search"
+            );
+
+            assert_eq!(
+                ids(&searcher, request()),
+                expected,
+                "{filters:?}: in parallel"
+            );
+            let count = searcher.count(request()).unwrap();
+            assert_eq!(count, expected.len() as u64, "{filters:?}: the count");
+            let by_rank = ids(&searcher, sorted());
+            assert_eq!(by_rank, ids(&uncached, sorted()), "{filters:?}: sorted");
+            assert_eq!(by_rank.len(), expected.len(), "{filters:?}: sorted");
         }
     }
 

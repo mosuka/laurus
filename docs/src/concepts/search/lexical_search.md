@@ -833,6 +833,12 @@ walk.
   search looks at, not the number of documents the filter matches. How many of
   them each segment holds is counted once and kept with the set, within the same
   budget. Until Issue #2128 each search copied the documents of the set first.
+- **Looked up once per search.** A search over several segments looks a filter's
+  set up in the cache once and shares it among its segments. Only segments that
+  begin at once may each look it up. This holds for up to four filters in a
+  search; each segment looks up the sets of any others. All searches share the
+  cache's lock, so until Issue #2131, when each segment looked the set up,
+  concurrent searches over many small segments waited for one another.
 - **Computed once on a miss.** On the first run of a fanned-out search, the
   segments miss the cache at once. The first of them computes the set over
   the whole index and caches it; the others match the filter on their own

@@ -205,7 +205,7 @@ fn cached_filter_docs(
 ) -> Result<Option<FilterDocs>> {
     if let Some(inverted) = reader.as_any().downcast_ref::<InvertedIndexReader>() {
         return Ok(inverted
-            .cached_matching_doc_ids(query)?
+            .cached_matching_doc_ids(query, None)?
             .map(|filter| FilterDocs::new(Arc::clone(filter.docs()))));
     }
     if let Some(view) = reader.as_any().downcast_ref::<PerSegmentReaderView>() {
