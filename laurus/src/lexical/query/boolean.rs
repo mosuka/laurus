@@ -647,20 +647,36 @@ impl BooleanQuery {
         if positive.is_exhausted() {
             return Ok(positive);
         }
-        let mut negatives = Vec::new();
-        for clause in &self.clauses {
-            if clause.occur == Occur::MustNot {
-                let matcher = excluded_matcher(clause.query.as_ref(), reader, lead)?;
-                if !matcher.is_exhausted() {
-                    negatives.push(matcher);
-                }
-            }
-        }
+        let negatives = self.excluded_matchers(reader, lead)?;
         if negatives.is_empty() {
             Ok(positive)
         } else {
             exclusion(positive, negatives, two_phase)
         }
+    }
+
+    /// The matchers of the `MustNot` clauses that match something in
+    /// `reader`, to be asked, in two phases, about `lead` documents at most
+    /// (see [`excluded_matcher`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns a clause's error in making its matcher.
+    pub(crate) fn excluded_matchers(
+        &self,
+        reader: &dyn LexicalIndexReader,
+        lead: u64,
+    ) -> Result<Vec<Box<dyn Matcher>>> {
+        let mut matchers = Vec::new();
+        for clause in &self.clauses {
+            if clause.occur == Occur::MustNot {
+                let matcher = excluded_matcher(clause.query.as_ref(), reader, lead)?;
+                if !matcher.is_exhausted() {
+                    matchers.push(matcher);
+                }
+            }
+        }
+        Ok(matchers)
     }
 
     /// The conjunction of the `required` clauses, which sums the scores of the
