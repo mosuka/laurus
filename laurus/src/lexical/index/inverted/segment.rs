@@ -215,6 +215,22 @@ impl Membership {
         }
     }
 
+    /// How many of `ids` the segment holds, or `None` when that is unknown.
+    /// Neither set is copied for it.
+    pub(crate) fn held_among(
+        &self,
+        ids: &RoaringTreemap,
+        min_doc_id: u64,
+        max_doc_id: u64,
+    ) -> Option<u64> {
+        match self {
+            Membership::Empty => Some(0),
+            Membership::Range => Some(ids.range_cardinality(min_doc_id..=max_doc_id)),
+            Membership::Set(held) => Some(ids.intersection_len(held)),
+            Membership::Unknown => None,
+        }
+    }
+
     /// How many of the documents the segment holds `deleted` marks deleted
     /// (Issues #1211 / #1212).
     ///
@@ -235,19 +251,15 @@ impl Membership {
         max_doc_id: u64,
         doc_count: u64,
     ) -> u64 {
-        match self {
-            Membership::Empty => 0,
-            Membership::Range => deleted.range_cardinality(min_doc_id..=max_doc_id),
-            Membership::Set(ids) => deleted.intersection_len(ids),
-            Membership::Unknown => {
+        self.held_among(deleted, min_doc_id, max_doc_id)
+            .unwrap_or_else(|| {
                 let gaps = range_width(min_doc_id, max_doc_id)
                     .unwrap_or(u64::MAX)
                     .saturating_sub(doc_count);
                 deleted
                     .range_cardinality(min_doc_id..=max_doc_id)
                     .saturating_sub(gaps)
-            }
-        }
+            })
     }
 }
 
@@ -390,6 +402,7 @@ mod tests {
         // Two of the range's ten ids are gaps, so at most two of its three
         // bits are not real deletions.
         assert_eq!(Membership::Unknown.held_deletions(&deleted, 0, 9, 8), 1);
+        assert_eq!(Membership::Unknown.held_among(&deleted, 0, 9), None);
         assert_eq!(Membership::Empty.held_deletions(&deleted, 0, 9, 0), 0);
     }
 }

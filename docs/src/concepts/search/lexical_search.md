@@ -132,7 +132,7 @@ let query = ConstantScoreQuery::new(Box::new(TermQuery::new("body", "rust"))).wi
 - **The wrapped query is not rewritten,** as a `Filter` clause's is not: a `FuzzyQuery` inside matches every term within its distance, not only the closest terms a scored one keeps (see [FuzzyQuery](#fuzzyquery)).
 - **Boosts:** a boost set on the wrapped query has no effect on the score. A field boost passes to the wrapped query, so it leaves the constant as it is. Both boosts must be finite and at least `0`.
 - **Highlighting** marks the terms of the wrapped query.
-- **The filter cache:** in a `Filter` clause, a `ConstantScoreQuery` is read from the [filter cache](#filter-result-cache) under the key of the query it wraps. Elsewhere it is matched by the query it wraps, without the cache, since the cache would read every match on each search.
+- **The filter cache:** in a `Filter` clause, a `ConstantScoreQuery` is read from the [filter cache](#filter-result-cache) under the key of the query it wraps. Elsewhere it is matched by the query it wraps, without the cache: a search for the top hits can stop early, where the cache would first gather every match of the index.
 
 ### FuzzyQuery
 
@@ -828,6 +828,11 @@ walk.
   segment took the whole set: a `BooleanQuery` of filters without a `Must`
   clause returned a document once per segment, and its `MustNot` clauses
   excluded only the segment's own documents.
+- **Read in place.** A search reads the cached set where it is and holds only
+  its position in it, so what a cached filter costs follows the documents the
+  search looks at, not the number of documents the filter matches. How many of
+  them each segment holds is counted once and kept with the set, within the same
+  budget. Until Issue #2128 each search copied the documents of the set first.
 - **Computed once on a miss.** On the first run of a fanned-out search, the
   segments miss the cache at once. The first of them computes the set over
   the whole index and caches it; the others match the filter on their own

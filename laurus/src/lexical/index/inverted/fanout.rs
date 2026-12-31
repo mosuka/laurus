@@ -79,6 +79,18 @@ pub(crate) trait SegmentJobs: Send + Sync + 'static {
     fn search(&self, segment: usize, part: &mut Self::Part) -> Result<()>;
 }
 
+/// A value on cache lines of its own (Issue #2128).
+///
+/// Every search writes to the count of the running fan-outs, which takes the
+/// line it is on from the other cores. The linker may put a value beside it
+/// that every search reads, such as the seed of the hash maps, and each write
+/// then makes the other cores fetch that value again: an `AND` took 3 to 6%
+/// longer. 128 bytes, as x86-64 fetches lines in pairs, and Apple's lines have
+/// that size.
+#[cfg(not(target_arch = "wasm32"))]
+#[repr(align(128))]
+struct OwnCacheLine<T>(T);
+
 /// Search every segment of `jobs`, on this thread and on the helpers the
 /// rayon pool has to spare (see the module's documentation).
 ///
@@ -102,11 +114,11 @@ pub(crate) trait SegmentJobs: Send + Sync + 'static {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn run<J: SegmentJobs>(jobs: J) -> Result<Vec<J::Part>> {
     /// The fan-outs running in the process.
-    static RUNNING: AtomicUsize = AtomicUsize::new(0);
+    static RUNNING: OwnCacheLine<AtomicUsize> = OwnCacheLine(AtomicUsize::new(0));
     #[cfg(test)]
-    let running = test_hooks::current_count().unwrap_or(&RUNNING);
+    let running = test_hooks::current_count().unwrap_or(&RUNNING.0);
     #[cfg(not(test))]
-    let running = &RUNNING;
+    let running = &RUNNING.0;
     run_among(jobs, running)
 }
 
@@ -851,5 +863,11 @@ mod tests {
         assert!(threads_among(0, usize::MAX, 4) >= 4);
         // Alone, but limited by the jobs themselves.
         assert_eq!(threads_among(0, 2, 3), 3);
+    }
+
+    #[test]
+    fn a_count_that_every_search_writes_shares_no_cache_line() {
+        assert_eq!(align_of::<OwnCacheLine<AtomicUsize>>(), 128);
+        assert_eq!(size_of::<OwnCacheLine<AtomicUsize>>(), 128);
     }
 }

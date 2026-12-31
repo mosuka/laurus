@@ -2,9 +2,8 @@
 
 use std::sync::Arc;
 
-use roaring::RoaringTreemap;
-
 use crate::error::Result;
+use crate::lexical::index::inverted::filter_docs::FilterDocs;
 use crate::lexical::index::inverted::per_segment_view::PerSegmentReaderView;
 use crate::lexical::index::inverted::reader::InvertedIndexReader;
 use crate::lexical::query::clause_sum::{
@@ -190,8 +189,8 @@ impl Clone for BooleanQuery {
     }
 }
 
-/// Resolve the cached doc-id set for `query` when `reader` exposes a snapshot
-/// query/filter cache (#578/#764).
+/// The documents of the cached doc-id set for `query` when `reader` exposes a
+/// snapshot query/filter cache (#578/#764).
 ///
 /// Reachable on the cross-segment [`InvertedIndexReader`], which gives the set
 /// of the whole index, and on the per-segment fanout
@@ -200,12 +199,14 @@ impl Clone for BooleanQuery {
 /// could return. Returns `None` when no cache is reachable or kept, or when
 /// another caller is computing the set (Issue #1884), so the caller falls back
 /// to the query's normal matcher.
-fn cached_filter_doc_ids(
+fn cached_filter_docs(
     query: &dyn Query,
     reader: &dyn LexicalIndexReader,
-) -> Result<Option<Arc<RoaringTreemap>>> {
+) -> Result<Option<FilterDocs>> {
     if let Some(inverted) = reader.as_any().downcast_ref::<InvertedIndexReader>() {
-        return inverted.cached_matching_doc_ids(query);
+        return Ok(inverted
+            .cached_matching_doc_ids(query)?
+            .map(|filter| FilterDocs::new(Arc::clone(filter.docs()))));
     }
     if let Some(view) = reader.as_any().downcast_ref::<PerSegmentReaderView>() {
         return view.matching_doc_ids(query);
@@ -217,9 +218,9 @@ fn cached_filter_doc_ids(
 /// filter cache for cacheable `Occur::Filter` clauses (#764).
 ///
 /// A Filter clause selects documents without contributing to scoring, so its
-/// matched set can be served from the cache as a `RoaringTreemap` and iterated
-/// via a membership-only [`PreComputedMatcher`] instead of re-walking posting
-/// lists. Any non-Filter clause, an uncacheable query
+/// matched set can be served from the cache as a `RoaringTreemap` and read
+/// there by the membership-only matcher of [`FilterDocs`] instead of re-walking
+/// posting lists. Any non-Filter clause, an uncacheable query
 /// ([`Query::cache_key`] is `None`), or a reader without a reachable cache
 /// falls back to the query's normal matcher — so behaviour is unchanged there.
 /// So does a cacheable Filter clause whose set another caller is computing
@@ -251,14 +252,10 @@ fn cached_filter_matcher(
     clause: &BooleanClause,
     reader: &dyn LexicalIndexReader,
 ) -> Result<Option<Box<dyn Matcher>>> {
-    if clause.occur == Occur::Filter
-        && clause.query.cache_key().is_some()
-        && let Some(bitmap) = cached_filter_doc_ids(clause.query.as_ref(), reader)?
-    {
-        let doc_ids: Vec<u64> = bitmap.iter().collect();
-        return Ok(Some(Box::new(PreComputedMatcher::new(doc_ids))));
+    if clause.occur != Occur::Filter || clause.query.cache_key().is_none() {
+        return Ok(None);
     }
-    Ok(None)
+    Ok(cached_filter_docs(clause.query.as_ref(), reader)?.map(FilterDocs::matcher))
 }
 
 /// The matchers of a conjunction's `required` clauses, each its two-phase
@@ -267,9 +264,9 @@ fn cached_filter_matcher(
 /// makes its scorer with its matcher gives both (Issue #2121).
 ///
 /// The clauses are made in their order, but a `Filter` clause after the
-/// others (Issue #2121): its cached set is copied for each search, which a
-/// clause that matches nothing spares, as over many small segments one often
-/// does. A clause with an [`index_cost_estimate`](Query::index_cost_estimate),
+/// others (Issue #2121): it is looked up in the filter cache, which a clause
+/// that matches nothing spares, as over many small segments one often does. A
+/// clause with an [`index_cost_estimate`](Query::index_cost_estimate),
 /// such as a geo query, is made after all of them (Issue #1951), in the order
 /// of the estimates. Its lead is the cheapest of the clauses that give their
 /// documents: those without an estimate, and those before it that walk

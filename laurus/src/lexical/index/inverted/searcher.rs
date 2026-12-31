@@ -699,7 +699,8 @@ impl fanout::SegmentJobs for TopKJobs {
         // Issue #1965: the job reads its own search's interrupt where it
         // walks terms or a filter's documents.
         let _entered = Interrupt::enter_or_never(interrupt);
-        let view: Arc<dyn LexicalIndexReader> = Arc::new(self.views.view(&self.segments[segment]));
+        let view: Arc<dyn LexicalIndexReader> =
+            Arc::new(self.views.view(segment, &self.segments[segment]));
         let searcher = InvertedIndexSearcher::from_arc(view);
         let mut collector = TopDocsCollector::with_min_score(self.k, self.min_score)
             .with_total_hits_threshold(self.total_hits_threshold)
@@ -762,7 +763,8 @@ impl FieldSortJobs {
         let interrupt = self.interrupt.as_ref();
         // Issue #1965: as in the per-segment fanout.
         let _entered = Interrupt::enter_or_never(interrupt);
-        let view: Arc<dyn LexicalIndexReader> = Arc::new(self.views.view(&self.segments[position]));
+        let view: Arc<dyn LexicalIndexReader> =
+            Arc::new(self.views.view(position, &self.segments[position]));
         let searcher = InvertedIndexSearcher::from_arc(view);
         let collector = TopFieldCollector::with_min_score(
             self.limit,
@@ -805,7 +807,7 @@ impl fanout::SegmentJobs for FieldSortJobs {
             // exact, and skip the rest.
             let interrupt = self.interrupt.as_ref();
             let _entered = Interrupt::enter_or_never(interrupt);
-            let view = self.views.view(&self.segments[position]);
+            let view = self.views.view(position, &self.segments[position]);
             part.counted += count_matches_only(self.query.as_ref(), &view, interrupt)?;
             return Ok(());
         }
@@ -840,7 +842,7 @@ impl fanout::SegmentJobs for CountJobs {
     fn search(&self, segment: usize, counted: &mut u64) -> Result<()> {
         let interrupt = self.interrupt.as_ref();
         let _entered = Interrupt::enter_or_never(interrupt);
-        let view = self.views.view(&self.segments[segment]);
+        let view = self.views.view(segment, &self.segments[segment]);
         *counted += count_matches_only(self.query.as_ref(), &view, interrupt)?;
         Ok(())
     }
@@ -1073,7 +1075,7 @@ impl InvertedIndexSearcher {
         // term statistics, so that every segment scores a term with the
         // index's IDF, and its filter cache, so that each view resolves a
         // cacheable filter clause against the cross-segment snapshot cache
-        // (#764) and keeps its segment's share of the set (Issue #1743),
+        // (#764) and reads its segment's share of the set (Issue #1743),
         // rather than re-walking postings per segment. The statistics of the
         // query's terms are looked up once, here, rather than by every
         // segment against one cache behind one lock (Issue #2025).
@@ -2309,10 +2311,15 @@ mod tests {
 
     /// A view's share of a cached set is the documents its segment holds live
     /// (Issue #1743): of its range, or of its recorded ids, minus its
-    /// deletions, even for an id another segment holds live.
+    /// deletions, even for an id another segment holds live. The set keeps how
+    /// many they are for each segment (Issue #2128).
     #[test]
     fn a_views_share_of_a_cached_set_is_its_segments_live_documents() {
-        use crate::lexical::index::inverted::per_segment_view::PerSegmentReaderView;
+        use crate::lexical::index::inverted::filter_docs::FilterDocs;
+        use crate::lexical::index::inverted::per_segment_view::{
+            PerSegmentReaderView, SegmentViews,
+        };
+        use crate::lexical::index::inverted::query_cache::CachedFilter;
         use crate::lexical::index::inverted::segment::Membership;
         use crate::lexical::store::LexicalStore;
         use crate::lexical::store::config::LexicalIndexConfig;
@@ -2336,39 +2343,60 @@ mod tests {
             .as_any()
             .downcast_ref::<InvertedIndexReader>()
             .unwrap();
+        let read = |docs: FilterDocs| -> Vec<u64> {
+            let mut matcher = docs.matcher();
+            let mut ids = Vec::new();
+            while !matcher.is_exhausted() {
+                ids.push(matcher.doc_id());
+                matcher.next().unwrap();
+            }
+            assert_eq!(matcher.cost(), ids.len() as u64, "the count of {ids:?}");
+            ids
+        };
         let query = TermQuery::new("body", "word");
-        let whole: RoaringTreemap = (0..=20).collect();
-        let mut shares = Vec::new();
-        for segment in inverted.segment_readers() {
-            let kind = match segment.read().unwrap().membership() {
-                Membership::Range => "range",
-                Membership::Set(_) => "set",
-                Membership::Empty => "empty",
-                Membership::Unknown => "unknown",
-            };
-            let whole = whole.clone();
-            let view = PerSegmentReaderView::new(
-                Arc::clone(segment),
-                inverted.doc_count(),
-                inverted.max_doc(),
-                Arc::new(|_: &str, _: &str| Ok(None)),
-                Arc::new(move |_: &dyn Query| Ok(Some(Arc::new(whole.clone())))),
+        // A set that has ids no segment holds live.
+        let whole = Arc::new(CachedFilter::new(Arc::new((0..=20).collect()), 4));
+        // The reader's own set, which each segment asks its cache for.
+        let views = SegmentViews::new(&reader);
+        // Twice: the counts are there the second time.
+        for time in ["first", "second"] {
+            let mut shares = Vec::new();
+            for (position, segment) in inverted.segment_readers().iter().enumerate() {
+                let kind = match segment.read().unwrap().membership() {
+                    Membership::Range => "range",
+                    Membership::Set(_) => "set",
+                    Membership::Empty => "empty",
+                    Membership::Unknown => "unknown",
+                };
+                let whole = Arc::clone(&whole);
+                let view = PerSegmentReaderView::new(
+                    Arc::clone(segment),
+                    position,
+                    inverted.doc_count(),
+                    inverted.max_doc(),
+                    Arc::new(|_: &str, _: &str| Ok(None)),
+                    Arc::new(move |_: &dyn Query| Ok(Some(Arc::clone(&whole)))),
+                );
+                let share = read(view.matching_doc_ids(&query).unwrap().unwrap());
+                let view = views.view(position, segment);
+                let of_reader = read(view.matching_doc_ids(&query).unwrap().unwrap());
+                assert_eq!(of_reader, share, "{time} time, segment {position}");
+                shares.push((kind, share));
+            }
+            assert_eq!(
+                shares,
+                [
+                    ("range", vec![0, 2, 3]),
+                    ("set", vec![10, 14]),
+                    ("set", vec![11, 13]),
+                    ("range", vec![1]),
+                ],
+                "{time} time"
             );
-            let share = view.matching_doc_ids(&query).unwrap().unwrap();
-            shares.push((kind, share.iter().collect::<Vec<u64>>()));
         }
-        assert_eq!(
-            shares,
-            [
-                ("range", vec![0, 2, 3]),
-                ("set", vec![10, 14]),
-                ("set", vec![11, 13]),
-                ("range", vec![1]),
-            ]
-        );
 
-        // Sets smaller than a segment are read id by id, larger ones with the
-        // segment's live documents: both give their intersection.
+        // Of any set, smaller or larger than the segment, the share is what it
+        // has in common with the segment's live documents.
         let sets: Vec<RoaringTreemap> = vec![
             RoaringTreemap::new(),
             [1].into_iter().collect(),
@@ -2383,9 +2411,10 @@ mod tests {
             let segment = segment.read().unwrap();
             let live = segment.live_doc_ids().unwrap();
             for docs in &sets {
+                let filter = CachedFilter::new(Arc::new(docs.clone()), 1);
                 assert_eq!(
-                    segment.live_docs_among(docs).unwrap(),
-                    &live & docs,
+                    read(segment.filter_docs(&filter, 0).unwrap()),
+                    (&live & docs).iter().collect::<Vec<_>>(),
                     "{:?} of {:?}",
                     docs.iter().collect::<Vec<_>>(),
                     live.iter().collect::<Vec<_>>()
@@ -2447,6 +2476,7 @@ mod tests {
             let reader_arc = Arc::clone(&reader);
             let view = PerSegmentReaderView::new(
                 Arc::clone(segment),
+                0,
                 inverted.doc_count(),
                 inverted.max_doc(),
                 Arc::new(|_: &str, _: &str| Ok(None)),
@@ -3699,9 +3729,10 @@ mod tests {
         check(Arc::clone(&reader), &|doc_id| {
             inverted.field_length(doc_id, "body").unwrap().unwrap()
         });
-        for segment in inverted.segment_readers() {
+        for (position, segment) in inverted.segment_readers().iter().enumerate() {
             let view = PerSegmentReaderView::new(
                 Arc::clone(segment),
+                position,
                 inverted.doc_count(),
                 inverted.max_doc(),
                 Arc::new(|_: &str, _: &str| Ok(None)),
@@ -7188,10 +7219,16 @@ mod tests {
         let looked_up = SegmentViews::new(&reader);
         let listed = SegmentViews::for_query(&reader, &query).unwrap();
         let mut compared = 0;
-        for segment in inverted.segment_readers() {
+        for (position, segment) in inverted.segment_readers().iter().enumerate() {
             for term in ["alpha", "beta", "absent", "gamma", "filler"] {
-                let expected = looked_up.view(segment).term_info("body", term).unwrap();
-                let actual = listed.view(segment).term_info("body", term).unwrap();
+                let expected = looked_up
+                    .view(position, segment)
+                    .term_info("body", term)
+                    .unwrap();
+                let actual = listed
+                    .view(position, segment)
+                    .term_info("body", term)
+                    .unwrap();
                 assert_eq!(
                     format!("{actual:?}"),
                     format!("{expected:?}"),
@@ -7670,6 +7707,7 @@ mod tests {
 
         let view = PerSegmentReaderView::new(
             seg,
+            0,
             inverted.doc_count(),
             inverted.max_doc(),
             std::sync::Arc::new(|_: &str, _: &str| Ok(None)),
@@ -8210,6 +8248,123 @@ mod tests {
         for time in ["first", "second"] {
             assert_eq!(run(&small), uncached_set, "too small, {time} search");
             assert_eq!(list(&small), thirds, "too small, {time} search");
+        }
+    }
+
+    /// Issue #2128: a filter read from its cached set gives the documents,
+    /// scores and counts that matching it on each segment gives. The segments'
+    /// ids are spread among one another, some put again and some deleted, and
+    /// some segments are merged.
+    #[test]
+    fn a_cached_filter_changes_no_result_over_segments_with_gaps() {
+        use crate::Document;
+        use crate::lexical::query::boolean::{BooleanClause, Occur};
+        use crate::lexical::query::prefix::PrefixQuery;
+        use crate::lexical::store::LexicalStore;
+        use crate::lexical::store::config::LexicalIndexConfig;
+        use rand::rngs::StdRng;
+        use rand::{RngExt, SeedableRng};
+
+        const WORDS: [(&str, u32); 5] = [
+            ("red", 60),
+            ("green", 25),
+            ("grey", 25),
+            ("blue", 5),
+            ("black", 1),
+        ];
+        let build = |budget: usize, merged: bool| -> InvertedIndexSearcher {
+            let mut rng = StdRng::seed_from_u64(2128);
+            let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+            let config = LexicalIndexConfig::builder()
+                .max_filter_cache_memory(budget)
+                .build();
+            let store = LexicalStore::new(storage, config).unwrap();
+            for commit in 0..6 {
+                // From a part of the ids that the others' overlap.
+                let from = 400 * (commit % 4);
+                for _ in 0..600 {
+                    let id = rng.random_range(from..from + 1_500);
+                    let mut body = format!("w{}", rng.random_range(0..5));
+                    for (word, percent) in WORDS {
+                        if rng.random_range(0..100) < percent {
+                            body.push(' ');
+                            body.push_str(word);
+                        }
+                    }
+                    let doc = Document::builder().add_text("body", &body).build();
+                    store.delete_document_by_internal_id(id).unwrap();
+                    store.upsert_document(id, doc).unwrap();
+                }
+                for _ in 0..40 {
+                    let id = rng.random_range(0..2_700);
+                    store.delete_document_by_internal_id(id).unwrap();
+                }
+                store.commit().unwrap();
+                if merged && commit == 2 {
+                    store.optimize().unwrap();
+                }
+            }
+            InvertedIndexSearcher::from_arc(store.reader_for_tests().unwrap())
+        };
+        let search = |searcher: &InvertedIndexSearcher,
+                      query: &BooleanQuery,
+                      limit: usize,
+                      parallel: bool| {
+            let mut request = LexicalSearchRequest::new(query.clone_box())
+                .limit(limit)
+                .load_documents(false)
+                .parallel(parallel);
+            if limit == 10 {
+                request = request.track_total_hits(TrackTotalHits::Exact);
+            }
+            let found = searcher.search(request).unwrap();
+            let hits = found.hits.iter().map(|hit| (hit.doc_id, hit.score));
+            (format!("{:?}", found.total_hits), hits.collect::<Vec<_>>())
+        };
+
+        let mut rng = StdRng::seed_from_u64(1);
+        for merged in [false, true] {
+            let (cached, uncached) = (build(FILTER_CACHE, merged), build(0, merged));
+            let mut found = 0;
+            for _ in 0..150 {
+                let word = |rng: &mut StdRng| -> Box<dyn Query> {
+                    match rng.random_range(0..=WORDS.len()) {
+                        5 => Box::new(PrefixQuery::new("body", "gre")),
+                        word => Box::new(TermQuery::new("body", WORDS[word].0)),
+                    }
+                };
+                let mut query = BooleanQuery::new();
+                query.add_filter(word(&mut rng));
+                for (occur, percent) in [
+                    (Occur::Must, 50),
+                    (Occur::Should, 35),
+                    (Occur::MustNot, 25),
+                    (Occur::Filter, 30),
+                ] {
+                    if rng.random_range(0..100) < percent {
+                        query.add_clause(BooleanClause::new(word(&mut rng), occur));
+                    }
+                }
+                for (limit, parallel) in [(10, false), (usize::MAX, false), (10, true)] {
+                    let what = format!("merged {merged}, limit {limit}, {parallel}: {query:?}");
+                    let expected = search(&uncached, &query, limit, parallel);
+                    // The first search may match the filter itself, while one
+                    // of its segments gathers the set.
+                    for time in ["first", "second"] {
+                        let actual = search(&cached, &query, limit, parallel);
+                        assert_eq!(actual, expected, "{time}, {what}");
+                    }
+                    found += expected.1.len();
+                }
+            }
+            assert!(found > 20_000, "merged {merged}: {found} hits");
+            let reader = cached.reader().as_any();
+            let reader: &InvertedIndexReader = reader.downcast_ref().unwrap();
+            let segments = reader.segment_readers().len();
+            let stats = reader.query_cache_stats();
+            println!("merged {merged}: {segments} segments, {found} hits, {stats:?}");
+            assert!(segments > 1, "merged {merged}: {segments} segments");
+            assert!(stats.hits > 500, "merged {merged}: {stats:?}");
         }
     }
 

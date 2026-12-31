@@ -91,9 +91,9 @@ impl ConstantScoreQuery {
 
 impl Query for ConstantScoreQuery {
     /// The wrapped query's matcher, not read through the filter cache: a
-    /// top-`k` search stops once `k` matches are in, which a set read in
-    /// full would prevent. In a `Filter` clause the cache serves it, by the
-    /// wrapped query's [`cache_key`](Query::cache_key).
+    /// top-`k` search stops once `k` matches are in, and the cache would
+    /// first gather the matches of the whole index. In a `Filter` clause the
+    /// cache serves it, by the wrapped query's [`cache_key`](Query::cache_key).
     fn matcher(&self, reader: &dyn LexicalIndexReader) -> Result<Box<dyn Matcher>> {
         self.query.matcher(reader)
     }
