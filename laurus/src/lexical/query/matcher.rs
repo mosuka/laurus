@@ -1594,6 +1594,27 @@ impl Matcher for ConjunctionMatcher {
     }
 }
 
+/// Whether one of `matchers` matches `doc_id`: each one behind it moves to
+/// it by its approximation, and one on it is asked whether it matches
+/// (Issue #579). The documents asked about with the same `matchers` ascend.
+///
+/// # Errors
+///
+/// Returns the error of a matcher's move or of its confirmation.
+#[inline]
+pub(crate) fn any_matches(matchers: &mut [Box<dyn Matcher>], doc_id: u64) -> Result<bool> {
+    for matcher in matchers {
+        let mut at = matcher.doc_id();
+        if at < doc_id {
+            at = matcher.approximate_advance(doc_id)?;
+        }
+        if at == doc_id && matcher.matches()? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// A matcher that excludes documents matched by negative matchers.
 ///
 /// It moves a negative matcher by its approximation and confirms it on the
@@ -1677,19 +1698,9 @@ impl ConjunctionNotMatcher {
     }
 
     /// Check if the current document in positive matcher is excluded by any
-    /// negative matcher: each one behind it moves to it by its
-    /// approximation, and one on it is asked whether it matches.
+    /// negative matcher.
     fn is_excluded(&mut self, doc_id: u64) -> Result<bool> {
-        for negative in &mut self.negatives {
-            let mut at = negative.doc_id();
-            if at < doc_id {
-                at = negative.approximate_advance(doc_id)?;
-            }
-            if at == doc_id && negative.matches()? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        any_matches(&mut self.negatives, doc_id)
     }
 
     /// Advance to the next valid document (not excluded by negatives).

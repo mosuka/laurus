@@ -1,5 +1,6 @@
 //! Block-max MaxScore for a top-level disjunction, alone or with required
-//! clauses (Issues #2024, #2034 and #2036).
+//! clauses (Issues #2024, #2034 and #2036), and for either, or a single
+//! term, with excluded clauses (Issue #2127).
 //!
 //! A top-k search of a Boolean query of two or more `Should` clauses alone,
 //! with any `minimum_should_match`, or of one `Must` clause with one or
@@ -10,7 +11,8 @@
 //! Lucene's `BooleanScorerSupplier` runs the first on its
 //! `MaxScoreBulkScorer`, or with a `minimumNumberShouldMatch` above 1 on its
 //! `WANDScorer`, and the second on its `ReqOptSumScorer`. The design follows
-//! Lucene's; the code is laurus's own.
+//! Lucene's; the code is laurus's own. Either may have `MustNot` clauses too,
+//! of any kind, and so may a single term.
 //!
 //! The documents are cut into *outer windows* at the block boundaries of
 //! the clauses. In a window, each clause's bound is the largest bound of its
@@ -49,6 +51,20 @@
 //! starts no earlier than the documents the `Must` clauses' matchers are
 //! on, and the search ends once one runs out.
 //!
+//! The `MustNot` clauses (Issue #2127) take no part in the windows. They
+//! are asked about a candidate last, when its score would enter the top k,
+//! and one they match is not collected, so it never raises the floor. Few
+//! documents get that far, so few are asked about. When most of them turn
+//! out to be excluded, as by a clause that matches most of the index, the
+//! non-essential clauses' scores of those were read for nothing: the
+//! `MustNot` clauses are then asked first, about each candidate that the
+//! bounds let pass ([`Exclusion`]). Lucene's `ReqExclBulkScorer` reads the
+//! excluded documents of a window into a bit set instead.
+//!
+//! A segment that no document can match, as one that does not hold a `Must`
+//! clause's term, costs the clauses' matchers only: their scorers and the
+//! `MustNot` clauses' matchers are made for a segment where a document can.
+//!
 //! A document's score is the one [`BooleanScorer`] gives it: the clauses'
 //! scores added in the clauses' order, in `f32`, times the query's boost.
 //! The inner window keeps each essential clause's score, rather than a sum,
@@ -73,11 +89,11 @@ use std::cell::Cell;
 use crate::engine::interrupt::{CHECK_INTERVAL, Interrupt, Site};
 use crate::error::Result;
 use crate::lexical::query::Query;
-use crate::lexical::query::boolean::{BooleanQuery, Occur};
+use crate::lexical::query::boolean::{BooleanClause, BooleanQuery, Occur};
 use crate::lexical::query::collector::Collector;
 use crate::lexical::query::fuzzy::FuzzyQuery;
 use crate::lexical::query::graph_phrase::GraphPhraseQuery;
-use crate::lexical::query::matcher::LeafMatcher;
+use crate::lexical::query::matcher::{LeafMatcher, Matcher, any_matches};
 use crate::lexical::query::multi_term::MultiTermQuery;
 use crate::lexical::query::phrase::PhraseQuery;
 use crate::lexical::query::prefix::PrefixQuery;
@@ -155,15 +171,24 @@ fn is_constant_multi_term(any: &dyn std::any::Any) -> bool {
         .unwrap_or(false)
 }
 
-/// The Boolean query when `query` runs on [`MaxScoreExecutor`]: `Must` and
-/// `Should` clauses only, each a leaf of [`is_maxscore_leaf`], and a boost
-/// that is not negative (or NaN), under which the clauses' bounds bound the
-/// query's scores. Either two or more `Should` clauses alone, with any
-/// `minimum_should_match`, which Lucene runs on its `MaxScoreBulkScorer` or,
-/// above 1, on its `WANDScorer` (Issue #2036), or one `Must` clause with one
-/// or more `Should` clauses and no `minimum_should_match` (Issue #2034),
-/// which Lucene runs on its `ReqOptSumScorer`. A `minimum_should_match` of
-/// 1 makes a `Should`-only query the disjunction it is without one.
+/// The Boolean query when `query` runs on [`MaxScoreExecutor`]: no `Filter`
+/// clause, `Must` and `Should` clauses that are each a leaf of
+/// [`is_maxscore_leaf`], and a boost that is not negative (or NaN), under
+/// which the clauses' bounds bound the query's scores. Either two or more
+/// `Should` clauses alone, with any `minimum_should_match`, which Lucene runs
+/// on its `MaxScoreBulkScorer` or, above 1, on its `WANDScorer` (Issue
+/// #2036), or one `Must` clause with one or more `Should` clauses and no
+/// `minimum_should_match` (Issue #2034), which Lucene runs on its
+/// `ReqOptSumScorer`. A `minimum_should_match` of 1 makes a `Should`-only
+/// query the disjunction it is without one.
+///
+/// Either may have `MustNot` clauses, of any kind, since the executor only
+/// asks them about documents (Issue #2127). With one, a lone `Should` or
+/// `Must` clause runs on the executor too when it is a [`TermQuery`], whose
+/// blocks the executor skips by their bounds before it reads them. Another
+/// lone leaf has no bound by block to gain from, and is left to the
+/// Boolean's scorer, which ran a prefix with an exclusion faster over many
+/// small segments.
 ///
 /// The others run on the Boolean's scorer, which scores every match: a
 /// conjunction alone, which Lucene runs on its
@@ -186,21 +211,27 @@ pub(crate) fn is_maxscore_eligible(query: &dyn Query) -> Option<&BooleanQuery> {
     if !boost_is_not_negative {
         return None;
     }
-    let minimum = bq.minimum_should_match();
     let (mut musts, mut shoulds) = (0, 0);
+    let (mut terms, mut excludes) = (true, false);
     for clause in bq.clauses() {
-        if !is_maxscore_leaf(clause.query.as_ref()) {
-            return None;
-        }
         match clause.occur {
             Occur::Must => musts += 1,
             Occur::Should => shoulds += 1,
-            Occur::Filter | Occur::MustNot => return None,
+            Occur::MustNot => {
+                excludes = true;
+                continue;
+            }
+            Occur::Filter => return None,
         }
+        if !is_maxscore_leaf(clause.query.as_ref()) {
+            return None;
+        }
+        terms &= clause.query.as_any().is::<TermQuery>();
     }
+    let several = musts + shoulds >= 2;
     let takes = match musts {
-        0 => shoulds >= 2,
-        1 => shoulds >= 1 && minimum == 0,
+        0 => several || (shoulds == 1 && terms && excludes),
+        1 => (several || (terms && excludes)) && bq.minimum_should_match() == 0,
         _ => false,
     };
     takes.then_some(bq)
@@ -242,9 +273,11 @@ impl Clause {
 }
 
 /// The block-max MaxScore executor of a top-level disjunction, alone or
-/// with `Must` clauses (Issues #2024 and #2034).
-/// See the [module documentation](self).
+/// with `Must` clauses (Issues #2024 and #2034), and `MustNot` ones (Issue
+/// #2127). See the [module documentation](self).
 pub(crate) struct MaxScoreExecutor {
+    /// The `Must` and `Should` clauses that match something; none when no
+    /// document can match.
     clauses: Vec<Clause>,
     /// The Boolean query's boost, which multiplies the sum of the clauses'
     /// scores, as [`BooleanScorer`] multiplies it.
@@ -254,28 +287,73 @@ pub(crate) struct MaxScoreExecutor {
     /// The `Should` clauses a document must match (Issue #2036); 0 or 1
     /// counts none.
     minimum: usize,
+    /// The matchers of the `MustNot` clauses that match something.
+    excluded: Vec<Box<dyn Matcher>>,
 }
 
 impl MaxScoreExecutor {
-    /// Build the executor of a query that [`is_maxscore_eligible`] accepts,
-    /// with a scorer and a matcher for each clause.
+    /// Build the executor of a query that [`is_maxscore_eligible`] accepts:
+    /// a matcher for each `Must` and `Should` clause, then, when a document
+    /// can match them, a scorer for each one that matches something, and the
+    /// matchers of the `MustNot` clauses.
     ///
     /// # Errors
     ///
     /// Returns a clause's error in making its scorer or matcher.
     pub fn new(boolean_query: &BooleanQuery, reader: &dyn LexicalIndexReader) -> Result<Self> {
-        let mut clauses = Vec::with_capacity(boolean_query.clauses().len());
-        for clause in boolean_query.clauses() {
-            let scorer = LeafScorer::from_box(clause.query.scorer(reader)?);
-            let matcher = LeafMatcher::from_box(clause.query.matcher(reader)?);
-            let must = clause.occur == Occur::Must;
-            clauses.push(Clause::new(scorer, matcher, must));
-        }
+        let minimum = boolean_query.minimum_should_match();
+        let clauses = Self::matching_clauses(boolean_query, reader)?;
+        let excludes = boolean_query
+            .clauses()
+            .iter()
+            .any(|clause| clause.occur == Occur::MustNot);
+        let excluded = if excludes && !clauses.is_empty() {
+            boolean_query.excluded_matchers(reader, most_matches(&clauses, minimum))?
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             clauses,
             boost: boolean_query.boost(),
-            minimum: boolean_query.minimum_should_match(),
+            minimum,
+            excluded,
         })
+    }
+
+    /// The `Must` and `Should` clauses that match something in `reader`, in
+    /// the query's order, or none when no document can match the query.
+    ///
+    /// A `Should` clause that matches nothing adds nothing to any score:
+    /// leaving it out changes no sum, since the sums start at +0.0 and
+    /// adding +0.0 to one changes none of its bits.
+    fn matching_clauses(
+        boolean_query: &BooleanQuery,
+        reader: &dyn LexicalIndexReader,
+    ) -> Result<Vec<Clause>> {
+        let mut found: Vec<(&BooleanClause, LeafMatcher)> =
+            Vec::with_capacity(boolean_query.clauses().len());
+        for clause in boolean_query.clauses() {
+            if !matches!(clause.occur, Occur::Must | Occur::Should) {
+                continue;
+            }
+            let matcher = LeafMatcher::from_box(clause.query.matcher(reader)?);
+            if !matcher.is_exhausted() {
+                found.push((clause, matcher));
+            } else if clause.occur == Occur::Must {
+                return Ok(Vec::new());
+            }
+        }
+        // Fewer clauses left than a document must match: none matches.
+        if found.len() < boolean_query.minimum_should_match() {
+            return Ok(Vec::new());
+        }
+        found
+            .into_iter()
+            .map(|(clause, matcher)| {
+                let scorer = LeafScorer::from_box(clause.query.scorer(reader)?);
+                Ok(Clause::new(scorer, matcher, clause.occur == Occur::Must))
+            })
+            .collect()
     }
 
     /// Collect the query's competitive documents into `collector`, and
@@ -283,32 +361,20 @@ impl MaxScoreExecutor {
     /// it needs no more.
     ///
     /// `deadline` (Issue #600) is checked about every [`CHECK_INTERVAL`]
-    /// postings read. A search that allows partial results keeps what it
+    /// postings read, and the `MustNot` clauses are asked at most once about
+    /// a document read. A search that allows partial results keeps what it
     /// collected when the deadline passes (Issue #1980).
     ///
     /// # Errors
     ///
     /// Returns a clause's error in moving its matcher or scoring a document
-    /// (Issue #1918), and the deadline's, unless the search keeps partial
-    /// results.
+    /// (Issue #1918), a `MustNot` clause's in asking its matcher about one,
+    /// and the deadline's, unless the search keeps partial results.
     pub fn run<C: Collector>(self, mut collector: C, deadline: Option<&Interrupt>) -> Result<C> {
-        // A `Must` clause that matches nothing leaves no document to collect.
-        if self.clauses.iter().any(|c| c.must && c.doc == u64::MAX) {
+        if self.clauses.is_empty() {
             return Ok(collector);
         }
-        // Another clause that matches nothing adds nothing to any score:
-        // leaving it out changes no sum, since the sums start at +0.0 and
-        // adding +0.0 to one changes none of its bits.
-        let clauses: Vec<Clause> = self
-            .clauses
-            .into_iter()
-            .filter(|c| c.doc != u64::MAX)
-            .collect();
-        // Fewer clauses left than a document must match: none matches.
-        if clauses.is_empty() || clauses.len() < self.minimum {
-            return Ok(collector);
-        }
-        let mut search = MaxScore::new(clauses, self.boost, self.minimum);
+        let mut search = MaxScore::new(self.clauses, self.boost, self.minimum, self.excluded);
         // The counting runs in its own instance of the loops, so that a
         // disjunction that counts nothing runs the code it ran before. That
         // instance is called out of line, so that it does not change how
@@ -339,6 +405,69 @@ impl Clause {
         };
         clause.read_doc();
         clause
+    }
+}
+
+/// The most documents `clauses` can match together, by their costs, which a
+/// `MustNot` clause is asked about at most: the cheapest `Must` clause's, or,
+/// with `Should` clauses alone, of which a document must match `minimum`, the
+/// sum of all but the `minimum - 1` costliest, as [`MinShouldMatchMatcher`]
+/// counts its cost.
+///
+/// [`MinShouldMatchMatcher`]: crate::lexical::query::matcher::MinShouldMatchMatcher
+fn most_matches(clauses: &[Clause], minimum: usize) -> u64 {
+    let musts = clauses.iter().filter(|c| c.must);
+    if let Some(cheapest) = musts.map(|c| c.matcher.cost()).min() {
+        return cheapest;
+    }
+    let mut costs: Vec<u64> = clauses.iter().map(|c| c.matcher.cost()).collect();
+    costs.sort_unstable();
+    costs.truncate((costs.len() + 1).saturating_sub(minimum.max(1)));
+    costs.iter().sum()
+}
+
+/// The `MustNot` clauses of a search, and what they answered so far (Issue
+/// #2127).
+struct Exclusion {
+    /// The matchers of the clauses that match something.
+    matchers: Vec<Box<dyn Matcher>>,
+    /// The documents they were asked about.
+    asked: u64,
+    /// The ones they excluded.
+    excluded: u64,
+}
+
+impl Exclusion {
+    fn new(matchers: Vec<Box<dyn Matcher>>) -> Self {
+        Exclusion {
+            matchers,
+            asked: 0,
+            excluded: 0,
+        }
+    }
+
+    /// Whether there is a clause to ask.
+    #[inline]
+    fn asks(&self) -> bool {
+        !self.matchers.is_empty()
+    }
+
+    /// Whether more than half of the documents asked about were excluded, so
+    /// that asking about the next ones before their non-essential clauses are
+    /// read saves more than it costs.
+    #[inline]
+    fn excluded_most(&self) -> bool {
+        self.excluded * 2 > self.asked
+    }
+
+    /// Whether a clause matches `doc`, which is after the documents asked
+    /// about before.
+    #[inline]
+    fn excludes(&mut self, doc: u64) -> Result<bool> {
+        let excluded = any_matches(&mut self.matchers, doc)?;
+        self.asked += 1;
+        self.excluded += u64::from(excluded);
+        Ok(excluded)
     }
 }
 
@@ -520,6 +649,8 @@ struct MaxScore {
     /// only they match cannot match enough (Issue #2036), as Lucene's
     /// `WANDScorer` puts clauses in its tail.
     minimum: usize,
+    /// The `MustNot` clauses, which no document collected matches.
+    exclusion: Exclusion,
     /// The postings read, for the deadline.
     read: u64,
     /// The count of postings read at which to check the deadline next.
@@ -540,7 +671,12 @@ impl MaxScore {
         self.run::<C, true>(collector, deadline)
     }
 
-    fn new(clauses: Vec<Clause>, boost: f32, minimum: usize) -> Self {
+    fn new(
+        clauses: Vec<Clause>,
+        boost: f32,
+        minimum: usize,
+        excluded: Vec<Box<dyn Matcher>>,
+    ) -> Self {
         let n = clauses.len();
         let window = (WINDOW_SCORES / n).clamp(MIN_WINDOW, MAX_WINDOW) / 64 * 64;
         let mut scratch = SCRATCH
@@ -567,6 +703,7 @@ impl MaxScore {
             musts,
             lead,
             minimum,
+            exclusion: Exclusion::new(excluded),
             read: 0,
             next_check: 0,
             clauses,
@@ -920,11 +1057,18 @@ impl MaxScore {
     /// Add the non-essential clauses' scores to the candidates that can
     /// still pass the floor, and collect the ones that do. With `COUNT`,
     /// under a `minimum_should_match` above 1, a candidate must also still
-    /// be able to match, and in the end match, that many clauses. Returns
+    /// be able to match, and in the end match, that many clauses. With
+    /// `EXCLUDE`, a candidate that a `MustNot` clause matches is dropped,
+    /// asked about just before it would be collected, or, once most were
+    /// excluded, before the first non-essential clause is read. Returns
     /// whether the collector needs more.
-    fn finish<C: Collector, const COUNT: bool>(&mut self, collector: &mut C) -> Result<bool> {
+    fn finish<C: Collector, const COUNT: bool, const EXCLUDE: bool>(
+        &mut self,
+        collector: &mut C,
+    ) -> Result<bool> {
         let n_clauses = self.clauses.len();
         let mut n = self.scratch.found.len();
+        let ask_first = EXCLUDE && self.split > 0 && self.exclusion.excluded_most();
         for at in (0..self.split).rev() {
             if n == 0 {
                 return Ok(true);
@@ -946,6 +1090,9 @@ impl MaxScore {
                 }
             }
             n = kept;
+            if ask_first && at + 1 == self.split {
+                n = self.drop_excluded::<COUNT>(n)?;
+            }
             let clause = self.order[at];
             // A `Must` clause bounded at zero, as under a zero boost, still
             // drops the candidates it does not match, and a counted clause
@@ -987,6 +1134,7 @@ impl MaxScore {
             }
             n = kept;
         }
+        let ask_last = EXCLUDE && !ask_first;
         let s = &mut self.scratch;
         let boost = self.boost as f32;
         let mut floor = collector.min_competitive();
@@ -1011,6 +1159,9 @@ impl MaxScore {
             };
             score *= boost;
             if floor == f32::NEG_INFINITY || score > floor {
+                if ask_last && self.exclusion.excludes(s.found[i])? {
+                    continue;
+                }
                 collector.collect(s.found[i], score)?;
                 if !collector.needs_more() {
                     return Ok(false);
@@ -1019,6 +1170,29 @@ impl MaxScore {
             }
         }
         Ok(true)
+    }
+
+    /// [`Self::finish`] with `MustNot` clauses to ask (Issue #2127), out of
+    /// line for the reason [`Self::run_counting`] is.
+    #[inline(never)]
+    fn finish_excluding<C: Collector, const COUNT: bool>(
+        &mut self,
+        collector: &mut C,
+    ) -> Result<bool> {
+        self.finish::<C, COUNT, true>(collector)
+    }
+
+    /// Drop the first `n` candidates that a `MustNot` clause matches, and
+    /// return how many are left.
+    fn drop_excluded<const COUNT: bool>(&mut self, n: usize) -> Result<usize> {
+        let mut kept = 0;
+        for i in 0..n {
+            if !self.exclusion.excludes(self.scratch.found[i])? {
+                self.keep::<COUNT>(i, kept);
+                kept += 1;
+            }
+        }
+        Ok(kept)
     }
 
     /// Move the candidate `from` to the slot `to`, at or before it.
@@ -1188,7 +1362,12 @@ impl MaxScore {
                     }
                 }
                 candidates += self.scratch.found.len() as u64;
-                if !self.finish::<C, COUNT>(collector)? {
+                let needs_more = if self.exclusion.asks() {
+                    self.finish_excluding::<C, COUNT>(collector)?
+                } else {
+                    self.finish::<C, COUNT, false>(collector)?
+                };
+                if !needs_more {
                     return Ok(());
                 }
                 let floor = collector.min_competitive();
@@ -1212,12 +1391,15 @@ impl MaxScore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lexical::index::inverted::reader::InvertedIndexReader;
     use crate::lexical::query::boolean::BooleanQueryBuilder;
     use crate::lexical::query::collector::{CountCollector, TopDocsCollector};
     use crate::lexical::query::matcher::PreComputedMatcher;
     use crate::lexical::query::scorer::{BoundProbe, ConstantScorer, FailingScorer, Scorer};
-    use std::sync::Arc;
+    use crate::storage::memory::MemoryStorage;
+    use std::collections::HashSet;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+    use std::sync::{Arc, Mutex};
 
     /// Eligibility: two or more `Should` leaves, with any
     /// `minimum_should_match` (Issue #2036), or one `Must` leaf with one or
@@ -1275,9 +1457,6 @@ mod tests {
         assert!(
             is_maxscore_eligible(&with(BooleanQueryBuilder::new().filter(term("z")))).is_none()
         );
-        assert!(
-            is_maxscore_eligible(&with(BooleanQueryBuilder::new().must_not(term("z")))).is_none()
-        );
         assert!(is_maxscore_eligible(&with(BooleanQueryBuilder::new().boost(-1.0))).is_none());
         let must_msm = BooleanQueryBuilder::new()
             .must(term("x"))
@@ -1309,6 +1488,74 @@ mod tests {
             .should(Box::new(either(1.0)))
             .build();
         assert!(is_maxscore_eligible(&nested).is_none());
+    }
+
+    /// Issue #2127: `MustNot` clauses of any kind leave eligible a query that
+    /// is without them, and make a lone term eligible, as a `Should` or a
+    /// `Must` clause, but not another lone leaf, whose scores have no bound by
+    /// block. They make no other query eligible.
+    #[test]
+    fn eligibility_takes_must_not_clauses_of_any_kind() {
+        let term = |t: &str| -> Box<dyn Query> { Box::new(TermQuery::new("text", t)) };
+        let phrase = || -> Box<dyn Query> {
+            let words = ["x", "y"].map(String::from).to_vec();
+            Box::new(PhraseQuery::new("text", words))
+        };
+        let prefix = || -> Box<dyn Query> { Box::new(PrefixQuery::new("text", "x")) };
+        let new = BooleanQueryBuilder::new;
+        let nested = || -> Box<dyn Query> { Box::new(new().must(term("y")).build()) };
+        // Each query without its `MustNot` clauses, and whether it is
+        // eligible without them and with them.
+        type Make<'a> = &'a dyn Fn() -> BooleanQueryBuilder;
+        let either = || new().should(term("x")).should(term("y"));
+        let queries: [(&str, Make, bool, bool); 14] = [
+            ("x y", &either, true, true),
+            ("(x y)~2", &|| either().minimum_should_match(2), true, true),
+            (
+                "+x y",
+                &|| new().must(term("x")).should(term("y")),
+                true,
+                true,
+            ),
+            ("x", &|| new().should(term("x")), false, true),
+            (
+                "(x)~1",
+                &|| new().should(term("x")).minimum_should_match(1),
+                false,
+                true,
+            ),
+            ("+x", &|| new().must(term("x")), false, true),
+            (
+                "(+x)~1",
+                &|| new().must(term("x")).minimum_should_match(1),
+                false,
+                false,
+            ),
+            ("phrase", &|| new().should(phrase()), false, false),
+            ("+prefix", &|| new().must(prefix()), false, false),
+            ("nested", &|| new().should(nested()), false, false),
+            (
+                "+x +y",
+                &|| new().must(term("x")).must(term("y")),
+                false,
+                false,
+            ),
+            ("x y #z", &|| either().filter(term("z")), false, false),
+            ("(x y)^-1", &|| either().boost(-1.0), false, false),
+            ("none", &|| new(), false, false),
+        ];
+        for (name, make, without, with) in queries {
+            let eligible = |query: BooleanQuery| is_maxscore_eligible(&query).is_some();
+            assert_eq!(eligible(make().build()), without, "{name}");
+            for excluded in [term("z"), phrase(), prefix(), nested()] {
+                let at = format!("{name}, without {}", excluded.description());
+                let query = make().must_not(excluded).build();
+                assert_eq!(eligible(query.clone()), with, "{at}");
+                let mut twice = query;
+                twice.add_clause(BooleanClause::new(term("w"), Occur::MustNot));
+                assert_eq!(eligible(twice), with, "{at} and a term");
+            }
+        }
     }
 
     /// A `SynonymQuery` clause (#1257) is eligible, and although it has no
@@ -1416,11 +1663,194 @@ mod tests {
         assert!(is_maxscore_eligible(&fuzzy).is_none());
     }
 
+    /// A query of given documents, which gives its scorer once. One without
+    /// a scorer, as an excluded clause is, panics when asked for it. It
+    /// counts the matchers it makes, and keeps the documents its matchers are
+    /// moved to, and the lead costs it is told, which it asks for by
+    /// estimating what its index would match, as a geo query does. A broken
+    /// one fails to make its matcher.
+    #[derive(Debug, Clone)]
+    struct Given {
+        docs: Vec<u64>,
+        broken: bool,
+        scorer: Arc<Mutex<Option<Box<dyn Scorer>>>>,
+        matchers: Arc<AtomicUsize>,
+        moved: Arc<Mutex<Vec<u64>>>,
+        leads: Arc<Mutex<Vec<u64>>>,
+    }
+
+    impl Given {
+        fn new(docs: Vec<u64>, scorer: Option<Box<dyn Scorer>>) -> Self {
+            Given {
+                docs,
+                broken: false,
+                scorer: Arc::new(Mutex::new(scorer)),
+                matchers: Arc::default(),
+                moved: Arc::default(),
+                leads: Arc::default(),
+            }
+        }
+
+        /// A clause to exclude.
+        fn excluded(docs: Vec<u64>) -> Self {
+            Self::new(docs, None)
+        }
+
+        /// How many matchers it made.
+        fn matchers(&self) -> usize {
+            self.matchers.load(AtomicOrdering::Relaxed)
+        }
+
+        /// Whether it gave its scorer.
+        fn scored(&self) -> bool {
+            self.scorer.lock().unwrap().is_none()
+        }
+
+        /// The documents its matchers were moved to, in order.
+        fn moved(&self) -> Vec<u64> {
+            self.moved.lock().unwrap().clone()
+        }
+
+        /// The lead costs it was told.
+        fn leads(&self) -> Vec<u64> {
+            self.leads.lock().unwrap().clone()
+        }
+    }
+
+    impl Query for Given {
+        fn matcher(&self, _reader: &dyn LexicalIndexReader) -> Result<Box<dyn Matcher>> {
+            self.matchers.fetch_add(1, AtomicOrdering::Relaxed);
+            if self.broken {
+                return Err(crate::error::LaurusError::index("a broken clause"));
+            }
+            Ok(Box::new(MovedMatcher {
+                inner: PreComputedMatcher::new(self.docs.clone()),
+                moved: Arc::clone(&self.moved),
+            }))
+        }
+
+        fn scorer(&self, _reader: &dyn LexicalIndexReader) -> Result<Box<dyn Scorer>> {
+            let scorer = self.scorer.lock().unwrap().take();
+            Ok(scorer.expect("a clause's scorer, made once"))
+        }
+
+        fn index_cost_estimate(&self, _reader: &dyn LexicalIndexReader) -> Result<Option<u64>> {
+            Ok(Some(self.docs.len() as u64))
+        }
+
+        fn doc_values_matcher_scorer(
+            &self,
+            _reader: &dyn LexicalIndexReader,
+            lead_cost: u64,
+            _index_estimate: u64,
+        ) -> Result<Option<crate::lexical::query::MatcherScorer>> {
+            self.leads.lock().unwrap().push(lead_cost);
+            Ok(None)
+        }
+
+        fn boost(&self) -> f32 {
+            1.0
+        }
+
+        fn set_boost(&mut self, _boost: f32) {}
+
+        fn description(&self) -> String {
+            "Given".to_string()
+        }
+
+        fn clone_box(&self) -> Box<dyn Query> {
+            Box::new(self.clone())
+        }
+
+        fn is_empty(&self, _reader: &dyn LexicalIndexReader) -> Result<bool> {
+            Ok(self.docs.is_empty())
+        }
+
+        fn cost(&self, _reader: &dyn LexicalIndexReader) -> Result<u64> {
+            Ok(self.docs.len() as u64)
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// The matcher of a [`Given`], which records where it is moved to.
+    #[derive(Debug)]
+    struct MovedMatcher {
+        inner: PreComputedMatcher,
+        moved: Arc<Mutex<Vec<u64>>>,
+    }
+
+    impl Matcher for MovedMatcher {
+        fn doc_id(&self) -> u64 {
+            self.inner.doc_id()
+        }
+
+        fn next(&mut self) -> Result<bool> {
+            self.inner.next()
+        }
+
+        fn skip_to(&mut self, target: u64) -> Result<bool> {
+            self.moved.lock().unwrap().push(target);
+            self.inner.skip_to(target)
+        }
+
+        fn cost(&self) -> u64 {
+            self.inner.cost()
+        }
+
+        fn is_exhausted(&self) -> bool {
+            self.inner.is_exhausted()
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// The executor of a Boolean query of `clauses`, under a
+    /// `minimum_should_match` of `minimum`, as a search makes it. The
+    /// clauses read no index.
+    fn executor_of(
+        clauses: impl IntoIterator<Item = (Occur, Given)>,
+        minimum: usize,
+        boost: f32,
+    ) -> MaxScoreExecutor {
+        try_executor_of(clauses, minimum, boost).unwrap()
+    }
+
+    /// [`executor_of`], or a clause's error in making its matcher.
+    fn try_executor_of(
+        clauses: impl IntoIterator<Item = (Occur, Given)>,
+        minimum: usize,
+        boost: f32,
+    ) -> Result<MaxScoreExecutor> {
+        let mut query = BooleanQuery::new().with_minimum_should_match(minimum);
+        for (occur, given) in clauses {
+            query.add_clause(BooleanClause::new(Box::new(given), occur));
+        }
+        query.set_boost(boost);
+        let storage = Arc::new(MemoryStorage::new(Default::default()));
+        let reader = InvertedIndexReader::new(Vec::new(), storage, Default::default()).unwrap();
+        MaxScoreExecutor::new(&query, &reader)
+    }
+
     /// An executor over `Should` clauses of the given scorers and lists of
     /// doc ids.
     fn executor(clauses: Vec<(Box<dyn Scorer>, Vec<u64>)>, boost: f32) -> MaxScoreExecutor {
         let musts = vec![false; clauses.len()];
         executor_with_musts(clauses, &musts, boost)
+    }
+
+    /// [`executor`], under a `minimum_should_match` of `minimum`.
+    fn executor_with_minimum(
+        clauses: Vec<(Box<dyn Scorer>, Vec<u64>)>,
+        minimum: usize,
+        boost: f32,
+    ) -> MaxScoreExecutor {
+        let musts = vec![false; clauses.len()];
+        executor_of(given(clauses, &musts), minimum, boost)
     }
 
     /// An executor over clauses of the given scorers and lists of doc ids,
@@ -1430,21 +1860,21 @@ mod tests {
         musts: &[bool],
         boost: f32,
     ) -> MaxScoreExecutor {
-        MaxScoreExecutor {
-            clauses: clauses
-                .into_iter()
-                .zip(musts)
-                .map(|((scorer, docs), &must)| {
-                    Clause::new(
-                        LeafScorer::from_box(scorer),
-                        LeafMatcher::from_box(Box::new(PreComputedMatcher::new(docs))),
-                        must,
-                    )
-                })
-                .collect(),
-            boost,
-            minimum: 0,
-        }
+        executor_of(given(clauses, musts), 0, boost)
+    }
+
+    /// The clauses of [`executor_of`] of the given scorers and lists of doc
+    /// ids, the ones `musts` marks `Must` clauses, the others `Should`
+    /// clauses.
+    fn given(clauses: Vec<(Box<dyn Scorer>, Vec<u64>)>, musts: &[bool]) -> Vec<(Occur, Given)> {
+        clauses
+            .into_iter()
+            .zip(musts)
+            .map(|((scorer, docs), &must)| {
+                let occur = if must { Occur::Must } else { Occur::Should };
+                (occur, Given::new(docs, Some(scorer)))
+            })
+            .collect()
     }
 
     /// An executor over one clause per list of doc ids, every clause scored
@@ -1792,18 +2222,17 @@ mod tests {
         musts: &[bool],
         boost: f32,
     ) -> MaxScoreExecutor {
-        executor_with_musts(
-            case.iter()
-                .map(|clause| {
-                    (
-                        Box::new(clause.clone()) as Box<dyn Scorer>,
-                        clause.docs.clone(),
-                    )
-                })
-                .collect(),
-            musts,
-            boost,
-        )
+        executor_with_musts(table_clauses(case), musts, boost)
+    }
+
+    /// The scorers and the lists of doc ids of the clauses of a case.
+    fn table_clauses(case: &[TableScorer]) -> Vec<(Box<dyn Scorer>, Vec<u64>)> {
+        case.iter()
+            .map(|clause| {
+                let scorer: Box<dyn Scorer> = Box::new(clause.clone());
+                (scorer, clause.docs.clone())
+            })
+            .collect()
     }
 
     /// An exhaustive search of a case, all `Should` clauses.
@@ -2013,9 +2442,7 @@ mod tests {
     /// An executor over the clauses of a case, all `Should` clauses, of
     /// which a document must match `minimum` (Issue #2036).
     fn counted_executor(case: &[TableScorer], minimum: usize, boost: f32) -> MaxScoreExecutor {
-        let mut executor = table_executor(case, boost);
-        executor.minimum = minimum;
-        executor
+        executor_with_minimum(table_clauses(case), minimum, boost)
     }
 
     /// An exhaustive search of a case, all `Should` clauses, of which a
@@ -2230,8 +2657,7 @@ mod tests {
                     (scorer, clause.docs.clone())
                 })
                 .collect();
-            let mut executor = executor(clauses, 1.0);
-            executor.minimum = 3;
+            let executor = executor_with_minimum(clauses, 3, 1.0);
             let collector = || TopDocsCollector::new(1).with_total_hits_threshold(threshold);
             let actual = executor.run(collector(), None).unwrap();
             let expected = counted_exhaustive(&case, 3, 1.0, collector());
@@ -2290,8 +2716,7 @@ mod tests {
                     (scorer, clause.docs.clone())
                 })
                 .collect();
-            let mut executor = executor(clauses, 1.0);
-            executor.minimum = 3;
+            let executor = executor_with_minimum(clauses, 3, 1.0);
             let collector = || TopDocsCollector::new(k).with_total_hits_threshold(threshold);
             let actual = executor.run(collector(), None).unwrap();
             let expected = counted_exhaustive(&case, 3, 1.0, collector());
@@ -2470,9 +2895,7 @@ mod tests {
                 (scorer, clause.docs.clone())
             })
             .collect();
-        let mut executor = executor_with_musts(clauses, musts, boost);
-        executor.minimum = minimum;
-        executor
+        executor_of(given(clauses, musts), minimum, boost)
     }
 
     /// Issue #2042: with clauses that score by a constant, scored by a real
@@ -2534,7 +2957,12 @@ mod tests {
                             exhaustive_with_musts(&case, musts, boost, collector())
                         };
                         let executor = constant_executor(&case, &constant, musts, minimum, boost);
-                        for (clause, &constant) in executor.clauses.iter().zip(&constant) {
+                        // The executor holds the clauses that match something.
+                        let held = case
+                            .iter()
+                            .zip(&constant)
+                            .filter(|(c, _)| !c.docs.is_empty());
+                        for (clause, (_, &constant)) in executor.clauses.iter().zip(held) {
                             assert_eq!(
                                 matches!(clause.scorer, LeafScorer::Constant(_)),
                                 constant,
@@ -2832,6 +3260,430 @@ mod tests {
                 furthest <= FIRST_WINDOW + MAX_WINDOW as u64,
                 "boost {boost}: a window from document {furthest} was bounded"
             );
+        }
+    }
+
+    // ---- `MustNot` clauses, Issue #2127 -----------------------------------
+
+    /// An exhaustive search of a case, the clauses `musts` marks `Must`
+    /// clauses, of which a document must match `minimum`, without the
+    /// documents of `excluded`, as `BooleanScorer` scores it (see
+    /// [`exhaustive_with_musts`]).
+    fn exhaustive_without<C: Collector>(
+        case: &[TableScorer],
+        musts: &[bool],
+        minimum: usize,
+        excluded: &HashSet<u64>,
+        boost: f32,
+        mut collector: C,
+    ) -> C {
+        for doc in matching_docs(case, musts) {
+            let mut score = 0.0_f32;
+            let mut matched = 0;
+            for clause in case {
+                if let Ok(i) = clause.docs.binary_search(&doc) {
+                    score += clause.scores[i];
+                    matched += 1;
+                }
+            }
+            if matched >= minimum && !excluded.contains(&doc) {
+                collector.collect(doc, score * boost).unwrap();
+            }
+        }
+        collector
+    }
+
+    /// The hits of a search: doc ids and the bits of their scores.
+    fn hit_bits(collector: &TopDocsCollector) -> Vec<(u64, u32)> {
+        collector
+            .results()
+            .iter()
+            .map(|hit| (hit.doc_id, hit.score.to_bits()))
+            .collect()
+    }
+
+    /// Issue #2127: with one to three `MustNot` clauses, the executor returns
+    /// what an exhaustive search returns: the documents that no `MustNot`
+    /// clause matches, in the same order, with the same scores to the bit,
+    /// over `Should` clauses alone, under a `minimum_should_match` of 2 or
+    /// not, over one `Must` clause with them, and over a lone clause of
+    /// either kind. The clauses exclude from none to all of the matches, and
+    /// documents that nothing matches too; some match nothing.
+    #[test]
+    fn with_must_not_clauses_the_top_k_and_scores_equal_an_exhaustive_search() {
+        let mut cases = Cases(2127);
+        let mut lone = 0;
+        let mut required = 0;
+        let mut counted = 0;
+        let mut dropped = 0;
+        let mut none_left = 0;
+        let mut pruned = 0;
+        let mut tied = 0;
+        for n in 0..240 {
+            let mut case = cases.case();
+            if cases.below(4) == 0 {
+                case.truncate(1);
+                lone += 1;
+            }
+            let mut musts = vec![false; case.len()];
+            let mut minimum = 0;
+            match cases.below(3) {
+                0 => {
+                    musts[cases.below(case.len() as u64) as usize] = true;
+                    required += 1;
+                }
+                1 if case.len() > 1 => {
+                    minimum = 2;
+                    counted += 1;
+                }
+                _ => {}
+            }
+            // Of eight documents, how many are excluded.
+            let share = [0, 1, 4, 7, 8][n % 5];
+            let matching = matching_docs(&case, &musts);
+            let mut lists = vec![Vec::new(); 1 + cases.below(3) as usize];
+            let end = matching.last().map_or(0, |&doc| doc + 200);
+            for doc in 0..end {
+                let matches = matching.binary_search(&doc).is_ok();
+                if cases.below(8) < if matches { share } else { 1 } {
+                    let list = cases.below(lists.len() as u64) as usize;
+                    lists[list].push(doc);
+                    if cases.below(4) == 0 && list > 0 {
+                        lists[0].push(doc);
+                    }
+                }
+            }
+            let excluded: HashSet<u64> = lists.iter().flatten().copied().collect();
+            let boost = [1.0, 0.7, 2.5][n % 3];
+            let count_all = || TopDocsCollector::new(1).with_total_hits_threshold(Some(u64::MAX));
+            let of = |excluded: &HashSet<u64>| {
+                exhaustive_without(&case, &musts, minimum, excluded, boost, count_all())
+                    .total_hits()
+            };
+            let (matches, all) = (of(&excluded), of(&HashSet::new()));
+            dropped += all - matches;
+            none_left += usize::from(all > 0 && matches == 0);
+            for k in [1, 5, 20, 1_000] {
+                for threshold in [None, Some(30), Some(u64::MAX)] {
+                    let collector =
+                        || TopDocsCollector::new(k).with_total_hits_threshold(threshold);
+                    let expected =
+                        exhaustive_without(&case, &musts, minimum, &excluded, boost, collector());
+                    let clauses =
+                        given(table_clauses(&case), &musts)
+                            .into_iter()
+                            .chain(lists.iter().map(|docs| {
+                                let given = Given::excluded(docs.clone());
+                                (Occur::MustNot, given)
+                            }));
+                    let actual = executor_of(clauses, minimum, boost)
+                        .run(collector(), None)
+                        .unwrap();
+                    let at = format!(
+                        "case {n}, musts {musts:?}, minimum {minimum}, {share} of 8 excluded, \
+                         top {k}, threshold {threshold:?}"
+                    );
+                    let want = hit_bits(&expected);
+                    assert_eq!(hit_bits(&actual), want, "hits of {at}");
+                    let counted_first = (k as u64).max(threshold.unwrap_or(0)).min(matches);
+                    if threshold == Some(u64::MAX) {
+                        assert_eq!(actual.total_hits(), matches, "total of {at}");
+                    } else {
+                        assert!(actual.total_hits() >= counted_first, "total of {at}");
+                    }
+                    pruned += usize::from(actual.total_hits() < matches);
+                    tied += usize::from(want.windows(2).any(|w| w[0].1 == w[1].1));
+                }
+            }
+        }
+        // The cases do what they are for: lone clauses, `Must` clauses,
+        // counted ones, many documents excluded, searches with every match
+        // excluded, searches that skip matches, and ties in the top k.
+        assert!(lone >= 40, "{lone} lone clauses");
+        assert!(required >= 50, "{required} Must clauses");
+        assert!(counted >= 40, "{counted} counted cases");
+        assert!(dropped > 10_000, "{dropped} matches excluded");
+        assert!(none_left >= 30, "{none_left} cases with no match left");
+        assert!(pruned > 300, "{pruned} pruned searches");
+        assert!(tied >= 200, "{tied} top k with ties");
+    }
+
+    /// The clauses of the tests of when a `MustNot` clause is asked: one on
+    /// every 40th of 40,000 documents that scores `score` of the document's
+    /// index, and one on the same documents that scores 0.1, which counts
+    /// the documents it scores, and is non-essential once there is a floor.
+    fn asked_about(score: impl Fn(usize) -> f32) -> (Vec<TableScorer>, Arc<AtomicUsize>) {
+        let docs: Vec<u64> = (0..40_000).step_by(40).collect();
+        let table = |scores: Vec<f32>| TableScorer {
+            docs: docs.clone(),
+            scores,
+            blocked: false,
+        };
+        let case = vec![
+            table((0..docs.len()).map(score).collect()),
+            table(vec![0.1; docs.len()]),
+        ];
+        (case, Arc::default())
+    }
+
+    /// The top `k` of [`asked_about`]'s clauses without `excluded`.
+    fn ask(
+        case: &[TableScorer],
+        scored: &Arc<AtomicUsize>,
+        excluded: &Given,
+        k: usize,
+    ) -> TopDocsCollector {
+        let counting = CountingScorer {
+            inner: case[1].clone(),
+            scored: Arc::clone(scored),
+            furthest: Arc::default(),
+        };
+        let should = |clause: &TableScorer, scorer: Box<dyn Scorer>| {
+            let given = Given::new(clause.docs.clone(), Some(scorer));
+            (Occur::Should, given)
+        };
+        let clauses = [
+            should(&case[0], Box::new(case[0].clone())),
+            should(&case[1], Box::new(counting)),
+            (Occur::MustNot, excluded.clone()),
+        ];
+        executor_of(clauses, 0, 1.0)
+            .run(TopDocsCollector::new(k), None)
+            .unwrap()
+    }
+
+    /// Issue #2127: a `MustNot` clause is asked only about a document whose
+    /// score enters the top k, though the bounds let the others pass: here,
+    /// every document scores 1.1, but the last, which scores 2.1 and keeps
+    /// the search going. The excluded documents are the odd ones, so that
+    /// each document asked about but the first, 0, moves the clause to it.
+    #[test]
+    fn a_must_not_clause_is_asked_last_about_documents_that_enter_the_top_k() {
+        let (case, scored) = asked_about(|i| if i == 999 { 2.0 } else { 1.0 });
+        let excluded = Given::excluded((1..40_000).step_by(2).collect());
+        let top = ask(&case, &scored, &excluded, 10);
+        let mut expected: Vec<u64> = (1..10).map(|i| i * 40).collect();
+        expected.push(39_960);
+        assert_eq!(excluded.moved(), expected, "the documents asked about");
+        assert_eq!(top.results()[0].doc_id, 39_960);
+        assert_eq!(
+            scored.load(AtomicOrdering::Relaxed),
+            1_000,
+            "every candidate got as far as the non-essential clause"
+        );
+    }
+
+    /// Issue #2127: once most of the documents asked about were excluded, the
+    /// `MustNot` clause is asked before the non-essential clause is read,
+    /// which then scores few of the candidates. Each document scores more
+    /// than the ones before it, so that each enters the top 1, and 19 of 20
+    /// are excluded; with none excluded, the non-essential clause scores
+    /// every candidate.
+    #[test]
+    fn a_must_not_clause_that_excludes_most_documents_is_asked_first() {
+        let (case, _) = asked_about(|i| 1.0 + i as f32 * 0.01);
+        let most = case[0].docs.iter().enumerate().filter(|(i, _)| i % 20 != 0);
+        let most: Vec<u64> = most.map(|(_, &doc)| doc).collect();
+        let odd: Vec<u64> = (1..40_000).step_by(2).collect();
+        for (docs, best) in [(most, 980 * 40), (odd, 999 * 40)] {
+            let scored = Arc::new(AtomicUsize::new(0));
+            let excluded = Given::excluded(docs.clone());
+            let top = ask(&case, &scored, &excluded, 1);
+            let without = docs.iter().copied().collect();
+            let musts = [false; 2];
+            let collector = TopDocsCollector::new(1);
+            let expected = exhaustive_without(&case, &musts, 0, &without, 1.0, collector);
+            assert_eq!(hit_bits(&top), hit_bits(&expected));
+            assert_eq!(top.results()[0].doc_id, best);
+            let scored = scored.load(AtomicOrdering::Relaxed);
+            if best == 999 * 40 {
+                assert_eq!(scored, 1_000, "none excluded");
+            } else {
+                // The first windows, before the first answers, and the ones
+                // left.
+                assert!(
+                    scored <= FIRST_WINDOW as usize / 40 + 1 + BATCH + 50,
+                    "most excluded: {scored} documents scored"
+                );
+            }
+        }
+    }
+
+    /// Issue #2127: a candidate is asked about once, however many
+    /// non-essential clauses are read after it, and not at all when the
+    /// bounds drop it, once the `MustNot` clause is asked first too. Here
+    /// every other document scores too little for the top 1, and each of the
+    /// others more than the ones before it, with 19 of 20 of those excluded.
+    #[test]
+    fn a_must_not_clause_is_asked_once_about_a_candidate_the_bounds_let_pass() {
+        let (case, _) = asked_about(|i| {
+            if i % 2 == 0 {
+                10.0 + i as f32 * 0.01
+            } else {
+                1.0
+            }
+        });
+        let scored = [&case[0], &case[1], &case[1]].map(|clause| {
+            let scorer: Box<dyn Scorer> = Box::new(clause.clone());
+            (Occur::Should, Given::new(clause.docs.clone(), Some(scorer)))
+        });
+        let evens = (0..1_000).step_by(2);
+        let excluded = evens.filter(|i| i % 40 != 0).map(|i| i * 40).collect();
+        let excluded = (Occur::MustNot, Given::excluded(excluded));
+        let executor = executor_of(scored.into_iter().chain([excluded]), 0, 1.0);
+        let mut search = MaxScore::new(
+            executor.clauses,
+            executor.boost,
+            executor.minimum,
+            executor.excluded,
+        );
+        let mut top = TopDocsCollector::new(1);
+        search.run::<_, false>(&mut top, None).unwrap();
+        assert_eq!(top.results()[0].doc_id, 960 * 40);
+        let Exclusion {
+            asked, excluded, ..
+        } = search.exclusion;
+        assert_eq!((asked, excluded), (500, 475));
+    }
+
+    /// Issue #2127: the documents asked about are mostly excluded from more
+    /// than half of them on: not before any was asked about, nor at half.
+    #[test]
+    fn most_documents_are_excluded_from_more_than_half_on() {
+        let excluded = PreComputedMatcher::new(vec![1, 3, 4]);
+        let mut exclusion = Exclusion::new(vec![Box::new(excluded)]);
+        assert!(!exclusion.excluded_most(), "none asked about");
+        let mut most = Vec::new();
+        for doc in 0..6 {
+            assert_eq!(
+                exclusion.excludes(doc).unwrap(),
+                matches!(doc, 1 | 3 | 4),
+                "doc {doc}"
+            );
+            most.push(exclusion.excluded_most());
+        }
+        // 0 of 1, 1 of 2, 1 of 3, 2 of 4, 3 of 5, 3 of 6.
+        assert_eq!(most, [false, false, false, false, true, false]);
+    }
+
+    /// Issue #2127: a `MustNot` clause that cannot make its matcher makes
+    /// the executor fail, rather than exclude nothing.
+    #[test]
+    fn a_must_not_clause_without_a_matcher_makes_no_executor() {
+        for broken in [false, true] {
+            let should = Given::new(vec![1, 2], Some(Box::new(ConstantScorer::new(1.0))));
+            let must_not = Given {
+                broken,
+                ..Given::excluded(vec![1])
+            };
+            let clauses = [(Occur::Should, should), (Occur::MustNot, must_not)];
+            match try_executor_of(clauses, 0, 1.0) {
+                Ok(_) => assert!(!broken, "an executor without the broken clause"),
+                Err(error) => {
+                    assert!(broken, "{error}");
+                    assert!(error.to_string().contains("a broken clause"), "{error}");
+                }
+            }
+        }
+    }
+
+    /// Issue #2127: where no document can match, because a `Must` clause or
+    /// all the clauses but fewer than the `minimum_should_match` match
+    /// nothing, no clause makes a scorer, and no `MustNot` clause a matcher.
+    /// Where one can, each clause that matches something makes a scorer, and
+    /// the `MustNot` clause its matcher, told the most documents the clauses
+    /// match: the `Must` clause's, or all but the `minimum - 1` costliest
+    /// `Should` clauses'.
+    #[test]
+    fn a_must_not_clause_is_made_only_where_a_document_can_match() {
+        use Occur::{Must, MustNot, Should};
+        type Case<'a> = (&'a str, usize, &'a [(Occur, u64)], Option<u64>);
+        // Each scored clause with the number of documents it matches, and
+        // the lead cost the `MustNot` clause is told, or `None` when it is
+        // not made.
+        let cases: [Case; 9] = [
+            (
+                "shoulds",
+                0,
+                &[(Should, 5), (Should, 3), (Should, 9)],
+                Some(17),
+            ),
+            ("a lone should", 0, &[(Should, 5)], Some(5)),
+            (
+                "two of three",
+                2,
+                &[(Should, 5), (Should, 3), (Should, 9)],
+                Some(8),
+            ),
+            (
+                "three of three",
+                3,
+                &[(Should, 5), (Should, 3), (Should, 9)],
+                Some(3),
+            ),
+            ("an empty should", 0, &[(Should, 0), (Should, 3)], Some(3)),
+            ("a must", 0, &[(Should, 3), (Must, 5)], Some(5)),
+            ("an empty must", 0, &[(Should, 3), (Must, 0)], None),
+            ("empty shoulds", 0, &[(Should, 0), (Should, 0)], None),
+            ("two of one", 2, &[(Should, 5), (Should, 0)], None),
+        ];
+        for (name, minimum, scored, lead) in cases {
+            let clauses: Vec<(Occur, Given)> = scored
+                .iter()
+                .map(|&(occur, docs)| {
+                    let scorer = Box::new(ConstantScorer::new(1.0));
+                    (occur, Given::new((0..docs).collect(), Some(scorer)))
+                })
+                .collect();
+            let excluded = Given::excluded(vec![1]);
+            let all = clauses.iter().cloned().chain([(MustNot, excluded.clone())]);
+            let top = executor_of(all, minimum, 1.0)
+                .run(TopDocsCollector::new(100), None)
+                .unwrap();
+            assert_eq!(top.total_hits() > 0, lead.is_some(), "{name}: hits");
+            for (i, (_, clause)) in clauses.iter().enumerate() {
+                let matches = !clause.docs.is_empty();
+                assert_eq!(
+                    clause.scored(),
+                    matches && lead.is_some(),
+                    "{name}: whether clause {i} made its scorer"
+                );
+            }
+            assert_eq!(
+                excluded.matchers(),
+                usize::from(lead.is_some()),
+                "{name}: the excluded clause's matchers"
+            );
+            assert_eq!(
+                excluded.leads(),
+                lead.into_iter().collect::<Vec<_>>(),
+                "{name}: the lead cost the excluded clause is told"
+            );
+        }
+    }
+
+    /// Issue #2127: a deadline stops a search with a `MustNot` clause.
+    #[test]
+    fn a_deadline_stops_a_search_with_a_must_not_clause() {
+        use std::time::Duration;
+
+        let clause = || {
+            let docs: Vec<u64> = (0..2_000).collect();
+            Given::new(docs, Some(Box::new(ConstantScorer::new(1.0))))
+        };
+        let excluded = Given::excluded((0..1_999).collect());
+        let clauses = [
+            (Occur::Should, clause()),
+            (Occur::Should, clause()),
+            (Occur::MustNot, excluded),
+        ];
+        let expired = Interrupt::after(Duration::ZERO, "a limit");
+        match executor_of(clauses, 0, 1.0).run(TopDocsCollector::new(3), Some(&expired)) {
+            Ok(top) => panic!("{} hits, not an error", top.results().len()),
+            Err(error) => assert!(
+                matches!(error, crate::error::LaurusError::DeadlineExceeded(_)),
+                "{error:?}"
+            ),
         }
     }
 }

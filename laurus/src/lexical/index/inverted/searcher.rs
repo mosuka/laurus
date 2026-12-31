@@ -1006,10 +1006,11 @@ impl InvertedIndexSearcher {
 
         // Block-max MaxScore (Issue #2024), which replaced the Block-Max
         // WAND pivot loop of #475 PR-F: a top-level disjunction of leaves,
-        // alone or with `Must` leaves (Issue #2034), against a top-K-style
-        // collector. When a clause
-        // cannot be made for it, the query falls through to the
-        // matcher-driven loop below, which makes it again.
+        // alone or with `Must` leaves (Issue #2034), or a lone term with
+        // `MustNot` clauses, which either may have too (Issue #2127), against
+        // a top-K-style collector. When a clause cannot be made for it, the
+        // query falls through to the matcher-driven loop below, which makes
+        // it again.
         if collector.bmw_capable()
             && let Some(boolean_query) = is_maxscore_eligible(query.as_ref())
             && let Ok(executor) = MaxScoreExecutor::new(boolean_query, self.reader.as_ref())
@@ -4972,6 +4973,312 @@ mod tests {
                 top.iter().all(|hit| !hit.doc_id.is_multiple_of(7)),
                 "musts {musts:?}: a deleted document in the top 50"
             );
+        }
+    }
+
+    // ---- `MustNot` clauses, Issue #2127 ----------------------------------
+
+    /// `query`, a `BooleanQuery`, with `excluded` as `MustNot` clauses.
+    fn without(query: Box<dyn Query>, excluded: &[Box<dyn Query>]) -> Box<dyn Query> {
+        let query = query.as_any().downcast_ref::<BooleanQuery>();
+        let mut query = query.expect("a BooleanQuery").clone();
+        for clause in excluded {
+            query.add_clause(BooleanClause::new(clause.clone_box(), Occur::MustNot));
+        }
+        Box::new(query)
+    }
+
+    /// Issue #2127: the scored clauses of queries that run on block-max
+    /// MaxScore with `MustNot` clauses, with a `minimum_should_match`: an OR,
+    /// one with a phrase, a counted one, a `Must` clause with a `Should` one,
+    /// and a lone term, as a `Should` and as a `Must` clause.
+    fn excluding_shapes() -> Vec<(Vec<(bool, PhraseOrClause)>, usize)> {
+        use PhraseOrClause::*;
+        vec![
+            (vec![(false, Term("red")), (false, Term("green"))], 0),
+            (
+                vec![
+                    (false, Phrase(&["red", "green"], 0)),
+                    (false, Synonym(&["blue", "green"])),
+                    (false, Term("red")),
+                ],
+                0,
+            ),
+            (
+                vec![
+                    (false, Term("red")),
+                    (false, Term("green")),
+                    (false, Term("filler")),
+                ],
+                2,
+            ),
+            (vec![(true, Term("red")), (false, Term("green"))], 0),
+            (vec![(false, Term("red"))], 0),
+            (vec![(true, Term("red"))], 0),
+        ]
+    }
+
+    /// Issue #2127: sets of `MustNot` clauses over
+    /// [`build_phrase_block_store`]: a term; one that most documents hold; a
+    /// phrase; a sloppy one; nested Booleans, one with an exclusion of its
+    /// own; a prefix; a fuzzy query, which is rewritten; two clauses; and a
+    /// term the index lacks.
+    fn exclusions() -> Vec<Vec<Box<dyn Query>>> {
+        use crate::lexical::query::fuzzy::FuzzyQuery;
+        use crate::lexical::query::phrase::PhraseQuery;
+        use crate::lexical::query::prefix::PrefixQuery;
+
+        let term = |t: &str| -> Box<dyn Query> { Box::new(TermQuery::new("body", t)) };
+        let phrase = |words: [&str; 2], slop: u32| -> Box<dyn Query> {
+            let words = words.map(String::from).to_vec();
+            Box::new(PhraseQuery::new("body", words).with_slop(slop))
+        };
+        let both = BooleanQueryBuilder::new()
+            .must(term("green"))
+            .must(term("blue"));
+        let apart = BooleanQueryBuilder::new()
+            .should(term("blue"))
+            .must_not(phrase(["blue", "blue"], 0));
+        vec![
+            vec![term("blue")],
+            vec![term("filler")],
+            vec![phrase(["red", "green"], 0)],
+            vec![phrase(["green", "blue"], 2)],
+            vec![Box::new(both.build())],
+            vec![Box::new(apart.build())],
+            vec![Box::new(PrefixQuery::new("body", "gr"))],
+            vec![Box::new(FuzzyQuery::new("body", "blur"))],
+            vec![phrase(["red", "red"], 0), term("blue")],
+            vec![term("absent")],
+        ]
+    }
+
+    /// Issue #2127: with `MustNot` clauses, block-max MaxScore returns the
+    /// top k exhaustive scoring does, where the Boolean's matcher excludes
+    /// them, across corpora, boosts and k, on one segment; a top 1,000 holds
+    /// every match. In the per-segment fanout, its top k equals the
+    /// unpruned one, and an exact total, the count of the Boolean's matcher.
+    #[test]
+    fn maxscore_top_k_is_exact_with_must_not_clauses() {
+        for seed in [0u64, 1, 2] {
+            let store = build_phrase_block_store(seed, 1);
+            let reader = store.reader_for_tests().unwrap();
+            let searcher = InvertedIndexSearcher::from_arc(Arc::clone(&reader));
+            let count = |query: Box<dyn Query>| {
+                let request = LexicalSearchRequest::new(query);
+                searcher.count(request).unwrap()
+            };
+            for excluded in exclusions() {
+                // Every clause but the term the index lacks excludes some
+                // documents.
+                for clause in &excluded {
+                    let lacks = clause.description() == "body:absent";
+                    let matches = count(clause.clone_box());
+                    assert_eq!(matches == 0, lacks, "seed {seed}: {}", clause.description());
+                }
+                for (clauses, minimum) in excluding_shapes() {
+                    for boost in [1.0f32, 2.5] {
+                        let query = counted_phrase_clauses(&clauses, minimum, boost);
+                        let query = without(query, &excluded);
+                        let label = format!("seed {seed}, {}, boost {boost}", query.description());
+                        let rewritten = query.rewrite(reader.as_ref()).unwrap();
+                        let rewritten = rewritten.unwrap_or_else(|| query.clone_box());
+                        let boolean = is_maxscore_eligible(rewritten.as_ref())
+                            .unwrap_or_else(|| panic!("{label}: not eligible"));
+                        assert!(
+                            MaxScoreExecutor::new(boolean, reader.as_ref()).is_ok(),
+                            "{label}: the query must run on block-max MaxScore"
+                        );
+                        for k in [1usize, 3, 10, 1_000] {
+                            assert_top_k_is_exact(&searcher, query.as_ref(), k, &label);
+                        }
+                    }
+                }
+            }
+        }
+        let store = build_phrase_block_store(1, 4);
+        let searcher = InvertedIndexSearcher::from_arc(store.reader_for_tests().unwrap());
+        for excluded in exclusions() {
+            for (clauses, minimum) in excluding_shapes() {
+                let query = without(counted_phrase_clauses(&clauses, minimum, 1.0), &excluded);
+                let label = format!("fanout, {}", query.description());
+                for k in [1usize, 3, 10] {
+                    assert_fanout_top_k_is_exact(&store, query.as_ref(), k, &label);
+                }
+                assert_exact_total_is_the_count(&store, &searcher, query.as_ref(), &label);
+            }
+        }
+    }
+
+    /// Asserts that a top-3 search of `query` with an exact total counts what
+    /// `count` does, with the query's own matcher, and returns that count.
+    fn assert_exact_total_is_the_count(
+        store: &crate::lexical::store::LexicalStore,
+        searcher: &InvertedIndexSearcher,
+        query: &dyn Query,
+        label: &str,
+    ) -> u64 {
+        let request = LexicalSearchRequest::new(query.clone_box())
+            .limit(3)
+            .track_total_hits(TrackTotalHits::Exact);
+        let total = store.search(request).unwrap().total_hits.unwrap().value;
+        let request = LexicalSearchRequest::new(query.clone_box());
+        let count = searcher.count(request).unwrap();
+        assert_eq!(total, count, "{label}: exact total");
+        count
+    }
+
+    /// Issue #2127: over several segments with deleted documents and many
+    /// ties, the top k of 1, 3 and 12 terms without the documents of two terms
+    /// or of three equals the unpruned search's to the bit, holds no document
+    /// of those terms, and an exact total counts every live match.
+    #[test]
+    fn maxscore_with_must_not_clauses_is_exact_over_segments_with_deletes() {
+        let store = build_tied_store_with_deletes();
+        let searcher = InvertedIndexSearcher::from_arc(store.reader_for_tests().unwrap());
+        let term = |t: u32| -> Box<dyn Query> { Box::new(TermQuery::new("body", format!("t{t}"))) };
+        let sets: [&[u32]; 3] = [&[7], &[0, 13, 26], &(8..20).collect::<Vec<_>>()];
+        for shoulds in sets {
+            for excluded in [&[34u32, 39][..], &[21, 27, 12]] {
+                let should = |builder: BooleanQueryBuilder, &t: &u32| builder.should(term(t));
+                let any = shoulds.iter().fold(BooleanQueryBuilder::new(), should);
+                let any: Box<dyn Query> = Box::new(any.build());
+                let clauses: Vec<_> = excluded.iter().map(|&t| term(t)).collect();
+                let query = without(any.clone_box(), &clauses);
+                let at = format!("shoulds {shoulds:?}, without {excluded:?}");
+                assert!(is_maxscore_eligible(query.as_ref()).is_some(), "{at}");
+                for k in [1usize, 3, 10, 50] {
+                    let label = format!("{at}, k {k}");
+                    assert_fanout_top_k_is_exact(&store, query.as_ref(), k, &label);
+                }
+                let live = assert_exact_total_is_the_count(&store, &searcher, query.as_ref(), &at);
+                let all = searcher.count(LexicalSearchRequest::new(any)).unwrap();
+                assert!(
+                    live > 10 && live < all,
+                    "{at}: {live} of {all} live matches"
+                );
+                let top = store
+                    .search(LexicalSearchRequest::new(query).limit(1_500))
+                    .unwrap()
+                    .hits;
+                assert_eq!(top.len() as u64, live, "{at}: every match");
+                for hit in top {
+                    let words = tied_words(hit.doc_id);
+                    assert!(!hit.doc_id.is_multiple_of(7), "{at}: a deleted document");
+                    assert!(
+                        !excluded.iter().any(|t| words.contains(&format!("t{t}"))),
+                        "{at}: document {} of an excluded term",
+                        hit.doc_id
+                    );
+                }
+            }
+        }
+    }
+
+    /// Issue #2127: with geo queries excluded, checked from their index or
+    /// from DocValues, block-max MaxScore returns the top k the Boolean's
+    /// scorer does, on one segment and on three, and an exact total equals
+    /// the count. A `Geo3dNearestQuery` does not match by segment, so that a
+    /// query without its matches runs on the whole index as one, where a
+    /// term's bound is one for all its segments.
+    #[test]
+    fn maxscore_is_exact_with_geo_must_not_clauses() {
+        use crate::data::GeoPoint;
+        use crate::lexical::query::geo::GeoDistanceQuery;
+        use crate::lexical::query::geo3d::Geo3dNearestQuery;
+        use crate::util::ecef::wgs84_to_ecef;
+
+        let term = |t: &str| -> Box<dyn Query> { Box::new(TermQuery::new("body", t)) };
+        let new = BooleanQueryBuilder::new;
+        let shapes = [
+            new().should(term("word")).should(term("alpha1")).build(),
+            new().must(term("beta")).should(term("word")).build(),
+            new().should(term("alpha1")).build(),
+        ];
+        let near = |meters: f64| -> Box<dyn Query> {
+            let center = GeoPoint::new(35.03, 139.03);
+            Box::new(GeoDistanceQuery::new("loc", center, meters))
+        };
+        let nearest: Box<dyn Query> = {
+            let center = wgs84_to_ecef(35.0, 139.0, 0.0);
+            Box::new(Geo3dNearestQuery::new("pos", center, 20))
+        };
+        let excluded = [
+            ("near", near(3_000.0)),
+            ("far", near(300.0)),
+            ("nearest", nearest),
+        ];
+        for segments in [1u64, 3] {
+            let store = count_fixture(segments, FILTER_CACHE);
+            let searcher = InvertedIndexSearcher::from_arc(store.reader_for_tests().unwrap());
+            for shape in &shapes {
+                let any: Box<dyn Query> = Box::new(shape.clone());
+                let all = searcher
+                    .count(LexicalSearchRequest::new(any.clone_box()))
+                    .unwrap();
+                for (name, clause) in &excluded {
+                    let query = without(any.clone_box(), std::slice::from_ref(clause));
+                    let at = format!("{}, {name}, {segments} segments", any.description());
+                    assert!(is_maxscore_eligible(query.as_ref()).is_some(), "{at}");
+                    let left =
+                        assert_exact_total_is_the_count(&store, &searcher, query.as_ref(), &at);
+                    assert!(left > 3 && left < all, "{at}: {left} of {all} matches");
+                    for k in [1usize, 3, 10, 1_000] {
+                        // The per-segment fanout scores with each segment's
+                        // average length, the whole index with its own.
+                        if segments == 1 || !query.matches_by_segment() {
+                            assert_top_k_is_exact(&searcher, query.as_ref(), k, &at);
+                        } else {
+                            assert_fanout_top_k_is_exact(&store, query.as_ref(), k, &at);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Issue #2127: the error of a `MustNot` clause in moving to a document
+    /// reaches the search, asked last, as when it excludes nothing before it
+    /// fails, and first, as when it excludes every document before.
+    #[test]
+    fn maxscore_returns_a_must_not_clauses_error() {
+        let store = build_phrase_block_store(0, 1);
+        let searcher = InvertedIndexSearcher::from_arc(store.reader_for_tests().unwrap());
+        let failing = |step: usize, fail_at: u64| -> Box<dyn Query> {
+            Box::new(FailingClause {
+                docs: (0..2_000).step_by(step).collect(),
+                fail_at,
+                score_fail_at: u64::MAX,
+                drop_at: None,
+            })
+        };
+        use PhraseOrClause::Term;
+        for clauses in [
+            vec![(false, Term("red")), (false, Term("green"))],
+            vec![(true, Term("red")), (false, Term("green"))],
+            vec![(false, Term("red"))],
+        ] {
+            for step in [1, 1_999] {
+                for threshold in [None, Some(u64::MAX)] {
+                    let search = |fail_at: u64| {
+                        let query = phrase_clauses(&clauses, 1.0);
+                        let query = without(query, &[failing(step, fail_at)]);
+                        assert!(is_maxscore_eligible(query.as_ref()).is_some());
+                        let collector =
+                            TopDocsCollector::new(3).with_total_hits_threshold(threshold);
+                        searcher.search_with_collector(query, collector)
+                    };
+                    let at = format!("{clauses:?}, step {step}, threshold {threshold:?}");
+                    assert!(search(u64::MAX).is_ok(), "{at}");
+                    match search(1_000) {
+                        Ok(top) => panic!("{at}: {} hits, not an error", top.results().len()),
+                        Err(error) => {
+                            let error = error.to_string();
+                            assert!(error.contains("a move to doc"), "{at}: {error}");
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -9517,16 +9824,26 @@ mod tests {
                     .build(),
             )
         }
+        fn either_not() -> Box<dyn Query> {
+            Box::new(
+                BooleanQueryBuilder::new()
+                    .should(alpha())
+                    .should(Box::new(TermQuery::new("body", "pad")))
+                    .must_not(nearest())
+                    .build(),
+            )
+        }
         // Each query, and whether its scores are the nearest query's alone,
         // which the two stores give alike. A term's score is not compared:
         // the stores hold different deleted documents.
         type MakeQuery = fn() -> Box<dyn Query>;
-        let queries: [(&str, MakeQuery, bool); 5] = [
+        let queries: [(&str, MakeQuery, bool); 6] = [
             ("alone", nearest, true),
             ("must", must, false),
             ("should", should, false),
             ("filter", filter, false),
             ("must_not", must_not, false),
+            ("either_not", either_not, false),
         ];
         let ids = |r: &LexicalSearchResults| r.hits.iter().map(|h| h.doc_id).collect::<Vec<_>>();
         let scores =
