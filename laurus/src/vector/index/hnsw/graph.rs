@@ -155,6 +155,19 @@ impl OrdinalHnswGraph {
             .map(|ord| ord as u32)
     }
 
+    /// A cursor that translates ascending doc ids to their ordinals (Issue
+    /// #2123).
+    pub(crate) fn ordinals(&self) -> OrdinalCursor<'_> {
+        let doc_ids = &self.doc_ids[..];
+        let ends = doc_ids.first().zip(doc_ids.last());
+        let dense = ends.is_none_or(|(first, last)| last - first == doc_ids.len() as u64 - 1);
+        OrdinalCursor {
+            doc_ids,
+            dense,
+            at: 0,
+        }
+    }
+
     /// Iterate over all nodes as `(doc_id, layers-of-neighbour-ordinals)`
     /// pairs in ordinal (= ascending doc id) order.
     ///
@@ -166,6 +179,50 @@ impl OrdinalHnswGraph {
             .iter()
             .zip(self.nodes.iter())
             .map(|(&doc_id, layers)| (doc_id, layers))
+    }
+}
+
+/// Translates ascending doc ids to their ordinals, side by side with the
+/// ascending table of the graph (Issue #2123).
+///
+/// For many doc ids this costs less than looking each of them up: nothing
+/// but a subtraction where the ids of the segment have no gaps, and else a
+/// search that starts where the last one ended.
+pub(crate) struct OrdinalCursor<'a> {
+    doc_ids: &'a [u64],
+    /// Whether the ids have no gaps, so that they tell their ordinals.
+    dense: bool,
+    /// The ordinal of the first doc id that is not less than the last one
+    /// asked for.
+    at: usize,
+}
+
+impl OrdinalCursor<'_> {
+    /// The ordinal of a doc id.
+    ///
+    /// # Arguments
+    ///
+    /// * `doc_id` - The doc id, no less than the one before.
+    ///
+    /// # Returns
+    ///
+    /// The ordinal, or `None` if the doc id has no node in the graph.
+    #[inline]
+    pub(crate) fn seek(&mut self, doc_id: u64) -> Option<u32> {
+        if self.dense {
+            let ord = doc_id.checked_sub(*self.doc_ids.first()?)?;
+            return (ord < self.doc_ids.len() as u64).then_some(ord as u32);
+        }
+        // Double the step until it passes `doc_id`, and search the last one.
+        let ahead = &self.doc_ids[self.at..];
+        let mut end = 1;
+        while end < ahead.len() && ahead[end] < doc_id {
+            end *= 2;
+        }
+        let start = end / 2;
+        let last_step = &ahead[start..ahead.len().min(end + 1)];
+        self.at += start + last_step.partition_point(|&id| id < doc_id);
+        (self.doc_ids.get(self.at) == Some(&doc_id)).then_some(self.at as u32)
     }
 }
 
@@ -209,6 +266,31 @@ mod tests {
         assert_eq!(g.entry_point(), None);
         assert_eq!(g.node_count(), 0);
         assert_eq!(g.ord_of(1), None);
+    }
+
+    /// Issue #2123: the cursor finds what a binary search of each doc id
+    /// finds, for ids with and without gaps, whatever it skips.
+    #[test]
+    fn the_cursor_finds_the_ordinals_of_ascending_doc_ids() {
+        let tables: [Vec<u64>; 6] = [
+            vec![],
+            vec![7],
+            (40..90).collect(),
+            (0..60).map(|i| i * 3 + 5).collect(),
+            (0..20).chain(70..75).chain([300, u64::MAX]).collect(),
+            vec![0, u64::MAX],
+        ];
+        for ids in tables {
+            let nodes = vec![vec![Vec::new()]; ids.len()];
+            let graph = OrdinalHnswGraph::from_parts(None, 0, doc_ids(&ids), nodes).unwrap();
+            for step in [1, 2, 7, 31, 100] {
+                let mut cursor = graph.ordinals();
+                for doc_id in (0..400).step_by(step).chain([u64::MAX, u64::MAX]) {
+                    let found = cursor.seek(doc_id);
+                    assert_eq!(found, graph.ord_of(doc_id), "{doc_id} in {ids:?}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -50,15 +50,52 @@ const HNSW_CHECK_INTERVAL: u64 = 256;
 /// `ef_construction`) ~6,400.
 const MAX_VISIT_FACTOR: usize = 16;
 
+/// What a filtered walk spends on each node besides reading its row, as a
+/// number of bytes that scoring rows directly reads in the same time (Issue
+/// #2123): the neighbour lists, the marks of the visited nodes and the heaps.
+///
+/// Measured with [`scores_directly`] over SIFT, GloVe, GIST and NYTimes, in
+/// segments of 10,000 to 1,000,000 vectors, quantized to 8 bits, to Float16
+/// and by product, with an `ef_search` of 50, 100 and 400.
+const WALK_NODE_BYTES: f64 = 384.0;
+
+/// How many rows [`HnswSearcher::score_allowed`] fetches ahead of scoring
+/// them.
+const SCORE_AHEAD: usize = 16;
+
+/// Whether scoring the allowed documents of a segment costs no more than
+/// walking its graph to find the nearest of them (Issue #2123).
+///
+/// Scoring reads the row of each allowed document. The walk reads rows too,
+/// but of more nodes than it may return: to find `ef` allowed ones, where one
+/// node in `nodes / allowed` is, it visits about twice `ef * nodes / allowed`.
+/// It gives up at `ef * MAX_VISIT_FACTOR`, and then finds fewer. Scoring is
+/// exact, so that wherever this draws the line, the recall is no lower.
+///
+/// # Arguments
+///
+/// * `allowed` - How many documents the filter allows here, or more.
+/// * `nodes` - The nodes of the graph.
+/// * `ef` - How many candidates the walk keeps.
+/// * `row_bytes` - The size of a stored vector.
+fn scores_directly(allowed: u64, nodes: usize, ef: usize, row_bytes: usize) -> bool {
+    if allowed <= ef as u64 {
+        return true;
+    }
+    let (allowed, ef, row_bytes) = (allowed as f64, ef as f64, row_bytes as f64);
+    let visits = (2.0 * ef * nodes as f64 / allowed).min(ef * MAX_VISIT_FACTOR as f64);
+    allowed * row_bytes <= visits * (row_bytes + WALK_NODE_BYTES)
+}
+
 /// Per-search state for the quantized hot path (Issue #481 Stage 1 +
 /// Stage 3).
 ///
 /// Built once at the start of `search_graph` when the reader exposes a
 /// pool: a [`QuantizedVectorPool`] (Stage 1, int8), a [`PqVectorPool`]
 /// (Stage 3, PQ codes + codebook) or an [`F16VectorPool`] (#623).
-/// Threaded through `calc_dist` so each per-candidate call is one O(1)
-/// `field_idx.get` plus a quantized distance kernel call — no per-call
-/// allocation, no `String` clone.
+/// Threaded through `calc_dist_ord` so each per-candidate call is a read of
+/// the row by its position plus a quantized distance kernel call — no hash
+/// probe, no per-call allocation, no `String` clone.
 ///
 /// The int8 and Float16 rows are borrowed from the reader's pool for the
 /// search (`'a`), and whether they sit on the heap or in the mapped file
@@ -74,10 +111,6 @@ enum QuantizedSearchCtx<'a> {
         prepared: QuantizedQuery,
         /// The pool's padded rows and meta arrays.
         rows: HeapRecords<'a>,
-        /// Per-field doc_id -> vector position in the pool. Cached
-        /// so the hot loop is a HashMap probe, not a per-field-name
-        /// indirection.
-        field_idx: Arc<HashMap<u64, u32>>,
     },
     /// Stage 1: int8 rows read in place from the mapped segment (`Lazy`
     /// loading, Issue #1463).
@@ -86,8 +119,6 @@ enum QuantizedSearchCtx<'a> {
         prepared: QuantizedQuery,
         /// The pool's stored records in the mapped file.
         rows: MappedRecords<'a>,
-        /// See [`Self::Scalar8BitHeap`].
-        field_idx: Arc<HashMap<u64, u32>>,
     },
     /// Stage 3: PQ ADC hot path.
     Pq {
@@ -96,8 +127,6 @@ enum QuantizedSearchCtx<'a> {
         prepared: PqQuery,
         /// The reader's in-memory PQ pool (codes + codebook + index).
         pool: Arc<PqVectorPool>,
-        /// Per-field doc_id -> vector position in `pool.data`.
-        field_idx: Arc<HashMap<u64, u32>>,
         /// Distance metric, cached for the hot loop.
         metric: DistanceMetric,
     },
@@ -118,10 +147,6 @@ enum QuantizedSearchCtx<'a> {
         /// The reader's in-memory FastScan pool (block-transposed
         /// 4-bit codes + K=16 codebook + per-field doc-id index).
         pool: Arc<PqFastScanPool>,
-        /// Per-field doc_id -> vector position in `pool.packed`
-        /// (block-transposed, so `pos / BLOCK_SIZE` is the block and
-        /// `pos % BLOCK_SIZE` is the in-block offset).
-        field_idx: Arc<HashMap<u64, u32>>,
         /// Distance metric, cached for the hot loop.
         metric: DistanceMetric,
     },
@@ -136,8 +161,6 @@ enum QuantizedSearchCtx<'a> {
         norm_sq: f32,
         /// The pool's rows.
         rows: F16HeapRows<'a>,
-        /// Per-field doc_id -> row position.
-        field_idx: Arc<HashMap<u64, u32>>,
         /// Distance metric, cached for the hot loop.
         metric: DistanceMetric,
     },
@@ -151,30 +174,16 @@ enum QuantizedSearchCtx<'a> {
         /// The pool's rows in the mapped file.
         rows: F16MappedRows<'a>,
         /// See [`Self::Float16Heap`].
-        field_idx: Arc<HashMap<u64, u32>>,
-        /// See [`Self::Float16Heap`].
         metric: DistanceMetric,
     },
 }
 
 impl<'a> QuantizedSearchCtx<'a> {
     /// The int8 context for `pool`, with the storage kind resolved.
-    fn scalar_8bit(
-        pool: &'a QuantizedVectorPool,
-        prepared: QuantizedQuery,
-        field_idx: Arc<HashMap<u64, u32>>,
-    ) -> Self {
+    fn scalar_8bit(pool: &'a QuantizedVectorPool, prepared: QuantizedQuery) -> Self {
         match pool.records() {
-            Records::Heap(rows) => Self::Scalar8BitHeap {
-                prepared,
-                rows,
-                field_idx,
-            },
-            Records::Mapped(rows) => Self::Scalar8BitMapped {
-                prepared,
-                rows,
-                field_idx,
-            },
+            Records::Heap(rows) => Self::Scalar8BitHeap { prepared, rows },
+            Records::Mapped(rows) => Self::Scalar8BitMapped { prepared, rows },
         }
     }
 
@@ -189,7 +198,6 @@ impl<'a> QuantizedSearchCtx<'a> {
         pool: &'a F16VectorPool,
         query: Arc<Vec<f32>>,
         norm_sq: f32,
-        field_idx: Arc<HashMap<u64, u32>>,
         metric: DistanceMetric,
     ) -> Result<Self> {
         pool.check_query(&query)?;
@@ -198,14 +206,12 @@ impl<'a> QuantizedSearchCtx<'a> {
                 query,
                 norm_sq,
                 rows,
-                field_idx,
                 metric,
             },
             F16Rows::Mapped(rows) => Self::Float16Mapped {
                 query,
                 norm_sq,
                 rows,
-                field_idx,
                 metric,
             },
         })
@@ -317,30 +323,6 @@ impl<'a> QuantizedSearchCtx<'a> {
             }
         };
         self.distance_at(pos)
-    }
-
-    /// Compute distance from the prepared query to the candidate at
-    /// `doc_id`. Returns `f32::MAX` if the candidate is missing, which
-    /// is what HNSW's calc_dist expects for absent neighbours.
-    ///
-    /// Cold-path variant (the #738 brute-force mode and the entry-point
-    /// probe): pays one `field_idx` hash probe per call. The graph
-    /// traversal itself uses [`Self::distance_ord`].
-    #[inline]
-    fn distance_doc(&self, doc_id: u64) -> f32 {
-        let field_idx = match self {
-            Self::Scalar8BitHeap { field_idx, .. }
-            | Self::Scalar8BitMapped { field_idx, .. }
-            | Self::Pq { field_idx, .. }
-            | Self::Float16Heap { field_idx, .. }
-            | Self::Float16Mapped { field_idx, .. } => field_idx,
-            #[cfg(feature = "pq-fastscan")]
-            Self::PqFastScan { field_idx, .. } => field_idx,
-        };
-        match field_idx.get(&doc_id) {
-            Some(&pos) => self.distance_at(pos),
-            None => f32::MAX,
-        }
     }
 
     /// Base address and record stride for direct-address software
@@ -733,35 +715,28 @@ impl HnswSearcher {
         // * `Float16` (Issue #623): [`distance_f16_unchecked`] over the
         //   stored rows, once the query's dimension is checked (Issue #1575).
         // The legacy `Owned` storage falls through to the f32 reference
-        // path in `calc_dist`.
+        // path in `calc_dist`, as does a field that the pool does not hold.
         let metric = reader.distance_metric();
         let quant_ctx: Option<QuantizedSearchCtx> =
             if let Some(pool) = reader.vectors().quantized_pool() {
-                pool.field_position_index(field_name).map(|field_idx| {
+                pool.field_position_index(field_name).map(|_| {
                     let prepared = QuantizedQuery::prepare(metric, &query.data, &pool.params);
-                    QuantizedSearchCtx::scalar_8bit(pool, prepared, field_idx)
+                    QuantizedSearchCtx::scalar_8bit(pool, prepared)
                 })
             } else if let Some(pool) = reader.vectors().pq_pool() {
-                pool.field_position_index(field_name).map(|field_idx| {
+                pool.field_position_index(field_name).map(|_| {
                     let prepared = PqQuery::prepare(&query.data, pool.params, &pool.codebook);
                     QuantizedSearchCtx::Pq {
                         prepared,
                         pool: pool.clone(),
-                        field_idx,
                         metric,
                     }
                 })
             } else if let Some(pool) = reader.vectors().f16_pool() {
                 pool.field_position_index(field_name)
-                    .map(|field_idx| {
+                    .map(|_| {
                         let norm_sq = metric.prepare_query(&query.data).norm_sq;
-                        QuantizedSearchCtx::float16(
-                            pool,
-                            query.data.clone(),
-                            norm_sq,
-                            field_idx,
-                            metric,
-                        )
+                        QuantizedSearchCtx::float16(pool, query.data.clone(), norm_sq, metric)
                     })
                     .transpose()?
             } else {
@@ -771,10 +746,9 @@ impl HnswSearcher {
                         let field_idx = pool.field_position_index(field_name);
                         let prepared =
                             PqFastScanQuery::prepare(&query.data, pool.params, &pool.codebook)?;
-                        field_idx.map(|field_idx| QuantizedSearchCtx::PqFastScan {
+                        field_idx.map(|_| QuantizedSearchCtx::PqFastScan {
                             prepared,
                             pool: pool.clone(),
-                            field_idx,
                             metric,
                         })
                     } else {
@@ -884,71 +858,37 @@ impl HnswSearcher {
             }
         };
 
-        // Cardinality-driven mode (Issue #738): when the filter is selective
-        // enough that fewer documents are allowed than the candidate-list size
-        // (`ef_search`), scoring those documents directly is both cheaper and
-        // exact — it touches exactly `cardinality` documents, never more than
-        // the graph walk's `ef_search`, and computes the true distance to
-        // every match (no approximation). The graph walk's job is to *find*
-        // near neighbours among many; when the allow-set is already tiny there
-        // is nothing to find. The documents that count are those in the range
-        // of this segment: the filter also allows those of the others (Issue
-        // #2123).
-        let doc_id_range = reader.doc_id_range().unwrap_or(0..=u64::MAX);
-        let allowed = request
-            .filter
-            .as_deref()
-            .map(|filter| (filter, filter.count_in(doc_id_range.clone())));
-        if let Some((filter, allowed)) = allowed
-            && allowed <= ef_search as u64
-        {
-            let mut found = BinaryHeap::new();
-            let mut examined: u64 = 0;
-            for doc_id in filter.iter_in(doc_id_range) {
-                // Issue #2123: stops as the other scans do, since a wide
-                // `ef_search` lets many documents in here.
-                if examined.is_multiple_of(HNSW_CHECK_INTERVAL)
-                    && let Err(err) = Interrupt::check_current(Site::VectorScan)
-                {
-                    // Issue #1980: a search that allows partial results
-                    // keeps the documents scored.
-                    Interrupt::keep_current_at_cut(err)?;
-                    break;
-                }
-                examined += 1;
-                // Skip logically deleted docs (Issue #665): the brute path
-                // would otherwise score and return them, since nothing
-                // downstream re-checks deletion.
-                if reader.is_deleted(doc_id) {
-                    continue;
-                }
-                let d = self.calc_dist(
+        // Cardinality-driven mode (Issue #738): where the filter allows few
+        // documents, scoring those directly is cheaper than the walk, and
+        // exact: the walk's job is to *find* near neighbours among many. The
+        // documents that count are those in the range of this segment, since
+        // the filter also allows those of the others (Issue #2123).
+        if let Some(filter) = request.filter.as_deref() {
+            let doc_id_range = reader.doc_id_range().unwrap_or(0..=u64::MAX);
+            let allowed = filter.count_in(doc_id_range.clone());
+            if scores_directly(allowed, graph.node_count(), ef_search, prefetch_n_bytes) {
+                let (found, examined) = Self::score_allowed(
                     reader,
-                    query,
-                    quant_ctx.as_ref(),
-                    prepared_query.as_ref(),
-                    doc_id,
-                    field_name,
+                    graph,
+                    filter.iter_in(doc_id_range),
+                    ef_search,
+                    prefetch_ord,
+                    |ord| {
+                        self.calc_dist_ord(
+                            reader,
+                            query,
+                            quant_ctx.as_ref(),
+                            prepared_query.as_ref(),
+                            ord_to_pos.as_deref(),
+                            graph,
+                            ord,
+                            field_name,
+                        )
+                    },
                 )?;
-                // Skip docs with no vector in this field (Issue #676);
-                // `finalize_graph_results` also guards this, but skipping here
-                // keeps the heap small.
-                if d == f32::MAX {
-                    continue;
-                }
-                found.push(ResultCandidate {
-                    id: doc_id,
-                    distance: d,
-                });
+                return self
+                    .finalize_graph_results(reader, query, request, field_name, found, examined);
             }
-            return self.finalize_graph_results(
-                reader,
-                query,
-                request,
-                field_name,
-                found,
-                examined as usize,
-            );
         }
 
         // 1. Start from entry point at max_level. The entry is assumed
@@ -1277,8 +1217,92 @@ impl HnswSearcher {
         )
     }
 
-    /// Turn the result heap from a graph search (or the brute-force scan, see
-    /// [`Self::search_graph`]'s `#738` mode) into ranked results.
+    /// Score the allowed documents of a segment without its graph (Issues
+    /// #738 and #2123).
+    ///
+    /// A function of its own, never inlined, so that the code of the walk
+    /// stays what it is without this (Issue #645).
+    ///
+    /// # Arguments
+    ///
+    /// * `allowed` - The documents to score, in ascending order. Those that
+    ///   the segment does not hold and those that are deleted are left out.
+    /// * `ef` - How many of the nearest to keep.
+    /// * `prefetch` - Fetches the row of an ordinal.
+    /// * `distance` - The distance to an ordinal. That of a document without
+    ///   a vector in the searched field is `f32::MAX`, which puts it behind
+    ///   the others for [`Self::finalize_graph_results`] to drop (Issue #676).
+    ///
+    /// # Returns
+    ///
+    /// The `ef` nearest, of those at the same distance the ones with the
+    /// least doc ids, and how many documents it went through.
+    ///
+    /// # Errors
+    ///
+    /// The one of `distance`, or of the thread's current interrupt.
+    #[inline(never)]
+    fn score_allowed(
+        reader: &HnswIndexReader,
+        graph: &OrdinalHnswGraph,
+        mut allowed: impl Iterator<Item = u64>,
+        ef: usize,
+        prefetch: impl Fn(u32),
+        distance: impl Fn(u32) -> Result<f32>,
+    ) -> Result<(BinaryHeap<ResultCandidate>, usize)> {
+        let interval = HNSW_CHECK_INTERVAL as usize;
+        let mut ordinals = graph.ordinals();
+        let mut nearest: Vec<ResultCandidate> = Vec::new();
+        let mut batch: Vec<(u32, u64)> = Vec::with_capacity(interval);
+        let mut examined = 0;
+        loop {
+            // Stops as the walk and the other scans do.
+            if let Err(err) = Interrupt::check_current(Site::VectorScan) {
+                // Issue #1980: a search that allows partial results keeps
+                // the documents scored.
+                Interrupt::keep_current_at_cut(err)?;
+                break;
+            }
+            let before = examined;
+            {
+                // Nothing downstream looks at the deletions again (Issue
+                // #665). Locked once for the batch, not once for each
+                // document, which the searches on other threads would wait for.
+                let deleted = reader.deleted_docs();
+                for doc_id in allowed.by_ref().take(interval) {
+                    examined += 1;
+                    if let Some(ord) = ordinals.seek(doc_id)
+                        && !deleted.as_ref().is_some_and(|docs| docs.contains(doc_id))
+                    {
+                        batch.push((ord, doc_id));
+                    }
+                }
+            }
+            for rows in batch.chunks(SCORE_AHEAD) {
+                for &(ord, _) in rows {
+                    prefetch(ord);
+                }
+                for &(ord, id) in rows {
+                    let distance = distance(ord)?;
+                    nearest.push(ResultCandidate { id, distance });
+                }
+            }
+            batch.clear();
+            if examined < before + interval {
+                break;
+            }
+        }
+        if nearest.len() > ef {
+            nearest.select_nth_unstable_by(ef, |a, b| {
+                a.distance.total_cmp(&b.distance).then(a.id.cmp(&b.id))
+            });
+            nearest.truncate(ef);
+        }
+        Ok((nearest.into(), examined))
+    }
+
+    /// Turn the result heap from a graph search (or of
+    /// [`Self::score_allowed`]) into ranked results.
     ///
     /// Shared tail of both HNSW search modes: applies the optional Stage 2
     /// rerank (Issue #481), drops field-missing candidates (`f32::MAX`, Issue
@@ -1290,8 +1314,8 @@ impl HnswSearcher {
     ///
     /// * `found` - The candidate heap (int8 / quantized distances).
     /// * `candidates_examined` - Number of candidates the caller scored (the
-    ///   visited-node count for a graph search, or the filter cardinality for
-    ///   the brute-force scan); reported back for diagnostics.
+    ///   visited-node count for a graph search, or the documents that
+    ///   [`Self::score_allowed`] went through); reported back for diagnostics.
     //
     // `#[inline]` so the graph-search call site folds this back in: extracting
     // the shared tail must not change the codegen (and thus latency) of the
@@ -1481,7 +1505,11 @@ impl HnswSearcher {
     ///
     /// The distance, or `f32::MAX` when the doc has no vector in
     /// `field_name` (#676 semantics).
-    #[inline]
+    //
+    // `#[inline(always)]`: the walk calls this for every node it visits, and
+    // with `score_allowed` as one more caller the compiler no longer inlined
+    // it there by itself, which took 5% more instructions (Issue #2123).
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     fn calc_dist_ord(
         &self,
@@ -1497,31 +1525,19 @@ impl HnswSearcher {
         if let Some(ctx) = quant_ctx {
             return Ok(ctx.distance_ord(ord, ord_to_pos));
         }
-        self.calc_dist(
-            reader,
-            query,
-            quant_ctx,
-            prepared,
-            graph.doc_id(ord),
-            field_name,
-        )
+        self.calc_dist(reader, query, prepared, graph.doc_id(ord), field_name)
     }
 
+    /// Distance to the vector of `doc_id`, decoded to f32: for the legacy
+    /// `Owned` storage and a field the segment's pool does not hold.
     fn calc_dist(
         &self,
         reader: &HnswIndexReader,
         query: &Vector,
-        quant_ctx: Option<&QuantizedSearchCtx<'_>>,
         prepared: Option<&PreparedQuery<'_>>,
         doc_id: u64,
         field_name: &str,
     ) -> Result<f32> {
-        // Issue #481 Stage 1, Step 6: prefer the quantized hot path when
-        // the reader exposes a pool. The f32 fallback serves the legacy
-        // `Owned` storage and a field the segment's pool does not hold.
-        if let Some(ctx) = quant_ctx {
-            return Ok(ctx.distance_doc(doc_id));
-        }
         if let Some(target) = reader.get_vector(doc_id, field_name)? {
             // f32 reference path. Prefer the prepared query (#835): it caches
             // the query norm once per search so Cosine/Angular skip the
@@ -1654,6 +1670,28 @@ mod ef_search_tests {
             field_name: Some("f".to_string()),
             filter: None,
         }
+    }
+
+    /// Issue #2123: the allowed documents are scored without the graph up to
+    /// where reading their rows costs what the walk would.
+    #[test]
+    fn scores_directly_what_costs_no_more_than_the_walk() {
+        for (most, nodes, ef, row_bytes) in [
+            // The walk finds `ef` allowed ones before it gives up.
+            (18_761, 110_000, 400, 128),
+            // It gives up first.
+            (3_200, 1_000_000, 50, 128),
+            // The longer the rows, the less the rest of the walk counts.
+            (1_120, 1_000_000, 50, 960),
+            // No more than the walk may return, in however small a graph: most
+            // of the allowed documents are not in it.
+            (400, 100, 400, 4_096),
+        ] {
+            assert!(scores_directly(0, nodes, ef, row_bytes));
+            assert!(scores_directly(most, nodes, ef, row_bytes), "{most}");
+            assert!(!scores_directly(most + 1, nodes, ef, row_bytes), "{most}");
+        }
+        assert!(scores_directly(u64::MAX, usize::MAX, usize::MAX, 128));
     }
 
     #[test]

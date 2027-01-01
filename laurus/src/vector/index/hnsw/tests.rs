@@ -215,6 +215,174 @@ fn counts_the_allowed_documents_in_the_range_of_the_segment() -> Result<()> {
     Ok(())
 }
 
+/// Issue #2123: where the allowed documents are scored without the graph, the
+/// hits are the nearest of them, by the distances that each has when it alone
+/// is allowed: whatever the vectors are stored as, whether or not the ids of
+/// the segment have gaps, without the deleted documents, and with the least
+/// doc ids first where the distances are the same.
+#[test]
+fn scoring_the_allowed_documents_finds_the_nearest_of_them() -> Result<()> {
+    use std::sync::atomic::Ordering;
+
+    use crate::QuantizationMethod::{Float16, ProductQuantization, Scalar8Bit};
+    use crate::maintenance::deletion::DeletionBitmap;
+    use crate::vector::index::hnsw::searcher::HnswSearcher;
+    use crate::vector::search::filter_set::FilterSet;
+    use crate::vector::search::searcher::{VectorIndexQuery, VectorIndexSearcher};
+
+    const NODES: u64 = 600;
+    // Few places for many documents, so that many are at the same distance.
+    let place = |nth: u64| {
+        let digits = nth.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40;
+        Vector::new((0..4).map(|d| ((digits >> (4 * d)) % 6) as f32).collect())
+    };
+    let query = Vector::new(vec![2.0, 3.0, 1.0, 4.0]);
+    let exact = DistanceMetric::Euclidean;
+
+    let pq = ProductQuantization { subvector_count: 2 };
+    for (stored_as, rerank) in [
+        (Scalar8Bit, None),
+        (Scalar8Bit, Some(3)),
+        (Float16, None),
+        (pq, None),
+    ] {
+        for (id_step, deletes) in [(1, false), (1, true), (3, false), (3, true)] {
+            let case = format!("{stored_as:?}, rerank {rerank:?}, {id_step}, {deletes}");
+            let id = |nth: u64| 5_000 + nth * id_step;
+            let storage =
+                StorageFactory::create(StorageConfig::Memory(MemoryStorageConfig::default()))?;
+            let config = HnswIndexConfig {
+                dimension: 4,
+                distance_metric: exact,
+                normalize_vectors: false,
+                quantization_method: stored_as,
+                rerank_storage: rerank.map(|_| RerankStorageKind::F32),
+                ..Default::default()
+            };
+            let mut writer = HnswIndexWriter::with_storage(
+                config,
+                VectorIndexWriterConfig::default(),
+                "segment",
+                Arc::clone(&storage),
+            )?;
+            let vectors = (0..NODES).map(|nth| (id(nth), "f".to_string(), place(nth)));
+            writer.build(vectors.collect())?;
+            writer.finalize()?;
+            writer.write()?;
+            let mut reader = HnswIndexReader::load(storage, "segment", exact)?;
+            let deleted = |nth: u64| deletes && nth.is_multiple_of(7);
+            if deletes {
+                let bitmap = DeletionBitmap::new("segment".to_string(), id(0), id(NODES - 1));
+                for nth in (0..NODES).filter(|&nth| deleted(nth)) {
+                    bitmap.delete_document(id(nth))?;
+                }
+                // The count of a bitmap that was written while a document was
+                // deleted misses it, so the count does not tell.
+                bitmap.deleted_count.store(0, Ordering::Relaxed);
+                reader.set_deletion_bitmap(Arc::new(bitmap));
+            }
+            let searcher = HnswSearcher::new(Arc::new(reader))?;
+            let search = |allowed: &[u64], top_k: usize, rerank: Option<usize>| {
+                let mut request = VectorIndexQuery::new(query.clone())
+                    .top_k(top_k)
+                    .field_name("f".to_string())
+                    .filter(Arc::new(FilterSet::from_doc_ids(allowed)));
+                request.params.ef_search = Some(top_k);
+                request.params.rerank_factor = rerank;
+                searcher.search(&request)
+            };
+
+            let taken = |nth: &u64| nth % 5 < 2;
+            let mut expected: Vec<(f32, u64, f32)> = Vec::new();
+            for nth in (0..NODES).filter(taken) {
+                let alone = search(&[id(nth)], 1, None)?.results;
+                assert_eq!(alone.len(), usize::from(!deleted(nth)), "{case}");
+                for hit in alone {
+                    let truth = exact.distance(&query.data, &place(nth).data)?;
+                    assert!((hit.distance - truth).abs() < 0.1, "{case}: {nth}");
+                    expected.push((hit.distance, hit.doc_id, truth));
+                }
+            }
+            expected.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            if let Some(factor) = rerank {
+                expected.truncate(10 * factor);
+                expected.sort_by(|a, b| a.2.total_cmp(&b.2).then(a.1.cmp(&b.1)));
+            }
+            expected.truncate(10);
+            let ties = expected.windows(2).filter(|w| w[0].0 == w[1].0);
+            assert!(ties.count() > 2, "{case}: {expected:?}");
+
+            // Also those that the segment does not hold: in its gaps, before
+            // its first id and after its last one.
+            let mut allowed: Vec<u64> = (0..NODES).filter(taken).map(id).collect();
+            let here = allowed.len() + if id_step > 1 { 40 } else { 0 };
+            if id_step > 1 {
+                allowed.extend((0..40).map(|nth| id(nth * 9) + 1));
+            }
+            allowed.extend((0..2_000).chain(90_000..92_000));
+            let results = search(&allowed, 10, rerank)?;
+            let found: Vec<u64> = results.results.iter().map(|hit| hit.doc_id).collect();
+            let nearest: Vec<u64> = expected.iter().map(|&(_, doc_id, _)| doc_id).collect();
+            assert_eq!(found, nearest, "{case}");
+            // Without the graph, which counts the nodes it visited.
+            assert_eq!(results.candidates_examined, here, "{case}");
+        }
+    }
+    Ok(())
+}
+
+/// Issue #2123: where the filter allows most documents, the graph is walked,
+/// and the hits are still allowed and not deleted.
+#[test]
+fn a_filter_of_most_documents_walks_the_graph() -> Result<()> {
+    use crate::maintenance::deletion::DeletionBitmap;
+    use crate::vector::index::hnsw::searcher::HnswSearcher;
+    use crate::vector::search::filter_set::FilterSet;
+    use crate::vector::search::searcher::{VectorIndexQuery, VectorIndexSearcher};
+
+    let storage = StorageFactory::create(StorageConfig::Memory(MemoryStorageConfig::default()))?;
+    let config = HnswIndexConfig {
+        dimension: 2,
+        distance_metric: DistanceMetric::Euclidean,
+        normalize_vectors: false,
+        quantization_method: crate::QuantizationMethod::Float16,
+        ..Default::default()
+    };
+    let mut writer = HnswIndexWriter::with_storage(
+        config,
+        VectorIndexWriterConfig::default(),
+        "segment",
+        Arc::clone(&storage),
+    )?;
+    let place = |doc_id: u64| Vector::new(vec![(doc_id % 64) as f32, (doc_id / 64) as f32]);
+    let vectors = (0..4_096).map(|doc_id| (doc_id, "f".to_string(), place(doc_id)));
+    writer.build(vectors.collect())?;
+    writer.finalize()?;
+    writer.write()?;
+    let mut reader = HnswIndexReader::load(storage, "segment", DistanceMetric::Euclidean)?;
+    let bitmap = DeletionBitmap::new("segment".to_string(), 0, 4_095);
+    let deleted = |doc_id: u64| doc_id % 4 == 1;
+    for doc_id in (0..4_096).filter(|&doc_id| deleted(doc_id)) {
+        bitmap.delete_document(doc_id)?;
+    }
+    reader.set_deletion_bitmap(Arc::new(bitmap));
+    let searcher = HnswSearcher::new(Arc::new(reader))?;
+
+    let allowed: Vec<u64> = (0..4_096).filter(|doc_id| doc_id % 8 != 2).collect();
+    let mut request = VectorIndexQuery::new(place(2_080))
+        .top_k(10)
+        .field_name("f".to_string())
+        .filter(Arc::new(FilterSet::from_doc_ids(&allowed)));
+    request.params.ef_search = Some(10);
+    let results = searcher.search(&request)?;
+    assert_eq!(results.results.len(), 10);
+    for hit in &results.results {
+        assert!(!deleted(hit.doc_id) && hit.doc_id % 8 != 2, "{hit:?}");
+    }
+    assert!(results.candidates_examined < 1_000, "{results:?}");
+    Ok(())
+}
+
 /// Issue #2123: scoring the allowed documents without the graph stops at the
 /// time limit, and a search that allows partial results keeps what it scored.
 #[test]
