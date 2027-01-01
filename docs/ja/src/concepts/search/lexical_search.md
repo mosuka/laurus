@@ -100,7 +100,7 @@ AND（`Must` 句と `Filter` 句、および `minimum_should_match` の下で数
 - span クエリも二相です（Issue #1936）。span は、near クエリでは句ごとに、containing・within クエリでは両側に span が要ります。そのため近似は、span クエリのタームを全部含むドキュメントです。位置を読むのはそうしたドキュメントでだけで、タームごとに 1 回読んで span を作ります。laurus の外で実装した span クエリ（`span_plan` を返さない `SpanQuery`）と、それを含む span クエリは、今までどおり matcher を作るときに一致を全部求めます。
 - geo クエリは、matcher を作るときに一致を全部求めるので、二相ではありません。ただし、`Must` 句か `Filter` 句のある Boolean クエリの、`Must` 句・`Should` 句・キャッシュから読まない `Filter` 句と、`MustNot` 句の `GeoDistanceQuery`・`GeoBoundingBoxQuery`・`GeoPolygonQuery`・`GeoPolylineQuery` と、その `Geo3d` 版（`Geo3dDistanceQuery`・`Geo3dBoundingBoxQuery`・`Geo3dPolygonQuery`・`Geo3dPolylineQuery`）と、それを `ConstantScoreQuery` で包んだものは別です（Issue #1951）。BKD tree をたどってマッチする点の数に比べて十分に少ないドキュメントのほかの句（`MustNot` 句では、除外される側の句）が先頭に立つと、その句のドキュメントを 1 件ずつ DocValues で確かめ、そのときは二相です。[GeoDistanceQuery / GeoBoundingBoxQuery](#geodistancequery--geoboundingboxquery) を参照してください。
 
-`Should` 句だけを 2 つ以上持つ Boolean クエリで（`minimum_should_match` の値は問わない）、句がどれもターム・同義語・フレーズ・グラフのフレーズか、`RewriteMethod::ConstantScore` の `WildcardQuery`・`PrefixQuery`・`RegexpQuery`・`FuzzyQuery`（前の 3 つでは既定）なら、`parallel` でない上位 k 件の検索は Boolean の scorer の代わりに block-max MaxScore で走ります（Issue #2024、Issue #2042）。Lucene がこの形のクエリを `MaxScoreBulkScorer` で、`minimum_should_match` が 1 を超えるなら `WANDScorer` で走らせるのと同じです。ドキュメントを、句の block の境目で終わる窓に分けて進み、窓ごとに、その窓での点数の上限を句が持つドキュメントの数で割った値で句を並べます。上位 k が埋まると、この順で先頭から、上限を足しても k 番目の点数を越えない句が non-essential になります。そうした句だけが持つドキュメントは上位 k に届かないので飛ばし、non-essential な句は、ほかの句が持つドキュメントでだけ 1 句ずつ読み、残りの句の上限を足してもそのドキュメントが上位 k に入らなくなったら止めます。上位 k が埋まるまでと、総数を正確に数える間は、すべての句を読みます。各ドキュメントの点数は、Boolean の scorer と同じく、句の点数を句の順に足し、その和にクエリの boost を掛けて出します。そのため、ヒットとその点数は、すべての一致を採点する検索とビット単位で同じです。フレーズの句は、位置を確かめながら一致から一致へ動かします。フレーズの上限は BM25 の上限 `boost × (位置ごとの IDF の和) × (k1 + 1)` で、どの block でも同じです（Issue #1936）。グラフのフレーズの上限も同じ式で、IDF は道に沿った和の最大です。boost には、道に沿ったブーストの積の最大が掛かります。`RewriteMethod::ConstantScore` の句は、どの一致にも boost を点数として付けるので、その boost がどの窓でも上限です（Issue #2042）。その句のドキュメント（一致するすべてのタームのドキュメント）は、検索がたどる前に集めます。
+`Should` 句だけを 2 つ以上持つ Boolean クエリで（`minimum_should_match` の値は問わない）、句がどれもターム・同義語・フレーズ・グラフのフレーズか、`RewriteMethod::ConstantScore` の `WildcardQuery`・`PrefixQuery`・`RegexpQuery`・`FuzzyQuery`（前の 3 つでは既定）なら、`parallel` でない上位 k 件の検索は Boolean の scorer の代わりに block-max MaxScore で走ります（Issue #2024、Issue #2042）。Lucene がこの形のクエリを `MaxScoreBulkScorer` で、`minimum_should_match` が 1 を超えるなら `WANDScorer` で走らせるのと同じです。ドキュメントを、句の block の境目で終わる窓に分けて進み、窓ごとに、その窓での点数の上限を句が持つドキュメントの数で割った値で句を並べます。上位 k が埋まると、この順で先頭から、上限を足しても k 番目の点数を越えない句が non-essential になります。そうした句だけが持つドキュメントは上位 k に届かないので飛ばし、non-essential な句は、ほかの句が持つドキュメントでだけ 1 句ずつ読み、残りの句の上限を足してもそのドキュメントが上位 k に入らなくなったら止めます。上位 k が埋まるまでと、総数を正確に数える間は、すべての句を読みます。各ドキュメントの点数は、Boolean の scorer と同じく、句の点数を句の順に足し、その和にクエリの boost を掛けて出します。そのため、ヒットとその点数は、すべての一致を採点する検索とビット単位で同じです。フレーズの句は、位置を確かめながら一致から一致へ動かします。フレーズの上限は BM25 の上限 `boost × (位置ごとの IDF の和) × (k1 + 1)` で、どの block でも同じです（Issue #1936）。グラフのフレーズの上限も同じ式で、IDF は道に沿った和の最大です。boost には、道に沿ったブーストの積の最大が掛かります。`RewriteMethod::ConstantScore` の句は、どの一致にも boost を点数として付けるので、その boost がどの窓でも上限です（Issue #2042）。その句のドキュメント（一致するすべてのタームのドキュメント）は、検索がたどる前に集めます。全部の句の上限を点数と同じ順に足しても k 番目の点数を越えなくなったら、検索は終わります。そのため、どの句も定数を点数に付ける検索は、全部の句に一致するドキュメントで上位 k が埋まると終わります（Issue #2131）。
 
 `minimum_should_match` の m が 1 を超えるとき（Issue #2036）、ドキュメントは `Should` 句のうち m 句に一致しなければなりません。そのため、上限によらず、どの m − 1 句も non-essential にできます。それらの句だけが持つドキュメントは、一致する句が足りないからです。Lucene の `WANDScorer` が句を tail に置くのと同じです。上位 k が埋まるまでと、総数を正確に数える間は、持つドキュメントの多い m − 1 句を non-essential にし、残りの句のドキュメントだけを候補にします。候補ごとに一致した句を数え、まだ読んでいない non-essential な句を足しても m に届かなくなったら落とし、m 句に一致したものだけを集めます。句は点数によらず数え、点数が 0 でも 1 句と数えます。1 つでもドキュメントに一致する句が m 句に満たない segment では、どのドキュメントも一致しません。ヒットとその点数は、これも Boolean の scorer とビット単位で同じです。`minimum_should_match` が 0 か 1 のクエリは、それが無いクエリと同じに走ります。
 
@@ -108,11 +108,27 @@ AND（`Must` 句と `Filter` 句、および `minimum_should_match` の下で数
 
 これらのクエリは、`MustNot` 句があっても block-max MaxScore で走ります。`MustNot` 句の種類は問いません。`rust -java` のように、ターム 1 つに `MustNot` 句が付いたクエリも同じです（Issue #2127）。`MustNot` 句は窓の計算に加わりません。`MustNot` 句が無ければ集めるドキュメントでだけ、最後に確かめます。そのため、飛ばしたドキュメントと、点数が上位 k に届かないドキュメントは確かめません。`MustNot` 句のどれかに一致したドキュメントは集めないので、k 番目の点数を上げません。インデックスの大半に一致する句のように、確かめたドキュメントの半分より多くが除外されていたら、その後は non-essential な句を読む前に確かめ、残ったドキュメントでだけ non-essential な句を読みます。Lucene の `ReqExclBulkScorer` は、代わりに、除外するドキュメントを窓ごとに bit set に読み込みます。ヒットとその点数、正確な総数は、これも Boolean の scorer と同じです。
 
+`+(rust go) #filter` のように、OR の横に `Filter` 句が 1 つあるクエリも、フィルタのドキュメントが[フィルタ結果キャッシュ](#フィルタ結果キャッシュfilter-result-cache)に入った後は block-max MaxScore で走ります（Issue #2131）。`Engine::search` は、フィルタのクエリが付いた OR をこの形にします。OR は、上に挙げた種類の `Should` 句だけを 2 つ以上持ち、ドキュメントがそのうち 1 句に一致すればよいものです。OR にも、それを包む Boolean クエリにも、`MustNot` 句があってかまいません。`+(rust go) -java` のようにフィルタの無い入れ子は、`minimum_should_match` の値を問わず、`rust go -java` と同じに走ります。入れ子にせずに 1 つの Boolean クエリで書くなら、フィルタの横の `Should` 句には `minimum_should_match` の 1 が要ります。それが無いと、`Should` 句はどれにも一致しなくてよいからです。
+
+segment ごとに、フィルタがその segment に残すドキュメントの数で、次の 2 つから進み方を選びます。
+
+- **窓で進む**: フィルタが多く残すとき。上と同じ進み方で、窓はフィルタの次のドキュメントより前からは始めません。集めるはずのドキュメントは、`MustNot` 句と同じく最後にフィルタに確かめます。確かめたドキュメントの半分より多くが落ちたら、その後は先に確かめます。
+- **フィルタのドキュメントをたどる**: フィルタが少ししか残さないとき。フィルタのドキュメントを順に進み、そこで句を採点します。残りのドキュメントでの句の上限を足しても上位 k に入らなくなったら終わります。
+
+少ししか残さないとは、segment のドキュメント `n` 件のうち、`n / 2` 以下で、かつ `8 × √(n × max(k, t / 8))` 以下を残すことです。`k` は求めるヒットの数、`t` は `track_total_hits` で数える一致の数です。1,000,000 件の segment の上位 10 件で、一致を数えないなら、25,298 件です。窓で進むと、残ったドキュメントから上位 k 件を見つけるまでに約 `n × k / 残る件数` 件を読みます。そのため、残る件数の 2 乗が `n × k` に比例するところで、2 つの進み方が釣り合います。総数を正確に数える間は窓を飛ばせないので、半分の条件だけで選びます。
+
+フレーズかグラフのフレーズを含む OR は、フィルタがインデックス全体でもその segment でもドキュメントの半分より多くを残すときは窓で進み、それ以外では Boolean 自身の matcher で走ります。この matcher は、フィルタが残すドキュメントでだけフレーズの位置を確かめます。窓で進むと、ほかのドキュメントでも確かめることになります。
+
+フィルタを初めて使う検索は Boolean 自身の matcher で走り、そこでフィルタのドキュメントがキャッシュに入ります。キャッシュに入らないフィルタの検索は、いつもそう走ります。
+
 次のクエリは、Boolean 自身の matcher と scorer で走ります。
 
 - `Must` 句を 2 つ以上持つクエリ（`Should` 句の有無を問わない）
 - `Must` 句と `Should` 句を持ち、`minimum_should_match` のあるクエリ
-- `Filter` 句のあるクエリ
+- フィルタ結果キャッシュに無い `Filter` 句のあるクエリと、`Filter` 句を 2 つ以上持つクエリ
+- `Filter` 句の横に、`Must` 句、1 を超える `minimum_should_match`、または一致しなくてよい `Should` 句があるクエリ
+- `Filter` 句の横にフレーズかグラフのフレーズがあり、フィルタの残すドキュメントがインデックス全体かその segment で半分以下のクエリ
+- ただ 1 つの `Must` 句が Boolean クエリで、内側と外側の両方に boost があるクエリ
 - フレーズや前方一致のようにターム以外の句が 1 つだけで、`MustNot` 句のあるクエリ
 
 matcher は、句がそろうドキュメントを見つけてから、そこで句を採点します。上位 k が埋まると、句の上限を足しても k 番目の点数を越えない block は飛ばします。

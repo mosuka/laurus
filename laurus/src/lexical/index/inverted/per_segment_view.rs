@@ -51,7 +51,7 @@ use crate::error::Result;
 use crate::lexical::core::document::Document;
 use crate::lexical::index::inverted::core::automaton::Automaton;
 use crate::lexical::index::inverted::filter_docs::FilterDocs;
-use crate::lexical::index::inverted::query_cache::{CachedFilter, SearchFilters};
+use crate::lexical::index::inverted::query_cache::{CachedFilter, OnMiss, SearchFilters};
 use crate::lexical::index::inverted::reader::{
     InvertedIndexReader, SegmentFieldLengths, SegmentReader,
 };
@@ -77,7 +77,8 @@ type GlobalTermInfoFn = dyn Fn(&str, &str) -> Result<Option<ReaderTermInfo>> + S
 /// #1743). `None` when the reader keeps no cache, or another segment is
 /// computing the set (Issue #1884), so that the segment matches the query
 /// itself instead of draining the whole index or waiting for the set.
-type GlobalMatchingDocIdsFn = dyn Fn(&dyn Query) -> Result<Option<Arc<CachedFilter>>> + Send + Sync;
+type GlobalMatchingDocIdsFn =
+    dyn Fn(&dyn Query, OnMiss) -> Result<Option<Arc<CachedFilter>>> + Send + Sync;
 
 /// What the views of one reader's segments share in one search: the whole
 /// reader's `doc_count` and `max_doc`, its term statistics for IDF (#476), and
@@ -111,9 +112,11 @@ impl SegmentViews {
                 },
             ),
             matching_doc_ids: Arc::new(
-                move |query: &dyn Query| -> Result<Option<Arc<CachedFilter>>> {
+                move |query: &dyn Query, on_miss| -> Result<Option<Arc<CachedFilter>>> {
                     match cache_reader.as_any().downcast_ref::<InvertedIndexReader>() {
-                        Some(inverted) => inverted.cached_matching_doc_ids(query, Some(&filters)),
+                        Some(inverted) => {
+                            inverted.cached_matching_doc_ids(query, Some(&filters), on_miss)
+                        }
                         None => Ok(None),
                     }
                 },
@@ -247,6 +250,7 @@ impl PerSegmentReaderView {
     /// # Arguments
     ///
     /// * `query` - The (cacheable) filter query whose doc-id set is requested.
+    /// * `on_miss` - What to do when the set is not cached.
     ///
     /// # Returns
     ///
@@ -258,7 +262,11 @@ impl PerSegmentReaderView {
     /// # Errors
     ///
     /// Returns an error if the set cannot be computed.
-    pub(crate) fn matching_doc_ids(&self, query: &dyn Query) -> Result<Option<FilterDocs>> {
+    pub(crate) fn matching_doc_ids(
+        &self,
+        query: &dyn Query,
+        on_miss: OnMiss,
+    ) -> Result<Option<FilterDocs>> {
         // A segment of unknown membership tells its documents from its stored
         // documents, which its own matcher does not need to read.
         if matches!(
@@ -268,7 +276,7 @@ impl PerSegmentReaderView {
             return Ok(None);
         }
         // Not under this segment's lock: computing the set reads every segment.
-        let Some(filter) = (self.global_matching_doc_ids_fn)(query)? else {
+        let Some(filter) = (self.global_matching_doc_ids_fn)(query, on_miss)? else {
             return Ok(None);
         };
         let segment = self.segment.read().unwrap();

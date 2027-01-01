@@ -2405,6 +2405,7 @@ impl LeafMatcher {
     }
 
     /// [`Matcher::fill_until`].
+    #[inline(always)]
     pub fn fill_until(
         &mut self,
         upto: u64,

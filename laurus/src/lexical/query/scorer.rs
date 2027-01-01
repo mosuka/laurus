@@ -141,6 +141,7 @@ impl LeafScorer {
     /// # Errors
     ///
     /// Returns the scorer's first error (see [`Scorer::score`]).
+    #[inline(always)]
     pub(crate) fn score_batch(
         &self,
         docs: &[u64],
