@@ -1350,6 +1350,8 @@ mod tests {
         fn segment_sizes(&self) -> Vec<u64>;
         fn caches_reader(&self, segment_id: &str) -> bool;
         fn deleted_count(&self) -> u64;
+        /// The deletions, once there was one.
+        fn deletions(&self) -> Arc<DeletionBitmap>;
         /// How many vectors, and how many bytes, fill the buffer of a writer.
         fn buffer_limits(&self) -> (usize, usize);
     }
@@ -1382,6 +1384,10 @@ mod tests {
 
         fn deleted_count(&self) -> u64 {
             self.shared.core.deleted_count().unwrap()
+        }
+
+        fn deletions(&self) -> Arc<DeletionBitmap> {
+            self.shared.core.bitmap().unwrap().unwrap()
         }
 
         fn buffer_limits(&self) -> (usize, usize) {
@@ -2006,5 +2012,120 @@ mod tests {
         }
         let failures = failures.borrow();
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// Commit documents `1..=count` in two segments of the same size, each at
+    /// as many degrees as its id.
+    fn commit_in_two_segments(index: &dyn VectorIndex, count: u64) {
+        for ids in [1..=count / 2, count / 2 + 1..=count] {
+            let mut writer = index.writer().unwrap();
+            ids.for_each(|id| put(&mut *writer, id, id));
+            writer.commit().unwrap();
+        }
+    }
+
+    /// The ids of the documents that a search finds, in order.
+    fn found(
+        searcher: &dyn crate::vector::search::searcher::VectorIndexSearcher,
+        request: &crate::vector::search::searcher::VectorIndexQuery,
+    ) -> Vec<u64> {
+        let results = searcher.search(request).unwrap().results;
+        let mut ids: Vec<u64> = results.into_iter().map(|hit| hit.doc_id).collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Issue #2137: searches and a count end while another thread changes the
+    /// deletions, and leave the deleted documents out.
+    #[test]
+    fn a_search_does_not_wait_for_a_change_of_the_deletions() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use crate::vector::search::filter_set::FilterSet;
+
+        let mut failures = Vec::new();
+        for (kind, config) in kinds() {
+            with_index(config, |_, under_test| {
+                let index = under_test.index();
+                commit_in_two_segments(&*index, 20);
+                index.soft_delete_document(3).unwrap();
+                let searcher = index.searcher().unwrap();
+                let allowed = Arc::new(FilterSet::from_doc_ids(&[2, 3, 4, 15]));
+                let live: Vec<u64> = (1..=20).filter(|&id| id != 3).collect();
+                let searches = [
+                    ("a search", query(), live),
+                    ("a filtered search", query().filter(allowed), vec![2, 4, 15]),
+                ];
+
+                let (report, reports) = mpsc::channel();
+                let deletions = under_test.deletions();
+                let changing = deletions.deleted_docs.write().unwrap();
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        for (_, request, _) in &searches {
+                            let ids = found(&*searcher, request);
+                            report.send((ids.len() as u64, ids)).unwrap();
+                        }
+                        let count = searcher.count(query()).unwrap();
+                        report.send((count, Vec::new())).unwrap();
+                    });
+                    let searches = searches
+                        .iter()
+                        .map(|(name, _, ids)| (*name, (ids.len() as u64, ids.clone())));
+                    for (name, expected) in searches.chain([("a count", (19, Vec::new()))]) {
+                        let timeout = Duration::from_secs(10);
+                        let report = reports.recv_timeout(timeout);
+                        if report.as_ref() != Ok(&expected) {
+                            failures.push(format!("{kind}, {name}: {report:?}"));
+                            break;
+                        }
+                    }
+                    drop(changing);
+                });
+            });
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// Issue #2137: no search finds a document whose deletion ended before
+    /// the search began, while further documents are deleted.
+    #[test]
+    fn a_deletion_is_seen_by_the_next_search() {
+        use std::sync::atomic::AtomicU64;
+
+        const DOCUMENTS: u64 = 200;
+        const DELETED: u64 = 100;
+
+        for (kind, config) in kinds() {
+            with_index(config, |_, under_test| {
+                let index = under_test.index();
+                commit_in_two_segments(&*index, DOCUMENTS);
+                let searcher = index.searcher().unwrap();
+                let request = query().top_k(DOCUMENTS as usize);
+                let deleted = AtomicU64::new(0);
+                std::thread::scope(|scope| {
+                    for _ in 0..3 {
+                        scope.spawn(|| {
+                            loop {
+                                let before = deleted.load(Ordering::Acquire);
+                                let ids = found(&*searcher, &request);
+                                let gone = ids.iter().find(|&&id| id <= before);
+                                assert_eq!(gone, None, "{kind}, {before} deleted");
+                                if before == DELETED {
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                    for id in 1..=DELETED {
+                        index.soft_delete_document(id).unwrap();
+                        deleted.store(id, Ordering::Release);
+                    }
+                });
+                let live: Vec<u64> = (DELETED + 1..=DOCUMENTS).collect();
+                assert_eq!(found(&*searcher, &request), live, "{kind}");
+            });
+        }
     }
 }

@@ -10,6 +10,7 @@ use ahash::AHashMap;
 use roaring::RoaringTreemap;
 use serde::{Deserialize, Serialize};
 
+use super::deleted_bits::DeletedBits;
 use crate::error::{LaurusError, Result};
 use crate::storage::structured::{FOOTER_MAGIC, StructReader, StructWriter};
 use crate::storage::{Storage, StorageInput, StorageOutput};
@@ -37,7 +38,7 @@ impl Default for DeletionConfig {
     }
 }
 
-/// A hash set-based deletion tracker for a segment.
+/// The deleted documents of a segment, or of all segments of a vector field.
 #[derive(Debug)]
 pub struct DeletionBitmap {
     /// Segment ID this bitmap belongs to.
@@ -47,10 +48,17 @@ pub struct DeletionBitmap {
     ///
     /// `RoaringTreemap` (u64) is far more compact than the previous
     /// `AHashSet<u64>` for the dense deletion sets that accumulate over a
-    /// segment's life, and `contains` is a branch-light bit test rather than a
-    /// hashed probe — measurable on the per-doc / per-neighbour `is_deleted`
-    /// hot paths.
+    /// segment's life. It is what is stored, listed and compared, while
+    /// [`Self::is_deleted`] reads `bits`.
+    ///
+    /// Only [`Self::delete_document`] and [`Self::undelete_document`] may
+    /// change it, since they change `bits` and `deleted_count` with it.
     pub deleted_docs: RwLock<RoaringTreemap>,
+
+    /// The ids of `deleted_docs` once more, as bits that are read without a
+    /// lock (Issue #2137). Changed only under the write lock of
+    /// `deleted_docs`.
+    bits: DeletedBits,
 
     /// Total number of documents in the segment.
     pub total_docs: AtomicU64,
@@ -71,6 +79,34 @@ pub struct DeletionBitmap {
     pub version: AtomicU64,
 }
 
+/// What a [`DeletionBitmap`] is made of.
+struct BitmapParts {
+    segment_id: String,
+    deleted_docs: RoaringTreemap,
+    total_docs: u64,
+    min_doc_id: u64,
+    max_doc_id: u64,
+    last_modified: u64,
+    version: u64,
+}
+
+impl From<BitmapParts> for DeletionBitmap {
+    /// Counts the deleted documents, and makes their bits, from the set.
+    fn from(parts: BitmapParts) -> Self {
+        DeletionBitmap {
+            segment_id: parts.segment_id,
+            bits: DeletedBits::from(&parts.deleted_docs),
+            deleted_count: AtomicU64::new(parts.deleted_docs.len()),
+            deleted_docs: RwLock::new(parts.deleted_docs),
+            total_docs: AtomicU64::new(parts.total_docs),
+            min_doc_id: parts.min_doc_id,
+            max_doc_id: parts.max_doc_id,
+            last_modified: AtomicU64::new(parts.last_modified),
+            version: AtomicU64::new(parts.version),
+        }
+    }
+}
+
 impl DeletionBitmap {
     /// Create a new deletion bitmap for a segment.
     pub fn new(segment_id: String, min_doc_id: u64, max_doc_id: u64) -> Self {
@@ -79,16 +115,15 @@ impl DeletionBitmap {
         } else {
             0
         };
-        DeletionBitmap {
+        DeletionBitmap::from(BitmapParts {
             segment_id,
-            deleted_docs: RwLock::new(RoaringTreemap::new()),
-            total_docs: AtomicU64::new(total_docs),
+            deleted_docs: RoaringTreemap::new(),
+            total_docs,
             min_doc_id,
             max_doc_id,
-            deleted_count: AtomicU64::new(0),
-            last_modified: AtomicU64::new(crate::util::time::now_secs()),
-            version: AtomicU64::new(1),
-        }
+            last_modified: crate::util::time::now_secs(),
+            version: 1,
+        })
     }
 
     /// Mark a document as deleted.
@@ -116,6 +151,7 @@ impl DeletionBitmap {
         // `RoaringTreemap::insert` returns `true` when the id was newly added.
         let newly_deleted = docs.insert(doc_id);
         if newly_deleted {
+            self.bits.set(doc_id, true);
             self.deleted_count.fetch_add(1, Ordering::SeqCst);
             self.last_modified
                 .store(crate::util::time::now_secs(), Ordering::SeqCst);
@@ -157,6 +193,7 @@ impl DeletionBitmap {
         // `RoaringTreemap::remove` returns `true` when the id was present.
         let was_deleted = docs.remove(doc_id);
         if was_deleted {
+            self.bits.set(doc_id, false);
             self.deleted_count.fetch_sub(1, Ordering::SeqCst);
             self.last_modified
                 .store(crate::util::time::now_secs(), Ordering::SeqCst);
@@ -172,40 +209,37 @@ impl DeletionBitmap {
     /// with such a copy, so the documents it drops are exactly the ones the
     /// copy marks, whatever is deleted while it runs.
     pub fn snapshot(&self) -> Self {
-        let docs = self.deleted_docs.read().unwrap();
-        DeletionBitmap {
-            segment_id: self.segment_id.clone(),
-            deleted_count: AtomicU64::new(docs.len()),
-            deleted_docs: RwLock::new(docs.clone()),
-            total_docs: AtomicU64::new(self.total_docs.load(Ordering::SeqCst)),
-            min_doc_id: self.min_doc_id,
-            max_doc_id: self.max_doc_id,
-            last_modified: AtomicU64::new(self.last_modified.load(Ordering::SeqCst)),
-            version: AtomicU64::new(self.version.load(Ordering::SeqCst)),
-        }
+        let parts = {
+            let docs = self.deleted_docs.read().unwrap();
+            BitmapParts {
+                segment_id: self.segment_id.clone(),
+                deleted_docs: docs.clone(),
+                total_docs: self.total_docs.load(Ordering::SeqCst),
+                min_doc_id: self.min_doc_id,
+                max_doc_id: self.max_doc_id,
+                last_modified: self.last_modified.load(Ordering::SeqCst),
+                version: self.version.load(Ordering::SeqCst),
+            }
+        };
+        // Makes the bits without holding the lock.
+        parts.into()
     }
 
     /// A new bitmap that marks what this one marks and `other` does not
     /// (Issue #1518).
-    ///
-    /// Its `deleted_count` is the size of the resulting set, so it is exact
-    /// even when this bitmap's count has drifted from its set: a bitmap
-    /// written while a document was being deleted can store a count that
-    /// misses it.
     pub fn difference(&self, other: &DeletionBitmap) -> Self {
         // One lock at a time, so `other` may be `self`.
         let mut docs = self.deleted_docs.read().unwrap().clone();
         docs -= &*other.deleted_docs.read().unwrap();
-        DeletionBitmap {
+        DeletionBitmap::from(BitmapParts {
             segment_id: self.segment_id.clone(),
-            deleted_count: AtomicU64::new(docs.len()),
-            deleted_docs: RwLock::new(docs),
-            total_docs: AtomicU64::new(self.total_docs.load(Ordering::SeqCst)),
+            deleted_docs: docs,
+            total_docs: self.total_docs.load(Ordering::SeqCst),
             min_doc_id: self.min_doc_id,
             max_doc_id: self.max_doc_id,
-            last_modified: AtomicU64::new(crate::util::time::now_secs()),
-            version: AtomicU64::new(self.version.load(Ordering::SeqCst) + 1),
-        }
+            last_modified: crate::util::time::now_secs(),
+            version: self.version.load(Ordering::SeqCst) + 1,
+        })
     }
 
     /// Resize the bitmap to accommodate more documents.
@@ -214,8 +248,34 @@ impl DeletionBitmap {
     }
 
     /// Check if a document is deleted.
+    ///
+    /// Takes no lock, and writes nothing that other threads read, so a search
+    /// may ask it about each document it looks at (Issue #2137). Only ids that
+    /// are far greater than the number of documents, or spread very far, can
+    /// be without a bit, and take the lock of the set. Sees every change that
+    /// ended before the call.
+    #[inline]
     pub fn is_deleted(&self, doc_id: u64) -> bool {
+        match self.bits.get(doc_id) {
+            Some(deleted) => deleted,
+            None => self.is_deleted_in_set(doc_id),
+        }
+    }
+
+    /// [`Self::is_deleted`] for an id without a bit. Kept out of line, as it
+    /// bloats the callers that check each document.
+    #[cold]
+    #[inline(never)]
+    fn is_deleted_in_set(&self, doc_id: u64) -> bool {
         self.deleted_docs.read().unwrap().contains(doc_id)
+    }
+
+    /// Whether any document is deleted.
+    ///
+    /// A search asks this once, and skips [`Self::is_deleted`] for each
+    /// document where nothing is deleted.
+    pub fn has_deletions(&self) -> bool {
+        self.deleted_count.load(Ordering::Relaxed) > 0
     }
 
     /// Get deletion ratio (0.0 to 1.0).
@@ -249,34 +309,17 @@ impl DeletionBitmap {
         docs.iter().collect()
     }
 
-    /// Consume this bitmap and hand over its deleted-id set directly.
-    ///
-    /// Unlike [`Self::get_deleted_docs`], which collects the ids into a
-    /// `Vec<u64>`, this moves the underlying `RoaringTreemap` out — no
-    /// clone, no intermediate allocation. Use it when the caller only
-    /// needs membership tests and a count, which the treemap answers
-    /// directly and far more compactly (#541).
-    ///
-    /// # Returns
-    ///
-    /// The owned set of deleted document IDs.
-    pub fn into_deleted_docs(self) -> RoaringTreemap {
-        // A poisoned lock still holds a valid bitmap — only a writer
-        // panicked — so recover rather than propagate.
-        self.deleted_docs
-            .into_inner()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
     /// Get an approximate memory usage of this deletion tracker in bytes.
     ///
     /// The estimate includes the struct itself, the segment ID string buffer,
-    /// and the Roaring bitmap's serialized size (Issue #684) as a proxy for its
-    /// in-memory footprint — far more accurate, and far smaller for dense
-    /// deletion sets, than the previous `AHashSet::capacity()` heuristic.
+    /// the bits of the deleted documents, and the Roaring bitmap's serialized
+    /// size (Issue #684) as a proxy for its in-memory footprint — far more
+    /// accurate, and far smaller for dense deletion sets, than the previous
+    /// `AHashSet::capacity()` heuristic.
     pub fn memory_usage(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.deleted_docs.read().unwrap().serialized_size()
+            + self.bits.heap_bytes()
             + self.segment_id.capacity()
     }
 
@@ -286,7 +329,12 @@ impl DeletionBitmap {
     /// v3, but the deleted-id set is a `RoaringTreemap::serialize_into` payload
     /// rather than a raw `u64` list — orders of magnitude smaller for dense
     /// deletion sets. v1/v2/v3 remain readable (see [`Self::read_from_storage`]).
+    ///
+    /// The set stays locked meanwhile, so the count, the version and the set
+    /// that are stored belong together (Issue #2137).
     pub fn write_to_storage<W: StorageOutput>(&self, writer: &mut StructWriter<W>) -> Result<()> {
+        let docs = self.deleted_docs.read().unwrap();
+
         // Write header
         writer.write_u32(0x44454C42)?; // "DELB" - Deletion Bitmap
         writer.write_u32(4)?; // Version 4 (Roaring bitmap with min/max doc_id)
@@ -294,14 +342,13 @@ impl DeletionBitmap {
         // Write metadata
         writer.write_string(&self.segment_id)?;
         writer.write_u64(self.total_docs.load(Ordering::SeqCst))?;
-        writer.write_u64(self.deleted_count.load(Ordering::SeqCst))?;
+        writer.write_u64(docs.len())?;
         writer.write_u64(self.last_modified.load(Ordering::SeqCst))?;
         writer.write_u64(self.version.load(Ordering::SeqCst))?;
         writer.write_u64(self.min_doc_id)?;
         writer.write_u64(self.max_doc_id)?;
 
         // Write the deleted-id set as a Roaring payload (length-prefixed bytes).
-        let docs = self.deleted_docs.read().unwrap();
         let mut payload = Vec::with_capacity(docs.serialized_size());
         docs.serialize_into(&mut payload)
             .map_err(|e| LaurusError::index(format!("Failed to serialize deletion bitmap: {e}")))?;
@@ -312,18 +359,40 @@ impl DeletionBitmap {
 
     /// Read bitmap from storage, and check the file's checksum (Issue #1214).
     ///
+    /// The deleted documents are counted from the set. The count in the file
+    /// is not used, as an earlier version could store one that missed a
+    /// document (Issue #2137).
+    ///
     /// # Errors
     ///
     /// Returns an error if the file is not a deletion bitmap, has an
     /// unsupported version, does not decode, or fails its checksum.
     pub fn read_from_storage<R: StorageInput>(reader: &mut StructReader<R>) -> Result<Self> {
-        let bitmap = Self::read_fields(reader)?;
+        Ok(Self::read_parts(reader)?.into())
+    }
+
+    /// Read only the set of deleted documents from storage, for a caller that
+    /// needs nothing else. Skips what [`Self::read_from_storage`] makes from
+    /// it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error where [`Self::read_from_storage`] does.
+    pub fn read_deleted_docs<R: StorageInput>(
+        reader: &mut StructReader<R>,
+    ) -> Result<RoaringTreemap> {
+        Ok(Self::read_parts(reader)?.deleted_docs)
+    }
+
+    /// Read what a file holds, and check its checksum.
+    fn read_parts<R: StorageInput>(reader: &mut StructReader<R>) -> Result<BitmapParts> {
+        let parts = Self::read_fields(reader)?;
         reader.expect_checksum("deletion bitmap")?;
-        Ok(bitmap)
+        Ok(parts)
     }
 
     /// Parse every version's fields; each one reads to the end of the payload.
-    fn read_fields<R: StorageInput>(reader: &mut StructReader<R>) -> Result<Self> {
+    fn read_fields<R: StorageInput>(reader: &mut StructReader<R>) -> Result<BitmapParts> {
         // Read header
         let magic = reader.read_u32()?;
         if magic != 0x44454C42 {
@@ -335,7 +404,7 @@ impl DeletionBitmap {
             // Legacy BitVec format
             let segment_id = reader.read_string()?;
             let total_docs = reader.read_u64()?;
-            let deleted_count = reader.read_u64()?;
+            let _deleted_count = reader.read_u64()?;
             let last_modified = reader.read_u64()?;
             let bitmap_version = reader.read_u64()?;
 
@@ -366,21 +435,20 @@ impl DeletionBitmap {
                 max_doc_id = 0;
             }
 
-            Ok(DeletionBitmap {
+            Ok(BitmapParts {
                 segment_id,
-                deleted_docs: RwLock::new(deleted_docs),
-                total_docs: AtomicU64::new(total_docs),
+                deleted_docs,
+                total_docs,
                 min_doc_id,
                 max_doc_id,
-                deleted_count: AtomicU64::new(deleted_count),
-                last_modified: AtomicU64::new(last_modified),
-                version: AtomicU64::new(bitmap_version),
+                last_modified,
+                version: bitmap_version,
             })
         } else if version == 2 {
             // New HashSet format
             let segment_id = reader.read_string()?;
             let total_docs = reader.read_u64()?;
-            let deleted_count = reader.read_u64()?;
+            let _deleted_count = reader.read_u64()?;
             let last_modified = reader.read_u64()?;
             let bitmap_version = reader.read_u64()?;
 
@@ -405,21 +473,20 @@ impl DeletionBitmap {
                 max_doc_id = 0;
             }
 
-            Ok(DeletionBitmap {
+            Ok(BitmapParts {
                 segment_id,
-                deleted_docs: RwLock::new(deleted_docs),
-                total_docs: AtomicU64::new(total_docs),
+                deleted_docs,
+                total_docs,
                 min_doc_id,
                 max_doc_id,
-                deleted_count: AtomicU64::new(deleted_count),
-                last_modified: AtomicU64::new(last_modified),
-                version: AtomicU64::new(bitmap_version),
+                last_modified,
+                version: bitmap_version,
             })
         } else if version == 3 {
             // Version 3 (HashSet based with min/max doc_id)
             let segment_id = reader.read_string()?;
             let total_docs = reader.read_u64()?;
-            let deleted_count = reader.read_u64()?;
+            let _deleted_count = reader.read_u64()?;
             let last_modified = reader.read_u64()?;
             let bitmap_version = reader.read_u64()?;
             let min_doc_id = reader.read_u64()?;
@@ -432,21 +499,20 @@ impl DeletionBitmap {
                 deleted_docs.insert(reader.read_u64()?);
             }
 
-            Ok(DeletionBitmap {
+            Ok(BitmapParts {
                 segment_id,
-                deleted_docs: RwLock::new(deleted_docs),
-                total_docs: AtomicU64::new(total_docs),
+                deleted_docs,
+                total_docs,
                 min_doc_id,
                 max_doc_id,
-                deleted_count: AtomicU64::new(deleted_count),
-                last_modified: AtomicU64::new(last_modified),
-                version: AtomicU64::new(bitmap_version),
+                last_modified,
+                version: bitmap_version,
             })
         } else if version == 4 {
             // Version 4 (Roaring bitmap with min/max doc_id) — Issue #684.
             let segment_id = reader.read_string()?;
             let total_docs = reader.read_u64()?;
-            let deleted_count = reader.read_u64()?;
+            let _deleted_count = reader.read_u64()?;
             let last_modified = reader.read_u64()?;
             let bitmap_version = reader.read_u64()?;
             let min_doc_id = reader.read_u64()?;
@@ -457,15 +523,14 @@ impl DeletionBitmap {
                 LaurusError::index(format!("Failed to deserialize deletion bitmap: {e}"))
             })?;
 
-            Ok(DeletionBitmap {
+            Ok(BitmapParts {
                 segment_id,
-                deleted_docs: RwLock::new(deleted_docs),
-                total_docs: AtomicU64::new(total_docs),
+                deleted_docs,
+                total_docs,
                 min_doc_id,
                 max_doc_id,
-                deleted_count: AtomicU64::new(deleted_count),
-                last_modified: AtomicU64::new(last_modified),
-                version: AtomicU64::new(bitmap_version),
+                last_modified,
+                version: bitmap_version,
             })
         } else {
             Err(LaurusError::index(format!(
@@ -865,6 +930,8 @@ impl DeletionManager {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc::{Receiver, Sender, channel};
+
     use super::*;
 
     use crate::storage::memory::MemoryStorage;
@@ -940,6 +1007,199 @@ mod tests {
         assert!(result.is_err());
 
         assert!(!bitmap.is_deleted(150));
+    }
+
+    /// Ids on both sides of the edges of the bits: a word, a chunk, and the
+    /// last id that has a bit.
+    const EDGES: [u64; 10] = [
+        0,
+        63,
+        64,
+        65_535,
+        65_536,
+        3 << 16,
+        (1 << 36) - (1 << 16) - 1,
+        (1 << 36) - (1 << 16),
+        1 << 36,
+        1 << 40,
+    ];
+
+    /// Write a file of an earlier `version`, or of the current one, that
+    /// marks `ids` and says that it marks `count`.
+    fn store_by_hand(storage: &MemoryStorage, version: u32, ids: &[u64], count: u64) {
+        let mut writer = StructWriter::new(storage.create_output("by_hand.delmap").unwrap());
+        writer.write_u32(0x44454C42).unwrap();
+        writer.write_u32(version).unwrap();
+        writer.write_string("by_hand").unwrap();
+        writer.write_u64(1000).unwrap(); // total_docs
+        writer.write_u64(count).unwrap();
+        writer.write_u64(12345).unwrap(); // last_modified
+        writer.write_u64(7).unwrap(); // bitmap version
+        if version >= 3 {
+            writer.write_u64(0).unwrap(); // min_doc_id
+            writer.write_u64(u64::MAX - 1).unwrap(); // max_doc_id
+        }
+        match version {
+            1 => {
+                let last = ids.last().map_or(0, |&id| id as usize + 1);
+                let mut bits = bit_vec::BitVec::from_elem(last, false);
+                ids.iter().for_each(|&id| bits.set(id as usize, true));
+                writer.write_varint(last as u64).unwrap();
+                writer.write_bytes(&bits.to_bytes()).unwrap();
+            }
+            2 | 3 => {
+                writer.write_varint(ids.len() as u64).unwrap();
+                ids.iter().for_each(|&id| writer.write_u64(id).unwrap());
+            }
+            _ => {
+                let mut payload = Vec::new();
+                let docs = RoaringTreemap::from_iter(ids);
+                docs.serialize_into(&mut payload).unwrap();
+                writer.write_bytes(&payload).unwrap();
+            }
+        }
+        writer.close().unwrap();
+    }
+
+    /// Issue #2137: `is_deleted` and the count agree with the set however the
+    /// bitmap was made, also where its file says that fewer documents are
+    /// deleted than its set holds.
+    #[test]
+    fn a_bitmap_agrees_with_its_set_however_it_was_made() {
+        #[track_caller]
+        fn check(bitmap: &DeletionBitmap, marked: &[u64], case: &str) {
+            assert_eq!(bitmap.get_deleted_docs(), marked, "{case}");
+            for id in EDGES.iter().flat_map(|&id| [id, id + 1, id + 2]) {
+                let expected = marked.contains(&id);
+                assert_eq!(bitmap.is_deleted(id), expected, "{case}, id {id}");
+            }
+            let count = bitmap.deleted_count.load(Ordering::SeqCst);
+            assert_eq!(count, marked.len() as u64, "{case}");
+            assert_eq!(bitmap.has_deletions(), !marked.is_empty(), "{case}");
+        }
+
+        let bitmap = DeletionBitmap::new("index".to_string(), 0, u64::MAX - 1);
+        check(&bitmap, &[], "new");
+        for id in EDGES {
+            assert!(bitmap.delete_document(id).unwrap());
+        }
+        check(&bitmap, &EDGES, "deleted");
+        let all = bitmap.snapshot();
+        let (kept, taken_off) = EDGES.split_at(4);
+        for &id in taken_off {
+            assert!(bitmap.undelete_document(id).unwrap());
+        }
+        check(&bitmap, kept, "marks taken off");
+        check(&all, &EDGES, "snapshot");
+        check(&all.difference(&bitmap), taken_off, "difference");
+        check(&all.difference(&all), &[], "nothing left");
+
+        for version in 1..=4 {
+            let case = format!("version {version}");
+            // Version 1 has a bit for each id up to the last one.
+            let marked = if version == 1 {
+                &EDGES[..6]
+            } else {
+                &EDGES[..]
+            };
+            let storage = MemoryStorage::new(MemoryStorageConfig::default());
+            store_by_hand(&storage, version, marked, 0);
+            let open = || StructReader::new(storage.open_input("by_hand.delmap").unwrap()).unwrap();
+            check(
+                &DeletionBitmap::read_from_storage(&mut open()).unwrap(),
+                marked,
+                &case,
+            );
+            let docs = DeletionBitmap::read_deleted_docs(&mut open()).unwrap();
+            assert_eq!(docs, RoaringTreemap::from_iter(marked), "{case}");
+        }
+    }
+
+    /// An output that has another thread delete a document before each write,
+    /// until such a deletion does not end in time.
+    #[derive(Debug)]
+    struct DeletingOutput {
+        inner: Box<dyn StorageOutput>,
+        ask: Option<Sender<()>>,
+        deleted: Receiver<()>,
+    }
+
+    impl std::io::Write for DeletingOutput {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if let Some(ask) = &self.ask {
+                ask.send(()).unwrap();
+                let timeout = std::time::Duration::from_millis(200);
+                if self.deleted.recv_timeout(timeout).is_err() {
+                    self.ask = None;
+                }
+            }
+            self.inner.write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    impl std::io::Seek for DeletingOutput {
+        fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(to)
+        }
+    }
+
+    impl StorageOutput for DeletingOutput {
+        fn flush_and_sync(&mut self) -> Result<()> {
+            self.inner.flush_and_sync()
+        }
+
+        fn position(&self) -> Result<u64> {
+            self.inner.position()
+        }
+
+        fn close(&mut self) -> Result<()> {
+            self.inner.close()
+        }
+    }
+
+    /// Issue #2137: a file holds the count of the set that it holds, also if
+    /// another thread deletes a document before each part of it is written.
+    #[test]
+    fn a_stored_count_is_that_of_the_stored_set() {
+        let storage = MemoryStorage::new(MemoryStorageConfig::default());
+        let bitmap = DeletionBitmap::new("index".to_string(), 0, 999);
+        bitmap.delete_document(0).unwrap();
+        let (ask, asked) = channel();
+        let (done, deleted) = channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for (id, ()) in (1..).zip(asked) {
+                    bitmap.delete_document(id).unwrap();
+                    // The output may have given up on it by now.
+                    let _ = done.send(());
+                }
+            });
+            let mut writer = StructWriter::new(DeletingOutput {
+                inner: storage.create_output("index.delmap").unwrap(),
+                ask: Some(ask),
+                deleted,
+            });
+            bitmap.write_to_storage(&mut writer).unwrap();
+            writer.close().unwrap();
+        });
+        assert!(bitmap.is_deleted(1), "a document was deleted meanwhile");
+
+        let input = storage.open_input("index.delmap").unwrap();
+        let mut file = StructReader::new(input).unwrap();
+        file.read_u32().unwrap(); // magic
+        file.read_u32().unwrap(); // version
+        file.read_string().unwrap(); // segment_id
+        file.read_u64().unwrap(); // total_docs
+        let count = file.read_u64().unwrap();
+        let input = storage.open_input("index.delmap").unwrap();
+        let docs =
+            DeletionBitmap::read_deleted_docs(&mut StructReader::new(input).unwrap()).unwrap();
+        assert!(docs.contains(0));
+        assert_eq!(count, docs.len());
     }
 
     #[test]

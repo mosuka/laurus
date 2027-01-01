@@ -222,8 +222,6 @@ fn counts_the_allowed_documents_in_the_range_of_the_segment() -> Result<()> {
 /// doc ids first where the distances are the same.
 #[test]
 fn scoring_the_allowed_documents_finds_the_nearest_of_them() -> Result<()> {
-    use std::sync::atomic::Ordering;
-
     use crate::QuantizationMethod::{Float16, ProductQuantization, Scalar8Bit};
     use crate::maintenance::deletion::DeletionBitmap;
     use crate::vector::index::hnsw::searcher::HnswSearcher;
@@ -276,9 +274,6 @@ fn scoring_the_allowed_documents_finds_the_nearest_of_them() -> Result<()> {
                 for nth in (0..NODES).filter(|&nth| deleted(nth)) {
                     bitmap.delete_document(id(nth))?;
                 }
-                // The count of a bitmap that was written while a document was
-                // deleted misses it, so the count does not tell.
-                bitmap.deleted_count.store(0, Ordering::Relaxed);
                 reader.set_deletion_bitmap(Arc::new(bitmap));
             }
             let searcher = HnswSearcher::new(Arc::new(reader))?;

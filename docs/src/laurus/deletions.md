@@ -128,15 +128,22 @@ The deletion bitmap tracks which internal IDs have been deleted:
 
 - **Storage**: a [Roaring bitmap](https://roaringbitmap.org/) of deleted document IDs. For the
   dense deletion sets that accumulate over a segment's life this is dramatically smaller than a
-  plain ID list — e.g. a 10M-doc segment at 10% deletion is ~125 KB on disk instead of ~8 MB.
-- **Lookup**: a branch-light bit test, which stays CPU-cache-resident even for large deletion
-  sets — `is_deleted` is on the per-document (lexical) and per-neighbour (vector) search hot
-  paths. A lexical segment reader reads its segment's bitmap once, when it opens, and keeps it
-  fixed, so its checks take no lock. It also copies the deletions into a plain bitset over the
-  segment's ID range (one bit per ID, like Lucene's `FixedBitSet` and Tantivy's `AliveBitSet`),
-  so a check tests a single bit instead of searching the Roaring containers. A segment whose
-  range is more than 8× wider than its document count (the bitset would then take more than
-  one byte per document) keeps only the Roaring bitmap.
+  plain ID list — e.g. 1M deleted documents, spread over 10M, take ~1.25 MB on disk instead of
+  ~8 MB. If their IDs follow each other, they take ~130 KB.
+- **Lookup**: a test of a single bit, without a lock — `is_deleted` is on the per-document
+  (lexical) and per-neighbour (vector) search hot paths, and searches run at the same time.
+  - **Lexical**: a segment reader reads its segment's bitmap once, when it opens, and keeps it
+    fixed. It also copies the deletions into a plain bitset over the segment's ID range (one bit
+    per ID, like Lucene's `FixedBitSet` and Tantivy's `AliveBitSet`), so a check does not search
+    the Roaring containers. A segment whose range is more than 8× wider than its document count
+    (the bitset would then take more than one byte per document) keeps only the Roaring bitmap.
+  - **Vector**: all segments of a field share one bitmap, and the next search sees a deletion
+    without a new reader. Next to the Roaring bitmap, which stays behind a lock, the field keeps
+    one bit per ID. A deletion changes the bit in place, so a check waits neither for a deletion
+    nor for other searches. The bits take 8 KB for each block of 65,536 IDs in which a document
+    was deleted or, since the index was opened, put: at most ~12.5 MB for 100M documents, and
+    at most ~84 MB for a caller of `VectorStore` whose IDs are spread far. Checks of IDs that
+    are left without a bit take the lock.
 
 The bitmap is persisted alongside the index segments (the `.delmap` file) and is rebuilt from
 the WAL during recovery. The on-disk format is versioned: the current writer emits v4 (Roaring),

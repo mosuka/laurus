@@ -334,6 +334,16 @@ impl FlatVectorIndexReader {
             false
         }
     }
+
+    /// Returns whether this reader has any logically deleted documents.
+    ///
+    /// The searcher looks at this once, and asks [`Self::is_deleted`] about
+    /// each vector only where it is `true` (Issue #2137).
+    pub(crate) fn has_deletions(&self) -> bool {
+        self.deletion_bitmap
+            .as_ref()
+            .is_some_and(|bitmap| bitmap.has_deletions())
+    }
 }
 
 impl VectorIndexReader for FlatVectorIndexReader {
