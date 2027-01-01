@@ -1117,19 +1117,18 @@ impl MergeEngine {
             return Ok(RoaringTreemap::new());
         }
         let mut reader = StructReader::new(self.storage.open_input(&bitmap_file)?)?;
-        let bitmap = DeletionBitmap::read_from_storage(&mut reader).map_err(|e| {
-            LaurusError::index(format!(
-                "merge: segment {}: failed to load its deletion bitmap: {e}",
-                segment_info.segment_id
-            ))
-        })?;
         // The `.delmap` payload already *is* a Roaring bitmap, and the merge
         // only ever asks it for a count and membership — both of which it
         // answers directly. Expanding it into a `Vec` and then a hash set
         // turned ~125 KB into tens of megabytes of transient allocation for
         // a segment with a million deletions, and replaced a bit test with a
         // hashed probe on the merge's innermost loops (#541).
-        Ok(bitmap.into_deleted_docs())
+        DeletionBitmap::read_deleted_docs(&mut reader).map_err(|e| {
+            LaurusError::index(format!(
+                "merge: segment {}: failed to load its deletion bitmap: {e}",
+                segment_info.segment_id
+            ))
+        })
     }
 
     /// Reconstruct every live document's [`AnalyzedDocument`] from one source
@@ -2029,29 +2028,6 @@ mod tests {
                  plus a further {discarded_vec_bytes} B of transient Vec"
             );
         }
-    }
-
-    /// #541 — `into_deleted_docs` must hand over exactly what
-    /// `get_deleted_docs` used to collect, so switching the merge to the
-    /// bitmap changes what it allocates and nothing else.
-    #[test]
-    fn into_deleted_docs_matches_the_vec_it_replaces() {
-        use crate::maintenance::deletion::DeletionBitmap;
-
-        let bitmap = DeletionBitmap::new("seg_x".to_string(), 0, 999);
-        for doc_id in [3u64, 7, 42, 900, 999] {
-            bitmap.delete_document(doc_id).unwrap();
-        }
-
-        let as_vec = bitmap.get_deleted_docs();
-        let as_bitmap = bitmap.into_deleted_docs();
-
-        assert_eq!(as_bitmap.len(), as_vec.len() as u64);
-        assert_eq!(as_bitmap.iter().collect::<Vec<u64>>(), as_vec);
-        for doc_id in &as_vec {
-            assert!(as_bitmap.contains(*doc_id));
-        }
-        assert!(!as_bitmap.contains(4));
     }
 
     #[allow(dead_code)]

@@ -125,6 +125,10 @@ impl VectorIndexSearcher for FlatVectorSearcher {
                 pool.check_query(&request.query.data)?;
             }
 
+            // Looked at once (Issue #2137), so the scan asks about each
+            // document only where something is deleted.
+            let deletions = flat_reader.filter(|r| r.has_deletions());
+
             // Distance scan, parallelised across candidates above
             // PARALLEL_SCAN_THRESHOLD (#662). The quantized hot path and the
             // f32 fallback both run inside the per-candidate closure; a
@@ -142,7 +146,7 @@ impl VectorIndexSearcher for FlatVectorSearcher {
                     }
                     if let Some((prepared, pool, rows, idx)) = &quant_ctx
                         && let Some(&pos) = idx.get(&doc_id)
-                        && !flat_reader.is_some_and(|r| r.is_deleted(doc_id))
+                        && !deletions.is_some_and(|r| r.is_deleted(doc_id))
                     {
                         let (int8, meta) = rows.record_at(pos);
                         let distance = distance_quantized(prepared, int8, meta);
@@ -156,7 +160,7 @@ impl VectorIndexSearcher for FlatVectorSearcher {
                     }
                     if let Some((pool, rows, idx)) = &f16_ctx
                         && let Some(&pos) = idx.get(&doc_id)
-                        && !flat_reader.is_some_and(|r| r.is_deleted(doc_id))
+                        && !deletions.is_some_and(|r| r.is_deleted(doc_id))
                     {
                         // SAFETY: the query has the pool's dimension
                         // (`check_query` above), and the pool's rows are

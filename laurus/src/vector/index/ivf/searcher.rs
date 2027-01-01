@@ -58,6 +58,9 @@ struct Scope<'a> {
     /// `None` for all of them.
     field: Option<u16>,
     filter: Option<&'a FilterSet>,
+    /// Whether anything is deleted. Looked at once (Issue #2137), so that
+    /// [`Self::returns`] skips the check where nothing is.
+    check_deletions: bool,
 }
 
 /// The documents that a filter allows in the range of a segment (Issue
@@ -123,7 +126,8 @@ impl<'a> Scope<'a> {
 
     /// Whether the filter allows `doc_id` and it is not deleted.
     fn returns(&self, doc_id: u64) -> bool {
-        self.filter.is_none_or(|filter| filter.contains(doc_id)) && !self.reader.is_deleted(doc_id)
+        self.filter.is_none_or(|filter| filter.contains(doc_id))
+            && !(self.check_deletions && self.reader.is_deleted(doc_id))
     }
 }
 
@@ -401,6 +405,7 @@ impl VectorIndexSearcher for IvfSearcher {
             reader: ivf_reader,
             field,
             filter: request.filter.as_deref(),
+            check_deletions: ivf_reader.has_deletions(),
         };
 
         // Issue #2092: as many candidates as `HnswSearcher::effective_ef`
@@ -909,6 +914,7 @@ mod tests {
             reader: &reader,
             field: Some(0),
             filter: Some(&two),
+            check_deletions: false,
         };
         let (mut vectors, others) = searcher.probe_clusters(&scope, &query, 2);
         vectors.sort_unstable();
@@ -940,6 +946,7 @@ mod tests {
             reader: &sparse,
             field: Some(0),
             filter: Some(&most),
+            check_deletions: false,
         };
         let (vectors, others) = searcher.probe_clusters(&scope, &query, 1_000);
         assert_eq!((vectors, others.len()), (vec![(0, 0)], 1));

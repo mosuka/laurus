@@ -489,12 +489,12 @@ impl InvertedIndex {
                 return None;
             }
         }
-        let bitmap = storage.open_input(&name).and_then(|input| {
+        let deleted_docs = storage.open_input(&name).and_then(|input| {
             let mut reader = crate::storage::structured::StructReader::new(input)?;
-            crate::maintenance::deletion::DeletionBitmap::read_from_storage(&mut reader)
+            crate::maintenance::deletion::DeletionBitmap::read_deleted_docs(&mut reader)
         });
-        let bitmap = match bitmap {
-            Ok(bitmap) => bitmap,
+        let deleted_docs = match deleted_docs {
+            Ok(deleted_docs) => deleted_docs,
             Err(e) => {
                 log::warn!(
                     "cannot read the deletion bitmap of segment {}: {e}; its deletions are left \
@@ -535,7 +535,7 @@ impl InvertedIndex {
             }
         };
         Some(membership.held_deletions(
-            &bitmap.into_deleted_docs(),
+            &deleted_docs,
             info.min_doc_id,
             info.max_doc_id,
             info.doc_count,

@@ -1446,13 +1446,13 @@ impl SegmentReader {
             return Ok(None);
         }
         let mut reader = StructReader::new(storage.open_input(&bitmap_file)?)?;
-        let bitmap = DeletionBitmap::read_from_storage(&mut reader).map_err(|e| {
+        let deleted_docs = DeletionBitmap::read_deleted_docs(&mut reader).map_err(|e| {
             LaurusError::index(format!(
                 "segment {}: failed to load its deletion bitmap: {e}",
                 info.segment_id
             ))
         })?;
-        Ok(Some(bitmap.into_deleted_docs()))
+        Ok(Some(deleted_docs))
     }
 
     /// `ids` as the deleted documents of the segment `info` describes.

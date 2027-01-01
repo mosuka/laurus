@@ -1264,18 +1264,14 @@ impl HnswSearcher {
                 break;
             }
             let before = examined;
-            {
+            for doc_id in allowed.by_ref().take(interval) {
+                examined += 1;
                 // Nothing downstream looks at the deletions again (Issue
-                // #665). Locked once for the batch, not once for each
-                // document, which the searches on other threads would wait for.
-                let deleted = reader.deleted_docs();
-                for doc_id in allowed.by_ref().take(interval) {
-                    examined += 1;
-                    if let Some(ord) = ordinals.seek(doc_id)
-                        && !deleted.as_ref().is_some_and(|docs| docs.contains(doc_id))
-                    {
-                        batch.push((ord, doc_id));
-                    }
+                // #665).
+                if let Some(ord) = ordinals.seek(doc_id)
+                    && !reader.is_deleted(doc_id)
+                {
+                    batch.push((ord, doc_id));
                 }
             }
             for rows in batch.chunks(SCORE_AHEAD) {
