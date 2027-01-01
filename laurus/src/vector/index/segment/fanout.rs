@@ -549,8 +549,7 @@ impl VectorIndexSearcher for SegmentFanoutSearcher {
         let prepared_query = metric.prepare_query(&request.query.data);
 
         // Issue #2123: the segments that the filter leaves nothing of are
-        // not probed. An HNSW walk would go on through such a segment up to
-        // its limit, looking for a document that it may return.
+        // not probed: they hold no document that the search may return.
         let segments: Vec<usize> = (0..self.readers.len())
             .filter(|&idx| Self::can_match(self.readers[idx].as_ref(), request))
             .collect();

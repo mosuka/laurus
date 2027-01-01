@@ -412,11 +412,11 @@ async fn a_vector_search_stops_at_a_segment_a_scan_and_a_graph_walk() {
     assert_stops_at(&engine, vectors("flat").build(), Site::VectorSegment).await;
     assert_stops_at(&engine, vectors("flat").build(), Site::VectorScan).await;
     assert_stops_at(&engine, vectors("hnsw").build(), Site::Hnsw).await;
-    // Over a segment with a deletion, the walk keeps its books in a loop of
-    // its own.
+    // Once a document is deleted, segments of so few are not walked (Issue
+    // #2138). The tests of the HNSW index stop the walk of a larger one.
     engine.delete_documents("d5").await.unwrap();
     engine.commit().await.unwrap();
-    assert_stops_at(&engine, vectors("hnsw").build(), Site::Hnsw).await;
+    assert_stops_at(&engine, vectors("hnsw").build(), Site::VectorScan).await;
 }
 
 #[tokio::test]

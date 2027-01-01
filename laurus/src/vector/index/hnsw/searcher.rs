@@ -37,18 +37,24 @@ use std::collections::{BinaryHeap, HashMap};
 /// of the thread's current interrupt (Issue #1965).
 const HNSW_CHECK_INTERVAL: u64 = 256;
 
-/// Upper bound on visited nodes for a filter-aware traversal, expressed as
-/// a multiple of `max(ef_search, top_k)` (Issue #645).
+/// How many nodes a walk may visit whatever that costs, as a multiple of
+/// `ef_search` (Issues #645 and #2138).
 ///
-/// A filtered search keeps only matching documents in its result heap, so
-/// when the filter is selective the result heap fills slowly and the search
-/// would otherwise walk most of the graph chasing matches. This cap bounds
-/// that worst case, trading recall for a latency ceiling; the unfiltered
-/// path is unaffected (it uses no cap). The chosen factor of `16` lets the
-/// monolithic fallback `ef_search = 50` visit ~800 nodes before giving up,
-/// and the segmented layout's default of `400` (with the default
-/// `ef_construction`) ~6,400.
-const MAX_VISIT_FACTOR: usize = 16;
+/// [`visit_limit`] lets a walk cost as much as scoring the documents
+/// directly. In a small segment, and in a search that leaves out nothing but
+/// deletions, that is little more than what a walk takes that ends by itself,
+/// or less: without this, it would be cut just before its end.
+const MIN_VISIT_FACTOR: usize = 16;
+
+/// How many nodes a walk visits until it ends by itself, as a multiple of
+/// `ef * nodes / allowed * (allowed / ef)^(1/4)`, where it keeps `ef`
+/// candidates (Issue #2138).
+///
+/// Measured as [`WALK_NODE_BYTES`] is, in segments of 10,000 to 1,000,000 and
+/// with filters that allow 1% to 100% of them: 1.3 to 5. Without the root, the
+/// multiple would be 2 to 24, since a walk gets longer, the more documents
+/// there are to choose each candidate from.
+const VISITS_PER_CANDIDATE: f64 = 2.0;
 
 /// What a filtered walk spends on each node besides reading its row, as a
 /// number of bytes that scoring rows directly reads in the same time (Issue
@@ -63,18 +69,58 @@ const WALK_NODE_BYTES: f64 = 384.0;
 /// them.
 const SCORE_AHEAD: usize = 16;
 
+/// How many documents [`sampled_count`] looks at (Issue #2138). Enough to tell
+/// a twentieth of the documents from a fifth, and few enough to take no time
+/// beside a walk.
+const SAMPLES: u64 = 64;
+
+/// About how many of the documents of a segment a search may return, from a
+/// sample of them (Issue #2138).
+///
+/// For where they cannot be counted: where the ids have gaps, the filter and
+/// the deletions may be about documents that this segment does not hold.
+///
+/// # Arguments
+///
+/// * `doc_ids` - The ids of the documents, in ascending order.
+/// * `returns` - Whether the search may return a document.
+///
+/// # Returns
+///
+/// The estimate: at least 1, since the sample can miss what there is, and at
+/// most the number of documents.
+fn sampled_count(doc_ids: &[u64], returns: impl Fn(u64) -> bool) -> u64 {
+    let docs = doc_ids.len() as u64;
+    // One document of each of as many equal parts. Its place in the part
+    // varies, since what a search may return can be as regular as the parts.
+    let sample = |part: u64| {
+        let place = part.wrapping_mul(0x9E37_79B9_7F4A_7C15) % docs;
+        doc_ids[((part * docs + place) / SAMPLES) as usize]
+    };
+    let count = (0..SAMPLES).filter(|&part| returns(sample(part))).count();
+    ((count as u64 + 1) * docs).div_ceil(SAMPLES).min(docs)
+}
+
 /// Whether scoring the allowed documents of a segment costs no more than
 /// walking its graph to find the nearest of them (Issue #2123).
 ///
 /// Scoring reads the row of each allowed document. The walk reads rows too,
-/// but of more nodes than it may return: to find `ef` allowed ones, where one
-/// node in `nodes / allowed` is, it visits about twice `ef * nodes / allowed`.
-/// It gives up at `ef * MAX_VISIT_FACTOR`, and then finds fewer. Scoring is
-/// exact, so that wherever this draws the line, the recall is no lower.
+/// but of more nodes than it may return: to find the nearest `ef` allowed
+/// ones, where one node in `nodes / allowed` is, it visits several times
+/// `ef * nodes / allowed` (see [`VISITS_PER_CANDIDATE`]). Scoring is exact, so
+/// that wherever this draws the line, the recall is no lower.
+///
+/// Where the allowed documents are far from the query, the walk turns out to
+/// be longer than expected, until [`visit_limit`] ends it, and the search pays
+/// for both ways. The more documents are left out, the further away the others
+/// can be. So the expected visits count twice where at most a quarter of the
+/// documents is allowed, and once where at least three quarters are: there,
+/// the walk ends as expected, and with all cores busy, it is scoring that
+/// takes longer than it does alone.
 ///
 /// # Arguments
 ///
-/// * `allowed` - How many documents the filter allows here, or more.
+/// * `allowed` - About how many documents the search may return.
 /// * `nodes` - The nodes of the graph.
 /// * `ef` - How many candidates the walk keeps.
 /// * `row_bytes` - The size of a stored vector.
@@ -83,8 +129,43 @@ fn scores_directly(allowed: u64, nodes: usize, ef: usize, row_bytes: usize) -> b
         return true;
     }
     let (allowed, ef, row_bytes) = (allowed as f64, ef as f64, row_bytes as f64);
-    let visits = (2.0 * ef * nodes as f64 / allowed).min(ef * MAX_VISIT_FACTOR as f64);
-    allowed * row_bytes <= visits * (row_bytes + WALK_NODE_BYTES)
+    let nodes = nodes as f64;
+    let visits = VISITS_PER_CANDIDATE * ef * nodes / allowed * (allowed / ef).sqrt().sqrt();
+    let risk = (2.5 - 2.0 * allowed / nodes).clamp(1.0, 2.0);
+    allowed * row_bytes <= (visits * risk).min(nodes) * (row_bytes + WALK_NODE_BYTES)
+}
+
+/// How many nodes a walk may visit before the allowed documents are scored
+/// directly instead (Issue #2138).
+///
+/// As many as cost what scoring does, so that a search takes at most about
+/// twice as long as if it had scored them from the start (three times or more
+/// with product quantization, whose codes count as `f32` rows here), but no
+/// fewer than `ef * MIN_VISIT_FACTOR`, which is more in a small segment. The
+/// limit bounds the time of a search and not its recall, which `ef` alone
+/// decides: a search that reaches the limit is exact.
+///
+/// Not clamped to the number of nodes: a walk visits each of them once, so a
+/// limit above that is never reached, and the walk ends by itself.
+///
+/// # Arguments
+///
+/// * `allowed` - About how many documents the search may return.
+/// * `ef` - How many candidates the walk keeps.
+/// * `row_bytes` - The size of a stored vector.
+fn visit_limit(allowed: u64, ef: usize, row_bytes: usize) -> usize {
+    let row_bytes = row_bytes as f64;
+    let as_scoring = allowed as f64 * row_bytes / (row_bytes + WALK_NODE_BYTES);
+    ef.saturating_mul(MIN_VISIT_FACTOR).max(as_scoring as usize)
+}
+
+/// What a walk leaves that reached its [`visit_limit`], for the direct scoring
+/// that follows.
+struct Walked<'a> {
+    /// The nearest of the visited documents that the search may return.
+    found: BinaryHeap<ResultCandidate>,
+    /// The visited nodes, by ordinal.
+    visited: &'a BitVec,
 }
 
 /// Per-search state for the quantized hot path (Issue #481 Stage 1 +
@@ -858,37 +939,76 @@ impl HnswSearcher {
             }
         };
 
-        // Cardinality-driven mode (Issue #738): where the filter allows few
-        // documents, scoring those directly is cheaper than the walk, and
+        // Cardinality-driven mode (Issue #738): where few documents may be
+        // returned, scoring those directly is cheaper than the walk, and
         // exact: the walk's job is to *find* near neighbours among many. The
-        // documents that count are those in the range of this segment, since
-        // the filter also allows those of the others (Issue #2123).
-        if let Some(filter) = request.filter.as_deref() {
-            let doc_id_range = reader.doc_id_range().unwrap_or(0..=u64::MAX);
-            let allowed = filter.count_in(doc_id_range.clone());
-            if scores_directly(allowed, graph.node_count(), ef_search, prefetch_n_bytes) {
-                let (found, examined) = Self::score_allowed(
+        // same scoring completes a walk that reaches its limit (Issue #2138).
+        let nodes = graph.node_count() as u64;
+        let filter = request.filter.as_deref();
+        // What the filter allows in the range of this segment: it also allows
+        // documents of the others (Issue #2123).
+        let doc_id_range = reader.doc_id_range().unwrap_or(0..=u64::MAX);
+        let in_filter = filter.map_or(nodes, |filter| filter.count_in(doc_id_range.clone()));
+        let score_allowed = |walked: Option<Walked<'_>>| {
+            let distance = |ord| {
+                self.calc_dist_ord(
                     reader,
+                    query,
+                    quant_ctx.as_ref(),
+                    prepared_query.as_ref(),
+                    ord_to_pos.as_deref(),
                     graph,
-                    filter.iter_in(doc_id_range),
-                    ef_search,
-                    prefetch_ord,
-                    |ord| {
-                        self.calc_dist_ord(
-                            reader,
-                            query,
-                            quant_ctx.as_ref(),
-                            prepared_query.as_ref(),
-                            ord_to_pos.as_deref(),
-                            graph,
-                            ord,
-                            field_name,
-                        )
-                    },
-                )?;
-                return self
-                    .finalize_graph_results(reader, query, request, field_name, found, examined);
+                    ord,
+                    field_name,
+                )
+            };
+            let (ef, fetch) = (ef_search, prefetch_ord);
+            match filter {
+                Some(filter) if in_filter <= nodes => {
+                    let allowed = filter.iter_in(doc_id_range.clone()).map(Some);
+                    Self::score_allowed(reader, graph, allowed, walked, ef, fetch, distance)
+                }
+                // The filter allows more in the range than this segment holds:
+                // few documents have this field, or other segments hold them.
+                // Those would be passed over one by one.
+                _ => {
+                    let allows = |id| filter.is_none_or(|filter| filter.contains(id));
+                    let allowed = graph.doc_ids().iter().map(|&id| allows(id).then_some(id));
+                    Self::score_allowed(reader, graph, allowed, walked, ef, fetch, distance)
+                }
             }
+        };
+        let directly =
+            |allowed| scores_directly(allowed, graph.node_count(), ef_search, prefetch_n_bytes);
+        // About how many those are (Issue #2138). They are not deleted: where
+        // nearly all are, as after every document was put again, the walk
+        // would be a long one. And this segment holds them: where few
+        // documents have this field, it holds few of what the filter allows.
+        let check_deletions = reader.has_deletions();
+        let needs_bookkeeping = filter.is_some() || check_deletions;
+        let mut allowed = nodes.min(in_filter);
+        if needs_bookkeeping {
+            // Every id in the range is one of this segment.
+            let no_gaps = doc_id_range.end() - doc_id_range.start() < nodes;
+            let deleted = match no_gaps {
+                true => reader.deleted_in(doc_id_range.clone()),
+                false => None,
+            };
+            if let Some(deleted) = deleted {
+                allowed = allowed.min(nodes - deleted);
+            } else if !directly(allowed) {
+                allowed = allowed.min(sampled_count(graph.doc_ids(), |id| {
+                    filter.is_none_or(|filter| filter.contains(id)) && !reader.is_deleted(id)
+                }));
+            }
+        }
+        if needs_bookkeeping && directly(allowed) {
+            let (found, examined) = match allowed {
+                0 => (BinaryHeap::new(), 0),
+                _ => score_allowed(None)?,
+            };
+            return self
+                .finalize_graph_results(reader, query, request, field_name, found, examined);
         }
 
         // 1. Start from entry point at max_level. The entry is assumed
@@ -967,9 +1087,6 @@ impl HnswSearcher {
         // (Issue #645) OR the reader has deletions (Issue #665). When neither
         // holds, the pristine `else` branch below runs unchanged. `check_deletions`
         // is hoisted so the filter-only path never pays for `is_deleted` calls.
-        let check_deletions = reader.has_deletions();
-        let needs_bookkeeping = request.filter.is_some() || check_deletions;
-
         candidates.push(Candidate {
             ord: curr_ord,
             distance: dist,
@@ -1011,7 +1128,9 @@ impl HnswSearcher {
         // A plain post-filter cannot (its slots are already spent), which is
         // why a selective filter or a high deletion ratio could otherwise
         // return far fewer hits than exist (or none). `max_visits` bounds the
-        // worst case where admissible nodes are rare.
+        // worst case where admissible nodes are rare: there the walk gives up,
+        // and the admissible documents that it has not visited are scored
+        // directly (Issue #2138).
         //
         // The two paths are split deliberately: the pristine `else` branch is
         // the pre-#645 loop, with only the interrupt check of Issue #1965
@@ -1023,17 +1142,9 @@ impl HnswSearcher {
         // not pay for.
         if needs_bookkeeping {
             let filter = request.filter.as_deref();
-            // Deliberately NOT clamped to the node count: `n_visited` rises at
-            // most once per node (the `visited` guard), so when
-            // `ef_search * MAX_VISIT_FACTOR >= N` the cap is simply never hit
-            // and the traversal runs to completion. Clamping to `N` instead
-            // made the cap fire exactly as the last node was visited, dropping
-            // whichever match happened to sit last in the (graph-shape- and
-            // platform-dependent) traversal order.
-            let max_visits = ef_search
-                .max(request.params.top_k)
-                .saturating_mul(MAX_VISIT_FACTOR);
+            let max_visits = visit_limit(allowed, ef_search, prefetch_n_bytes);
             let mut n_visited = 1usize; // entry point already marked visited
+            let mut gave_up = false;
 
             // Issue #1965: the walk stops at the thread's current interrupt,
             // checked at the first node and every `HNSW_CHECK_INTERVAL`
@@ -1056,6 +1167,7 @@ impl HnswSearcher {
                     break;
                 }
                 if n_visited >= max_visits {
+                    gave_up = true;
                     break;
                 }
 
@@ -1121,6 +1233,14 @@ impl HnswSearcher {
                         }
                     }
                 }
+            }
+
+            if gave_up {
+                let visited = &visited;
+                let (found, examined) = score_allowed(Some(Walked { found, visited }))?;
+                let examined = n_visited + examined;
+                return self
+                    .finalize_graph_results(reader, query, request, field_name, found, examined);
             }
         } else {
             // Pristine path (no filter, no deletions) — the pre-#645 loop,
@@ -1218,15 +1338,18 @@ impl HnswSearcher {
     }
 
     /// Score the allowed documents of a segment without its graph (Issues
-    /// #738 and #2123).
+    /// #738 and #2123), or those that a walk left when it gave up (#2138).
     ///
     /// A function of its own, never inlined, so that the code of the walk
     /// stays what it is without this (Issue #645).
     ///
     /// # Arguments
     ///
-    /// * `allowed` - The documents to score, in ascending order. Those that
-    ///   the segment does not hold and those that are deleted are left out.
+    /// * `allowed` - The documents to score, in ascending order, with `None`
+    ///   for each one passed over that is not allowed. Those that the segment
+    ///   does not hold and those that are deleted are left out.
+    /// * `walked` - What the walk before this left. The nodes that it visited
+    ///   are not scored again.
     /// * `ef` - How many of the nearest to keep.
     /// * `prefetch` - Fetches the row of an ordinal.
     /// * `distance` - The distance to an ordinal. That of a document without
@@ -1236,7 +1359,8 @@ impl HnswSearcher {
     /// # Returns
     ///
     /// The `ef` nearest, of those at the same distance the ones with the
-    /// least doc ids, and how many documents it went through.
+    /// least doc ids (except among those that the walk had found), and how
+    /// many documents it went through, without those that the walk visited.
     ///
     /// # Errors
     ///
@@ -1245,14 +1369,32 @@ impl HnswSearcher {
     fn score_allowed(
         reader: &HnswIndexReader,
         graph: &OrdinalHnswGraph,
-        mut allowed: impl Iterator<Item = u64>,
+        mut allowed: impl Iterator<Item = Option<u64>>,
+        walked: Option<Walked<'_>>,
         ef: usize,
         prefetch: impl Fn(u32),
         distance: impl Fn(u32) -> Result<f32>,
     ) -> Result<(BinaryHeap<ResultCandidate>, usize)> {
         let interval = HNSW_CHECK_INTERVAL as usize;
         let mut ordinals = graph.ordinals();
-        let mut nearest: Vec<ResultCandidate> = Vec::new();
+        let (mut nearest, visited) = match walked {
+            Some(walked) => (walked.found.into_vec(), Some(walked.visited)),
+            None => (Vec::new(), None),
+        };
+        // The distance of the furthest of the `ef` nearest, as of the last
+        // time that the others were dropped.
+        let mut furthest = f32::INFINITY;
+        let keep_nearest = |nearest: &mut Vec<ResultCandidate>| {
+            if nearest.len() <= ef {
+                return f32::INFINITY;
+            }
+            let (_, last, _) = nearest.select_nth_unstable_by(ef.saturating_sub(1), |a, b| {
+                a.distance.total_cmp(&b.distance).then(a.id.cmp(&b.id))
+            });
+            let furthest = last.distance;
+            nearest.truncate(ef);
+            furthest
+        };
         let mut batch: Vec<(u32, u64)> = Vec::with_capacity(interval);
         let mut examined = 0;
         loop {
@@ -1263,12 +1405,22 @@ impl HnswSearcher {
                 Interrupt::keep_current_at_cut(err)?;
                 break;
             }
-            let before = examined;
+            let mut taken = 0;
             for doc_id in allowed.by_ref().take(interval) {
+                taken += 1;
+                let Some(doc_id) = doc_id else {
+                    continue;
+                };
+                let ord = ordinals.seek(doc_id);
+                if let (Some(ord), Some(visited)) = (ord, visited)
+                    && visited.get(ord as usize).unwrap_or(false)
+                {
+                    continue;
+                }
                 examined += 1;
                 // Nothing downstream looks at the deletions again (Issue
                 // #665).
-                if let Some(ord) = ordinals.seek(doc_id)
+                if let Some(ord) = ord
                     && !reader.is_deleted(doc_id)
                 {
                     batch.push((ord, doc_id));
@@ -1280,20 +1432,23 @@ impl HnswSearcher {
                 }
                 for &(ord, id) in rows {
                     let distance = distance(ord)?;
+                    if distance > furthest {
+                        continue;
+                    }
                     nearest.push(ResultCandidate { id, distance });
                 }
             }
             batch.clear();
-            if examined < before + interval {
+            // Not the distance of every document: there may be millions. But
+            // seldom, since it takes longer than to gather a few thousand.
+            if nearest.len() >= ef.saturating_mul(2).max(interval * 16) {
+                furthest = keep_nearest(&mut nearest);
+            }
+            if taken < interval {
                 break;
             }
         }
-        if nearest.len() > ef {
-            nearest.select_nth_unstable_by(ef, |a, b| {
-                a.distance.total_cmp(&b.distance).then(a.id.cmp(&b.id))
-            });
-            nearest.truncate(ef);
-        }
+        keep_nearest(&mut nearest);
         Ok((nearest.into(), examined))
     }
 
@@ -1673,14 +1828,16 @@ mod ef_search_tests {
     #[test]
     fn scores_directly_what_costs_no_more_than_the_walk() {
         for (most, nodes, ef, row_bytes) in [
-            // The walk finds `ef` allowed ones before it gives up.
-            (18_761, 110_000, 400, 128),
-            // It gives up first.
-            (3_200, 1_000_000, 50, 128),
+            (44_019, 110_000, 400, 128),
+            (69_947, 1_000_000, 50, 128),
             // The longer the rows, the less the rest of the walk counts.
-            (1_120, 1_000_000, 50, 960),
-            // No more than the walk may return, in however small a graph: most
-            // of the allowed documents are not in it.
+            (38_391, 1_000_000, 50, 960),
+            // Nearly all documents of a small segment are found by a walk.
+            (8_721, 11_000, 400, 128),
+            // A walk visits each node once, where most of the allowed
+            // documents are not in the graph.
+            (800, 200, 400, 128),
+            // No more than the walk may return, in however small a graph.
             (400, 100, 400, 4_096),
         ] {
             assert!(scores_directly(0, nodes, ef, row_bytes));
@@ -1688,6 +1845,60 @@ mod ef_search_tests {
             assert!(!scores_directly(most + 1, nodes, ef, row_bytes), "{most}");
         }
         assert!(scores_directly(u64::MAX, usize::MAX, usize::MAX, 128));
+    }
+
+    /// Issue #2138: a sample tells nearly none of the documents from many,
+    /// however regular those are that the search may return.
+    #[test]
+    fn a_sample_tells_about_how_many_documents_may_be_returned() {
+        const DOCS: u64 = 10_000;
+        type Returns = fn(u64) -> bool;
+        let cases: [(&str, Returns); 9] = [
+            ("all", |_| true),
+            ("none", |_| false),
+            ("one", |nth| nth == 5_000),
+            ("the newest 10%", |nth| nth >= 9_000),
+            ("the oldest half", |nth| nth < 5_000),
+            ("every 2nd", |nth| !nth.is_multiple_of(2)),
+            ("3 of 4", |nth| !nth.is_multiple_of(4)),
+            // The samples are of parts of 156.25 documents.
+            ("the last third of each part", |nth| nth % 625 % 156 >= 100),
+            ("9 of 10", |nth| !nth.is_multiple_of(10)),
+        ];
+        let doc_ids: Vec<u64> = (0..DOCS).map(|nth| 7_000 + nth * 3).collect();
+        for (name, returns) in cases {
+            let count = (0..DOCS).filter(|&nth| returns(nth)).count() as u64;
+            let estimate = sampled_count(&doc_ids, |id| returns((id - 7_000) / 3));
+            assert!(
+                estimate.abs_diff(count) <= DOCS / 8,
+                "{name}: {estimate} for {count}"
+            );
+        }
+        // Never 0, since the sample can miss what there is, nor more than all.
+        for docs in 1..=130 {
+            for returns in [true, false] {
+                let estimate = sampled_count(&doc_ids[..docs], |_| returns);
+                let all = docs as u64;
+                assert!((1..=all).contains(&estimate), "{docs}: {estimate}");
+                assert!(!returns || estimate == all, "{docs}: {estimate}");
+            }
+        }
+    }
+
+    /// Issue #2138: a walk may cost what scoring the allowed documents does,
+    /// and may always visit 16 nodes for each candidate that it keeps.
+    #[test]
+    fn a_walk_may_cost_as_much_as_scoring_the_allowed_documents() {
+        for (allowed, ef, row_bytes, limit) in [
+            (1_000_000, 400, 128, 250_000),
+            (200_000, 50, 128, 50_000),
+            (1_000_000, 400, 960, 714_285),
+            (25_600, 400, 128, 6_400),
+            (1_000, 400, 128, 6_400),
+            (u64::MAX, usize::MAX, 128, usize::MAX),
+        ] {
+            assert_eq!(visit_limit(allowed, ef, row_bytes), limit, "{allowed}");
+        }
     }
 
     #[test]

@@ -359,9 +359,10 @@ This matters for selective filters. A plain post-filter inspects the fixed
 `ef_search` window of nearest neighbours and keeps whichever happen to match;
 when matches are rare they can fall entirely outside that window, so the query
 returns far fewer hits than exist — sometimes none, even though matching
-documents are reachable. Filter-aware traversal keeps searching until it has
-collected enough matches or hits an internal visit cap (a multiple of
-`ef_search`) that bounds latency for very selective filters.
+documents are reachable. Filter-aware traversal keeps searching until it holds
+`ef_search` matches and no nearer node is left to visit. A filtered search
+therefore finds its nearest matches about as reliably as a search without a
+filter does with the same `ef_search`.
 
 The unfiltered path is unchanged: with no filter the traversal behaves exactly
 as before. Flat and IVF fields honour the allow-set *inline* — a candidate
@@ -380,16 +381,37 @@ approximation. What the two cost is estimated from the number of documents in th
 segment, `N`, and the number of allowed ones, `A`:
 
 - The direct scan reads `A` vectors.
-- The walk visits about `2 × ef_search × N / A` nodes until it has collected
-  `ef_search` matches, but no more than the visit cap of `16 × ef_search`. At each
-  one it reads the vector, and then spends about as long on the links of the graph
-  and the list of candidates as reading another 384 bytes takes.
+- The walk visits about `2 × ef_search × N / A × (A / ef_search)^(1/4)` nodes until
+  it has found the nearest `ef_search` matches, and never more than `N`. At each one
+  it reads the vector, and then spends about as long on the links of the graph and
+  the list of candidates as reading another 384 bytes takes.
+- The walk can turn out longer than that, and the direct scan then comes on top (see
+  below). So its nodes count twice where at most a quarter of the documents is
+  allowed, once where at least three quarters are, and `2.5 - 2 × A / N` times in
+  between.
 
 A segment with at most `ef_search` allowed documents is therefore always scored
 directly, and many others are, too. For vectors of 128 dimensions that are stored in
-8 bits each, in a segment of 100,000 documents, the limit is about 18,000 allowed
-documents with an `ef_search` of 400, and about 3,000 with one of 50. Segments with
+8 bits each, in a segment of 100,000 documents, the limit is about 41,000 allowed
+documents with an `ef_search` of 400, and about 19,000 with one of 50. Segments with
 more allowed documents use the filter-aware traversal above.
+
+A walk can take much longer than expected, for example where the allowed documents
+are far from the query. So it has a limit: as many nodes as cost the same as the
+direct scan, and at least `16 × ef_search`. A walk that reaches the limit does not
+return what it has found so far. The search goes on to score the allowed documents
+that the walk has not visited, and its result is exact (Issue #2138). In a large
+segment, this takes at most about twice as long as the direct scan alone. With product
+quantization it can take three times as long or more, since the estimate counts the
+vectors as if they were not compressed.
+
+In a large segment, a filter that allows a middling share of the documents thus
+takes longer than no filter at all. With one segment of 1,000,000 vectors of 128
+dimensions and an `ef_search` of 400, searches for the top 10 took 0.6 ms without a
+filter, 1 to 3 ms with a random 10% to 50% of the documents, and 5 ms with a 20%
+that are similar to each other. The time grows with the number of allowed documents
+in the segment. To shorten it, lower `ef_search`, or set a
+[time limit](../../laurus/engine.md#time-limit-and-cancellation).
 
 #### Deletion-Aware HNSW Traversal
 
@@ -405,8 +427,19 @@ allowed into the result heap, they would consume the fixed `ef_search` slots and
 push out live neighbours — in the worst case an `ef_search` window made entirely
 of deleted documents would return nothing. Skipping them during the walk means
 the same slots fill with live results instead, so a 10-hit page stays full even
-after the nearest documents are deleted. The exact scan of a few allowed documents
+after the nearest documents are deleted. The exact scan of the allowed documents
 above and the Flat/IVF inline paths apply the same deletion check.
+
+Once an index has deletions, the estimate and the limit above hold for a search
+without a filter as well (Issue #2138). `A` is then the number of live documents in the
+segment, and with a filter it is never more than that. So a segment of which nearly all
+documents are deleted, as after all of them were added again, is not walked. A walk
+without a filter reaches the limit only where the neighbourhood of the query is almost
+entirely deleted.
+
+Where the document IDs of a segment have gaps, `A` is estimated from a sample of its
+documents. A merge leaves gaps where it drops deleted documents, and so do documents
+without the vector field.
 
 The fast path is preserved: when a search has neither a filter nor any
 deletions, the traversal runs the original loop unchanged, paying nothing for
