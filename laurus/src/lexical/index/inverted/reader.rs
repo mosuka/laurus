@@ -34,7 +34,9 @@ use crate::lexical::index::inverted::id_filter::{
 };
 use crate::lexical::index::inverted::liveness::{LexicalLiveness, SegmentLiveness};
 use crate::lexical::index::inverted::posting_cache::PostingCache;
-use crate::lexical::index::inverted::query_cache::{CachedFilter, QueryFilterCache, SearchFilters};
+use crate::lexical::index::inverted::query_cache::{
+    CachedFilter, OnMiss, QueryFilterCache, SearchFilters,
+};
 use crate::lexical::index::inverted::segment::{Membership, SegmentInfo, SegmentKey};
 use crate::lexical::index::inverted::segment_reader_cache::{SegmentLease, SegmentReaderCache};
 use crate::lexical::index::structures::bkd_tree::{BKDReader, BKDTree};
@@ -3239,6 +3241,8 @@ impl InvertedIndexReader {
     /// * `search` - The sets that the search asking found before, which are
     ///   asked first, and where a set found in the cache is kept for its other
     ///   segments (Issue #2131).
+    /// * `on_miss` - What to do when the set is not cached. Only with
+    ///   [`OnMiss::Compute`] is it computed.
     ///
     /// # Returns
     ///
@@ -3248,7 +3252,8 @@ impl InvertedIndexReader {
     ///   and dropped on every call then (Issue #1743);
     /// - when the query's set was found not to fit in the budget, or its key
     ///   alone does not: the set would be dropped too (Issue #2101);
-    /// - when another caller is computing the query's set.
+    /// - when another caller is computing the query's set;
+    /// - as `on_miss` asks.
     ///
     /// # Errors
     ///
@@ -3257,11 +3262,16 @@ impl InvertedIndexReader {
         &self,
         query: &dyn Query,
         search: Option<&SearchFilters>,
+        on_miss: OnMiss,
     ) -> Result<Option<Arc<CachedFilter>>> {
         use crate::lexical::index::inverted::query_cache::Lookup;
 
         if !self.query_cache.is_enabled() {
             return Ok(None);
+        }
+        if on_miss != OnMiss::Compute {
+            let most = on_miss == OnMiss::LeaveFew;
+            return Ok(self.kept_matching_doc_ids(query, search, most));
         }
         let Some(key) = query.cache_key() else {
             let filter = CachedFilter::new(self.matching_doc_ids(query)?, self.segment_count());
@@ -3279,6 +3289,46 @@ impl InvertedIndexReader {
             search.keep(key, Arc::clone(&filter));
         }
         Ok(Some(filter))
+    }
+
+    /// [`Self::cached_matching_doc_ids`] with [`OnMiss::Leave`], or, with
+    /// `most`, [`OnMiss::LeaveFew`]. A segment that finds the set missing
+    /// tells the others of its search, so that they do not take the cache's
+    /// lock for it too, and one that finds few documents in it, so that they
+    /// do not make its key only to leave it.
+    fn kept_matching_doc_ids(
+        &self,
+        query: &dyn Query,
+        search: Option<&SearchFilters>,
+        most: bool,
+    ) -> Option<Arc<CachedFilter>> {
+        use crate::lexical::reader::LexicalIndexReader as _;
+
+        let few = |filter: &CachedFilter| most && filter.docs().len() <= self.doc_count() / 2;
+        if most && search.is_some_and(SearchFilters::missed) {
+            return None;
+        }
+        let key = query.cache_key()?;
+        let Some(search) = search else {
+            return self.query_cache.find(&key).filter(|filter| !few(filter));
+        };
+        if let Some(filter) = search.get(&key) {
+            return Some(Arc::clone(filter));
+        }
+        if search.missed() {
+            return None;
+        }
+        let Some(filter) = self.query_cache.find(&key) else {
+            search.miss();
+            return None;
+        };
+        // The segments match the clause from the set, few documents or not.
+        let few = few(&filter);
+        if few {
+            search.miss();
+        }
+        search.keep(key, Arc::clone(&filter));
+        (!few).then_some(filter)
     }
 
     /// Return the set of document ids matching `query` within this reader

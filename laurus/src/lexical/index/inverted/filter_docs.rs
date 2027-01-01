@@ -41,13 +41,17 @@ pub(crate) struct FilterDocs {
     /// that leads it, and a geo clause beside it whether to check them (Issue
     /// #1951).
     cost: u64,
+    /// How many documents the index or the segment has, of which `cost` are
+    /// the filter's.
+    of: u64,
 }
 
 impl FilterDocs {
-    /// Every document of `docs`.
-    pub(crate) fn new(docs: Arc<RoaringTreemap>) -> Self {
+    /// Every document of `docs`, in an index of `of` documents.
+    pub(crate) fn new(docs: Arc<RoaringTreemap>, of: u64) -> Self {
         FilterDocs {
             cost: docs.len(),
+            of,
             docs,
             first: 0,
             last: LAST_DOC_ID,
@@ -89,7 +93,18 @@ impl FilterDocs {
             held,
             deleted,
             cost: count,
+            of: info.doc_count,
         })
+    }
+
+    /// How many documents there are.
+    pub(crate) fn cost(&self) -> u64 {
+        self.cost
+    }
+
+    /// How many documents the index or the segment has.
+    pub(crate) fn of(&self) -> u64 {
+        self.of
     }
 
     /// A matcher of the documents, on the first of them.
@@ -99,6 +114,12 @@ impl FilterDocs {
         if self.cost == 0 {
             return Box::new(EmptyMatcher::new());
         }
+        Box::new(self.into_matcher())
+    }
+
+    /// [`Self::matcher`] as the type it is, for a caller that has seen that
+    /// there are documents.
+    pub(crate) fn into_matcher(self) -> FilterDocsMatcher {
         let mut matcher = FilterDocsMatcher {
             docs: SharedIds::new(self.docs, self.first),
             last: self.last,
@@ -107,13 +128,13 @@ impl FilterDocs {
             cost: self.cost,
         };
         matcher.settle();
-        Box::new(matcher)
+        matcher
     }
 }
 
 /// The matcher of a [`FilterDocs`]: membership only.
 #[derive(Debug)]
-struct FilterDocsMatcher {
+pub(crate) struct FilterDocsMatcher {
     /// The cached set, on the current document.
     docs: SharedIds,
     /// The last id to read, below `u64::MAX`.
@@ -443,7 +464,7 @@ mod tests {
             let docs = Arc::new(docs);
             let mut cases = vec![(
                 "the whole set".to_string(),
-                FilterDocs::new(Arc::clone(&docs)),
+                FilterDocs::new(Arc::clone(&docs), docs.len()),
                 docs.iter().collect::<Vec<u64>>(),
             )];
             for (first, last) in ranges {
@@ -572,7 +593,7 @@ mod tests {
         let docs = FilterDocs::of_segment(Arc::new(docs), &info, &membership, None, 2).unwrap();
         drop(membership);
         let mut matchers = vec![docs.matcher()];
-        matchers.push(FilterDocs::new(Arc::new((3..6).collect())).matcher());
+        matchers.push(FilterDocs::new(Arc::new((3..6).collect()), 6).matcher());
         let read = |matcher: &mut Box<dyn Matcher>| {
             let mut ids = vec![matcher.doc_id()];
             while matcher.next().unwrap() {

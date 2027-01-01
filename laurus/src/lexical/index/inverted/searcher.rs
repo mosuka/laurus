@@ -1009,13 +1009,14 @@ impl InvertedIndexSearcher {
         // Block-max MaxScore (Issue #2024), which replaced the Block-Max
         // WAND pivot loop of #475 PR-F: a top-level disjunction of leaves,
         // alone or with `Must` leaves (Issue #2034), or a lone term with
-        // `MustNot` clauses, which either may have too (Issue #2127), against
-        // a top-K-style collector. When a clause cannot be made for it, the
-        // query falls through to the matcher-driven loop below, which makes
-        // it again.
+        // `MustNot` clauses, which either may have too (Issue #2127), or a
+        // disjunction beside a cached filter (Issue #2131), against a
+        // top-K-style collector. When a clause cannot be made for it, or the
+        // filter's set is not cached, the query falls through to the
+        // matcher-driven loop below, which makes it again.
         if collector.bmw_capable()
-            && let Some(boolean_query) = is_maxscore_eligible(query.as_ref())
-            && let Ok(executor) = MaxScoreExecutor::new(boolean_query, self.reader.as_ref())
+            && let Some(form) = is_maxscore_eligible(query.as_ref())
+            && let Ok(Some(executor)) = MaxScoreExecutor::new(form, self.reader.as_ref())
         {
             return executor.run(collector, deadline);
         }
@@ -2319,7 +2320,7 @@ mod tests {
         use crate::lexical::index::inverted::per_segment_view::{
             PerSegmentReaderView, SegmentViews,
         };
-        use crate::lexical::index::inverted::query_cache::CachedFilter;
+        use crate::lexical::index::inverted::query_cache::{CachedFilter, OnMiss};
         use crate::lexical::index::inverted::segment::Membership;
         use crate::lexical::store::LexicalStore;
         use crate::lexical::store::config::LexicalIndexConfig;
@@ -2375,11 +2376,12 @@ mod tests {
                     inverted.doc_count(),
                     inverted.max_doc(),
                     Arc::new(|_: &str, _: &str| Ok(None)),
-                    Arc::new(move |_: &dyn Query| Ok(Some(Arc::clone(&whole)))),
+                    Arc::new(move |_: &dyn Query, _| Ok(Some(Arc::clone(&whole)))),
                 );
-                let share = read(view.matching_doc_ids(&query).unwrap().unwrap());
+                let compute = OnMiss::Compute;
+                let share = read(view.matching_doc_ids(&query, compute).unwrap().unwrap());
                 let view = views.view(position, segment);
-                let of_reader = read(view.matching_doc_ids(&query).unwrap().unwrap());
+                let of_reader = read(view.matching_doc_ids(&query, compute).unwrap().unwrap());
                 assert_eq!(of_reader, share, "{time} time, segment {position}");
                 shares.push((kind, share));
             }
@@ -2480,16 +2482,19 @@ mod tests {
                 inverted.doc_count(),
                 inverted.max_doc(),
                 Arc::new(|_: &str, _: &str| Ok(None)),
-                Arc::new(move |query: &dyn Query| {
+                Arc::new(move |query: &dyn Query, on_miss| {
                     reader_arc
                         .as_any()
                         .downcast_ref::<InvertedIndexReader>()
                         .unwrap()
-                        .cached_matching_doc_ids(query, None)
+                        .cached_matching_doc_ids(query, None, on_miss)
                 }),
             );
             let share = view
-                .matching_doc_ids(&TermQuery::new("body", "word"))
+                .matching_doc_ids(
+                    &TermQuery::new("body", "word"),
+                    crate::lexical::index::inverted::query_cache::OnMiss::Compute,
+                )
                 .unwrap();
             assert!(share.is_none(), "{what}: {share:?}");
             let before = inverted.query_cache_stats();
@@ -3736,7 +3741,7 @@ mod tests {
                 inverted.doc_count(),
                 inverted.max_doc(),
                 Arc::new(|_: &str, _: &str| Ok(None)),
-                Arc::new(|_: &dyn Query| Ok(None)),
+                Arc::new(|_: &dyn Query, _| Ok(None)),
             );
             check(Arc::new(view), &|doc_id| {
                 segment
@@ -4107,7 +4112,7 @@ mod tests {
                 let query = should_clauses(clauses);
                 let boolean = is_maxscore_eligible(query.as_ref()).expect("Should-only leaves");
                 assert!(
-                    MaxScoreExecutor::new(boolean, reader.as_ref()).is_ok(),
+                    matches!(MaxScoreExecutor::new(boolean, reader.as_ref()), Ok(Some(_))),
                     "{clauses:?}: the query must run on block-max MaxScore"
                 );
                 for k in [1usize, 3, 10] {
@@ -4339,7 +4344,7 @@ mod tests {
             let boolean = is_maxscore_eligible(query.as_ref())
                 .unwrap_or_else(|| panic!("{clauses:?}: not eligible for block-max MaxScore"));
             assert!(
-                MaxScoreExecutor::new(boolean, reader.as_ref()).is_ok(),
+                matches!(MaxScoreExecutor::new(boolean, reader.as_ref()), Ok(Some(_))),
                 "{clauses:?}: the query must run on block-max MaxScore"
             );
         }
@@ -4913,7 +4918,7 @@ mod tests {
             };
             assert_eq!(musts, 1, "{clauses:?}: eligible for block-max MaxScore");
             assert!(
-                MaxScoreExecutor::new(boolean, reader.as_ref()).is_ok(),
+                matches!(MaxScoreExecutor::new(boolean, reader.as_ref()), Ok(Some(_))),
                 "{clauses:?}: the query must run on block-max MaxScore"
             );
         }
@@ -5117,7 +5122,7 @@ mod tests {
                         let boolean = is_maxscore_eligible(rewritten.as_ref())
                             .unwrap_or_else(|| panic!("{label}: not eligible"));
                         assert!(
-                            MaxScoreExecutor::new(boolean, reader.as_ref()).is_ok(),
+                            matches!(MaxScoreExecutor::new(boolean, reader.as_ref()), Ok(Some(_))),
                             "{label}: the query must run on block-max MaxScore"
                         );
                         for k in [1usize, 3, 10, 1_000] {
@@ -5313,6 +5318,564 @@ mod tests {
         }
     }
 
+    // ---- Beside a `Filter` clause, Issue #2131 ---------------------------
+
+    /// A filter of given documents, cached by its name, or not at all.
+    #[derive(Debug, Clone)]
+    struct Listed {
+        name: String,
+        docs: Vec<u64>,
+        cached: bool,
+    }
+
+    impl Listed {
+        fn new(name: &str, docs: impl IntoIterator<Item = u64>) -> Self {
+            Listed {
+                name: name.to_string(),
+                docs: docs.into_iter().collect(),
+                cached: true,
+            }
+        }
+    }
+
+    impl Query for Listed {
+        fn matcher(
+            &self,
+            _reader: &dyn LexicalIndexReader,
+        ) -> Result<Box<dyn crate::lexical::query::matcher::Matcher>> {
+            let docs = self.docs.clone();
+            Ok(Box::new(
+                crate::lexical::query::matcher::PreComputedMatcher::new(docs),
+            ))
+        }
+        fn scorer(
+            &self,
+            _reader: &dyn LexicalIndexReader,
+        ) -> Result<Box<dyn crate::lexical::query::scorer::Scorer>> {
+            panic!("a filter does not score")
+        }
+        fn boost(&self) -> f32 {
+            1.0
+        }
+        fn set_boost(&mut self, _boost: f32) {}
+        fn description(&self) -> String {
+            self.name.clone()
+        }
+        fn clone_box(&self) -> Box<dyn Query> {
+            Box::new(self.clone())
+        }
+        fn is_empty(&self, _reader: &dyn LexicalIndexReader) -> Result<bool> {
+            Ok(self.docs.is_empty())
+        }
+        fn cost(&self, _reader: &dyn LexicalIndexReader) -> Result<u64> {
+            Ok(self.docs.len() as u64)
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn cache_key(&self) -> Option<String> {
+            self.cached.then(|| self.name.clone())
+        }
+    }
+
+    /// The searches beside a filter that block-max MaxScore ran on this thread
+    /// during `f`: whether each walked the filter's documents.
+    fn walks_of<T>(f: impl FnOnce() -> T) -> (T, Vec<bool>) {
+        use crate::lexical::index::inverted::maxscore::WALKS;
+        WALKS.take();
+        let result = f();
+        (result, WALKS.take())
+    }
+
+    /// `+(clauses) #filter`, with `inside` as `MustNot` clauses of the inner
+    /// Boolean and `outside` of the outer one, and the boosts of the two.
+    fn beside(
+        filter: &dyn Query,
+        clauses: Box<dyn Query>,
+        [inside, outside]: [&[Box<dyn Query>]; 2],
+        boosts: [f32; 2],
+    ) -> Box<dyn Query> {
+        let mut inner = without(clauses, inside);
+        inner.set_boost(boosts[0]);
+        let outer = BooleanQueryBuilder::new()
+            .must(inner)
+            .filter(filter.clone_box())
+            .boost(boosts[1]);
+        without(Box::new(outer.build()), outside)
+    }
+
+    /// Issue #2131: beside a filter that leaves from none to all of the
+    /// documents, a disjunction returns the top k exhaustive scoring does,
+    /// with the same scores to the bit, on one segment, both by the filter's
+    /// documents and in windows. With `MustNot` clauses in either Boolean or
+    /// in both, with a boost on either, and written as one Boolean under a
+    /// `minimum_should_match` of 1. With two boosts, the Boolean's scorer runs
+    /// it.
+    #[test]
+    fn maxscore_top_k_is_exact_beside_a_filter() {
+        use PhraseOrClause::*;
+        let shapes: [&[(bool, PhraseOrClause)]; 4] = [
+            &[(false, Term("red")), (false, Term("green"))],
+            &[(false, Synonym(&["blue", "green"])), (false, Term("red"))],
+            &[
+                (false, Phrase(&["red", "green"], 0)),
+                (false, Synonym(&["blue", "green"])),
+                (false, Term("red")),
+            ],
+            &[
+                (false, Term("absent")),
+                (false, Term("blue")),
+                (false, Term("red")),
+            ],
+        ];
+        let term = |t: &str| -> Box<dyn Query> { Box::new(TermQuery::new("body", t)) };
+        let none: &[Box<dyn Query>] = &[];
+        let (blue, gone) = ([term("blue")], [term("green"), term("absent")]);
+        let exclusions: [[&[Box<dyn Query>]; 2]; 4] =
+            [[none, none], [&blue, none], [none, &blue], [&blue, &gone]];
+        let (mut walked, mut windowed) = (0, 0);
+        for seed in [0u64, 1] {
+            let store = build_phrase_block_store(seed, 1);
+            let searcher = InvertedIndexSearcher::from_arc(store.reader_for_tests().unwrap());
+            let filters: Vec<Box<dyn Query>> = vec![
+                Box::new(Listed::new("every 40th", (0..2_000).step_by(40))),
+                Box::new(Listed::new("every 7th", (3..2_000).step_by(7))),
+                Box::new(Listed::new("a stretch", 1_200..1_300)),
+                Box::new(Listed::new("the last half", 900..2_000)),
+                Box::new(Listed::new("all", 0..2_000)),
+                Box::new(Listed::new("nothing", [])),
+                term("filler"),
+                term("blue"),
+                term("absent"),
+            ];
+            for filter in &filters {
+                for clauses in shapes {
+                    let phrase = clauses
+                        .iter()
+                        .any(|(_, clause)| matches!(clause, Phrase(..)));
+                    let mut queries: Vec<(Box<dyn Query>, bool)> = Vec::new();
+                    for (i, excluded) in exclusions.into_iter().enumerate() {
+                        let boosts = [[1.0, 1.0], [2.5, 1.0], [1.0, 0.7], [2.5, 0.7]][i];
+                        for boosts in [[1.0, 1.0], boosts] {
+                            let scored = phrase_clauses(clauses, 1.0);
+                            let query = beside(filter.as_ref(), scored, excluded, boosts);
+                            queries.push((query, boosts != [2.5, 0.7]));
+                        }
+                    }
+                    let mut flat = counted_phrase_clauses(clauses, 1, 2.5);
+                    let boolean = flat.as_any().downcast_ref::<BooleanQuery>().unwrap();
+                    let mut boolean = boolean.clone();
+                    boolean.add_clause(BooleanClause::new(filter.clone_box(), Occur::Filter));
+                    flat = Box::new(boolean);
+                    queries.push((flat, true));
+                    for (query, eligible) in queries {
+                        let label = format!("seed {seed}, {}", query.description());
+                        let form = is_maxscore_eligible(query.as_ref());
+                        assert_eq!(form.is_some(), eligible, "{label}");
+                        for k in [1usize, 3, 10, 1_000] {
+                            let ((), ran) = walks_of(|| {
+                                assert_top_k_is_exact(&searcher, query.as_ref(), k, &label)
+                            });
+                            assert!(ran.len() <= usize::from(eligible), "{label}: {ran:?}");
+                            assert!(!phrase || !ran.contains(&true), "{label}: walked");
+                            walked += ran.iter().filter(|&&walks| walks).count();
+                            windowed += ran.iter().filter(|&&walks| !walks).count();
+                        }
+                    }
+                }
+            }
+        }
+        assert!(walked > 500, "{walked} searches walked the filter");
+        assert!(windowed > 500, "{windowed} searches ran in windows");
+    }
+
+    /// Issue #2131: a disjunction that is the only scored clause of another
+    /// Boolean query, without a filter, returns the top k exhaustive scoring
+    /// does, with the same scores to the bit: with `MustNot` clauses in either
+    /// Boolean or in both, with any `minimum_should_match`, and with a boost on
+    /// either. With two boosts, the Boolean's scorer runs it.
+    #[test]
+    fn maxscore_top_k_is_exact_for_a_disjunction_in_a_boolean() {
+        use PhraseOrClause::*;
+        let clauses = [
+            (false, Term("red")),
+            (false, Phrase(&["red", "green"], 0)),
+            (false, Term("blue")),
+        ];
+        let term = |t: &str| -> Box<dyn Query> { Box::new(TermQuery::new("body", t)) };
+        let none: &[Box<dyn Query>] = &[];
+        let (green, gone) = ([term("green")], [term("blue"), term("absent")]);
+        let exclusions: [[&[Box<dyn Query>]; 2]; 4] = [
+            [none, none],
+            [&green, none],
+            [none, &green],
+            [&green, &gone],
+        ];
+        let mut matched = 0;
+        for segments in [1, 3] {
+            let store = build_phrase_block_store(3, segments);
+            let reader = store.reader_for_tests().unwrap();
+            let searcher = InvertedIndexSearcher::from_arc(Arc::clone(&reader));
+            for [inside, outside] in exclusions {
+                for minimum in 0..=clauses.len() + 1 {
+                    for boosts in [[1.0, 1.0], [2.5, 1.0], [1.0, 0.7], [2.5, 0.7]] {
+                        let inner = counted_phrase_clauses(&clauses, minimum, boosts[0]);
+                        let outer = BooleanQueryBuilder::new()
+                            .must(without(inner, inside))
+                            .boost(boosts[1]);
+                        let query = without(Box::new(outer.build()), outside);
+                        let label = format!("{segments} segments, {}", query.description());
+                        match is_maxscore_eligible(query.as_ref()) {
+                            Some(form) => assert!(
+                                matches!(MaxScoreExecutor::new(form, reader.as_ref()), Ok(Some(_))),
+                                "{label}: the query must run on block-max MaxScore"
+                            ),
+                            None => assert_eq!(boosts, [2.5, 0.7], "{label}: not eligible"),
+                        }
+                        for k in [1usize, 10, 1_000] {
+                            if segments == 1 {
+                                assert_top_k_is_exact(&searcher, query.as_ref(), k, &label);
+                            } else {
+                                assert_fanout_top_k_is_exact(&store, query.as_ref(), k, &label);
+                            }
+                        }
+                        let collector = TopDocsCollector::new(1);
+                        let top = searcher.search_with_collector(query, collector).unwrap();
+                        matched += usize::from(!top.results().is_empty());
+                    }
+                }
+            }
+        }
+        // Of 160, those with a minimum above the clauses match nothing, nor do
+        // some with an exclusion.
+        assert!(matched >= 80, "{matched} queries match a document");
+    }
+
+    /// Issue #2131: a phrase or a graph phrase beside a filter runs on
+    /// block-max MaxScore where the filter leaves more than half of the
+    /// segment's documents, and on the Boolean's matcher where it leaves half
+    /// or fewer, which checks the phrase's positions only in those. A term and
+    /// a synonym run on MaxScore beside either, also with a phrase excluded, and
+    /// a phrase does without a filter.
+    #[test]
+    fn a_phrase_beside_a_filter_runs_on_maxscore_where_it_leaves_over_half() {
+        use crate::lexical::query::phrase::PhraseQuery;
+        use PhraseOrClause::*;
+        let store = build_phrase_block_store(0, 1);
+        let searcher = InvertedIndexSearcher::from_arc(store.reader_for_tests().unwrap());
+        let graph = Graph(&[(0, 1, &["red"]), (1, 2, &["green"])], 0, None);
+        let phrase = Phrase(&["red", "green"], 0);
+        for (clause, asks_positions) in [
+            (Term("green"), false),
+            (Synonym(&["green", "blue"]), false),
+            (phrase, true),
+            (graph, true),
+        ] {
+            let any = || phrase_clauses(&[(false, Term("red")), (false, clause)], 1.0);
+            assert!(is_maxscore_eligible(any().as_ref()).is_some());
+            for (left, runs) in [(1_000, !asks_positions), (1_001, true)] {
+                let filter = Listed::new(&format!("the first {left}"), 0..left);
+                let words = ["blue", "red"].map(str::to_string).to_vec();
+                let excluded: Box<dyn Query> = Box::new(PhraseQuery::new("body", words));
+                let query = beside(&filter, any(), [&[excluded], &[]], [1.0, 1.0]);
+                assert!(is_maxscore_eligible(query.as_ref()).is_some());
+                let search = || {
+                    let top = TopDocsCollector::new(10);
+                    ranked_bits(
+                        searcher
+                            .search_with_collector(query.clone_box(), top)
+                            .unwrap()
+                            .results(),
+                    )
+                };
+                // The first search caches the set.
+                let first = search();
+                assert_eq!(first.len(), 10);
+                let (hits, ran) = walks_of(search);
+                assert_eq!(hits, first, "{}", query.description());
+                assert_eq!(ran.len(), usize::from(runs), "{}", query.description());
+            }
+        }
+    }
+
+    /// Issue #2131: over several segments with deleted documents and many
+    /// ties, the top k of 3 and 12 terms beside a filter equals the unpruned
+    /// search's to the bit, and an exact total counts every live match. The
+    /// filter leaves few documents, most of them, and those of one segment;
+    /// one of them holds deleted documents alone.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn maxscore_beside_a_filter_is_exact_over_segments_with_deletes() {
+        let store = build_tied_store_with_deletes();
+        let searcher = InvertedIndexSearcher::from_arc(store.reader_for_tests().unwrap());
+        let term = |t: u32| -> Box<dyn Query> { Box::new(TermQuery::new("body", format!("t{t}"))) };
+        let filters = [
+            Listed::new("every 11th", (0..1_500).step_by(11)),
+            Listed::new("not every 5th", (0..1_500).filter(|id| id % 5 != 0)),
+            Listed::new("the second segment", 500..1_000),
+            Listed::new("deleted", (0..1_500).step_by(7)),
+        ];
+        let (mut walked, mut windowed) = (0, 0);
+        for filter in &filters {
+            for shoulds in [0..3u32, 8..20] {
+                for excluded in [&[][..], &[21, 27, 12]] {
+                    let should = |builder: BooleanQueryBuilder, t: u32| builder.should(term(t));
+                    let any = shoulds.clone().fold(BooleanQueryBuilder::new(), should);
+                    let clauses: Vec<_> = excluded.iter().map(|&t| term(t)).collect();
+                    let any = Box::new(any.build());
+                    let query = beside(filter, any, [&[], &clauses], [1.0, 1.0]);
+                    let at = format!("{}, {shoulds:?}, without {excluded:?}", filter.name);
+                    assert!(is_maxscore_eligible(query.as_ref()).is_some(), "{at}");
+                    let (hits, ran) = on_one_thread(|| {
+                        walks_of(|| {
+                            for k in [1usize, 3, 10, 50] {
+                                let label = format!("{at}, k {k}");
+                                assert_fanout_top_k_is_exact(&store, query.as_ref(), k, &label);
+                            }
+                            let query = query.as_ref();
+                            let live =
+                                assert_exact_total_is_the_count(&store, &searcher, query, &at);
+                            let request = LexicalSearchRequest::new(query.clone_box());
+                            let hits = store.search(request.limit(1_500)).unwrap().hits;
+                            assert_eq!(hits.len() as u64, live, "{at}: every match");
+                            hits
+                        })
+                    });
+                    walked += ran.iter().filter(|&&walks| walks).count();
+                    windowed += ran.iter().filter(|&&walks| !walks).count();
+                    let words_of = |t: u32| format!("t{t}");
+                    let expected: Vec<u64> = filter
+                        .docs
+                        .iter()
+                        .copied()
+                        .filter(|id| !id.is_multiple_of(7))
+                        .filter(|&id| {
+                            let words = tied_words(id);
+                            let holds = |t: u32| words.contains(&words_of(t));
+                            shoulds.clone().any(holds) && !excluded.iter().any(|&t| holds(t))
+                        })
+                        .collect();
+                    let mut ids: Vec<u64> = hits.iter().map(|hit| hit.doc_id).collect();
+                    ids.sort_unstable();
+                    assert_eq!(ids, expected, "{at}");
+                    assert_eq!(ids.is_empty(), filter.name == "deleted", "{at}");
+                }
+            }
+        }
+        assert!(walked > 50, "{walked} segments walked the filter");
+        assert!(windowed > 50, "{windowed} segments ran in windows");
+    }
+
+    /// Issue #2131: block-max MaxScore uses a filter's set only when it is
+    /// cached. The first segment of the first search finds none, and the
+    /// Boolean's matcher computes it, once; the segments after it, and those
+    /// of the next search, which looks the set up once, run on MaxScore. A
+    /// filter without a key, and one without a cache, never do. The hits are
+    /// the same.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn maxscore_uses_the_set_of_a_filter_once_it_is_cached() {
+        for (budget, cached, runs, lookups) in [
+            (FILTER_CACHE, true, [2, 3], [(0, 1), (1, 1)]),
+            (FILTER_CACHE, false, [0, 0], [(0, 0), (0, 0)]),
+            (0, true, [0, 0], [(0, 0), (0, 0)]),
+        ] {
+            let store = count_fixture(3, budget);
+            let reader = store.reader_for_tests().unwrap();
+            let inverted = reader.as_any().downcast_ref::<InvertedIndexReader>();
+            let inverted = inverted.unwrap();
+            let searcher = InvertedIndexSearcher::from_arc(Arc::clone(&reader));
+            let mut filter = Listed::new("even", (0..120).step_by(2));
+            filter.cached = cached;
+            let any = should_terms(&["alpha1", "alpha2"]);
+            let query = beside(&filter, any, [&[], &[]], [1.0, 1.0]);
+            let mut found = Vec::new();
+            for (search, runs) in runs.into_iter().enumerate() {
+                let at = format!("budget {budget}, cached {cached}, search {search}");
+                let (hits, ran) = on_one_thread(|| {
+                    walks_of(|| {
+                        let collector = TopDocsCollector::new(200);
+                        let top = searcher.search_with_collector(query.clone_box(), collector);
+                        ranked_bits(top.unwrap().results())
+                    })
+                });
+                assert_eq!(ran.len(), runs, "{at}: segments on MaxScore");
+                let stats = inverted.query_cache_stats();
+                assert_eq!((stats.hits, stats.misses), lookups[search], "{at}");
+                found.push(hits);
+            }
+            // The even ids with an `i % 3` of 1 or 2, but the deleted 50.
+            let mut ids: Vec<u64> = found[0].iter().map(|&(id, _)| id).collect();
+            ids.sort_unstable();
+            let expected = (0..120).step_by(2).filter(|id| id % 3 != 0 && *id != 50);
+            assert_eq!(ids, expected.collect::<Vec<u64>>());
+            assert_eq!(found[0], found[1], "budget {budget}, cached {cached}");
+        }
+    }
+
+    /// Issue #2131: once a segment of a search found a filter's set missing, the
+    /// others that do without it do not ask the cache for it again, even when
+    /// another search has cached it since, until their own search has it.
+    #[test]
+    fn a_search_that_misses_a_filters_set_does_not_ask_again() {
+        use crate::lexical::index::inverted::query_cache::{OnMiss, SearchFilters};
+
+        let store = count_fixture(1, FILTER_CACHE);
+        let reader = store.reader_for_tests().unwrap();
+        let inverted = reader.as_any().downcast_ref::<InvertedIndexReader>();
+        let inverted = inverted.unwrap();
+        let filter = Listed::new("even", (0..120).step_by(2));
+        let has = |search: &SearchFilters, on_miss: OnMiss| {
+            let set = inverted.cached_matching_doc_ids(&filter, Some(search), on_miss);
+            set.unwrap().is_some()
+        };
+        let (search, other, later) = Default::default();
+        assert!(!has(&search, OnMiss::Leave), "no search has cached it");
+        assert!(has(&other, OnMiss::Compute));
+        assert!(!has(&search, OnMiss::Leave), "asked again");
+        assert!(has(&search, OnMiss::Compute));
+        assert!(has(&search, OnMiss::Leave), "kept by the search");
+        assert!(has(&later, OnMiss::Leave), "cached");
+        let stats = inverted.query_cache_stats();
+        assert_eq!((stats.hits, stats.misses), (2, 1));
+    }
+
+    /// Issue #2131: a search that only wants a filter's set when it holds more
+    /// than half of the index's documents leaves one that holds fewer, or that
+    /// is missing, for all of its segments. It keeps the one it left, which its
+    /// segments still match the filter from, without the cache.
+    #[test]
+    fn a_search_that_leaves_a_set_of_few_documents_does_not_ask_again() {
+        use crate::lexical::index::inverted::query_cache::{OnMiss, SearchFilters};
+
+        let store = count_fixture(1, FILTER_CACHE);
+        let reader = store.reader_for_tests().unwrap();
+        let inverted = reader.as_any().downcast_ref::<InvertedIndexReader>();
+        let inverted = inverted.unwrap();
+        let half = inverted.doc_count() / 2;
+        let live = (0..120).filter(|&id| !inverted.is_deleted(id));
+        let live: Vec<u64> = live.collect();
+        for (left, most) in [(half, false), (half + 1, true)] {
+            let docs = live.iter().copied().take(left as usize);
+            let filter = Listed::new(&format!("the first {left}"), docs);
+            let has = |search: Option<&SearchFilters>, on_miss: OnMiss| {
+                let set = inverted.cached_matching_doc_ids(&filter, search, on_miss);
+                set.unwrap().is_some()
+            };
+            let (search, missing) = <(SearchFilters, SearchFilters)>::default();
+            assert!(
+                !has(None, OnMiss::LeaveFew),
+                "{left}: no search has cached it"
+            );
+            assert!(!has(Some(&missing), OnMiss::LeaveFew), "{left}: nor yet");
+            assert!(has(Some(&missing), OnMiss::Compute));
+            assert!(
+                !has(Some(&missing), OnMiss::LeaveFew),
+                "{left}: asked again"
+            );
+
+            let hits = || inverted.query_cache_stats().hits;
+            let before = hits();
+            assert_eq!(has(None, OnMiss::LeaveFew), most, "{left}: the whole index");
+            assert_eq!(hits(), before + 1);
+            for _ in 0..2 {
+                assert_eq!(has(Some(&search), OnMiss::LeaveFew), most, "{left}");
+                assert_eq!(search.missed(), !most, "{left}");
+            }
+            assert!(
+                has(Some(&search), OnMiss::Compute),
+                "{left}: the filter's own"
+            );
+            assert!(has(Some(&search), OnMiss::Leave), "{left}: of any size");
+            assert_eq!(hits(), before + 2, "{left}: one lookup by the search");
+        }
+    }
+
+    /// Issue #2131: over several segments, a phrase beside a filter runs on
+    /// block-max MaxScore when the filter leaves more than half of the index's
+    /// documents, in the segments of which it leaves more than half too.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_phrase_beside_a_filter_runs_on_maxscore_by_the_index_and_the_segment() {
+        use PhraseOrClause::*;
+        // 500 documents in each segment: of the third, half or one more is left.
+        let store = build_phrase_block_store(0, 4);
+        let searcher = InvertedIndexSearcher::from_arc(store.reader_for_tests().unwrap());
+        for (left, runs) in [(900, 0), (1_000, 0), (1_250, 2), (1_251, 3), (2_000, 4)] {
+            let filter = Listed::new(&format!("the first {left}"), 0..left);
+            let clauses = [(false, Term("red")), (false, Phrase(&["red", "green"], 0))];
+            let any = phrase_clauses(&clauses, 1.0);
+            let query = beside(&filter, any, [&[], &[]], [1.0, 1.0]);
+            let search = || {
+                let top = TopDocsCollector::new(10);
+                let top = searcher.search_with_collector(query.clone_box(), top);
+                ranked_bits(top.unwrap().results())
+            };
+            let first = on_one_thread(search);
+            assert_eq!(first.len(), 10);
+            let (hits, ran) = on_one_thread(|| walks_of(search));
+            assert_eq!(hits, first, "the first {left}");
+            assert_eq!(ran, vec![false; runs], "the first {left}");
+        }
+    }
+
+    /// Issue #2131: a filter beside clauses that match nothing is not
+    /// computed, as before (Issue #2121): not by block-max MaxScore, which
+    /// computes no set, nor by the Boolean's matcher.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_filter_beside_a_disjunction_without_a_match_is_not_computed() {
+        let store = count_fixture(DRAIN_SEGMENTS, FILTER_CACHE);
+        let filter = DrainCountingQuery::new(Duration::ZERO, false);
+        for (words, computed) in [(["absent", "lacking"], 0), (["alpha1", "alpha2"], 1)] {
+            let query = beside(&filter, should_terms(&words), [&[], &[]], [1.0, 1.0]);
+            assert!(is_maxscore_eligible(query.as_ref()).is_some());
+            let search = || store.search(LexicalSearchRequest::new(query).limit(200));
+            let results = on_one_thread(|| with_own_count(search)).unwrap();
+            assert_eq!(filter.built(), (computed, 0), "{words:?}");
+            assert_eq!(results.hits.is_empty(), computed == 0, "{words:?}");
+        }
+    }
+
+    /// Issue #2131: the error of a `MustNot` clause in moving to a document
+    /// reaches a search beside a filter, by the filter's documents and in
+    /// windows.
+    #[test]
+    fn maxscore_returns_a_must_not_clauses_error_beside_a_filter() {
+        let store = build_phrase_block_store(0, 1);
+        let searcher = InvertedIndexSearcher::from_arc(store.reader_for_tests().unwrap());
+        for (filter, walks) in [
+            (Listed::new("every 10th", (0..2_000).step_by(10)), true),
+            (Listed::new("all", 0..2_000), false),
+        ] {
+            let search = |fail_at: u64| {
+                let failing: Box<dyn Query> = Box::new(FailingClause {
+                    docs: vec![0, 1_999],
+                    fail_at,
+                    score_fail_at: u64::MAX,
+                    drop_at: None,
+                });
+                let any = should_terms(&["red", "green", "filler"]);
+                let query = beside(&filter, any, [&[], &[failing]], [1.0, 1.0]);
+                assert!(is_maxscore_eligible(query.as_ref()).is_some());
+                walks_of(|| searcher.search_with_collector(query, TopDocsCollector::new(3)))
+            };
+            // The first search caches the set.
+            assert!(search(u64::MAX).0.is_ok());
+            let (top, ran) = search(u64::MAX);
+            assert_eq!(top.unwrap().results().len(), 3, "{}", filter.name);
+            assert_eq!(ran, [walks], "{}", filter.name);
+            let first = if walks { 10 } else { 1 };
+            match search(first).0 {
+                Ok(top) => panic!("{}: {} hits", filter.name, top.results().len()),
+                Err(error) => {
+                    let error = error.to_string();
+                    assert!(error.contains("a move to doc"), "{}: {error}", filter.name);
+                }
+            }
+        }
+    }
+
     // ---- A `minimum_should_match` above 1, Issue #2036 -------------------
 
     /// Issue #2036: `Should` clauses for a `minimum_should_match`: three
@@ -5357,7 +5920,7 @@ mod tests {
                     let boolean = is_maxscore_eligible(query.as_ref())
                         .unwrap_or_else(|| panic!("{clauses:?}, minimum {minimum}: not eligible"));
                     assert!(
-                        MaxScoreExecutor::new(boolean, reader.as_ref()).is_ok(),
+                        matches!(MaxScoreExecutor::new(boolean, reader.as_ref()), Ok(Some(_))),
                         "{clauses:?}, minimum {minimum}: the query must run on block-max MaxScore"
                     );
                     for boost in [1.0f32, 2.5, 0.0] {
@@ -5673,7 +6236,10 @@ mod tests {
                 Some(boolean) => {
                     assert!(takes, "{label}: taken by block-max MaxScore");
                     assert!(
-                        MaxScoreExecutor::new(boolean, one_reader.as_ref()).is_ok(),
+                        matches!(
+                            MaxScoreExecutor::new(boolean, one_reader.as_ref()),
+                            Ok(Some(_))
+                        ),
                         "{label}: the query must run on block-max MaxScore"
                     );
                 }
@@ -7711,7 +8277,7 @@ mod tests {
             inverted.doc_count(),
             inverted.max_doc(),
             std::sync::Arc::new(|_: &str, _: &str| Ok(None)),
-            std::sync::Arc::new(|_: &dyn crate::lexical::query::Query| Ok(None)),
+            std::sync::Arc::new(|_: &dyn crate::lexical::query::Query, _| Ok(None)),
         );
 
         assert!(

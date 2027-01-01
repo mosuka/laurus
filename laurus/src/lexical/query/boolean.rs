@@ -5,6 +5,7 @@ use std::sync::Arc;
 use crate::error::Result;
 use crate::lexical::index::inverted::filter_docs::FilterDocs;
 use crate::lexical::index::inverted::per_segment_view::PerSegmentReaderView;
+use crate::lexical::index::inverted::query_cache::OnMiss;
 use crate::lexical::index::inverted::reader::InvertedIndexReader;
 use crate::lexical::query::clause_sum::{
     ClauseSumMatcher, ClauseSumScorer, ConjunctionScores, DisjunctionScores, ScoredClause,
@@ -198,18 +199,19 @@ impl Clone for BooleanQuery {
 /// (Issue #1743), so the set holds only documents the reader's own matchers
 /// could return. Returns `None` when no cache is reachable or kept, or when
 /// another caller is computing the set (Issue #1884), so the caller falls back
-/// to the query's normal matcher.
-fn cached_filter_docs(
+/// to the query's normal matcher, and as `on_miss` asks.
+pub(crate) fn cached_filter_docs(
     query: &dyn Query,
     reader: &dyn LexicalIndexReader,
+    on_miss: OnMiss,
 ) -> Result<Option<FilterDocs>> {
     if let Some(inverted) = reader.as_any().downcast_ref::<InvertedIndexReader>() {
         return Ok(inverted
-            .cached_matching_doc_ids(query, None)?
-            .map(|filter| FilterDocs::new(Arc::clone(filter.docs()))));
+            .cached_matching_doc_ids(query, None, on_miss)?
+            .map(|filter| FilterDocs::new(Arc::clone(filter.docs()), reader.doc_count())));
     }
     if let Some(view) = reader.as_any().downcast_ref::<PerSegmentReaderView>() {
-        return view.matching_doc_ids(query);
+        return view.matching_doc_ids(query, on_miss);
     }
     Ok(None)
 }
@@ -255,7 +257,8 @@ fn cached_filter_matcher(
     if clause.occur != Occur::Filter || clause.query.cache_key().is_none() {
         return Ok(None);
     }
-    Ok(cached_filter_docs(clause.query.as_ref(), reader)?.map(FilterDocs::matcher))
+    let docs = cached_filter_docs(clause.query.as_ref(), reader, OnMiss::Compute)?;
+    Ok(docs.map(FilterDocs::matcher))
 }
 
 /// The matchers of a conjunction's `required` clauses, each its two-phase

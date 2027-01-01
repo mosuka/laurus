@@ -65,7 +65,7 @@
 //! [#2131](https://github.com/mosuka/laurus/issues/2131)).
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
@@ -278,6 +278,16 @@ impl QueryFilterCache {
         hit
     }
 
+    /// The filter of the cached set of `key`, for a caller that does without
+    /// it when it is not cached (Issue #2131), and then most often goes on to
+    /// [`Self::lookup_or_claim`]: a hit is counted, a miss is not.
+    pub(crate) fn find(&self, key: &str) -> Option<Arc<CachedFilter>> {
+        let inner = self.inner.as_ref()?;
+        let filter = inner.lock().sets.get(key).cloned().flatten()?;
+        self.hits.fetch_add(1, Ordering::Relaxed);
+        Some(filter)
+    }
+
     /// Cache the doc-id set of `key`, evicting the least recently used entries
     /// until the cache is back within its budget. A set larger than the whole
     /// budget is not cached (Issue #2101); nothing is when the cache is
@@ -448,6 +458,22 @@ pub(crate) struct SearchFilters {
     /// have filters; the set of one that finds no slot is looked up in the
     /// cache by each segment.
     found: [OnceLock<(String, Arc<CachedFilter>)>; 4],
+    /// Whether a set that only a cached one would do for was not cached, or
+    /// held too few documents ([`OnMiss::LeaveFew`]): the segments after the
+    /// one that asked for it do not ask again.
+    missed: AtomicBool,
+}
+
+/// What a caller that needs a filter's set does when it is not cached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OnMiss {
+    /// Compute the set and cache it, unless another caller does.
+    Compute,
+    /// Do without the set (Issue #2131).
+    Leave,
+    /// Do without the set, also when it is cached but holds at most half of
+    /// the index's documents (Issue #2131).
+    LeaveFew,
 }
 
 impl SearchFilters {
@@ -455,6 +481,17 @@ impl SearchFilters {
     pub(crate) fn get(&self, key: &str) -> Option<&Arc<CachedFilter>> {
         let mut found = self.found.iter().map_while(OnceLock::get);
         found.find_map(|(kept, filter)| (kept == key).then_some(filter))
+    }
+
+    /// Whether [`Self::miss`] was told of a set.
+    pub(crate) fn missed(&self) -> bool {
+        self.missed.load(Ordering::Relaxed)
+    }
+
+    /// Tell the other segments that a set was not cached, or held too few
+    /// documents.
+    pub(crate) fn miss(&self) {
+        self.missed.store(true, Ordering::Relaxed);
     }
 
     /// Keep `filter`, the set of `key`, unless it is kept already or no slot
@@ -844,6 +881,34 @@ mod tests {
 
         assert_eq!(found(&cache.lookup_or_claim("k")), "claimed");
         assert!(cache.is_empty());
+    }
+
+    /// Issue #2131: a set that is not cached is not claimed by a caller that
+    /// does without it, nor counted as a miss: neither one that no search
+    /// asked for, nor one that is too large for the cache, nor any of a
+    /// disabled cache. A cached one is found, and counted.
+    #[test]
+    fn finding_a_set_claims_and_misses_nothing() {
+        let cache = QueryFilterCache::new(1 << 10);
+        assert!(cache.find("k").is_none());
+        assert_eq!(found(&cache.lookup_or_claim("k")), "claimed");
+        match cache.lookup_or_claim("k") {
+            Lookup::Claimed(claim) => drop(claim.put(set(&[1, 2]))),
+            other => panic!("{}", found(&other)),
+        }
+        match cache.lookup_or_claim("large") {
+            Lookup::Claimed(claim) => {
+                drop(claim.put((0..4_000).map(|id| id * 3).collect()));
+            }
+            other => panic!("{}", found(&other)),
+        }
+        let before = cache.stats();
+        let kept = cache.find("k").expect("a cached set");
+        assert_eq!(kept.docs().iter().collect::<Vec<_>>(), [1, 2]);
+        assert!(cache.find("large").is_none(), "a set that did not fit");
+        assert!(QueryFilterCache::new(0).find("k").is_none());
+        let after = cache.stats();
+        assert_eq!((after.hits, after.misses), (before.hits + 1, before.misses));
     }
 
     /// Issue #2131: a search keeps the set of each key once, however many

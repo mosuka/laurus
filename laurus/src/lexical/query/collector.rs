@@ -896,8 +896,9 @@ impl Collector for TopDocsCollector {
 
     // Inlined into the searchers, which ask once a document: kept to a
     // test and a call, so that a collector without a shared floor runs the
-    // code it ran before Issue #1866, inlined as it was.
-    #[inline]
+    // code it ran before Issue #1866, inlined as it was, however many
+    // searches ask (Issue #2131).
+    #[inline(always)]
     fn min_competitive(&self) -> f32 {
         // The MaxScore early-termination signal: once the heap is full
         // the heap-min equals the K-th best score, and any future doc
