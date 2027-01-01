@@ -3,6 +3,7 @@
 //! This module provides efficient document deletion using set-based
 //! logical deletion and periodic compaction for space reclamation.
 
+use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -276,6 +277,17 @@ impl DeletionBitmap {
     /// document where nothing is deleted.
     pub fn has_deletions(&self) -> bool {
         self.deleted_count.load(Ordering::Relaxed) > 0
+    }
+
+    /// How many ids in `ids` are deleted, unless the set is being changed: a
+    /// search asks this to choose its way (Issue #2138), and does not wait for
+    /// a change (Issue #2137).
+    pub(crate) fn deleted_in(&self, ids: RangeInclusive<u64>) -> Option<u64> {
+        if !self.has_deletions() {
+            return Some(0);
+        }
+        let deleted = self.deleted_docs.try_read().ok()?;
+        Some(deleted.range_cardinality(ids))
     }
 
     /// Get deletion ratio (0.0 to 1.0).
@@ -1113,6 +1125,21 @@ mod tests {
             let docs = DeletionBitmap::read_deleted_docs(&mut open()).unwrap();
             assert_eq!(docs, RoaringTreemap::from_iter(marked), "{case}");
         }
+    }
+
+    /// Issue #2138: the deletions in a range are counted, unless that would
+    /// have to wait for a change of the set.
+    #[test]
+    fn counts_the_deletions_in_a_range_without_waiting() {
+        let bitmap = DeletionBitmap::new("index".to_string(), 0, 99);
+        assert_eq!(bitmap.deleted_in(0..=99), Some(0));
+        for doc_id in [3, 10, 11, 20, 21] {
+            bitmap.delete_document(doc_id).unwrap();
+        }
+        assert_eq!(bitmap.deleted_in(10..=20), Some(3));
+        assert_eq!(bitmap.deleted_in(0..=u64::MAX), Some(5));
+        let _changing = bitmap.deleted_docs.write().unwrap();
+        assert_eq!(bitmap.deleted_in(10..=20), None);
     }
 
     /// An output that has another thread delete a document before each write,

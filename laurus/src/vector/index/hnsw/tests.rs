@@ -337,7 +337,8 @@ fn a_filter_of_most_documents_walks_the_graph() -> Result<()> {
 
     let storage = StorageFactory::create(StorageConfig::Memory(MemoryStorageConfig::default()))?;
     let config = HnswIndexConfig {
-        dimension: 2,
+        // Rows that are long enough for the walk to cost less.
+        dimension: 32,
         distance_metric: DistanceMetric::Euclidean,
         normalize_vectors: false,
         quantization_method: crate::QuantizationMethod::Float16,
@@ -349,7 +350,11 @@ fn a_filter_of_most_documents_walks_the_graph() -> Result<()> {
         "segment",
         Arc::clone(&storage),
     )?;
-    let place = |doc_id: u64| Vector::new(vec![(doc_id % 64) as f32, (doc_id / 64) as f32]);
+    let place = |doc_id: u64| {
+        let mut vector = vec![0.0; 32];
+        (vector[0], vector[1]) = ((doc_id % 64) as f32, (doc_id / 64) as f32);
+        Vector::new(vector)
+    };
     let vectors = (0..4_096).map(|doc_id| (doc_id, "f".to_string(), place(doc_id)));
     writer.build(vectors.collect())?;
     writer.finalize()?;
@@ -445,6 +450,394 @@ fn scoring_the_allowed_documents_stops_at_the_time_limit() -> Result<()> {
             let expected = (scored < 600).then_some(Site::VectorScan);
             assert_eq!(cut, expected, "check {nth}");
         }
+    }
+    Ok(())
+}
+
+/// Issue #2123: where many allowed documents are scored, the nearest are kept
+/// and the others dropped along the way, the least doc ids first where the
+/// distances are the same.
+#[test]
+fn scoring_many_allowed_documents_keeps_the_nearest() -> Result<()> {
+    use crate::vector::index::hnsw::searcher::HnswSearcher;
+    use crate::vector::search::filter_set::FilterSet;
+    use crate::vector::search::searcher::{VectorIndexQuery, VectorIndexSearcher};
+
+    const NODES: u64 = 12_000;
+    let config = HnswIndexConfig {
+        dimension: 2,
+        distance_metric: DistanceMetric::Euclidean,
+        normalize_vectors: false,
+        quantization_method: crate::QuantizationMethod::Float16,
+        m: 4,
+        ef_construction: 8,
+        ..Default::default()
+    };
+    let storage = StorageFactory::create(StorageConfig::Memory(MemoryStorageConfig::default()))?;
+    let mut writer = HnswIndexWriter::with_storage(
+        config,
+        VectorIndexWriterConfig::default(),
+        "segment",
+        Arc::clone(&storage),
+    )?;
+    // Four documents at each place. Those with the greatest ids are at 0.
+    let place = |doc_id: u64| ((NODES - 1 - doc_id) / 4) as f32;
+    let vectors = (0..NODES).map(|id| (id, "f".to_string(), Vector::new(vec![place(id), 0.0])));
+    writer.build(vectors.collect())?;
+    writer.finalize()?;
+    writer.write()?;
+    let reader = HnswIndexReader::load(storage, "segment", DistanceMetric::Euclidean)?;
+    let searcher = HnswSearcher::new(Arc::new(reader))?;
+
+    let allowed: Vec<u64> = (0..NODES).filter(|doc_id| doc_id % 4 != 1).collect();
+    // The nearest are scored last, first, and partly after the 4,096th, when
+    // the others are dropped.
+    for at in [0.0, place(0), place(5_300)] {
+        let mut expected = allowed.clone();
+        expected.sort_by(|&a, &b| {
+            let distance = |doc_id| (place(doc_id) - at).abs();
+            distance(a).total_cmp(&distance(b)).then(a.cmp(&b))
+        });
+        for ef in [10, 700] {
+            let mut request = VectorIndexQuery::new(Vector::new(vec![at, 0.0]))
+                .top_k(ef)
+                .field_name("f".to_string())
+                .filter(Arc::new(FilterSet::from_doc_ids(&allowed)));
+            request.params.ef_search = Some(ef);
+            let results = searcher.search(&request)?;
+            let found: Vec<u64> = results.results.iter().map(|hit| hit.doc_id).collect();
+            assert_eq!(found, expected[..ef], "at {at}, {ef}");
+            assert_eq!(results.candidates_examined, allowed.len());
+        }
+    }
+    Ok(())
+}
+
+/// The nodes of [`on_a_line`].
+const ON_A_LINE: u64 = 2_048;
+
+/// A searcher of [`ON_A_LINE`] documents on a line, whose ids are `id_step`
+/// apart, in their order or, if `reversed`, with the greatest id at 0. Those at
+/// the places of `deleted` are deleted. Returns the place of each id as well.
+fn on_a_line(
+    id_step: u64,
+    reversed: bool,
+    deleted: std::ops::Range<u64>,
+) -> Result<(
+    crate::vector::index::hnsw::searcher::HnswSearcher,
+    impl Fn(u64) -> u64,
+)> {
+    use crate::maintenance::deletion::DeletionBitmap;
+    use crate::vector::index::hnsw::searcher::HnswSearcher;
+
+    let config = HnswIndexConfig {
+        dimension: 32,
+        distance_metric: DistanceMetric::Euclidean,
+        normalize_vectors: false,
+        // Tells the places apart, which 8 bits do not.
+        quantization_method: crate::QuantizationMethod::Float16,
+        ..Default::default()
+    };
+    let storage = StorageFactory::create(StorageConfig::Memory(MemoryStorageConfig::default()))?;
+    let mut writer = HnswIndexWriter::with_storage(
+        config,
+        VectorIndexWriterConfig::default(),
+        "segment",
+        Arc::clone(&storage),
+    )?;
+    let place = move |doc_id: u64| {
+        let nth = doc_id / id_step;
+        if reversed { ON_A_LINE - 1 - nth } else { nth }
+    };
+    let doc_ids = (0..ON_A_LINE).map(|nth| nth * id_step);
+    let vectors = doc_ids
+        .clone()
+        .map(|doc_id| (doc_id, "f".to_string(), line_at(place(doc_id))));
+    writer.build(vectors.collect())?;
+    writer.finalize()?;
+    writer.write()?;
+    let mut reader = HnswIndexReader::load(storage, "segment", DistanceMetric::Euclidean)?;
+    if !deleted.is_empty() {
+        let bitmap = DeletionBitmap::new("segment".to_string(), 0, ON_A_LINE * id_step - 1);
+        for doc_id in doc_ids.filter(|&doc_id| deleted.contains(&place(doc_id))) {
+            bitmap.delete_document(doc_id)?;
+        }
+        reader.set_deletion_bitmap(Arc::new(bitmap));
+    }
+    Ok((HnswSearcher::new(Arc::new(reader))?, place))
+}
+
+/// The vector at a place of [`on_a_line`].
+fn line_at(place: u64) -> Vector {
+    let mut vector = vec![0.0; 32];
+    vector[0] = place as f32;
+    Vector::new(vector)
+}
+
+/// Issue #2138: where the nearest 600 documents are filtered out, deleted or
+/// both, a walk reaches its limit among them. The hits are the nearest of the
+/// others, and no document is counted twice.
+#[test]
+fn a_walk_that_reaches_its_limit_returns_the_nearest_documents() -> Result<()> {
+    use crate::vector::search::filter_set::FilterSet;
+    use crate::vector::search::searcher::{VectorIndexQuery, VectorIndexSearcher};
+
+    const LEFT_OUT: u64 = 600;
+    for (filtered, deleted) in [(LEFT_OUT, 0), (0, LEFT_OUT), (200, LEFT_OUT)] {
+        // The nearest documents are scored first, or last.
+        for reversed in [false, true] {
+            let case = format!("{filtered} filtered, {deleted} deleted, reversed: {reversed}");
+            let (searcher, place) = on_a_line(1, reversed, 0..deleted)?;
+            let mut request = VectorIndexQuery::new(line_at(0))
+                .top_k(10)
+                .field_name("f".to_string());
+            // All allowed documents, and the others that the walk visited.
+            let mut least = ON_A_LINE;
+            if filtered > 0 {
+                let ids: Vec<u64> = (0..ON_A_LINE).filter(|&id| place(id) >= filtered).collect();
+                least = ids.len() as u64 + 1;
+                request = request.filter(Arc::new(FilterSet::from_doc_ids(&ids)));
+            }
+            request.params.ef_search = Some(10);
+            let results = searcher.search(&request)?;
+            let found: Vec<u64> = results
+                .results
+                .iter()
+                .map(|hit| place(hit.doc_id))
+                .collect();
+            let nearest: Vec<u64> = (LEFT_OUT..LEFT_OUT + 10).collect();
+            assert_eq!(found, nearest, "{case}");
+            let examined = results.candidates_examined as u64;
+            assert!(
+                (least..=ON_A_LINE).contains(&examined),
+                "{case}: {examined}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Issue #2138: a segment of which most documents are deleted is not walked,
+/// however many the filter allows, and one without a live document is skipped.
+#[test]
+fn a_mostly_deleted_segment_is_not_walked() -> Result<()> {
+    use crate::vector::search::filter_set::FilterSet;
+    use crate::vector::search::searcher::{VectorIndexQuery, VectorIndexSearcher};
+
+    let filter = Arc::new(FilterSet::from_doc_ids(
+        &(200..ON_A_LINE).collect::<Vec<_>>(),
+    ));
+    for (deleted, scored) in [(1_600, ON_A_LINE), (ON_A_LINE, 0)] {
+        let (searcher, _) = on_a_line(1, false, 0..deleted)?;
+        let mut request = VectorIndexQuery::new(line_at(0))
+            .top_k(10)
+            .field_name("f".to_string());
+        request.params.ef_search = Some(10);
+        let filtered = request.clone().filter(Arc::clone(&filter));
+        for (request, scored) in [(request, scored), (filtered, scored.saturating_sub(200))] {
+            let results = searcher.search(&request)?;
+            let found: Vec<u64> = results.results.iter().map(|hit| hit.doc_id).collect();
+            let nearest: Vec<u64> = (deleted..ON_A_LINE).take(10).collect();
+            assert_eq!(found, nearest, "{deleted} deleted");
+            // A walk also visits documents that the filter leaves out.
+            assert_eq!(
+                results.candidates_examined as u64, scored,
+                "{deleted} deleted"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Issue #2138: a segment whose ids have gaps, as after a merge that left
+/// documents out, is not walked either where nearly all documents are deleted.
+/// The deletions among its ids do not tell that, but a sample does.
+#[test]
+fn a_mostly_deleted_segment_with_gaps_is_not_walked() -> Result<()> {
+    use crate::engine::interrupt::{CancelFlag, Interrupt, Site, test_hooks};
+    use crate::vector::search::searcher::{VectorIndexQuery, VectorIndexSearcher};
+
+    for (deleted, walks) in [(0, true), (512, true), (2_040, false), (ON_A_LINE, false)] {
+        let (searcher, place) = on_a_line(2, false, 0..deleted)?;
+        let mut request = VectorIndexQuery::new(line_at(0))
+            .top_k(10)
+            .field_name("f".to_string());
+        request.params.ef_search = Some(10);
+        let flag = CancelFlag::new();
+        let armed = test_hooks::arm(&flag, Some(Site::Hnsw));
+        let interrupt = Interrupt::never().cancelled_by(&flag);
+        let results = {
+            let _entered = interrupt.enter();
+            searcher.search(&request)
+        };
+        assert_eq!(armed.stops() == [Site::Hnsw], walks, "{deleted} deleted");
+        if !walks {
+            let found = results?.results;
+            let found: Vec<u64> = found.iter().map(|hit| place(hit.doc_id)).collect();
+            let nearest: Vec<u64> = (deleted..ON_A_LINE).take(10).collect();
+            assert_eq!(found, nearest, "{deleted} deleted");
+        }
+    }
+    Ok(())
+}
+
+/// Issue #2138: where a filter allows more ids in the range of a segment than
+/// the segment holds, as in a field that few documents have, the search goes
+/// through the documents of the segment, and not through those of the filter.
+#[test]
+fn a_filter_of_documents_elsewhere_costs_nothing() -> Result<()> {
+    use crate::vector::search::filter_set::FilterSet;
+    use crate::vector::search::searcher::{VectorIndexQuery, VectorIndexSearcher};
+
+    const ID_STEP: u64 = 20;
+    let (searcher, place) = on_a_line(ID_STEP, false, 0..100)?;
+    // All ids but those of the nearest 300 documents and of every 3rd one.
+    let allows =
+        |id: u64| !id.is_multiple_of(ID_STEP) || (place(id) >= 300 && !place(id).is_multiple_of(3));
+    let ids: Vec<u64> = (0..ON_A_LINE * ID_STEP).filter(|&id| allows(id)).collect();
+    let nearest: Vec<u64> = (300..).filter(|place| place % 3 != 0).take(10).collect();
+    let filter = Arc::new(FilterSet::from_doc_ids(&ids));
+    // Scored directly, and after a walk that reaches its limit.
+    for ef_search in [800, 10] {
+        let mut request = VectorIndexQuery::new(line_at(0))
+            .top_k(10)
+            .field_name("f".to_string())
+            .filter(Arc::clone(&filter));
+        request.params.ef_search = Some(ef_search);
+        let results = searcher.search(&request)?;
+        let found: Vec<u64> = results
+            .results
+            .iter()
+            .map(|hit| place(hit.doc_id))
+            .collect();
+        assert_eq!(found, nearest, "{ef_search}");
+        assert!(
+            results.candidates_examined as u64 <= ON_A_LINE,
+            "{ef_search}: {}",
+            results.candidates_examined
+        );
+    }
+    Ok(())
+}
+
+/// Issue #2138: in a field that few documents have, a filter allows many more
+/// ids in the range of a segment than the segment holds. Where it allows few of
+/// those that the segment holds, they are scored directly.
+#[test]
+fn a_filter_of_few_documents_with_the_field_is_not_walked() -> Result<()> {
+    use crate::engine::interrupt::{CancelFlag, Interrupt, Site, test_hooks};
+    use crate::vector::search::filter_set::FilterSet;
+    use crate::vector::search::searcher::{VectorIndexQuery, VectorIndexSearcher};
+
+    const ID_STEP: u64 = 10;
+    for (one_in, deleted, walks) in [(1, 0, true), (20, 0, false), (1, 2_040, false)] {
+        let (searcher, place) = on_a_line(ID_STEP, false, 0..deleted)?;
+        // Of the documents with the field, and of 10% of the others.
+        let allows = |id: u64| match id % ID_STEP {
+            0 => place(id).is_multiple_of(one_in),
+            other => other == 1,
+        };
+        let ids: Vec<u64> = (0..ON_A_LINE * ID_STEP).filter(|&id| allows(id)).collect();
+        assert!(ids.len() as u64 >= ON_A_LINE);
+        let mut request = VectorIndexQuery::new(line_at(0))
+            .top_k(5)
+            .field_name("f".to_string())
+            .filter(Arc::new(FilterSet::from_doc_ids(&ids)));
+        request.params.ef_search = Some(10);
+        let case = format!("one in {one_in}, {deleted} deleted");
+        let flag = CancelFlag::new();
+        let armed = test_hooks::arm(&flag, Some(Site::Hnsw));
+        let interrupt = Interrupt::never().cancelled_by(&flag);
+        let results = {
+            let _entered = interrupt.enter();
+            searcher.search(&request)
+        };
+        assert_eq!(armed.stops() == [Site::Hnsw], walks, "{case}");
+        if !walks {
+            let found = results?.results;
+            let found: Vec<u64> = found.iter().map(|hit| place(hit.doc_id)).collect();
+            let places = (deleted..ON_A_LINE).filter(|place| place.is_multiple_of(one_in));
+            assert_eq!(found, places.take(5).collect::<Vec<_>>(), "{case}");
+        }
+    }
+    Ok(())
+}
+
+/// Issue #2138: a walk that the time limit stops does not go on to score the
+/// documents that it left, and where the limit is reached while those are
+/// scored, a search that allows partial results keeps what the walk found. A
+/// cancellation stops both.
+#[test]
+fn the_time_limit_stops_a_walk_and_the_scoring_after_it() -> Result<()> {
+    use std::time::Duration;
+
+    use crate::engine::interrupt::{CancelFlag, Interrupt, Site, test_hooks};
+    use crate::vector::search::searcher::{VectorIndexQuery, VectorIndexSearcher};
+
+    // Only the nearest 5 documents are left near the query.
+    let (searcher, place) = on_a_line(1, false, 5..600)?;
+    let mut request = VectorIndexQuery::new(line_at(0))
+        .top_k(10)
+        .field_name("f".to_string());
+    request.params.ef_search = Some(10);
+    // What a walk visits, at most, when it may visit 1,453 * 64 / 448 nodes,
+    // and takes the 32 neighbours of the last one.
+    let walked = 207 + 32;
+    for (site, nth, most) in [
+        (Site::Hnsw, 1, 1),
+        (Site::VectorScan, 1, walked),
+        (Site::VectorScan, 2, walked + 256),
+    ] {
+        for partial in [true, false] {
+            let case = format!("{site:?} {nth}, partial: {partial}");
+            let flag = CancelFlag::new();
+            // Nothing else stops the search.
+            let _armed = test_hooks::expire_only(&flag, site, nth);
+            let mut interrupt =
+                Interrupt::after(Duration::from_secs(3600), "a limit").cancelled_by(&flag);
+            if partial {
+                interrupt = interrupt.for_partial_results();
+            }
+            let results = {
+                let _entered = interrupt.enter();
+                searcher.search(&request)
+            };
+            if !partial {
+                let err = results.unwrap_err();
+                assert!(
+                    matches!(err, crate::LaurusError::DeadlineExceeded(_)),
+                    "{case}: {err}"
+                );
+                continue;
+            }
+            let results = results?;
+            assert_eq!(
+                interrupt.cut().and_then(|cut| cut.site),
+                Some(site),
+                "{case}"
+            );
+            assert!(results.candidates_examined <= most, "{case}: {results:?}");
+            let found = results.results.iter().map(|hit| place(hit.doc_id));
+            let (near, far): (Vec<u64>, Vec<u64>) = found.partition(|&place| place < 5);
+            assert!(far.iter().all(|&place| place >= 600), "{case}: {far:?}");
+            if site == Site::VectorScan {
+                assert_eq!(near, [0, 1, 2, 3, 4], "{case}");
+            }
+        }
+    }
+
+    // A cancellation is an error in both, partial results allowed or not.
+    for site in [Site::Hnsw, Site::VectorScan] {
+        let flag = CancelFlag::new();
+        let armed = test_hooks::arm(&flag, Some(site));
+        let interrupt = Interrupt::never().cancelled_by(&flag).for_partial_results();
+        let _entered = interrupt.enter();
+        let err = searcher.search(&request).unwrap_err();
+        assert!(
+            matches!(err, crate::LaurusError::OperationCancelled(_)),
+            "{site:?}: {err}"
+        );
+        assert_eq!(armed.stops(), [site]);
     }
     Ok(())
 }

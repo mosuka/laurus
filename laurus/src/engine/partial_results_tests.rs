@@ -438,16 +438,16 @@ async fn vector_cuts_keep_what_was_found_unless_scores_are_summed() {
     assert_eq!(ids(&response), ["d1"]);
     assert_eq!(response.partial_reason, reason("while scanning vectors"));
 
-    // Over a segment with a deletion, the walk keeps its books in a loop of
-    // its own, which keeps what it found too.
+    // Once a document is deleted, segments of so few are not walked (Issue
+    // #2138): the one that started first is scanned, the others not at all.
+    // The tests of the HNSW index cut the walk of a larger one.
     engine.delete_documents("d5").await.unwrap();
     engine.commit().await.unwrap();
-    let (response, _) = cut(&engine, vectors("hnsw"), Site::Hnsw, 1, false).await;
+    let (response, _) = cut(&engine, vectors("hnsw"), Site::VectorScan, 2, false).await;
     assert!(!response.results.is_empty());
-    assert_eq!(
-        response.partial_reason,
-        reason("while walking the HNSW graph")
-    );
+    let segments: Vec<usize> = ids(&response).iter().map(|id| number(id) / 20).collect();
+    assert!(segments.iter().all(|segment| *segment == segments[0]));
+    assert_eq!(response.partial_reason, reason("while scanning vectors"));
 }
 
 /// A rescore cut returns the first stage's order and scores.

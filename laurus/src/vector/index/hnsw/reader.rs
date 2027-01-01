@@ -1046,6 +1046,15 @@ impl HnswIndexReader {
             .is_some_and(|bitmap| bitmap.has_deletions())
     }
 
+    /// How many ids in `ids` are deleted, unless the deletions are being
+    /// changed: see [`DeletionBitmap::deleted_in`] (Issue #2138).
+    pub(crate) fn deleted_in(&self, ids: RangeInclusive<u64>) -> Option<u64> {
+        match &self.deletion_bitmap {
+            Some(bitmap) => bitmap.deleted_in(ids),
+            None => Some(0),
+        }
+    }
+
     /// Get HNSW parameters.
     pub fn hnsw_params(&self) -> (usize, usize) {
         (self.m, self.ef_construction)
