@@ -368,16 +368,28 @@ as before. Flat and IVF fields honour the allow-set *inline* — a candidate
 whose document ID is not in the set is skipped before the distance kernel runs,
 so a selective filter avoids the wasted distance computations a post-filter
 would incur. A Flat scan is exhaustive either way, so its recall is unchanged;
+where the filter allows at most half of a segment, the scan goes through the
+allowed documents alone instead of asking the filter about each one.
 [Filter-Aware IVF Search](#filter-aware-ivf-search) describes the IVF one. The
 store's post-filter still runs afterwards as a redundant safety net.
 
-When the filter allows no more than `ef_search` documents in a segment, the
-search skips the graph walk there entirely and scores those documents directly.
-With so few candidates there is nothing for the graph to *find*; the direct scan
-touches exactly the allowed documents — never more than the walk would — and is
-**exact**, so a very selective filter returns the true nearest matches rather than
-an approximation. Segments with more allowed documents keep using the
-filter-aware traversal above.
+A segment skips the graph walk entirely, and scores its allowed documents
+directly, where that costs no more than the walk (Issue #2123). The direct scan is
+**exact**, so a selective filter returns the true nearest matches rather than an
+approximation. What the two cost is estimated from the number of documents in the
+segment, `N`, and the number of allowed ones, `A`:
+
+- The direct scan reads `A` vectors.
+- The walk visits about `2 × ef_search × N / A` nodes until it has collected
+  `ef_search` matches, but no more than the visit cap of `16 × ef_search`. At each
+  one it reads the vector, and then spends about as long on the links of the graph
+  and the list of candidates as reading another 384 bytes takes.
+
+A segment with at most `ef_search` allowed documents is therefore always scored
+directly, and many others are, too. For vectors of 128 dimensions that are stored in
+8 bits each, in a segment of 100,000 documents, the limit is about 18,000 allowed
+documents with an `ef_search` of 400, and about 3,000 with one of 50. Segments with
+more allowed documents use the filter-aware traversal above.
 
 #### Deletion-Aware HNSW Traversal
 

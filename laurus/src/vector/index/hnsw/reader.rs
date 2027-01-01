@@ -2,8 +2,10 @@
 
 use std::collections::HashMap;
 use std::ops::RangeInclusive;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, RwLockReadGuard};
+
+use roaring::RoaringTreemap;
 
 use crate::error::{LaurusError, Result};
 use crate::storage::Storage;
@@ -1045,6 +1047,25 @@ impl HnswIndexReader {
         self.deletion_bitmap
             .as_ref()
             .is_some_and(|bitmap| bitmap.deleted_count.load(Ordering::Relaxed) > 0)
+    }
+
+    /// The deleted documents, locked for reading, for a scan that asks about
+    /// many of them.
+    ///
+    /// [`Self::is_deleted`] takes the lock for each document. Where searches
+    /// on several threads do that for every document they score, they spend
+    /// most of their time on passing the lock around (Issue #2123). Hold this
+    /// for a short while only, since a deletion waits for it.
+    ///
+    /// # Returns
+    ///
+    /// `None` if no bitmap is attached. An empty set is returned as one, not
+    /// told by [`Self::has_deletions`]: the count that this reads can be less
+    /// than the set holds (see [`DeletionBitmap::difference`]).
+    pub(crate) fn deleted_docs(&self) -> Option<RwLockReadGuard<'_, RoaringTreemap>> {
+        self.deletion_bitmap
+            .as_ref()
+            .map(|bitmap| bitmap.deleted_docs.read().unwrap())
     }
 
     /// Get HNSW parameters.

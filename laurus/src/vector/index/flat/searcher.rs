@@ -91,8 +91,18 @@ impl VectorIndexSearcher for FlatVectorSearcher {
             // every candidate shares the same `field_name`, do not store it
             // per-candidate; clone it only when constructing the top_k
             // results.
-            let ids = self.index_reader.doc_ids_for_field(field_name);
+            let mut ids = self.index_reader.doc_ids_for_field(field_name);
             results.candidates_examined = ids.len();
+            // Issue #2123: where the filter leaves at most half of them, go
+            // through the documents that it allows here instead of asking it
+            // about each one. Those without a vector in the field are skipped
+            // below.
+            if let Some(allowed) = filter
+                && let Some(range) = self.index_reader.doc_id_range()
+                && allowed.count_in(range.clone()) <= ids.len() as u64 / 2
+            {
+                ids = allowed.iter_in(range).collect();
+            }
 
             // Step-7 hot path: prepare quantized query once and look
             // up per-field doc_id -> position once per search. The pools'
@@ -474,5 +484,75 @@ mod tests {
         }
         // Closest allowed vector to the query (3, 0) is doc 3.
         assert_eq!(field_filtered.results[0].doc_id, 3);
+    }
+
+    /// Issue #2123: whether the scan goes through the allowed documents or
+    /// through all of them, it finds the nearest allowed ones that are not
+    /// deleted; where at most half are allowed, it goes through those alone.
+    #[test]
+    fn a_filter_of_at_most_half_is_gone_through_itself() {
+        use crate::QuantizationMethod::{Float16, Scalar8Bit};
+        use crate::engine::interrupt::{CancelFlag, Interrupt, Site, test_hooks};
+        use crate::maintenance::deletion::DeletionBitmap;
+        use std::time::Duration;
+
+        for quantization_method in [Scalar8Bit, Float16] {
+            let storage = Arc::new(MemoryStorage::default());
+            let config = FlatIndexConfig {
+                dimension: 2,
+                distance_metric: DistanceMetric::Euclidean,
+                normalize_vectors: false,
+                quantization_method,
+                ..FlatIndexConfig::default()
+            };
+            let writer_config = VectorIndexWriterConfig::default();
+            let mut writer =
+                FlatIndexWriter::with_storage(config, writer_config, "half", storage.clone())
+                    .unwrap();
+            // The ids have gaps, and two documents are at each distance.
+            let place = |nth: u64| Vector::new(vec![(nth / 2) as f32, 0.0]);
+            let id = |nth: u64| 1_000 + nth * 2;
+            let vectors = (0..600).map(|nth| (id(nth), "f".to_string(), place(nth)));
+            writer.build(vectors.collect()).unwrap();
+            writer.finalize().unwrap();
+            writer.write().unwrap();
+            let metric = DistanceMetric::Euclidean;
+            let mut reader = FlatVectorIndexReader::load(storage, "half", metric).unwrap();
+            let bitmap = DeletionBitmap::new("half".to_string(), id(0), id(599));
+            bitmap.delete_document(id(1)).unwrap();
+            reader.set_deletion_bitmap(Arc::new(bitmap));
+            let searcher = FlatVectorSearcher::new(Arc::new(reader)).unwrap();
+
+            for (allowed, in_gaps, itself) in [
+                (40, 0, true),
+                (290, 10, true),
+                (290, 11, false),
+                (600, 0, false),
+            ] {
+                let case = format!("{quantization_method:?}, {allowed} and {in_gaps}");
+                let others = (0..900).chain(5_000..6_000);
+                let ids: Vec<u64> = (0..allowed)
+                    .map(id)
+                    .chain((0..in_gaps).map(|nth| id(nth) + 1))
+                    .chain(others)
+                    .collect();
+                let request = VectorIndexQuery::new(place(0))
+                    .top_k(5)
+                    .field_name("f".to_string())
+                    .filter(Arc::new(FilterSet::from_doc_ids(&ids)));
+                let results = searcher.search(&request).unwrap();
+                let found: Vec<u64> = results.results.iter().map(|hit| hit.doc_id).collect();
+                assert_eq!(found, [0, 2, 3, 4, 5].map(id), "{case}");
+                assert_eq!(results.candidates_examined as u64, allowed - 1, "{case}");
+
+                // The scan checks for an interrupt at every 256th document.
+                let flag = CancelFlag::new();
+                let _armed = test_hooks::expire(&flag, Site::VectorScan, 3);
+                let interrupt =
+                    Interrupt::after(Duration::from_secs(3600), "a limit").cancelled_by(&flag);
+                let _entered = interrupt.enter();
+                assert_eq!(searcher.search(&request).is_ok(), itself, "{case}");
+            }
+        }
     }
 }
