@@ -204,10 +204,7 @@ const ALLOWSET_SELECTIVITIES: &[(&str, usize)] = &[("1pct", 100), ("10pct", 10),
 
 /// Build a deterministic allow-set keeping every `stride`-th doc id in
 /// `0..count`. Used by the inline filter benches (Issue #740 / #747) to drive
-/// the Flat / IVF scan at a known selectivity. The typed [`FilterSet`]
-/// (Issue #739) auto-selects a Roaring bitmap for dense sets and a hash set for
-/// sparse ones, so the higher-selectivity cases (e.g. `50pct` on a large
-/// corpus) exercise the bitmap path and the low ones the hash path.
+/// the Flat / IVF scan at a known selectivity.
 fn make_allow_set(count: usize, stride: usize) -> Arc<FilterSet> {
     let ids: Vec<u64> = (0..count as u64).step_by(stride).collect();
     Arc::new(FilterSet::from_doc_ids(&ids))

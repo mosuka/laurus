@@ -1,6 +1,7 @@
 //! IVF vector index reader implementation.
 
 use std::collections::HashMap;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use crate::error::{LaurusError, Result};
@@ -15,7 +16,7 @@ use crate::vector::index::quantized_io::quantized_record_payload_size;
 use crate::vector::index::quantized_storage::QuantizedPoolBuilder;
 use crate::vector::index::storage::VectorStorage;
 use crate::vector::reader::{ValidationReport, VectorIndexMetadata, VectorStats};
-use crate::vector::reader::{VectorIndexReader, VectorIterator};
+use crate::vector::reader::{VectorIndexReader, VectorIterator, doc_id_range_of};
 
 /// Reader for IVF (Inverted File) vector indexes.
 ///
@@ -54,6 +55,10 @@ pub struct IvfIndexReader {
     /// once at load so `doc_ids_for_field` returns a refcount-shared
     /// slice without re-cloning `vector_ids`. #405.
     vector_ids_by_field: HashMap<String, Arc<[u64]>>,
+
+    /// The range from the least to the greatest doc id of `vector_ids`,
+    /// found once at load (Issue #2123).
+    doc_id_range: Option<RangeInclusive<u64>>,
     /// Stage 2 rerank sidecar pool (Issue #481, extended to IVF by
     /// #650 PR-2 / #932). `Some` whenever the `.f32` sidecar exists, in
     /// either loading mode; absence keeps Stage 1 behavior.
@@ -327,6 +332,7 @@ impl IvfIndexReader {
         };
 
         let vector_ids_by_field = build_vector_ids_by_field(&vector_ids, &field_dict);
+        let doc_id_range = doc_id_range_of(&vector_ids);
 
         // Stage 2 rerank sidecar (Issue #481, extended to IVF by #650
         // PR-2 / #932): loaded whenever present, in either loading mode,
@@ -355,6 +361,7 @@ impl IvfIndexReader {
             field_dict,
             deletion_bitmap: None,
             vector_ids_by_field,
+            doc_id_range,
             rerank_storage,
         })
     }
@@ -499,6 +506,10 @@ impl VectorIndexReader for IvfIndexReader {
             .get(field_name)
             .cloned()
             .unwrap_or_else(|| Vec::<u64>::new().into())
+    }
+
+    fn doc_id_range(&self) -> Option<RangeInclusive<u64>> {
+        self.doc_id_range.clone()
     }
 
     fn vector_count(&self) -> usize {

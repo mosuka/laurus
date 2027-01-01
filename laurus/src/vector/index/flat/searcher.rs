@@ -427,7 +427,7 @@ mod tests {
         let reader = build_flat_reader("test_flat_filter_inline");
         let searcher = FlatVectorSearcher::new(reader).unwrap();
         let query = Vector::new(vec![3.0, 0.0]);
-        let allow: Arc<FilterSet> = Arc::new(FilterSet::Hash([3u64, 7, 15].into_iter().collect()));
+        let allow = Arc::new(FilterSet::from_doc_ids(&[3, 7, 15]));
 
         // No filter (unfiltered path): every vector is scored — unchanged.
         let unfiltered = searcher
@@ -474,37 +474,5 @@ mod tests {
         }
         // Closest allowed vector to the query (3, 0) is doc 3.
         assert_eq!(field_filtered.results[0].doc_id, 3);
-    }
-
-    /// The Flat scan must return the same results whether the allow-set is a
-    /// `Hash` or a `Bitmap` (Issue #739) — the representation is an internal
-    /// detail that must not change which documents match.
-    #[test]
-    fn filter_hash_and_bitmap_agree() {
-        let reader = build_flat_reader("test_flat_filter_repr_agree");
-        let searcher = FlatVectorSearcher::new(reader).unwrap();
-        let query = Vector::new(vec![3.0, 0.0]);
-        let ids = [3u64, 7, 15];
-
-        let hash = Arc::new(FilterSet::Hash(ids.into_iter().collect()));
-        let bitmap = Arc::new(FilterSet::from_bitmap(Arc::new(ids.into_iter().collect())));
-
-        let run = |fs: Arc<FilterSet>| -> Vec<u64> {
-            let mut got: Vec<u64> = searcher
-                .search(&VectorIndexQuery::new(query.clone()).top_k(20).filter(fs))
-                .unwrap()
-                .results
-                .into_iter()
-                .map(|r| r.doc_id)
-                .collect();
-            got.sort_unstable();
-            got
-        };
-
-        assert_eq!(
-            run(hash),
-            run(bitmap),
-            "Hash and Bitmap allow-sets must yield identical results"
-        );
     }
 }

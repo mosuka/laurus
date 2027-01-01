@@ -891,12 +891,31 @@ impl HnswSearcher {
         // the graph walk's `ef_search`, and computes the true distance to
         // every match (no approximation). The graph walk's job is to *find*
         // near neighbours among many; when the allow-set is already tiny there
-        // is nothing to find.
-        if let Some(filter) = request.filter.as_deref()
-            && filter.len() <= ef_search as u64
+        // is nothing to find. The documents that count are those in the range
+        // of this segment: the filter also allows those of the others (Issue
+        // #2123).
+        let doc_id_range = reader.doc_id_range().unwrap_or(0..=u64::MAX);
+        let allowed = request
+            .filter
+            .as_deref()
+            .map(|filter| (filter, filter.count_in(doc_id_range.clone())));
+        if let Some((filter, allowed)) = allowed
+            && allowed <= ef_search as u64
         {
             let mut found = BinaryHeap::new();
-            for doc_id in filter.iter() {
+            let mut examined: u64 = 0;
+            for doc_id in filter.iter_in(doc_id_range) {
+                // Issue #2123: stops as the other scans do, since a wide
+                // `ef_search` lets many documents in here.
+                if examined.is_multiple_of(HNSW_CHECK_INTERVAL)
+                    && let Err(err) = Interrupt::check_current(Site::VectorScan)
+                {
+                    // Issue #1980: a search that allows partial results
+                    // keeps the documents scored.
+                    Interrupt::keep_current_at_cut(err)?;
+                    break;
+                }
+                examined += 1;
                 // Skip logically deleted docs (Issue #665): the brute path
                 // would otherwise score and return them, since nothing
                 // downstream re-checks deletion.
@@ -928,7 +947,7 @@ impl HnswSearcher {
                 request,
                 field_name,
                 found,
-                filter.len() as usize,
+                examined as usize,
             );
         }
 

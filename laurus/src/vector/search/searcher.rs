@@ -613,18 +613,18 @@ pub struct VectorSearchParams {
     pub min_score: f32,
     /// List of allowed document IDs (for internal use by Engine filtering).
     ///
-    /// External callers set this; the store builds a [`FilterSet`] from it by
-    /// shape. The Engine prefers [`allowed_filter`](Self::allowed_filter) to
-    /// avoid re-materialising a set it already holds.
+    /// External callers set this; the store builds a [`FilterSet`] from it.
+    /// The Engine prefers [`allowed_filter`](Self::allowed_filter) to avoid
+    /// re-materialising a set it already holds.
     #[serde(skip)]
     pub allowed_ids: Option<Vec<u64>>,
     /// Pre-built allow-set shared from the lexical filter cache (Issue #739).
     ///
-    /// When `Some`, the store wraps it as a [`FilterSet::Bitmap`] directly
+    /// When `Some`, the store wraps it as a [`FilterSet`] directly
     /// (zero-copy `Arc` share) and ignores [`allowed_ids`](Self::allowed_ids),
     /// so the engine's filtered hybrid search materialises the set once
     /// (`InvertedIndexReader::matching_doc_ids` → here) instead of
-    /// `RoaringTreemap → Vec<u64> → AHashSet`. Internal use by the Engine.
+    /// `RoaringTreemap → Vec<u64> → FilterSet`. Internal use by the Engine.
     #[serde(skip)]
     pub allowed_filter: Option<Arc<RoaringTreemap>>,
     /// Optional Stage 2 rerank factor (Issue #481).

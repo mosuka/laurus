@@ -333,6 +333,20 @@ let results = engine.search(request).await?.results;
 
 The filter query runs first on the lexical index to identify allowed document IDs, then the vector search is restricted to those IDs.
 
+#### Filters and Segments
+
+A vector index holds its documents in segments, and a filter rarely leaves the
+same share of each. A filter on a date or on newly added documents, for example,
+may leave most segments with nothing. So each segment decides for itself how to
+apply the filter, from the number of allowed documents between its lowest and its
+highest document ID (Issue #2123):
+
+- A segment with none of them is not searched.
+- Otherwise, an HNSW or an IVF segment compares that number, not the size of the
+  whole allow-set, with what its graph or its clusters would cost, and scores the
+  allowed documents directly where there are few of them. The sections below
+  describe when.
+
 #### Filter-Aware HNSW Traversal
 
 For HNSW fields the allowed-ID set is pushed into the graph search itself, not
@@ -357,12 +371,13 @@ would incur. A Flat scan is exhaustive either way, so its recall is unchanged;
 [Filter-Aware IVF Search](#filter-aware-ivf-search) describes the IVF one. The
 store's post-filter still runs afterwards as a redundant safety net.
 
-When the allow-set is smaller than `ef_search`, the HNSW field skips the graph
-walk entirely and scores the allowed documents directly. With so few candidates
-there is nothing for the graph to *find*; the direct scan touches exactly the
-allowed documents — never more than the walk would — and is **exact**, so a very
-selective filter returns the true nearest matches rather than an approximation.
-Larger allow-sets keep using the filter-aware traversal above.
+When the filter allows no more than `ef_search` documents in a segment, the
+search skips the graph walk there entirely and scores those documents directly.
+With so few candidates there is nothing for the graph to *find*; the direct scan
+touches exactly the allowed documents — never more than the walk would — and is
+**exact**, so a very selective filter returns the true nearest matches rather than
+an approximation. Segments with more allowed documents keep using the
+filter-aware traversal above.
 
 #### Deletion-Aware HNSW Traversal
 
@@ -378,8 +393,8 @@ allowed into the result heap, they would consume the fixed `ef_search` slots and
 push out live neighbours — in the worst case an `ef_search` window made entirely
 of deleted documents would return nothing. Skipping them during the walk means
 the same slots fill with live results instead, so a 10-hit page stays full even
-after the nearest documents are deleted. The exact tiny-allow-set scan above and
-the Flat/IVF inline paths apply the same deletion check.
+after the nearest documents are deleted. The exact scan of a few allowed documents
+above and the Flat/IVF inline paths apply the same deletion check.
 
 The fast path is preserved: when a search has neither a filter nor any
 deletions, the traversal runs the original loop unchanged, paying nothing for
@@ -388,30 +403,31 @@ the per-neighbour admission bookkeeping.
 #### Filter-Aware IVF Search
 
 An IVF search counts only the documents that it may return: those that match the
-filter and are not deleted. While the clusters it has scanned hold fewer of them
-than it asks for, it goes on to the next nearest cluster (Issue #2092).
+filter and are not deleted. While the clusters it has scanned in a segment hold
+fewer of them than it asks for, it goes on to the next nearest cluster
+(Issue #2092).
 
 The fewer documents the filter allows, the more clusters that takes. In two cases
-the search therefore scores the allowed documents directly, without the clusters,
-which is **exact** as well:
+the search therefore scores the allowed documents of the segment directly, without
+the clusters, which is **exact** as well:
 
-- The allow-set is no larger than the number of candidates the search asks for,
-  nor than the segment.
-- Beyond the `n_probe` nearest clusters, the search has gone through as many
-  vectors as the allow-set has documents.
+- The filter allows no more documents in the segment than the number of candidates
+  the search asks for, nor than the segment has vectors.
+- Beyond the `n_probe` nearest clusters, the search has gone through four times as
+  many vectors as the filter allows documents in the segment, or as many as it
+  allows in the whole index, if that is fewer.
 
-So the cost of going on depends on the size of the allow-set, not on that of the
-segment, even when all the allowed documents are far from the query.
+So the cost of going on depends on the number of allowed documents in the segment,
+not on the size of the segment, even when all of them are far from the query.
 
 #### Allow-Set Representation
 
-The allow-set is a typed structure chosen by shape: a Roaring bitmap for dense
-filters and a hash set for sparse ones. For a filtered hybrid search the lexical
-side already produced the matching document set as a bitmap (see the lexical
-[Filter Result Cache](lexical_search.md#filter-result-cache)); that bitmap is
-handed to the vector side **as-is**, so the set is materialised once for the
-whole query instead of being rebuilt for each side. This is an internal
-optimisation — the public filter API is unchanged.
+The allow-set is a Roaring bitmap, which also counts the documents in a range of
+IDs without going through them one by one. The lexical side already produced the
+matching document set as such a bitmap (see the lexical
+[Filter Result Cache](lexical_search.md#filter-result-cache)); it is handed to the
+vector side **as-is**, so the set is materialised once for the whole query instead
+of being rebuilt for each side.
 
 ### Filter with Numeric Range
 

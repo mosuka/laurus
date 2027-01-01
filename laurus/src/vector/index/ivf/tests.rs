@@ -207,7 +207,7 @@ fn test_ivf_searcher_honors_filter_inline() {
     assert_eq!(unfiltered.candidates_examined, 12);
 
     // Inline allow-set: only the allowed doc_ids reach the distance kernel.
-    let allow: Arc<FilterSet> = Arc::new(FilterSet::Hash([0u64, 5, 11].into_iter().collect()));
+    let allow = Arc::new(FilterSet::from_doc_ids(&[0, 5, 11]));
     let filtered = searcher
         .search(
             &VectorIndexQuery::new(query.clone())

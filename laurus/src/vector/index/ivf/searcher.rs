@@ -1,5 +1,6 @@
 //! IVF vector searcher for memory-efficient approximate search.
 
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use ahash::AHashSet;
@@ -28,6 +29,18 @@ pub struct IvfSearcher {
     n_probe: usize,
 }
 
+/// How many vectors a filtered search goes through for each document that
+/// the filter allows in the segment, before it scores those instead (Issue
+/// #2123).
+///
+/// Going through a vector costs less than scoring one. Over SIFT in 2, 9 and
+/// 18 segments, with filters that keep 0.3% to 20%, no search took more than
+/// 7% more instructions than with a count over the whole index. With 1 and 2,
+/// some took 2.2 and 1.5 times as many: they scored every allowed document
+/// where they would soon have found enough. With 8, the searches whose
+/// documents are far from the query took up to a quarter more than with 4.
+const PASSED_PER_ALLOWED: u64 = 4;
+
 /// A vector of a segment: its document and the id of its field.
 type VectorId = (u64, u16);
 
@@ -47,7 +60,43 @@ struct Scope<'a> {
     filter: Option<&'a FilterSet>,
 }
 
+/// The documents that a filter allows in the range of a segment (Issue
+/// #2123). It also allows those of the other segments.
+struct Allowed<'a> {
+    filter: &'a FilterSet,
+    doc_id_range: RangeInclusive<u64>,
+    /// How many they are, also those that are deleted or have no vector in
+    /// the segment.
+    count: u64,
+}
+
+impl Allowed<'_> {
+    /// How many vectors a search goes through to find enough of these
+    /// documents, before it scores all of them instead.
+    ///
+    /// Scoring them gives the exact answer, so waiting longer lowers the
+    /// recall. That counts for more where the index has few segments, so it
+    /// is at most as many vectors as the filter allows documents in the
+    /// whole index: in a single segment, one for each.
+    fn worth_passing(&self) -> u64 {
+        let here = self.count.saturating_mul(PASSED_PER_ALLOWED);
+        here.min(self.filter.len())
+    }
+}
+
 impl<'a> Scope<'a> {
+    /// The documents that the filter allows here, if there is one.
+    fn allowed(&self) -> Option<Allowed<'a>> {
+        let filter = self.filter?;
+        let doc_id_range = self.reader.doc_id_range().unwrap_or(0..=u64::MAX);
+        let count = filter.count_in(doc_id_range.clone());
+        Some(Allowed {
+            filter,
+            doc_id_range,
+            count,
+        })
+    }
+
     /// The vectors of `cluster` in the searched field, also those of
     /// documents that the search may not return.
     fn cluster(&self, cluster: usize) -> impl Iterator<Item = VectorId> + use<'a> {
@@ -59,14 +108,17 @@ impl<'a> Scope<'a> {
             .copied()
     }
 
-    /// The documents that `filter` allows, in each searched field, also those
+    /// The documents that are `allowed`, in each searched field, also those
     /// that are deleted or have no vector in this segment.
-    fn allowed(&self, filter: &FilterSet) -> impl Iterator<Item = VectorId> {
+    fn vectors_of(&self, allowed: &Allowed<'_>) -> impl Iterator<Item = VectorId> {
         let fields = match self.field {
             Some(field) => field..field + 1,
             None => 0..self.reader.field_dict().len() as u16,
         };
-        fields.flat_map(|field| filter.iter().map(move |doc_id| (doc_id, field)))
+        fields.flat_map(|field| {
+            let doc_ids = allowed.filter.iter_in(allowed.doc_id_range.clone());
+            doc_ids.map(move |doc_id| (doc_id, field))
+        })
     }
 
     /// Whether the filter allows `doc_id` and it is not deleted.
@@ -194,11 +246,11 @@ impl IvfSearcher {
     /// Choose the vectors that a search scores first: those of the
     /// `n_probe` nearest clusters (Issue #741).
     ///
-    /// Where the filter allows no more documents than are wanted, it is
+    /// Where the filter allows no more documents here than are wanted, it is
     /// those documents instead: none of them can be left out, as in HNSW
-    /// (Issue #738). A filter counts the documents of all segments, so this
-    /// is only for one that allows no more than this segment has vectors.
-    /// Going on through all the clusters costs less than a larger one.
+    /// (Issue #738). That is only where it allows no more than the segment
+    /// has vectors. Going on through all the clusters costs less than more
+    /// documents, most of which are missing from the segment.
     ///
     /// # Arguments
     ///
@@ -217,10 +269,10 @@ impl IvfSearcher {
         query: &Vector,
         wanted: usize,
     ) -> (Vec<VectorId>, Vec<RankedCluster>) {
-        if let Some(filter) = scope.filter
-            && filter.len() <= wanted.min(scope.reader.vector_count()) as u64
+        if let Some(allowed) = scope.allowed()
+            && allowed.count <= wanted.min(scope.reader.vector_count()) as u64
         {
-            return (scope.allowed(filter).collect(), Vec::new());
+            return (scope.vectors_of(&allowed).collect(), Vec::new());
         }
         let mut nearest = Self::rank_clusters(scope.reader, query, self.n_probe);
         let others = nearest.split_off(self.n_probe.min(nearest.len()));
@@ -236,8 +288,9 @@ impl IvfSearcher {
     ///
     /// The fewer documents a filter allows, the more vectors this goes
     /// through to find enough of them, all of the segment where they are far
-    /// from the query. So it stops once it has gone through as many vectors
-    /// as the filter allows documents, and takes those documents instead,
+    /// from the query. So it stops once it has gone through several times as
+    /// many vectors as the filter allows documents here
+    /// ([`Allowed::worth_passing`]), and takes those documents instead,
     /// which costs no more than in proportion to their number, and is exact.
     ///
     /// # Arguments
@@ -264,6 +317,7 @@ impl IvfSearcher {
         scored: impl Iterator<Item = VectorId>,
     ) -> Result<Vec<VectorId>> {
         clusters.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+        let allowed = scope.allowed();
         let mut found = Vec::new();
         let mut passed = 0;
         let mut unchecked = 0;
@@ -271,11 +325,11 @@ impl IvfSearcher {
             if found.len() >= missing {
                 break;
             }
-            if let Some(filter) = scope.filter
-                && passed >= filter.len()
+            if let Some(allowed) = &allowed
+                && passed >= allowed.worth_passing()
             {
                 let scored: AHashSet<VectorId> = scored.collect();
-                found = scope.allowed(filter).collect();
+                found = scope.vectors_of(allowed).collect();
                 found.retain(|vector| !scored.contains(vector));
                 break;
             }
@@ -819,6 +873,30 @@ mod tests {
         assert_eq!(search(reader, 1, &request), (vec![10, 11], 2));
     }
 
+    /// Issue #2123: where the filter allows many more documents in other
+    /// segments, the search goes through four vectors for each document that
+    /// it allows here, and no more than it allows in the whole index.
+    #[test]
+    fn goes_on_for_longer_where_the_index_has_more_segments() {
+        let elsewhere = 1_000..5_000;
+        for (here, elsewhere, hits, scored) in [
+            // Finds the document of the 16th vector, and not that of the
+            // 17th, before it scores the four of them.
+            ([16, 17, 28, 29], elsewhere.clone(), 16, 1),
+            ([17, 18, 28, 29], elsewhere, 17, 4),
+            // Goes through one vector more than the filter allows here.
+            ([5, 6, 28, 29], 1_000..1_001, 5, 1),
+            ([6, 7, 28, 29], 1_000..1_001, 6, 4),
+        ] {
+            let places = (0..30).map(|i| (i, "f", (i as f32 + 1.0) * 1000.0));
+            let reader = line_reader(places, 30);
+            let allowed = filter(here.into_iter().chain(elsewhere));
+            let request = at_document_0().top_k(1).filter(allowed);
+            let found = search(reader, 1, &request);
+            assert_eq!(found, (vec![hits], scored), "allowed here: {here:?}");
+        }
+    }
+
     /// Issue #2092: where the filter allows no more documents than are
     /// wanted, a search takes those without ranking the clusters.
     #[test]
@@ -838,16 +916,33 @@ mod tests {
         let (vectors, others) = searcher.probe_clusters(&scope, &query, 1);
         assert_eq!((vectors, others.len()), (vec![(0, 0)], 11));
 
-        // Most of the allowed documents are in other segments.
-        let everywhere = filter(9..22);
+        // Issue #2123: most of the allowed documents are in other segments.
+        // Only those in the range of this one count.
+        let everywhere = filter(9..5_000);
         let scope = Scope {
             filter: Some(&everywhere),
             ..scope
         };
-        let (vectors, others) = searcher.probe_clusters(&scope, &query, 13);
+        let (mut vectors, others) = searcher.probe_clusters(&scope, &query, 3);
+        vectors.sort_unstable();
+        let allowed = vec![(9, 0), (10, 0), (11, 0)];
+        assert_eq!((vectors, others.len()), (allowed, 0));
+        let (vectors, others) = searcher.probe_clusters(&scope, &query, 2);
         assert_eq!((vectors, others.len()), (vec![(0, 0)], 11));
         let request = at_document_0().top_k(13).filter(everywhere);
-        assert_eq!(search(reader, 1, &request).0, [9, 10, 11]);
+        assert_eq!(search(reader, 1, &request), (vec![9, 10, 11], 3));
+
+        // The range of a segment with gaps holds more of them than the
+        // segment has vectors. Going through those costs less.
+        let sparse = line_reader([(0, "f", 1000.0), (100, "f", 2000.0)], 2);
+        let most = filter(1..=100);
+        let scope = Scope {
+            reader: &sparse,
+            field: Some(0),
+            filter: Some(&most),
+        };
+        let (vectors, others) = searcher.probe_clusters(&scope, &query, 1_000);
+        assert_eq!((vectors, others.len()), (vec![(0, 0)], 1));
 
         let mut reader = singleton_cluster_reader();
         delete(&mut reader, &[9]);
@@ -890,11 +985,12 @@ mod tests {
     fn going_on_stops_at_the_time_limit() {
         // One document near the query, as many as are gone through between
         // two checks that the filter excludes, and then some that it allows.
-        // It allows more documents than that, so that they are not scored
-        // without the clusters.
+        // It allows more documents than that in the range of the segment,
+        // most of them not there, so that they are not scored without the
+        // clusters.
         let vectors = || {
             let excluded = (1..=2048).map(|i| (i, "f", 2000.0));
-            let allowed = (2049..2059).map(|i| (i, "f", 3000.0));
+            let allowed = (2049..2058).chain([5999]).map(|i| (i, "f", 3000.0));
             [(0, "f", 1000.0)]
                 .into_iter()
                 .chain(excluded)

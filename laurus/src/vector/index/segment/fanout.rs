@@ -321,10 +321,28 @@ impl SegmentFanoutSearcher {
 
     /// Whether any reader NEWER than `idx` contains `(doc_id, field)` — the
     /// containment mask that makes the newest copy win (#880).
+    ///
+    /// Ids grow with each document, so the segments rarely share a range,
+    /// and mostly the ranges alone answer this (Issue #2123).
     fn shadowed(&self, idx: usize, doc_id: u64, field: &str) -> bool {
-        self.readers[..idx]
-            .iter()
-            .any(|r| r.contains_vector(doc_id, field))
+        self.readers[..idx].iter().any(|reader| {
+            reader
+                .doc_id_range()
+                .is_none_or(|range| range.contains(&doc_id))
+                && reader.contains_vector(doc_id, field)
+        })
+    }
+
+    /// Whether the segment of `reader` can hold a document that the search
+    /// may return: not where the filter allows none in the range of its
+    /// documents (Issue #2123).
+    fn can_match(reader: &dyn VectorIndexReader, request: &VectorIndexQuery) -> bool {
+        let Some(filter) = request.filter.as_deref() else {
+            return true;
+        };
+        reader
+            .doc_id_range()
+            .is_none_or(|range| filter.count_in(range) > 0)
     }
 
     /// Probe one segment: run the expanding-refill loop (#883) and drop
@@ -530,6 +548,13 @@ impl VectorIndexSearcher for SegmentFanoutSearcher {
         let metric = self.readers[0].distance_metric();
         let prepared_query = metric.prepare_query(&request.query.data);
 
+        // Issue #2123: the segments that the filter leaves nothing of are
+        // not probed. An HNSW walk would go on through such a segment up to
+        // its limit, looking for a document that it may return.
+        let segments: Vec<usize> = (0..self.readers.len())
+            .filter(|&idx| Self::can_match(self.readers[idx].as_ref(), request))
+            .collect();
+
         // One self-contained probe per segment (see `probe_segment`). On
         // native targets with more than one segment the probes run
         // concurrently (#926) — the indexed collect keeps per-segment
@@ -538,18 +563,19 @@ impl VectorIndexSearcher for SegmentFanoutSearcher {
         // path and the results are bit-for-bit the same. wasm32 keeps the
         // serial loop (no threads), matching the crate-wide convention.
         let probe_all_serial = || -> Result<Vec<_>> {
-            (0..self.readers.len())
-                .map(|idx| self.probe_segment(idx, request, limit, metric, &prepared_query))
+            segments
+                .iter()
+                .map(|&idx| self.probe_segment(idx, request, limit, metric, &prepared_query))
                 .collect()
         };
         #[cfg(not(target_arch = "wasm32"))]
-        let per_segment = if self.readers.len() > 1 {
+        let per_segment = if segments.len() > 1 {
             use rayon::prelude::*;
             // Issue #1965: each job reads its own search's interrupt.
             let interrupt = Interrupt::current();
-            (0..self.readers.len())
-                .into_par_iter()
-                .map(|idx| {
+            segments
+                .par_iter()
+                .map(|&idx| {
                     let _entered = interrupt.enter();
                     self.probe_segment(idx, request, limit, metric, &prepared_query)
                 })
@@ -628,5 +654,145 @@ impl VectorIndexSearcher for SegmentFanoutSearcher {
             (self.make_searcher)(reader.clone())?.warmup()?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::storage::memory::MemoryStorage;
+    use crate::vector::index::FlatIndexConfig;
+    use crate::vector::index::flat::searcher::FlatVectorSearcher;
+    use crate::vector::index::flat::writer::FlatIndexWriter;
+    use crate::vector::reader::SimpleVectorReader;
+    use crate::vector::search::filter_set::FilterSet;
+    use crate::vector::writer::{VectorIndexWriter, VectorIndexWriterConfig};
+
+    /// The vectors of a segment on a line: each document and its place.
+    fn on_a_line(places: &[(u64, f32)]) -> Vec<(u64, String, Vector)> {
+        places
+            .iter()
+            .map(|&(doc_id, x)| (doc_id, "f".to_string(), Vector::new(vec![x, 0.0])))
+            .collect()
+    }
+
+    fn flat_reader(places: &[(u64, f32)]) -> Arc<dyn VectorIndexReader> {
+        let config = FlatIndexConfig {
+            dimension: 2,
+            distance_metric: DistanceMetric::Euclidean,
+            normalize_vectors: false,
+            ..FlatIndexConfig::default()
+        };
+        let mut writer = FlatIndexWriter::with_storage(
+            config,
+            VectorIndexWriterConfig::default(),
+            "segment",
+            Arc::new(MemoryStorage::default()),
+        )
+        .unwrap();
+        writer.build(on_a_line(places)).unwrap();
+        writer.finalize().unwrap();
+        writer.write().unwrap();
+        writer.build_reader().unwrap()
+    }
+
+    /// The documents at the places of their ids.
+    fn flat_reader_of(doc_ids: impl IntoIterator<Item = u64>) -> Arc<dyn VectorIndexReader> {
+        let places: Vec<(u64, f32)> = doc_ids.into_iter().map(|id| (id, id as f32)).collect();
+        flat_reader(&places)
+    }
+
+    /// Search `readers`, newest first, for the documents nearest to place 0
+    /// among those `allowed`, or all. Returns the hits, and the index of
+    /// each segment that was searched.
+    fn search(
+        readers: &[Arc<dyn VectorIndexReader>],
+        allowed: Option<&[u64]>,
+    ) -> (Vec<u64>, Vec<usize>) {
+        let searched = Arc::new(Mutex::new(Vec::new()));
+        let order: Vec<Arc<dyn VectorIndexReader>> = readers.to_vec();
+        let record = searched.clone();
+        let searcher = SegmentFanoutSearcher::new(readers.to_vec(), None, move |reader| {
+            let idx = order.iter().position(|other| Arc::ptr_eq(other, &reader));
+            record.lock().unwrap().push(idx.unwrap());
+            Ok(Box::new(FlatVectorSearcher::new(reader)?))
+        });
+        let mut request = VectorIndexQuery::new(Vector::new(vec![0.0, 0.0]))
+            .top_k(3)
+            .field_name("f".to_string());
+        request.filter = allowed.map(|ids| Arc::new(FilterSet::from_doc_ids(ids)));
+        let results = searcher.search(&request).unwrap().results;
+        let mut searched = std::mem::take(&mut *searched.lock().unwrap());
+        searched.sort_unstable();
+        (results.iter().map(|hit| hit.doc_id).collect(), searched)
+    }
+
+    /// The documents that a filter allows, or `None` for no filter, and what
+    /// [`search`] returns with it.
+    type Case<'a> = (Option<&'a [u64]>, &'a [u64], &'a [usize]);
+
+    /// Issue #2123: a segment is searched only if the filter allows a
+    /// document in its range.
+    #[test]
+    fn skips_the_segments_that_hold_no_allowed_document() {
+        let readers = [
+            // 25 has no vector.
+            flat_reader_of((20..30).filter(|&id| id != 25)),
+            flat_reader_of(10..20),
+            flat_reader_of(0..10),
+        ];
+        let cases: [Case<'_>; 10] = [
+            (None, &[0, 1, 2], &[0, 1, 2]),
+            (Some(&[1, 11, 21]), &[1, 11, 21], &[0, 1, 2]),
+            (Some(&[21, 22]), &[21, 22], &[0]),
+            (Some(&[10]), &[10], &[1]),
+            (Some(&[19]), &[19], &[1]),
+            (Some(&[0]), &[0], &[2]),
+            (Some(&[9, 29]), &[9, 29], &[0, 2]),
+            // In the range of the first one, which does not hold it.
+            (Some(&[25]), &[], &[0]),
+            (Some(&[30, 1_000]), &[], &[]),
+            (Some(&[]), &[], &[]),
+        ];
+        for (allowed, hits, searched) in cases {
+            let found = search(&readers, allowed);
+            assert_eq!(found, (hits.to_vec(), searched.to_vec()), "{allowed:?}");
+        }
+    }
+
+    /// Issue #2123: a reader that does not know the range of its documents
+    /// is searched whatever the filter allows, and asked for newer copies.
+    #[test]
+    fn searches_a_segment_of_an_unknown_range() {
+        let places = [(5, 5.0), (7, 7.0)];
+        let simple =
+            SimpleVectorReader::new(on_a_line(&places), 2, DistanceMetric::Euclidean).unwrap();
+        assert!(simple.doc_id_range().is_none());
+        let readers = [
+            Arc::new(simple) as Arc<dyn VectorIndexReader>,
+            flat_reader(&[(5, 1.0), (6, 6.0)]),
+        ];
+        assert_eq!(search(&readers, Some(&[6])), (vec![6], vec![0, 1]));
+        // The older copy of document 5 is nearer, and left out.
+        assert_eq!(search(&readers, None), (vec![5, 6, 7], vec![0, 1]));
+    }
+
+    /// Issue #2123: a document that was added again is found in its newest
+    /// segment alone, and one that only lies in the range of a newer segment
+    /// is found in its own.
+    #[test]
+    fn the_newest_copy_wins_where_the_ranges_overlap() {
+        let readers = [
+            flat_reader(&[(3, 50.0), (25, 2.5)]),
+            flat_reader_of(20..30),
+            flat_reader_of(0..10),
+        ];
+        // Document 3 moved away, and 25 came near.
+        assert_eq!(search(&readers, None).0, [0, 1, 2]);
+        assert_eq!(search(&readers, Some(&[3, 4, 25])).0, [25, 4, 3]);
+        let found = search(&readers, Some(&[4, 24]));
+        assert_eq!(found, (vec![4, 24], vec![0, 1, 2]));
     }
 }
