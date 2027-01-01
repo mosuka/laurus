@@ -251,3 +251,30 @@ async fn brute_force_reaches_lone_distant_match() {
     let results = store.search(request(10, Some(vec![150u64]))).unwrap();
     assert_eq!(hit_ids(&results), vec![150]);
 }
+
+/// Issue #2123: a query is checked before the segments that the filter
+/// leaves nothing of are skipped, here all of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_filter_of_no_document_here_does_not_hide_an_invalid_query() {
+    let store = setup_store().await;
+    let absent = Some(vec![1_000_000u64, 2_000_000]);
+    let results = store.search(request(10, absent.clone())).unwrap();
+    assert!(results.hits.is_empty());
+
+    let valid = query_vec();
+    let mut not_finite = valid.clone();
+    not_finite[0] = f32::NAN;
+    let too_long = [&valid[..], &[0.0]].concat();
+    for vector in [not_finite, too_long] {
+        let mut request = request(10, absent.clone());
+        let VectorSearchQuery::Vectors(vectors) = &mut request.query else {
+            unreachable!("the request holds a vector");
+        };
+        vectors[0].vector = Vector::new(vector.clone());
+        let result = store.search(request);
+        assert!(
+            matches!(result, Err(laurus::LaurusError::InvalidArgument(_))),
+            "{vector:?}"
+        );
+    }
+}

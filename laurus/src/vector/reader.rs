@@ -9,6 +9,7 @@
 //! readers from serialized index data.
 
 use std::collections::HashMap;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use crate::error::Result;
@@ -106,6 +107,22 @@ pub trait VectorIndexReader: Send + Sync + std::fmt::Debug {
             .unwrap_or_else(|_| Vec::new().into())
     }
 
+    /// The range from the least to the greatest doc id that has a vector
+    /// here, in any field and also if it is deleted (Issue #2123).
+    ///
+    /// A filtered search uses it to tell how many of the allowed documents
+    /// a segment can hold, and skips the segment where that is none. So a
+    /// reader must give `None`, the default, rather than a range that
+    /// leaves out one of its documents.
+    ///
+    /// # Returns
+    ///
+    /// The range, or `None` if the reader does not know it or has no
+    /// vectors.
+    fn doc_id_range(&self) -> Option<RangeInclusive<u64>> {
+        None
+    }
+
     /// Get the total number of vectors.
     fn vector_count(&self) -> usize;
 
@@ -149,6 +166,25 @@ pub trait VectorIndexReader: Send + Sync + std::fmt::Debug {
     /// values) and returns a [`ValidationReport`] with any errors, warnings,
     /// and repair suggestions.
     fn validate(&self) -> Result<ValidationReport>;
+}
+
+/// The [`VectorIndexReader::doc_id_range`] of a reader that holds
+/// `vector_ids`, in any order (Issue #2123).
+///
+/// # Arguments
+///
+/// * `vector_ids` - The vectors of the reader, as `(doc_id, field_id)`.
+///
+/// # Returns
+///
+/// The range, or `None` if there are no vectors.
+pub(crate) fn doc_id_range_of(vector_ids: &[(u64, u16)]) -> Option<RangeInclusive<u64>> {
+    let mut doc_ids = vector_ids.iter().map(|&(doc_id, _)| doc_id);
+    let first = doc_ids.next()?;
+    let (min, max) = doc_ids.fold((first, first), |(min, max), doc_id| {
+        (min.min(doc_id), max.max(doc_id))
+    });
+    Some(min..=max)
 }
 
 /// Iterator over vectors in an index.
@@ -543,5 +579,15 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Issue #2123: an IVF segment stores its vectors by cluster, so the ids
+    /// are in no order.
+    #[test]
+    fn the_range_of_the_doc_ids_is_found_in_any_order() {
+        assert_eq!(doc_id_range_of(&[]), None);
+        assert_eq!(doc_id_range_of(&[(7, 3)]), Some(7..=7));
+        let vector_ids = [(5, 0), (9, 1), (2, 0), (u64::MAX, 2), (9, 0), (6, 0)];
+        assert_eq!(doc_id_range_of(&vector_ids), Some(2..=u64::MAX));
     }
 }

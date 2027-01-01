@@ -856,27 +856,18 @@ fn factory_rejects_segmented_directory_with_flag_off() {
     );
 }
 
-/// Number of documents [`examined_with_allow_set`] commits.
-const FALLBACK_PROBE_DOCS: u64 = 20;
-
 /// Build an HNSW index through the production factory from a schema-level
-/// `HnswOption` with `default_ef_search` unset, commit
-/// [`FALLBACK_PROBE_DOCS`] vectors as one segment, and return the
-/// `candidates_examined` of a search whose allow-set holds the ids
-/// `0..allowed`.
+/// `HnswOption` with `default_ef_search` unset, commit 2,000 vectors as one
+/// segment, and return how many candidates its searches examine with each of
+/// `ef_searches` in the query, or with none.
 ///
-/// `VectorIndexSearcher` does not report the `ef_search` it falls back to,
-/// so this probe makes it observable through the #738 cardinality switch:
-/// an allow-set of at most `ef_search` ids is scored directly and reported
-/// in full, and a larger one takes the graph walk, which visits at most the
-/// segment's nodes. Since nearly all of the allowed ids are absent from the
-/// segment, allow-sets of `ef_search` and `ef_search + 1` ids tell the two
-/// apart whatever the randomized graph looks like (Issue #1519).
-fn examined_with_allow_set(segmented: bool, allowed: u64) -> u64 {
+/// `VectorIndexSearcher` does not report the `ef_search` it falls back to.
+/// But the graph walk of a given index visits the same nodes for the same
+/// `ef_search`, and more for a larger one (Issue #1519).
+fn examined_with_ef_searches(segmented: bool, ef_searches: &[Option<usize>]) -> Vec<usize> {
     use laurus::vector::HnswOption;
     use laurus::vector::index::config::VectorIndexTypeConfig;
     use laurus::vector::index::factory::VectorIndexFactory;
-    use laurus::vector::search::filter_set::FilterSet;
 
     // The conversion `VectorStore` applies to a schema's HNSW field.
     let schema_config = HnswIndexConfig::from_hnsw_option(&HnswOption {
@@ -896,17 +887,19 @@ fn examined_with_allow_set(segmented: bool, allowed: u64) -> u64 {
         }),
     )
     .unwrap();
-    commit_batch(index.as_ref(), 0..FALLBACK_PROBE_DOCS);
+    commit_batch(index.as_ref(), 0..2_000);
 
-    let ids: Vec<u64> = (0..allowed).collect();
-    let mut request = query(0, 10);
-    request.filter = Some(Arc::new(FilterSet::from_doc_ids(&ids)));
-    index
-        .searcher()
-        .unwrap()
-        .search(&request)
-        .unwrap()
-        .candidates_examined as u64
+    let searcher = index.searcher().unwrap();
+    let examined = |ef_search: &Option<usize>| {
+        (0..10)
+            .map(|i| {
+                let mut request = query(i * 200, 10);
+                request.params.ef_search = *ef_search;
+                searcher.search(&request).unwrap().candidates_examined
+            })
+            .sum()
+    };
+    ef_searches.iter().map(examined).collect()
 }
 
 /// #1519: with `default_ef_search` unset, the segmented layout, in which the
@@ -915,34 +908,113 @@ fn examined_with_allow_set(segmented: bool, allowed: u64) -> u64 {
 /// fallback of `50`.
 #[test]
 fn unset_default_ef_search_is_twice_ef_construction_when_segmented() {
-    assert_eq!(
-        examined_with_allow_set(true, 400),
-        400,
-        "an allow-set of 400 ids must be scored directly, so ef_search >= 400"
-    );
-    let walked = examined_with_allow_set(true, 401);
-    assert!(
-        walked <= FALLBACK_PROBE_DOCS,
-        "an allow-set of 401 ids must take the graph walk, so ef_search < 401, \
-         got {walked} candidates examined"
-    );
+    let examined = examined_with_ef_searches(true, &[None, Some(400), Some(380), Some(420)]);
+    assert_eq!(examined[0], examined[1], "{examined:?}");
+    assert!(examined[2] < examined[0], "{examined:?}");
+    assert!(examined[0] < examined[3], "{examined:?}");
 }
 
 /// #1519: with `default_ef_search` unset, the monolithic layout
 /// (`segmented: false`) searches with `HNSW_DEFAULT_EF_SEARCH`, `50`.
 #[test]
 fn unset_default_ef_search_is_50_when_monolithic() {
-    assert_eq!(
-        examined_with_allow_set(false, 50),
-        50,
-        "an allow-set of 50 ids must be scored directly, so ef_search >= 50"
-    );
-    let walked = examined_with_allow_set(false, 51);
-    assert!(
-        walked <= FALLBACK_PROBE_DOCS,
-        "an allow-set of 51 ids must take the graph walk, so ef_search < 51, \
-         got {walked} candidates examined"
-    );
+    let examined = examined_with_ef_searches(false, &[None, Some(50), Some(40), Some(60)]);
+    assert_eq!(examined[0], examined[1], "{examined:?}");
+    assert!(examined[2] < examined[0], "{examined:?}");
+    assert!(examined[0] < examined[3], "{examined:?}");
+}
+
+/// #2123: a filtered search gives the same results as going through all the
+/// documents, whichever segments the filter leaves something of, and also
+/// where documents were added again. Each kind of index searches exactly
+/// here: HNSW has few enough documents to score the allowed ones directly,
+/// and IVF probes all its clusters.
+#[test]
+fn a_filtered_search_gives_the_allowed_documents_of_every_segment() {
+    use laurus::vector::index::config::{FlatIndexConfig, IvfIndexConfig, VectorIndexTypeConfig};
+    use laurus::vector::index::factory::VectorIndexFactory;
+    use laurus::vector::search::filter_set::FilterSet;
+
+    let kinds = [
+        VectorIndexTypeConfig::HNSW(HnswIndexConfig {
+            dimension: 2,
+            distance_metric: DistanceMetric::Euclidean,
+            normalize_vectors: false,
+            segmented: true,
+            ..Default::default()
+        }),
+        VectorIndexTypeConfig::Flat(FlatIndexConfig {
+            dimension: 2,
+            distance_metric: DistanceMetric::Euclidean,
+            normalize_vectors: false,
+            ..Default::default()
+        }),
+        VectorIndexTypeConfig::IVF(IvfIndexConfig {
+            dimension: 2,
+            distance_metric: DistanceMetric::Euclidean,
+            normalize_vectors: false,
+            n_clusters: 4,
+            n_probe: 4,
+            ..Default::default()
+        }),
+    ];
+    // Each document is at the place of its id, in five segments. The sixth
+    // one moves the first documents away and a late one near.
+    let moved = [(3u64, 300.5f32), (4, 301.5), (170, 0.5)];
+    let mut places: Vec<f32> = (0..200).map(|i| i as f32).collect();
+    for (doc_id, x) in moved {
+        places[doc_id as usize] = x;
+    }
+
+    let filters: [(&str, Vec<u64>); 10] = [
+        ("all", (0..200).collect()),
+        ("oldest", (0..30).collect()),
+        ("newest", (180..200).collect()),
+        ("one segment", (80..120).collect()),
+        ("spread", (0..200).step_by(7).collect()),
+        ("both ends", (0..10).chain(190..200).collect()),
+        ("moved", vec![3, 4, 170]),
+        ("in the range of the moved", vec![5, 169]),
+        ("only other documents", (1_000..1_010).collect()),
+        ("none", vec![]),
+    ];
+    for kind in kinds {
+        let name = format!("{kind:?}");
+        let name = &name[..name.find('(').unwrap()];
+        let index =
+            VectorIndexFactory::create(storage() as Arc<dyn Storage>, "index", kind).unwrap();
+        let commit = |vectors: &[(u64, f32)]| {
+            let mut writer = index.writer().unwrap();
+            let vectors = vectors
+                .iter()
+                .map(|&(doc_id, x)| (doc_id, "v".to_string(), Vector::new(vec![x, 0.0])));
+            writer.add_vectors(vectors.collect()).unwrap();
+            writer.commit().unwrap();
+        };
+        for segment in 0..5u64 {
+            let ids = segment * 40..(segment + 1) * 40;
+            commit(&ids.map(|i| (i, i as f32)).collect::<Vec<_>>());
+        }
+        commit(&moved);
+
+        let searcher = index.searcher().unwrap();
+        for (filter, allowed) in &filters {
+            let mut expected = allowed.clone();
+            expected.retain(|&doc_id| doc_id < 200);
+            expected.sort_by(|&a, &b| places[a as usize].total_cmp(&places[b as usize]));
+            for top_k in [5, 500] {
+                let request = VectorIndexQuery {
+                    query: Vector::new(vec![-1.0, 0.0]),
+                    filter: Some(Arc::new(FilterSet::from_doc_ids(allowed))),
+                    ..query(0, top_k)
+                };
+                let results = searcher.search(&request).unwrap().results;
+                let found: Vec<u64> = results.iter().map(|hit| hit.doc_id).collect();
+                let expected = &expected[..top_k.min(expected.len())];
+                assert_eq!(found, expected, "{name}, {filter}, top {top_k}");
+            }
+        }
+    }
 }
 
 /// #882: pure-append workloads must not grow the segment count unboundedly

@@ -1,103 +1,79 @@
-//! Typed allow-set for filter-aware vector search (Issue
+//! Allow-set for filter-aware vector search (Issue
 //! [#739](https://github.com/mosuka/laurus/issues/739)).
 //!
-//! Filter-aware traversal (#645) and the inline Flat / IVF filters (#740) need
-//! `O(1)`/`O(log)` membership tests against the set of documents a filter
-//! matches. [`FilterSet`] is that set, in one of two representations chosen by
-//! shape:
+//! The searchers of the vector indexes need two things of the set of
+//! documents that a filter matches: whether it holds a document, for the
+//! filter-aware graph walk (#645) and the inline Flat / IVF filters (#740),
+//! and how many documents of a segment it holds, to choose how to search the
+//! segment (#2123). [`FilterSet`] gives both, over a [`RoaringTreemap`].
 //!
-//! - [`FilterSet::Bitmap`] — a [`RoaringTreemap`] behind an [`Arc`]. Used for
-//!   dense sets and, crucially, to **share** the bitmap the lexical filter
-//!   cache already built (`InvertedIndexReader::matching_doc_ids`, #578/#764)
-//!   so the engine's filtered hybrid search materialises the set once instead
-//!   of `RoaringTreemap → Vec<u64> → AHashSet`.
-//! - [`FilterSet::Hash`] — an [`AHashSet`], preserving the sparse-filter path
-//!   #645 already handles (no regression).
-//!
-//! Doc ids are the global `u64` space shared by the lexical and vector sides,
-//! so a lexical `RoaringTreemap` is usable here directly with no translation.
+//! The bitmap is behind an [`Arc`], so that a filtered search through the
+//! engine shares the one that the lexical filter cache has built (#578 /
+//! #764 / #2128) instead of copying it. Doc ids are the global `u64` space
+//! shared by the lexical and vector sides, so it needs no translation.
 
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
-use ahash::AHashSet;
 use roaring::RoaringTreemap;
 
-/// Entry count at or above which [`FilterSet::from_doc_ids`] stores a raw id
-/// list as a [`RoaringTreemap`] rather than an [`AHashSet`].
-///
-/// Below this, small/sparse filters stay on `AHashSet` (the #645 path), so
-/// there is no regression for typical selective filters. Dense filters cross
-/// the threshold and gain the bitmap's compact, branch-light membership tests.
-const DENSE_THRESHOLD: u64 = 4096;
-
-/// The set of document ids a filter matches, used for membership tests during
-/// vector search. See the module docs for the representation trade-offs.
+/// The set of document ids a filter matches. See the module docs.
 #[derive(Debug, Clone)]
-pub enum FilterSet {
-    /// Dense / shared representation. The [`Arc`] lets the lexical filter
-    /// cache's bitmap be reused without copying.
-    Bitmap(Arc<RoaringTreemap>),
-    /// Sparse representation (the #645 default).
-    Hash(AHashSet<u64>),
+pub struct FilterSet {
+    doc_ids: Arc<RoaringTreemap>,
 }
 
 impl FilterSet {
     /// Returns `true` if `id` is in the allow-set.
     pub fn contains(&self, id: u64) -> bool {
-        match self {
-            FilterSet::Bitmap(b) => b.contains(id),
-            FilterSet::Hash(h) => h.contains(&id),
-        }
+        self.doc_ids.contains(id)
     }
 
     /// Number of documents in the allow-set.
     pub fn len(&self) -> u64 {
-        match self {
-            FilterSet::Bitmap(b) => b.len(),
-            FilterSet::Hash(h) => h.len() as u64,
-        }
+        self.doc_ids.len()
     }
 
     /// Returns `true` if the allow-set is empty.
     pub fn is_empty(&self) -> bool {
-        match self {
-            FilterSet::Bitmap(b) => b.is_empty(),
-            FilterSet::Hash(h) => h.is_empty(),
-        }
+        self.doc_ids.is_empty()
     }
 
-    /// Iterate the allowed document ids.
+    /// Number of documents in the allow-set whose ids are in `range`
+    /// (Issue #2123).
     ///
-    /// Used by the HNSW tiny-allow-set brute-force path (when the set is
-    /// smaller than `ef_search`, scoring every allowed doc directly is cheaper
-    /// and exact). Iteration order is unspecified.
-    pub fn iter(&self) -> Box<dyn Iterator<Item = u64> + '_> {
-        match self {
-            FilterSet::Bitmap(b) => Box::new(b.iter()),
-            FilterSet::Hash(h) => Box::new(h.iter().copied()),
-        }
+    /// With the range of a segment
+    /// ([`VectorIndexReader::doc_id_range`](crate::vector::reader::VectorIndexReader::doc_id_range)),
+    /// this is the most documents that a search of the segment can return.
+    /// It does not go through the documents one by one.
+    pub fn count_in(&self, range: RangeInclusive<u64>) -> u64 {
+        self.doc_ids.range_cardinality(range)
+    }
+
+    /// The documents in the allow-set whose ids are in `range`, in
+    /// ascending order (Issue #2123).
+    pub fn iter_in(&self, range: RangeInclusive<u64>) -> impl Iterator<Item = u64> + '_ {
+        let (first, last) = range.into_inner();
+        let mut doc_ids = self.doc_ids.iter();
+        doc_ids.advance_to(first);
+        doc_ids.take_while(move |&doc_id| doc_id <= last)
     }
 
     /// Wrap an already-built [`RoaringTreemap`] (e.g. from the lexical filter
-    /// cache) as a [`FilterSet::Bitmap`] without copying the set.
+    /// cache) without copying the set.
     pub fn from_bitmap(bitmap: Arc<RoaringTreemap>) -> Self {
-        FilterSet::Bitmap(bitmap)
+        Self { doc_ids: bitmap }
     }
 
-    /// Build a [`FilterSet`] from a raw id list, picking the representation by
-    /// size: a [`RoaringTreemap`] when `ids.len() >= DENSE_THRESHOLD`, else an
-    /// [`AHashSet`]. Used for the external `allowed_ids: Vec<u64>` path; the
-    /// engine prefers [`from_bitmap`](Self::from_bitmap) to share the cached set.
+    /// Build a [`FilterSet`] from a raw id list. Used for the external
+    /// `allowed_ids: Vec<u64>` path; the engine prefers
+    /// [`from_bitmap`](Self::from_bitmap) to share the cached set.
     ///
     /// # Arguments
     ///
     /// * `ids` - The allowed document ids (order/duplicates are irrelevant).
     pub fn from_doc_ids(ids: &[u64]) -> Self {
-        if ids.len() as u64 >= DENSE_THRESHOLD {
-            FilterSet::Bitmap(Arc::new(ids.iter().copied().collect()))
-        } else {
-            FilterSet::Hash(ids.iter().copied().collect())
-        }
+        Self::from_bitmap(Arc::new(ids.iter().copied().collect()))
     }
 }
 
@@ -106,49 +82,61 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hash_variant_membership() {
-        let fs = FilterSet::Hash([1u64, 5, 9].into_iter().collect());
-        assert!(fs.contains(5));
-        assert!(!fs.contains(6));
-        assert_eq!(fs.len(), 3);
-        assert!(!fs.is_empty());
+    fn membership() {
+        let shared = Arc::new([1u64, 5, 9].into_iter().collect());
+        for set in [
+            FilterSet::from_doc_ids(&[9, 1, 5, 5]),
+            FilterSet::from_bitmap(shared),
+        ] {
+            assert!(set.contains(5));
+            assert!(!set.contains(6));
+            assert_eq!(set.len(), 3);
+            assert!(!set.is_empty());
+        }
+        assert!(FilterSet::from_doc_ids(&[]).is_empty());
     }
 
+    /// Issue #2123: counting and iterating within a range give what looking
+    /// at each document gives, also where the range starts or ends between
+    /// two documents, and across the 32-bit halves that the treemap splits
+    /// the ids into.
     #[test]
-    fn bitmap_variant_membership() {
-        let fs = FilterSet::from_bitmap(Arc::new([1u64, 5, 9].into_iter().collect()));
-        assert!(fs.contains(5));
-        assert!(!fs.contains(6));
-        assert_eq!(fs.len(), 3);
-        assert!(!fs.is_empty());
-    }
+    fn a_range_holds_the_documents_between_its_ends() {
+        const HIGH: u64 = 1 << 32;
+        let mut ids: Vec<u64> = (0..2_000).map(|i| i * 3).collect();
+        ids.extend((HIGH - 5)..(HIGH + 5));
+        ids.extend([3 * HIGH, 3 * HIGH + 70_000, u64::MAX]);
+        let set = FilterSet::from_doc_ids(&ids);
 
-    #[test]
-    fn from_doc_ids_picks_hash_when_sparse() {
-        let fs = FilterSet::from_doc_ids(&[3, 7, 15]);
-        assert!(matches!(fs, FilterSet::Hash(_)));
-        assert!(fs.contains(7));
-        assert!(!fs.contains(8));
-    }
-
-    #[test]
-    fn from_doc_ids_picks_bitmap_when_dense() {
-        let ids: Vec<u64> = (0..DENSE_THRESHOLD).collect();
-        let fs = FilterSet::from_doc_ids(&ids);
-        assert!(matches!(fs, FilterSet::Bitmap(_)));
-        assert_eq!(fs.len(), DENSE_THRESHOLD);
-        assert!(fs.contains(0));
-        assert!(fs.contains(DENSE_THRESHOLD - 1));
-        assert!(!fs.contains(DENSE_THRESHOLD));
-    }
-
-    #[test]
-    fn both_variants_agree_on_membership() {
-        let ids: Vec<u64> = vec![2, 4, 8, 16, 32, 64];
-        let hash = FilterSet::Hash(ids.iter().copied().collect());
-        let bitmap = FilterSet::from_bitmap(Arc::new(ids.iter().copied().collect()));
-        for id in 0..70u64 {
-            assert_eq!(hash.contains(id), bitmap.contains(id), "disagree on {id}");
+        let ends = [
+            0,
+            1,
+            3,
+            2_999,
+            5_997,
+            5_998,
+            HIGH - 6,
+            HIGH - 1,
+            HIGH,
+            HIGH + 4,
+            2 * HIGH,
+            3 * HIGH,
+            3 * HIGH + 70_001,
+            u64::MAX,
+        ];
+        for first in ends {
+            for last in ends {
+                let range = first..=last;
+                let expected: Vec<u64> = ids
+                    .iter()
+                    .copied()
+                    .filter(|doc_id| range.contains(doc_id))
+                    .collect();
+                let found: Vec<u64> = set.iter_in(range.clone()).collect();
+                assert_eq!(found, expected, "{range:?}");
+                let count = set.count_in(range.clone());
+                assert_eq!(count, expected.len() as u64, "{range:?}");
+            }
         }
     }
 }

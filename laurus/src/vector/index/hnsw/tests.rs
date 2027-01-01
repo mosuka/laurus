@@ -159,17 +159,130 @@ fn two_hop_prefetch_lookahead_does_not_change_search_results() -> Result<()> {
     // connectivity guarantee) -- this exercises `search_graph`'s other
     // branch with the same lookahead code active.
     use crate::vector::search::filter_set::FilterSet;
-    use ahash::AHashSet;
     use std::sync::Arc;
-    let allow: AHashSet<u64> = [5u64, 50, 150, 250, 300].into_iter().collect();
+    let allow = FilterSet::from_doc_ids(&[5, 50, 150, 250, 300]);
     let filtered_request = VectorIndexQuery::new(query)
         .top_k(1)
         .field_name("test".to_string())
-        .filter(Arc::new(FilterSet::Hash(allow)));
+        .filter(Arc::new(allow));
     let filtered_results = searcher.search(&filtered_request)?;
     assert_eq!(filtered_results.results.len(), 1);
     assert_eq!(filtered_results.results[0].doc_id, 300);
 
+    Ok(())
+}
+
+/// Issue #2123: the allowed documents are scored without the graph where
+/// those in the range of the segment are no more than `ef_search`, however
+/// many the filter allows in the other segments.
+#[test]
+fn counts_the_allowed_documents_in_the_range_of_the_segment() -> Result<()> {
+    use crate::vector::index::hnsw::searcher::HnswSearcher;
+    use crate::vector::search::filter_set::FilterSet;
+    use crate::vector::search::searcher::{VectorIndexQuery, VectorIndexSearcher};
+
+    let storage = StorageFactory::create(StorageConfig::Memory(MemoryStorageConfig::default()))?;
+    let config = HnswIndexConfig {
+        dimension: 2,
+        distance_metric: DistanceMetric::Euclidean,
+        normalize_vectors: false,
+        ..Default::default()
+    };
+    let index = HnswIndex::create(storage, "segment", config)?;
+    let mut writer = index.writer()?;
+    let place = |doc_id: u64| Vector::new(vec![doc_id as f32, 0.0]);
+    let vectors = (1_000..1_300).map(|doc_id| (doc_id, "f".to_string(), place(doc_id)));
+    writer.build(vectors.collect())?;
+    writer.finalize()?;
+    writer.commit()?;
+    let searcher = HnswSearcher::new(index.reader()?)?;
+
+    let in_segment = [1_005, 1_100, 1_299];
+    let mut allowed: Vec<u64> = (0..1_000).chain(1_300..2_000).collect();
+    for (allow_here, hits) in [(&in_segment[..], vec![1_299, 1_100, 1_005]), (&[], vec![])] {
+        allowed.truncate(1_700);
+        allowed.extend(allow_here);
+        let mut request = VectorIndexQuery::new(place(1_299))
+            .top_k(10)
+            .field_name("f".to_string())
+            .filter(Arc::new(FilterSet::from_doc_ids(&allowed)));
+        request.params.ef_search = Some(10);
+        let results = searcher.search(&request)?;
+        let found: Vec<u64> = results.results.iter().map(|hit| hit.doc_id).collect();
+        assert_eq!(found, hits);
+        assert_eq!(results.candidates_examined, allow_here.len());
+    }
+    Ok(())
+}
+
+/// Issue #2123: scoring the allowed documents without the graph stops at the
+/// time limit, and a search that allows partial results keeps what it scored.
+#[test]
+fn scoring_the_allowed_documents_stops_at_the_time_limit() -> Result<()> {
+    use std::time::Duration;
+
+    use crate::engine::interrupt::{CancelFlag, Interrupt, Site, test_hooks};
+    use crate::vector::index::hnsw::searcher::HnswSearcher;
+    use crate::vector::search::filter_set::FilterSet;
+    use crate::vector::search::searcher::{VectorIndexQuery, VectorIndexSearcher};
+
+    let storage = StorageFactory::create(StorageConfig::Memory(MemoryStorageConfig::default()))?;
+    let config = HnswIndexConfig {
+        dimension: 2,
+        distance_metric: DistanceMetric::Euclidean,
+        normalize_vectors: false,
+        // Tells 600 places apart, which 8 bits do not.
+        quantization_method: crate::QuantizationMethod::Float16,
+        ..Default::default()
+    };
+    let index = HnswIndex::create(storage, "segment", config)?;
+    let mut writer = index.writer()?;
+    let place = |doc_id: u64| Vector::new(vec![doc_id as f32, 0.0]);
+    let vectors = (0..600).map(|doc_id| (doc_id, "f".to_string(), place(doc_id)));
+    writer.build(vectors.collect())?;
+    writer.finalize()?;
+    writer.commit()?;
+    let searcher = HnswSearcher::new(index.reader()?)?;
+
+    // The nearest documents have the greatest ids, and are scored last.
+    let allowed: Vec<u64> = (0..600).collect();
+    let mut request = VectorIndexQuery::new(place(1_000))
+        .top_k(1)
+        .field_name("f".to_string())
+        .filter(Arc::new(FilterSet::from_doc_ids(&allowed)));
+    request.params.ef_search = Some(600);
+    // The checks are at the first document, and after 256 and 512.
+    for (nth, scored) in [(1, 0), (2, 256), (3, 512), (4, 600)] {
+        for partial in [true, false] {
+            let flag = CancelFlag::new();
+            let _armed = test_hooks::expire(&flag, Site::VectorScan, nth);
+            let mut interrupt =
+                Interrupt::after(Duration::from_secs(3600), "a limit").cancelled_by(&flag);
+            if partial {
+                interrupt = interrupt.for_partial_results();
+            }
+            let results = {
+                let _entered = interrupt.enter();
+                searcher.search(&request)
+            };
+            if scored < 600 && !partial {
+                let err = results.unwrap_err();
+                assert!(
+                    matches!(err, crate::LaurusError::DeadlineExceeded(_)),
+                    "{err}"
+                );
+                continue;
+            }
+            let results = results?;
+            let found: Vec<u64> = results.results.iter().map(|hit| hit.doc_id).collect();
+            let nearest: Vec<u64> = (0..scored as u64).last().into_iter().collect();
+            assert_eq!(found, nearest, "check {nth}");
+            assert_eq!(results.candidates_examined, scored, "check {nth}");
+            let cut = interrupt.cut().and_then(|cut| cut.site);
+            let expected = (scored < 600).then_some(Site::VectorScan);
+            assert_eq!(cut, expected, "check {nth}");
+        }
+    }
     Ok(())
 }
 

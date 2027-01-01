@@ -1409,9 +1409,8 @@ impl VectorStore {
         // (by Arc clone) across the 1 → N field expansion below and reused by
         // the inline Flat / IVF filters and the post-filter. The Engine path
         // hands us a pre-built `Arc<RoaringTreemap>` (`allowed_filter`) from the
-        // lexical filter cache, which we wrap as a `FilterSet::Bitmap` without
-        // copying; external callers pass `allowed_ids: Vec<u64>`, from which we
-        // pick a representation by shape.
+        // lexical filter cache, which we wrap without copying; external callers
+        // pass `allowed_ids: Vec<u64>`, from which we build one.
         let filter_set: Option<std::sync::Arc<FilterSet>> =
             if let Some(bitmap) = request.params.allowed_filter.as_ref() {
                 Some(std::sync::Arc::new(FilterSet::from_bitmap(bitmap.clone())))
