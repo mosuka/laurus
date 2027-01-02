@@ -94,9 +94,6 @@ pub struct VectorIndexConfig {
     /// Deletion maintenance configuration.
     pub deletion_config: DeletionConfig,
 
-    /// Shard ID for the collection.
-    pub shard_id: u16,
-
     /// Metadata index configuration (LexicalStore).
     pub metadata_config: LexicalIndexConfig,
 }
@@ -109,7 +106,6 @@ impl std::fmt::Debug for VectorIndexConfig {
             .field("metadata", &self.metadata)
             .field("embedder", &format_args!("{:?}", self.embedder))
             .field("deletion_config", &self.deletion_config)
-            .field("shard_id", &self.shard_id)
             .field("metadata_config", &self.metadata_config)
             .finish()
     }
@@ -256,7 +252,6 @@ pub struct VectorIndexConfigBuilder {
     metadata: HashMap<String, serde_json::Value>,
     embedder: Option<Arc<dyn Embedder>>,
     deletion_config: Option<DeletionConfig>,
-    shard_id: Option<u16>,
     metadata_config: Option<LexicalIndexConfig>,
 }
 
@@ -269,7 +264,6 @@ impl VectorIndexConfigBuilder {
             metadata: HashMap::new(),
             embedder: None,
             deletion_config: None,
-            shard_id: None,
             metadata_config: None,
         }
     }
@@ -362,12 +356,6 @@ impl VectorIndexConfigBuilder {
         self
     }
 
-    /// Set shard ID.
-    pub fn shard_id(mut self, shard_id: u16) -> Self {
-        self.shard_id = Some(shard_id);
-        self
-    }
-
     /// Set metadata index configuration.
     pub fn metadata_config(mut self, config: LexicalIndexConfig) -> Self {
         self.metadata_config = Some(config);
@@ -388,7 +376,6 @@ impl VectorIndexConfigBuilder {
             metadata: self.metadata,
             embedder,
             deletion_config: self.deletion_config.unwrap_or_default(),
-            shard_id: self.shard_id.unwrap_or(0),
             metadata_config: self.metadata_config.unwrap_or_default(),
         };
         config.validate()?;
@@ -415,7 +402,6 @@ impl Serialize for VectorIndexConfig {
         state.serialize_field("default_fields", &self.default_fields)?;
         state.serialize_field("metadata", &self.metadata)?;
         state.serialize_field("deletion_config", &self.deletion_config)?;
-        state.serialize_field("shard_id", &self.shard_id)?;
         state.serialize_field("metadata_config", &self.metadata_config)?;
         state.end()
     }
@@ -436,8 +422,6 @@ impl<'de> Deserialize<'de> for VectorIndexConfig {
             #[serde(default)]
             deletion_config: DeletionConfig,
             #[serde(default)]
-            shard_id: u16,
-            #[serde(default)]
             metadata_config: LexicalIndexConfig,
         }
 
@@ -447,7 +431,6 @@ impl<'de> Deserialize<'de> for VectorIndexConfig {
             default_fields: helper.default_fields,
             metadata: helper.metadata,
             deletion_config: helper.deletion_config,
-            shard_id: helper.shard_id,
             metadata_config: helper.metadata_config,
             // Default to PrecomputedEmbedder; can be replaced programmatically
             embedder: Arc::new(PrecomputedEmbedder::new()),

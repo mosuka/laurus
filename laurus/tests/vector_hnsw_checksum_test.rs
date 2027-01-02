@@ -106,7 +106,6 @@ fn make_config() -> VectorIndexConfig {
             auto_compaction: false,
             ..Default::default()
         },
-        shard_id: 0,
         metadata_config: LexicalIndexConfig::default(),
     }
 }

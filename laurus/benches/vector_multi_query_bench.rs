@@ -113,7 +113,6 @@ fn build_store_with_dataset(dimension: usize, n: usize) -> laurus::vector::Vecto
             default_fields: vec!["vector_field".to_string()],
             metadata: std::collections::HashMap::new(),
             deletion_config: laurus::DeletionConfig::default(),
-            shard_id: 0,
             metadata_config: LexicalIndexConfig::default(),
         };
         let store = laurus::vector::VectorStore::new(storage, config).unwrap();

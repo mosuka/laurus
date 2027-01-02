@@ -72,7 +72,6 @@ async fn test_vector_segment_integration() {
         default_fields: vec!["vector_field".to_string()],
         metadata: std::collections::HashMap::new(),
         deletion_config: laurus::DeletionConfig::default(),
-        shard_id: 0,
         metadata_config: LexicalIndexConfig::default(),
     };
 
@@ -179,7 +178,6 @@ async fn test_pq_quantizer_honored_through_engine_commit() {
         default_fields: vec!["vector_field".to_string()],
         metadata: std::collections::HashMap::new(),
         deletion_config: laurus::DeletionConfig::default(),
-        shard_id: 0,
         metadata_config: LexicalIndexConfig::default(),
     };
 
