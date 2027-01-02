@@ -166,6 +166,7 @@ the default per-record durability.
 | `NumericRangeQuery(field, min, max)` | Numeric range (int or float) |
 | `GeoDistanceQuery.within_radius(field, lat, lon, distance_m)` | Geo-distance radius search |
 | `GeoBoundingBoxQuery.within_bounding_box(field, min_lat, min_lon, max_lat, max_lon)` | Geo bounding-box search |
+| `GeoNearestQuery.k_nearest(field, lat, lon, k)` | Geo k-nearest neighbours |
 | `GeoPolygonQuery.within_polygon(field, exterior, holes=None)` | Geo polygon search, with holes; vertices `{"lat": ..., "lon": ...}` |
 | `GeoPolylineQuery.within_distance(field, vertices, distance_m)` | Geo distance-to-polyline search |
 | `Geo3dDistanceQuery.within_sphere(field, x, y, z, distance_m)` | 3D ECEF sphere search |

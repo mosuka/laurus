@@ -9,8 +9,8 @@ use laurus::lexical::span::{SpanQueryBuilder, SpanQueryWrapper};
 use laurus::lexical::{
     BooleanQuery, DateTimeRangeQuery, FuzzyQuery, Geo3dBoundingBoxQuery, Geo3dDistanceQuery,
     Geo3dNearestQuery, Geo3dPolygon, Geo3dPolygonQuery, Geo3dPolyline, Geo3dPolylineQuery,
-    GeoBoundingBoxQuery, GeoDistanceQuery, GeoPolygonQuery, GeoPolylineQuery, NumericRangeQuery,
-    PhraseQuery, TermQuery, WildcardQuery,
+    GeoBoundingBoxQuery, GeoDistanceQuery, GeoNearestQuery, GeoPoint, GeoPolygonQuery,
+    GeoPolylineQuery, NumericRangeQuery, PhraseQuery, TermQuery, WildcardQuery,
 };
 use laurus::vector::Vector;
 use laurus::vector::store::request::QueryVector;
@@ -29,7 +29,7 @@ use crate::errors::laurus_err;
 ///
 /// Supports: `TermQuery`, `PhraseQuery`, `FuzzyQuery`, `WildcardQuery`,
 /// `NumericRangeQuery`, `GeoDistanceQuery`, `GeoBoundingBoxQuery`,
-/// `GeoPolygonQuery`, `GeoPolylineQuery`, `Geo3dDistanceQuery`,
+/// `GeoNearestQuery`, `GeoPolygonQuery`, `GeoPolylineQuery`, `Geo3dDistanceQuery`,
 /// `Geo3dBoundingBoxQuery`, `Geo3dNearestQuery`, `Geo3dPolylineQuery`,
 /// `Geo3dPolygonQuery`, `BooleanQuery`, `SpanQuery`.
 pub fn extract_lexical_query(
@@ -64,6 +64,9 @@ pub fn extract_lexical_query(
     }
     if let Ok(q) = obj.extract::<PyRef<PyGeoBoundingBoxQuery>>() {
         return q.build().map_err(|e| PyValueError::new_err(e.to_string()));
+    }
+    if let Ok(q) = obj.extract::<PyRef<PyGeoNearestQuery>>() {
+        return Ok(Box::new(q.query.clone()));
     }
     if let Ok(q) = obj.extract::<PyRef<PyGeoPolygonQuery>>() {
         return Ok(Box::new(q.query.clone()));
@@ -620,6 +623,80 @@ impl PyGeoBoundingBoxQuery {
             self.max_lat,
             self.max_lon,
         )?))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GeoNearestQuery
+// ---------------------------------------------------------------------------
+
+/// Matches the `k` documents with a point of a `Geo` field nearest to a
+/// point, as `geo_nearest` in the DSL does.
+///
+/// In a `BooleanQuery`, the `k` nearest of the documents that match its
+/// other `must` clauses and none of its `must_not` clauses; a `should`
+/// clause beside a `must` one does not narrow them. The distance is along
+/// the surface, and a hit `d` meters away scores `1 / (1 + d / 1000)`.
+///
+/// ## Example
+///
+/// ```python
+/// # The 10 cafes nearest to Tokyo Station, none farther than 5 km
+/// bq = laurus.BooleanQuery()
+/// bq.must(laurus.TermQuery("category", "cafe"))
+/// bq.must(
+///     laurus.GeoNearestQuery.k_nearest(
+///         "location", 35.6812, 139.7671, 10, max_radius_m=5_000.0,
+///     )
+/// )
+/// ```
+#[pyclass(name = "GeoNearestQuery")]
+pub struct PyGeoNearestQuery {
+    pub query: GeoNearestQuery,
+}
+
+#[pymethods]
+impl PyGeoNearestQuery {
+    /// Create a k-nearest-neighbours query.
+    ///
+    /// Args:
+    ///     field: Geo field name.
+    ///     lat: Center latitude.
+    ///     lon: Center longitude.
+    ///     k: Number of nearest neighbours to return: the nearest of the
+    ///         documents that match the clauses beside the query.
+    ///     max_radius_m: The largest distance of a match in meters (default:
+    ///         any distance). Optional.
+    ///
+    /// Raises:
+    ///     ValueError: If the latitude or longitude is out of range.
+    #[staticmethod]
+    #[pyo3(signature = (field, lat, lon, k, *, max_radius_m=None))]
+    pub fn k_nearest(
+        field: String,
+        lat: f64,
+        lon: f64,
+        k: usize,
+        max_radius_m: Option<f64>,
+    ) -> PyResult<Self> {
+        let center =
+            GeoPoint::try_new(lat, lon).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let mut query = GeoNearestQuery::new(field, center, k);
+        if let Some(radius) = max_radius_m {
+            query = query.with_max_radius(radius);
+        }
+        Ok(Self { query })
+    }
+
+    fn __repr__(&self) -> String {
+        let center = self.query.center();
+        format!(
+            "GeoNearestQuery.k_nearest(field='{}', lat={}, lon={}, k={})",
+            self.query.field(),
+            center.lat,
+            center.lon,
+            self.query.k()
+        )
     }
 }
 

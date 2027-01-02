@@ -684,6 +684,35 @@ GeoBoundingBoxQuery.within_bounding_box(
 ±180° を通って `max_lon` までの範囲です（GeoJSON、RFC 7946 と同じ規約）。端がちょうど
 ±180° のときは、もう一方の符号で保存された点にもマッチします。
 
+### GeoNearestQuery
+
+```python
+GeoNearestQuery.k_nearest(
+    field: str, lat: float, lon: float, k: int,
+    *,
+    max_radius_m: float | None = None,
+)
+```
+
+`Geo` フィールドへの k 最近傍検索で、[クエリ DSL](../concepts/query_dsl.md) の
+`geo_nearest` と同じです（Issue #2142）。`(lat, lon)` に最も近い `k` 件を返します。
+Boolean クエリでほかの句と並べると、それらの句に合うドキュメントの中から選びます
+（[どの句が効くか](../concepts/search/lexical_search.md#geonearestquery)）。
+`max_radius_m` メートルより遠いドキュメントは返しません。`d` メートル離れた
+ドキュメントの点数は `1 / (1 + d / 1000)` です。
+
+緯度か経度が範囲外のときは、クエリを作る時点で `ValueError` を送出します。
+
+```python
+# 東京駅に近いカフェ 10 件。5 km より遠いものは含まない
+q = laurus.BooleanQuery()
+q.must(laurus.TermQuery("category", "cafe"))
+q.must(laurus.GeoNearestQuery.k_nearest(
+    "location", 35.6812, 139.7671, 10, max_radius_m=5_000.0,
+))
+results = index.search(q, limit=10).results
+```
+
 ### GeoPolygonQuery
 
 ```python

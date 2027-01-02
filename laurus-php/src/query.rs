@@ -19,8 +19,8 @@ use laurus::lexical::span::{SpanQueryBuilder, SpanQueryWrapper};
 use laurus::lexical::{
     BooleanQuery, DateTimeRangeQuery, FuzzyQuery, Geo3dBoundingBoxQuery, Geo3dDistanceQuery,
     Geo3dNearestQuery, Geo3dPolygon, Geo3dPolygonQuery, Geo3dPolyline, Geo3dPolylineQuery,
-    GeoBoundingBoxQuery, GeoDistanceQuery, GeoPolygonQuery, GeoPolylineQuery, NumericRangeQuery,
-    NumericType, PhraseQuery, TermQuery, WildcardQuery,
+    GeoBoundingBoxQuery, GeoDistanceQuery, GeoNearestQuery, GeoPoint, GeoPolygonQuery,
+    GeoPolylineQuery, NumericRangeQuery, NumericType, PhraseQuery, TermQuery, WildcardQuery,
 };
 use laurus::vector::Vector;
 use laurus::vector::store::request::QueryVector;
@@ -36,8 +36,9 @@ use crate::errors::laurus_err;
 /// Extract a Laurus lexical query from an arbitrary PHP Zval.
 ///
 /// Supports: `TermQuery`, `PhraseQuery`, `FuzzyQuery`, `WildcardQuery`,
-/// `NumericRangeQuery`, `GeoDistanceQuery`, `GeoBoundingBoxQuery`, `Geo3dDistanceQuery`,
-/// `Geo3dBoundingBoxQuery`, `Geo3dNearestQuery`, `BooleanQuery`, `SpanQuery`.
+/// `NumericRangeQuery`, `GeoDistanceQuery`, `GeoBoundingBoxQuery`, `GeoNearestQuery`,
+/// `Geo3dDistanceQuery`, `Geo3dBoundingBoxQuery`, `Geo3dNearestQuery`, `BooleanQuery`,
+/// `SpanQuery`.
 ///
 /// # Arguments
 ///
@@ -88,6 +89,10 @@ pub fn extract_lexical_query(zv: &Zval) -> PhpResult<Box<dyn laurus::lexical::Qu
         return q
             .build()
             .map_err(|e| ext_php_rs::exception::PhpException::from_message(e.to_string()));
+    }
+    if let Some(obj) = <&ZendClassObject<PhpGeoNearestQuery>>::from_zval(zv) {
+        let q: &PhpGeoNearestQuery = obj;
+        return Ok(Box::new(q.query.clone()));
     }
     if let Some(obj) = <&ZendClassObject<PhpGeo3dDistanceQuery>>::from_zval(zv) {
         let q: &PhpGeo3dDistanceQuery = obj;
@@ -724,6 +729,71 @@ impl PhpGeoBoundingBoxQuery {
             self.max_lat,
             self.max_lon,
         )?))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GeoNearestQuery
+// ---------------------------------------------------------------------------
+
+/// K-nearest-neighbours query over a `Geo` field
+/// (`Laurus\GeoNearestQuery`), as `geo_nearest` in the DSL.
+///
+/// In a `BooleanQuery`, matches the `k` nearest of the documents that match
+/// its other `must` clauses and none of its `mustNot` clauses; a `should`
+/// clause beside a `must` one does not narrow them. The distance is along
+/// the surface, and a hit `d` meters away scores `1 / (1 + d / 1000)`.
+/// Construct via the `kNearest` static factory.
+#[php_class]
+#[php(name = "Laurus\\GeoNearestQuery")]
+pub struct PhpGeoNearestQuery {
+    pub query: GeoNearestQuery,
+}
+
+#[php_impl]
+impl PhpGeoNearestQuery {
+    /// Create a k-nearest-neighbours query.
+    ///
+    /// # Arguments
+    ///
+    /// * `field` - Geo field name.
+    /// * `lat` - Center latitude.
+    /// * `lon` - Center longitude.
+    /// * `k` - Number of nearest neighbours to return: the nearest of the
+    ///   documents that match the clauses beside the query.
+    /// * `maxRadiusM` - The largest distance of a match in meters (optional,
+    ///   default: any distance).
+    ///
+    /// # Errors
+    ///
+    /// Throws `\ValueError` if `k` is outside `0..=4294967295`, or the
+    /// latitude or longitude is out of range.
+    pub fn k_nearest(
+        field: String,
+        lat: f64,
+        lon: f64,
+        k: i64,
+        maxRadiusM: Option<f64>,
+    ) -> PhpResult<Self> {
+        let k = u32_param("GeoNearestQuery::kNearest", "k", k)?;
+        let center = GeoPoint::try_new(lat, lon).map_err(|e| value_error(e.to_string()))?;
+        let mut query = GeoNearestQuery::new(field, center, k as usize);
+        if let Some(radius) = maxRadiusM {
+            query = query.with_max_radius(radius);
+        }
+        Ok(Self { query })
+    }
+
+    /// Return a string representation.
+    pub fn __to_string(&self) -> String {
+        let center = self.query.center();
+        format!(
+            "GeoNearestQuery.kNearest(field='{}', lat={}, lon={}, k={})",
+            self.query.field(),
+            center.lat,
+            center.lon,
+            self.query.k()
+        )
     }
 }
 

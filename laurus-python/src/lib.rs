@@ -26,9 +26,9 @@ use pyo3::wrap_pyfunction;
 use query::{
     PyBooleanQuery, PyDateTimeRangeQuery, PyFuzzyQuery, PyGeo3dBoundingBoxQuery,
     PyGeo3dDistanceQuery, PyGeo3dNearestQuery, PyGeo3dPolygonQuery, PyGeo3dPolylineQuery,
-    PyGeoBoundingBoxQuery, PyGeoDistanceQuery, PyGeoPolygonQuery, PyGeoPolylineQuery,
-    PyNumericRangeQuery, PyPhraseQuery, PySpanQuery, PyTermQuery, PyVectorQuery, PyVectorTextQuery,
-    PyWildcardQuery,
+    PyGeoBoundingBoxQuery, PyGeoDistanceQuery, PyGeoNearestQuery, PyGeoPolygonQuery,
+    PyGeoPolylineQuery, PyNumericRangeQuery, PyPhraseQuery, PySpanQuery, PyTermQuery,
+    PyVectorQuery, PyVectorTextQuery, PyWildcardQuery,
 };
 use schema::PySchema;
 use search::{
@@ -96,6 +96,7 @@ fn laurus(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDateTimeRangeQuery>()?;
     m.add_class::<PyGeoDistanceQuery>()?;
     m.add_class::<PyGeoBoundingBoxQuery>()?;
+    m.add_class::<PyGeoNearestQuery>()?;
     m.add_class::<PyGeoPolygonQuery>()?;
     m.add_class::<PyGeoPolylineQuery>()?;
     m.add_class::<PyGeo3dDistanceQuery>()?;

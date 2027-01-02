@@ -14,6 +14,7 @@ import {
   CommitPolicy,
   FuzzyQuery,
   Geo3dNearestQuery,
+  GeoNearestQuery,
   Index,
   Schema,
   SearchRequest,
@@ -82,6 +83,7 @@ const CASES = [
   ["Index.searchBatch", "offset", (v) => index.searchBatch(["title:rust"], 10, v)],
   ["FuzzyQuery", "maxEdits", (v) => new FuzzyQuery("title", "rust", v)],
   ["Geo3dNearestQuery.kNearest", "k", (v) => Geo3dNearestQuery.kNearest("p", 0, 0, 0, v)],
+  ["GeoNearestQuery.kNearest", "k", (v) => GeoNearestQuery.kNearest("g", 0, 0, v)],
   ["SpanQuery.near", "slop", (v) => SpanQuery.near("title", ["rust", "is"], v)],
   [
     "SpanQuery.nearSpans",

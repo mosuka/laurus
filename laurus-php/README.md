@@ -175,6 +175,7 @@ Every parameter after `name` (and `dimension` for vector fields) has a default, 
 | `DateTimeRangeQuery(field, min, max)` | DateTime range, both bounds inclusive; `null` for an open bound |
 | `GeoDistanceQuery::withinRadius(field, lat, lon, distanceM)` | Geo-distance radius search (the distance in metres) |
 | `GeoBoundingBoxQuery::withinBoundingBox(field, minLat, minLon, maxLat, maxLon)` | Geo bounding box search |
+| `GeoNearestQuery::kNearest(field, lat, lon, k)` | Geo k-nearest neighbours |
 | `GeoPolygonQuery::withinPolygon(field, exterior, holes)` | Geo polygon search, with holes; vertices `['lat' => ..., 'lon' => ...]` |
 | `GeoPolylineQuery::withinDistance(field, vertices, distanceM)` | Geo distance-to-polyline search |
 | `Geo3dDistanceQuery::withinSphere(field, x, y, z, distanceM)` | 3D ECEF sphere search |

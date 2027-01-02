@@ -703,6 +703,38 @@ With `minLon > maxLon` the box crosses the antimeridian (±180°): it runs east
 from `minLon` through ±180° to `maxLon`, as in GeoJSON (RFC 7946). An edge on
 exactly ±180° also matches points stored with the other sign.
 
+### GeoNearestQuery
+
+```typescript
+GeoNearestQuery.kNearest(
+  field: string, lat: number, lon: number,
+  k: number,
+  maxRadiusM?: number,
+): GeoNearestQuery
+```
+
+k-nearest-neighbour search over a `Geo` field, as `geo_nearest` in the
+[query DSL](../concepts/query_dsl.md) (Issue #2142): the `k` documents closest
+to `(lat, lon)`, of those that match the other clauses of the Boolean query it
+is in ([which ones count](../concepts/search/lexical_search.md#geonearestquery)).
+No document farther than `maxRadiusM` metres matches. A hit `d` metres away
+scores `1 / (1 + d / 1000)`.
+
+Throws when the query is built if the latitude or longitude is out of range, or
+`k` is not an integer from 0 to 4294967295.
+
+```javascript
+// The 10 cafes nearest to Tokyo Station, none farther than 5 km
+const bq = new BooleanQuery();
+bq.mustTerm(new TermQuery("category", "cafe"));
+bq.mustGeoNearest(
+  GeoNearestQuery.kNearest("location", 35.6812, 139.7671, 10, 5_000.0),
+);
+const req = new SearchRequest({ limit: 10 });
+req.setLexicalBoolean(bq);
+const { results } = await index.searchWithRequest(req);
+```
+
 ### GeoPolygonQuery
 
 ```typescript
@@ -862,7 +894,7 @@ class BooleanQuery {
   constructor();
   // For each query type X in
   //   { Term, Phrase, Fuzzy, Wildcard, NumericRange, DateTimeRange,
-  //     GeoDistance, GeoBoundingBox, GeoPolygon, GeoPolyline,
+  //     GeoDistance, GeoBoundingBox, GeoNearest, GeoPolygon, GeoPolyline,
   //     Geo3dDistance, Geo3dBoundingBox, Geo3dNearest, Geo3dPolyline,
   //     Geo3dPolygon, Boolean, Span }:
   mustX(query: X): void;
@@ -876,7 +908,7 @@ takes an instance of a specific query class — for example,
 `mustTerm(new TermQuery("body", "rust"))` or
 `shouldGeo3dNearest(Geo3dNearestQuery.kNearest(...))`.
 
-The Node.js binding exposes 51 per-type methods (17 query types × 3
+The Node.js binding exposes 54 per-type methods (18 query types × 3
 polarities) instead of a single polymorphic `must(query)` because of a
 limitation in `napi-derive`'s validation of `Either<&T, ...>` arguments
 for classes with `js_name` overrides.
@@ -998,17 +1030,16 @@ options was taken as empty options.
 ### Lexical setters (per type)
 
 For each query type `X` in `{ Term, Phrase, Fuzzy, Wildcard, NumericRange,
-DateTimeRange, GeoDistance, GeoBoundingBox, GeoPolygon, GeoPolyline,
-Geo3dDistance, Geo3dBoundingBox, Geo3dNearest, Geo3dPolyline, Geo3dPolygon,
-Boolean, Span }`,
-the request exposes:
+DateTimeRange, GeoDistance, GeoBoundingBox, GeoNearest, GeoPolygon,
+GeoPolyline, Geo3dDistance, Geo3dBoundingBox, Geo3dNearest, Geo3dPolyline,
+Geo3dPolygon, Boolean, Span }`, the request exposes:
 
 | Method | Description |
 | :--- | :--- |
 | `setLexicalX(query: X)` | Set the lexical component for an explicit hybrid request. |
 | `setFilterX(query: X)` | Set the post-scoring filter component. |
 
-That is, 34 per-type setters in total (17 lexical + 17 filter), in addition
+That is, 36 per-type setters in total (18 lexical + 18 filter), in addition
 to the DSL, vector, and fusion setters above — for example
 `setLexicalNumericRange(q)` / `setFilterNumericRange(q)` and
 `setLexicalDateTimeRange(q)` / `setFilterDateTimeRange(q)`.

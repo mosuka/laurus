@@ -448,6 +448,33 @@ Error: Index.search: unknown field `size` in spellCorrection, expected one of `f
 Error: Invalid argument: spell_correction: num_sug must be 1 or more, got 0
 ```
 
+#### `searchGeoNearest(field, lat, lon, k, limit?, offset?, maxRadiusM?)`
+
+k-nearest-neighbour search over a `Geo` field, as `geo_nearest` in the
+[query DSL](../concepts/query_dsl.md) (Issue #2142). Returns the `k` documents
+closest to `(lat, lon)`, none farther than `maxRadiusM` metres. A hit `d` metres
+away scores `1 / (1 + d / 1000)`. Rejects if the latitude or longitude is out of
+range.
+
+- **Parameters:**
+  - `field` (string) -- Geo field name.
+  - `lat`, `lon` (number) -- Centre latitude and longitude.
+  - `k` (number) -- Number of nearest neighbours to return.
+  - `limit`, `offset` (number, optional)
+  - `maxRadiusM` (number, optional) -- Largest distance of a hit, in metres.
+- **Returns:** `Promise<SearchResponse>`, without `totalHits`
+
+For the nearest of the documents that match other clauses, put `geo_nearest`
+beside them in the query of `search`
+([which ones count](../concepts/search/lexical_search.md#geonearestquery)):
+
+```javascript
+// The 10 places nearest to Tokyo Station
+await index.searchGeoNearest("location", 35.6812, 139.7671, 10);
+// The 10 cafes nearest to it
+await index.search("+category:cafe +location:geo_nearest(35.6812, 139.7671, 10)", 10);
+```
+
 #### `searchGeoPolygon(field, exterior, holes?, limit?, offset?)`
 
 Polygon search over a `Geo` field, as `geo_polygon` in the
@@ -1031,15 +1058,15 @@ predicate (Lucene-style "any match"), scoring the document by its closest
 point. See [Geo3d concepts](../concepts/geo3d.md) for ECEF theory, and
 `docValues` above.
 
-The WASM binding does not expose `GeoPolygonQuery` / `GeoPolylineQuery` /
-`Geo3dDistanceQuery` / `Geo3dBoundingBoxQuery` / `Geo3dNearestQuery` /
-`Geo3dPolylineQuery` / `Geo3dPolygonQuery` as JS classes (wasm-bindgen cannot
-expose `dyn Query` trait objects). Instead, use the `Index.searchGeoPolygon` /
-`Index.searchGeoPolyline` / `Index.searchGeo3dDistance` /
-`Index.searchGeo3dBoundingBox` / `Index.searchGeo3dNearest` /
-`Index.searchGeo3dPolyline` / `Index.searchGeo3dPolygon` methods documented
-above, or the query DSL to
-combine them with other clauses.
+The WASM binding does not expose `GeoNearestQuery` / `GeoPolygonQuery` /
+`GeoPolylineQuery` / `Geo3dDistanceQuery` / `Geo3dBoundingBoxQuery` /
+`Geo3dNearestQuery` / `Geo3dPolylineQuery` / `Geo3dPolygonQuery` as JS classes
+(wasm-bindgen cannot expose `dyn Query` trait objects). Instead, use the
+`Index.searchGeoNearest` / `Index.searchGeoPolygon` / `Index.searchGeoPolyline` /
+`Index.searchGeo3dDistance` / `Index.searchGeo3dBoundingBox` /
+`Index.searchGeo3dNearest` / `Index.searchGeo3dPolyline` /
+`Index.searchGeo3dPolygon` methods documented above, or the query DSL to combine
+them with other clauses.
 
 #### `addBytesField(name, stored?, multiValued?)`
 
