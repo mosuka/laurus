@@ -408,7 +408,7 @@ let v: DataValue = vec![0.1f32, 0.2].into(); // Vector
 
 ### `_id` — 外部ドキュメント ID
 
-`put_document` / `add_document` に渡された外部ドキュメント ID を格納します。
+`put_document` / `add_document` に渡された外部ドキュメント ID を格納します。空の ID は受け付けません。
 `KeywordAnalyzer`（完全一致）でインデクシングされ、自動的に挿入されるため
 スキーマに追加する必要はありません。
 

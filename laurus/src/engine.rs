@@ -2145,10 +2145,13 @@ impl Engine {
     ///
     /// # Parameters
     ///
-    /// - `id` - The external document identifier.
+    /// - `id` - The external document identifier. It must not be empty.
     /// - `doc` - The document to index.
     ///
     /// # Errors
+    ///
+    /// Returns [`LaurusError::InvalidArgument`], and writes nothing, if `id`
+    /// is empty (Issue #2160).
     ///
     /// Returns an error if embedding/validating the document's vector
     /// fields or analyzing its lexical fields fails, if the WAL write,
@@ -2185,9 +2188,13 @@ impl Engine {
     /// # Parameters
     ///
     /// - `id` - The external document identifier (may duplicate existing IDs).
+    ///   It must not be empty.
     /// - `doc` - The document chunk to index.
     ///
     /// # Errors
+    ///
+    /// Returns [`LaurusError::InvalidArgument`], and writes nothing, if `id`
+    /// is empty (Issue #2160).
     ///
     /// Returns an error if embedding/validating the chunk's vector fields
     /// or analyzing its lexical fields fails, if the WAL write or indexing
@@ -2243,8 +2250,9 @@ impl Engine {
     /// resolvable by `_id` at once, searchable after the next commit,
     /// durable at that commit, and replayed on crash recovery — so retrying
     /// the batch (or its suffix from `failed_index`) is idempotent. The
-    /// failing document inherits the singular-put semantics: a rejection
-    /// during embedding/validation, analysis, or while creating a writer
+    /// failing document inherits the singular-put semantics: a rejection for
+    /// an empty external id (Issue #2160), during embedding/validation,
+    /// analysis, or while creating a writer
     /// (Issues #1326, #1479, #1492) never reaches the WAL, so there is
     /// nothing to replay or discard for it and its previous version, if
     /// any, is untouched; a failure at or after its WAL append stops
@@ -2501,6 +2509,28 @@ impl Engine {
         })
     }
 
+    /// Check that `id` can name a document (Issue #2160).
+    ///
+    /// The analyzer of the `_id` field gives no term for an empty text, so
+    /// a document stored under an empty ID could not be found by it: it could
+    /// not be replaced, read or deleted.
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - The external ID that the caller passed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LaurusError::InvalidArgument`] if `id` is empty.
+    fn check_external_id(id: &str) -> Result<()> {
+        if id.is_empty() {
+            return Err(LaurusError::invalid_argument(
+                "the external id of a document must not be empty",
+            ));
+        }
+        Ok(())
+    }
+
     /// Index one document: the body of the single and the batched puts.
     ///
     /// # Arguments
@@ -2527,6 +2557,8 @@ impl Engine {
         ahead: Option<AnalyzedAhead>,
         mut turns: Option<&mut BatchTurns<'_>>,
     ) -> Result<SeqNumber> {
+        Self::check_external_id(id)?;
+
         // 1. Inject _id field
         use crate::data::DataValue;
         doc.fields
@@ -3065,14 +3097,19 @@ impl Engine {
     ///
     /// # Parameters
     ///
-    /// - `id` - The external document identifier to delete.
+    /// - `id` - The external document identifier to delete. It must not be
+    ///   empty.
     ///
     /// # Errors
+    ///
+    /// Returns [`LaurusError::InvalidArgument`] if `id` is empty (Issue
+    /// #2160).
     ///
     /// Returns an error if the WAL write, lexical deletion, or vector
     /// deletion fails for any matched document, or
     /// [`LaurusError::WritesStopped`] once writes stopped.
     pub async fn delete_documents(&self, id: &str) -> Result<()> {
+        Self::check_external_id(id)?;
         let seq = self.delete_internal(id).await?;
         self.make_durable(seq).await
     }
@@ -5478,12 +5515,16 @@ impl Engine {
     ///
     /// # Parameters
     ///
-    /// - `id` - The external document identifier to look up.
+    /// - `id` - The external document identifier to look up. It must not be
+    ///   empty.
     ///
     /// # Errors
     ///
-    /// Returns an error if the internal ID lookup or document retrieval fails.
+    /// Returns [`LaurusError::InvalidArgument`] if `id` is empty (Issue
+    /// #2160), or an error if the internal ID lookup or document retrieval
+    /// fails.
     pub async fn get_documents(&self, id: &str) -> Result<Vec<Document>> {
+        Self::check_external_id(id)?;
         // Before the ids are found, so that a document a merge drops after
         // its id was found is still read (Issue #1798).
         let pin = self.log.pin();
@@ -14981,6 +15022,142 @@ mod tests {
                 .expect("the index must still open");
             assert_eq!(titles(&reopened, "a").await, ["alpha"]);
         }
+    }
+
+    /// Whether `error` refuses an empty external id.
+    fn refuses_an_empty_id(error: &LaurusError) -> bool {
+        matches!(
+            error,
+            LaurusError::InvalidArgument(message)
+                if message == "the external id of a document must not be empty"
+        )
+    }
+
+    /// Issue #2160: a document with an empty external id is refused before
+    /// anything is written. It was stored, and could then not be replaced,
+    /// read or deleted by its id.
+    #[tokio::test]
+    async fn a_document_with_an_empty_id_is_refused_and_leaves_no_trace() {
+        let (engine, storage) = commit_policy_engine(CommitPolicy::Manual).await;
+        engine.put_document("a", title_doc("alpha")).await.unwrap();
+        let wal_before = wal_bytes(&storage);
+        // The default policy adds an undeclared field of a put to the schema.
+        let doc = || {
+            Document::builder()
+                .add_text("title", "nameless")
+                .add_text("undeclared", "nameless")
+                .build()
+        };
+        let batch = || vec![(String::new(), doc())];
+
+        let refused = [
+            ("put_document", engine.put_document("", doc()).await),
+            ("add_document", engine.add_document("", doc()).await),
+        ];
+        for (call, result) in refused {
+            let err = result.expect_err(call);
+            assert!(refuses_an_empty_id(&err), "{call}: {err}");
+        }
+        let refused = [
+            ("put_documents", engine.put_documents(batch()).await),
+            ("add_documents", engine.add_documents(batch()).await),
+        ];
+        for (call, result) in refused {
+            let err = result.expect_err(call);
+            assert!(
+                matches!(
+                    &err,
+                    LaurusError::BatchIngest { failed_index: 0, applied: 0, source, .. }
+                        if refuses_an_empty_id(source)
+                ),
+                "{call}: {err}"
+            );
+        }
+
+        assert_eq!(wal_bytes(&storage), wal_before, "nothing reaches the WAL");
+        assert!(
+            !engine.schema().fields.contains_key("undeclared"),
+            "the fields of a refused document are not added to the schema"
+        );
+        engine.commit().await.unwrap();
+        assert!(title_hits(&engine, "nameless").await.is_empty());
+        assert_eq!(title_hits(&engine, "alpha").await, ["a"]);
+    }
+
+    /// Issue #2160: an empty external id within a batch fails the batch at its
+    /// position, and the documents before it stay applied, as for any other
+    /// document that is refused. The batch is long enough for its documents to
+    /// be analyzed ahead of their turn.
+    #[tokio::test]
+    async fn an_empty_id_within_a_batch_keeps_the_documents_before_it() {
+        for as_chunk in [false, true] {
+            let engine = title_only_engine().await;
+            let mut docs: Vec<_> = (0..40)
+                .map(|i| batch_entry(&format!("d{i}"), "common"))
+                .collect();
+            docs[30].0 = String::new();
+
+            let result = if as_chunk {
+                engine.add_documents(docs).await
+            } else {
+                engine.put_documents(docs).await
+            };
+            let err = result.unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    LaurusError::BatchIngest { failed_index: 30, failed_id, applied: 30, source }
+                        if failed_id.is_empty() && refuses_an_empty_id(source)
+                ),
+                "as_chunk {as_chunk}: {err}"
+            );
+            assert_eq!(engine.get_documents("d29").await.unwrap().len(), 1);
+            assert!(engine.get_documents("d31").await.unwrap().is_empty());
+            engine.commit().await.unwrap();
+            assert_eq!(engine.stats().unwrap().document_count, 30);
+        }
+    }
+
+    /// Issue #2160: reading or deleting by an empty external id is a mistake
+    /// of the caller. The read gave no documents, and the delete succeeded
+    /// without deleting anything. An id that no document has still does so.
+    #[tokio::test]
+    async fn reading_or_deleting_by_an_empty_id_is_refused() {
+        let engine = title_only_engine().await;
+        engine.put_document("a", title_doc("alpha")).await.unwrap();
+
+        let err = engine.get_documents("").await.unwrap_err();
+        assert!(refuses_an_empty_id(&err), "get_documents: {err}");
+        let err = engine.delete_documents("").await.unwrap_err();
+        assert!(refuses_an_empty_id(&err), "delete_documents: {err}");
+
+        assert!(engine.get_documents("missing").await.unwrap().is_empty());
+        engine.delete_documents("missing").await.unwrap();
+        assert_eq!(titles(&engine, "a").await, ["alpha"]);
+    }
+
+    /// Issue #2160: an index whose WAL holds a document that an older build
+    /// stored under an empty external id still opens, with that document in
+    /// it. A put refuses the id now, so the test appends the record itself.
+    #[tokio::test]
+    async fn a_wal_record_with_an_empty_id_is_still_replayed() {
+        let (engine, storage) = commit_policy_engine(CommitPolicy::Manual).await;
+        let schema = engine.schema();
+        engine.put_document("a", title_doc("alpha")).await.unwrap();
+        let nameless = Document::builder()
+            .add_text("title", "nameless")
+            .add_text(schema::RESERVED_ID_FIELD, "")
+            .build();
+        engine.log.append("", &nameless).unwrap();
+        drop(engine);
+        assert!(
+            wal_bytes(&storage) > 0,
+            "both documents are only in the WAL"
+        );
+
+        let reopened = Engine::new(storage, schema).await.unwrap();
+        assert_eq!(title_hits(&reopened, "alpha").await, ["a"]);
+        assert_eq!(title_hits(&reopened, "nameless").await, [""]);
     }
 
     /// Issue #1492: the lexical writer flushes a full buffer before a

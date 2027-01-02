@@ -442,7 +442,8 @@ the field in `schema.toml` does not repair the data already written (see
 
 ### `_id` — external document identifier
 
-Stores the external document ID supplied to `put_document` / `add_document`.
+Stores the external document ID supplied to `put_document` / `add_document`,
+which must not be empty.
 It is injected automatically and indexed with `KeywordAnalyzer` (exact match).
 You do not need to add it to your schema.
 
