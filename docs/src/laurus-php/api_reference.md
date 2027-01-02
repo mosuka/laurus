@@ -738,14 +738,14 @@ Axis-aligned 3D bounding-box search.
     string $field,
     float $x, float $y, float $z,
     int $k,
-    ?float $initialRadiusM = null,
     ?float $maxRadiusM = null,
 ): Geo3dNearestQuery
 ```
 
-k-nearest-neighbour search over a 3D ECEF point field. The optional
-`$initialRadiusM` and `$maxRadiusM` parameters tune the iterative-expansion
-search cone. `$k` must be between 0 and 4294967295; `kNearest` throws
+k-nearest-neighbour search over a 3D ECEF point field: the `k` documents
+closest to `(x, y, z)`, of those that match the other clauses of the Boolean
+query it is in ([which ones count](../concepts/search/lexical_search.md#geonearestquery)).
+No document farther than `$maxRadiusM` metres matches. `$k` must be between 0 and 4294967295; `kNearest` throws
 `\ValueError` otherwise (Issue #1590).
 
 ### Geo3dPolylineQuery

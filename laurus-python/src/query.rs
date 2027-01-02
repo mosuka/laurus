@@ -778,7 +778,6 @@ pub struct PyGeo3dNearestQuery {
     pub y: f64,
     pub z: f64,
     pub k: usize,
-    pub initial_radius_m: Option<f64>,
     pub max_radius_m: Option<f64>,
 }
 
@@ -789,20 +788,18 @@ impl PyGeo3dNearestQuery {
     /// Args:
     ///     field: Geo3d field name.
     ///     x, y, z: Centre coordinates in ECEF meters.
-    ///     k: Number of nearest neighbours to return.
-    ///     initial_radius_m: Starting radius for the expanding-radius
-    ///         search (default 1000 m). Optional.
-    ///     max_radius_m: Hard cap on the search radius (default 1e10 m).
-    ///         Optional.
+    ///     k: Number of nearest neighbours to return: the nearest of the
+    ///         documents that match the clauses beside the query.
+    ///     max_radius_m: The largest distance of a match (default 1e10
+    ///         m). Optional.
     #[staticmethod]
-    #[pyo3(signature = (field, x, y, z, k, *, initial_radius_m=None, max_radius_m=None))]
+    #[pyo3(signature = (field, x, y, z, k, *, max_radius_m=None))]
     pub fn k_nearest(
         field: String,
         x: f64,
         y: f64,
         z: f64,
         k: usize,
-        initial_radius_m: Option<f64>,
         max_radius_m: Option<f64>,
     ) -> Self {
         Self {
@@ -811,7 +808,6 @@ impl PyGeo3dNearestQuery {
             y,
             z,
             k,
-            initial_radius_m,
             max_radius_m,
         }
     }
@@ -828,9 +824,6 @@ impl PyGeo3dNearestQuery {
     pub fn build(&self) -> Box<dyn laurus::lexical::Query> {
         let centre = GeoEcefPoint::new(self.x, self.y, self.z);
         let mut q = Geo3dNearestQuery::new(&self.field, centre, self.k);
-        if let Some(r) = self.initial_radius_m {
-            q = q.with_initial_radius(r);
-        }
         if let Some(r) = self.max_radius_m {
             q = q.with_max_radius(r);
         }

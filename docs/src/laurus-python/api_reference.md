@@ -783,14 +783,14 @@ Geo3dNearestQuery.k_nearest(
     x: float, y: float, z: float,
     k: int,
     *,
-    initial_radius_m: float | None = None,
     max_radius_m: float | None = None,
 )
 ```
 
-k-nearest-neighbour search over a 3D ECEF point field. Returns the `k`
-documents closest to `(x, y, z)`. The optional `initial_radius_m` and
-`max_radius_m` tune the iterative-expansion search cone.
+k-nearest-neighbour search over a 3D ECEF point field: the `k` documents
+closest to `(x, y, z)`, of those that match the other clauses of the Boolean
+query it is in ([which ones count](../concepts/search/lexical_search.md#geonearestquery)).
+No document farther than `max_radius_m` metres matches.
 
 ### Geo3dPolylineQuery
 

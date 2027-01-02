@@ -267,6 +267,7 @@ The option of a search that corrects the spelling of its query when it finds few
 | `GeoPolylineQuery::within_distance(...)` | 2D geo within a distance of a polyline | See [Lexical Search](../concepts/search.md) |
 | `Geo3dDistanceQuery::new(field, center, distance_m)` | 3D ECEF sphere | See [3D Geographic Search](../concepts/geo3d.md) |
 | `Geo3dBoundingBoxQuery::new(field, min, max)?` | 3D ECEF axis-aligned box (an error if `min` is above `max` on an axis) | See [3D Geographic Search](../concepts/geo3d.md) |
+| `GeoNearestQuery::new(field, center, k)` | 2D geo k-NN | See [GeoNearestQuery](../concepts/search/lexical_search.md#geonearestquery) |
 | `Geo3dNearestQuery::new(field, center, k)` | 3D ECEF k-NN | See [3D Geographic Search](../concepts/geo3d.md) |
 | `Geo3dPolylineQuery::new(...)` | 3D ECEF within a distance of a polyline | See [3D Geographic Search](../concepts/geo3d.md) |
 | `Geo3dPolygonQuery::new(field, polygon)` | 3D ECEF points whose direction from the Earth's centre is inside a polygon with holes (`Geo3dPolygon::new(exterior, holes)?`) | See [3D Geographic Search](../concepts/geo3d.md) |

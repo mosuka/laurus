@@ -262,14 +262,13 @@ checking every edge.
 
 ### 3D Geographic Queries
 
-Five additional visitors live in [`laurus::lexical::query::geo3d`](geo3d.md)
+Four additional visitors live in [`laurus::lexical::query::geo3d`](geo3d.md)
 and target `Geo3d` (3D ECEF) fields:
 
 | Query | Region tested by `compare` | Per-point check in `visit` |
 | :--- | :--- | :--- |
 | `Geo3dDistanceQuery` | sphere `(centre, radius)` vs. cell AABB | Euclidean distance ≤ radius |
 | `Geo3dBoundingBoxQuery` | query AABB vs. cell AABB | point inside query AABB |
-| `Geo3dNearestQuery` (k-NN) | expanding sphere around the query point | distance ≤ current k-th best |
 | `Geo3dPolylineQuery` | each segment vs. cell AABB widened by the distance | Euclidean distance to the segments ≤ distance |
 | `Geo3dPolygonQuery` | the cone from the centre that holds the polygon, then the cell's corners projected from the centre vs. the projected polygon: `Inside`, `Outside` or `Crosses` | the point's direction from the centre inside the polygon |
 
@@ -299,6 +298,23 @@ through `visit_inside`.
 The same primitive could host any future spatial query by writing a new
 visitor.
 
+### Nearest Documents
+
+`GeoNearestQuery` and `Geo3dNearestQuery` look for documents in the order of
+their distance, which a depth-first walk does not give. They read the tree
+through `BKDTree::nearest_leaves` instead of `intersect` (Issue #2142): given
+a function that tells how near to the query point a cell's points can be, it
+keeps the cells seen so far in a priority queue, opens the nearest one, and
+gives the leaves in the order of that bound. The query stops once the next
+leaf's bound is above the distance of the `k`-th nearest point found, as no
+point left can be nearer. So it reads the leaves around the query point and
+the nodes above them, however many points the index holds there.
+
+For a `Geo` field, the bound is the great-circle distance to the nearest
+point of the latitude / longitude cell, across the antimeridian and over the
+poles included; for a `Geo3d` field, the straight-line distance to the box.
+Over several segments, the cells of every segment's tree are in one queue.
+
 ## Reader Internals
 
 `BKDReader::intersect` uses per-query scratch buffers (`IntersectScratch`):
@@ -316,8 +332,8 @@ internal-node descent entirely.
 
 ## See Also
 
-- [3D Geographic Search](geo3d.md) — concrete BKD-backed visitors for ECEF
-  distance, bounding-box, and k-NN queries.
+- [3D Geographic Search](geo3d.md) — concrete BKD-backed queries for ECEF
+  distance, bounding-box, and k-NN search.
 - [Lexical Indexing](indexing/lexical_indexing.md) — where the `.bkd` segment
   file fits within the broader segment layout.
 - [Lexical Search](search/lexical_search.md) — `NumericRangeQuery`,

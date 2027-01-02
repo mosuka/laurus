@@ -17,7 +17,7 @@ use crate::lexical::query::matcher::{
 };
 use crate::lexical::query::scorer::{ConstantScorer, LeafScorer, Scorer, clause_matcher_scorer};
 use crate::lexical::query::{
-    ClauseMatcher, HighlightTerm, MatcherScorer, Query, QueryShape, check_query_boost,
+    ClauseMatcher, HighlightTerm, MatcherScorer, NearestScope, Query, QueryShape, check_query_boost,
 };
 use crate::lexical::reader::LexicalIndexReader;
 
@@ -450,6 +450,51 @@ fn excluded_matcher(
 }
 
 impl BooleanQuery {
+    /// The clauses that the nearest queries this one holds pick among the
+    /// matches of (Issue #2142): those that every match of this query
+    /// matches, or does not.
+    ///
+    /// They are the `Must`, `Filter` and `MustNot` clauses, and the `Should`
+    /// clauses as far as a match needs some of them, in a query of their own:
+    /// `minimum_should_match` of them, and one at least where no clause is
+    /// required. A clause that holds a nearest query is not among them: two
+    /// nearest queries do not narrow each other. Such a `Should` clause may be
+    /// one of those that a document matches, so the others need one fewer.
+    fn clauses_around_nearest(&self) -> Vec<BooleanClause> {
+        let mut around = Vec::new();
+        let mut should = BooleanQuery::new();
+        let required = |clause: &BooleanClause| matches!(clause.occur, Occur::Must | Occur::Filter);
+        let mut minimum = self.minimum_should_match;
+        if !self.clauses.iter().any(required) {
+            minimum = minimum.max(1);
+        }
+        for clause in &self.clauses {
+            let nearest = clause.query.has_nearest();
+            match clause.occur {
+                Occur::Should if nearest => minimum = minimum.saturating_sub(1),
+                Occur::Should => should.add_clause(clause.clone()),
+                _ if nearest => {}
+                _ => around.push(clause.clone()),
+            }
+        }
+        if minimum > 0 && !should.is_empty() {
+            let should = should.with_minimum_should_match(minimum);
+            around.push(BooleanClause::must(Box::new(should)));
+        }
+        around
+    }
+
+    /// This query with its nearest queries' documents, for a caller that
+    /// matches it without a search, which picks them first (Issue #2142), or
+    /// `None` when it holds no nearest query.
+    fn picked_alone(&self, reader: &dyn LexicalIndexReader) -> Result<Option<Box<dyn Query>>> {
+        if self.has_nearest() {
+            self.pick_nearest(reader, &NearestScope::default())
+        } else {
+            Ok(None)
+        }
+    }
+
     /// The query's matcher: with `two_phase`, for a consumer that moves it
     /// in two phases (Issue #579), not moved to a match (see
     /// [`Query::two_phase_matcher`]); otherwise on its first match.
@@ -834,6 +879,9 @@ fn optional_clause(
 
 impl Query for BooleanQuery {
     fn matcher(&self, reader: &dyn LexicalIndexReader) -> Result<Box<dyn Matcher>> {
+        if let Some(picked) = self.picked_alone(reader)? {
+            return picked.matcher(reader);
+        }
         self.build_matcher(reader, false)
     }
 
@@ -844,6 +892,9 @@ impl Query for BooleanQuery {
         &self,
         reader: &dyn LexicalIndexReader,
     ) -> Result<Option<Box<dyn Matcher>>> {
+        if let Some(picked) = self.picked_alone(reader)? {
+            return picked.two_phase_matcher(reader);
+        }
         Ok(Some(self.build_matcher(reader, true)?))
     }
 
@@ -854,6 +905,9 @@ impl Query for BooleanQuery {
         &self,
         reader: &dyn LexicalIndexReader,
     ) -> Result<(Box<dyn Matcher>, Box<dyn Scorer>)> {
+        if let Some(picked) = self.picked_alone(reader)? {
+            return picked.matcher_scorer(reader);
+        }
         clause_matcher_scorer(reader, self, false)
     }
 
@@ -871,6 +925,9 @@ impl Query for BooleanQuery {
         reader: &dyn LexicalIndexReader,
         two_phase: bool,
     ) -> Result<ClauseMatcher> {
+        if let Some(picked) = self.picked_alone(reader)? {
+            return picked.clause_matcher(reader, two_phase);
+        }
         let required: Vec<&BooleanClause> = self
             .clauses
             .iter()
@@ -905,6 +962,9 @@ impl Query for BooleanQuery {
         reader: &dyn LexicalIndexReader,
         matcher: &mut dyn Matcher,
     ) -> Result<Box<dyn Scorer>> {
+        if let Some(picked) = self.picked_alone(reader)? {
+            return picked.clause_scorer(reader, matcher);
+        }
         let Some(summed) = matcher.clause_sum() else {
             return self.scorer(reader);
         };
@@ -978,6 +1038,9 @@ impl Query for BooleanQuery {
     fn scorer(&self, reader: &dyn LexicalIndexReader) -> Result<Box<dyn Scorer>> {
         use crate::lexical::query::scorer::BooleanScorer;
 
+        if let Some(picked) = self.picked_alone(reader)? {
+            return picked.scorer(reader);
+        }
         let required = self
             .clauses
             .iter()
@@ -1238,6 +1301,36 @@ impl Query for BooleanQuery {
         self.clauses
             .iter()
             .all(|clause| clause.query.matches_by_segment())
+    }
+
+    fn has_nearest(&self) -> bool {
+        self.clauses.iter().any(|clause| clause.query.has_nearest())
+    }
+
+    /// Each nearest query picks among the documents that match the other
+    /// clauses, whatever its own occur: beside `+category:cafe`, a `Should`
+    /// one scores the nearest cafes, and a `MustNot` one leaves them out.
+    fn pick_nearest(
+        &self,
+        reader: &dyn LexicalIndexReader,
+        scope: &NearestScope,
+    ) -> Result<Option<Box<dyn Query>>> {
+        if !self.has_nearest() {
+            return Ok(None);
+        }
+        let scope = scope.narrowed_by(self.clauses_around_nearest());
+        let mut picked = self.clone();
+        for clause in &mut picked.clauses {
+            let query = if clause.occur == Occur::MustNot {
+                clause.query.pick_nearest(reader, &scope.strict())?
+            } else {
+                clause.query.pick_nearest(reader, &scope)?
+            };
+            if let Some(query) = query {
+                clause.query = Arc::from(query);
+            }
+        }
+        Ok(Some(Box::new(picked)))
     }
 
     fn collect_highlight_terms(&self, field: Option<&str>, out: &mut Vec<HighlightTerm>) {

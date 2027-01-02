@@ -1117,19 +1117,21 @@ class LaurusTest extends TestCase
         $this->assertEquals(["mt_fuji", "tokyo_skytree", "tokyo_tower"], $ids);
     }
 
-    public function testGeo3dNearestQueryWithRadiusOptions(): void
+    public function testGeo3dNearestQueryWithMaxRadius(): void
     {
-        // Verify the optional initial / max radius parameters are accepted.
+        // `maxRadiusM` leaves out what is farther, even with fewer than `k`
+        // (Issue #2142).
         $idx = $this->createGeo3dIndex();
-        $q = Laurus\Geo3dNearestQuery::kNearest(
-            "position", -3955182.0, 3350553.0, 3700276.0, 2,
-            10000.0,        // initialRadiusM
-            10000000.0,     // maxRadiusM
-        );
-        $results = $idx->search($q, 2)->getResults();
-        $ids = array_map(fn($r) => $r->getId(), $results);
-        sort($ids);
-        $this->assertEquals(["tokyo_skytree", "tokyo_tower"], $ids);
+        $ids = function (float $maxRadiusM) use ($idx): array {
+            $q = Laurus\Geo3dNearestQuery::kNearest(
+                "position", -3955182.0, 3350553.0, 3700276.0, 3, $maxRadiusM
+            );
+            $ids = array_map(fn($r) => $r->getId(), $idx->search($q, 3)->getResults());
+            sort($ids);
+            return $ids;
+        };
+        $this->assertEquals(["tokyo_skytree", "tokyo_tower"], $ids(50000.0));
+        $this->assertEquals(["mt_fuji", "tokyo_skytree", "tokyo_tower"], $ids(10000000.0));
     }
 
     // ── Polygons and polylines (Issue #1596) ─────────────────────────────

@@ -704,13 +704,14 @@ Laurus::Geo3dBoundingBoxQuery.within_box(
 ```ruby
 Laurus::Geo3dNearestQuery.k_nearest(
   field, x, y, z, k,
-  initial_radius_m: nil,
   max_radius_m: nil,
 )
 ```
 
-3D ECEF 座標フィールドへの k 最近傍検索。`initial_radius_m:` / `max_radius_m:`
-キーワード引数（オプション）で反復拡張サーチの探索コーンを調整できます。
+3D ECEF 座標フィールドへの k 最近傍検索。`(x, y, z)` に最も近い `k` 件を返します。
+Boolean クエリでほかの句と並べると、それらの句に合うドキュメントの中から選びます
+（[どの句が効くか](../concepts/search/lexical_search.md#geonearestquery)）。
+`max_radius_m:` メートルより遠いドキュメントは返しません。
 
 ### Geo3dPolylineQuery
 

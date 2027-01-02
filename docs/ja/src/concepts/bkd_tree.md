@@ -248,14 +248,13 @@ doc id を報告する `Inside` を返さない。`GeoPolygonQuery` はどの一
 
 ### 3D 地理クエリ
 
-5 つのビジタが [`laurus::lexical::query::geo3d`](geo3d.md) に存在し、
+4 つのビジタが [`laurus::lexical::query::geo3d`](geo3d.md) に存在し、
 `Geo3d` (3D ECEF) フィールドをターゲットにする：
 
 | クエリ | `compare` の判定領域 | `visit` の点ごとの判定 |
 | :--- | :--- | :--- |
 | `Geo3dDistanceQuery` | 球 `(centre, radius)` と AABB | ユークリッド距離 ≤ radius |
 | `Geo3dBoundingBoxQuery` | クエリ AABB と セル AABB | 点がクエリ AABB に内包 |
-| `Geo3dNearestQuery` (k-NN) | クエリ点を中心に拡大していく球 | 距離 ≤ 現在の k 番目最良値 |
 | `Geo3dPolylineQuery` | 各線分と、距離だけ広げたセル AABB | 線分までのユークリッド距離 ≤ 距離 |
 | `Geo3dPolygonQuery` | 多角形を包む中心からの円錐、次に中心から射影したセルの角と射影した多角形：`Inside`・`Outside`・`Crosses` | 点の中心からの方向が多角形の内側 |
 
@@ -278,6 +277,22 @@ doc id を報告する `Inside` を返さない。`GeoPolygonQuery` はどの一
 
 同じプリミティブで将来のあらゆる空間クエリを新しいビジタとして実装できる。
 
+### 近い順の検索
+
+`GeoNearestQuery` と `Geo3dNearestQuery` は、ドキュメントを近い順に探す。深さ
+優先の走査ではこの順にならないので、`intersect` ではなく
+`BKDTree::nearest_leaves` で tree を読む（Issue #2142）。セルの中の点がクエリ点に
+どこまで近くなりうるかを返す関数を受け取り、これまでに見たセルを優先度付き
+キューに入れ、最も近いセルから開いて、葉をその下限の順に返す。次の葉の下限が、
+見つけた中で `k` 番目に近い点の距離を超えると、残りにより近い点は無いので、
+クエリは止まる。そのため、インデックスがクエリ点の周りに持つ点がいくつあっても、
+読むのは周りの葉とその上のノードだけになる。
+
+下限は、`Geo` フィールドでは、緯度・経度のセルの最も近い点までの大円の距離で、
+経度 180 度をまたぐ場合と極を越える場合も含む。`Geo3d` フィールドでは、箱までの
+直線の距離になる。複数のセグメントでは、全セグメントの tree のセルを 1 つの
+キューに入れる。
+
 ## リーダの内部実装
 
 `BKDReader::intersect` は 1 クエリにつきスクラッチバッファ
@@ -296,7 +311,7 @@ doc id を報告する `Inside` を返さない。`GeoPolygonQuery` はどの一
 ## 関連項目
 
 - [3D 地理検索 (ECEF)](geo3d.md) — ECEF 距離・バウンディング
-  ボックス・k-NN を実装した具体的な BKD ベースのビジタ。
+  ボックス・k-NN を BKD の上に実装したクエリ。
 - [Lexical インデクシング](indexing/lexical_indexing.md) — `.bkd`
   セグメントファイルがセグメント全体のレイアウト内のどこに位置するか。
 - [Lexical 検索](search/lexical_search.md) — `NumericRangeQuery`、

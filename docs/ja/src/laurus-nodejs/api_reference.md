@@ -789,13 +789,14 @@ Geo3dNearestQuery.kNearest(
   field: string,
   x: number, y: number, z: number,
   k: number,
-  initialRadiusM?: number,
   maxRadiusM?: number,
 ): Geo3dNearestQuery
 ```
 
-3D ECEF 座標フィールドへの k 最近傍検索。`initialRadiusM` / `maxRadiusM` は
-反復拡張サーチの探索コーンを調整します。
+3D ECEF 座標フィールドへの k 最近傍検索。`(x, y, z)` に最も近い `k` 件を返します。
+Boolean クエリでほかの句と並べると、それらの句に合うドキュメントの中から選びます
+（[どの句が効くか](../concepts/search/lexical_search.md#geonearestquery)）。
+`maxRadiusM` メートルより遠いドキュメントは返しません。
 
 ### Geo3dPolylineQuery
 

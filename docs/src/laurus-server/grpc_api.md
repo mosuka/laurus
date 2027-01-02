@@ -782,7 +782,7 @@ At least one of `query` or `query_vectors` must be provided.
 
 - `position:geo3d_distance(x, y, z, distance_m)` — sphere centered at `(x, y, z)` with maximum distance in meters
 - `position:geo3d_bbox(min_x, min_y, min_z, max_x, max_y, max_z)` — 3D axis-aligned bounding box
-- `position:geo3d_nearest(x, y, z, k)` — k nearest neighbours to `(x, y, z)`
+- `position:geo3d_nearest(x, y, z, k)` — the `k` documents nearest to `(x, y, z)`, of those that match the other clauses of the query
 - `position:geo3d_polyline((x, y, z, ...), distance_m)` — within `distance_m` meters of the straight segments through the vertices `(x, y, z)`, in order
 - `position:geo3d_polygon((x, y, z, ...), (x, y, z, ...), ...)` — direction from the Earth's center inside the polygon, whatever the height: the exterior's vertices `(x, y, z)` first, then each hole's
 

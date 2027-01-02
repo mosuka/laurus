@@ -10,7 +10,7 @@ use crate::lexical::query::boolean::{BooleanClause, BooleanQuery, Occur};
 use crate::lexical::query::matcher::Matcher;
 use crate::lexical::query::scorer::{Scorer, clause_matcher_scorer};
 use crate::lexical::query::{
-    ClauseMatcher, HighlightTerm, Query, QueryResult, QueryShape, check_field_boosts,
+    ClauseMatcher, HighlightTerm, NearestScope, Query, QueryResult, QueryShape, check_field_boosts,
     check_query_boost,
 };
 use crate::lexical::reader::LexicalIndexReader;
@@ -442,6 +442,31 @@ impl Query for AdvancedQuery {
                 .chain(&self.negative_filters)
                 .chain(&self.post_filters)
                 .all(|filter| filter.matches_by_segment())
+    }
+
+    /// Whether the core query or a filter has one, the negative and post
+    /// filters included (Issue #2142).
+    fn has_nearest(&self) -> bool {
+        self.core_query.has_nearest()
+            || self
+                .filters
+                .iter()
+                .chain(&self.negative_filters)
+                .chain(&self.post_filters)
+                .any(|filter| filter.has_nearest())
+    }
+
+    /// The lowered query's: a nearest core query picks among the documents
+    /// that the filters leave (Issue #2142).
+    fn pick_nearest(
+        &self,
+        reader: &dyn LexicalIndexReader,
+        scope: &NearestScope,
+    ) -> Result<Option<Box<dyn Query>>> {
+        if !self.has_nearest() {
+            return Ok(None);
+        }
+        self.lowered().pick_nearest(reader, scope)
     }
 
     fn collect_highlight_terms(&self, field: Option<&str>, out: &mut Vec<HighlightTerm>) {

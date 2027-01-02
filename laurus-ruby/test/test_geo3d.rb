@@ -102,17 +102,27 @@ class TestGeo3d < Minitest::Test
     assert_equal "mt_fuji", results.first.id
   end
 
-  def test_geo3d_nearest_query_with_radius_options
-    # Verify the optional initial / max radius kwargs are accepted.
+  # `max_radius_m:` leaves out what is farther, even with fewer than `k`
+  # (Issue #2142).
+  def test_geo3d_nearest_query_with_max_radius
     idx = make_index
-    q = Laurus::Geo3dNearestQuery.k_nearest(
-      "position", TOKYO_TOWER["x"], TOKYO_TOWER["y"], TOKYO_TOWER["z"], 2,
-      initial_radius_m: 10_000.0,
-      max_radius_m: 10_000_000.0,
-    )
-    results = idx.search(q, limit: 2).results
-    ids = results.map(&:id).to_set
-    assert_equal Set["tokyo_tower", "tokyo_skytree"], ids
+    ids = lambda do |max_radius_m|
+      q = Laurus::Geo3dNearestQuery.k_nearest(
+        "position", TOKYO_TOWER["x"], TOKYO_TOWER["y"], TOKYO_TOWER["z"], 3,
+        max_radius_m: max_radius_m,
+      )
+      idx.search(q, limit: 3).results.map(&:id).to_set
+    end
+    assert_equal Set["tokyo_tower", "tokyo_skytree"], ids.call(50_000.0)
+    assert_equal Set["tokyo_tower", "tokyo_skytree", "mt_fuji"], ids.call(10_000_000.0)
+  end
+
+  # The option went with the search it was of (Issue #2142).
+  def test_geo3d_nearest_query_has_no_initial_radius
+    error = assert_raises(ArgumentError) do
+      Laurus::Geo3dNearestQuery.k_nearest("position", 0.0, 0.0, 0.0, 1, initial_radius_m: 10.0)
+    end
+    assert_includes error.message, "initial_radius_m"
   end
 
   # ---------------------------------------------------------------------------

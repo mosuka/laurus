@@ -495,6 +495,76 @@ BKD ツリーを使うときは、どの辺の範囲とも離れたセルを刈�
 あります。[GeoDistanceQuery / GeoBoundingBoxQuery](#geodistancequery--geoboundingboxquery)
 を参照してください。
 
+### GeoNearestQuery
+
+`Geo` フィールドの点が、指定した地点に近い順に `k` 件のドキュメントにマッチします
+（Issue #2142）。「ここから近いカフェ 10 件」を、半径を見積もらずに探せます。
+
+```rust
+use laurus::lexical::TermQuery;
+use laurus::lexical::query::boolean::BooleanQueryBuilder;
+use laurus::lexical::query::geo::{GeoNearestQuery, GeoPoint};
+
+let tokyo_station = GeoPoint::try_new(35.6812, 139.7671)?;
+
+// 東京駅に近い 10 件。5 km より遠いものは含まない
+let nearest = GeoNearestQuery::new("location", tokyo_station, 10)
+    .with_max_radius(5_000.0);
+
+// 近いカフェ 10 件。5 km より遠いものは含まない
+let query = BooleanQueryBuilder::new()
+    .filter(Box::new(TermQuery::new("category", "cafe")))
+    .must(Box::new(nearest))
+    .build();
+```
+
+ほかの句と並べると、それらの句に合うドキュメントの中から `k` 件を選びます。上の
+クエリは、5 km 以内にカフェが 10 件あれば、もっと近いほかの店がいくつあっても
+10 件のカフェを返します。近い 10 件のうちのカフェだけを返すのではありません。
+
+| 近い順のクエリと並べるもの | 選ぶ範囲 |
+| :--- | :--- |
+| `Must` 句・`Filter` 句 | その句にマッチするドキュメント |
+| `MustNot` 句 | その句にマッチしないドキュメント |
+| `Should` 句 | すべてのドキュメント。任意の句は、マッチしたドキュメントに点数を足すだけです |
+| マッチにいくつか必要な `Should` 句（`minimum_should_match` の数。`Must` 句も `Filter` 句も無い Boolean クエリでは 1 つ） | 近い順のクエリがその `Should` 句の 1 つでなければ、必要な数の句にマッチするドキュメント。その 1 つなら、必要な数を 1 つ減らします |
+| 別の近い順のクエリ | すべてのドキュメント。それぞれが自分の `k` 件を選ぶので、2 つを `Must` 句に置くと、両方が選んだドキュメントにマッチします |
+| 要求の [`filter_query`](../../laurus/engine.md) | `filter_query` にマッチするドキュメント |
+
+近い順のクエリを囲むすべての Boolean クエリの句が効き、近い順のクエリがどの句に
+あっても同じです。`Must` 句と並べて `MustNot` 句に置くと、`Must` 句にマッチする
+ドキュメントのうち近い `k` 件を除きます。`filter_query` の中の近い順のクエリは、
+すべてのドキュメントから選びます。`filter_query` が通すドキュメントは、クエリに
+よって変わりません。
+
+距離は、`GeoDistanceQuery` と同じく地表の距離です。複数の点を持つドキュメントは、
+最も近い点で測ります。距離が同じドキュメントは、先にインデックスしたほうを近いと
+みなします。`d` メートル離れたドキュメントの点数は `1 / (1 + d / 1000)` にクエリの
+boost を掛けた値で、その地点で 1、1 km で 0.5、9 km で 0.1 です。点数は、`k` や
+ほかのドキュメントによって変わりません。点数は 32 ビットの数なので、2 つの
+ドキュメントの距離がほとんど同じ（差が、5 km 先で約 1 mm、10,000 km 先で約 1 m
+以内）だと、点数が同じになり、ID の順に並ぶことがあります。どの `k` 件を選ぶかは
+距離で決めるので、影響を受けません。
+
+検索は、フィールドの BKD tree を、地点に近いセルから順に読み、残りのセルにより近い
+ドキュメントがありえなくなると止まります。そのため、時間は `k` とともに増え、地点の
+周りのドキュメントの数では増えません。ほかの句と並べると、近いドキュメントから順に
+何件かずつ、回ごとに 8 倍の件数を見て、句に合うものが `k` 件になるまで続けます。
+句にマッチするドキュメントの数が次の回の件数に比べて少ないと分かり、フィールドに
+DocValues があれば、代わりにそれらのドキュメントの距離を全部測ります。最初の
+その検索は、[geo の句の確認](#geodistancequery--geoboundingboxquery)と同じく、
+フィールドの DocValues の列を全部読みます。最も遅いのは、句にマッチするドキュメントが
+多いのに、地点の近くには無い検索です（東京駅に近い、東京以外のレストランなど）。
+この検索の時間は、ドキュメントの数とともに増えます。
+
+近い順のクエリを含む検索は、インデックス全体からドキュメントを選んだあと、
+セグメントごとではなくインデックス全体を検索します。要求の時間の上限と取り消しは、
+選ぶ処理も止めます。[部分の結果](../../laurus/engine.md#部分の結果)を許す検索は、
+それまでに見つけた近いドキュメントを残します。ただし、`MustNot` 句では残しません。
+
+`indexed = false, stored = true` のフィールドには BKD tree がありません。その場合は、
+句にマッチするすべてのドキュメントの点を、保存済みドキュメントから読みます。
+
 ### Geo3dDistanceQuery / Geo3dBoundingBoxQuery / Geo3dNearestQuery
 
 3 種類のクエリが、ECEF 直交座標（メートル）にバックアップされた 3D の
@@ -518,9 +588,8 @@ let min = GeoEcefPoint::new(-4_000_000.0, 3_300_000.0, 3_650_000.0);
 let max = GeoEcefPoint::new(-3_900_000.0, 3_400_000.0, 3_750_000.0);
 let q = Geo3dBoundingBoxQuery::new("position", min, max)?;
 
-// k-NN: 最も近い 10 件、半径スケジュールをカスタマイズ
+// k-NN: 最も近い 10 件。1,000 km より遠いものは含まない
 let q = Geo3dNearestQuery::new("position", centre, 10)
-    .with_initial_radius(500.0)
     .with_max_radius(1_000_000.0);
 ```
 
@@ -528,7 +597,7 @@ let q = Geo3dNearestQuery::new("position", centre, 10)
 | :--- | :--- |
 | `Geo3dDistanceQuery` | `1 - distance / radius` を `[0, 1]` にクランプ |
 | `Geo3dBoundingBoxQuery` | マッチした全ドキュメントで定数 `1.0` |
-| `Geo3dNearestQuery` | 最も近いヒットが `1.0`、返却された集合内で最も遠いヒットが `0.0` となるよう正規化 |
+| `Geo3dNearestQuery` | `1 / (1 + distance / 1000)`。中心で `1.0`、1 km で `0.5` |
 
 geo3d クエリはフィールドがインデックスされていること（`indexed = true`、
 デフォルト）を必要とします。これらはフィールドの BKD tree を必要とし、
@@ -536,8 +605,11 @@ BKD tree を持たないセグメントからはヒットを返しません — 
 保存済みドキュメントへのフォールバックはありません。Boolean クエリでは、
 `Geo3dDistanceQuery` と `Geo3dBoundingBoxQuery` は、より絞り込む句の
 ドキュメントを、tree のあるセグメントで DocValues から確かめることが
-あります。[GeoDistanceQuery / GeoBoundingBoxQuery](#geodistancequery--geoboundingboxquery) を参照してください。`Geo3dNearestQuery` は、
-索引全体から最も近いドキュメントを求めるので、常に tree をたどります。
+あります。[GeoDistanceQuery / GeoBoundingBoxQuery](#geodistancequery--geoboundingboxquery) を参照してください。
+
+`Geo3dNearestQuery` は、ほかの句と並べると、[GeoNearestQuery](#geonearestquery) と
+同じ規則と同じ方法で、それらの句に合うドキュメントの中から `k` 件を選びます
+（Issue #2142）。
 
 ### Geo3dPolylineQuery
 
@@ -700,7 +772,7 @@ Lexical 検索の動作パラメータは `SearchRequestBuilder` のメソッド
 どれかのセグメントが得た k 番目のスコアのうち最大のものを共有します。各セグメントは、
 それに届かないドキュメントを飛ばします（[#1866](https://github.com/mosuka/laurus/issues/1866)）。
 そのスコアと同点のドキュメントは飛ばさないので、返る top-K は共有しない場合と同じです。
-ただし、`Geo3dNearestQuery` を含むクエリのように、セグメントごとに分けて一致を決められないクエリは、
+ただし、`GeoNearestQuery` や `Geo3dNearestQuery` を含むクエリのように、セグメントごとに分けて一致を決められないクエリは、
 セグメントごとではなくインデックス全体に対して検索します
 （[#1869](https://github.com/mosuka/laurus/issues/1869)）。
 

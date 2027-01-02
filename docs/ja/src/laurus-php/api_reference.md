@@ -732,13 +732,14 @@ $results = $index->search($q, 10)->getResults();
     string $field,
     float $x, float $y, float $z,
     int $k,
-    ?float $initialRadiusM = null,
     ?float $maxRadiusM = null,
 ): Geo3dNearestQuery
 ```
 
-3D ECEF 座標フィールドへの k 最近傍検索。`$initialRadiusM` / `$maxRadiusM`
-（オプション）で反復拡張サーチの探索コーンを調整できます。`$k` は 0 以上
+3D ECEF 座標フィールドへの k 最近傍検索。`(x, y, z)` に最も近い `k` 件を返します。
+Boolean クエリでほかの句と並べると、それらの句に合うドキュメントの中から選びます
+（[どの句が効くか](../concepts/search/lexical_search.md#geonearestquery)）。
+`$maxRadiusM` メートルより遠いドキュメントは返しません。`$k` は 0 以上
 4294967295 以下でなければならず、それ以外では `kNearest` が `\ValueError` を
 投げます（Issue #1590）。
 

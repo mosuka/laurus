@@ -272,7 +272,7 @@ Geographic fields come in two flavours, both backed by the same multi-dimensiona
 
 | Field type | Dimensions | Coordinates | Supported queries |
 | :--- | :---: | :--- | :--- |
-| `Geo` | 2 | WGS84 latitude / longitude (degrees) | radius, bounding box |
+| `Geo` | 2 | WGS84 latitude / longitude (degrees) | radius, bounding box, nearest, polygon, polyline |
 | `Geo3d` | 3 | ECEF Cartesian `(x, y, z)` in metres | 3D distance (sphere), 3D bounding box, k-nearest neighbours |
 
 `Geo3d` is the right choice when altitude is a first-class dimension —

@@ -12,6 +12,7 @@ mod geo_doc_values;
 pub mod graph_phrase;
 pub mod matcher;
 pub mod multi_term;
+pub mod nearest;
 pub mod parser;
 pub mod phrase;
 mod planar_polygon;
@@ -31,8 +32,8 @@ pub use boolean::{BooleanQuery, BooleanQueryBuilder};
 pub use constant_score::ConstantScoreQuery;
 pub use fuzzy::FuzzyQuery;
 pub use geo::{
-    GeoBoundingBox, GeoBoundingBoxQuery, GeoDistanceQuery, GeoPoint, GeoPolygon, GeoPolygonQuery,
-    GeoPolyline, GeoPolylineQuery,
+    GeoBoundingBox, GeoBoundingBoxQuery, GeoDistanceQuery, GeoNearestQuery, GeoPoint, GeoPolygon,
+    GeoPolygonQuery, GeoPolyline, GeoPolylineQuery,
 };
 pub use geo3d::{
     Geo3dBoundingBoxQuery, Geo3dDistanceQuery, Geo3dMatch, Geo3dMatcher, Geo3dNearestQuery,
@@ -40,6 +41,7 @@ pub use geo3d::{
 };
 pub use graph_phrase::{GraphPhraseQuery, PhraseArc};
 pub use multi_term::MultiTermQuery;
+pub use nearest::NearestScope;
 pub use parser::LexicalQueryParser;
 pub use phrase::PhraseQuery;
 pub use prefix::PrefixQuery;
@@ -487,8 +489,10 @@ pub trait Query: Send + Sync + Debug {
     /// `true`, the default, when the matcher decides each document from that
     /// document alone: its terms, positions, values, shapes or distances.
     /// `false` when it picks documents by comparing them with the index's
-    /// other documents, as the `k` nearest of a [`Geo3dNearestQuery`] are:
-    /// each segment would pick its own `k`. A query that holds other
+    /// other documents, as the `k` nearest of a [`GeoNearestQuery`] or a
+    /// [`Geo3dNearestQuery`] are: each segment would pick its own `k`, and
+    /// the documents picked for one ([`Self::pick_nearest`]) are the
+    /// index's. A query that holds other
     /// queries is `true` only when every one of them is, `MustNot` clauses
     /// and filters included, so such a query overrides this to forward it.
     ///
@@ -498,6 +502,49 @@ pub trait Query: Send + Sync + Debug {
     /// reader.
     fn matches_by_segment(&self) -> bool {
         true
+    }
+
+    /// Whether this query is a nearest query, which matches the `k` documents
+    /// nearest to a center ([`GeoNearestQuery`], [`Geo3dNearestQuery`]), or
+    /// holds one (Issue #2142).
+    ///
+    /// The default is `false`. A query that holds other queries is `true`
+    /// when any of them is, whatever its occur.
+    fn has_nearest(&self) -> bool {
+        false
+    }
+
+    /// This query with the documents that each nearest query in it picks in
+    /// its place, or `None` when it has none
+    /// ([`has_nearest`](Self::has_nearest)) (Issue #2142).
+    ///
+    /// A nearest query picks its documents by comparing them, among those of
+    /// `scope`: those that match the clauses beside it. A search asks for
+    /// them once, after [`rewrite`](Self::rewrite), over the whole index, so
+    /// that each part of the search that follows, which may run a clause
+    /// alone or a segment at a time, finds the same documents.
+    ///
+    /// The default is `None`. A query that holds other queries gives the
+    /// copy with theirs, and adds the clauses that a match of it must match
+    /// too to the scope of the nearest queries it holds
+    /// ([`NearestScope::narrowed_by`]). One that does not override this runs,
+    /// but its nearest queries pick among all the documents.
+    ///
+    /// # Arguments
+    ///
+    /// * `reader` - The reader to pick the documents of.
+    /// * `scope` - Which of them may be picked.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the documents cannot be looked for.
+    fn pick_nearest(
+        &self,
+        reader: &dyn LexicalIndexReader,
+        scope: &NearestScope,
+    ) -> Result<Option<Box<dyn Query>>> {
+        let _ = (reader, scope);
+        Ok(None)
     }
 
     /// Get this query as Any for downcasting.
@@ -975,6 +1022,10 @@ mod leaf_field_tests {
                 Box::new(Geo3dNearestQuery::new(field, ecef(1.0), 10)),
             ),
             (
+                "GeoNearestQuery",
+                Box::new(GeoNearestQuery::new(field, point(), 10)),
+            ),
+            (
                 "GeoPolylineQuery",
                 Box::new(
                     GeoPolylineQuery::within_distance(
@@ -1044,9 +1095,11 @@ mod leaf_field_tests {
         }
     }
 
-    /// Issue #1856: every leaf query matches by segment but
-    /// `Geo3dNearestQuery`, and a query that holds it, in any clause, filter
-    /// or wrapper, does not, unrewritten `AdvancedQuery` included.
+    /// Issue #1856: every leaf query matches by segment but `GeoNearestQuery`
+    /// and `Geo3dNearestQuery`, and a query that holds one, in any clause,
+    /// filter or wrapper, does not, unrewritten `AdvancedQuery` included. The
+    /// same ones are those a search has pick their documents first (Issue
+    /// #2142).
     #[test]
     fn only_a_nearest_query_or_one_holding_it_does_not_match_by_segment() {
         use crate::lexical::query::fuzzy::FuzzyQuery;
@@ -1066,9 +1119,9 @@ mod leaf_field_tests {
         leaves.push(("PrefixQuery", Box::new(PrefixQuery::new("f", "a"))));
         leaves.push(("FuzzyQuery", Box::new(FuzzyQuery::new("f", "a"))));
         for (name, query) in &leaves {
-            let expected = *name != "Geo3dNearestQuery";
-            if query.matches_by_segment() != expected {
-                wrong.push(format!("{name}: expected {expected}"));
+            let nearest = name.ends_with("NearestQuery");
+            if query.matches_by_segment() == nearest || query.has_nearest() != nearest {
+                wrong.push(format!("{name}: expected a nearest query: {nearest}"));
             }
         }
 
@@ -1139,8 +1192,8 @@ mod leaf_field_tests {
             ),
         ];
         for (name, query) in &holding {
-            if query.matches_by_segment() {
-                wrong.push(format!("{name} holding Geo3dNearestQuery: expected false"));
+            if query.matches_by_segment() || !query.has_nearest() {
+                wrong.push(format!("{name} does not tell that it holds one"));
             }
         }
         let plain: Vec<(&str, Box<dyn Query>)> = vec![

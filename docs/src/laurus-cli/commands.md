@@ -632,6 +632,9 @@ laurus search "title:intro*"
 # Range query
 laurus search "price:[10 TO 50]"
 
+# The 10 cafes nearest to Tokyo
+laurus search "+category:cafe +location:geo_nearest(35.6895, 139.6917, 10)"
+
 # 3D geographic queries (sphere / bounding box / k-NN)
 laurus search "position:geo3d_distance(-3955182, 3350553, 3700276, 5000)"
 laurus search "position:geo3d_bbox(-4000000, 3300000, 3650000, -3900000, 3400000, 3750000)"

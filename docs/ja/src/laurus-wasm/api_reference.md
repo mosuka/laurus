@@ -517,18 +517,17 @@ const { results } = await index.searchGeoPolygon("location", exterior, [hole], 1
   - `limit`, `offset` (number, 省略可)
 - **戻り値:** `Promise<SearchResponse>`（`totalHits` なし）
 
-#### `searchGeo3dNearest(field, x, y, z, k, limit?, offset?, initialRadiusM?, maxRadiusM?)`
+#### `searchGeo3dNearest(field, x, y, z, k, limit?, offset?, maxRadiusM?)`
 
 3D ECEF 座標フィールドへの k 最近傍検索。`(x, y, z)` から最も近い `k` 件のドキュ
-メントを返します。`initialRadiusM` / `maxRadiusM`（オプション）で反復拡張サーチの
-探索コーンを調整できます。
+メントを返します。`maxRadiusM` メートルより遠いドキュメントは返しません。
 
 - **引数:**
   - `field` (string) -- Geo3d フィールド名
   - `x`, `y`, `z` (number) -- 中心 ECEF 座標（メートル）
   - `k` (number) -- 返す近傍件数
   - `limit`, `offset` (number, 省略可)
-  - `initialRadiusM`, `maxRadiusM` (number, 省略可)
+  - `maxRadiusM` (number, 省略可) -- ヒットの最大の距離（メートル）
 - **戻り値:** `Promise<SearchResponse>`（`totalHits` なし）
 
 #### `searchGeo3dPolyline(field, vertices, distanceM, limit?, offset?)`

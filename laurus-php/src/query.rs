@@ -878,7 +878,6 @@ pub struct PhpGeo3dNearestQuery {
     pub y: f64,
     pub z: f64,
     pub k: u32,
-    pub initial_radius_m: Option<f64>,
     pub max_radius_m: Option<f64>,
 }
 
@@ -892,10 +891,9 @@ impl PhpGeo3dNearestQuery {
     /// * `x` - Centre ECEF X coordinate (meters).
     /// * `y` - Centre ECEF Y coordinate (meters).
     /// * `z` - Centre ECEF Z coordinate (meters).
-    /// * `k` - Number of nearest neighbours to return.
-    /// * `initialRadiusM` - Starting radius for the expanding-radius search
-    ///   in meters (optional, default 1000.0).
-    /// * `maxRadiusM` - Hard cap on the search radius in meters (optional,
+    /// * `k` - Number of nearest neighbours to return: the nearest of the
+    ///   documents that match the clauses beside the query.
+    /// * `maxRadiusM` - The largest distance of a match in meters (optional,
     ///   default 1e10).
     ///
     /// # Errors
@@ -908,7 +906,6 @@ impl PhpGeo3dNearestQuery {
         y: f64,
         z: f64,
         k: i64,
-        initialRadiusM: Option<f64>,
         maxRadiusM: Option<f64>,
     ) -> PhpResult<Self> {
         Ok(Self {
@@ -917,7 +914,6 @@ impl PhpGeo3dNearestQuery {
             y,
             z,
             k: u32_param("Geo3dNearestQuery::kNearest", "k", k)?,
-            initial_radius_m: initialRadiusM,
             max_radius_m: maxRadiusM,
         })
     }
@@ -939,9 +935,6 @@ impl PhpGeo3dNearestQuery {
             GeoEcefPoint::new(self.x, self.y, self.z),
             self.k as usize,
         );
-        if let Some(r) = self.initial_radius_m {
-            q = q.with_initial_radius(r);
-        }
         if let Some(r) = self.max_radius_m {
             q = q.with_max_radius(r);
         }

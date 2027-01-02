@@ -17,6 +17,7 @@ use crate::lexical::query::geo_doc_values::{
     related_estimate,
 };
 use crate::lexical::query::matcher::{Matcher, PreComputedMatcher};
+use crate::lexical::query::nearest::{NearestScope, NearestSearch, PickedQuery, Sphere};
 use crate::lexical::query::planar_polygon::{PlanarPolygon, PlanarTolerance, ring_bounds};
 use crate::lexical::query::polyline_tree::{PolylineTree, Volume};
 use crate::lexical::query::scorer::{ConstantScorer, Scorer};
@@ -782,8 +783,10 @@ impl CapBounds {
 /// [`DataValue::Geo`](crate::data::DataValue::Geo), each element of a
 /// [`DataValue::GeoArray`](crate::data::DataValue::GeoArray) (#1174), and
 /// none for any other variant. Shared by the stored-fields fallbacks of the
-/// distance and bounding-box queries.
-fn stored_geo_points(value: &crate::data::DataValue) -> impl Iterator<Item = GeoPoint> + '_ {
+/// distance, bounding-box and nearest queries.
+pub(crate) fn stored_geo_points(
+    value: &crate::data::DataValue,
+) -> impl Iterator<Item = GeoPoint> + '_ {
     use crate::data::DataValue;
 
     let points: &[GeoPoint] = match value {
@@ -996,6 +999,218 @@ impl Query for GeoDistanceQuery {
         Some(format!(
             "geodist|{:?}|{:?}|{:?}",
             self.field, self.center, self.distance_m
+        ))
+    }
+}
+
+/// The `k` documents of a `Geo` field nearest to a center (Issue #2142).
+///
+/// Beside other clauses in a Boolean query, the `k` nearest of the documents
+/// that match them: the `Must`, `Filter` and `MustNot` clauses of every
+/// Boolean query around this one, and the `Should` clauses where
+/// `minimum_should_match` requires some. So `+category:cafe` beside the 10
+/// nearest gives 10 cafes when there are 10, not the cafes among the 10
+/// nearest places. Another nearest query is not such a clause.
+///
+/// The distance is the great-circle one of [`GeoPoint::distance_to`]. A
+/// document of several points is as far as its nearest point. Of two
+/// documents at the same distance, the one indexed first is the nearer.
+///
+/// # Scoring Behavior
+///
+/// A document `d` meters away scores `1 / (1 + d / 1000)`: 1 at the center, a
+/// half at 1 km, a tenth at 9 km. It does not depend on `k` or on the other
+/// documents.
+///
+/// # Example
+///
+/// ```rust
+/// use laurus::lexical::query::{GeoNearestQuery, GeoPoint};
+///
+/// // The 10 documents nearest to Tokyo Station, none farther than 5 km.
+/// let center = GeoPoint::try_new(35.6812, 139.7671).unwrap();
+/// let query = GeoNearestQuery::new("location", center, 10).with_max_radius(5_000.0);
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GeoNearestQuery {
+    /// Field containing geographical data
+    field: String,
+    /// The point the distances are from
+    center: GeoPoint,
+    /// How many documents to match
+    k: usize,
+    /// The largest distance of a match, in meters
+    max_radius_m: f64,
+    /// Boost factor for the query
+    boost: f32,
+}
+
+impl GeoNearestQuery {
+    /// The largest distance of a match by default: half the circumference of
+    /// the sphere the distances are measured on, which no point is farther
+    /// than.
+    pub const DEFAULT_MAX_RADIUS_M: f64 = EARTH_RADIUS_M * std::f64::consts::PI;
+
+    /// The `k` documents whose `field` is nearest to `center`.
+    ///
+    /// # Arguments
+    ///
+    /// * `field` - The field containing geographical coordinates.
+    /// * `center` - The point the distances are from.
+    /// * `k` - How many documents to match. Fewer match when fewer have a
+    ///   point in the field and match the clauses beside the query.
+    pub fn new<F: Into<String>>(field: F, center: GeoPoint, k: usize) -> Self {
+        GeoNearestQuery {
+            field: field.into(),
+            center,
+            k,
+            max_radius_m: Self::DEFAULT_MAX_RADIUS_M,
+            boost: 1.0,
+        }
+    }
+
+    /// Match no document farther than `radius_m` meters, even when that
+    /// leaves fewer than `k`. A negative radius is taken as 0.
+    pub fn with_max_radius(mut self, radius_m: f64) -> Self {
+        self.max_radius_m = radius_m.max(0.0);
+        self
+    }
+
+    /// Set the boost factor.
+    pub fn with_boost(mut self, boost: f32) -> Self {
+        self.boost = boost;
+        self
+    }
+
+    /// Get the field name.
+    pub fn field(&self) -> &str {
+        &self.field
+    }
+
+    /// Get the point the distances are from.
+    pub fn center(&self) -> GeoPoint {
+        self.center
+    }
+
+    /// Get the number of documents asked for.
+    pub fn k(&self) -> usize {
+        self.k
+    }
+
+    /// Get the largest distance of a match, in meters.
+    pub fn max_radius_m(&self) -> f64 {
+        self.max_radius_m
+    }
+
+    /// The documents of `scope` that the query picks, in its place.
+    fn picked(&self, reader: &dyn LexicalIndexReader, scope: &NearestScope) -> Result<PickedQuery> {
+        let search = NearestSearch {
+            field: &self.field,
+            space: Sphere {
+                center: self.center,
+            },
+            k: self.k,
+            max_distance: self.max_radius_m,
+        };
+        Ok(PickedQuery::new(&search.pick(reader, scope)?, self.boost))
+    }
+
+    /// The documents that the query picks among all those of `reader`, for a
+    /// caller that matches it without a search, which picks them first.
+    fn picked_alone(&self, reader: &dyn LexicalIndexReader) -> Result<PickedQuery> {
+        self.picked(reader, &NearestScope::default())
+    }
+}
+
+impl Query for GeoNearestQuery {
+    fn field(&self) -> Option<&str> {
+        Some(&self.field)
+    }
+
+    /// `false`: the `k` nearest are picked among the reader's documents, so
+    /// each segment of an index would pick its own `k` (Issues #1856
+    /// and #1869).
+    fn matches_by_segment(&self) -> bool {
+        false
+    }
+
+    fn has_nearest(&self) -> bool {
+        true
+    }
+
+    fn pick_nearest(
+        &self,
+        reader: &dyn LexicalIndexReader,
+        scope: &NearestScope,
+    ) -> Result<Option<Box<dyn Query>>> {
+        Ok(Some(Box::new(self.picked(reader, scope)?)))
+    }
+
+    fn matcher(&self, reader: &dyn LexicalIndexReader) -> Result<Box<dyn Matcher>> {
+        self.picked_alone(reader)?.matcher(reader)
+    }
+
+    fn scorer(&self, reader: &dyn LexicalIndexReader) -> Result<Box<dyn Scorer>> {
+        self.picked_alone(reader)?.scorer(reader)
+    }
+
+    /// Both from one search for the documents.
+    fn matcher_scorer(
+        &self,
+        reader: &dyn LexicalIndexReader,
+    ) -> Result<(Box<dyn Matcher>, Box<dyn Scorer>)> {
+        self.picked_alone(reader)?.matcher_scorer(reader)
+    }
+
+    /// Both from one search for the documents, as
+    /// [`matcher_scorer`](Query::matcher_scorer) makes them.
+    fn clause_matcher(
+        &self,
+        reader: &dyn LexicalIndexReader,
+        _two_phase: bool,
+    ) -> Result<ClauseMatcher> {
+        made_together(self, reader)
+    }
+
+    fn boost(&self) -> f32 {
+        self.boost
+    }
+
+    fn set_boost(&mut self, boost: f32) {
+        self.boost = boost;
+    }
+
+    fn clone_box(&self) -> Box<dyn Query> {
+        Box::new(self.clone())
+    }
+
+    fn description(&self) -> String {
+        format!(
+            "GeoNearestQuery(field: {}, center: {:?}, k: {}, max_radius: {}m)",
+            self.field, self.center, self.k, self.max_radius_m
+        )
+    }
+
+    fn is_empty(&self, _reader: &dyn LexicalIndexReader) -> Result<bool> {
+        Ok(self.k == 0)
+    }
+
+    /// The `k` documents, which are most of what the query reads.
+    fn cost(&self, reader: &dyn LexicalIndexReader) -> Result<u64> {
+        Ok(reader.doc_count().min(self.k as u64))
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    /// The key of the documents picked among the whole index, which is what a
+    /// filter that is this query alone matches. Beside other clauses, the
+    /// documents picked take the query's place, and have no key.
+    fn cache_key(&self) -> Option<String> {
+        Some(format!(
+            "geonear|{:?}|{:?}|{}|{:?}",
+            self.field, self.center, self.k, self.max_radius_m
         ))
     }
 }
@@ -1906,7 +2121,7 @@ impl Query for GeoPolygonQuery {
 
 /// The radius of the sphere [`GeoPoint::distance_to`] measures on, in
 /// metres: the mean radius of the Earth.
-const EARTH_RADIUS_M: f64 = 6_371_000.0;
+pub(crate) const EARTH_RADIUS_M: f64 = 6_371_000.0;
 
 /// At or below this `|a × b|`, with `a · b > 0`, the two ends of an edge
 /// are one point (about 6 µm apart on the surface).
@@ -3763,6 +3978,35 @@ mod tests {
             }
             Ok(())
         }
+
+        fn nearest_leaves<'a>(
+            &'a self,
+            dims: usize,
+            distance: &'a crate::lexical::index::structures::bkd_tree::CellDistance<'a>,
+        ) -> Result<Box<dyn crate::lexical::index::structures::bkd_tree::NearestLeaves + 'a>>
+        {
+            let leaves = self.points.iter().filter(|_| dims == 2);
+            let leaves = leaves.map(|(doc_id, point)| (distance(point, point), *doc_id, *point));
+            let mut leaves: Vec<_> = leaves.collect();
+            leaves.sort_by(|a, b| b.0.total_cmp(&a.0));
+            Ok(Box::new(FakeLeaves(leaves)))
+        }
+    }
+
+    /// The leaves of a [`FakeBkdTree`], one per point, the nearest last.
+    struct FakeLeaves(Vec<(f64, u64, [f64; 2])>);
+
+    impl crate::lexical::index::structures::bkd_tree::NearestLeaves for FakeLeaves {
+        fn bound(&self) -> Option<f64> {
+            self.0.last().map(|(bound, _, _)| *bound)
+        }
+
+        fn advance(&mut self, visit: &mut dyn FnMut(u64, &[f64])) -> Result<()> {
+            if let Some((_, doc_id, point)) = self.0.pop() {
+                visit(doc_id, &point);
+            }
+            Ok(())
+        }
     }
 
     /// Reader whose geo field is backed by a [`FakeBkdTree`] and whose
@@ -3892,6 +4136,30 @@ mod tests {
         assert_eq!(drain_matcher(matcher), vec![5, 1500]);
         // The shared result must still feed distance-based scores.
         assert!(scorer.score(5, 1.0, None).unwrap() > 0.0);
+    }
+
+    /// Issue #2142: with no tree and no DocValues, the nearest documents are
+    /// read from their stored points, as the other queries of the field are,
+    /// each present one once. Equally far, the lower id is the nearer.
+    #[test]
+    fn nearest_fallback_reads_the_present_documents() {
+        for (k, expected) in [(10, vec![5, 1500]), (1, vec![5])] {
+            let reader = GeoCountingReader::new(vec![1500, 5], 10);
+            let center = GeoPoint::new(35.6, 139.7);
+            let query = GeoNearestQuery::new("location", center, k);
+            let (matcher, scorer) = query.matcher_scorer(&reader).unwrap();
+            assert_eq!(drain_matcher(matcher), expected, "k {k}");
+            assert_eq!(reader.calls(), 2, "k {k}");
+            let km = center.distance_to(&GeoPoint::new(35.68, 139.76)) / 1_000.0;
+            assert_eq!(
+                scorer.score(5, 1.0, None).unwrap(),
+                (1.0 / (1.0 + km)) as f32
+            );
+        }
+        let query = GeoNearestQuery::new("location", GeoPoint::new(35.6, 139.7), 0);
+        let reader = GeoCountingReader::new(vec![1500, 5], 10);
+        assert!(drain_matcher(query.matcher(&reader).unwrap()).is_empty());
+        assert_eq!(reader.calls(), 0, "k 0");
     }
 
     /// #996 regression: same gate for the distance-query fallback.

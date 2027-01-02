@@ -58,6 +58,7 @@ use crate::embedding::embedder::Embedder;
 use crate::error::{LaurusError, Result};
 use crate::lexical::index::inverted::fanout::{self, SegmentJobs};
 use crate::lexical::index::inverted::inverted_document::InvertedDocument;
+use crate::lexical::query::nearest::DocsQuery;
 use crate::lexical::store::LexicalStore;
 use crate::lexical::store::config::LexicalIndexConfig;
 use crate::lexical::writer::FieldAnalyzer;
@@ -6657,10 +6658,18 @@ impl Engine {
 
             let new_lexical_query = user_lexical_query.as_ref().map(|user_query| {
                 use crate::lexical::query::boolean::BooleanQueryBuilder;
+                // A filter's nearest documents are those of the filter alone,
+                // as the vector side takes them: beside the user's query, they
+                // would be picked among its matches (Issue #2142).
+                let filter: Box<dyn crate::lexical::query::Query> = if filter_query.has_nearest() {
+                    Box::new(DocsQuery::of_set(Arc::clone(&allowed)))
+                } else {
+                    filter_query.clone_box()
+                };
                 Box::new(
                     BooleanQueryBuilder::new()
                         .must(user_query.clone_box())
-                        .filter(filter_query.clone_box())
+                        .filter(filter)
                         .build(),
                 ) as Box<dyn crate::lexical::query::Query>
             });

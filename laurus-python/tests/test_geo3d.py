@@ -116,17 +116,27 @@ def test_geo3d_nearest_query(geo3d_index):
     assert results[0].id == "mt_fuji"
 
 
-def test_geo3d_nearest_query_with_radius_options(geo3d_index):
-    """Verify the optional initial / max radius parameters are accepted."""
+def test_geo3d_nearest_query_with_max_radius(geo3d_index):
+    """``max_radius_m`` leaves out what is farther, even with fewer than
+    ``k`` (Issue #2142)."""
     cx, cy, cz = TOKYO_TOWER.values()
-    query = laurus.Geo3dNearestQuery.k_nearest(
-        "position", cx, cy, cz, 2,
-        initial_radius_m=10_000.0,
-        max_radius_m=10_000_000.0,
-    )
-    results = geo3d_index.search(query, limit=2).results
-    ids = {r.id for r in results}
-    assert ids == {"tokyo_tower", "tokyo_skytree"}
+
+    def ids(max_radius_m):
+        query = laurus.Geo3dNearestQuery.k_nearest(
+            "position", cx, cy, cz, 3, max_radius_m=max_radius_m
+        )
+        return {r.id for r in geo3d_index.search(query, limit=3).results}
+
+    assert ids(50_000.0) == {"tokyo_tower", "tokyo_skytree"}
+    assert ids(10_000_000.0) == {"tokyo_tower", "tokyo_skytree", "mt_fuji"}
+
+
+def test_geo3d_nearest_query_has_no_initial_radius():
+    """The option went with the search it was of (Issue #2142)."""
+    with pytest.raises(TypeError, match="initial_radius_m"):
+        laurus.Geo3dNearestQuery.k_nearest(
+            "position", 0.0, 0.0, 0.0, 1, initial_radius_m=10.0
+        )
 
 
 # ---------------------------------------------------------------------------

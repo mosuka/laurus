@@ -27,6 +27,7 @@ use crate::lexical::query::collector::{
     TopFieldCollector,
 };
 use crate::lexical::query::matcher::Matcher;
+use crate::lexical::query::nearest::{DocsQuery, NearestScope};
 use crate::lexical::query::parser::LexicalQueryParser;
 use crate::lexical::query::scorer::Scorer;
 use crate::lexical::query::term::TermQuery;
@@ -950,10 +951,13 @@ impl InvertedIndexSearcher {
         // per-segment view) keeps the original query; an already-lowered
         // query rewrites to `None`, so the fanout's recursion back into
         // this method is a cheap no-op.
-        let query = match query.rewrite(self.reader.as_ref())? {
-            Some(rewritten) => rewritten,
-            None => query,
-        };
+        let (query, bounded) = self.prepared(query)?;
+        if let Some(bounded) = bounded {
+            let _entered = bounded.enter();
+            // Not in parallel, which would run each clause alone, not only on
+            // the documents picked.
+            return self.search_with_collector_deadline(query, collector, false, Some(&bounded));
+        }
 
         // For BooleanQuery with multiple clauses, try to execute sub-queries
         // in parallel. Not over two or more segments for a query that does
@@ -998,10 +1002,10 @@ impl InvertedIndexSearcher {
         // because `InvertedIndexReader::term_info`'s bound is only ever
         // tight, never unsound, regardless of whether it went through
         // this fanout. The query's part is a soundness one (Issue #1869):
-        // a query that does not match by segment, such as the `k` nearest
-        // of a `Geo3dNearestQuery`, would pick its matches among each
-        // segment's documents instead of the index's, so it runs on the
-        // whole reader below, as `count_unscored` counts it.
+        // a query that does not match by segment, such as the documents that
+        // a nearest query picked, which are the index's, would match them on
+        // every segment, so it runs on the whole reader below, as
+        // `count_unscored` counts it.
         if collector.bmw_capable() && self.has_several_segments() && query.matches_by_segment() {
             return self.search_per_segment_fanout(query, collector, deadline);
         }
@@ -1164,9 +1168,9 @@ impl InvertedIndexSearcher {
     /// Search sorted by a field: through [`Self::search_field_sorted_fanout`]
     /// when the reader has two or more segments and the query matches by
     /// segment, and with a [`TopFieldCollector`] on the whole reader
-    /// otherwise. A query that does not match by segment, such as the `k`
-    /// nearest of a `Geo3dNearestQuery`, would pick its matches among each
-    /// segment's documents instead of the index's (Issue #1869).
+    /// otherwise. A query that does not match by segment, such as the
+    /// documents that a nearest query picked, which are the index's, would
+    /// match them on every segment (Issue #1869).
     ///
     /// # Arguments
     ///
@@ -1190,10 +1194,16 @@ impl InvertedIndexSearcher {
         params: &LexicalSearchParams,
         deadline: Option<&Interrupt>,
     ) -> Result<(Vec<SearchHit>, u64)> {
-        let query = match query.rewrite(self.reader.as_ref())? {
-            Some(rewritten) => rewritten,
-            None => query,
-        };
+        let (query, bounded) = self.prepared(query)?;
+        if let Some(bounded) = bounded {
+            let _entered = bounded.enter();
+            // Not in parallel, as in `search_with_collector_deadline`.
+            let params = LexicalSearchParams {
+                parallel: false,
+                ..params.clone()
+            };
+            return self.search_field_sorted(query, field_name, ascending, &params, Some(&bounded));
+        }
         if self.has_several_segments() && query.matches_by_segment() {
             return self.search_field_sorted_fanout(
                 query,
@@ -1916,6 +1926,53 @@ impl InvertedIndexSearcher {
         self.count_unscored(query)
     }
 
+    /// `query` as a search of this reader runs it: rewritten
+    /// ([`Query::rewrite`]), then with the documents that its nearest queries
+    /// pick in their place ([`Query::pick_nearest`], Issue #2142). They are
+    /// picked after the rewrite, so that the clauses beside them match what
+    /// they match in the search: a fuzzy clause, its most frequent terms.
+    ///
+    /// # Returns
+    ///
+    /// The query, and, when the time limit of a search that allows partial
+    /// results (Issue #1980) is reached by then, the interrupt to run
+    /// it under instead of the search's: without the time limit, which would
+    /// stop it at its first document. The query then matches none but the
+    /// documents picked by then, and looks at no others when it does not run
+    /// its clauses in parallel; a clause that gathers its documents before it
+    /// gives one still gathers them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query cannot be rewritten or the documents
+    /// cannot be picked.
+    fn prepared(&self, query: Box<dyn Query>) -> Result<(Box<dyn Query>, Option<Interrupt>)> {
+        let query = query.rewrite(self.reader.as_ref())?.unwrap_or(query);
+        if !query.has_nearest() {
+            return Ok((query, None));
+        }
+        let scope = NearestScope::of_search();
+        let picked = query.pick_nearest(self.reader.as_ref(), &scope)?;
+        let query = picked.unwrap_or(query);
+        if !scope.was_cut() {
+            // The limit may have been reached since a pick last checked it,
+            // when the documents are found but not returned yet.
+            match Interrupt::check_current(Site::Nearest) {
+                Ok(()) => return Ok((query, None)),
+                Err(err) => Interrupt::keep_current_at_cut(err)?,
+            }
+        }
+        let docs = scope.picked_docs();
+        let interrupt = Some(Interrupt::current().flag_only());
+        if docs.is_empty() {
+            return Ok((Box::new(DocsQuery::new(docs)), interrupt));
+        }
+        let mut bounded = BooleanQuery::new();
+        bounded.add_must(query);
+        bounded.add_filter(Box::new(DocsQuery::new(docs)));
+        Ok((Box::new(bounded), interrupt))
+    }
+
     /// Count `query`'s matches without scoring them (Issue #1856).
     ///
     /// The query is rewritten once against this reader, as
@@ -1941,10 +1998,11 @@ impl InvertedIndexSearcher {
         // the count of each segment check.
         let interrupt = Interrupt::current();
         let interrupt = (!interrupt.is_never()).then_some(&interrupt);
-        let query = match query.rewrite(self.reader.as_ref())? {
-            Some(rewritten) => rewritten,
-            None => query,
-        };
+        let (query, bounded) = self.prepared(query)?;
+        if let Some(bounded) = bounded {
+            let _entered = bounded.enter();
+            return self.count_unscored(query);
+        }
         if query.matches_by_segment()
             && let Some(inverted_reader) =
                 self.reader.as_any().downcast_ref::<InvertedIndexReader>()
@@ -10536,7 +10594,9 @@ mod tests {
     /// spread, the same live documents are in one segment.
     fn nearest_fixture(spread: bool, budget: usize) -> crate::lexical::store::LexicalStore {
         use crate::Document;
-        use crate::lexical::core::field::{FieldOption, Geo3dOption, IntegerOption, TextOption};
+        use crate::lexical::core::field::{
+            FieldOption, Geo3dOption, GeoOption, IntegerOption, TextOption,
+        };
         use crate::lexical::store::LexicalStore;
         use crate::lexical::store::config::LexicalIndexConfig;
         use crate::util::ecef::wgs84_to_ecef;
@@ -10545,6 +10605,7 @@ mod tests {
         let config = LexicalIndexConfig::builder()
             .add_field("body", FieldOption::Text(TextOption::default()))
             .add_field("n", FieldOption::Integer(IntegerOption::default()))
+            .add_field("loc", FieldOption::Geo(GeoOption::default()))
             .add_field("pos", FieldOption::Geo3d(Geo3dOption::default()))
             .max_filter_cache_memory(budget)
             .build();
@@ -10557,6 +10618,7 @@ mod tests {
                     format!("alpha{}", " pad".repeat(4 * (i % 3) as usize)),
                 )
                 .add_integer("n", ((i * 7) % 18) as i64)
+                .add_geo("loc", 35.0 + north, 139.0)
                 .add_geo_ecef("pos", ecef.x, ecef.y, ecef.z)
                 .build()
         };
@@ -10583,8 +10645,8 @@ mod tests {
     }
 
     /// Issue #1869: over four segments, a `Geo3dNearestQuery` finds what it
-    /// finds on one segment, the index's `k` nearest scored against the
-    /// farthest of them, alone and as each kind of clause: the same hits in
+    /// finds on one segment, the index's `k` nearest with the scores of their
+    /// distances, alone and as each kind of clause: the same hits in
     /// the same order, the same scores where they are the nearest query's
     /// own, and the same exact total and count. In score order and in field
     /// order both ways, with `parallel` off and on, with and without a
@@ -10593,9 +10655,14 @@ mod tests {
     /// total, which lets the search prune. Each segment used to keep and
     /// score its own `k`. Over four segments, `parallel` changes nothing,
     /// though each segment's average length of `body` differs from the
-    /// index's: such a query runs on the whole reader either way.
+    /// index's: such a query runs on the whole reader either way. Beside a
+    /// clause that not every document matches, the `k` are of those that do,
+    /// in every one of these ways (Issue #2142), which the `Geo` field's
+    /// query shares.
     #[test]
     fn a_nearest_query_finds_the_index_k_nearest_over_several_segments() {
+        use crate::data::GeoPoint;
+        use crate::lexical::query::geo::GeoNearestQuery;
         use crate::lexical::query::geo3d::Geo3dNearestQuery;
         use crate::util::ecef::wgs84_to_ecef;
 
@@ -10606,8 +10673,15 @@ mod tests {
                 5,
             ))
         }
+        fn nearest_2d() -> Box<dyn Query> {
+            let center = GeoPoint::new(35.0, 139.0);
+            Box::new(GeoNearestQuery::new("loc", center, 5))
+        }
         fn alpha() -> Box<dyn Query> {
             Box::new(TermQuery::new("body", "alpha"))
+        }
+        fn pad() -> Box<dyn Query> {
+            Box::new(TermQuery::new("body", "pad"))
         }
         fn must() -> Box<dyn Query> {
             Box::new(
@@ -10645,22 +10719,42 @@ mod tests {
             Box::new(
                 BooleanQueryBuilder::new()
                     .should(alpha())
-                    .should(Box::new(TermQuery::new("body", "pad")))
+                    .should(pad())
                     .must_not(nearest())
+                    .build(),
+            )
+        }
+        fn of_pad() -> Box<dyn Query> {
+            Box::new(
+                BooleanQueryBuilder::new()
+                    .filter(pad())
+                    .must(nearest())
+                    .build(),
+            )
+        }
+        fn of_no_pad() -> Box<dyn Query> {
+            Box::new(
+                BooleanQueryBuilder::new()
+                    .must(nearest_2d())
+                    .must_not(pad())
                     .build(),
             )
         }
         // Each query, and whether its scores are the nearest query's alone,
         // which the two stores give alike. A term's score is not compared:
-        // the stores hold different deleted documents.
+        // the stores hold different deleted documents. Where they are, its
+        // hits in score order.
         type MakeQuery = fn() -> Box<dyn Query>;
-        let queries: [(&str, MakeQuery, bool); 6] = [
-            ("alone", nearest, true),
-            ("must", must, false),
-            ("should", should, false),
-            ("filter", filter, false),
-            ("must_not", must_not, false),
-            ("either_not", either_not, false),
+        let queries: [(&str, MakeQuery, Option<[u64; 5]>); 9] = [
+            ("alone", nearest, Some([0, 7, 2, 3, 4])),
+            ("2d alone", nearest_2d, Some([0, 7, 2, 3, 4])),
+            ("of_pad", of_pad, Some([7, 2, 4, 5, 8])),
+            ("of_no_pad", of_no_pad, Some([0, 3, 6, 9, 12])),
+            ("must", must, None),
+            ("should", should, None),
+            ("filter", filter, None),
+            ("must_not", must_not, None),
+            ("either_not", either_not, None),
         ];
         let ids = |r: &LexicalSearchResults| r.hits.iter().map(|h| h.doc_id).collect::<Vec<_>>();
         let scores =
@@ -10682,7 +10776,7 @@ mod tests {
             });
             assert_eq!(segments, [4, 1], "the segments of the two stores");
             let shapes = [(20, TrackTotalHits::Exact), (3, TrackTotalHits::Disabled)];
-            for (name, query, own_scores) in queries {
+            for (name, query, own_hits) in queries {
                 for timeout in [false, true] {
                     for order in ["score", "n asc", "n desc"] {
                         for (limit, track) in shapes {
@@ -10713,14 +10807,13 @@ mod tests {
                             );
                             for (parallel, [got, want]) in [false, true].into_iter().zip(&results) {
                                 let label = format!("{label}, parallel {parallel}");
-                                if name == "alone"
+                                if let Some(expected) = own_hits
                                     && order == "score"
-                                    && limit == 20
-                                    && ids(want) != [0, 7, 2, 3, 4]
+                                    && ids(want) != expected[..limit.min(5)]
                                 {
                                     wrong.push(format!(
                                         "{label}: one segment gives {:?}, expected \
-                                         [0, 7, 2, 3, 4]",
+                                         {expected:?}",
                                         ids(want)
                                     ));
                                 }
@@ -10730,7 +10823,7 @@ mod tests {
                                         ids(got),
                                         ids(want)
                                     ));
-                                } else if own_scores && scores(got) != scores(want) {
+                                } else if own_hits.is_some() && scores(got) != scores(want) {
                                     wrong.push(format!(
                                         "{label}: scores {:?}, on one segment {:?}",
                                         got.hits.iter().map(|h| h.score).collect::<Vec<_>>(),

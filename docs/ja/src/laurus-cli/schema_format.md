@@ -190,7 +190,7 @@ doc_values = true
 
 #### Geo
 
-地理座標フィールド（緯度/経度）。半径クエリおよびバウンディングボックスクエリをサポートします。
+地理座標フィールド（緯度/経度）。`geo_distance`（半径）・`geo_bbox`（バウンディングボックス）・`geo_nearest`（k-NN）・`geo_polygon`・`geo_polyline` のクエリをサポートします。
 
 ```toml
 [fields.location.Geo]
@@ -202,7 +202,7 @@ doc_values = true
 
 | オプション | 型 | デフォルト | 説明 |
 | :--- | :--- | :--- | :--- |
-| `indexed` | `bool` | `true` | Geo クエリ（半径、バウンディングボックス）を有効にする |
+| `indexed` | `bool` | `true` | Geo クエリ（`geo_distance`、`geo_bbox`、`geo_nearest`、`geo_polygon`、`geo_polyline`）を有効にする |
 | `stored` | `bool` | `true` | 元の値を保存する |
 | `multi_valued` | `bool` | `false` | ポイントの配列を受け付け、距離 / バウンディングボックスクエリは**いずれかのポイント**が条件を満たせばマッチ（Lucene 流の "any match"）。スコアはドキュメント内で最も近いポイントで決まる |
 | `doc_values` | `bool` | `true` | 詳細は後述の [共通オプション: `doc_values`](#共通オプション-doc_values) を参照 |

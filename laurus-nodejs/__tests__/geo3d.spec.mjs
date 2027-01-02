@@ -128,7 +128,12 @@ describe("Geo3dNearestQuery", () => {
     expect(results[0].id).toBe("mt_fuji");
   });
 
-  it("accepts optional initial / max radius bounds", async () => {
+  // The largest distance leaves out what is farther, even with fewer than k
+  // (Issue #2142).
+  it.each([
+    [50_000.0, ["tokyo_skytree", "tokyo_tower"]],
+    [10_000_000.0, ["mt_fuji", "tokyo_skytree", "tokyo_tower"]],
+  ])("bounds the distance by %d m", async (maxRadiusM, expected) => {
     const index = await createGeo3dIndex();
     const req = new SearchRequest();
     req.setLexicalGeo3dNearest(
@@ -137,14 +142,12 @@ describe("Geo3dNearestQuery", () => {
         TOKYO_TOWER.x,
         TOKYO_TOWER.y,
         TOKYO_TOWER.z,
-        2,
-        10_000.0,
-        10_000_000.0,
+        3,
+        maxRadiusM,
       ),
     );
     const { results } = await index.searchWithRequest(req);
-    const ids = new Set(results.map((r) => r.id));
-    expect(ids).toEqual(new Set(["tokyo_tower", "tokyo_skytree"]));
+    expect(results.map((r) => r.id).sort()).toEqual(expected);
   });
 });
 

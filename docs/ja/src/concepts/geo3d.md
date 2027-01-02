@@ -114,9 +114,11 @@ let (lat, lon, height) = ecef_to_wgs84(&p);
 
 ## クエリ種別
 
-`Geo3d` フィールドを対象とするクエリは 5 種類ある。いずれも 3D BKD-Tree
-を共有する [`IntersectVisitor`](bkd_tree.md#intersectvisitor-プロトコル)
-の実装で、フィールドの BKD-Tree を必要とする。保存するがインデックスしない
+`Geo3d` フィールドを対象とするクエリは 5 種類ある。いずれも共有の 3D
+BKD-Tree を読む。`Geo3dNearestQuery` は葉を
+[近い順に](bkd_tree.md#近い順の検索)読み、ほかの 4 つは
+[`IntersectVisitor`](bkd_tree.md#intersectvisitor-プロトコル) の実装で読む。
+どれもフィールドの BKD-Tree を必要とし、保存するがインデックスしない
 `Geo3d` フィールドには、どのクエリも一致しない。
 
 Boolean クエリで、より絞り込む必須の句が先頭に立ち、そのドキュメントが、
@@ -125,7 +127,8 @@ tree をたどってマッチする点に比べて少ないとき、球・箱・
 DocValues から確かめる。tree のあるセグメントで確かめ、マッチとスコアは
 たどるときと同じになる（Issue #1951）。
 [Lexical 検索](search/lexical_search.md#geodistancequery--geoboundingboxquery)
-を参照。`Geo3dNearestQuery` は常に tree をたどる。
+を参照。`Geo3dNearestQuery` は、tree を近いセルから順に読む。並べた句に
+マッチするドキュメントが少ないときは、それらの DocValues を読む。
 
 ### 球（半径） — `Geo3dDistanceQuery`
 
@@ -146,7 +149,7 @@ let query = Geo3dDistanceQuery::new("position", centre, 5_000.0); // 5 km 半径
 から `CellRelation::Inside` を返すことはない。`Inside` 経路は座標なしで
 doc id を報告するが、このクエリはスコアと距離昇順の並びのために全ポイントの
 実際の距離を必要とするためである。そのため球の内側に完全に収まるセルも
-`Crosses` として訪問し、ポイントをデコードする（後述の k-NN ビジタと同じ）。
+`Crosses` として訪問し、ポイントをデコードする。
 （#1594 以前はこうしたセルを `Inside` と報告し、その配下の全ポイントが実際の
 位置に関係なく距離 `0`・スコア `1.0` になっていた。）
 
@@ -176,12 +179,12 @@ let query = Geo3dBoundingBoxQuery::new("position", min, max)?;
 
 ### k 近傍 — `Geo3dNearestQuery`
 
-クエリ点に最も近い `k` 件のドキュメントを返す。クエリは小さなプローブ球
-（既定 1 km）から始め、以下のいずれかを満たすまで**半径を倍加**していく：
-
-1. 重複なしで `k` 件以上の候補を集めた、
-2. 倍加しても何も新しいヒットが見つからなくなった、
-3. 半径が `max_radius_m`（既定 `1.0e10` m＝10⁷ km）に達した。
+クエリ点に最も近い `k` 件のドキュメントを返す。Boolean クエリでほかの句と
+並べると、それらの句に合うドキュメントの中で最も近い `k` 件になる
+（Issue #2142）。`+kind:drone +position:geo3d_nearest(..., 10)` は、ドローンが
+10 機あれば 10 機を返す。近い 10 件のうちのドローンだけを返すのではない。
+どの句が効くかと、ドキュメントの探し方は、`Geo` フィールドの同じクエリである
+[GeoNearestQuery](search/lexical_search.md#geonearestquery) の節にある。
 
 ```rust
 use laurus::lexical::query::geo3d::Geo3dNearestQuery;
@@ -189,21 +192,17 @@ use laurus::GeoEcefPoint;
 
 let centre = GeoEcefPoint::new(-3_955_182.0, 3_350_553.0, 3_700_276.0);
 let query = Geo3dNearestQuery::new("position", centre, 10) // 上位 10 件
-    .with_initial_radius(500.0)         // 500 m から開始
-    .with_max_radius(1_000_000.0);      // 1 000 km で打ち切り
+    .with_max_radius(1_000_000.0);      // 1 000 km より遠いものは含まない
 ```
 
-結果が `k` 件未満になるのは、単に `max_radius_m` 以内に `k` 件のポイントが
-存在しないことを意味する。スコアは「最も近いヒットが `1.0`、返却された
-集合内で最も遠いヒットが `0.0`」となるよう正規化される。
+結果が `k` 件未満になるのは、ほかの句に合い、`max_radius_m`（既定 `1.0e10` m
+＝10⁷ km）以内にポイントを持つドキュメントが `k` 件無いことを意味する。`d`
+メートル離れたドキュメントのスコアは `1 / (1 + d / 1000)` で、中心で `1.0`、
+1 km で `0.5`、9 km で `0.1` になる。`k` やほかのドキュメントによって変わらない。
 
 `k` 件は、セグメントがいくつあってもインデックス全体の中の最も近い点になる。
 このクエリを単独または句として含む検索は、すべてのセグメントの点から
 `k` 件を選ぶため、セグメントごとに並列ではなく、インデックス全体に対して実行される。
-
-k-NN ビジタは `compare` から `CellRelation::Inside` を返さない —
-`Outside` か `Crosses` のみ — ので、すべての候補がその座標と一緒に `visit`
-へ届けられ、k-NN の順序付けに真の距離を使える。
 
 ### 折れ線 — `Geo3dPolylineQuery`
 
@@ -306,7 +305,7 @@ position:geo3d_polygon((-3947453, 3431469, 3637867, -4006739, 3362054, 3637867, 
 | :--- | :--- |
 | `geo3d_distance(x, y, z, distance_m)` | 中心 `(x, y, z)` と最大距離（m） |
 | `geo3d_bbox(min_x, min_y, min_z, max_x, max_y, max_z)` | AABB の対角の 2 隅 |
-| `geo3d_nearest(x, y, z, k)` | 中心 `(x, y, z)` と整数 `k` |
+| `geo3d_nearest(x, y, z, k)` | 中心 `(x, y, z)` と整数 `k`（ほかの句に合うドキュメントのうち何件を返すか） |
 | `geo3d_polyline((x, y, z, ...), distance_m)` | 括弧で囲んだ 1 つ以上の頂点 `(x, y, z)` と最大距離（m） |
 | `geo3d_polygon((x, y, z, ...), (x, y, z, ...), ...)` | ring。それぞれ括弧で囲んだ 3 つ以上の頂点 `(x, y, z)` で、外周が先、穴が後 |
 
