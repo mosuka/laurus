@@ -1,44 +1,35 @@
 # ID Management
 
-Laurus uses a dual-tiered ID management strategy to ensure efficient document retrieval, updates, and aggregation in distributed environments.
+Laurus identifies a document by two IDs: the external ID that the application gives, and the internal ID that the `Engine` assigns.
 
 ## 1. External ID (String)
 
-The External ID is a **logical identifier** used by users and applications to uniquely identify a document.
+The External ID is a **logical identifier** used by users and applications to identify a document.
 
 - **Type**: `String`
-- **Role**: You can use any unique value, such as UUIDs, URLs, or database primary keys.
-- **Storage**: Persisted transparently as a reserved system field name `_id` within the Lexical Index.
-- **Uniqueness**: Expected to be unique across the entire system.
-- **Updates**: Indexing a document with an existing `external_id` triggers an automatic "Delete-then-Insert" (Upsert) operation, replacing the old version with the newest.
+- **Role**: You can use any non-empty string, such as UUIDs, URLs, or database primary keys. Do not use an empty string: it is not indexed, so the document cannot be replaced, read or deleted by it.
+- **Storage**: Kept in the reserved system field `_id`, which is indexed in the Lexical Index and stored with the document.
+- **Updates**: `put_document` deletes every document that has the same external ID, then adds the new one (upsert).
+- **Chunks**: `add_document` adds a document without deleting the others, so several documents, such as the chunks of one long text, can share an external ID.
 
-## 2. Internal ID (u64 / Stable ID)
+## 2. Internal ID (u64)
 
-The Internal ID is a **physical handle** used internally by Laurus's engines (Lexical and Vector) for high-performance operations.
+The Internal ID is a **physical handle** that the Lexical Index, the Vector Index and the document store share to refer to a document.
 
 - **Type**: Unsigned 64-bit Integer (`u64`)
-- **Role**: Used for bitmap operations, point references, and routing between distributed nodes.
-- **Immutability (Stable)**: Once assigned, an Internal ID never changes due to index merges (segment compaction) or restarts. This prevents inconsistencies in deletion logs and caches.
+- **Role**: Posting lists, vectors, stored documents and deletion bitmaps all refer to a document by its internal ID.
+- **Assignment**: The `Engine` numbers documents from 1 on, in the order in which they are written. Each chunk gets an ID of its own, and a document that is put again gets a new one.
+- **Stability**: Once assigned, an internal ID does not change when segments are merged or the index is reopened. After a reopen, the numbering continues above the highest ID in the document store and the write-ahead log, so a new document does not get the ID of a deleted one.
+- **Limit**: The Lexical Index holds IDs up to 4,294,967,295 (`u32::MAX`), and writing a document with a larger one fails. Every put takes a new ID, so updates count towards the limit as well.
 
-### ID Structure (Shard-Prefixed)
-
-Laurus employs a **Shard-Prefixed Stable ID** scheme designed for multi-node distributed environments.
-
-| Bit Range | Name | Description |
-| :--- | :--- | :--- |
-| **48-63 bit** | **Shard ID** | Prefix identifying the node or partition (up to 65,535 shards). |
-| **0-47 bit** | **Local ID** | Monotonically increasing document number within a shard (up to ~281 trillion documents). |
-
-#### Why this structure?
-
-1. **Zero-Cost Aggregation**: Since `u64` IDs are globally unique, the aggregator can perform fast sorting and deduplication without worrying about ID collisions between nodes.
-2. **Fast Routing**: The aggregator can immediately identify the physical node responsible for a document just by looking at the upper bits, avoiding expensive hash lookups.
-3. **High-Performance Fetching**: Internal IDs map directly to physical data structures. This allows Laurus to skip the "External-to-Internal ID" conversion step during retrieval, achieving **O(1)** access speed.
+An internal ID is a plain sequence number. No part of it says where the document is stored.
 
 ## ID Lifecycle
 
-1. **Registration (`engine.put_document()` / `engine.add_document()`)**: User provides a document with an External ID.
-2. **ID Assignment**: The `Engine` combines the current `shard_id` with a new Local ID to issue a Shard-Prefixed Internal ID.
-3. **Mapping**: The engine maintains the relationship between the External ID and the new Internal ID.
-4. **Search**: Search results return the External ID (`String`), resolved from the Internal ID.
-5. **Retrieval/Deletion**: While the user-facing API accepts External IDs for convenience, the engine internally converts them to Internal IDs for near-instant processing.
+1. **Registration (`engine.put_document()` / `engine.add_document()`)**: The application passes a document with an external ID.
+2. **ID Assignment**: The `Engine` gives the document the next internal ID, and records both IDs in the write-ahead log.
+3. **Mapping**: The `_id` field holds the relationship between the two IDs: the Lexical Index finds the internal IDs of an external ID, and the stored document gives the external ID of an internal ID.
+4. **Search**: The indexes find and score documents by internal ID. The `Engine` then reads the stored documents, and returns each result with its external ID.
+5. **Retrieval/Deletion**: `engine.get_documents()` and `engine.delete_documents()` look up the external ID in the `_id` field, then read or delete every document found, including all chunks.
+
+The document store finds a document by its internal ID through offset indexes in memory: it skips the segments whose range of IDs does not include the ID, and looks up the position of the document in the index of each remaining one. The index of a segment is built by reading its whole file once, at the latest when a document is first read from it, so the first read after a reopen takes longer.
