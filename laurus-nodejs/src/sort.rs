@@ -12,7 +12,8 @@ use crate::option_keys::{Checked, OptionKeys};
 /// Order the search results by the value of a field, or by the distance of
 /// its points from a center, instead of by score (Issue #2143), e.g.
 /// `{ field: "location", center: { lat: 35.68, lon: 139.77 } }` or
-/// `{ field: "year", order: "desc" }`.
+/// `{ field: "year", order: "desc" }`. A document without a value of the
+/// field comes last in both orders.
 ///
 /// With a `center`, each result has its `distance`, a document with several
 /// points counts with the closest, and a document without a point comes last

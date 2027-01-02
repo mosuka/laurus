@@ -1058,6 +1058,8 @@ new \Laurus\SortBy(string $field, ?string $order = null, mixed $center = null)
 
 ### Results and errors
 
+A document without a value of the field comes last, in both orders.
+
 With a `$center`, `getDistance()` of each `SearchResult` returns its distance in meters. A document with several points counts with the closest, and one without a point comes last in both orders, without a distance. A search with a vector query is ordered by score and cannot be sorted. See [Sorting by Distance](../concepts/search/lexical_search.md#sorting-by-distance) for how the distance is measured, and for when a [`GeoNearestQuery`](#geonearestquery) is the better choice.
 
 - The constructor throws `\ValueError` for another `$order` and for a `$center` out of range, and `\TypeError` for a `$center` that is not an array with those keys or has a coordinate that is not a number.

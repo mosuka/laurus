@@ -357,6 +357,8 @@ interface DistanceCenter {
 | `distance.field` | `string` | -- | A stored Geo or Geo3d field. |
 | `distance.center` | `DistanceCenter` | -- | The point to return the distance from. |
 
+`sortBy` puts a document without a value of the field last, in both orders.
+
 With a `sortBy.center`, or with `distance`, each result has its `distance` in meters. A document with several points counts with the closest. One without a point has no distance, and a sort puts it last in both orders. With both, the results have the distance that `distance` asks for. See [Sorting by Distance](../concepts/search/lexical_search.md#sorting-by-distance) for how the distance is measured, and for when [`searchGeoNearest`](#searchgeonearestfield-lat-lon-k-limit-offset-maxradiusm) is the better choice.
 
 A search with a vector query is ordered by score and cannot be sorted, but takes a `distance`.

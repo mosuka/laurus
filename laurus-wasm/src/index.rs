@@ -720,7 +720,8 @@ impl WasmIndex {
     ///   instead of by score (Issue #2143). `order` is `"asc"` (the default;
     ///   the nearest first with a `center`) or `"desc"`; `center` is
     ///   `{ lat, lon }` for a Geo field and `{ x, y, z }` for a Geo3d one.
-    ///   Without a `center`, `field` is `_id` or a stored field; with one, a
+    ///   Without a `center`, `field` is `_id` or a stored field, and a
+    ///   document without a value comes last in both orders; with one, a
     ///   document with several points counts with the closest, and a document
     ///   without a point comes last in both orders. It cannot be combined
     ///   with a vector query.

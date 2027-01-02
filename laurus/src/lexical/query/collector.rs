@@ -229,7 +229,9 @@ struct ScoredDoc {
 #[derive(Debug, Clone)]
 pub(crate) struct SortSpec {
     pub(crate) key: SortKey,
-    pub(crate) order: KeyOrder,
+    /// Smallest first, rather than largest first. A document without a value
+    /// ranks last either way (see [`compare_ranked`]).
+    pub(crate) ascending: bool,
 }
 
 /// The value a sorted search ranks a document by.
@@ -250,7 +252,7 @@ impl SortSpec {
     pub(crate) fn of_field(name: &str, ascending: bool) -> Self {
         SortSpec {
             key: SortKey::Field(name.to_string()),
-            order: KeyOrder::of_field(ascending),
+            ascending,
         }
     }
 
@@ -270,49 +272,8 @@ impl SortSpec {
                     field: field.clone(),
                     center: *center,
                 },
-                order: KeyOrder {
-                    ascending: matches!(order, SortOrder::Asc),
-                    missing_last: true,
-                },
+                ascending: matches!(order, SortOrder::Asc),
             }),
-        }
-    }
-}
-
-/// The order of a sorted search over its sort values.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct KeyOrder {
-    /// Smallest first, rather than largest first.
-    pub(crate) ascending: bool,
-    /// Whether a document without a value ranks last whichever the
-    /// direction. Otherwise it ranks as if it had the largest value: last
-    /// when ascending, first when descending.
-    pub(crate) missing_last: bool,
-}
-
-impl KeyOrder {
-    /// The order of a sort by a field's values.
-    pub(crate) fn of_field(ascending: bool) -> Self {
-        KeyOrder {
-            ascending,
-            missing_last: false,
-        }
-    }
-
-    /// How `a` and `b` rank: `Less` when `a` ranks better.
-    fn compare(
-        self,
-        a: &crate::lexical::core::field::FieldValue,
-        b: &crate::lexical::core::field::FieldValue,
-    ) -> Ordering {
-        use crate::lexical::core::field::FieldValue;
-
-        let key = compare_sort_key(a, b);
-        let missing = matches!(a, FieldValue::Null) || matches!(b, FieldValue::Null);
-        if self.ascending || (self.missing_last && missing) {
-            key
-        } else {
-            key.reverse()
         }
     }
 }
@@ -323,7 +284,7 @@ struct FieldScoredDoc {
     doc_id: u64,
     score: f32,
     field_value: crate::lexical::core::field::FieldValue,
-    order: KeyOrder,
+    ascending: bool,
 }
 
 /// A ranked sort-field hit carrying the value it was ranked by, so a
@@ -338,14 +299,14 @@ pub(crate) struct FieldHit {
 /// Bounded top-K over sort-field values with no reader access (#1127).
 ///
 /// Owns the comparator contract — [`FieldScoredDoc`]'s `Ord`, i.e.
-/// [`KeyOrder::compare`] plus the doc-id tie-break — for both
+/// [`compare_ranked`] plus the doc-id tie-break — for both
 /// [`TopFieldCollector`] and the field-sorted fanout merge, so the two
 /// can never disagree on order. Having no reader is the point: a merge
 /// built on this type cannot re-resolve a value it was already handed.
 #[derive(Debug)]
 pub(crate) struct FieldTopK {
     max_docs: usize,
-    order: KeyOrder,
+    ascending: bool,
     /// Whether the values are distances, which the hits carry (Issue #2143).
     distances: bool,
     /// Max-heap whose `Ord`-greatest element is the current worst
@@ -358,7 +319,7 @@ impl FieldTopK {
     pub(crate) fn new(max_docs: usize, sort: &SortSpec) -> Self {
         FieldTopK {
             max_docs,
-            order: sort.order,
+            ascending: sort.ascending,
             distances: matches!(sort.key, SortKey::Distance { .. }),
             hits: BinaryHeap::new(),
         }
@@ -373,7 +334,7 @@ impl FieldTopK {
     /// distance with the nearest first: that of the last hit once there is no
     /// room for more. `None` while any distance will do.
     fn farthest(&self) -> Option<f64> {
-        if !self.order.ascending || self.hits.len() < self.max_docs {
+        if !self.ascending || self.hits.len() < self.max_docs {
             return None;
         }
         self.distance(self.hits.peek()?)
@@ -402,7 +363,7 @@ impl FieldTopK {
             doc_id: hit.doc_id,
             score: hit.score,
             field_value: hit.value,
-            order: self.order,
+            ascending: self.ascending,
         };
 
         if self.hits.len() < self.max_docs {
@@ -706,9 +667,8 @@ impl PartialOrd for FieldScoredDoc {
 /// source of truth for both [`FieldScoredDoc::cmp`] (heap order) and
 /// `FieldTopK::sorted_search_hits` (final output order) — see #608.
 ///
-/// `Null` always sorts greatest (last in ascending order), independent
-/// of sort direction; the direction, and where `Null` goes when it is
-/// descending, are applied by [`KeyOrder::compare`].
+/// `Null`, which stands for a document without a value, always sorts
+/// greatest. The direction of the sort is applied by [`compare_ranked`].
 ///
 /// Mixed-type pairs (#945): `Int64` vs `Float64` compare numerically —
 /// a dynamic-schema field can store `42` and `42.5` as different
@@ -740,6 +700,25 @@ fn compare_sort_key(
             .then_with(|| a.lon.total_cmp(&b.lon)),
         (FieldValue::Bytes(a, _), FieldValue::Bytes(b, _)) => a.cmp(b),
         _ => sort_type_rank(a).cmp(&sort_type_rank(b)),
+    }
+}
+
+/// How two documents with the sort values `a` and `b` rank: `Less` when `a`
+/// ranks better. Descending reverses the values' order, but not the place of
+/// `Null`: a document without a value ranks last in both directions (Issue
+/// #2154).
+fn compare_ranked(
+    a: &crate::lexical::core::field::FieldValue,
+    b: &crate::lexical::core::field::FieldValue,
+    ascending: bool,
+) -> Ordering {
+    use crate::lexical::core::field::FieldValue;
+
+    let key = compare_sort_key(a, b);
+    if ascending || matches!(a, FieldValue::Null) || matches!(b, FieldValue::Null) {
+        key
+    } else {
+        key.reverse()
     }
 }
 
@@ -784,8 +763,7 @@ impl Ord for FieldScoredDoc {
     /// (#608; mirrors [`ScoredDoc::cmp`]'s min-heap-via-reversal
     /// pattern for `TopDocsCollector`).
     fn cmp(&self, other: &Self) -> Ordering {
-        self.order
-            .compare(&self.field_value, &other.field_value)
+        compare_ranked(&self.field_value, &other.field_value, self.ascending)
             .then_with(|| self.doc_id.cmp(&other.doc_id))
     }
 }
@@ -1710,28 +1688,25 @@ mod tests {
 
         let values: Vec<(u64, FieldValue)> = vec![
             (1, FieldValue::Int64(5)),
+            (4, FieldValue::Null),
             (2, FieldValue::Null),
             (3, FieldValue::Int64(1)),
         ];
         let reader = FieldValueMockReader::new(&values);
 
-        // Ascending: Null sorts last (greatest).
-        let mut asc = TopFieldCollector::new(3, "value".to_string(), true, &reader);
-        for (doc_id, _) in &values {
-            asc.collect(*doc_id, 0.0).unwrap();
+        // Null is last in both directions, by the doc id among themselves
+        // (Issue #2154), and the first to give way in a full heap.
+        for (ascending, want) in [(true, [3, 1, 2, 4]), (false, [1, 3, 2, 4])] {
+            for limit in 1..=4 {
+                let mut collector =
+                    TopFieldCollector::new(limit, "value".to_string(), ascending, &reader);
+                for (doc_id, _) in &values {
+                    collector.collect(*doc_id, 0.0).unwrap();
+                }
+                let ids: Vec<u64> = collector.results().iter().map(|h| h.doc_id).collect();
+                assert_eq!(ids, want[..limit], "ascending = {ascending}, top {limit}");
+            }
         }
-        let asc_ids: Vec<u64> = asc.results().iter().map(|h| h.doc_id).collect();
-        assert_eq!(asc_ids, vec![3, 1, 2]);
-
-        // Descending reverses the whole rank (including the Null
-        // placement), so Null sorts first here — this matches the
-        // pre-#608 `results()` behavior, which is unchanged by this fix.
-        let mut desc = TopFieldCollector::new(3, "value".to_string(), false, &reader);
-        for (doc_id, _) in &values {
-            desc.collect(*doc_id, 0.0).unwrap();
-        }
-        let desc_ids: Vec<u64> = desc.results().iter().map(|h| h.doc_id).collect();
-        assert_eq!(desc_ids, vec![2, 1, 3]);
     }
 
     #[test]

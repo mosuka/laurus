@@ -846,6 +846,8 @@ laurus search category:cafe --sort-by opened --sort-order desc
 ╰────────────┴────────┴─────────────────────────────────────────────────────────────╯
 ```
 
+A document without a value of the field comes last, in both orders.
+
 With `--sort-center`, it sorts by the distance of a `Geo` or `Geo3d` field's
 points from that one, nearest first, and a `Distance` column shows it. A
 document with several points is as far as its closest one, and one without a

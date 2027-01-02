@@ -51,10 +51,11 @@ const DEFAULT_PARSED_QUERY_CACHE_CAPACITY: usize = 1024;
 struct SegmentSortRange {
     min: f64,
     max: f64,
-    /// Whether every document in the segment contributes exactly one
-    /// point. When false, some document either lacks the field — and
-    /// therefore sorts as `Null`, i.e. greatest — or is multi-valued, so
-    /// the range cannot bound the segment's greatest key.
+    /// Whether the segment has as many points as documents. When false,
+    /// some document may hold an array, or a value of a type without
+    /// points, which can sort after every number, so the range cannot bound
+    /// the segment's greatest key. The document may also have no value, and
+    /// so rank last (Issue #2154), but the counts do not tell the two apart.
     covers_every_doc: bool,
 }
 
@@ -131,14 +132,14 @@ fn segment_can_contribute(
 
     if ascending {
         // Smallest first, so the segment's best key is its minimum.
-        // Documents missing the field sort as `Null` (greatest) and are
-        // therefore the worst possible, so the minimum bounds the
-        // segment even when it does not cover every document.
+        // A document without a value, or with an array, ranks after every
+        // number, so the minimum bounds the segment even when it does not
+        // cover every document.
         range.min <= floor
     } else {
         // Largest first. A segment that does not cover every document
-        // may hold a `Null`, which sorts greatest and would outrank
-        // anything, so its maximum cannot bound it.
+        // may hold an array, which sorts after every number and would
+        // outrank them all, so its maximum cannot bound it.
         !range.covers_every_doc || range.max >= floor
     }
 }
@@ -241,8 +242,8 @@ fn segment_sort_range(
     Some(SegmentSortRange {
         min,
         max,
-        // One point per document exactly: no document is missing the
-        // field (which would sort as `Null`) and none is multi-valued.
+        // One point each, unless a document without the field offsets one
+        // with several values.
         covers_every_doc: point_count == seg.segment_info().doc_count,
     })
 }
@@ -800,7 +801,7 @@ impl fanout::SegmentJobs for FieldSortJobs {
     fn search(&self, segment: usize, part: &mut FieldSortPart) -> Result<()> {
         let position = self.to_search[segment];
         if let Some((ranges, floor)) = &self.prune
-            && !segment_can_contribute(ranges[position], *floor, self.sort.order.ascending)
+            && !segment_can_contribute(ranges[position], *floor, self.sort.ascending)
         {
             // Cannot reach the top-K: count the matches so `total_hits` stays
             // exact, and skip the rest.
@@ -1289,7 +1290,7 @@ impl InvertedIndexSearcher {
         let views = SegmentViews::for_query(&self.reader, query.as_ref())?;
         let segments = inverted_reader.segment_readers().to_vec();
 
-        let ascending = sort.order.ascending;
+        let ascending = sort.ascending;
 
         // Pruning needs an exact match count from the pruned segments to
         // keep `total_hits` true, and a matcher-only walk can only
@@ -7087,6 +7088,61 @@ mod tests {
         }
     }
 
+    /// Issue #2154: in a descending sort, the documents without a value of the
+    /// segment that leads are last, so its values set the floor that rules the
+    /// other segments out. Once the top k needs a document without a value,
+    /// there is no floor, and every segment is collected.
+    #[test]
+    fn a_descending_field_sort_takes_its_floor_from_the_values() {
+        use crate::engine::interrupt::{CancelFlag, test_hooks};
+        use crate::lexical::index::LexicalIndex;
+        use crate::lexical::index::inverted::{InvertedIndex, InvertedIndexConfig};
+
+        let storage: Arc<dyn crate::storage::Storage> =
+            Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+        let index = InvertedIndex::create(storage, InvertedIndexConfig::default()).unwrap();
+        let mut writer = index.writer().unwrap();
+        // The documents 0 to 2, 3 to 6, and 7 to 9.
+        let segments: [&[Option<i64>]; 3] = [
+            &[Some(0), Some(10), Some(20)],
+            &[None, Some(100), Some(110), None],
+            &[Some(5), Some(15), Some(25)],
+        ];
+        for segment in segments {
+            for n in segment {
+                let mut document = crate::Document::builder().add_text("body", "beta");
+                if let Some(n) = n {
+                    document = document.add_integer("n", *n);
+                }
+                writer.add_document(document.build()).unwrap();
+            }
+            writer.commit().unwrap();
+        }
+        let searcher = InvertedIndexSearcher::from_arc(index.reader().unwrap());
+        let query = || Box::new(TermQuery::new("body", "beta")) as Box<dyn Query>;
+        let sort = SortSpec::of_field("n", false);
+        let want = [5, 4, 9, 2, 8, 1, 7, 0, 3, 6];
+        for (limit, ruled_out) in [(1, true), (2, true), (3, false), (10, false)] {
+            let params = LexicalSearchRequest::new(query()).limit(limit).params;
+            let (hits, counted) = searcher
+                .search_field_sorted(query(), &sort, &params, None)
+                .unwrap();
+            let ids: Vec<u64> = hits.iter().map(|hit| hit.doc_id).collect();
+            assert_eq!(ids, want[..limit], "top {limit}");
+            assert_eq!(counted, 10, "top {limit}");
+
+            // Only a segment that is ruled out is counted without collecting
+            // it: the first check of that count stops the search.
+            let flag = CancelFlag::new();
+            let armed = test_hooks::arm(&flag, Some(Site::Count));
+            let interrupt = Interrupt::never().cancelled_by(&flag);
+            let found = searcher.search_field_sorted(query(), &sort, &params, Some(&interrupt));
+            assert_eq!(found.is_err(), ruled_out, "top {limit}");
+            let stopped = armed.stops().contains(&Site::Count);
+            assert_eq!(stopped, ruled_out, "top {limit}");
+        }
+    }
+
     /// Issues #1965 and #2051: a count's job reads the interrupt of its own
     /// count, not the one current on the thread that runs it, another
     /// request's cancelled one here.
@@ -7959,7 +8015,7 @@ mod tests {
                 covers_every_doc: true,
             })
         };
-        let with_nulls = |min: f64, max: f64| {
+        let partial = |min: f64, max: f64| {
             Some(SegmentSortRange {
                 min,
                 max,
@@ -7996,15 +8052,15 @@ mod tests {
             "a minimum strictly above the floor cannot contribute"
         );
 
-        // Nulls sort greatest: they block descending pruning outright,
-        // but cannot improve an ascending segment's best key.
+        // A document that the range does not cover may hold an array, which
+        // sorts after every number: first descending, last ascending.
         assert!(
-            segment_can_contribute(with_nulls(0.0, 9.0), Some(10.0), false),
-            "a segment that may hold a Null outranks everything descending"
+            segment_can_contribute(partial(0.0, 9.0), Some(10.0), false),
+            "a segment that may hold an array can outrank every number descending"
         );
         assert!(
-            !segment_can_contribute(with_nulls(11.0, 20.0), Some(10.0), true),
-            "Nulls are worst ascending, so they do not save the segment"
+            !segment_can_contribute(partial(11.0, 20.0), Some(10.0), true),
+            "an array is worse than every number ascending, so it does not save the segment"
         );
     }
 
@@ -8022,7 +8078,7 @@ mod tests {
                 covers_every_doc: true,
             })
         };
-        let with_nulls = |min: f64, max: f64| {
+        let partial = |min: f64, max: f64| {
             Some(SegmentSortRange {
                 min,
                 max,
@@ -8080,14 +8136,17 @@ mod tests {
         let unknown_other = vec![full(20.0, 29.0), None];
         assert!(!pruning_is_possible(&unknown_other, 0, false));
 
-        // Descending, a segment that may hold a `Null` blocks pruning
-        // even though its range lies entirely below the lead's.
-        let nullable = vec![full(20.0, 29.0), with_nulls(0.0, 9.0)];
-        assert!(!pruning_is_possible(&nullable, 0, false));
+        // Descending, a segment that may hold an array is kept even though
+        // its range lies entirely below the lead's.
+        let uncovered = vec![full(20.0, 29.0), partial(0.0, 9.0)];
+        assert!(!pruning_is_possible(&uncovered, 0, false));
         assert!(
-            pruning_is_possible(&nullable, 1, true),
-            "ascending, Nulls are worst, so the range still bounds the segment"
+            pruning_is_possible(&uncovered, 1, true),
+            "ascending, an array is worst, so the range still bounds the segment"
         );
+        // A lead that does not cover its documents gives a floor all the same.
+        let uncovered_lead = vec![partial(20.0, 29.0), full(0.0, 9.0)];
+        assert!(pruning_is_possible(&uncovered_lead, 0, false));
 
         // A lone segment has nothing to prune.
         assert!(!pruning_is_possible(&[full(0.0, 9.0)], 0, false));

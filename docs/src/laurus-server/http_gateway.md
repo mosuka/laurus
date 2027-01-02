@@ -467,6 +467,9 @@ it to `null` means `"asc"`. These are not the gRPC names such as
 other `order`, such as `"DESC"`, and sorted by score when `sort_by` had no
 string `field`.
 
+A document without a value of the field comes last, for `"asc"` and for
+`"desc"`. An older server put it first for `"desc"` (Issue #2154).
+
 The field is `_id` or a stored field. One that is unknown, not stored, or of
 vectors is rejected with `400 Bad Request` (Issue #2143). An older server
 returned the hits in the order in which they were written:

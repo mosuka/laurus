@@ -11,6 +11,8 @@
 
 use std::sync::Arc;
 
+use laurus::lexical::core::field::FieldOption;
+use laurus::lexical::index::config::InvertedIndexConfig;
 use laurus::lexical::query::Query;
 use laurus::lexical::query::fuzzy::FuzzyQuery;
 use laurus::lexical::query::prefix::PrefixQuery;
@@ -21,7 +23,10 @@ use laurus::lexical::{
 };
 use laurus::storage::Storage;
 use laurus::storage::memory::{MemoryStorage, MemoryStorageConfig};
-use laurus::{DataValue, Document, GeoEcefPoint, GeoPoint, SortOrder};
+use laurus::{
+    BooleanOption, DataValue, DateTimeOption, Document, FloatOption, GeoEcefPoint, GeoPoint,
+    IntegerOption, SortOrder, TextOption,
+};
 
 fn doc(popularity: i64) -> Document {
     Document::builder()
@@ -574,43 +579,131 @@ fn field_sort_disjoint_segment_ranges_matches_unpruned() {
     assert_eq!(asc.total_hits.unwrap().value, 24);
 }
 
-/// #944 Phase B: when a document lacks the sort field it sorts as `Null`
-/// (greatest), which a segment's value range cannot bound — descending
-/// pruning must therefore keep such segments and still surface the
-/// `Null` docs last.
+/// Issue #2154: a sort by a field puts the documents without a value last,
+/// ascending and descending, in the order of their ids: in one segment and in
+/// several, whose ranges overlap or not, with and without DocValues, and for
+/// values with points, which rule segments out (#944), and without.
 #[test]
-fn field_sort_with_missing_values_across_segments() {
-    let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
-    let config = LexicalIndexConfig::builder().max_segments(1000).build();
-    let store = LexicalStore::new(storage, config).unwrap();
+fn documents_without_a_value_are_last_in_both_directions() {
+    // The values of the documents 1 to 16. The layouts below cut them into
+    // segments; the last four have none. In fours, the second segment has a
+    // value for every document, and its range spans the second best value of
+    // the segment that leads, descending (60) and ascending (50), so a top 2
+    // needs it.
+    let values: [Option<i64>; 16] = [
+        None,
+        Some(60),
+        Some(91),
+        None,
+        Some(10),
+        Some(12),
+        Some(10),
+        Some(70),
+        Some(50),
+        None,
+        Some(-7),
+        Some(70),
+        None,
+        None,
+        None,
+        None,
+    ];
+    let document = |value: Option<i64>| {
+        let mut document = Document::builder().add_text("body", "alpha");
+        if let Some(value) = value {
+            let at = chrono::DateTime::from_timestamp(value, 0).unwrap();
+            document = document
+                .add_integer("int", value)
+                .add_float("float", value as f64 / 4.0)
+                .add_datetime("date", at)
+                // In the order of the numbers.
+                .add_text("text", format!("{:03}", value + 100))
+                .add_boolean("bool", value > 11);
+        }
+        document.build()
+    };
+    let fields = ["int", "float", "date", "text", "bool"];
 
-    // Segment 1: high values. Segment 2: low values plus docs with no
-    // `popularity` at all.
-    store.upsert_document(1, doc(90)).unwrap();
-    store.upsert_document(2, doc(91)).unwrap();
-    store.commit().unwrap();
-    store.upsert_document(3, doc(10)).unwrap();
-    store
-        .upsert_document(4, Document::builder().add_text("body", "alpha").build())
-        .unwrap();
-    store.commit().unwrap();
+    for doc_values in [true, false] {
+        let options = [
+            ("body", FieldOption::Text(TextOption::default())),
+            (
+                "int",
+                FieldOption::Integer(IntegerOption::default().doc_values(doc_values)),
+            ),
+            (
+                "float",
+                FieldOption::Float(FloatOption::default().doc_values(doc_values)),
+            ),
+            (
+                "date",
+                FieldOption::DateTime(DateTimeOption::default().doc_values(doc_values)),
+            ),
+            (
+                "text",
+                FieldOption::Text(TextOption::default().doc_values(doc_values)),
+            ),
+            (
+                "bool",
+                FieldOption::Boolean(BooleanOption::default().doc_values(doc_values)),
+            ),
+        ];
+        // The ids after which a segment ends.
+        for ends in [&[16][..], &[4, 16], &[4, 8, 12, 16], &[1, 3, 8, 9, 16]] {
+            let config = LexicalIndexConfig::Inverted(InvertedIndexConfig {
+                fields: options
+                    .iter()
+                    .map(|(name, option)| (name.to_string(), option.clone()))
+                    .collect(),
+                max_segments: 1000,
+                ..Default::default()
+            });
+            let store = LexicalStore::new(Arc::new(MemoryStorage::new(Default::default())), config);
+            let store = store.unwrap();
+            // The document 4 has a value first, and loses it below.
+            store.upsert_document(4, document(Some(12))).unwrap();
+            store.commit().unwrap();
+            for (doc_id, value) in (1_u64..).zip(values) {
+                store.upsert_document(doc_id, document(value)).unwrap();
+                if ends.contains(&doc_id) {
+                    store.commit().unwrap();
+                }
+            }
 
-    let query: Box<dyn Query> = Box::new(TermQuery::new("body", "alpha"));
-    let results = store
-        .search(
-            LexicalSearchRequest::new(query)
-                .limit(4)
-                .sort_by_field_desc("popularity")
-                .track_total_hits(laurus::TrackTotalHits::Exact),
-        )
-        .unwrap();
-
-    // Null sorts greatest, so doc 4 leads; the rest descend by value.
-    assert_eq!(
-        results.hits.iter().map(|h| h.doc_id).collect::<Vec<_>>(),
-        vec![4, 2, 1, 3]
-    );
-    assert_eq!(results.total_hits.unwrap().value, 4);
+            for field in fields {
+                for ascending in [true, false] {
+                    let mut want: Vec<u64> = (1..=16).collect();
+                    want.sort_by_key(|&id| {
+                        let key = values[id as usize - 1].map(|value| match field {
+                            "bool" => i64::from(value > 11),
+                            _ => value,
+                        });
+                        let key = key.map(|key| if ascending { key } else { -key });
+                        (key.is_none(), key, id)
+                    });
+                    for limit in 1..=16 {
+                        let query: Box<dyn Query> = Box::new(TermQuery::new("body", "alpha"));
+                        let request = LexicalSearchRequest::new(query)
+                            .limit(limit)
+                            .track_total_hits(laurus::TrackTotalHits::Exact);
+                        let request = if ascending {
+                            request.sort_by_field_asc(field)
+                        } else {
+                            request.sort_by_field_desc(field)
+                        };
+                        let results = store.search(request).unwrap();
+                        let label = format!(
+                            "{field}, ascending = {ascending}, top {limit}, \
+                             doc_values = {doc_values}, segments end at {ends:?}"
+                        );
+                        let ids: Vec<u64> = results.hits.iter().map(|hit| hit.doc_id).collect();
+                        assert_eq!(ids, want[..limit], "{label}");
+                        assert_eq!(results.total_hits.unwrap().value, 16, "{label}");
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Issue #2143: a lexical store sorts by the distance of a field's points

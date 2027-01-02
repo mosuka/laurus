@@ -973,6 +973,8 @@ Laurus::SortBy.new(field, order: "asc", center: nil)
 | `center -> Hash\|nil` | 距離を測る基準点を返します。 |
 | `inspect -> String` | `SortBy(field='year', order='asc', center=nil)` のような要約を返します。 |
 
+フィールドの値の無い文書は、昇順でも降順でも最後になります。
+
 `center:` を渡すと、各 `SearchResult` は `distance` に距離をメートルで持ちます。複数の点を持つ文書は、最も近い点で測ります。点の無い文書は、昇順でも降順でも最後になり、距離を持ちません。ベクトルのクエリを含む検索は、スコアの順に並ぶので、並べ替えられません。距離の測り方と、[`GeoNearestQuery`](#geonearestquery) のほうが向く場合は、[距離によるソート](../concepts/search/lexical_search.md#距離によるソート)を参照してください。
 
 **エラー**: コンストラクタは、`order:` がほかの値の場合と、`center:` のキーが足りないか範囲の外の場合に `ArgumentError` を、`center:` が Hash でないか座標が数でない場合に `TypeError` を発生させます。フィールドは検索時に、検索を始める前にエンジンが検査します。存在しないか stored でない、点のフィールドなのに `center:` が無い、`center:` の種類と合わない、検索がベクトルのクエリを含む場合は、`sort_by: ...` を含むメッセージの `ArgumentError` になります。

@@ -786,6 +786,11 @@ Lexical search behavior is controlled via `LexicalSearchOptions` on the `SearchR
 | `sort_by` | `Score` | Sort by relevance score, by the value of `_id` or a stored field (`asc` / `desc`), or [by distance](#sorting-by-distance). The search fails with `InvalidArgument` for a field that is unknown, not stored, or of points or vectors, and for any but `Score` when it has a vector part |
 | `highlight` | None | Fields (and configuration) to highlight in each hit's `SearchResult::highlights`; see [Highlighting](../../laurus/highlighting.md) |
 
+A sort by a field's value puts the documents without one last, ascending and
+descending (Issue #2154). Documents with equal values are in the order of
+their internal ids, in which they were written. Earlier versions put the
+documents without a value first when descending.
+
 Field-sorted searches (`sort_by: Field { .. }`, and `Distance { .. }`)
 always scan every candidate document — there is no early termination for
 field sorts, unlike the block-max-driven early termination available for

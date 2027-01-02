@@ -1236,6 +1236,8 @@ interface DistanceCenter {
 | `distance.field` | `string` | -- | stored の Geo か Geo3d のフィールド。 |
 | `distance.center` | `DistanceCenter` | -- | 返す距離を測る基準点。 |
 
+`sortBy` は、フィールドの値の無い文書を、昇順でも降順でも最後に置きます。
+
 `sortBy.center` か `distance` を渡すと、各結果は `distance` に距離をメートルで持ちます。複数の点を持つ文書は、最も近い点で測ります。点の無い文書は距離を持たず、並べ替えでは昇順でも降順でも最後になります。両方を渡すと、結果は `distance` で求めた距離を持ちます。距離の測り方と、[`GeoNearestQuery`](#geonearestquery) のほうが向く場合は、[距離によるソート](../concepts/search/lexical_search.md#距離によるソート)を参照してください。
 
 ベクトルのクエリを含む検索は、スコアの順に並ぶので並べ替えられませんが、`distance` は受け付けます。

@@ -749,7 +749,7 @@ Issue #1551 より前は、この 3 つのフィールドが proto3 の素のス
 | フィールド | 型 | 説明 |
 | :--- | :--- | :--- |
 | `field` | `string` | ソート対象のフィールド名。`_id` か、保存されたフィールドを指定する。`center` のない空文字列はスコアでソートすることを意味する。無いフィールド、保存しないフィールド、ベクトルのフィールドは `INVALID_ARGUMENT` で拒否される。古いサーバーは、書き込んだ順に結果を返していた（Issue #2143） |
-| `order` | `SortOrder` | `SORT_ORDER_ASC`（昇順。`center` があれば近い順）または `SORT_ORDER_DESC`（降順）。ほかの値は、`field` が空のときも `INVALID_ARGUMENT` で拒否されます。古いサーバーは昇順に並べていました（Issue #1476） |
+| `order` | `SortOrder` | `SORT_ORDER_ASC`（昇順。`center` があれば近い順）または `SORT_ORDER_DESC`（降順）。フィールドの値や点のないドキュメントは、どちらの順でも最後になります。古いサーバーは、降順のとき、値のないドキュメントを先頭に置いていました（Issue #2154）。ほかの値は、`field` が空のときも `INVALID_ARGUMENT` で拒否されます。古いサーバーは昇順に並べていました（Issue #1476） |
 | `center` | `optional DistanceCenter` | `Geo`・`Geo3d` フィールドの点と、この基準点との距離でソートし、距離を `SearchResult.distance` で返す（Issue #2143）。点には大小の順がないので、これらのフィールドでは必須。規則は[距離によるソート](../concepts/search/lexical_search.md#距離によるソート)を参照 |
 
 `query` か `query_vectors` にベクトルの部分がある検索の結果は、スコア順に並びます。そのため、スコア順以外の `sort_by` は `INVALID_ARGUMENT` で拒否されます（Issue #2143）。古いサーバーは `sort_by` を無視し、スコア順に返していました。
